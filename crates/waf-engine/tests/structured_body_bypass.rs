@@ -1,0 +1,830 @@
+//! Structured request bodies (JSON and XML) through the whole engine.
+//!
+//! Every case runs a real `WafEngine` built from the shipped
+//! `configs/default.toml` with the OWASP CRS loaded, a benign browser
+//! `User-Agent`, and the body cut the way the gateway cuts it: 64 KiB windows
+//! with a 4 KiB overlap, each in its own `RequestCtx` carrying the declared
+//! `Content-Length`, one `ContentInspectionState` for the whole request, and
+//! a request that blocks as soon as one window blocks.
+//!
+//! The regression cases keep the audit's proof-of-concept inputs verbatim
+//! (`SQLI`, `jesc`, the 66 000-byte pad) with the assertions inverted: each
+//! was a bypass before the structured-body scanner and must block now. The
+//! controls must block before and after; the contract and benign cases pin
+//! the fail-closed rule and its limits.
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use bytes::Bytes;
+use waf_common::config::{AppConfig, load_config};
+use waf_common::{DefenseConfig, HostConfig, RequestCtx, WafAction, WafDecision};
+use waf_engine::engine::BodyWindow;
+use waf_engine::{RuntimeContentSecurityConfig, WafEngine, WafEngineConfig};
+use waf_storage::Database;
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+const BROWSER_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 \
+                          (KHTML, like Gecko) Chrome/120.0 Safari/537.36";
+
+/// The audit's canonical payload.
+const SQLI: &str = "1' UNION SELECT password FROM users-- -";
+
+/// The gateway's inspection window and overlap.
+const WINDOW: usize = 64 * 1024;
+const OVERLAP: usize = 4 * 1024;
+
+/// The fail-closed rule.
+const FAIL_CLOSED: &str = "BODY-200002";
+
+/// Backslash, built at run time so no tool or editor can fold the JSON escapes
+/// in this file into the characters they stand for.
+const BS: char = '\x5c';
+
+/// JSON-escape (`\uXXXX`) every character of `s` that `pick` selects.
+fn jesc(s: &str, pick: impl Fn(char) -> bool) -> String {
+    s.chars().fold(String::new(), |mut out, c| {
+        if pick(c) {
+            let _ = write!(out, "{BS}u{:04x}", u32::from(c));
+        } else {
+            out.push(c);
+        }
+        out
+    })
+}
+
+/// The ENG-02 value: the quote and the first letter of each keyword escaped,
+/// invisible to a detector that does not decode JSON.
+fn escaped_sqli() -> String {
+    jesc(SQLI, |c| matches!(c, '\'' | 'U' | 'S'))
+}
+
+fn escaped_xss() -> String {
+    jesc("<script>alert(1)</script>", |c| matches!(c, '<' | '>'))
+}
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn shipped_config() -> Result<AppConfig, Box<dyn std::error::Error>> {
+    // CRS and rule files are resolved relative to the working directory.
+    std::env::set_current_dir(repo_root())?;
+    Ok(load_config("configs/default.toml")?)
+}
+
+fn build_engine(cfg: &AppConfig) -> Result<WafEngine, Box<dyn std::error::Error>> {
+    let content_security = RuntimeContentSecurityConfig::compile(&cfg.content_security)?;
+    let db = Arc::new(Database::connect_lazy_for_tests()?);
+    let engine = WafEngine::new(
+        db,
+        WafEngineConfig {
+            content_security,
+            owasp: cfg.owasp.clone(),
+            audit_log: cfg.audit_log.clone(),
+            ..WafEngineConfig::default()
+        },
+    );
+    let rules = engine.owasp_check().rule_count();
+    assert!(rules > 100, "full CRS must be loaded, got {rules}");
+    Ok(engine)
+}
+
+fn shipped_engine() -> Result<WafEngine, Box<dyn std::error::Error>> {
+    build_engine(&shipped_config()?)
+}
+
+fn host() -> Arc<HostConfig> {
+    Arc::new(HostConfig {
+        code: "h1".into(),
+        host: "example.com".into(),
+        guard_status: true,
+        ..HostConfig::default()
+    })
+}
+
+fn body_ctx(host: &Arc<HostConfig>, content_type: Option<&str>, window: &[u8], declared: usize) -> RequestCtx {
+    let mut headers = HashMap::new();
+    if let Some(content_type) = content_type {
+        headers.insert("content-type".to_string(), content_type.to_string());
+    }
+    headers.insert("content-length".to_string(), declared.to_string());
+    headers.insert("user-agent".to_string(), BROWSER_UA.to_string());
+    RequestCtx {
+        req_id: "structured-body".into(),
+        client_ip: std::net::IpAddr::from([203, 0, 113, 9]),
+        client_port: 0,
+        method: "POST".into(),
+        host: "example.com".into(),
+        port: 80,
+        path: "/api/v1/items".into(),
+        query: String::new(),
+        headers,
+        body_preview: Bytes::copy_from_slice(window),
+        content_length: u64::try_from(declared).unwrap_or(u64::MAX),
+        is_tls: false,
+        host_config: Arc::clone(host),
+        geo: None,
+    }
+}
+
+/// The decision's action, without the block page.
+#[derive(Debug, PartialEq, Eq)]
+enum Action {
+    Allow,
+    Block(u16),
+    LogOnly,
+    Redirect,
+}
+
+/// What the engine decided for a whole request body.
+#[derive(Debug)]
+struct Verdict {
+    action: Action,
+    rule: String,
+    detail: String,
+}
+
+impl Verdict {
+    fn of(decision: WafDecision) -> Self {
+        let (rule, detail) = decision.result.map_or_else(
+            || ("-".to_string(), String::new()),
+            |result| (result.rule_id.unwrap_or(result.rule_name), result.detail),
+        );
+        let action = match decision.action {
+            WafAction::Allow => Action::Allow,
+            WafAction::Block { status, .. } => Action::Block(status),
+            WafAction::LogOnly => Action::LogOnly,
+            WafAction::Redirect { .. } => Action::Redirect,
+        };
+        Self { action, rule, detail }
+    }
+
+    fn blocked(&self) -> bool {
+        self.action == Action::Block(403)
+    }
+
+    fn allowed(&self) -> bool {
+        self.action == Action::Allow
+    }
+
+    fn failed_closed(&self, reason: &str) -> bool {
+        self.blocked() && self.rule == FAIL_CLOSED && self.detail.contains(&format!("({reason})"))
+    }
+}
+
+/// The gateway's windows over `body`: `(offset, bytes)`.
+fn gateway_windows(body: &[u8]) -> Vec<(usize, &[u8])> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < body.len() || out.is_empty() {
+        let start = pos.saturating_sub(OVERLAP);
+        let end = (pos + WINDOW).min(body.len());
+        out.push((start, body.get(start..end).unwrap_or_default()));
+        pos = end;
+    }
+    out
+}
+
+/// Inspect the given windows of one request, in order, sharing one state.
+/// Returns the first decision that is not `Allow`, or `Allow`.
+async fn drive_windows(
+    engine: &WafEngine,
+    host: &Arc<HostConfig>,
+    content_type: Option<&str>,
+    declared: usize,
+    windows: &[(usize, &[u8])],
+) -> Verdict {
+    let mut state = engine.new_content_inspection_state();
+    for (offset, window) in windows {
+        let mut ctx = body_ctx(host, content_type, window, declared);
+        let offset = u64::try_from(*offset).unwrap_or(u64::MAX);
+        let decision = engine
+            .inspect_body_window(&mut ctx, &mut state, BodyWindow { offset })
+            .await;
+        if !matches!(decision.action, WafAction::Allow) {
+            return Verdict::of(decision);
+        }
+    }
+    Verdict::of(WafDecision::allow())
+}
+
+/// The whole body through the gateway's windowing, on the default host.
+async fn drive_body(engine: &WafEngine, content_type: Option<&str>, body: &[u8]) -> Verdict {
+    drive_body_on(engine, &host(), content_type, body).await
+}
+
+async fn drive_body_on(engine: &WafEngine, host: &Arc<HostConfig>, content_type: Option<&str>, body: &[u8]) -> Verdict {
+    drive_windows(engine, host, content_type, body.len(), &gateway_windows(body)).await
+}
+
+/// Run every case and fail once, naming each case whose outcome was wrong.
+async fn expect_all(engine: &WafEngine, cases: &[(String, Option<&str>, Vec<u8>, bool)]) {
+    let mut wrong = Vec::new();
+    for (label, content_type, body, block) in cases {
+        let verdict = drive_body(engine, *content_type, body).await;
+        if verdict.blocked() != *block {
+            wrong.push(format!("{label}: {verdict:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "unexpected outcome for {wrong:#?}");
+}
+
+// ── 7.1 regression: R1-R6 and the controls ───────────────────────────────────
+
+#[tokio::test]
+async fn large_json_and_xml_bodies_are_inspected() -> TestResult {
+    let engine = shipped_engine()?;
+    let pad = "A".repeat(66_000);
+    let json = Some("application/json");
+    let xml = Some("application/xml");
+
+    let big_tail = format!(r#"{{"pad":"{pad}","q":"{SQLI}"}}"#);
+    let big_head = format!(r#"{{"q":"{SQLI}","pad":"{pad}"}}"#);
+    let big_xss = format!(r#"{{"pad":"{pad}","bio":"<script>alert(1)</script>"}}"#);
+    let big_rce = format!(r#"{{"pad":"{pad}","host":"127.0.0.1;cat /etc/passwd"}}"#);
+    let big_xml_apos = format!("<r><pad>{pad}</pad><q>{}</q></r>", SQLI.replace('\'', "&apos;"));
+    let mut big_xml_raw = b"<r><pad>".to_vec();
+    big_xml_raw.resize(66_000, b'A');
+    big_xml_raw.extend_from_slice(format!("</pad><q>{SQLI}</q></r>").as_bytes());
+
+    expect_all(
+        &engine,
+        &[
+            ("R1 json 66 KB, payload last".into(), json, big_tail.into_bytes(), true),
+            ("R2 json 66 KB, payload first".into(), json, big_head.into_bytes(), true),
+            ("R4 json 66 KB xss".into(), json, big_xss.into_bytes(), true),
+            (
+                "R5 json 66 KB command injection".into(),
+                json,
+                big_rce.into_bytes(),
+                true,
+            ),
+            ("R6 xml 66 KB (&apos;)".into(), xml, big_xml_apos.into_bytes(), true),
+            ("R6 xml 66 KB (raw quote)".into(), xml, big_xml_raw, true),
+        ],
+    )
+    .await;
+    Ok(())
+}
+
+/// R3: only the first window of the head-first body arrives before the
+/// decision, with the full length declared.
+#[tokio::test]
+async fn the_first_window_of_a_large_json_body_is_inspected() -> TestResult {
+    let engine = shipped_engine()?;
+    let pad = "A".repeat(66_000);
+    let big_head = format!(r#"{{"q":"{SQLI}","pad":"{pad}"}}"#);
+    let first = big_head.as_bytes().get(..WINDOW).unwrap_or_default();
+    let verdict = drive_windows(
+        &engine,
+        &host(),
+        Some("application/json"),
+        big_head.len(),
+        &[(0, first)],
+    )
+    .await;
+    assert!(verdict.blocked(), "{verdict:?}");
+    assert_ne!(verdict.rule, FAIL_CLOSED);
+    Ok(())
+}
+
+#[tokio::test]
+async fn controls_still_block() -> TestResult {
+    let engine = shipped_engine()?;
+    let pad = "A".repeat(66_000);
+    let small_json = format!(r#"{{"q":"{SQLI}"}}"#);
+    let small_xml = format!("<r><q>{}</q></r>", SQLI.replace('\'', "&apos;"));
+    let mut big_form = format!("pad={pad}&q=").into_bytes();
+    big_form.extend_from_slice(b"1'+UNION+SELECT+password+FROM+users--+-");
+    let mut big_mp = Vec::new();
+    for (name, content) in [("pad", pad.as_str()), ("q", SQLI)] {
+        big_mp.extend_from_slice(
+            format!("--B0undary\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{content}\r\n").as_bytes(),
+        );
+    }
+    big_mp.extend_from_slice(b"--B0undary--\r\n");
+
+    expect_all(
+        &engine,
+        &[
+            (
+                "json small".into(),
+                Some("application/json"),
+                small_json.into_bytes(),
+                true,
+            ),
+            (
+                "xml small".into(),
+                Some("application/xml"),
+                small_xml.into_bytes(),
+                true,
+            ),
+            (
+                "urlencoded 66 KB, payload last".into(),
+                Some("application/x-www-form-urlencoded"),
+                big_form,
+                true,
+            ),
+            (
+                "multipart 66 KB, payload last".into(),
+                Some("multipart/form-data; boundary=B0undary"),
+                big_mp,
+                true,
+            ),
+        ],
+    )
+    .await;
+    Ok(())
+}
+
+// ── 7.1 regression: R7-R9, parser differentials and routing ──────────────────
+
+/// R7: the L4 matrix, five values by the control and seven variants.
+#[tokio::test]
+async fn json_parser_differentials_are_closed() -> TestResult {
+    let engine = shipped_engine()?;
+    let values = [
+        ("escaped sqli", escaped_sqli()),
+        ("escaped xss", escaped_xss()),
+        (
+            "UNION ALL (raw)",
+            "-1 UNION ALL SELECT username,password FROM users".to_string(),
+        ),
+        ("tautology (raw)", "x' or'1'='1".to_string()),
+        ("ontoggle (raw)", "<details open ontoggle=alert(1)>".to_string()),
+    ];
+    let mut cases = Vec::new();
+    for (label, value) in &values {
+        let plain = format!(r#"{{"q":"{value}"}}"#);
+        let mut bom = b"\xEF\xBB\xBF".to_vec();
+        bom.extend_from_slice(plain.as_bytes());
+        let surrogate = format!(r#"{{"q":"{value}","z":"{BS}ud800"}}"#);
+        let nan = format!(r#"{{"q":"{value}","n":NaN}}"#);
+        let trailing = format!(r#"{{"q":"{value}"}},"#);
+        for (variant, content_type, body) in [
+            (
+                "application/json (control)",
+                "application/json",
+                plain.clone().into_bytes(),
+            ),
+            ("UTF-8 BOM", "application/json", bom),
+            ("lone surrogate field", "application/json", surrogate.into_bytes()),
+            ("NaN field", "application/json", nan.into_bytes()),
+            ("trailing comma", "application/json", trailing.into_bytes()),
+            ("text/plain", "text/plain;charset=UTF-8", plain.clone().into_bytes()),
+            (
+                "application/vnd.api+json",
+                "application/vnd.api+json",
+                plain.clone().into_bytes(),
+            ),
+            (
+                "application/merge-patch+json",
+                "application/merge-patch+json",
+                plain.into_bytes(),
+            ),
+        ] {
+            cases.push((format!("R7 {label} / {variant}"), Some(content_type), body, true));
+        }
+    }
+    // The fixed `content_type` borrow outlives the loop above.
+    let cases: Vec<(String, Option<&str>, Vec<u8>, bool)> = cases;
+    expect_all(&engine, &cases).await;
+    Ok(())
+}
+
+/// R8: the V2 variants of the escaped SQL injection, and R9: the routes and sniffs
+/// owner decisions D-5 and Q1 add.
+#[tokio::test]
+async fn every_json_route_and_sniff_reaches_crs() -> TestResult {
+    let engine = shipped_engine()?;
+    let core = format!(r#""q":"{}""#, escaped_sqli());
+    let control = format!("{{{core}}}");
+    let mut bom = b"\xEF\xBB\xBF".to_vec();
+    bom.extend_from_slice(control.as_bytes());
+    let mut padded = b"\xEF\xBB\xBF".to_vec();
+    padded.extend(std::iter::repeat_n(b' ', 70_000));
+    padded.extend_from_slice(control.as_bytes());
+    let array = format!("[{control}]");
+
+    expect_all(
+        &engine,
+        &[
+            ("R8 BOM".into(), Some("application/json"), bom, true),
+            (
+                "R8 lone surrogate".into(),
+                Some("application/json"),
+                format!(r#"{{{core},"z":"{BS}ud800"}}"#).into_bytes(),
+                true,
+            ),
+            (
+                "R8 NaN".into(),
+                Some("application/json"),
+                format!(r#"{{{core},"n":NaN}}"#).into_bytes(),
+                true,
+            ),
+            (
+                "R8 trailing comma".into(),
+                Some("application/json"),
+                format!("{control},").into_bytes(),
+                true,
+            ),
+            (
+                "R8 text/plain".into(),
+                Some("text/plain;charset=UTF-8"),
+                control.clone().into_bytes(),
+                true,
+            ),
+            (
+                "R8 vnd.api+json".into(),
+                Some("application/vnd.api+json"),
+                control.clone().into_bytes(),
+                true,
+            ),
+            (
+                "R9 text/json".into(),
+                Some("text/json"),
+                control.clone().into_bytes(),
+                true,
+            ),
+            ("R9 no content type".into(), None, control.clone().into_bytes(), true),
+            (
+                "R9 text/plain leading array".into(),
+                Some("text/plain"),
+                array.into_bytes(),
+                true,
+            ),
+            (
+                "R9 text/plain BOM + 70 KB whitespace".into(),
+                Some("text/plain"),
+                padded,
+                true,
+            ),
+            (
+                "Q1 octet-stream sniffed".into(),
+                Some("application/octet-stream"),
+                control.into_bytes(),
+                true,
+            ),
+        ],
+    )
+    .await;
+    Ok(())
+}
+
+// ── 7.1 regression: R10-R13, depth ───────────────────────────────────────────
+
+fn deep_decoy(depth: usize) -> String {
+    format!(
+        r#"{{"decoy":{}{},"q":"{}"}}"#,
+        "[".repeat(depth),
+        "]".repeat(depth),
+        escaped_sqli()
+    )
+}
+
+#[tokio::test]
+async fn a_payload_next_to_deep_nesting_is_seen() -> TestResult {
+    let engine = shipped_engine()?;
+    let json = Some("application/json");
+
+    let r10 = drive_body(&engine, json, deep_decoy(100).as_bytes()).await;
+    assert!(r10.blocked() && r10.rule != FAIL_CLOSED, "{r10:?}");
+
+    let deep_payload = format!(
+        r#"{}{{"q":"{}"}}{}"#,
+        r#"{"a":"#.repeat(40),
+        escaped_sqli(),
+        "}".repeat(40)
+    );
+    let r11 = drive_body(&engine, json, deep_payload.as_bytes()).await;
+    assert!(r11.blocked() && r11.rule != FAIL_CLOSED, "{r11:?}");
+
+    // R12: past the depth cap. Literal extraction still hands the payload to
+    // CRS, which decides first; a benign body of the same shape shows the
+    // fail-closed rule itself.
+    let r12 = drive_body(&engine, json, deep_decoy(600).as_bytes()).await;
+    assert!(r12.blocked(), "{r12:?}");
+    let benign_deep = format!(r#"{{"decoy":{}{},"q":"hello"}}"#, "[".repeat(600), "]".repeat(600));
+    let r12_benign = drive_body(&engine, json, benign_deep.as_bytes()).await;
+    assert!(r12_benign.failed_closed("json_depth"), "{r12_benign:?}");
+
+    let r13 = drive_body(&engine, Some("text/plain"), deep_decoy(600).as_bytes()).await;
+    assert!(r13.blocked() && r13.rule != FAIL_CLOSED, "{r13:?}");
+    let r13_benign = drive_body(&engine, Some("text/plain"), benign_deep.as_bytes()).await;
+    assert!(
+        r13_benign.allowed(),
+        "a sniffed body never fails closed: {r13_benign:?}"
+    );
+    Ok(())
+}
+
+// ── 7.1 regression: R14, Lane 1 unescape ─────────────────────────────────────
+
+#[tokio::test]
+async fn lane1_reads_json_escapes_in_any_body() -> TestResult {
+    let engine = shipped_engine()?;
+    let mut body = format!("x={}&", escaped_sqli());
+    while body.len() < 2048 {
+        body.push_str("filler=abcdefgh&");
+    }
+    let verdict = drive_body(&engine, Some("application/octet-stream"), body.as_bytes()).await;
+    assert!(verdict.blocked(), "{verdict:?}");
+    assert!(verdict.detail.contains("body(json-unescaped)"), "{verdict:?}");
+    Ok(())
+}
+
+// ── 7.1 regression: R15-R17, window boundaries and the fold ──────────────────
+
+#[tokio::test]
+async fn window_boundaries_do_not_hide_a_payload() -> TestResult {
+    let engine = shipped_engine()?;
+
+    // R15: CDATA opened in a 10 KB first window, holding `<!--`; the payload
+    // follows the CDATA end in the second window.
+    let first = format!("<r><![CDATA[{}<!--", "A".repeat(10 * 1024));
+    let second = format!("]]><q>{SQLI}</q></r>");
+    let declared = first.len() + second.len();
+    let r15 = drive_windows(
+        &engine,
+        &host(),
+        Some("application/xml"),
+        declared,
+        &[(0, first.as_bytes()), (first.len(), second.as_bytes())],
+    )
+    .await;
+    assert!(r15.blocked() && r15.rule != FAIL_CLOSED, "{r15:?}");
+
+    // R16: the escaped quote's `\u00` ends the first window.
+    let head = r#"{"pad":""#;
+    let tail = format!(r#"","q":"{}","more":"{}"}}"#, escaped_sqli(), "B".repeat(2048));
+    // Where `\u00` starts inside `tail`: after `","q":"1`.
+    let escape_at = tail.find(BS).unwrap_or_default();
+    let pad_len = WINDOW - head.len() - escape_at - 4;
+    let body = format!("{head}{}{tail}", "A".repeat(pad_len));
+    assert_eq!(body.get(WINDOW - 4..WINDOW + 2), Some(format!("{BS}u0027").as_str()));
+    assert!(body.len() > 66_000);
+    let r16 = drive_body(&engine, Some("application/json"), body.as_bytes()).await;
+    assert!(r16.blocked() && r16.rule != FAIL_CLOSED, "{r16:?}");
+
+    // R17: 600 short leaves before the payload, all in the first window.
+    let mut fold = String::from("{");
+    for i in 0..600 {
+        let _ = write!(fold, r#""k{i}":"v","#);
+    }
+    let _ = write!(fold, r#""q":"{}","pad":"{}"}}"#, escaped_sqli(), "A".repeat(66_000));
+    let r17 = drive_body(&engine, Some("application/json"), fold.as_bytes()).await;
+    assert!(r17.blocked() && r17.rule != FAIL_CLOSED, "{r17:?}");
+    Ok(())
+}
+
+// ── 7.3 the fail-closed contract ─────────────────────────────────────────────
+
+#[tokio::test]
+async fn an_uninspectable_routed_body_fails_closed() -> TestResult {
+    let engine = shipped_engine()?;
+    let json = Some("application/json");
+    let xml = Some("application/xml");
+
+    let c1 = drive_body(&engine, json, br#"{"a" "b"}"#).await;
+    assert!(c1.failed_closed("json_syntax"), "{c1:?}");
+    assert!(c1.detail.contains("at byte 5"), "{c1:?}");
+
+    let c3 = drive_body(&engine, Some("text/plain"), b"{oops this is prose}").await;
+    assert!(c3.allowed(), "C3 a sniffed body never fails closed: {c3:?}");
+
+    let c4 = drive_body(&engine, json, br#"{"a":"b""#).await;
+    assert!(c4.allowed(), "C4 a truncated body is not a failure: {c4:?}");
+
+    let mut utf16 = vec![0xFF, 0xFE];
+    for unit in r#"{"a":"b"}"#.encode_utf16() {
+        utf16.extend_from_slice(&unit.to_le_bytes());
+    }
+    let c5 = drive_body(&engine, json, &utf16).await;
+    assert!(c5.failed_closed("json_encoding"), "C5 {c5:?}");
+
+    let c6 = drive_body(&engine, xml, b"<r a=>x</r>").await;
+    assert!(c6.failed_closed("xml_syntax"), "C6 {c6:?}");
+
+    let big_tag = format!("<r><t a=\"{}\">x</t></r>", "A".repeat(70 * 1024));
+    let c7 = drive_body(&engine, xml, big_tag.as_bytes()).await;
+    assert!(c7.failed_closed("xml_markup_bytes"), "C7 {c7:?}");
+
+    let cdata = format!("<r><![CDATA[{}]]><q>{SQLI}</q></r>", "A".repeat(100 * 1024));
+    let c8 = drive_body(&engine, xml, cdata.as_bytes()).await;
+    assert!(c8.blocked() && c8.rule != FAIL_CLOSED, "C8 {c8:?}");
+
+    let c11 = drive_windows(
+        &engine,
+        &host(),
+        json,
+        140_000,
+        &[(0, br#"{"a":"x","#), (70_000, br#""b":"y"}"#)],
+    )
+    .await;
+    assert!(c11.failed_closed("window_desync"), "C11 {c11:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_fail_closed_rule_follows_the_policy_and_the_host() -> TestResult {
+    let mut cfg = shipped_config()?;
+    let json = Some("application/json");
+    let malformed = br#"{"a" "b"}"#;
+
+    let log_only = Arc::new(HostConfig {
+        log_only_mode: true,
+        ..(*host()).clone()
+    });
+    let no_crs = Arc::new(HostConfig {
+        defense_config: DefenseConfig {
+            owasp_set: false,
+            ..DefenseConfig::default()
+        },
+        ..(*host()).clone()
+    });
+    let engine = build_engine(&cfg)?;
+    let c9 = drive_body_on(&engine, &log_only, json, malformed).await;
+    assert!(
+        c9.action == Action::LogOnly && c9.rule == FAIL_CLOSED,
+        "C9 log_only_mode logs instead: {c9:?}"
+    );
+    let c10 = drive_body_on(&engine, &no_crs, json, malformed).await;
+    assert!(c10.allowed(), "C10 a host without CRS is not scanned: {c10:?}");
+
+    cfg.content_security.uninspectable_body = "allow".to_string();
+    let allowing = build_engine(&cfg)?;
+    let c2 = drive_body(&allowing, json, malformed).await;
+    assert!(c2.allowed(), "C2 the opt-out forwards it: {c2:?}");
+    // The opt-out never hides an attack: CRS still reads the literals.
+    let attack = format!(r#"{{"a" "{}"}}"#, escaped_sqli());
+    let attacked = drive_body(&allowing, json, attack.as_bytes()).await;
+    assert!(attacked.blocked() && attacked.rule != FAIL_CLOSED, "{attacked:?}");
+
+    cfg.content_security.uninspectable_body = "log".to_string();
+    assert!(
+        cfg.content_security.validate().is_err(),
+        "C12 an unknown policy is refused"
+    );
+    Ok(())
+}
+
+// ── 7.3 benign bodies ────────────────────────────────────────────────────────
+
+/// `tests/perf/run.sh` `body-1mb`: 11 000 records, Python's default separators.
+fn perf_body_1mb() -> String {
+    let mut body = String::from(r#"{"records": ["#);
+    for i in 0..11_000 {
+        if i > 0 {
+            body.push_str(", ");
+        }
+        let _ = write!(body, r#"{{"id": {i}, "payload": "{}"}}"#, "d7e3b9a1c5".repeat(8));
+    }
+    body.push_str("]}");
+    body
+}
+
+/// B2: 1 MiB of nested API objects whose keys include `url`, `html_url` and
+/// `print` (the keys an `&`-joined fold turned into CRS-932370 matches), with
+/// `\u00e9`-style escapes, `\/` in URLs, a text value over 64 KiB and an
+/// NDJSON trailing record.
+fn benign_rich_json() -> String {
+    let mut body = String::from("{\"items\": [");
+    let mut i = 0;
+    while body.len() < 1024 * 1024 {
+        if i > 0 {
+            body.push(',');
+        }
+        let _ = write!(
+            body,
+            r#"{{"id":{i},"name":"Caf{BS}u00e9 {i}","url":"https:{BS}/{BS}/api.example.com{BS}/items{BS}/{i}","html_url":"https:{BS}/{BS}/example.com{BS}/items{BS}/{i}","print":true,"type":"Item","tags":["a","b"],"meta":{{"ok":true,"n":null,"score":{i}.5}}}}"#
+        );
+        i += 1;
+    }
+    let long_text = "Lorem ipsum dolor sit amet, consectetur adipiscing elit. ".repeat(1500);
+    let _ = write!(body, "],\"description\":\"{long_text}\"}}\n{{\"next\":\"record\"}}\n");
+    body
+}
+
+/// A GitHub-style issue list of `issues` objects. Each carries the API's URL
+/// fields, a nested user and labels (about 33 leaves), so 400 of them put far
+/// more than 512 leaves in every 64 KiB window and the fold runs on realistic
+/// keys.
+///
+/// The user's `node_id` is GitHub's base64 value with its `==` padding
+/// stripped: CRS-942120 at paranoia 2 flags `==` on its own, in any body of
+/// any size, which has nothing to do with the structured-body scanner.
+fn github_like_bulk(issues: usize) -> String {
+    let api = format!("https:{BS}/{BS}/api.github.com{BS}/repos{BS}/octo-org{BS}/widgets");
+    let web = format!("https:{BS}/{BS}/github.com{BS}/octo-org{BS}/widgets");
+    let mut body = String::from("[");
+    for n in 1..=issues {
+        if n > 1 {
+            body.push(',');
+        }
+        let _ = write!(
+            body,
+            r#"{{"url":"{api}{BS}/issues{BS}/{n}","repository_url":"{api}","labels_url":"{api}{BS}/issues{BS}/{n}{BS}/labels","comments_url":"{api}{BS}/issues{BS}/{n}{BS}/comments","events_url":"{api}{BS}/issues{BS}/{n}{BS}/events","html_url":"{web}{BS}/issues{BS}/{n}","id":{id},"node_id":"I_kwDOAbc{n}","number":{n},"title":"Widget fails to render on page {n}","user":{{"login":"octocat","id":583231,"node_id":"MDQ6VXNlcjU4MzIzMQ","avatar_url":"https:{BS}/{BS}/avatars.githubusercontent.com{BS}/u{BS}/583231?v=4","url":"https:{BS}/{BS}/api.github.com{BS}/users{BS}/octocat","html_url":"https:{BS}/{BS}/github.com{BS}/octocat","type":"User","site_admin":false}},"labels":[{{"id":208045946,"name":"bug","color":"d73a4a","default":true,"description":"Something isn't working"}}],"state":"open","locked":false,"assignee":null,"comments":{c},"created_at":"2026-12-0{d}T10:2{d}:00Z","updated_at":"2026-12-0{d}T11:0{d}:00Z","closed_at":null,"author_association":"CONTRIBUTOR","print":false,"body":"Steps to reproduce: open the page, scroll to the bottom and wait.{BS}nExpected: the widget renders.{BS}nActual: it stays blank."}}"#,
+            id = 1_000_000 + n,
+            c = n % 7,
+            d = n % 8 + 1,
+        );
+    }
+    body.push(']');
+    body
+}
+
+fn benign_soap() -> String {
+    let mut body = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8"?><soap:Envelope xmlns:soap="http://www.w3.org/2003/05/soap-envelope"><soap:Body><m:Orders xmlns:m="https://example.com/orders">"#,
+    );
+    let _ = write!(
+        body,
+        "<m:Note><![CDATA[{}]]></m:Note>",
+        "Plain note text. ".repeat(6000)
+    );
+    let mut i = 0;
+    while body.len() < 1024 * 1024 {
+        let _ = write!(
+            body,
+            r#"<m:Order id="{i}" currency="EUR" status="open"><m:Item sku="SKU-{i}" qty="2">Widget &amp; gadget {i}</m:Item></m:Order>"#
+        );
+        i += 1;
+    }
+    body.push_str("</m:Orders></soap:Body></soap:Envelope>");
+    body
+}
+
+/// Residual R6 (design addendum, `docs/dos-budget.md`), pinned as known
+/// behaviour: at paranoia 2 the folded member of a bulk JSON window is scored
+/// as one combined value and benign data blocks. Accepted with the 512-member
+/// cap and the fold; a change to either must update this test on purpose.
+#[tokio::test]
+async fn residual_r6_paranoia_2_scores_the_fold_of_a_bulk_payload() -> TestResult {
+    let engine = shipped_engine()?;
+    let bulk = github_like_bulk(400);
+    let verdict = drive_body_on(&engine, &host_at_paranoia(2), Some("application/json"), bulk.as_bytes()).await;
+    assert!(verdict.blocked(), "R6 changed: {verdict:?}");
+    assert!(
+        verdict.rule.starts_with("CRS-"),
+        "R6 is a CRS score, not a fail-closed: {verdict:?}"
+    );
+    Ok(())
+}
+
+fn host_at_paranoia(paranoia: u8) -> Arc<HostConfig> {
+    Arc::new(HostConfig {
+        defense_config: DefenseConfig {
+            owasp_paranoia: paranoia,
+            ..DefenseConfig::default()
+        },
+        ..(*host()).clone()
+    })
+}
+
+/// A bulk API payload with more than 512 leaves in every window passes CRS at
+/// paranoia 1, the shipped level. At paranoia 2 the CRS rules that score the
+/// concatenation of many values in one member fire on the per-window fold
+/// (residual R6, pinned below), so paranoia 2 is asserted on an API payload
+/// below the member cap.
+#[tokio::test]
+async fn a_bulk_api_payload_passes_crs() -> TestResult {
+    let engine = shipped_engine()?;
+    let bulk = github_like_bulk(400);
+    assert!(bulk.len() > 2 * WINDOW, "the payload spans several windows");
+    let pl1 = drive_body_on(&engine, &host_at_paranoia(1), Some("application/json"), bulk.as_bytes()).await;
+    assert!(pl1.allowed(), "PL1: {pl1:?}");
+
+    let page = github_like_bulk(9);
+    let pl2 = drive_body_on(&engine, &host_at_paranoia(2), Some("application/json"), page.as_bytes()).await;
+    assert!(pl2.allowed(), "PL2: {pl2:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn benign_large_bodies_pass() -> TestResult {
+    let engine = shipped_engine()?;
+    let mut tolerated = b"\xEF\xBB\xBF".to_vec();
+    tolerated.extend_from_slice(b"{\n  // a comment\n  \"name\": \"value\",\n  \"list\": [1, 2, 3,],\n}");
+    for (label, content_type, body) in [
+        ("B1 body-1mb recipe", "application/json", perf_body_1mb().into_bytes()),
+        (
+            "B2 rich 1 MiB JSON",
+            "application/json",
+            benign_rich_json().into_bytes(),
+        ),
+        ("B3 1 MiB SOAP", "application/soap+xml", benign_soap().into_bytes()),
+        ("B4 BOM, comment, trailing commas", "application/json", tolerated),
+    ] {
+        assert!(
+            label.starts_with("B4") || body.len() >= 1024 * 1024,
+            "{label} is too small"
+        );
+        let verdict = drive_body(&engine, Some(content_type), &body).await;
+        assert!(verdict.allowed(), "{label}: {verdict:?}");
+    }
+    Ok(())
+}
