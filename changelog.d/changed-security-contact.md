@@ -1,0 +1,1 @@
+- **Security reports can now be sent to soc@sylvode.org.** `SECURITY.md`, `CONTRIBUTING.md` and the README name it as the second private channel for vulnerability reports, after GitHub Security Advisories; the supported-versions table now lists 0.3.x as the current series.

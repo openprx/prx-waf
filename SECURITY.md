@@ -16,8 +16,9 @@ older minor series.
 
 | Version | Supported          | Notes                                                     |
 | ------- | ------------------ | --------------------------------------------------------- |
-| 0.2.x   | :white_check_mark: | Current series. Fixes ship as a new `0.2.z` patch release. |
-| 0.1.x   | :x:                | Upgrade to 0.2.x.                                          |
+| 0.3.x   | :white_check_mark: | Current series. Fixes ship as a new `0.3.z` patch release. |
+| 0.2.x   | :x:                | Upgrade to 0.3.x.                                          |
+| 0.1.x   | :x:                | Upgrade to 0.3.x.                                          |
 | 0.0.x   | :x:                | Pre-release, never supported.                              |
 
 If you run a fork or a vendored build, you are responsible for rebasing the
