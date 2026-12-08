@@ -82,9 +82,45 @@ Generated cluster CA:
 
 ### 3. Start the cluster
 
+A worker cannot join from a plain `up -d`: the main admits only a worker that
+presents a join token minted by the main. Tokens are signed with the CA key, which
+only `node-a` holds, and each token is single-use, so mint one per worker. Start
+the main first, mint the tokens through its admin API, then start the workers with
+them:
+
 ```bash
-podman-compose -f docker-compose.cluster.yml up -d
+# 1. Start the main (and the database).
+podman-compose -f docker-compose.cluster.yml up -d node-a
+
+# 2. Log in to the main as admin and keep the access token.
+ADMIN_JWT=$(curl -sf -X POST http://127.0.0.1:16827/api/auth/login \
+    -H 'Content-Type: application/json' \
+    -d "{\"username\":\"admin\",\"password\":\"$ADMIN_PASSWORD\"}" \
+    | grep -o '"access_token":"[^"]*"' | cut -d'"' -f4)
+
+# 3. Mint one join token per worker (ttl_ms is the lifetime; default 1 hour).
+mint() {
+    curl -sf -X POST http://127.0.0.1:16827/api/cluster/token \
+        -H "Authorization: Bearer $ADMIN_JWT" \
+        -H 'Content-Type: application/json' \
+        -d '{"ttl_ms":600000}' | grep -o '"token":"[^"]*"' | cut -d'"' -f4
+}
+export PRXWAF_CLUSTER_JOIN_TOKEN_B=$(mint)
+export PRXWAF_CLUSTER_JOIN_TOKEN_C=$(mint)
+
+# 4. Start the workers; the compose file passes each token to its worker as
+#    PRXWAF_CLUSTER_JOIN_TOKEN (cluster.join_token).
+podman-compose -f docker-compose.cluster.yml up -d node-b node-c
 ```
+
+The endpoint exists on the main only and needs the admin login; it answers 404 on
+a node without the CA key. Treat a join token as a credential: do not log it, and
+let it expire (or be used once) rather than reusing it. A worker that is restarted
+after its token was spent or expired needs a fresh token. To keep tokens out of
+your shell history, put them in `.env` as `PRXWAF_CLUSTER_JOIN_TOKEN_B` and `_C`
+instead of exporting them. `tests/e2e-cluster.sh` follows exactly this sequence
+with per-run generated secrets and fails if the workers do not join within a
+bounded wait.
 
 ### 4. Verify the cluster is healthy
 

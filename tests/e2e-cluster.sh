@@ -4,14 +4,15 @@
 #
 # Spins up a 3-node cluster (1 main + 2 workers) using docker-compose.cluster.yml,
 # then verifies:
-#   1. All 3 nodes become healthy
+#   1. All 3 nodes become healthy and both workers join the main with a join
+#      token minted per worker through node-a `POST /api/cluster/token`
 #   2. Rule created on main (node-a) is synced to workers (node-b, node-c)
 #   3. Stopping node-a triggers election; a new main is elected
 #
 # Prerequisites:
 #   - cargo build --release (binary must exist at target/release/prx-waf)
 #   - docker-compose or podman-compose installed
-#   - curl installed
+#   - curl and openssl installed
 #
 # Usage:
 #   chmod +x tests/e2e-cluster.sh
@@ -80,6 +81,8 @@ export PRXWAF_DB_PASSWORD="${PRXWAF_DB_PASSWORD:-$(rand_hex 24)}"
 # passes ADMIN_PASSWORD through to every node; the login helper below reuses it.
 export ADMIN_PASSWORD="${ADMIN_PASSWORD:-$(rand_hex 16)}"
 TOKEN=""
+JOIN_TTL_MS="${JOIN_TTL_MS:-600000}"   # join tokens live 10 minutes
+JOIN_WAIT="${JOIN_WAIT:-90}"           # bounded wait (s) for the workers to join
 
 # Log in to one node and print its access token. `/api/cluster/status` sits
 # behind the same authentication as every other read on the admin API, so an
@@ -99,11 +102,49 @@ cluster_status() {
     curl -sf --max-time 5 -H "Authorization: Bearer $TOKEN" "$url/api/cluster/status" 2>/dev/null || echo "{}"
 }
 
+# Mint one join token on node-a (the main: it alone holds the CA key; the call
+# needs the admin JWT). Tokens are single-use, so every worker gets its own.
+# Prints the token, or nothing on failure.
+mint_join_token() {
+    curl -sf --max-time 10 \
+        -X POST "$NODE_A_API/api/cluster/token" \
+        -H "Authorization: Bearer $TOKEN" \
+        -H "Content-Type: application/json" \
+        -d "{\"ttl_ms\":$JOIN_TTL_MS}" 2>/dev/null \
+        | grep -o '"token":"[^"]*"' | cut -d'"' -f4 || true
+}
+
+# Wait until node-a reports at least $1 cluster members; fail loudly otherwise.
+wait_members() {
+    local want="$1"
+    local max_wait="$2"
+    local elapsed=0 got=0
+
+    log "Waiting for $want nodes to be members of the cluster (max ${max_wait}s)..."
+    while [ "$elapsed" -lt "$max_wait" ]; do
+        got="$(cluster_status "$NODE_A_API" | grep -o '"total_nodes":[0-9]*' | head -1 | cut -d: -f2 || true)"
+        got="${got:-0}"
+        if [ "$got" -ge "$want" ]; then
+            pass "cluster has $got nodes (expected $want)"
+            return 0
+        fi
+        sleep 2
+        elapsed=$((elapsed + 2))
+    done
+    fail "only $got of $want nodes joined within ${max_wait}s: a worker did not join (see the container logs below)"
+    return 1
+}
+
 get_cluster_role() {
     cluster_status "$1" | grep -o '"role":"[^"]*"' | head -1 | cut -d'"' -f4 || echo "unknown"
 }
 
 cleanup() {
+    local rc=$?
+    if [ "$rc" -ne 0 ] && [ "$FAIL" -gt 0 ] && [ "${LOGS_SHOWN:-0}" -eq 0 ]; then
+        log "Container logs (last 50 lines each):"
+        $COMPOSE_CMD -f "$COMPOSE_FILE" logs --tail=50 node-a node-b node-c 2>/dev/null || true
+    fi
     log "Cleaning up..."
     $COMPOSE_CMD -f "$COMPOSE_FILE" down -v 2>/dev/null || true
 }
@@ -129,17 +170,47 @@ $COMPOSE_CMD -f "$COMPOSE_FILE" run --rm cluster-init
 pass "Cluster certificates generated"
 log ""
 
-# ── Step 1: Start the cluster ─────────────────────────────────────────────────
+# ── Step 1: Start the main ────────────────────────────────────────────────────
 
-log "Step 1: Starting 3-node cluster..."
-$COMPOSE_CMD -f "$COMPOSE_FILE" up -d node-a node-b node-c
+# Workers cannot join from `up -d` alone: the main refuses a worker that does
+# not present a join token the main itself minted. So start the main first, mint
+# the tokens, then start the workers with them.
+log "Step 1: Starting node-a (main) and its database..."
+$COMPOSE_CMD -f "$COMPOSE_FILE" up -d node-a
+wait_healthy "node-a (main)" "$NODE_A_API" 90 || exit 1
 
-# ── Step 2: Wait for all nodes to be healthy ─────────────────────────────────
+# One admin token for the whole run: the three nodes share the JWT secret, so a
+# token minted by node-a is accepted by node-b and node-c after node-a is stopped.
+TOKEN="$(login "$NODE_A_API")"
+if [ -n "$TOKEN" ]; then
+    pass "logged in to node-a as admin"
+else
+    fail "could not log in to node-a as admin; cannot mint join tokens"
+    exit 1
+fi
+log ""
 
-log "Step 2: Waiting for all nodes to be healthy..."
-wait_healthy "node-a (main)"    "$NODE_A_API" 90
-wait_healthy "node-b (worker1)" "$NODE_B_API" 60
-wait_healthy "node-c (worker2)" "$NODE_C_API" 60
+# ── Step 2: Mint one join token per worker and start the workers ─────────────
+
+log "Step 2: Minting join tokens on node-a and starting the workers..."
+PRXWAF_CLUSTER_JOIN_TOKEN_B="$(mint_join_token)"
+PRXWAF_CLUSTER_JOIN_TOKEN_C="$(mint_join_token)"
+if [ -z "$PRXWAF_CLUSTER_JOIN_TOKEN_B" ] || [ -z "$PRXWAF_CLUSTER_JOIN_TOKEN_C" ]; then
+    fail "POST /api/cluster/token on node-a returned no token (node-a is not the main, or lacks the CA key)"
+    exit 1
+fi
+if [ "$PRXWAF_CLUSTER_JOIN_TOKEN_B" = "$PRXWAF_CLUSTER_JOIN_TOKEN_C" ]; then
+    fail "node-a minted the same join token twice; tokens must be unique per worker"
+    exit 1
+fi
+# docker-compose.cluster.yml hands these to node-b and node-c as
+# PRXWAF_CLUSTER_JOIN_TOKEN. Never printed.
+export PRXWAF_CLUSTER_JOIN_TOKEN_B PRXWAF_CLUSTER_JOIN_TOKEN_C
+pass "minted one join token per worker (ttl ${JOIN_TTL_MS} ms)"
+$COMPOSE_CMD -f "$COMPOSE_FILE" up -d node-b node-c
+wait_healthy "node-b (worker1)" "$NODE_B_API" 60 || true
+wait_healthy "node-c (worker2)" "$NODE_C_API" 60 || true
+wait_members 3 "$JOIN_WAIT" || true
 log ""
 
 # ── Step 2b: Per-node key separation ─────────────────────────────────────────
@@ -168,14 +239,6 @@ log ""
 # ── Step 3: Verify cluster API responds ──────────────────────────────────────
 
 log "Step 3: Verifying cluster status API..."
-# One token for the whole run: the three nodes share the JWT secret, so a token
-# minted by node-a is accepted by node-b and node-c after node-a is stopped.
-TOKEN="$(login "$NODE_A_API")"
-if [ -n "$TOKEN" ]; then
-    pass "logged in to node-a as admin"
-else
-    fail "could not log in to node-a as admin; every role assertion below will read 'unknown'"
-fi
 STATUS_A=$(cluster_status "$NODE_A_API")
 if echo "$STATUS_A" | grep -q '"node_id"'; then
     pass "node-a cluster status API responds"
@@ -268,6 +331,7 @@ if [ "$FAIL" -gt 0 ]; then
     log ""
     log "Container logs (last 50 lines each):"
     $COMPOSE_CMD -f "$COMPOSE_FILE" logs --tail=50 node-a node-b node-c 2>/dev/null || true
+    LOGS_SHOWN=1
     exit 1
 else
     log "RESULT: ALL TESTS PASSED"
