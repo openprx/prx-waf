@@ -578,116 +578,134 @@ impl Probe {
 }
 
 /// The review's probes. Every one was allowed while PHP parsed its payload
-/// as a form field or its file as `shell.php`.
-const DIFFERENTIALS: [Probe; 12] = [
-        // PHP: `bio` holds the XSS.
-        Probe {
-            name: "A1-boundary-leading-space",
-            content_type: "multipart/form-data; boundary= REAL",
-            body: b"--REAL\r\nContent-Disposition: form-data; name=\"avatar\"; filename=\"notes.txt\"\r\nContent-Type: text/plain\r\n\r\n-- REAL\r\nContent-Disposition: form-data; name=\"bio\"\r\n\r\n<details open ontoggle=alert(1)>\r\n-- REAL--\r\n\r\n--REAL--\r\n",
-            expect: Expect::Strict("invalid_boundary"),
-        },
-        // PHP: `bio` holds the XSS after a prefix.
-        Probe {
-            name: "A2-boundary-trailing-space",
-            content_type: "multipart/form-data; boundary=REAL ; charset=utf-8",
-            body: b"--REAL \r\nContent-Disposition: form-data; name=\"bio\"\r\n\r\nhello\r\n--REAL\r\nContent-Disposition: form-data; name=\"avatar\"; filename=\"notes.txt\"\r\n\r\n<details open ontoggle=alert(1)>\r\n--REAL --\r\n--REAL--\r\n",
-            expect: Expect::Strict("invalid_boundary"),
-        },
-        // PHP: `bio` holds the XSS.
-        Probe {
-            name: "B1-nul-delimiter-in-preamble",
-            content_type: "multipart/form-data; boundary=REAL",
-            body: b"--REAL\x00\r\nContent-Disposition: form-data; name=\"bio\"\r\n\r\n<details open ontoggle=alert(1)>\r\n--REAL\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nhello\r\n--REAL--\r\n",
-            expect: Expect::Strict("invalid_delimiter"),
-        },
-        // PHP: `bio` holds the XSS.
-        Probe {
-            name: "B2-nul-delimiter-in-file-part",
-            content_type: "multipart/form-data; boundary=REAL",
-            body: b"--REAL\r\nContent-Disposition: form-data; name=\"avatar\"; filename=\"a.txt\"\r\n\r\nhello\r\n--REAL\x00\r\nContent-Disposition: form-data; name=\"bio\"\r\n\r\n<details open ontoggle=alert(1)>\r\n--REAL--\r\n",
-            expect: Expect::Strict("invalid_delimiter"),
-        },
-        // PHP: `$_FILES` holds `shell.php`.
-        Probe {
-            name: "D1-duplicate-filename",
-            content_type: "multipart/form-data; boundary=REAL",
-            body: b"--REAL\r\nContent-Disposition: form-data; name=\"doc\"; filename=\"a.txt\"; filename=\"shell.php\"\r\nContent-Type: application/octet-stream\r\n\r\n<?=`$_GET[0]`?>\r\n--REAL--\r\n",
-            expect: Expect::Strict("invalid_disposition"),
-        },
-        // PHP: `bio` holds the XSS.
-        Probe {
-            name: "D2-single-quote-hides-filename-from-php",
-            content_type: "multipart/form-data; boundary=REAL",
-            body: b"--REAL\r\nContent-Disposition: form-data; name=\"bio\"; x='; filename=\"a.txt\"'\r\n\r\n<details open ontoggle=alert(1)>\r\n--REAL--\r\n",
-            expect: Expect::Strict("invalid_disposition"),
-        },
-        // PHP: `bio` holds the XSS.
-        Probe {
-            name: "D3-backslash-quote-hides-filename-from-php",
-            content_type: "multipart/form-data; boundary=REAL",
-            body: b"--REAL\r\nContent-Disposition: form-data; name=\"bio\"; x=\"\\\"; filename=\"a.txt\"; y=\\\"\"\r\n\r\n<details open ontoggle=alert(1)>\r\n--REAL--\r\n",
-            expect: Expect::Strict("invalid_disposition"),
-        },
-        // PHP: `$_FILES` holds `shell.php`.
-        Probe {
-            name: "D4-unquoted-filename",
-            content_type: "multipart/form-data; boundary=REAL",
-            body: b"--REAL\r\nContent-Disposition: form-data; name=\"doc\"; filename=shell.php\r\n\r\nhello\r\n--REAL--\r\n",
-            expect: Expect::Rule("CRS-933110"),
-        },
-        // PHP: `$_FILES` holds `shell.php`.
-        Probe {
-            name: "D4b-unquoted-filename-shell-content",
-            content_type: "multipart/form-data; boundary=REAL",
-            body: b"--REAL\r\nContent-Disposition: form-data; name=\"doc\"; filename=shell.php\r\n\r\n<?=`$_GET[0]`?>\r\n--REAL--\r\n",
-            expect: Expect::Rule("CRS-933110"),
-        },
-        // PHP: `$_FILES` holds `shell.php`.
-        Probe {
-            name: "D5-folded-disposition-filename",
-            content_type: "multipart/form-data; boundary=REAL",
-            body: b"--REAL\r\nContent-Disposition: form-data; name=\"doc\"\r\n\t; filename=\"shell.php\"\r\n\r\nhello\r\n--REAL--\r\n",
-            expect: Expect::Strict("invalid_part_header"),
-        },
-        // PHP: `$_FILES` holds `shell.php`.
-        Probe {
-            name: "D5b-folded-disposition-shell-content",
-            content_type: "multipart/form-data; boundary=REAL",
-            body: b"--REAL\r\nContent-Disposition: form-data; name=\"doc\"\r\n\t; filename=\"shell.php\"\r\n\r\n<?=`$_GET[0]`?>\r\n--REAL--\r\n",
-            expect: Expect::Strict("invalid_part_header"),
-        },
-        // PHP: `a.txt`; RFC 5987 readers: `shell.php`.
-        Probe {
-            name: "D6-filename-star-after-decoy",
-            content_type: "multipart/form-data; boundary=REAL",
-            body: b"--REAL\r\nContent-Disposition: form-data; name=\"doc\"; filename=\"a.txt\"; filename*=UTF-8''shell.php\r\n\r\n<?=`$_GET[0]`?>\r\n--REAL--\r\n",
-            expect: Expect::Strict("invalid_disposition"),
-        },
+/// as a form field or its file as `shell.php`. The last two are variants
+/// derived from PHP's `rfc1867.c` source, each caught by one rule only.
+const DIFFERENTIALS: [Probe; 14] = [
+    // PHP: `bio` holds the XSS.
+    Probe {
+        name: "A1-boundary-leading-space",
+        content_type: "multipart/form-data; boundary= REAL",
+        body: b"--REAL\r\nContent-Disposition: form-data; name=\"avatar\"; filename=\"notes.txt\"\r\nContent-Type: text/plain\r\n\r\n-- REAL\r\nContent-Disposition: form-data; name=\"bio\"\r\n\r\n<details open ontoggle=alert(1)>\r\n-- REAL--\r\n\r\n--REAL--\r\n",
+        expect: Expect::Strict("invalid_boundary"),
+    },
+    // PHP: `bio` holds the XSS after a prefix.
+    Probe {
+        name: "A2-boundary-trailing-space",
+        content_type: "multipart/form-data; boundary=REAL ; charset=utf-8",
+        body: b"--REAL \r\nContent-Disposition: form-data; name=\"bio\"\r\n\r\nhello\r\n--REAL\r\nContent-Disposition: form-data; name=\"avatar\"; filename=\"notes.txt\"\r\n\r\n<details open ontoggle=alert(1)>\r\n--REAL --\r\n--REAL--\r\n",
+        expect: Expect::Strict("invalid_boundary"),
+    },
+    // PHP: `bio` holds the XSS.
+    Probe {
+        name: "B1-nul-delimiter-in-preamble",
+        content_type: "multipart/form-data; boundary=REAL",
+        body: b"--REAL\x00\r\nContent-Disposition: form-data; name=\"bio\"\r\n\r\n<details open ontoggle=alert(1)>\r\n--REAL\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nhello\r\n--REAL--\r\n",
+        expect: Expect::Strict("invalid_delimiter"),
+    },
+    // PHP: `bio` holds the XSS.
+    Probe {
+        name: "B2-nul-delimiter-in-file-part",
+        content_type: "multipart/form-data; boundary=REAL",
+        body: b"--REAL\r\nContent-Disposition: form-data; name=\"avatar\"; filename=\"a.txt\"\r\n\r\nhello\r\n--REAL\x00\r\nContent-Disposition: form-data; name=\"bio\"\r\n\r\n<details open ontoggle=alert(1)>\r\n--REAL--\r\n",
+        expect: Expect::Strict("invalid_delimiter"),
+    },
+    // PHP: `$_FILES` holds `shell.php`.
+    Probe {
+        name: "D1-duplicate-filename",
+        content_type: "multipart/form-data; boundary=REAL",
+        body: b"--REAL\r\nContent-Disposition: form-data; name=\"doc\"; filename=\"a.txt\"; filename=\"shell.php\"\r\nContent-Type: application/octet-stream\r\n\r\n<?=`$_GET[0]`?>\r\n--REAL--\r\n",
+        expect: Expect::Strict("invalid_disposition"),
+    },
+    // PHP: `bio` holds the XSS.
+    Probe {
+        name: "D2-single-quote-hides-filename-from-php",
+        content_type: "multipart/form-data; boundary=REAL",
+        body: b"--REAL\r\nContent-Disposition: form-data; name=\"bio\"; x='; filename=\"a.txt\"'\r\n\r\n<details open ontoggle=alert(1)>\r\n--REAL--\r\n",
+        expect: Expect::Strict("invalid_disposition"),
+    },
+    // PHP: `bio` holds the XSS.
+    Probe {
+        name: "D3-backslash-quote-hides-filename-from-php",
+        content_type: "multipart/form-data; boundary=REAL",
+        body: b"--REAL\r\nContent-Disposition: form-data; name=\"bio\"; x=\"\\\"; filename=\"a.txt\"; y=\\\"\"\r\n\r\n<details open ontoggle=alert(1)>\r\n--REAL--\r\n",
+        expect: Expect::Strict("invalid_disposition"),
+    },
+    // PHP: `$_FILES` holds `shell.php`.
+    Probe {
+        name: "D4-unquoted-filename",
+        content_type: "multipart/form-data; boundary=REAL",
+        body: b"--REAL\r\nContent-Disposition: form-data; name=\"doc\"; filename=shell.php\r\n\r\nhello\r\n--REAL--\r\n",
+        expect: Expect::Rule("CRS-933110"),
+    },
+    // PHP: `$_FILES` holds `shell.php`.
+    Probe {
+        name: "D4b-unquoted-filename-shell-content",
+        content_type: "multipart/form-data; boundary=REAL",
+        body: b"--REAL\r\nContent-Disposition: form-data; name=\"doc\"; filename=shell.php\r\n\r\n<?=`$_GET[0]`?>\r\n--REAL--\r\n",
+        expect: Expect::Rule("CRS-933110"),
+    },
+    // PHP: `$_FILES` holds `shell.php`.
+    Probe {
+        name: "D5-folded-disposition-filename",
+        content_type: "multipart/form-data; boundary=REAL",
+        body: b"--REAL\r\nContent-Disposition: form-data; name=\"doc\"\r\n\t; filename=\"shell.php\"\r\n\r\nhello\r\n--REAL--\r\n",
+        expect: Expect::Strict("invalid_part_header"),
+    },
+    // PHP: `$_FILES` holds `shell.php`.
+    Probe {
+        name: "D5b-folded-disposition-shell-content",
+        content_type: "multipart/form-data; boundary=REAL",
+        body: b"--REAL\r\nContent-Disposition: form-data; name=\"doc\"\r\n\t; filename=\"shell.php\"\r\n\r\n<?=`$_GET[0]`?>\r\n--REAL--\r\n",
+        expect: Expect::Strict("invalid_part_header"),
+    },
+    // PHP: `a.txt`; RFC 5987 readers: `shell.php`.
+    Probe {
+        name: "D6-filename-star-after-decoy",
+        content_type: "multipart/form-data; boundary=REAL",
+        body: b"--REAL\r\nContent-Disposition: form-data; name=\"doc\"; filename=\"a.txt\"; filename*=UTF-8''shell.php\r\n\r\n<?=`$_GET[0]`?>\r\n--REAL--\r\n",
+        expect: Expect::Strict("invalid_disposition"),
+    },
+    // Variant of D3. `php_ap_getword` skips `\"` but not `\\`, so to PHP
+    // `x`'s value runs on over `filename=` and `bio` holds the XSS; to an
+    // RFC reader `x` is `a\` and the part is a file.
+    Probe {
+        name: "D3b-escaped-backslash-hides-filename-from-php",
+        content_type: "multipart/form-data; boundary=REAL",
+        body: b"--REAL\r\nContent-Disposition: form-data; name=\"bio\"; x=\"a\\\\\"; filename=\"a.txt\"\r\n\r\n<details open ontoggle=alert(1)>\r\n--REAL--\r\n",
+        expect: Expect::Strict("invalid_disposition"),
+    },
+    // Variant of D6. PHP ignores the RFC 2231 continuation; a reader that
+    // joins continuations takes `shell.php`.
+    Probe {
+        name: "D6b-filename-continuation-after-decoy",
+        content_type: "multipart/form-data; boundary=REAL",
+        body: b"--REAL\r\nContent-Disposition: form-data; name=\"doc\"; filename=\"a.txt\"; filename*0=\"shell.php\"\r\n\r\n<?=`$_GET[0]`?>\r\n--REAL--\r\n",
+        expect: Expect::Strict("invalid_disposition"),
+    },
 ];
 
 /// The review's controls: the payload in an honest field, the web shell
 /// under an honest name, and transport padding after a delimiter, which PHP
 /// does not take for a delimiter and so sees less than the engine.
 const CONTROLS: [Probe; 3] = [
-        Probe {
-            name: "C0-control-field",
-            content_type: "multipart/form-data; boundary=REAL",
-            body: b"--REAL\r\nContent-Disposition: form-data; name=\"bio\"\r\n\r\n<details open ontoggle=alert(1)>\r\n--REAL--\r\n",
-            expect: Expect::Rule("CRS-941100"),
-        },
-        Probe {
-            name: "C0-control-php-upload",
-            content_type: "multipart/form-data; boundary=REAL",
-            body: b"--REAL\r\nContent-Disposition: form-data; name=\"doc\"; filename=\"shell.php\"\r\nContent-Type: application/octet-stream\r\n\r\n<?=`$_GET[0]`?>\r\n--REAL--\r\n",
-            expect: Expect::Rule("CRS-933110"),
-        },
-        Probe {
-            name: "E2-padding-delimiter-control",
-            content_type: "multipart/form-data; boundary=REAL",
-            body: b"--REAL\r\nContent-Disposition: form-data; name=\"bio\"\r\n\r\nhello\r\n--REAL \r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\r\n<details open ontoggle=alert(1)>\r\n--REAL--\r\n",
-            expect: Expect::Allow,
-        },
+    Probe {
+        name: "C0-control-field",
+        content_type: "multipart/form-data; boundary=REAL",
+        body: b"--REAL\r\nContent-Disposition: form-data; name=\"bio\"\r\n\r\n<details open ontoggle=alert(1)>\r\n--REAL--\r\n",
+        expect: Expect::Rule("CRS-941100"),
+    },
+    Probe {
+        name: "C0-control-php-upload",
+        content_type: "multipart/form-data; boundary=REAL",
+        body: b"--REAL\r\nContent-Disposition: form-data; name=\"doc\"; filename=\"shell.php\"\r\nContent-Type: application/octet-stream\r\n\r\n<?=`$_GET[0]`?>\r\n--REAL--\r\n",
+        expect: Expect::Rule("CRS-933110"),
+    },
+    Probe {
+        name: "E2-padding-delimiter-control",
+        content_type: "multipart/form-data; boundary=REAL",
+        body: b"--REAL\r\nContent-Disposition: form-data; name=\"bio\"\r\n\r\nhello\r\n--REAL \r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\r\n<details open ontoggle=alert(1)>\r\n--REAL--\r\n",
+        expect: Expect::Allow,
+    },
 ];
 
 /// Each probe is decided as expected with a declared length and chunked, and
