@@ -28,12 +28,15 @@ fix. We will tell you exactly which commits carry it.
 **Do not open a public issue, pull request, or discussion for a security
 problem.**
 
-Report privately through GitHub Security Advisories:
+Report privately through one of two channels. GitHub Security Advisories is
+preferred:
 
 **https://github.com/openprx/prx-waf/security/advisories/new**
 
-This creates a private thread visible only to you and the maintainers, and it
-is the only channel we monitor for embargoed reports.
+This creates a private thread visible only to you and the maintainers.
+
+You can also email **soc@sylvode.org**. Both channels are private and both are
+monitored for embargoed reports.
 
 A useful report contains:
 
