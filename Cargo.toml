@@ -62,7 +62,7 @@ tower-http = { version = "0.7", features = ["cors", "trace"] }
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 toml = "1.1"
 
 # Database - PostgreSQL. `default-features = false` is a supply-chain guard, not
@@ -132,7 +132,7 @@ data-encoding = "2"
 wasmtime = { version = "47.0.0", default-features = false, features = ["cranelift", "runtime", "component-model", "std", "anyhow"] }
 moka = { version = "0.12", features = ["future"] }
 quinn = { version = "0.11", features = ["rustls"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+rustls = { version = ">=0.23.47, <0.23.48", default-features = false, features = ["ring", "logging", "std", "tls12"] }
 h3 = "0.0.8"
 h3-quinn = "0.0.10"
 rustls-pki-types = { version = "1", features = ["std"] }

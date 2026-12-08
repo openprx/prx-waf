@@ -65,6 +65,11 @@ rand = { workspace = true }
 # reqwest-backed AppSec / community paths build a client (production does this in
 # `prx-waf` main.rs; reqwest is built with `rustls-no-provider`).
 rustls = { workspace = true }
+# Test-only: the RUSTSEC-2026-0650 regression tests only reach the vulnerable path
+# when `RawValue` support is compiled in. sqlx and axum switch it on for the
+# binary; asking for it here keeps the tests from passing vacuously if that
+# edge ever disappears.
+serde_json = { workspace = true, features = ["raw_value"] }
 
 [lints]
 workspace = true

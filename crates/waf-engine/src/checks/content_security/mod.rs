@@ -54,6 +54,9 @@ pub mod types;
 pub mod xss_dom;
 pub mod xss_js;
 
+#[cfg(test)]
+mod serde_json_0650_tests;
+
 use std::time::Instant;
 
 use parking_lot::Mutex;
