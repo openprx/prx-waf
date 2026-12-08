@@ -493,7 +493,8 @@ async fn an_unencoded_body_is_stored_under_any_bucket() {
 
 /// F2, as reproduced: `Host: shop.example:443` routes to the port-80 site, but
 /// the origin builds its links from that `Host`. It must not share the
-/// `Host: shop.example` entry.
+/// `Host: shop.example` entry, and neither may any other spelling the router
+/// accepts for the same site.
 #[test]
 fn a_host_naming_another_port_bypasses_the_cache() {
     let cache = opted_in_cache();
@@ -502,16 +503,37 @@ fn a_host_naming_another_port_bypasses_the_cache() {
     assert_eq!(at("shop.example:443"), Err(RequestBypass::Authority));
     assert_eq!(at("shop.example:8080"), Err(RequestBypass::Authority));
     assert_eq!(at("shop.example:"), Err(RequestBypass::Authority));
-    // Case, a trailing dot and the scheme's default port normalise away.
-    assert_eq!(at("shop.example:80"), Ok(canonical.clone()));
-    assert_eq!(at("Shop.Example."), Ok(canonical));
+    // Only ASCII case is normalised.
+    assert_eq!(at("Shop.Example"), Ok(canonical));
 
-    // A TLS site: `:80` is the other port.
+    // A TLS site: only `shop.example` itself.
     let tls = HostConfig { port: 443, ..site() };
     let over_tls = |authority: &str| request_key("https", authority, &tls, &get(b"/next", &[]));
     assert!(over_tls("shop.example").is_ok());
-    assert!(over_tls("shop.example:443").is_ok());
     assert_eq!(over_tls("shop.example:80"), Err(RequestBypass::Authority));
+}
+
+/// F2-r1, as reproduced: the router also accepts `[shop.example]`,
+/// `[shop.example]:80` and `shop.example:80` for the port-80 site (and
+/// `shop.example:443` for a TLS site), and the origin receives each verbatim.
+/// An origin that reflects `Host` would put `http://[shop.example]/next`, or
+/// `https://shop.example:80/next` behind TLS offload, into the shared entry.
+#[test]
+fn every_other_spelling_of_the_site_bypasses_the_cache() {
+    let at = |authority: &str| request_key("http", authority, &site(), &get(b"/next", &[]));
+    for spelling in [
+        "[shop.example]",
+        "[shop.example]:80",
+        "shop.example:80",
+        "shop.example.",
+    ] {
+        assert_eq!(at(spelling), Err(RequestBypass::Authority), "{spelling}");
+    }
+    let tls = HostConfig { port: 443, ..site() };
+    let over_tls = |authority: &str| request_key("https", authority, &tls, &get(b"/next", &[]));
+    for spelling in ["shop.example:443", "[shop.example]", "[shop.example]:443"] {
+        assert_eq!(over_tls(spelling), Err(RequestBypass::Authority), "{spelling}");
+    }
 }
 
 /// F5: the key can only hold a lossy rendering of a target that is not UTF-8,

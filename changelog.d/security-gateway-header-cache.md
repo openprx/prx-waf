@@ -17,8 +17,10 @@
   `enabled = false`. For a listed site only `GET`/`HEAD` requests without a
   body, `Authorization`, `Proxy-Authorization`, `Cookie`, `Upgrade`, `Range`,
   `If-Range` or conditional headers use the cache, and only when their `Host`
-  is the site's own (another port bypasses the cache), their path and query
-  are valid UTF-8, and their `Accept-Encoding` still accepts an unencoded body.
+  is exactly the site's canonical spelling (any other spelling, another port
+  or an explicit default port included, bypasses the cache), their path and
+  query are valid UTF-8, and their `Accept-Encoding` still accepts an
+  unencoded body.
   `Accept-Encoding` is read as whole tokens with their weights (`q=0` refuses
   a coding, `*` accepts every coding not listed, `x-gzip` is `gzip`) to pick
   the request's `br`, `gzip`, `deflate` or `identity` bucket, and a response

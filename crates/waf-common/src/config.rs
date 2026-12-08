@@ -1483,9 +1483,12 @@ pub struct HostEntry {
 /// * requests: `GET`/`HEAD` only, never with a body, `Authorization`,
 ///   `Proxy-Authorization`, `Cookie`, `Upgrade`, `Range`, `If-Range`,
 ///   `If-Match`, `If-None-Match`, `If-Modified-Since` or
-///   `If-Unmodified-Since`; never with a `Host` other than the site's own
-///   (another port, say), a path or query that is not valid UTF-8, or an
-///   `Accept-Encoding` that refuses an unencoded body;
+///   `If-Unmodified-Since`; only with a `Host` that is exactly the site's
+///   canonical spelling (`host`, or `host:port` when the site is not on the
+///   scheme's default port; ASCII case aside, any other spelling, an explicit
+///   default port included, bypasses the cache); never with a path or query
+///   that is not valid UTF-8, or an `Accept-Encoding` that refuses an
+///   unencoded body;
 /// * responses: status `200` only (never `206`), no `Set-Cookie`, no `Vary`
 ///   other than `Accept-Encoding` (`Vary: *` included), no `Content-Encoding`
 ///   but the one the request's encoding bucket names (`br`, `gzip` or
@@ -1505,6 +1508,15 @@ pub struct HostEntry {
 /// lifetime, since this cache never revalidates. Each entry expires after its
 /// own lifetime. Both TTL settings are at most one year
 /// ([`Self::TTL_LIMIT_SECS`]); a config naming more fails to load.
+///
+/// **What the cache cannot see.** The key covers the method, the URL, the
+/// canonical `Host` and the encoding bucket, nothing else. An origin that
+/// builds a `public` (or `s-maxage`) response from another request header,
+/// such as reflecting `X-Forwarded-Host` or `X-Forwarded-Proto` into links,
+/// without naming that header in `Vary`, can still be poisoned through this
+/// cache: one request with that header fills the entry every visitor gets.
+/// List a site only once its origin either ignores such headers or sends
+/// `Vary` for them (a `Vary` other than `Accept-Encoding` is never stored).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CacheConfig {

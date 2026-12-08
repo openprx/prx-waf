@@ -340,9 +340,11 @@ retention_prune_batch_size = 5000       # rows per DELETE; clamped to 1..=100000
 # For a listed site the cache admits only:
 #   - GET/HEAD requests without a body, Authorization, Proxy-Authorization,
 #     Cookie, Upgrade, Range, If-Range, If-Match, If-None-Match,
-#     If-Modified-Since or If-Unmodified-Since; whose Host is the site's own
-#     (another port is another site); whose path and query are valid UTF-8; and
-#     whose Accept-Encoding still accepts an unencoded body;
+#     If-Modified-Since or If-Unmodified-Since; whose Host is exactly the site's
+#     canonical spelling (`host`, or `host:port` off the scheme's default port;
+#     any other spelling, an explicit default port included, bypasses the
+#     cache); whose path and query are valid UTF-8; and whose Accept-Encoding
+#     still accepts an unencoded body;
 #   - 200 responses (never 206) without Set-Cookie, whose Vary names nothing but
 #     Accept-Encoding, whose Content-Encoding (if any) is the one coding the
 #     request's encoding bucket names (br, gzip or deflate; zstd and other
@@ -358,6 +360,14 @@ retention_prune_batch_size = 5000       # rows per DELETE; clamped to 1..=100000
 # without a lifetime, since this cache never revalidates. Each entry expires
 # after its own lifetime. `default_ttl_secs` and `max_ttl_secs` are at most one
 # year (31536000); a larger value fails config validation at startup.
+#
+# WARNING: the key covers the method, the URL, the canonical Host and the
+# encoding bucket, nothing else. An origin that builds a `public` response from
+# another request header, such as reflecting X-Forwarded-Host or
+# X-Forwarded-Proto into links, without naming that header in Vary, can still
+# be poisoned through this cache: one request carrying the header fills the
+# entry every visitor gets. List a site only if its origin ignores such headers
+# or sends Vary for them.
 #
 # `max_size_mb` is a real byte budget for resident response bodies, not an entry
 # count: each entry is charged its body + headers + cache key + a fixed 256 B of

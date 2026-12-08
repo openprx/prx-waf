@@ -659,9 +659,10 @@ pub enum RequestBypass {
     /// cannot be read, or one that refuses an unencoded body (`identity;q=0`,
     /// or `*;q=0` without `identity`): no [`EncodingBucket`] fits it.
     AcceptEncoding,
-    /// The authority the request was routed on is not the configured site
-    /// (another port, say): the origin receives that `Host`, which the key
-    /// does not cover.
+    /// The authority the request was routed on is not the site's canonical
+    /// spelling (another port, an explicit default port, brackets around a
+    /// hostname, a trailing dot): the origin receives that `Host` verbatim,
+    /// and the key does not cover it.
     Authority,
     /// A request target (path or query) that is not valid UTF-8: the key could
     /// only hold a lossy rendering of it, shared by every target that renders
@@ -675,8 +676,9 @@ pub enum RequestBypass {
 /// `scheme` is the scheme the client used (`http`/`https`), `authority` the
 /// authority the request was routed on (`Host`, or `:authority` on h2), and
 /// `site` the site it was routed to. On top of [`cacheable_request`], the
-/// target must be valid UTF-8 and `authority` must name `site` exactly, up
-/// to ASCII case, one trailing dot and the scheme's default port.
+/// target must be valid UTF-8 and `authority` must be the site's canonical
+/// spelling, ASCII case aside: `host`, or `host:port` when the site is not on
+/// the scheme's default port. Any other spelling bypasses the cache.
 ///
 /// Site opt-in ([`ResponseCache::admits_host`]) and an h2 body announced only
 /// by the stream state are the caller's to check.
@@ -706,41 +708,33 @@ pub fn request_key(
     ))
 }
 
-/// Whether `authority` (`host[:port]`) names the site `site_host` on
-/// `site_port`, after normalising what does not change the URL the origin
-/// sees: ASCII case, one trailing dot on the host, and a missing port, which
-/// is `default_port`. An empty or non-numeric port never matches.
+/// Whether `authority` is exactly the site's canonical spelling, ASCII case
+/// aside: `site_host` when `site_port` is the scheme's `default_port`, and
+/// `site_host:site_port` otherwise, with an IPv6 literal in brackets
+/// (`[addr]` / `[addr]:port`).
+///
+/// Every other spelling fails, however equivalent as a URL: an explicit
+/// default port (`shop.example:80`), a bracketed hostname (`[shop.example]`),
+/// a trailing dot. The origin receives the `Host` verbatim and may build its
+/// links from it, so the requests that share a key must all have sent it the
+/// same `Host`.
 fn authority_names_site(authority: &str, default_port: u16, site_host: &str, site_port: u16) -> bool {
-    let (host, port) = match authority.strip_prefix('[') {
-        // IPv6 literal: `[addr]` or `[addr]:port`.
-        Some(rest) => match rest.split_once(']') {
-            Some((addr, "")) => (addr, None),
-            Some((addr, tail)) => match tail.strip_prefix(':') {
-                Some(port) => (addr, Some(port)),
-                None => return false,
-            },
-            None => return false,
-        },
-        None => match authority.rsplit_once(':') {
-            Some((host, port)) => (host, Some(port)),
-            None => (authority, None),
-        },
+    if site_host.is_empty() {
+        return false;
+    }
+    // A configured IPv6 literal may be written with or without brackets; the
+    // authority always carries them.
+    let host = if site_host.contains(':') && !site_host.starts_with('[') {
+        format!("[{site_host}]")
+    } else {
+        site_host.to_owned()
     };
-    let port = match port {
-        None => default_port,
-        Some(digits) if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) => {
-            match digits.parse::<u16>() {
-                Ok(port) => port,
-                Err(_) => return false,
-            }
-        }
-        Some(_) => return false,
+    let canonical = if site_port == default_port {
+        host
+    } else {
+        format!("{host}:{site_port}")
     };
-    let normalise = |h: &str| -> String {
-        let h = h.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(h);
-        h.strip_suffix('.').unwrap_or(h).to_ascii_lowercase()
-    };
-    port == site_port && !host.is_empty() && normalise(host) == normalise(site_host)
+    authority.eq_ignore_ascii_case(&canonical)
 }
 
 /// Whether a request may use the shared cache, judged from its method and
@@ -1601,32 +1595,42 @@ mod tests {
     // ── Host opt-in ──────────────────────────────────────────────────────────
 
     #[test]
-    fn authority_must_name_the_site_and_its_port() {
+    fn authority_must_be_the_sites_canonical_spelling() {
         let names = |authority, default_port, port| authority_names_site(authority, default_port, "shop.example", port);
-        // Case, one trailing dot and the scheme's default port normalise away.
+        // The canonical spelling, in any ASCII case.
         assert!(names("shop.example", 80, 80));
         assert!(names("SHOP.Example", 80, 80));
-        assert!(names("shop.example.", 80, 80));
-        assert!(names("shop.example:80", 80, 80));
         assert!(names("shop.example", 443, 443));
-        assert!(names("shop.example:443", 443, 443));
         assert!(names("shop.example:8080", 80, 8080));
-        // Another port is another authority, whichever site it routed to.
+        assert!(names("shop.example:443", 80, 443));
+        // An explicit default port, brackets around a hostname and a trailing
+        // dot are other spellings the origin would receive verbatim.
+        assert!(!names("shop.example:80", 80, 80));
+        assert!(!names("shop.example:443", 443, 443));
+        assert!(!names("[shop.example]", 80, 80));
+        assert!(!names("[shop.example]:80", 80, 80));
+        assert!(!names("[shop.example]:8080", 80, 8080));
+        assert!(!names("shop.example.", 80, 80));
+        assert!(!names("shop.example.:8080", 80, 8080));
+        // Another port, or none where the site is off the default port.
         assert!(!names("shop.example:443", 80, 80));
         assert!(!names("shop.example:80", 443, 443));
         assert!(!names("shop.example", 80, 8080));
-        assert!(!names("shop.example:8443", 443, 443));
-        // An empty, signed or oversized port, another host, an empty host.
+        assert!(!names("shop.example", 80, 443));
+        assert!(!names("shop.example:08080", 80, 8080));
+        // An empty port, another host, an empty host.
         assert!(!names("shop.example:", 80, 80));
-        assert!(!names("shop.example:+80", 80, 80));
-        assert!(!names("shop.example:65616", 80, 80));
         assert!(!names("www.shop.example", 80, 80));
-        assert!(!names("shop.example..", 80, 80));
+        assert!(!names("", 80, 80));
         assert!(!names(":80", 80, 80));
+        assert!(!authority_names_site("", 80, "", 80));
         // IPv6 literals, bracketed or not in the configuration.
         assert!(authority_names_site("[::1]:8080", 80, "::1", 8080));
         assert!(authority_names_site("[::1]", 443, "[::1]", 443));
-        assert!(!authority_names_site("[::1]:80", 443, "::1", 443));
+        assert!(authority_names_site("[2001:DB8::1]", 80, "2001:db8::1", 80));
+        assert!(!authority_names_site("[::1]:443", 443, "::1", 443));
+        assert!(!authority_names_site("::1", 80, "::1", 80));
+        assert!(!authority_names_site("[2001:db8:0::1]", 80, "2001:db8::1", 80));
         assert!(!authority_names_site("[::1]x", 80, "::1", 80));
     }
 
