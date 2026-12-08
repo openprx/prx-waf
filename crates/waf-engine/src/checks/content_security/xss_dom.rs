@@ -104,6 +104,36 @@ const XSS_MAX_INPUT_BYTES: usize = 16 * 1024;
 /// and the Lane 2 deadline stops the lane between detectors.
 const XSS_MAX_ELEMENTS: usize = 256;
 
+/// Most end tags one view may hand the HTML parser (B10 fix round 2).
+///
+/// An end tag the tree builder cannot match still costs it work: "any other
+/// end tag" walks the open elements back to a match, and a formatting end tag
+/// runs the adoption agency, up to eight steps that each move one formatting
+/// element past one special element and clone it. 128 `<b>`, 128 `<div>` and
+/// 2 048 `</b>` built 15 682 elements in 7.6 ms, all within the element cap.
+/// Counted by [`within_parse_caps`] as every `</` followed by an ASCII letter,
+/// which is what the tokenizer needs to open an end tag. Well-formed markup has
+/// at most one end tag per element, so the cap is [`XSS_MAX_ELEMENTS`]: it
+/// declines nothing the element cap admits as well-formed, and it bounds the
+/// adoption agency at eight steps per end tag and every other end tag at one
+/// walk of the open elements.
+const XSS_MAX_END_TAGS: usize = XSS_MAX_ELEMENTS;
+
+/// Most clone work one view may buy in the tree builder's adoption agency
+/// (B10 fix round 2), as `E x (1 + a)` for `E` formatting end tags and `a`
+/// the most attributes on one formatting start tag.
+///
+/// Every end tag of a formatting element that the tree builder cannot simply
+/// pop runs the adoption agency: up to eight steps, each cloning formatting
+/// elements, and each clone copies the cloned element's attributes. The
+/// end-tag cap bounds the steps, not what one clone copies: 32 `<b>` of 63
+/// attributes, 223 `<div>` and 256 `</b>` are within the element, end-tag and
+/// formatting-work caps, yet took 10.3 ms in one call and 20.3 ms with the
+/// document reparse. At this cap the clone work costs about as much as the
+/// end tags' own walks. Ordinary markup is far below it: 256 `<b>x</b>` are
+/// 256, 100 links of five attributes 600.
+const XSS_MAX_FORMATTING_CLONE_WORK: usize = 2_048;
+
 /// Most attributes one tag may carry into the HTML parser (B10 review F1).
 ///
 /// html5ever checks every new attribute of a tag against each one the tag
@@ -267,11 +297,11 @@ impl Reading {
     }
 }
 
-/// Whether `rest`, the bytes after a `<`, start a formatting element's start
-/// tag: one of the names the tree builder puts in the list of active
+/// Whether `rest`, the bytes after a `<` or a `</`, name a formatting
+/// element: one of the names the tree builder puts in the list of active
 /// formatting elements, in any case, ended where the tokenizer ends a tag
 /// name.
-fn opens_formatting_element(rest: &[u8]) -> bool {
+fn names_formatting_element(rest: &[u8]) -> bool {
     const NAMES: [&[u8]; 14] = [
         b"a", b"b", b"big", b"code", b"em", b"font", b"i", b"nobr", b"s", b"small", b"strike", b"strong", b"tt", b"u",
     ];
@@ -301,15 +331,19 @@ fn is_element_creating_end_tag(rest: &[u8]) -> bool {
 
 /// Cheap pre-scan that runs **before** any HTML parse (audit V1, CS-01; B10
 /// review F1): one linear pass that declines the view when it would build more
-/// than [`XSS_MAX_ELEMENTS`] elements, give one tag more than
-/// [`XSS_MAX_ATTRIBUTES_PER_TAG`] attributes, or buy more than
-/// [`XSS_MAX_FORMATTING_WORK`] in formatting-element comparisons.
+/// than [`XSS_MAX_ELEMENTS`] elements, close more than [`XSS_MAX_END_TAGS`]
+/// end tags, give one tag more than [`XSS_MAX_ATTRIBUTES_PER_TAG`]
+/// attributes, or buy more than [`XSS_MAX_FORMATTING_WORK`] in
+/// formatting-element comparisons or [`XSS_MAX_FORMATTING_CLONE_WORK`] in
+/// adoption-agency clones.
 ///
-/// **Elements.** A start tag here is `<` followed by an ASCII letter, which is
-/// what the HTML tokenizer needs to open one, counted wherever it appears;
-/// `</p` and `</br` (see [`XSS_MAX_ELEMENTS`]) count too. The count does not
-/// model comments, rawtext or attribute values, so text such as `a<b` inside a
-/// `<script>` is counted as a tag. Every miscount is an over-count.
+/// **Elements and end tags.** A start tag here is `<` followed by an ASCII
+/// letter, which is what the HTML tokenizer needs to open one, counted
+/// wherever it appears; `</p` and `</br` (see [`XSS_MAX_ELEMENTS`]) count too.
+/// An end tag is `</` followed by an ASCII letter, counted the same way. The
+/// counts do not model comments, rawtext or attribute values, so text such as
+/// `a<b` inside a `<script>` is counted as a tag. Every miscount is an
+/// over-count.
 ///
 /// **Attributes.** The tag states of the tokenizer are followed exactly, but
 /// the scan cannot know when the tokenizer is in a comment, a rawtext element
@@ -331,11 +365,19 @@ fn is_element_creating_end_tag(rest: &[u8]) -> bool {
 /// counts the bytes at which any marked reading starts an attribute; the
 /// tokenizer's own reading is among them, so `A` is never lower than the
 /// attributes the tree builder's formatting elements carry.
+///
+/// **Clone work.** `E` counts every end tag that names a formatting element,
+/// like the end-tag count, and `a` is the most attributes any marked reading
+/// reached, so it is never lower than the attributes of the formatting
+/// element with the most.
 fn within_parse_caps(s: &str) -> bool {
     let bytes = s.as_bytes();
     let mut elements = 0usize;
+    let mut end_tags = 0usize;
     let mut formatting_tags = 0usize;
     let mut formatting_attrs = 0usize;
+    let mut formatting_end_tags = 0usize;
+    let mut formatting_attrs_max = 0u8;
     // The readings of the current tag, per tokenizer state.
     let mut readings: [Option<Reading>; TagState::COUNT] = [None; TagState::COUNT];
     for (i, &b) in bytes.iter().enumerate() {
@@ -344,7 +386,17 @@ fn within_parse_caps(s: &str) -> bool {
             let rest = bytes.get(i + 1..).unwrap_or_default();
             let creates_element = match rest.first() {
                 Some(c) if c.is_ascii_alphabetic() => true,
-                Some(b'/') => rest.get(1..).is_some_and(is_element_creating_end_tag),
+                Some(b'/') => {
+                    let name = rest.get(1..).unwrap_or_default();
+                    if name.first().is_some_and(u8::is_ascii_alphabetic) {
+                        end_tags += 1;
+                        if end_tags > XSS_MAX_END_TAGS {
+                            return false;
+                        }
+                        formatting_end_tags += usize::from(names_formatting_element(name));
+                    }
+                    is_element_creating_end_tag(name)
+                }
                 _ => false,
             };
             if creates_element {
@@ -353,7 +405,7 @@ fn within_parse_caps(s: &str) -> bool {
                     return false;
                 }
             }
-            opens_formatting = opens_formatting_element(rest);
+            opens_formatting = names_formatting_element(rest);
             formatting_tags += usize::from(opens_formatting);
         }
 
@@ -377,7 +429,10 @@ fn within_parse_caps(s: &str) -> bool {
                 if attrs > XSS_MAX_ATTRIBUTES_PER_TAG {
                     return false;
                 }
-                formatting_attr_starts |= starts_attr && reading.formatting;
+                if starts_attr && reading.formatting {
+                    formatting_attr_starts = true;
+                    formatting_attrs_max = formatting_attrs_max.max(attrs);
+                }
                 if let Some(slot) = next.get_mut(to.index()) {
                     *slot = Some(
                         Reading {
@@ -407,6 +462,7 @@ fn within_parse_caps(s: &str) -> bool {
     }
     formatting_tags.saturating_mul(formatting_tags.saturating_add(formatting_attrs.saturating_mul(2)))
         <= XSS_MAX_FORMATTING_WORK
+        && formatting_end_tags.saturating_mul(1 + usize::from(formatting_attrs_max)) <= XSS_MAX_FORMATTING_CLONE_WORK
 }
 
 /// Test-only work counters for the HTML half of the detector: walk steps and
@@ -1973,8 +2029,13 @@ mod tests {
         assert!(within_parse_caps(&"<div>".repeat(XSS_MAX_ELEMENTS)));
         assert!(!within_parse_caps(&"<div>".repeat(XSS_MAX_ELEMENTS + 1)));
         // End tags, comments, declarations and a `<` not followed by a letter
-        // open no element.
-        assert!(within_parse_caps(&"</b>".repeat(4 * XSS_MAX_ELEMENTS)));
+        // open no element. End tags have a cap of their own
+        // (`end_tags_are_capped`).
+        assert!(within_parse_caps(&format!(
+            "{}{}",
+            "</b>".repeat(XSS_MAX_ELEMENTS),
+            "<div>".repeat(XSS_MAX_ELEMENTS)
+        )));
         assert!(within_parse_caps(
             &"a < b <1 <!-- c --> <!doctype html>".repeat(XSS_MAX_ELEMENTS)
         ));
@@ -2111,7 +2172,8 @@ mod tests {
 
     /// B10 review F1: `</p>` and `</br>` build an element without a start tag
     /// (the tree builder inserts a `<p>`, and treats `</br>` as `<br>`), so
-    /// they count toward the element cap. Other end tags do not.
+    /// they count toward the element cap. Other end tags do not; they have a
+    /// cap of their own (`end_tags_are_capped`).
     #[test]
     fn element_creating_end_tags_count_toward_the_cap() {
         let divs = "<div>".repeat(XSS_MAX_ELEMENTS - 1);
@@ -2131,10 +2193,72 @@ mod tests {
             flood.push_str("</p>");
         }
         assert_eq!(detect_counted(&flood, InspectionScope::Body).1, (0, 0), "</p> flood");
-        // End tags that build nothing stay free.
+        // End tags that build nothing are not elements.
         for end in ["</pre>", "</b>", "</brr>", "</div>"] {
-            let input = format!("{divs}{}", end.repeat(4 * XSS_MAX_ELEMENTS));
+            let input = format!("{divs}{}", end.repeat(XSS_MAX_ELEMENTS));
             assert_ne!(detect_counted(&input, InspectionScope::Body).1, (0, 0), "{end:?}");
+        }
+    }
+
+    /// B10 fix round 2 (review R1-1): an end tag that builds no element still
+    /// buys tree-builder work. Each one walks the open elements, and a
+    /// formatting one runs up to eight adoption-agency steps, each moving a
+    /// formatting element past a special one. So end tags have a cap of their
+    /// own, `XSS_MAX_ELEMENTS`: well-formed markup has at most one per
+    /// element.
+    #[test]
+    fn end_tags_are_capped() {
+        let fill_to = |mut s: String, unit: &str| {
+            while s.len() + unit.len() <= 16 * 1024 {
+                s.push_str(unit);
+            }
+            s
+        };
+        let mut adoption_walk = String::new();
+        for i in 0..128 {
+            let _ = write!(adoption_walk, "<b x={i:x}>");
+        }
+        adoption_walk.push_str(&"<div>".repeat(128));
+        adoption_walk.push_str(&"</b>".repeat(2048));
+        let mut admitted = Vec::new();
+        for (label, input) in [
+            ("128 <b x=i>, 128 <div>, 2 048 </b>", adoption_walk),
+            ("255 <span>, then </x> to 16 KiB", fill_to("<span>".repeat(255), "</x>")),
+            (
+                "<svg> + 254 <g>, then </x> to 16 KiB",
+                fill_to(format!("<svg>{}", "<g>".repeat(254)), "</x>"),
+            ),
+            ("257 </b>", "</b>".repeat(XSS_MAX_ELEMENTS + 1)),
+            ("257 </X >", "</X >".repeat(XSS_MAX_ELEMENTS + 1)),
+        ] {
+            // Every shape is checked before the first failure is reported,
+            // so a regression shows the walk work of each.
+            let (found, walked, degraded) = detect_counted(&input, InspectionScope::Body);
+            if found.is_some() || walked != (0, 0) || !degraded {
+                admitted.push(format!("{label}: walked {walked:?}, degraded {degraded}"));
+            }
+        }
+        assert_eq!(
+            admitted,
+            Vec::<String>::new(),
+            "must be declined before parsing, degraded"
+        );
+        let payload = "<img src=x onerror=alert(document.cookie)>";
+        for (label, input) in [
+            (
+                "255 closed <span> and a payload",
+                format!("{}{payload}", "<span>x</span>".repeat(255)),
+            ),
+            ("256 </b>", "</b>".repeat(XSS_MAX_ELEMENTS)),
+            (
+                "comments, bogus and text end tags",
+                format!("{}{payload}", "</ x></1></>a</ b>".repeat(2 * XSS_MAX_ELEMENTS)),
+            ),
+        ] {
+            let (found, walked, degraded) = detect_counted(&input, InspectionScope::Body);
+            assert_ne!(walked, (0, 0), "{label}: must be parsed");
+            assert!(!degraded, "{label}");
+            assert_eq!(found.is_some(), input.ends_with(payload), "{label}");
         }
     }
 
@@ -2216,6 +2340,80 @@ mod tests {
             assert_ne!(walked, (0, 0), "{label}: must be parsed");
             assert!(!degraded, "{label}");
             assert_eq!(found.is_some(), fires, "{label}");
+        }
+    }
+
+    /// B10 fix round 2: every formatting end tag the tree builder cannot
+    /// match runs the adoption agency, which clones formatting elements, each
+    /// clone copying the element's attributes. Within the element, end-tag and
+    /// Noah's Ark caps, 32 `<b>` of 63 attributes, 223 `<div>` and 256 `</b>`
+    /// took 10.3 ms in one call, 20.3 ms with the document reparse. So the
+    /// clones have a cap of their own: formatting end tags times one plus the
+    /// most attributes on a formatting start tag.
+    #[test]
+    fn adoption_agency_clones_are_capped() {
+        let walk = |n: usize, k: usize, ends: usize| {
+            format!(
+                "{}{}{}",
+                formatting_run(n, k),
+                "<div>".repeat(255 - n),
+                "</b>".repeat(ends)
+            )
+        };
+        let mut admitted = Vec::new();
+        for (label, input) in [
+            ("32 <b> x 63 attributes, 223 <div>, 256 </b>", walk(32, 62, 256)),
+            ("64 <b> x 31 attributes, 191 <div>, 256 </b>", walk(64, 30, 256)),
+            ("8 <b> x 15 attributes, 247 <div>, 256 </b>", walk(8, 14, 256)),
+            (
+                "<body>, 32 <b> x 63 attributes, 222 <div>, 256 </b>",
+                format!("<body>{}", walk(33, 62, 256)),
+            ),
+            ("32 <b> x 63 attributes, 223 <div>, 33 </b>", walk(32, 62, 33)),
+            ("16 <i> x 16 attributes, 239 <div>, 129 </I >", {
+                let run = formatting_run(16, 15).replace("<b", "<i");
+                format!("{run}{}{}", "<div>".repeat(239), "</I >".repeat(129))
+            }),
+        ] {
+            let (found, walked, degraded) = detect_counted(&input, InspectionScope::Body);
+            if found.is_some() || walked != (0, 0) || !degraded {
+                admitted.push(format!("{label}: walked {walked:?}, degraded {degraded}"));
+            }
+        }
+        assert_eq!(
+            admitted,
+            Vec::<String>::new(),
+            "must be declined before parsing, degraded"
+        );
+
+        let payload = "<img src=x onerror=alert(document.cookie)>";
+        let mut links = String::new();
+        for i in 0..100 {
+            let _ = write!(
+                links,
+                "<a href=/p/{i} class=l title=t{i} rel=nofollow target=_blank>post {i}</a> "
+            );
+        }
+        for (label, input) in [
+            ("128 <b x=i>, 127 <div>, 256 </b>", walk(128, 0, 256)),
+            ("32 <b> x 63 attributes, 223 <div>, 32 </b>", walk(32, 62, 32)),
+            ("8 <b> x 8 attributes, 247 <div>, 227 </b>", walk(8, 7, 227)),
+            ("100 links of 5 attributes, closed", format!("{links}{payload}")),
+            ("256 flat <b>x</b>", "<b>x</b>".repeat(256)),
+            // A non-formatting end tag runs no adoption agency.
+            ("32 <b> x 63 attributes, 223 <div>, 256 </div>", {
+                format!(
+                    "{}{}{}",
+                    formatting_run(32, 62),
+                    "<div>".repeat(223),
+                    "</div>".repeat(256)
+                )
+            }),
+        ] {
+            let (found, walked, degraded) = detect_counted(&input, InspectionScope::Body);
+            assert_ne!(walked, (0, 0), "{label}: must be parsed");
+            assert!(!degraded, "{label}");
+            assert_eq!(found.is_some(), input.ends_with(payload), "{label}");
         }
     }
 

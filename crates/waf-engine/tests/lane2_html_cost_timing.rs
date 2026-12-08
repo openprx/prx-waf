@@ -465,6 +465,145 @@ fn xss_detector_cost_by_shape() -> TestResult {
             "<body> + Noah's Ark, 128 <b> x 6 shared attrs".into(),
             format!("<body>{}", noahs_ark(128, 6)?),
         ),
+        // The round-1 review's end-tag shapes (`review-probe-lane2-r1.rs`),
+        // declined by the end-tag cap since fix round 2.
+        (
+            "128 <b x=i> + 128 <div> + 2048 </b>".into(),
+            end_tag_walk("", 128, "<div>", 128, "</b>", 2048)?,
+        ),
+        (
+            "255 <span> + </x> flood".into(),
+            fill_to("<span>".repeat(255), "</x>", KIB16),
+        ),
+        (
+            "<svg> + 254 <g> + </x> flood".into(),
+            fill_to(format!("<svg>{}", "<g>".repeat(254)), "</x>", KIB16),
+        ),
+        (
+            "<body> + Noah's Ark 64 x 30 + 190 <span> + </x> flood".into(),
+            fill_to(
+                format!("<body>{}{}", noahs_ark(64, 30)?, "<span>".repeat(190)),
+                "</x>",
+                KIB16,
+            ),
+        ),
+        // The same shapes at the end-tag cap: what the caps still admit.
+        (
+            "128 <b x=i> + 128 <div> + 256 </b>".into(),
+            end_tag_walk("", 128, "<div>", 128, "</b>", 256)?,
+        ),
+        (
+            "64 <b x=i> + 192 <div> + 256 </b>".into(),
+            end_tag_walk("", 64, "<div>", 192, "</b>", 256)?,
+        ),
+        (
+            "192 <b x=i> + 64 <div> + 256 </b>".into(),
+            end_tag_walk("", 192, "<div>", 64, "</b>", 256)?,
+        ),
+        (
+            "8 <b x=i> + 248 <div> + 256 </b>".into(),
+            end_tag_walk("", 8, "<div>", 248, "</b>", 256)?,
+        ),
+        (
+            "255 <span> + 256 </x>".into(),
+            end_tag_walk("", 0, "<span>", 255, "</x>", 256)?,
+        ),
+        (
+            "<svg> + 254 <g> + 256 </x>".into(),
+            end_tag_walk("<svg>", 0, "<g>", 254, "</x>", 256)?,
+        ),
+        (
+            "<body> + 127 <b x=i> + 128 <div> + 256 </b>".into(),
+            end_tag_walk("<body>", 127, "<div>", 128, "</b>", 256)?,
+        ),
+        (
+            "<body> + 63 <b x=i> + 192 <div> + 256 </b>".into(),
+            end_tag_walk("<body>", 63, "<div>", 192, "</b>", 256)?,
+        ),
+        (
+            "<body> + 254 <span> + 256 </x>".into(),
+            end_tag_walk("<body>", 0, "<span>", 254, "</x>", 256)?,
+        ),
+        (
+            "<body> + <svg> + 253 <g> + 256 </x>".into(),
+            end_tag_walk("<body><svg>", 0, "<g>", 253, "</x>", 256)?,
+        ),
+        (
+            "Noah's Ark 64 x 30 + 191 <div> + 256 </b>".into(),
+            format!("{}{}{}", noahs_ark(64, 30)?, "<div>".repeat(191), "</b>".repeat(256)),
+        ),
+        (
+            "Noah's Ark 32 x 62 + 223 <div> + 256 </b>".into(),
+            format!("{}{}{}", noahs_ark(32, 62)?, "<div>".repeat(223), "</b>".repeat(256)),
+        ),
+        (
+            "<body> + Noah's Ark 64 x 30 + 190 <div> + 256 </b>".into(),
+            format!(
+                "<body>{}{}{}",
+                noahs_ark(64, 30)?,
+                "<div>".repeat(190),
+                "</b>".repeat(256)
+            ),
+        ),
+        (
+            "<body> + Noah's Ark 32 x 62 + 222 <div> + 256 </b>".into(),
+            format!(
+                "<body>{}{}{}",
+                noahs_ark(32, 62)?,
+                "<div>".repeat(222),
+                "</b>".repeat(256)
+            ),
+        ),
+        // The adoption agency at the clone-work cap, alone and combined with
+        // the formatting-work cap and the end-tag cap.
+        (
+            "8 <b> x 8 attrs + 247 <div> + 227 </b>".into(),
+            format!("{}{}{}", noahs_ark(8, 7)?, "<div>".repeat(247), "</b>".repeat(227)),
+        ),
+        (
+            "32 <b> x 63 attrs + 223 <div> + 32 </b>".into(),
+            format!("{}{}{}", noahs_ark(32, 62)?, "<div>".repeat(223), "</b>".repeat(32)),
+        ),
+        (
+            "<body> + 8 <b> x 8 attrs + 246 <div> + 227 </b>".into(),
+            format!(
+                "<body>{}{}{}",
+                noahs_ark(8, 7)?,
+                "<div>".repeat(246),
+                "</b>".repeat(227)
+            ),
+        ),
+        (
+            "<body> + Noah's Ark 64 x 30 + 190 <div> + 64 </b> + 192 </x>".into(),
+            format!(
+                "<body>{}{}{}{}",
+                noahs_ark(64, 30)?,
+                "<div>".repeat(190),
+                "</b>".repeat(64),
+                "</x>".repeat(192)
+            ),
+        ),
+        (
+            "reconstruction of 32 <b> x 63 attrs, 222 times".into(),
+            format!("<div>{}</div>{}", noahs_ark(32, 62)?, "x<div></div>".repeat(222)),
+        ),
+        (
+            "reconstruction of 64 <b> x 31 attrs, 190 times".into(),
+            format!("<div>{}</div>{}", noahs_ark(64, 30)?, "x<div></div>".repeat(190)),
+        ),
+        (
+            "<body> + reconstruction of 32 <b> x 63 attrs, 221 times".into(),
+            format!("<body><div>{}</div>{}", noahs_ark(32, 62)?, "x<div></div>".repeat(221)),
+        ),
+        (
+            "<body> + Noah's Ark 64 x 30 + 190 <span> + 256 </x>".into(),
+            format!(
+                "<body>{}{}{}",
+                noahs_ark(64, 30)?,
+                "<span>".repeat(190),
+                "</x>".repeat(256)
+            ),
+        ),
     ];
     // Over the formatting-work cap, then the costliest shapes within it:
     // F x (F + 2A) <= 262 144 with F tags of k + 1 attributes each.
@@ -508,6 +647,27 @@ fn xss_detector_cost_by_shape() -> TestResult {
         );
     }
     Ok(())
+}
+
+/// `prefix`, then `formatting` `<b x=i>`, `inner` copies of `open`, and
+/// `ends` copies of `end`: end tags the tree builder cannot match, each of
+/// which walks the open elements or, for `</b>`, runs the adoption agency
+/// past every special element (B10 review R1-1).
+fn end_tag_walk(
+    prefix: &str,
+    formatting: usize,
+    open: &str,
+    inner: usize,
+    end: &str,
+    ends: usize,
+) -> Result<String, std::fmt::Error> {
+    let mut s = String::from(prefix);
+    for i in 0..formatting {
+        write!(s, "<b x={i:x}>")?;
+    }
+    s.push_str(&open.repeat(inner));
+    s.push_str(&end.repeat(ends));
+    Ok(s)
 }
 
 /// `<b><p>` pairs closed by `</b>`: every `</b>` runs the adoption agency
