@@ -57,8 +57,8 @@
 
 use std::borrow::Cow;
 
-use scraper::Html;
 use scraper::node::Element;
+use scraper::{Html, Node};
 
 use super::budget::ContentInspectionState;
 use super::detectors::{CodeRule, RuleToggles};
@@ -67,12 +67,89 @@ use super::types::{AttackKind, Confidence, DetectionFinding, DetectorId};
 
 /// Per-parse byte backstop (plan §5.3). An input longer than this is declined
 /// for the HTML parser (no signal — fail-open) regardless of the per-request
-/// byte budget, so a pathological field cannot force a large parse. Coordinated
-/// with `max_field_input_bytes` (default 16 KiB): a field is already capped at
-/// that size, and `html5ever`'s tree building is arena-backed and non-recursive,
-/// so a deeply-nested `<div>×N` within this cap builds and drops in O(n) without
-/// touching the call stack — this cap simply bounds the total work.
+/// byte budget. Coordinated with `max_field_input_bytes` (default 16 KiB).
+///
+/// Bytes bound the tokenizer, which is linear, but **not** the tree builder.
+/// `html5ever`'s tree construction is arena-backed and non-recursive, so a deep
+/// nesting never touches the call stack, but it is not linear: most start tags
+/// run a scope check that walks the stack of open elements, so `<div>` nested
+/// `d` deep costs O(d) per tag and O(n·d) for the parse. 3 275 nested `<div>`
+/// (16 KiB) cost about 16 ms per parse in a release build (audit V1, CS-01).
+/// [`XSS_MAX_ELEMENTS`] is the bound on that half.
 const XSS_MAX_INPUT_BYTES: usize = 16 * 1024;
+
+/// Most start tags one view may hand the HTML parser (audit V1, CS-01).
+///
+/// The HTML parse is charged in elements, not bytes: the tree builder's cost
+/// is set by the elements it builds and how deep they nest, and 16 KiB of
+/// input buys more than 3 000 of them. Counted by the linear
+/// [`within_element_cap`] pre-scan before any parse; a view over the cap is
+/// declined like an oversized one (no signal, counted as
+/// `lane2_detector/input_cap`).
+///
+/// The same cap bounds the unclosed-tag nesting depth, because the stack of
+/// open elements grows only by start tags and by clones of the formatting
+/// elements those tags opened, so there is no separate depth cap. It does not
+/// bound the elements built: the tree builder's recovery paths clone. Measured
+/// per parse in a release build (`tests/lane2_html_cost_timing.rs`): 256
+/// nested `<div>` about 0.14 ms, and the worst tree-builder shape found within
+/// the cap, 128 `<b><p>` pairs closed by 128 `</b>` (the adoption agency clones
+/// every open formatting element, 8 260 elements), about 1.2 ms. The same shape
+/// at 1 024 start tags builds 131 332 elements in about 20 ms, which is why the
+/// cap is not higher.
+/// The per-request attempt caps bound how many such parses one request buys,
+/// and the Lane 2 deadline stops the lane between detectors.
+const XSS_MAX_ELEMENTS: usize = 256;
+
+/// Cheap tag pre-scan that runs **before** any HTML parse (audit V1, CS-01):
+/// one linear pass that counts start tags and stops at the first one past
+/// [`XSS_MAX_ELEMENTS`].
+///
+/// A start tag here is `<` followed by an ASCII letter, which is what the HTML
+/// tokenizer needs to open one. The scan does not model comments, rawtext or
+/// attribute values, so text such as `a<b` inside a `<script>` is counted as a
+/// tag. Every miscount is an over-count: it can only decline a view early,
+/// never admit one the tokenizer would find more start tags in.
+fn within_element_cap(s: &str) -> bool {
+    let mut start_tags = 0usize;
+    for pair in s.as_bytes().windows(2) {
+        if let [b'<', next] = pair
+            && next.is_ascii_alphabetic()
+        {
+            start_tags += 1;
+            if start_tags > XSS_MAX_ELEMENTS {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Test-only work counters for the HTML half of the detector: walk steps and
+/// elements walked, per thread, so a test can prove the per-parse work is
+/// linear (or declined) without timing anything.
+#[cfg(test)]
+mod work {
+    use std::cell::Cell;
+
+    thread_local! {
+        static WALK_STEPS: Cell<u64> = const { Cell::new(0) };
+        static ELEMENTS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(super) fn walk_step() {
+        WALK_STEPS.with(|c| c.set(c.get() + 1));
+    }
+
+    pub(super) fn element() {
+        ELEMENTS.with(|c| c.set(c.get() + 1));
+    }
+
+    /// `(walk steps, elements walked)` since the last call; resets both.
+    pub(super) fn take() -> (u64, u64) {
+        (WALK_STEPS.with(|c| c.replace(0)), ELEMENTS.with(|c| c.replace(0)))
+    }
+}
 
 /// Cheap pre-filter: an HTML element cannot exist without a tag-open (`<`
 /// immediately followed by a name char, `/`, or `!`). Fields without one — the
@@ -704,56 +781,70 @@ impl XssDomDetector {
     /// Walk a parsed fragment and return the strongest default-on construct,
     /// collecting the JS execution contexts (P-XSS-2) into `js_contexts`.
     ///
-    /// `check_template` (set only when the input actually contains a `<template`
-    /// tag) turns on the FP-5 ancestor check: `<template>` **content** is inert —
-    /// it is cloned into a document fragment and never parsed/executed in place —
-    /// so a `<script>` / `on*=` inside a template must NOT fire (fire-drill §4.9).
-    /// The ancestor walk is O(depth) per node, so it is gated behind the cheap
-    /// `check_template` flag to keep the common (no-template) walk O(n).
-    fn scan_fragment(
-        html: &Html,
-        on: &RuleToggles,
-        check_template: bool,
-        js_contexts: &mut Vec<String>,
-    ) -> Option<&'static CodeRule> {
+    /// FP-5: `<template>` **content** is inert — it is cloned into a document
+    /// fragment and never parsed/executed in place — so a `<script>` / `on*=`
+    /// inside a template must NOT fire (fire-drill §4.9).
+    ///
+    /// One pre-order traversal per subtree, carrying how many `<template>`
+    /// elements are open above the current node, so the walk is O(n) whatever
+    /// the depth (audit V1, CS-01: the per-node ancestor walk it replaces was
+    /// O(n·depth), about 5.4 million steps for 3 275 nested `<div>`). Every
+    /// node of the arena is visited exactly once: the walk starts at every
+    /// parentless node, which covers the document root and any subtree the tree
+    /// builder detached (a `<body>` replaced by a `<frameset>`), as the arena
+    /// iteration it replaces did. The walk is a loop, not a recursion, so a
+    /// deep tree never grows the call stack.
+    fn scan_fragment(html: &Html, on: &RuleToggles, js_contexts: &mut Vec<String>) -> Option<&'static CodeRule> {
+        let is_template = |node: &Node| node.as_element().is_some_and(|e| e.name() == "template");
         let mut best: Option<&'static CodeRule> = None;
-        // Arena-order node iteration — non-recursive, so a deeply-nested tree is
-        // walked (and later dropped) in O(n) without stack growth.
-        for node in html.tree.nodes() {
-            let Some(el) = node.value().as_element() else {
-                continue;
-            };
-            // FP-5: skip anything inside a `<template>` (inert template content).
-            if check_template
-                && node
-                    .ancestors()
-                    .any(|a| a.value().as_element().is_some_and(|e| e.name() == "template"))
-            {
-                continue;
-            }
-            if let Some(cand) = scan_element(el, on, js_contexts) {
-                keep_stronger(&mut best, cand, on);
+        for root in html.tree.nodes().filter(|n| n.parent().is_none()) {
+            // `<template>` elements open above `node`; content under one is inert.
+            let mut open_templates = 0usize;
+            let mut node = root;
+            'walk: loop {
+                // Enter `node`.
+                #[cfg(test)]
+                work::walk_step();
+                if let Some(el) = node.value().as_element() {
+                    #[cfg(test)]
+                    work::element();
+                    if open_templates == 0
+                        && let Some(cand) = scan_element(el, on, js_contexts)
+                    {
+                        keep_stronger(&mut best, cand, on);
+                    }
+                    if el.name() == "template" {
+                        open_templates += 1;
+                    }
+                }
+                if let Some(child) = node.first_child() {
+                    node = child;
+                    continue;
+                }
+                // Leave `node` and every ancestor whose last child it closes,
+                // then step to the next sibling.
+                loop {
+                    #[cfg(test)]
+                    work::walk_step();
+                    if is_template(node.value()) {
+                        open_templates = open_templates.saturating_sub(1);
+                    }
+                    if node.id() == root.id() {
+                        break 'walk;
+                    }
+                    if let Some(sibling) = node.next_sibling() {
+                        node = sibling;
+                        continue 'walk;
+                    }
+                    match node.parent() {
+                        Some(parent) => node = parent,
+                        None => break 'walk,
+                    }
+                }
             }
         }
         best
     }
-}
-
-/// Does the input contain a literal `<template` start-tag (case-insensitive)? A
-/// cheap over-approximate gate that turns on the FP-5 template-content ancestor
-/// check in [`XssDomDetector::scan_fragment`] only when a template is actually
-/// present, keeping the hot no-template path O(n).
-fn contains_template_tag(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    for (i, &b) in bytes.iter().enumerate() {
-        if b == b'<'
-            && let Some(head) = bytes.get(i + 1..i + 9)
-            && head.eq_ignore_ascii_case(b"template")
-        {
-            return true;
-        }
-    }
-    false
 }
 
 impl Default for XssDomDetector {
@@ -784,9 +875,12 @@ impl SemanticDetector for XssDomDetector {
         if !looks_like_markup(text) {
             return None;
         }
-        // Stack/DoS byte backstop BEFORE spending budget: decline oversized input
-        // (fail-open, no signal — same posture as the AST depth guard).
-        if text.len() > XSS_MAX_INPUT_BYTES {
+        // Stack/DoS backstops BEFORE spending budget: decline oversized input, or
+        // markup with more elements or deeper nesting than one parse may build
+        // (fail-open, no signal — same posture as the AST depth guard). The tag
+        // pre-scan is linear and runs before any parse, so a view the tree
+        // builder would spend O(n·depth) on never reaches it (audit V1, CS-01).
+        if text.len() > XSS_MAX_INPUT_BYTES || !within_element_cap(text) {
             waf_common::metrics::record_budget_event(waf_common::metrics::BudgetEvent::Lane2DetectorDegrade);
             return None;
         }
@@ -800,7 +894,6 @@ impl SemanticDetector for XssDomDetector {
             return None;
         }
 
-        let check_template = contains_template_tag(text);
         // P-XSS-2: JS execution contexts extracted during the parse walk, stashed
         // for the token detector to corroborate (event-handler values + js-url
         // script bodies). Collected even when no construct fires so the token
@@ -808,7 +901,7 @@ impl SemanticDetector for XssDomDetector {
         // dangerous token).
         let mut js_contexts: Vec<String> = Vec::new();
         let html = Html::parse_fragment(text);
-        let mut best = Self::scan_fragment(&html, &self.toggles, check_template, &mut js_contexts);
+        let mut best = Self::scan_fragment(&html, &self.toggles, &mut js_contexts);
         // FN-1/FN-2: the body-context fragment parse drops `<body>`/`<frameset>`
         // start-tag event handlers (asymmetric with `<html>`, which it keeps), and
         // a full document parse still drops a `<frameset on*=>` once the WHATWG
@@ -830,12 +923,7 @@ impl SemanticDetector for XssDomDetector {
             && let Some(doc_input) = text.get(host_idx..)
             && state.try_take_html_parse_attempt()
             && state.try_take_html_parse_input_bytes(doc_input.len())
-            && let Some(cand) = Self::scan_fragment(
-                &Html::parse_document(doc_input),
-                &self.toggles,
-                check_template,
-                &mut js_contexts,
-            )
+            && let Some(cand) = Self::scan_fragment(&Html::parse_document(doc_input), &self.toggles, &mut js_contexts)
         {
             keep_stronger(&mut best, cand, &self.toggles);
         }
@@ -1458,20 +1546,178 @@ mod tests {
 
     #[test]
     fn deeply_nested_divs_do_not_overflow_the_stack() {
-        // Arena-backed tree building + non-recursive value walk: a very deep
-        // (within-cap) nesting must parse, walk and drop without a stack overflow
-        // and report clean (no dangerous construct).
+        // Arena-backed tree building + non-recursive walk: a very deep nesting
+        // parses, walks and drops without a stack overflow. The detector never
+        // parses one this deep (`XSS_MAX_ELEMENTS`), so the walk is driven
+        // directly here.
         let depth = 3000; // 3000 × "<div>" = 15000 bytes < XSS_MAX_INPUT_BYTES
         let deep = "<div>".repeat(depth);
         assert!(deep.len() < XSS_MAX_INPUT_BYTES);
-        assert!(fire(&deep).is_none(), "deep benign nesting must be clean, not crash");
-        // A dangerous element buried at the bottom of a deep tree still fires.
+        let toggles = RuleToggles::default();
+        let mut js = Vec::new();
+        assert!(
+            XssDomDetector::scan_fragment(&Html::parse_fragment(&deep), &toggles, &mut js).is_none(),
+            "deep benign nesting must be clean, not crash"
+        );
+        // A dangerous element buried at the bottom of a deep tree is still found
+        // by the walk.
         let deep_attack = format!("{}<img src=x onerror=alert(1)>", "<div>".repeat(depth));
         assert_eq!(
-            run(&XssDomDetector::new(), &deep_attack)
-                .expect("buried handler must still fire")
+            XssDomDetector::scan_fragment(&Html::parse_fragment(&deep_attack), &toggles, &mut js)
+                .expect("buried handler must still be found")
+                .key,
+            "xss.event_handler"
+        );
+        // Through the detector, the deepest nesting the cap admits still fires.
+        let admitted = format!("{}<img src=x onerror=alert(1)>", "<div>".repeat(XSS_MAX_ELEMENTS - 1));
+        assert_eq!(
+            fire(&admitted)
+                .expect("buried handler within the cap must fire")
                 .rule_key,
             "xss.event_handler"
+        );
+    }
+
+    /// The audit's V1 builder (`verify/poc-v1/v1_cs01.rs`): `unit` repeated while
+    /// it still fits in `cap` bytes together with `suffix`, then `suffix`.
+    fn v1_fill(unit: &str, suffix: &str, cap: usize) -> String {
+        let mut s = String::new();
+        while s.len() + unit.len() + suffix.len() <= cap {
+            s.push_str(unit);
+        }
+        s.push_str(suffix);
+        s
+    }
+
+    fn count(n: usize) -> u64 {
+        u64::try_from(n).expect("fits in u64")
+    }
+
+    /// Audit V1, CS-01: the work on the audit's nested `<div>` inputs, with
+    /// and without a trailing `<template>`, is declined before any parse, and
+    /// the walk itself is linear in the size of the tree whatever its depth.
+    /// The per-node ancestor walk this replaced took about 5.4 million steps
+    /// on the template input.
+    #[test]
+    fn nested_div_work_is_declined_and_the_walk_is_linear() {
+        for (label, input) in [
+            ("nested <div>", v1_fill("<div>", "", 16 * 1024)),
+            ("nested <div> + <template>", v1_fill("<div>", "<template>", 16 * 1024)),
+        ] {
+            assert!(input.len() <= XSS_MAX_INPUT_BYTES, "{label}: within the byte backstop");
+            assert!(input.matches("<div>").count() >= 3_274, "{label}: the audit's input");
+
+            // Through the detector: declined before any parse or walk.
+            let _ = work::take();
+            let req = throwaway_req();
+            let pctx = PreprocessCtx {
+                scope: InspectionScope::Header,
+                req: &req,
+            };
+            let mut st = ContentInspectionState::default();
+            assert!(XssDomDetector::new().detect(&view(&input), &pctx, &mut st).is_none());
+            assert_eq!(
+                work::take(),
+                (0, 0),
+                "{label}: the view must be declined before it is parsed"
+            );
+            assert!(
+                !st.is_degraded(),
+                "{label}: a detector input cap is a metric, not a degraded request"
+            );
+
+            // The walk alone, on the parsed tree: one entry and one exit per node.
+            let html = Html::parse_fragment(&input);
+            let nodes = count(html.tree.nodes().count());
+            let mut js = Vec::new();
+            let _ = XssDomDetector::scan_fragment(&html, &RuleToggles::default(), &mut js);
+            let (steps, elements) = work::take();
+            assert!(
+                steps <= 2 * nodes,
+                "{label}: {steps} walk steps for {nodes} nodes is not linear"
+            );
+            assert!(
+                elements <= nodes,
+                "{label}: {elements} elements walked for {nodes} nodes"
+            );
+        }
+
+        // Within the cap, through the detector: the work grows with the depth,
+        // linearly.
+        // `<template>` and `<script>` are two more start tags.
+        for depth in [64usize, 128, XSS_MAX_ELEMENTS - 2] {
+            let input = format!("{}<template><script>x</script></template>", "<div>".repeat(depth));
+            let _ = work::take();
+            assert!(fire(&input).is_none(), "template content is inert at depth {depth}");
+            let (steps, elements) = work::take();
+            let bound = count(depth) + 8;
+            assert!(
+                elements > count(depth) && elements <= bound,
+                "depth {depth}: {elements} elements walked"
+            );
+            assert!(
+                steps <= 2 * bound,
+                "depth {depth}: {steps} walk steps is not linear in {bound} nodes"
+            );
+        }
+    }
+
+    /// The element cap counts start tags only, declines the view before any
+    /// parse, and admits exactly `XSS_MAX_ELEMENTS` of them.
+    #[test]
+    fn element_cap_declines_before_parsing() {
+        let handler = "<img src=x onerror=alert(1)>";
+        let at_cap = format!("{}{handler}", "<b>x</b>".repeat(XSS_MAX_ELEMENTS - 1));
+        assert_eq!(
+            fire(&at_cap).expect("within the cap the handler fires").rule_key,
+            "xss.event_handler"
+        );
+        let over = format!("{}{handler}", "<b>x</b>".repeat(XSS_MAX_ELEMENTS));
+        let _ = work::take();
+        assert!(fire(&over).is_none(), "one start tag over the cap declines the view");
+        assert_eq!(work::take(), (0, 0), "a declined view is never parsed");
+
+        assert!(within_element_cap(&"<div>".repeat(XSS_MAX_ELEMENTS)));
+        assert!(!within_element_cap(&"<div>".repeat(XSS_MAX_ELEMENTS + 1)));
+        // End tags, comments, declarations and a `<` not followed by a letter
+        // open no element.
+        assert!(within_element_cap(&"</b>".repeat(4 * XSS_MAX_ELEMENTS)));
+        assert!(within_element_cap(
+            &"a < b <1 <!-- c --> <!doctype html>".repeat(XSS_MAX_ELEMENTS)
+        ));
+        // Case does not matter to the tokenizer, nor to the count.
+        assert!(!within_element_cap(&"<DiV>".repeat(XSS_MAX_ELEMENTS + 1)));
+    }
+
+    /// The pre-order walk visits every element of the arena exactly once,
+    /// including a subtree the tree builder detached (a `<body>` that a
+    /// `<frameset>` replaced), as the arena iteration it replaced did.
+    #[test]
+    fn walk_visits_every_arena_element_once() {
+        for input in [
+            "<p>Hello <b>world</b></p>",
+            "<div onclick=x()></div><frameset onload=y()>",
+            "<table><a href=javascript:x><img onerror=y></table>",
+            "<b><p>x</b>y</p>",
+            "<template><div><template><img onerror=x></template></div></template><svg onload=y>",
+        ] {
+            for html in [Html::parse_fragment(input), Html::parse_document(input)] {
+                let arena = count(html.tree.nodes().filter(|n| n.value().is_element()).count());
+                let _ = work::take();
+                let mut js = Vec::new();
+                let _ = XssDomDetector::scan_fragment(&html, &RuleToggles::default(), &mut js);
+                let (_, elements) = work::take();
+                assert_eq!(elements, arena, "every element walked once: {input:?}");
+            }
+        }
+        // Nested templates: the inner template's content stays inert after the
+        // inner one closes, and the walk leaves the outer one correctly.
+        assert!(fire("<template><div><template><img onerror=x></template><img onerror=y></div></template>").is_none());
+        assert_eq!(
+            fire("<template><img onerror=x></template><svg onload=y>")
+                .expect("content after a closed template fires")
+                .rule_key,
+            "xss.svg_onload"
         );
     }
 
