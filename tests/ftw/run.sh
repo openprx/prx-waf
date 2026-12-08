@@ -346,6 +346,13 @@ EOF
 mode: default
 logfile: "$auditlog"
 logmarkerheadername: "X-CRS-Test"
+# go-ftw re-sends the end (or start) marker and re-reads the log up to this many
+# times before it aborts the WHOLE run. The default of 20 gives prx-waf's
+# asynchronous audit writer about 3 ms to append the marker line, which a busy
+# host exceeds now and then. Set here rather than with --max-marker-retries:
+# go-ftw v1.3.0 declares that flag as an int but reads it as a uint, so the
+# flag is silently ignored.
+maxmarkerretries: 1000
 EOF
     fi
     cat <<EOF

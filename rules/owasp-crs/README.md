@@ -126,6 +126,25 @@ names in the startup `WARN`. Emitting only the first condition is never
 conservative: it is always a broader rule than upstream (CRS-944110's first
 condition alone blocks any request mentioning "runtime").
 
+## Transformations (`transform:`)
+
+`upstream-transforms.tsv` records the ordered `t:` list of every upstream rule
+and of each of its chain links (after `t:none`), whether the rule sets
+`multiMatch`, and the sha256 of each upstream `.conf` it was read from. It is
+written by the converter, never by hand:
+
+```bash
+python3 rules/tools/modsec2yaml.py --record-transforms <crs>/rules rules/owasp-crs/upstream-transforms.tsv
+```
+
+`crates/waf-engine/tests/crs_transform_parity.rs` fails when a converted rule's
+`transform:` list (head or chain link) differs from that record, when the
+engine refuses a converted transformation, or when the set of converted rules
+that use `multiMatch` changes. When you re-convert, regenerate the record from
+the same upstream tree in the same change; the converter also prints a warning
+for every transformation the engine does not implement and for every
+`multiMatch` rule.
+
 ## Paranoia Levels
 
 | Level | Description | False Positive Risk |

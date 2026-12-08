@@ -34,8 +34,14 @@ static SQLI_DESCS: &[&str] = &[
 /// (block/alert on every request) rather than fail-open.
 static SQLI_SET: LazyLock<Option<RegexSet>> = LazyLock::new(|| {
     match RegexSet::new([
-        // UNION … SELECT
-        r"(?i)\bunion\b[\s/\*]+select\b",
+        // ── SQLI-001 — UNION … SELECT ────────────────────────────────────────
+        // Between the two keywords: whitespace, inline comments, an opening
+        // parenthesis (`union(select …)`) and the `ALL` modifier
+        // (`UNION ALL SELECT`), the two shapes that used to walk past. Both
+        // keywords still have to be whole words, so prose that merely holds
+        // the two words (`the union all but selected`, `union members select
+        // a plan`) stays clean.
+        r"(?i)\bunion\b(?:[\s/*(]|all\b)+select\b",
         // ── SQLI-002 — comment-based injection ───────────────────────────────
         //
         // The original `(--|#|/*…*/)\s*?(select|union|drop|…)` blocked every
@@ -81,8 +87,21 @@ static SQLI_SET: LazyLock<Option<RegexSet>> = LazyLock::new(|| {
         // `.views`, `.statistics`, `.key_column_usage`, … not just the original
         // five) is caught — mirrors the narrowed content-security detector.
         r"(?i)\b(information_schema\s*\.\s*\w+|sys\.(tables|columns|databases)|sysobjects|sysusers)\b",
-        // OR/AND tautologies
-        r"(?i)\b(or|and)\b[\s]+'[^']*'[\s]*=[\s]*'[^']*'",
+        // ── SQLI-007 — OR/AND always-true tautology ──────────────────────────
+        // Two scoped shapes:
+        //  * quote context: `or '1'='1'`, now also with no space after the
+        //    keyword (`x' or'1'='1`) and with the closing quote left for the
+        //    application's own query to supply, so the pattern ends at the
+        //    quote that opens the right operand. The left operand must be a
+        //    quoted string, which prose with `or` in it does not produce;
+        //  * numeric context: `1 or 1=1`, a number that opens the value (start
+        //    of input, `=`, a quote or a bracket) followed by `or`/`and` and a
+        //    number-to-number comparison. Prose puts a word, not a value
+        //    boundary, in front of the number (`pick 1 or 2`, `4 or 5 stars`).
+        concat!(
+            r"(?i)(?:\b(?:or|and)\b\s*'[^']*'\s*=\s*'",
+            r#"|(?:^|[=(,'"\[{:])\s*-?[0-9]+\s+(?:or|and)\s+[0-9]+\s*(?:=|<>|!=|<=?|>=?)\s*[0-9])"#,
+        ),
         // LOAD_FILE()
         r"(?i)\bload_file\s*\(",
         // INTO OUTFILE / DUMPFILE
@@ -424,5 +443,63 @@ mod tests {
         let mut ctx = make_ctx("id=1 UNION SELECT 1,2,3--", "");
         Arc::make_mut(&mut ctx.host_config).defense_config.sqli = false;
         assert!(checker.check(&ctx).is_none(), "Should skip when disabled");
+    }
+
+    /// `UNION ALL SELECT` and `union(select …)` are the two UNION shapes that
+    /// used to walk past SQLI-001.
+    #[test]
+    fn union_all_and_parenthesised_union_are_detected() {
+        for payload in [
+            "-1 UNION ALL SELECT username,password FROM users",
+            "-1 union(select password from users)",
+            "1 union all(select 1)",
+            "1/**/UNION/**/ALL/**/SELECT 1",
+        ] {
+            let hit = SqlInjectionCheck::new().check(&make_ctx("", payload));
+            assert_eq!(
+                hit.and_then(|r| r.rule_id).as_deref(),
+                Some("SQLI-001"),
+                "UNION shape must fire: {payload}"
+            );
+        }
+    }
+
+    /// Quote-context and numeric tautologies.
+    #[test]
+    fn tautologies_without_spacing_or_quotes_are_detected() {
+        for payload in [
+            "x' or'1'='1",
+            "x'or'a'='a",
+            "1 or 1=1",
+            "id=1 and 2>1",
+            r#"{"id":"1 or 1=1"}"#,
+            "-1 OR 2 <> 3",
+        ] {
+            let hit = SqlInjectionCheck::new().check(&make_ctx("", payload));
+            assert_eq!(
+                hit.and_then(|r| r.rule_id).as_deref(),
+                Some("SQLI-007"),
+                "tautology must fire: {payload}"
+            );
+        }
+    }
+
+    /// Prose around the widened patterns.
+    #[test]
+    fn prose_with_union_or_and_numbers_is_allowed() {
+        for body in [
+            "The European Union all but selected a new trade policy this week.",
+            "Union members can select a plan at the front desk.",
+            "Pick 1 or 2 options from the list.",
+            "Rating: 4 or 5 stars, where 5 = excellent.",
+            "Tom's car or Anne's bike, whichever is closer.",
+            "Choose tea or coffee; both are free.",
+            "If x or y = 0 the loop stops.",
+        ] {
+            assert!(
+                SqlInjectionCheck::new().check(&make_ctx("", body)).is_none(),
+                "prose must not fire: {body}"
+            );
+        }
     }
 }

@@ -1,0 +1,10 @@
+# A dot segment with a path parameter longer than 64 bytes (TRAV-001).
+# Rows copied from the security review probes; the format is described in tests/lane1_signature_gaps.rs.
+query	block	"..;aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/WEB-INF/web.xml"
+text/plain	block	"..;aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/WEB-INF/web.xml"
+form	block	"..;aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/WEB-INF/web.xml"
+path	block	"/static/..;/WEB-INF/web.xml"
+path	block	"/static/..;aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/WEB-INF/web.xml"
+path	block	"/static/..;jsessionid=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/WEB-INF/web.xml"
+path	block	"/static/..;/admin/users"
+path	block	"/static/..;aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/admin/users"
