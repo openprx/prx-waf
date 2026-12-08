@@ -393,7 +393,8 @@ Lane 2's own copy, independent of the Lane 1 constant), `MAX_VALUE_NODES` 256
 `SHELL_AST_MAX_INPUT_BYTES` 2 KiB (`:2263`), `SHELL_MAX_NESTING_DEPTH` 20
 (`:2280`), `SHELL_WALK_MAX_DEPTH` 32 (`:2268`), `SHELL_MAX_WORD_PARSES` 32
 (`:2286`), `XSS_MAX_INPUT_BYTES` 16 KiB, `XSS_MAX_ELEMENTS` 256 elements,
-`XSS_MAX_ATTRIBUTES_PER_TAG` 64 and `XSS_MAX_FORMATTING_WORK` 262 144
+`XSS_MAX_END_TAGS` 256, `XSS_MAX_ATTRIBUTES_PER_TAG` 64,
+`XSS_MAX_FORMATTING_WORK` 262 144 and `XSS_MAX_FORMATTING_CLONE_WORK` 2 048
 (`xss_dom.rs`).
 
 **The HTML parse is charged in elements, not bytes.** The XSS DOM detector
@@ -405,12 +406,19 @@ reconstruction) grow the tree itself faster than the input. Two more costs are
 quadratic in what one tag carries: the tokenizer checks every new attribute of
 a tag against the tag's earlier ones, and every formatting start tag (`a`, `b`,
 `i`, `font`, `nobr` and the like) is compared with each formatting element
-already open, cloning and sorting both attribute lists ("Noah's Ark"). Bytes
-bound none of that, so before any parse one linear pre-scan declines the view
-when it would build more than 256 elements (every start tag, `<` followed by a
-letter, plus every `</p>` and `</br>`, which build an element too), give one
-tag more than 64 attributes, or buy formatting comparisons over `F x (F + 2A)`
-= 262 144, for `F` formatting start tags carrying `A` attributes between them.
+already open, cloning and sorting both attribute lists ("Noah's Ark"). End
+tags cost work too: one the tree builder cannot match walks the open elements,
+and a formatting one (`</b>`, `</a>` and the like) runs the adoption agency, up
+to eight steps that each clone a formatting element, attributes included.
+Bytes bound none of that, so before any parse one linear pre-scan declines the
+view when it would build more than 256 elements (every start tag, `<` followed
+by a letter, plus every `</p>` and `</br>`, which build an element too), close
+more than 256 end tags (`</` followed by a letter; well-formed markup has at
+most one per element), give one tag more than 64 attributes, buy formatting
+comparisons over `F x (F + 2A)` = 262 144, for `F` formatting start tags
+carrying `A` attributes between them, or buy adoption-agency clones over
+`E x (1 + a)` = 2 048, for `E` formatting end tags and `a` the most attributes
+on one formatting start tag (B10 fix round 2).
 The pre-scan follows the tokenizer's tag states, and every reading of them at
 once, so a quote or a tag in a comment cannot hide the attributes after it
 (B10 review F1). A tag that is opened and never closed adds one to the depth,
@@ -437,24 +445,38 @@ more than one parse: a view that opens `<body`, `<frameset>` or `<html>` is
 parsed a second time as a document, and the JS token detector runs after the
 DOM detector on the same view. The XSS DOM detector and the JS token detector
 on one 16 KiB view, release build, median of 15
-(`xss_detector_cost_by_shape`; the host was loaded, load average 15-19 on 12
+(`xss_detector_cost_by_shape`; the host was loaded, load average 5-30 on 12
 cores):
 
-| Shape | Before B10 round 1 | Now | Pre-scan |
+| Shape | Before its cap | Now | Pre-scan |
 |---|---|---|---|
 | one tag, 3 330 distinct attributes | 14.5 ms | 2.5 µs | declined (attributes) |
 | `<body>` with 3 330 distinct attributes (two parses) | 29-49 ms | 2.5 µs | declined (attributes) |
 | 255 `<div>`, then `</p>` to 16 KiB (4 034 elements) | 3.1 ms | 16 µs | declined (elements) |
 | `<table>`, 250 `<b x=i>`, then `x</p>` to 16 KiB | 4-12 ms | 22 µs | declined (elements) |
 | 255 `<b>` of 15 attributes each | 14.6 ms | 0.13 ms | declined (formatting work) |
+| 128 `<b x=i>`, 128 `<div>`, 2 048 `</b>` | 7.6 ms | 32 µs | declined (end tags) |
+| 255 `<span>`, then `</x>` to 16 KiB | 5.6 ms | 36 µs | declined (end tags) |
+| `<svg>`, 254 `<g>`, then `</x>` to 16 KiB | 3.8 ms | 27 µs | declined (end tags) |
+| 256-tag adoption agency, then `</b>` to 16 KiB | 2.1 ms | 30 µs | declined (end tags) |
+| `<table>`, 250 `<b x=i>`, then `x</b>` to 16 KiB | 2.5 ms | 38 µs | declined (end tags) |
+| 32 `<b>` of 63 attributes, 223 `<div>`, 256 `</b>` | 10.3 ms | 0.10 ms | declined (clone work) |
+| `<body>`, 32 `<b>` of 63 attributes, 222 `<div>`, 256 `</b>` (two parses) | 20.3 ms | 0.10 ms | declined (clone work) |
 | 256-tag adoption agency | 1.5 ms | 1.5 ms | parsed |
-| 256-tag adoption agency, then `</b>` to 16 KiB | 2.1 ms | 2.1 ms | parsed |
-| `<table>`, 250 `<b x=i>`, then `x</b>` to 16 KiB | 2.5 ms | 2.5 ms | parsed |
+| 128 `<b x=i>`, 128 `<div>`, 256 `</b>` (at the end-tag cap) | 1.6 ms | 1.5 ms | parsed |
+| 32 `<b>` of 63 attributes, 223 `<div>`, 32 `</b>` (at the clone cap) | 4.0 ms | 4.0 ms | parsed |
 | 64 `<b>` of 31 attributes each (at the formatting cap) | 3.0 ms | 3.0 ms | parsed |
-| `<body>`, then 64 `<b>` of 31 attributes each (two parses) | 6.0 ms | 6.0 ms | parsed |
+| `<body>`, then 64 `<b>` of 31 attributes each (two parses) | 6.0 ms | 5.9 ms | parsed |
+| `<body>`, 64 `<b>` of 31 attributes, 190 `<div>`, 64 `</b>`, 192 `</x>` (two parses) | 8.1 ms | 8.1 ms | parsed |
 
-So the costliest view one detector call admits is about **3 ms**, and about
-**6 ms** when the view also earns the document reparse. A request admits at
+"Before its cap" is the cost before the cap that now declines the shape: B10
+round 1 for the attribute, element and formatting-work rows, fix round 2 for
+the end-tag and clone-work rows (the first three end-tag figures are the
+reviewer's); for a parsed shape it is the figure at round 1, or when the shape
+was first measured. So the costliest view one detector call admits is about
+**4 ms**, and about **8 ms** when the view also earns the document reparse:
+each cap bounds one kind of work, and the worst admitted view spends close to
+the formatting cap and the clone cap at once. A request admits at
 most `max_html_parse_attempts_per_request` parses (6), of which the header phase
 may take `max_header_html_parse_attempts` (3), all inside the Lane 2 deadline
 (§2.1). A declined view is counted under `lane2_detector{limit="input_cap"}`
@@ -686,8 +708,8 @@ on one Pingora worker. `lane2_deadline_ms` is wall-clock time, measured only
 while Lane 2 runs and summed over the header phase and every body window. It is
 checked before each view and before each detector, so a detector that is already
 running is never cut short and the overshoot is at most one detector call:
-measured, about 3 ms for the costliest view the XSS pre-scan admits, and about
-6 ms when that view also earns the detector's document reparse (§1.3). When it
+measured, about 4 ms for the costliest view the XSS pre-scan admits, and about
+8 ms when that view also earns the detector's document reparse (§1.3). When it
 passes, the request's remaining Lane 2 work is skipped, the request is marked
 `degraded`, and signals already found stand. In every phase Lane 1 runs before
 Lane 2 and CRS (phase 13) after it, and the deadline skips neither, so they
@@ -704,7 +726,13 @@ the 5 ms) is where the header phase stops; the body windows keep the rest of
 `lane2_deadline_ms`, minus what the header phase spent. Without it, header
 fields of the costliest admitted markup could spend the whole deadline before
 the body was read and leave a body payload with no Lane 2 inspection, without
-the body itself doing anything unusual (B10 review F2). A header-phase expiry
+the body itself doing anything unusual (B10 review F2). The slice is checked
+between calls, like the deadline, so one header call can run past it, even
+past the whole deadline; the header phase is therefore charged at most its
+slice against the request (B10 fix round 2), and the body windows keep at
+least `lane2_deadline_ms` minus the slice, 3 ms by default. A request's Lane 2
+time is bounded by the deadline plus one call's overshoot per phase: the
+header phase, and the body window in which the deadline passes. A header-phase expiry
 degrades the request, counts under `limit="header_deadline_ms"` and has its own
 throttled `WARN`; the request-wide expiry is still counted once, under
 `deadline_ms`, if the body then runs out too. Setting the slice equal to
@@ -1447,7 +1475,7 @@ counters and need none: they bound peak memory, not coverage, and cannot be
 | `MAX_FORM_ARGS` | remainder folded anonymous | `crs_body_processor` | `form_args` |
 | `MAX_EXTRACT_INPUT_BYTES` | extraction skipped | `lane2_extract` | `input_bytes` |
 | `MAX_GRAPHQL_RAW_OPENS` | parse declined | `lane2_extract` | `graphql_raw_opens` |
-| `AST_MAX_INPUT_BYTES`, `MAX_AST_NESTING`, `SHELL_AST_MAX_INPUT_BYTES`, `SHELL_MAX_NESTING_DEPTH`, `XSS_MAX_INPUT_BYTES`, `XSS_MAX_ELEMENTS` | detector declines the view | `lane2_detector` | `input_cap` |
+| `AST_MAX_INPUT_BYTES`, `MAX_AST_NESTING`, `SHELL_AST_MAX_INPUT_BYTES`, `SHELL_MAX_NESTING_DEPTH`, `XSS_MAX_INPUT_BYTES`, `XSS_MAX_ELEMENTS`, `XSS_MAX_END_TAGS`, `XSS_MAX_ATTRIBUTES_PER_TAG`, `XSS_MAX_FORMATTING_WORK`, `XSS_MAX_FORMATTING_CLONE_WORK` | detector declines the view | `lane2_detector` | `input_cap` |
 
 Two notes on the two rows that share a counter with something else.
 

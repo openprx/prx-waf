@@ -8,9 +8,9 @@
   request could stall the proxy with a few of them in flight; one tag carrying
   thousands of attributes did the same in a single field. A linear pre-scan
   now declines, before it is parsed, any field that would build more than 256
-  elements, give one tag more than 64 attributes, or make the parser compare
-  formatting tags such as `<b>` and `<a>` and their attributes beyond a fixed
-  budget. Such a field is counted as
+  elements or close more than 256 end tags, give one tag more than 64
+  attributes, or make the parser compare or copy formatting tags such as `<b>`
+  and `<a>` and their attributes beyond a fixed budget. Such a field is counted as
   `prxwaf_budget_events_total{subsystem="lane2_detector",limit="input_cap"}`
   and the request is marked degraded. The walk over the parsed tree is linear,
   and the lane's work per request is capped by a new
