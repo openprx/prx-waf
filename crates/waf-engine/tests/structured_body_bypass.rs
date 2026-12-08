@@ -697,9 +697,12 @@ async fn f2_utf16_and_utf32_json_is_inspected_on_every_route() -> TestResult {
                     body.clone(),
                 ));
             }
-            // Routed: a byte-order mark, or a `charset` naming the width,
-            // decides; the zero bytes alone do not (R1-1).
-            let declared = if form.starts_with("UTF-16") {
+            // Routed: a byte-order mark, or a `charset` naming the form,
+            // decides; the zero bytes alone do not (R1-1). Orderless
+            // `utf-16` is little-endian (R5-1).
+            let declared = if form.starts_with("UTF-16BE") {
+                "application/json; charset=utf-16be"
+            } else if form.starts_with("UTF-16") {
                 "application/json; charset=utf-16"
             } else {
                 "application/json; charset=utf-32"
@@ -1608,7 +1611,8 @@ async fn r4_2_a_declared_wide_charset_must_match_the_zero_bytes() -> TestResult 
         }
     }
     // Benign wide bodies under a matching `charset` pass, with and without
-    // a byte-order mark.
+    // a byte-order mark. The one exception is orderless `utf-16` over a
+    // big-endian body without a mark: `utf-16` is little-endian (R5-1).
     let benign = "{\"name\":\"Zoë Müller\",\"city\":\"東京\",\"note\":\"Please leave it at the door.\"}";
     let mut forms = Vec::new();
     for (big_endian, order) in [(false, "le"), (true, "be")] {
@@ -1617,19 +1621,138 @@ async fn r4_2_a_declared_wide_charset_must_match_the_zero_bytes() -> TestResult 
                 ("16", utf16(benign, big_endian, bom)),
                 ("32", utf32(benign, big_endian, bom)),
             ] {
-                forms.push((format!("utf-{width}{order}"), body.clone(), bom));
-                forms.push((format!("utf-{width}"), body, bom));
+                let orderless = width == "16" && big_endian && !bom;
+                forms.push((format!("utf-{width}{order}"), body.clone(), bom, false));
+                forms.push((format!("utf-{width}"), body, bom, orderless));
             }
         }
     }
-    for (name, body, bom) in &forms {
+    for (name, body, bom, refused) in &forms {
         let content_type = format!("application/json; charset={name}");
         let verdict = drive_body(&engine, Some(&content_type), body).await;
-        if !verdict.allowed() {
+        let expected = if *refused {
+            verdict.failed_closed("charset")
+        } else {
+            verdict.allowed()
+        };
+        if !expected {
             wrong.push(format!("benign {content_type} bom={bom}: {verdict:?}"));
         }
     }
     assert!(wrong.is_empty(), "declared wide charsets: {wrong:#?}");
+    Ok(())
+}
+
+/// R5-1: an orderless `charset=utf-16` is little-endian, as ASP.NET Core
+/// decodes it (`Encoding.Unicode`). A body whose leading code units show the
+/// big-endian pattern but read, little-endian, as Unicode whitespace
+/// (`00 20` is U+2000, `00 30` is U+3000), followed by a UTF-16LE document,
+/// was read by its bytes as UTF-16BE noise while Json.NET skips the
+/// whitespace and reads the document. At `1e882eb` every row was `Allow`.
+#[tokio::test]
+async fn r5_1_an_orderless_utf16_charset_is_little_endian() -> TestResult {
+    let engine = shipped_engine()?;
+    let leads: [&[u8]; 4] = [b"\0 \x000", b"\x000\0 ", b"\0 \0 \x000", b"\x000\x000"];
+    let documents = [
+        format!("{{\"pad\":\"{}\",\"q\":\"{SQLI}\"}}", pad()),
+        format!("{{\"pad\":\"{}\",\"q\":\"{}\"}}", pad(), escaped_sqli()),
+        format!("{{\"q\":\"{SQLI}\"}}"),
+    ];
+    let mut wrong = Vec::new();
+    for content_type in [
+        "application/json; charset=utf-16",
+        "application/vnd.api+json; charset=utf-16",
+        "text/json; charset=utf-16",
+        "application/connect+json; charset=utf-16",
+        "application/json; charset=utf-16le",
+    ] {
+        for (n, document) in documents.iter().enumerate() {
+            for lead in leads {
+                let mut body = lead.to_vec();
+                body.extend_from_slice(&utf16(document, false, false));
+                let verdict = drive_body(&engine, Some(content_type), &body).await;
+                if !verdict.failed_closed("charset") {
+                    wrong.push(format!("{content_type} document {n} lead {lead:02X?}: {verdict:?}"));
+                }
+            }
+        }
+    }
+    // .NET's `Encoding.Unicode` sends little-endian without a mark; Java and
+    // Python mark their `UTF-16`.
+    let benign = "{\"name\":\"Zoë Müller\",\"city\":\"東京\",\"note\":\"Please leave it at the door.\"}";
+    for (label, body) in [
+        ("LE", utf16(benign, false, false)),
+        ("LE with a mark", utf16(benign, false, true)),
+        ("BE with a mark", utf16(benign, true, true)),
+    ] {
+        let verdict = drive_body(&engine, Some("application/json; charset=utf-16"), &body).await;
+        if !verdict.allowed() {
+            wrong.push(format!("benign {label}: {verdict:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "orderless utf-16: {wrong:#?}");
+    Ok(())
+}
+
+/// A message of exactly `len` bytes: `{"c":"aaa…"}`.
+fn message_of(len: usize) -> String {
+    format!("{{\"c\":\"{}\"}}", "a".repeat(len.saturating_sub(8)))
+}
+
+/// R5-2: under the streaming RPC types without a `charset`, a body that is
+/// a NUL and then a JSON string is read by Json.NET as that string (it skips
+/// the NUL), and ASP.NET Core with Newtonsoft.Json binds it to a string
+/// parameter. An envelope stream's readings therefore also open on `"` and
+/// `'`. At `1e882eb` every attack row was `Allow`. Real streams whose first
+/// message length opens such a string still pass at paranoia 1; the
+/// paranoia 2 outcome is printed for the record.
+#[tokio::test]
+#[allow(clippy::print_stdout)] // The paranoia 2 outcomes are reported, not asserted.
+async fn r5_2_a_root_string_behind_a_nul_is_read_under_the_stream_types() -> TestResult {
+    let engine = shipped_engine()?;
+    let p = pad();
+    let strings = [
+        format!("\"{p}{SQLI}\""),
+        format!("\"{p}{}\"", escaped_sqli()),
+        format!("'{p}{}'", SQLI.replace('\'', "\\'")),
+    ];
+    let leads: [&[u8]; 4] = [b"\0", b"\0\0\0\0", b"\0\0\0", b"\0 "];
+    let mut wrong = Vec::new();
+    for media in ENVELOPE_TYPES {
+        for (n, string) in strings.iter().enumerate() {
+            for lead in leads {
+                let mut body = lead.to_vec();
+                body.extend_from_slice(string.as_bytes());
+                let verdict = drive_body(&engine, Some(media), &body).await;
+                if !seen_by_crs(&verdict) {
+                    wrong.push(format!("{media} string {n} lead {lead:02X?}: {verdict:?}"));
+                }
+            }
+        }
+    }
+    for first in [34, 39, 8_704, 9_984, 10_018] {
+        let mut messages = vec![message_of(first)];
+        messages.extend(
+            (0..1500).map(|i| {
+                format!("{{\"id\":{i},\"sku\":\"SKU-{i:05}\",\"comment\":\"Delivered on time, thank you.\"}}")
+            }),
+        );
+        let body = enveloped(&messages);
+        for paranoia in [1, 2] {
+            let verdict = drive_body_on(
+                &engine,
+                &host_at_paranoia(paranoia),
+                Some("application/connect+json"),
+                &body,
+            )
+            .await;
+            if paranoia == 1 && !verdict.allowed() {
+                wrong.push(format!("benign stream, first message {first} bytes, PL1: {verdict:?}"));
+            }
+            println!("R5-2 benign stream, first message {first} bytes, PL{paranoia}: {verdict:?}");
+        }
+    }
+    assert!(wrong.is_empty(), "root strings behind a NUL: {wrong:#?}");
     Ok(())
 }
 

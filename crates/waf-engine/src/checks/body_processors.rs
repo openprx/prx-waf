@@ -35,7 +35,7 @@
 //!   except an envelope stream of the streaming RPC types
 //!   `application/connect+json`, `application/grpc+json` and
 //!   `application/grpc-web+json` (no `charset`, a flag byte `00` or `01`
-//!   first), which is sniffed;
+//!   first), which is sniffed, a root string opening it too;
 //! * **sniffed**: every other type no processor claims — `text/plain`, a
 //!   missing type, `application/octet-stream`, and an urlencoded body (which
 //!   then gets both processors) — when its first significant byte is `{` or
@@ -369,6 +369,10 @@ enum ContentClass {
     /// No processor claims the type: JSON if the first significant byte opens
     /// a document, and, when `xml` is set, XML if it is `<`.
     Sniff { xml: bool },
+    /// An envelope stream of a streaming RPC type (see
+    /// [`is_envelope_stream`]): sniffed as JSON, where a root string opens
+    /// the document too, as Json.NET reads `\0"…"`.
+    EnvelopeStream,
     /// Claimed by a processor that is not structured (multipart), or not
     /// classified yet.
     #[default]
@@ -397,7 +401,7 @@ fn classify(content_type: Option<&str>, charset: &Charset, first: &[u8]) -> Cont
         return ContentClass::Sniff { xml: true };
     }
     if is_json_envelope(&media) && is_envelope_stream(charset, first) {
-        return ContentClass::Sniff { xml: false };
+        return ContentClass::EnvelopeStream;
     }
     // The `^application/json` prefix is upstream rule 200001's, kept so that
     // `application/json-seq` and friends keep their routing. Checked before
@@ -611,16 +615,19 @@ impl Encoding {
 }
 
 /// Whether a body shows, in its first four bytes, the zero-byte pattern of
-/// the UTF-16 or UTF-32 form its `charset` names: that form's byte order, or
-/// either order for `utf-16` and `utf-32`.
+/// the UTF-16 or UTF-32 form its `charset` names (its byte order;
+/// little-endian for `utf-16`, as ASP.NET Core decodes it; either order for
+/// `utf-32`, which ASP.NET Core does not accept and Jackson and Python
+/// decode by the bytes; read in the other order, a UTF-32 pattern's first
+/// code unit is above U+10FFFF, so no other document comes out).
 fn shows_declared_form(charset: &Charset, first: &[u8]) -> bool {
     let Charset::One(name) = charset else {
         return false;
     };
     let forms: &[Encoding] = match name.as_str() {
-        "utf-16le" => &[Encoding::Utf16Le],
+        // ASP.NET Core decodes `utf-16` as `Encoding.Unicode`: little-endian.
+        "utf-16le" | "utf-16" => &[Encoding::Utf16Le],
         "utf-16be" => &[Encoding::Utf16Be],
-        "utf-16" => &[Encoding::Utf16Le, Encoding::Utf16Be],
         "utf-32le" => &[Encoding::Utf32Le],
         "utf-32be" => &[Encoding::Utf32Be],
         "utf-32" => &[Encoding::Utf32Le, Encoding::Utf32Be],
@@ -690,9 +697,10 @@ impl Plan {
     /// UTF-16 / UTF-32 for bytes that are not. A byte-order mark decides the
     /// encoding on its own; the zero-byte pattern only together with a
     /// UTF-16 / UTF-32 `charset`, and only when it is the pattern of the
-    /// form that `charset` names (its byte order, or either for `utf-16` and
-    /// `utf-32`): an origin decodes the body in the declared order, so a
-    /// pattern of the other order is another document. Without such a
+    /// form that `charset` names (its byte order; little-endian for
+    /// `utf-16`, as ASP.NET Core decodes it; either order for `utf-32`): an
+    /// origin decodes the body in the declared order, so a pattern of the
+    /// other order is another document. Without such a
     /// `charset`, the same bytes read as UTF-8 are a different document
     /// (Json.NET skips a NUL between tokens), so the body is refused.
     fn json(charset: &Charset, first: &[u8]) -> Self {
@@ -1069,6 +1077,7 @@ impl StructuredBodyScanner {
                 Plan::by_bytes(first),
                 if xml { Opening::JsonOrXml } else { Opening::Json },
             ),
+            ContentClass::EnvelopeStream => (Plan::by_bytes(first), Opening::JsonOrString),
             ContentClass::Other => return,
         };
         if let Some(reason) = plan.lost {
@@ -1081,7 +1090,13 @@ impl StructuredBodyScanner {
             self.transcoder = Some(Transcoder::new(plan.encoding, plan.bom));
         }
         if plan.mirror {
-            self.mirror = Some(Box::new(JsonScanner::new(Opening::Json)));
+            // The sniffing rule, with an envelope stream's root strings.
+            let mirror = if opening == Opening::JsonOrString {
+                Opening::JsonOrString
+            } else {
+                Opening::Json
+            };
+            self.mirror = Some(Box::new(JsonScanner::new(mirror)));
         }
         self.lexer = Lexer::Json(Box::new(JsonScanner::new(opening)));
     }
@@ -1149,7 +1164,7 @@ impl StructuredBodyScanner {
                 stripped.extend_from_slice(run);
             }
             if !stripped.is_empty() {
-                // `Opening::Json` never hands the body to the XML scanner.
+                // Its opening never hands the body to the XML scanner.
                 mirror.feed(&stripped, self.mirrored, &mut emitter, &mut scratch);
                 self.mirrored = self.mirrored.saturating_add(len_u64(&stripped));
             }
@@ -1172,7 +1187,7 @@ impl StructuredBodyScanner {
             Lexer::Inactive | Lexer::Json(_) => match self.class {
                 ContentClass::Json => BodyRoute::Json { sniffed: false },
                 ContentClass::Xml => BodyRoute::Xml,
-                ContentClass::Sniff { .. } | ContentClass::Other => BodyRoute::None,
+                ContentClass::Sniff { .. } | ContentClass::EnvelopeStream | ContentClass::Other => BodyRoute::None,
             },
         }
     }
@@ -1615,6 +1630,9 @@ enum Opening {
     Json,
     /// As [`Self::Json`], and `<` hands the body to the XML scanner.
     JsonOrXml,
+    /// As [`Self::Json`], and `"` or `'` opens a root string: an envelope
+    /// stream, which Json.NET reads as a string after skipping its NULs.
+    JsonOrString,
     /// Routed to XML by its type: `{` or `[` opens sniffed JSON, and any
     /// other byte hands the body to the XML scanner.
     XmlUnlessJson,
@@ -2055,7 +2073,7 @@ impl JsonScanner {
         if is_json_ws(b) {
             return self.whitespace(rest, f);
         }
-        if matches!(self.opening, Opening::Json | Opening::JsonOrXml) {
+        if matches!(self.opening, Opening::Json | Opening::JsonOrXml | Opening::JsonOrString) {
             // What Json.NET also skips before a value: NUL bytes, and any
             // Unicode whitespace or U+FEFF (see `wide`).
             if b == 0 {
@@ -2095,7 +2113,13 @@ impl JsonScanner {
                 self.mode = JsonMode::Xml;
                 0
             }
-            Opening::Json | Opening::JsonOrXml => self.before_sniffed_value(rest, b, after_xssi),
+            Opening::JsonOrString if matches!(b, b'"' | b'\'') => {
+                self.mode = JsonMode::Value;
+                self.structural(rest, pos, out, f)
+            }
+            Opening::Json | Opening::JsonOrXml | Opening::JsonOrString => {
+                self.before_sniffed_value(rest, b, after_xssi)
+            }
         }
     }
 
@@ -4434,6 +4458,8 @@ mod tests {
                 ("; charset=utf-8", broken, routed, syntax),
                 ("; charset=ibm037", json, routed, charset),
                 ("; charset=ibm037", frame, routed, charset),
+                // A `charset` given twice is not absent (R5-3).
+                ("; charset=utf-8; charset=utf-16", frame, routed, charset),
             ] {
                 let content_type = format!("{media}{params}");
                 let mut run = whole(Some(&content_type), body);
@@ -4442,6 +4468,54 @@ mod tests {
                 assert_eq!(run.reason(), reason, "{context}");
             }
         }
+    }
+
+    /// R5-2: an envelope stream's readings also open on a root string, as
+    /// Json.NET reads `\0"…"` after skipping the NUL; no other sniffed body
+    /// does. Neither ever fails closed.
+    #[test]
+    fn an_envelope_streams_readings_open_on_a_root_string() {
+        let connect = Some("application/connect+json");
+        let value = |run: &Run, text: &str| run.args.iter().filter(|(_, value)| value == text).count();
+        for quote in ['"', '\''] {
+            let string = format!("{quote}hello world{quote}");
+            // UTF-16BE: both the transcoded and the NUL-stripped reading
+            // hold the string.
+            let wide: Vec<u8> = string.encode_utf16().flat_map(u16::to_be_bytes).collect();
+            let mut run = whole(connect, &wide);
+            assert_eq!(value(&run, "hello world"), 2, "{quote} {:?}", run.args);
+            assert_eq!(run.lost(), None);
+            // A NUL lead: the NUL-stripped reading holds it, at every cut.
+            for lead in [b"\0".as_slice(), b"\0\0\0\0", b"\0 ", b"\0\xC2\xA0"] {
+                let mut body = lead.to_vec();
+                body.extend_from_slice(string.as_bytes());
+                let reference = whole(connect, &body);
+                assert_eq!(
+                    value(&reference, "hello world"),
+                    1,
+                    "{quote} {lead:?} {:?}",
+                    reference.args
+                );
+                for step in 1..=9 {
+                    for overlap in [0, 3] {
+                        let run = scan(connect, &body, step, overlap);
+                        let context = format!("{quote} {lead:?} step {step} overlap {overlap}");
+                        assert_same_modulo_fragments(&reference.args, &run.args, &context);
+                    }
+                }
+                // Every other sniffed type keeps the object-or-array rule.
+                for content_type in [PLAIN, None, Some("application/octet-stream")] {
+                    let run = whole(content_type, &body);
+                    assert_eq!(value(&run, "hello world"), 0, "{content_type:?} {lead:?}");
+                    assert_eq!(run.scanner.route(), BodyRoute::None, "{content_type:?} {lead:?}");
+                }
+            }
+        }
+        // What follows the string is trailing data, which never fails closed.
+        let mut run = whole(connect, b"\0\"a\" x } ] \"b");
+        assert_eq!(run.lost(), None);
+        assert_eq!(run.scanner.take_signals().uninspectable, None);
+        assert!(run.args.contains(&(String::new(), "a".to_owned())), "{:?}", run.args);
     }
 
     /// R4-2: a declared UTF-16 or UTF-32 `charset` without a byte-order mark
@@ -4469,8 +4543,15 @@ mod tests {
             ("utf-16be", ideographic16, refused),
             ("utf-16be", be32, refused),
             ("utf-16be", b"\0{\0".as_slice(), refused),
+            // Orderless `utf-16` is little-endian, as ASP.NET Core decodes it
+            // (R5-1): a big-endian pattern whose little-endian reading is
+            // Unicode whitespace (`00 20` is U+2000) is another document.
             ("utf-16", le16, None),
-            ("utf-16", be16, None),
+            ("utf-16", be16, refused),
+            ("utf-16", b"\0 \x000".as_slice(), refused),
+            ("utf-16", b"\x000\0 ".as_slice(), refused),
+            ("utf-16", b"\0{".as_slice(), refused),
+            ("utf-16", b"\xFE\xFF\0{".as_slice(), None),
             ("utf-16", ideographic16, refused),
             ("utf-16", le32, refused),
             ("utf-32le", le32, None),
