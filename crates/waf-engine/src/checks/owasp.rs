@@ -37,7 +37,7 @@ use tracing::{debug, error, info, warn};
 use waf_common::{DetectionResult, OwaspConfig, Phase, RequestCtx, ResponseCtx, is_form_urlencoded, split_form_args};
 
 use super::body_processors;
-use super::multipart::{self, Multipart};
+use super::multipart::{self, Boundary, Multipart, StrictError};
 use super::{Check, ResponseCheck};
 use crate::audit_log::{AuditLogSink, RuleHit, ScorePhase, ScoreVerdict};
 
@@ -1122,13 +1122,13 @@ impl Field {
             out.extend(view.args_post().iter().map(|arg| Cow::Borrowed(arg.name.as_str())));
         }
         if s.has(Surfaces::FILES) {
-            out.extend(view.multipart_files());
+            out.extend(view.multipart_files().iter().map(|v| Cow::Borrowed(v.as_ref())));
         }
         if s.has(Surfaces::FILES_NAMES) {
-            out.extend(view.multipart_files_names());
+            out.extend(view.multipart_files_names().iter().map(|v| Cow::Borrowed(v.as_ref())));
         }
         if s.has(Surfaces::MULTIPART_PART_HEADERS) {
-            out.extend(view.multipart_part_headers());
+            out.extend(view.multipart_part_headers().iter().map(|v| Cow::Borrowed(v.as_ref())));
         }
         if s.has(Surfaces::COOKIES) {
             out.extend(cookie_values(ctx).map(Cow::Borrowed));
@@ -1169,7 +1169,14 @@ impl Field {
             }
             Self::Headers => ctx.headers.iter().any(|(name, value)| f(name) || f(value)),
             Self::Cookies => cookie_values(ctx).any(&mut f),
-            _ => self.scalar(view).as_deref().is_some_and(f),
+            _ => match self.scalar(view) {
+                Some(Cow::Borrowed(value)) => f(value),
+                // Computed for this call and freed after it (`Content-Length`
+                // and the counts are rendered on demand): its address is not
+                // the value's for the rest of the request.
+                Some(Cow::Owned(value)) => view.unmemoised(|| f(&value)),
+                None => false,
+            },
         }
     }
 
@@ -1188,9 +1195,9 @@ impl Field {
             || (s.has(Surfaces::ARGS_GET_NAMES) && view.args_get().iter().any(|a| f(&a.name)))
             || (s.has(Surfaces::ARGS_POST) && view.args_post().iter().any(|a| f(&a.value)))
             || (s.has(Surfaces::ARGS_POST_NAMES) && view.args_post().iter().any(|a| f(&a.name)))
-            || (s.has(Surfaces::FILES) && view.multipart_files().any(|v| f(&v)))
-            || (s.has(Surfaces::FILES_NAMES) && view.multipart_files_names().any(|v| f(&v)))
-            || (s.has(Surfaces::MULTIPART_PART_HEADERS) && view.multipart_part_headers().any(|v| f(&v)))
+            || (s.has(Surfaces::FILES) && view.multipart_files().iter().any(|v| f(v)))
+            || (s.has(Surfaces::FILES_NAMES) && view.multipart_files_names().iter().any(|v| f(v)))
+            || (s.has(Surfaces::MULTIPART_PART_HEADERS) && view.multipart_part_headers().iter().any(|v| f(v)))
             || (s.has(Surfaces::COOKIES) && cookie_values(ctx).any(&mut *f))
             || (s.has(Surfaces::COOKIE_NAMES) && cookie_names(ctx).any(&mut *f))
             || (s.has(Surfaces::HEADER_VALUES) && ctx.headers.values().any(|v| f(v)))
@@ -1345,22 +1352,44 @@ struct RequestView<'a> {
     /// The parsed `multipart/form-data` envelope, backing `FILES` /
     /// `FILES_NAMES` / `MULTIPART_PART_HEADERS`.
     ///
-    /// `None` when the request is not multipart at all.  Parsed eagerly rather
-    /// than on demand because [`Self::body`] is derived from it: a multipart
-    /// envelope's `REQUEST_BODY` is its parts' payloads, so the parse happens
-    /// once per request either way.
+    /// `None` when the request is not multipart at all, and when its
+    /// `Content-Type` does not pin the boundary down (see
+    /// [`Self::multipart_error`]).  Parsed eagerly rather than on demand because
+    /// [`Self::body`] is derived from it: a multipart envelope's `REQUEST_BODY`
+    /// is its parts' payloads, so the parse happens once per request either way.
     multipart: Option<Multipart<'a>>,
+    /// Why this request's multipart body fails strict validation, if it does;
+    /// see [`multipart_envelope`]. The request phase refuses it before any rule
+    /// runs.
+    multipart_error: Option<StrictError>,
+    /// `FILES`, `FILES_NAMES` and `MULTIPART_PART_HEADERS`, decoded once per
+    /// view.
+    ///
+    /// Materialised rather than re-derived for every rule because of
+    /// [`Self::memo`]: a lossy decode of a name that is not UTF-8 allocates,
+    /// and a value dropped after one rule could hand its address to the next
+    /// value decoded, which would then inherit the first one's memo entry.
+    /// Owned by the view, each value keeps one address for the view's life.
+    files: OnceCell<Vec<Cow<'a, str>>>,
+    files_names: OnceCell<Vec<Cow<'a, str>>>,
+    part_headers: OnceCell<Vec<Cow<'a, str>>>,
     /// `(chain id, value address, value length)` → what that chain made of that
     /// value, for the current request.
     ///
     /// Two hundred-odd rules read the same handful of surfaces through 39
     /// distinct chains, so without this the same `t:lowercase` of the same 2 KB
-    /// query runs 35 times.  Keying on the address is sound because the only
-    /// values memoised are the ones that live for the whole request — the
-    /// surfaces owned by this view and the header/cookie text owned by the
-    /// context.  Chain links transform short-lived temporaries and take the
-    /// uncached path.
+    /// query runs 35 times.  Keying on the address is sound only for values
+    /// that live for the whole request — the surfaces owned by this view
+    /// (including the materialised multipart collections) and the
+    /// header/cookie text owned by the context — because two such values alive
+    /// at once cannot share an address. A temporary can: once it is freed the
+    /// allocator may hand its address to the next one of the same size. Owned
+    /// scalar values are therefore tested under [`Self::unmemoised`], and chain
+    /// links transform short-lived temporaries and take the uncached path.
     memo: RefCell<TransformMemo>,
+    /// Set while a value that is borrowed from neither the request nor this
+    /// view is being tested; [`Self::transformed`] then bypasses the memo.
+    memo_bypass: Cell<bool>,
     /// The structured-body scanner's output for this body window, when the
     /// engine's body phase supplied one. `None` everywhere else (header
     /// phase, response phase, direct callers), which parse the preview once.
@@ -1377,9 +1406,7 @@ struct WindowMembers {
 impl<'a> RequestView<'a> {
     fn new(ctx: &'a RequestCtx) -> Self {
         let content_type = ctx.headers.get("content-type").map(String::as_str);
-        let multipart = content_type
-            .and_then(multipart_boundary)
-            .map(|boundary| multipart::parse(&ctx.body_preview, boundary));
+        let (multipart, multipart_error) = multipart_envelope(ctx, content_type);
         // A multipart envelope is not `ARGS`, and a file part inside one is not
         // `ARGS` even by approximation; see `Multipart::payload_surface`.
         //
@@ -1421,7 +1448,12 @@ impl<'a> RequestView<'a> {
             args_get: OnceCell::new(),
             args_post: OnceCell::new(),
             multipart,
+            multipart_error,
+            files: OnceCell::new(),
+            files_names: OnceCell::new(),
+            part_headers: OnceCell::new(),
             memo: RefCell::new(TransformMemo::new()),
+            memo_bypass: Cell::new(false),
             structured: None,
         }
     }
@@ -1453,18 +1485,21 @@ impl<'a> RequestView<'a> {
     }
 
     /// `FILES`: the file name of every `multipart/form-data` file part.
-    fn multipart_files(&self) -> impl Iterator<Item = Cow<'a, str>> {
-        self.multipart.iter().flat_map(Multipart::files)
+    fn multipart_files(&self) -> &[Cow<'a, str>] {
+        self.files
+            .get_or_init(|| self.multipart.iter().flat_map(Multipart::files).collect())
     }
 
     /// `FILES_NAMES`: the form field name of every file part.
-    fn multipart_files_names(&self) -> impl Iterator<Item = Cow<'a, str>> {
-        self.multipart.iter().flat_map(Multipart::files_names)
+    fn multipart_files_names(&self) -> &[Cow<'a, str>] {
+        self.files_names
+            .get_or_init(|| self.multipart.iter().flat_map(Multipart::files_names).collect())
     }
 
     /// `MULTIPART_PART_HEADERS`: every part's header lines, one value per line.
-    fn multipart_part_headers(&self) -> impl Iterator<Item = Cow<'a, str>> {
-        self.multipart.iter().flat_map(Multipart::part_headers)
+    fn multipart_part_headers(&self) -> &[Cow<'a, str>] {
+        self.part_headers
+            .get_or_init(|| self.multipart.iter().flat_map(Multipart::part_headers).collect())
     }
 
     /// The same view, plus the response surfaces of `response`.
@@ -1563,11 +1598,15 @@ impl<'a> RequestView<'a> {
     /// identity chain and for the many chains that are no-ops on ordinary
     /// traffic — the caller then matches against `value` itself and nothing is
     /// allocated at all.
+    ///
+    /// The memo is keyed on the value's address, so it is consulted only for
+    /// values that keep that address for the whole request; a temporary is
+    /// tested under [`Self::unmemoised`] and always transformed afresh.
     fn transformed(&self, chain: &TransformChain, value: &str) -> Option<Rc<str>> {
         if chain.is_identity() {
             return None;
         }
-        if chain.id == TransformChain::UNINTERNED {
+        if chain.id == TransformChain::UNINTERNED || self.memo_bypass.get() {
             return chain.apply(value).map(Rc::from);
         }
         let key = (chain.id, value.as_ptr() as usize, value.len());
@@ -1578,22 +1617,79 @@ impl<'a> RequestView<'a> {
         self.memo.borrow_mut().insert(key, produced.clone());
         produced
     }
+
+    /// Run `test` on a value that is borrowed from neither the request nor this
+    /// view, with the memo out of reach.
+    ///
+    /// Such a value is freed when the caller is done with it, and its address
+    /// can come back for the next temporary of the same size: keyed on that
+    /// address, the next value would read this one's memo entry.
+    fn unmemoised<R>(&self, test: impl FnOnce() -> R) -> R {
+        let outer = self.memo_bypass.replace(true);
+        let result = test();
+        self.memo_bypass.set(outer);
+        result
+    }
 }
 
-/// The `boundary=` parameter of a `multipart/*` content type.
-fn multipart_boundary(content_type: &str) -> Option<&str> {
-    let lower = content_type.to_ascii_lowercase();
-    if !lower.trim_start().starts_with("multipart/") {
-        return None;
+/// Rule id of the strict multipart refusal. It echoes `ModSecurity` rule
+/// 200003 (`MULTIPART_STRICT_ERROR`), whose role it takes, next to the
+/// structured-body refusal `BODY-200002`.
+const MULTIPART_STRICT_RULE_ID: &str = "BODY-200003";
+
+/// The request's `multipart/*` envelope, parsed with the boundary its
+/// `Content-Type` declares, and the strict-validation error it fails, if any.
+///
+/// Only a buffer that carries body bytes can fail: `ModSecurity`'s multipart
+/// processor never runs without a body, and the header phase, which has none,
+/// must not refuse what the body phase has not seen.
+///
+/// [`StrictError::NoParts`] needs one more fact, that this buffer starts the
+/// body. A gateway inspection window after the first legitimately holds no
+/// delimiter line — the middle of a large upload — so an envelope that yielded
+/// nothing there is an unparsed slice, not an error. The view is not told a
+/// window's offset, so the check is limited to a buffer that holds the whole
+/// declared body, which every single-window request does. A header-level error
+/// fails every window alike.
+fn multipart_envelope<'a>(
+    ctx: &'a RequestCtx,
+    content_type: Option<&'a str>,
+) -> (Option<Multipart<'a>>, Option<StrictError>) {
+    let has_body = !ctx.body_preview.is_empty();
+    match content_type.map_or(Boundary::NotMultipart, multipart::boundary) {
+        Boundary::NotMultipart => (None, None),
+        Boundary::Strict(error) => (None, has_body.then_some(error)),
+        Boundary::Declared(boundary) => {
+            let envelope = multipart::parse(&ctx.body_preview, boundary);
+            let no_parts = has_body && envelope.yielded_nothing() && holds_whole_body(ctx);
+            (Some(envelope), no_parts.then_some(StrictError::NoParts))
+        }
     }
-    let at = lower.find("boundary=")?;
-    let rest = content_type.get(at.saturating_add("boundary=".len())..)?;
-    let value = rest.split(';').next().unwrap_or(rest).trim();
-    let value = value
-        .strip_prefix('"')
-        .and_then(|inner| inner.strip_suffix('"'))
-        .unwrap_or(value);
-    (!value.is_empty()).then_some(value)
+}
+
+/// `true` when `ctx.body_preview` is the whole request body: it reaches a
+/// declared `Content-Length`. An unknown length (`0`, chunked) is not whole.
+fn holds_whole_body(ctx: &RequestCtx) -> bool {
+    ctx.content_length > 0 && u64::try_from(ctx.body_preview.len()).is_ok_and(|len| len >= ctx.content_length)
+}
+
+/// The security-event record of a strict multipart refusal.
+fn multipart_strict_detection(ctx: &RequestCtx, error: StrictError) -> DetectionResult {
+    debug!(
+        req_id = %ctx.req_id,
+        reason = error.label(),
+        "multipart request body failed strict validation"
+    );
+    DetectionResult {
+        rule_id: Some(MULTIPART_STRICT_RULE_ID.to_owned()),
+        rule_name: "Multipart request body failed strict validation".to_owned(),
+        phase: Phase::Owasp,
+        detail: format!(
+            "multipart request body failed strict validation ({}): the parts inspected \
+             would not be the parts the origin parses",
+            error.label()
+        ),
+    }
 }
 
 /// Whether `+` decodes to a space on the surface being decoded.
@@ -4547,6 +4643,14 @@ impl OWASPCheck {
         // that reads the query reads the same decoded query.
         let view = RequestView::with_window(ctx, body);
 
+        // A multipart body that fails strict validation is refused before any
+        // rule reads it, as `ModSecurity`'s rule 200003 is evaluated at the
+        // start of the body phase: which envelope the rules would read is the
+        // very thing in doubt.
+        if let Some(error) = view.multipart_error {
+            return Some(multipart_strict_detection(ctx, error));
+        }
+
         // One wait-free load. `None` — no operator override anywhere, the
         // shipped state — leaves the loops below byte-for-byte what they were.
         let overrides = self.overrides.load();
@@ -7459,8 +7563,18 @@ rules:
     fn a_negated_head_reads_nothing_when_the_header_is_absent() {
         let checker = crs_checker();
         let hit = |headers: &[(&str, &str)]| {
+            // A body each media type can carry. The multipart one is a real
+            // envelope: `a=1` under a multipart type holds no part, which is a
+            // strict multipart error refused before CRS-920470 is reached.
+            let multipart = headers.iter().any(|(_, value)| value.starts_with("multipart/"));
+            let body = if multipart {
+                "------WebKitFormBoundaryB1oJ2Kd9x\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n\
+                 ------WebKitFormBoundaryB1oJ2Kd9x--\r\n"
+            } else {
+                "a=1"
+            };
             checker
-                .check(&probe("POST", "/upload", "", headers, "a=1", 1))
+                .check(&probe("POST", "/upload", "", headers, body, 1))
                 .map(|d| d.detail)
         };
 
@@ -8833,9 +8947,220 @@ rules:
             "an envelope that yielded no parts yields no parameters either"
         );
         assert!(
-            checker.check(&ctx).is_some(),
-            "a body must not become invisible by declaring a boundary"
+            fires(&checker, "CRS-944100", &ctx),
+            "the fallback body is read by the `REQUEST_BODY` rules"
         );
+        // Holding the whole declared body, it is refused outright: a non-empty
+        // body that yields no part is a strict multipart error.
+        let verdict = checker.check(&ctx);
+        assert_eq!(
+            verdict.as_ref().and_then(|d| d.rule_id.as_deref()),
+            Some(MULTIPART_STRICT_RULE_ID),
+            "{verdict:?}"
+        );
+        // One window of a larger body is an unparsed slice, not an error, and
+        // the fallback alone has to catch the payload.
+        let mut window = multipart_ctx("nothing-matches-this", payload, 1);
+        window.content_length = 1 << 20;
+        let verdict = checker.check(&window);
+        assert_eq!(
+            verdict.as_ref().and_then(|d| d.rule_id.as_deref()),
+            Some("CRS-944100"),
+            "a body must not become invisible by declaring a boundary: {verdict:?}"
+        );
+    }
+
+    /// Strict multipart errors are decided per buffer: only one that carries
+    /// body bytes can fail, and "no part" only for a buffer known to hold the
+    /// whole body, because a later gateway window of a large upload holds no
+    /// delimiter at all.
+    #[test]
+    fn strict_multipart_errors_need_a_body_and_no_parts_needs_all_of_it() {
+        let strict = |content_type: &str, body: &str, content_length: u64| {
+            let mut ctx = make_ctx_with_body(body, 1);
+            ctx.content_length = content_length;
+            ctx.headers.insert("content-type".to_owned(), content_type.to_owned());
+            RequestView::new(&ctx).multipart_error
+        };
+        let honest = "--b\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nx\r\n--b--\r\n";
+        let whole = u64::try_from(honest.len()).unwrap_or(u64::MAX);
+
+        // The header phase has no body and refuses nothing.
+        assert_eq!(strict("multipart/form-data", "", 100), None);
+        assert_eq!(strict("multipart/form-data; boundary=a; boundary=b", "", 100), None);
+        // A header-level error fails any buffer with bytes in it.
+        assert_eq!(
+            strict("multipart/form-data", honest, whole),
+            Some(StrictError::MissingBoundary)
+        );
+        assert_eq!(
+            strict("multipart/form-data; boundary=a; boundary=b", honest, 1 << 20),
+            Some(StrictError::DuplicateBoundary)
+        );
+        assert_eq!(
+            strict("multipart/form-data; charset=\"boundary=zz\"; boundary=b", honest, 0),
+            Some(StrictError::AmbiguousBoundary)
+        );
+        // No part: only for the whole declared body.
+        assert_eq!(
+            strict("multipart/form-data; boundary=b", "hello world", 11),
+            Some(StrictError::NoParts)
+        );
+        assert_eq!(strict("multipart/form-data; boundary=b", "hello world", 1 << 20), None);
+        assert_eq!(strict("multipart/form-data; boundary=b", "hello world", 0), None);
+        // Neither a well-formed envelope nor an empty form is an error.
+        assert_eq!(strict("multipart/form-data; boundary=b", honest, whole), None);
+        assert_eq!(strict("multipart/form-data; boundary=b", "--b--\r\n", 7), None);
+        assert_eq!(strict("application/json", "hello world", 11), None);
+    }
+
+    /// A strict error is refused before any rule reads the body, with its own
+    /// rule id and the reason in the detail; a host without CRS is untouched.
+    #[test]
+    fn a_strict_multipart_error_blocks_before_the_rules() {
+        let checker = OWASPCheck::from_directory(&crs_dir());
+        let body = "--b\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nhello\r\n--b--\r\n";
+        let mut ctx = make_ctx_with_body(body, 1);
+        ctx.headers.insert(
+            "content-type".to_owned(),
+            "multipart/form-data; boundary=zz; boundary=b".to_owned(),
+        );
+        let verdict = checker.check(&ctx);
+        let result = verdict.as_ref();
+        assert_eq!(
+            result.and_then(|d| d.rule_id.as_deref()),
+            Some(MULTIPART_STRICT_RULE_ID)
+        );
+        assert!(
+            result.is_some_and(|d| d.phase == Phase::Owasp && d.detail.contains("(duplicate_boundary)")),
+            "{verdict:?}"
+        );
+
+        let mut off = ctx.clone();
+        off.host_config = Arc::new(HostConfig {
+            defense_config: DefenseConfig {
+                owasp_set: false,
+                ..DefenseConfig::default()
+            },
+            ..HostConfig::default()
+        });
+        assert!(checker.check(&off).is_none(), "CRS off means no CRS verdict");
+    }
+
+    /// A chain the memo can see: interned, and one that changes its input.
+    fn interned_lowercase() -> TransformChain {
+        let mut loader = Loader::new(None);
+        loader
+            .transform_chain("test", &["lowercase".to_owned()])
+            .unwrap_or_else(|e| panic!("BUG: lowercase is a known transform: {e:?}"))
+    }
+
+    /// Two same-length values that are not borrowed from the request or the
+    /// view never share a memo entry — proven without relying on what the
+    /// allocator does, by reusing *one* buffer, so the address and the length
+    /// are the same by construction and only the text differs.
+    #[test]
+    fn owned_values_never_share_a_memo_entry() {
+        let ctx = make_ctx_with_body("", 1);
+        let view = RequestView::new(&ctx);
+        let chain = interned_lowercase();
+        assert_ne!(chain.id, TransformChain::UNINTERNED, "the memo must be in play");
+
+        let mut value = String::from("s.php");
+        let address = value.as_ptr();
+        let first = view.unmemoised(|| view.transformed(&chain, &value));
+        assert_eq!(first, None, "already lower-case");
+        value.make_ascii_uppercase();
+        assert_eq!((value.as_ptr(), value.len()), (address, 5), "same address, same length");
+        let second = view.unmemoised(|| view.transformed(&chain, &value));
+        assert_eq!(
+            second.as_deref(),
+            Some("s.php"),
+            "the second text, not the first one's answer"
+        );
+        assert!(view.memo.borrow().is_empty(), "an owned value never enters the memo");
+
+        // The control: the same two calls through the memo do collide, which
+        // is exactly why owned values must stay out of it.
+        let mut value = String::from("s.php");
+        let _ = view.transformed(&chain, &value);
+        value.make_ascii_uppercase();
+        assert_eq!(view.transformed(&chain, &value), None, "a stale memo entry");
+
+        // The owned scalar fields are tested under the bypass.
+        let mut ctx = make_ctx_with_body("", 1);
+        ctx.path = "/Upload/X.PHP".to_owned();
+        ctx.query = "a=1&b=2".to_owned();
+        ctx.content_length = 12_345;
+        let view = RequestView::new(&ctx);
+        for field in [Field::ContentLength, Field::PathLength, Field::QueryArgCount] {
+            let mut seen = Vec::new();
+            field.any_value(&view, |value| {
+                seen.push(value.to_owned());
+                let _ = view.transformed(&chain, value);
+                false
+            });
+            assert_eq!(seen.len(), 1, "{field:?}");
+        }
+        assert!(view.memo.borrow().is_empty(), "no owned scalar reached the memo");
+        // A value the view owns still does.
+        let _ = Field::Path.any_value(&view, |value| view.transformed(&chain, value).is_some());
+        assert_eq!(view.memo.borrow().len(), 1);
+    }
+
+    /// The ENG-04 envelope: two file names that decode lossily to the same
+    /// length. Materialised in the view, both are alive at once, so they have
+    /// distinct addresses and distinct memo entries whatever the allocator
+    /// does, and each keeps its own transformed text.
+    #[test]
+    fn materialised_file_names_keep_their_own_memo_entries() {
+        let mut body =
+            b"--B0undary\r\nContent-Disposition: form-data; name=\"avatar\"; filename=\"A\xff.TXT\"\r\n\r\nhello\r\n"
+                .to_vec();
+        body.extend_from_slice(
+            b"--B0undary\r\nContent-Disposition: form-data; name=\"doc\"; filename=\"s\xff.php\"\r\n\r\nx\r\n--B0undary--\r\n",
+        );
+        let mut ctx = make_ctx_with_body("", 1);
+        ctx.body_preview = Bytes::from(body);
+        ctx.content_length = u64::try_from(ctx.body_preview.len()).unwrap_or(u64::MAX);
+        ctx.headers.insert(
+            "content-type".to_owned(),
+            "multipart/form-data; boundary=B0undary".to_owned(),
+        );
+        let view = RequestView::new(&ctx);
+        let chain = interned_lowercase();
+
+        let files = view.multipart_files();
+        let [decoy, real] = files else {
+            panic!("two file parts, got {files:?}");
+        };
+        assert!(
+            matches!((decoy, real), (Cow::Owned(_), Cow::Owned(_))),
+            "lossy names are owned"
+        );
+        assert_eq!(decoy.len(), real.len(), "the same lossy length");
+        assert_ne!(decoy.as_ptr(), real.as_ptr(), "two live values, two addresses");
+
+        let field = Field::Multi(Surfaces(Surfaces::FILES));
+        for _ in 0..3 {
+            let mut seen = Vec::new();
+            field.any_value(&view, |value| {
+                seen.push(
+                    view.transformed(&chain, value)
+                        .map_or_else(|| value.to_owned(), |t| t.to_string()),
+                );
+                false
+            });
+            assert_eq!(seen, ["a\u{fffd}.txt", "s\u{fffd}.php"]);
+        }
+        assert_eq!(view.memo.borrow().len(), 2, "one entry per name, reused across reads");
+        assert!(
+            std::ptr::eq(view.multipart_files(), files),
+            "the collection is materialised once per view"
+        );
+
+        let checker = OWASPCheck::from_directory(&crs_dir());
+        assert!(fires(&checker, "CRS-933110", &ctx), "the real name is the one tested");
     }
 
     /// `FILES` is a surface a rule has to ask for by name — it is not part of

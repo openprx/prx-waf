@@ -39,6 +39,16 @@
 //! yielded nothing must still be shown to the `body` rules rather than silently
 //! disappearing (see [`Multipart::yielded_nothing`]).
 //!
+//! # The boundary is a parameter, and only one
+//!
+//! [`boundary`] reads the `Content-Type` with the RFC 9110 parameter grammar —
+//! a value is a token or a quoted-string, and a `;` inside quotes is data — and
+//! selects the parameter *named* `boundary`. A header that does not pin the
+//! boundary down to one value every common origin parser agrees on is a
+//! [`StrictError`]: the parts inspected here would not be the parts the origin
+//! parses, and the caller refuses the request as `ModSecurity`'s rule 200003
+//! does on `MULTIPART_STRICT_ERROR`.
+//!
 //! # Bounds
 //!
 //! Every input here is attacker-chosen, so nothing in this module allocates in
@@ -295,6 +305,276 @@ fn text(bytes: &[u8]) -> Cow<'_, str> {
     String::from_utf8_lossy(bytes)
 }
 
+// ── The boundary a `Content-Type` declares ────────────────────────────────────
+
+/// The media-type prefix that makes a body an envelope, compared
+/// case-insensitively.
+const MULTIPART_PREFIX: &str = "multipart/";
+
+/// The parameter name, in the spelling PHP's case-sensitive search looks for.
+const BOUNDARY_PARAM: &[u8] = b"boundary";
+
+/// Why a multipart request fails strict validation: the counterpart of
+/// `ModSecurity`'s `MULTIPART_STRICT_ERROR`, which its rule 200003 refuses.
+///
+/// Every variant means the same thing for the caller: the parts this module
+/// would hand to the rules are not necessarily the parts the origin parses, and
+/// inspecting one envelope while the origin acts on another is how a payload
+/// walks past every `ARGS` rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StrictError {
+    /// A `multipart/*` type without a `boundary` parameter.
+    MissingBoundary,
+    /// More than one `boundary` parameter: first-wins and last-wins parsers
+    /// read two different envelopes.
+    DuplicateBoundary,
+    /// One `boundary` parameter, but the word also stands where a parser that
+    /// searches the header for it as a substring would read a boundary from.
+    AmbiguousBoundary,
+    /// The value is empty, longer than RFC 2046 allows, or not a clean token or
+    /// quoted-string.
+    InvalidBoundary,
+    /// A body known to be the whole request body yielded no part.
+    NoParts,
+}
+
+impl StrictError {
+    /// The reason as it appears in the block detail and the log.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::MissingBoundary => "missing_boundary",
+            Self::DuplicateBoundary => "duplicate_boundary",
+            Self::AmbiguousBoundary => "ambiguous_boundary",
+            Self::InvalidBoundary => "invalid_boundary",
+            Self::NoParts => "no_parts",
+        }
+    }
+}
+
+/// What a request's `Content-Type` says about its multipart boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Boundary<'a> {
+    /// Not a `multipart/*` media type: the body is not an envelope.
+    NotMultipart,
+    /// Exactly one well-formed `boundary` parameter, unquoted.
+    Declared(&'a str),
+    /// A `multipart/*` type whose boundary cannot be relied on.
+    Strict(StrictError),
+}
+
+/// The boundary of a `multipart/*` `Content-Type` value.
+///
+/// Parameters are read with the RFC 9110 §5.6.6 grammar (RFC 2045 §5.1 for
+/// MIME): `;`-separated, each value a token or a quoted-string, a `;` inside
+/// quotes being data. Whitespace around `=` is tolerated, as most origin
+/// parsers tolerate it. The parameter *named* `boundary` (case-insensitively)
+/// is selected; zero or several of them is a [`StrictError`].
+///
+/// The value must also be one the substring-based parsers read the same way,
+/// because they are common origins: a quoted value holding a quoted-pair (PHP
+/// stops at the escaped quote, the grammar does not), an unquoted value holding
+/// `"` or `,` (PHP and regex readers stop there), and any other occurrence of
+/// the word `boundary` a substring search would land on (see
+/// [`substring_ambiguous`]) are all refused rather than guessed.
+pub fn boundary(content_type: &str) -> Boundary<'_> {
+    let media_end = content_type.find(';').unwrap_or(content_type.len());
+    let media = content_type.get(..media_end).unwrap_or_default().trim_start();
+    let is_multipart = media
+        .get(..MULTIPART_PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(MULTIPART_PREFIX));
+    if !is_multipart {
+        return Boundary::NotMultipart;
+    }
+
+    let mut declared: Option<Param<'_>> = None;
+    let mut count = 0usize;
+    for param in (Params {
+        text: content_type,
+        at: media_end,
+    }) {
+        if param.name.as_bytes().eq_ignore_ascii_case(BOUNDARY_PARAM) {
+            count = count.saturating_add(1);
+            declared = Some(param);
+        }
+    }
+    let param = match (count, declared) {
+        (1, Some(param)) => param,
+        (0, _) | (_, None) => return Boundary::Strict(StrictError::MissingBoundary),
+        _ => return Boundary::Strict(StrictError::DuplicateBoundary),
+    };
+
+    let value = match param.value {
+        ParamValue::Token(value) if !value.contains(['"', ',']) => value,
+        ParamValue::Quoted { text, clean: true } => text,
+        _ => return Boundary::Strict(StrictError::InvalidBoundary),
+    };
+    if value.is_empty() {
+        return Boundary::Strict(StrictError::InvalidBoundary);
+    }
+    if value.len() > MAX_BOUNDARY_LEN {
+        metrics::record_budget_event(BudgetEvent::MultipartBoundaryTooLong);
+        return Boundary::Strict(StrictError::InvalidBoundary);
+    }
+    if substring_ambiguous(content_type, param.name_at) {
+        return Boundary::Strict(StrictError::AmbiguousBoundary);
+    }
+    Boundary::Declared(value)
+}
+
+/// `true` when a parser that finds the boundary by searching the header for
+/// the word `boundary`, instead of by parameter name, can land anywhere but the
+/// declared parameter at `name_at`.
+///
+/// Such parsers are common origins, and each one reads its own envelope:
+///
+/// * PHP takes the first `boundary` (case-sensitively, then case-insensitively)
+///   and reads the value after the next `=` — for
+///   `charset="boundary=zz"; boundary=REAL` that is `zz"`.
+/// * Regex readers such as `multipart/.*boundary="?([^";,]+)` take the last
+///   `boundary=` — for `boundary=REAL; charset="boundary=zz"` that is `zz`.
+/// * The old CRS reading, and `ModSecurity`'s, take the first `boundary=`.
+///
+/// So any other occurrence before the parameter, any other occurrence
+/// followed by `=`, and a lowercase occurrence that PHP's case-sensitive pass
+/// would prefer to a declared `Boundary` with an `=` after it are all
+/// ambiguous. An occurrence inside the value that none of them would stop at —
+/// the `Boundary` of Chrome's `----WebKitFormBoundary…`, the `boundary` of
+/// Firefox's `----geckoformboundary…` — is not.
+fn substring_ambiguous(content_type: &str, name_at: usize) -> bool {
+    let bytes = content_type.as_bytes();
+    let declared_exact = bytes.get(name_at..name_at.saturating_add(BOUNDARY_PARAM.len())) == Some(BOUNDARY_PARAM);
+    bytes
+        .windows(BOUNDARY_PARAM.len())
+        .enumerate()
+        .filter(|&(at, word)| at != name_at && word.eq_ignore_ascii_case(BOUNDARY_PARAM))
+        .any(|(at, word)| {
+            let rest = bytes.get(at.saturating_add(BOUNDARY_PARAM.len())..).unwrap_or_default();
+            at < name_at
+                || rest.trim_ascii_start().first() == Some(&b'=')
+                || (!declared_exact && word == BOUNDARY_PARAM && rest.contains(&b'='))
+        })
+}
+
+/// One parameter of a media type.
+struct Param<'a> {
+    /// Byte offset of the name in the header value.
+    name_at: usize,
+    name: &'a str,
+    value: ParamValue<'a>,
+}
+
+/// A parameter's value, as the RFC 9110 grammar classifies it.
+enum ParamValue<'a> {
+    /// A name with no `=`.
+    Absent,
+    /// An unquoted value, surrounding whitespace removed.
+    Token(&'a str),
+    /// A quoted-string without its quotes. `clean` is `false` when it holds a
+    /// quoted-pair or something other than whitespace follows the closing quote
+    /// before the next `;`.
+    Quoted { text: &'a str, clean: bool },
+    /// A quoted-string with no closing quote: it runs to the end of the header,
+    /// so no parameter follows it.
+    Unterminated,
+}
+
+/// The parameters of a media type, from the `;` at `at` onwards.
+struct Params<'a> {
+    text: &'a str,
+    /// Offset of the `;` that opens the next parameter, or the end of `text`.
+    at: usize,
+}
+
+impl<'a> Iterator for Params<'a> {
+    type Item = Param<'a>;
+
+    fn next(&mut self) -> Option<Param<'a>> {
+        let bytes = self.text.as_bytes();
+        while self.at < bytes.len() {
+            let name_at = skip_ows(bytes, self.at.saturating_add(1));
+            let name_end = scan_until(bytes, name_at, |b| b == b'=' || b == b';');
+            let name = self
+                .text
+                .get(name_at..name_end)
+                .unwrap_or_default()
+                .trim_end_matches([' ', '\t']);
+            if bytes.get(name_end) != Some(&b'=') {
+                self.at = name_end;
+                if name.is_empty() {
+                    // `;;` or a trailing `;`: an empty parameter, not a name.
+                    continue;
+                }
+                return Some(Param {
+                    name_at,
+                    name,
+                    value: ParamValue::Absent,
+                });
+            }
+            let value_at = skip_ows(bytes, name_end.saturating_add(1));
+            let (value, next) = if bytes.get(value_at) == Some(&b'"') {
+                quoted_value(self.text, value_at)
+            } else {
+                let end = scan_until(bytes, value_at, |b| b == b';');
+                let token = self
+                    .text
+                    .get(value_at..end)
+                    .unwrap_or_default()
+                    .trim_end_matches([' ', '\t']);
+                (ParamValue::Token(token), end)
+            };
+            self.at = next;
+            return Some(Param { name_at, name, value });
+        }
+        None
+    }
+}
+
+/// The quoted-string whose opening quote is at `open`, and the offset of the
+/// `;` (or the end) that closes its parameter.
+fn quoted_value(text: &str, open: usize) -> (ParamValue<'_>, usize) {
+    let bytes = text.as_bytes();
+    let start = open.saturating_add(1);
+    let mut at = start;
+    let mut clean = true;
+    loop {
+        match bytes.get(at) {
+            None => return (ParamValue::Unterminated, bytes.len()),
+            Some(b'"') => break,
+            Some(b'\\') => {
+                // A quoted-pair: the next byte is data, whatever it is.
+                clean = false;
+                at = at.saturating_add(2);
+            }
+            Some(_) => at = at.saturating_add(1),
+        }
+    }
+    let inner = text.get(start..at).unwrap_or_default();
+    let close = at.saturating_add(1);
+    let end = scan_until(bytes, close, |b| b == b';');
+    if !bytes
+        .get(close..end)
+        .unwrap_or_default()
+        .iter()
+        .all(|&b| b == b' ' || b == b'\t')
+    {
+        clean = false;
+    }
+    (ParamValue::Quoted { text: inner, clean }, end)
+}
+
+/// `at` advanced past optional whitespace (`OWS`: spaces and tabs).
+fn skip_ows(bytes: &[u8], at: usize) -> usize {
+    scan_until(bytes, at, |b| b != b' ' && b != b'\t')
+}
+
+/// The first offset at or after `at` whose byte satisfies `stop`, or the end.
+fn scan_until(bytes: &[u8], at: usize, stop: impl Fn(u8) -> bool) -> usize {
+    bytes
+        .get(at..)
+        .and_then(|rest| rest.iter().position(|&b| stop(b)))
+        .map_or(bytes.len(), |offset| at.saturating_add(offset))
+}
+
 // ── Parsing ───────────────────────────────────────────────────────────────────
 
 /// What a line beginning with `--<boundary>` turned out to be.
@@ -314,9 +594,10 @@ enum BoundaryLine {
 
 /// Parse a `multipart/*` body into its parts.
 ///
-/// `boundary` is the `boundary=` parameter of the `Content-Type`, already
-/// unquoted; the caller has established that the body claims to be multipart, so
-/// the result always describes an envelope and never "this was something else".
+/// `boundary` is the value [`boundary`] declared for the `Content-Type`,
+/// already unquoted; the caller has established that the body claims to be
+/// multipart, so the result always describes an envelope and never "this was
+/// something else".
 pub fn parse<'a>(body: &'a [u8], boundary: &str) -> Multipart<'a> {
     // A boundary no conforming client could have sent cannot delimit anything;
     // report the envelope as malformed rather than scanning for a needle that
@@ -1092,6 +1373,205 @@ mod tests {
             let _ = mp.payload_surface();
             let _ = owned(mp.files());
             let _ = owned(mp.part_headers());
+        }
+    }
+
+    // ── The `Content-Type` boundary ──────────────────────────────────────────
+
+    /// The parameter named `boundary` is selected by the RFC 9110 grammar:
+    /// token or quoted-string, a `;` inside quotes is data, names and the media
+    /// type are case-insensitive, whitespace around `=` is tolerated.
+    #[test]
+    fn the_boundary_is_the_parameter_named_boundary() {
+        for (content_type, want) in [
+            ("multipart/form-data; boundary=REAL", "REAL"),
+            ("multipart/form-data;boundary=REAL", "REAL"),
+            ("multipart/form-data; boundary=\"REAL\"", "REAL"),
+            ("Multipart/Form-Data; BOUNDARY=REAL", "REAL"),
+            ("  multipart/mixed ;  boundary = REAL  ", "REAL"),
+            ("multipart/form-data; boundary=REAL;", "REAL"),
+            ("multipart/form-data; charset=utf-8; boundary=REAL", "REAL"),
+            ("multipart/form-data; boundary=REAL; charset=utf-8", "REAL"),
+            // `;` inside quotes is data, in the boundary and before it.
+            ("multipart/form-data; boundary=\"a;b\"", "a;b"),
+            ("multipart/form-data; charset=\"utf-8;x\"; boundary=AaB03x", "AaB03x"),
+            ("multipart/form-data; boundary=\"simple boundary\"", "simple boundary"),
+            // Browser boundaries carry the word itself, where no substring
+            // reader stops.
+            (
+                "multipart/form-data; boundary=----WebKitFormBoundary7MA4YWxkTrZu0gW",
+                "----WebKitFormBoundary7MA4YWxkTrZu0gW",
+            ),
+            (
+                "multipart/form-data; boundary=----WebKitFormBoundary7MA4YWxkTrZu0gW; charset=UTF-8",
+                "----WebKitFormBoundary7MA4YWxkTrZu0gW",
+            ),
+            (
+                "multipart/form-data; boundary=----geckoformboundary3c8b1f0e9d2a4b6c",
+                "----geckoformboundary3c8b1f0e9d2a4b6c",
+            ),
+        ] {
+            assert_eq!(boundary(content_type), Boundary::Declared(want), "{content_type}");
+        }
+        let at_limit = format!("multipart/form-data; boundary={}", "x".repeat(MAX_BOUNDARY_LEN));
+        assert!(matches!(boundary(&at_limit), Boundary::Declared(_)));
+    }
+
+    /// A body that does not claim to be multipart is not an envelope, whatever
+    /// its parameters say.
+    #[test]
+    fn a_non_multipart_type_is_not_an_envelope() {
+        for content_type in [
+            "",
+            "application/json",
+            "text/plain; boundary=REAL",
+            "application/x-www-form-urlencoded",
+            "multipart",
+            "xmultipart/form-data; boundary=REAL",
+        ] {
+            assert_eq!(boundary(content_type), Boundary::NotMultipart, "{content_type}");
+        }
+    }
+
+    /// The audit's boundary confusions, and the reverse readings of the same
+    /// headers by substring parsers, are refused rather than guessed.
+    #[test]
+    fn a_boundary_two_parsers_read_differently_is_a_strict_error() {
+        for (content_type, want) in [
+            // The ENG-03 headers.
+            (
+                "multipart/form-data; charset=\"boundary=zz\"; boundary=REAL",
+                StrictError::AmbiguousBoundary,
+            ),
+            (
+                "multipart/form-data; type=\"boundary=zz\"; boundary=REAL",
+                StrictError::AmbiguousBoundary,
+            ),
+            (
+                "multipart/form-data; boundary=zz; boundary=REAL",
+                StrictError::DuplicateBoundary,
+            ),
+            (
+                "multipart/form-data; boundary=zz; Boundary=REAL",
+                StrictError::DuplicateBoundary,
+            ),
+            (
+                "multipart/form-data; boundary=zz; boundary =REAL",
+                StrictError::DuplicateBoundary,
+            ),
+            (
+                "multipart/form-data; boundary; boundary=REAL",
+                StrictError::DuplicateBoundary,
+            ),
+            // First-substring readers (PHP, the old CRS reading).
+            (
+                "multipart/form-data; xboundary=zz; boundary=REAL",
+                StrictError::AmbiguousBoundary,
+            ),
+            (
+                "multipart/form-data; charset=\"boundary\"; boundary=REAL",
+                StrictError::AmbiguousBoundary,
+            ),
+            // Last-substring readers (`.*boundary="?([^";,]+)`).
+            (
+                "multipart/form-data; boundary=REAL; charset=\"boundary=zz\"",
+                StrictError::AmbiguousBoundary,
+            ),
+            (
+                "multipart/form-data; boundary=\"x boundary=zz\"",
+                StrictError::AmbiguousBoundary,
+            ),
+            // PHP's case-sensitive pass prefers a later lowercase `boundary`
+            // to a declared `Boundary`, and reads from the next `=`.
+            (
+                "multipart/form-data; Boundary=XboundaryY; charset=REAL",
+                StrictError::AmbiguousBoundary,
+            ),
+            // A quoted value hides the only `boundary=` from the grammar, not
+            // from a substring reader.
+            (
+                "multipart/form-data; charset=\"x; boundary=REAL\"",
+                StrictError::MissingBoundary,
+            ),
+            (
+                "multipart/form-data; charset=\"utf-8; boundary=REAL",
+                StrictError::MissingBoundary,
+            ),
+        ] {
+            assert_eq!(boundary(content_type), Boundary::Strict(want), "{content_type}");
+        }
+    }
+
+    /// No boundary, or one no conforming client sends, is a strict error.
+    #[test]
+    fn a_missing_or_invalid_boundary_is_a_strict_error() {
+        for content_type in [
+            "multipart/form-data",
+            "multipart/form-data;",
+            "multipart/form-data; charset=utf-8",
+            "multipart/form-data; boundaries=REAL",
+        ] {
+            assert_eq!(
+                boundary(content_type),
+                Boundary::Strict(StrictError::MissingBoundary),
+                "{content_type}"
+            );
+        }
+        let too_long = format!("multipart/form-data; boundary={}", "x".repeat(MAX_BOUNDARY_LEN + 1));
+        for content_type in [
+            "multipart/form-data; boundary",
+            "multipart/form-data; boundary=",
+            "multipart/form-data; boundary=\"\"",
+            "multipart/form-data; boundary=\"REAL",
+            // PHP stops at the escaped quote; the grammar does not.
+            "multipart/form-data; boundary=\"RE\\\"AL\"",
+            "multipart/form-data; boundary=\"REAL\"x",
+            // PHP and regex readers stop at `"` and `,` in an unquoted value.
+            "multipart/form-data; boundary=zz\"",
+            "multipart/form-data; boundary=REAL,zz",
+            too_long.as_str(),
+        ] {
+            assert_eq!(
+                boundary(content_type),
+                Boundary::Strict(StrictError::InvalidBoundary),
+                "{content_type}"
+            );
+        }
+    }
+
+    /// Every label is distinct, so a block detail names its reason.
+    #[test]
+    fn strict_error_labels_are_distinct() {
+        let labels = [
+            StrictError::MissingBoundary,
+            StrictError::DuplicateBoundary,
+            StrictError::AmbiguousBoundary,
+            StrictError::InvalidBoundary,
+            StrictError::NoParts,
+        ]
+        .map(StrictError::label);
+        for (i, label) in labels.iter().enumerate() {
+            assert!(!labels.iter().skip(i + 1).any(|other| other == label), "{label}");
+        }
+    }
+
+    /// The parameter walk stays in bounds for any header at all.
+    #[test]
+    fn arbitrary_content_types_never_panic() {
+        let full = "multipart/form-data; charset=\"utf-8;\\\"x\"; boundary = \"a;b\" ;x";
+        for end in 0..=full.len() {
+            let _ = boundary(full.get(..end).unwrap_or_default());
+        }
+        for content_type in [
+            "multipart/;",
+            "multipart/;;;;",
+            "multipart/;=",
+            "multipart/; =\"",
+            "multipart/; boundary=\"\\",
+            "multipart/; \u{e9}boundary=\u{e9}",
+            "multipart/; boundary=\u{1f600}",
+        ] {
+            let _ = boundary(content_type);
         }
     }
 }
