@@ -31,12 +31,16 @@
 //! body CRS cannot see as JSON while the origin reads it as JSON is a bypass,
 //! so [`StructuredBodyScanner`] sends three groups to the JSON scanner:
 //!
-//! * **routed**: `application/json…`, `text/json` and `application/*+json`;
+//! * **routed**: `application/json…`, `text/json` and `application/*+json`,
+//!   except the enveloped streaming types `application/connect+json`,
+//!   `application/grpc+json` and `application/grpc-web+json`, which are
+//!   sniffed;
 //! * **sniffed**: every other type no processor claims — `text/plain`, a
 //!   missing type, `application/octet-stream`, and an urlencoded body (which
 //!   then gets both processors) — when its first significant byte is `{` or
-//!   `[`. Whitespace, a BOM, comments and the XSSI prefixes `)]}'`, `)]}',`,
-//!   `for(;;);` and `while(1);` may come first, as lenient parsers allow;
+//!   `[`. Whitespace (NUL bytes and Unicode whitespace included), a BOM,
+//!   comments and the XSSI prefixes `)]}'`, `)]}',`, `for(;;);` and
+//!   `while(1);` may come first, as lenient parsers allow;
 //! * **sniffed under an XML type**: a body upstream rule 200000 routes to XML
 //!   whose first significant byte is `{` or `[` is read as sniffed JSON.
 //!
@@ -61,8 +65,9 @@
 //! skips NULs (Json.NET between tokens), the same bytes can be another
 //! document. A routed JSON body is therefore transcoded on it only when its
 //! `charset` names UTF-16 or UTF-32, and reported as `charset` otherwise; a
-//! sniffed body, read by its bytes alone, is transcoded and also inspected as
-//! UTF-8 text with the NULs removed.
+//! sniffed body, read by its bytes alone, is transcoded. Either way the UTF-8
+//! reading with the NULs removed is also read, by a second JSON scanner under
+//! the sniffing rule, and inspected only when it opens a JSON document.
 //!
 //! # Streaming, not a size cap
 //!
@@ -395,7 +400,7 @@ fn classify(content_type: Option<&str>) -> ContentClass {
     // `ctl:requestBodyProcessor` wins.
     if media.starts_with("application/json")
         || media == "text/json"
-        || (media.starts_with("application/") && media.ends_with("+json"))
+        || (media.starts_with("application/") && media.ends_with("+json") && !is_json_envelope(&media))
     {
         return ContentClass::Json;
     }
@@ -409,6 +414,17 @@ fn classify(content_type: Option<&str>) -> ContentClass {
     ContentClass::Sniff {
         xml: !matches!(media.as_str(), "text/html" | "application/xhtml+xml"),
     }
+}
+
+/// Streaming RPC types whose body frames each JSON message with a 5-byte
+/// prefix (a flag byte and a big-endian length). Routed as JSON, the prefix
+/// would refuse every such request; they are sniffed instead, until a reader
+/// that understands the envelope exists (residual R11).
+fn is_json_envelope(media: &str) -> bool {
+    matches!(
+        media,
+        "application/connect+json" | "application/grpc+json" | "application/grpc-web+json"
+    )
 }
 
 /// What a `Content-Type` says about the body's character set.
@@ -893,9 +909,29 @@ enum Lexer {
 ///
 /// A body transcoded on the zero-byte pattern alone has a second reading: an
 /// origin that decodes it as UTF-8 and skips NULs (Json.NET between tokens)
-/// sees other text than the transcoded one. Such a body is mirrored: each
-/// window's bytes, NULs removed, are also emitted as anonymous members, like
-/// literal extraction's text.
+/// sees other text than the transcoded one. That reading is read by a second
+/// JSON scanner under the sniffing rule (the *mirror*): each window's new
+/// bytes, NULs removed, at its own positions, with its findings discarded.
+/// It emits members only once it opens a JSON document (its first
+/// significant byte is `{` or `[`), and it is dropped as soon as it shows
+/// that it does not, so a binary body costs it one look at its first bytes.
+///
+/// Maintainer note: invariants for any reading added here.
+/// - Admission: every reading is admitted by its route's rule. A routed body
+///   uses the routed opening and fails closed when the reading cannot be
+///   trusted; a sniffed body, and every additional reading of any body, uses
+///   the sniffing rule. A reading that is not admitted emits nothing beyond
+///   comment text.
+/// - Ambiguity: where named origin families read the same bytes as
+///   different documents, a routed body fails closed and a sniffed body
+///   inspects every admitted reading. A reading is added only for an origin
+///   family whose behaviour is cited.
+/// - Skip-set parity: what the sniffing rule skips before a value is the
+///   union of what the cited origins skip there.
+/// - Linear cost: every decoder and reading is linear, bounded per window,
+///   and pinned by a test that counts work or bytes.
+/// - Benign corpus: a change to routing, sniffing, encodings or readings
+///   runs the benign binary and wide-text corpora at paranoia 1 and 2.
 #[derive(Debug, Clone, Default)]
 pub struct StructuredBodyScanner {
     /// Absolute end of the bytes already fed.
@@ -907,8 +943,11 @@ pub struct StructuredBodyScanner {
     /// Bytes the transcoder has handed the lexer: the lexer's positions.
     decoded: u64,
     lexer: Lexer,
-    /// The UTF-8 reading of a body transcoded on zero bytes alone.
-    mirror: Option<RawText>,
+    /// The UTF-8 reading of a body transcoded on zero bytes alone, until it
+    /// shows that it is not JSON.
+    mirror: Option<Box<JsonScanner>>,
+    /// NUL-stripped bytes fed to the mirror: its positions.
+    mirrored: u64,
     findings: Findings,
 }
 
@@ -924,6 +963,7 @@ impl StructuredBodyScanner {
             decoded: 0,
             lexer: Lexer::Inactive,
             mirror: None,
+            mirrored: 0,
             findings: Findings::new(),
         }
     }
@@ -988,7 +1028,7 @@ impl StructuredBodyScanner {
             self.transcoder = Some(Transcoder::new(plan.encoding, plan.bom));
         }
         if plan.mirror {
-            self.mirror = Some(RawText::default());
+            self.mirror = Some(Box::new(JsonScanner::new(Opening::Json)));
         }
         self.lexer = Lexer::Json(Box::new(JsonScanner::new(opening)));
     }
@@ -1045,13 +1085,24 @@ impl StructuredBodyScanner {
             self.lexer = Lexer::Xml(xml);
         }
         if let Some(mirror) = &mut self.mirror {
+            // Its findings are thrown away: the mirror never refuses,
+            // tolerates or counts a fallback for the request.
+            let mut scratch = Findings::new();
             if gap {
-                mirror.close(&mut emitter);
+                mirror.desync(abs, self.mirrored, &mut scratch);
             }
+            let mut stripped = Vec::with_capacity(new.len());
             for run in new.split(|b| *b == 0) {
-                mirror.push(run, &mut emitter);
+                stripped.extend_from_slice(run);
             }
-            mirror.flush(&mut emitter);
+            if !stripped.is_empty() {
+                // `Opening::Json` never hands the body to the XML scanner.
+                mirror.feed(&stripped, self.mirrored, &mut emitter, &mut scratch);
+                self.mirrored = self.mirrored.saturating_add(len_u64(&stripped));
+            }
+            if mirror.is_off() {
+                self.mirror = None;
+            }
         }
         out.args = emitter.finish();
     }
@@ -1112,7 +1163,7 @@ impl StructuredBodyScanner {
             Lexer::Json(json) => json.retained_bytes(),
             Lexer::Xml(xml) => xml.carry.len().saturating_add(xml.tail.len()),
         };
-        let mirror = self.mirror.as_ref().map_or(0, |mirror| mirror.buf.len());
+        let mirror = self.mirror.as_ref().map_or(0, |mirror| mirror.retained_bytes());
         transcoder.saturating_add(lexer).saturating_add(mirror)
     }
 }
@@ -1505,8 +1556,9 @@ const XSSI_PREFIXES: [&[u8]; 3] = [b")]}'", b"for(;;);", b"while(1);"];
 enum Opening {
     /// Routed by its type: any value may open it, after comments.
     Routed,
-    /// Sniffed: `{` or `[` opens it, after whitespace, comments and XSSI
-    /// prefixes; anything else means it is not JSON.
+    /// Sniffed: `{` or `[` opens it, after whitespace (NUL bytes, Unicode
+    /// whitespace and U+FEFF included), comments and XSSI prefixes; anything
+    /// else means it is not JSON.
     Json,
     /// As [`Self::Json`], and `<` hands the body to the XML scanner.
     JsonOrXml,
@@ -1551,6 +1603,12 @@ enum Lex {
     Prefix {
         which: u8,
         matched: u8,
+    },
+    /// Before a sniffed body's first value: a multi-byte UTF-8 character,
+    /// `have` of its bytes collected so far.
+    Wide {
+        bytes: [u8; 4],
+        have: u8,
     },
 }
 
@@ -1826,6 +1884,11 @@ impl JsonScanner {
         }
     }
 
+    /// A sniff that failed: the body is not JSON, and nothing more is read.
+    const fn is_off(&self) -> bool {
+        matches!(self.mode, JsonMode::Off)
+    }
+
     /// Read as JSON by sniffing rather than by its type.
     const fn sniffed(&self) -> bool {
         !matches!(self.opening, Opening::Routed)
@@ -1890,6 +1953,7 @@ impl JsonScanner {
             Lex::LineComment => self.line_comment(rest, out),
             Lex::BlockComment(star) => self.block_comment(rest, star, out),
             Lex::Prefix { which, matched } => self.prefix(rest, which, matched),
+            Lex::Wide { bytes, have } => self.wide(rest, bytes, have),
             Lex::Between => match self.mode {
                 JsonMode::Detect => self.detect(rest, pos, out, f),
                 JsonMode::Value | JsonMode::Trailing => self.structural(rest, pos, out, f),
@@ -1937,6 +2001,20 @@ impl JsonScanner {
         };
         if is_json_ws(b) {
             return self.whitespace(rest, f);
+        }
+        if matches!(self.opening, Opening::Json | Opening::JsonOrXml) {
+            // What Json.NET also skips before a value: NUL bytes, and any
+            // Unicode whitespace or U+FEFF (see `wide`).
+            if b == 0 {
+                return rest.iter().take_while(|b| **b == 0).count();
+            }
+            if matches!(b, 0xC2..=0xF4) {
+                self.lex = Lex::Wide {
+                    bytes: [b, 0, 0, 0],
+                    have: 1,
+                };
+                return 1;
+            }
         }
         let after_xssi = mem::take(&mut self.after_xssi);
         match self.opening {
@@ -1986,6 +2064,42 @@ impl JsonScanner {
         if let Some(which) = which {
             self.lex = Lex::Prefix { which, matched: 1 };
             return 1;
+        }
+        self.mode = JsonMode::Off;
+        rest.len()
+    }
+
+    /// A multi-byte UTF-8 character before a sniffed body's first value,
+    /// collected across window ends. Unicode whitespace (`char::is_whitespace`,
+    /// the set .NET's `char.IsWhiteSpace` accepts) and U+FEFF are skipped, as
+    /// Json.NET skips them; any other character, or invalid UTF-8, means the
+    /// body is not JSON.
+    fn wide(&mut self, rest: &[u8], mut bytes: [u8; 4], have: u8) -> usize {
+        let len: usize = match bytes.first() {
+            Some(0xC2..=0xDF) => 2,
+            Some(0xE0..=0xEF) => 3,
+            _ => 4,
+        };
+        let have = usize::from(have);
+        let take = len.saturating_sub(have).min(rest.len());
+        for (slot, b) in bytes.iter_mut().skip(have).zip(rest.iter().take(take)) {
+            *slot = *b;
+        }
+        let have = have.saturating_add(take);
+        if have < len {
+            self.lex = Lex::Wide {
+                bytes,
+                have: u8::try_from(have).unwrap_or(u8::MAX),
+            };
+            return take;
+        }
+        self.lex = Lex::Between;
+        let character = bytes
+            .get(..len)
+            .and_then(|sequence| std::str::from_utf8(sequence).ok())
+            .and_then(|text| text.chars().next());
+        if character.is_some_and(|c| c.is_whitespace() || c == '\u{FEFF}') {
+            return take;
         }
         self.mode = JsonMode::Off;
         rest.len()
@@ -3350,6 +3464,25 @@ mod tests {
         }
         assert_eq!(route(Some("application/xml"), b"<r/>"), BodyRoute::Xml);
         assert_eq!(route(Some("multipart/form-data; boundary=x"), b"{"), BodyRoute::None);
+        // Enveloped streaming types put a 5-byte prefix before each message:
+        // they are sniffed (R11), never routed.
+        for content_type in [
+            "application/connect+json",
+            "Application/gRPC+JSON",
+            "application/grpc-web+json; charset=utf-8",
+        ] {
+            assert_eq!(route(Some(content_type), b"x"), BodyRoute::None, "{content_type}");
+            assert_eq!(
+                route(Some(content_type), b"\0\0\0\0\x07{\"a\":1}"),
+                BodyRoute::None,
+                "{content_type}"
+            );
+            assert_eq!(
+                route(Some(content_type), b"{}"),
+                BodyRoute::Json { sniffed: true },
+                "{content_type}"
+            );
+        }
     }
 
     /// The JSON test reads the media type, never a parameter: this body is
@@ -4151,28 +4284,36 @@ mod tests {
     fn utf16_and_utf32_bodies_are_transcoded_on_every_route() {
         let doc = format!(" {{\"q\":\"{SQLI}\",\"e\":\"\u{1F600}\\u0041\"}}");
         let expected = pairs(&[("q", SQLI), ("e", "\u{1F600}A")]);
+        let payload = ("q".to_owned(), SQLI.to_owned());
         for (form, body) in wide_forms(&doc) {
             // Without a byte-order mark the zero bytes alone chose the
-            // encoding: a routed body is refused, and every body is mirrored
-            // (anonymous members) as well (R1-1).
-            let mirrored = form.ends_with("bom=false");
+            // encoding: a routed body is refused (R1-1), and the UTF-8
+            // reading, which opens a document here too, is read as well.
+            let read_twice = form.ends_with("bom=false");
             for content_type in [JSON, PLAIN, None, Some("application/octet-stream")] {
                 let mut run = whole(content_type, &body);
-                let refused = mirrored && content_type == JSON;
+                let refused = read_twice && content_type == JSON;
                 let context = format!("{form} {content_type:?}");
                 assert_eq!(
                     run.reason(),
                     refused.then_some(UninspectableReason::Charset),
                     "{context}"
                 );
-                let (named, mirror): (Vec<_>, Vec<_>) = run.args.into_iter().partition(|(name, _)| !name.is_empty());
-                assert_eq!(named, expected, "{context}");
-                assert_eq!(mirror.is_empty(), !mirrored, "{context}");
+                for member in &expected {
+                    assert!(run.args.contains(member), "{context}: {:?}", run.args);
+                }
+                let payloads = run.args.iter().filter(|member| **member == payload).count();
+                assert_eq!(payloads, if read_twice { 2 } else { 1 }, "{context}");
             }
+            // The width's own `charset` turns the second reading off.
+            let declared = if form.starts_with("UTF-16") {
+                Some("application/json; charset=utf-16")
+            } else {
+                Some("application/json; charset=utf-32")
+            };
             for step in 1..=9 {
-                let run = scan(JSON, &body, step, 3);
-                let named: Vec<_> = run.args.into_iter().filter(|(name, _)| !name.is_empty()).collect();
-                assert_same_modulo_fragments(&expected, &named, &format!("{form} step {step}"));
+                let run = scan(declared, &body, step, 3);
+                assert_same_modulo_fragments(&expected, &run.args, &format!("{form} step {step}"));
             }
         }
         // A routed wide body is read, and flagged as a deviation.
@@ -4285,11 +4426,7 @@ mod tests {
     /// UTF-8 reading, NULs removed, inspected too.
     #[test]
     fn the_zero_bytes_alone_do_not_outvote_a_utf8_reading() {
-        let hidden = |run: &Run| {
-            run.args
-                .iter()
-                .any(|(name, value)| name.is_empty() && value.contains(SQLI))
-        };
+        let hidden = |run: &Run| run.args.iter().any(|(name, value)| name == "q" && value == SQLI);
         for pad_len in [10, 70_000] {
             let body = dual_view(pad_len);
             for content_type in [JSON, Some("application/json; charset=utf-8")] {
@@ -4324,25 +4461,255 @@ mod tests {
             assert_eq!(run.lost(), None);
             assert_eq!(run.args, pairs(&[("q", SQLI)]));
         }
-        // The mirror keeps no more than the text overlap between windows, and
-        // a payload cut by a window end reads whole in the next window.
+        // The second reading keeps no more than its scanner's bound between
+        // windows, and a payload cut by a window end reads whole.
         let mut body = dual_view(64 * 1024 - 40);
         body.extend_from_slice(&dual_view(10));
         let mut scanner = StructuredBodyScanner::new();
-        let mut seen = false;
+        let mut seen = 0;
         for (offset, window) in windows(&body, 64 * 1024, 4 * 1024) {
             let out = scanner.feed(PLAIN, window, offset);
-            seen |= out
+            seen += out
                 .args
                 .iter()
-                .any(|(name, value)| name.is_empty() && value.matches(SQLI).count() > 0);
+                .filter(|(name, value)| name == "q" && value == SQLI)
+                .count();
+            let mirror = scanner.mirror.as_ref().map_or(0, |mirror| mirror.retained_bytes());
+            assert!(mirror <= 8 * 1024, "{mirror}");
             assert!(
-                scanner.retained_bytes() <= 4 * 1024 + 64 * 1024,
+                scanner.retained_bytes() <= 8 * 1024 + 64 * 1024,
                 "{}",
                 scanner.retained_bytes()
             );
         }
-        assert!(seen);
+        assert_eq!(seen, 2);
+    }
+
+    // ── The gated UTF-8 reading (round 4, R2-1) ─────────────────────────────
+
+    /// Deterministic xorshift bytes, so binary bodies need no files.
+    struct Rng(u64);
+
+    impl Rng {
+        fn bytes(&mut self, n: usize) -> Vec<u8> {
+            (0..n)
+                .map(|_| {
+                    self.0 ^= self.0 << 13;
+                    self.0 ^= self.0 >> 7;
+                    self.0 ^= self.0 << 17;
+                    self.0.to_be_bytes()[4]
+                })
+                .collect()
+        }
+    }
+
+    /// The first bytes of binary formats whose first four bytes hold a NUL.
+    fn binary_heads() -> Vec<(&'static str, Vec<u8>)> {
+        vec![
+            ("mp4", b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom".to_vec()),
+            ("ttf", b"\x00\x01\x00\x00\x00\x0C\x00\x80\x00\x03\x00\x40cmap".to_vec()),
+            (
+                "ico",
+                b"\x00\x00\x01\x00\x01\x00\x10\x10\x00\x00\x01\x00\x20\x00\x68\x04".to_vec(),
+            ),
+            ("grpc", b"\x00\x00\x05\xA6\x2C\x0A\x2A\x08\x00\x12\x05alice".to_vec()),
+            ("little-endian", b"\x10\x00\x00\x00".to_vec()),
+            ("wasm", b"\x00asm\x01\x00\x00\x00".to_vec()),
+        ]
+    }
+
+    /// `20 00` (one UTF-16LE space) and then `json` as UTF-8: the UTF-16
+    /// reading goes off at its second unit, the UTF-8 one opens.
+    fn utf8_only(json: &str) -> Vec<u8> {
+        let mut body = vec![0x20, 0x00];
+        body.extend_from_slice(json.as_bytes());
+        body
+    }
+
+    /// `SQLI` with its quote JSON-escaped.
+    fn escaped() -> String {
+        SQLI.replace('\'', "\\u0027")
+    }
+
+    /// U1: a binary body whose UTF-8 reading does not open a document emits
+    /// nothing, and is not read past its first bytes.
+    #[test]
+    fn the_utf8_reading_is_dropped_when_it_does_not_open_json() {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        for (format, head) in binary_heads() {
+            let mut body = head;
+            body.extend(rng.bytes(128 * 1024));
+            for content_type in [PLAIN, None, Some("application/octet-stream")] {
+                let mut scanner = StructuredBodyScanner::new();
+                for (offset, window) in windows(&body, 64 * 1024, 4 * 1024) {
+                    let out = scanner.feed(content_type, window, offset);
+                    assert!(
+                        out.args.is_empty(),
+                        "{format} {content_type:?} at {offset}: {:?}",
+                        out.args
+                    );
+                    assert!(
+                        scanner.mirror.is_none(),
+                        "{format} {content_type:?}: the reading is dropped"
+                    );
+                    assert!(scanner.retained_bytes() <= 3, "{format}: {}", scanner.retained_bytes());
+                }
+            }
+        }
+    }
+
+    /// U2: a UTF-8 reading that opens a document is read as JSON, with named
+    /// members, wherever it opens.
+    #[test]
+    fn the_utf8_reading_is_read_as_json() {
+        let payload = ("q".to_owned(), SQLI.to_owned());
+        let opens_at_once = utf8_only(&format!(
+            "{{\"pad\":\"{}\",\"q\":\"{}\"}}",
+            "A".repeat(66_000),
+            escaped()
+        ));
+        // 70 000 UTF-16LE spaces: the reading opens in the third window.
+        let mut opens_late = [0x20, 0x00].repeat(70_000);
+        opens_late
+            .extend_from_slice(format!("{{\"q\":\"{}\",\"pad\":\"{}\"}}", escaped(), "A".repeat(1000)).as_bytes());
+        for (label, body) in [
+            ("at once", &opens_at_once),
+            ("late", &opens_late),
+            ("J15", &dual_view(66_000)),
+        ] {
+            for content_type in [PLAIN, None, JSON] {
+                let mut run = gateway(content_type, body);
+                assert!(run.args.contains(&payload), "{label} {content_type:?}");
+                let expected = (content_type == JSON).then_some(UninspectableReason::Charset);
+                assert_eq!(run.reason(), expected, "{label} {content_type:?}");
+            }
+        }
+    }
+
+    /// U3: the UTF-8 reading yields the same members wherever the windows
+    /// cut it, for a whole document and for one it extracts from.
+    #[test]
+    fn the_utf8_reading_survives_every_split() {
+        let bodies = [
+            utf8_only(&format!("{{\"q\"\0:\0\"{SQLI}\"\0,\0\"a\":\"x\"}}")),
+            utf8_only(&format!("{{\"q\"\0:\0\"{SQLI}\"\0 x\0\"a\":\"x\"}}")),
+        ];
+        for body in &bodies {
+            let reference = whole(PLAIN, body);
+            assert!(reference.args.iter().any(|(_, value)| value.contains(SQLI)));
+            for step in 1..=9 {
+                for overlap in [0, 3] {
+                    let run = scan(PLAIN, body, step, overlap);
+                    let context = format!("step {step} overlap {overlap}");
+                    assert_same_modulo_fragments(&reference.args, &run.args, &context);
+                }
+            }
+        }
+    }
+
+    /// U4: the UTF-8 reading never reports anything for the request.
+    #[test]
+    fn the_utf8_reading_reports_nothing() {
+        let mut run = whole(PLAIN, &utf8_only(&format!("{{\"a\" x ,\"q\":\"{SQLI}\"}}")));
+        assert_eq!(
+            run.scanner.take_signals(),
+            StructuredSignals {
+                uninspectable: None,
+                tolerated: false,
+                sniffed_fallback: false,
+            }
+        );
+        assert_eq!(run.lost(), None);
+        assert!(run.args.iter().any(|(_, value)| value.contains(SQLI)), "{:?}", run.args);
+    }
+
+    /// U5: after a gap the UTF-8 reading extracts what follows, and a restart
+    /// at offset 0 reads the body as a fresh scanner does. The body is J15
+    /// with the payload behind the pad, so that it lies after the gap.
+    #[test]
+    fn the_utf8_reading_follows_gaps_and_restarts() {
+        let mut body = utf16("{\"a\":\"", false, false);
+        let mut inner = format!("x\",\"pad\":\"{}\",\"q\":\"{SQLI}", "A".repeat(70_000));
+        if inner.len() % 2 == 1 {
+            inner.push('A');
+        }
+        body.extend_from_slice(inner.as_bytes());
+        body.extend_from_slice(&utf16("\"}", false, false));
+        let mut scanner = StructuredBodyScanner::new();
+        let first = body.get(..64 * 1024).unwrap();
+        let _ = scanner.feed(PLAIN, first, 0);
+        let after = scanner.feed(PLAIN, body.get(64 * 1024 + 100..).unwrap(), 64 * 1024 + 100);
+        assert!(
+            after
+                .args
+                .iter()
+                .any(|(name, value)| name.is_empty() && value.contains(SQLI)),
+            "{:?}",
+            after.args
+        );
+        let replayed: Vec<_> = windows(&body, 64 * 1024, 4 * 1024)
+            .into_iter()
+            .flat_map(|(offset, window)| scanner.feed(PLAIN, window, offset).args)
+            .collect();
+        assert_eq!(replayed, gateway(PLAIN, &body).args);
+        assert!(replayed.contains(&("q".to_owned(), SQLI.to_owned())));
+    }
+
+    /// U6: the sniffing rule skips what Json.NET skips before a value: NUL
+    /// bytes, Unicode whitespace and U+FEFF. The routed and XML openings
+    /// are unchanged.
+    #[test]
+    fn sniffing_skips_nul_and_unicode_whitespace() {
+        let mut skipped: Vec<String> = [
+            '\u{85}', '\u{A0}', '\u{1680}', '\u{2028}', '\u{2029}', '\u{202F}', '\u{205F}', '\u{3000}',
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+        skipped.extend(('\u{2000}'..='\u{200A}').map(|c| c.to_string()));
+        skipped.push(" \u{FEFF}".to_owned());
+        skipped.push("  \0".to_owned());
+        skipped.push("  \0\0\0\u{A0}\0".to_owned());
+        for prefix in &skipped {
+            let body = format!("{prefix}{{\"q\":\"x\"}}");
+            let expected = pairs(&[("q", "x")]);
+            assert_eq!(whole(PLAIN, body.as_bytes()).args, expected, "{prefix:?}");
+            for step in 1..=4 {
+                let run = scan(PLAIN, body.as_bytes(), step, 0);
+                assert_same_modulo_fragments(&expected, &run.args, &format!("{prefix:?} step {step}"));
+            }
+        }
+        let mut refused: Vec<Vec<u8>> = ['\u{E9}', '\u{200B}', '\u{FFFD}']
+            .iter()
+            .map(|c| format!("{c}{{\"q\":\"x\"}}").into_bytes())
+            .collect();
+        refused.push(b"\xC2{\"q\":\"x\"}".to_vec());
+        for body in &refused {
+            let run = whole(PLAIN, body);
+            assert!(run.args.is_empty(), "{body:?}");
+            assert_eq!(run.scanner.route(), BodyRoute::None, "{body:?}");
+        }
+        let nbsp = "\u{A0}{\"q\":\"x\"}".as_bytes();
+        assert_eq!(whole(JSON, nbsp).reason(), Some(UninspectableReason::JsonSyntax));
+        assert_eq!(whole(XML, nbsp).scanner.route(), BodyRoute::Xml);
+    }
+
+    /// U7: the UTF-8 reading keeps its scanner's bound between windows, and
+    /// a long value in it reaches CRS in every window.
+    #[test]
+    fn the_utf8_reading_keeps_its_memory_bound() {
+        let body = utf8_only(&format!("[\"{}\"]", "a".repeat(1024 * 1024)));
+        let mut scanner = StructuredBodyScanner::new();
+        for (offset, window) in windows(&body, 64 * 1024, 4 * 1024) {
+            let out = scanner.feed(PLAIN, window, offset);
+            assert!(
+                out.args
+                    .iter()
+                    .any(|(_, value)| value.len() > 1024 && value.bytes().all(|b| b == b'a')),
+                "at {offset}"
+            );
+            assert!(scanner.retained_bytes() <= 8 * 1024, "{}", scanner.retained_bytes());
+        }
     }
 
     #[test]

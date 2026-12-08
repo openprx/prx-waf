@@ -1094,6 +1094,406 @@ async fn r1_6_namespace_declarations_reach_the_injection_rules() -> TestResult {
     Ok(())
 }
 
+// ── Engine round 4: the gated UTF-8 reading (R2-1) ──────────────────────────
+
+/// Deterministic xorshift bytes: binary bodies without system files.
+struct Rng(u64);
+
+impl Rng {
+    fn bytes(&mut self, n: usize) -> Vec<u8> {
+        (0..n)
+            .map(|_| {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                self.0.to_be_bytes()[4]
+            })
+            .collect()
+    }
+}
+
+fn varint(mut value: u64, out: &mut Vec<u8>) {
+    loop {
+        let low = u8::try_from(value & 0x7F).unwrap_or(0);
+        value >>= 7;
+        if value == 0 {
+            out.push(low);
+            return;
+        }
+        out.push(low | 0x80);
+    }
+}
+
+/// A gRPC request frame (`00`, a big-endian length) around a protobuf
+/// message of `records` records with varint, string, bytes and fixed64
+/// fields: the review's `grpc_body`.
+fn grpc_body(records: usize) -> Vec<u8> {
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    let words = [
+        "alice",
+        "order",
+        "shipping address",
+        "Berlin",
+        "note: please deliver after 5pm",
+        "item-4711",
+        "blue widget",
+    ];
+    let mut message = Vec::new();
+    for (i, word) in (0..records).zip(words.iter().cycle()) {
+        let n = u64::try_from(i).unwrap_or(0);
+        let mut record = vec![0x08];
+        varint(n * 7919, &mut record);
+        record.push(0x12);
+        varint(u64::try_from(word.len()).unwrap_or(0), &mut record);
+        record.extend_from_slice(word.as_bytes());
+        let blob = rng.bytes(24);
+        record.push(0x1A);
+        varint(24, &mut record);
+        record.extend_from_slice(&blob);
+        record.push(0x21);
+        record.extend_from_slice(&(f64::from(u32::try_from(i).unwrap_or(0)) * 1.5).to_le_bytes());
+        message.push(0x0A);
+        varint(u64::try_from(record.len()).unwrap_or(0), &mut message);
+        message.extend_from_slice(&record);
+    }
+    let mut frame = vec![0];
+    frame.extend_from_slice(&u32::try_from(message.len()).unwrap_or(u32::MAX).to_be_bytes());
+    frame.extend_from_slice(&message);
+    frame
+}
+
+/// A 16×16 32-bit icon, 1 150 bytes, laid out as real `.ico` files are.
+fn icon() -> Vec<u8> {
+    let mut body = vec![
+        0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x10, 0x10, 0x00, 0x00, 0x01, 0x00, 0x20, 0x00, 0x68, 0x04, 0x00, 0x00,
+        0x16, 0x00, 0x00, 0x00,
+    ];
+    for field in [40u32, 16, 32] {
+        body.extend_from_slice(&field.to_le_bytes());
+    }
+    body.extend_from_slice(&[0x01, 0x00, 0x20, 0x00]);
+    for field in [0u32, 1088, 0, 0, 0, 0] {
+        body.extend_from_slice(&field.to_le_bytes());
+    }
+    for pixel in 0..256usize {
+        let colour = if (pixel / 16 + pixel % 16) % 2 == 0 {
+            [0x33, 0x66, 0xCC, 0xFF]
+        } else {
+            [0xFF, 0xFF, 0xFF, 0x00]
+        };
+        body.extend_from_slice(&colour);
+    }
+    body.extend_from_slice(&[0; 64]);
+    body
+}
+
+/// A named benign body and the `Content-Type`s it is sent under.
+type Sample = (&'static str, Vec<u8>, Vec<Option<&'static str>>);
+
+/// The benign binary corpus: each body with the types it is sent under.
+fn binary_corpus() -> Vec<Sample> {
+    const OCTETS: Option<&str> = Some("application/octet-stream");
+    let mut rng = Rng(0xDEAD_BEEF_1234_5678);
+    let mut mp4 = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom\x00\x00\x00\x08free".to_vec();
+    mp4.extend_from_slice(&(1u32 << 20).saturating_add(8).to_be_bytes());
+    mp4.extend_from_slice(b"mdat");
+    mp4.extend(rng.bytes(1 << 20));
+    let mut ttf = b"\x00\x01\x00\x00\x00\x0C\x00\x80\x00\x03\x00\x40".to_vec();
+    for (i, tag) in [
+        "cmap", "glyf", "head", "hhea", "hmtx", "loca", "maxp", "name", "OS/2", "post", "cvt ", "fpgm",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let i = u32::try_from(i).unwrap_or(0);
+        ttf.extend_from_slice(tag.as_bytes());
+        ttf.extend_from_slice(&(0x1234_5678u32 ^ i).to_be_bytes());
+        ttf.extend_from_slice(&(204 + i * 20_000).to_be_bytes());
+        ttf.extend_from_slice(&20_000u32.to_be_bytes());
+    }
+    ttf.extend(rng.bytes(260 * 1024 - ttf.len()));
+    let mut little_endian = vec![0x10, 0x00, 0x00, 0x00];
+    little_endian.extend(rng.bytes(512 * 1024));
+    let mut wasm = b"\x00asm\x01\x00\x00\x00".to_vec();
+    wasm.extend(rng.bytes(300 * 1024));
+    vec![
+        (
+            "MP4",
+            mp4,
+            vec![Some("video/mp4"), Some("video/quicktime"), OCTETS, None],
+        ),
+        ("TrueType", ttf, vec![Some("font/ttf"), OCTETS, None]),
+        (
+            "ICO",
+            icon(),
+            vec![Some("image/x-icon"), Some("image/vnd.microsoft.icon"), OCTETS, None],
+        ),
+        (
+            "gRPC",
+            grpc_body(6000),
+            vec![
+                Some("application/grpc"),
+                Some("application/grpc+proto"),
+                Some("application/x-protobuf"),
+                OCTETS,
+                None,
+            ],
+        ),
+        ("little-endian", little_endian, vec![OCTETS, None]),
+        ("WASM", wasm, vec![Some("application/wasm"), None]),
+    ]
+}
+
+/// R2-1: a sniffed binary body whose first four bytes hold a NUL is read in
+/// UTF-8 only if that reading opens a JSON document; these never do, so they
+/// pass at paranoia 1 and 2. At `1e1ac4b` that reading was CRS text, and
+/// every case but the ICO one blocked at both levels; the ICO case is a
+/// guard.
+#[tokio::test]
+async fn r2_1_benign_binary_bodies_pass() -> TestResult {
+    let engine = shipped_engine()?;
+    let mut wrong = Vec::new();
+    for paranoia in [1, 2] {
+        let host = host_at_paranoia(paranoia);
+        for (format, body, content_types) in binary_corpus() {
+            for content_type in content_types {
+                let verdict = drive_body_on(&engine, &host, content_type, &body).await;
+                if !verdict.allowed() {
+                    wrong.push(format!("PL{paranoia} {format} {content_type:?}: {verdict:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "benign binary bodies refused: {wrong:#?}");
+    Ok(())
+}
+
+/// `20 00` and then `json`: the UTF-16LE reading stops at its second unit,
+/// U+227B, and only the UTF-8 reading, NULs removed, is JSON.
+fn utf8_only(json: &str) -> Vec<u8> {
+    let mut body = vec![0x20, 0x00];
+    body.extend_from_slice(json.as_bytes());
+    body
+}
+
+/// The gateway's windows, but cut at odd offsets: a first window of
+/// 65 537 bytes, then 65 533 new bytes each behind a 4 097-byte overlap.
+fn odd_windows(body: &[u8]) -> Vec<(usize, &[u8])> {
+    let mut out = vec![(0, body.get(..65_537.min(body.len())).unwrap_or_default())];
+    let mut end = 65_537.min(body.len());
+    while end < body.len() {
+        let start = end - 4097;
+        let next = (end + 65_533).min(body.len());
+        out.push((start, body.get(start..next).unwrap_or_default()));
+        end = next;
+    }
+    out
+}
+
+/// Blocked by a CRS rule: the payload was seen, not refused unread.
+fn seen_by_crs(verdict: &Verdict) -> bool {
+    verdict.blocked() && verdict.rule.starts_with("CRS-")
+}
+
+/// R2-1: the UTF-8 reading is inspected whenever it opens a JSON document,
+/// wherever that happens in the body and wherever the windows fall.
+#[tokio::test]
+async fn r2_1_the_utf8_reading_is_inspected_when_it_opens_json() -> TestResult {
+    let engine = shipped_engine()?;
+    let (p, esc) = (pad(), escaped_sqli());
+    let sniffed = [
+        Some("text/plain"),
+        None,
+        Some("application/octet-stream"),
+        Some("application/x-www-form-urlencoded"),
+    ];
+    let only_utf8 = utf8_only(&format!("{{\"pad\":\"{p}\",\"q\":\"{esc}\"}}"));
+    let mut cases = Vec::new();
+    for content_type in sniffed {
+        for (form, value) in [("raw", SQLI), ("escaped", esc.as_str())] {
+            cases.push((
+                format!("J15 {form} {content_type:?}"),
+                content_type,
+                dual_view(value, 66_000),
+            ));
+        }
+        cases.push((format!("UTF-8 only {content_type:?}"), content_type, only_utf8.clone()));
+    }
+    let mut late = [0x20, 0x00].repeat(70_000);
+    late.extend_from_slice(format!("{{\"q\":\"{esc}\",\"pad\":\"{}\"}}", "A".repeat(1000)).as_bytes());
+    for content_type in [Some("text/plain"), None] {
+        cases.push((
+            format!("opens in the third window {content_type:?}"),
+            content_type,
+            late.clone(),
+        ));
+    }
+    let mut wrong = Vec::new();
+    for (label, content_type, body) in &cases {
+        let verdict = drive_body(&engine, *content_type, body).await;
+        if !seen_by_crs(&verdict) {
+            wrong.push(format!("{label}: {verdict:?}"));
+        }
+    }
+    let json = Some("application/json");
+    let routed = drive_body(&engine, json, &only_utf8).await;
+    if !routed.blocked() {
+        wrong.push(format!("UTF-8 only application/json: {routed:?}"));
+    }
+    let opted_out = drive_body(&allowing_engine()?, json, &only_utf8).await;
+    if !seen_by_crs(&opted_out) {
+        wrong.push(format!("UTF-8 only application/json, opt-out: {opted_out:?}"));
+    }
+    // The payload at the first, second and third window boundary, just
+    // before, on and after it, under gateway and odd windows: 30 runs.
+    let host = host();
+    for boundary in [65_536usize, 126_976, 188_416] {
+        for shift in [-40isize, -20, -1, 0, 30] {
+            let at = boundary.saturating_add_signed(shift);
+            // `20 00`, `{"pad":"` and the pad, then `","q":"`.
+            let pad_len = at - 2 - 8 - 7;
+            let body = utf8_only(&format!("{{\"pad\":\"{}\",\"q\":\"{esc}\"}}", "A".repeat(pad_len)));
+            let plain = Some("text/plain");
+            for (cut, windows) in [("gateway", gateway_windows(&body)), ("odd", odd_windows(&body))] {
+                let verdict = drive_windows(&engine, &host, plain, body.len(), &windows).await;
+                if !seen_by_crs(&verdict) {
+                    wrong.push(format!("sweep {cut} payload at {at}: {verdict:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "UTF-8 reading not inspected: {wrong:#?}");
+    Ok(())
+}
+
+/// Decision 3: the sniffing rule skips what Json.NET skips before a value,
+/// NUL bytes and Unicode whitespace (U+00A0, U+2028, U+3000 and the rest)
+/// and U+FEFF, in a UTF-8 body and in the UTF-8 reading of a zero-pattern
+/// one.
+#[tokio::test]
+async fn sniffing_skips_what_json_net_skips() -> TestResult {
+    let engine = shipped_engine()?;
+    let document = format!("{{\"pad\":\"{}\",\"q\":\"{}\"}}", pad(), escaped_sqli());
+    let prefixes: [&[u8]; 8] = [
+        b"\xC2\xA0",
+        b"\xC2\x85",
+        b"\xE2\x80\xA8",
+        b"\xE3\x80\x80",
+        b"\x20\xEF\xBB\xBF",
+        b"\x20\x20\x00",
+        b"\x20\x20\x00\x00\x00",
+        b"\x00\xC2\xA0",
+    ];
+    let mut wrong = Vec::new();
+    for prefix in prefixes {
+        let mut body = prefix.to_vec();
+        body.extend_from_slice(document.as_bytes());
+        for content_type in [Some("text/plain"), None, Some("application/octet-stream")] {
+            let verdict = drive_body(&engine, content_type, &body).await;
+            if !seen_by_crs(&verdict) {
+                wrong.push(format!("{prefix:02X?} {content_type:?}: {verdict:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "openings not skipped: {wrong:#?}");
+    Ok(())
+}
+
+/// The review's benign CJK document, 1 200 records.
+fn cjk_records() -> String {
+    let records: Vec<String> = (0..1200)
+        .map(|i| {
+            format!(
+                "{{\"id\":{i},\"name\":\"张三\",\"city\":\"北京市朝阳区\",\"note\":\"请在下午五点后送货，谢谢\",\"tag\":\"東京都 渋谷区\"}}"
+            )
+        })
+        .collect();
+    format!("[{}]", records.join(","))
+}
+
+/// Residual R9: a BOM-less UTF-16 JSON document with CJK text, under an
+/// unclaimed type, is read in UTF-8 too, and that reading is noise that
+/// scores at paranoia 2. A byte-order mark, or a JSON type whose `charset`
+/// names the encoding, avoids it. Pinned, as R6 is.
+#[tokio::test]
+async fn residual_r9_bomless_utf16_cjk_scores_at_paranoia_2() -> TestResult {
+    let engine = shipped_engine()?;
+    let doc = cjk_records();
+    let (bomless, marked) = (utf16(&doc, false, false), utf16(&doc, false, true));
+    let declared = Some("application/json; charset=utf-16");
+    let mut wrong = Vec::new();
+    for paranoia in [1, 2] {
+        let host = host_at_paranoia(paranoia);
+        let plain = drive_body_on(&engine, &host, Some("text/plain"), &bomless).await;
+        let pinned = if paranoia == 1 {
+            plain.allowed()
+        } else {
+            seen_by_crs(&plain)
+        };
+        if !pinned {
+            wrong.push(format!("PL{paranoia} no BOM text/plain: {plain:?}"));
+        }
+        for (form, content_type, body) in [
+            ("BOM", Some("text/plain"), &marked),
+            ("charset=utf-16", declared, &bomless),
+        ] {
+            let verdict = drive_body_on(&engine, &host, content_type, body).await;
+            if !verdict.allowed() {
+                wrong.push(format!("PL{paranoia} {form}: {verdict:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "R9 changed: {wrong:#?}");
+    Ok(())
+}
+
+/// A Connect / gRPC-Web JSON stream: each message behind a flag byte and a
+/// big-endian length.
+fn enveloped(messages: &[String]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for message in messages {
+        body.push(0);
+        body.extend_from_slice(&u32::try_from(message.len()).unwrap_or(u32::MAX).to_be_bytes());
+        body.extend_from_slice(message.as_bytes());
+    }
+    body
+}
+
+/// O-2 (residual R11): the enveloped streaming JSON types are sniffed, not
+/// routed, so the 5-byte prefix does not refuse every such request as
+/// `charset`. The stream opens no JSON document, so it reaches CRS as text,
+/// as upstream's `REQUEST_BODY` for an unclaimed body: a payload in a message
+/// is still seen by the rules that read the body as text.
+#[tokio::test]
+async fn enveloped_json_streams_are_sniffed_not_refused() -> TestResult {
+    let engine = shipped_engine()?;
+    let benign: Vec<String> = (0..2000)
+        .map(|i| format!("{{\"id\":{i},\"sku\":\"SKU-{i:05}\",\"comment\":\"Delivered on time, thank you.\"}}"))
+        .collect();
+    let mut attacked = benign.clone();
+    if let Some(message) = attacked.get_mut(1500) {
+        *message = "{\"id\":1500,\"comment\":\"java.lang.Runtime.getRuntime().exec(\\\"id\\\")\"}".to_owned();
+    }
+    let (benign, attacked) = (enveloped(&benign), enveloped(&attacked));
+    let mut wrong = Vec::new();
+    for content_type in [
+        "application/connect+json",
+        "application/grpc+json",
+        "application/grpc-web+json",
+    ] {
+        let verdict = drive_body(&engine, Some(content_type), &benign).await;
+        if !verdict.allowed() {
+            wrong.push(format!("benign {content_type}: {verdict:?}"));
+        }
+        let verdict = drive_body(&engine, Some(content_type), &attacked).await;
+        if !seen_by_crs(&verdict) {
+            wrong.push(format!("attacked {content_type}: {verdict:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "enveloped streams: {wrong:#?}");
+    Ok(())
+}
+
 // ── 7.3 the fail-closed contract ─────────────────────────────────────────────
 
 #[tokio::test]
