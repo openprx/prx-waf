@@ -6,8 +6,12 @@
   reach CRS up to the body ceiling. It reads the lenient JSON that origins
   accept (BOM, comments, `NaN`, lone surrogates, trailing data, JSON5
   escapes) and inspects comment text too; it transcodes UTF-16 and UTF-32
-  bodies, and inspects a body whose encoding only its zero bytes suggest in
-  its UTF-8 reading as well; it routes `application/*+json` and `text/json` as JSON; and it reads
+  bodies, and also inspects the UTF-8 reading of a body whose encoding only
+  its zero bytes suggest, when that reading starts like JSON; it routes
+  `application/*+json` (except the enveloped streaming types
+  `application/connect+json`, `application/grpc+json` and
+  `application/grpc-web+json`, which are read as text) and `text/json` as
+  JSON; and it reads
   a body with no or an unclaimed `Content-Type` (`text/plain`,
   `application/octet-stream`) as JSON or XML when it starts like one, and a
   JSON body sent with an XML type as JSON. Where the JSON cannot be parsed, CRS
