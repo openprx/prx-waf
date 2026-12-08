@@ -1211,9 +1211,10 @@ async fn an_empty_filename_star_is_refused() -> TestResult {
 /// `/\bname=…/i` over the whole `Content-Disposition` value, so a decoy key
 /// or a decoy inside another quoted value names the part for it (R4-2, the
 /// review's O5 and O14). A value holding more `filename=`, `filename*=` or
-/// `name=` than the parser read is refused; field and file names that only
-/// contain the words, and RFC 2183 parameters, pass, as do the parts browsers,
-/// Go, curl, Python `requests` and .NET send.
+/// `name=` than the parser read is refused, and so is a quoted file name
+/// formidable reads on past its closing quote (R5-1, V1, V2 and V7). Field
+/// and file names that only contain the words, and RFC 2183 parameters,
+/// pass, as do the parts browsers, Go, curl, Python `requests` and .NET send.
 #[tokio::test]
 async fn a_decoy_file_or_field_name_is_refused() -> TestResult {
     let engine = shipped_engine()?;
@@ -1287,6 +1288,43 @@ async fn a_decoy_file_or_field_name_is_refused() -> TestResult {
                 "hello",
             ),
             strict,
+        ),
+        (
+            "V1: no space after the file name's closing quote",
+            origin_part(
+                "form-data; name=\"doc\"; filename=\"a.txt\";x=\".php\"",
+                octet,
+                "<?=`$_GET[0]`?>",
+            ),
+            strict,
+        ),
+        (
+            "V2: whitespace before the semicolon after the file name",
+            origin_part(
+                "form-data; name=\"doc\"; filename=\"a.txt\" ; x=\".php\"",
+                octet,
+                "<?=`$_GET[0]`?>",
+            ),
+            strict,
+        ),
+        (
+            "V7: an empty file name with no space after its closing quote",
+            origin_part(
+                "form-data; name=\"doc\"; filename=\"\";x=\".php\"",
+                octet,
+                "<?=`$_GET[0]`?>",
+            ),
+            strict,
+        ),
+        (
+            "no space after the file name's closing quote, and no quote after it",
+            origin_part("form-data; name=\"doc\"; filename=\"a.txt\";size=1", octet, "hello"),
+            Expect::Allow,
+        ),
+        (
+            "an RFC 2183 size after the file name",
+            origin_part("form-data; name=\"doc\"; filename=\"a.txt\"; size=1", octet, "hello"),
+            Expect::Allow,
         ),
         (
             "a field named filename",

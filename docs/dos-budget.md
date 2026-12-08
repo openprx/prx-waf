@@ -170,7 +170,8 @@ text-only bound is defeated by one leading NUL or a file signature. An
 application on formidable should take user input from `fields` only for parts
 it expects as fields. A per-host switch that also reads such parts as fields
 is a possible follow-up. A part with an *empty* `filename` is a field to
-busboy and formidable, and is read as one.
+busboy, and to formidable when the part has no `Content-Type`; the engine
+reads its content as a field either way.
 
 **Structured-body scanner (CRS JSON and XML)** — `crates/waf-engine/src/checks/body_processors.rs`
 

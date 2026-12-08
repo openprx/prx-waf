@@ -606,7 +606,11 @@ struct Disposition<'a> {
 ///   one parameter read for it ([`parameter_patterns_match_what_was_read`]):
 ///   formidable and multiparty take `filename` and `name` with a regular
 ///   expression over the whole value, so a decoy key such as `x-filename=`,
-///   or a decoy inside another quoted value, names the part for them.
+///   or a decoy inside another quoted value, names the part for them;
+/// * a quoted `filename` whose closing quote is followed neither by the end
+///   of the value nor by `;` and a space or tab, when another `"` follows
+///   ([`read_past_closing_quote`]): formidable's file-name expression reads on
+///   to that quote.
 ///
 /// Any other key is accepted and ignored, as every reader ignores it: the
 /// RFC 2183 parameters (`size`, `creation-date`, ...) among them.
@@ -657,7 +661,8 @@ fn disposition_params(line: &[u8]) -> Result<Disposition<'_>, StrictError> {
             at = skip_ows(value, end);
             continue;
         }
-        let (found, value_end) = if value.get(value_at) == Some(&b'"') {
+        let quoted = value.get(value_at) == Some(&b'"');
+        let (found, value_end) = if quoted {
             let open = value_at.saturating_add(1);
             let close = scan_until(value, open, |b| b == b'"');
             let inner = value.get(open..close).unwrap_or_default();
@@ -672,9 +677,13 @@ fn disposition_params(line: &[u8]) -> Result<Disposition<'_>, StrictError> {
             }
             (value.get(value_at..end).unwrap_or_default(), end)
         };
+        let filename = key.eq_ignore_ascii_case(b"filename");
+        if filename && quoted && read_past_closing_quote(value, value_end) {
+            return Err(INVALID);
+        }
         let slot = if key.eq_ignore_ascii_case(b"name") {
             Some(&mut read.name)
-        } else if key.eq_ignore_ascii_case(b"filename") {
+        } else if filename {
             Some(&mut read.filename)
         } else {
             None
@@ -693,6 +702,25 @@ fn disposition_params(line: &[u8]) -> Result<Disposition<'_>, StrictError> {
         return Err(INVALID);
     }
     Ok(read)
+}
+
+/// Whether formidable reads a quoted `filename` on past its closing quote,
+/// which ends at `after`: into a different name than every grammar reader
+/// and the rules see.
+///
+/// formidable 3.x matches `/\bfilename=("(.*?)"|token)($|;\s)/i`. The quoted
+/// value is lazy and must be followed by the end of the value or by `;` and
+/// whitespace, so after `filename="a.txt";x=".php"` (no space after the `;`)
+/// or `filename="a.txt" ; x=".php"` (whitespace before it) the match runs on
+/// to the next `"` that is followed by such an anchor, and the name it reads
+/// is `a.txt";x=".php`. Without a later `"` formidable reads no name at all,
+/// which hides nothing, so only a closing quote that misses the anchor *and*
+/// has another `"` after it is refused. A quoted value here never holds a
+/// `"` of its own: backslash escapes are refused.
+fn read_past_closing_quote(value: &[u8], after: usize) -> bool {
+    let rest = value.get(after..).unwrap_or_default();
+    let anchored = matches!(rest, [] | [b';', b' ' | b'\t', ..]);
+    !anchored && rest.contains(&b'"')
 }
 
 /// Whether `value`, the bytes after a `Content-Disposition`'s colon, holds
@@ -1880,6 +1908,82 @@ mod tests {
         assert_eq!(parameter_occurrences(b"; x=\"\x80filename=b\"", b"filename="), 1);
         assert_eq!(parameter_occurrences(b"\xfffilename=b", b"filename="), 1);
         assert_eq!(parameter_occurrences(b"filename=", b""), 0);
+    }
+
+    /// formidable's file-name expression ends a quoted value only at a quote
+    /// followed by the end of the value or by `;` and whitespace. A closing
+    /// quote that misses that anchor is refused when another `"` follows,
+    /// which formidable would read on to; without one, formidable reads no
+    /// name, and the value is accepted.
+    #[test]
+    fn a_quoted_file_name_formidable_reads_past_is_refused() {
+        for (rest, past) in [
+            ("", false),
+            ("; x=\"y\"", false),
+            (";\tx=\"y\"", false),
+            ("; size=1", false),
+            (";size=1", false),
+            (" ", false),
+            (";", false),
+            (";x=\".php\"", true),
+            (" ; x=\".php\"", true),
+            ("\t; x=\".php\"", true),
+            (";x=\"y\"; z=1", true),
+            (" \"", true),
+        ] {
+            assert_eq!(read_past_closing_quote(rest.as_bytes(), 0), past, "{rest:?}");
+        }
+        for value in [
+            "form-data; name=\"doc\"; filename=\"a.txt\";x=\".php\"",
+            "form-data; name=\"doc\"; filename=\"a.txt\" ; x=\".php\"",
+            "form-data; name=\"doc\"; filename=\"\";x=\".php\"",
+            "form-data; name=\"doc\"; FILENAME=\"a.txt\";x=\".php\"",
+            "form-data; filename=\"a.txt\";name=\"doc\"",
+        ] {
+            let line = format!("Content-Disposition: {value}");
+            assert_eq!(
+                disposition_params(line.as_bytes()),
+                Err(StrictError::InvalidDisposition),
+                "{value}"
+            );
+        }
+        for (value, name, filename) in [
+            (
+                "form-data; name=\"doc\"; filename=\"a.txt\";size=1",
+                Some("doc"),
+                Some("a.txt"),
+            ),
+            (
+                "form-data; name=\"doc\"; filename=\"a.txt\"; size=1",
+                Some("doc"),
+                Some("a.txt"),
+            ),
+            (
+                "form-data; name=\"doc\"; filename=\"a.txt\" ",
+                Some("doc"),
+                Some("a.txt"),
+            ),
+            (
+                "form-data; name=\"doc\"; filename=\"a.txt\"; x=\"y\"",
+                Some("doc"),
+                Some("a.txt"),
+            ),
+            ("form-data; name=\"doc\";filename=\"a.txt\"", Some("doc"), Some("a.txt")),
+            ("form-data; name=\"doc\";x=\"y\"", Some("doc"), None),
+            (
+                "form-data; name=\"doc\"; filename=a.txt;x=\"y\"",
+                Some("doc"),
+                Some("a.txt"),
+            ),
+        ] {
+            let line = format!("Content-Disposition: {value}");
+            let read = disposition_params(line.as_bytes()).map(|read| (read.name, read.filename));
+            assert_eq!(
+                read,
+                Ok((name.map(str::as_bytes), filename.map(str::as_bytes))),
+                "{value}"
+            );
+        }
     }
 
     /// A `filename=`, `filename*=` or `name=` a regular-expression reader
