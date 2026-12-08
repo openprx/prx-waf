@@ -625,7 +625,7 @@ mod tests {
 
         // No further events: the window closes with nothing to summarise and
         // the bucket is retired.
-        assert!(c.flush(t0 + window).is_empty());
+        assert_eq!(c.flush(t0 + window), [] as [waf_common::notify::NotificationEvent; 0]);
         assert!(c.buckets.is_empty(), "quiet buckets are released");
 
         assert!(

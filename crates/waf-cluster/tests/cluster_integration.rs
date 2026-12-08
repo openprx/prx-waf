@@ -199,16 +199,16 @@ async fn two_nodes_connect_and_exchange_heartbeat() {
 #[tokio::test]
 async fn cert_generation_and_roundtrip() {
     let ca = CertificateAuthority::generate(365).expect("CA generate");
-    assert!(!ca.cert_pem().is_empty());
+    assert_ne!(ca.cert_pem(), "");
     assert!(ca.cert_pem().starts_with("-----BEGIN CERTIFICATE-----"));
     let _der = ca.cert_der().expect("CA DER");
 
     let node_cert = NodeCertificate::generate("test-node", &ca, 1).expect("node cert");
-    assert!(!node_cert.cert_pem.is_empty());
-    assert!(!node_cert.key_pem.is_empty());
+    assert_ne!(node_cert.cert_pem, "");
+    assert_ne!(node_cert.key_pem, "");
 
     let chain = node_cert.cert_chain_der().expect("cert chain DER");
-    assert!(!chain.is_empty());
+    assert_ne!(chain, [] as [rustls::pki_types::CertificateDer<'_>; 0]);
     node_cert.private_key_der().expect("private key DER");
 }
 

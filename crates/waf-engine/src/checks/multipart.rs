@@ -747,8 +747,8 @@ mod tests {
     fn a_part_without_a_filename_is_not_a_file() {
         let body = "--b\nContent-Disposition: form-data; name=\"note\"\n\nhi\n--b--\n";
         let mp = parse(body.as_bytes(), "b");
-        assert!(owned(mp.files()).is_empty());
-        assert!(owned(mp.files_names()).is_empty());
+        assert_eq!(owned(mp.files()), [] as [String; 0]);
+        assert_eq!(owned(mp.files_names()), [] as [String; 0]);
     }
 
     /// Two parts may legitimately carry the same file name.
@@ -826,7 +826,7 @@ mod tests {
         let mp = parse(b"--b\ntest\n--b\nyet another test\n--b--\n", "b");
         assert!(mp.malformed());
         assert!(mp.yielded_nothing());
-        assert!(owned(mp.part_headers()).is_empty());
+        assert_eq!(owned(mp.part_headers()), [] as [String; 0]);
     }
 
     /// A missing closing delimiter is malformed but does not discard the parts
@@ -948,7 +948,7 @@ mod tests {
         );
         let mp = parse(body.as_bytes(), "b");
         assert!(mp.malformed());
-        assert!(owned(mp.files()).is_empty());
+        assert_eq!(owned(mp.files()), [] as [String; 0]);
     }
 
     /// So is a part with an unreasonable number of headers.
@@ -963,7 +963,7 @@ mod tests {
         );
         let mp = parse(body.as_bytes(), "b");
         assert!(mp.malformed());
-        assert!(owned(mp.files()).is_empty());
+        assert_eq!(owned(mp.files()), [] as [String; 0]);
     }
 
     /// A nested `multipart/mixed` part is one part of the outer envelope; its
@@ -1014,7 +1014,7 @@ mod tests {
         // The invalid byte becomes U+FFFD; everything around it is preserved,
         // so the file name is still recognisable rather than dropped.
         assert_eq!(files, ["a\u{fffd}.txt"]);
-        assert!(!mp.payload_surface().is_empty());
+        assert_ne!(mp.payload_surface(), "");
     }
 
     /// A `Content-Disposition` with no parameters at all is still a part.
@@ -1022,8 +1022,8 @@ mod tests {
     fn a_bare_content_disposition_yields_no_parameters() {
         let mp = parse(b"--b\r\nContent-Disposition: form-data\r\n\r\nx\r\n--b--\r\n", "b");
         assert_eq!(mp.parts.len(), 1);
-        assert!(owned(mp.files()).is_empty());
-        assert!(owned(mp.files_names()).is_empty());
+        assert_eq!(owned(mp.files()), [] as [String; 0]);
+        assert_eq!(owned(mp.files_names()), [] as [String; 0]);
     }
 
     /// An unquoted parameter value contributes nothing: RFC 7578 requires the
@@ -1034,8 +1034,8 @@ mod tests {
             b"--b\r\nContent-Disposition: form-data; name=f; filename=a.php\r\n\r\nx\r\n--b--\r\n",
             "b",
         );
-        assert!(owned(mp.files()).is_empty());
-        assert!(owned(mp.files_names()).is_empty());
+        assert_eq!(owned(mp.files()), [] as [String; 0]);
+        assert_eq!(owned(mp.files_names()), [] as [String; 0]);
     }
 
     /// `filename` must not be confused with `name`.
@@ -1054,7 +1054,7 @@ mod tests {
     fn a_headerless_part_is_payload_only() {
         let mp = parse(b"--b\r\n\r\njust payload\r\n--b--\r\n", "b");
         assert_eq!(mp.parts.len(), 1);
-        assert!(owned(mp.part_headers()).is_empty());
+        assert_eq!(owned(mp.part_headers()), [] as [String; 0]);
         assert_eq!(mp.payload_surface(), "just payload");
     }
 

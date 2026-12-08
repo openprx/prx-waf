@@ -899,7 +899,7 @@ mod tests {
     fn phase_metric_labels_are_unique_and_well_formed() {
         let mut labels: Vec<&str> = Phase::ALL.iter().map(|p| p.metric_label()).collect();
         for label in &labels {
-            assert!(!label.is_empty());
+            assert_ne!(*label, "");
             assert!(
                 label
                     .bytes()
@@ -925,8 +925,8 @@ mod tests {
         // An empty value is still a member; an empty *member* is not.
         assert_eq!(pairs("a="), [("a", "")]);
         assert_eq!(pairs("&&a=1&&"), [("a", "1")]);
-        assert!(pairs("").is_empty());
-        assert!(pairs("&&&").is_empty());
+        assert_eq!(pairs(""), [] as [(&str, &str); 0]);
+        assert_eq!(pairs("&&&"), [] as [(&str, &str); 0]);
     }
 
     #[test]

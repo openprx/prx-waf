@@ -165,11 +165,11 @@ mod tests {
         let ca = CertificateAuthority::generate(3650).unwrap();
         let node_cert = NodeCertificate::generate("test-node-001", &ca, 365).unwrap();
 
-        assert!(!node_cert.cert_pem.is_empty());
-        assert!(!node_cert.key_pem.is_empty());
+        assert_ne!(node_cert.cert_pem, "");
+        assert_ne!(node_cert.key_pem, "");
 
         let chain = node_cert.cert_chain_der().unwrap();
-        assert!(!chain.is_empty());
+        assert_ne!(chain, [] as [rustls_pki_types::CertificateDer<'_>; 0]);
         node_cert.private_key_der().unwrap();
     }
 

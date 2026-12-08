@@ -369,7 +369,7 @@ mod tests {
     #[test]
     fn plain_empty_body_is_empty() {
         let parsed = parse_ip_feed("", IpFeedFormat::Plain);
-        assert!(parsed.nets.is_empty());
+        assert_eq!(parsed.nets, [] as [ipnet::IpNet; 0]);
         assert_eq!(parsed.skipped, 0);
     }
 

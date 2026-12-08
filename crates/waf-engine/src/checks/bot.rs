@@ -877,7 +877,10 @@ mod tests {
     #[test]
     fn explain_on_a_clean_user_agent_is_empty() {
         let checker = BotCheck::new();
-        assert!(checker.explain("Mozilla/5.0 (Macintosh) Safari/605.1").is_empty());
+        assert_eq!(
+            checker.explain("Mozilla/5.0 (Macintosh) Safari/605.1"),
+            [] as [BotMatch; 0]
+        );
     }
 
     #[test]

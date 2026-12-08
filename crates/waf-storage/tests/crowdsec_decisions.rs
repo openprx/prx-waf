@@ -290,8 +290,11 @@ async fn an_empty_full_pull_empties_the_mirror() {
 
     db.replace_crowdsec_decisions(&[]).await.expect("empty replace");
 
-    assert!(tagged(&db, &tag).await.is_empty());
-    assert!(db.load_active_crowdsec_decisions().await.expect("load").is_empty());
+    assert_eq!(tagged(&db, &tag).await, [] as [(i64, String); 0]);
+    assert_eq!(
+        db.load_active_crowdsec_decisions().await.expect("load"),
+        [] as [waf_storage::models::CrowdSecDecisionRow; 0]
+    );
 }
 
 /// Every mirror call must tolerate an empty input without a round-trip or an

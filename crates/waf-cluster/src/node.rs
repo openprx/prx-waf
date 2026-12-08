@@ -608,7 +608,7 @@ mod tests {
     async fn node_new_default_id_generated() {
         let config = test_config("", "main");
         let node = NodeState::new(config, StorageMode::Full).unwrap();
-        assert!(!node.node_id.is_empty());
+        assert_ne!(node.node_id, "");
         assert!(node.node_id.starts_with("node-"));
     }
 

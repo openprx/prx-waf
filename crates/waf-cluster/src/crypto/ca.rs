@@ -139,8 +139,8 @@ mod tests {
     #[test]
     fn generate_ca_roundtrip() {
         let ca = CertificateAuthority::generate(3650).unwrap();
-        assert!(!ca.cert_pem().is_empty());
-        assert!(!ca.key_pem().is_empty());
+        assert_ne!(ca.cert_pem(), "");
+        assert_ne!(ca.key_pem(), "");
         assert!(ca.cert_pem().starts_with("-----BEGIN CERTIFICATE-----"));
         // Ed25519 private key PEM
         assert!(ca.key_pem().contains("PRIVATE KEY"));

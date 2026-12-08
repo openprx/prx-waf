@@ -2509,7 +2509,7 @@ mod env_override_tests {
             parse_env_list(" 10.0.0.0/8 , ,192.168.0.0/16,"),
             vec!["10.0.0.0/8".to_string(), "192.168.0.0/16".to_string()]
         );
-        assert!(parse_env_list("   ").is_empty());
+        assert_eq!(parse_env_list("   "), [] as [String; 0]);
     }
 
     /// A cluster section carrying distinct TOML values, so overrides are
@@ -2605,7 +2605,7 @@ mod env_override_tests {
 
         assert_eq!(cfg.storage.database_url, default_db);
         assert!(!cfg.proxy.trust_proxy_headers);
-        assert!(cfg.proxy.trusted_proxies.is_empty());
+        assert_eq!(cfg.proxy.trusted_proxies, [] as [String; 0]);
         let c = cfg.cluster.as_ref().expect("cluster present");
         assert_eq!(c.join_token, "toml-token");
         assert_eq!(c.members, vec!["toml-a"]);

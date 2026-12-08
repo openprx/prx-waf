@@ -5928,7 +5928,7 @@ rules:
         let report = checker.load_overrides(&[override_spec("PROBE-001", None, RuleState::Disabled)]);
         assert_eq!(report.applied, 1);
         assert_eq!(report.disabled, 1);
-        assert!(report.unknown_rule_ids.is_empty());
+        assert_eq!(report.unknown_rule_ids, [] as [String; 0]);
         assert!(
             checker.check(&ctx).is_none(),
             "a disabled rule must not be evaluated, let alone block"
@@ -8912,7 +8912,7 @@ rules:
                 value: "1".into()
             }]
         );
-        assert!(decode_args("").is_empty());
+        assert_eq!(decode_args(""), [] as [Arg; 0]);
     }
 
     /// HTTP parameter pollution: repeats are kept, in order, never merged.

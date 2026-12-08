@@ -709,7 +709,7 @@ mod tests {
         headers.insert("x-crs-test".to_owned(), "abc-s".to_owned());
         let ctx = ctx_with(headers);
         sink.record_marker(&ctx);
-        assert!(drain(&sink).is_empty());
+        assert_eq!(drain(&sink), "");
     }
 
     #[test]
@@ -738,7 +738,7 @@ mod tests {
     fn nothing_is_recorded_for_a_request_that_matched_nothing() {
         let sink = AuditLogSink::new(&enabled_config());
         sink.record_rule_hits(&ctx_with(HashMap::new()), &[], BELOW);
-        assert!(drain(&sink).is_empty());
+        assert_eq!(drain(&sink), "");
     }
 
     #[test]

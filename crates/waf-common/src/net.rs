@@ -444,7 +444,7 @@ mod tests {
             "2001:db8::1".to_owned(),
         ];
         assert_eq!(ipv4_mapped_entries(&entries), vec!["::ffff:10.0.0.1 (use 10.0.0.1)"]);
-        assert!(ipv4_mapped_entries(&["10.0.0.0/8".to_owned()]).is_empty());
-        assert!(ipv4_mapped_entries(&[]).is_empty());
+        assert_eq!(ipv4_mapped_entries(&["10.0.0.0/8".to_owned()]), [] as [String; 0]);
+        assert_eq!(ipv4_mapped_entries(&[]), [] as [String; 0]);
     }
 }

@@ -1151,8 +1151,11 @@ mod tests {
         // The whole-body view already covers form VALUES — only a NoSQL operator key
         // in a parameter NAME is extracted from a form body, and this one has none.
         let body = b"name=alice&role=admin&page=2";
-        assert!(extract_body_fields(body, Some("application/x-www-form-urlencoded"), 64).is_empty());
-        assert!(extract_body_fields(body, None, 64).is_empty());
+        assert_eq!(
+            extract_body_fields(body, Some("application/x-www-form-urlencoded"), 64),
+            [] as [(Cow<'_, str>, String); 0]
+        );
+        assert_eq!(extract_body_fields(body, None, 64), [] as [(Cow<'_, str>, String); 0]);
     }
 
     // ── NoSQL operators in urlencoded bracket parameter names ────────────────────
@@ -1238,7 +1241,7 @@ mod tests {
     fn query_non_operator_dollar_segment_is_filtered_by_allowlist() {
         // Same allowlist as the JSON path: a `$`-prefixed segment that is not a known
         // Mongo operator is not a leaf and spends no budget slot.
-        assert!(query_ops("a[$schema]=x&b[$ref]=y&c[$k000]=z").is_empty());
+        assert_eq!(query_ops("a[$schema]=x&b[$ref]=y&c[$k000]=z"), [] as [String; 0]);
     }
 
     #[test]
@@ -1252,10 +1255,10 @@ mod tests {
     #[test]
     fn query_malformed_brackets_do_not_panic_and_do_not_over_match() {
         // Unbalanced / empty groups stop the walk where they stop parsing.
-        assert!(query_ops("a[$ne=1").is_empty());
-        assert!(query_ops("a[=1").is_empty());
-        assert!(query_ops("a[]=1").is_empty());
-        assert!(query_ops("[[[[$=1").is_empty());
+        assert_eq!(query_ops("a[$ne=1"), [] as [String; 0]);
+        assert_eq!(query_ops("a[=1"), [] as [String; 0]);
+        assert_eq!(query_ops("a[]=1"), [] as [String; 0]);
+        assert_eq!(query_ops("[[[[$=1"), [] as [String; 0]);
         assert_eq!(query_ops("a[$ne]]]=1"), vec!["$ne"]);
     }
 
@@ -1275,14 +1278,14 @@ mod tests {
 
         let mut zero = Vec::new();
         extract_urlencoded_nosql_ops("a[$ne]=1", QUERY_NOSQL_OP_LABEL, 0, &mut zero);
-        assert!(zero.is_empty());
+        assert_eq!(zero, [] as [(Cow<'_, str>, String); 0]);
     }
 
     #[test]
     fn query_oversized_surface_is_declined() {
         // Same ceiling as the structured extractor: past it nothing is scanned.
         let huge = format!("{}[$ne]=1", "a".repeat(MAX_EXTRACT_INPUT_BYTES));
-        assert!(query_ops(&huge).is_empty());
+        assert_eq!(query_ops(&huge), [] as [String; 0]);
     }
 
     #[test]
@@ -1325,13 +1328,22 @@ mod tests {
     fn plain_sqli_body_is_not_extracted() {
         // A bare (non-structured) body must yield nothing extra (zero regression
         // for the existing Lane 2 body tests).
-        assert!(extract_body_fields(b"1' OR '1'='1", None, 64).is_empty());
+        assert_eq!(
+            extract_body_fields(b"1' OR '1'='1", None, 64),
+            [] as [(Cow<'_, str>, String); 0]
+        );
     }
 
     #[test]
     fn empty_body_and_zero_budget_yield_nothing() {
-        assert!(extract_body_fields(b"", Some("application/json"), 64).is_empty());
-        assert!(extract_body_fields(br#"{"a":"b"}"#, Some("application/json"), 0).is_empty());
+        assert_eq!(
+            extract_body_fields(b"", Some("application/json"), 64),
+            [] as [(Cow<'_, str>, String); 0]
+        );
+        assert_eq!(
+            extract_body_fields(br#"{"a":"b"}"#, Some("application/json"), 0),
+            [] as [(Cow<'_, str>, String); 0]
+        );
     }
 
     #[test]
@@ -1347,7 +1359,10 @@ mod tests {
         let mut body = Vec::from(&b"[\""[..]);
         body.extend(std::iter::repeat_n(b'a', MAX_EXTRACT_INPUT_BYTES + 10));
         body.extend_from_slice(b"\"]");
-        assert!(extract_body_fields(&body, Some("application/json"), 64).is_empty());
+        assert_eq!(
+            extract_body_fields(&body, Some("application/json"), 64),
+            [] as [(Cow<'_, str>, String); 0]
+        );
     }
 
     // ── DoS: deep nesting must never overflow the stack ─────────────────────────

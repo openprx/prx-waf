@@ -401,7 +401,7 @@ mod tests {
     fn xml_attributes_are_one_member_each() {
         let parsed = parse_xml(br#"<r><t a="1" b="2"/><t a="3"/></r>"#);
         assert_eq!(parsed.attrs, vec!["1".to_owned(), "2".to_owned(), "3".to_owned()]);
-        assert!(parsed.text.is_empty());
+        assert_eq!(parsed.text, "");
     }
 
     #[test]
@@ -426,7 +426,7 @@ mod tests {
     fn an_oversized_body_is_declined_by_both_processors() {
         let big = vec![b'a'; MAX_BODY_BYTES + 1];
         assert_eq!(parse_xml(&big), XmlBody::default());
-        assert!(json_args(&big).is_empty());
+        assert_eq!(json_args(&big), [] as [(String, String); 0]);
     }
 
     #[test]
@@ -470,8 +470,8 @@ mod tests {
 
     #[test]
     fn malformed_json_yields_no_members() {
-        assert!(json_args(b"{not json").is_empty());
-        assert!(json_args(b"").is_empty());
+        assert_eq!(json_args(b"{not json"), [] as [(String, String); 0]);
+        assert_eq!(json_args(b""), [] as [(String, String); 0]);
     }
 
     #[test]
@@ -481,7 +481,7 @@ mod tests {
             "[".repeat(MAX_PARSE_INPUT_DEPTH + 5),
             "]".repeat(MAX_PARSE_INPUT_DEPTH + 5)
         );
-        assert!(json_args(deep.as_bytes()).is_empty());
+        assert_eq!(json_args(deep.as_bytes()), [] as [(String, String); 0]);
     }
 
     #[test]

@@ -222,7 +222,7 @@ mod tests {
         append(&mut map, "host", "example.com");
         append(&mut map, "content-length", "42");
         let findings = detect(&map);
-        assert!(findings.is_empty());
+        assert_eq!(findings, [] as [SmugglingIndicator; 0]);
         // A clean request must not allocate the findings Vec.
         assert_eq!(findings.capacity(), 0);
     }
@@ -231,7 +231,7 @@ mod tests {
     fn clean_chunked_request_is_not_flagged() {
         let mut map = HeaderMap::new();
         append(&mut map, "transfer-encoding", "chunked");
-        assert!(detect(&map).is_empty());
+        assert_eq!(detect(&map), [] as [SmugglingIndicator; 0]);
     }
 
     #[test]
@@ -305,14 +305,14 @@ mod tests {
         // from being a false positive.
         let mut map = HeaderMap::new();
         append(&mut map, "transfer-encoding", "Chunked");
-        assert!(detect(&map).is_empty());
+        assert_eq!(detect(&map), [] as [SmugglingIndicator; 0]);
     }
 
     #[test]
     fn te_surrounding_whitespace_is_canonical() {
         let mut map = HeaderMap::new();
         append(&mut map, "transfer-encoding", "  chunked\t");
-        assert!(detect(&map).is_empty());
+        assert_eq!(detect(&map), [] as [SmugglingIndicator; 0]);
     }
 
     #[test]

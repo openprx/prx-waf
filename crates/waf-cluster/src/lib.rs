@@ -198,7 +198,7 @@ impl ClusterNode {
 
             // Register channel with NodeState so broadcast() reaches this peer.
             node_state.add_peer_channel(tx.clone());
-            peer_senders.push(tx.clone());
+            peer_senders.push(tx);
 
             // The JoinRequest is no longer queued here: `ClusterClient` sends it
             // on every (re)connection, so a node that drops its link — or that

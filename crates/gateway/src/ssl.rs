@@ -411,7 +411,7 @@ impl SslManager {
         for cert in due {
             let mgr = Arc::clone(&self);
             let domain = cert.domain.clone();
-            let host_code = cert.host_code.clone();
+            let host_code = cert.host_code;
             tokio::spawn(async move {
                 match mgr.request_certificate(&host_code, &domain).await {
                     // The renewal has reached the database, and that is as far

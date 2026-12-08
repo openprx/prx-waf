@@ -593,7 +593,7 @@ mod tests {
     fn renewed_rows_of_the_served_domain_are_not_reported_as_unserved() {
         // What the store looks like after `waf.test` has been renewed twice.
         let usable = [row("waf.test"), row("waf.test"), row("waf.test")];
-        assert!(unserved_domains(&usable, 0).is_empty());
+        assert_eq!(unserved_domains(&usable, 0), [] as [String; 0]);
     }
 
     #[test]
@@ -613,8 +613,8 @@ mod tests {
 
     #[test]
     fn nothing_is_unserved_when_nothing_is_served() {
-        assert!(unserved_domains(&[], 0).is_empty());
-        assert!(unserved_domains(&[row("a.test")], 7).is_empty());
+        assert_eq!(unserved_domains(&[], 0), [] as [String; 0]);
+        assert_eq!(unserved_domains(&[row("a.test")], 7), [] as [String; 0]);
     }
 
     #[test]

@@ -267,8 +267,8 @@ mod tests {
         // repository is measuring a different rule set than it claims to.
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../configs/default.toml");
         let app = waf_common::config::load_config(path).expect("shipped default.toml must load + validate");
-        assert!(app.content_security.rules_enabled.is_empty());
-        assert!(app.content_security.rules_disabled.is_empty());
+        assert_eq!(app.content_security.rules_enabled, [] as [String; 0]);
+        assert_eq!(app.content_security.rules_disabled, [] as [String; 0]);
         let rt = RuntimeContentSecurityConfig::compile(&app.content_security).expect("compiles");
         assert!(rt.rule_toggles.is_empty());
     }
