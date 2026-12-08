@@ -1201,9 +1201,9 @@ impl NodeState {
                 // self-signed grant a "majority of one". A second node is
                 // involved in any claim that reaches here.
                 let quorum_total = self.quorum_total().await.max(2);
-                self.election.verify_result(result, quorum_total)
+                self.election.verify_result(result, quorum_total, now_ms)
             }
-            MainClaim::Genesis(proof) => self.election.verify_genesis(proof, auth_id).map(Some),
+            MainClaim::Genesis(proof) => self.election.verify_genesis(proof, auth_id, now_ms).map(Some),
         };
         let claim_epoch = match verified {
             Ok(epoch) => epoch,
@@ -2169,6 +2169,44 @@ mod tests {
         )
         .await;
         assert_eq!(node.election.current_epoch_id(), newer.epoch_id().ok());
+    }
+
+    /// R1-1 (adoption): `adopt_main` judges the epoch clock bound at the time
+    /// it is given, for a genesis claim and for a quorum certificate alike; an
+    /// epoch dated exactly at the bound is adopted.
+    #[tokio::test]
+    async fn adoption_refuses_epochs_dated_beyond_the_clock_bound() {
+        use crate::test_support::TestPki;
+        let pki = TestPki::new();
+        let now = 5_000_000_000;
+        let node = NodeState::new_at(mesh_config("b", "worker"), StorageMode::Full, now - 60_000).unwrap();
+        node.attach_cluster_identity(pki.identity("b"));
+        let bound = crate::election::MAX_EPOCH_CLOCK_SKEW_MS;
+
+        let beyond = pki.genesis_in("a", &TestPki::epoch(now + bound + 1));
+        let qc = pki.election_result_in(&beyond, 1, "c", &["c", "b"]);
+        for (claim, from) in [(MainClaim::Genesis(&beyond), "a"), (MainClaim::Elected(&qc), "c")] {
+            let outcome = node
+                .adopt_main_at(claim, from, AdoptPath::Announcement, None, now)
+                .await;
+            assert!(
+                matches!(
+                    outcome,
+                    AdoptOutcome::Refused(RefuseReason::Proof(ResultRejection::EpochAhead { .. }))
+                ),
+                "{from}: {outcome:?}"
+            );
+        }
+        assert!(node.main_node_id().await.is_none());
+        assert_eq!(node.election.current_epoch_id(), None);
+
+        let at_bound = pki.genesis_in("a", &TestPki::epoch(now + bound));
+        assert_eq!(
+            node.adopt_main_at(MainClaim::Genesis(&at_bound), "a", AdoptPath::Announcement, None, now)
+                .await,
+            AdoptOutcome::Adopted
+        );
+        assert_eq!(node.election.current_epoch_id(), at_bound.epoch_id().ok());
     }
 
     /// Only a Main announces, and it announces its own proof.

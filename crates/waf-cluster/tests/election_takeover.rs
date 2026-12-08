@@ -1859,6 +1859,80 @@ async fn t27_a_cluster_without_epochs_still_elects() {
     );
 }
 
+/// `true` when `outcome` refuses an epoch certificate dated beyond the clock
+/// bound (R1-1).
+const fn is_epoch_ahead(outcome: &AdoptOutcome) -> bool {
+    matches!(
+        outcome,
+        AdoptOutcome::Refused(RefuseReason::Proof(ResultRejection::EpochAhead { .. }))
+    )
+}
+
+/// T28 (review probe L inverted, R1-1). One start of the configured Main `a`
+/// with its clock 30 days ahead opened `E_future`, and `c` won an election in
+/// it. After a whole-cluster restart `a` is live on a correct-clock genesis
+/// and `b` follows it. `c`'s certificate is refused at `b` and at `a` as dated
+/// beyond the clock bound, and so is `a`'s own future-dated genesis; `a` stays
+/// Main, and its next restart still reclaims. An epoch dated within the bound
+/// is adopted as any newer epoch is.
+#[tokio::test]
+async fn t28_an_epoch_dated_beyond_the_clock_bound_is_refused_everywhere() {
+    let pki = TestPki::new();
+    let members = ["a", "b", "c"];
+    let future = pki.genesis_in("a", &TestPki::epoch(now_ms() + 30 * 24 * 3_600_000));
+    let c_won = pki.election_result_in(&future, 1, "c", &["c", "b"]);
+
+    let now_epoch = pki.genesis_in("a", &TestPki::epoch(now_ms()));
+    let a = epoch_main(&pki, "a", &members, now_epoch.clone()).await;
+    let b = bare_node(&pki, "b", &members);
+    assert_eq!(
+        b.adopt_main(MainClaim::Genesis(&now_epoch), "a", AdoptPath::Join, None)
+            .await,
+        AdoptOutcome::Adopted
+    );
+
+    for node in [&b, &a] {
+        let outcome = node
+            .adopt_main(MainClaim::Elected(&c_won), "c", AdoptPath::Announcement, None)
+            .await;
+        assert!(is_epoch_ahead(&outcome), "{}: {outcome:?}", node.node_id);
+    }
+    let own_future = b
+        .adopt_main(MainClaim::Genesis(&future), "a", AdoptPath::Announcement, None)
+        .await;
+    assert!(is_epoch_ahead(&own_future), "a's future-dated genesis: {own_future:?}");
+    if let AdoptOutcome::Refused(reason) = &own_future {
+        assert!(
+            reason.to_string().contains("clock"),
+            "the refusal names the clock: {reason}"
+        );
+    }
+    assert_eq!(a.current_role().await, NodeRole::Main, "a stays Main");
+    assert_eq!(b.main_node_id().await.as_deref(), Some("a"));
+    for node in [&a, &b] {
+        assert_eq!(node.election.current_epoch_id(), now_epoch.epoch_id().ok());
+        assert_eq!(node.election.current_term_sync(), 0, "no term moves");
+    }
+
+    // `a` restarts again with a correct clock: it reclaims at `b`.
+    let again = pki.genesis_in("a", &TestPki::epoch(now_ms() + 1));
+    assert_eq!(
+        b.adopt_main(MainClaim::Genesis(&again), "a", AdoptPath::Announcement, None)
+            .await,
+        AdoptOutcome::Adopted
+    );
+
+    // Within the bound (one minute ahead) a newer epoch is adopted.
+    let within = pki.genesis_in("a", &TestPki::epoch(now_ms() + 60_000));
+    let c_within = pki.election_result_in(&within, 1, "c", &["c", "b"]);
+    assert_eq!(
+        b.adopt_main(MainClaim::Elected(&c_within), "c", AdoptPath::Announcement, None)
+            .await,
+        AdoptOutcome::Adopted
+    );
+    assert_eq!(b.election.current_epoch_id(), within.epoch_id().ok());
+}
+
 /// PD (probe D inverted, P3-2). A node without an epoch, past its window,
 /// follows a genuine certificate far above the old term ceiling, and so does a
 /// node that learns the epoch from the certificate.

@@ -102,6 +102,11 @@
 //! proofs are ranked by `(epoch, term)` in
 //! [`crate::node::NodeState::adopt_main`]. Clusters without such a Main run in
 //! the `legacy` epoch, which ranks below every minted one.
+//!
+//! The rank is the minter's wall clock, so an epoch certificate dated more than
+//! [`MAX_EPOCH_CLOCK_SKEW_MS`] ahead of this node's clock is refused wherever
+//! one is verified ([`ResultRejection::EpochAhead`]): one start with a clock far
+//! ahead would otherwise open an epoch that outranks every later restart.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -150,6 +155,20 @@ pub const MAX_BALLOT_GRANTS: usize = 512;
 /// the window ends. Both proof kinds are announced, so a restarted configured
 /// Main reclaims the cluster through the same path.
 pub const ANNOUNCE_INTERVAL_MS: u64 = 5_000;
+
+/// How far ahead of this node's wall clock an epoch certificate may be dated
+/// (B11, fix round 2): 5 minutes.
+///
+/// Epochs rank by the minter's clock. A configured Main that once started with
+/// its clock far ahead (an RTC in local time before NTP sync, a wrong or
+/// spoofed NTP source) would open an epoch that outranks every epoch it mints
+/// later with a correct clock, and a quorum certificate won in it would depose
+/// the configured Main after every restart until real time caught up. Every
+/// node therefore refuses an epoch certificate whose `issued_at_ms` is more
+/// than this far ahead of its own clock, with a reason that names the clock.
+/// Cluster clocks must agree within this bound (NTP); a node whose clock lags
+/// by more refuses legitimate epochs and follows no Main, which fails closed.
+pub const MAX_EPOCH_CLOCK_SKEW_MS: u64 = 300_000;
 
 /// The vote this node granted, together with the term it was granted in.
 ///
@@ -343,6 +362,11 @@ pub enum ResultRejection {
     /// The result's epoch certificate does not verify, names an undeclared
     /// minter, or is from another epoch than this node's (B11, Addendum 1).
     EpochInvalid { reason: String },
+    /// A genuine epoch certificate (a genesis proof, or a result's epoch
+    /// certificate) is dated more than [`MAX_EPOCH_CLOCK_SKEW_MS`] ahead of
+    /// this node's clock: the minter's clock was ahead, or this node's clock
+    /// is behind.
+    EpochAhead { epoch: EpochId, ahead_ms: u64 },
     /// The genesis proof names a node other than the peer presenting it.
     GenesisWrongNode { named: String, responder: String },
     /// The genesis proof does not verify under the cluster CA key.
@@ -381,6 +405,12 @@ impl fmt::Display for ResultRejection {
                 "announced ballot holds {counted} verified vote(s), short of a majority of {quorum_total}"
             ),
             Self::EpochInvalid { reason } => write!(f, "election result's epoch is not valid here: {reason}"),
+            Self::EpochAhead { epoch, ahead_ms } => write!(
+                f,
+                "cluster epoch {epoch} is dated {ahead_ms} ms ahead of this node's clock, more than the \
+                 {MAX_EPOCH_CLOCK_SKEW_MS} ms allowed: the clock of the node that opened it is ahead, or this \
+                 node's clock is behind; synchronise the cluster clocks (NTP)"
+            ),
             Self::GenesisWrongNode { named, responder } => {
                 write!(f, "genesis proof names '{named}' but was presented by '{responder}'")
             }
@@ -553,14 +583,15 @@ impl ElectionManager {
     /// its pre-vote round are cleared. Refused unless the epoch is newer than
     /// this node's (legacy is the oldest). Returns the epoch entered.
     ///
-    /// Does **not** verify the CA signature: callers pass a certificate that
-    /// [`ClusterIdentity::verify_genesis`] accepted, or one this node minted.
+    /// Does **not** verify the CA signature or the clock bound: callers pass a
+    /// certificate that [`Self::verify_genesis`] or [`Self::verify_result`]
+    /// accepted, or one this node minted. Crate-private for that reason (R1-4).
     ///
     /// # Errors
     ///
     /// `Err(current epoch)` when the certificate's id is malformed or not newer
     /// than the current epoch.
-    pub fn enter_epoch(&self, cert: &GenesisProof, term: u64) -> Result<EpochId, Option<EpochId>> {
+    pub(crate) fn enter_epoch(&self, cert: &GenesisProof, term: u64) -> Result<EpochId, Option<EpochId>> {
         let mut state = self.state.lock();
         let current = state.epoch_id();
         let Ok(id) = cert.epoch_id() else {
@@ -993,8 +1024,9 @@ impl ElectionManager {
     /// 2. the winner must be a declared cluster member (M-16) and main-eligible
     ///    (B11);
     /// 3. the ballot must be of a sane size;
-    /// 4. an epoch certificate, when present, must verify under the cluster CA
-    ///    and name a declared member as its minter;
+    /// 4. an epoch certificate, when present, must verify under the cluster CA,
+    ///    name a declared member as its minter, and be dated no more than
+    ///    [`MAX_EPOCH_CLOCK_SKEW_MS`] ahead of `now_ms` (this node's clock);
     /// 5. every grant must chain-validate to the cluster CA, resolve (via its
     ///    certificate SAN) to a distinct declared member, and carry a signature
     ///    over exactly this `(epoch, term, elected_id)` — anything else is
@@ -1010,6 +1042,7 @@ impl ElectionManager {
         &self,
         result: &ElectionResult,
         quorum_total: usize,
+        now_ms: u64,
     ) -> Result<Option<EpochId>, ResultRejection> {
         self.verifications.fetch_add(1, Ordering::Relaxed);
         if result.term == 0 {
@@ -1054,6 +1087,7 @@ impl ElectionManager {
                         reason: format!("the epoch was opened by '{minter}', not a declared cluster member"),
                     });
                 }
+                epoch_within_clock_bound(id, now_ms)?;
                 Some(id)
             }
         };
@@ -1099,10 +1133,17 @@ impl ElectionManager {
     /// (B11). Returns the epoch it opens.
     ///
     /// Accepted only when it names the responder itself, only for a declared,
-    /// main-eligible member, and only when the cluster CA key signed it over its
-    /// epoch and node id. Whether the epoch is new enough to adopt is a rank
-    /// question for [`crate::node::NodeState::adopt_main`].
-    pub fn verify_genesis(&self, proof: &GenesisProof, responder: &str) -> Result<EpochId, ResultRejection> {
+    /// main-eligible member, only when the cluster CA key signed it over its
+    /// epoch and node id, and only when the epoch is dated no more than
+    /// [`MAX_EPOCH_CLOCK_SKEW_MS`] ahead of `now_ms` (this node's clock).
+    /// Whether the epoch is new enough to adopt is a rank question for
+    /// [`crate::node::NodeState::adopt_main`].
+    pub fn verify_genesis(
+        &self,
+        proof: &GenesisProof,
+        responder: &str,
+        now_ms: u64,
+    ) -> Result<EpochId, ResultRejection> {
         self.verifications.fetch_add(1, Ordering::Relaxed);
         if proof.node_id != responder {
             return Err(ResultRejection::GenesisWrongNode {
@@ -1123,10 +1164,11 @@ impl ElectionManager {
         let Some(identity) = self.identity() else {
             return Err(ResultRejection::NoClusterIdentity);
         };
-        identity
+        let (_, epoch) = identity
             .verify_genesis(proof)
-            .map(|(_, epoch)| epoch)
-            .map_err(|e| ResultRejection::GenesisInvalid { reason: e.to_string() })
+            .map_err(|e| ResultRejection::GenesisInvalid { reason: e.to_string() })?;
+        epoch_within_clock_bound(epoch, now_ms)?;
+        Ok(epoch)
     }
 
     /// Validate a broadcast `ElectionResult` and, when it verifies, adopt its
@@ -1137,9 +1179,10 @@ impl ElectionManager {
     /// rejected result changes **nothing**: not the term, not the role, not the
     /// recorded Main identity. The transport goes through
     /// [`crate::node::NodeState::adopt_main`], which ranks epochs and adds the
-    /// live-Main and conflict rules on top of this.
+    /// live-Main and conflict rules on top of this. The epoch clock bound is
+    /// judged against this node's clock, read once.
     pub fn process_result(&self, result: &ElectionResult, quorum_total: usize) -> ResultDecision {
-        let epoch = match self.verify_result(result, quorum_total) {
+        let epoch = match self.verify_result(result, quorum_total, unix_ms()) {
             Ok(epoch) => epoch,
             Err(rejection) => return ResultDecision::Rejected(rejection),
         };
@@ -1348,6 +1391,17 @@ pub async fn run_election_loop(node_state: Arc<NodeState>) {
     }
 }
 
+/// Refuse a genuine epoch certificate dated more than
+/// [`MAX_EPOCH_CLOCK_SKEW_MS`] ahead of `now_ms` (B11, fix round 2). An epoch
+/// dated exactly at the bound is accepted.
+const fn epoch_within_clock_bound(epoch: EpochId, now_ms: u64) -> Result<(), ResultRejection> {
+    let ahead_ms = epoch.issued_at_ms.saturating_sub(now_ms);
+    if ahead_ms > MAX_EPOCH_CLOCK_SKEW_MS {
+        return Err(ResultRejection::EpochAhead { epoch, ahead_ms });
+    }
+    Ok(())
+}
+
 #[allow(clippy::cast_possible_truncation)]
 fn unix_ms() -> u64 {
     SystemTime::now()
@@ -1361,6 +1415,11 @@ fn unix_ms() -> u64 {
 mod tests {
     use super::*;
     use crate::test_support::TestPki;
+
+    /// This node's clock in the unit tests: far past every epoch they mint
+    /// (`TestPki::epoch(1)` to `TestPki::epoch(2_000)`), so only the tests of
+    /// the clock bound get near it.
+    const NOW_MS: u64 = 1_000_000;
 
     fn ids(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| (*s).to_string()).collect()
@@ -1858,7 +1917,7 @@ mod tests {
         let id = cert.epoch_id().expect("id");
 
         let qc = pki.election_result_in(&cert, 4, "n2", &["n2", "n3"]);
-        assert_eq!(em.verify_result(&qc, 3), Ok(Some(id)));
+        assert_eq!(em.verify_result(&qc, 3, NOW_MS), Ok(Some(id)));
 
         // Stripped of its certificate, the grants are checked as legacy and
         // none verifies.
@@ -1867,7 +1926,7 @@ mod tests {
             ..qc.clone()
         };
         assert_eq!(
-            em.verify_result(&stripped, 3),
+            em.verify_result(&stripped, 3, NOW_MS),
             Err(ResultRejection::WinnerNotInBallot {
                 elected_id: "n2".to_string()
             })
@@ -1878,7 +1937,7 @@ mod tests {
             ..qc.clone()
         };
         assert!(matches!(
-            em.verify_result(&moved, 3),
+            em.verify_result(&moved, 3, NOW_MS),
             Err(ResultRejection::WinnerNotInBallot { .. })
         ));
         // A certificate from a foreign CA, or minted for a non-member.
@@ -1887,17 +1946,17 @@ mod tests {
             ..qc
         };
         assert!(matches!(
-            em.verify_result(&foreign, 3),
+            em.verify_result(&foreign, 3, NOW_MS),
             Err(ResultRejection::EpochInvalid { .. })
         ));
         let outsider = pki.genesis_in("outsider", &id);
         let undeclared = pki.election_result_in(&outsider, 4, "n2", &["n2", "n3"]);
         assert!(matches!(
-            em.verify_result(&undeclared, 3),
+            em.verify_result(&undeclared, 3, NOW_MS),
             Err(ResultRejection::EpochInvalid { .. })
         ));
         let zero = pki.election_result_in(&cert, 0, "n2", &["n2", "n3"]);
-        assert_eq!(em.verify_result(&zero, 3), Err(ResultRejection::ZeroTerm));
+        assert_eq!(em.verify_result(&zero, 3, NOW_MS), Err(ResultRejection::ZeroTerm));
     }
 
     /// P3-2: no term ceiling on a verified QC, and `verify_result` is pure:
@@ -1908,9 +1967,12 @@ mod tests {
         let em = manager("n1", &pki);
         em.set_members(&ids(&["n1", "n2", "n3"]));
         let far = pki.election_result_in(&pki.genesis_in("n3", &TestPki::epoch(1)), 1_030, "n2", &["n2", "n3"]);
-        assert!(em.verify_result(&far, 3).is_ok(), "term 1030 from term 0");
+        assert!(em.verify_result(&far, 3, NOW_MS).is_ok(), "term 1030 from term 0");
         set_term(&em, 5_000);
-        assert!(em.verify_result(&far, 3).is_ok(), "pure: a lower term still verifies");
+        assert!(
+            em.verify_result(&far, 3, NOW_MS).is_ok(),
+            "pure: a lower term still verifies"
+        );
         assert_eq!(em.current_term_sync(), 5_000);
     }
 
@@ -2032,25 +2094,123 @@ mod tests {
         let epoch = TestPki::epoch(1_000);
         let proof = pki.genesis_in("main", &epoch);
 
-        assert_eq!(em.verify_genesis(&proof, "main"), Ok(epoch));
+        assert_eq!(em.verify_genesis(&proof, "main", NOW_MS), Ok(epoch));
         assert!(matches!(
-            em.verify_genesis(&proof, "other"),
+            em.verify_genesis(&proof, "other", NOW_MS),
             Err(ResultRejection::GenesisWrongNode { .. })
         ));
         let foreign = TestPki::new().genesis_in("main", &epoch);
         assert!(matches!(
-            em.verify_genesis(&foreign, "main"),
+            em.verify_genesis(&foreign, "main", NOW_MS),
             Err(ResultRejection::GenesisInvalid { .. })
         ));
         em.set_main_eligible(&ids(&["other"]));
         assert!(matches!(
-            em.verify_genesis(&proof, "main"),
+            em.verify_genesis(&proof, "main", NOW_MS),
             Err(ResultRejection::NotMainEligible { .. })
         ));
         em.set_main_eligible(&[]);
 
         set_term(&em, 1);
-        assert_eq!(em.verify_genesis(&proof, "main"), Ok(epoch), "no term-0 test any more");
+        assert_eq!(
+            em.verify_genesis(&proof, "main", NOW_MS),
+            Ok(epoch),
+            "no term-0 test any more"
+        );
+    }
+
+    /// R1-1 (fix round 2): an epoch certificate dated more than
+    /// `MAX_EPOCH_CLOCK_SKEW_MS` ahead of this node's clock is refused at both
+    /// verification sites, a genesis claim and a result's epoch certificate,
+    /// with a reason that names the clock. One dated exactly at the bound is
+    /// accepted. Every check runs at the one explicit clock reading `NOW_MS`.
+    #[test]
+    fn epoch_certificates_beyond_the_clock_bound_are_refused_at_both_sites() {
+        let pki = TestPki::new();
+        let em = manager("n1", &pki);
+        em.set_members(&ids(&["n1", "n2", "n3"]));
+        let at_bound = TestPki::epoch(NOW_MS + MAX_EPOCH_CLOCK_SKEW_MS);
+        let beyond = TestPki::epoch(NOW_MS + MAX_EPOCH_CLOCK_SKEW_MS + 1);
+        let too_far = ResultRejection::EpochAhead {
+            epoch: beyond,
+            ahead_ms: MAX_EPOCH_CLOCK_SKEW_MS + 1,
+        };
+
+        // The genesis claim.
+        let genesis_at = pki.genesis_in("n3", &at_bound);
+        let genesis_beyond = pki.genesis_in("n3", &beyond);
+        assert_eq!(em.verify_genesis(&genesis_at, "n3", NOW_MS), Ok(at_bound));
+        assert_eq!(em.verify_genesis(&genesis_beyond, "n3", NOW_MS), Err(too_far.clone()));
+
+        // A quorum certificate's epoch certificate.
+        let qc_at = pki.election_result_in(&genesis_at, 2, "n2", &["n2", "n3"]);
+        let qc_beyond = pki.election_result_in(&genesis_beyond, 2, "n2", &["n2", "n3"]);
+        assert_eq!(em.verify_result(&qc_at, 3, NOW_MS), Ok(Some(at_bound)));
+        assert_eq!(em.verify_result(&qc_beyond, 3, NOW_MS), Err(too_far.clone()));
+
+        // One millisecond later on this node's clock both verify.
+        assert_eq!(em.verify_genesis(&genesis_beyond, "n3", NOW_MS + 1), Ok(beyond));
+        assert_eq!(em.verify_result(&qc_beyond, 3, NOW_MS + 1), Ok(Some(beyond)));
+
+        // The operator is told to look at the clocks.
+        let reason = too_far.to_string();
+        assert!(reason.contains("clock") && reason.contains("NTP"), "{reason}");
+
+        // The signature is checked first: a forged certificate dated far ahead
+        // is refused as forged, not as a clock problem.
+        let forged = TestPki::new().genesis_in("n3", &beyond);
+        assert!(matches!(
+            em.verify_genesis(&forged, "n3", NOW_MS),
+            Err(ResultRejection::GenesisInvalid { .. })
+        ));
+    }
+
+    /// R10 (review probe K; pins the current behaviour). The configured Main
+    /// `a` is down. The elected Main `x` restarted and has no epoch; the other
+    /// voter `y` kept epoch `E`. Each denies the other's vote and pre-vote
+    /// with `EpochMismatch` and nothing changes, so a three-member cluster has
+    /// no Main until `a` returns. It fails closed; B27 (a persisted epoch)
+    /// closes it.
+    #[test]
+    fn r10_an_epoch_split_without_a_main_elects_nobody() {
+        let pki = TestPki::new();
+        let members = ids(&["a", "x", "y"]);
+        let x = manager("x", &pki);
+        x.set_members(&members);
+        let y = manager("y", &pki);
+        y.set_members(&members);
+        let e = TestPki::epoch(1_000);
+        y.enter_epoch(&pki.genesis_in("a", &e), 7).expect("y in E");
+        let (x_before, y_before) = (state_of(&x), state_of(&y));
+
+        let y_asks_x = ElectionVote {
+            epoch: Some(e.to_string()),
+            ..vote(8, "y")
+        };
+        assert_eq!(
+            denied(&x.process_vote(&y_asks_x, &open_view())),
+            Some(DenyReason::EpochMismatch)
+        );
+        assert_eq!(
+            denied(&y.process_vote(&vote(1, "x"), &open_view())),
+            Some(DenyReason::EpochMismatch)
+        );
+        let y_pre = PreVote {
+            epoch: Some(e.to_string()),
+            ..prevote(8, "y")
+        };
+        assert_eq!(
+            x.process_prevote(&y_pre, &open_view()),
+            PreVoteDecision::Deny(DenyReason::EpochMismatch)
+        );
+        assert_eq!(
+            y.process_prevote(&prevote(1, "x"), &open_view()),
+            PreVoteDecision::Deny(DenyReason::EpochMismatch)
+        );
+        assert_eq!(state_of(&x), x_before);
+        assert_eq!(state_of(&y), y_before);
+        assert_eq!(x.current_epoch_id(), None, "x stays without an epoch");
+        assert_eq!(y.current_epoch_id(), Some(e), "y keeps E");
     }
 
     /// P5 (unit): an ineligible winner's result is refused even with a quorum.
@@ -2067,7 +2227,7 @@ mod tests {
             epoch: None,
         };
         assert_eq!(
-            em.verify_result(&result, 3),
+            em.verify_result(&result, 3, NOW_MS),
             Err(ResultRejection::NotMainEligible {
                 elected_id: "c".to_string()
             })
