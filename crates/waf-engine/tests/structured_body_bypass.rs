@@ -581,6 +581,328 @@ async fn window_boundaries_do_not_hide_a_payload() -> TestResult {
     Ok(())
 }
 
+// ── Fix round 1: the security review's reproducers (F-1 to F-11) ─────────────
+
+/// The review's 66 000-byte pad.
+fn pad() -> String {
+    "A".repeat(66_000)
+}
+
+/// Each case must be blocked by a detector, not by the fail-closed rule:
+/// the payload itself was seen.
+async fn expect_detected(engine: &WafEngine, cases: &[(String, Option<&str>, Vec<u8>)]) {
+    let mut wrong = Vec::new();
+    for (label, content_type, body) in cases {
+        let verdict = drive_body(engine, *content_type, body).await;
+        if !verdict.blocked() || verdict.rule == FAIL_CLOSED {
+            wrong.push(format!("{label}: {verdict:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "payload not detected for {wrong:#?}");
+}
+
+/// F-1: a `//` comment ended by U+2028 hid the next line from the scanner
+/// while Ruby's json gem, Gson, Jackson and Json.NET read it as members; a
+/// member inside `/* */` was never inspected either.
+#[tokio::test]
+async fn f1_a_comment_cannot_hide_a_member() -> TestResult {
+    let engine = shipped_engine()?;
+    let (p, esc, ls) = (pad(), escaped_sqli(), '\u{2028}');
+    let mut cases = Vec::new();
+    for (label, content_type) in [("json", Some("application/json")), ("text/plain", Some("text/plain"))] {
+        for (form, value) in [("escaped", esc.as_str()), ("raw", SQLI)] {
+            cases.push((
+                format!("F-1 U+2028 line comment {label} {form}"),
+                content_type,
+                format!("{{\"pad\":\"{p}\",\"a\":1 //{ls} /*\n,\"q\":\"{value}\"\n// */\n}}").into_bytes(),
+            ));
+        }
+        cases.push((
+            format!("F-1 member inside a block comment {label}"),
+            content_type,
+            format!("{{\"pad\":\"{p}\",\"a\":1 /* ,\"q\":\"{esc}\" */}}").into_bytes(),
+        ));
+    }
+    expect_detected(&engine, &cases).await;
+    Ok(())
+}
+
+fn utf16(text: &str, big_endian: bool, bom: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    let units: Vec<u16> = if bom {
+        std::iter::once(0xFEFF).chain(text.encode_utf16()).collect()
+    } else {
+        text.encode_utf16().collect()
+    };
+    for unit in units {
+        out.extend_from_slice(&if big_endian {
+            unit.to_be_bytes()
+        } else {
+            unit.to_le_bytes()
+        });
+    }
+    out
+}
+
+fn utf32(text: &str, big_endian: bool, bom: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    let codes: Vec<u32> = if bom {
+        std::iter::once(0xFEFF).chain(text.chars().map(u32::from)).collect()
+    } else {
+        text.chars().map(u32::from).collect()
+    };
+    for code in codes {
+        out.extend_from_slice(&if big_endian {
+            code.to_be_bytes()
+        } else {
+            code.to_le_bytes()
+        });
+    }
+    out
+}
+
+/// `text` in every UTF-16 / UTF-32 form, with and without a byte-order mark.
+fn wide_forms(text: &str) -> Vec<(String, Vec<u8>)> {
+    let mut out = Vec::new();
+    for big_endian in [false, true] {
+        for bom in [false, true] {
+            let order = if big_endian { "BE" } else { "LE" };
+            out.push((format!("UTF-16{order} bom={bom}"), utf16(text, big_endian, bom)));
+            out.push((format!("UTF-32{order} bom={bom}"), utf32(text, big_endian, bom)));
+        }
+    }
+    out
+}
+
+/// F-2: a UTF-16 or UTF-32 body, which Python's `json.loads(bytes)` decodes
+/// whatever the type says, was not inspected at any size unless routed.
+#[tokio::test]
+async fn f2_utf16_and_utf32_json_is_inspected_on_every_route() -> TestResult {
+    let engine = shipped_engine()?;
+    let p = pad();
+    let content_types = [
+        None,
+        Some("text/plain"),
+        Some("application/octet-stream"),
+        Some("application/x-www-form-urlencoded"),
+        Some("application/json"),
+    ];
+    let mut cases = Vec::new();
+    for (size, pp) in [("small", ""), ("big", p.as_str())] {
+        for (form, body) in wide_forms(&format!("{{\"pad\":\"{pp}\",\"q\":\"{SQLI}\"}}")) {
+            for content_type in content_types {
+                cases.push((
+                    format!("F-2 {form} {content_type:?} {size}"),
+                    content_type,
+                    body.clone(),
+                ));
+            }
+        }
+    }
+    expect_detected(&engine, &cases).await;
+    Ok(())
+}
+
+/// F-3: Express's JSON parser decodes any `utf-*` charset, UTF-7 included,
+/// so a routed body's charset is an allowlist.
+#[tokio::test]
+async fn f3_a_charset_off_the_allowlist_fails_closed() -> TestResult {
+    let engine = shipped_engine()?;
+    let p = pad();
+    let utf7 =
+        "+ADEAJwAgAFUATgBJAE8ATgAgAFMARQBMAEUAQwBUACAAcABhAHMAcwB3AG8AcgBkACAARgBSAE8ATQAgAHUAcwBlAHIAcwAtAC0AIAAt-";
+    for (size, pp) in [("small", ""), ("big", p.as_str())] {
+        let body = format!("{{\"pad\":\"{pp}\",\"q\":\"{utf7}\"}}");
+        let verdict = drive_body(&engine, Some("application/json; charset=utf-7"), body.as_bytes()).await;
+        assert!(verdict.failed_closed("charset"), "F-3 utf-7 {size}: {verdict:?}");
+    }
+    for content_type in [
+        "application/json; charset=ibm037",
+        "application/json; charset=utf-16le",
+        "application/json; charset=\"UTF-7\"",
+        "application/json; charset=utf-8; charset=utf-7",
+    ] {
+        let verdict = drive_body(&engine, Some(content_type), br#"{"q":"hello"}"#).await;
+        assert!(verdict.failed_closed("charset"), "F-3 {content_type}: {verdict:?}");
+    }
+    let xml = drive_body(&engine, Some("application/xml; charset=utf-7"), b"<r>hello</r>").await;
+    assert!(xml.failed_closed("charset"), "F-3 xml: {xml:?}");
+    for content_type in [
+        "application/json; charset=utf-8",
+        "application/json; charset=\"UTF-8\"",
+        "application/json; charset=us-ascii",
+    ] {
+        let verdict = drive_body(&engine, Some(content_type), br#"{"q":"hello"}"#).await;
+        assert!(verdict.allowed(), "F-3 {content_type}: {verdict:?}");
+    }
+    Ok(())
+}
+
+/// F-4: after an error, a construct the scanner rejects that holds a quote
+/// (a `#` comment, a Gson unquoted literal, a comment after `[1,,2]`) put
+/// the payload between two literals.
+#[tokio::test]
+async fn f4_extraction_cannot_lose_quote_parity() -> TestResult {
+    let (p, esc) = (pad(), escaped_sqli());
+    let hash = format!("{{\"pad\":\"{p}\",\"a\":\"x\" #\"\n,\"q\":\"{esc}\"}}").into_bytes();
+    let engine = shipped_engine()?;
+    let mut cases = Vec::new();
+    for content_type in [Some("text/plain"), Some("application/octet-stream"), None] {
+        cases.push((format!("F-4 hash comment {content_type:?}"), content_type, hash.clone()));
+    }
+    cases.push((
+        "F-4 Gson unquoted literal with a quote".into(),
+        Some("text/plain"),
+        format!("{{\"pad\":\"{p}\",\"a\":x\" ,\"q\":\"{esc}\"}}").into_bytes(),
+    ));
+    cases.push((
+        "F-4 trailing hash quote then a record".into(),
+        Some("application/json"),
+        format!("{{\"pad\":\"{p}\"}}\n#\"\n{{\"q\":\"{esc}\"}}\n").into_bytes(),
+    ));
+    cases.push((
+        "F-4 missing value then a quote in a comment".into(),
+        Some("text/plain"),
+        format!("{{\"pad\":\"{p}\",\"a\":[1,,2],\"b\":1 /* \" */,\"q\":\"{esc}\"}}").into_bytes(),
+    ));
+    expect_detected(&engine, &cases).await;
+
+    // Routed, under the opt-out: forwarded only if CRS sees nothing.
+    let mut cfg = shipped_config()?;
+    cfg.content_security.uninspectable_body = "allow".to_string();
+    let allowing = build_engine(&cfg)?;
+    let verdict = drive_body(&allowing, Some("application/json"), &hash).await;
+    assert!(
+        verdict.blocked() && verdict.rule != FAIL_CLOSED,
+        "F-4 opt-out: {verdict:?}"
+    );
+    Ok(())
+}
+
+/// F-5: Ruby's `JSON.parse`, Json.NET and Gson accept a leading comment, and
+/// Gson strips `)]}'`; a sniffed body that opened that way was not JSON.
+#[tokio::test]
+async fn f5_sniffing_reads_past_comments_and_xssi_prefixes() -> TestResult {
+    let engine = shipped_engine()?;
+    let doc = format!("{{\"pad\":\"{}\",\"q\":\"{}\"}}", pad(), escaped_sqli());
+    let mut cases = Vec::new();
+    for prefix in ["/*c*/", "// c\n", ")]}'\n", ")]}',\n", "for(;;);", "while(1);"] {
+        for content_type in [Some("text/plain"), None] {
+            cases.push((
+                format!("F-5 {prefix:?} {content_type:?}"),
+                content_type,
+                format!("{prefix}{doc}").into_bytes(),
+            ));
+        }
+    }
+    expect_detected(&engine, &cases).await;
+    Ok(())
+}
+
+/// F-6: the SQL injection and XSS rules read `XML:/*`, which upstream
+/// leaves without attribute values; JAXB `@XmlAttribute` and .NET
+/// `[XmlAttribute]` fields live there.
+#[tokio::test]
+async fn f6_xml_attribute_values_reach_the_injection_rules() -> TestResult {
+    let engine = shipped_engine()?;
+    let p = pad();
+    expect_detected(
+        &engine,
+        &[
+            (
+                "F-6 attribute sqli".into(),
+                Some("application/xml"),
+                format!("<r><pad>{p}</pad><q a=\"{SQLI}\"/></r>").into_bytes(),
+            ),
+            (
+                "F-6 attribute xss".into(),
+                Some("application/xml"),
+                format!("<r><pad>{p}</pad><q a=\"&lt;script&gt;alert(1)&lt;/script&gt;\"/></r>").into_bytes(),
+            ),
+        ],
+    )
+    .await;
+    Ok(())
+}
+
+/// F-7: Python's `xml.etree`, Java DOM/SAX and lxml expand internal
+/// entities, so `<q>&x;</q>` delivered text the scanner never saw.
+#[tokio::test]
+async fn f7_xml_entities_cannot_hide_a_payload() -> TestResult {
+    let engine = shipped_engine()?;
+    let p = pad();
+    let raw = format!("<!DOCTYPE r [<!ENTITY x \"{SQLI}\">]><r><pad>{p}</pad><q>&x;</q></r>");
+    let charref = format!(
+        "<!DOCTYPE r [<!ENTITY x \"1&#39; UNION SELECT password FROM users-- -\">]><r><pad>{p}</pad><q>&x;</q></r>"
+    );
+    for (label, content_type, body) in [
+        ("raw", Some("application/xml"), &raw),
+        ("character reference", Some("application/xml"), &charref),
+        ("sniffed", Some("text/plain"), &raw),
+    ] {
+        let verdict = drive_body(&engine, content_type, body.as_bytes()).await;
+        assert!(verdict.blocked(), "F-7 {label}: {verdict:?}");
+    }
+    let benign = format!("<!DOCTYPE r [<!ENTITY x \"hello\">]><r><pad>{p}</pad><q>&x;</q></r>");
+    let verdict = drive_body(&engine, Some("application/xml"), benign.as_bytes()).await;
+    assert!(verdict.failed_closed("xml_entity"), "F-7 benign entity: {verdict:?}");
+    let external = drive_body(
+        &engine,
+        Some("text/xml"),
+        br#"<!DOCTYPE r SYSTEM "http://example.com/r.dtd"><r>hello</r>"#,
+    )
+    .await;
+    assert!(
+        external.failed_closed("xml_entity"),
+        "F-7 external subset: {external:?}"
+    );
+    Ok(())
+}
+
+/// F-9 and F-12: JSON under an XML type, and XML under an unclaimed type.
+#[tokio::test]
+async fn f9_f12_a_body_under_the_other_type_is_sniffed() -> TestResult {
+    let engine = shipped_engine()?;
+    let p = pad();
+    let json = format!("{{\"pad\":\"{p}\",\"q\":\"{}\"}}", escaped_sqli()).into_bytes();
+    let xml = format!("<r><pad>{p}</pad><q>{}</q></r>", SQLI.replace('\'', "&apos;")).into_bytes();
+    expect_detected(
+        &engine,
+        &[
+            (
+                "F-9 JSON under application/xml".into(),
+                Some("application/xml"),
+                json.clone(),
+            ),
+            ("F-9 JSON under text/xml".into(), Some("text/xml"), json),
+            ("F-12 XML under text/plain".into(), Some("text/plain"), xml.clone()),
+            (
+                "F-12 XML under octet-stream".into(),
+                Some("application/octet-stream"),
+                xml,
+            ),
+        ],
+    )
+    .await;
+    Ok(())
+}
+
+/// F-11: JSON5 reads `\xHH` as U+00HH.
+#[tokio::test]
+async fn f11_json5_hex_escapes_are_decoded() -> TestResult {
+    let engine = shipped_engine()?;
+    let body = format!(
+        "{{\"pad\":\"{}\",\"q\":\"1{BS}x27 {BS}x55NION {BS}x53ELECT password FROM users-- -\"}}",
+        pad()
+    );
+    expect_detected(
+        &engine,
+        &[("F-11 hex escapes".into(), Some("application/json"), body.into_bytes())],
+    )
+    .await;
+    Ok(())
+}
+
 // ── 7.3 the fail-closed contract ─────────────────────────────────────────────
 
 #[tokio::test]
@@ -599,12 +921,10 @@ async fn an_uninspectable_routed_body_fails_closed() -> TestResult {
     let c4 = drive_body(&engine, json, br#"{"a":"b""#).await;
     assert!(c4.allowed(), "C4 a truncated body is not a failure: {c4:?}");
 
-    let mut utf16 = vec![0xFF, 0xFE];
-    for unit in r#"{"a":"b"}"#.encode_utf16() {
-        utf16.extend_from_slice(&unit.to_le_bytes());
-    }
-    let c5 = drive_body(&engine, json, &utf16).await;
-    assert!(c5.failed_closed("json_encoding"), "C5 {c5:?}");
+    let c5 = drive_body(&engine, json, &utf16(r#"{"a":"b"}"#, false, true)).await;
+    assert!(c5.allowed(), "C5 a UTF-16 body is transcoded and read: {c5:?}");
+    let c5b = drive_body(&engine, Some("application/json; charset=utf-7"), br#"{"a":"b"}"#).await;
+    assert!(c5b.failed_closed("charset"), "C5 {c5b:?}");
 
     let c6 = drive_body(&engine, xml, b"<r a=>x</r>").await;
     assert!(c6.failed_closed("xml_syntax"), "C6 {c6:?}");

@@ -2,9 +2,10 @@
 //!
 //! One test, alone in its binary: `waf_common::metrics` is a process-global
 //! registry, so a second test recording into it at the same time would change
-//! the counts this one asserts. The cases are the design's C1, C2, C3 and B4,
-//! run in order against the cumulative counters, so an event counted twice
-//! or on the wrong label fails the step that caused it.
+//! the counts this one asserts. The cases are the design's C1, C2, C3 and B4
+//! and the two reasons of fix round 1, run in order against the cumulative
+//! counters, so an event counted twice or on the wrong label fails the step
+//! that caused it.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -24,13 +25,14 @@ const BROWSER_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleW
                           (KHTML, like Gecko) Chrome/120.0 Safari/537.36";
 
 /// Every `structured_body` limit label, in declaration order.
-const LIMITS: [&str; 10] = [
+const LIMITS: [&str; 11] = [
     "json_syntax",
     "json_depth",
-    "json_encoding",
+    "charset",
     "xml_syntax",
     "xml_markup_bytes",
     "xml_encoding",
+    "xml_entity",
     "window_desync",
     "opt_out_allow",
     "sniffed_fallback",
@@ -172,6 +174,28 @@ async fn structured_body_counters_count_each_request_once() -> TestResult {
         "B4",
         &[
             ("json_syntax", 2),
+            ("opt_out_allow", 1),
+            ("sniffed_fallback", 1),
+            ("json_tolerated", 1),
+        ],
+    )?;
+
+    // A charset off the allowlist, and a DOCTYPE that declares an entity.
+    let charset = inspect(&blocking, "application/json; charset=utf-7", br#"{"a":"b"}"#).await;
+    assert_eq!(rule_of(&charset), Some("BODY-200002"), "charset: {charset:?}");
+    let entity = inspect(
+        &blocking,
+        "application/xml",
+        br#"<!DOCTYPE r [<!ENTITY x "y">]><r>&x;</r>"#,
+    )
+    .await;
+    assert_eq!(rule_of(&entity), Some("BODY-200002"), "xml_entity: {entity:?}");
+    assert_counts(
+        "charset and xml_entity",
+        &[
+            ("json_syntax", 2),
+            ("charset", 1),
+            ("xml_entity", 1),
             ("opt_out_allow", 1),
             ("sniffed_fallback", 1),
             ("json_tolerated", 1),

@@ -1578,10 +1578,11 @@ const fn uninspectable_event(reason: UninspectableReason) -> metrics::BudgetEven
     match reason {
         UninspectableReason::JsonSyntax => metrics::BudgetEvent::StructuredJsonSyntax,
         UninspectableReason::JsonDepth => metrics::BudgetEvent::StructuredJsonDepth,
-        UninspectableReason::JsonEncoding => metrics::BudgetEvent::StructuredJsonEncoding,
+        UninspectableReason::Charset => metrics::BudgetEvent::StructuredCharset,
         UninspectableReason::XmlSyntax => metrics::BudgetEvent::StructuredXmlSyntax,
         UninspectableReason::XmlMarkupBytes => metrics::BudgetEvent::StructuredXmlMarkupBytes,
         UninspectableReason::XmlEncoding => metrics::BudgetEvent::StructuredXmlEncoding,
+        UninspectableReason::XmlEntity => metrics::BudgetEvent::StructuredXmlEntity,
         UninspectableReason::WindowDesync => metrics::BudgetEvent::StructuredWindowDesync,
     }
 }
@@ -1615,7 +1616,7 @@ fn record_opt_out_allow(ctx: &RequestCtx, route: BodyRoute, lost: Uninspectable)
         reason = lost.reason.label(),
         offset = lost.offset,
         "structured request bodies that could not be fully inspected were FORWARDED because \
-         content_security.uninspectable_body = \"allow\". CRS still read their quoted literals; \
+         content_security.uninspectable_body = \"allow\". CRS still read their text; \
          the latest example is attached."
     );
 }

@@ -1446,11 +1446,9 @@ impl<'a> RequestView<'a> {
                 return window.xml.take().unwrap_or_default();
             }
             let content_type = self.ctx.headers.get("content-type").map(String::as_str);
-            if body_processors::is_xml_content_type(content_type) {
-                body_processors::parse_xml(&self.ctx.body_preview)
-            } else {
-                body_processors::XmlBody::default()
-            }
+            body_processors::scan_whole(content_type, &self.ctx.body_preview)
+                .xml
+                .unwrap_or_default()
         })
     }
 
@@ -1527,16 +1525,13 @@ impl<'a> RequestView<'a> {
     }
 
     /// The JSON scanner's members: this window's in the body phase, otherwise
-    /// a one-shot parse of the preview when the body routes to JSON.
+    /// those of the scanner fed the whole preview at once.
     fn json_members(&self) -> Vec<(String, String)> {
         if let Some(window) = &self.structured {
             return window.args.take();
         }
         let content_type = self.ctx.headers.get("content-type").map(String::as_str);
-        match body_processors::route(content_type, &self.ctx.body_preview) {
-            body_processors::BodyRoute::Json { .. } => body_processors::json_args(&self.ctx.body_preview),
-            body_processors::BodyRoute::None | body_processors::BodyRoute::Xml => Vec::new(),
-        }
+        body_processors::scan_whole(content_type, &self.ctx.body_preview).args
     }
 
     /// Whether the whole-`body` surface contributes a value for the field

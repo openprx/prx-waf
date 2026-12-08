@@ -123,13 +123,14 @@ pub struct ContentSecurityConfig {
     /// What happens to a structured (JSON / XML) request body, routed by its
     /// `Content-Type`, that the CRS body scanner could not fully inspect: a
     /// syntax error inside the document, nesting deeper than the scanner
-    /// tracks, an unsupported encoding, or an oversized XML construct.
+    /// tracks, a `charset` or XML encoding off the allowlist, an XML entity
+    /// declaration, or an oversized XML construct.
     ///
     /// `"block"` (the default) answers `403` with rule `BODY-200002`, as
     /// `ModSecurity`'s rule 200002 does for `REQBODY_ERROR`; a host in
     /// `log_only_mode` logs instead. `"allow"` forwards the body, counted and
-    /// logged, while CRS keeps reading every quoted literal of it. Bodies the
-    /// WAF recognised as JSON by their first byte only are never blocked.
+    /// logged, while CRS keeps reading its text. Bodies the WAF recognised as
+    /// JSON or XML by their first bytes only are never blocked.
     ///
     /// It governs CRS body inspection, not this lane, so it applies whether or
     /// not `enabled` is set. Anything other than `"block"` or `"allow"` fails

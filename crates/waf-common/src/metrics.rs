@@ -397,14 +397,18 @@ pub enum BudgetEvent {
     StructuredJsonSyntax,
     /// JSON nested deeper than 512 containers.
     StructuredJsonDepth,
-    /// A UTF-16/32 JSON body.
-    StructuredJsonEncoding,
+    /// A `charset` parameter off the route's allowlist, given twice, or naming
+    /// UTF-16 / UTF-32 for a body whose bytes are not.
+    StructuredCharset,
     /// An XML error other than a construct cut by a window end.
     StructuredXmlSyntax,
     /// One XML start tag, PI, declaration or DOCTYPE over 64 KiB.
     StructuredXmlMarkupBytes,
-    /// A UTF-16/32 or EBCDIC XML body.
+    /// A UTF-32 or EBCDIC XML body, or an XML declaration whose `encoding` is
+    /// off the allowlist or disagrees with the bytes.
     StructuredXmlEncoding,
+    /// An XML DOCTYPE that declares an entity or names an external subset.
+    StructuredXmlEntity,
     /// The caller skipped body bytes between two inspection windows.
     StructuredWindowDesync,
     /// An uninspectable routed body forwarded because
@@ -543,7 +547,7 @@ impl BudgetEvent {
     /// Every variant, in declaration order. The exposition walks this, so a new
     /// variant appears in `/metrics` (at zero) the moment it is added — a
     /// counter an operator has never seen fire still has to be graphable.
-    const ALL: [Self; 58] = [
+    const ALL: [Self; 59] = [
         Self::HeaderValueCountExceeded,
         Self::HeaderFoldBytesExceeded,
         Self::DuplicateHost,
@@ -564,10 +568,11 @@ impl BudgetEvent {
         Self::FormArgsFolded,
         Self::StructuredJsonSyntax,
         Self::StructuredJsonDepth,
-        Self::StructuredJsonEncoding,
+        Self::StructuredCharset,
         Self::StructuredXmlSyntax,
         Self::StructuredXmlMarkupBytes,
         Self::StructuredXmlEncoding,
+        Self::StructuredXmlEntity,
         Self::StructuredWindowDesync,
         Self::StructuredOptOutAllow,
         Self::StructuredSniffedFallback,
@@ -647,10 +652,11 @@ impl BudgetEvent {
             Self::FormArgsFolded => ("crs_body_processor", "form_args"),
             Self::StructuredJsonSyntax => ("structured_body", "json_syntax"),
             Self::StructuredJsonDepth => ("structured_body", "json_depth"),
-            Self::StructuredJsonEncoding => ("structured_body", "json_encoding"),
+            Self::StructuredCharset => ("structured_body", "charset"),
             Self::StructuredXmlSyntax => ("structured_body", "xml_syntax"),
             Self::StructuredXmlMarkupBytes => ("structured_body", "xml_markup_bytes"),
             Self::StructuredXmlEncoding => ("structured_body", "xml_encoding"),
+            Self::StructuredXmlEntity => ("structured_body", "xml_entity"),
             Self::StructuredWindowDesync => ("structured_body", "window_desync"),
             Self::StructuredOptOutAllow => ("structured_body", "opt_out_allow"),
             Self::StructuredSniffedFallback => ("structured_body", "sniffed_fallback"),
@@ -1728,10 +1734,11 @@ mod tests {
             [
                 "json_syntax",
                 "json_depth",
-                "json_encoding",
+                "charset",
                 "xml_syntax",
                 "xml_markup_bytes",
                 "xml_encoding",
+                "xml_entity",
                 "window_desync",
                 "opt_out_allow",
                 "sniffed_fallback",

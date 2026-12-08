@@ -513,6 +513,14 @@ pub(crate) fn request_targets(ctx: &RequestCtx, body_budget: Lane1BodyBudget) ->
             if let Some(unescaped) = body_processors::json_unescape_once(&body_str) {
                 targets.push(("body(json-unescaped)", unescaped));
             }
+            // A UTF-16 / UTF-32 body is NUL-interleaved as bytes and matches
+            // nothing; an origin that detects the encoding reads this text.
+            if let Some(text) = body_processors::utf16_or_utf32_text(&ctx.body_preview) {
+                if let Some(unescaped) = body_processors::json_unescape_once(&text) {
+                    targets.push(("body(transcoded-json-unescaped)", unescaped));
+                }
+                targets.push(("body(transcoded)", text));
+            }
         } else {
             record_lane1_body_skip(ctx, body_budget);
         }

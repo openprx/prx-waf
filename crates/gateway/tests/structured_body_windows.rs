@@ -149,7 +149,7 @@ async fn through_http1(engine: &WafEngine, body: &[u8], chunk: usize) -> Outcome
     let mut reads = body.chunks(chunk).peekable();
     while let Some(read) = reads.next() {
         let step = inspector.push(Some(Bytes::copy_from_slice(read)), reads.peek().is_none());
-        assert!(!step.reject, "a 200 KiB body is under the inspection ceiling");
+        assert!(!step.reject, "the test bodies are under the inspection ceiling");
         let Some(window) = step.inspect else {
             continue;
         };
@@ -284,5 +284,51 @@ async fn the_same_body_without_the_payload_passes_both_protocol_paths() -> TestR
         wrong.push(describe("HTTP/3", &outcome));
     }
     assert!(wrong.is_empty(), "a benign body was refused: {wrong:#?}");
+    Ok(())
+}
+
+/// [`records`] as UTF-16LE with a byte-order mark, every ordinary record
+/// carrying a character outside the BMP, so the windows cut code units and
+/// surrogate pairs wherever their odd boundaries fall.
+fn utf16_records(note: &str) -> Vec<u8> {
+    let text = String::from_utf8_lossy(&records(ATTACK_AT, note)).replace("thank you.", "thank you \u{1F600}.");
+    let mut out = vec![0xFF, 0xFE];
+    for unit in text.encode_utf16() {
+        out.extend_from_slice(&unit.to_le_bytes());
+    }
+    out
+}
+
+/// A UTF-16 body is transcoded across the windows on both protocol paths: the
+/// payload in a later window is blocked by CRS, and the same body without it
+/// passes, so no cut code unit or surrogate pair turned into a syntax error.
+#[tokio::test]
+async fn a_utf16_body_is_transcoded_across_the_windows_on_both_protocol_paths() -> TestResult {
+    let engine = shipped_engine()?;
+    let attack = utf16_records(&escaped_sqli());
+    let benign = utf16_records("Delivered on time, thank you.");
+
+    let mut wrong = Vec::new();
+    // The two odd read sizes put the window ends on odd byte offsets.
+    for chunk in [64 * 1024 - 1, 7919] {
+        let path = format!("HTTP/1.1, {chunk}-byte reads");
+        let outcome = through_http1(&engine, &attack, chunk).await;
+        if !blocked_by_crs_late(&outcome) {
+            wrong.push(describe(&format!("{path}, attack"), &outcome));
+        }
+        let outcome = through_http1(&engine, &benign, chunk).await;
+        if !outcome.decision.is_allowed() || outcome.windows < 2 {
+            wrong.push(describe(&format!("{path}, benign"), &outcome));
+        }
+    }
+    let outcome = through_http3(&engine, &attack).await;
+    if !blocked_by_crs_late(&outcome) {
+        wrong.push(describe("HTTP/3, attack", &outcome));
+    }
+    let outcome = through_http3(&engine, &benign).await;
+    if !outcome.decision.is_allowed() || outcome.windows < 4 {
+        wrong.push(describe("HTTP/3, benign", &outcome));
+    }
+    assert!(wrong.is_empty(), "a UTF-16 body was misread: {wrong:#?}");
     Ok(())
 }
