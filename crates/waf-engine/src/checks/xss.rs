@@ -22,6 +22,7 @@ static XSS_DESCS: &[&str] = &[
     "<iframe> injection",
     "<object>/<embed> injection",
     "<svg>/<math> inline vector",
+    "event handler attribute in a markup tag (on*=)",
 ];
 
 /// Fail-closed compile result (Low-1): see the equivalent comment in
@@ -95,6 +96,21 @@ static XSS_SET: LazyLock<Option<RegexSet>> = LazyLock::new(|| {
         concat!(
             r"(?i)<\s*(?:svg|math)\b[\s\S]{0,300}?",
             r"(?:<\s*script|\bon\w{2,20}\s*=|xlink:href|<\s*(?:use|animate|set|foreignobject|maction)\b)",
+        ),
+        // ── XSS-017 — any `on*=` handler inside a markup tag ─────────────────
+        // XSS-002 names 35 events; browsers ship well over a hundred
+        // (`ontoggle`, `onpointerover`, `onfocusin`, `onanimationstart`, …)
+        // and add more. This rule takes any `on` + 3-30 letters, but only as
+        // an attribute of a tag: it must sit inside `<name …` before the tag
+        // closes, directly after whitespace, `/` or a quoted attribute value.
+        // So `?onboarding=1`, `data-onboarding="…"`, `<p>online = true</p>`
+        // and AMP's `on="tap:…"` stay clean, and the unquoted text in front of
+        // the handler may not contain `; { } ( ) & |`, which keeps code such
+        // as `if (a <b) { onDone = cb }` or `i<max && online = 1` out. `==` is
+        // a comparison, not an attribute.
+        concat!(
+            r#"(?i)<[a-z][a-z0-9:-]{0,31}(?:[^<>"';{}()&|]|"[^"]*"|'[^']*')*?"#,
+            r#"(?:[\s/]|"[^"]*"|'[^']*')on[a-z]{3,30}\s*=(?:[^=]|$)"#,
         ),
     ]) {
         Ok(set) => Some(set),
@@ -276,6 +292,48 @@ mod tests {
         ] {
             let ctx = make_ctx("", body);
             assert!(checker.check(&ctx).is_some(), "xss payload must still fire: {body}");
+        }
+    }
+
+    /// Event handlers outside XSS-002's closed list, inside a tag.
+    #[test]
+    fn any_event_handler_inside_a_tag_is_detected() {
+        for body in [
+            "<details open ontoggle=alert(1)>",
+            "<a onpointerover=alert(1)>x</a>",
+            "<input autofocus onfocusin=alert(1)>",
+            "<body onpageshow=alert(1)>",
+            "<x onanimationstart=alert(1) style=animation-name:x>",
+            "<svg/onbegin=alert(1)>",
+            r#"<a href="x"onauxclick=alert(1)>"#,
+            r#"{"html":"<a title=\"t\" onpointerdown=alert(1)>"}"#,
+            "<A ONTOGGLE = alert(1)>",
+        ] {
+            let hit = XssCheck::new().check(&make_ctx("", body));
+            assert!(hit.is_some(), "event handler in a tag must fire: {body}");
+        }
+    }
+
+    /// Words that start with `on` outside a tag, attributes that only contain
+    /// it, and code that compares rather than assigns.
+    #[test]
+    fn on_words_outside_a_tag_attribute_are_allowed() {
+        for body in [
+            "Finish onboarding=true before the trial ends.",
+            "onboarding=complete&online=1&ongoing=yes",
+            r#"{"onboarding":"done","online":true,"onset":"2026-01-01"}"#,
+            "<p>Finish your onboarding = done</p>",
+            "<b>Status</b> online = true",
+            "if (a <b) { onDone = cb; }",
+            "for (i = 0; i<max && online = 1; i++)",
+            "<div data-onboarding=\"step-1\" class=\"card\">Welcome</div>",
+            "<amp-img on=\"tap:lightbox\" src=\"a.jpg\"></amp-img>",
+            "while (x <limit) ongoing == 1",
+        ] {
+            assert!(
+                XssCheck::new().check(&make_ctx("", body)).is_none(),
+                "benign text must not fire: {body}"
+            );
         }
     }
 }

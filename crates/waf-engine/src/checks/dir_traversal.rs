@@ -23,8 +23,14 @@ static TRAVERSAL_DESCS: &[&str] = &[
 /// match nothing and fail open.
 static TRAVERSAL_SET: LazyLock<Option<RegexSet>> = LazyLock::new(|| {
     match RegexSet::new([
-        // Classic ../
-        r"(\.\./|\.\.\\)",
+        // ── TRAV-001 — `../` and `..\` ────────────────────────────────────────
+        // Also with a path parameter on the dot segment (`..;/`,
+        // `..;jsessionid=x/`): Tomcat and Spring strip `;…` from a segment
+        // before resolving it, so `/a/..;/WEB-INF/web.xml` climbs out exactly
+        // as `/a/../WEB-INF/web.xml` does. The parameter is bounded and may
+        // not cross a separator, so an ellipsis in prose (`wait..; then`,
+        // `1..;2`) does not match.
+        r"\.\.(?:;[^/\\?#\s]{0,64})?[/\\]",
         // URL single-encoded: %2e%2e or %2E%2E (with / or %2f after)
         r"(?i)%2e%2e(%2f|%5c|/|\\)",
         // Double URL-encoded: %252e%252e
@@ -295,5 +301,42 @@ mod tests {
         ctx.headers
             .insert("cookie".to_string(), "sid=..%2f..%2fetc%2fpasswd".to_string());
         assert!(checker.check(&ctx).is_some());
+    }
+
+    /// A path parameter on a dot segment (`..;/`) is traversal on Tomcat and
+    /// Spring, which strip it before resolving the path.
+    #[test]
+    fn dot_segment_with_path_parameter_is_detected() {
+        let checker = DirTraversalCheck::new();
+        for (path, query) in [
+            ("/static/..;/WEB-INF/web.xml", ""),
+            ("/", "f=..;/..;/WEB-INF/web.xml"),
+            ("/", "f=..;jsessionid=abc/WEB-INF/web.xml"),
+            ("/", "f=..;\\boot.ini"),
+            ("/", "f=..%3b/..%3b/etc"),
+        ] {
+            let hit = checker.check(&make_ctx(path, query));
+            assert_eq!(
+                hit.and_then(|r| r.rule_id).as_deref(),
+                Some("TRAV-001"),
+                "dot segment with a path parameter must fire: {path} {query}"
+            );
+        }
+    }
+
+    /// Ellipses next to a semicolon in prose are not dot segments.
+    #[test]
+    fn ellipsis_before_semicolon_is_allowed() {
+        let checker = DirTraversalCheck::new();
+        for query in [
+            "q=Wait...; then try again",
+            "q=values range over 1..;2 in the old syntax",
+            "q=loading..; please hold",
+        ] {
+            assert!(
+                checker.check(&make_ctx("/", query)).is_none(),
+                "prose must not fire: {query}"
+            );
+        }
     }
 }
