@@ -1,6 +1,6 @@
 use std::sync::LazyLock;
 
-use regex::RegexSet;
+use regex::{Regex, RegexSet};
 use waf_common::{DetectionResult, Phase, RequestCtx};
 
 use super::{Check, Lane1BodyBudget, request_targets};
@@ -22,6 +22,7 @@ static XSS_DESCS: &[&str] = &[
     "<iframe> injection",
     "<object>/<embed> injection",
     "<svg>/<math> inline vector",
+    "event handler attribute in a markup tag (on*=)",
 ];
 
 /// Fail-closed compile result (Low-1): see the equivalent comment in
@@ -108,6 +109,48 @@ static XSS_SET: LazyLock<Option<RegexSet>> = LazyLock::new(|| {
     }
 });
 
+// ── XSS-017 — any `on*=` handler inside a markup tag ─────────────────
+// XSS-002 names 35 events; browsers ship well over a hundred
+// (`ontoggle`, `onpointerover`, `onfocusin`, `onanimationstart`, …)
+// and add more. This rule takes any `on` + 3-30 letters, but only as
+// an attribute of a tag: it must sit inside `<name …` before the tag
+// closes, directly after whitespace, `/` or a quoted attribute value.
+// So `?onboarding=1`, `data-onboarding="…"`, `<p>online = true</p>`
+// and AMP's `on="tap:…"` stay clean, and the unquoted text in front of
+// the handler may not contain `; { } ( ) & |`, which keeps code such
+// as `if (a <b) { onDone = cb }` or `i<max && online = 1` out. `==` is
+// a comparison, not an attribute. A browser does accept those
+// characters, and `'` or `"` after the first one, inside an unquoted
+// attribute value (`title=; ontoggle=…`, `href=x(0) on…=`), so a run
+// that starts after `=` with no quote in between may hold them. A
+// browser skips whitespace between `=` and the value (`title= ; on…=`),
+// so the run may start after it. The code shapes above stay clean
+// because none of them puts that punctuation after an `=`.
+//
+// It is a standalone pattern, not a member of [`XSS_SET`]: inside the set its
+// attribute loop multiplies the states the set's lazy DFA has to build, and the
+// whole set slows down on markup-heavy input (measured on 64 KiB: 1.3x to 2x on
+// tag, attribute and unquoted-value spam). On its own it costs a fraction of a
+// millisecond. It runs only after the set found nothing, on a value that holds
+// both `<` and `=`, so the rule reported for a value is the same as when it was
+// the set's last member.
+const XSS_017: &str = concat!(
+    r#"(?i)<[a-z][a-z0-9:-]{0,31}(?:[^<>"';{}()&|]|=\s*[^\s>"'][^\s>]*|"[^"]*"|'[^']*')*?"#,
+    r#"(?:[\s/]|"[^"]*"|'[^']*')on[a-z]{3,30}\s*=(?:[^=]|$)"#,
+);
+
+/// XSS-017 compiled on its own; `None` fails closed exactly as a failed set does.
+static XSS_017_RE: LazyLock<Option<Regex>> = LazyLock::new(|| match Regex::new(XSS_017) {
+    Ok(re) => Some(re),
+    Err(e) => {
+        tracing::error!(
+            "BUG: XSS-017 failed to compile: {e} — failing closed \
+             (this checker will now flag every request until the code is fixed)"
+        );
+        None
+    }
+});
+
 /// XSS detection checker.
 pub struct XssCheck {
     /// How much request body this detector will read. See [`Lane1BodyBudget`].
@@ -148,7 +191,7 @@ impl Check for XssCheck {
             return None;
         }
 
-        let Some(set) = XSS_SET.as_ref() else {
+        let (Some(set), Some(handler)) = (XSS_SET.as_ref(), XSS_017_RE.as_ref()) else {
             // Fail-closed: the pattern set failed to compile at startup.
             return Some(DetectionResult {
                 rule_id: Some("XSS-000".to_string()),
@@ -165,6 +208,16 @@ impl Check for XssCheck {
                 let desc = XSS_DESCS.get(idx).copied().unwrap_or("XSS pattern");
                 return Some(DetectionResult {
                     rule_id: Some(format!("XSS-{:03}", idx + 1)),
+                    rule_name: "XSS".to_string(),
+                    phase: Phase::Xss,
+                    detail: format!("{desc} detected in {location}"),
+                });
+            }
+            if value.contains('<') && value.contains('=') && handler.is_match(&value) {
+                // XSS-017's entry: the set holds XSS-001 to XSS-016.
+                let desc = XSS_DESCS.get(16).copied().unwrap_or("XSS pattern");
+                return Some(DetectionResult {
+                    rule_id: Some("XSS-017".to_string()),
                     rule_name: "XSS".to_string(),
                     phase: Phase::Xss,
                     detail: format!("{desc} detected in {location}"),
@@ -276,6 +329,90 @@ mod tests {
         ] {
             let ctx = make_ctx("", body);
             assert!(checker.check(&ctx).is_some(), "xss payload must still fire: {body}");
+        }
+    }
+
+    /// Event handlers outside XSS-002's closed list, inside a tag.
+    #[test]
+    fn any_event_handler_inside_a_tag_is_detected() {
+        for body in [
+            "<details open ontoggle=alert(1)>",
+            "<a onpointerover=alert(1)>x</a>",
+            "<input autofocus onfocusin=alert(1)>",
+            "<body onpageshow=alert(1)>",
+            "<x onanimationstart=alert(1) style=animation-name:x>",
+            "<svg/onbegin=alert(1)>",
+            r#"<a href="x"onauxclick=alert(1)>"#,
+            r#"{"html":"<a title=\"t\" onpointerdown=alert(1)>"}"#,
+            "<A ONTOGGLE = alert(1)>",
+        ] {
+            let hit = XssCheck::new().check(&make_ctx("", body));
+            assert!(hit.is_some(), "event handler in a tag must fire: {body}");
+        }
+    }
+
+    /// Words that start with `on` outside a tag, attributes that only contain
+    /// it, and code that compares rather than assigns.
+    #[test]
+    fn on_words_outside_a_tag_attribute_are_allowed() {
+        for body in [
+            "Finish onboarding=true before the trial ends.",
+            "onboarding=complete&online=1&ongoing=yes",
+            r#"{"onboarding":"done","online":true,"onset":"2026-01-01"}"#,
+            "<p>Finish your onboarding = done</p>",
+            "<b>Status</b> online = true",
+            "if (a <b) { onDone = cb; }",
+            "for (i = 0; i<max && online = 1; i++)",
+            "<div data-onboarding=\"step-1\" class=\"card\">Welcome</div>",
+            "<amp-img on=\"tap:lightbox\" src=\"a.jpg\"></amp-img>",
+            "while (x <limit) ongoing == 1",
+        ] {
+            assert!(
+                XssCheck::new().check(&make_ctx("", body)).is_none(),
+                "benign text must not fire: {body}"
+            );
+        }
+    }
+
+    /// A browser takes `; ( ) { } & |`, and a quote after the first byte, as
+    /// part of an unquoted attribute value, so the handler after it is live.
+    #[test]
+    fn handler_after_an_unquoted_attribute_value_is_detected() {
+        for body in [
+            "<details open title=; ontoggle=alert(1)>",
+            "<details open title=() ontoggle=alert(1)>",
+            "<details open title=a' ontoggle=alert(1)>",
+            "<details open title=a\" ontoggle=alert(1)>",
+            "<a href=x(0) onpointerover=alert(1)>x</a>",
+            // A blank after `=` (already detected before) must stay detected.
+            "<a title= x ontoggle=alert(1)>",
+            // Whitespace between `=` and a value holding the punctuation.
+            "<details open title= ; ontoggle=alert(1)>",
+            "<details open title=\n( ontoggle=alert(1)>",
+        ] {
+            let hit = XssCheck::new().check(&make_ctx("", body));
+            assert_eq!(
+                hit.and_then(|r| r.rule_id).as_deref(),
+                Some("XSS-017"),
+                "handler after an unquoted value must fire: {body}"
+            );
+        }
+    }
+
+    /// Code with a blank after its `=` and an unquoted query-like href.
+    #[test]
+    fn code_and_unquoted_values_without_a_handler_are_allowed() {
+        for body in [
+            "a <b ? c : d; online = true",
+            "<a href=/x?a=1&b=2 title=ok>link</a> online = yes",
+            "if (a <b) { onDone = cb; }",
+            "<p class=x>Total = 5; online = 3</p>",
+            "if (x <y && z = 1) { onReady = go; }",
+        ] {
+            assert!(
+                XssCheck::new().check(&make_ctx("", body)).is_none(),
+                "benign text must not fire: {body}"
+            );
         }
     }
 }
