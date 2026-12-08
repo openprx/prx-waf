@@ -58,7 +58,12 @@ cd prx-waf
 cp .env.example .env
 # At minimum set JWT_SECRET and MASTER_KEY (each >= 32 chars). Generate with:
 #   openssl rand -hex 32
+# Also set POSTGRES_PASSWORD (database superuser) and PRXWAF_DB_PASSWORD
+# (unprivileged role the WAF connects as); generate each with:
+#   openssl rand -hex 24
 # docker-compose refuses to start if these required secrets are missing.
+# Upgrading an existing database volume? The new passwords do not change it by
+# themselves: follow the upgrade steps in .env.example first.
 
 docker compose up -d          # pulls ghcr.io/openprx/prx-waf:latest
 
