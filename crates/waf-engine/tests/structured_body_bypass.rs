@@ -1494,6 +1494,145 @@ async fn enveloped_json_streams_are_sniffed_not_refused() -> TestResult {
     Ok(())
 }
 
+/// The streaming RPC types whose envelope streams are sniffed (R11).
+const ENVELOPE_TYPES: [&str; 3] = [
+    "application/connect+json",
+    "application/grpc+json",
+    "application/grpc-web+json",
+];
+
+/// ASCII text in IBM037 (EBCDIC); other bytes become `?`.
+fn ebcdic(text: &str) -> Vec<u8> {
+    text.bytes()
+        .map(|b| match b {
+            b' ' => 0x40,
+            b'{' => 0xC0,
+            b'}' => 0xD0,
+            b'"' => 0x7F,
+            b':' => 0x7A,
+            b',' => 0x6B,
+            b'\'' => 0x7D,
+            b'-' => 0x60,
+            b'a'..=b'i' => 0x81 + (b - b'a'),
+            b'j'..=b'r' => 0x91 + (b - b'j'),
+            b's'..=b'z' => 0xA2 + (b - b's'),
+            b'A'..=b'I' => 0xC1 + (b - b'A'),
+            b'J'..=b'R' => 0xD1 + (b - b'J'),
+            b'S'..=b'Z' => 0xE2 + (b - b'S'),
+            b'0'..=b'9' => 0xF0 + (b - b'0'),
+            _ => 0x6F,
+        })
+        .collect()
+}
+
+/// R4-1: under the streaming RPC types only an envelope stream (no
+/// `charset`, a request flag byte first) is sniffed. Any other body keeps
+/// the routed JSON contract, because Spring (Jackson) and ASP.NET Core
+/// (Json.NET) read `application/*+json` as JSON in the declared `charset`.
+/// At `e6995c1` every refusal below was `Allow`.
+#[tokio::test]
+async fn r4_1_only_an_envelope_stream_leaves_the_json_contract() -> TestResult {
+    let (engine, allowing) = (shipped_engine()?, allowing_engine()?);
+    let p = pad();
+    let in_ebcdic = ebcdic(&format!("{{\"pad\":\"{p}\",\"q\":\"{SQLI}\"}}"));
+    let behind_ls = utf16(&format!("\u{2028}{{\"pad\":\"{p}\",\"q\":\"{SQLI}\"}}"), false, false);
+    let broken = format!("{{\"pad\":\"{p}\",\"q\":\"hello\" ~ }}").into_bytes();
+    let messages: Vec<String> = (0..2000)
+        .map(|i| format!("{{\"id\":{i},\"sku\":\"SKU-{i:05}\",\"comment\":\"Delivered on time, thank you.\"}}"))
+        .collect();
+    let mut flagged = enveloped(&messages);
+    if let Some(flag) = flagged.first_mut() {
+        *flag = 1;
+    }
+    let mut wrong = Vec::new();
+    for media in ENVELOPE_TYPES {
+        for (label, content_type, body, reason) in [
+            ("IBM037", format!("{media}; charset=ibm037"), &in_ebcdic, "charset"),
+            (
+                "U+2028 UTF-16LE",
+                format!("{media}; charset=utf-16le"),
+                &behind_ls,
+                "charset",
+            ),
+            ("inner syntax error", media.to_owned(), &broken, "json_syntax"),
+        ] {
+            let verdict = drive_body(&engine, Some(&content_type), body).await;
+            if !verdict.failed_closed(reason) {
+                wrong.push(format!("{label} {content_type}: {verdict:?}"));
+            }
+        }
+        let forwarded = drive_body(&allowing, Some(media), &broken).await;
+        if !forwarded.allowed() {
+            wrong.push(format!("inner syntax error {media}, allow: {forwarded:?}"));
+        }
+        let stream = drive_body(&engine, Some(media), &flagged).await;
+        if !stream.allowed() {
+            wrong.push(format!("benign stream, flag 01, {media}: {stream:?}"));
+        }
+        // A stream sent with a `charset` is not an envelope stream (R11).
+        let declared = format!("{media}; charset=utf-8");
+        let stream = drive_body(&engine, Some(&declared), &flagged).await;
+        if !stream.failed_closed("charset") {
+            wrong.push(format!("benign stream, {declared}: {stream:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "envelope types: {wrong:#?}");
+    Ok(())
+}
+
+/// R4-2: a declared UTF-16 or UTF-32 `charset` without a byte-order mark
+/// must agree with the zero-byte pattern of its width, and of its byte
+/// order when it names one. A UTF-16LE body led by U+3000 starts
+/// `00 30 7B 00`: by its bytes it is UTF-16BE (`0`, then trailing data),
+/// while ASP.NET Core decodes it as UTF-16LE, skips U+3000 and reads the
+/// document. At `e6995c1` every refusal below was `Allow`.
+#[tokio::test]
+async fn r4_2_a_declared_wide_charset_must_match_the_zero_bytes() -> TestResult {
+    let engine = shipped_engine()?;
+    let doc = format!("\u{3000}{{\"pad\":\"{}\",\"q\":\"{SQLI}\"}}", pad());
+    let (le16, le32) = (utf16(&doc, false, false), utf32(&doc, false, false));
+    let mut wrong = Vec::new();
+    for (content_type, body) in [
+        ("application/json; charset=utf-16le", &le16),
+        ("application/json; charset=utf-16", &le16),
+        ("application/json; charset=utf-16be", &le16),
+        ("application/vnd.api+json; charset=utf-16le", &le16),
+        ("application/connect+json; charset=utf-16le", &le16),
+        ("application/connect+json; charset=utf-16", &le16),
+        ("application/json; charset=utf-32le", &le32),
+        ("application/json; charset=utf-32", &le32),
+    ] {
+        let verdict = drive_body(&engine, Some(content_type), body).await;
+        if !verdict.failed_closed("charset") {
+            wrong.push(format!("U+3000 {content_type}: {verdict:?}"));
+        }
+    }
+    // Benign wide bodies under a matching `charset` pass, with and without
+    // a byte-order mark.
+    let benign = "{\"name\":\"Zoë Müller\",\"city\":\"東京\",\"note\":\"Please leave it at the door.\"}";
+    let mut forms = Vec::new();
+    for (big_endian, order) in [(false, "le"), (true, "be")] {
+        for bom in [false, true] {
+            for (width, body) in [
+                ("16", utf16(benign, big_endian, bom)),
+                ("32", utf32(benign, big_endian, bom)),
+            ] {
+                forms.push((format!("utf-{width}{order}"), body.clone(), bom));
+                forms.push((format!("utf-{width}"), body, bom));
+            }
+        }
+    }
+    for (name, body, bom) in &forms {
+        let content_type = format!("application/json; charset={name}");
+        let verdict = drive_body(&engine, Some(&content_type), body).await;
+        if !verdict.allowed() {
+            wrong.push(format!("benign {content_type} bom={bom}: {verdict:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "declared wide charsets: {wrong:#?}");
+    Ok(())
+}
+
 // ── 7.3 the fail-closed contract ─────────────────────────────────────────────
 
 #[tokio::test]

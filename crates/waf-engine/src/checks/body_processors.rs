@@ -32,9 +32,10 @@
 //! so [`StructuredBodyScanner`] sends three groups to the JSON scanner:
 //!
 //! * **routed**: `application/json…`, `text/json` and `application/*+json`,
-//!   except the enveloped streaming types `application/connect+json`,
-//!   `application/grpc+json` and `application/grpc-web+json`, which are
-//!   sniffed;
+//!   except an envelope stream of the streaming RPC types
+//!   `application/connect+json`, `application/grpc+json` and
+//!   `application/grpc-web+json` (no `charset`, a flag byte `00` or `01`
+//!   first), which is sniffed;
 //! * **sniffed**: every other type no processor claims — `text/plain`, a
 //!   missing type, `application/octet-stream`, and an urlencoded body (which
 //!   then gets both processors) — when its first significant byte is `{` or
@@ -357,7 +358,7 @@ pub struct XmlBody {
 
 // ─── Routing ──────────────────────────────────────────────────────────────────
 
-/// How the `Content-Type` alone classifies a body.
+/// How the `Content-Type` (and for envelope types the first byte) classifies a body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum ContentClass {
     /// Routed to the JSON scanner by the header.
@@ -383,10 +384,11 @@ fn media_type(raw: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// Classify a `Content-Type`. This is the one place the routing predicates
-/// live, so widening or narrowing a route is a one-line change. An absent or
-/// empty header is "missing".
-fn classify(content_type: Option<&str>) -> ContentClass {
+/// Classify a body by its `Content-Type`, and under the streaming RPC types
+/// also by its `charset` and first byte. This is the one place the routing
+/// predicates live, so widening or narrowing a route is a one-line change.
+/// An absent or empty header is "missing".
+fn classify(content_type: Option<&str>, charset: &Charset, first: &[u8]) -> ContentClass {
     let Some(raw) = content_type else {
         return ContentClass::Sniff { xml: true };
     };
@@ -394,13 +396,16 @@ fn classify(content_type: Option<&str>) -> ContentClass {
     if media.is_empty() {
         return ContentClass::Sniff { xml: true };
     }
+    if is_json_envelope(&media) && is_envelope_stream(charset, first) {
+        return ContentClass::Sniff { xml: false };
+    }
     // The `^application/json` prefix is upstream rule 200001's, kept so that
     // `application/json-seq` and friends keep their routing. Checked before
     // XML because rule 200001 runs after 200000 upstream and the last
     // `ctl:requestBodyProcessor` wins.
     if media.starts_with("application/json")
         || media == "text/json"
-        || (media.starts_with("application/") && media.ends_with("+json") && !is_json_envelope(&media))
+        || (media.starts_with("application/") && media.ends_with("+json"))
     {
         return ContentClass::Json;
     }
@@ -416,15 +421,25 @@ fn classify(content_type: Option<&str>) -> ContentClass {
     }
 }
 
-/// Streaming RPC types whose body frames each JSON message with a 5-byte
-/// prefix (a flag byte and a big-endian length). Routed as JSON, the prefix
-/// would refuse every such request; they are sniffed instead, until a reader
-/// that understands the envelope exists (residual R11).
+/// Streaming RPC types (Connect, gRPC and gRPC-Web with JSON messages). A
+/// request stream frames each message with a 5-byte envelope: a flag byte
+/// and a big-endian length. Routed as JSON, every such stream would be
+/// refused, so an envelope stream is sniffed instead, until a reader that
+/// understands the envelope exists (residual R11). Any other body under
+/// these types is routed JSON: Spring and ASP.NET Core read
+/// `application/*+json` as JSON, in the `charset` it declares.
 fn is_json_envelope(media: &str) -> bool {
     matches!(
         media,
         "application/connect+json" | "application/grpc+json" | "application/grpc-web+json"
     )
+}
+
+/// An envelope stream: sent without a `charset`, as Connect and gRPC clients
+/// send it, and starting with a request flag byte (`00`, or `01` for a
+/// compressed message).
+const fn is_envelope_stream(charset: &Charset, first: &[u8]) -> bool {
+    matches!(charset, Charset::Absent) && matches!(first.first(), Some(0 | 1))
 }
 
 /// What a `Content-Type` says about the body's character set.
@@ -570,6 +585,21 @@ enum Encoding {
 }
 
 impl Encoding {
+    /// Whether the first bytes show this encoding's RFC 4627 zero-byte
+    /// pattern: a JSON text starts with two ASCII characters, so each of
+    /// its first two code units has its one non-zero byte at a fixed place.
+    /// A body of two or three bytes needs the first code unit's pattern.
+    const fn zero_pattern(self, first: &[u8]) -> bool {
+        match (self, first) {
+            (Self::Utf16Be, [0, a, 0, b, ..]) | (Self::Utf16Le, [a, 0, b, 0, ..]) => *a != 0 && *b != 0,
+            (Self::Utf16Be, [0, a] | [0, a, _])
+            | (Self::Utf16Le, [a, 0] | [a, 0, _])
+            | (Self::Utf32Be, [0, 0, 0, a, ..])
+            | (Self::Utf32Le, [a, 0, 0, 0, ..]) => *a != 0,
+            _ => false,
+        }
+    }
+
     /// Bytes per code unit.
     const fn unit(self) -> usize {
         match self {
@@ -578,6 +608,25 @@ impl Encoding {
             Self::Utf32Le | Self::Utf32Be => 4,
         }
     }
+}
+
+/// Whether a body shows, in its first four bytes, the zero-byte pattern of
+/// the UTF-16 or UTF-32 form its `charset` names: that form's byte order, or
+/// either order for `utf-16` and `utf-32`.
+fn shows_declared_form(charset: &Charset, first: &[u8]) -> bool {
+    let Charset::One(name) = charset else {
+        return false;
+    };
+    let forms: &[Encoding] = match name.as_str() {
+        "utf-16le" => &[Encoding::Utf16Le],
+        "utf-16be" => &[Encoding::Utf16Be],
+        "utf-16" => &[Encoding::Utf16Le, Encoding::Utf16Be],
+        "utf-32le" => &[Encoding::Utf32Le],
+        "utf-32be" => &[Encoding::Utf32Be],
+        "utf-32" => &[Encoding::Utf32Le, Encoding::Utf32Be],
+        _ => &[],
+    };
+    forms.iter().any(|form| form.zero_pattern(first))
 }
 
 /// EBCDIC `<?xm`.
@@ -640,15 +689,18 @@ impl Plan {
     /// A routed JSON body: the `charset` must be allowed and must not claim
     /// UTF-16 / UTF-32 for bytes that are not. A byte-order mark decides the
     /// encoding on its own; the zero-byte pattern only together with a
-    /// UTF-16 / UTF-32 `charset`. Without one, the same bytes read as UTF-8
-    /// are a different document (Json.NET skips a NUL between tokens), so
-    /// the body is refused.
+    /// UTF-16 / UTF-32 `charset`, and only when it is the pattern of the
+    /// form that `charset` names (its byte order, or either for `utf-16` and
+    /// `utf-32`): an origin decodes the body in the declared order, so a
+    /// pattern of the other order is another document. Without such a
+    /// `charset`, the same bytes read as UTF-8 are a different document
+    /// (Json.NET skips a NUL between tokens), so the body is refused.
     fn json(charset: &Charset, first: &[u8]) -> Self {
         let mut plan = Self::by_bytes(first);
         match HttpCharset::of(charset, json_charset) {
             HttpCharset::Refused => plan.lose(UninspectableReason::Charset),
             HttpCharset::Allowed(Declared::Utf16 | Declared::Utf32) => {
-                if plan.encoding == Encoding::Utf8 {
+                if plan.encoding == Encoding::Utf8 || (plan.bom == 0 && !shows_declared_form(charset, first)) {
                     plan.lose(UninspectableReason::Charset);
                 }
                 plan.mirror = false;
@@ -1008,10 +1060,11 @@ impl StructuredBodyScanner {
     /// Decide the route and the encoding from the body's first bytes.
     fn start(&mut self, content_type: Option<&str>, first: &[u8]) {
         self.started = true;
-        self.class = classify(content_type);
+        let charset = charset(content_type);
+        self.class = classify(content_type, &charset, first);
         let (plan, opening) = match self.class {
-            ContentClass::Json => (Plan::json(&charset(content_type), first), Opening::Routed),
-            ContentClass::Xml => (Plan::xml(&charset(content_type), first), Opening::XmlUnlessJson),
+            ContentClass::Json => (Plan::json(&charset, first), Opening::Routed),
+            ContentClass::Xml => (Plan::xml(&charset, first), Opening::XmlUnlessJson),
             ContentClass::Sniff { xml } => (
                 Plan::by_bytes(first),
                 if xml { Opening::JsonOrXml } else { Opening::Json },
@@ -3464,25 +3517,20 @@ mod tests {
         }
         assert_eq!(route(Some("application/xml"), b"<r/>"), BodyRoute::Xml);
         assert_eq!(route(Some("multipart/form-data; boundary=x"), b"{"), BodyRoute::None);
-        // Enveloped streaming types put a 5-byte prefix before each message:
-        // they are sniffed (R11), never routed.
+        // The streaming RPC types are routed too, unless the body is an
+        // envelope stream (R11; see the next test).
         for content_type in [
             "application/connect+json",
             "Application/gRPC+JSON",
             "application/grpc-web+json; charset=utf-8",
         ] {
-            assert_eq!(route(Some(content_type), b"x"), BodyRoute::None, "{content_type}");
-            assert_eq!(
-                route(Some(content_type), b"\0\0\0\0\x07{\"a\":1}"),
-                BodyRoute::None,
-                "{content_type}"
-            );
-            assert_eq!(
-                route(Some(content_type), b"{}"),
-                BodyRoute::Json { sniffed: true },
-                "{content_type}"
-            );
+            assert_eq!(route(Some(content_type), b"x"), routed, "{content_type}");
+            assert_eq!(route(Some(content_type), b"{}"), routed, "{content_type}");
         }
+        assert_eq!(
+            route(Some("application/connect+json"), b"\0\0\0\0\x07{\"a\":1}"),
+            BodyRoute::None
+        );
     }
 
     /// The JSON test reads the media type, never a parameter: this body is
@@ -4350,6 +4398,95 @@ mod tests {
             Some(UninspectableReason::WindowDesync)
         );
         assert!(out.args.iter().any(|(_, value)| value.contains(SQLI)), "{:?}", out.args);
+    }
+
+    /// R4-1: under the streaming RPC types the `charset` and the first byte
+    /// decide. An envelope stream (no `charset`, a request flag byte `00` or
+    /// `01` first) is sniffed; any other body is routed JSON with the full
+    /// contract, as Spring and ASP.NET Core read `application/*+json`.
+    #[test]
+    fn an_envelope_type_is_sniffed_only_for_an_envelope_stream() {
+        let frame = b"\0\0\0\0\x07{\"a\":1}".as_slice();
+        let flagged = b"\x01\0\0\0\x07{\"a\":1}".as_slice();
+        let other_flag = b"\x02\0\0\0\x07{\"a\":1}".as_slice();
+        let json = br#"{"a":1}"#.as_slice();
+        let broken = br#"{"a":1 ~ }"#.as_slice();
+        let routed = BodyRoute::Json { sniffed: false };
+        let (charset, syntax) = (
+            Some(UninspectableReason::Charset),
+            Some(UninspectableReason::JsonSyntax),
+        );
+        for media in [
+            "application/connect+json",
+            "application/grpc+json",
+            "Application/gRPC-Web+JSON",
+        ] {
+            for (params, body, route, reason) in [
+                ("", frame, BodyRoute::None, None),
+                ("", flagged, BodyRoute::None, None),
+                ("; x=1", frame, BodyRoute::None, None),
+                ("", json, routed, None),
+                ("", broken, routed, syntax),
+                ("", other_flag, routed, charset),
+                ("; charset=utf-8", frame, routed, charset),
+                ("; charset=utf-8", flagged, routed, charset),
+                ("; charset=utf-8", json, routed, None),
+                ("; charset=utf-8", broken, routed, syntax),
+                ("; charset=ibm037", json, routed, charset),
+                ("; charset=ibm037", frame, routed, charset),
+            ] {
+                let content_type = format!("{media}{params}");
+                let mut run = whole(Some(&content_type), body);
+                let context = format!("{content_type} {body:02X?}");
+                assert_eq!(run.scanner.route(), route, "{context}");
+                assert_eq!(run.reason(), reason, "{context}");
+            }
+        }
+    }
+
+    /// R4-2: a declared UTF-16 or UTF-32 `charset` without a byte-order mark
+    /// needs RFC 4627's zero-byte pattern of its width in the first four
+    /// bytes, in the byte order it names; `utf-16` and `utf-32` take either
+    /// order. A byte-order mark decides on its own.
+    #[test]
+    fn a_declared_wide_charset_needs_its_zero_byte_pattern() {
+        let lost = |name: &str, first: &[u8]| Plan::json(&Charset::One(name.to_owned()), first).lost;
+        let refused = Some(UninspectableReason::Charset);
+        let (le16, be16) = (b"{\0\"\0".as_slice(), b"\0{\0\"".as_slice());
+        let (le32, be32) = (b"{\0\0\0".as_slice(), b"\0\0\0{".as_slice());
+        // U+3000 and then `{`, as UTF-16LE and as UTF-32LE.
+        let (ideographic16, ideographic32) = (b"\x000{\0".as_slice(), b"\x000\0\0".as_slice());
+        for (name, first, expected) in [
+            ("utf-16le", le16, None),
+            ("utf-16le", b"{\0".as_slice(), None),
+            ("utf-16le", be16, refused),
+            ("utf-16le", ideographic16, refused),
+            ("utf-16le", le32, refused),
+            ("utf-16le", b"\xFF\xFE\x000".as_slice(), None),
+            ("utf-16be", be16, None),
+            ("utf-16be", b"\0{".as_slice(), None),
+            ("utf-16be", le16, refused),
+            ("utf-16be", ideographic16, refused),
+            ("utf-16be", be32, refused),
+            ("utf-16be", b"\0{\0".as_slice(), refused),
+            ("utf-16", le16, None),
+            ("utf-16", be16, None),
+            ("utf-16", ideographic16, refused),
+            ("utf-16", le32, refused),
+            ("utf-32le", le32, None),
+            ("utf-32le", be32, refused),
+            ("utf-32le", ideographic32, refused),
+            ("utf-32le", le16, refused),
+            ("utf-32be", be32, None),
+            ("utf-32be", le32, refused),
+            ("utf-32", le32, None),
+            ("utf-32", be32, None),
+            ("utf-32", ideographic32, refused),
+            ("utf-32", be16, refused),
+            ("utf-32", b"\0\0\xFE\xFF".as_slice(), None),
+        ] {
+            assert_eq!(lost(name, first), expected, "{name} {first:02X?}");
+        }
     }
 
     /// F-3: a routed body's `charset` must be on the route's allowlist and
