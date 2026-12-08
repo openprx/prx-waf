@@ -6,7 +6,9 @@ listen_addr_tls = "0.0.0.0:443"
 listen_addr = "0.0.0.0:9527"
 
 [storage]
-database_url = "postgresql://prx_waf:prx_waf@postgres:5432/prx_waf"
+# Unprivileged application role; docker-compose.firedrill.yml supplies the full
+# URL (with the password) through DATABASE_URL, which overrides this value.
+database_url = "postgresql://prx_waf_app@postgres:5432/prx_waf"
 max_connections = 20
 
 # ── Phase 5: Response Caching ─────────────────────────────────────────────────

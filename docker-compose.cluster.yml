@@ -6,7 +6,9 @@ version: "3.9"
 #   1. Build the binary first:
 #        cargo build --release
 #
-#   2. Generate cluster certificates (one-time setup):
+#   2. Create .env from .env.example (JWT_SECRET, MASTER_KEY, POSTGRES_PASSWORD,
+#      PRXWAF_DB_PASSWORD, ADMIN_PASSWORD and the per-worker join tokens), then
+#      generate the cluster certificates (one-time setup):
 #        podman-compose -f docker-compose.cluster.yml run --rm cluster-init
 #
 #   3. Start the cluster:
@@ -15,35 +17,60 @@ version: "3.9"
 #   4. Verify all nodes are healthy:
 #        tests/e2e-cluster.sh
 #
-# Admin UI:  http://localhost:16827/ui/  (admin / admin123)
-# Node B UI: http://localhost:16828/ui/
-# Node C UI: http://localhost:16829/ui/
+# Admin UI:  http://127.0.0.1:16827/ui/  (admin / $ADMIN_PASSWORD)
+# Node B UI: http://127.0.0.1:16828/ui/
+# Node C UI: http://127.0.0.1:16829/ui/
+# The admin ports are published on the loopback interface only.
+#
+# Key separation (a compromised member must not own the cluster): every node
+# gets its OWN volume holding only the CA certificate and its own certificate
+# and key. The CA private key lives in the one-shot cluster-init scratch volume
+# and in node-a's volume (the main needs it to verify join tokens), nowhere
+# else. The database is shared, so JWT_SECRET and MASTER_KEY are necessarily
+# shared too; the database role is the unprivileged `prx_waf_app`.
 
 services:
-  # ── PostgreSQL (shared across all nodes) ─────────────────────────────────────
+  # ── PostgreSQL (shared by all nodes; not published) ──────────────────────────
   postgres:
     image: docker.io/library/postgres:16-alpine
     container_name: cluster-postgres
     restart: unless-stopped
     environment:
       POSTGRES_USER: prx_waf
-      POSTGRES_PASSWORD: prx_waf
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set (openssl rand -hex 24); see .env.example}
       POSTGRES_DB: prx_waf
+      PRXWAF_DB_PASSWORD: ${PRXWAF_DB_PASSWORD:?PRXWAF_DB_PASSWORD must be set (openssl rand -hex 24); see .env.example}
     volumes:
       - cluster_postgres_data:/var/lib/postgresql/data
+      - ./deploy/postgres-init:/docker-entrypoint-initdb.d:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U prx_waf -d prx_waf"]
       interval: 5s
       timeout: 5s
       retries: 10
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    security_opt:
+      - no-new-privileges:true
     networks:
       - cluster_net
 
   # ── Certificate Initialisation (one-shot) ────────────────────────────────────
   #
-  # Generates the cluster CA and per-node certificates, then exits.
-  # Certificates are written to the `cluster_certs` named volume which is
-  # mounted read-only into each node container.
+  # Generates the cluster CA and per-node certificates into a private scratch
+  # volume, then installs for each node ONLY what that node needs, mode 0600:
+  #   certs_a: cluster-ca.pem, cluster-ca.key, node-a.pem, node-a.key
+  #   certs_b: cluster-ca.pem, node-b.pem, node-b.key
+  #   certs_c: cluster-ca.pem, node-c.pem, node-c.key
+  # The scratch volume (with the CA key) is mounted nowhere but here. Re-running
+  # keeps an existing CA (cert-init itself refuses to overwrite one); to rotate
+  # the whole PKI, `down -v` the cluster and start over.
   #
   # Run manually before starting the cluster:
   #   podman-compose -f docker-compose.cluster.yml run --rm cluster-init
@@ -53,16 +80,32 @@ services:
       dockerfile: Dockerfile.prebuilt
     container_name: cluster-init
     command:
-      - "/usr/local/bin/prx-waf"
-      - "cluster"
-      - "cert-init"
-      - "--nodes"
-      - "node-a,node-b,node-c"
-      - "--output-dir"
-      - "/certs"
+      - "/bin/sh"
+      - "-ec"
+      - |
+        umask 077
+        if [ ! -f /scratch/cluster-ca.pem ]; then
+          /usr/local/bin/prx-waf cluster cert-init --nodes node-a,node-b,node-c --output-dir /scratch
+        fi
+        install -m 0600 /scratch/cluster-ca.pem /scratch/cluster-ca.key /scratch/node-a.pem /scratch/node-a.key /certs-a/
+        install -m 0600 /scratch/cluster-ca.pem /scratch/node-b.pem /scratch/node-b.key /certs-b/
+        install -m 0600 /scratch/cluster-ca.pem /scratch/node-c.pem /scratch/node-c.key /certs-c/
+        echo "per-node certificate volumes populated"
     volumes:
-      - cluster_certs:/certs
+      - cluster_ca_scratch:/scratch
+      - cluster_certs_a:/certs-a
+      - cluster_certs_b:/certs-b
+      - cluster_certs_c:/certs-c
     restart: "no"
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+      - CHOWN
+      - FOWNER
+      - DAC_OVERRIDE
+    security_opt:
+      - no-new-privileges:true
     networks:
       - cluster_net
 
@@ -81,11 +124,12 @@ services:
       # ⚠️ Required security secrets — nodes refuse to start without them.
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set to a strong random secret (>= 32 chars); see .env.example}
       MASTER_KEY: ${MASTER_KEY:?MASTER_KEY must be set to a strong random secret (>= 32 chars) for encryption at rest; see .env.example}
-      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
-      DATABASE_URL: ${DATABASE_URL:-postgresql://prx_waf:prx_waf@postgres:5432/prx_waf}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?ADMIN_PASSWORD must be set; see .env.example}
+      DATABASE_URL: postgresql://prx_waf_app:${PRXWAF_DB_PASSWORD:?PRXWAF_DB_PASSWORD must be set (openssl rand -hex 24); see .env.example}@postgres:5432/prx_waf
       RUST_LOG: ${RUST_LOG:-info}
       # Cluster overrides — override the [cluster] section of each node's TOML.
-      PRXWAF_CLUSTER_JOIN_TOKEN: ${PRXWAF_CLUSTER_JOIN_TOKEN:-}
+      # The CA passphrase and the CA-key replication switch are the main's only:
+      # a worker that holds both a replicated CA key and its passphrase is a CA.
       PRXWAF_CLUSTER_CA_PASSPHRASE: ${PRXWAF_CLUSTER_CA_PASSPHRASE:-}
       PRXWAF_CLUSTER_REPLICATE_CA_KEY: ${PRXWAF_CLUSTER_REPLICATE_CA_KEY:-}
       PRXWAF_CLUSTER_MEMBERS: ${PRXWAF_CLUSTER_MEMBERS:-node-a,node-b,node-c}
@@ -94,7 +138,7 @@ services:
       - ./rules:/app/rules:ro
       - ./data:/app/data:ro
       - ./web/admin-ui/dist:/app/web/admin-ui/dist:ro
-      - cluster_certs:/certs:ro
+      - cluster_certs_a:/certs:ro
     command:
       - "/usr/local/bin/prx-waf"
       - "--config"
@@ -103,7 +147,7 @@ services:
     ports:
       - "16880:80"    # HTTP proxy
       - "16843:443"   # HTTPS proxy
-      - "16827:9527"  # Admin UI (main node)
+      - "127.0.0.1:16827:9527"  # Admin UI (main node), loopback only
     expose:
       - "16851"       # QUIC cluster port (internal network only)
     networks:
@@ -114,8 +158,12 @@ services:
       timeout: 5s
       start_period: 30s
       retries: 5
+    cap_drop:
+      - ALL
     cap_add:
-      - NET_ADMIN
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
     ulimits:
       nofile:
         soft: 65535
@@ -138,27 +186,26 @@ services:
       # ⚠️ Required security secrets — nodes refuse to start without them.
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set to a strong random secret (>= 32 chars); see .env.example}
       MASTER_KEY: ${MASTER_KEY:?MASTER_KEY must be set to a strong random secret (>= 32 chars) for encryption at rest; see .env.example}
-      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
-      DATABASE_URL: ${DATABASE_URL:-postgresql://prx_waf:prx_waf@postgres:5432/prx_waf}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?ADMIN_PASSWORD must be set; see .env.example}
+      DATABASE_URL: postgresql://prx_waf_app:${PRXWAF_DB_PASSWORD:?PRXWAF_DB_PASSWORD must be set (openssl rand -hex 24); see .env.example}@postgres:5432/prx_waf
       RUST_LOG: ${RUST_LOG:-info}
       # Cluster overrides — override the [cluster] section of each node's TOML.
-      PRXWAF_CLUSTER_JOIN_TOKEN: ${PRXWAF_CLUSTER_JOIN_TOKEN:-}
-      PRXWAF_CLUSTER_CA_PASSPHRASE: ${PRXWAF_CLUSTER_CA_PASSPHRASE:-}
-      PRXWAF_CLUSTER_REPLICATE_CA_KEY: ${PRXWAF_CLUSTER_REPLICATE_CA_KEY:-}
+      # This worker's own join token (one token per worker, minted on the main).
+      PRXWAF_CLUSTER_JOIN_TOKEN: ${PRXWAF_CLUSTER_JOIN_TOKEN_B:-}
       PRXWAF_CLUSTER_MEMBERS: ${PRXWAF_CLUSTER_MEMBERS:-node-a,node-b,node-c}
     volumes:
       - ./configs:/app/configs:ro
       - ./rules:/app/rules:ro
       - ./data:/app/data:ro
       - ./web/admin-ui/dist:/app/web/admin-ui/dist:ro
-      - cluster_certs:/certs:ro
+      - cluster_certs_b:/certs:ro
     command:
       - "/usr/local/bin/prx-waf"
       - "--config"
       - "/app/configs/cluster-node-b.toml"
       - "run"
     ports:
-      - "16828:9527"  # Admin UI (worker 1)
+      - "127.0.0.1:16828:9527"  # Admin UI (worker 1), loopback only
     expose:
       - "16851"
     networks:
@@ -169,8 +216,12 @@ services:
       timeout: 5s
       start_period: 30s
       retries: 5
+    cap_drop:
+      - ALL
     cap_add:
-      - NET_ADMIN
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
     ulimits:
       nofile:
         soft: 65535
@@ -193,27 +244,26 @@ services:
       # ⚠️ Required security secrets — nodes refuse to start without them.
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set to a strong random secret (>= 32 chars); see .env.example}
       MASTER_KEY: ${MASTER_KEY:?MASTER_KEY must be set to a strong random secret (>= 32 chars) for encryption at rest; see .env.example}
-      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
-      DATABASE_URL: ${DATABASE_URL:-postgresql://prx_waf:prx_waf@postgres:5432/prx_waf}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?ADMIN_PASSWORD must be set; see .env.example}
+      DATABASE_URL: postgresql://prx_waf_app:${PRXWAF_DB_PASSWORD:?PRXWAF_DB_PASSWORD must be set (openssl rand -hex 24); see .env.example}@postgres:5432/prx_waf
       RUST_LOG: ${RUST_LOG:-info}
       # Cluster overrides — override the [cluster] section of each node's TOML.
-      PRXWAF_CLUSTER_JOIN_TOKEN: ${PRXWAF_CLUSTER_JOIN_TOKEN:-}
-      PRXWAF_CLUSTER_CA_PASSPHRASE: ${PRXWAF_CLUSTER_CA_PASSPHRASE:-}
-      PRXWAF_CLUSTER_REPLICATE_CA_KEY: ${PRXWAF_CLUSTER_REPLICATE_CA_KEY:-}
+      # This worker's own join token (one token per worker, minted on the main).
+      PRXWAF_CLUSTER_JOIN_TOKEN: ${PRXWAF_CLUSTER_JOIN_TOKEN_C:-}
       PRXWAF_CLUSTER_MEMBERS: ${PRXWAF_CLUSTER_MEMBERS:-node-a,node-b,node-c}
     volumes:
       - ./configs:/app/configs:ro
       - ./rules:/app/rules:ro
       - ./data:/app/data:ro
       - ./web/admin-ui/dist:/app/web/admin-ui/dist:ro
-      - cluster_certs:/certs:ro
+      - cluster_certs_c:/certs:ro
     command:
       - "/usr/local/bin/prx-waf"
       - "--config"
       - "/app/configs/cluster-node-c.toml"
       - "run"
     ports:
-      - "16829:9527"  # Admin UI (worker 2)
+      - "127.0.0.1:16829:9527"  # Admin UI (worker 2), loopback only
     expose:
       - "16851"
     networks:
@@ -224,8 +274,12 @@ services:
       timeout: 5s
       start_period: 30s
       retries: 5
+    cap_drop:
+      - ALL
     cap_add:
-      - NET_ADMIN
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
     ulimits:
       nofile:
         soft: 65535
@@ -238,5 +292,13 @@ networks:
 volumes:
   cluster_postgres_data:
     driver: local
-  cluster_certs:
+  # Private to cluster-init: holds the CA key.
+  cluster_ca_scratch:
+    driver: local
+  # One per node; each holds only that node's material (see cluster-init).
+  cluster_certs_a:
+    driver: local
+  cluster_certs_b:
+    driver: local
+  cluster_certs_c:
     driver: local

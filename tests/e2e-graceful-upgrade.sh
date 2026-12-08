@@ -136,9 +136,8 @@ DB_PORT="${DB_HOSTPORT##*:}"
 if ! (exec 3<>"/dev/tcp/$DB_HOST/$DB_PORT") 2>/dev/null; then
     echo "ERROR: no Postgres answering on $DB_HOST:$DB_PORT (from DATABASE_URL)." >&2
     echo "       Start one, or point DATABASE_URL somewhere that has one:" >&2
-    echo "         podman run -d --name prx-waf-e2e-pg -e POSTGRES_USER=prx_waf \\" >&2
-    echo "           -e POSTGRES_PASSWORD=prx_waf -e POSTGRES_DB=prx_waf \\" >&2
-    echo "           -p 127.0.0.1:$DB_PORT:5432 docker.io/library/postgres:16" >&2
+    echo "         docker compose -f docker-compose.test.yml up -d     # 127.0.0.1:15432" >&2
+    echo "       (or podman-compose); it is the loopback-only test database." >&2
     exit 1
 fi
 

@@ -38,6 +38,9 @@ cargo deny check
 cargo test --workspace --all-features
 
 # DB-gated content-security parity suite (#[ignore]d, skipped by the line above).
+# The database comes from the loopback-only test compose file:
+#   docker compose -f docker-compose.test.yml up -d
+#   (afterwards: docker compose -f docker-compose.test.yml down -v)
 DATABASE_URL=postgresql://prx_waf:prx_waf@127.0.0.1:15432/prx_waf \
   cargo test -p waf-engine --test content_security_engine_parity -- --ignored
 ```

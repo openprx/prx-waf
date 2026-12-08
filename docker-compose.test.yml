@@ -1,0 +1,53 @@
+# Test and local-tooling database: Postgres published on the loopback
+# interface only, for the live-Postgres tests and tools such as psql.
+#
+#   docker compose -f docker-compose.test.yml up -d
+#   DATABASE_URL=postgresql://prx_waf:prx_waf@127.0.0.1:15432/prx_waf \
+#     cargo test -p waf-storage -- --ignored --test-threads=1
+#   docker compose -f docker-compose.test.yml down -v
+#
+# TEST ONLY. It is a separate compose project ("prx-waf-test") that never
+# touches the data of docker-compose.yml, and it is deliberately standalone:
+# the shipped files require JWT_SECRET, MASTER_KEY and real database passwords
+# at load time, none of which a test database needs. The shipped
+# docker-compose.yml publishes no database port at all.
+#
+# POSTGRES_PASSWORD and PRXWAF_DB_PASSWORD fall back to the throwaway `prx_waf`
+# so the tests' built-in connection string works; the port is bound to
+# 127.0.0.1, so nothing off this host can reach it. Never point it at a
+# volume that holds real data, and never publish it on another address.
+#
+# The unprivileged application role is created exactly as in production, so
+# `DATABASE_URL=postgresql://prx_waf_app:prx_waf@127.0.0.1:15432/prx_waf`
+# exercises the code with the same privileges the deployed WAF has.
+
+name: prx-waf-test
+
+services:
+  postgres:
+    image: docker.io/library/postgres:16-alpine
+    container_name: prx-waf-test-postgres
+    environment:
+      POSTGRES_USER: prx_waf
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-prx_waf}
+      POSTGRES_DB: prx_waf
+      PRXWAF_DB_PASSWORD: ${PRXWAF_DB_PASSWORD:-prx_waf}
+    volumes:
+      - ./deploy/postgres-init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U prx_waf -d prx_waf"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    ports:
+      - "127.0.0.1:15432:5432"
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    security_opt:
+      - no-new-privileges:true

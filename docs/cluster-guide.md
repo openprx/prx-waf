@@ -38,7 +38,17 @@ One node is elected **Main** and serves as the control plane:
 
 ### 2. Generate cluster certificates
 
-Certificates are generated once and shared across all nodes via a Docker volume.
+Certificates are generated once. The `cluster-init` service keeps the CA and
+every key in a private scratch volume and installs, with mode 0600, a separate
+volume per node holding only what that node needs: `node-a` gets the CA
+certificate, the CA key and its own key pair (the main needs the CA key to
+verify join tokens); `node-b` and `node-c` get the CA certificate and their own
+key pair only. No node can read another node's key, and the workers cannot read
+the CA key. Re-running `cluster-init` keeps the existing CA; to rotate the PKI,
+remove the cluster volumes (`down -v`) and start again. Copy `.env.example` to
+`.env` first: the compose file refuses to start without `JWT_SECRET`,
+`MASTER_KEY`, `POSTGRES_PASSWORD`, `PRXWAF_DB_PASSWORD` and `ADMIN_PASSWORD`,
+and takes one join token per worker (`PRXWAF_CLUSTER_JOIN_TOKEN_B`, `_C`).
 
 ```bash
 # With podman-compose
@@ -251,6 +261,11 @@ prx-waf cluster cert-init \
     --node-validity-days 365
 ```
 
+All files are created with mode 0600. `cert-init` refuses to run when
+`cluster-ca.pem` or `cluster-ca.key` already exists in the output directory,
+because a second run would replace the whole PKI and invalidate every node
+certificate already issued; pass `--force` to rotate it deliberately.
+
 Files created:
 | File | Purpose | Distribute to |
 |------|---------|---------------|
@@ -271,7 +286,9 @@ prx-waf cluster cert-init \
     --output-dir /tmp/node-d-certs \
     --node-validity-days 365
 
-# 2. Copy cluster-ca.pem and node-d.{pem,key} to the new node
+# 2. Copy cluster-ca.pem and node-d.{pem,key} to the new node. Use a directory
+#    other than the one holding the live CA, or pass --force only if you mean to
+#    replace it: cert-init refuses to overwrite an existing CA.
 
 # 3. Configure the new node:
 #    [cluster]

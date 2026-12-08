@@ -4,7 +4,14 @@ version: "3.9"
 # (task/prx-waf/... 2026-07-22). NOT for production use — separate compose
 # project ("prx-waf-firedrill") so it never collides with docker-compose.yml.
 #
-# Topology: prx-waf (reverse proxy, ports 16880/16843/16827) -> backend
+# It carries no secrets of its own: JWT_SECRET, MASTER_KEY, ADMIN_PASSWORD,
+# POSTGRES_PASSWORD and PRXWAF_DB_PASSWORD come from the environment or .env
+# (see .env.example) and compose refuses to start without them. The admin API
+# is published on 127.0.0.1 only and the database is not published. Treat any
+# fire-drill instance that ever ran on a network-reachable host with the old
+# built-in secrets as compromised.
+#
+# Topology: prx-waf (reverse proxy, ports 16880/16843; admin on 127.0.0.1:16827) -> backend
 # (dummy httpbin-style origin) ; postgres holds semantic_observations for
 # read-back after the fire drill.
 #
@@ -21,15 +28,27 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: prx_waf
-      POSTGRES_PASSWORD: prx_waf
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set (openssl rand -hex 24); see .env.example}
       POSTGRES_DB: prx_waf
+      PRXWAF_DB_PASSWORD: ${PRXWAF_DB_PASSWORD:?PRXWAF_DB_PASSWORD must be set (openssl rand -hex 24); see .env.example}
+    volumes:
+      - ./deploy/postgres-init:/docker-entrypoint-initdb.d:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U prx_waf -d prx_waf"]
       interval: 5s
       timeout: 5s
       retries: 10
-    ports:
-      - "15432:5432"
+    # No `ports:`: docker-compose.test.yml is the loopback test database.
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    security_opt:
+      - no-new-privileges:true
 
   # Dummy upstream origin the WAF reverse-proxies to. httpbin gives us
   # /anything (echoes back method/path/body/headers as JSON) which is handy
@@ -38,6 +57,12 @@ services:
     image: docker.io/kennethreitz/httpbin:latest
     container_name: prx-waf-fd-backend
     restart: unless-stopped
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
 
   prx-waf:
     build:
@@ -51,10 +76,10 @@ services:
       backend:
         condition: service_started
     environment:
-      JWT_SECRET: "firedrill-jwt-secret-not-for-prod-please-change-me-32chars"
-      MASTER_KEY: "firedrill-master-key-not-for-prod-please-change-32c"
-      ADMIN_PASSWORD: "admin123"
-      DATABASE_URL: "postgresql://prx_waf:prx_waf@postgres:5432/prx_waf"
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set to a strong random secret (>= 32 chars); see .env.example}
+      MASTER_KEY: ${MASTER_KEY:?MASTER_KEY must be set to a strong random secret (>= 32 chars); see .env.example}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?ADMIN_PASSWORD must be set; see .env.example}
+      DATABASE_URL: postgresql://prx_waf_app:${PRXWAF_DB_PASSWORD:?PRXWAF_DB_PASSWORD must be set (openssl rand -hex 24); see .env.example}@postgres:5432/prx_waf
       RUST_LOG: "info"
     volumes:
       - ./configs:/app/configs:ro
@@ -63,15 +88,20 @@ services:
     ports:
       - "16880:80"
       - "16843:443"
-      - "16827:9527"
+      # Admin API: loopback only. Reach it remotely through an SSH tunnel.
+      - "127.0.0.1:16827:9527"
     healthcheck:
       test: ["CMD-SHELL", "curl -sf http://localhost:9527/health || exit 1"]
       interval: 10s
       timeout: 5s
       start_period: 20s
       retries: 5
+    cap_drop:
+      - ALL
     cap_add:
-      - NET_ADMIN
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
     ulimits:
       nofile:
         soft: 65535

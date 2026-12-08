@@ -68,10 +68,17 @@ wait_healthy() {
     return 1
 }
 
+# docker-compose.cluster.yml refuses to start without real secrets. Unless the
+# caller (or .env) supplies them, mint throwaway ones for this run: nothing
+# outlives `down -v` in the cleanup trap, and none of them is printed.
+rand_hex() { openssl rand -hex "$1"; }
+export JWT_SECRET="${JWT_SECRET:-$(rand_hex 32)}"
+export MASTER_KEY="${MASTER_KEY:-$(rand_hex 32)}"
+export POSTGRES_PASSWORD="${POSTGRES_PASSWORD:-$(rand_hex 24)}"
+export PRXWAF_DB_PASSWORD="${PRXWAF_DB_PASSWORD:-$(rand_hex 24)}"
 # The admin password the nodes are seeded with. docker-compose.cluster.yml
-# passes ADMIN_PASSWORD through to every node; left empty, the daemon generates
-# a random one and nothing below can log in.
-export ADMIN_PASSWORD="${ADMIN_PASSWORD:-admin123}"
+# passes ADMIN_PASSWORD through to every node; the login helper below reuses it.
+export ADMIN_PASSWORD="${ADMIN_PASSWORD:-$(rand_hex 16)}"
 TOKEN=""
 
 # Log in to one node and print its access token. `/api/cluster/status` sits
@@ -135,6 +142,29 @@ wait_healthy "node-b (worker1)" "$NODE_B_API" 60
 wait_healthy "node-c (worker2)" "$NODE_C_API" 60
 log ""
 
+# ── Step 2b: Per-node key separation ─────────────────────────────────────────
+
+log "Step 2b: Verifying per-node certificate volumes..."
+for node in node-b node-c; do
+    others=""
+    for other in node-a node-b node-c; do
+        [ "$other" = "$node" ] || others="$others /certs/$other.key"
+    done
+    if $COMPOSE_CMD -f "$COMPOSE_FILE" exec -T "$node" sh -c \
+        "test ! -e /certs/cluster-ca.key && for f in $others; do test ! -e \$f || exit 1; done"; then
+        pass "$node holds neither the CA key nor another node's key"
+    else
+        fail "$node can read the CA key or another node's key"
+    fi
+done
+if $COMPOSE_CMD -f "$COMPOSE_FILE" exec -T node-a sh -c \
+    'test -e /certs/cluster-ca.key && test -z "$(find /certs -type f ! -perm 600)"'; then
+    pass "node-a holds the CA key and every key file is mode 0600"
+else
+    fail "node-a is missing the CA key, or a certificate file is not mode 0600"
+fi
+log ""
+
 # ── Step 3: Verify cluster API responds ──────────────────────────────────────
 
 log "Step 3: Verifying cluster status API..."
@@ -144,7 +174,7 @@ TOKEN="$(login "$NODE_A_API")"
 if [ -n "$TOKEN" ]; then
     pass "logged in to node-a as admin"
 else
-    fail "could not log in to node-a as admin (ADMIN_PASSWORD=$ADMIN_PASSWORD); every role assertion below will read 'unknown'"
+    fail "could not log in to node-a as admin; every role assertion below will read 'unknown'"
 fi
 STATUS_A=$(cluster_status "$NODE_A_API")
 if echo "$STATUS_A" | grep -q '"node_id"'; then

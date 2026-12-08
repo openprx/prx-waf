@@ -152,6 +152,13 @@ Only if all of the following hold:
   (`crates/waf-cluster/src/transport/server.rs:295-299`) so you have an audit
   trail of exactly which nodes received the key and when.
 
+The shipped `docker-compose.cluster.yml` follows this layout: `cluster-init`
+installs `cluster-ca.key` only into node-a's certificate volume, and node-b and
+node-c each receive only the CA certificate and their own key pair, so one
+compromised worker container cannot read the CA key or another node's key. The
+CA passphrase and `PRXWAF_CLUSTER_REPLICATE_CA_KEY` are likewise given to node-a
+only.
+
 If you don't have a hard failover requirement: leave `replicate_ca_key =
 false` (the default) and keep `cluster-ca.key` on the main node's disk only,
 backed up out-of-band, restored manually on planned main promotion. That is
