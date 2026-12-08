@@ -2,6 +2,8 @@ use std::collections::VecDeque;
 
 use anyhow::{Context, Result};
 use parking_lot::RwLock;
+use tracing::warn;
+use waf_engine::cluster_sync::{BroadAllow, broad_allow};
 use waf_engine::{Rule, RuleRegistry, RuleReloader};
 
 use crate::protocol::{ChangeOp, RuleChange, RuleSyncRequest, RuleSyncResponse, SyncType};
@@ -181,11 +183,79 @@ pub fn handle_sync_request(
 
 // ─── Worker-side appliers ──────────────────────────────────────────────────────
 
-/// Apply an incremental list of rule changes to a local registry.
+/// The local breadth guard on synced allow rules (B11).
 ///
-/// `Upsert` changes deserialize the embedded JSON and insert the rule.
-/// `Delete` changes remove the rule by id.
-pub fn apply_rule_changes(registry: &mut RuleRegistry, changes: Vec<RuleChange>) -> Result<()> {
+/// Built from `cluster.accept_broad_synced_allow`, which is local
+/// configuration only: a Main cannot push the override.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AllowGuard {
+    /// `true` applies broad synced allows like any other rule.
+    pub accept_broad: bool,
+}
+
+/// How many refused rules are logged one by one per sync before the rest are
+/// summarised, so a hostile snapshot cannot flood the log.
+const MAX_REFUSAL_WARNINGS_PER_SYNC: usize = 16;
+
+/// Counts and logs the broad allows one sync refuses.
+struct RefusalLog {
+    refused: usize,
+}
+
+impl RefusalLog {
+    const fn new() -> Self {
+        Self { refused: 0 }
+    }
+
+    /// `true` when `rule` is a broad allow the guard refuses; counted and logged.
+    fn refuses(&mut self, guard: AllowGuard, rule: &Rule) -> bool {
+        if guard.accept_broad {
+            return false;
+        }
+        let Some(broad) = broad_allow(rule) else {
+            return false;
+        };
+        self.refused = self.refused.saturating_add(1);
+        waf_common::metrics::record_budget_event(waf_common::metrics::BudgetEvent::ClusterSyncAllowRefused);
+        if self.refused <= MAX_REFUSAL_WARNINGS_PER_SYNC {
+            let (what, value) = match &broad {
+                BroadAllow::IpPrefix { cidr } => ("cidr", cidr.as_str()),
+                BroadAllow::UrlMatchAll { pattern } => ("url_pattern", pattern.as_str()),
+            };
+            warn!(
+                rule_id = %rule.id,
+                category = %rule.category,
+                what,
+                value,
+                "Refusing a synced allow rule that would exempt everyone from inspection; set \
+                 cluster.accept_broad_synced_allow = true on this node to apply such rules"
+            );
+        }
+        true
+    }
+
+    fn finish(self) -> usize {
+        if self.refused > MAX_REFUSAL_WARNINGS_PER_SYNC {
+            warn!(
+                refused = self.refused,
+                logged = MAX_REFUSAL_WARNINGS_PER_SYNC,
+                "Refused more broad synced allow rules in this sync than are logged individually"
+            );
+        }
+        self.refused
+    }
+}
+
+/// Apply an incremental change list through the breadth guard.
+///
+/// A refused upsert is a delete of that id, so a narrow-then-broad edit leaves
+/// no allow behind.
+fn apply_changes_guarded(
+    registry: &mut RuleRegistry,
+    changes: Vec<RuleChange>,
+    guard: AllowGuard,
+    refusals: &mut RefusalLog,
+) -> Result<()> {
     for change in changes {
         match change.op {
             ChangeOp::Delete => {
@@ -195,7 +265,11 @@ pub fn apply_rule_changes(registry: &mut RuleRegistry, changes: Vec<RuleChange>)
                 if let Some(val) = change.rule_json {
                     let rule: Rule =
                         serde_json::from_value(val).context("failed to deserialize rule from incremental change")?;
-                    registry.insert(rule);
+                    if refusals.refuses(guard, &rule) {
+                        registry.remove(&rule.id);
+                    } else {
+                        registry.insert(rule);
+                    }
                 }
             }
         }
@@ -203,17 +277,11 @@ pub fn apply_rule_changes(registry: &mut RuleRegistry, changes: Vec<RuleChange>)
     Ok(())
 }
 
-/// Replace the entire local registry with rules from a full snapshot.
-///
-/// Clears the existing registry before inserting the deserialized rules so
-/// that any rules deleted on the main node are also removed locally.
-pub fn apply_full_snapshot(registry: &mut RuleRegistry, data: &[u8]) -> Result<()> {
-    let rules = restore_snapshot(data)?;
-    registry.clear();
-    for rule in rules {
-        registry.insert(rule);
-    }
-    Ok(())
+/// Decode a full snapshot, dropping the broad allows the guard refuses.
+fn guarded_snapshot(data: &[u8], guard: AllowGuard, refusals: &mut RefusalLog) -> Result<Vec<Rule>> {
+    let mut rules = restore_snapshot(data)?;
+    rules.retain(|rule| !refusals.refuses(guard, rule));
+    Ok(rules)
 }
 
 /// Apply a `RuleSyncResponse` received from the main node to a local registry.
@@ -222,26 +290,38 @@ pub fn apply_full_snapshot(registry: &mut RuleRegistry, data: &[u8]) -> Result<(
 /// * `Full` — decompresses the lz4 snapshot, clears the registry, and reloads
 ///   all rules from scratch.
 ///
+/// Both go through the breadth guard (B11), exactly as in
+/// [`apply_sync_response_shared`].
+///
 /// In both cases the registry version is set to the authoritative value carried
 /// by the response, and `reloader.on_rules_updated()` is called so the engine
-/// can react (e.g., hot-reload pattern matchers).
+/// can react (e.g., hot-reload pattern matchers). Returns the number of refused
+/// rules.
 pub async fn apply_sync_response(
     response: RuleSyncResponse,
     registry: &mut RuleRegistry,
     reloader: &dyn RuleReloader,
-) -> Result<()> {
+    guard: AllowGuard,
+) -> Result<usize> {
+    let mut refusals = RefusalLog::new();
     match response.sync_type {
         SyncType::Incremental => {
-            apply_rule_changes(registry, response.changes)?;
+            apply_changes_guarded(registry, response.changes, guard, &mut refusals)?;
         }
         SyncType::Full => {
-            apply_full_snapshot(registry, &response.snapshot_lz4)?;
+            let rules = guarded_snapshot(&response.snapshot_lz4, guard, &mut refusals)?;
+            registry.clear();
+            for rule in rules {
+                registry.insert(rule);
+            }
         }
     }
     // Override the version accumulated by individual insert/remove calls with
     // the single authoritative version stamped by the main node.
     registry.version = response.version;
-    reloader.on_rules_updated(response.version).await
+    let refused = refusals.finish();
+    reloader.on_rules_updated(response.version).await?;
+    Ok(refused)
 }
 
 /// Apply a `RuleSyncResponse` to a **shared** registry guarded by an `RwLock`,
@@ -256,26 +336,37 @@ pub async fn apply_sync_response(
 ///   swaps it in atomically under a single write lock. Readers therefore never
 ///   observe a half-cleared registry during a full resync.
 ///
+/// # Breadth guard (B11)
+///
+/// Unless `guard.accept_broad` is set, a synced allow broad enough to exempt
+/// everyone from inspection (see `waf_engine::cluster_sync::broad_allow`) is
+/// not applied: an incremental upsert of one becomes a delete of that id, so a
+/// narrow-then-broad edit leaves no allow behind, and a full snapshot is
+/// filtered before the swap. Each refusal is counted and logged; the rest of the
+/// sync applies normally.
+///
 /// The authoritative `version` from the response is stamped onto the registry,
 /// and `reloader.on_rules_updated(version)` is awaited **after** the lock is
-/// released.
+/// released. Returns the number of refused rules.
 pub async fn apply_sync_response_shared(
     response: RuleSyncResponse,
     registry: &RwLock<RuleRegistry>,
     reloader: &dyn RuleReloader,
-) -> Result<()> {
+    guard: AllowGuard,
+) -> Result<usize> {
     let version = response.version;
+    let mut refusals = RefusalLog::new();
     match response.sync_type {
         SyncType::Incremental => {
-            let mut guard = registry.write();
-            apply_rule_changes(&mut guard, response.changes)?;
-            guard.version = version;
+            let mut reg = registry.write();
+            apply_changes_guarded(&mut reg, response.changes, guard, &mut refusals)?;
+            reg.version = version;
         }
         SyncType::Full => {
             // Build the replacement registry off-lock so decompression and
             // deserialisation (the expensive, allocation-heavy work) do not
             // block data-plane readers.
-            let rules = restore_snapshot(&response.snapshot_lz4)?;
+            let rules = guarded_snapshot(&response.snapshot_lz4, guard, &mut refusals)?;
             let mut fresh = RuleRegistry::new();
             for rule in rules {
                 fresh.insert(rule);
@@ -286,7 +377,9 @@ pub async fn apply_sync_response_shared(
             *registry.write() = fresh;
         }
     }
-    reloader.on_rules_updated(version).await
+    let refused = refusals.finish();
+    reloader.on_rules_updated(version).await?;
+    Ok(refused)
 }
 
 // ─── Low-level compression helpers (kept for compatibility) ───────────────────

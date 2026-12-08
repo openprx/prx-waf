@@ -15,9 +15,12 @@ use rustls::server::WebPkiClientVerifier;
 use rustls_pki_types::pem::PemObject as _;
 use tracing::{debug, info, warn};
 
+use crate::election::{PreVoteDecision, VoteDecision};
 use crate::node::{NodeState, PeerInfo};
-use crate::protocol::{ApiForwardResponse, ClusterMessage, ClusterState, ElectionVote, JoinResponse, NodeInfo};
-use crate::transport::{apply_election_result, frame, identity};
+use crate::protocol::{
+    ApiForwardResponse, ClusterMessage, ClusterState, ElectionVote, JoinResponse, NodeInfo, PreVote,
+};
+use crate::transport::{alpn_protocols, apply_election_result, frame, identity, note_vote_denial};
 
 /// QUIC mTLS server for cluster communication.
 pub struct ClusterServer {
@@ -69,7 +72,9 @@ impl ClusterServer {
             .with_single_cert(certs, key)
             .context("invalid node TLS certificate or key")?;
 
-        tls_config.alpn_protocols = vec![b"prx-cluster/1".to_vec()];
+        // B11: `prx-cluster/2` first; `prx-cluster/1` is still accepted so a
+        // pre-B11 peer can talk to this node during a rolling upgrade.
+        tls_config.alpn_protocols = alpn_protocols();
 
         Ok(tls_config)
     }
@@ -178,37 +183,13 @@ async fn handle_stream(
 async fn dispatch_message(msg: ClusterMessage, node_state: &NodeState, auth_id: &str) -> Option<ClusterMessage> {
     match msg {
         ClusterMessage::Heartbeat(hb) => {
-            if hb.node_id != auth_id {
-                warn!(
-                    declared = %hb.node_id,
-                    authenticated = %auth_id,
-                    "Dropping heartbeat: node_id does not match peer certificate identity"
-                );
-                return None;
+            node_state.record_peer_heartbeat(auth_id, &hb, unix_ms()).await;
+            // B11 (MF-61, CL-08): the Main answers every heartbeat with its own on
+            // the same stream, so a worker hears the Main on every link it
+            // dialled — in a star topology too — and can tell when it goes away.
+            if hb.node_id == auth_id && node_state.current_role().await == waf_common::config::NodeRole::Main {
+                return Some(ClusterMessage::Heartbeat(node_state.own_heartbeat().await));
             }
-            let now_ms = unix_ms();
-            {
-                let mut peers = node_state.peers.write().await;
-                if let Some(peer) = peers.iter_mut().find(|p| p.node_id == hb.node_id) {
-                    peer.last_seen_ms = now_ms;
-                    peer.role = hb.role;
-                } else {
-                    // Auto-register unknown peer on first heartbeat
-                    peers.push(PeerInfo {
-                        node_id: hb.node_id.clone(),
-                        addr: std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
-                        role: hb.role,
-                        last_seen_ms: now_ms,
-                    });
-                }
-            }
-            node_state.heartbeat_tracker.lock().record(&hb.node_id, now_ms);
-            debug!(
-                from = %hb.node_id,
-                seq = hb.sequence,
-                role = ?hb.role,
-                "Heartbeat received"
-            );
             None
         }
 
@@ -321,6 +302,10 @@ async fn dispatch_message(msg: ClusterMessage, node_state: &NodeState, auth_id: 
                 ca_cert_pem: String::new(),
                 cluster_state,
                 encrypted_ca_key_b64,
+                // B11: a v2 joiner adopts this node only on a proof it can
+                // verify. `None` only on a Main without an Ed25519 CA key, which
+                // logged a startup WARN; v2 joiners then refuse the answer.
+                main_proof: node_state.own_proof(),
             }))
         }
 
@@ -342,40 +327,56 @@ async fn dispatch_message(msg: ClusterMessage, node_state: &NodeState, auth_id: 
                 );
                 return None;
             }
-            // Process a vote request from a candidate.
-            match node_state.election.process_vote(&vote) {
-                Ok(true) => {
-                    // Grant — echo back with our node_id as voter, plus the
-                    // signature that lets every node recount the ballot (H-12).
-                    // Without a certificate identity we cannot produce one, and
-                    // an unsigned grant is worthless to the candidate, so the
-                    // echo is suppressed rather than sent unprovable.
-                    let Some(grant) = node_state.election.sign_grant(vote.term, &vote.candidate_id) else {
-                        warn!(
-                            candidate = %vote.candidate_id,
-                            term = vote.term,
-                            "Cannot sign vote grant: no cluster certificate identity attached"
-                        );
-                        return None;
-                    };
-                    Some(ClusterMessage::ElectionVote(ElectionVote {
-                        term: vote.term,
-                        candidate_id: vote.candidate_id,
-                        last_log_index: vote.last_log_index,
-                        voter_id: Some(node_state.node_id.clone()),
-                        grant: Some(grant),
-                    }))
+            // B11: the full grant predicate, judged against this node's view.
+            // A grant is committed and signed inside `process_vote`; a denial
+            // changes nothing. Without a certificate identity the predicate
+            // denies (`NoIdentity`): an unsigned grant is worthless.
+            let view = node_state.voter_view(unix_ms()).await;
+            match node_state.election.process_vote(&vote, &view) {
+                VoteDecision::Grant(grant) => Some(ClusterMessage::ElectionVote(ElectionVote {
+                    term: vote.term,
+                    candidate_id: vote.candidate_id,
+                    last_log_index: vote.last_log_index,
+                    voter_id: Some(node_state.node_id.clone()),
+                    grant: Some(grant),
+                    log_term: vote.log_term,
+                })),
+                VoteDecision::Deny(reason) => {
+                    note_vote_denial(node_state, auth_id, vote.term, reason, "vote");
+                    None
                 }
-                Ok(false) => None,
-                Err(e) => {
-                    warn!("process_vote error: {e}");
+            }
+        }
+
+        ClusterMessage::PreVote(pre) => {
+            if pre.voter_id.is_some() {
+                debug!(candidate = %pre.candidate_id, "Ignoring unexpected pre-vote echo on server recv path");
+                return None;
+            }
+            // H-9: the candidate is the authenticated peer.
+            if pre.candidate_id != auth_id {
+                warn!(
+                    declared = %pre.candidate_id,
+                    authenticated = %auth_id,
+                    "Dropping pre-vote request: candidate_id does not match peer certificate identity"
+                );
+                return None;
+            }
+            let view = node_state.voter_view(unix_ms()).await;
+            match node_state.election.process_prevote(&pre, &view) {
+                PreVoteDecision::Grant => Some(ClusterMessage::PreVote(PreVote {
+                    voter_id: Some(node_state.node_id.clone()),
+                    ..pre
+                })),
+                PreVoteDecision::Deny(reason) => {
+                    note_vote_denial(node_state, auth_id, pre.term, reason, "pre-vote");
                     None
                 }
             }
         }
 
         ClusterMessage::ElectionResult(result) => {
-            apply_election_result(node_state, auth_id, &result).await;
+            apply_election_result(node_state, auth_id, &result, None).await;
             None
         }
 
@@ -486,6 +487,7 @@ async fn reject_join(node_state: &NodeState, reason: &str) -> ClusterMessage {
         ca_cert_pem: String::new(),
         cluster_state: build_cluster_state(node_state).await,
         encrypted_ca_key_b64: None,
+        main_proof: None,
     })
 }
 
@@ -528,7 +530,7 @@ fn unix_ms() -> u64 {
 mod tests {
     use super::*;
     use crate::node::StorageMode;
-    use crate::protocol::{ElectionVote, Heartbeat, JoinRequest, SignedGrant};
+    use crate::protocol::{ElectionVote, Heartbeat, JoinRequest, MainProof, SignedGrant};
     use crate::test_support::TestPki;
     use waf_common::config::{ClusterConfig, ClusterCryptoConfig, NodeRole};
 
@@ -548,13 +550,18 @@ mod tests {
     }
 
     /// A node with a declared membership and a signing identity.
+    ///
+    /// B11 (startup hold): a member of a multi-node cluster grants no vote
+    /// until its startup hold is over, so these nodes are created as if they
+    /// started a minute ago.
     fn member_node(id: &str, members: &[&str], pki: &TestPki) -> Arc<NodeState> {
         let cfg = ClusterConfig {
             node_id: id.to_string(),
             members: members.iter().map(|s| (*s).to_string()).collect(),
             ..ClusterConfig::default()
         };
-        let n = Arc::new(NodeState::new(cfg, StorageMode::Full).expect("NodeState::new"));
+        let started = crate::health::now_unix_ms().saturating_sub(60_000);
+        let n = Arc::new(NodeState::new_at(cfg, StorageMode::Full, started).expect("NodeState::new_at"));
         n.attach_cluster_identity(pki.identity(id));
         n
     }
@@ -645,6 +652,7 @@ mod tests {
             last_log_index: 0,
             voter_id: None,
             grant: None,
+            log_term: 0,
         });
         // Authenticated as "peer-P" but claims candidacy for "impersonated".
         let resp = dispatch_message(forged, &n, "peer-P").await;
@@ -706,6 +714,7 @@ mod tests {
             last_log_index: 0,
             voter_id: None,
             grant: None,
+            log_term: 0,
         })
     }
 
@@ -900,7 +909,9 @@ mod tests {
             NodeRole::Main,
             "an unprovable claim must not be able to depose the real Main"
         );
-        assert!(n.main_node_id().await.is_none());
+        // B11 (verified Main record): a configured Main follows itself from
+        // startup, so the recorded Main is this node rather than `None`.
+        assert_eq!(n.main_node_id().await.as_deref(), Some("main"));
         assert_eq!(
             n.election.current_term_sync(),
             0,
@@ -935,7 +946,9 @@ mod tests {
     async fn worker_keeps_its_main_when_an_unverifiable_claim_arrives() {
         let pki = TestPki::new();
         let n = node_with_identity("worker-1", &pki);
-        n.set_main_node_id("main-A".to_string()).await;
+        // B11: `set_main_node_id` is gone (only `adopt_main` writes the Main);
+        // the test installs the record directly.
+        n.install_main_for_test("main-A", 0).await;
         dispatch_message(
             election_result(7, "challenger", pki.grants(&["challenger"], 7, "challenger")),
             &n,
@@ -1065,6 +1078,32 @@ mod tests {
         let (n, token) = main_node_with_token(false, "");
         let resp = as_join_response(dispatch_message(join_request("worker-1", &token), &n, "worker-1").await);
         assert!(resp.accepted, "valid token must be accepted");
+        assert!(resp.main_proof.is_none(), "this Main holds no proof, so none is sent");
+
+        // B11: the Main hands its proof to every joiner it accepts.
+        let proof = MainProof::Genesis(crate::protocol::GenesisProof {
+            node_id: "main".to_string(),
+            signature_b64: "c2ln".to_string(),
+        });
+        n.set_own_proof(Some(proof));
+        let resp = as_join_response(dispatch_message(join_request("worker-1", &token), &n, "worker-1").await);
+        assert!(resp.accepted);
+        assert!(
+            matches!(resp.main_proof, Some(MainProof::Genesis(ref g)) if g.node_id == "main"),
+            "an accepted join carries the Main's proof"
+        );
+    }
+
+    #[tokio::test]
+    async fn rejected_join_carries_no_proof() {
+        let (n, _token) = main_node_with_token(false, "");
+        n.set_own_proof(Some(MainProof::Genesis(crate::protocol::GenesisProof {
+            node_id: "main".to_string(),
+            signature_b64: "c2ln".to_string(),
+        })));
+        let resp = as_join_response(dispatch_message(join_request("worker-1", "bad.token"), &n, "worker-1").await);
+        assert!(!resp.accepted);
+        assert!(resp.main_proof.is_none());
     }
 
     #[tokio::test]
@@ -1105,5 +1144,167 @@ mod tests {
             resp.encrypted_ca_key_b64.is_some(),
             "CA key should be replicated when explicitly enabled with a valid token"
         );
+    }
+
+    // ── B11: the grant predicate on the server path ──────────────────────────
+
+    /// A configured Main with a declared three-node membership, past its
+    /// startup hold.
+    fn mesh_main(pki: &TestPki) -> Arc<NodeState> {
+        let cfg = ClusterConfig {
+            node_id: "a".to_string(),
+            role: "main".to_string(),
+            members: ["a", "b", "c"].into_iter().map(String::from).collect(),
+            seeds: vec!["b@127.0.0.1:1".to_string()],
+            ..ClusterConfig::default()
+        };
+        let started = crate::health::now_unix_ms().saturating_sub(60_000);
+        let n = Arc::new(NodeState::new_at(cfg, StorageMode::Full, started).expect("NodeState::new_at"));
+        n.attach_cluster_identity(pki.identity("a"));
+        n
+    }
+
+    /// `prxwaf_budget_events_total{subsystem="cluster",limit="vote_denied"}`.
+    /// Metrics are process-global, so callers compare deltas.
+    fn vote_denials() -> u64 {
+        let _ = waf_common::metrics::init(&waf_common::metrics::MetricsConfig::default());
+        let text = waf_common::metrics::encode().expect("metrics enabled").expect("encode");
+        let series = r#"prxwaf_budget_events_total{subsystem="cluster",limit="vote_denied"} "#;
+        text.lines()
+            .find_map(|line| line.strip_prefix(series))
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or_default()
+    }
+
+    /// T1 (V3 steps 2-3): the Main is asked for a vote at `term + 1` by a member.
+    /// It sends no echo, and neither its term nor its vote moves.
+    #[tokio::test]
+    async fn t1_main_never_grants_a_vote() {
+        let pki = TestPki::new();
+        let n = mesh_main(&pki);
+        let before = vote_denials();
+
+        let resp = dispatch_message(vote_request(1, "c"), &n, "c").await;
+        assert!(resp.is_none(), "the Main must not echo a grant");
+        assert_eq!(n.election.current_term_sync(), 0, "the Main's term is unchanged");
+        assert_eq!(n.election.recorded_vote(), None, "the Main records no vote");
+        assert_eq!(n.current_role().await, NodeRole::Main);
+        assert!(vote_denials() > before, "the denial is counted");
+
+        let pre = dispatch_message(
+            ClusterMessage::PreVote(PreVote {
+                term: 1,
+                candidate_id: "c".to_string(),
+                log_term: 0,
+                log_index: 0,
+                voter_id: None,
+            }),
+            &n,
+            "c",
+        )
+        .await;
+        assert!(pre.is_none(), "the Main grants no pre-vote either");
+    }
+
+    /// T2 (V3 step 3): a worker that hears a live verified Main denies.
+    #[tokio::test]
+    async fn t2_worker_with_a_live_main_denies_votes() {
+        let pki = TestPki::new();
+        let b = member_node("b", &["a", "b", "c"], &pki);
+        b.install_main_for_test("a", 0).await;
+
+        let resp = dispatch_message(vote_request(1, "c"), &b, "c").await;
+        assert!(resp.is_none(), "a live Main means no grant");
+        assert_eq!(b.election.current_term_sync(), 0);
+        assert_eq!(b.election.recorded_vote(), None);
+    }
+
+    /// T13 (unit half): a just-restarted voter denies during its startup hold.
+    #[tokio::test]
+    async fn t13_restarted_voter_denies_during_the_startup_hold() {
+        let pki = TestPki::new();
+        let cfg = ClusterConfig {
+            node_id: "b".to_string(),
+            members: ["a", "b", "c"].into_iter().map(String::from).collect(),
+            ..ClusterConfig::default()
+        };
+        let b = Arc::new(NodeState::new(cfg, StorageMode::Full).expect("NodeState::new"));
+        b.attach_cluster_identity(pki.identity("b"));
+        assert!(b.in_startup_hold(crate::health::now_unix_ms()));
+
+        let resp = dispatch_message(vote_request(1, "c"), &b, "c").await;
+        assert!(resp.is_none(), "no grant during the startup hold");
+        assert_eq!(b.election.current_term_sync(), 0);
+        assert_eq!(b.election.recorded_vote(), None);
+    }
+
+    /// The vote echo carries the candidate's log term back.
+    #[tokio::test]
+    async fn vote_echo_carries_the_log_term() {
+        let pki = TestPki::new();
+        let n = member_node("b", &["a", "b", "c"], &pki);
+        let req = ClusterMessage::ElectionVote(ElectionVote {
+            term: 2,
+            candidate_id: "c".to_string(),
+            last_log_index: 4,
+            voter_id: None,
+            grant: None,
+            log_term: 1,
+        });
+        match dispatch_message(req, &n, "c").await {
+            Some(ClusterMessage::ElectionVote(v)) => {
+                assert_eq!(v.log_term, 1);
+                assert_eq!(v.voter_id.as_deref(), Some("b"));
+                assert!(v.grant.is_some());
+            }
+            other => panic!("expected a grant, got {other:?}"),
+        }
+    }
+
+    /// A pre-vote grant names the voter and changes no state (P1, server half).
+    #[tokio::test]
+    async fn prevote_is_answered_without_moving_the_term() {
+        let pki = TestPki::new();
+        let n = member_node("b", &["a", "b", "c"], &pki);
+        let pre = |candidate: &str| {
+            ClusterMessage::PreVote(PreVote {
+                term: 1,
+                candidate_id: candidate.to_string(),
+                log_term: 0,
+                log_index: 0,
+                voter_id: None,
+            })
+        };
+        match dispatch_message(pre("c"), &n, "c").await {
+            Some(ClusterMessage::PreVote(echo)) => {
+                assert_eq!(echo.voter_id.as_deref(), Some("b"));
+                assert_eq!(echo.candidate_id, "c");
+            }
+            other => panic!("expected a pre-vote grant, got {other:?}"),
+        }
+        assert_eq!(n.election.current_term_sync(), 0, "a pre-vote moves nothing");
+        assert_eq!(n.election.recorded_vote(), None);
+
+        // H-9: the candidate must be the authenticated peer.
+        assert!(dispatch_message(pre("a"), &n, "c").await.is_none());
+    }
+
+    /// The Main answers a heartbeat with its own; a worker does not.
+    #[tokio::test]
+    async fn main_answers_heartbeats() {
+        let pki = TestPki::new();
+        let a = mesh_main(&pki);
+        match dispatch_message(heartbeat("b"), &a, "b").await {
+            Some(ClusterMessage::Heartbeat(reply)) => {
+                assert_eq!(reply.node_id, "a");
+                assert_eq!(reply.role, NodeRole::Main);
+            }
+            other => panic!("expected a heartbeat reply, got {other:?}"),
+        }
+        // A forged heartbeat gets no reply.
+        assert!(dispatch_message(heartbeat("c"), &a, "b").await.is_none());
+
+        let b = member_node("b", &["a", "b", "c"], &pki);
+        assert!(dispatch_message(heartbeat("a"), &b, "a").await.is_none());
     }
 }

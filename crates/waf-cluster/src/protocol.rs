@@ -13,7 +13,9 @@ pub enum ClusterMessage {
     ElectionResult(ElectionResult),
     JoinRequest(JoinRequest),
     JoinResponse(JoinResponse),
-    NodeLeave { node_id: String },
+    NodeLeave {
+        node_id: String,
+    },
     RuleSyncRequest(RuleSyncRequest),
     RuleSyncResponse(RuleSyncResponse),
     ConfigSync(ConfigSync),
@@ -21,6 +23,9 @@ pub enum ClusterMessage {
     StatsBatch(StatsBatch),
     ApiForward(ApiForward),
     ApiForwardResponse(ApiForwardResponse),
+    /// Non-binding pre-vote (B11). Only ever written on a `prx-cluster/2` link:
+    /// a v1 peer tears the stream down on an enum tag it does not know.
+    PreVote(PreVote),
 }
 
 /// Periodic liveness + stats message sent by every node
@@ -63,6 +68,30 @@ pub struct SignedGrant {
     pub signature_b64: String,
 }
 
+/// Pre-vote request from a would-be candidate, or a pre-vote grant echo (B11).
+///
+/// A candidate asks for pre-votes at `term + 1` before it moves its own term,
+/// and only runs the signed election when a majority says it would vote. A
+/// pre-vote is advisory and changes no state on either side, so a partitioned
+/// or misconfigured node can no longer inflate anybody's term. It is unsigned on
+/// purpose: it binds to the link identity (`candidate_id` or `voter_id` must
+/// equal the peer certificate), and a forged one can at worst make an honest
+/// candidate run a signed vote that every honest voter still checks in full.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreVote {
+    /// The term the candidate proposes: its current term + 1.
+    pub term: u64,
+    /// The candidate; on a request it must equal the link identity (H-9).
+    pub candidate_id: String,
+    /// Term of the candidate's log position (see `election::LogPosition`).
+    pub log_term: u64,
+    /// Index of the candidate's log position.
+    pub log_index: u64,
+    /// `Some` marks a grant echo; it must equal the link identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voter_id: Option<String>,
+}
+
 /// Vote cast by a candidate during an election, or a vote-grant echo from a peer.
 ///
 /// When `voter_id` is `None` → this is a vote **request** from the candidate.
@@ -72,6 +101,8 @@ pub struct SignedGrant {
 pub struct ElectionVote {
     pub term: u64,
     pub candidate_id: String,
+    /// Index of the candidate's log position: the rule-registry version in its
+    /// current Main's numbering (B11; before B11 the telemetry counter).
     pub last_log_index: u64,
     /// Present only in vote-grant responses; identifies the voter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -83,6 +114,9 @@ pub struct ElectionVote {
     /// stream on a deserialization error.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant: Option<SignedGrant>,
+    /// Term of the candidate's log position (B11). Absent (0) from a v1 peer.
+    #[serde(default)]
+    pub log_term: u64,
 }
 
 /// Broadcast by the winner after receiving a majority of votes.
@@ -122,6 +156,35 @@ pub struct JoinResponse {
     /// main can take over CA duties after failover.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encrypted_ca_key_b64: Option<String>,
+    /// Proof that the responder is the cluster Main (B11). A v2 joiner adopts
+    /// the responder only on a proof that verifies and names it; `cluster_state`
+    /// carries no authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_proof: Option<MainProof>,
+}
+
+/// Evidence that a node is the cluster Main (B11).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MainProof {
+    /// The quorum certificate the node won (H-12 format, unchanged).
+    Elected(ElectionResult),
+    /// The bootstrap Main's CA-signed genesis proof, valid only at term 0.
+    Genesis(GenesisProof),
+}
+
+/// The configured bootstrap Main's proof of office (B11).
+///
+/// An Ed25519 signature by the **cluster CA key** over
+/// `prx-waf/cluster/genesis-main/v1\n{node_id}`. Only a CA-key holder can mint
+/// one, and a CA-key holder can already mint a certificate for any node id, so
+/// trusting it adds no new trust assumption. Receivers accept it only while
+/// their own term is 0: after the first election, Main changes are elections.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GenesisProof {
+    pub node_id: String,
+    /// Ed25519 signature (64 bytes), base64.
+    pub signature_b64: String,
 }
 
 /// Static metadata advertised by a node during join

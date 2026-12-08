@@ -9,8 +9,11 @@ use std::sync::Arc;
 
 use waf_cluster::{
     ClusterConfig, NodeRole, NodeState, StorageMode,
-    election::{ElectionManager, MAX_BALLOT_GRANTS, MAX_TERM_JUMP, ResultDecision, ResultRejection},
-    node::PeerInfo,
+    election::{
+        DenyReason, ElectionManager, LogPosition, MAX_BALLOT_GRANTS, MAX_TERM_JUMP, ResultDecision, ResultRejection,
+        VoteDecision, VoterView,
+    },
+    node::{AdoptOutcome, AdoptPath, MainClaim, PeerInfo},
     protocol::{ElectionResult, ElectionVote, SignedGrant},
 };
 
@@ -49,13 +52,49 @@ fn vote_request(term: u64, candidate: &str) -> ElectionVote {
         last_log_index: 0,
         voter_id: None,
         grant: None,
+        log_term: 0,
+    }
+}
+
+fn now_ms() -> u64 {
+    u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_millis(),
+    )
+    .expect("ms fit u64")
+}
+
+/// B11: a vote is decided against the voter's view. This one has nothing that
+/// makes a voter deny: not Main, past the startup hold, no live Main, an empty
+/// log.
+fn open_view() -> VoterView {
+    VoterView {
+        now_ms: now_ms(),
+        self_is_main: false,
+        in_startup_hold: false,
+        live_main: None,
+        log: LogPosition::default(),
+    }
+}
+
+/// Decide a vote request against [`open_view`]: `Ok` for a grant, the reason
+/// for a denial.
+fn decide(em: &ElectionManager, req: &ElectionVote) -> Result<(), DenyReason> {
+    match em.process_vote(req, &open_view()) {
+        VoteDecision::Grant(_) => Ok(()),
+        VoteDecision::Deny(reason) => Err(reason),
     }
 }
 
 /// Ask `em` to grant its vote to `candidate` for `term`, asserting it did.
 fn grant_vote(em: &ElectionManager, candidate: &str, term: u64) {
-    let granted = em.process_vote(&vote_request(term, candidate)).expect("process_vote");
-    assert!(granted, "{candidate} should have been granted a vote for term {term}");
+    assert_eq!(
+        decide(em, &vote_request(term, candidate)),
+        Ok(()),
+        "{candidate} should have been granted a vote for term {term}"
+    );
 }
 
 /// An announcement whose ballot is a list of *names* with no valid signatures —
@@ -281,15 +320,18 @@ async fn vote_grant_idempotent_deny_different_candidate() {
     let vote_a = vote_request(1, "cand-a");
     let vote_b = vote_request(1, "cand-b");
 
+    // B11 (grant predicate): votes are decided against a `VoterView`, and a
+    // denial now names its reason.
     // First vote for cand-a: granted.
-    assert!(em.process_vote(&vote_a).expect("vote_a first"));
-    // Same candidate again: still granted (idempotent).
-    assert!(em.process_vote(&vote_a).expect("vote_a repeat"));
+    assert_eq!(decide(&em, &vote_a), Ok(()));
+    // Same candidate again: still granted (idempotent; the term does not
+    // advance, so the term-advance cooldown does not apply).
+    assert_eq!(decide(&em, &vote_a), Ok(()));
     // Different candidate in same term: denied.
-    assert!(!em.process_vote(&vote_b).expect("vote_b denied"));
+    assert_eq!(decide(&em, &vote_b), Err(DenyReason::AlreadyVoted));
 
     // Stale term: denied regardless.
-    assert!(!em.process_vote(&vote_request(0, "cand-a")).expect("stale vote"));
+    assert_eq!(decide(&em, &vote_request(0, "cand-a")), Err(DenyReason::StaleTerm));
 }
 
 // ─── H-12: forged ElectionResult attack scenarios ─────────────────────────────
@@ -303,8 +345,15 @@ async fn forged_election_result_with_empty_ballot_and_max_term_is_rejected() {
     node.election
         .set_members(&["victim".to_string(), "peer-1".to_string(), "usurper".to_string()]);
     // Cluster is quietly running at term 4 with "peer-1" as the elected Main.
+    // B11: the Main is only ever installed from a proof, so peer-1 proves its
+    // term-4 win instead of being set directly.
     grant_vote(&node.election, "peer-1", 4);
-    node.set_main_node_id("peer-1".to_string()).await;
+    let won = pki.election_result(4, "peer-1", &["peer-1", "victim"]);
+    assert_eq!(
+        node.adopt_main(MainClaim::Elected(&won), "peer-1", AdoptPath::Election, None)
+            .await,
+        AdoptOutcome::Adopted
+    );
 
     let forged = unsigned_claim(u64::MAX, "usurper");
     assert!(
@@ -514,8 +563,9 @@ async fn ineligible_winner_and_zero_term_are_rejected() {
     ));
 
     // "outsider" is not declared, so it is not even granted a vote.
-    assert!(
-        !em.process_vote(&vote_request(1, "outsider")).expect("process_vote"),
+    assert_eq!(
+        decide(&em, &vote_request(1, "outsider")),
+        Err(DenyReason::NotMember),
         "a non-member must not be granted a vote"
     );
     em.advance_term(1);
@@ -544,6 +594,10 @@ async fn ineligible_winner_and_zero_term_are_rejected() {
 /// **Attack ①e** — term inflation. A single forged message may move the term by
 /// at most `MAX_TERM_JUMP`, so it cannot saturate `u64` and freeze every future
 /// election (`voted_for` is only released when the term advances).
+///
+/// P4 (B11, `TermTooFar`): a vote request beyond `MAX_TERM_JUMP` is now denied
+/// *without* moving the term; it used to be denied and still clamp the term
+/// upward. `advance_term`, which only verified evidence reaches, still clamps.
 #[tokio::test]
 async fn term_jumps_are_clamped_and_never_overflow() {
     let pki = TestPki::new();
@@ -552,17 +606,24 @@ async fn term_jumps_are_clamped_and_never_overflow() {
     let reached = em.advance_term(u64::MAX);
     assert_eq!(reached, MAX_TERM_JUMP, "a single message may only jump MAX_TERM_JUMP");
 
-    // A vote request implausibly far ahead is denied but still pulls us up.
-    let denied = em
-        .process_vote(&vote_request(u64::MAX, "flooder"))
-        .expect("process_vote");
-    assert!(!denied, "an implausible term jump must not win our vote");
-    assert_eq!(em.current_term_sync(), MAX_TERM_JUMP * 2);
+    // A vote request implausibly far ahead is denied and moves nothing (B11:
+    // a denial never changes state).
+    assert_eq!(
+        decide(&em, &vote_request(u64::MAX, "flooder")),
+        Err(DenyReason::TermTooFar),
+        "an implausible term jump must not win our vote"
+    );
+    assert_eq!(
+        em.current_term_sync(),
+        MAX_TERM_JUMP,
+        "a denied request leaves the term"
+    );
 
     // A node that is genuinely a few terms ahead still converges immediately.
-    let ahead = MAX_TERM_JUMP * 2 + 3;
-    assert!(
-        em.process_vote(&vote_request(ahead, "peer")).expect("process_vote"),
+    let ahead = MAX_TERM_JUMP + 3;
+    assert_eq!(
+        decide(&em, &vote_request(ahead, "peer")),
+        Ok(()),
         "a plausible term advance is still granted a vote"
     );
     assert_eq!(em.current_term_sync(), ahead);

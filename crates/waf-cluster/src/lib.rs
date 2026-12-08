@@ -21,13 +21,16 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use rustls::pki_types::CertificateDer;
 use tokio::sync::mpsc;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::crypto::ca::CertificateAuthority;
 use crate::crypto::node_cert::NodeCertificate;
+use crate::discovery::{SeedSpec, parse_seed};
 use crate::election::run_election_loop;
-use crate::health::{run_heartbeat_sender, run_peer_eviction};
+use crate::health::{run_heartbeat_broadcast, run_peer_eviction};
+use crate::protocol::MainProof;
 use crate::transport::client::ClusterClient;
 use crate::transport::server::ClusterServer;
 
@@ -143,9 +146,14 @@ impl ClusterNode {
             let ca = CertificateAuthority::from_cert_pem(ca_cert_pem);
             let ca_cert_der = ca.cert_der().context("failed to DER-encode CA cert")?;
 
-            // CA key is optional — only the main node has it.
+            // CA key is optional — only the main node has it. A CA key that
+            // exists but is readable by group or others is fatal (B11, MF-15);
+            // a missing or unreadable one stays a warning.
             let ca_key_path = &self.config.crypto.ca_key;
             if !ca_key_path.is_empty() {
+                if std::fs::metadata(ca_key_path).is_ok() {
+                    ensure_private_file(ca_key_path)?;
+                }
                 match std::fs::read_to_string(ca_key_path) {
                     Ok(key_pem) => *node_state.ca_key_pem.lock() = Some(key_pem),
                     Err(e) => warn!(path = %ca_key_path, "CA key file not readable: {e}"),
@@ -156,6 +164,7 @@ impl ClusterNode {
             let node_cert_pem = std::fs::read_to_string(node_cert_path)
                 .with_context(|| format!("failed to read node cert from '{node_cert_path}'"))?;
             let node_key_path = &self.config.crypto.node_key;
+            ensure_private_file(node_key_path)?;
             let node_key_pem = std::fs::read_to_string(node_key_path)
                 .with_context(|| format!("failed to read node key from '{node_key_path}'"))?;
             let node_cert = NodeCertificate::from_pem(node_cert_pem, node_key_pem);
@@ -163,124 +172,264 @@ impl ClusterNode {
             (ca_cert_der, node_cert)
         };
 
-        // ── Election signing identity (H-12) ─────────────────────────────────
-        // Built from the same certificate material the QUIC transport presents,
-        // so a signed vote grant and an mTLS connection prove the same node.
-        // Fail fast: without it this node can neither win nor accept an
-        // election, which is far harder to diagnose at 03:00 than a startup
-        // error naming the broken certificate.
-        let identity = crate::crypto::vote::ClusterIdentity::new(&node_cert.cert_pem, &node_cert.key_pem, &ca_cert_der)
-            .context("failed to build the cluster election signing identity from the node certificate")?;
-        node_state.attach_cluster_identity(Arc::new(identity));
-
-        info!(
-            node_id = %node_state.node_id,
-            listen = %listen_addr,
-            "Cluster node starting"
-        );
-
-        // ── Dial seed peers ──────────────────────────────────────────────────
-
-        let mut peer_senders: Vec<mpsc::Sender<ClusterMessage>> = Vec::with_capacity(self.config.seeds.len());
-
-        for seed_str in &self.config.seeds {
-            // Resolve hostname+port to SocketAddr (supports DNS names used in docker etc.)
-            let Some(seed_addr) = resolve_seed_addr(seed_str).await else {
-                continue;
-            };
-
-            if seed_addr == listen_addr {
-                // Never dial ourselves.
-                continue;
-            }
-
-            let (tx, rx) = mpsc::channel::<ClusterMessage>(256);
-
-            // Register channel with NodeState so broadcast() reaches this peer.
-            node_state.add_peer_channel(tx.clone());
-            peer_senders.push(tx);
-
-            // The JoinRequest is no longer queued here: `ClusterClient` sends it
-            // on every (re)connection, so a node that drops its link — or that
-            // never received the last ElectionResult (H-12) — re-learns the Main
-            // identity instead of never joining again.
-
-            let client = ClusterClient::new(
-                seed_addr,
-                node_state.node_id.clone(),
-                ca_cert_der.clone(),
-                node_cert.cert_pem.clone(),
-                node_cert.key_pem.clone(),
-            );
-
-            let state_clone = Arc::clone(&node_state);
-            tokio::spawn(async move {
-                if let Err(e) = client.run_with_reconnect(state_clone, rx).await {
-                    tracing::error!("Cluster client for {seed_addr} failed: {e}");
-                }
-            });
-        }
-
-        // ── Heartbeat sender ─────────────────────────────────────────────────
-
-        if !peer_senders.is_empty() {
-            let state_hb = Arc::clone(&node_state);
-            let interval_ms = self.config.election.heartbeat_interval_ms;
-            tokio::spawn(async move {
-                run_heartbeat_sender(state_hb, interval_ms, peer_senders).await;
-            });
-        }
-
-        // ── Peer eviction (dead-peer cleanup) ─────────────────────────────────
-
-        {
-            let eviction_state = Arc::clone(&node_state);
-            // Check 3x the heartbeat interval — gives peers enough time to respond
-            // before being declared dead by the phi-accrual detector.
-            let eviction_interval_ms = self.config.election.heartbeat_interval_ms.saturating_mul(3);
-            tokio::spawn(async move {
-                run_peer_eviction(eviction_state, eviction_interval_ms).await;
-            });
-        }
-
-        // ── Re-join loop (re-learn the Main without forcing an election) ──────
-
-        {
-            let state_rejoin = Arc::clone(&node_state);
-            tokio::spawn(async move {
-                crate::discovery::run_rejoin_loop(state_rejoin, crate::discovery::REJOIN_INTERVAL_MS).await;
-            });
-        }
-
-        // ── Election loop ────────────────────────────────────────────────────
-
-        let state_election = Arc::clone(&node_state);
-        tokio::spawn(async move {
-            run_election_loop(state_election).await;
-        });
-
-        // ── Data-plane sync schedulers ───────────────────────────────────────
-        // Worker rule-pull loop: periodically ask the Main for newer rules.
-        {
-            let state_pull = Arc::clone(&node_state);
-            tokio::spawn(async move {
-                crate::sync::run_rule_pull_loop(state_pull, crate::sync::SYNC_INTERVAL_MS).await;
-            });
-        }
-        // Main config-broadcast loop: advertise the current config to peers.
-        {
-            let state_cfg = Arc::clone(&node_state);
-            tokio::spawn(async move {
-                crate::sync::run_config_broadcast_loop(state_cfg, crate::sync::SYNC_INTERVAL_MS).await;
-            });
-        }
-
-        // ── QUIC server (blocks) ─────────────────────────────────────────────
-
-        let server = ClusterServer::new(listen_addr, ca_cert_der, node_cert.cert_pem, node_cert.key_pem);
-
-        server.serve(node_state).await
+        run_with_certificates(node_state, listen_addr, ca_cert_der, node_cert).await
     }
+}
+
+/// Run every cluster service for `node_state` with its certificate material
+/// already in hand: the QUIC server, the seed clients and the heartbeat,
+/// eviction, re-join, election and sync loops.
+///
+/// [`ClusterNode::run`] calls this after generating or loading certificates;
+/// tests and embedders with in-memory material call it directly. A CA private
+/// key, when this node holds one, must already be in `node_state.ca_key_pem`.
+///
+/// This function does not return under normal operation.
+///
+/// # Errors
+///
+/// Returns an error when the cluster topology is invalid, when the signing
+/// identity cannot be built from the certificate, or when the server fails.
+pub async fn run_with_certificates(
+    node_state: Arc<NodeState>,
+    listen_addr: SocketAddr,
+    ca_cert_der: CertificateDer<'static>,
+    node_cert: NodeCertificate,
+) -> Result<()> {
+    validate_cluster_topology(&node_state.config)?;
+
+    // ── Election signing identity (H-12) ─────────────────────────────────
+    // Built from the same certificate material the QUIC transport presents,
+    // so a signed vote grant and an mTLS connection prove the same node.
+    // Fail fast: without it this node can neither win nor accept an
+    // election, which is far harder to diagnose at 03:00 than a startup
+    // error naming the broken certificate.
+    let identity = crate::crypto::vote::ClusterIdentity::new(&node_cert.cert_pem, &node_cert.key_pem, &ca_cert_der)
+        .context("failed to build the cluster election signing identity from the node certificate")?;
+    node_state.attach_cluster_identity(Arc::new(identity));
+
+    attach_genesis_proof(&node_state).await;
+
+    info!(
+        node_id = %node_state.node_id,
+        listen = %listen_addr,
+        "Cluster node starting"
+    );
+
+    // ── Dial seed peers ──────────────────────────────────────────────────
+
+    let seeds = parsed_seeds(&node_state.config)?;
+    warn_about_mesh_gaps(&node_state.config, &node_state.node_id, &seeds);
+
+    for seed in seeds {
+        if seed.expected_id.as_deref() == Some(node_state.node_id.as_str()) {
+            debug!(seed = %seed.addr, "Skipping a seed pinned to this node itself");
+            continue;
+        }
+        // Resolve hostname+port to SocketAddr (supports DNS names used in docker etc.)
+        let Some(seed_addr) = resolve_seed_addr(&seed.addr).await else {
+            continue;
+        };
+
+        if seed_addr == listen_addr {
+            // Never dial ourselves.
+            continue;
+        }
+
+        let (tx, rx) = mpsc::channel::<ClusterMessage>(256);
+
+        // Register channel with NodeState so broadcast() reaches this peer.
+        node_state.add_peer_channel(tx);
+
+        // The JoinRequest is no longer queued here: `ClusterClient` sends it
+        // on every (re)connection, so a node that drops its link — or that
+        // never received the last ElectionResult (H-12) — re-learns the Main
+        // identity instead of never joining again.
+
+        let mut client = ClusterClient::new(
+            seed_addr,
+            node_state.node_id.clone(),
+            ca_cert_der.clone(),
+            node_cert.cert_pem.clone(),
+            node_cert.key_pem.clone(),
+        );
+        if let Some(expected) = seed.expected_id {
+            client = client.with_expected_peer(expected);
+        }
+
+        let state_clone = Arc::clone(&node_state);
+        tokio::spawn(async move {
+            if let Err(e) = client.run_with_reconnect(state_clone, rx).await {
+                tracing::error!("Cluster client for {seed_addr} failed: {e}");
+            }
+        });
+    }
+
+    // ── Heartbeats ───────────────────────────────────────────────────────
+    // B11 (MF-61): every node heartbeats on its dialled links, the Main
+    // included, so a mesh member can tell when the Main goes away.
+
+    {
+        let state_hb = Arc::clone(&node_state);
+        let interval_ms = node_state.config.election.heartbeat_interval_ms;
+        tokio::spawn(async move {
+            run_heartbeat_broadcast(state_hb, interval_ms).await;
+        });
+    }
+
+    // ── Peer eviction (dead-peer cleanup) ─────────────────────────────────
+
+    {
+        let eviction_state = Arc::clone(&node_state);
+        // Check 3x the heartbeat interval — gives peers enough time to respond
+        // before being declared dead by the phi-accrual detector.
+        let eviction_interval_ms = node_state.config.election.heartbeat_interval_ms.saturating_mul(3);
+        tokio::spawn(async move {
+            run_peer_eviction(eviction_state, eviction_interval_ms).await;
+        });
+    }
+
+    // ── Re-join loop (re-learn the Main without forcing an election) ──────
+
+    {
+        let state_rejoin = Arc::clone(&node_state);
+        tokio::spawn(async move {
+            crate::discovery::run_rejoin_loop(state_rejoin, crate::discovery::REJOIN_INTERVAL_MS).await;
+        });
+    }
+
+    // ── Election loop ────────────────────────────────────────────────────
+
+    let state_election = Arc::clone(&node_state);
+    tokio::spawn(async move {
+        run_election_loop(state_election).await;
+    });
+
+    // ── Data-plane sync schedulers ───────────────────────────────────────
+    // Worker rule-pull loop: periodically ask the Main for newer rules.
+    {
+        let state_pull = Arc::clone(&node_state);
+        tokio::spawn(async move {
+            crate::sync::run_rule_pull_loop(state_pull, crate::sync::SYNC_INTERVAL_MS).await;
+        });
+    }
+    // Main config-broadcast loop: advertise the current config to peers.
+    {
+        let state_cfg = Arc::clone(&node_state);
+        tokio::spawn(async move {
+            crate::sync::run_config_broadcast_loop(state_cfg, crate::sync::SYNC_INTERVAL_MS).await;
+        });
+    }
+
+    // ── QUIC server (blocks) ─────────────────────────────────────────────
+
+    let server = ClusterServer::new(listen_addr, ca_cert_der, node_cert.cert_pem, node_cert.key_pem);
+
+    server.serve(node_state).await
+}
+
+/// Give a configured Main its genesis proof (B11): a CA-key signature over its
+/// node id, which joiners verify before they follow it.
+///
+/// Without an Ed25519 CA key the Main still runs, but v2 joiners refuse its
+/// join answers; the WARN says so.
+async fn attach_genesis_proof(node_state: &NodeState) {
+    if node_state.current_role().await != NodeRole::Main {
+        return;
+    }
+    let ca_key = node_state.ca_key_pem.lock().clone();
+    let Some(ca_key) = ca_key else {
+        warn!(
+            node_id = %node_state.node_id,
+            "Configured Main holds no CA key, so it cannot sign a genesis proof; nodes joining it will refuse to follow it"
+        );
+        return;
+    };
+    match crate::crypto::vote::sign_genesis(&ca_key, &node_state.node_id) {
+        Ok(proof) => node_state.set_own_proof(Some(MainProof::Genesis(proof))),
+        Err(e) => warn!(
+            node_id = %node_state.node_id,
+            "Configured Main cannot sign a genesis proof ({e}); nodes joining it will refuse to follow it"
+        ),
+    }
+}
+
+/// Parse every configured seed; a malformed one fails startup (B11).
+fn parsed_seeds(config: &ClusterConfig) -> Result<Vec<SeedSpec>> {
+    config.seeds.iter().map(|s| parse_seed(s)).collect()
+}
+
+/// Startup validation of the cluster topology (B11).
+///
+/// * `main_eligible` must be a subset of a declared `members` list;
+/// * every seed must parse;
+/// * every pinned seed id must be a declared member (when `members` is
+///   declared).
+fn validate_cluster_topology(config: &ClusterConfig) -> Result<()> {
+    config
+        .validate()
+        .map_err(|e| anyhow::anyhow!("invalid cluster configuration: {e}"))?;
+    let seeds = parsed_seeds(config)?;
+    if !config.members.is_empty() {
+        for seed in &seeds {
+            if let Some(id) = seed.expected_id.as_deref()
+                && !config.members.iter().any(|m| m == id)
+            {
+                anyhow::bail!(
+                    "invalid cluster configuration: seed '{}' is pinned to '{id}', which is not in cluster.members",
+                    seed.addr
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Startup advice on the topology (B11, MF-61): failover needs a link from
+/// every member to every other member.
+fn warn_about_mesh_gaps(config: &ClusterConfig, own_id: &str, seeds: &[SeedSpec]) {
+    if config.members.is_empty() {
+        return;
+    }
+    for member in config.members.iter().filter(|m| *m != own_id) {
+        if !seeds.iter().any(|s| s.expected_id.as_deref() == Some(member.as_str())) {
+            warn!(
+                member = %member,
+                "Failover needs a link to every member; member {member} has no pinned seed (node_id@host:port)"
+            );
+        }
+    }
+    if seeds.iter().any(|s| s.expected_id.is_none()) {
+        info!("Some cluster seeds are unpinned; the pinned form node_id@host:port is recommended");
+    }
+}
+
+/// Refuse a key file that group or others can access (B11, MF-15).
+///
+/// Symlinks are followed, so a Kubernetes secret mount is judged by its
+/// target.
+#[cfg(unix)]
+fn ensure_private_file(path: &str) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = std::fs::metadata(path)
+        .with_context(|| format!("failed to read the permissions of cluster key file '{path}'"))?
+        .permissions()
+        .mode();
+    if mode & 0o077 != 0 {
+        anyhow::bail!(
+            "cluster key file '{path}' is accessible to group or others (mode {:o}); refusing to start. \
+             Run `chmod 600 {path}` (or 400).",
+            mode & 0o7777
+        );
+    }
+    Ok(())
+}
+
+/// Refuse a key file that group or others can access: a no-op off Unix.
+#[cfg(not(unix))]
+fn ensure_private_file(path: &str) -> Result<()> {
+    debug!(path, "Key-file permission check skipped on this platform");
+    Ok(())
 }
 
 /// Validate that the configured crypto topology can actually form a cluster (M-17).
@@ -402,5 +551,128 @@ mod tests {
                 addr
             );
         }
+    }
+
+    // ── B11: topology validation and key-file modes ─────────────────────────
+
+    /// P12: an unknown id in `main_eligible`, a pinned seed outside `members`,
+    /// or a malformed seed fails startup.
+    #[test]
+    fn topology_validation_refuses_inconsistent_configs() {
+        let mut cfg = config(false, &["b@10.0.0.2:16851", "c@10.0.0.3:16851"]);
+        cfg.node_id = "a".to_string();
+        cfg.members = ["a", "b", "c"].into_iter().map(String::from).collect();
+        assert!(validate_cluster_topology(&cfg).is_ok());
+
+        cfg.main_eligible = vec!["a".to_string(), "x".to_string()];
+        assert!(
+            validate_cluster_topology(&cfg).is_err(),
+            "main_eligible outside members"
+        );
+        cfg.main_eligible = vec!["a".to_string(), "b".to_string()];
+        assert!(validate_cluster_topology(&cfg).is_ok());
+
+        cfg.seeds.push("x@10.0.0.9:16851".to_string());
+        let err = validate_cluster_topology(&cfg).expect_err("pinned seed outside members");
+        assert!(err.to_string().contains("not in cluster.members"), "{err}");
+        cfg.seeds.pop();
+
+        cfg.seeds.push("not a seed".to_string());
+        assert!(validate_cluster_topology(&cfg).is_err(), "malformed seed");
+        cfg.seeds.pop();
+
+        // Without a declared membership, pins are not constrained.
+        cfg.members.clear();
+        cfg.main_eligible.clear();
+        cfg.seeds.push("x@10.0.0.9:16851".to_string());
+        assert!(validate_cluster_topology(&cfg).is_ok());
+    }
+
+    /// A directory for key-mode fixtures, removed on drop.
+    #[cfg(unix)]
+    struct KeyDir(std::path::PathBuf);
+
+    #[cfg(unix)]
+    impl KeyDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("prx-waf-cluster-keymode-{tag}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).expect("create fixture dir");
+            Self(dir)
+        }
+
+        fn key_with_mode(&self, name: &str, mode: u32) -> String {
+            use std::os::unix::fs::PermissionsExt as _;
+            let path = self.0.join(name);
+            std::fs::write(&path, "fixture").expect("write fixture");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).expect("chmod fixture");
+            path.to_string_lossy().into_owned()
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for KeyDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// T16 (MF-15): key files readable by group or others are refused with the
+    /// `chmod` hint; owner-only modes pass.
+    #[cfg(unix)]
+    #[test]
+    fn key_files_must_be_private() {
+        let dir = KeyDir::new("t16");
+        for mode in [0o644, 0o640, 0o604, 0o660, 0o606] {
+            let path = dir.key_with_mode(&format!("key-{mode:o}.pem"), mode);
+            let err = ensure_private_file(&path).expect_err("group/other bits must be refused");
+            let text = err.to_string();
+            assert!(text.contains(&format!("chmod 600 {path}")), "{text}");
+            assert!(text.contains(&format!("mode {mode:o}")), "{text}");
+        }
+        for mode in [0o600, 0o400] {
+            let path = dir.key_with_mode(&format!("key-{mode:o}.pem"), mode);
+            assert!(ensure_private_file(&path).is_ok(), "mode {mode:o} must pass");
+        }
+        assert!(ensure_private_file(&dir.0.join("missing.pem").to_string_lossy()).is_err());
+    }
+
+    /// T16, end to end: `ClusterNode::run` refuses a world-readable node key and
+    /// a world-readable CA key before it starts anything.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_refuses_shared_key_files() {
+        let dir = KeyDir::new("t16-run");
+        let pki_ca = CertificateAuthority::generate(1).expect("CA");
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let cert = NodeCertificate::generate("a", &pki_ca, 1).expect("cert");
+        let write = |name: &str, body: &str, mode: u32| {
+            use std::os::unix::fs::PermissionsExt as _;
+            let path = dir.0.join(name);
+            std::fs::write(&path, body).expect("write");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+            path.to_string_lossy().into_owned()
+        };
+        let mut cfg = config(false, &[]);
+        cfg.node_id = "a".to_string();
+        cfg.listen_addr = "127.0.0.1:0".to_string();
+        cfg.crypto.ca_cert = write("ca.pem", pki_ca.cert_pem(), 0o644);
+        cfg.crypto.node_cert = write("node.pem", &cert.cert_pem, 0o644);
+        cfg.crypto.node_key = write("node.key", &cert.key_pem, 0o644);
+
+        let err = ClusterNode::new(cfg.clone())
+            .expect("node")
+            .run()
+            .await
+            .expect_err("a shared node key must stop startup");
+        assert!(err.to_string().contains("chmod 600"), "{err}");
+
+        cfg.crypto.node_key = write("node-private.key", &cert.key_pem, 0o600);
+        cfg.crypto.ca_key = write("ca.key", pki_ca.key_pem(), 0o640);
+        let err = ClusterNode::new(cfg)
+            .expect("node")
+            .run()
+            .await
+            .expect_err("a shared CA key must stop startup");
+        assert!(err.to_string().contains("chmod 600"), "{err}");
     }
 }

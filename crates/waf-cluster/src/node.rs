@@ -3,35 +3,58 @@
 //! `NodeState` is the shared, thread-safe runtime state for a single cluster
 //! node.  All transport handlers, the election loop, and the health monitor
 //! access it through an `Arc<NodeState>`.
+//!
+//! # The verified Main (B11)
+//!
+//! A node treats a peer as Main only after verifying a *Main proof*: the quorum
+//! certificate the peer won, or — for the configured bootstrap Main only — a
+//! genesis proof signed with the cluster CA key. Heartbeat roles and the
+//! `cluster_state` of a join response carry no authority. One function,
+//! [`NodeState::adopt_main`], decides every Main change, whichever path the
+//! proof arrived on, and it is the only writer of the verified Main record.
 
+use std::collections::HashMap;
+use std::fmt;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::Result;
 use parking_lot::{Mutex as ParkingMutex, RwLock as ParkingRwLock};
 use tokio::sync::Mutex as TokioMutex;
 use tokio::sync::RwLock;
 use tokio::sync::mpsc;
-use tracing::{info, warn};
+use tracing::{debug, error, info, warn};
 use waf_common::config::{ClusterConfig, NodeRole};
+use waf_common::metrics::{BudgetEvent, record_budget_event};
 
 use waf_engine::{Rule, RuleRegistry, RuleReloader};
 
 use crate::cluster_forward::PendingForwards;
 use crate::crypto::token::{JoinTokenClaims, UsedJoinTokens};
 use crate::crypto::vote::ClusterIdentity;
-use crate::election::ElectionManager;
+use crate::election::{ElectionManager, LogPosition, ResultRejection, VoterView};
 use crate::health::HeartbeatTracker;
-use crate::protocol::{ChangeOp, ClusterMessage, ConfigSync, RuleChange, RuleSyncResponse, SyncType};
+use crate::protocol::{
+    ChangeOp, ClusterMessage, ConfigSync, ElectionResult, GenesisProof, Heartbeat, MainProof, RuleChange,
+    RuleSyncRequest, RuleSyncResponse, SyncType,
+};
 use crate::sync::config::ConfigSyncer;
 use crate::sync::rules::RuleChangelog;
 use crate::sync::{ApiForwardHandler, NoopRuleReloader};
+use crate::transport::LinkVersion;
 
 /// Number of recent rule changes the main node retains for incremental sync.
 const RULE_CHANGELOG_CAPACITY: usize = 1_024;
 
 /// Maximum number of spent join-token nonces retained for replay detection.
 const USED_JOIN_TOKEN_CAPACITY: usize = 4_096;
+
+/// Minimum spacing of the rate-limited WARNs, per peer and kind.
+const WARN_INTERVAL_MS: u64 = 60_000;
+
+/// Upper bound on the rate-limiter's memory before it prunes expired entries.
+const WARN_LIMITER_PRUNE_AT: usize = 1_024;
 
 /// Whether this node has a live database connection or must forward writes.
 #[derive(Debug, Clone)]
@@ -47,15 +70,158 @@ pub enum StorageMode {
 pub struct PeerInfo {
     pub node_id: String,
     pub addr: SocketAddr,
+    /// `Main` for the verified Main, `Worker` for everyone else. Written only
+    /// by [`NodeState::adopt_main`] and peer registration (B11); a peer's own
+    /// heartbeat never sets it.
     pub role: NodeRole,
     /// Unix timestamp (ms) of the last received heartbeat from this peer.
     pub last_seen_ms: u64,
+}
+
+/// What kind of proof made a node the verified Main.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MainProofKind {
+    /// The CA-signed bootstrap proof (term 0).
+    Genesis,
+    /// A quorum certificate.
+    Elected,
+}
+
+/// The Main this node follows, and the proof it was adopted on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedMain {
+    pub node_id: String,
+    /// Term of the proof (0 for genesis).
+    pub term: u64,
+    pub kind: MainProofKind,
+    /// Last heartbeat from this id, or the adoption time (Unix ms).
+    pub contact_ms: u64,
+}
+
+/// A claim to be Main, with the proof that has to back it.
+#[derive(Debug, Clone, Copy)]
+pub enum MainClaim<'a> {
+    Elected(&'a ElectionResult),
+    Genesis(&'a GenesisProof),
+}
+
+impl MainClaim<'_> {
+    fn node_id(&self) -> &str {
+        match self {
+            Self::Elected(result) => &result.elected_id,
+            Self::Genesis(proof) => &proof.node_id,
+        }
+    }
+
+    const fn term(&self) -> u64 {
+        match self {
+            Self::Elected(result) => result.term,
+            Self::Genesis(_) => 0,
+        }
+    }
+
+    const fn kind(&self) -> MainProofKind {
+        match self {
+            Self::Elected(_) => MainProofKind::Elected,
+            Self::Genesis(_) => MainProofKind::Genesis,
+        }
+    }
+
+    fn to_proof(self) -> MainProof {
+        match self {
+            Self::Elected(result) => MainProof::Elected(result.clone()),
+            Self::Genesis(proof) => MainProof::Genesis(proof.clone()),
+        }
+    }
+}
+
+/// Where a Main claim arrived from (for the logs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdoptPath {
+    /// An `ElectionResult` for the term this node took part in, or its own win.
+    Election,
+    /// An `ElectionResult` for a later term: a catch-up or a periodic
+    /// announcement.
+    Announcement,
+    /// The proof in a `JoinResponse`.
+    Join,
+}
+
+impl AdoptPath {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Election => "election",
+            Self::Announcement => "announcement",
+            Self::Join => "join",
+        }
+    }
+}
+
+/// Why [`NodeState::adopt_main`] refused a claim.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefuseReason {
+    /// The claim names somebody other than the authenticated peer (H-9).
+    Identity { named: String },
+    /// The claimant is not a declared member (M-16).
+    NotMember,
+    /// The claimant is not main-eligible.
+    Ineligible,
+    /// The proof does not verify.
+    Proof(ResultRejection),
+    /// A different node already holds a verified proof for this term.
+    Conflict { term: u64, current_main: String },
+    /// A live verified Main exists and the claim's term is not strictly higher.
+    LiveMain { current_main: String, current_term: u64 },
+    /// The claim's term is behind this node's term.
+    Stale { claim_term: u64, current_term: u64 },
+}
+
+impl fmt::Display for RefuseReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Identity { named } => write!(f, "claim names '{named}', not the authenticated peer"),
+            Self::NotMember => write!(f, "claimant is not a declared cluster member"),
+            Self::Ineligible => write!(f, "claimant is not listed in cluster.main_eligible"),
+            Self::Proof(rejection) => write!(f, "{rejection}"),
+            Self::Conflict { term, current_main } => {
+                write!(
+                    f,
+                    "conflicting proof for term {term}: '{current_main}' already holds it"
+                )
+            }
+            Self::LiveMain {
+                current_main,
+                current_term,
+            } => write!(
+                f,
+                "live Main '{current_main}' at term {current_term} and the claim's term is not higher"
+            ),
+            Self::Stale {
+                claim_term,
+                current_term,
+            } => write!(f, "claim term {claim_term} is behind this node's term {current_term}"),
+        }
+    }
+}
+
+/// Result of [`NodeState::adopt_main`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdoptOutcome {
+    /// The claim was verified and is now the Main this node follows.
+    Adopted,
+    /// The claim repeats the Main this node already follows; only the contact
+    /// time was refreshed.
+    Refreshed,
+    /// The claim was refused; nothing changed.
+    Refused(RefuseReason),
 }
 
 /// Live runtime state for this cluster node.
 pub struct NodeState {
     pub node_id: String,
     pub role: RwLock<NodeRole>,
+    /// Read by the management API's status endpoint. The election term lives in
+    /// [`ElectionManager`]; this field is not written by the cluster.
     pub term: RwLock<u64>,
     pub config: ClusterConfig,
     pub peers: RwLock<Vec<PeerInfo>>,
@@ -94,11 +260,25 @@ pub struct NodeState {
     config_broadcast: ParkingMutex<Option<ConfigSync>>,
     /// In-flight API write forwards awaiting a response (worker side).
     pub pending_forwards: PendingForwards,
-    /// Cryptographically authenticated identity of the current cluster Main,
-    /// learned from an accepted `JoinResponse` or an authenticated
-    /// `ElectionResult`. Rule/config pushes are accepted only from this identity
-    /// (H-9). `None` until the node has joined / seen an election result.
-    main_node_id: RwLock<Option<String>>,
+    /// The verified Main this node follows (B11). Rule/config pushes are
+    /// accepted only from this identity (H-9). Written only by
+    /// [`Self::adopt_main`], by the startup of a configured Main, and by a lone
+    /// node claiming itself.
+    main: RwLock<Option<VerifiedMain>>,
+    /// The proof that makes *this* node Main, handed to joiners and announced.
+    own_proof: ParkingRwLock<Option<MainProof>>,
+    /// Serialises [`Self::adopt_main`], so two proofs cannot interleave their
+    /// checks and commits.
+    adopt_lock: TokioMutex<()>,
+    /// Process start (Unix ms), for the startup hold and heartbeat uptime.
+    started_ms: u64,
+    /// One heartbeat sequence for every link this node writes on.
+    heartbeat_sequence: AtomicU64,
+    /// Links this node dialled that are connected now, per peer id (a peer can
+    /// briefly have two while a reconnect overlaps).
+    dialled_links: ParkingMutex<HashMap<String, Vec<LinkVersion>>>,
+    /// Last WARN per `(peer, kind)` for the rate-limited warnings.
+    warn_limiter: ParkingMutex<HashMap<(String, &'static str), u64>>,
     /// Hook fired after synced rules are applied. Defaults to a no-op; the data
     /// plane (`WafEngine`) is attached via [`NodeState::attach_rule_reloader`].
     rule_reloader: ParkingMutex<Arc<dyn RuleReloader>>,
@@ -107,10 +287,17 @@ pub struct NodeState {
 }
 
 impl NodeState {
-    /// Create a new node state from configuration.
+    /// Create a new node state from configuration, started now.
     ///
     /// The public call signature is backward-compatible with P1/P2 code.
     pub fn new(config: ClusterConfig, storage_mode: StorageMode) -> Result<Self> {
+        Self::new_at(config, storage_mode, crate::health::now_unix_ms())
+    }
+
+    /// Create a new node state whose process start is `started_ms` (Unix ms).
+    ///
+    /// The start time anchors the startup hold (B11); [`Self::new`] uses now.
+    pub fn new_at(config: ClusterConfig, storage_mode: StorageMode, started_ms: u64) -> Result<Self> {
         let node_id = if config.node_id.is_empty() {
             format!("node-{}", random_suffix())
         } else {
@@ -130,11 +317,24 @@ impl NodeState {
         ));
         // M-16: constrain vote eligibility to the declared membership (if any).
         election.set_members(&config.members);
+        // B11: and Main eligibility to the declared eligible subset (if any).
+        election.set_main_eligible(&config.main_eligible);
 
+        // A peer heard on two links must not halve the observed interval (P10).
         let heartbeat_tracker = ParkingMutex::new(HeartbeatTracker::new(
             config.election.phi_suspect,
             config.election.phi_dead,
+            config.election.heartbeat_interval_ms / 2,
         ));
+
+        // The configured Main follows itself from the start. Its genesis proof
+        // is attached once the CA key is loaded (`ClusterNode::run`).
+        let main = (initial_role == NodeRole::Main).then(|| VerifiedMain {
+            node_id: node_id.clone(),
+            term: 0,
+            kind: MainProofKind::Genesis,
+            contact_ms: started_ms,
+        });
 
         info!(node_id = %node_id, role = ?initial_role, "Cluster node initialized");
 
@@ -160,7 +360,13 @@ impl NodeState {
             config_syncer: TokioMutex::new(ConfigSyncer::new(node_id_for_sync)),
             config_broadcast: ParkingMutex::new(None),
             pending_forwards: PendingForwards::new(),
-            main_node_id: RwLock::new(None),
+            main: RwLock::new(main),
+            own_proof: ParkingRwLock::new(None),
+            adopt_lock: TokioMutex::new(()),
+            started_ms,
+            heartbeat_sequence: AtomicU64::new(0),
+            dialled_links: ParkingMutex::new(HashMap::new()),
+            warn_limiter: ParkingMutex::new(HashMap::new()),
             rule_reloader: ParkingMutex::new(Arc::new(NoopRuleReloader)),
             api_forward_handler: ParkingMutex::new(None),
         })
@@ -173,16 +379,24 @@ impl NodeState {
         *self.role.read().await
     }
 
-    /// Transition to a new role, logging the change.
+    /// Transition to a new role. Every change is logged at WARN and counted.
     pub async fn transition_to(&self, new_role: NodeRole) {
         let mut role = self.role.write().await;
-        info!(
-            node_id = %self.node_id,
-            from = ?*role,
-            to = ?new_role,
-            "Node role transition"
-        );
+        let from = *role;
         *role = new_role;
+        drop(role);
+        if from == new_role {
+            debug!(node_id = %self.node_id, role = ?new_role, "Node role unchanged");
+            return;
+        }
+        record_budget_event(BudgetEvent::ClusterRoleChange);
+        warn!(
+            node_id = %self.node_id,
+            from = ?from,
+            to = ?new_role,
+            term = self.election.current_term_sync(),
+            "Cluster role transition"
+        );
     }
 
     /// Promote this node to Main.
@@ -200,8 +414,6 @@ impl NodeState {
             term = self.election.current_term_sync(),
             "Promoted to Main"
         );
-        // If we have an encrypted CA key, it can be decrypted now using the
-        // cluster passphrase from config (done by the caller when signing certs).
 
         if !was_main {
             // This node is now the DB-authoritative rule source. Drop any rules
@@ -211,30 +423,27 @@ impl NodeState {
         }
     }
 
-    /// Demote this node back to Worker (called when a new election is won by another).
+    /// Demote this node back to Worker (a lost election, or a step-down).
+    ///
+    /// Clears this node's own Main proof, and its claim on itself as the
+    /// verified Main: a node that is not Main must not keep vouching for itself.
     pub async fn demote_to_worker(&self) {
         let current = *self.role.read().await;
         if current != NodeRole::Worker {
             self.transition_to(NodeRole::Worker).await;
-            warn!(
-                node_id = %self.node_id,
-                "Demoted to Worker"
-            );
+        }
+        self.set_own_proof(None);
+        let mut main = self.main.write().await;
+        if main.as_ref().is_some_and(|m| m.node_id == self.node_id) {
+            *main = None;
         }
     }
 
     // ── Term ──────────────────────────────────────────────────────────────────
 
-    /// Read the current Raft term.
+    /// Read the value of the status-only term field (see [`Self::term`]).
     pub async fn current_term(&self) -> u64 {
         *self.term.read().await
-    }
-
-    /// Increment the Raft term and return the new value.
-    pub async fn increment_term(&self) -> u64 {
-        let mut term = self.term.write().await;
-        *term += 1;
-        *term
     }
 
     // ── Fencing ───────────────────────────────────────────────────────────────
@@ -265,6 +474,13 @@ impl NodeState {
         } else {
             self.config.members.len()
         }
+    }
+
+    /// `true` for a node that is a cluster of one: no seeds, and a declared
+    /// membership of at most itself. Such a node claims Main at once and has
+    /// no startup hold (B11).
+    pub fn is_lone_node(&self) -> bool {
+        self.config.seeds.is_empty() && self.config.members.iter().all(|m| *m == self.node_id)
     }
 
     /// Add a peer or update its `last_seen` timestamp if already known.
@@ -309,19 +525,24 @@ impl NodeState {
 
     /// Broadcast `msg` to all registered peer channels (non-blocking).
     ///
-    /// A full or closed channel is skipped — but no longer silently.
+    /// A full channel is skipped — but no longer silently.
     /// `docs/dos-budget.md` §3 recorded this as the one hot-path drop that was
     /// neither counted nor logged, which matters because heartbeats and
     /// election messages share this 256-slot channel: a congested peer link can
     /// contribute to a spurious election while leaving no trace at all. It now
     /// leaves a counter.
+    ///
+    /// A closed channel belongs to a client task that has ended for good (a
+    /// seed that turned out to be this node, B11); it is pruned rather than
+    /// counted on every broadcast forever.
     pub fn broadcast(&self, msg: &ClusterMessage) {
-        let channels = self.peer_channels.lock();
+        let mut channels = self.peer_channels.lock();
+        channels.retain(|tx| !tx.is_closed());
         for tx in channels.iter() {
             match tx.try_send(msg.clone()) {
                 Ok(()) => {}
                 Err(mpsc::error::TrySendError::Full(_) | mpsc::error::TrySendError::Closed(_)) => {
-                    waf_common::metrics::record_budget_event(waf_common::metrics::BudgetEvent::ClusterPeerDrop);
+                    record_budget_event(BudgetEvent::ClusterPeerDrop);
                 }
             }
         }
@@ -395,44 +616,532 @@ impl NodeState {
         self.api_forward_handler.lock().clone()
     }
 
-    /// Record the cryptographically authenticated identity of the current Main.
-    ///
-    /// The caller must have already verified this identity against the peer's
-    /// mTLS certificate (H-9) — via an accepted `JoinResponse` whose
-    /// `main_node_id` matched the peer, or an `ElectionResult` whose `elected_id`
-    /// matched the peer.
-    pub async fn set_main_node_id(&self, id: String) {
-        let mut guard = self.main_node_id.write().await;
-        if guard.as_deref() != Some(id.as_str()) {
-            info!(main = %id, "Recorded authenticated cluster Main identity");
-        }
-        *guard = Some(id);
+    // ── The verified Main (B11) ───────────────────────────────────────────────
+
+    /// The verified Main identity this node follows, if any.
+    pub async fn main_node_id(&self) -> Option<String> {
+        self.main.read().await.as_ref().map(|m| m.node_id.clone())
     }
 
-    /// The recorded authenticated Main identity, if one has been verified.
-    pub async fn main_node_id(&self) -> Option<String> {
-        self.main_node_id.read().await.clone()
+    /// The full verified Main record, if any.
+    pub async fn verified_main(&self) -> Option<VerifiedMain> {
+        self.main.read().await.clone()
+    }
+
+    /// Returns `true` when `id` is the verified Main.
+    ///
+    /// Used to gate acceptance of rule/config pushes so a worker only ever
+    /// applies rule state pushed by the real Main (H-9).
+    pub async fn is_current_main(&self, id: &str) -> bool {
+        self.main.read().await.as_ref().is_some_and(|m| m.node_id == id)
+    }
+
+    /// The proof that makes this node Main, if it is one.
+    pub fn own_proof(&self) -> Option<MainProof> {
+        self.own_proof.read().clone()
+    }
+
+    /// Set (or clear) the proof that makes this node Main.
+    pub fn set_own_proof(&self, proof: Option<MainProof>) {
+        *self.own_proof.write() = proof;
+    }
+
+    /// How long the Main may stay silent before it is considered gone:
+    /// `max(40 × heartbeat_interval_ms, 2 × timeout_max_ms, 1000)`.
+    pub const fn main_silence_ms(&self) -> u64 {
+        let e = &self.config.election;
+        let by_heartbeat = e.heartbeat_interval_ms.saturating_mul(40);
+        let by_timeout = e.timeout_max_ms.saturating_mul(2);
+        let longer = if by_heartbeat > by_timeout {
+            by_heartbeat
+        } else {
+            by_timeout
+        };
+        if longer > 1_000 { longer } else { 1_000 }
+    }
+
+    /// The startup hold: `max(2 × main_silence_ms, REJOIN_INTERVAL_MS)`.
+    pub const fn startup_hold_ms(&self) -> u64 {
+        let doubled = self.main_silence_ms().saturating_mul(2);
+        if doubled > crate::discovery::REJOIN_INTERVAL_MS {
+            doubled
+        } else {
+            crate::discovery::REJOIN_INTERVAL_MS
+        }
+    }
+
+    /// `true` while this node may neither grant nor stand (B11).
+    ///
+    /// A just-restarted voter has no Main and no persisted vote; without the
+    /// hold it would be the one honest grant a rogue member needs to depose a
+    /// live Main. A lone node has no hold.
+    pub fn in_startup_hold(&self, now_ms: u64) -> bool {
+        !self.is_lone_node() && now_ms < self.started_ms.saturating_add(self.startup_hold_ms())
+    }
+
+    /// `true` when this node follows a verified Main it can still hear.
+    ///
+    /// This node itself always counts as live. Another Main is live while it
+    /// was heard within [`Self::main_silence_ms`] and the phi detector has not
+    /// declared it dead. The silence ceiling covers a Main with fewer than two
+    /// samples, which phi alone never declares dead (CL-08).
+    pub async fn main_is_live(&self, now_ms: u64) -> bool {
+        let Some(main) = self.main.read().await.clone() else {
+            return false;
+        };
+        if main.node_id == self.node_id {
+            return true;
+        }
+        if now_ms.saturating_sub(main.contact_ms) > self.main_silence_ms() {
+            return false;
+        }
+        !self
+            .heartbeat_tracker
+            .lock()
+            .exceeds_dead_threshold(&main.node_id, now_ms)
     }
 
     /// Returns `true` when this node has a verified Main that still looks alive.
     ///
     /// Drives the re-join loop (see [`crate::discovery::run_rejoin_loop`]): a
-    /// node whose Main is unknown, evicted, or phi-dead re-runs the join
-    /// handshake to re-learn the current Main instead of adopting an
-    /// unverifiable `ElectionResult` (H-12).
+    /// node whose Main is unknown or silent re-runs the join handshake to
+    /// re-learn the current Main.
     pub async fn verified_main_is_live(&self) -> bool {
-        let Some(main_id) = self.main_node_id().await else {
-            return false;
+        self.main_is_live(crate::health::now_unix_ms()).await
+    }
+
+    /// This node's log position (see [`LogPosition`]).
+    pub async fn log_position(&self) -> LogPosition {
+        if self.current_role().await == NodeRole::Main {
+            let index = self.rule_changelog.lock().await.current_version();
+            return LogPosition {
+                term: self.election.current_term_sync(),
+                index,
+            };
+        }
+        let term = self.main.read().await.as_ref().map_or(0, |m| m.term);
+        let index = self.rule_registry.read().version;
+        LogPosition { term, index }
+    }
+
+    /// Everything a vote decision needs from this node, at `now_ms`.
+    pub async fn voter_view(&self, now_ms: u64) -> VoterView {
+        let self_is_main = self.current_role().await == NodeRole::Main;
+        let live_main = if self.main_is_live(now_ms).await {
+            self.main_node_id().await
+        } else {
+            None
         };
-        if main_id == self.node_id {
-            return true;
+        VoterView {
+            now_ms,
+            self_is_main,
+            in_startup_hold: self.in_startup_hold(now_ms),
+            live_main,
+            log: self.log_position().await,
         }
-        let known = self.peers.read().await.iter().any(|p| p.node_id == main_id);
-        if !known {
-            return false;
-        }
+    }
+
+    /// The heartbeat this node sends on every link, and as the Main's reply.
+    pub async fn own_heartbeat(&self) -> Heartbeat {
         let now_ms = crate::health::now_unix_ms();
-        !self.heartbeat_tracker.lock().is_peer_dead(&main_id, now_ms)
+        Heartbeat {
+            sequence: self
+                .heartbeat_sequence
+                .fetch_add(1, Ordering::Relaxed)
+                .saturating_add(1),
+            timestamp_ms: now_ms,
+            node_id: self.node_id.clone(),
+            role: self.current_role().await,
+            uptime_secs: now_ms.saturating_sub(self.started_ms) / 1_000,
+            cpu_percent: 0.0,
+            memory_used_bytes: 0,
+            total_requests: 0,
+            blocked_requests: 0,
+            rules_version: *self.rules_version.read().await,
+            config_version: *self.config_version.read().await,
+        }
+    }
+
+    /// Record a heartbeat from the authenticated peer `auth_id` (B11).
+    ///
+    /// One recorder for the server and the client path. The heartbeat's `role`
+    /// is never read as authority: a peer that claims Main without being the
+    /// verified Main is counted and (rate-limited) logged, and nothing else
+    /// changes.
+    pub async fn record_peer_heartbeat(&self, auth_id: &str, hb: &Heartbeat, now_ms: u64) {
+        if hb.node_id != auth_id {
+            warn!(
+                declared = %hb.node_id,
+                authenticated = %auth_id,
+                "Dropping heartbeat: node_id does not match peer certificate identity"
+            );
+            return;
+        }
+        let main_id = self.main_node_id().await;
+        let is_main = main_id.as_deref() == Some(auth_id);
+        let known = {
+            let mut peers = self.peers.write().await;
+            if let Some(peer) = peers.iter_mut().find(|p| p.node_id == auth_id) {
+                peer.last_seen_ms = now_ms;
+                true
+            } else if self.election.is_declared_member(auth_id) {
+                // With an empty membership this still registers anyone with a
+                // cluster certificate, as before; admission is B28.
+                peers.push(PeerInfo {
+                    node_id: auth_id.to_string(),
+                    addr: SocketAddr::from(([0, 0, 0, 0], 0)),
+                    role: if is_main { NodeRole::Main } else { NodeRole::Worker },
+                    last_seen_ms: now_ms,
+                });
+                true
+            } else {
+                false
+            }
+        };
+        if !known {
+            debug!(peer = %auth_id, "Heartbeat from a node outside the declared membership; not registered");
+        }
+        self.heartbeat_tracker.lock().record(auth_id, now_ms);
+        if is_main {
+            let mut main = self.main.write().await;
+            if let Some(m) = main.as_mut()
+                && m.node_id == auth_id
+            {
+                m.contact_ms = m.contact_ms.max(now_ms);
+            }
+        } else if hb.role == NodeRole::Main {
+            record_budget_event(BudgetEvent::ClusterRoleClaimIgnored);
+            if self.warn_allowed(auth_id, "role_claim") {
+                warn!(
+                    peer = %auth_id,
+                    verified_main = main_id.as_deref().unwrap_or("none"),
+                    "Ignoring a Main role claim in a heartbeat from a node that is not the verified Main"
+                );
+            }
+        }
+        debug!(from = %auth_id, seq = hb.sequence, "Heartbeat received");
+    }
+
+    /// `true` when a rate-limited WARN of `kind` about `peer` may be logged now
+    /// (at most once a minute per peer and kind).
+    pub(crate) fn warn_allowed(&self, peer: &str, kind: &'static str) -> bool {
+        let now_ms = crate::health::now_unix_ms();
+        let mut limiter = self.warn_limiter.lock();
+        if limiter.len() >= WARN_LIMITER_PRUNE_AT {
+            limiter.retain(|_, at| now_ms.saturating_sub(*at) < WARN_INTERVAL_MS);
+        }
+        let key = (peer.to_string(), kind);
+        match limiter.get(&key) {
+            Some(at) if now_ms.saturating_sub(*at) < WARN_INTERVAL_MS => false,
+            _ => {
+                limiter.insert(key, now_ms);
+                true
+            }
+        }
+    }
+
+    // ── Dialled links ─────────────────────────────────────────────────────────
+
+    /// Record a connected link this node dialled to `peer_id`.
+    pub fn note_dialled_link(&self, peer_id: &str, version: LinkVersion) {
+        self.dialled_links
+            .lock()
+            .entry(peer_id.to_string())
+            .or_default()
+            .push(version);
+    }
+
+    /// Forget one connected link to `peer_id` of `version`.
+    pub fn drop_dialled_link(&self, peer_id: &str, version: LinkVersion) {
+        let mut links = self.dialled_links.lock();
+        if let Some(versions) = links.get_mut(peer_id) {
+            if let Some(pos) = versions.iter().position(|v| *v == version) {
+                versions.swap_remove(pos);
+            }
+            if versions.is_empty() {
+                links.remove(peer_id);
+            }
+        }
+    }
+
+    /// `true` when at least one dialled link is connected.
+    pub fn has_dialled_link(&self) -> bool {
+        !self.dialled_links.lock().is_empty()
+    }
+
+    /// Declared members reachable only over v1 links: each counts as a possible
+    /// pre-vote, because a v1 peer is never asked (B11, rolling upgrade).
+    pub fn connected_v1_links(&self) -> usize {
+        self.dialled_links
+            .lock()
+            .iter()
+            .filter(|(peer, versions)| self.election.is_declared_member(peer) && !versions.contains(&LinkVersion::V2))
+            .count()
+    }
+
+    /// Lone-node path: claim Main without an election (B11: only a node with
+    /// no seeds and a membership of at most itself gets here).
+    pub async fn install_sole_main(&self) {
+        let now_ms = crate::health::now_unix_ms();
+        let term = self.election.current_term_sync();
+        let previous = self.main.write().await.replace(VerifiedMain {
+            node_id: self.node_id.clone(),
+            term,
+            kind: MainProofKind::Genesis,
+            contact_ms: now_ms,
+        });
+        if previous.as_ref().map(|m| m.node_id.as_str()) != Some(self.node_id.as_str()) {
+            record_budget_event(BudgetEvent::ClusterMainChange);
+            warn!(
+                node_id = %self.node_id,
+                term,
+                "Single-node cluster — claiming Main role without election"
+            );
+        }
+        self.promote_to_main().await;
+    }
+
+    /// Decide a claim to be Main, and adopt it if it holds (B11).
+    ///
+    /// The single writer of the verified Main. The checks run in this order and
+    /// the first failure refuses the claim with no state change:
+    ///
+    /// 1. **Identity** — the claim names `auth_id`, the authenticated peer (H-9).
+    /// 2. **Eligibility** — `auth_id` is a declared, main-eligible member.
+    /// 3. **No-op** — the claim repeats the current Main's `(id, term, kind)`:
+    ///    refresh the contact time only. This runs *before* the proof check on
+    ///    purpose: the identity is already bound by step 1 and the record was
+    ///    verified when it was adopted, so a repeated announcement costs no
+    ///    signature checks and logs nothing.
+    /// 4. **Proof** — the quorum certificate or genesis proof verifies.
+    /// 5. **Conflict** — a different node holding a proof for the same term is
+    ///    refused, at ERROR.
+    /// 6. **Live Main** — while this node hears a live Main, only a strictly
+    ///    higher term is adopted.
+    /// 7. **Stale** — a term behind this node's term is refused.
+    /// 8. **Commit** — term, Main record, peer roles, version reset, an
+    ///    immediate rule pull, role change; WARN and count.
+    ///
+    /// `peer_addr` is the remote address of a link this node dialled, used to
+    /// register the Main; `None` keeps the known address.
+    pub async fn adopt_main(
+        &self,
+        claim: MainClaim<'_>,
+        auth_id: &str,
+        path: AdoptPath,
+        peer_addr: Option<SocketAddr>,
+    ) -> AdoptOutcome {
+        let _serial = self.adopt_lock.lock().await;
+        let claim_term = claim.term();
+        let kind = claim.kind();
+
+        if claim.node_id() != auth_id {
+            return self.refuse_claim(
+                RefuseReason::Identity {
+                    named: claim.node_id().to_string(),
+                },
+                auth_id,
+                claim_term,
+                path,
+            );
+        }
+        if !self.election.is_declared_member(auth_id) {
+            return self.refuse_claim(RefuseReason::NotMember, auth_id, claim_term, path);
+        }
+        if !self.election.is_main_eligible(auth_id) {
+            return self.refuse_claim(RefuseReason::Ineligible, auth_id, claim_term, path);
+        }
+
+        let now_ms = crate::health::now_unix_ms();
+        {
+            let mut main = self.main.write().await;
+            if let Some(current) = main.as_mut()
+                && current.node_id == auth_id
+                && current.term == claim_term
+                && current.kind == kind
+            {
+                current.contact_ms = current.contact_ms.max(now_ms);
+                return AdoptOutcome::Refreshed;
+            }
+        }
+
+        let verified = match claim {
+            MainClaim::Elected(result) => {
+                // The denominator is never smaller than two. `quorum_total`
+                // falls back to the *live* peer view when no membership is
+                // declared, and that view can be momentarily empty (fresh
+                // start, post-eviction, partition), which would make a single
+                // self-signed grant a "majority of one". A second node is
+                // involved in any claim that reaches here.
+                let quorum_total = self.quorum_total().await.max(2);
+                self.election.verify_result(result, quorum_total)
+            }
+            MainClaim::Genesis(proof) => self.election.verify_genesis(proof, auth_id),
+        };
+        if let Err(rejection) = verified {
+            return self.refuse_claim(RefuseReason::Proof(rejection), auth_id, claim_term, path);
+        }
+
+        let current = self.verified_main().await;
+        if let Some(current) = current.as_ref() {
+            if current.term == claim_term && current.node_id != auth_id {
+                record_budget_event(BudgetEvent::ClusterResultRejected);
+                if self.warn_allowed(auth_id, "conflicting_proof") {
+                    error!(
+                        claimant = %auth_id,
+                        current_main = %current.node_id,
+                        term = claim_term,
+                        "Conflicting proof for term {claim_term}: refusing to replace the verified Main"
+                    );
+                }
+                return AdoptOutcome::Refused(RefuseReason::Conflict {
+                    term: claim_term,
+                    current_main: current.node_id.clone(),
+                });
+            }
+            if claim_term <= current.term && self.main_is_live(now_ms).await {
+                return self.refuse_claim(
+                    RefuseReason::LiveMain {
+                        current_main: current.node_id.clone(),
+                        current_term: current.term,
+                    },
+                    auth_id,
+                    claim_term,
+                    path,
+                );
+            }
+        }
+        let current_term = self.election.current_term_sync();
+        if claim_term < current_term {
+            return self.refuse_claim(
+                RefuseReason::Stale {
+                    claim_term,
+                    current_term,
+                },
+                auth_id,
+                claim_term,
+                path,
+            );
+        }
+        if let Err(current_term) = self.election.advance_to_proof_term(claim_term) {
+            return self.refuse_claim(
+                RefuseReason::Stale {
+                    claim_term,
+                    current_term,
+                },
+                auth_id,
+                claim_term,
+                path,
+            );
+        }
+
+        self.commit_main(claim, auth_id, path, peer_addr, now_ms, current).await;
+        AdoptOutcome::Adopted
+    }
+
+    /// Step 8 of [`Self::adopt_main`]: install the verified Main and apply
+    /// everything that follows from it.
+    async fn commit_main(
+        &self,
+        claim: MainClaim<'_>,
+        auth_id: &str,
+        path: AdoptPath,
+        peer_addr: Option<SocketAddr>,
+        now_ms: u64,
+        previous: Option<VerifiedMain>,
+    ) {
+        let term = claim.term();
+        *self.main.write().await = Some(VerifiedMain {
+            node_id: auth_id.to_string(),
+            term,
+            kind: claim.kind(),
+            contact_ms: now_ms,
+        });
+        let is_self = auth_id == self.node_id;
+
+        {
+            let mut peers = self.peers.write().await;
+            for peer in peers.iter_mut() {
+                peer.role = if peer.node_id == auth_id {
+                    NodeRole::Main
+                } else {
+                    NodeRole::Worker
+                };
+            }
+            if !is_self {
+                if let Some(peer) = peers.iter_mut().find(|p| p.node_id == auth_id) {
+                    peer.last_seen_ms = now_ms;
+                    if let Some(addr) = peer_addr {
+                        peer.addr = addr;
+                    }
+                } else {
+                    peers.push(PeerInfo {
+                        node_id: auth_id.to_string(),
+                        addr: peer_addr.unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0))),
+                        role: NodeRole::Main,
+                        last_seen_ms: now_ms,
+                    });
+                }
+            }
+        }
+
+        let old_role = self.current_role().await;
+        if is_self {
+            self.set_own_proof(Some(claim.to_proof()));
+            self.promote_to_main().await;
+        } else {
+            // Rule versions are only comparable within one Main's numbering:
+            // forget ours so the next pull fetches a full snapshot, and ask for
+            // it now instead of waiting for the next tick.
+            self.reset_rules_version_for_new_main();
+            self.broadcast(&ClusterMessage::RuleSyncRequest(RuleSyncRequest { current_version: 0 }));
+            if old_role != NodeRole::Worker {
+                self.transition_to(NodeRole::Worker).await;
+            }
+            self.set_own_proof(None);
+        }
+
+        record_budget_event(BudgetEvent::ClusterMainChange);
+        warn!(
+            node_id = %self.node_id,
+            old_main = previous.as_ref().map_or("none", |m| m.node_id.as_str()),
+            new_main = %auth_id,
+            term,
+            kind = ?claim.kind(),
+            path = path.label(),
+            from = ?old_role,
+            to = ?if is_self { NodeRole::Main } else { NodeRole::Worker },
+            "Verified cluster Main changed"
+        );
+    }
+
+    /// Count, log (rate-limited) and return a refused claim.
+    fn refuse_claim(&self, reason: RefuseReason, auth_id: &str, claim_term: u64, path: AdoptPath) -> AdoptOutcome {
+        record_budget_event(BudgetEvent::ClusterResultRejected);
+        if self.warn_allowed(auth_id, "claim_refused") {
+            warn!(
+                claimant = %auth_id,
+                term = claim_term,
+                path = path.label(),
+                %reason,
+                "Refusing a cluster Main claim"
+            );
+        } else {
+            debug!(claimant = %auth_id, term = claim_term, %reason, "Refusing a cluster Main claim");
+        }
+        AdoptOutcome::Refused(reason)
+    }
+
+    /// Install a verified Main record directly, bypassing the proof (unit tests
+    /// whose subject is not adoption).
+    #[cfg(test)]
+    pub(crate) async fn install_main_for_test(&self, node_id: &str, term: u64) {
+        *self.main.write().await = Some(VerifiedMain {
+            node_id: node_id.to_string(),
+            term,
+            kind: MainProofKind::Elected,
+            contact_ms: crate::health::now_unix_ms(),
+        });
     }
 
     /// Burn a validated join token so it cannot be replayed by another node.
@@ -451,13 +1160,13 @@ impl NodeState {
     /// Forget the rule version we hold, so the next pull is answered with a full
     /// snapshot.
     ///
-    /// Called when a join handshake is accepted. A rule version is issued by one
-    /// Main's in-memory changelog and means nothing against another's — or
-    /// against the same Main after a restart, whose counter begins again at 1
-    /// and can therefore *collide* with the version the worker already holds. A
-    /// collision is worse than a gap: "changes after version 1" is honestly
-    /// empty, so the worker keeps the previous incarnation's state while both
-    /// sides report a healthy sync.
+    /// Called when a new Main is adopted and when a join handshake is accepted.
+    /// A rule version is issued by one Main's in-memory changelog and means
+    /// nothing against another's — or against the same Main after a restart,
+    /// whose counter begins again at 1 and can therefore *collide* with the
+    /// version the worker already holds. A collision is worse than a gap:
+    /// "changes after version 1" is honestly empty, so the worker keeps the
+    /// previous incarnation's state while both sides report a healthy sync.
     ///
     /// Only the registry version is cleared, not the rules. The rules stay live
     /// on the request path until the snapshot replaces them, so re-joining never
@@ -468,14 +1177,6 @@ impl NodeState {
     /// snapshot that follows will carry it forward anyway.
     pub fn reset_rules_version_for_new_main(&self) {
         self.rule_registry.write().version = 0;
-    }
-
-    /// Returns `true` when `id` is the recorded authenticated Main identity.
-    ///
-    /// Used to gate acceptance of rule/config pushes so a worker only ever
-    /// applies rule state pushed by the real Main (H-9).
-    pub async fn is_current_main(&self, id: &str) -> bool {
-        self.main_node_id.read().await.as_deref() == Some(id)
     }
 
     /// Set the config payload the main advertises to workers.
@@ -837,18 +1538,10 @@ mod tests {
 
     // ── Term and fencing (3) ─────────────────────────────────────────────────
 
-    #[tokio::test]
-    async fn increment_term_monotonic() {
-        let config = test_config("n1", "main");
-        let node = NodeState::new(config, StorageMode::Full).unwrap();
-        // initial term is 0; each increment adds 1
-        let t1 = node.increment_term().await;
-        let t2 = node.increment_term().await;
-        let t3 = node.increment_term().await;
-        assert_eq!(t1, 1);
-        assert_eq!(t2, 2);
-        assert_eq!(t3, 3);
-    }
+    // `increment_term_monotonic` was removed with `NodeState::increment_term`
+    // (B11: that term was never read by the election). Its replacement is
+    // `election::tests::commit_keeps_the_term_monotonic`, which covers the
+    // single place the real term moves.
 
     #[tokio::test]
     async fn fencing_check_accepts_current_term() {
@@ -936,6 +1629,9 @@ mod tests {
 
         // Should not panic even though channel is closed
         node.broadcast(&msg);
+        // B11 (P9): the closed channel is pruned, so later broadcasts do not
+        // count a drop for it forever.
+        assert!(node.peer_channels.lock().is_empty(), "a closed channel is pruned");
     }
 
     // ── CA key initial state (1) ─────────────────────────────────────────────
@@ -946,5 +1642,180 @@ mod tests {
         let node = NodeState::new(config, StorageMode::Full).unwrap();
         assert!(node.ca_key_pem.lock().is_none());
         assert!(node.ca_key_encrypted.lock().is_none());
+    }
+
+    // ── B11: liveness, startup hold, the verified Main ───────────────────────
+
+    fn mesh_config(node_id: &str, role: &str) -> ClusterConfig {
+        let mut cfg = test_config(node_id, role);
+        cfg.members = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        cfg.seeds = vec!["b@127.0.0.1:1".to_string()];
+        cfg
+    }
+
+    fn heartbeat_from(node_id: &str, role: NodeRole) -> crate::protocol::Heartbeat {
+        crate::protocol::Heartbeat {
+            sequence: 1,
+            timestamp_ms: 0,
+            node_id: node_id.to_string(),
+            role,
+            uptime_secs: 0,
+            cpu_percent: 0.0,
+            memory_used_bytes: 0,
+            total_requests: 0,
+            blocked_requests: 0,
+            rules_version: 0,
+            config_version: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn timing_constants_follow_the_design_formulas() {
+        let node = NodeState::new(mesh_config("a", "worker"), StorageMode::Full).unwrap();
+        // 40 × 50 ms = 2000 ms beats 2 × 300 ms and the 1000 ms floor.
+        assert_eq!(node.main_silence_ms(), 2_000);
+        // max(2 × 2000, 5000).
+        assert_eq!(node.startup_hold_ms(), 5_000);
+
+        let mut fast = mesh_config("a", "worker");
+        fast.election.heartbeat_interval_ms = 1;
+        fast.election.timeout_max_ms = 10;
+        let node = NodeState::new(fast, StorageMode::Full).unwrap();
+        assert_eq!(node.main_silence_ms(), 1_000, "the floor applies");
+    }
+
+    #[tokio::test]
+    async fn startup_hold_applies_to_mesh_members_but_not_to_a_lone_node() {
+        let start = 1_000_000;
+        let node = NodeState::new_at(mesh_config("a", "worker"), StorageMode::Full, start).unwrap();
+        assert!(!node.is_lone_node());
+        assert!(node.in_startup_hold(start));
+        assert!(node.in_startup_hold(start + 4_999));
+        assert!(!node.in_startup_hold(start + 5_000));
+
+        let lone = NodeState::new_at(test_config("solo", "worker"), StorageMode::Full, start).unwrap();
+        assert!(lone.is_lone_node());
+        assert!(!lone.in_startup_hold(start));
+
+        let mut self_only = test_config("solo", "worker");
+        self_only.members = vec!["solo".to_string()];
+        let lone = NodeState::new_at(self_only, StorageMode::Full, start).unwrap();
+        assert!(lone.is_lone_node(), "a membership of only itself is still lone");
+    }
+
+    #[tokio::test]
+    async fn configured_main_follows_itself_from_the_start() {
+        let node = NodeState::new(mesh_config("a", "main"), StorageMode::Full).unwrap();
+        let main = node.verified_main().await.expect("a configured Main follows itself");
+        assert_eq!(main.node_id, "a");
+        assert_eq!(main.term, 0);
+        assert_eq!(main.kind, MainProofKind::Genesis);
+        assert!(node.main_is_live(crate::health::now_unix_ms()).await);
+
+        let worker = NodeState::new(mesh_config("b", "worker"), StorageMode::Full).unwrap();
+        assert!(worker.verified_main().await.is_none());
+    }
+
+    /// CL-08: a Main with fewer than two samples is never declared dead by phi;
+    /// the silence ceiling still retires it.
+    #[tokio::test]
+    async fn a_silent_main_stops_being_live_after_the_silence_ceiling() {
+        let node = NodeState::new(mesh_config("b", "worker"), StorageMode::Full).unwrap();
+        node.install_main_for_test("a", 0).await;
+        let now = crate::health::now_unix_ms();
+        assert!(node.main_is_live(now).await);
+        assert!(node.main_is_live(now + node.main_silence_ms()).await);
+        assert!(!node.main_is_live(now + node.main_silence_ms() + 1).await);
+    }
+
+    /// CL-06 (unit): a heartbeat claiming Main changes nothing.
+    #[tokio::test]
+    async fn heartbeat_role_claims_carry_no_authority() {
+        let node = NodeState::new(mesh_config("b", "worker"), StorageMode::Full).unwrap();
+        node.install_main_for_test("a", 0).await;
+        let now = crate::health::now_unix_ms();
+
+        node.record_peer_heartbeat("c", &heartbeat_from("c", NodeRole::Main), now)
+            .await;
+        let c = node.peers.read().await.iter().find(|p| p.node_id == "c").cloned();
+        assert_eq!(
+            c.map(|p| p.role),
+            Some(NodeRole::Worker),
+            "c stays a Worker in our view"
+        );
+        assert_eq!(node.main_node_id().await.as_deref(), Some("a"));
+
+        // The real Main's heartbeat refreshes its contact time.
+        let before = node.verified_main().await.map(|m| m.contact_ms);
+        node.record_peer_heartbeat("a", &heartbeat_from("a", NodeRole::Main), now + 500)
+            .await;
+        let after = node.verified_main().await.map(|m| m.contact_ms);
+        assert!(after > before, "the Main's heartbeat is its contact");
+
+        // A heartbeat under another identity is dropped outright.
+        node.record_peer_heartbeat("c", &heartbeat_from("a", NodeRole::Main), now + 600)
+            .await;
+        assert_eq!(node.verified_main().await.map(|m| m.contact_ms), after);
+    }
+
+    #[tokio::test]
+    async fn heartbeats_from_undeclared_nodes_do_not_register_peers() {
+        let node = NodeState::new(mesh_config("b", "worker"), StorageMode::Full).unwrap();
+        node.record_peer_heartbeat("stranger", &heartbeat_from("stranger", NodeRole::Worker), 1)
+            .await;
+        assert!(node.peers.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn own_heartbeat_numbers_every_beat_once() {
+        let node = NodeState::new(mesh_config("a", "main"), StorageMode::Full).unwrap();
+        let first = node.own_heartbeat().await;
+        let second = node.own_heartbeat().await;
+        assert_eq!(first.node_id, "a");
+        assert_eq!(first.role, NodeRole::Main);
+        assert_eq!(second.sequence, first.sequence + 1);
+    }
+
+    #[tokio::test]
+    async fn dialled_links_track_versions_per_peer() {
+        let node = NodeState::new(mesh_config("a", "worker"), StorageMode::Full).unwrap();
+        assert!(!node.has_dialled_link());
+        node.note_dialled_link("b", LinkVersion::V1);
+        node.note_dialled_link("c", LinkVersion::V2);
+        node.note_dialled_link("stranger", LinkVersion::V1);
+        assert!(node.has_dialled_link());
+        assert_eq!(node.connected_v1_links(), 1, "only declared members count");
+        node.note_dialled_link("b", LinkVersion::V2);
+        assert_eq!(node.connected_v1_links(), 0, "b is reachable over v2 as well");
+        node.drop_dialled_link("b", LinkVersion::V2);
+        node.drop_dialled_link("b", LinkVersion::V1);
+        node.drop_dialled_link("c", LinkVersion::V2);
+        node.drop_dialled_link("stranger", LinkVersion::V1);
+        assert!(!node.has_dialled_link());
+    }
+
+    #[tokio::test]
+    async fn demoting_a_main_clears_its_own_claim() {
+        let node = NodeState::new(mesh_config("a", "main"), StorageMode::Full).unwrap();
+        node.demote_to_worker().await;
+        assert!(node.verified_main().await.is_none());
+        assert!(node.own_proof().is_none());
+    }
+
+    #[tokio::test]
+    async fn lone_node_claims_main_once() {
+        let node = NodeState::new(test_config("solo", "worker"), StorageMode::Full).unwrap();
+        node.install_sole_main().await;
+        assert_eq!(node.current_role().await, NodeRole::Main);
+        assert_eq!(node.main_node_id().await.as_deref(), Some("solo"));
+    }
+
+    #[test]
+    fn rate_limited_warnings_fire_once_per_peer_and_kind() {
+        let node = NodeState::new(mesh_config("a", "worker"), StorageMode::Full).unwrap();
+        assert!(node.warn_allowed("c", "vote_denied"));
+        assert!(!node.warn_allowed("c", "vote_denied"));
+        assert!(node.warn_allowed("c", "role_claim"));
+        assert!(node.warn_allowed("b", "vote_denied"));
     }
 }

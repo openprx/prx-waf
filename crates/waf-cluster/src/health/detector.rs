@@ -32,6 +32,11 @@ impl PhiAccrualDetector {
         }
     }
 
+    /// Timestamp of the last recorded heartbeat, if any.
+    fn last_sample(&self) -> Option<u64> {
+        self.window.back().copied()
+    }
+
     /// Record a heartbeat arrival at `timestamp_ms`.
     pub fn record_heartbeat(&mut self, timestamp_ms: u64) {
         if self.window.len() >= self.max_window {
@@ -84,6 +89,14 @@ impl PhiAccrualDetector {
         self.phi(now_ms) > self.phi_suspect
     }
 
+    /// Returns `true` when φ exceeds the dead threshold, without logging.
+    ///
+    /// The election loop asks this every few hundred milliseconds while a Main
+    /// is gone; [`Self::is_dead`]'s WARN per call would flood the log.
+    pub fn exceeds_dead_threshold(&self, now_ms: u64) -> bool {
+        self.phi(now_ms) > self.phi_dead
+    }
+
     /// Returns `true` when φ exceeds the dead threshold.
     pub fn is_dead(&self, now_ms: u64) -> bool {
         let phi = self.phi(now_ms);
@@ -108,26 +121,55 @@ pub struct HeartbeatTracker {
     peers: HashMap<String, PhiAccrualDetector>,
     phi_suspect: f64,
     phi_dead: f64,
+    /// Samples closer than this to the previous one for the same peer are
+    /// ignored (B11). A peer heard on two links (a mesh: the link it dialled and
+    /// the link we dialled) would otherwise halve the observed interval and make
+    /// phi fire on the first late heartbeat.
+    min_gap_ms: u64,
 }
 
 impl HeartbeatTracker {
-    /// Create a new tracker with the given phi thresholds.
-    pub fn new(phi_suspect: f64, phi_dead: f64) -> Self {
+    /// Create a new tracker with the given phi thresholds and minimum sample
+    /// gap (normally `heartbeat_interval_ms / 2`; 0 records every sample).
+    pub fn new(phi_suspect: f64, phi_dead: f64, min_gap_ms: u64) -> Self {
         Self {
             peers: HashMap::new(),
             phi_suspect,
             phi_dead,
+            min_gap_ms,
         }
     }
 
-    /// Record a heartbeat arrival for `node_id` at `now_ms`.
+    /// Record a heartbeat arrival for `node_id` at `now_ms`. A sample less than
+    /// the minimum gap after the previous one for that peer is ignored.
     pub fn record(&mut self, node_id: &str, now_ms: u64) {
         let phi_suspect = self.phi_suspect;
         let phi_dead = self.phi_dead;
-        self.peers
+        let detector = self
+            .peers
             .entry(node_id.to_string())
-            .or_insert_with(|| PhiAccrualDetector::new(node_id.to_string(), phi_suspect, phi_dead))
-            .record_heartbeat(now_ms);
+            .or_insert_with(|| PhiAccrualDetector::new(node_id.to_string(), phi_suspect, phi_dead));
+        if detector
+            .last_sample()
+            .is_some_and(|last| now_ms.saturating_sub(last) < self.min_gap_ms)
+        {
+            return;
+        }
+        detector.record_heartbeat(now_ms);
+    }
+
+    /// Number of samples recorded for `node_id` (0 when unknown).
+    pub fn sample_count(&self, node_id: &str) -> usize {
+        self.peers.get(node_id).map_or(0, |d| d.window.len())
+    }
+
+    /// Return `true` if `node_id`'s phi exceeds the dead threshold, without the
+    /// per-call WARN of [`Self::is_peer_dead`]. An unknown peer is not dead here;
+    /// the Main-liveness check pairs this with a silence ceiling for that case.
+    pub fn exceeds_dead_threshold(&self, node_id: &str, now_ms: u64) -> bool {
+        self.peers
+            .get(node_id)
+            .is_some_and(|d| d.exceeds_dead_threshold(now_ms))
     }
 
     /// Return the phi suspicion value for `node_id` at `now_ms`, or 0.0 if unknown.
@@ -223,7 +265,7 @@ mod tests {
     /// (< 2 samples), so `is_peer_dead` must return false at the same timestamp.
     #[test]
     fn tracker_new_peer_not_suspect() {
-        let mut tracker = HeartbeatTracker::new(3.0, 5.0);
+        let mut tracker = HeartbeatTracker::new(3.0, 5.0, 0);
         tracker.record("peer1", 1_000);
 
         // Only one sample — detector cannot compute phi yet.
@@ -237,7 +279,7 @@ mod tests {
     /// shortly (50 ms) after the last heartbeat.
     #[test]
     fn tracker_healthy_peer_not_suspect() {
-        let mut tracker = HeartbeatTracker::new(3.0, 5.0);
+        let mut tracker = HeartbeatTracker::new(3.0, 5.0, 0);
         for i in 0u64..5 {
             tracker.record("peer1", i * 100);
         }
@@ -249,7 +291,7 @@ mod tests {
     /// should yield a phi value above the suspect threshold (3.0).
     #[test]
     fn tracker_stale_peer_suspect() {
-        let mut tracker = HeartbeatTracker::new(3.0, 5.0);
+        let mut tracker = HeartbeatTracker::new(3.0, 5.0, 0);
         tracker.record("peer1", 0);
         tracker.record("peer1", 100);
         tracker.record("peer1", 200);
@@ -265,7 +307,7 @@ mod tests {
     /// must result in `is_peer_dead` returning true (phi >> `phi_dead=5.0`).
     #[test]
     fn tracker_very_stale_peer_dead() {
-        let mut tracker = HeartbeatTracker::new(3.0, 5.0);
+        let mut tracker = HeartbeatTracker::new(3.0, 5.0, 0);
         tracker.record("peer1", 0);
         tracker.record("peer1", 100);
 
@@ -278,7 +320,7 @@ mod tests {
     /// After removing a peer, `phi_for` must return 0.0 (no entry in tracker).
     #[test]
     fn tracker_remove_cleans_state() {
-        let mut tracker = HeartbeatTracker::new(3.0, 5.0);
+        let mut tracker = HeartbeatTracker::new(3.0, 5.0, 0);
         tracker.record("peer1", 0);
         tracker.record("peer1", 100);
         tracker.record("peer1", 200);
@@ -295,7 +337,7 @@ mod tests {
     /// not.  "peer1" must not be dead; "peer2" has no tracker entry so phi == 0.0.
     #[test]
     fn tracker_multiple_peers_independent() {
-        let mut tracker = HeartbeatTracker::new(3.0, 5.0);
+        let mut tracker = HeartbeatTracker::new(3.0, 5.0, 0);
 
         // Healthy peer1 at regular intervals.
         for i in 0u64..5 {
@@ -316,7 +358,7 @@ mod tests {
     /// have been recorded since the fresh start.
     #[test]
     fn tracker_record_after_remove_fresh_start() {
-        let mut tracker = HeartbeatTracker::new(3.0, 5.0);
+        let mut tracker = HeartbeatTracker::new(3.0, 5.0, 0);
 
         // Initial heartbeats.
         tracker.record("peer1", 0);
@@ -372,7 +414,7 @@ mod tests {
     /// (phi >> `phi_dead`) while `peer1` and `peer2` remain healthy.
     #[test]
     fn tracker_dead_nodes_returns_correct_list() {
-        let mut tracker = HeartbeatTracker::new(3.0, 5.0);
+        let mut tracker = HeartbeatTracker::new(3.0, 5.0, 0);
 
         // Peers 1 and 2: continuous heartbeats at 100 ms cadence up to t = 49_900.
         for i in 0u64..500 {
@@ -425,6 +467,43 @@ mod tests {
         assert!(phi < 8.0, "phi at t=1200 must be below phi_dead=8.0 (got {phi})");
         assert!(det.is_suspected(now_ms), "node must be suspected at t=1200");
         assert!(!det.is_dead(now_ms), "node must not be dead at t=1200");
+    }
+
+    /// P10 (B11): the same peer heard on two links at a 50 ms cadence. With the
+    /// minimum gap at half the interval the recorded samples follow the interval
+    /// (not twice it), and phi at steady state stays under `phi_suspect`.
+    #[test]
+    fn duplicate_samples_on_two_links_follow_the_interval() {
+        let mut tracker = HeartbeatTracker::new(8.0, 12.0, 25);
+        // Link 1 at t = 0, 50, 100, ...; link 2 a few ms behind each.
+        for i in 0u64..40 {
+            tracker.record("main", i * 50);
+            tracker.record("main", i * 50 + 3);
+        }
+        assert_eq!(tracker.sample_count("main"), 40, "one sample per interval");
+        let last = 39 * 50 + 3;
+        let phi = tracker.phi_for("main", last + 60);
+        assert!(phi < 8.0, "steady-state phi must stay under phi_suspect (got {phi})");
+
+        // Without the gap the duplicates are recorded and phi fires early: the
+        // same 60 ms late sample is judged against a ~25 ms mean interval.
+        let mut ungated = HeartbeatTracker::new(8.0, 12.0, 0);
+        for i in 0u64..40 {
+            ungated.record("main", i * 50);
+            ungated.record("main", i * 50 + 3);
+        }
+        assert_eq!(ungated.sample_count("main"), 80);
+        assert!(ungated.phi_for("main", last + 60) > phi);
+    }
+
+    #[test]
+    fn exceeds_dead_threshold_matches_is_peer_dead() {
+        let mut tracker = HeartbeatTracker::new(3.0, 5.0, 0);
+        tracker.record("peer1", 0);
+        tracker.record("peer1", 100);
+        assert!(tracker.exceeds_dead_threshold("peer1", 50_000));
+        assert!(!tracker.exceeds_dead_threshold("peer1", 150));
+        assert!(!tracker.exceeds_dead_threshold("unknown", 50_000));
     }
 
     /// A detector with exactly one recorded heartbeat must return phi == 0.0

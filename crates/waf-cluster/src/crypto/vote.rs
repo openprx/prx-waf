@@ -32,6 +32,19 @@
 //! the trailing variable-length `candidate_id` cannot be shifted between fields,
 //! which is what binds a grant to exactly one term **and** one candidate: a
 //! grant cannot be replayed into a later term, nor moved to another candidate.
+//!
+//! # Genesis proof (B11)
+//!
+//! ```text
+//! prx-waf/cluster/genesis-main/v1\n{node_id}
+//! ```
+//!
+//! Signed with the **cluster CA key**, it is the configured bootstrap Main's
+//! proof of office: that node has never won an election, so it has no quorum
+//! certificate. The domain string keeps the payload disjoint from everything
+//! else the CA key signs (X.509 TBS structures start with `0x30`) and from TLS
+//! `CertificateVerify` (64 × `0x20`). Receivers honour it only while their own
+//! term is 0; that rule lives in the election manager, not here.
 
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -47,11 +60,19 @@ use rustls_pki_types::pem::PemObject as _;
 use x509_parser::oid_registry::OID_SIG_ED25519;
 use x509_parser::prelude::{FromDer, X509Certificate};
 
-use crate::protocol::SignedGrant;
+use crate::protocol::{GenesisProof, SignedGrant};
 use crate::transport::identity::node_id_from_cert_der;
 
 /// Domain separator prefixed to every signed grant payload.
 const GRANT_DOMAIN: &str = "prx-waf/cluster/vote-grant/v1";
+
+/// Domain separator prefixed to the genesis-proof payload (B11).
+const GENESIS_DOMAIN: &str = "prx-waf/cluster/genesis-main/v1";
+
+/// Longest node id a genesis proof may name. Node ids are DNS SAN labels in
+/// practice; the bound only keeps a hostile proof from making us format and
+/// verify megabytes.
+const MAX_GENESIS_NODE_ID_LEN: usize = 255;
 
 /// Largest voter certificate accepted in a grant, in DER bytes.
 ///
@@ -75,6 +96,33 @@ fn grant_payload(term: u64, candidate_id: &str) -> Vec<u8> {
     format!("{GRANT_DOMAIN}\n{term:016x}\n{candidate_id}").into_bytes()
 }
 
+/// Bytes the cluster CA signs to name `node_id` the bootstrap Main.
+fn genesis_payload(node_id: &str) -> Vec<u8> {
+    format!("{GENESIS_DOMAIN}\n{node_id}").into_bytes()
+}
+
+/// Mint the genesis proof that names `node_id` the bootstrap Main (B11).
+///
+/// `ca_key_pem` is the cluster CA's PKCS#8 Ed25519 private key — the key every
+/// join-accepting Main already holds to validate join tokens.
+///
+/// # Errors
+///
+/// Returns an error when the PEM holds no private key or the key is not a
+/// PKCS#8 Ed25519 key (for example a CA generated with another algorithm).
+pub fn sign_genesis(ca_key_pem: &str, node_id: &str) -> Result<GenesisProof> {
+    let key_der = PrivateKeyDer::from_pem_slice(ca_key_pem.as_bytes())
+        .context("no private key found in the cluster CA key PEM")?;
+    let ca_key = Ed25519KeyPair::from_pkcs8(key_der.secret_der())
+        .or_else(|_| Ed25519KeyPair::from_pkcs8_maybe_unchecked(key_der.secret_der()))
+        .map_err(|e| anyhow::anyhow!("cluster CA key is not a PKCS#8 Ed25519 key, cannot mint a genesis proof: {e}"))?;
+    let signature = ca_key.sign(&genesis_payload(node_id));
+    Ok(GenesisProof {
+        node_id: node_id.to_string(),
+        signature_b64: base64::engine::general_purpose::STANDARD.encode(signature.as_ref()),
+    })
+}
+
 /// This node's election signing identity plus the trust anchor used to verify
 /// everybody else's grants.
 ///
@@ -93,6 +141,10 @@ pub struct ClusterIdentity {
     chain_b64: Vec<String>,
     /// Cluster CA trust anchor, wrapped in rustls' web-PKI path validator.
     verifier: Arc<dyn ClientCertVerifier>,
+    /// The cluster CA's raw Ed25519 public key, for genesis proofs (B11).
+    /// `None` when the CA certificate carries another key type: such a cluster
+    /// cannot have a genesis proof, and every one is refused.
+    ca_public_key: Option<Vec<u8>>,
 }
 
 /// Deliberately hand-written: a derived `Debug` would print the signing key.
@@ -151,13 +203,59 @@ impl ClusterIdentity {
             .map(|c| base64::engine::general_purpose::STANDARD.encode(c.as_ref()))
             .collect();
 
+        // Not an error: an externally provisioned non-Ed25519 CA still runs
+        // elections; it only cannot vouch for a bootstrap Main.
+        let ca_public_key = match ed25519_public_key(ca_cert_der.as_ref()) {
+            Ok(key) => Some(key),
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "cluster CA key is not Ed25519: genesis proofs cannot be verified, so a configured Main is \
+                     followed only once it wins an election"
+                );
+                None
+            }
+        };
+
         Ok(Self {
             node_id,
             signing_key,
             cert_b64: base64::engine::general_purpose::STANDARD.encode(leaf.as_ref()),
             chain_b64,
             verifier,
+            ca_public_key,
         })
+    }
+
+    /// Verify a genesis proof against the cluster CA key (B11).
+    ///
+    /// Returns the node id the CA vouched for. The caller still has to bind it
+    /// to the link identity and apply the "receiver term is 0" rule.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the CA key is not Ed25519, the node id is empty or
+    /// oversized, the signature is malformed, or it was not made by the cluster
+    /// CA over exactly this node id.
+    pub fn verify_genesis(&self, proof: &GenesisProof) -> Result<String> {
+        let ca_key = self
+            .ca_public_key
+            .as_deref()
+            .context("the cluster CA key is not Ed25519, so no genesis proof can be valid")?;
+        anyhow::ensure!(
+            !proof.node_id.is_empty() && proof.node_id.len() <= MAX_GENESIS_NODE_ID_LEN,
+            "genesis proof names an empty or oversized node id"
+        );
+        let signature = decode_bounded(&proof.signature_b64, ED25519_SIG_LEN, "genesis proof signature")?;
+        anyhow::ensure!(
+            signature.len() == ED25519_SIG_LEN,
+            "genesis proof signature is {} bytes, expected {ED25519_SIG_LEN}",
+            signature.len()
+        );
+        UnparsedPublicKey::new(&ED25519, ca_key)
+            .verify(&genesis_payload(&proof.node_id), &signature)
+            .map_err(|_| anyhow::anyhow!("genesis proof for '{}' is not signed by the cluster CA", proof.node_id))?;
+        Ok(proof.node_id.clone())
     }
 
     /// The `node_id` proven by this node's own certificate.
@@ -377,6 +475,57 @@ mod tests {
             .verify_grant(&huge, 1, "winner")
             .expect_err("oversized certificates must be refused before decoding");
         assert!(err.to_string().contains("limit"), "{err}");
+    }
+
+    /// P6 (B11): a genesis proof verifies only under the cluster CA and only for
+    /// the node id it was minted for.
+    #[test]
+    fn genesis_proof_binds_the_cluster_ca_and_the_node_id() {
+        provider();
+        let ca = CertificateAuthority::generate(365).expect("CA");
+        let checker = identity("checker", &ca);
+
+        let proof = sign_genesis(ca.key_pem(), "node-a").expect("sign genesis");
+        assert_eq!(checker.verify_genesis(&proof).expect("verify"), "node-a");
+
+        // Renamed after signing: the payload binds the id.
+        let mut renamed = proof.clone();
+        renamed.node_id = "node-c".to_string();
+        assert!(checker.verify_genesis(&renamed).is_err());
+
+        // Signed by another CA: refused.
+        let rogue_ca = CertificateAuthority::generate(365).expect("rogue CA");
+        let foreign = sign_genesis(rogue_ca.key_pem(), "node-a").expect("sign");
+        let err = checker
+            .verify_genesis(&foreign)
+            .expect_err("a foreign CA must not vouch");
+        assert!(err.to_string().contains("not signed by the cluster CA"), "{err}");
+
+        // A grant signature by a member's node key is not a genesis proof.
+        let member = identity("node-a", &ca);
+        let grant = member.sign_grant(0, "node-a");
+        let forged = GenesisProof {
+            node_id: "node-a".to_string(),
+            signature_b64: grant.signature_b64,
+        };
+        assert!(checker.verify_genesis(&forged).is_err());
+
+        // Malformed and empty material.
+        let junk = GenesisProof {
+            node_id: String::new(),
+            signature_b64: proof.signature_b64,
+        };
+        assert!(checker.verify_genesis(&junk).is_err());
+        let junk = GenesisProof {
+            node_id: "node-a".to_string(),
+            signature_b64: "!!!".to_string(),
+        };
+        assert!(checker.verify_genesis(&junk).is_err());
+    }
+
+    #[test]
+    fn sign_genesis_needs_an_ed25519_key() {
+        assert!(sign_genesis("not a pem", "node-a").is_err());
     }
 
     #[test]
