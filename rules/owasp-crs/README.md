@@ -139,11 +139,19 @@ python3 rules/tools/modsec2yaml.py --record-transforms <crs>/rules rules/owasp-c
 
 `crates/waf-engine/tests/crs_transform_parity.rs` fails when a converted rule's
 `transform:` list (head or chain link) differs from that record, when the
-engine refuses a converted transformation, or when the set of converted rules
-that use `multiMatch` changes. When you re-convert, regenerate the record from
-the same upstream tree in the same change; the converter also prints a warning
-for every transformation the engine does not implement and for every
-`multiMatch` rule.
+engine refuses a converted transformation, or when a converted rule's
+`multi_match:` flag (head or chain link) differs from the record's `multiMatch`.
+When you re-convert, regenerate the record from the same upstream tree in the
+same change; the converter also prints a warning for every transformation the
+engine does not implement.
+
+`multi_match: true` is upstream's `multiMatch`: the operator is tested against
+the value before the `t:` chain and again after every step that changed it,
+not only against the final form. A chain of N steps therefore costs at most
+N + 1 operator runs per value, and a step that changes nothing costs none. It
+matters most where a decoding step sits mid-chain: CRS-934100 decodes base64
+halfway through, so the final form of a plaintext payload is base64 noise, and
+CRS-930110 ends in `t:cmdLine`, which turns `;` into a space.
 
 ## Paranoia Levels
 
