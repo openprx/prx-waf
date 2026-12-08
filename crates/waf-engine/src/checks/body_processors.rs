@@ -150,7 +150,7 @@ const MAX_JSON_ARGS: usize = 512;
 /// injection rules (CRS-932370 and CRS-932380) read any of those followed by a
 /// command name as a chained command, so `&url=` would turn an ordinary
 /// `url` key into a match. The fold must add no syntax of its own.
-const FOLD_SEPARATOR: &str = " ";
+pub(super) const FOLD_SEPARATOR: &str = " ";
 
 /// Name bytes the named members of one window may carry before the rest of
 /// the window is folded.
@@ -167,12 +167,12 @@ const JSON_KEY_NAME_BYTES: usize = 256;
 
 /// An open value (or long key) is emitted as a fragment once it reaches this
 /// size, and at every window end.
-const FRAGMENT_BYTES: usize = 64 * 1024;
+pub(super) const FRAGMENT_BYTES: usize = 64 * 1024;
 
 /// Decoded bytes a fragment shares with the next one, so any substring up to
 /// this long lies wholly inside one fragment — the guarantee the gateway's
 /// window overlap gives raw bytes.
-const FRAGMENT_OVERLAP_BYTES: usize = 4 * 1024;
+pub(super) const FRAGMENT_OVERLAP_BYTES: usize = 4 * 1024;
 
 /// Longest incomplete XML construct carried into the next window. A CDATA
 /// section or comment never needs a carry (both stream); a start tag, PI, XML
@@ -3310,7 +3310,7 @@ fn push_lossy(text: &mut String, bytes: &[u8]) {
 
 /// Bytes at the end of `bytes` that start a UTF-8 sequence the buffer ends
 /// before completing (0 to 3).
-fn incomplete_utf8_tail(bytes: &[u8]) -> usize {
+pub(super) fn incomplete_utf8_tail(bytes: &[u8]) -> usize {
     for back in 1..=3usize.min(bytes.len()) {
         let Some(&b) = bytes.get(bytes.len() - back) else {
             break;

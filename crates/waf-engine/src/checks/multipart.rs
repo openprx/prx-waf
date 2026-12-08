@@ -68,6 +68,10 @@ use std::borrow::Cow;
 
 use waf_common::metrics::{self, BudgetEvent};
 
+// The resumable scanner. Test-only until the body phase reads it.
+#[cfg(test)]
+mod stream;
+
 /// Longest `boundary=` value accepted, from RFC 2046 §5.1.1 (`1*70 bchars`).
 ///
 /// A longer boundary is not merely unusual, it cannot be produced by a
