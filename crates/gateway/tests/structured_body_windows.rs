@@ -20,6 +20,7 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use bytes::Bytes;
 use gateway::context::{BodyInspectionPolicy, BodyInspector, BodyWindows, GatewayCtx};
 use gateway::http3::inspect_buffered_body;
@@ -609,6 +610,110 @@ async fn nothing_but_a_retry_restarts_body_inspection() -> TestResult {
         assert_eq!(ctx.body_inspector.total(), expected, "connect retry {retry}");
     }
     Ok(())
+}
+
+/// A proxy that keeps every one of Pingora's default hooks.
+struct PingoraDefault;
+
+#[async_trait]
+impl ProxyHttp for PingoraDefault {
+    type CTX = ();
+
+    fn new_ctx(&self) -> Self::CTX {}
+
+    async fn upstream_peer(&self, _session: &mut Session, _ctx: &mut Self::CTX) -> pingora_core::Result<Box<HttpPeer>> {
+        Err(Error::new(ErrorType::ConnectNoRoute))
+    }
+}
+
+/// A Pingora session that has read a `method` request and its `len`-byte
+/// body, with retry buffering on as Pingora turns it on before it proxies.
+async fn session_with_body(method: &str, len: usize) -> Result<(Session, DuplexStream), Box<dyn std::error::Error>> {
+    let (mut client, server) = tokio::io::duplex(1 << 20);
+    let mut session = Session::new_h1(Box::new(server));
+    let head = format!("{method} / HTTP/1.1\r\nHost: example.com\r\nContent-Length: {len}\r\n\r\n");
+    client.write_all(head.as_bytes()).await?;
+    assert!(session.read_request().await?, "the request head is read");
+    session.as_mut().enable_retry_buffering();
+    client.write_all(&vec![b'a'; len]).await?;
+    let mut read = 0;
+    while read < len {
+        read += session
+            .read_request_body()
+            .await?
+            .ok_or("the client sent more body")?
+            .len();
+    }
+    Ok((session, client))
+}
+
+/// The gateway overrides `error_while_proxy` and `fail_to_connect` only to
+/// restart body inspection, and copies Pingora's default retry policy into
+/// them. Compared decision by decision with a proxy that keeps the defaults,
+/// over the method, a complete or truncated retry buffer, the error's retry
+/// type and connection reuse, as Pingora's own tests probe its default: a
+/// Pingora upgrade that changes the default policy fails here.
+#[tokio::test]
+async fn the_retry_hooks_keep_pingoras_default_policy() -> TestResult {
+    let db = Arc::new(Database::connect_lazy_for_tests()?);
+    let engine = WafEngine::new(db, WafEngineConfig::default());
+    let proxy = WafProxy::new(Arc::new(HostRouter::new()), Arc::new(engine));
+    let mut differ = Vec::new();
+    let mut decisions = Vec::new();
+    for method in ["GET", "HEAD", "PUT", "DELETE", "OPTIONS", "TRACE", "POST", "PATCH"] {
+        // Empty, complete, exactly full, and one byte past the retry buffer.
+        for len in [0, 30_000, 64 * 1024, 64 * 1024 + 1] {
+            let (mut session, _client) = session_with_body(method, len).await?;
+            for retry in [
+                RetryType::Decided(true),
+                RetryType::Decided(false),
+                RetryType::ReusedOnly,
+            ] {
+                let case = format!("{method} body={len} {retry:?}");
+                compare_retry_hooks(&proxy, &mut session, retry, &case, &mut differ, &mut decisions);
+            }
+        }
+    }
+    assert!(
+        differ.is_empty(),
+        "the retry policy left Pingora's default: {differ:#?}"
+    );
+    // Both outcomes occur, so the comparison is not vacuous.
+    assert!(decisions.contains(&true) && decisions.contains(&false));
+    Ok(())
+}
+
+/// Hand both proxies' retry hooks the same error and record every decision
+/// that differs, and whether Pingora's default retries.
+fn compare_retry_hooks(
+    proxy: &WafProxy,
+    session: &mut Session,
+    retry: RetryType,
+    case: &str,
+    differ: &mut Vec<String>,
+    decisions: &mut Vec<bool>,
+) {
+    let error = || {
+        let mut e = Error::new(ErrorType::ConnectionClosed);
+        e.retry = retry;
+        e
+    };
+    let same = |ours: &Error, default: &Error| (ours.retry, ours.to_string()) == (default.retry, default.to_string());
+    for reused in [false, true] {
+        let ours = proxy.error_while_proxy(&peer(), session, error(), &mut GatewayCtx::default(), reused);
+        let default = PingoraDefault.error_while_proxy(&peer(), session, error(), &mut (), reused);
+        if !same(&ours, &default) {
+            differ.push(format!(
+                "error_while_proxy {case} reused={reused}: {ours:?} / {default:?}"
+            ));
+        }
+        decisions.push(default.retry == RetryType::Decided(true));
+    }
+    let ours = proxy.fail_to_connect(session, &peer(), &mut GatewayCtx::default(), error());
+    let default = PingoraDefault.fail_to_connect(session, &peer(), &mut (), error());
+    if !same(&ours, &default) {
+        differ.push(format!("fail_to_connect {case}: {ours:?} / {default:?}"));
+    }
 }
 
 /// A JSON array of 4 KiB objects laid out so that every gateway window after
