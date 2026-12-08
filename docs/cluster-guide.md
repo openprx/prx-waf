@@ -297,11 +297,30 @@ the two others as `node_id@host:port` seeds.
   while it was away; every node follows it within a few seconds and pulls a
   full rule snapshot. A partition that heals without a restart keeps the
   elected Main.
-* **Keep the cluster clocks within 5 minutes of each other (NTP).** A node
-  refuses an epoch dated more than 5 minutes ahead of its own clock and logs a
-  WARN that names the clocks. A configured Main whose clock runs ahead is
-  therefore not followed, and a node whose clock lags follows no Main, until
-  the clock is fixed.
+* **Keep the cluster clocks within 5 minutes of each other (NTP), and alert
+  on the WARN that names the clocks.** A node refuses an epoch dated more than
+  5 minutes ahead of its own clock and logs that WARN ("Refusing a cluster
+  Main claim" ... "ahead of this node's clock"). A clock that is off by more
+  has these effects:
+  * **A node whose clock lags** refuses the configured Main's new epoch and,
+    until its clock is within 5 minutes of the epoch's date, behaves like a
+    node without an epoch: it can vote for and follow a Main elected without
+    an epoch, including one a compromised member wins (residual R2' in
+    `docs/cluster-security-defaults.md`). It does not simply stop following.
+  * **A configured Main whose clock runs ahead:** nodes that already follow it
+    keep following it by identity, in its previous epoch. Nodes that start
+    after it refuse it and may elect a Main without an epoch among themselves.
+    The configured Main then stays Main of itself next to that elected Main,
+    and admin writes made on it do not reach the nodes that follow the other
+    one. This lasts for as long as its epoch is dated more than 5 minutes
+    ahead of the other nodes' clocks (they then adopt it from its next
+    heartbeat and the elected Main steps down), or until the configured Main
+    restarts with a correct clock. Fixing its clock alone does not end it:
+    fix the clock, then restart the configured Main.
+  * **Every clock ahead together** (for example one wrong NTP source) is not
+    caught, because the bound compares each node's own clock: after fixing the
+    clocks, restart the configured Main once real time has passed the time its
+    clock showed when it last started, or rotate the cluster CA.
 * With the configured Main down, restarting the elected Main of a three-member
   cluster leaves the cluster without a Main until the configured Main returns
   (the restarted node lost the cluster epoch the other member kept, and they
@@ -446,7 +465,9 @@ podman-compose -f docker-compose.cluster.yml logs node-a
   configured Main down, a member that restarted has none: start the configured
   Main (see "Topology and failover").
 - A WARN "Refusing a cluster Main claim" that names the clock means a node's
-  clock is more than 5 minutes off: fix NTP on the cluster nodes.
+  clock is more than 5 minutes off: fix NTP on the cluster nodes, then restart
+  the configured Main if its clock was the one ahead (fixing the clock alone
+  does not end the refusal; see "Topology and failover").
 - A member listed outside `main_eligible` never stands, and a result naming it
   is refused.
 - A failover needs links between the surviving members (see "Topology and

@@ -402,15 +402,35 @@ epoch*:
   node was elected while it was away: its new epoch outranks the old one. This
   holds only if its clock was never more than 5 minutes ahead (see the next
   point). A partition that heals without a restart keeps the elected Main.
-* **Cluster clocks must agree within 5 minutes (use NTP).** An epoch is dated
-  by the configured Main's clock, so one start with its clock far ahead would
-  open an epoch that outranks every later restart. Every node therefore
-  refuses an epoch dated more than 5 minutes ahead of its own clock, logged at
-  WARN ("... ahead of this node's clock ...; synchronise the cluster clocks
-  (NTP)") and counted as `election_result_rejected`. A node whose clock lags
-  by more than that refuses the configured Main and follows no Main until its
-  clock is fixed. A start whose clock ran ahead by less can delay the reclaim
-  after a restart by at most that much.
+* **Cluster clocks must agree within 5 minutes (use NTP), and alert on the
+  WARN that names the clocks.** An epoch is dated by the configured Main's
+  clock, so one start with its clock far ahead would open an epoch that
+  outranks every later restart. Every node therefore refuses an epoch dated
+  more than 5 minutes ahead of its own clock, logged at WARN ("... ahead of
+  this node's clock ...; synchronise the cluster clocks (NTP)") and counted as
+  `election_result_rejected`. A clock that is off by more has these effects:
+  * A node whose clock lags refuses the configured Main's new epoch and, until
+    its clock is within 5 minutes of the epoch's date, is a node without an
+    epoch (R2'): it can grant and follow an election without an epoch, so a
+    compromised eligible member can become its Main. It does not fail closed.
+  * A configured Main whose clock runs ahead keeps the nodes that already
+    follow it (they follow it by identity, in its previous epoch). Nodes that
+    start after it refuse it and may elect a Main without an epoch, so the
+    configured Main stays Main of itself next to an elected Main, and admin
+    writes made on it reach no node that follows the other. This lasts for as
+    long as its epoch is dated more than 5 minutes ahead of the other nodes'
+    clocks, after which they adopt it from its next heartbeat, or until it
+    restarts with a correct clock. Fixing its clock alone does not end it:
+    fix the clock, then restart the configured Main.
+  * The bound compares each node's own clock, so it does not catch a cluster
+    whose clocks were all ahead together (for example one wrong NTP source).
+    After fixing the clocks, restart the configured Main once real time has
+    passed the time its clock showed when it last started, or rotate the
+    cluster CA.
+  * A start whose clock ran ahead by less than 5 minutes is accepted. If a
+    member is elected in that epoch, a restart of the configured Main before
+    real time passes the epoch's date does not reclaim, and nothing reclaims
+    when the date passes; the first restart after that date does.
 * A node that starts without an epoch waits up to `startup hold + 5 s` (10 s
   at default timings) to hear the current Main before it follows any elected
   Main; a configured Main's genesis proof is followed at once.
@@ -474,8 +494,10 @@ any certificate and any epoch.
   its discovery window (for example, a whole-cluster restart without the
   configured Main), follows the highest-ranked proof it hears. That can be a
   member's certificate from an earlier epoch, until the configured Main starts
-  or a higher proof arrives. Start the configured Main first, and use
-  `main_eligible`.
+  or a higher proof arrives. A node whose clock lags the configured Main's by
+  more than 5 minutes is in the same state while it refuses the Main's epoch
+  (see "Cluster epochs and restarts"). Start the configured Main first, keep
+  the clocks synchronised, and use `main_eligible`.
 * **R8.** The synced-allow guard judges single rules (see above); a hostile
   Main can still push many narrow allows or a custom allow. A local floor for
   synced weakening is planned.

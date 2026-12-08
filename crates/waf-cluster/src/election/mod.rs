@@ -166,8 +166,12 @@ pub const ANNOUNCE_INTERVAL_MS: u64 = 5_000;
 /// the configured Main after every restart until real time caught up. Every
 /// node therefore refuses an epoch certificate whose `issued_at_ms` is more
 /// than this far ahead of its own clock, with a reason that names the clock.
-/// Cluster clocks must agree within this bound (NTP); a node whose clock lags
-/// by more refuses legitimate epochs and follows no Main, which fails closed.
+/// Cluster clocks must agree within this bound (NTP), and the WARN that names
+/// the clocks is worth an alert. A node whose clock lags by more refuses the
+/// configured Main's new epoch and, until its clock is within this bound of
+/// the epoch's date, behaves as a node without an epoch: it may grant and
+/// follow an election without an epoch, which a compromised eligible member
+/// can win (residual R2'). It does not fail closed.
 pub const MAX_EPOCH_CLOCK_SKEW_MS: u64 = 300_000;
 
 /// The vote this node granted, together with the term it was granted in.
