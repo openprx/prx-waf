@@ -58,6 +58,8 @@ pollster = { workspace = true }
 futures-util = { workspace = true }
 
 [dev-dependencies]
+# Test-only: the never-connecting `Database` used by the engine smoke tests.
+waf-storage = { path = "../waf-storage", features = ["test-support"] }
 rand = { workspace = true }
 # Test-only: install the process-level rustls `ring` CryptoProvider before the
 # reqwest-backed AppSec / community paths build a client (production does this in

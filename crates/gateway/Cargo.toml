@@ -39,5 +39,9 @@ x509-parser = { workspace = true }
 parking_lot = { workspace = true }
 ipnet = { workspace = true }
 
+[dev-dependencies]
+# Test-only: the never-connecting `Database` for end-to-end gateway tests.
+waf-storage = { path = "../waf-storage", features = ["test-support"] }
+
 [lints]
 workspace = true
