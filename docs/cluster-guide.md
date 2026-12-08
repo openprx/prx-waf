@@ -319,8 +319,9 @@ the two others as `node_id@host:port` seeds.
     fix the clock, then restart the configured Main.
   * **Every clock ahead together** (for example one wrong NTP source) is not
     caught, because the bound compares each node's own clock: after fixing the
-    clocks, restart the configured Main once real time has passed the time its
-    clock showed when it last started, or rotate the cluster CA.
+    clocks, restart the configured Main once real time has passed the latest
+    time its clock showed at a start while the clocks were ahead (a restart
+    before that time does not help), or rotate the cluster CA.
 * With the configured Main down, restarting the elected Main of a three-member
   cluster leaves the cluster without a Main until the configured Main returns
   (the restarted node lost the cluster epoch the other member kept, and they

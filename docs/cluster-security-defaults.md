@@ -425,8 +425,9 @@ epoch*:
   * The bound compares each node's own clock, so it does not catch a cluster
     whose clocks were all ahead together (for example one wrong NTP source).
     After fixing the clocks, restart the configured Main once real time has
-    passed the time its clock showed when it last started, or rotate the
-    cluster CA.
+    passed the latest time its clock showed at a start while the clocks were
+    ahead (a restart before that time does not help), or rotate the cluster
+    CA.
   * A start whose clock ran ahead by less than 5 minutes is accepted. If a
     member is elected in that epoch, a restart of the configured Main before
     real time passes the epoch's date does not reclaim, and nothing reclaims
