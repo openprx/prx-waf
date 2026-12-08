@@ -333,7 +333,7 @@ pub fn gate(
 /// a page the origin considers valid.
 ///
 /// Like the request fold, no line is skipped for not being UTF-8: it is decoded
-/// as Latin-1 ([`decode_header_value`]) and counted as
+/// with its invalid bytes as Latin-1 ([`decode_header_value`]) and counted as
 /// `prxwaf_budget_events_total{subsystem="response_headers",
 /// limit="non_utf8_value"}`.
 #[must_use]

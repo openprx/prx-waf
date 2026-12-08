@@ -31,20 +31,30 @@ use crate::lb::Backend;
 
 /// Decode one header value for the detectors without ever dropping it.
 ///
-/// Valid UTF-8, which includes every ASCII value, is borrowed as is. Anything
-/// else is decoded byte for byte as Latin-1 (ISO-8859-1): each byte becomes the
-/// code point with the same number. That is lossless and deterministic, keeps
-/// every ASCII byte of the value where it was, and is exactly the string a
-/// Latin-1 origin (Tomcat, for one) reconstructs from the same bytes.
+/// Valid UTF-8, which includes every ASCII value, is borrowed as is. In a value
+/// that is not, every run of valid UTF-8 is still decoded as UTF-8, and only
+/// the bytes that break the encoding are decoded as Latin-1 (ISO-8859-1): each
+/// such byte becomes the code point with the same number.
+///
+/// That is lossless and deterministic, and keeps every ASCII byte of the value
+/// where it was (no ASCII byte can sit inside a valid multi-byte sequence).
+/// Decoding the valid runs as UTF-8 keeps one stray byte from turning the rest
+/// of the value into mojibake that the detectors' Unicode folding (full-width
+/// `＜` to `<`, for one) no longer recognises.
 ///
 /// Returns [`Cow::Owned`] exactly when the value was not valid UTF-8, which is
 /// what the folds count.
 #[must_use]
 pub fn decode_header_value(bytes: &[u8]) -> Cow<'_, str> {
-    std::str::from_utf8(bytes).map_or_else(
-        |_| Cow::Owned(bytes.iter().copied().map(char::from).collect()),
-        Cow::Borrowed,
-    )
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return Cow::Borrowed(text);
+    }
+    let mut decoded = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        decoded.push_str(chunk.valid());
+        decoded.extend(chunk.invalid().iter().copied().map(char::from));
+    }
+    Cow::Owned(decoded)
 }
 
 /// Maximum number of same-named header lines folded into a single value.
@@ -76,9 +86,9 @@ pub struct FoldedHeaders {
     /// 9112 §3.2 requires such a request to be rejected: the WAF routes on one
     /// of them and the origin may pick the other.
     pub duplicate_host: bool,
-    /// Header lines whose value was not valid UTF-8. They are folded (decoded as
-    /// Latin-1) like every other line, never skipped; each one is also counted
-    /// as `BudgetEvent::NonUtf8HeaderValue`.
+    /// Header lines whose value was not valid UTF-8. They are folded like every
+    /// other line, never skipped (the bytes that break the encoding decoded as
+    /// Latin-1); each one is also counted as `BudgetEvent::NonUtf8HeaderValue`.
     pub non_utf8_values: usize,
 }
 
@@ -99,8 +109,9 @@ const fn fold_separator(name: &str) -> &'static str {
 /// Fold a parsed [`HeaderMap`] into the flat `name → value` map used by
 /// [`RequestCtx`], preserving **every** value of a repeated header name.
 ///
-/// No line is ever skipped: a value that is not valid UTF-8 is decoded as
-/// Latin-1 (see [`decode_header_value`]) and counted, both here and in
+/// No line is ever skipped: a value that is not valid UTF-8 is decoded with its
+/// invalid bytes as Latin-1 (see [`decode_header_value`]) and counted, both
+/// here and in
 /// `prxwaf_budget_events_total{subsystem="request_headers",
 /// limit="non_utf8_value"}`.
 #[must_use]
@@ -691,6 +702,12 @@ mod tests {
         let decoded = decode_header_value(b"a\xffb\x80");
         assert!(matches!(decoded, Cow::Owned(_)));
         assert_eq!(decoded, "a\u{ff}b\u{80}");
+        // Valid runs stay UTF-8; only the stray byte is decoded as Latin-1.
+        let decoded = decode_header_value(b"\xef\xbc\x9cscript\xef\xbc\x9e\xff");
+        assert!(matches!(decoded, Cow::Owned(_)));
+        assert_eq!(decoded, "\u{ff1c}script\u{ff1e}\u{ff}");
+        // A truncated multi-byte sequence is invalid byte for byte.
+        assert_eq!(decode_header_value(b"x\xe2\x82y"), "x\u{e2}\u{82}y");
         let all: Vec<u8> = (0x80..=0xffu8).collect();
         let decoded = decode_header_value(&all);
         assert_eq!(
