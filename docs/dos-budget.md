@@ -168,20 +168,20 @@ Routing: `application/json…`, `text/json` and `application/*+json` go to the
 JSON scanner by their `Content-Type`, except an envelope stream of the
 streaming RPC types `application/connect+json`, `application/grpc+json` and
 `application/grpc-web+json` (sent without a `charset` and starting with a flag
-byte `00` or `01`), which is sniffed (R11); `text/xml`, `application/xml` and
-`application/soap+xml` go to the XML scanner (upstream rule 200000), unless the
-body's first significant byte is `{` or `[`, in which case it is read as
-sniffed JSON. Any other type no processor claims (missing, `text/plain`,
-`application/octet-stream`, and urlencoded, which then gets both processors) is
-*sniffed*: it is read as JSON when its first significant byte is `{` or `[`
-(whitespace, including NUL bytes and Unicode whitespace such as U+00A0 and
-U+3000, a BOM, comments and the XSSI prefixes `)]}'`, `)]}',`, `for(;;);` and
-`while(1);` may come first), and, except under `text/html` and
-`application/xhtml+xml`, as XML when it is `<`. The JSON dialect is lenient
-(BOM, comments, single quotes, unquoted keys, trailing commas, `NaN`, lone
-surrogates, trailing values, JSON5 escapes) because origins are. The text of
-every comment is inspected as an anonymous value, so a parser that ends a
-comment elsewhere cannot hide a member in it.
+byte `00` or `01`), which is sniffed, a root string opening it too (R11);
+`text/xml`, `application/xml` and `application/soap+xml` go to the XML scanner
+(upstream rule 200000), unless the body's first significant byte is `{` or `[`,
+in which case it is read as sniffed JSON. Any other type no processor claims
+(missing, `text/plain`, `application/octet-stream`, and urlencoded, which then
+gets both processors) is *sniffed*: it is read as JSON when its first
+significant byte is `{` or `[` (whitespace, including NUL bytes and Unicode
+whitespace such as U+00A0 and U+3000, a BOM, comments and the XSSI prefixes
+`)]}'`, `)]}',`, `for(;;);` and `while(1);` may come first), and, except under
+`text/html` and `application/xhtml+xml`, as XML when it is `<`. The JSON
+dialect is lenient (BOM, comments, single quotes, unquoted keys, trailing
+commas, `NaN`, lone surrogates, trailing values, JSON5 escapes) because origins
+are. The text of every comment is inspected as an anonymous value, so a parser
+that ends a comment elsewhere cannot hide a member in it.
 
 Encodings: a UTF-16 or UTF-32 byte-order mark, or the RFC 4627 zero-byte
 pattern of the first four bytes, makes the scanner transcode the body to UTF-8
@@ -195,27 +195,32 @@ declaration's `encoding`. A byte-order mark decides on its own. The zero-byte
 pattern alone does not: the same bytes read as UTF-8 by an origin that skips
 NULs (Json.NET between tokens) can be another document. A routed JSON body is
 transcoded on that pattern only when its `charset` names UTF-16 or UTF-32 and
-the pattern is that of the form the `charset` names (its byte order, or either
-order for `utf-16` and `utf-32`), because the origin decodes the body in the
-declared order; it is refused (`charset`) otherwise. A sniffed body's `charset`
-is not read: the body is transcoded by its bytes, and when only the zero-byte
-pattern chose the encoding, its UTF-8 reading with the NULs removed is read as
-well, by a second JSON scanner under the sniffing rule. That reading is
-inspected only when it opens a JSON document (its first significant byte is `{`
-or `[`), and is dropped as soon as it shows that it does not. A binary body
-whose first non-NUL significant byte is `{` or `[` therefore gets the same
-sniffed-JSON treatment as a UTF-8 body that starts that way (R9). The same
-applies to a routed JSON body refused that way, so `uninspectable_body =
-"allow"` still inspects both readings. A routed XML body has no second reading:
-XML processors reject a NUL.
+the pattern is that of the form the `charset` names (its byte order;
+little-endian for `utf-16`, as ASP.NET Core decodes it; either order for
+`utf-32`), because the origin decodes the body in the declared order; it is
+refused (`charset`) otherwise. A sniffed body's `charset` is not read: the body
+is transcoded by its bytes, and when only the zero-byte pattern chose the
+encoding, its UTF-8 reading with the NULs removed is read as well, by a second
+JSON scanner under the sniffing rule. That reading is inspected only when it
+opens a JSON document (its first significant byte is `{` or `[`), and is
+dropped as soon as it shows that it does not. A binary body whose first non-NUL
+significant byte is `{` or `[` therefore gets the same sniffed-JSON treatment
+as a UTF-8 body that starts that way (R9). The same applies to a routed JSON
+body refused that way, so `uninspectable_body = "allow"` still inspects both
+readings. A routed XML body has no second reading: XML processors reject a NUL.
 
-**Residual R7: sniffed bodies ignore the `charset`.** A body under an
-unclaimed type (`text/plain`, `application/octet-stream`, none) is read by its
-bytes alone, so `text/plain; charset=utf-7` with a UTF-7 JSON document is read
-as the raw UTF-7 bytes. There is no UTF-7 decoder, and a sniffed body never
-fails closed. An origin that decodes UTF-7 under a type no processor claims is
-outside what sniffing follows. Under a JSON or XML type the same `charset` is
-refused (`charset`).
+**Residual R7: sniffed bodies ignore the `charset`.** A body under an unclaimed
+type (`text/plain`, `application/octet-stream`, none) is read by its bytes
+alone, so `text/plain; charset=utf-7` with a UTF-7 JSON document is read as the
+raw UTF-7 bytes. There is no UTF-7 decoder, and a sniffed body never fails
+closed. An origin that decodes UTF-7 under a type no processor claims is
+outside what sniffing follows. The same holds for a declared UTF-16 or UTF-32
+`charset`: `text/plain; charset=utf-16le` is read by its bytes, so a UTF-16LE
+document that opens with U+3000 (`00 30 …`) is read as UTF-16BE. The JSON
+readers of Spring and ASP.NET Core do not accept these types, and `JSON.parse`,
+Python's `json` and Gson skip only JSON whitespace, so no known origin reads
+the other document. Under a JSON or XML type the same `charset` is refused
+(`charset`).
 
 **Residual R8: entities composed from other entities.** Internal entities are
 never expanded (see XML entity expansion below); each declaration's literal
@@ -263,15 +268,23 @@ without a `charset`, is read as an envelope stream: it is sniffed, because
 routed as JSON every such request would be refused (`charset`, the zero bytes
 of the envelope). Any other body under these types is routed as JSON, as
 origins that read `application/*+json` read it; an envelope stream sent with a
-`charset` is therefore refused. For most message lengths an envelope stream
-opens no JSON document. Its messages then reach CRS only through the rules that
-read the body as text (`REQUEST_BODY`) and, for a body of at most 64 KiB, the
-native detectors, so SQL injection inside a message is not seen by the CRS
-rules that read `ARGS`, as in v0.3.0 for every `+json` type. When the first
-message's length bytes, NULs removed, are whitespace, `{` or `[` (for example
-lengths 9, 10, 13, 30, 32, 91 and 123), the body's UTF-8 reading opens and the
-messages are read as JSON members (R9). Such a benign stream can then score at
-paranoia level 2. A reader that understands the envelope is a follow-up.
+`charset` is therefore refused. A body without a `charset` whose first byte is
+`0x00` is read as an envelope stream even when it is not one. It is read by its
+bytes, as Jackson and Python choose the encoding of a body without a `charset`,
+and as UTF-8 with its NUL bytes removed, as Json.NET reads it, where a JSON
+string also opens the reading. An origin that decodes such a body as UTF-16LE
+without being told reads another document (for example a UTF-16LE document that
+opens with U+3000, `00 30 7B 00`); Spring, ASP.NET Core, Express and Python's
+`json` do not. For most message lengths an envelope stream opens no JSON
+document. Its messages then reach CRS only through the rules that read the body
+as text (`REQUEST_BODY`) and, for a body of at most 64 KiB, the native
+detectors, so SQL injection inside a message is not seen by the CRS rules that
+read `ARGS`, as in v0.3.0 for every `+json` type. When the first message's
+length bytes, NULs removed, are whitespace, `{`, `[`, `"` or `'` (for example
+lengths 9, 10, 13, 30, 32, 34, 39, 91 and 123), the body's UTF-8 reading opens
+and the messages are read as JSON members (R9). Such a benign stream can then
+score at paranoia level 2. A reader that understands the envelope is a
+follow-up.
 
 **Note: JSON behind a leading comment under an XML type.** A body under an XML
 type is read as JSON only when its first significant byte is `{` or `[`. One
