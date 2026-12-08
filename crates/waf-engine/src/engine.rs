@@ -1,4 +1,5 @@
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Instant;
 
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -7,7 +8,7 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use waf_common::metrics;
-use waf_common::{AuditLogConfig, DetectionResult, OwaspConfig, RequestCtx, WafAction, WafDecision};
+use waf_common::{AuditLogConfig, DetectionResult, OwaspConfig, Phase, RequestCtx, WafAction, WafDecision};
 use waf_storage::{
     Database,
     models::{AttackLog, CreateSecurityEvent, CreateSemanticObservation},
@@ -16,6 +17,10 @@ use waf_storage::{
 use crate::audit_log::{AuditLogSink, spawn_worker_if_runtime as spawn_audit_worker_if_runtime};
 use crate::block_page::render_block_page;
 use crate::checker::{RuleStore, check_ip_blacklist, check_ip_whitelist, check_url_blacklist, check_url_whitelist};
+use crate::checks::body_processors::{
+    BodyRoute, StructuredSignals, StructuredWindow, Uninspectable, UninspectableReason,
+};
+use crate::checks::content_security::config::UninspectableBodyPolicy;
 use crate::checks::{
     AntiHotlinkCheck, BotAction, BotCheck, CcCheck, Check, ContentInspectionState, ContentSecuritySubsystem,
     ContentVerdict, GeoCheck, InspectionScope, OWASPCheck, OverrideLoadReport, RuleOverrideSpec, RuleState,
@@ -34,6 +39,36 @@ use crate::rules::registry::RuleRegistry;
 use crate::semantic_sink::{
     EVENT_CHANNEL_CAPACITY, OBSERVATION_CHANNEL_CAPACITY, SemanticObservationSink, spawn_worker_if_runtime,
 };
+
+/// Rule id of the structured-body fail-closed decision. It echoes
+/// `ModSecurity` rule 200002 (`REQBODY_ERROR`), whose role it takes.
+const UNINSPECTABLE_BODY_RULE_ID: &str = "BODY-200002";
+
+/// Sentinel for "the opt-out WARN has not been emitted yet".
+const OPT_OUT_NEVER_WARNED: u64 = u64::MAX;
+
+/// How often the opt-out WARN is repeated, as for the Lane 1 budget WARN.
+const OPT_OUT_WARN_INTERVAL_SECS: u64 = 30;
+
+/// Uninspectable structured bodies forwarded because of
+/// `uninspectable_body = "allow"`, since process start. Requests, not windows:
+/// each request reports at most once.
+static OPT_OUT_ALLOWS: AtomicU64 = AtomicU64::new(0);
+
+/// Seconds since [`OPT_OUT_EPOCH`] at the last opt-out WARN.
+static OPT_OUT_LAST_WARN: AtomicU64 = AtomicU64::new(OPT_OUT_NEVER_WARNED);
+
+/// Monotonic anchor for the opt-out WARN throttle.
+static OPT_OUT_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+/// Where one inspected body buffer sits in the request body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BodyWindow {
+    /// Absolute offset in the request body of `ctx.body_preview[0]`.
+    /// Windows arrive in order; a window may repeat bytes already presented
+    /// (the overlap) but must not skip any.
+    pub offset: u64,
+}
 
 /// The only `bot_patterns.pattern_type` the bot checker inspects. The 0007
 /// schema also reserves `ip` and `behavior`; IP-based blocking is the IP rule
@@ -650,7 +685,15 @@ impl WafEngine {
         ctx: &RequestCtx,
         scope: InspectionScope,
         state: &mut ContentInspectionState,
+        body_window: Option<BodyWindow>,
     ) -> Option<WafDecision> {
+        // ── Structured-body scanner (feeds Phase 13 and 13b) ──────────────────
+        // Fed first, before any phase below can return, so that every window
+        // of the body reaches it: a window skipped because Lane 1 vetoed or a
+        // custom rule short-circuited would look like a gap to the next one.
+        // The scanner exists to feed CRS, so a host without CRS skips it.
+        let structured = feed_structured_body(ctx, state, body_window);
+
         // ── Phase 5-9: SQLi / XSS / RCE / traversal (Lane 1 legacy_veto) ──────
         // Single zero-side-effect subsystem call. `LegacyVeto` maps onto the
         // unchanged `record_block` path (host `log_only_mode` still decides
@@ -732,18 +775,27 @@ impl WafEngine {
 
         // ── Phase 13: OWASP CRS ────────────────────────────────────────────────
         // Timed separately from Lane 1 and Lane 2 because the three chains share
-        // no work and their cost ordering inverts with body size — CRS is the
-        // cheapest layer on a 64 KiB upload (its body processors stop at 64 KiB)
-        // and the most expensive on a 1 MiB body (its raw-body scan does not).
-        // An operator deciding which layer to turn off needs the individual
-        // number, and `tests/perf/RESULTS.md` can only be re-measured offline.
+        // no work and their cost ordering inverts with body size. An operator
+        // deciding which layer to turn off needs the individual number, and
+        // `tests/perf/RESULTS.md` can only be re-measured offline. In the body
+        // phase, `ARGS_POST` and `XML:` come from the structured-body scanner.
         let crs_started = metrics::enabled().then(Instant::now);
-        let crs_result = self.owasp.check(ctx);
+        let crs_result = self.owasp.check_with_body(ctx, structured);
         if let Some(started) = crs_started {
             metrics::record_lane_duration(metrics::Lane::Crs, started.elapsed());
         }
         if let Some(result) = crs_result {
             return Some(self.record_block(ctx, result, true));
+        }
+
+        // ── Phase 13b: structured-body integrity (fail-closed) ─────────────────
+        // A JSON or XML body routed by its Content-Type that the scanner could
+        // not fully inspect. Runs after CRS, so a body that also carries an
+        // attack keeps its CRS attribution.
+        if scope == InspectionScope::Body
+            && let Some(decision) = self.structured_body_integrity(ctx, state)
+        {
+            return Some(decision);
         }
 
         // ── Phase 14: Sensitive data ───────────────────────────────────────────
@@ -1234,7 +1286,7 @@ impl WafEngine {
         }
 
         // ── Phase 5-14: content-type detectors + custom + owasp + sensitive ───
-        if let Some(decision) = self.inspect_content(ctx, InspectionScope::Header, state).await {
+        if let Some(decision) = self.inspect_content(ctx, InspectionScope::Header, state, None).await {
             return decision;
         }
 
@@ -1258,13 +1310,35 @@ impl WafEngine {
         self.inspect_body_with_state(ctx, &mut state).await
     }
 
-    /// Body-phase inspection sharing a caller-owned Lane 2 budget `state` with
-    /// the header phase (plan §12.3). The public [`Self::inspect_body`] wraps
-    /// this with a per-call state.
+    /// Body-phase inspection of a **whole** body, sharing a caller-owned Lane 2
+    /// budget `state` with the header phase (plan §12.3). The public
+    /// [`Self::inspect_body`] wraps this with a per-call state.
+    ///
+    /// `ctx.body_preview` is taken to be the entire body. A caller that
+    /// inspects a body window by window must use [`Self::inspect_body_window`]
+    /// instead: calling this once per window restarts the structured-body
+    /// scanner on every window.
     pub async fn inspect_body_with_state(
         &self,
         ctx: &mut RequestCtx,
         state: &mut ContentInspectionState,
+    ) -> WafDecision {
+        self.inspect_body_window(ctx, state, BodyWindow { offset: 0 }).await
+    }
+
+    /// Body-phase inspection of one window of the request body.
+    ///
+    /// `ctx.body_preview` holds the window and `window.offset` its absolute
+    /// position in the body. Windows of one request must be presented in
+    /// order with the same `state`; consecutive windows may overlap but must
+    /// not leave a gap. The structured-body scanner in `state` carries its
+    /// JSON / XML lexer from each window to the next, so the whole body is
+    /// inspected whatever its size.
+    pub async fn inspect_body_window(
+        &self,
+        ctx: &mut RequestCtx,
+        state: &mut ContentInspectionState,
+        window: BodyWindow,
     ) -> WafDecision {
         // Skip WAF if guard is disabled for this host
         if !ctx.host_config.guard_status {
@@ -1279,11 +1353,34 @@ impl WafEngine {
             ctx.geo = Some(geoip.lookup(ctx.client_ip));
         }
 
-        if let Some(decision) = self.inspect_content(ctx, InspectionScope::Body, state).await {
+        if let Some(decision) = self
+            .inspect_content(ctx, InspectionScope::Body, state, Some(window))
+            .await
+        {
             return decision;
         }
 
         WafDecision::allow()
+    }
+
+    /// Phase 13b: decide a routed structured body the scanner could not fully
+    /// inspect, once per request, by `content_security.uninspectable_body`.
+    fn structured_body_integrity(&self, ctx: &RequestCtx, state: &mut ContentInspectionState) -> Option<WafDecision> {
+        let scanner = state.structured_mut();
+        let lost = scanner.take_unreported()?;
+        let route = scanner.route();
+        let policy = self.content_security.load().config().uninspectable_body;
+        log_uninspectable(ctx, route, lost, policy);
+        match policy {
+            UninspectableBodyPolicy::Block => {
+                let result = uninspectable_detection(route, lost);
+                Some(self.record_block(ctx, result, false))
+            }
+            UninspectableBodyPolicy::Allow => {
+                record_opt_out_allow(ctx, route, lost);
+                None
+            }
+        }
     }
 
     // ── Logging helpers ───────────────────────────────────────────────────────
@@ -1395,4 +1492,113 @@ impl WafEngine {
 
         reporter.try_push_detection(ctx.client_ip, result, Some(&req_info));
     }
+}
+
+/// Feed one body window to the request's structured-body scanner and return
+/// its members for CRS. `None` outside the body phase and for a host whose CRS
+/// is off.
+fn feed_structured_body(
+    ctx: &RequestCtx,
+    state: &mut ContentInspectionState,
+    body_window: Option<BodyWindow>,
+) -> Option<StructuredWindow> {
+    let window = body_window?;
+    if !ctx.host_config.defense_config.owasp_set {
+        return None;
+    }
+    let content_type = ctx.headers.get("content-type").map(String::as_str);
+    let scanner = state.structured_mut();
+    let members = scanner.feed(content_type, &ctx.body_preview, window.offset);
+    record_structured_signals(ctx, scanner.take_signals());
+    Some(members)
+}
+
+/// The security-event record of a structured-body fail-closed block.
+fn uninspectable_detection(route: BodyRoute, lost: Uninspectable) -> DetectionResult {
+    let kind = if route == BodyRoute::Xml { "XML" } else { "JSON" };
+    DetectionResult {
+        rule_id: Some(UNINSPECTABLE_BODY_RULE_ID.to_string()),
+        rule_name: "Uninspectable structured request body".to_string(),
+        phase: Phase::Owasp,
+        detail: format!(
+            "{kind} request body could not be inspected ({}) at byte {}; \
+             blocked by content_security.uninspectable_body = \"block\"",
+            lost.reason.label(),
+            lost.offset
+        ),
+    }
+}
+
+/// The media type as the structured-body log lines report it.
+fn media_type(ctx: &RequestCtx) -> &str {
+    ctx.headers.get("content-type").map_or("", |raw| {
+        raw.split_once(';').map_or(raw.as_str(), |(media, _)| media).trim()
+    })
+}
+
+/// One structured-body decision, at debug level. Body content is never
+/// logged.
+fn log_uninspectable(ctx: &RequestCtx, route: BodyRoute, lost: Uninspectable, policy: UninspectableBodyPolicy) {
+    debug!(
+        req_id = %ctx.req_id,
+        host = %ctx.host,
+        path = %ctx.path,
+        client_ip = %ctx.client_ip,
+        media_type = media_type(ctx),
+        route = route.label(),
+        reason = lost.reason.label(),
+        offset = lost.offset,
+        policy = match policy {
+            UninspectableBodyPolicy::Block => "block",
+            UninspectableBodyPolicy::Allow => "allow",
+        },
+        "structured request body could not be fully inspected"
+    );
+}
+
+/// What the scanner noticed in this window.
+fn record_structured_signals(ctx: &RequestCtx, signals: StructuredSignals) {
+    if signals == StructuredSignals::default() {
+        return;
+    }
+    debug!(
+        req_id = %ctx.req_id,
+        uninspectable = signals.uninspectable.map(UninspectableReason::label),
+        json_tolerated = signals.tolerated,
+        sniffed_fallback = signals.sniffed_fallback,
+        "structured request body scanner signals"
+    );
+}
+
+/// Count a body forwarded under `uninspectable_body = "allow"` and, at most
+/// once every [`OPT_OUT_WARN_INTERVAL_SECS`], say so out loud.
+#[cold]
+fn record_opt_out_allow(ctx: &RequestCtx, route: BodyRoute, lost: Uninspectable) {
+    let total = OPT_OUT_ALLOWS.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+    let now = OPT_OUT_EPOCH.elapsed().as_secs();
+    let previous_warn = OPT_OUT_LAST_WARN.load(Ordering::Relaxed);
+    if previous_warn != OPT_OUT_NEVER_WARNED && now.saturating_sub(previous_warn) < OPT_OUT_WARN_INTERVAL_SECS {
+        return;
+    }
+    // Lost race: another thread is emitting this interval's line.
+    if OPT_OUT_LAST_WARN
+        .compare_exchange(previous_warn, now, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    warn!(
+        forwarded_bodies = total,
+        req_id = %ctx.req_id,
+        host = %ctx.host,
+        path = %ctx.path,
+        client_ip = %ctx.client_ip,
+        media_type = media_type(ctx),
+        route = route.label(),
+        reason = lost.reason.label(),
+        offset = lost.offset,
+        "structured request bodies that could not be fully inspected were FORWARDED because \
+         content_security.uninspectable_body = \"allow\". CRS still read their quoted literals; \
+         the latest example is attached."
+    );
 }

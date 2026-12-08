@@ -20,7 +20,7 @@
 //! rule set.
 
 use std::borrow::Cow;
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
 use std::fmt::{self, Write as _};
@@ -1361,6 +1361,17 @@ struct RequestView<'a> {
     /// context.  Chain links transform short-lived temporaries and take the
     /// uncached path.
     memo: RefCell<TransformMemo>,
+    /// The structured-body scanner's output for this body window, when the
+    /// engine's body phase supplied one. `None` everywhere else (header
+    /// phase, response phase, direct callers), which parse the preview once.
+    structured: Option<WindowMembers>,
+}
+
+/// One body window's structured members, moved into [`RequestView::args_post`]
+/// and [`RequestView::xml`] on first use instead of being copied.
+struct WindowMembers {
+    args: Cell<Vec<(String, String)>>,
+    xml: Cell<Option<body_processors::XmlBody>>,
 }
 
 impl<'a> RequestView<'a> {
@@ -1411,13 +1422,29 @@ impl<'a> RequestView<'a> {
             args_post: OnceCell::new(),
             multipart,
             memo: RefCell::new(TransformMemo::new()),
+            structured: None,
         }
+    }
+
+    /// The body-phase view of one window: `ARGS_POST` and `XML:` come from the
+    /// streaming scanner, which carries state across windows, rather than from
+    /// a parse of this window alone.
+    fn with_window(ctx: &'a RequestCtx, window: Option<body_processors::StructuredWindow>) -> Self {
+        let mut view = Self::new(ctx);
+        view.structured = window.map(|window| WindowMembers {
+            args: Cell::new(window.args),
+            xml: Cell::new(window.xml),
+        });
+        view
     }
 
     /// The XML body processor's output, parsed at most once per request and
     /// only for a `Content-Type` upstream would have routed to it.
     fn xml(&self) -> &body_processors::XmlBody {
         self.xml.get_or_init(|| {
+            if let Some(window) = &self.structured {
+                return window.xml.take().unwrap_or_default();
+            }
             let content_type = self.ctx.headers.get("content-type").map(String::as_str);
             if body_processors::is_xml_content_type(content_type) {
                 body_processors::parse_xml(&self.ctx.body_preview)
@@ -1466,10 +1493,12 @@ impl<'a> RequestView<'a> {
     /// have selected produces them.
     ///
     /// Three processors populate this collection upstream and all three do so
-    /// here — see [`body_processors`] for the selection table. The dispatch
-    /// order is the order `ModSecurity` resolves it in: a `multipart/form-data`
-    /// content type is never also a urlencoded one, and rule 200001's JSON
-    /// processor only ever sees what neither of the built-in two claimed.
+    /// here — see [`body_processors`] for the selection table. A
+    /// `multipart/form-data` body is never also anything else. The JSON
+    /// processor reads what its `Content-Type` routes to it and, wider than
+    /// upstream, any unclaimed or urlencoded body whose first byte opens a JSON
+    /// document, because origins that decode JSON whatever the header says
+    /// exist; an urlencoded body of that shape gets both processors.
     ///
     /// A body no processor claims contributes nothing here, which is exactly
     /// when upstream's CRS-901340 forces `REQUEST_BODY` instead — the surface
@@ -1485,18 +1514,29 @@ impl<'a> RequestView<'a> {
                     })
                     .collect();
             }
-            if self.body_is_form {
-                return decode_args(&String::from_utf8_lossy(&self.ctx.body_preview));
-            }
-            let content_type = self.ctx.headers.get("content-type").map(String::as_str);
-            if body_processors::is_json_content_type(content_type) {
-                return body_processors::json_args(&self.ctx.body_preview)
-                    .into_iter()
-                    .map(|(name, value)| Arg { name, value })
-                    .collect();
-            }
-            Vec::new()
+            let mut args = if self.body_is_form {
+                decode_args(&String::from_utf8_lossy(&self.ctx.body_preview))
+            } else {
+                Vec::new()
+            };
+            // A JSON body, routed by its type or sniffed by its first byte. An
+            // urlencoded body that is really JSON gets both processors.
+            args.extend(self.json_members().into_iter().map(|(name, value)| Arg { name, value }));
+            args
         })
+    }
+
+    /// The JSON scanner's members: this window's in the body phase, otherwise
+    /// a one-shot parse of the preview when the body routes to JSON.
+    fn json_members(&self) -> Vec<(String, String)> {
+        if let Some(window) = &self.structured {
+            return window.args.take();
+        }
+        let content_type = self.ctx.headers.get("content-type").map(String::as_str);
+        match body_processors::route(content_type, &self.ctx.body_preview) {
+            body_processors::BodyRoute::Json { .. } => body_processors::json_args(&self.ctx.body_preview),
+            body_processors::BodyRoute::None | body_processors::BodyRoute::Xml => Vec::new(),
+        }
     }
 
     /// Whether the whole-`body` surface contributes a value for the field
@@ -4491,6 +4531,16 @@ impl OWASPCheck {
     /// score. Carrying a running total between the two would double-count every
     /// header-surface rule.
     pub fn check(&self, ctx: &RequestCtx) -> Option<DetectionResult> {
+        self.check_with_body(ctx, None)
+    }
+
+    /// [`Self::check`] for one body window, with the structured-body scanner's
+    /// members for that window (`None` parses the preview on its own).
+    pub(crate) fn check_with_body(
+        &self,
+        ctx: &RequestCtx,
+        body: Option<body_processors::StructuredWindow>,
+    ) -> Option<DetectionResult> {
         if !ctx.host_config.defense_config.owasp_set {
             return None;
         }
@@ -4500,7 +4550,7 @@ impl OWASPCheck {
 
         // Normalise each request surface once, not once per rule: every rule
         // that reads the query reads the same decoded query.
-        let view = RequestView::new(ctx);
+        let view = RequestView::with_window(ctx, body);
 
         // One wait-free load. `None` — no operator override anywhere, the
         // shipped state — leaves the loops below byte-for-byte what they were.

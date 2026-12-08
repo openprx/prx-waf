@@ -1,5 +1,5 @@
 //! The `ModSecurity` request body processors the CRS rule set is written
-//! against, plus the two structural guards they share with Lane 2.
+//! against, plus the two structural guards Lane 2 shares with them.
 //!
 //! # Why a body *processor* and not "the body"
 //!
@@ -23,54 +23,128 @@
 //! upstream, it is scanning a surface upstream never offered them — see
 //! [`super::owasp`] for what that mis-mapping cost.
 //!
+//! # Routing is wider than upstream's, on purpose
+//!
+//! Upstream's JSON processor only ever sees `application/json`. Origins are not
+//! that strict: Spring reads `application/*+json`, Go handlers decode `r.Body`
+//! whatever the header says, and Flask's `get_json(force=True)` ignores it. A
+//! body CRS cannot see as JSON while the origin reads it as JSON is a bypass,
+//! so [`route`] sends three groups to the JSON scanner:
+//!
+//! * **routed**: `application/json…`, `text/json` and `application/*+json`;
+//! * **sniffed**: every other type no processor claims — `text/plain`, a
+//!   missing type, `application/octet-stream`, and an urlencoded body (which
+//!   then gets both processors) — when its first byte after an optional BOM
+//!   and whitespace is `{` or `[`;
+//! * XML keeps upstream rule 200000 verbatim.
+//!
+//! # Streaming, not a size cap
+//!
+//! The gateway hands the engine one inspection window at a time (64 KiB plus a
+//! 4 KiB overlap) and forwards each clean window before reading the next. A
+//! processor that only sees one window, or that gives up above a size, leaves
+//! every byte past that point uninspected, and body size is chosen by the
+//! attacker. [`StructuredBodyScanner`] therefore keeps its lexer state in the
+//! per-request [`super::ContentInspectionState`] and carries it from window to
+//! window, so a JSON or XML body is inspected to the gateway's own ceiling
+//! with constant memory per request. Each window yields the members whose
+//! bytes arrived in it; an open value is flushed at every window end, so
+//! nothing waits for the end of the body to be inspected.
+//!
+//! The JSON dialect is a lenient superset of what mainstream origins accept
+//! (BOM, `NaN`, lone surrogates, comments, trailing commas, single quotes,
+//! unquoted keys, trailing values). Where even that dialect cannot place a
+//! byte, the scanner records why and falls back to extracting every quoted
+//! literal for the rest of the body, so CRS keeps seeing the values. Whether a
+//! body routed by its `Content-Type` that hit such a condition is then
+//! refused is the engine's decision (`content_security.uninspectable_body`);
+//! this module only reports it. Sniffed bodies are never reported.
+//!
 //! # Bounds
 //!
-//! Every entry point here is total: it takes a `&[u8]` window the gateway has
-//! already capped, applies its own byte / node / event ceiling on top, and
-//! returns whatever it managed to read. A malformed document is not an error, it
-//! is simply a shorter answer — the raw-body surface still sees the bytes for
-//! the rules that ask for it.
+//! Every entry point here is total: malformed input is a shorter or
+//! anonymous answer, never an error or a panic, and every buffer the scanner
+//! keeps between windows is bounded by a constant below.
 
-use quick_xml::events::{BytesStart, Event};
+use std::borrow::Cow;
+use std::collections::VecDeque;
+use std::mem;
+
+use quick_xml::errors::{Error as XmlError, IllFormedError, SyntaxError};
+use quick_xml::events::attributes::Attribute;
+use quick_xml::events::{BytesRef, BytesStart, Event};
 use quick_xml::reader::Reader;
 use waf_common::metrics::{self, BudgetEvent};
 
-/// Pre-parse structural nesting guard. A body whose bracket / paren nesting
-/// exceeds this is declined **before** any recursive parser runs, so a
+/// Pre-parse structural nesting guard for Lane 2's recursive parsers
+/// (`content_security::struct_extract`). A body whose bracket / paren nesting
+/// exceeds this is declined there **before** any recursive parser runs, so a
 /// pathologically nested payload can never drive parser recursion into a
-/// worker-stack overflow. Set at/under each parser's own limit (`serde_json`
-/// 128, `async-graphql-parser` selection-set 64) so admitted input is always
-/// within the parser's safe range.
+/// worker-stack overflow. The CRS scanner below has no recursion and tracks
+/// [`JSON_MAX_DEPTH`] levels instead.
 pub const MAX_PARSE_INPUT_DEPTH: usize = 64;
 
-/// Hard ceiling on the body length handed to a processor here. The gateway
-/// already caps `body_preview`; this keeps the module self-bounded regardless of
-/// the caller.
-const MAX_BODY_BYTES: usize = 64 * 1024;
+/// Nested JSON containers tracked exactly. `ModSecurity`'s recommended
+/// configuration uses the same JSON depth limit; legitimate documents stay
+/// far below it. Deeper than this, a routed body is reported as
+/// [`UninspectableReason::JsonDepth`] and a sniffed one falls back to literal
+/// extraction; both keep scanning, so a sibling after a deep decoy is still
+/// seen.
+const JSON_MAX_DEPTH: usize = 512;
 
-/// Descent cap for the JSON walk, mirroring Lane 2's `MAX_STRUCT_DEPTH`.
-const MAX_JSON_DEPTH: usize = 32;
-
-/// Most `ARGS_POST` members one JSON body may contribute.
-///
-/// A JSON document with more leaves than this is not rejected — the members
-/// found up to the cap are kept and the rest are not walked, which is the same
-/// "honest partial answer" the multipart parser gives on an over-long envelope.
+/// Named `ARGS_POST` members one window may contribute. The rest of that
+/// window's leaves are folded into one anonymous member, as `MAX_FORM_ARGS`
+/// does for urlencoded bodies: their values still reach `ARGS`, their names
+/// no longer reach `ARGS_NAMES`.
 const MAX_JSON_ARGS: usize = 512;
 
-/// Node visits allowed while walking one JSON document, independent of
-/// [`MAX_JSON_ARGS`] so that a wide tree of objects carrying no leaves at all
-/// still terminates promptly.
-const MAX_JSON_NODES: usize = MAX_JSON_ARGS * 32;
+/// What joins the entries of a fold member (JSON leaves and XML attribute
+/// values). A space, never `&`, `;`, `|` or a line break: the CRS command
+/// injection rules (CRS-932370 and CRS-932380) read any of those followed by a
+/// command name as a chained command, so `&url=` would turn an ordinary
+/// `url` key into a match. The fold must add no syntax of its own.
+const FOLD_SEPARATOR: &str = " ";
 
-/// `quick-xml` events read from one body.
-const MAX_XML_EVENTS: usize = 20_000;
+/// Name bytes the named members of one window may carry before the rest of
+/// the window is folded.
+const JSON_NAME_BYTES_PER_WINDOW: usize = 64 * 1024;
 
-/// Bytes of concatenated character data `XML:/*` may yield.
-const MAX_XML_TEXT_BYTES: usize = MAX_BODY_BYTES;
+/// Longest member name. A longer path is shortened from the left at a segment
+/// boundary, so the leaf's own key always stays whole.
+const JSON_NAME_MAX_BYTES: usize = 1024;
 
-/// Attribute values `XML://@*` may yield.
+/// Bytes of one key that become part of a member name. A longer key is also
+/// emitted in full as a value, so a payload in a long key still reaches the
+/// `ARGS` rules.
+const JSON_KEY_NAME_BYTES: usize = 256;
+
+/// An open value (or long key) is emitted as a fragment once it reaches this
+/// size, and at every window end.
+const FRAGMENT_BYTES: usize = 64 * 1024;
+
+/// Decoded bytes a fragment shares with the next one, so any substring up to
+/// this long lies wholly inside one fragment — the guarantee the gateway's
+/// window overlap gives raw bytes.
+const FRAGMENT_OVERLAP_BYTES: usize = 4 * 1024;
+
+/// Longest incomplete XML construct carried into the next window. A CDATA
+/// section or comment never needs a carry (both stream); a start tag, PI, XML
+/// declaration or DOCTYPE longer than this is reported as
+/// [`UninspectableReason::XmlMarkupBytes`].
+const XML_CARRY_MAX_BYTES: usize = 64 * 1024;
+
+/// `XML://@*` members per window; the rest are folded into one member.
 const MAX_XML_ATTRS: usize = 512;
+
+/// Bytes of the previous window's `XML:/*` text replayed ahead of this
+/// window's, so a payload straddling a window boundary is seen contiguously.
+const XML_TEXT_OVERLAP_BYTES: usize = 4 * 1024;
+
+/// UTF-8 byte-order mark.
+const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+
+/// What a lone surrogate, an unfinished escape or an invalid byte decodes to.
+const REPLACEMENT: &str = "\u{FFFD}";
 
 /// `true` when `ModSecurity` would have selected the **XML** body processor.
 ///
@@ -90,16 +164,101 @@ pub fn is_xml_content_type(content_type: Option<&str>) -> bool {
         .any(|needle| lower.contains(needle))
 }
 
-/// `true` when `ModSecurity` would have selected the **JSON** body processor.
-///
-/// Upstream's `modsecurity.conf` rule 200001 is `^application/json` on the
-/// lowercased header, so the test is a prefix and not a substring: a
-/// `Content-Type` that merely mentions JSON somewhere (`text/plain;
-/// x=application/json`) does not activate the processor upstream and must not
-/// activate it here. The wider content-type list lives in upstream's *optional*
-/// rule 200006, which the reference configuration does not enable.
-pub fn is_json_content_type(content_type: Option<&str>) -> bool {
-    content_type.is_some_and(|raw| raw.trim_start().to_ascii_lowercase().starts_with("application/json"))
+/// Which structured processor a body goes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BodyRoute {
+    /// No structured processor: multipart and urlencoded keep their own, and
+    /// anything else is left to `REQUEST_BODY`.
+    #[default]
+    None,
+    /// The JSON scanner. `sniffed` is `false` when the `Content-Type` routed
+    /// it and `true` when the body's first byte did; only routed bodies are
+    /// ever reported as uninspectable.
+    Json { sniffed: bool },
+    /// The XML scanner (upstream rule 200000).
+    Xml,
+}
+
+impl BodyRoute {
+    /// The `route` field of the structured-body log lines.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Json { .. } => "json",
+            Self::Xml => "xml",
+        }
+    }
+}
+
+/// Why a routed structured body could not be fully inspected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UninspectableReason {
+    /// A byte the lenient JSON dialect cannot place inside the first
+    /// top-level value.
+    JsonSyntax,
+    /// More than [`JSON_MAX_DEPTH`] nested containers.
+    JsonDepth,
+    /// A UTF-16/32 signature before the first value.
+    JsonEncoding,
+    /// A quick-xml error other than an incomplete construct at a window end.
+    XmlSyntax,
+    /// One start tag, PI, XML declaration or DOCTYPE over
+    /// [`XML_CARRY_MAX_BYTES`].
+    XmlMarkupBytes,
+    /// A UTF-16/32 or EBCDIC document.
+    XmlEncoding,
+    /// The caller skipped bytes between two windows.
+    WindowDesync,
+}
+
+impl UninspectableReason {
+    /// The `limit` label and log `reason` field for this condition.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::JsonSyntax => "json_syntax",
+            Self::JsonDepth => "json_depth",
+            Self::JsonEncoding => "json_encoding",
+            Self::XmlSyntax => "xml_syntax",
+            Self::XmlMarkupBytes => "xml_markup_bytes",
+            Self::XmlEncoding => "xml_encoding",
+            Self::WindowDesync => "window_desync",
+        }
+    }
+}
+
+/// The first uninspectable condition of a routed body and where it occurred.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Uninspectable {
+    pub reason: UninspectableReason,
+    /// Absolute byte offset in the request body.
+    pub offset: u64,
+}
+
+/// What a scanner noticed since the engine last asked. Each flag is raised at
+/// most once per request, so a counter fed from these counts requests.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StructuredSignals {
+    /// The first uninspectable condition of a routed body, when it was just
+    /// recorded.
+    pub uninspectable: Option<UninspectableReason>,
+    /// A routed JSON body used a dialect deviation from RFC 8259 — a
+    /// differential-probing signal, not a decision.
+    pub tolerated: bool,
+    /// A sniffed body hit an error or the depth cap and fell back to literal
+    /// extraction.
+    pub sniffed_fallback: bool,
+}
+
+/// One window's worth of structured members, handed to CRS for that window.
+#[derive(Debug, Default)]
+pub struct StructuredWindow {
+    pub route: BodyRoute,
+    /// `ARGS_POST` members from the JSON scanner; empty for other routes.
+    pub args: Vec<(String, String)>,
+    /// `XML:/*` and `XML://@*` from the XML scanner; `None` for other routes.
+    pub xml: Option<XmlBody>,
 }
 
 /// What `ModSecurity`'s XML body processor exposes to the two `XPath` selectors
@@ -115,117 +274,1875 @@ pub struct XmlBody {
     /// Element *names* and attribute values are not part of a node's string
     /// value and are therefore absent, which is the difference between this
     /// surface and the raw body.
+    ///
+    /// In the body phase this is one window's text, preceded by the last
+    /// [`XML_TEXT_OVERLAP_BYTES`] of the text before it.
     pub text: String,
     /// `XML://@*` — every attribute value in the document, one collection
     /// member each.
     pub attrs: Vec<String>,
 }
 
-/// Parse `body` as XML and return the two surfaces CRS selects from it.
+// ─── Routing ──────────────────────────────────────────────────────────────────
+
+/// How the `Content-Type` alone classifies a body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContentClass {
+    /// Routed to the JSON scanner by the header.
+    Json,
+    /// Routed to the XML scanner by the header.
+    Xml,
+    /// No processor claims the type: JSON if the first byte says so.
+    Sniff,
+    /// Claimed by a processor that is not structured (multipart).
+    Other,
+}
+
+/// Classify a `Content-Type`. This is the one place the routing predicates
+/// live, so widening or narrowing a route is a one-line change.
 ///
-/// Malformed input is not an error: the reader stops at the first bad event and
-/// the caller gets whatever preceded it. `quick-xml` is a pull parser, so no
-/// recursion is involved and nesting cannot overflow the stack.
-pub fn parse_xml(body: &[u8]) -> XmlBody {
-    let mut out = XmlBody::default();
-    if body.is_empty() {
-        return out;
+/// The media type is the header value before the first `;`, trimmed of ASCII
+/// whitespace and lowercased; an absent or empty header is "missing".
+fn classify(content_type: Option<&str>) -> ContentClass {
+    let Some(raw) = content_type else {
+        return ContentClass::Sniff;
+    };
+    let media = raw
+        .split_once(';')
+        .map_or(raw, |(media, _)| media)
+        .trim_matches(|c: char| c.is_ascii_whitespace())
+        .to_ascii_lowercase();
+    if media.is_empty() {
+        return ContentClass::Sniff;
     }
-    if body.len() > MAX_BODY_BYTES {
-        // No `XML:` target is produced at all past this size. Counted rather
-        // than silent because the gap between this 64 KiB cap and the 10 MiB
-        // body ceiling is the structured-inspection blind spot named in
-        // docs/dos-budget.md §1.3, and it is not configurable.
-        metrics::record_budget_event(BudgetEvent::CrsXmlBodyTooLarge);
-        return out;
+    // The `^application/json` prefix is upstream rule 200001's, kept so that
+    // `application/json-seq` and friends keep their routing. Checked before
+    // XML because rule 200001 runs after 200000 upstream and the last
+    // `ctl:requestBodyProcessor` wins.
+    if media.starts_with("application/json")
+        || media == "text/json"
+        || (media.starts_with("application/") && media.ends_with("+json"))
+    {
+        return ContentClass::Json;
     }
-    let mut reader = Reader::from_reader(body);
-    let mut buf: Vec<u8> = Vec::new();
-    // Tracked so "the reader ran out of budget" can be told apart from "the
-    // reader reached the end of the document": both leave the loop, but only
-    // the first one means targets are missing.
-    let mut exhausted = true;
-    for _ in 0..MAX_XML_EVENTS {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Eof) | Err(_) => {
-                exhausted = false;
+    if is_xml_content_type(content_type) {
+        return ContentClass::Xml;
+    }
+    if media.starts_with("multipart/") {
+        return ContentClass::Other;
+    }
+    ContentClass::Sniff
+}
+
+/// Which structured processor a whole body goes to, from its `Content-Type`
+/// and its first bytes. The streaming scanner makes the same decision from
+/// the first window; this is the one-shot form for callers that hold the
+/// whole body.
+pub fn route(content_type: Option<&str>, first_bytes: &[u8]) -> BodyRoute {
+    match classify(content_type) {
+        ContentClass::Json => BodyRoute::Json { sniffed: false },
+        ContentClass::Xml => BodyRoute::Xml,
+        ContentClass::Other => BodyRoute::None,
+        ContentClass::Sniff => {
+            if json_encoding_signature(first_bytes) {
+                return BodyRoute::None;
+            }
+            let body = first_bytes.strip_prefix(UTF8_BOM).unwrap_or(first_bytes);
+            match body.iter().find(|b| !is_json_ws(**b)) {
+                Some(b'{' | b'[') => BodyRoute::Json { sniffed: true },
+                _ => BodyRoute::None,
+            }
+        }
+    }
+}
+
+// ─── The per-request scanner ──────────────────────────────────────────────────
+
+/// What a request's scanner has found so far.
+#[derive(Debug, Clone, Copy, Default)]
+struct Findings {
+    lost: Option<Uninspectable>,
+    /// The engine has taken `lost` for its decision.
+    decided: bool,
+    tolerated: bool,
+    fallback: bool,
+    pending: StructuredSignals,
+}
+
+impl Findings {
+    const fn new() -> Self {
+        Self {
+            lost: None,
+            decided: false,
+            tolerated: false,
+            fallback: false,
+            pending: StructuredSignals {
+                uninspectable: None,
+                tolerated: false,
+                sniffed_fallback: false,
+            },
+        }
+    }
+
+    /// Record an uninspectable condition; only the first one counts.
+    const fn lose(&mut self, reason: UninspectableReason, offset: u64) {
+        if self.lost.is_none() {
+            self.lost = Some(Uninspectable { reason, offset });
+            self.pending.uninspectable = Some(reason);
+        }
+    }
+
+    const fn tolerate(&mut self) {
+        if !self.tolerated {
+            self.tolerated = true;
+            self.pending.tolerated = true;
+        }
+    }
+
+    const fn fall_back(&mut self) {
+        if !self.fallback {
+            self.fallback = true;
+            self.pending.sniffed_fallback = true;
+        }
+    }
+}
+
+/// The lexer a request's body was routed to.
+#[derive(Debug, Clone, Default)]
+enum Lexer {
+    /// Not started yet, or routed to no structured processor.
+    #[default]
+    Inactive,
+    Json(Box<JsonScanner>),
+    Xml(Box<XmlScanner>),
+}
+
+/// Resumable, linear JSON / XML scanner for one request body, fed one
+/// gateway window at a time.
+///
+/// Lives in [`super::ContentInspectionState`], the one per-request object that
+/// survives from window to window, and is fed before any body-phase detector
+/// can short-circuit, so every window reaches it.
+#[derive(Debug, Clone, Default)]
+pub struct StructuredBodyScanner {
+    /// Absolute end of the bytes already fed.
+    consumed: u64,
+    started: bool,
+    lexer: Lexer,
+    findings: Findings,
+}
+
+impl StructuredBodyScanner {
+    /// A scanner that has seen nothing yet.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            consumed: 0,
+            started: false,
+            lexer: Lexer::Inactive,
+            findings: Findings::new(),
+        }
+    }
+
+    /// Feed one window, `window[0]` sitting at absolute body `offset`, and
+    /// return the members whose bytes arrived in it.
+    ///
+    /// Windows arrive in order and may repeat bytes already fed (the gateway's
+    /// overlap); those are skipped. `offset == 0` after bytes were fed means
+    /// the caller restarted the body, and the scanner starts over. A window
+    /// that starts past the bytes already fed is a gap: a routed body records
+    /// [`UninspectableReason::WindowDesync`] and every body switches to
+    /// literal extraction for the rest.
+    pub fn feed(&mut self, content_type: Option<&str>, window: &[u8], offset: u64) -> StructuredWindow {
+        if offset == 0 && self.started {
+            *self = Self::new();
+        }
+        let end = offset.saturating_add(len_u64(window));
+        let (new, gap) = if offset <= self.consumed {
+            let skip = usize::try_from(self.consumed.saturating_sub(offset)).unwrap_or(usize::MAX);
+            (window.get(skip..).unwrap_or_default(), false)
+        } else {
+            (window, true)
+        };
+        let abs = end.saturating_sub(len_u64(new));
+        if !self.started {
+            self.started = true;
+            self.lexer = match classify(content_type) {
+                ContentClass::Json => Lexer::Json(Box::new(JsonScanner::new(false))),
+                ContentClass::Sniff => Lexer::Json(Box::new(JsonScanner::new(true))),
+                ContentClass::Xml => Lexer::Xml(Box::new(XmlScanner::new())),
+                ContentClass::Other => Lexer::Inactive,
+            };
+        }
+        self.consumed = self.consumed.max(end);
+        let mut out = StructuredWindow::default();
+        match &mut self.lexer {
+            Lexer::Inactive => {}
+            Lexer::Json(json) => {
+                if gap {
+                    json.desync(abs, &mut self.findings);
+                }
+                let mut emitter = Emitter::default();
+                if !new.is_empty() {
+                    json.feed(new, abs, &mut emitter, &mut self.findings);
+                }
+                out.args = emitter.finish();
+            }
+            Lexer::Xml(xml) => {
+                if gap {
+                    xml.desync(abs, &mut self.findings);
+                }
+                out.xml = Some(if new.is_empty() {
+                    XmlBody::default()
+                } else {
+                    xml.feed(new, abs, &mut self.findings)
+                });
+            }
+        }
+        out.route = self.route();
+        out
+    }
+
+    /// The route this body took. [`BodyRoute::None`] until a sniffed body's
+    /// first significant byte has arrived.
+    #[must_use]
+    pub fn route(&self) -> BodyRoute {
+        match &self.lexer {
+            Lexer::Inactive => BodyRoute::None,
+            Lexer::Xml(_) => BodyRoute::Xml,
+            Lexer::Json(json) if !json.is_json() => BodyRoute::None,
+            Lexer::Json(json) => BodyRoute::Json { sniffed: json.sniffed },
+        }
+    }
+
+    /// First uninspectable condition of a routed body that has not been
+    /// decided yet. Returns it once per request.
+    pub const fn take_unreported(&mut self) -> Option<Uninspectable> {
+        if self.findings.decided {
+            return None;
+        }
+        let lost = self.findings.lost;
+        if lost.is_some() {
+            self.findings.decided = true;
+        }
+        lost
+    }
+
+    /// What happened since the last call, for the engine's counters.
+    pub const fn take_signals(&mut self) -> StructuredSignals {
+        mem::replace(
+            &mut self.findings.pending,
+            StructuredSignals {
+                uninspectable: None,
+                tolerated: false,
+                sniffed_fallback: false,
+            },
+        )
+    }
+
+    /// Bytes the scanner holds between windows (open value, name path,
+    /// container stack, XML carry and text overlap). Exists so tests can pin
+    /// the memory bound.
+    #[cfg(test)]
+    fn retained_bytes(&self) -> usize {
+        match &self.lexer {
+            Lexer::Inactive => 0,
+            Lexer::Json(json) => json.retained_bytes(),
+            Lexer::Xml(xml) => xml.carry.len().saturating_add(xml.tail.len()),
+        }
+    }
+}
+
+/// `usize` to `u64`, saturating (lossless on every supported target).
+fn len_u64(bytes: &[u8]) -> u64 {
+    u64::try_from(bytes.len()).unwrap_or(u64::MAX)
+}
+
+/// `u64` reader position to `usize`, saturating.
+fn to_usize(position: u64) -> usize {
+    usize::try_from(position).unwrap_or(usize::MAX)
+}
+
+// ─── JSON string escapes (shared with Lane 1's unescaped target) ─────────────
+
+/// Position inside a backslash escape.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Escape {
+    #[default]
+    Idle,
+    /// Just read `\`.
+    Backslash,
+    /// Inside `\u`, with `len` hex digits collected so far.
+    Unicode { len: u8, digits: [u8; 4] },
+}
+
+/// Whether [`EscapeDecoder::step`] used the byte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EscapeStep {
+    Consumed,
+    /// The escape was abandoned; the byte is ordinary text and must be read
+    /// again with the decoder idle.
+    Reprocess,
+}
+
+/// Decodes JSON backslash escapes exactly once, left to right, resumable byte
+/// by byte so an escape split across two windows still decodes.
+///
+/// Lenient where origins are: surrogate pairs combine, a lone surrogate
+/// becomes U+FFFD, an unknown escape `\x` becomes `x`, and an unfinished
+/// `\u12` becomes `u12`.
+#[derive(Debug, Clone, Copy, Default)]
+struct EscapeDecoder {
+    escape: Escape,
+    /// A high surrogate waiting for its low half.
+    high: Option<u16>,
+    /// Something outside RFC 8259 was decoded since the last
+    /// [`Self::take_deviation`].
+    deviated: bool,
+}
+
+impl EscapeDecoder {
+    const fn is_idle(&self) -> bool {
+        matches!(self.escape, Escape::Idle)
+    }
+
+    /// A `\` was read with the decoder idle.
+    const fn begin(&mut self) {
+        self.escape = Escape::Backslash;
+    }
+
+    const fn take_deviation(&mut self) -> bool {
+        mem::replace(&mut self.deviated, false)
+    }
+
+    /// Emit U+FFFD for a high surrogate nothing paired.
+    fn flush_high(&mut self, out: &mut Vec<u8>) {
+        if self.high.take().is_some() {
+            self.deviated = true;
+            out.extend_from_slice(REPLACEMENT.as_bytes());
+        }
+    }
+
+    /// Append a run of unescaped bytes.
+    fn raw(&mut self, run: &[u8], out: &mut Vec<u8>) {
+        if run.is_empty() {
+            return;
+        }
+        self.flush_high(out);
+        out.extend_from_slice(run);
+    }
+
+    /// One byte while an escape is open.
+    fn step(&mut self, b: u8, out: &mut Vec<u8>) -> EscapeStep {
+        match self.escape {
+            Escape::Idle => self.raw(&[b], out),
+            Escape::Backslash => {
+                if b == b'u' {
+                    self.escape = Escape::Unicode { len: 0, digits: [0; 4] };
+                } else {
+                    self.escape = Escape::Idle;
+                    self.flush_high(out);
+                    out.push(self.simple_escape(b));
+                }
+            }
+            Escape::Unicode { len, mut digits } => {
+                if !b.is_ascii_hexdigit() {
+                    self.abandon_unicode(len, digits, out);
+                    return EscapeStep::Reprocess;
+                }
+                if let Some(slot) = digits.get_mut(usize::from(len)) {
+                    *slot = b;
+                }
+                if len >= 3 {
+                    self.escape = Escape::Idle;
+                    self.code_unit(hex_u16(digits), out);
+                } else {
+                    self.escape = Escape::Unicode { len: len + 1, digits };
+                }
+            }
+        }
+        EscapeStep::Consumed
+    }
+
+    /// The byte after `\` for every escape but `\u`.
+    const fn simple_escape(&mut self, b: u8) -> u8 {
+        match b {
+            b'b' => 0x08,
+            b'f' => 0x0C,
+            b'n' => b'\n',
+            b'r' => b'\r',
+            b't' => b'\t',
+            b'"' | b'\\' | b'/' => b,
+            other => {
+                // `\x` is not JSON; origins that accept it read `x`.
+                self.deviated = true;
+                other
+            }
+        }
+    }
+
+    /// `\u` followed by fewer than four hex digits: keep what was written,
+    /// minus the backslash.
+    fn abandon_unicode(&mut self, len: u8, digits: [u8; 4], out: &mut Vec<u8>) {
+        self.escape = Escape::Idle;
+        self.deviated = true;
+        self.flush_high(out);
+        out.push(b'u');
+        out.extend(digits.iter().take(usize::from(len)));
+    }
+
+    /// One decoded UTF-16 code unit.
+    fn code_unit(&mut self, unit: u16, out: &mut Vec<u8>) {
+        match unit {
+            0xD800..=0xDBFF => {
+                self.flush_high(out);
+                self.high = Some(unit);
+            }
+            0xDC00..=0xDFFF => {
+                if let Some(high) = self.high.take() {
+                    let code = 0x1_0000 + ((u32::from(high) - 0xD800) << 10) + (u32::from(unit) - 0xDC00);
+                    push_char(out, char::from_u32(code));
+                } else {
+                    self.deviated = true;
+                    out.extend_from_slice(REPLACEMENT.as_bytes());
+                }
+            }
+            _ => {
+                self.flush_high(out);
+                push_char(out, char::from_u32(u32::from(unit)));
+            }
+        }
+    }
+
+    /// The text ended with an escape open.
+    fn finish(&mut self, out: &mut Vec<u8>) {
+        match self.escape {
+            Escape::Idle => {}
+            Escape::Backslash => {
+                self.escape = Escape::Idle;
+                out.push(b'\\');
+            }
+            Escape::Unicode { len, digits } => self.abandon_unicode(len, digits, out),
+        }
+        self.flush_high(out);
+    }
+}
+
+/// Four ASCII hex digits to their value (non-digits count as zero; the caller
+/// only passes digits).
+fn hex_u16(digits: [u8; 4]) -> u16 {
+    digits.iter().fold(0u16, |acc, d| {
+        let nibble = match d {
+            b'0'..=b'9' => d - b'0',
+            b'a'..=b'f' => d - b'a' + 10,
+            b'A'..=b'F' => d - b'A' + 10,
+            _ => 0,
+        };
+        (acc << 4) | u16::from(nibble)
+    })
+}
+
+fn push_char(out: &mut Vec<u8>, c: Option<char>) {
+    let c = c.unwrap_or('\u{FFFD}');
+    let mut buf = [0u8; 4];
+    out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+}
+
+/// Decode every JSON backslash escape in `text` once — `\"`, `\\`, `\/`,
+/// `\b`, `\f`, `\n`, `\r`, `\t` and `\uXXXX` (pairs combined, lone surrogates
+/// to U+FFFD, an unknown `\x` to `x`).
+///
+/// `None` unless an escape changed the text, so a body without one costs a
+/// single byte search. Quoting-agnostic: it reads the whole text, so a
+/// single-quoted or broken document is decoded too. This is Lane 1's view of
+/// what a JSON origin reads, and shares its decoder with the CRS scanner.
+pub fn json_unescape_once(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    if !bytes.contains(&b'\\') {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut decoder = EscapeDecoder::default();
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        if decoder.is_idle() {
+            let Some(at) = rest.iter().position(|&b| b == b'\\') else {
+                decoder.raw(rest, &mut out);
+                break;
+            };
+            let (run, tail) = rest.split_at_checked(at).unwrap_or((rest, &[]));
+            decoder.raw(run, &mut out);
+            decoder.begin();
+            rest = tail.get(1..).unwrap_or_default();
+        } else if let Some((&b, tail)) = rest.split_first()
+            && decoder.step(b, &mut out) == EscapeStep::Consumed
+        {
+            rest = tail;
+        }
+    }
+    decoder.finish(&mut out);
+    if out == bytes {
+        return None;
+    }
+    Some(match String::from_utf8(out) {
+        Ok(text) => text,
+        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+    })
+}
+
+// ─── JSON scanner ─────────────────────────────────────────────────────────────
+
+/// JSON whitespace: RFC 8259's four, plus RS (JSON text sequences, RFC 7464)
+/// and the vertical tab and form feed JSON5 accepts.
+const fn is_json_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x1E | 0x0B | 0x0C)
+}
+
+/// A byte of a bare token: a number, `true`/`false`/`null`, `NaN`,
+/// `Infinity`, hex, `undefined`, or an unquoted key.
+const fn is_bare(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-' | b'.' | b'$')
+}
+
+const fn starts_value(b: u8) -> bool {
+    matches!(b, b'{' | b'[' | b'"' | b'\'') || is_bare(b)
+}
+
+/// A UTF-16/32 byte-order mark, or a NUL among the first four bytes after an
+/// optional UTF-8 BOM (the RFC 4627 §3 detection pattern).
+fn json_encoding_signature(first: &[u8]) -> bool {
+    if first.starts_with(&[0xFE, 0xFF]) || first.starts_with(&[0xFF, 0xFE]) || first.starts_with(&[0, 0, 0xFE, 0xFF]) {
+        return true;
+    }
+    let body = first.strip_prefix(UTF8_BOM).unwrap_or(first);
+    body.iter().take(4).any(|b| *b == 0)
+}
+
+/// A bare token RFC 8259 allows: `true`, `false`, or a number.
+fn is_standard_scalar(token: &[u8]) -> bool {
+    if matches!(token, b"true" | b"false") {
+        return true;
+    }
+    let digits = token.strip_prefix(b"-").unwrap_or(token);
+    let (int, rest) = split_digits(digits);
+    if int.is_empty() || (int.len() > 1 && int.starts_with(b"0")) {
+        return false;
+    }
+    let rest = match rest.strip_prefix(b".") {
+        Some(frac) => {
+            let (digits, rest) = split_digits(frac);
+            if digits.is_empty() {
+                return false;
+            }
+            rest
+        }
+        None => rest,
+    };
+    let rest = match rest.strip_prefix(b"e").or_else(|| rest.strip_prefix(b"E")) {
+        Some(exp) => {
+            let exp = exp.strip_prefix(b"+").or_else(|| exp.strip_prefix(b"-")).unwrap_or(exp);
+            let (digits, rest) = split_digits(exp);
+            if digits.is_empty() {
+                return false;
+            }
+            rest
+        }
+        None => rest,
+    };
+    rest.is_empty()
+}
+
+fn split_digits(bytes: &[u8]) -> (&[u8], &[u8]) {
+    let n = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+    bytes.split_at_checked(n).unwrap_or((bytes, &[]))
+}
+
+/// Where the JSON scanner is in the document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JsonMode {
+    /// Before the first value: BOM, whitespace and (routed) comments.
+    Detect,
+    /// Inside the first top-level value.
+    Value,
+    /// After the first value: further values are parsed (NDJSON, JSON-seq).
+    Trailing,
+    /// Literal extraction: every quoted literal becomes an anonymous member.
+    Extract,
+    /// Not JSON (a sniff that failed, or an encoding the scanner cannot read).
+    Off,
+}
+
+/// The lexer's position between or inside tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lex {
+    Between,
+    /// Inside a string opened by this quote byte.
+    Str(u8),
+    Bare,
+    /// Read `/`, expecting `/` or `*`.
+    Slash,
+    /// Inside a `//` comment; the state tracks a split U+2028/U+2029.
+    LineComment(u8),
+    /// Inside a `/* */` comment; `true` right after a `*`.
+    BlockComment(bool),
+}
+
+/// What the open token becomes when it closes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Leaf {
+    Key,
+    Value,
+    /// A literal found by literal extraction: an anonymous member.
+    Literal,
+}
+
+/// The next token a container accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Expect {
+    ObjKey { after_comma: bool },
+    ObjColon,
+    ObjValue,
+    ObjNext,
+    ArrValue { after_comma: bool },
+    ArrNext,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Frame {
+    expect: Expect,
+    /// A member was emitted somewhere below this container.
+    emitted: bool,
+}
+
+/// The object keys on the way down to the current position, which name a
+/// leaf the way `msc_json.c` does: keys joined by `.`, array elements named
+/// by their array's key.
+#[derive(Debug, Clone, Default)]
+struct NamePath {
+    /// `(depth of the object, its current key)`, in increasing depth.
+    segs: VecDeque<(u16, String)>,
+    /// Sum of the key lengths in `segs`.
+    key_bytes: usize,
+    cache: String,
+    dirty: bool,
+}
+
+impl NamePath {
+    /// Bytes of the joined name.
+    fn joined_len(&self) -> usize {
+        self.key_bytes.saturating_add(self.segs.len().saturating_sub(1))
+    }
+
+    /// Forget the keys of every object at `depth` or deeper.
+    fn truncate_from(&mut self, depth: u16) {
+        while let Some((d, key)) = self.segs.back() {
+            if *d < depth {
                 break;
             }
-            Ok(Event::Start(e) | Event::Empty(e)) => collect_attrs(&e, &mut out.attrs),
-            Ok(Event::Text(t)) => {
-                if let Ok(decoded) = t.decode() {
-                    push_text(&mut out.text, &decoded);
-                }
+            self.key_bytes = self.key_bytes.saturating_sub(key.len());
+            self.segs.pop_back();
+            self.dirty = true;
+        }
+    }
+
+    /// The object at `depth` read `key`.
+    fn set(&mut self, depth: u16, key: String) {
+        self.truncate_from(depth);
+        self.key_bytes = self.key_bytes.saturating_add(key.len());
+        self.segs.push_back((depth, key));
+        // Shorten from the left, never dropping the leaf's own key.
+        while self.joined_len() > JSON_NAME_MAX_BYTES && self.segs.len() > 1 {
+            if let Some((_, front)) = self.segs.pop_front() {
+                self.key_bytes = self.key_bytes.saturating_sub(front.len());
             }
-            Ok(Event::CData(t)) => {
-                if let Ok(decoded) = t.decode() {
-                    push_text(&mut out.text, &decoded);
+        }
+        self.dirty = true;
+    }
+
+    fn is_empty(&self) -> bool {
+        self.segs.is_empty()
+    }
+
+    fn name(&mut self) -> &str {
+        if self.dirty {
+            self.cache.clear();
+            for (i, (_, key)) in self.segs.iter().enumerate() {
+                if i > 0 {
+                    self.cache.push('.');
                 }
+                self.cache.push_str(key);
             }
-            // An entity reference arrives as its own event in quick-xml 0.41,
-            // and its `resolve_char_ref` does not resolve numeric ones — so a
-            // payload spelled `&#39;` would reach the rules as nothing at all
-            // unless both spellings are resolved here.
-            Ok(Event::GeneralRef(r)) => {
-                if let Ok(name) = r.decode() {
-                    if let Some(c) = decode_numeric_char_ref(&name) {
-                        push_text(&mut out.text, c.encode_utf8(&mut [0u8; 4]));
-                    } else if let Some(rep) = quick_xml::escape::resolve_predefined_entity(&name) {
-                        push_text(&mut out.text, rep);
+            self.dirty = false;
+        }
+        &self.cache
+    }
+
+    #[cfg(test)]
+    const fn retained_bytes(&self) -> usize {
+        self.key_bytes.saturating_add(self.cache.len())
+    }
+}
+
+/// Collects one window's members and enforces the per-window caps.
+#[derive(Debug, Default)]
+struct Emitter {
+    args: Vec<(String, String)>,
+    name_bytes: usize,
+    /// Everything past the caps, as `key=value` entries joined by
+    /// [`FOLD_SEPARATOR`].
+    fold: String,
+    folding: bool,
+    /// The fold ends with `key=` and the next value belongs to it.
+    after_key: bool,
+}
+
+impl Emitter {
+    const fn folding(&self) -> bool {
+        self.folding
+    }
+
+    /// A named member, or a fold entry once a cap is reached.
+    fn member(&mut self, name: &str, value: String) {
+        if !self.folding {
+            let name_bytes = self.name_bytes.saturating_add(name.len());
+            if self.args.len() < MAX_JSON_ARGS && name_bytes <= JSON_NAME_BYTES_PER_WINDOW {
+                self.name_bytes = name_bytes;
+                self.args.push((name.to_owned(), value));
+                return;
+            }
+            self.folding = true;
+            if !name.is_empty() {
+                self.key(name);
+            }
+        }
+        self.fold_value(&value);
+    }
+
+    fn fold_value(&mut self, value: &str) {
+        if !self.after_key && !self.fold.is_empty() {
+            self.fold.push_str(FOLD_SEPARATOR);
+        }
+        self.fold.push_str(value);
+        self.after_key = false;
+    }
+
+    /// A key read while folding goes into the fold where it was read, so the
+    /// fold never repeats a key and stays bounded by the window's own bytes.
+    fn key(&mut self, key: &str) {
+        if !self.folding {
+            return;
+        }
+        if !self.fold.is_empty() {
+            self.fold.push_str(FOLD_SEPARATOR);
+        }
+        self.fold.push_str(key);
+        self.fold.push('=');
+        self.after_key = true;
+    }
+
+    fn finish(mut self) -> Vec<(String, String)> {
+        if !self.fold.is_empty() {
+            // Existing label, now meaning "folded in a window".
+            metrics::record_budget_event(BudgetEvent::CrsJsonArgsExceeded);
+            self.args.push((String::new(), self.fold));
+        }
+        self.args
+    }
+}
+
+/// The resumable JSON lexer and its container stack.
+#[derive(Debug, Clone)]
+struct JsonScanner {
+    sniffed: bool,
+    /// The first top-level value is complete; errors no longer count.
+    first_done: bool,
+    mode: JsonMode,
+    lex: Lex,
+    leaf: Leaf,
+    stack: Vec<Frame>,
+    escape: EscapeDecoder,
+    /// Decoded bytes of the open token.
+    text: Vec<u8>,
+    /// The open key is longer than [`JSON_KEY_NAME_BYTES`].
+    long_key: bool,
+    /// The first [`JSON_KEY_NAME_BYTES`] of a long key.
+    key_head: Vec<u8>,
+    path: NamePath,
+}
+
+impl JsonScanner {
+    fn new(sniffed: bool) -> Self {
+        Self {
+            sniffed,
+            first_done: false,
+            mode: JsonMode::Detect,
+            lex: Lex::Between,
+            leaf: Leaf::Value,
+            stack: Vec::new(),
+            escape: EscapeDecoder::default(),
+            text: Vec::new(),
+            long_key: false,
+            key_head: Vec::new(),
+            path: NamePath::default(),
+        }
+    }
+
+    /// A routed body, or a sniffed one whose first significant byte opened a
+    /// JSON document.
+    const fn is_json(&self) -> bool {
+        !self.sniffed || matches!(self.mode, JsonMode::Value | JsonMode::Trailing | JsonMode::Extract)
+    }
+
+    #[cfg(test)]
+    const fn retained_bytes(&self) -> usize {
+        self.text
+            .len()
+            .saturating_add(self.key_head.len())
+            .saturating_add(self.stack.len().saturating_mul(mem::size_of::<Frame>()))
+            .saturating_add(self.path.retained_bytes())
+    }
+
+    /// Lex `new`, whose first byte sits at absolute offset `abs`.
+    fn feed(&mut self, new: &[u8], abs: u64, out: &mut Emitter, f: &mut Findings) {
+        let mut at = if abs == 0 { self.start_of_body(new, f) } else { 0 };
+        while let Some(rest) = new.get(at..).filter(|rest| !rest.is_empty()) {
+            let pos = abs.saturating_add(u64::try_from(at).unwrap_or(u64::MAX));
+            // Every handler consumes at least one byte of a non-empty slice;
+            // the `max` keeps the loop finite even if one ever did not.
+            at = at.saturating_add(self.step(rest, pos, out, f).max(1));
+        }
+        self.end_of_window(out);
+    }
+
+    /// The first bytes of the body: BOM and encoding.
+    fn start_of_body(&mut self, new: &[u8], f: &mut Findings) -> usize {
+        if json_encoding_signature(new) {
+            self.mode = JsonMode::Off;
+            if !self.sniffed {
+                f.lose(UninspectableReason::JsonEncoding, 0);
+            }
+            return new.len();
+        }
+        if new.starts_with(UTF8_BOM) {
+            self.tolerate(f);
+            return UTF8_BOM.len();
+        }
+        0
+    }
+
+    fn step(&mut self, rest: &[u8], pos: u64, out: &mut Emitter, f: &mut Findings) -> usize {
+        match self.lex {
+            Lex::Str(quote) => self.string(rest, quote, out, f),
+            Lex::Bare => self.bare(rest, pos, out, f),
+            Lex::Slash => self.slash(rest, pos, f),
+            Lex::LineComment(state) => self.line_comment(rest, state),
+            Lex::BlockComment(star) => self.block_comment(rest, star),
+            Lex::Between => match self.mode {
+                JsonMode::Detect => self.detect(rest, pos, out, f),
+                JsonMode::Value | JsonMode::Trailing => self.structural(rest, pos, out, f),
+                JsonMode::Extract => self.extract(rest),
+                JsonMode::Off => rest.len(),
+            },
+        }
+    }
+
+    const fn tolerate(&self, f: &mut Findings) {
+        if !self.sniffed {
+            f.tolerate();
+        }
+    }
+
+    fn depth(&self) -> u16 {
+        u16::try_from(self.stack.len()).unwrap_or(u16::MAX)
+    }
+
+    fn expects_key(&self) -> bool {
+        matches!(self.stack.last(), Some(frame) if matches!(frame.expect, Expect::ObjKey { .. }))
+    }
+
+    fn expects_value(&self) -> bool {
+        self.stack
+            .last()
+            .map_or(matches!(self.mode, JsonMode::Value | JsonMode::Trailing), |frame| {
+                matches!(frame.expect, Expect::ObjValue | Expect::ArrValue { .. })
+            })
+    }
+
+    /// A run of whitespace; flags the non-RFC whitespace bytes.
+    fn whitespace(&self, rest: &[u8], f: &mut Findings) -> usize {
+        let n = rest.iter().take_while(|b| is_json_ws(**b)).count();
+        if rest.iter().take(n).any(|b| matches!(b, 0x1E | 0x0B | 0x0C)) {
+            self.tolerate(f);
+        }
+        n
+    }
+
+    /// Before the first value.
+    fn detect(&mut self, rest: &[u8], pos: u64, out: &mut Emitter, f: &mut Findings) -> usize {
+        let Some(&b) = rest.first() else {
+            return 0;
+        };
+        if is_json_ws(b) {
+            return self.whitespace(rest, f);
+        }
+        if self.sniffed {
+            if matches!(b, b'{' | b'[') {
+                self.mode = JsonMode::Value;
+                return self.structural(rest, pos, out, f);
+            }
+            // Not JSON: the body keeps the raw-body surfaces only.
+            self.mode = JsonMode::Off;
+            return rest.len();
+        }
+        if b == b'/' {
+            self.tolerate(f);
+            self.lex = Lex::Slash;
+            return 1;
+        }
+        if starts_value(b) {
+            self.mode = JsonMode::Value;
+            return self.structural(rest, pos, out, f);
+        }
+        self.error(rest, pos, f)
+    }
+
+    /// Between tokens inside (or after) a value.
+    fn structural(&mut self, rest: &[u8], pos: u64, out: &mut Emitter, f: &mut Findings) -> usize {
+        let Some(&b) = rest.first() else {
+            return 0;
+        };
+        if is_json_ws(b) {
+            return self.whitespace(rest, f);
+        }
+        if self.mode == JsonMode::Trailing && self.stack.is_empty() {
+            // Anything after the first value is a deviation; a byte that
+            // cannot start another value ends structured parsing for good.
+            self.tolerate(f);
+            if !starts_value(b) && b != b'/' {
+                self.mode = JsonMode::Extract;
+                return self.extract(rest);
+            }
+        }
+        match b {
+            b'/' => {
+                self.tolerate(f);
+                self.lex = Lex::Slash;
+                1
+            }
+            b'{' | b'[' => self.open(b, rest, pos, f),
+            b'}' | b']' => self.close(b, rest, pos, out, f),
+            b':' => self.colon(rest, pos, f),
+            b',' => self.comma(rest, pos, f),
+            b'"' | b'\'' => self.start_token(Lex::Str(b), rest, pos, out, f),
+            _ if is_bare(b) => self.start_token(Lex::Bare, rest, pos, out, f),
+            _ => self.error(rest, pos, f),
+        }
+    }
+
+    fn open(&mut self, b: u8, rest: &[u8], pos: u64, f: &mut Findings) -> usize {
+        if !self.expects_value() {
+            return self.error(rest, pos, f);
+        }
+        if self.stack.len() >= JSON_MAX_DEPTH {
+            self.fail(UninspectableReason::JsonDepth, pos, f);
+            return self.extract(rest);
+        }
+        let expect = if b == b'{' {
+            Expect::ObjKey { after_comma: false }
+        } else {
+            Expect::ArrValue { after_comma: false }
+        };
+        self.stack.push(Frame { expect, emitted: false });
+        1
+    }
+
+    fn close(&mut self, b: u8, rest: &[u8], pos: u64, out: &mut Emitter, f: &mut Findings) -> usize {
+        let fits = match (b, self.stack.last().map(|frame| frame.expect)) {
+            (b'}', Some(Expect::ObjKey { after_comma })) | (b']', Some(Expect::ArrValue { after_comma })) => {
+                if after_comma {
+                    self.tolerate(f);
+                }
+                true
+            }
+            (b'}', Some(Expect::ObjNext)) | (b']', Some(Expect::ArrNext)) => true,
+            _ => false,
+        };
+        if !fits {
+            return self.error(rest, pos, f);
+        }
+        let depth = self.depth();
+        let Some(frame) = self.stack.pop() else {
+            return self.error(rest, pos, f);
+        };
+        self.path.truncate_from(depth);
+        if !frame.emitted && !self.path.is_empty() {
+            // An empty container still names a parameter: `{"$where": {}}`
+            // must reach `ARGS_NAMES`.
+            self.member(String::new(), true, out);
+        } else if frame.emitted
+            && let Some(parent) = self.stack.last_mut()
+        {
+            parent.emitted = true;
+        }
+        self.value_done();
+        1
+    }
+
+    fn colon(&mut self, rest: &[u8], pos: u64, f: &mut Findings) -> usize {
+        match self.stack.last_mut() {
+            Some(frame) if frame.expect == Expect::ObjColon => {
+                frame.expect = Expect::ObjValue;
+                1
+            }
+            _ => self.error(rest, pos, f),
+        }
+    }
+
+    fn comma(&mut self, rest: &[u8], pos: u64, f: &mut Findings) -> usize {
+        let next = match self.stack.last().map(|frame| frame.expect) {
+            Some(Expect::ObjNext) => Expect::ObjKey { after_comma: true },
+            Some(Expect::ArrNext) => Expect::ArrValue { after_comma: true },
+            _ => return self.error(rest, pos, f),
+        };
+        if let Some(frame) = self.stack.last_mut() {
+            frame.expect = next;
+        }
+        1
+    }
+
+    /// Open a string or bare token where a key or a value is expected.
+    fn start_token(&mut self, lex: Lex, rest: &[u8], pos: u64, out: &mut Emitter, f: &mut Findings) -> usize {
+        let leaf = if self.expects_key() {
+            Leaf::Key
+        } else if self.expects_value() {
+            Leaf::Value
+        } else {
+            return self.error(rest, pos, f);
+        };
+        if lex == Lex::Str(b'\'') {
+            self.tolerate(f);
+        }
+        if leaf == Leaf::Key {
+            // The previous sibling's key no longer names anything; a long
+            // key's fragments are named by the parent path.
+            self.path.truncate_from(self.depth());
+        }
+        self.leaf = leaf;
+        self.text.clear();
+        self.long_key = false;
+        self.escape = EscapeDecoder::default();
+        self.lex = lex;
+        match lex {
+            Lex::Bare => self.bare(rest, pos, out, f),
+            _ => 1,
+        }
+    }
+
+    /// A value completed: its container moves on, or the first top-level
+    /// value is done.
+    fn value_done(&mut self) {
+        if let Some(frame) = self.stack.last_mut() {
+            frame.expect = match frame.expect {
+                Expect::ObjValue => Expect::ObjNext,
+                Expect::ArrValue { .. } => Expect::ArrNext,
+                other => other,
+            };
+        } else {
+            self.first_done = true;
+            self.mode = JsonMode::Trailing;
+        }
+    }
+
+    /// A byte the dialect cannot place.
+    fn error(&mut self, rest: &[u8], pos: u64, f: &mut Findings) -> usize {
+        self.fail(UninspectableReason::JsonSyntax, pos, f);
+        self.extract(rest)
+    }
+
+    /// Switch to literal extraction for the rest of the body. Inside the
+    /// first value, a routed body records why and a sniffed one counts a
+    /// fallback; after it, trailing data never counts.
+    fn fail(&mut self, reason: UninspectableReason, pos: u64, f: &mut Findings) {
+        self.mode = JsonMode::Extract;
+        self.lex = Lex::Between;
+        self.stack.clear();
+        self.path = NamePath::default();
+        if self.first_done {
+            return;
+        }
+        if self.sniffed {
+            f.fall_back();
+        } else {
+            f.lose(reason, pos);
+        }
+    }
+
+    /// The caller skipped bytes: nothing structural can be trusted any more.
+    fn desync(&mut self, abs: u64, f: &mut Findings) {
+        self.text.clear();
+        self.escape = EscapeDecoder::default();
+        self.lex = Lex::Between;
+        self.stack.clear();
+        self.path = NamePath::default();
+        if self.mode == JsonMode::Off {
+            return;
+        }
+        if !self.is_json() {
+            self.mode = JsonMode::Off;
+            return;
+        }
+        self.mode = JsonMode::Extract;
+        if self.sniffed {
+            f.fall_back();
+        } else {
+            f.lose(UninspectableReason::WindowDesync, abs);
+        }
+    }
+
+    /// Literal extraction: skip to the next quote and open a literal.
+    fn extract(&mut self, rest: &[u8]) -> usize {
+        let Some(at) = rest.iter().position(|b| matches!(b, b'"' | b'\'')) else {
+            return rest.len();
+        };
+        let quote = rest.get(at).copied().unwrap_or(b'"');
+        self.leaf = Leaf::Literal;
+        self.text.clear();
+        self.long_key = false;
+        self.escape = EscapeDecoder::default();
+        self.lex = Lex::Str(quote);
+        at.saturating_add(1)
+    }
+
+    /// Inside a string: copy runs, decode escapes, stop at the closing quote.
+    fn string(&mut self, rest: &[u8], quote: u8, out: &mut Emitter, f: &mut Findings) -> usize {
+        let mut used = 0usize;
+        while let Some(tail) = rest.get(used..).filter(|tail| !tail.is_empty()) {
+            if self.escape.is_idle() {
+                let stop = tail.iter().position(|b| *b == quote || *b == b'\\');
+                let run_len = stop.unwrap_or(tail.len());
+                self.raw_run(tail.get(..run_len).unwrap_or_default(), out, f);
+                used = used.saturating_add(run_len);
+                let Some(&b) = stop.and_then(|i| tail.get(i)) else {
+                    break;
+                };
+                used = used.saturating_add(1);
+                if b == quote {
+                    self.close_string(out, f);
+                    break;
+                }
+                self.escape.begin();
+            } else {
+                let Some(&b) = tail.first() else {
+                    break;
+                };
+                if self.escape.step(b, &mut self.text) == EscapeStep::Consumed {
+                    used = used.saturating_add(1);
+                }
+                if self.escape.take_deviation() {
+                    self.tolerate(f);
+                }
+                self.after_append(out);
+            }
+        }
+        used
+    }
+
+    /// Unescaped string bytes.
+    fn raw_run(&mut self, run: &[u8], out: &mut Emitter, f: &mut Findings) {
+        if run.is_empty() {
+            return;
+        }
+        if !self.sniffed && !f.tolerated && run.iter().any(|b| *b < 0x20) {
+            // A raw control character inside a string.
+            f.tolerate();
+        }
+        self.escape.flush_high(&mut self.text);
+        if self.escape.take_deviation() {
+            self.tolerate(f);
+        }
+        self.append(run, out);
+    }
+
+    /// Append decoded bytes, emitting a fragment each time the open token
+    /// reaches [`FRAGMENT_BYTES`].
+    fn append(&mut self, mut run: &[u8], out: &mut Emitter) {
+        while !run.is_empty() {
+            let room = FRAGMENT_BYTES.saturating_sub(self.text.len()).max(1);
+            let (head, tail) = run.split_at_checked(room.min(run.len())).unwrap_or((run, &[]));
+            self.text.extend_from_slice(head);
+            run = tail;
+            self.after_append(out);
+        }
+    }
+
+    fn after_append(&mut self, out: &mut Emitter) {
+        if self.leaf == Leaf::Key && !self.long_key && self.text.len() > JSON_KEY_NAME_BYTES {
+            self.long_key = true;
+            self.key_head = self
+                .text
+                .get(..JSON_KEY_NAME_BYTES)
+                .map(<[u8]>::to_vec)
+                .unwrap_or_default();
+        }
+        if self.text.len() >= FRAGMENT_BYTES && self.flushable() {
+            self.flush_fragment(out);
+        }
+    }
+
+    /// Short keys are never emitted on their own: they become part of a name.
+    fn flushable(&self) -> bool {
+        self.leaf != Leaf::Key || self.long_key
+    }
+
+    fn close_string(&mut self, out: &mut Emitter, f: &mut Findings) {
+        self.lex = Lex::Between;
+        self.escape.flush_high(&mut self.text);
+        if self.escape.take_deviation() {
+            self.tolerate(f);
+        }
+        match self.leaf {
+            Leaf::Key => self.key_done(out),
+            Leaf::Value => {
+                self.emit_token(out, f);
+                self.value_done();
+            }
+            Leaf::Literal => self.emit_token(out, f),
+        }
+    }
+
+    /// Inside a bare token.
+    fn bare(&mut self, rest: &[u8], pos: u64, out: &mut Emitter, f: &mut Findings) -> usize {
+        let len = rest.iter().take_while(|b| is_bare(**b)).count();
+        self.append(rest.get(..len).unwrap_or_default(), out);
+        let Some(after) = rest.get(len..).filter(|after| !after.is_empty()) else {
+            // The token continues in the next window.
+            return len;
+        };
+        self.close_bare(out, f);
+        let pos = pos.saturating_add(u64::try_from(len).unwrap_or(u64::MAX));
+        len.saturating_add(self.structural(after, pos, out, f))
+    }
+
+    fn close_bare(&mut self, out: &mut Emitter, f: &mut Findings) {
+        self.lex = Lex::Between;
+        if self.leaf == Leaf::Key {
+            // An unquoted key.
+            self.tolerate(f);
+            self.key_done(out);
+            return;
+        }
+        if self.text == b"null" {
+            // Upstream's member for `null` is empty and matches nothing.
+            self.text.clear();
+        } else {
+            if !is_standard_scalar(&self.text) {
+                self.tolerate(f);
+            }
+            self.emit_token(out, f);
+        }
+        self.value_done();
+    }
+
+    /// A key closed: it names everything below it.
+    fn key_done(&mut self, out: &mut Emitter) {
+        let head = if self.long_key {
+            // The tail since the last fragment is still unread; the key is
+            // emitted in full as a value under the parent path.
+            let tail = String::from_utf8_lossy(&self.text).into_owned();
+            self.text.clear();
+            self.member(tail, true, out);
+            mem::take(&mut self.key_head)
+        } else {
+            mem::take(&mut self.text)
+        };
+        self.long_key = false;
+        let key = truncate_utf8(String::from_utf8_lossy(&head).into_owned(), JSON_KEY_NAME_BYTES);
+        out.key(&key);
+        self.path.set(self.depth(), key);
+        if let Some(frame) = self.stack.last_mut() {
+            frame.expect = Expect::ObjColon;
+        }
+    }
+
+    /// A value or literal closed: emit it whole.
+    fn emit_token(&mut self, out: &mut Emitter, f: &mut Findings) {
+        let value = match String::from_utf8(mem::take(&mut self.text)) {
+            Ok(value) => value,
+            Err(err) => {
+                // Invalid UTF-8 inside a string: lossy, as Go and Node read it.
+                self.tolerate(f);
+                String::from_utf8_lossy(err.as_bytes()).into_owned()
+            }
+        };
+        let named = self.leaf != Leaf::Literal;
+        self.member(value, named, out);
+    }
+
+    /// Emit the open token so far and keep its tail as the start of the next
+    /// fragment.
+    fn flush_fragment(&mut self, out: &mut Emitter) {
+        // A multi-byte character cut by the window end stays in the buffer
+        // and is emitted whole with the next fragment.
+        let whole = self.text.len() - incomplete_utf8_tail(&self.text);
+        let Some(head) = self.text.get(..whole).filter(|head| !head.is_empty()) else {
+            return;
+        };
+        let value = String::from_utf8_lossy(head).into_owned();
+        let named = self.leaf != Leaf::Literal;
+        self.member(value, named, out);
+        if self.text.len() > FRAGMENT_OVERLAP_BYTES {
+            let mut cut = self.text.len() - FRAGMENT_OVERLAP_BYTES;
+            while self.text.get(cut).is_some_and(|b| (b & 0xC0) == 0x80) {
+                cut += 1;
+            }
+            self.text.drain(..cut);
+        }
+    }
+
+    fn member(&mut self, value: String, named: bool, out: &mut Emitter) {
+        if let Some(frame) = self.stack.last_mut() {
+            frame.emitted = true;
+        }
+        if !named {
+            out.member("", value);
+        } else if out.folding() {
+            out.fold_value(&value);
+        } else {
+            out.member(self.path.name(), value);
+        }
+    }
+
+    /// Every decoded byte of an open value is inspected in the window it
+    /// arrived in.
+    fn end_of_window(&mut self, out: &mut Emitter) {
+        if matches!(self.lex, Lex::Str(_) | Lex::Bare) && self.flushable() {
+            self.flush_fragment(out);
+        }
+    }
+
+    fn slash(&mut self, rest: &[u8], pos: u64, f: &mut Findings) -> usize {
+        match rest.first() {
+            Some(b'/') => {
+                self.lex = Lex::LineComment(0);
+                1
+            }
+            Some(b'*') => {
+                self.lex = Lex::BlockComment(false);
+                1
+            }
+            _ => {
+                // The `/` itself was the byte the dialect cannot place.
+                self.lex = Lex::Between;
+                self.error(rest, pos.saturating_sub(1), f)
+            }
+        }
+    }
+
+    /// A `//` comment ends at a line terminator, including U+2028 / U+2029,
+    /// so a parser that ends it there cannot see a value this one skipped.
+    fn line_comment(&mut self, rest: &[u8], mut state: u8) -> usize {
+        for (i, b) in rest.iter().enumerate() {
+            state = match (state, *b) {
+                (_, b'\n' | b'\r') | (2, 0xA8 | 0xA9) => {
+                    self.lex = Lex::Between;
+                    return i + 1;
+                }
+                (1, 0x80) => 2,
+                (_, 0xE2) => 1,
+                _ => 0,
+            };
+        }
+        self.lex = Lex::LineComment(state);
+        rest.len()
+    }
+
+    fn block_comment(&mut self, rest: &[u8], mut star: bool) -> usize {
+        for (i, b) in rest.iter().enumerate() {
+            if star && *b == b'/' {
+                self.lex = Lex::Between;
+                return i + 1;
+            }
+            star = *b == b'*';
+        }
+        self.lex = Lex::BlockComment(star);
+        rest.len()
+    }
+}
+
+/// Cut `text` to at most `max` bytes on a character boundary.
+fn truncate_utf8(mut text: String, max: usize) -> String {
+    if text.len() > max {
+        let mut cut = max;
+        while cut > 0 && !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        text.truncate(cut);
+    }
+    text
+}
+
+// ─── XML scanner ──────────────────────────────────────────────────────────────
+
+/// Where the XML scanner is between windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum XmlMode {
+    /// quick-xml lexes from an event boundary.
+    Markup,
+    /// Inside a CDATA section, streaming its content as text.
+    CData,
+    /// Inside a comment, skipping it.
+    Comment,
+    /// Resynchronising after an error: resume after the next `>`.
+    SkipToGt,
+    /// An encoding the scanner cannot read.
+    Off,
+}
+
+/// How a syntax error at a window end is handled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Incomplete {
+    /// A construct the next window completes: carry its bytes.
+    Carry,
+    /// `<![CDATA[` opened and not closed: stream it.
+    CData,
+    /// `<!--` opened and not closed: skip it.
+    Comment,
+    /// Not an incomplete construct: a real error.
+    Invalid,
+}
+
+/// One window's surfaces while they are being collected.
+#[derive(Debug, Default)]
+struct XmlAcc {
+    text: String,
+    attrs: Vec<String>,
+}
+
+/// Restartable XML lexer. quick-xml carries no lexical state between events,
+/// so each window restarts it at the last event boundary with the incomplete
+/// construct carried over; CDATA and comments, the two constructs that can
+/// legitimately be large, stream instead.
+#[derive(Debug, Clone)]
+struct XmlScanner {
+    mode: XmlMode,
+    /// Bytes the next window must be lexed after: an incomplete construct, a
+    /// partial UTF-8 sequence, or the look-behind of a CDATA / comment end.
+    carry: Vec<u8>,
+    /// The last [`XML_TEXT_OVERLAP_BYTES`] of text emitted.
+    tail: String,
+}
+
+impl XmlScanner {
+    const fn new() -> Self {
+        Self {
+            mode: XmlMode::Markup,
+            carry: Vec::new(),
+            tail: String::new(),
+        }
+    }
+
+    fn feed(&mut self, new: &[u8], abs: u64, f: &mut Findings) -> XmlBody {
+        let mut acc = XmlAcc::default();
+        if abs == 0 && xml_encoding_rejected(new) {
+            f.lose(UninspectableReason::XmlEncoding, 0);
+            self.mode = XmlMode::Off;
+        }
+        if self.mode != XmlMode::Off {
+            let carried = mem::take(&mut self.carry);
+            let base = abs.saturating_sub(len_u64(&carried));
+            if carried.is_empty() {
+                self.lex(new, base, &mut acc, f);
+            } else {
+                let mut joined = carried;
+                joined.extend_from_slice(new);
+                self.lex(&joined, base, &mut acc, f);
+            }
+        }
+        self.finish_window(acc)
+    }
+
+    fn desync(&mut self, abs: u64, f: &mut Findings) {
+        f.lose(UninspectableReason::WindowDesync, abs);
+        self.carry.clear();
+        if self.mode != XmlMode::Off {
+            self.mode = XmlMode::Markup;
+        }
+    }
+
+    fn lex(&mut self, buf: &[u8], base: u64, acc: &mut XmlAcc, f: &mut Findings) {
+        let mut pos = 0usize;
+        while let Some(rest) = buf.get(pos..).filter(|rest| !rest.is_empty()) {
+            let at = base.saturating_add(u64::try_from(pos).unwrap_or(u64::MAX));
+            let used = match self.mode {
+                XmlMode::Markup => self.markup(rest, at, acc, f),
+                XmlMode::CData => self.cdata(rest, acc),
+                XmlMode::Comment => self.comment(rest),
+                XmlMode::SkipToGt => self.skip_to_gt(rest),
+                XmlMode::Off => rest.len(),
+            };
+            pos = pos.saturating_add(used.max(1));
+        }
+    }
+
+    /// Run quick-xml over `rest` from an event boundary. Returns the bytes
+    /// consumed: all of them, or where a sub-mode takes over.
+    fn markup(&mut self, rest: &[u8], base: u64, acc: &mut XmlAcc, f: &mut Findings) -> usize {
+        let mut reader = Reader::from_reader(rest);
+        let config = reader.config_mut();
+        config.check_end_names = false;
+        config.allow_unmatched_ends = true;
+        loop {
+            let start = reader.buffer_position();
+            match reader.read_event() {
+                Ok(Event::Eof) => return rest.len(),
+                Ok(Event::Text(text)) => {
+                    let at_end = to_usize(reader.buffer_position()) >= rest.len();
+                    self.text_event(&text, at_end, acc);
+                }
+                Ok(event) => {
+                    let len = reader.buffer_position().saturating_sub(start);
+                    markup_event(&event, base.saturating_add(start), len, acc, f);
+                }
+                Err(err) => {
+                    if let Some(resume) = self.markup_error(&err, rest, &reader, start, base, acc, f) {
+                        return resume;
                     }
                 }
             }
-            Ok(_) => {}
         }
-        buf.clear();
     }
-    if exhausted {
-        metrics::record_budget_event(BudgetEvent::CrsXmlEventsExceeded);
+
+    /// A text run. One that runs to the end of the buffer holds back a partial
+    /// UTF-8 sequence for the next window.
+    fn text_event(&mut self, text: &[u8], at_end: bool, acc: &mut XmlAcc) {
+        let held = if at_end { incomplete_utf8_tail(text) } else { 0 };
+        let (whole, partial) = text.split_at_checked(text.len() - held).unwrap_or((text, &[]));
+        push_lossy(&mut acc.text, whole);
+        if !partial.is_empty() {
+            self.carry = partial.to_vec();
+        }
     }
-    out
+
+    /// Handle a quick-xml error. `None` means the reader carries on.
+    fn markup_error(
+        &mut self,
+        err: &XmlError,
+        rest: &[u8],
+        reader: &Reader<&[u8]>,
+        start: u64,
+        base: u64,
+        acc: &mut XmlAcc,
+        f: &mut Findings,
+    ) -> Option<usize> {
+        let at = to_usize(reader.error_position()).min(rest.len());
+        let tail = rest.get(at..).unwrap_or_default();
+        let pos = base.saturating_add(u64::try_from(at).unwrap_or(u64::MAX));
+        let progressed = reader.buffer_position() > start;
+        match err {
+            XmlError::Syntax(kind) => Some(match incomplete_markup(*kind, tail) {
+                Incomplete::Carry => {
+                    self.hold_markup(tail, pos, f);
+                    rest.len()
+                }
+                Incomplete::CData => {
+                    self.mode = XmlMode::CData;
+                    at.saturating_add(b"<![CDATA[".len())
+                }
+                Incomplete::Comment => {
+                    self.mode = XmlMode::Comment;
+                    at.saturating_add(b"<!--".len())
+                }
+                Incomplete::Invalid => {
+                    f.lose(UninspectableReason::XmlSyntax, pos);
+                    at.saturating_add(self.skip_to_gt(tail.get(1..).unwrap_or_default()).saturating_add(1))
+                }
+            }),
+            XmlError::IllFormed(IllFormedError::UnclosedReference)
+                if to_usize(reader.buffer_position()) >= rest.len() =>
+            {
+                // `&amp` cut by the window end.
+                if tail.len() > XML_CARRY_MAX_BYTES {
+                    f.lose(UninspectableReason::XmlSyntax, pos);
+                    push_lossy(&mut acc.text, tail);
+                } else {
+                    self.carry = tail.to_vec();
+                }
+                Some(rest.len())
+            }
+            XmlError::IllFormed(_) if progressed => {
+                f.lose(UninspectableReason::XmlSyntax, pos);
+                None
+            }
+            _ => {
+                f.lose(UninspectableReason::XmlSyntax, pos);
+                Some(at.saturating_add(self.skip_to_gt(tail.get(1..).unwrap_or_default()).saturating_add(1)))
+            }
+        }
+    }
+
+    /// Carry an incomplete start tag, PI, declaration or DOCTYPE, unless it is
+    /// already over the carry cap.
+    fn hold_markup(&mut self, tail: &[u8], pos: u64, f: &mut Findings) {
+        if tail.len() > XML_CARRY_MAX_BYTES {
+            f.lose(UninspectableReason::XmlMarkupBytes, pos);
+            self.mode = XmlMode::SkipToGt;
+        } else {
+            self.carry = tail.to_vec();
+        }
+    }
+
+    /// Inside CDATA: stream content until `]]>`.
+    fn cdata(&mut self, rest: &[u8], acc: &mut XmlAcc) -> usize {
+        if let Some(end) = find_seq(rest, b"]]>") {
+            push_lossy(&mut acc.text, rest.get(..end).unwrap_or_default());
+            self.mode = XmlMode::Markup;
+            return end.saturating_add(3);
+        }
+        let brackets = rest.iter().rev().take(2).take_while(|b| **b == b']').count();
+        let body = rest.get(..rest.len() - brackets).unwrap_or_default();
+        let held = incomplete_utf8_tail(body);
+        push_lossy(&mut acc.text, body.get(..body.len() - held).unwrap_or_default());
+        self.carry = rest.get(body.len() - held..).unwrap_or_default().to_vec();
+        rest.len()
+    }
+
+    /// Inside a comment: skip until `-->`.
+    fn comment(&mut self, rest: &[u8]) -> usize {
+        if let Some(end) = find_seq(rest, b"-->") {
+            self.mode = XmlMode::Markup;
+            return end.saturating_add(3);
+        }
+        let dashes = rest.iter().rev().take(2).take_while(|b| **b == b'-').count();
+        self.carry = rest.get(rest.len() - dashes..).unwrap_or_default().to_vec();
+        rest.len()
+    }
+
+    /// Resume lexing after the next `>`.
+    fn skip_to_gt(&mut self, rest: &[u8]) -> usize {
+        if let Some(gt) = rest.iter().position(|b| *b == b'>') {
+            self.mode = XmlMode::Markup;
+            return gt.saturating_add(1);
+        }
+        self.mode = XmlMode::SkipToGt;
+        rest.len()
+    }
+
+    /// Build the window's surfaces: the previous text tail ahead of this
+    /// window's text, and the attributes with the per-window cap applied.
+    fn finish_window(&mut self, acc: XmlAcc) -> XmlBody {
+        let text = if acc.text.is_empty() {
+            String::new()
+        } else {
+            let mut text = mem::take(&mut self.tail);
+            text.push_str(&acc.text);
+            self.tail = text_tail(&text, XML_TEXT_OVERLAP_BYTES);
+            text
+        };
+        let mut attrs = acc.attrs;
+        if attrs.len() > MAX_XML_ATTRS {
+            let rest = attrs.split_off(MAX_XML_ATTRS - 1);
+            attrs.push(rest.join(FOLD_SEPARATOR));
+            // Existing label, now meaning "folded in a window".
+            metrics::record_budget_event(BudgetEvent::CrsXmlAttrsExceeded);
+        }
+        XmlBody { text, attrs }
+    }
 }
 
-/// Append character data to the `XML:/*` accumulator, up to its byte ceiling.
-fn push_text(acc: &mut String, piece: &str) {
-    let room = MAX_XML_TEXT_BYTES.saturating_sub(acc.len());
-    if room == 0 {
-        metrics::record_budget_event(BudgetEvent::CrsXmlTextTruncated);
-        return;
+/// One complete non-text event at absolute `pos`, `len` bytes long.
+///
+/// A start tag, PI, XML declaration or DOCTYPE longer than
+/// [`XML_CARRY_MAX_BYTES`] is reported whether or not a window boundary cut
+/// it, so the limit does not depend on where the windows fall.
+fn markup_event(event: &Event<'_>, pos: u64, len: u64, acc: &mut XmlAcc, f: &mut Findings) {
+    let oversized = to_usize(len) > XML_CARRY_MAX_BYTES;
+    match event {
+        Event::CData(text) => push_lossy(&mut acc.text, text),
+        Event::GeneralRef(reference) => push_reference(&mut acc.text, reference),
+        Event::Start(element) | Event::Empty(element) => {
+            if oversized {
+                f.lose(UninspectableReason::XmlMarkupBytes, pos);
+            }
+            collect_attrs(element, &mut acc.attrs, pos, f);
+        }
+        Event::PI(_) | Event::Decl(_) | Event::DocType(_) if oversized => {
+            f.lose(UninspectableReason::XmlMarkupBytes, pos);
+        }
+        _ => {}
     }
-    if piece.len() <= room {
-        acc.push_str(piece);
-        return;
+}
+
+/// Classify a quick-xml syntax error whose construct starts at `tail`.
+fn incomplete_markup(kind: SyntaxError, tail: &[u8]) -> Incomplete {
+    const CDATA: &[u8] = b"<![CDATA[";
+    const COMMENT: &[u8] = b"<!--";
+    const DOCTYPE: &[u8] = b"<!DOCTYPE";
+    match kind {
+        SyntaxError::UnclosedTag
+        | SyntaxError::UnclosedSingleQuotedAttributeValue
+        | SyntaxError::UnclosedDoubleQuotedAttributeValue
+        | SyntaxError::UnclosedPI
+        | SyntaxError::UnclosedXmlDecl => Incomplete::Carry,
+        SyntaxError::UnclosedDoctype => {
+            let n = tail.len().min(DOCTYPE.len());
+            if tail
+                .get(..n)
+                .zip(DOCTYPE.get(..n))
+                .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+            {
+                Incomplete::Carry
+            } else {
+                Incomplete::Invalid
+            }
+        }
+        SyntaxError::UnclosedCData if tail.starts_with(CDATA) => Incomplete::CData,
+        SyntaxError::UnclosedCData if CDATA.starts_with(tail) => Incomplete::Carry,
+        SyntaxError::UnclosedComment if tail.starts_with(COMMENT) => Incomplete::Comment,
+        SyntaxError::UnclosedComment if COMMENT.starts_with(tail) => Incomplete::Carry,
+        SyntaxError::InvalidBangMarkup if tail == b"<!" => Incomplete::Carry,
+        _ => Incomplete::Invalid,
     }
-    metrics::record_budget_event(BudgetEvent::CrsXmlTextTruncated);
-    // Truncate on a character boundary; a split code point would not be a
-    // payload either way.
-    let cut = piece
-        .char_indices()
-        .map(|(at, _)| at)
-        .take_while(|at| *at <= room)
-        .last()
-        .unwrap_or(0);
-    acc.push_str(&piece[..cut]);
+}
+
+/// A document the scanner cannot read as ASCII-compatible bytes: a UTF-16/32
+/// BOM, a NUL among the first four bytes, EBCDIC `<?xm`, or a declaration
+/// naming a UTF-16/32, UCS-2/4 or UTF-7 encoding.
+fn xml_encoding_rejected(first: &[u8]) -> bool {
+    if first.starts_with(&[0xFE, 0xFF]) || first.starts_with(&[0xFF, 0xFE]) || first.starts_with(&[0, 0, 0xFE, 0xFF]) {
+        return true;
+    }
+    let body = first.strip_prefix(UTF8_BOM).unwrap_or(first);
+    if body.iter().take(4).any(|b| *b == 0) || body.starts_with(&[0x4C, 0x6F, 0xA7, 0x94]) {
+        return true;
+    }
+    declared_xml_encoding(body).is_some_and(|encoding| {
+        let upper = encoding.to_ascii_uppercase();
+        ["UTF-16", "UTF-32", "UCS-2", "UCS-4", "UTF-7"]
+            .iter()
+            .any(|prefix| upper.starts_with(prefix))
+    })
+}
+
+/// The `encoding` pseudo-attribute of a leading XML declaration.
+fn declared_xml_encoding(body: &[u8]) -> Option<String> {
+    if !body.starts_with(b"<?xml") {
+        return None;
+    }
+    let decl = body.get(..body.len().min(1024))?;
+    let end = find_seq(decl, b"?>")?;
+    let decl = decl.get(..end)?;
+    let after = find_seq(decl, b"encoding").map(|at| at + b"encoding".len())?;
+    let rest = decl.get(after..)?;
+    let rest = rest.get(rest.iter().take_while(|b| b.is_ascii_whitespace()).count()..)?;
+    let rest = rest.strip_prefix(b"=")?;
+    let rest = rest.get(rest.iter().take_while(|b| b.is_ascii_whitespace()).count()..)?;
+    let (&quote, value) = rest.split_first()?;
+    if !matches!(quote, b'"' | b'\'') {
+        return None;
+    }
+    let len = value.iter().position(|b| *b == quote)?;
+    Some(String::from_utf8_lossy(value.get(..len)?).into_owned())
 }
 
 /// Collect one element's attribute values into the `XML://@*` collection.
-fn collect_attrs(e: &BytesStart<'_>, out: &mut Vec<String>) {
-    for attr in e.attributes() {
-        if out.len() >= MAX_XML_ATTRS {
-            metrics::record_budget_event(BudgetEvent::CrsXmlAttrsExceeded);
-            return;
-        }
-        if let Ok(a) = attr
-            && let Ok(value) = a.normalized_value(quick_xml::XmlVersion::Implicit1_0)
-            && !value.is_empty()
-        {
-            out.push(value.into_owned());
+///
+/// Duplicate names are kept (the duplicate check would hide the second
+/// value), a value that is not UTF-8 or names an unknown entity is kept
+/// lossy, and a malformed attribute is an error.
+fn collect_attrs(element: &BytesStart<'_>, out: &mut Vec<String>, pos: u64, f: &mut Findings) {
+    let mut attributes = element.attributes();
+    attributes.with_checks(false);
+    for attr in attributes {
+        match attr {
+            Ok(attr) => {
+                let value = attr_value(&attr);
+                if !value.is_empty() {
+                    out.push(value);
+                }
+            }
+            Err(_) => f.lose(UninspectableReason::XmlSyntax, pos),
         }
     }
 }
 
-/// Flatten a JSON body into `ARGS_POST` members, as `ModSecurity`'s JSON body
-/// processor does.
+fn attr_value(attr: &Attribute<'_>) -> String {
+    if let Ok(value) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
+        return value.into_owned();
+    }
+    let lossy = String::from_utf8_lossy(&attr.value).into_owned();
+    let retry = Attribute {
+        key: attr.key,
+        value: Cow::Borrowed(lossy.as_bytes()),
+    };
+    retry
+        .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+        .map_or_else(|_| lossy.clone(), Cow::into_owned)
+}
+
+/// Resolve a reference into the text run: numeric (`&#39;`, `&#x27;`) or one
+/// of the five predefined entities.
+fn push_reference(text: &mut String, reference: &BytesRef<'_>) {
+    let name = String::from_utf8_lossy(reference);
+    if let Some(c) = decode_numeric_char_ref(&name) {
+        text.push(c);
+    } else if let Some(replacement) = quick_xml::escape::resolve_predefined_entity(&name) {
+        text.push_str(replacement);
+    }
+}
+
+fn push_lossy(text: &mut String, bytes: &[u8]) {
+    text.push_str(&String::from_utf8_lossy(bytes));
+}
+
+/// Bytes at the end of `bytes` that start a UTF-8 sequence the buffer ends
+/// before completing (0 to 3).
+fn incomplete_utf8_tail(bytes: &[u8]) -> usize {
+    for back in 1..=3usize.min(bytes.len()) {
+        let Some(&b) = bytes.get(bytes.len() - back) else {
+            break;
+        };
+        if (b & 0xC0) == 0x80 {
+            continue;
+        }
+        let need = match b {
+            0xC0..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF7 => 4,
+            _ => return 0,
+        };
+        return if need > back { back } else { 0 };
+    }
+    0
+}
+
+/// The last `max` bytes of `text`, starting on a character boundary.
+fn text_tail(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_owned();
+    }
+    let mut cut = text.len() - max;
+    while cut < text.len() && !text.is_char_boundary(cut) {
+        cut += 1;
+    }
+    text.get(cut..).unwrap_or_default().to_owned()
+}
+
+fn find_seq(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|window| window == needle)
+}
+
+// ─── One-shot entry points ────────────────────────────────────────────────────
+
+/// Parse a whole `body` as XML and return the two surfaces CRS selects from
+/// it. The streaming scanner fed once, so there is no size cap; malformed
+/// input yields whatever was read.
+pub fn parse_xml(body: &[u8]) -> XmlBody {
+    let mut findings = Findings::new();
+    XmlScanner::new().feed(body, 0, &mut findings)
+}
+
+/// Flatten a whole JSON body into `ARGS_POST` members, as `ModSecurity`'s JSON
+/// body processor does.
 ///
 /// # The naming is upstream's, and rules depend on it
 ///
@@ -240,76 +2157,21 @@ fn collect_attrs(e: &BytesStart<'_>, out: &mut Vec<String>) {
 /// `json_add_argument`); `null` is skipped, because upstream's member for it is
 /// empty and an empty value cannot match any CRS pattern.
 ///
-/// Returns an empty vector — never an error — for a body that is not JSON, is
-/// nested past [`MAX_PARSE_INPUT_DEPTH`], or exceeds [`MAX_BODY_BYTES`]. The
-/// caller's raw-body surface is unaffected either way.
+/// This is the streaming scanner fed the whole body as one window, so the
+/// per-window caps apply once; a document the dialect cannot read yields its
+/// quoted literals as anonymous members instead of nothing.
 pub fn json_args(body: &[u8]) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    if body.is_empty() {
-        return out;
-    }
-    // Split apart so the two declines are distinguishable in the exposition:
-    // "your API posts bodies over 64 KiB" and "someone is sending 65-deep
-    // brackets" are different problems with different remedies.
-    if body.len() > MAX_BODY_BYTES {
-        metrics::record_budget_event(BudgetEvent::CrsJsonBodyTooLarge);
-        return out;
-    }
-    if nesting_depth(body) > MAX_PARSE_INPUT_DEPTH {
-        metrics::record_budget_event(BudgetEvent::CrsJsonInputTooDeep);
-        return out;
-    }
-    let Ok(root) = serde_json::from_slice::<serde_json::Value>(body) else {
-        return out;
-    };
-    let mut visited = 0usize;
-    let mut stack: Vec<(&serde_json::Value, String, usize)> = vec![(&root, String::new(), 0)];
-    while let Some((node, path, depth)) = stack.pop() {
-        if out.len() >= MAX_JSON_ARGS || visited >= MAX_JSON_NODES {
-            metrics::record_budget_event(BudgetEvent::CrsJsonArgsExceeded);
-            break;
-        }
-        visited = visited.saturating_add(1);
-        match node {
-            serde_json::Value::Object(map) => {
-                if depth >= MAX_JSON_DEPTH {
-                    metrics::record_budget_event(BudgetEvent::CrsJsonDepthExceeded);
-                    continue;
-                }
-                for (key, value) in map {
-                    let child = if path.is_empty() {
-                        key.clone()
-                    } else {
-                        format!("{path}.{key}")
-                    };
-                    stack.push((value, child, depth.saturating_add(1)));
-                }
-            }
-            // An array contributes no name of its own upstream: its elements are
-            // members of the key the array is bound to.
-            serde_json::Value::Array(items) => {
-                if depth >= MAX_JSON_DEPTH {
-                    metrics::record_budget_event(BudgetEvent::CrsJsonDepthExceeded);
-                    continue;
-                }
-                for value in items {
-                    stack.push((value, path.clone(), depth.saturating_add(1)));
-                }
-            }
-            serde_json::Value::String(text) => out.push((path, text.clone())),
-            serde_json::Value::Number(number) => out.push((path, number.to_string())),
-            serde_json::Value::Bool(flag) => out.push((path, flag.to_string())),
-            serde_json::Value::Null => {}
-        }
-    }
-    out
+    let mut findings = Findings::new();
+    let mut emitter = Emitter::default();
+    JsonScanner::new(false).feed(body, 0, &mut emitter, &mut findings);
+    emitter.finish()
 }
 
 /// String-aware maximum bracket / paren nesting depth. Counts `{ [ (` opens and
 /// `} ] )` closes, skipping anything inside a `"…"` string (with `\` escaping) so
 /// brackets in a benign string value never inflate the estimate. A cheap linear
-/// pre-parse `DoS` guard — an over-approximation is safe (it only declines more
-/// aggressively), never a panic.
+/// pre-parse `DoS` guard for Lane 2 — an over-approximation is safe (it only
+/// declines more aggressively), never a panic.
 pub fn nesting_depth(bytes: &[u8]) -> usize {
     let mut depth: usize = 0;
     let mut max: usize = 0;
@@ -356,12 +2218,102 @@ pub fn decode_numeric_char_ref(name: &str) -> Option<char> {
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
+
     use super::*;
+
+    const SQLI: &str = "1' UNION SELECT password FROM users-- -";
+    const JSON: Option<&str> = Some("application/json");
+    const XML: Option<&str> = Some("application/xml");
+    const PLAIN: Option<&str> = Some("text/plain");
+
+    /// No members.
+    const NONE: [(String, String); 0] = [];
+
+    /// A body and the members it must yield.
+    type Case = (&'static [u8], &'static [(&'static str, &'static str)]);
 
     fn sorted(mut args: Vec<(String, String)>) -> Vec<(String, String)> {
         args.sort();
         args
     }
+
+    fn pairs(items: &[(&str, &str)]) -> Vec<(String, String)> {
+        items
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect()
+    }
+
+    /// Cut `body` the way the gateway does: each window brings `step` new
+    /// bytes and repeats up to `overlap` bytes of the one before. The first
+    /// window holds at least four bytes, as the gateway's always does (it is
+    /// the whole body or at least 64 KiB), which the BOM and encoding checks
+    /// rely on.
+    fn windows(body: &[u8], step: usize, overlap: usize) -> Vec<(u64, &[u8])> {
+        let mut out = Vec::new();
+        let mut end = 0usize;
+        loop {
+            let start = if end == 0 { 0 } else { end - overlap.min(step - 1) };
+            let next = if end == 0 { step.max(4) } else { end + step }.min(body.len());
+            out.push((u64::try_from(start).unwrap(), body.get(start..next).unwrap()));
+            end = next;
+            if end >= body.len() {
+                return out;
+            }
+        }
+    }
+
+    struct Run {
+        args: Vec<(String, String)>,
+        xml: Vec<XmlBody>,
+        scanner: StructuredBodyScanner,
+    }
+
+    impl Run {
+        fn lost(&mut self) -> Option<Uninspectable> {
+            self.scanner.take_unreported()
+        }
+
+        fn reason(&mut self) -> Option<UninspectableReason> {
+            self.lost().map(|lost| lost.reason)
+        }
+
+        fn text(&self) -> String {
+            self.xml
+                .iter()
+                .rev()
+                .find(|xml| !xml.text.is_empty())
+                .map(|xml| xml.text.clone())
+                .unwrap_or_default()
+        }
+
+        fn attrs(&self) -> Vec<String> {
+            self.xml.iter().flat_map(|xml| xml.attrs.clone()).collect()
+        }
+    }
+
+    fn scan(content_type: Option<&str>, body: &[u8], step: usize, overlap: usize) -> Run {
+        let mut scanner = StructuredBodyScanner::new();
+        let mut args = Vec::new();
+        let mut xml = Vec::new();
+        for (offset, window) in windows(body, step, overlap) {
+            let out = scanner.feed(content_type, window, offset);
+            args.extend(out.args);
+            xml.extend(out.xml);
+        }
+        Run { args, xml, scanner }
+    }
+
+    fn whole(content_type: Option<&str>, body: &[u8]) -> Run {
+        scan(content_type, body, body.len().max(1), 0)
+    }
+
+    fn gateway(content_type: Option<&str>, body: &[u8]) -> Run {
+        scan(content_type, body, 64 * 1024, 4 * 1024)
+    }
+
+    // ── Routing ──────────────────────────────────────────────────────────────
 
     #[test]
     fn the_xml_content_types_upstream_rule_200000_selects() {
@@ -377,14 +2329,515 @@ mod tests {
     }
 
     #[test]
-    fn the_json_content_type_is_a_prefix_test_not_a_substring_one() {
-        assert!(is_json_content_type(Some("application/json")));
-        assert!(is_json_content_type(Some("application/json; charset=utf-8")));
-        assert!(is_json_content_type(Some("Application/JSON")));
-        assert!(!is_json_content_type(Some("text/plain; x=application/json")));
-        assert!(!is_json_content_type(Some("application/ld+json")));
-        assert!(!is_json_content_type(None));
+    fn json_routing_covers_the_types_origins_decode_as_json() {
+        let routed = BodyRoute::Json { sniffed: false };
+        for content_type in [
+            "application/json",
+            "application/json; charset=utf-8",
+            "Application/JSON",
+            "application/json-seq",
+            "text/json",
+            " text/json ;charset=utf-8",
+            "application/vnd.api+json",
+            "application/merge-patch+json",
+            "application/ld+json",
+        ] {
+            assert_eq!(route(Some(content_type), b"x"), routed, "{content_type}");
+        }
+        assert_eq!(route(Some("application/xml"), b"{"), BodyRoute::Xml);
+        assert_eq!(route(Some("multipart/form-data; boundary=x"), b"{"), BodyRoute::None);
     }
+
+    /// The JSON test reads the media type, never a parameter: this body is
+    /// `text/plain` and only its first byte can make it JSON.
+    #[test]
+    fn the_json_content_type_is_a_prefix_test_not_a_substring_one() {
+        let content_type = Some("text/plain; x=application/json");
+        assert_eq!(route(content_type, b"x=1"), BodyRoute::None);
+        assert_eq!(route(content_type, b"{}"), BodyRoute::Json { sniffed: true });
+    }
+
+    #[test]
+    fn unclaimed_bodies_are_sniffed_by_their_first_byte() {
+        let sniffed = BodyRoute::Json { sniffed: true };
+        for content_type in [
+            None,
+            Some(""),
+            Some("text/plain"),
+            Some("text/plain;charset=UTF-8"),
+            Some("application/octet-stream"),
+            Some("application/x-ndjson"),
+            Some("application/x-www-form-urlencoded"),
+        ] {
+            assert_eq!(route(content_type, b"{\"a\":1}"), sniffed, "{content_type:?}");
+            assert_eq!(route(content_type, b" [1]"), sniffed, "{content_type:?}");
+            assert_eq!(route(content_type, b"a={}"), BodyRoute::None, "{content_type:?}");
+        }
+        // A BOM, then any run of whitespace including RS, does not hide it.
+        let mut padded = UTF8_BOM.to_vec();
+        padded.extend(std::iter::repeat_n(b' ', 70_000));
+        padded.extend_from_slice(b"\x1e\r\n\t{");
+        assert_eq!(route(PLAIN, &padded), sniffed);
+        // UTF-16 is never sniffed.
+        assert_eq!(route(PLAIN, b"\xff\xfe{\x00"), BodyRoute::None);
+    }
+
+    #[test]
+    fn the_streaming_scanner_decides_a_sniff_once_the_first_byte_arrives() {
+        let mut scanner = StructuredBodyScanner::new();
+        let _ = scanner.feed(PLAIN, b"    ", 0);
+        assert_eq!(scanner.route(), BodyRoute::None);
+        let out = scanner.feed(PLAIN, b"{\"q\":\"x\"}", 4);
+        assert_eq!(out.route, BodyRoute::Json { sniffed: true });
+        assert_eq!(out.args, pairs(&[("q", "x")]));
+    }
+
+    // ── JSON naming (upstream `msc_json.c` parity) ───────────────────────────
+
+    #[test]
+    fn json_leaves_take_the_dotted_key_path_upstream_gives_them() {
+        let args = sorted(json_args(br#"{"a":{"b":"x"},"c":"y"}"#));
+        assert_eq!(args, pairs(&[("a.b", "x"), ("c", "y")]));
+    }
+
+    #[test]
+    fn json_array_elements_are_members_of_the_key_that_holds_the_array() {
+        let args = sorted(json_args(br#"{"tags":["one","two"]}"#));
+        assert_eq!(args, pairs(&[("tags", "one"), ("tags", "two")]));
+        let nested = json_args(br#"["x",{"a":["y",["z"]]},{"b":{"c":1}}]"#);
+        assert_eq!(nested, pairs(&[("", "x"), ("a", "y"), ("a", "z"), ("b.c", "1")]));
+    }
+
+    #[test]
+    fn a_nosql_operator_key_survives_as_the_member_name() {
+        // CRS-942290 reads this through ARGS_NAMES and nothing else.
+        assert_eq!(json_args(br#"{"$not": "foo"}"#), pairs(&[("$not", "foo")]));
+    }
+
+    #[test]
+    fn json_scalars_other_than_null_become_members() {
+        let args = sorted(json_args(br#"{"n":42,"t":true,"z":null}"#));
+        assert_eq!(args, pairs(&[("n", "42"), ("t", "true")]));
+    }
+
+    #[test]
+    fn an_empty_container_still_names_its_key() {
+        let args = json_args(br#"{"$where":{},"a":[],"b":{"c":[]}}"#);
+        assert_eq!(args, pairs(&[("$where", ""), ("a", ""), ("b.c", "")]));
+        assert_eq!(json_args(b"{}"), NONE);
+        assert_eq!(json_args(b"[]"), NONE);
+    }
+
+    // ── JSON dialect ─────────────────────────────────────────────────────────
+
+    /// Every deviation of the lenient dialect is read and flagged once.
+    #[test]
+    fn every_dialect_deviation_is_read_and_flagged() {
+        let cases: &[Case] = &[
+            (b"\xef\xbb\xbf{\"a\":\"x\"}", &[("a", "x")]),
+            (
+                b"{\"a\":NaN,\"b\":-Infinity,\"c\":0x1F,\"d\":undefined}",
+                &[("a", "NaN"), ("b", "-Infinity"), ("c", "0x1F"), ("d", "undefined")],
+            ),
+            (br#"{"a":"x\uD800y"}"#, &[("a", "x\u{FFFD}y")]),
+            (br#"{"a":"\uDC00"}"#, &[("a", "\u{FFFD}")]),
+            (br#"{"a":"\x41"}"#, &[("a", "x41")]),
+            (br#"{"a":"\u12g"}"#, &[("a", "u12g")]),
+            (b"{\"a\":\"x\ty\"}", &[("a", "x\ty")]),
+            (b"{\"a\":\"x\xffy\"}", &[("a", "x\u{FFFD}y")]),
+            (br#"{"a":["x",],}"#, &[("a", "x")]),
+            (b"{/*c*/\"a\"://c\n\"x\"}", &[("a", "x")]),
+            ("{\"a\"://c\u{2028}\"x\"}".as_bytes(), &[("a", "x")]),
+            (b"{a:'x',$b_c-d:'y'}", &[("a", "x"), ("$b_c-d", "y")]),
+            (
+                b"{\"a\":\"x\"}\n{\"b\":\"y\"}\n[\"z\"]",
+                &[("a", "x"), ("b", "y"), ("", "z")],
+            ),
+            (b"\x1e{\"a\":\"x\"}", &[("a", "x")]),
+        ];
+        for (body, expected) in cases {
+            let mut run = whole(JSON, body);
+            assert_eq!(run.args, pairs(expected), "{}", String::from_utf8_lossy(body));
+            assert_eq!(run.lost(), None, "{}", String::from_utf8_lossy(body));
+            assert!(
+                run.scanner.take_signals().tolerated,
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+        }
+    }
+
+    #[test]
+    fn standard_json_is_not_flagged() {
+        let body = br#"{"a":"x\u00e9\"\\\/\n\uD83D\uDE00","b":[1,-2.5e3,true,false,null],"c":{}}"#;
+        let mut run = whole(JSON, body);
+        assert_eq!(
+            run.args,
+            pairs(&[
+                ("a", "x\u{e9}\"\\/\n\u{1F600}"),
+                ("b", "1"),
+                ("b", "-2.5e3"),
+                ("b", "true"),
+                ("b", "false"),
+                ("c", ""),
+            ])
+        );
+        assert_eq!(run.scanner.take_signals(), StructuredSignals::default());
+    }
+
+    #[test]
+    fn a_byte_the_dialect_cannot_place_is_reported_and_extraction_takes_over() {
+        let mut run = whole(JSON, br#"{"a" "b", "c": "x"}"#);
+        assert_eq!(
+            run.lost(),
+            Some(Uninspectable {
+                reason: UninspectableReason::JsonSyntax,
+                offset: 5,
+            })
+        );
+        assert_eq!(
+            run.args,
+            pairs(&[("a", ""), ("", "b"), ("", "c"), ("", "x")]).split_off(1)
+        );
+        // Latched: one decision per request.
+        assert_eq!(run.lost(), None);
+        for body in [&br#"{"a":}"#[..], b"[1:2]", br#"{"a":1]"#, b"{,}", b"[1 2]", b"}"] {
+            let mut run = whole(JSON, body);
+            assert_eq!(
+                run.reason(),
+                Some(UninspectableReason::JsonSyntax),
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+        }
+    }
+
+    #[test]
+    fn what_follows_the_first_value_never_fails_closed() {
+        for body in [&br#"{"a":"x"}]"#[..], br#"{"a":"x"} {"b" "c"}"#, b"\"x\" junk 'lit'"] {
+            let mut run = whole(JSON, body);
+            assert_eq!(run.lost(), None, "{}", String::from_utf8_lossy(body));
+        }
+        let run = whole(JSON, br#"{"a":"x"} {"b" "c"}"#);
+        assert_eq!(run.args, pairs(&[("a", "x"), ("", "c")]));
+    }
+
+    #[test]
+    fn an_unfinished_or_empty_body_is_not_a_failure() {
+        let mut truncated = whole(JSON, br#"{"a":"b"#);
+        assert_eq!(truncated.lost(), None);
+        assert_eq!(truncated.args, pairs(&[("a", "b")]));
+        for body in [&b""[..], b"  \n\t ", br#"{"a":["#] {
+            let mut run = whole(JSON, body);
+            assert_eq!(run.lost(), None);
+        }
+    }
+
+    #[test]
+    fn nesting_is_tracked_to_the_depth_cap() {
+        let nested = |depth: usize| format!("{}\"x\"{}", "[".repeat(depth), "]".repeat(depth));
+        let mut at_cap = whole(JSON, nested(JSON_MAX_DEPTH).as_bytes());
+        assert_eq!(at_cap.lost(), None);
+        assert_eq!(at_cap.args, pairs(&[("", "x")]));
+
+        let mut over = whole(JSON, nested(JSON_MAX_DEPTH + 1).as_bytes());
+        assert_eq!(
+            over.lost(),
+            Some(Uninspectable {
+                reason: UninspectableReason::JsonDepth,
+                offset: u64::try_from(JSON_MAX_DEPTH).unwrap(),
+            })
+        );
+        assert_eq!(over.args, pairs(&[("", "x")]));
+    }
+
+    /// A deep decoy must not hide the sibling that follows it.
+    #[test]
+    fn a_sibling_after_a_deep_decoy_is_still_seen() {
+        let decoy = |depth: usize| {
+            format!(
+                "{{\"decoy\":{}{},\"q\":\"{SQLI}\"}}",
+                "[".repeat(depth),
+                "]".repeat(depth)
+            )
+        };
+        let shallow = json_args(decoy(100).as_bytes());
+        assert!(shallow.contains(&("q".to_owned(), SQLI.to_owned())));
+
+        let deep = decoy(600);
+        let mut routed = whole(JSON, deep.as_bytes());
+        assert_eq!(routed.reason(), Some(UninspectableReason::JsonDepth));
+        assert!(routed.args.iter().any(|(_, value)| value == SQLI));
+
+        let mut sniffed = whole(PLAIN, deep.as_bytes());
+        assert_eq!(sniffed.lost(), None, "a sniffed body never fails closed");
+        assert!(sniffed.scanner.take_signals().sniffed_fallback);
+        assert!(sniffed.args.iter().any(|(_, value)| value == SQLI));
+    }
+
+    #[test]
+    fn a_utf16_or_utf32_body_is_an_encoding_failure_when_routed_and_not_json_when_sniffed() {
+        for body in [
+            &b"\xff\xfe{\x00\"\x00"[..],
+            b"\xfe\xff\x00{",
+            b"\x00{\x00\"",
+            b"\x00\x00\xfe\xff",
+        ] {
+            let mut routed = whole(JSON, body);
+            assert_eq!(
+                routed.lost(),
+                Some(Uninspectable {
+                    reason: UninspectableReason::JsonEncoding,
+                    offset: 0,
+                })
+            );
+            let mut sniffed = whole(PLAIN, body);
+            assert_eq!(sniffed.lost(), None);
+            assert_eq!(sniffed.scanner.route(), BodyRoute::None);
+            assert_eq!(sniffed.args, NONE);
+        }
+    }
+
+    #[test]
+    fn a_long_value_is_emitted_in_fragments_that_share_four_kib() {
+        let value: String = (0..200_000u32)
+            .map(|i| char::from(b'a' + u8::try_from(i % 26).unwrap()))
+            .collect();
+        let body = format!("{{\"v\":\"{value}\"}}");
+        let run = whole(JSON, body.as_bytes());
+        assert!(run.args.len() >= 4);
+        assert!(
+            run.args
+                .iter()
+                .all(|(name, fragment)| name == "v" && fragment.len() <= FRAGMENT_BYTES)
+        );
+        let mut rebuilt = run.args.first().unwrap().1.clone();
+        for pair in run.args.windows(2) {
+            if let [(_, a), (_, b)] = pair {
+                let shared = a.get(a.len() - FRAGMENT_OVERLAP_BYTES..).unwrap();
+                assert!(b.starts_with(shared));
+                rebuilt.push_str(b.get(FRAGMENT_OVERLAP_BYTES..).unwrap());
+            }
+        }
+        assert_eq!(rebuilt, value);
+    }
+
+    /// Every byte of an open value is inspected in the window it arrived in,
+    /// and a payload cut by the window end is seen whole in the next one.
+    #[test]
+    fn an_open_value_is_flushed_at_every_window_end() {
+        let pad = "A".repeat(64 * 1024 - 20);
+        let body = format!("{{\"v\":\"{pad}{SQLI}\"}}");
+        let mut scanner = StructuredBodyScanner::new();
+        let (first, second) = body.as_bytes().split_at(64 * 1024);
+        let out = scanner.feed(JSON, first, 0);
+        assert!(out.args.iter().any(|(name, value)| name == "v" && value.len() > 60_000));
+        let mut next = first.get(first.len() - 4096..).unwrap().to_vec();
+        next.extend_from_slice(second);
+        let out = scanner.feed(JSON, &next, u64::try_from(first.len() - 4096).unwrap());
+        assert!(out.args.iter().any(|(name, value)| name == "v" && value.contains(SQLI)));
+    }
+
+    #[test]
+    fn leaves_past_the_member_cap_are_folded_not_dropped() {
+        let members: Vec<String> = (0..600).map(|i| format!("\"k{i}\":\"v{i}\"")).collect();
+        let body = format!("{{{}}}", members.join(","));
+        let args = json_args(body.as_bytes());
+        assert_eq!(args.len(), MAX_JSON_ARGS + 1);
+        let (name, fold) = args.last().unwrap();
+        assert_eq!(name, "");
+        assert!(fold.starts_with("k512=v512 k513=v513 "), "{fold}");
+        assert!(fold.ends_with(" k599=v599"), "{fold}");
+    }
+
+    /// The fold adds no shell syntax: an ordinary `url` key past the cap must
+    /// not read as `&url`, a chained Windows command to CRS-932370.
+    #[test]
+    fn the_fold_adds_no_command_separator() {
+        let members: Vec<String> = (0..600)
+            .map(|i| format!("{{\"url\":\"https://example.com/{i}\",\"print\":true,\"tags\":[\"a\",\"b\"]}}"))
+            .collect();
+        let args = json_args(format!("[{}]", members.join(",")).as_bytes());
+        let (_, fold) = args.last().unwrap();
+        assert!(
+            fold.contains(" url=https://example.com/") && fold.contains(" print=true"),
+            "{fold}"
+        );
+        assert!(!fold.contains(['&', ';', '|', '\n', '\r']), "{fold}");
+    }
+
+    #[test]
+    fn name_bytes_past_the_window_cap_are_folded() {
+        let key = "k".repeat(200);
+        let members: Vec<String> = (0..400).map(|i| format!("\"{key}{i}\":\"v\"")).collect();
+        let args = json_args(format!("{{{}}}", members.join(",")).as_bytes());
+        let (named, fold) = args.split_at(args.len() - 1);
+        assert!(named.len() < 400);
+        assert!(named.iter().map(|(name, _)| name.len()).sum::<usize>() <= JSON_NAME_BYTES_PER_WINDOW);
+        assert_eq!(fold.first().map(|(name, _)| name.as_str()), Some(""));
+    }
+
+    #[test]
+    fn a_long_path_is_shortened_from_the_left_and_keeps_the_leaf_key() {
+        let seg = "s".repeat(200);
+        let opens = (1..=6).fold(String::new(), |mut acc, i| {
+            let _ = write!(acc, "{{\"{seg}{i}\":");
+            acc
+        });
+        let body = format!("{opens}{{\"leaf\":\"x\"}}{}", "}".repeat(6));
+        let args = json_args(body.as_bytes());
+        let (name, value) = args.first().unwrap();
+        assert!(name.len() <= JSON_NAME_MAX_BYTES, "{}", name.len());
+        assert!(name.ends_with(&format!("{seg}6.leaf")));
+        assert!(!name.contains(&format!("{seg}1")));
+        assert_eq!(value, "x");
+    }
+
+    #[test]
+    fn a_long_key_is_also_inspected_as_a_value() {
+        let key = format!("{}{SQLI}", "k".repeat(300));
+        let args = json_args(format!("{{\"p\":{{\"{key}\":\"v\"}}}}").as_bytes());
+        assert!(args.contains(&("p".to_owned(), key.clone())));
+        let head = key.get(..JSON_KEY_NAME_BYTES).unwrap();
+        assert!(args.contains(&(format!("p.{head}"), "v".to_owned())));
+    }
+
+    // ── Windowing ────────────────────────────────────────────────────────────
+
+    const JSON_CORPUS: &[&str] = &[
+        r#"{"a":{"b":"x"},"c":["y",1,true,null],"d":{},"e":[[]]}"#,
+        "{\"s\":\"\\u0027\\uD83D\\uDE00\\ud800x\\n\\\"\\\\\",\"u\":\"caf\u{e9} \u{1F600}\"}",
+        "\u{FEFF}{a:'x', // c\n \"b\":[NaN,-Infinity,], /* c */ 'c':0x1F,}",
+        "{\"a\":\"x\"}\n{\"b\":\"y\"}\n[\"z\"]",
+        "{\"a\" \"b\", \"c\": 'it''s'}",
+        "[[[[\"deep\"]]],{\"k\":[{\"l\":\"m\"}]}]",
+    ];
+
+    /// `split` holds every member of `whole`, plus prefixes of them: an open
+    /// value is flushed at each window end (a bare `null` too, before it is
+    /// known to be `null`).
+    fn assert_same_modulo_fragments(whole: &[(String, String)], split: &[(String, String)], context: &str) {
+        let mut extra = split.to_vec();
+        for member in whole {
+            let at = extra.iter().position(|m| m == member);
+            assert!(at.is_some(), "{context}: missing {member:?} in {split:?}");
+            if let Some(at) = at {
+                extra.remove(at);
+            }
+        }
+        for (name, value) in &extra {
+            let prefix = whole.iter().any(|(n, v)| n == name && v.starts_with(value.as_str()));
+            assert!(
+                prefix || "null".starts_with(value.as_str()),
+                "{context}: stray {name:?}={value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn json_split_at_every_point_yields_the_same_members() {
+        for (i, doc) in JSON_CORPUS.iter().enumerate() {
+            let mut reference = whole(JSON, doc.as_bytes());
+            let expected_lost = reference.lost();
+            for step in 1..=64 {
+                for overlap in [0, 4] {
+                    let mut run = scan(JSON, doc.as_bytes(), step, overlap);
+                    let context = format!("doc {i} step {step} overlap {overlap}");
+                    assert_same_modulo_fragments(&reference.args, &run.args, &context);
+                    assert_eq!(run.lost(), expected_lost, "{context}");
+                }
+            }
+        }
+    }
+
+    const XML_CORPUS: &[&str] = &[
+        "<?xml version=\"1.0\"?><r a=\"1\" b='x&amp;y'><!-- c <q> --><![CDATA[ c<!--d ]]>t&lt;&#39;&#x27;<e/>\u{e9}</r>",
+        "<!DOCTYPE r [<!ELEMENT r ANY>]><r><?pi data?>text<b c=\"d\">more</b>&amp;&quot;</r>",
+    ];
+
+    #[test]
+    fn xml_split_at_every_point_yields_the_same_text_and_attributes() {
+        for (i, doc) in XML_CORPUS.iter().enumerate() {
+            let mut reference = whole(XML, doc.as_bytes());
+            assert_eq!(reference.lost(), None, "doc {i}");
+            for step in 1..=64 {
+                for overlap in [0, 4] {
+                    let mut run = scan(XML, doc.as_bytes(), step, overlap);
+                    let context = format!("doc {i} step {step} overlap {overlap}");
+                    assert_eq!(run.lost(), None, "{context}");
+                    assert_eq!(run.text(), reference.text(), "{context}");
+                    assert_eq!(run.attrs(), reference.attrs(), "{context}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_gap_between_windows_is_a_desync() {
+        let mut routed = StructuredBodyScanner::new();
+        let _ = routed.feed(JSON, br#"{"a":"x","#, 0);
+        let out = routed.feed(JSON, br#"zz "b":"y"}"#, 100);
+        assert_eq!(
+            routed.take_unreported(),
+            Some(Uninspectable {
+                reason: UninspectableReason::WindowDesync,
+                offset: 100,
+            })
+        );
+        assert_eq!(out.args, pairs(&[("", "b"), ("", "y")]));
+
+        let mut sniffed = StructuredBodyScanner::new();
+        let _ = sniffed.feed(PLAIN, br#"{"a":"x","#, 0);
+        let _ = sniffed.feed(PLAIN, br#""b":"y"}"#, 100);
+        assert_eq!(sniffed.take_unreported(), None);
+        assert!(sniffed.take_signals().sniffed_fallback);
+
+        let mut xml = StructuredBodyScanner::new();
+        let _ = xml.feed(XML, b"<r>a", 0);
+        let _ = xml.feed(XML, b"b</r>", 50);
+        assert_eq!(
+            xml.take_unreported().map(|lost| lost.reason),
+            Some(UninspectableReason::WindowDesync)
+        );
+    }
+
+    #[test]
+    fn offset_zero_restarts_the_body() {
+        let mut scanner = StructuredBodyScanner::new();
+        let _ = scanner.feed(JSON, br#"{"a" "b"}"#, 0);
+        let out = scanner.feed(JSON, br#"{"a":"b"}"#, 0);
+        assert_eq!(out.args, pairs(&[("a", "b")]));
+        assert_eq!(scanner.take_unreported(), None);
+    }
+
+    #[test]
+    fn bytes_presented_twice_are_read_once() {
+        let mut scanner = StructuredBodyScanner::new();
+        let body = br#"{"a":"x","b":"y"}"#;
+        let first = scanner.feed(JSON, body.get(..10).unwrap(), 0);
+        let again = scanner.feed(JSON, body.get(2..10).unwrap(), 2);
+        let rest = scanner.feed(JSON, body.get(6..).unwrap(), 6);
+        assert_eq!(first.args, pairs(&[("a", "x")]));
+        assert_eq!(again.args, NONE);
+        assert_eq!(rest.args, pairs(&[("b", "y")]));
+    }
+
+    #[test]
+    fn retained_state_stays_small_for_a_one_mib_value() {
+        let body = format!("{{\"v\":\"{}\"}}", "A".repeat(1 << 20));
+        let cdata = format!("<r><![CDATA[{}]]></r>", "A".repeat(1 << 20));
+        let text = format!("<r>{}</r>", "A".repeat(1 << 20));
+        for (content_type, doc) in [(JSON, &body), (XML, &cdata), (XML, &text)] {
+            let mut scanner = StructuredBodyScanner::new();
+            for (offset, window) in windows(doc.as_bytes(), 64 * 1024, 4 * 1024) {
+                let _ = scanner.feed(content_type, window, offset);
+                assert!(scanner.retained_bytes() <= 8 * 1024, "{}", scanner.retained_bytes());
+            }
+            assert_eq!(scanner.take_unreported(), None);
+        }
+    }
+
+    // ── XML ──────────────────────────────────────────────────────────────────
 
     #[test]
     fn xml_text_is_the_documents_character_data_only() {
@@ -399,8 +2852,11 @@ mod tests {
 
     #[test]
     fn xml_attributes_are_one_member_each() {
-        let parsed = parse_xml(br#"<r><t a="1" b="2"/><t a="3"/></r>"#);
-        assert_eq!(parsed.attrs, vec!["1".to_owned(), "2".to_owned(), "3".to_owned()]);
+        let parsed = parse_xml(br#"<r><t a="1" b="2"/><t a="3" a="4"/></r>"#);
+        assert_eq!(
+            parsed.attrs,
+            vec!["1".to_owned(), "2".to_owned(), "3".to_owned(), "4".to_owned()]
+        );
         assert_eq!(parsed.text, "");
     }
 
@@ -423,80 +2879,161 @@ mod tests {
     }
 
     #[test]
-    fn an_oversized_body_is_declined_by_both_processors() {
-        let big = vec![b'a'; MAX_BODY_BYTES + 1];
-        assert_eq!(parse_xml(&big), XmlBody::default());
-        assert_eq!(json_args(&big), [] as [(String, String); 0]);
+    fn a_large_cdata_section_streams_across_windows() {
+        let doc = format!("<r><![CDATA[{}<!--]]><q>{SQLI}</q></r>", "A".repeat(100 * 1024));
+        let mut run = gateway(XML, doc.as_bytes());
+        assert_eq!(run.lost(), None);
+        assert!(run.xml.iter().any(|xml| xml.text.contains(SQLI)));
     }
 
     #[test]
-    fn json_leaves_take_the_dotted_key_path_upstream_gives_them() {
-        let args = sorted(json_args(br#"{"a":{"b":"x"},"c":"y"}"#));
+    fn a_large_comment_is_skipped_across_windows() {
+        let doc = format!("<r><!--{}<q>hidden</q>--><q>{SQLI}</q></r>", "A".repeat(100 * 1024));
+        let mut run = gateway(XML, doc.as_bytes());
+        assert_eq!(run.lost(), None);
+        assert!(run.xml.iter().all(|xml| !xml.text.contains("hidden")));
+        assert!(run.xml.iter().any(|xml| xml.text.contains(SQLI)));
+    }
+
+    /// CDATA opened in one window containing `<!--`: a reader restarted on
+    /// the next window must not take the rest for a comment.
+    #[test]
+    fn a_cdata_section_cut_by_a_window_keeps_its_meaning() {
+        let mut scanner = StructuredBodyScanner::new();
+        let first = format!("<r><![CDATA[{}<!--", "A".repeat(10 * 1024));
+        let _ = scanner.feed(XML, first.as_bytes(), 0);
+        let out = scanner.feed(
+            XML,
+            format!("]]><q>{SQLI}</q></r>").as_bytes(),
+            u64::try_from(first.len()).unwrap(),
+        );
+        assert!(out.xml.unwrap().text.contains(SQLI));
+        assert_eq!(scanner.take_unreported(), None);
+    }
+
+    #[test]
+    fn an_oversized_start_tag_is_reported_wherever_the_window_falls() {
+        let doc = format!("<r><t a=\"{}\">x</t></r>", "A".repeat(70 * 1024));
+        let mut one = whole(XML, doc.as_bytes());
         assert_eq!(
-            args,
-            vec![("a.b".to_owned(), "x".to_owned()), ("c".to_owned(), "y".to_owned()),]
+            one.lost(),
+            Some(Uninspectable {
+                reason: UninspectableReason::XmlMarkupBytes,
+                offset: 3,
+            })
         );
+        let mut windowed = gateway(XML, doc.as_bytes());
+        assert_eq!(windowed.reason(), Some(UninspectableReason::XmlMarkupBytes));
+        let huge = format!("<r><t a=\"{}\">x</t></r>", "A".repeat(200 * 1024));
+        let mut carried = gateway(XML, huge.as_bytes());
+        assert_eq!(carried.reason(), Some(UninspectableReason::XmlMarkupBytes));
     }
 
     #[test]
-    fn json_array_elements_are_members_of_the_key_that_holds_the_array() {
-        let args = sorted(json_args(br#"{"tags":["one","two"]}"#));
-        assert_eq!(
-            args,
-            vec![
-                ("tags".to_owned(), "one".to_owned()),
-                ("tags".to_owned(), "two".to_owned()),
-            ]
-        );
+    fn malformed_markup_is_an_xml_syntax_failure_and_inspection_resumes() {
+        let mut attr = whole(XML, b"<r a=>x</r>");
+        assert_eq!(attr.reason(), Some(UninspectableReason::XmlSyntax));
+        let doc = format!("<r><![XYZ]]>bad<q>{SQLI}</q></r>");
+        let mut bang = whole(XML, doc.as_bytes());
+        assert_eq!(bang.reason(), Some(UninspectableReason::XmlSyntax));
+        assert!(bang.text().contains(SQLI));
+        let mut amp = whole(XML, b"<r>a & b</r>");
+        assert_eq!(amp.reason(), Some(UninspectableReason::XmlSyntax));
     }
 
     #[test]
-    fn a_nosql_operator_key_survives_as_the_member_name() {
-        // CRS-942290 reads this through ARGS_NAMES and nothing else.
-        assert_eq!(
-            json_args(br#"{"$not": "foo"}"#),
-            vec![("$not".to_owned(), "foo".to_owned())]
-        );
+    fn an_unreadable_xml_encoding_is_reported() {
+        for doc in [
+            &b"\xff\xfe<\x00r\x00>\x00"[..],
+            b"\x00<\x00r",
+            b"<\x00r\x00",
+            b"<?xml version=\"1.0\" encoding=\"utf-16\"?><r/>",
+            b"<?xml version='1.0' encoding = 'UCS-4'?><r/>",
+            b"\x4c\x6f\xa7\x94\x93\x40",
+        ] {
+            let mut run = whole(XML, doc);
+            assert_eq!(
+                run.lost(),
+                Some(Uninspectable {
+                    reason: UninspectableReason::XmlEncoding,
+                    offset: 0,
+                }),
+                "{}",
+                String::from_utf8_lossy(doc)
+            );
+        }
+        // An 8-bit document keeps its ASCII payload visible.
+        let latin = b"<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><r>caf\xe9 ' OR 1=1--</r>";
+        let mut run = whole(XML, latin);
+        assert_eq!(run.lost(), None);
+        assert!(run.text().contains("' OR 1=1--"));
     }
 
     #[test]
-    fn json_scalars_other_than_null_become_members() {
-        let args = sorted(json_args(br#"{"n":42,"t":true,"z":null}"#));
-        assert_eq!(
-            args,
-            vec![("n".to_owned(), "42".to_owned()), ("t".to_owned(), "true".to_owned())]
-        );
+    fn attributes_past_the_cap_are_folded() {
+        let attrs = (0..600).fold(String::new(), |mut acc, i| {
+            let _ = write!(acc, " a{i}=\"v{i}\"");
+            acc
+        });
+        let parsed = parse_xml(format!("<r{attrs}/>").as_bytes());
+        assert_eq!(parsed.attrs.len(), MAX_XML_ATTRS);
+        assert_eq!(parsed.attrs.get(MAX_XML_ATTRS - 2).map(String::as_str), Some("v510"));
+        let fold = parsed.attrs.last().unwrap();
+        assert!(fold.starts_with("v511 v512 ") && fold.ends_with(" v599"), "{fold}");
     }
 
     #[test]
-    fn malformed_json_yields_no_members() {
-        assert_eq!(json_args(b"{not json"), [] as [(String, String); 0]);
-        assert_eq!(json_args(b""), [] as [(String, String); 0]);
+    fn the_text_of_one_window_is_replayed_ahead_of_the_next() {
+        let doc = format!("<r>{}{SQLI}</r>", "A".repeat(64 * 1024 - 20));
+        let run = gateway(XML, doc.as_bytes());
+        let second = run.xml.get(1).unwrap();
+        assert!(second.text.contains(SQLI));
+        assert!(second.text.len() > XML_TEXT_OVERLAP_BYTES);
     }
 
-    #[test]
-    fn pathological_json_nesting_is_declined_before_the_parser_runs() {
-        let deep = format!(
-            "{}1{}",
-            "[".repeat(MAX_PARSE_INPUT_DEPTH + 5),
-            "]".repeat(MAX_PARSE_INPUT_DEPTH + 5)
-        );
-        assert_eq!(json_args(deep.as_bytes()), [] as [(String, String); 0]);
-    }
-
-    #[test]
-    fn the_json_member_count_is_bounded() {
-        let members: Vec<String> = (0..(MAX_JSON_ARGS * 2)).map(|i| format!("\"k{i}\":\"v\"")).collect();
-        let body = format!("{{{}}}", members.join(","));
-        assert!(json_args(body.as_bytes()).len() <= MAX_JSON_ARGS);
-    }
+    // ── Robustness ───────────────────────────────────────────────────────────
 
     #[test]
     fn arbitrary_bytes_never_panic() {
-        for seed in 0u8..=255 {
-            let noise: Vec<u8> = (0..64).map(|i| seed.wrapping_mul(i).wrapping_add(i)).collect();
+        const ALPHABET: &[u8] = b"{}[]:,\"'\\/*u0dDA \n<>!?&;#x=-]\xef\xbb\xbf\xff\x00\xe2\x80\xa8";
+        for seed in 0u32..512 {
+            let noise: Vec<u8> = (0..300u32)
+                .map(|i| {
+                    let pick =
+                        usize::try_from(seed.wrapping_mul(2_654_435_761).wrapping_add(i.wrapping_mul(40_503)) >> 7)
+                            .unwrap_or(0);
+                    ALPHABET.get(pick % ALPHABET.len()).copied().unwrap_or(b' ')
+                })
+                .collect();
             let _ = parse_xml(&noise);
             let _ = json_args(&noise);
+            for content_type in [JSON, PLAIN, XML] {
+                let _ = scan(content_type, &noise, 7, 3);
+            }
+        }
+    }
+
+    #[test]
+    fn json_escapes_are_decoded_exactly_once() {
+        let cases: &[(&str, Option<&str>)] = &[
+            ("plain", None),
+            ("end\\", None),
+            ("\\u0027", Some("'")),
+            ("\\u0027\\u0027", Some("''")),
+            ("\\\\u0027", Some("\\u0027")),
+            ("a\\\\b", Some("a\\b")),
+            ("\\\"\\/", Some("\"/")),
+            ("\\b\\f\\n\\r\\t", Some("\u{8}\u{c}\n\r\t")),
+            ("\\uD83D\\uDE00", Some("\u{1F600}")),
+            ("\\uD800x", Some("\u{FFFD}x")),
+            ("\\uDC00", Some("\u{FFFD}")),
+            ("\\uD800\\uD800\\uDC00", Some("\u{FFFD}\u{10000}")),
+            ("\\x", Some("x")),
+            ("\\u12x", Some("u12x")),
+            ("{'q': \"1\\u0027 OR 1=1\"}", Some("{'q': \"1' OR 1=1\"}")),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(json_unescape_once(input).as_deref(), *expected, "{input}");
         }
     }
 }
