@@ -49,10 +49,13 @@
 //! parses, and the caller refuses the request as `ModSecurity`'s rule 200003
 //! does on `MULTIPART_STRICT_ERROR`.
 //!
-//! The envelope ends at its closing delimiter, but not for every origin: PHP
-//! goes on looking for the next delimiter line and parses the parts after it.
-//! A delimiter line after the close is therefore a [`StrictError`] as well
-//! ([`Multipart::delimiter_after_close`]).
+//! The envelope must read the same way inside, too. A line that starts with
+//! the delimiter but is not a delimiter line, a delimiter line after the
+//! close (PHP parses on past it), a folded part header, and a
+//! `Content-Disposition` whose `name` or `filename` PHP and RFC readers would
+//! take differently are all [`StrictError`]s ([`Multipart::strict_error`]):
+//! wherever PHP's `rfc1867.c` and this parser could disagree about which bytes
+//! are a part, a field or a file, the request is refused rather than guessed.
 //!
 //! # Bounds
 //!
@@ -155,25 +158,25 @@ impl<'a> Part<'a> {
 pub struct Multipart<'a> {
     parts: Vec<Part<'a>>,
     malformed: bool,
-    delimiter_after_close: bool,
+    strict: Option<StrictError>,
 }
 
 impl<'a> Multipart<'a> {
     /// `true` when this *is* a multipart envelope but it does not hold together.
     ///
     /// Structural failures only — a missing delimiter line, a part with no
-    /// header terminator, a limit exceeded, a missing closing delimiter. A part
-    /// with two `Content-Disposition:` headers is odd but perfectly parseable,
-    /// so it is *not* reported here; the rule that cares (CRS-922130) reads the
-    /// header lines and decides for itself.
+    /// header terminator, a limit exceeded, a missing closing delimiter. What
+    /// an origin would read differently is not malformed but a
+    /// [`Self::strict_error`].
     pub const fn malformed(&self) -> bool {
         self.malformed
     }
 
-    /// `true` when a delimiter line follows the closing delimiter; see
-    /// [`delimiter_after_close`].
-    pub const fn delimiter_after_close(&self) -> bool {
-        self.delimiter_after_close
+    /// The first strict error the walk met, which also ended it: an invalid
+    /// delimiter line, a delimiter line after the close, or a part header block
+    /// PHP would read differently. The parts read before it are kept.
+    pub const fn strict_error(&self) -> Option<StrictError> {
+        self.strict
     }
 
     /// How many parts were recognised.
@@ -350,6 +353,17 @@ pub enum StrictError {
     NoParts,
     /// A delimiter line follows the closing delimiter.
     DelimiterAfterClose,
+    /// A line that starts with the delimiter but is neither a delimiter line
+    /// (transport padding, then the line break) nor the closing one. PHP
+    /// compares the line as a C string, so `--boundary` and a NUL is a
+    /// delimiter there.
+    InvalidDelimiter,
+    /// A part header line that is folded onto the one before it, has no `:`,
+    /// or holds a NUL, or a second or misspelt `Content-Disposition`.
+    InvalidPartHeader,
+    /// A `Content-Disposition` whose `name` or `filename` PHP and RFC readers
+    /// would take differently.
+    InvalidDisposition,
 }
 
 impl StrictError {
@@ -362,6 +376,9 @@ impl StrictError {
             Self::InvalidBoundary => "invalid_boundary",
             Self::NoParts => "no_parts",
             Self::DelimiterAfterClose => "delimiter_after_close",
+            Self::InvalidDelimiter => "invalid_delimiter",
+            Self::InvalidPartHeader => "invalid_part_header",
+            Self::InvalidDisposition => "invalid_disposition",
         }
     }
 }
@@ -381,9 +398,15 @@ pub enum Boundary<'a> {
 ///
 /// Parameters are read with the RFC 9110 §5.6.6 grammar (RFC 2045 §5.1 for
 /// MIME): `;`-separated, each value a token or a quoted-string, a `;` inside
-/// quotes being data. Whitespace around `=` is tolerated, as most origin
-/// parsers tolerate it. The parameter *named* `boundary` (case-insensitively)
+/// quotes being data. The parameter *named* `boundary` (case-insensitively)
 /// is selected; zero or several of them is a [`StrictError`].
+///
+/// Its value must follow `boundary=` directly, and an unquoted value must be a
+/// token that runs to the `;` or the end: PHP and regex readers take the
+/// boundary from the byte after the `=` and trim nothing, so whitespace around
+/// the `=` or after an unquoted value is part of their boundary and not of
+/// the grammar's, and token readers stop at the first byte that is not a
+/// `tchar`. Whitespace after a closing quote is harmless and allowed.
 ///
 /// The value must also be one the substring-based parsers read the same way,
 /// because they are common origins: a quoted value holding a quoted-pair (PHP
@@ -420,9 +443,16 @@ pub fn boundary(content_type: &str) -> Boundary<'_> {
         _ => return Boundary::Strict(StrictError::DuplicateBoundary),
     };
 
+    let Some(after_name) = param
+        .raw
+        .get(param.name.len()..)
+        .and_then(|rest| rest.strip_prefix('='))
+    else {
+        return Boundary::Strict(StrictError::InvalidBoundary);
+    };
     let value = match param.value {
-        ParamValue::Token(value) if !value.contains(['"', ',']) => value,
-        ParamValue::Quoted { text, clean: true } if !text.contains([';', ',']) => text,
+        ParamValue::Token if after_name.bytes().all(is_tchar) => after_name,
+        ParamValue::Quoted { text, clean: true } if after_name.starts_with('"') && !text.contains([';', ',']) => text,
         _ => return Boundary::Strict(StrictError::InvalidBoundary),
     };
     if value.is_empty() {
@@ -478,14 +508,17 @@ struct Param<'a> {
     name_at: usize,
     name: &'a str,
     value: ParamValue<'a>,
+    /// The parameter as written, from its name to the `;` that ends it or the
+    /// end of the header.
+    raw: &'a str,
 }
 
 /// A parameter's value, as the RFC 9110 grammar classifies it.
 enum ParamValue<'a> {
     /// A name with no `=`.
     Absent,
-    /// An unquoted value, surrounding whitespace removed.
-    Token(&'a str),
+    /// An unquoted value, which [`Param::raw`] holds as written.
+    Token,
     /// A quoted-string without its quotes. `clean` is `false` when it holds a
     /// quoted-pair or something other than whitespace follows the closing quote
     /// before the next `;`.
@@ -525,22 +558,22 @@ impl<'a> Iterator for Params<'a> {
                     name_at,
                     name,
                     value: ParamValue::Absent,
+                    raw: self.text.get(name_at..name_end).unwrap_or_default(),
                 });
             }
             let value_at = skip_ows(bytes, name_end.saturating_add(1));
             let (value, next) = if bytes.get(value_at) == Some(&b'"') {
                 quoted_value(self.text, value_at)
             } else {
-                let end = scan_until(bytes, value_at, |b| b == b';');
-                let token = self
-                    .text
-                    .get(value_at..end)
-                    .unwrap_or_default()
-                    .trim_end_matches([' ', '\t']);
-                (ParamValue::Token(token), end)
+                (ParamValue::Token, scan_until(bytes, value_at, |b| b == b';'))
             };
             self.at = next;
-            return Some(Param { name_at, name, value });
+            return Some(Param {
+                name_at,
+                name,
+                value,
+                raw: self.text.get(name_at..next).unwrap_or_default(),
+            });
         }
         None
     }
@@ -579,6 +612,15 @@ fn quoted_value(text: &str, open: usize) -> (ParamValue<'_>, usize) {
     (ParamValue::Quoted { text: inner, clean }, end)
 }
 
+/// RFC 9110 §5.6.2 `tchar`: the bytes a token is made of.
+const fn is_tchar(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+        )
+}
+
 /// `at` advanced past optional whitespace (`OWS`: spaces and tabs).
 fn skip_ows(bytes: &[u8], at: usize) -> usize {
     scan_until(bytes, at, |b| b != b' ' && b != b'\t')
@@ -594,18 +636,25 @@ fn scan_until(bytes: &[u8], at: usize, stop: impl Fn(u8) -> bool) -> usize {
 
 // ── Parsing ───────────────────────────────────────────────────────────────────
 
+/// Most transport padding accepted between a delimiter and its line break.
+///
+/// RFC 2046 allows linear whitespace there and sets no limit; no client sends
+/// any. A bound keeps the line a resumable scanner has to hold short.
+const MAX_TRANSPORT_PADDING: usize = 64;
+
 /// What a line beginning with `--<boundary>` turned out to be.
 enum BoundaryLine {
     /// A real delimiter; a part begins after this many further bytes
     /// (transport padding + the line break).
     Part(usize),
-    /// The closing `--<boundary>--`.
+    /// The closing `--<boundary>--`, then transport padding and the line break
+    /// or the end of the buffer.
     Close,
-    /// `--<boundary>` is only a prefix of this line (`--boundaryX`), so the
-    /// line is ordinary payload of whatever part is open.
-    Payload,
-    /// The line ends with the boundary and nothing follows — the inspection
-    /// window cut the envelope here.
+    /// Neither: `--<boundary>` followed by anything else. A strict error,
+    /// because origins disagree on what it is.
+    Invalid,
+    /// The buffer ends inside what can still become a delimiter line — the
+    /// inspection window cut the envelope here.
     Truncated,
 }
 
@@ -624,7 +673,7 @@ pub fn parse<'a>(body: &'a [u8], boundary: &str) -> Multipart<'a> {
         return Multipart {
             parts: Vec::new(),
             malformed: true,
-            delimiter_after_close: false,
+            strict: None,
         };
     }
 
@@ -635,7 +684,7 @@ pub fn parse<'a>(body: &'a [u8], boundary: &str) -> Multipart<'a> {
     let mut parts: Vec<Part<'a>> = Vec::new();
     let mut malformed = false;
     let mut closed = false;
-    let mut after_close = false;
+    let mut strict: Option<StrictError> = None;
     // Offset at which the currently open part's content begins, if one is open.
     let mut open: Option<usize> = None;
     let mut saw_delimiter = false;
@@ -651,7 +700,7 @@ pub fn parse<'a>(body: &'a [u8], boundary: &str) -> Multipart<'a> {
                 BoundaryLine::Part(skip) => {
                     saw_delimiter = true;
                     if let Some(content) = open.take()
-                        && !close_part(body, content, start, &mut parts, &mut malformed)
+                        && !close_part(body, content, start, &mut parts, &mut malformed, &mut strict)
                     {
                         malformed = true;
                         break;
@@ -661,23 +710,26 @@ pub fn parse<'a>(body: &'a [u8], boundary: &str) -> Multipart<'a> {
                 BoundaryLine::Close => {
                     saw_delimiter = true;
                     if let Some(content) = open.take() {
-                        close_part(body, content, start, &mut parts, &mut malformed);
+                        close_part(body, content, start, &mut parts, &mut malformed, &mut strict);
                     }
                     closed = true;
-                    after_close = delimiter_after_close(body, start, &delimiter);
+                    if strict.is_none() && delimiter_after_close(body, start, &delimiter) {
+                        strict = Some(StrictError::DelimiterAfterClose);
+                    }
                     break;
                 }
                 BoundaryLine::Truncated => {
                     saw_delimiter = true;
                     if let Some(content) = open.take() {
-                        close_part(body, content, start, &mut parts, &mut malformed);
+                        close_part(body, content, start, &mut parts, &mut malformed, &mut strict);
                     }
                     malformed = true;
                     break;
                 }
-                // Not a delimiter after all: this line is ordinary payload of
-                // whatever part is currently open.
-                BoundaryLine::Payload => {}
+                BoundaryLine::Invalid => {
+                    strict = Some(StrictError::InvalidDelimiter);
+                    break;
+                }
             }
         }
         line = next_line(body, start);
@@ -687,9 +739,12 @@ pub fn parse<'a>(body: &'a [u8], boundary: &str) -> Multipart<'a> {
     // inspection window (or of a body whose final delimiter never arrived).
     // It is still shown to the rules — a complete header block followed by a
     // truncated payload is exactly what a large upload looks like in the first
-    // window — but the envelope is recorded as malformed.
-    if let Some(content) = open.take() {
-        close_part(body, content, body.len(), &mut parts, &mut malformed);
+    // window — but the envelope is recorded as malformed. After a strict error
+    // the walk is over, and the part it interrupted is not read.
+    if let Some(content) = open.take()
+        && strict.is_none()
+    {
+        close_part(body, content, body.len(), &mut parts, &mut malformed, &mut strict);
         malformed = true;
     }
     if !saw_delimiter || !closed {
@@ -699,7 +754,7 @@ pub fn parse<'a>(body: &'a [u8], boundary: &str) -> Multipart<'a> {
     Multipart {
         parts,
         malformed,
-        delimiter_after_close: after_close,
+        strict,
     }
 }
 
@@ -710,8 +765,7 @@ pub fn parse<'a>(body: &'a [u8], boundary: &str) -> Multipart<'a> {
 /// stops there. PHP does not: it skips lines until the next `--<boundary>`
 /// line and parses the parts after it, so a part placed there would reach such
 /// an origin uninspected. Every line that starts with the delimiter counts,
-/// whatever follows it, so a line PHP reads as a delimiter and [`classify`]
-/// would not is not missed; no conforming client writes one in the epilogue.
+/// whatever follows it; no conforming client writes one in the epilogue.
 fn delimiter_after_close(body: &[u8], close: usize, delimiter: &[u8]) -> bool {
     let mut line = next_line(body, close);
     while let Some(start) = line {
@@ -726,13 +780,15 @@ fn delimiter_after_close(body: &[u8], close: usize, delimiter: &[u8]) -> bool {
 /// Close the part whose content starts at `content` and ends at the delimiter
 /// line starting at `delimiter_line`.
 ///
-/// Returns `false` when the part budget is spent and the walk must stop.
+/// Returns `false` when the walk must stop: the part budget is spent, or the
+/// part's header block is a strict error, which is recorded in `strict`.
 fn close_part<'a>(
     body: &'a [u8],
     content: usize,
     delimiter_line: usize,
     parts: &mut Vec<Part<'a>>,
     malformed: &mut bool,
+    strict: &mut Option<StrictError>,
 ) -> bool {
     if parts.len() >= MAX_PARTS {
         metrics::record_budget_event(BudgetEvent::MultipartPartsExceeded);
@@ -744,26 +800,45 @@ fn close_part<'a>(
         return true;
     };
     match parse_part(raw) {
-        Some(part) => parts.push(part),
-        None => *malformed = true,
+        Ok(Some(part)) => parts.push(part),
+        Ok(None) => *malformed = true,
+        Err(error) => {
+            *strict = Some(error);
+            return false;
+        }
     }
     true
 }
 
 /// Decide what a `--<boundary>` occurrence at a line start actually is, given
 /// the bytes that follow it.
+///
+/// `ModSecurity`'s rule: a delimiter is followed by transport padding and the
+/// line break, the close by `--`, padding and the line break (or the end of
+/// the body), and any other line that starts with the delimiter is invalid.
+/// RFC 2046 forbids the delimiter inside a part, so no conforming client
+/// writes one, and origins read it differently: PHP compares the line as a C
+/// string, so a NUL right after the boundary makes it a delimiter there and
+/// ordinary data here.
 fn classify(rest: &[u8]) -> BoundaryLine {
-    if rest.starts_with(b"--") {
-        return BoundaryLine::Close;
+    // The buffer ends inside the `--` of what may be the close.
+    if rest == b"-" {
+        return BoundaryLine::Truncated;
     }
-    // RFC 2046 allows linear whitespace ("transport padding") between the
-    // boundary and the line break.
-    let padding = rest.iter().position(|&b| b != b' ' && b != b'\t').unwrap_or(rest.len());
-    match rest.get(padding..) {
-        Some([b'\r', b'\n', ..]) => BoundaryLine::Part(padding.saturating_add(2)),
-        Some([b'\n', ..]) => BoundaryLine::Part(padding.saturating_add(1)),
-        Some([]) => BoundaryLine::Truncated,
-        _ => BoundaryLine::Payload,
+    let (close, after) = rest.strip_prefix(b"--").map_or((false, rest), |after| (true, after));
+    let padding = after
+        .iter()
+        .position(|&b| b != b' ' && b != b'\t')
+        .unwrap_or(after.len());
+    if padding > MAX_TRANSPORT_PADDING {
+        return BoundaryLine::Invalid;
+    }
+    match (close, after.get(padding..)) {
+        (false, Some([b'\r', b'\n', ..])) => BoundaryLine::Part(padding.saturating_add(2)),
+        (false, Some([b'\n', ..])) => BoundaryLine::Part(padding.saturating_add(1)),
+        (false, Some([] | [b'\r'])) => BoundaryLine::Truncated,
+        (true, Some([] | [b'\r'] | [b'\r', b'\n', ..] | [b'\n', ..])) => BoundaryLine::Close,
+        _ => BoundaryLine::Invalid,
     }
 }
 
@@ -791,13 +866,17 @@ fn strip_trailing_eol(body: &[u8], delimiter_line: usize) -> usize {
 
 /// Split one part into its header block and payload.
 ///
-/// `None` means the part is malformed: no blank line separating headers from
-/// payload, or a header block past one of the ceilings above. Nothing partial is
-/// emitted — a half-read `Content-Disposition` must not produce a half-read file
-/// name, because a rule such as CRS-920120 asserts a *property* of that name and
-/// would read the truncation as a violation.
-fn parse_part(raw: &[u8]) -> Option<Part<'_>> {
-    let (headers, payload) = split_header_block(raw)?;
+/// `Ok(None)` means the part is malformed: no blank line separating headers
+/// from payload, or a header block past one of the ceilings above. Nothing
+/// partial is emitted — a half-read `Content-Disposition` must not produce a
+/// half-read file name, because a rule such as CRS-920120 asserts a *property*
+/// of that name and would read the truncation as a violation. An error is a
+/// complete header block an origin would read differently; see
+/// [`is_disposition`] and [`disposition_params`].
+fn parse_part(raw: &[u8]) -> Result<Option<Part<'_>>, StrictError> {
+    let Some((headers, payload)) = split_header_block(raw) else {
+        return Ok(None);
+    };
     if headers.len() > MAX_PART_HEADER_BYTES {
         // The part is dropped whole — name, filename and body never reach a
         // detector — so an attacker who can attach an oversized header block to
@@ -805,7 +884,7 @@ fn parse_part(raw: &[u8]) -> Option<Part<'_>> {
         // malformed, but that is one bit for four different causes; this says
         // which.
         metrics::record_budget_event(BudgetEvent::MultipartPartHeaderBytesExceeded);
-        return None;
+        return Ok(None);
     }
     let mut lines = 0usize;
     let mut disposition: Option<&[u8]> = None;
@@ -817,19 +896,23 @@ fn parse_part(raw: &[u8]) -> Option<Part<'_>> {
         lines = lines.saturating_add(1);
         if lines > MAX_PART_HEADER_LINES {
             metrics::record_budget_event(BudgetEvent::MultipartPartHeaderLinesExceeded);
-            return None;
+            return Ok(None);
         }
-        if disposition.is_none() && header_name(line).is_some_and(|n| n.eq_ignore_ascii_case(b"content-disposition")) {
-            disposition = Some(line);
+        if is_disposition(line)? && disposition.replace(line).is_some() {
+            // PHP binds the first, other parsers the last.
+            return Err(StrictError::InvalidPartHeader);
         }
     }
-    let (name, filename) = disposition.map_or((None, None), disposition_params);
-    Some(Part {
+    let (name, filename) = match disposition {
+        Some(line) => disposition_params(line)?,
+        None => (None, None),
+    };
+    Ok(Some(Part {
         headers,
         payload,
         name,
         filename,
-    })
+    }))
 }
 
 /// Split a part at the blank line that ends its header block.
@@ -862,79 +945,139 @@ fn split_header_block(raw: &[u8]) -> Option<(&[u8], &[u8])> {
     Some((raw.get(..at)?, raw.get(at.saturating_add(len)..)?))
 }
 
-/// The header name of a header line, i.e. everything left of the first `:`.
-fn header_name(line: &[u8]) -> Option<&[u8]> {
-    let at = line.iter().position(|&b| b == b':')?;
-    line.get(..at).map(<[u8]>::trim_ascii)
+/// Whether the part header `line` (its line break removed) is the
+/// `Content-Disposition`, or the strict error a line PHP reads differently is.
+///
+/// PHP's `multipart_buffer_headers` appends a line that starts with
+/// whitespace, or has no `:`, to the header before it (`ModSecurity` calls the
+/// first `MULTIPART_HEADER_FOLDING`), so a `filename` can hide on a line of its
+/// own. It reads each line as a C string, so a NUL ends the line there, and
+/// it ends lines at LF alone, while a parser that also breaks at CR would see
+/// a header PHP does not. And it matches the name exactly, so
+/// `Content-Disposition :` is another header to PHP and this one to a
+/// trimming parser. Each of these is [`StrictError::InvalidPartHeader`].
+/// Whitespace is C's `isspace`, which is what PHP tests.
+fn is_disposition(line: &[u8]) -> Result<bool, StrictError> {
+    if line.contains(&0) || line.contains(&b'\r') || line.first().copied().is_some_and(is_c_space) {
+        return Err(StrictError::InvalidPartHeader);
+    }
+    let Some(colon) = line.iter().position(|&b| b == b':') else {
+        return Err(StrictError::InvalidPartHeader);
+    };
+    let written = line.get(..colon).unwrap_or_default();
+    let name_end = written
+        .iter()
+        .rposition(|&b| !is_c_space(b))
+        .map_or(0, |at| at.saturating_add(1));
+    let name = written.get(..name_end).unwrap_or_default();
+    if !name.eq_ignore_ascii_case(b"content-disposition") {
+        return Ok(false);
+    }
+    if name_end != colon {
+        return Err(StrictError::InvalidPartHeader);
+    }
+    Ok(true)
 }
 
-/// `(name, filename)` from a `Content-Disposition` header line.
+/// C's `isspace` in the C locale.
+const fn is_c_space(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r')
+}
+
+/// A byte of a `Content-Disposition` token: an RFC 9110 `tchar` other than
+/// `'`, which PHP's `php_ap_getword` takes for a quote.
+const fn is_disposition_tchar(byte: u8) -> bool {
+    is_tchar(byte) && byte != b'\''
+}
+
+/// The `name` and `filename` a `Content-Disposition` binds, either absent.
+type Disposition<'a> = (Option<&'a [u8]>, Option<&'a [u8]>);
+
+/// `(name, filename)` from a `Content-Disposition` header line, or
+/// [`StrictError::InvalidDisposition`] where PHP and RFC readers could take
+/// them differently.
 ///
-/// Quote-aware on purpose: `name="fi;le"` is a single parameter whose value
-/// contains a semicolon, and it is precisely what CRS-920120 test 3 sends. A
-/// naive split on `;` would lose it, which turns a positive test into a silent
-/// miss.
+/// Accepted is one grammar every common origin parser reads the same way:
+/// `type *( OWS ";" OWS key "=" value ) OWS [";" OWS]`, where `type` and `key`
+/// are tokens and `value` is a token or a double-quoted string. Within it PHP's
+/// `rfc1867.c` (`php_ap_getword`, `php_ap_getword_conf`) and an RFC 6266
+/// reader agree on every `name` and `filename`. Outside it they do not, and
+/// the header is refused:
 ///
-/// A backslash is **not** an escape here. `ModSecurity`'s parser scans to the
-/// next quote, and CRS-920120 tests 40/41 (`filename="1.j\s\p"`) exist to catch
-/// exactly that byte — treating `\"` as a literal quote would hide it.
+/// * a repeated `name` or `filename` (PHP keeps the last, others the first);
+/// * a `name*` or `filename*` (RFC 5987 readers take it, PHP ignores it);
+/// * a `'` outside a quoted value (PHP quotes with it; it is a token byte to
+///   everyone else);
+/// * a backslash before a `"` or another backslash in a quoted value (an
+///   escape to PHP and RFC readers, a literal byte to `ModSecurity`);
+/// * an unterminated quoted value, or anything but whitespace and `;` after
+///   one (PHP drops the rest of the parameter);
+/// * whitespace around `=` (PHP does not trim the key), an empty or non-token
+///   unquoted value, and a missing disposition type.
 ///
-/// An unquoted or unterminated parameter value yields nothing: RFC 7578 requires
-/// the quoted form, and inventing a value for a header the origin will refuse is
-/// how a negated rule such as CRS-920120 turns into a false positive.
-fn disposition_params(line: &[u8]) -> (Option<&[u8]>, Option<&[u8]>) {
+/// A quoted value keeps every other byte, `;` included: `name="fi;le"` is one
+/// parameter, which is exactly what CRS-920120 test 3 sends, and a lone
+/// backslash stays a byte, which CRS-920120 tests 40/41
+/// (`filename="1.j\s\p"`) exist to catch.
+fn disposition_params(line: &[u8]) -> Result<Disposition<'_>, StrictError> {
+    const INVALID: StrictError = StrictError::InvalidDisposition;
     let Some(colon) = line.iter().position(|&b| b == b':') else {
-        return (None, None);
+        return Err(INVALID);
     };
     let value = line.get(colon.saturating_add(1)..).unwrap_or_default();
     let mut name: Option<&[u8]> = None;
     let mut filename: Option<&[u8]> = None;
-    let mut i = 0usize;
 
-    while i < value.len() {
-        while value.get(i).is_some_and(u8::is_ascii_whitespace) {
-            i = i.saturating_add(1);
-        }
-        let key_start = i;
-        while value.get(i).is_some_and(|&b| b != b'=' && b != b';') {
-            i = i.saturating_add(1);
-        }
-        let key = value.get(key_start..i).unwrap_or_default().trim_ascii();
-        if value.get(i) == Some(&b'=') {
-            i = i.saturating_add(1);
-            while value.get(i).is_some_and(u8::is_ascii_whitespace) {
-                i = i.saturating_add(1);
-            }
-            if value.get(i) == Some(&b'"') {
-                i = i.saturating_add(1);
-                let value_start = i;
-                while value.get(i).is_some_and(|&b| b != b'"') {
-                    i = i.saturating_add(1);
-                }
-                let Some(&b'"') = value.get(i) else {
-                    // Unterminated: everything after it is unparseable too.
-                    break;
-                };
-                let found = value.get(value_start..i).unwrap_or_default();
-                i = i.saturating_add(1);
-                if key.eq_ignore_ascii_case(b"name") {
-                    name = name.or(Some(found));
-                } else if key.eq_ignore_ascii_case(b"filename") {
-                    filename = filename.or(Some(found));
-                }
-            } else {
-                // Unquoted value: skip the segment without recording anything.
-                while value.get(i).is_some_and(|&b| b != b';') {
-                    i = i.saturating_add(1);
-                }
-            }
-        }
-        while value.get(i).is_some_and(|&b| b != b';') {
-            i = i.saturating_add(1);
-        }
-        i = i.saturating_add(1);
+    let type_at = skip_ows(value, 0);
+    let type_end = scan_until(value, type_at, |b| !is_disposition_tchar(b));
+    if type_end == type_at {
+        return Err(INVALID);
     }
-    (name, filename)
+    let mut at = skip_ows(value, type_end);
+    while at < value.len() {
+        if value.get(at) != Some(&b';') {
+            return Err(INVALID);
+        }
+        let key_at = skip_ows(value, at.saturating_add(1));
+        if key_at == value.len() {
+            break;
+        }
+        let key_end = scan_until(value, key_at, |b| !is_disposition_tchar(b));
+        let key = value.get(key_at..key_end).unwrap_or_default();
+        if key.is_empty() || key.contains(&b'*') || value.get(key_end) != Some(&b'=') {
+            return Err(INVALID);
+        }
+        let value_at = key_end.saturating_add(1);
+        let (found, value_end) = if value.get(value_at) == Some(&b'"') {
+            let open = value_at.saturating_add(1);
+            let close = scan_until(value, open, |b| b == b'"');
+            let inner = value.get(open..close).unwrap_or_default();
+            if close == value.len() || inner.ends_with(b"\\") || find(inner, b"\\\\").is_some() {
+                return Err(INVALID);
+            }
+            (inner, close.saturating_add(1))
+        } else {
+            let end = scan_until(value, value_at, |b| !is_disposition_tchar(b));
+            if end == value_at {
+                return Err(INVALID);
+            }
+            (value.get(value_at..end).unwrap_or_default(), end)
+        };
+        let slot = if key.eq_ignore_ascii_case(b"name") {
+            Some(&mut name)
+        } else if key.eq_ignore_ascii_case(b"filename") {
+            Some(&mut filename)
+        } else {
+            None
+        };
+        if let Some(slot) = slot
+            && slot.replace(found).is_some()
+        {
+            return Err(INVALID);
+        }
+        at = skip_ows(value, value_end);
+    }
+    Ok((name, filename))
 }
 
 /// First offset of `needle` in `hay`.
@@ -1019,13 +1162,22 @@ mod tests {
             format!("--b\r\nContent-Disposition: form-data; name=\"doc\"; filename=\"\"\r\n\r\n{sqlish}\r\n--b--\r\n");
         assert_eq!(parse(empty_name.as_bytes(), "b").payload_surface(), "doc");
 
-        // A `Content-Disposition` too broken to yield a file name is not a file
-        // part, and its payload keeps its coverage — the safe way to be wrong.
-        let broken =
+        // An unquoted token is a file name to PHP, and so here: the part is a
+        // file, and its name reaches `FILES`.
+        let unquoted =
             format!("--b\r\nContent-Disposition: form-data; name=\"doc\"; filename=q.pdf\r\n\r\n{sqlish}\r\n--b--\r\n");
-        assert!(
-            parse(broken.as_bytes(), "b").payload_surface().contains(sqlish),
-            "an unreadable filename parameter must not withhold the payload"
+        let mp = parse(unquoted.as_bytes(), "b");
+        assert_eq!(owned(mp.files()), ["q.pdf"]);
+        assert!(!mp.payload_surface().contains(sqlish));
+
+        // A `Content-Disposition` origins would read differently withholds
+        // nothing: it is a strict error, which refuses the request.
+        let broken = format!(
+            "--b\r\nContent-Disposition: form-data; name=\"doc\"; filename=\"q.pdf\r\n\r\n{sqlish}\r\n--b--\r\n"
+        );
+        assert_eq!(
+            parse(broken.as_bytes(), "b").strict_error(),
+            Some(StrictError::InvalidDisposition)
         );
     }
 
@@ -1086,34 +1238,39 @@ mod tests {
         assert_eq!(owned(mp.files_names()), ["a", "b"]);
     }
 
-    /// A parameter repeated inside one `Content-Disposition` binds once.
-    ///
-    /// `ModSecurity` treats the duplicate as a parse error; taking the first
-    /// occurrence is the narrower reading — the second cannot introduce a value
-    /// the origin's parser would not have used, so a rule sees one member
-    /// instead of two rather than a name that was never submitted.
+    /// A parameter repeated inside one `Content-Disposition` is a strict
+    /// error: PHP binds the last occurrence and other parsers the first, so
+    /// `filename="a.txt"; filename="shell.php"` is a text file to one and a
+    /// web shell to the other. The parts before it are kept.
     #[test]
-    fn a_repeated_parameter_binds_its_first_occurrence() {
-        let mp = parse(
-            b"--b\r\nContent-Disposition: form-data; name=\"a\"; filename=\"one.txt\"; filename=\"two.php\"; name=\"z\"\r\n\r\nx\r\n--b--\r\n",
-            "b",
-        );
-        assert_eq!(owned(mp.files()), ["one.txt"]);
-        assert_eq!(owned(mp.files_names()), ["a"]);
+    fn a_repeated_parameter_is_a_strict_error() {
+        for repeated in [
+            "name=\"a\"; filename=\"one.txt\"; filename=\"two.php\"",
+            "name=\"a\"; name=\"z\"",
+            "name=\"a\"; NAME=\"z\"",
+            "name=\"a\"; filename=\"one.txt\"; Filename=two.php",
+        ] {
+            let body = format!(
+                "--b\r\nContent-Disposition: form-data; name=\"first\"\r\n\r\n1\r\n\
+                 --b\r\nContent-Disposition: form-data; {repeated}\r\n\r\nx\r\n--b--\r\n"
+            );
+            let mp = parse(body.as_bytes(), "b");
+            assert_eq!(mp.strict_error(), Some(StrictError::InvalidDisposition), "{repeated}");
+            assert_eq!(mp.part_count(), 1, "{repeated}");
+        }
     }
 
-    /// Two `Content-Disposition` headers in one part: the first wins, and both
-    /// lines still reach `MULTIPART_PART_HEADERS`.
+    /// Two `Content-Disposition` headers in one part: PHP binds the first,
+    /// other parsers the last. A strict error.
     #[test]
-    fn a_part_with_two_content_dispositions_binds_the_first() {
+    fn a_second_content_disposition_is_a_strict_error() {
         let mp = parse(
             b"--b\r\nContent-Disposition: form-data; name=\"a\"; filename=\"one.txt\"\r\n\
-              Content-Disposition: form-data; name=\"z\"; filename=\"two.php\"\r\n\r\nx\r\n--b--\r\n",
+              content-disposition: form-data; name=\"z\"; filename=\"two.php\"\r\n\r\nx\r\n--b--\r\n",
             "b",
         );
-        assert_eq!(owned(mp.files()), ["one.txt"]);
-        assert_eq!(owned(mp.files_names()), ["a"]);
-        assert_eq!(owned(mp.part_headers()).len(), 2, "both lines are still header text");
+        assert_eq!(mp.strict_error(), Some(StrictError::InvalidPartHeader));
+        assert_eq!(mp.part_count(), 0);
     }
 
     /// Header lines reach the rules byte for byte, including the control
@@ -1186,13 +1343,51 @@ mod tests {
         assert!(!mp.malformed(), "a closing delimiter was present");
     }
 
-    /// `--boundaryX` is not a delimiter; it is payload.
+    /// A line that starts with the delimiter is a delimiter line, the close,
+    /// or a strict error. `--b` and a NUL is a delimiter to PHP, which compares
+    /// C strings, and data to a byte reader, wherever the line stands: in the
+    /// preamble, in a field, in a file, or at the close.
     #[test]
-    fn a_boundary_prefix_is_not_a_delimiter() {
-        let body = "--b\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\n--bXtra\r\n--b--\r\n";
-        let mp = parse(body.as_bytes(), "b");
-        assert_eq!(mp.parts.len(), 1);
-        assert_eq!(mp.payload_surface(), "f\n--bXtra");
+    fn a_line_starting_with_the_delimiter_is_a_delimiter_or_a_strict_error() {
+        let field = "--b\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\n";
+        let file = "--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\r\n";
+        let hidden = "Content-Disposition: form-data; name=\"bio\"\r\n\r\nevil\r\n--b--\r\n";
+        let padded = " ".repeat(MAX_TRANSPORT_PADDING + 1);
+        for body in [
+            format!("--b\0\r\n{hidden}"),
+            format!("{field}x\r\n--b\0\r\n{hidden}"),
+            format!("{file}hello\r\n--b\0\r\n{hidden}"),
+            format!("{field}x\r\n--bXtra\r\n--b--\r\n"),
+            format!("{field}x\r\n--b x\r\n--b--\r\n"),
+            format!("{field}x\r\n--b\r\r\n--b--\r\n"),
+            format!("{field}x\r\n--b{padded}\r\n{hidden}"),
+            format!("{field}x\r\n--b--X\r\n"),
+            format!("{field}x\r\n--b--\0\r\n"),
+            format!("{field}x\r\n--b---\r\n"),
+        ] {
+            let mp = parse(body.as_bytes(), "b");
+            assert_eq!(mp.strict_error(), Some(StrictError::InvalidDelimiter), "{body:?}");
+        }
+
+        // Delimiters with transport padding, a close at the end of the body
+        // or followed by padding, and a buffer that ends inside what can still
+        // become a delimiter line are not errors.
+        let at_limit = " ".repeat(MAX_TRANSPORT_PADDING);
+        for body in [
+            format!("{field}x\r\n--b \t\r\nContent-Disposition: form-data; name=\"g\"\r\n\r\ny\r\n--b--\r\n"),
+            format!("{field}x\r\n--b{at_limit}\nContent-Disposition: form-data; name=\"g\"\n\ny\n--b--\n"),
+            format!("{field}x\r\n--b--"),
+            format!("{field}x\r\n--b-- \t\r\n"),
+            format!("{field}x\r\n--b--\r"),
+            format!("{field}x\r\n--b-"),
+            format!("{field}x\r\n--b"),
+            format!("{field}x\r\n--b  "),
+            format!("{field}x\r\n--b\r"),
+        ] {
+            let mp = parse(body.as_bytes(), "b");
+            assert_eq!(mp.strict_error(), None, "{body:?}");
+            assert!(mp.part_count() >= 1, "{body:?}");
+        }
     }
 
     /// A delimiter that is not at the start of a line is not a delimiter.
@@ -1351,16 +1546,24 @@ mod tests {
         assert_eq!(owned(mp.files_names()), [] as [String; 0]);
     }
 
-    /// An unquoted parameter value contributes nothing: RFC 7578 requires the
-    /// quoted form and so does `ModSecurity`'s parser.
+    /// An unquoted token value is read as PHP reads it: `filename=a.php` makes
+    /// a file part called `a.php`, and `name=f` a field called `f`.
     #[test]
-    fn an_unquoted_parameter_value_is_ignored() {
+    fn an_unquoted_token_value_is_read_as_php_reads_it() {
         let mp = parse(
-            b"--b\r\nContent-Disposition: form-data; name=f; filename=a.php\r\n\r\nx\r\n--b--\r\n",
+            b"--b\r\nContent-Disposition: form-data; name=f; filename=a.php\r\n\r\nx\r\n\
+              --b\r\nContent-Disposition: form-data; name=bio\r\n\r\nhello\r\n--b--\r\n",
             "b",
         );
-        assert_eq!(owned(mp.files()), [] as [String; 0]);
-        assert_eq!(owned(mp.files_names()), [] as [String; 0]);
+        assert_eq!(mp.strict_error(), None);
+        assert_eq!(owned(mp.files()), ["a.php"]);
+        assert_eq!(owned(mp.files_names()), ["f"]);
+        assert_eq!(
+            mp.form_args()
+                .map(|(name, value)| format!("{name}={value}"))
+                .collect::<Vec<_>>(),
+            ["bio=hello"]
+        );
     }
 
     /// `filename` must not be confused with `name`.
@@ -1432,10 +1635,14 @@ mod tests {
             ("multipart/form-data;boundary=REAL", "REAL"),
             ("multipart/form-data; boundary=\"REAL\"", "REAL"),
             ("Multipart/Form-Data; BOUNDARY=REAL", "REAL"),
-            ("  multipart/mixed ;  boundary = REAL  ", "REAL"),
+            ("  multipart/mixed ;  boundary=REAL", "REAL"),
             ("multipart/form-data; boundary=REAL;", "REAL"),
             ("multipart/form-data; charset=utf-8; boundary=REAL", "REAL"),
             ("multipart/form-data; boundary=REAL; charset=utf-8", "REAL"),
+            // Whitespace after a closing quote is outside the value for every
+            // reader; inside the quotes it is part of it for every reader.
+            ("multipart/form-data; boundary=\"REAL\" ; charset=utf-8", "REAL"),
+            ("multipart/form-data; boundary=\"quoted value\"", "quoted value"),
             // `;` inside quotes is data: a quoted value before the boundary
             // does not end the parameter list.
             ("multipart/form-data; charset=\"utf-8;x\"; boundary=AaB03x", "AaB03x"),
@@ -1573,6 +1780,21 @@ mod tests {
             // PHP and regex readers stop at `"` and `,` in an unquoted value.
             "multipart/form-data; boundary=zz\"",
             "multipart/form-data; boundary=REAL,zz",
+            // PHP and regex readers keep whitespace around `=` and after an
+            // unquoted value; the grammar does not.
+            "multipart/form-data; boundary= REAL",
+            "multipart/form-data; boundary =REAL",
+            "multipart/form-data; boundary = REAL",
+            "multipart/form-data; boundary=REAL ; charset=utf-8",
+            "multipart/form-data; boundary=REAL\t;charset=utf-8",
+            "multipart/form-data; boundary=REAL ",
+            "multipart/form-data; boundary=RE AL",
+            "multipart/form-data; boundary= \"REAL\"",
+            // Token readers stop at the first byte that is not a `tchar`.
+            "multipart/form-data; boundary=a/b",
+            "multipart/form-data; boundary=a=b",
+            "multipart/form-data; boundary=a:b",
+            "multipart/form-data; boundary=a(b)",
             // Regex readers such as Rack's stop at `;` and `,` inside quotes
             // as well.
             "multipart/form-data; boundary=\"a;b\"",
@@ -1600,6 +1822,9 @@ mod tests {
             StrictError::InvalidBoundary,
             StrictError::NoParts,
             StrictError::DelimiterAfterClose,
+            StrictError::InvalidDelimiter,
+            StrictError::InvalidPartHeader,
+            StrictError::InvalidDisposition,
         ]
         .map(StrictError::label);
         for (i, label) in labels.iter().enumerate() {
@@ -1638,18 +1863,165 @@ mod tests {
         ] {
             let body = format!("{part}--b--\r\n{epilogue}");
             let mp = parse(body.as_bytes(), "b");
-            assert_eq!(mp.delimiter_after_close(), want, "{epilogue:?}");
+            let after_close = want.then_some(StrictError::DelimiterAfterClose);
+            assert_eq!(mp.strict_error(), after_close, "{epilogue:?}");
             assert_eq!(mp.part_count(), 1, "{epilogue:?}");
             assert!(!mp.malformed(), "{epilogue:?}");
         }
-        // Without a close there is no epilogue, and the close's own line
-        // does not count.
+        // Without a close there is no epilogue.
         for body in [
             format!("{part}--b\r\nContent-Disposition: form-data; name=\"c\"\r\n\r\n2\r\n"),
-            format!("{part}--b----b\r\n"),
             format!("{part}--b--"),
         ] {
-            assert!(!parse(body.as_bytes(), "b").delimiter_after_close(), "{body:?}");
+            assert_eq!(parse(body.as_bytes(), "b").strict_error(), None, "{body:?}");
+        }
+    }
+
+    /// The `Content-Disposition` grammar every common origin parser reads the
+    /// same way yields what PHP's `rfc1867.c` yields; the result is checked
+    /// against PHP 8.4's reading of each value.
+    #[test]
+    fn a_canonical_content_disposition_is_read_as_php_reads_it() {
+        type Read<'a> = (Option<&'a str>, Option<&'a str>);
+        let cases: [(&str, Read<'_>); 15] = [
+            ("form-data", (None, None)),
+            ("form-data; name=\"a\"", (Some("a"), None)),
+            ("form-data; name=\"a\"; filename=\"b.txt\"", (Some("a"), Some("b.txt"))),
+            ("form-data;name=\"a\";filename=\"b.txt\"", (Some("a"), Some("b.txt"))),
+            (
+                "  form-data ;  name=\"a\" ;\tfilename=\"b.txt\" ; ",
+                (Some("a"), Some("b.txt")),
+            ),
+            ("form-data; NAME=\"a\"; FileName=\"b.txt\"", (Some("a"), Some("b.txt"))),
+            (
+                "form-data; name=\"fi;le\"; filename=\"ok.txt\"",
+                (Some("fi;le"), Some("ok.txt")),
+            ),
+            (
+                "form-data; name=\"f\"; filename=\"1.j\\s\\p\"",
+                (Some("f"), Some("1.j\\s\\p")),
+            ),
+            (
+                "form-data; name=\"cv\"; filename=\"John's CV.pdf\"",
+                (Some("cv"), Some("John's CV.pdf")),
+            ),
+            ("form-data; name=\"doc\"; filename=\"\"", (Some("doc"), Some(""))),
+            (
+                "form-data; name=doc; filename=shell.php",
+                (Some("doc"), Some("shell.php")),
+            ),
+            ("form-data; filename=\"a.txt\"", (None, Some("a.txt"))),
+            ("attachment; filename=\"report.xml\"", (None, Some("report.xml"))),
+            (
+                "form-data; name=\"a\"; size=123; creation-date=\"Wed, 12 Feb 1997 16:29:51 -0500\"",
+                (Some("a"), None),
+            ),
+            ("form-data; name=\"\u{6587}\u{4ef6}\"", (Some("\u{6587}\u{4ef6}"), None)),
+        ];
+        for (value, (name, filename)) in cases {
+            let line = format!("Content-Disposition: {value}");
+            let read = disposition_params(line.as_bytes());
+            assert_eq!(
+                read,
+                Ok((name.map(str::as_bytes), filename.map(str::as_bytes))),
+                "{value}"
+            );
+        }
+    }
+
+    /// Every `Content-Disposition` that PHP and an RFC 6266 reader could take
+    /// differently is refused: the review's D1-D3 and D6, and their kin.
+    #[test]
+    fn a_content_disposition_origins_read_differently_is_a_strict_error() {
+        for value in [
+            // D1: PHP keeps the last `filename`, others the first.
+            "form-data; name=\"doc\"; filename=\"a.txt\"; filename=\"shell.php\"",
+            "form-data; name=\"a\"; name=\"b\"",
+            // D2: PHP quotes with `'`, so `filename=` is inside `x`'s value.
+            "form-data; name=\"bio\"; x='; filename=\"a.txt\"'",
+            "form-data; name=\"doc\"; filename='shell.php'",
+            "form-data; name='doc'",
+            // D3: `\"` is an escape to PHP and RFC readers.
+            "form-data; name=\"bio\"; x=\"\\\"; filename=\"a.txt\"; y=\\\"\"",
+            "form-data; name=\"a\\\"",
+            "form-data; name=\"a\"; filename=\"dir\\\\\"",
+            "form-data; name=\"a\"; filename=\"a\\\\b.php\"",
+            // D6 and RFC 2231 continuations: PHP ignores them, others do not.
+            "form-data; name=\"doc\"; filename=\"a.txt\"; filename*=UTF-8''shell.php",
+            "form-data; name*=UTF-8''bio",
+            "form-data; name=\"doc\"; filename*0=\"shell\"; filename*1=\".php\"",
+            // PHP keeps the key as written, so `name ` is another parameter.
+            "form-data; name =\"a\"",
+            "form-data; name= \"a\"",
+            "form-data; name = \"a\"",
+            // PHP drops what follows a closing quote; others keep it.
+            "form-data; name=\"a\"x",
+            "form-data; name=\"a\" x",
+            "form-data; name=\"a",
+            // Unquoted values must be tokens.
+            "form-data; name=",
+            "form-data; name=a b",
+            "form-data; name=a\"b\"",
+            "form-data; name=a\\b",
+            "form-data; filename=\u{e9}.php",
+            // No disposition type, a bare parameter, an empty parameter.
+            "name=\"bio\"",
+            "",
+            "form-data; filename",
+            "form-data;; name=\"a\"",
+            "form-data, name=\"a\"",
+        ] {
+            let line = format!("Content-Disposition: {value}");
+            assert_eq!(
+                disposition_params(line.as_bytes()),
+                Err(StrictError::InvalidDisposition),
+                "{value}"
+            );
+        }
+    }
+
+    /// A part header block PHP reads differently is a strict error: a line
+    /// folded onto the one before (D5), a line without `:` (also appended by
+    /// PHP), a NUL (the end of a C string), and a `Content-Disposition` whose
+    /// name is not spelt exactly. Ordinary companions of the disposition, and
+    /// header names CRS-922130 exists to flag, are not.
+    #[test]
+    fn a_part_header_php_reads_differently_is_a_strict_error() {
+        let part = |headers: &str| format!("--b\r\n{headers}\r\n\r\nx\r\n--b--\r\n");
+        for headers in [
+            "Content-Disposition: form-data; name=\"doc\"\r\n\t; filename=\"shell.php\"",
+            "Content-Disposition: form-data; name=\"doc\"\r\n ; filename=\"shell.php\"",
+            "Content-Disposition: form-data; name=\"doc\"\r\n\x0b; filename=\"shell.php\"",
+            "Content-Disposition: form-data; name=\"doc\"\r\n; filename=\"shell.php\"",
+            "Content-Disposition: form-data; name=\"doc\"\r\nX-Note: a\r\n\tb",
+            "Content-Disposition: form-data; name=\"a\"\0; filename=\"x.php\"",
+            "Content-Disposition: form-data; name=\"a\"\r\nContent-Type: text/plain\0x",
+            "Content-Disposition : form-data; name=\"a\"; filename=\"x.php\"",
+            "Content-Disposition\t: form-data; name=\"a\"",
+            "Content-Disposition\x0b: form-data; name=\"a\"",
+            "Content-Disposition: form-data; name=\"a\"\rfilename=\"x.php\"",
+            "X-Note: a\rContent-Disposition: form-data; name=\"a\"; filename=\"x.php\"",
+            " Content-Disposition: form-data; name=\"a\"",
+        ] {
+            let body = part(headers);
+            assert_eq!(
+                parse(body.as_bytes(), "b").strict_error(),
+                Some(StrictError::InvalidPartHeader),
+                "{headers:?}"
+            );
+        }
+        for headers in [
+            "Content-Disposition: form-data; name=\"a\"",
+            "content-disposition:form-data; name=\"a\"",
+            "Content-Disposition: form-data; name=\"f\"; filename=\"a.pdf\"\r\nContent-Type: application/pdf",
+            "Content-Type: text/plain\r\nContent-Disposition: form-data; name=\"a\"",
+            "\x0eContent-Disposition: form-data; name=\"f\"; filename=\"1.php\"\r\n\
+             Content-Disposition: form-data; name=\"post\"",
+        ] {
+            let body = part(headers);
+            let mp = parse(body.as_bytes(), "b");
+            assert_eq!(mp.strict_error(), None, "{headers:?}");
+            assert_eq!(mp.part_count(), 1, "{headers:?}");
         }
     }
 

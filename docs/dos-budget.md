@@ -85,6 +85,14 @@ how often it fires.
 Setting either to `0` removes the bound entirely. This is a foot-gun worth
 knowing about before someone "disables" a limit by zeroing it.
 
+A ceiling set *very* low interacts with the strict multipart check
+(`BODY-200003`). Under `PRXWAF_BODY_INSPECT_OVERFLOW=log`, a ceiling that ends
+inside the first part's header block (in practice below about 100–200 bytes)
+leaves a first inspection window that holds no complete part, and the request
+is refused with `403` as `no_parts`. Under the default `reject` such a body is
+answered with `413` anyway, so the edge exists only with `log`. Keep the
+ceiling in kilobytes or more.
+
 ### 1.2 Body inspection windows
 
 | Constant | Value | Where |

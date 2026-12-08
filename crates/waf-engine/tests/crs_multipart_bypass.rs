@@ -544,6 +544,263 @@ async fn a_body_that_starts_without_a_part_blocks_whatever_its_length() -> TestR
     Ok(())
 }
 
+// ── Parser differentials with PHP ────────────────────────────────────────────
+
+/// What the engine must decide for one review probe.
+#[derive(Debug, Clone, Copy)]
+enum Expect {
+    /// The strict multipart refusal, for this reason.
+    Strict(&'static str),
+    /// A block attributed to this CRS rule.
+    Rule(&'static str),
+    Allow,
+}
+
+/// One request from the security review, kept byte for byte: each was
+/// replayed against PHP 8.4's `rfc1867.c`, which parsed a different envelope
+/// than the engine inspected.
+#[derive(Debug, Clone, Copy)]
+struct Probe {
+    name: &'static str,
+    content_type: &'static str,
+    body: &'static [u8],
+    expect: Expect,
+}
+
+impl Probe {
+    fn holds(self, verdict: &Verdict) -> bool {
+        match self.expect {
+            Expect::Strict(reason) => verdict.strict(reason),
+            Expect::Rule(rule) => verdict.blocked() && verdict.rule == rule,
+            Expect::Allow => verdict.allowed(),
+        }
+    }
+}
+
+/// The review's probes. Every one was allowed while PHP parsed its payload
+/// as a form field or its file as `shell.php`.
+const DIFFERENTIALS: [Probe; 12] = [
+        // PHP: `bio` holds the XSS.
+        Probe {
+            name: "A1-boundary-leading-space",
+            content_type: "multipart/form-data; boundary= REAL",
+            body: b"--REAL\r\nContent-Disposition: form-data; name=\"avatar\"; filename=\"notes.txt\"\r\nContent-Type: text/plain\r\n\r\n-- REAL\r\nContent-Disposition: form-data; name=\"bio\"\r\n\r\n<details open ontoggle=alert(1)>\r\n-- REAL--\r\n\r\n--REAL--\r\n",
+            expect: Expect::Strict("invalid_boundary"),
+        },
+        // PHP: `bio` holds the XSS after a prefix.
+        Probe {
+            name: "A2-boundary-trailing-space",
+            content_type: "multipart/form-data; boundary=REAL ; charset=utf-8",
+            body: b"--REAL \r\nContent-Disposition: form-data; name=\"bio\"\r\n\r\nhello\r\n--REAL\r\nContent-Disposition: form-data; name=\"avatar\"; filename=\"notes.txt\"\r\n\r\n<details open ontoggle=alert(1)>\r\n--REAL --\r\n--REAL--\r\n",
+            expect: Expect::Strict("invalid_boundary"),
+        },
+        // PHP: `bio` holds the XSS.
+        Probe {
+            name: "B1-nul-delimiter-in-preamble",
+            content_type: "multipart/form-data; boundary=REAL",
+            body: b"--REAL\x00\r\nContent-Disposition: form-data; name=\"bio\"\r\n\r\n<details open ontoggle=alert(1)>\r\n--REAL\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nhello\r\n--REAL--\r\n",
+            expect: Expect::Strict("invalid_delimiter"),
+        },
+        // PHP: `bio` holds the XSS.
+        Probe {
+            name: "B2-nul-delimiter-in-file-part",
+            content_type: "multipart/form-data; boundary=REAL",
+            body: b"--REAL\r\nContent-Disposition: form-data; name=\"avatar\"; filename=\"a.txt\"\r\n\r\nhello\r\n--REAL\x00\r\nContent-Disposition: form-data; name=\"bio\"\r\n\r\n<details open ontoggle=alert(1)>\r\n--REAL--\r\n",
+            expect: Expect::Strict("invalid_delimiter"),
+        },
+        // PHP: `$_FILES` holds `shell.php`.
+        Probe {
+            name: "D1-duplicate-filename",
+            content_type: "multipart/form-data; boundary=REAL",
+            body: b"--REAL\r\nContent-Disposition: form-data; name=\"doc\"; filename=\"a.txt\"; filename=\"shell.php\"\r\nContent-Type: application/octet-stream\r\n\r\n<?=`$_GET[0]`?>\r\n--REAL--\r\n",
+            expect: Expect::Strict("invalid_disposition"),
+        },
+        // PHP: `bio` holds the XSS.
+        Probe {
+            name: "D2-single-quote-hides-filename-from-php",
+            content_type: "multipart/form-data; boundary=REAL",
+            body: b"--REAL\r\nContent-Disposition: form-data; name=\"bio\"; x='; filename=\"a.txt\"'\r\n\r\n<details open ontoggle=alert(1)>\r\n--REAL--\r\n",
+            expect: Expect::Strict("invalid_disposition"),
+        },
+        // PHP: `bio` holds the XSS.
+        Probe {
+            name: "D3-backslash-quote-hides-filename-from-php",
+            content_type: "multipart/form-data; boundary=REAL",
+            body: b"--REAL\r\nContent-Disposition: form-data; name=\"bio\"; x=\"\\\"; filename=\"a.txt\"; y=\\\"\"\r\n\r\n<details open ontoggle=alert(1)>\r\n--REAL--\r\n",
+            expect: Expect::Strict("invalid_disposition"),
+        },
+        // PHP: `$_FILES` holds `shell.php`.
+        Probe {
+            name: "D4-unquoted-filename",
+            content_type: "multipart/form-data; boundary=REAL",
+            body: b"--REAL\r\nContent-Disposition: form-data; name=\"doc\"; filename=shell.php\r\n\r\nhello\r\n--REAL--\r\n",
+            expect: Expect::Rule("CRS-933110"),
+        },
+        // PHP: `$_FILES` holds `shell.php`.
+        Probe {
+            name: "D4b-unquoted-filename-shell-content",
+            content_type: "multipart/form-data; boundary=REAL",
+            body: b"--REAL\r\nContent-Disposition: form-data; name=\"doc\"; filename=shell.php\r\n\r\n<?=`$_GET[0]`?>\r\n--REAL--\r\n",
+            expect: Expect::Rule("CRS-933110"),
+        },
+        // PHP: `$_FILES` holds `shell.php`.
+        Probe {
+            name: "D5-folded-disposition-filename",
+            content_type: "multipart/form-data; boundary=REAL",
+            body: b"--REAL\r\nContent-Disposition: form-data; name=\"doc\"\r\n\t; filename=\"shell.php\"\r\n\r\nhello\r\n--REAL--\r\n",
+            expect: Expect::Strict("invalid_part_header"),
+        },
+        // PHP: `$_FILES` holds `shell.php`.
+        Probe {
+            name: "D5b-folded-disposition-shell-content",
+            content_type: "multipart/form-data; boundary=REAL",
+            body: b"--REAL\r\nContent-Disposition: form-data; name=\"doc\"\r\n\t; filename=\"shell.php\"\r\n\r\n<?=`$_GET[0]`?>\r\n--REAL--\r\n",
+            expect: Expect::Strict("invalid_part_header"),
+        },
+        // PHP: `a.txt`; RFC 5987 readers: `shell.php`.
+        Probe {
+            name: "D6-filename-star-after-decoy",
+            content_type: "multipart/form-data; boundary=REAL",
+            body: b"--REAL\r\nContent-Disposition: form-data; name=\"doc\"; filename=\"a.txt\"; filename*=UTF-8''shell.php\r\n\r\n<?=`$_GET[0]`?>\r\n--REAL--\r\n",
+            expect: Expect::Strict("invalid_disposition"),
+        },
+];
+
+/// The review's controls: the payload in an honest field, the web shell
+/// under an honest name, and transport padding after a delimiter, which PHP
+/// does not take for a delimiter and so sees less than the engine.
+const CONTROLS: [Probe; 3] = [
+        Probe {
+            name: "C0-control-field",
+            content_type: "multipart/form-data; boundary=REAL",
+            body: b"--REAL\r\nContent-Disposition: form-data; name=\"bio\"\r\n\r\n<details open ontoggle=alert(1)>\r\n--REAL--\r\n",
+            expect: Expect::Rule("CRS-941100"),
+        },
+        Probe {
+            name: "C0-control-php-upload",
+            content_type: "multipart/form-data; boundary=REAL",
+            body: b"--REAL\r\nContent-Disposition: form-data; name=\"doc\"; filename=\"shell.php\"\r\nContent-Type: application/octet-stream\r\n\r\n<?=`$_GET[0]`?>\r\n--REAL--\r\n",
+            expect: Expect::Rule("CRS-933110"),
+        },
+        Probe {
+            name: "E2-padding-delimiter-control",
+            content_type: "multipart/form-data; boundary=REAL",
+            body: b"--REAL\r\nContent-Disposition: form-data; name=\"bio\"\r\n\r\nhello\r\n--REAL \r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\r\n<details open ontoggle=alert(1)>\r\n--REAL--\r\n",
+            expect: Expect::Allow,
+        },
+];
+
+/// Each probe is decided as expected with a declared length and chunked, and
+/// so is every part-level one past the first inspection window, behind a
+/// field that fills it.
+#[tokio::test]
+async fn php_parser_differentials_block() -> TestResult {
+    let engine = shipped_engine()?;
+    let mut wrong = Vec::new();
+    let mut ip = 500usize;
+    for probe in DIFFERENTIALS.iter().chain(CONTROLS.iter()) {
+        let mut padded = mp_field("REAL", "pad", &"A".repeat(66_000));
+        padded.extend_from_slice(probe.body);
+        let header_level = probe.content_type != "multipart/form-data; boundary=REAL";
+        let bodies: Vec<(&str, &[u8])> = if header_level {
+            vec![("as sent", probe.body)]
+        } else {
+            vec![("as sent", probe.body), ("past the first window", &padded)]
+        };
+        for (placement, body) in bodies {
+            for framing in [Framing::Declared, Framing::Chunked] {
+                ip += 1;
+                let verdict = drive_framed(&engine, client(ip), probe.content_type, body, framing).await;
+                if !probe.holds(&verdict) {
+                    wrong.push(format!(
+                        "{} ({placement}, {framing:?}): expected {:?}, got {verdict:?}",
+                        probe.name, probe.expect
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "unexpected outcome for {wrong:#?}");
+    Ok(())
+}
+
+/// What the stricter reading must still accept: the boundaries browsers
+/// send, a quoted boundary and whitespace after its closing quote, transport
+/// padding after a delimiter and the close, LF-only lines, an unquoted field
+/// name, an empty file input, a close with no line break after it, and a
+/// `multipart/related` attachment. Each with a declared length and chunked.
+#[tokio::test]
+async fn benign_shapes_the_strict_reading_accepts() -> TestResult {
+    let engine = shipped_engine()?;
+    let cases: [(&str, Vec<u8>); 10] = [
+        (
+            "multipart/form-data; boundary=----WebKitFormBoundaryX",
+            browser_form("----WebKitFormBoundaryX"),
+        ),
+        // A boundary that needs quoting, as JavaMail writes it. One holding a
+        // space reads the same here, but the shipped CRS-920470 refuses any
+        // space in a `Content-Type` parameter, before this change and after.
+        (
+            "multipart/form-data; boundary=\"----=_Part_0_1234.5678\"",
+            browser_form("----=_Part_0_1234.5678"),
+        ),
+        (
+            "multipart/form-data; boundary=\"AaB03x\" ; charset=utf-8",
+            browser_form("AaB03x"),
+        ),
+        (
+            "multipart/form-data; boundary=AaB03x",
+            b"--AaB03x \t\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nhello\r\n--AaB03x--  \r\n".to_vec(),
+        ),
+        (
+            "multipart/form-data; boundary=AaB03x",
+            b"--AaB03x\nContent-Disposition: form-data; name=\"title\"\n\nhello\n--AaB03x--\n".to_vec(),
+        ),
+        (
+            "multipart/form-data; boundary=AaB03x",
+            b"--AaB03x\r\nContent-Disposition: form-data; name=title\r\n\r\nhello\r\n--AaB03x--\r\n".to_vec(),
+        ),
+        (
+            "multipart/form-data; boundary=AaB03x",
+            b"--AaB03x\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nhello\r\n\
+              --AaB03x\r\nContent-Disposition: form-data; name=\"attachment\"; filename=\"\"\r\n\
+              Content-Type: application/octet-stream\r\n\r\n\r\n--AaB03x--\r\n"
+                .to_vec(),
+        ),
+        (
+            "multipart/form-data; boundary=AaB03x",
+            b"--AaB03x\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nhello\r\n--AaB03x--".to_vec(),
+        ),
+        (
+            "multipart/form-data; boundary=AaB03x",
+            b"--AaB03x\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nhello\r\n\
+              --AaB03x\r\nContent-Disposition: form-data; name=\"doc\"; filename=\"notes.txt\"\r\n\
+              Content-Type: text/plain\r\n\r\nplain notes\r\n--AaB03x--\r\n"
+                .to_vec(),
+        ),
+        (
+            "multipart/related; boundary=AaB03x",
+            b"--AaB03x\r\nContent-Disposition: attachment; filename=\"report.txt\"\r\n\
+              Content-Type: text/plain\r\n\r\nquarterly figures\r\n--AaB03x--\r\n"
+                .to_vec(),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (index, (content_type, body)) in cases.iter().enumerate() {
+        for (n, framing) in [Framing::Declared, Framing::Chunked].into_iter().enumerate() {
+            let verdict = drive_framed(&engine, client(700 + index * 2 + n), content_type, body, framing).await;
+            if !verdict.allowed() {
+                wrong.push(format!(
+                    "{content_type} ({framing:?}) {:?}: {verdict:?}",
+                    String::from_utf8_lossy(body)
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "benign upload refused: {wrong:#?}");
+    Ok(())
+}
+
 // ── Community feed ───────────────────────────────────────────────────────────
 
 /// A strict multipart refusal blocks but is not a community signal, since a

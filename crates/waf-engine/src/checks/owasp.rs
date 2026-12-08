@@ -1654,7 +1654,8 @@ const MULTIPART_STRICT_RULE_ID: &str = "BODY-200003";
 /// Only a buffer that carries body bytes can fail: `ModSecurity`'s multipart
 /// processor never runs without a body, and the header phase, which has none,
 /// must not refuse what the body phase has not seen. A header-level error and
-/// a delimiter line after the close fail any window that shows them.
+/// an envelope an origin would read differently ([`Multipart::strict_error`])
+/// fail any window that shows them.
 ///
 /// [`StrictError::NoParts`] needs one more fact, that this buffer starts the
 /// body: `window` is `None` (not a window, so the body from its first byte)
@@ -1677,13 +1678,10 @@ fn multipart_envelope<'a>(
         Boundary::Declared(boundary) => {
             let envelope = multipart::parse(&ctx.body_preview, boundary);
             let starts_body = window.is_none_or(|window| window.offset == 0);
-            let error = if envelope.delimiter_after_close() {
-                Some(StrictError::DelimiterAfterClose)
-            } else if has_body && starts_body && envelope.yielded_nothing() {
-                Some(StrictError::NoParts)
-            } else {
-                None
-            };
+            let no_parts = has_body && starts_body && envelope.yielded_nothing();
+            let error = envelope
+                .strict_error()
+                .or_else(|| no_parts.then_some(StrictError::NoParts));
             (Some(envelope), error)
         }
     }
