@@ -42,6 +42,29 @@ fn parse_enforcement_mode(s: &str) -> Result<EnforcementMode, String> {
     }
 }
 
+/// What happens to a structured (JSON / XML) request body, routed by its
+/// `Content-Type`, that the CRS body scanner could not fully inspect
+/// (`[content_security] uninspectable_body`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UninspectableBodyPolicy {
+    /// Refuse it with `403` (rule `BODY-200002`), as `ModSecurity`'s rule 200002
+    /// does on `REQBODY_ERROR`. The default.
+    Block,
+    /// Forward it, counted and logged. Literal extraction keeps CRS reading
+    /// the rest of the body.
+    Allow,
+}
+
+/// Parse the serialized policy. Re-checks defensively, like
+/// [`parse_enforcement_mode`].
+fn parse_uninspectable_body(s: &str) -> Result<UninspectableBodyPolicy, String> {
+    match s {
+        "block" => Ok(UninspectableBodyPolicy::Block),
+        "allow" => Ok(UninspectableBodyPolicy::Allow),
+        other => Err(format!("unknown uninspectable_body '{other}'")),
+    }
+}
+
 /// SQL dialect assumption. P1 is global `Generic` only (plan §14.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dialect {
@@ -77,6 +100,11 @@ pub struct RuntimeContentSecurityConfig {
     /// resolved from `rules_enabled` / `rules_disabled`. Empty by default, in
     /// which case every detector compiles exactly the rule set it always did.
     pub rule_toggles: RuleToggles,
+    /// The structured-body fail-closed policy. It governs CRS body inspection,
+    /// not Lane 2, so it is compiled and honoured whether or not the lane is
+    /// `enabled`; it lives here because this is the config that already
+    /// reaches the engine and travels with the cluster's Lane 2 sync.
+    pub uninspectable_body: UninspectableBodyPolicy,
 }
 
 impl Default for RuntimeContentSecurityConfig {
@@ -98,6 +126,7 @@ impl Default for RuntimeContentSecurityConfig {
             breaker: BreakerConfig::default(),
             scoring: RuntimeScoringConfig::default(),
             rule_toggles: RuleToggles::default(),
+            uninspectable_body: UninspectableBodyPolicy::Block,
         }
     }
 }
@@ -148,6 +177,7 @@ impl RuntimeContentSecurityConfig {
             // exist. An unknown key returns `Err` and the caller (`main.rs`)
             // turns that into a refused startup.
             rule_toggles: RuleToggles::resolve(&cfg.rules_enabled, &cfg.rules_disabled)?,
+            uninspectable_body: parse_uninspectable_body(&cfg.uninspectable_body)?,
         })
     }
 }

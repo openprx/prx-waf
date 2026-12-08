@@ -120,6 +120,21 @@ pub struct ContentSecurityConfig {
     /// semantic` lists every valid key. Listing one key in both directions is
     /// likewise refused rather than resolved by precedence.
     pub rules_disabled: Vec<String>,
+    /// What happens to a structured (JSON / XML) request body, routed by its
+    /// `Content-Type`, that the CRS body scanner could not fully inspect: a
+    /// syntax error inside the document, nesting deeper than the scanner
+    /// tracks, an unsupported encoding, or an oversized XML construct.
+    ///
+    /// `"block"` (the default) answers `403` with rule `BODY-200002`, as
+    /// `ModSecurity`'s rule 200002 does for `REQBODY_ERROR`; a host in
+    /// `log_only_mode` logs instead. `"allow"` forwards the body, counted and
+    /// logged, while CRS keeps reading every quoted literal of it. Bodies the
+    /// WAF recognised as JSON by their first byte only are never blocked.
+    ///
+    /// It governs CRS body inspection, not this lane, so it applies whether or
+    /// not `enabled` is set. Anything other than `"block"` or `"allow"` fails
+    /// startup.
+    pub uninspectable_body: String,
 }
 
 /// Per-attack-family scoring configuration (plan §6.2).
@@ -200,17 +215,17 @@ impl Default for SemanticBudgetConfig {
 
 /// Shipped default for [`Lane1BudgetConfig::max_body_bytes`]: 64 KiB.
 ///
-/// The same number as the CRS body processors' `MAX_BODY_BYTES`
-/// (`waf-engine/src/checks/body_processors.rs`), on purpose — past 64 KiB the
-/// CRS structured targets already stop, so aligning Lane 1 with it means one
-/// coverage boundary to reason about instead of two.
+/// The size of one gateway inspection window. Lane 1 reads the whole body up
+/// to this many bytes; the CRS structured-body scanner
+/// (`waf-engine/src/checks/body_processors.rs`) carries its state from window
+/// to window and has no such cap.
 pub const DEFAULT_LANE1_MAX_BODY_BYTES: usize = 64 * 1024;
 
 /// Lane 1 work budget — the **request-body** admission cap for the four frozen
 /// legacy regex detectors (`SQLi` / XSS / RCE / traversal).
 ///
-/// Lane 2 has [`SemanticBudgetConfig`] and the CRS body processors have their
-/// own hardcoded 64 KiB `MAX_BODY_BYTES`; Lane 1 had neither, and its cost
+/// Lane 2 has [`SemanticBudgetConfig`] and the CRS body scanner is linear per
+/// window with constant state; Lane 1 had neither bound, and its cost
 /// therefore tracked body size all the way to the 10 MiB inspection ceiling —
 /// 102 ms of CPU on a 1 MiB body, which at one proxy worker thread is ~9 rps
 /// per process, reachable by any unauthenticated client that can POST. This is
@@ -290,6 +305,7 @@ impl Default for ContentSecurityConfig {
             enforcement_overrides: BTreeMap::new(),
             rules_enabled: Vec::new(),
             rules_disabled: Vec::new(),
+            uninspectable_body: "block".to_string(),
         }
     }
 }
@@ -319,6 +335,15 @@ impl ContentSecurityConfig {
             other => {
                 return Err(format!(
                     "content_security.dialect only supports 'generic' in P1, got '{other}'"
+                ));
+            }
+        }
+
+        match self.uninspectable_body.as_str() {
+            "block" | "allow" => {}
+            other => {
+                return Err(format!(
+                    "content_security.uninspectable_body must be one of block/allow, got '{other}'"
                 ));
             }
         }
@@ -747,5 +772,37 @@ mod tests {
             ..ContentSecurityConfig::default()
         };
         assert!(cfg.validate().is_err(), "an unknown override mode must be rejected");
+    }
+
+    #[test]
+    fn uninspectable_body_defaults_to_block_and_is_validated_strictly() {
+        let cfg = ContentSecurityConfig::default();
+        assert_eq!(cfg.uninspectable_body, "block");
+        assert!(cfg.validate().is_ok());
+
+        let allow = ContentSecurityConfig {
+            uninspectable_body: "allow".to_string(),
+            ..ContentSecurityConfig::default()
+        };
+        assert!(allow.validate().is_ok());
+
+        let bad = ContentSecurityConfig {
+            uninspectable_body: "log".to_string(),
+            ..ContentSecurityConfig::default()
+        };
+        assert_eq!(
+            bad.validate(),
+            Err("content_security.uninspectable_body must be one of block/allow, got 'log'".to_string())
+        );
+    }
+
+    #[test]
+    fn uninspectable_body_is_block_when_the_key_is_absent() {
+        // An older cluster Main's payload, or a config file that never names
+        // the key, deserializes to the fail-closed default.
+        let absent: ContentSecurityConfig = toml::from_str("enabled = true").expect("parses");
+        assert_eq!(absent.uninspectable_body, "block");
+        let allow: ContentSecurityConfig = toml::from_str("uninspectable_body = \"allow\"").expect("parses");
+        assert_eq!(allow.uninspectable_body, "allow");
     }
 }
