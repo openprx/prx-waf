@@ -7,7 +7,7 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use pingora_core::upstreams::peer::HttpPeer;
-use pingora_http::RequestHeader;
+use pingora_http::{RequestHeader, ResponseHeader};
 use pingora_proxy::{ProxyHttp, Session};
 
 use waf_common::metrics::{self, BudgetEvent, RequestAction};
@@ -16,7 +16,7 @@ use waf_engine::WafEngine;
 use waf_engine::checks::ResponseCheckSet;
 
 use crate::authority::{RequestAuthority, RouteAuthority, rewrite_absolute_form_to_origin, route_request_authority};
-use crate::cache::ResponseCache;
+use crate::cache::{CacheKey, ResponseCache, request_key};
 use crate::context::{
     CACHE_BODY_LIMIT, FoldedHeaders, GatewayCtx, MAX_HEADER_VALUES_PER_NAME, body_inspection_policy,
     fold_request_headers, rightmost_forwarded_for,
@@ -221,45 +221,43 @@ impl WafProxy {
         }
     }
 
-    /// Compute the cache key for a request **iff** it is safe to cache.
+    /// Compute the cache key for a request **iff** it may use the shared cache.
     ///
-    /// Only `GET`/`HEAD` requests that carry no credentials (`Authorization` /
-    /// `Cookie`) are cacheable. Anything else returns `None` so it is never
-    /// served from — nor stored in — the shared cache (prevents cross-user
-    /// leakage / cache poisoning). Returns `None` unless a host is resolved.
-    fn cacheable_request_key(session: &Session, ctx: &GatewayCtx) -> Option<String> {
-        let head = session.req_header();
-        let method = head.method.as_str();
-        if method != "GET" && method != "HEAD" {
-            return None;
-        }
-        // Requests that carry credentials are user-specific: never share them.
-        if session.get_header("authorization").is_some() || session.get_header("cookie").is_some() {
-            return None;
-        }
-
+    /// The site must be opted in (`[cache] hosts`, see
+    /// [`ResponseCache::admits_host`]) and the request must pass
+    /// [`request_key`]: `GET`/`HEAD` with no body, credentials, `Upgrade`,
+    /// range or conditional headers, the site's own authority, a UTF-8 target
+    /// and an `Accept-Encoding` that fits a bucket. Anything else returns
+    /// `None`, so it is never served from — nor stored in — the shared cache.
+    /// Returns `None` unless a host is resolved.
+    fn cacheable_request_key(session: &mut Session, ctx: &GatewayCtx, cache: &ResponseCache) -> Option<CacheKey> {
         let host_config = ctx.host_config.as_ref()?;
+        if !cache.admits_host(&host_config.host) {
+            return None;
+        }
+        let authority = ctx.routed_authority.as_deref()?;
+
         let scheme = if session.digest().and_then(|d| d.ssl_digest.as_ref()).is_some() {
             "https"
         } else {
             "http"
         };
-        let accept_encoding = session
-            .get_header("accept-encoding")
-            .and_then(|v| std::str::from_utf8(v.as_bytes()).ok())
-            .unwrap_or("");
-        let path = head.uri.path();
-        let query = head.uri.query().unwrap_or("");
+        let key = match request_key(scheme, authority, host_config, session.req_header()) {
+            Ok(key) => key,
+            Err(reason) => {
+                debug!(?reason, "Response cache bypassed for this request");
+                return None;
+            }
+        };
 
-        Some(ResponseCache::make_key(
-            scheme,
-            method,
-            &host_config.host,
-            host_config.port,
-            path,
-            query,
-            accept_encoding,
-        ))
+        // h2 announces a request body by leaving the HEADERS frame's stream
+        // open, which no header shows; HTTP/1.1 bodies were judged above from
+        // `Content-Length` / `Transfer-Encoding`.
+        if session.is_http2() && !session.is_body_empty() {
+            debug!("Response cache bypassed for an h2 request with a body");
+            return None;
+        }
+        Some(key)
     }
 
     /// Feed one response-body chunk to the response-phase detectors.
@@ -379,6 +377,52 @@ impl WafProxy {
     }
 }
 
+/// Content type of the block page written for a WAF `Block` verdict.
+const BLOCK_CONTENT_TYPE: &str = "text/html; charset=utf-8";
+
+/// Content type of the WAF's short plain-text refusals (400, 404, 413, 431, 503).
+const REFUSAL_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
+
+/// Header for a response the WAF writes itself instead of the origin's.
+///
+/// Every such response says what its body is (`content-type`), forbids MIME
+/// sniffing (`x-content-type-options: nosniff`), and forbids any cache between
+/// this WAF and the client from keeping it (`cache-control: no-store`), so one
+/// client's refusal is never replayed to another.
+fn waf_response_header(status: u16, content_type: &'static str) -> pingora_core::Result<Box<ResponseHeader>> {
+    let mut response = ResponseHeader::build(status, Some(3))?;
+    response.insert_header(http::header::CONTENT_TYPE, content_type)?;
+    response.insert_header(http::header::CACHE_CONTROL, "no-store")?;
+    response.insert_header(http::header::X_CONTENT_TYPE_OPTIONS, "nosniff")?;
+    Ok(Box::new(response))
+}
+
+/// Header of the block page written for a WAF `Block` verdict, in the header
+/// or the body phase.
+fn block_response_header(status: u16) -> pingora_core::Result<Box<ResponseHeader>> {
+    waf_response_header(status, BLOCK_CONTENT_TYPE)
+}
+
+/// Header of a plain-text refusal (unroutable, closed site, oversized headers
+/// or body).
+fn refusal_response_header(status: u16) -> pingora_core::Result<Box<ResponseHeader>> {
+    waf_response_header(status, REFUSAL_CONTENT_TYPE)
+}
+
+/// Header of the `302` written for a WAF `Redirect` verdict, in the header or
+/// the body phase.
+///
+/// It has no body, so no `content-type`; like the block page it forbids MIME
+/// sniffing and any cache between this WAF and the client, so the redirect
+/// one client earned is never replayed to another.
+fn redirect_response_header(location: &str) -> pingora_core::Result<Box<ResponseHeader>> {
+    let mut response = ResponseHeader::build(302, Some(3))?;
+    response.insert_header(http::header::LOCATION, location)?;
+    response.insert_header(http::header::CACHE_CONTROL, "no-store")?;
+    response.insert_header(http::header::X_CONTENT_TYPE_OPTIONS, "nosniff")?;
+    Ok(Box::new(response))
+}
+
 /// Hop-by-hop headers (RFC 7230 §6.1) that must not be forwarded from a cached
 /// response, plus `set-cookie` which is already rejected at store time. These
 /// are connection-specific and would corrupt a replayed response.
@@ -395,6 +439,25 @@ fn is_uncacheable_header(name: &str) -> bool {
             | "upgrade"
             | "set-cookie"
     )
+}
+
+/// Every upstream response header line as a `(name, value)` pair, or `None`
+/// when a value is not valid UTF-8.
+///
+/// A cached response is replayed from these strings, so a value that cannot be
+/// held as one would be replayed altered or not at all; such a response is not
+/// stored. Every line is kept, repeated names included, so the store decision
+/// sees every `Cache-Control`, `Vary` and `Set-Cookie` line rather than the
+/// first.
+fn storable_headers(headers: &http::HeaderMap) -> Option<Vec<(String, String)>> {
+    headers
+        .iter()
+        .map(|(name, value)| {
+            std::str::from_utf8(value.as_bytes())
+                .ok()
+                .map(|v| (name.as_str().to_string(), v.to_string()))
+        })
+        .collect()
 }
 
 /// Body value that withholds the current chunk from the upstream.
@@ -574,8 +637,9 @@ impl ProxyHttp for WafProxy {
                 "Rejecting request with duplicate Host headers: ip={}",
                 self.extract_client_ip(session)
             );
-            let response = pingora_http::ResponseHeader::build(400, None)?;
-            session.write_response_header(Box::new(response), false).await?;
+            session
+                .write_response_header(refusal_response_header(400)?, false)
+                .await?;
             session
                 .write_response_body(Some(Bytes::from_static(b"Bad Request")), true)
                 .await?;
@@ -601,8 +665,9 @@ impl ProxyHttp for WafProxy {
                 "Rejecting request: header '{name}' exceeds the fold limits: ip={}",
                 self.extract_client_ip(session)
             );
-            let response = pingora_http::ResponseHeader::build(431, None)?;
-            session.write_response_header(Box::new(response), false).await?;
+            session
+                .write_response_header(refusal_response_header(431)?, false)
+                .await?;
             session
                 .write_response_body(Some(Bytes::from_static(b"Request Header Fields Too Large")), true)
                 .await?;
@@ -643,8 +708,9 @@ impl ProxyHttp for WafProxy {
                     "Rejecting request {reason}: ip={}",
                     self.extract_client_ip(session)
                 );
-                let response = pingora_http::ResponseHeader::build(400, None)?;
-                session.write_response_header(Box::new(response), false).await?;
+                session
+                    .write_response_header(refusal_response_header(400)?, false)
+                    .await?;
                 session
                     .write_response_body(Some(Bytes::from_static(b"Bad Request")), true)
                     .await?;
@@ -685,8 +751,9 @@ impl ProxyHttp for WafProxy {
             // itself, so the two together separate "refused by routing" from
             // "refused by detection", which `prxwaf_detections_total` answers.
             ctx.metric_action = Some(RequestAction::Block);
-            let response = pingora_http::ResponseHeader::build(404, None)?;
-            session.write_response_header(Box::new(response), false).await?;
+            session
+                .write_response_header(refusal_response_header(404)?, false)
+                .await?;
             session
                 .write_response_body(Some(Bytes::from_static(b"Not Found")), true)
                 .await?;
@@ -700,8 +767,9 @@ impl ProxyHttp for WafProxy {
                 "Site closed for host: {host_header}"
             );
             ctx.metric_action = Some(RequestAction::Block);
-            let response = pingora_http::ResponseHeader::build(503, None)?;
-            session.write_response_header(Box::new(response), false).await?;
+            session
+                .write_response_header(refusal_response_header(503)?, false)
+                .await?;
             session
                 .write_response_body(Some(Bytes::from_static(b"Service Unavailable")), true)
                 .await?;
@@ -772,8 +840,9 @@ impl ProxyHttp for WafProxy {
                     let status_code = *status;
                     let body_str = body.clone().unwrap_or_else(|| "Access Denied".to_string());
 
-                    let response = pingora_http::ResponseHeader::build(status_code, None)?;
-                    session.write_response_header(Box::new(response), false).await?;
+                    session
+                        .write_response_header(block_response_header(status_code)?, false)
+                        .await?;
                     let body_bytes = Bytes::from(body_str);
                     session.write_response_body(Some(body_bytes), true).await?;
                     return Ok(true);
@@ -793,9 +862,9 @@ impl ProxyHttp for WafProxy {
                         phase = detected_phase,
                         "WAF redirected request: ip={client_ip} path={path} host={host} to={url}"
                     );
-                    let mut response = pingora_http::ResponseHeader::build(302, None)?;
-                    response.insert_header("location", url.as_str())?;
-                    session.write_response_header(Box::new(response), true).await?;
+                    session
+                        .write_response_header(redirect_response_header(url)?, true)
+                        .await?;
                     return Ok(true);
                 }
                 _ => {}
@@ -806,14 +875,16 @@ impl ProxyHttp for WafProxy {
         // Runs only after the WAF has cleared the request (a cache hit still
         // must pass every detection above; it only lets us skip the upstream).
         if let Some(cache) = &self.cache
-            && let Some(key) = Self::cacheable_request_key(session, ctx)
+            && let Some(key) = Self::cacheable_request_key(session, ctx, cache)
         {
             if let Some(hit) = cache.get(&key).await {
-                let mut response = pingora_http::ResponseHeader::build(hit.status, None)?;
+                let mut response = ResponseHeader::build(hit.status, None)?;
                 for (name, value) in &hit.headers {
-                    // Individual malformed headers must not fail the whole
-                    // response; skip them rather than aborting.
-                    let _ = response.insert_header(name.clone(), value.clone());
+                    // `append`, not `insert`: a repeated header (several `Link`
+                    // lines, say) is replayed line for line. Individual
+                    // malformed headers must not fail the whole response; skip
+                    // them rather than aborting.
+                    let _ = response.append_header(name.clone(), value.clone());
                 }
                 let _ = response.insert_header("x-cache", "HIT");
                 session.write_response_header(Box::new(response), false).await?;
@@ -892,8 +963,9 @@ impl ProxyHttp for WafProxy {
                 "WAF rejected request body over the {} byte inspection ceiling: ip={ip} path={path} host={host}",
                 policy.max_total_bytes,
             );
-            let response = pingora_http::ResponseHeader::build(413, None)?;
-            session.write_response_header(Box::new(response), false).await?;
+            session
+                .write_response_header(refusal_response_header(413)?, false)
+                .await?;
             session
                 .write_response_body(Some(Bytes::from_static(b"Payload Too Large")), true)
                 .await?;
@@ -965,8 +1037,9 @@ impl ProxyHttp for WafProxy {
                     let status_code = *status;
                     let body_str = block_body.clone().unwrap_or_else(|| "Access Denied".to_string());
 
-                    let response = pingora_http::ResponseHeader::build(status_code, None)?;
-                    session.write_response_header(Box::new(response), false).await?;
+                    session
+                        .write_response_header(block_response_header(status_code)?, false)
+                        .await?;
                     let body_bytes = Bytes::from(body_str);
                     session.write_response_body(Some(body_bytes), true).await?;
 
@@ -984,9 +1057,9 @@ impl ProxyHttp for WafProxy {
                         request_ctx.path,
                         request_ctx.host,
                     );
-                    let mut response = pingora_http::ResponseHeader::build(302, None)?;
-                    response.insert_header("location", url.as_str())?;
-                    session.write_response_header(Box::new(response), true).await?;
+                    session
+                        .write_response_header(redirect_response_header(url)?, true)
+                        .await?;
 
                     return Err(pingora_core::Error::explain(
                         pingora_core::ErrorType::HTTPStatus(302),
@@ -1052,45 +1125,32 @@ impl ProxyHttp for WafProxy {
             }
         }
 
-        if self.cache.is_none() || ctx.cache_key.is_none() {
+        let Some(cache) = self.cache.as_ref() else {
             return Ok(());
-        }
+        };
+        let Some(bucket) = ctx.cache_key.as_ref().map(CacheKey::bucket) else {
+            return Ok(());
+        };
 
+        // Early rejection, so a response that may not be stored is never
+        // buffered. `put()` runs the same decision again as a safety net.
         let status = upstream_response.status.as_u16();
-        let has_set_cookie = upstream_response.headers.contains_key("set-cookie");
-        let cache_control = upstream_response
-            .headers
-            .get("cache-control")
-            .and_then(|v| std::str::from_utf8(v.as_bytes()).ok())
-            .map(str::to_string);
-
-        // Early rejection so a no-store / private / non-2xx / cookie-bearing
-        // response is never buffered. `put()` re-checks these as a safety net.
-        let cc_forbids = cache_control.as_deref().is_some_and(|cc| {
-            let lower = cc.to_ascii_lowercase();
-            lower.contains("no-store") || lower.contains("no-cache") || lower.contains("private")
-        });
-        let storable = (200..300).contains(&status) && !has_set_cookie && !cc_forbids;
-        if !storable {
-            // Abandon the store; leave nothing to buffer.
+        let Some(headers) = storable_headers(&upstream_response.headers) else {
+            debug!("Not caching: a response header value is not UTF-8 and could not be replayed verbatim");
+            ctx.cache_key = None;
+            return Ok(());
+        };
+        if let Err(reason) = cache.store_lifetime(bucket, status, &headers) {
+            debug!(?reason, "Not caching the upstream response");
             ctx.cache_key = None;
             return Ok(());
         }
 
-        let mut headers = Vec::new();
-        for (name, value) in &upstream_response.headers {
-            let name = name.as_str();
-            if is_uncacheable_header(name) {
-                continue;
-            }
-            if let Ok(v) = std::str::from_utf8(value.as_bytes()) {
-                headers.push((name.to_string(), v.to_string()));
-            }
-        }
-
         ctx.cache_status = status;
-        ctx.cache_headers = headers;
-        ctx.cache_control = cache_control;
+        ctx.cache_headers = headers
+            .into_iter()
+            .filter(|(name, _)| !is_uncacheable_header(name))
+            .collect();
         ctx.cache_store = true;
         Ok(())
     }
@@ -1167,14 +1227,11 @@ impl ProxyHttp for WafProxy {
             let status = ctx.cache_status;
             let headers = std::mem::take(&mut ctx.cache_headers);
             let body_bytes = Bytes::copy_from_slice(&ctx.cache_body);
-            let cache_control = ctx.cache_control.take();
             ctx.cache_store = false;
             ctx.cache_body.clear();
 
             tokio::spawn(async move {
-                cache
-                    .put(key, status, headers, body_bytes, cache_control.as_deref())
-                    .await;
+                cache.put(key, status, headers, body_bytes).await;
             });
         }
 
@@ -1378,6 +1435,45 @@ mod tests {
         assert_eq!(header_line_count(&headers, "not a header name"), 0);
     }
 
+    // ── Responses the WAF writes itself ─────────────────────────────────────
+
+    fn header_str<'a>(response: &'a ResponseHeader, name: &str) -> Option<&'a str> {
+        response.headers.get(name).and_then(|v| v.to_str().ok())
+    }
+
+    /// GW-17: a block page is typed, never sniffed and never cached.
+    #[test]
+    fn block_responses_carry_type_nosniff_and_no_store() {
+        for status in [403, 406, 429] {
+            let response = block_response_header(status).expect("block header builds");
+            assert_eq!(response.status.as_u16(), status);
+            assert_eq!(header_str(&response, "content-type"), Some("text/html; charset=utf-8"));
+            assert_eq!(header_str(&response, "cache-control"), Some("no-store"));
+            assert_eq!(header_str(&response, "x-content-type-options"), Some("nosniff"));
+        }
+    }
+
+    #[test]
+    fn plain_refusals_carry_type_nosniff_and_no_store() {
+        for status in [400, 404, 413, 431, 503] {
+            let response = refusal_response_header(status).expect("refusal header builds");
+            assert_eq!(response.status.as_u16(), status);
+            assert_eq!(header_str(&response, "content-type"), Some("text/plain; charset=utf-8"));
+            assert_eq!(header_str(&response, "cache-control"), Some("no-store"));
+            assert_eq!(header_str(&response, "x-content-type-options"), Some("nosniff"));
+        }
+    }
+
+    /// The WAF's redirect is never cached or sniffed either.
+    #[test]
+    fn redirects_carry_location_nosniff_and_no_store() {
+        let response = redirect_response_header("https://shop.example/blocked").expect("redirect header builds");
+        assert_eq!(response.status.as_u16(), 302);
+        assert_eq!(header_str(&response, "location"), Some("https://shop.example/blocked"));
+        assert_eq!(header_str(&response, "cache-control"), Some("no-store"));
+        assert_eq!(header_str(&response, "x-content-type-options"), Some("nosniff"));
+    }
+
     #[test]
     fn released_window_is_forwarded_verbatim() {
         let window = Bytes::from_static(b"user=alice");
@@ -1386,5 +1482,38 @@ mod tests {
         // Nothing to release yet: withhold rather than terminate the stream.
         assert_eq!(release_body(None, false), Some(Bytes::new()));
         assert_eq!(release_body(None, true), None);
+    }
+
+    // ── Cache store capture ──────────────────────────────────────────────────
+
+    /// Every line is captured, so the store decision reads the second
+    /// `Cache-Control` line too, not only the first.
+    #[test]
+    fn storable_headers_keep_every_line() {
+        let mut headers = http::HeaderMap::new();
+        headers.append("cache-control", http::HeaderValue::from_static("public, max-age=60"));
+        headers.append("cache-control", http::HeaderValue::from_static("private"));
+        headers.append("link", http::HeaderValue::from_static("</a.css>; rel=preload"));
+        let captured = storable_headers(&headers).expect("all values are UTF-8");
+        assert_eq!(captured.len(), 3);
+        let cache = ResponseCache::new(8, 60, 3600);
+        assert_eq!(
+            cache.store_lifetime(crate::cache::EncodingBucket::Identity, 200, &captured),
+            Err(crate::cache::StoreRefusal::Forbidden)
+        );
+    }
+
+    /// A value a `String` cannot hold verbatim makes the response unstorable,
+    /// rather than stored with that header silently missing.
+    #[test]
+    fn storable_headers_refuse_a_non_utf8_value() {
+        let mut headers = http::HeaderMap::new();
+        headers.append("cache-control", http::HeaderValue::from_static("public, max-age=60"));
+        headers.append(
+            "content-disposition",
+            http::HeaderValue::from_bytes(b"attachment; filename=\"r\xe9sum\xe9.pdf\"")
+                .expect("obs-text is a valid value"),
+        );
+        assert!(storable_headers(&headers).is_none());
     }
 }

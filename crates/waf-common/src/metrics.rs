@@ -337,6 +337,13 @@ pub enum BudgetEvent {
     /// different request from the one the origin serves. Like the row above,
     /// a non-zero value is a probe, not a tuning signal.
     UnsupportedRequestTarget,
+    /// A request header line whose value is not valid UTF-8. Not a refusal:
+    /// the line is decoded byte for byte as Latin-1 and inspected like any
+    /// other, so the detectors still see every byte the origin receives.
+    /// **Unit: header lines**, not requests. Almost every client sends ASCII,
+    /// so a burst from one client is worth a look; a low background rate is
+    /// legacy clients sending Latin-1.
+    NonUtf8HeaderValue,
     /// Request body over the inspection ceiling with the default
     /// `PRXWAF_BODY_INSPECT_OVERFLOW=reject` — 413.
     RequestBodyRejected,
@@ -352,6 +359,10 @@ pub enum BudgetEvent {
     /// Response body past `MAX_INSPECTED_RESPONSE_BYTES`: the remainder is
     /// delivered uninspected and the rules see a truncated view.
     ResponseBodyTruncated,
+    /// A response header line whose value is not valid UTF-8, folded byte for
+    /// byte as Latin-1 for the response-phase detectors. Only counted when a
+    /// response is actually inspected. **Unit: header lines.**
+    NonUtf8ResponseHeaderValue,
 
     // ── §1.3 multipart envelope ──────────────────────────────────────────────
     /// Boundary longer than RFC 2046 allows — the envelope is not parsed at all.
@@ -509,16 +520,18 @@ impl BudgetEvent {
     /// Every variant, in declaration order. The exposition walks this, so a new
     /// variant appears in `/metrics` (at zero) the moment it is added — a
     /// counter an operator has never seen fire still has to be graphable.
-    const ALL: [Self; 52] = [
+    const ALL: [Self; 54] = [
         Self::HeaderValueCountExceeded,
         Self::HeaderFoldBytesExceeded,
         Self::DuplicateHost,
         Self::ContradictedAuthority,
         Self::UnsupportedRequestTarget,
+        Self::NonUtf8HeaderValue,
         Self::RequestBodyRejected,
         Self::RequestBodyForwardedUninspected,
         Self::Http3BodyRejected,
         Self::ResponseBodyTruncated,
+        Self::NonUtf8ResponseHeaderValue,
         Self::MultipartBoundaryTooLong,
         Self::MultipartPartsExceeded,
         Self::MultipartPartHeaderBytesExceeded,
@@ -592,10 +605,12 @@ impl BudgetEvent {
             Self::DuplicateHost => ("request_headers", "duplicate_host"),
             Self::ContradictedAuthority => ("request_headers", "contradicted_authority"),
             Self::UnsupportedRequestTarget => ("request_headers", "unsupported_request_target"),
+            Self::NonUtf8HeaderValue => ("request_headers", "non_utf8_value"),
             Self::RequestBodyRejected => ("request_body", "inspect_ceiling_reject"),
             Self::RequestBodyForwardedUninspected => ("request_body", "inspect_ceiling_forward"),
             Self::Http3BodyRejected => ("http3_body", "buffer_ceiling"),
             Self::ResponseBodyTruncated => ("response_body", "inspect_ceiling"),
+            Self::NonUtf8ResponseHeaderValue => ("response_headers", "non_utf8_value"),
             Self::MultipartBoundaryTooLong => ("multipart", "boundary_len"),
             Self::MultipartPartsExceeded => ("multipart", "parts"),
             Self::MultipartPartHeaderBytesExceeded => ("multipart", "part_header_bytes"),

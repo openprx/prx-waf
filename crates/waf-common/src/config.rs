@@ -188,6 +188,7 @@ impl AppConfig {
         self.owasp.validate()?;
         self.notifications.validate()?;
         self.proxy.http2.validate()?;
+        self.cache.validate()?;
         self.audit_log.validate()
     }
 }
@@ -1469,10 +1470,58 @@ pub struct HostEntry {
     pub block_page_template: Option<String>,
 }
 
-/// Response caching configuration
+/// Response caching configuration (`[cache]`).
+///
+/// **Off by default, and opt-in per site.** A WAF is not a CDN: serving one
+/// client's origin response to another is only safe where the operator has
+/// chosen it and the origin says so. Nothing is cached unless `enabled = true`
+/// **and** `hosts` lists the site; `enabled = true` with an empty `hosts`
+/// caches nothing.
+///
+/// For a listed site the cache admits:
+///
+/// * requests: `GET`/`HEAD` only, never with a body, `Authorization`,
+///   `Proxy-Authorization`, `Cookie`, `Upgrade`, `Range`, `If-Range`,
+///   `If-Match`, `If-None-Match`, `If-Modified-Since` or
+///   `If-Unmodified-Since`; only with a `Host` that is exactly the site's
+///   canonical spelling (`host`, or `host:port` when the site is not on the
+///   scheme's default port; ASCII case aside, any other spelling, an explicit
+///   default port included, bypasses the cache); never with a path or query
+///   that is not valid UTF-8, or an `Accept-Encoding` that refuses an
+///   unencoded body;
+/// * responses: status `200` only (never `206`), no `Set-Cookie`, no `Vary`
+///   other than `Accept-Encoding` (`Vary: *` included), no `Content-Encoding`
+///   but the one the request's encoding bucket names (`br`, `gzip` or
+///   `deflate`; an unencoded body always qualifies), and `Cache-Control` that
+///   explicitly opts in to shared caching: `public` or `s-maxage=N`, with none
+///   of `no-store`, `no-cache` or `private`. A bare `max-age=N` does **not**
+///   qualify: an origin whose responses depend on a request header the cache
+///   does not see (an API key in a custom header, say) may send one, so a
+///   shared response must say `public` or `s-maxage`.
+///
+/// Lifetime (TTL): `s-maxage` if present, else `max-age`, capped at
+/// [`Self::max_ttl_secs`]. A `public` response with neither is held for
+/// [`Self::default_ttl_secs`], also capped at `max_ttl_secs`. Not stored: no
+/// `Cache-Control` at all (an `Expires` header alone does not qualify), a
+/// lifetime of zero, an unparsable (anything but digits), negative or repeated
+/// `max-age`/`s-maxage`, and `must-revalidate`/`proxy-revalidate` without a
+/// lifetime, since this cache never revalidates. Each entry expires after its
+/// own lifetime. Both TTL settings are at most one year
+/// ([`Self::TTL_LIMIT_SECS`]); a config naming more fails to load.
+///
+/// **What the cache cannot see.** The key covers the method, the URL, the
+/// canonical `Host` and the encoding bucket, nothing else. An origin that
+/// builds a `public` (or `s-maxage`) response from another request header,
+/// such as reflecting `X-Forwarded-Host` or `X-Forwarded-Proto` into links,
+/// without naming that header in `Vary`, can still be poisoned through this
+/// cache: one request with that header fills the entry every visitor gets.
+/// List a site only once its origin either ignores such headers or sends
+/// `Vary` for them (a `Vary` other than `Accept-Encoding` is never stored).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct CacheConfig {
-    /// Enable response caching
+    /// Master switch. `false` (the default) caches nothing, whatever `hosts`
+    /// lists.
     pub enabled: bool,
     /// Maximum total cache size in MiB — a real byte budget.
     ///
@@ -1481,20 +1530,60 @@ pub struct CacheConfig {
     /// `gateway::cache::ResponseCache::new`. Values below 1 MiB are floored at
     /// 1 MiB. No single response may occupy more than 1/16 of this.
     pub max_size_mb: u64,
-    /// Default TTL in seconds (used when Cache-Control is absent)
+    /// Lifetime, in seconds, of a response whose `Cache-Control` says `public`
+    /// but gives no `s-maxage`/`max-age`. A cap, not a heuristic: a response
+    /// without explicit shared freshness is never stored, whatever this says.
     pub default_ttl_secs: u64,
-    /// Maximum TTL in seconds (caps upstream Cache-Control max-age)
+    /// Upper bound, in seconds, on every entry's lifetime (caps the origin's
+    /// `s-maxage`/`max-age` and [`Self::default_ttl_secs`]).
     pub max_ttl_secs: u64,
+    /// Sites whose responses may be cached: the `host` of a `[[hosts]]` entry
+    /// or admin-UI site, exactly as configured, compared case-insensitively. No
+    /// wildcards. Empty (the default) caches nothing.
+    ///
+    /// Not serialized while empty: empty is the default, so the round trip is
+    /// lossless, and a serialized config keeps exactly one `hosts = []` line,
+    /// the top-level `[[hosts]]` list's.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hosts: Vec<String>,
 }
 
 impl Default for CacheConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             max_size_mb: 256,
             default_ttl_secs: 60,
             max_ttl_secs: 3600,
+            hosts: Vec::new(),
         }
+    }
+}
+
+impl CacheConfig {
+    /// Largest `default_ttl_secs` / `max_ttl_secs` accepted: one year (365
+    /// days).
+    pub const TTL_LIMIT_SECS: u64 = 365 * 24 * 60 * 60;
+
+    /// Reject a lifetime no response cache should hold anything for.
+    ///
+    /// The bound is far above any sensible setting. It also keeps startup
+    /// from aborting: the cache library refuses a time-to-live beyond 1 000
+    /// years by panicking, so a mistyped `max_ttl_secs` must fail here, as a
+    /// configuration error, instead.
+    pub fn validate(&self) -> Result<(), String> {
+        for (name, secs) in [
+            ("default_ttl_secs", self.default_ttl_secs),
+            ("max_ttl_secs", self.max_ttl_secs),
+        ] {
+            if secs > Self::TTL_LIMIT_SECS {
+                return Err(format!(
+                    "[cache] {name} must be at most {} (one year), got {secs}",
+                    Self::TTL_LIMIT_SECS
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -2720,5 +2809,99 @@ mod http2_config_tests {
             max_pending_accept_reset_streams: 3,
         };
         hardened.validate().expect("a tightened config must be allowed");
+    }
+}
+
+#[cfg(test)]
+mod cache_config_tests {
+    use super::*;
+
+    /// The response cache is off by default, compiled and shipped alike.
+    #[test]
+    fn the_cache_is_off_by_default() {
+        let cache = CacheConfig::default();
+        assert!(!cache.enabled);
+        assert_eq!(cache.hosts, Vec::<String>::new());
+    }
+
+    /// A `[cache]` table written for the old cache-every-host default still
+    /// parses, and lists no host — so it caches nothing.
+    #[test]
+    fn an_old_cache_table_parses_and_lists_no_host() {
+        let old: CacheConfig =
+            toml::from_str("enabled = true\nmax_size_mb = 256\ndefault_ttl_secs = 60\nmax_ttl_secs = 3600")
+                .expect("the pre-opt-in [cache] table parses");
+        assert!(old.enabled);
+        assert_eq!(old.hosts, Vec::<String>::new());
+    }
+
+    /// An empty `hosts` is left out of a serialized config and comes back
+    /// empty; a non-empty one round-trips.
+    #[test]
+    fn cache_hosts_round_trip() {
+        let empty = toml::to_string(&CacheConfig::default()).expect("serialize default");
+        assert!(!empty.contains("hosts"), "{empty}");
+        let back: CacheConfig = toml::from_str(&empty).expect("parse default");
+        assert_eq!(back.hosts, Vec::<String>::new());
+
+        let listed = CacheConfig {
+            enabled: true,
+            hosts: vec!["static.example.com".to_string()],
+            ..CacheConfig::default()
+        };
+        let back: CacheConfig = toml::from_str(&toml::to_string(&listed).expect("serialize")).expect("parse listed");
+        assert_eq!(back.hosts, listed.hosts);
+        assert!(back.enabled);
+    }
+
+    /// A table that sets only the opt-in keeps every other default.
+    #[test]
+    fn a_partial_cache_table_keeps_other_defaults() {
+        let partial: CacheConfig =
+            toml::from_str("enabled = true\nhosts = [\"static.example.com\"]").expect("partial [cache] parses");
+        assert!(partial.enabled);
+        assert_eq!(partial.hosts, vec!["static.example.com".to_string()]);
+        assert_eq!(partial.max_size_mb, 256);
+        assert_eq!(partial.default_ttl_secs, 60);
+        assert_eq!(partial.max_ttl_secs, 3600);
+    }
+
+    /// A lifetime above one year is a configuration error, not a startup
+    /// panic; one year itself loads.
+    #[test]
+    fn cache_lifetimes_above_one_year_are_refused() {
+        assert_eq!(CacheConfig::default().validate(), Ok(()));
+        let year = CacheConfig {
+            default_ttl_secs: CacheConfig::TTL_LIMIT_SECS,
+            max_ttl_secs: CacheConfig::TTL_LIMIT_SECS,
+            ..CacheConfig::default()
+        };
+        assert_eq!(year.validate(), Ok(()));
+
+        for (name, config) in [
+            (
+                "max_ttl_secs",
+                CacheConfig {
+                    max_ttl_secs: 40_000_000_000,
+                    ..CacheConfig::default()
+                },
+            ),
+            (
+                "default_ttl_secs",
+                CacheConfig {
+                    default_ttl_secs: CacheConfig::TTL_LIMIT_SECS + 1,
+                    ..CacheConfig::default()
+                },
+            ),
+        ] {
+            let err = config.validate().expect_err("over one year is refused");
+            assert!(err.contains(name), "{err}");
+        }
+
+        // Through the loader: `[cache]` is validated with the rest.
+        let mut app = AppConfig::default();
+        app.cache.max_ttl_secs = u64::MAX;
+        let err = app.validate().expect_err("the app config is refused");
+        assert!(err.contains("[cache] max_ttl_secs"), "{err}");
     }
 }
