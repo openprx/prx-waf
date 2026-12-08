@@ -96,9 +96,11 @@ static RCE_DESCS: &[&str] = &[
 //     separator, and an ambiguous one must stand alone on its line or carry a
 //     flag, path or numeric argument. `Skills:\npython`, `Hello\ncat food`,
 //     a YAML `id: 5` line and a pretty-printed JSON `"id": 1` key all stay
-//     clean. A shell skips blank lines and trailing blanks, so up to four
-//     blanks may precede the break and up to eight more breaks or blanks may
-//     follow it (`127.0.0.1 \n\nid`).
+//     clean. A shell skips blank lines and trailing blanks, so any number of
+//     blanks may precede the break and any number of further breaks or blanks
+//     may follow it (`127.0.0.1 \n\nid`). A vertical tab or form feed counts as
+//     a blank there: the value-like head stops at it, and a shell does not
+//     run it as part of the command word.
 //  6. **A command word wrapped whole in quotes right behind a separator**
 //     (`127.0.0.1;'curl' http://…`). The shell strips the quotes, but the
 //     same text is a quoted CSV field (`"a";"id"`) or a JSON string, so this
@@ -152,7 +154,7 @@ const RCE_001_PIPE: &str = concat!(
 /// opening the value.
 const RCE_001_LINE: &str = concat!(
     r#"(?:(?:^|[=?:,"'\[{(])(?:[^\s|;&`]{0,63}[0-9]|[^\s|;&`]{0,64}[./][A-Za-z0-9_-][^\s|;&`]{0,64})|^|=)"#,
-    r"[ \t]{0,4}[\r\n][\r\n \t]{0,8}",
+    r"[ \t\x0b\x0c]*[\r\n][\r\n \t\x0b\x0c]*",
     r"(?:(?:whoami|uname|passthru|popen|mkfifo|chmod|nmap|ncat|wget|curl|bash|zsh)(?:$|[\s;|&`])",
     r"|(?:cat|ls|dir|sh|fish|nc|netcat|python[23]?|perl|ruby|php|exec|system|id|rm|echo|base64|chown|dd|shred)",
     r"(?:[ \t]{0,4}(?:$|[\r\n;|&`])|[ \t]{1,4}(?:[-+]{1,2}[A-Za-z0-9]|[^\s;|&`]{0,40}/|[0-9])))",
@@ -162,12 +164,18 @@ const RCE_001_LINE: &str = concat!(
 /// separator, followed by an argument, or (`whoami`, `uname`) by the end of the
 /// value or another separator. A `"` counts as the end of the value: it closes
 /// the JSON string the value sits in (`{"host":"1;'whoami'"}`).
+///
+/// Up to three blanks may sit in front of the separator, as RCE-001 branch (d)
+/// allows for the unquoted twin (`127.0.0.1 ;curl …`). A double quote may carry
+/// the backslash JSON escapes it with (`{"host":"1;\"curl\" …"}`), because
+/// Lane 1 reads a JSON body undecoded; the `\` of a closing `\"` also ends an
+/// argument-less `whoami` or `uname`.
 const RCE_001_QUOTED: &str = concat!(
-    r#"(?:^[^\s|;&`]{0,64}|[=?:,"'\[{(][^\s|;&`]{0,64})"#,
+    r#"(?:^[^\s|;&`]{0,64}|[=?:,"'\[{(][^\s|;&`]{0,64})[ \t]{0,3}"#,
     r"(?:[;&`\r\n]{1,2}|\|\|?)[ \t]{0,4}",
-    r#"(?:(?:'(?:whoami|uname)'|"(?:whoami|uname)")[ \t]{0,4}(?:$|[;|&`\r\n"])"#,
+    r#"(?:(?:'(?:whoami|uname)'|\\?"(?:whoami|uname)\\?")[ \t]{0,4}(?:$|[;|&`\r\n"\\])"#,
     r"|(?:'(?:whoami|uname|curl|wget|nc|ncat|netcat|nmap|bash|zsh|sh|python[23]?|perl|ruby|php|cat|rm|chmod|base64|mkfifo)'",
-    r#"|"(?:whoami|uname|curl|wget|nc|ncat|netcat|nmap|bash|zsh|sh|python[23]?|perl|ruby|php|cat|rm|chmod|base64|mkfifo)")"#,
+    r#"|\\?"(?:whoami|uname|curl|wget|nc|ncat|netcat|nmap|bash|zsh|sh|python[23]?|perl|ruby|php|cat|rm|chmod|base64|mkfifo)\\?")"#,
     r#"[ \t]{1,4}(?:[-+]{1,2}[a-z0-9]|[^\s;,'"|&]{0,40}[/.:0-9]))"#,
 );
 
@@ -343,7 +351,11 @@ fn without_shell_quoting(value: &str) -> Option<String> {
 /// shell joins `w$@hoami` and `who$()ami` back into `whoami`. An empty pair of
 /// backticks expands to nothing as well, but a backtick is also RCE-001's
 /// separator and a run of three opens a Markdown code fence, so a pair is
-/// dropped only between two word characters (`w``hoami`).
+/// dropped only between two word characters (`w``hoami`). The positional
+/// parameters `$1` to `$9` are empty in `sh -c '…'` run with no arguments, so
+/// they are dropped between two word characters too (`w$1hoami`); a `$1` next
+/// to anything else is a price or a placeholder (`cost=$1;id=7`) and stays.
+/// `$0` is never dropped: it expands to the shell's name.
 fn without_empty_expansions(value: &str) -> Option<String> {
     if !value.contains(['$', '`']) {
         return None;
@@ -359,7 +371,12 @@ fn without_empty_expansions(value: &str) -> Option<String> {
             (b'$', Some(b'@' | b'*'), _) => 2,
             (b'$', Some(b'('), Some(b')')) | (b'$', Some(b'{'), Some(b'}')) => 3,
             (b'$', Some(b'\''), _) => 1,
-            (b'`', Some(b'`'), _) if word_at(at.checked_sub(1)) && word_at(Some(at + 2)) => 2,
+            // `$1`-`$9` and an empty backtick pair, only between word characters.
+            (b'$', Some(b'1'..=b'9'), _) | (b'`', Some(b'`'), _)
+                if word_at(at.checked_sub(1)) && word_at(Some(at + 2)) =>
+            {
+                2
+            }
             _ => 0,
         };
         drop.extend(at..at + len);
@@ -960,6 +977,13 @@ mod tests {
             ("", "192.0.2.1|'cat' /etc/hosts"),
             ("", "192.0.2.1\n'uname' -a"),
             ("", r#"{"host":"192.0.2.1;'whoami'"}"#),
+            // Blanks in front of the separator, as branch (d) allows.
+            ("", "192.0.2.1 ;'curl' http://example.invalid/x"),
+            ("", "192.0.2.1   &&'whoami'"),
+            // A JSON-escaped double quote around the word.
+            ("", r#"{"host":"192.0.2.1;\"curl\" http://example.invalid/x"}"#),
+            ("", r#"{"host":"192.0.2.1;\"whoami\""}"#),
+            ("", r#"{"host":"192.0.2.1 ;\"uname\" -a"}"#),
         ] {
             assert_eq!(
                 rule_of(query, body).as_deref(),
@@ -980,6 +1004,9 @@ mod tests {
             "tool,'curl','wget'",
             "Options: \"bash\"; \"zsh\"; \"fish\"",
             "Use 'curl' or 'wget'; either works.",
+            "Item 3 ;'curl' is great",
+            r#"{"note":"a ;\"curl\" is a tool"}"#,
+            r#"{"csv":"\"tool\";\"curl\"\n"}"#,
         ] {
             assert!(rule_of("", body).is_none(), "quoted word must not fire: {body:?}");
         }
@@ -994,6 +1021,12 @@ mod tests {
             "192.0.2.1\t\nid",
             "192.0.2.1\n \nid",
             "192.0.2.1\r\n\r\nuname -a",
+            // Any amount of padding, vertical tab and form feed included.
+            "192.0.2.1     \nid",
+            "192.0.2.1\n\n\n\n\n\n\n\n\n\nid",
+            "192.0.2.1\n         id",
+            "192.0.2.1\x0b\nid",
+            "192.0.2.1\x0c\nid",
         ] {
             assert_eq!(
                 rule_of("", body).as_deref(),
@@ -1012,6 +1045,9 @@ mod tests {
             "Release 1.2\n\n\nls output below",
             "build 7 \nwhoami returned root",
             "version 2\n\ncurl: (7) Failed to connect",
+            "Version 2.0     \n\n\n\n\n\n\n\n\n\nls output below",
+            "id=42\n\n\n\n\n\n\n\n\n\ncat litter",
+            "x=1.5\n          echo works",
         ] {
             assert!(rule_of("", body).is_none(), "multi-line text must not fire: {body:?}");
         }
@@ -1028,6 +1064,8 @@ mod tests {
             "192.0.2.1;wh$'o'ami",
             "192.0.2.1;$'whoami'",
             "192.0.2.1;w``hoami",
+            "192.0.2.1;w$1hoami",
+            "192.0.2.1;w$9hoami",
         ] {
             assert_eq!(
                 rule_of("", body).as_deref(),
@@ -1047,6 +1085,8 @@ mod tests {
             (";wh$'o'ami", ";whoami"),
             (";$'whoami'", ";'whoami'"),
             (";w``hoami", ";whoami"),
+            (";w$1hoami", ";whoami"),
+            (";wh$9oami", ";whoami"),
             ("é$@ü", "éü"),
         ] {
             assert_eq!(without_shell_quoting(value).as_deref(), Some(expected), "{value:?}");
@@ -1059,6 +1099,13 @@ mod tests {
             "$(id)",
             "a ``b`` c",
             r#"{"md":"```sh\nls -la\n```"}"#,
+            // `$0` is the shell's name; a positional parameter next to a
+            // non-word character is a price or a placeholder.
+            ";w$0hoami",
+            "cost=$1;id=7",
+            "Price: $5; total $10",
+            "$1abc",
+            "abc$1",
         ] {
             assert_eq!(without_empty_expansions(value).as_deref(), None, "{value:?}");
         }

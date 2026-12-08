@@ -17,10 +17,11 @@
 //! rows of the later security review live in `tests/fixtures/lane1/*.tsv`, one
 //! row per line: `<scope>\t<verdict>\t<input>`, where the scope is `query`
 //! (the raw value of a `host` query parameter), `text/plain` (the body shapes
-//! of [`text_plain_bodies`]), `form` (a `host=` form body) or `path` (the
-//! request path), the verdict is `block` or `pass`, and the input is a Rust
-//! string literal (`\n`, `\r`, `\t`, `\"`, `\'` and `\\` escapes). Lines
-//! starting with `#` are comments.
+//! of [`text_plain_bodies`]), `form` (a `host=` form body), `json` (the
+//! input as a whole `application/json` body) or `path` (the request path), the
+//! verdict is `block` or `pass`, and the input is a Rust string literal (`\n`,
+//! `\r`, `\t`, `\"`, `\'`, `\\` and `\u{…}` escapes). Lines starting with `#`
+//! are comments.
 
 // Each request's verdict is printed: the per-row output is the evidence a
 // red or green run leaves behind.
@@ -436,6 +437,7 @@ enum Scope {
     Query,
     TextPlain,
     Form,
+    Json,
     Path,
 }
 
@@ -465,6 +467,7 @@ fn parse_rows(fixture: &str) -> Result<Vec<Row>, String> {
             "query" => Scope::Query,
             "text/plain" => Scope::TextPlain,
             "form" => Scope::Form,
+            "json" => Scope::Json,
             "path" => Scope::Path,
             other => return Err(format!("line {line}: unknown scope {other:?}")),
         };
@@ -505,10 +508,26 @@ fn unescape(literal: &str) -> Result<String, String> {
             Some('r') => '\r',
             Some('t') => '\t',
             Some(e @ ('"' | '\'' | '\\')) => e,
+            Some('u') => unicode_escape(&mut chars).ok_or_else(|| format!("bad \\u{{…}} escape in {literal:?}"))?,
             other => return Err(format!("unsupported escape {other:?} in {literal:?}")),
         });
     }
     Ok(out)
+}
+
+/// The character of a `\u{…}` escape whose `\u` has been consumed.
+fn unicode_escape(chars: &mut std::str::Chars<'_>) -> Option<char> {
+    if chars.next() != Some('{') {
+        return None;
+    }
+    let mut hex = String::new();
+    for c in chars.by_ref() {
+        if c == '}' {
+            return u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32);
+        }
+        hex.push(c);
+    }
+    None
 }
 
 /// Every engine verdict a row's scope stands for, labelled for the output.
@@ -531,6 +550,10 @@ async fn row_verdicts(engine: &WafEngine, row: &Row) -> Vec<(String, Verdict)> {
             let body = format!("host={}", pct(raw));
             let v = body_verdict(engine, "application/x-www-form-urlencoded", body.as_bytes()).await;
             vec![(format!("form host={raw:?}"), v)]
+        }
+        Scope::Json => {
+            let v = body_verdict(engine, "application/json", raw.as_bytes()).await;
+            vec![(format!("application/json {raw:?}"), v)]
         }
         Scope::Path => {
             let mut headers = HashMap::new();
@@ -614,7 +637,10 @@ fn benign_near_miss_rows_pass_every_lane1_detector() -> TestResult {
 #[test]
 fn fixture_literals_unescape() -> TestResult {
     assert_eq!(unescape(r#""a\nb\t\"c\" \'d\' \\""#)?, "a\nb\t\"c\" 'd' \\");
+    assert_eq!(unescape(r#""1\u{b}\u{c}\u{4e2d}""#)?, "1\u{b}\u{c}\u{4e2d}");
     assert!(unescape(r#""\x41""#).is_err());
+    assert!(unescape(r#""\u{110000}""#).is_err());
+    assert!(unescape(r#""\u0041""#).is_err());
     assert!(unescape("no quotes").is_err());
     assert!(parse_rows("query\tblock\n").is_err());
     assert!(parse_rows("body\tblock\t\"x\"\n").is_err());

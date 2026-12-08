@@ -3,6 +3,10 @@
 # Left out: "v1.2\n\nid" (line shape) and "see a..;b and c..;d/e for details" (TRAV-001)
 # match the shape of "v1.2\nid" and "c..;d/e", which matched before this change too;
 # "if (i <n) x = a; onLoad = f;" is matched by XSS-002 (onload =), unchanged since before.
+# Known false positives of RCE-001 shape 6, accepted in review (a version after a quoted tool
+# name in a ;-separated row, and its JSON-escaped twin): "\"cmd\";\"curl\" 7.88.1", "\"tools\";\"wget\" 1.21;\"curl\" 8.0",
+# "\"pkg\";\"bash\" 5.2\n\"pkg\";\"perl\" 5.36" and "{\"a\":\"\\\"name\\\";\\\"bash\\\" 5.2\"}".
+# Known XSS-002 false positive, unchanged since before: "a <b, c = d; onLoad = f".
 text/plain	pass	"The European Union all but selected a new trade policy this week."
 text/plain	pass	"Finish onboarding=true before the trial ends."
 text/plain	pass	"onboarding=complete&online=1&ongoing=yes"
@@ -48,3 +52,17 @@ text/plain	pass	"rock'n'roll; it's fine"
 text/plain	pass	"{\"title\":\"Don't panic\",\"note\":\"it's \\\"fine\\\"; really\"}"
 text/plain	pass	"\"tool\";\"curl\"\n"
 text/plain	pass	"name;\"id\";\"cat\" food"
+# Review round 2: padded multi-line text, JSON-escaped quoted words, prices and positional text.
+text/plain	pass	"Version 2.0     \n\n\n\n\n\n\n\n\n\nls output below"
+text/plain	pass	"id=42\n\n\n\n\n\n\n\n\n\ncat litter"
+text/plain	pass	"x=1.5\n          echo works"
+text/plain	pass	"{\"cmd\":\"run\",\"note\":\"a ;\\\"curl\\\" is a tool\"}"
+text/plain	pass	"{\"csv\":\"\\\"tool\\\";\\\"curl\\\"\\n\"}"
+text/plain	pass	"Item 3 ;'curl' is great"
+text/plain	pass	"Note: see ;\"wget\" docs"
+text/plain	pass	"<p class=x>Total = 5; online = 3</p>"
+text/plain	pass	"if (x <y && z = 1) { onReady = go; }"
+text/plain	pass	"Price: $5; total $10"
+text/plain	pass	"Use $@ and $* in scripts; see ${HOME}/bin"
+text/plain	pass	"echo \"$@\"; exit"
+text/plain	pass	"cost=$1;id=7"

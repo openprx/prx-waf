@@ -122,9 +122,10 @@ static XSS_SET: LazyLock<Option<RegexSet>> = LazyLock::new(|| {
 // a comparison, not an attribute. A browser does accept those
 // characters, and `'` or `"` after the first one, inside an unquoted
 // attribute value (`title=; ontoggle=…`, `href=x(0) on…=`), so a run
-// that starts right after `=` with no blank or quote in between may
-// hold them. The code shapes above stay clean because none of them
-// puts that punctuation directly after an `=`.
+// that starts after `=` with no quote in between may hold them. A
+// browser skips whitespace between `=` and the value (`title= ; on…=`),
+// so the run may start after it. The code shapes above stay clean
+// because none of them puts that punctuation after an `=`.
 //
 // It is a standalone pattern, not a member of [`XSS_SET`]: inside the set its
 // attribute loop multiplies the states the set's lazy DFA has to build, and the
@@ -134,7 +135,7 @@ static XSS_SET: LazyLock<Option<RegexSet>> = LazyLock::new(|| {
 // both `<` and `=`, so the rule reported for a value is the same as when it was
 // the set's last member.
 const XSS_017: &str = concat!(
-    r#"(?i)<[a-z][a-z0-9:-]{0,31}(?:[^<>"';{}()&|]|=[^\s>"'][^\s>]*|"[^"]*"|'[^']*')*?"#,
+    r#"(?i)<[a-z][a-z0-9:-]{0,31}(?:[^<>"';{}()&|]|=\s*[^\s>"'][^\s>]*|"[^"]*"|'[^']*')*?"#,
     r#"(?:[\s/]|"[^"]*"|'[^']*')on[a-z]{3,30}\s*=(?:[^=]|$)"#,
 );
 
@@ -385,6 +386,9 @@ mod tests {
             "<a href=x(0) onpointerover=alert(1)>x</a>",
             // A blank after `=` (already detected before) must stay detected.
             "<a title= x ontoggle=alert(1)>",
+            // Whitespace between `=` and a value holding the punctuation.
+            "<details open title= ; ontoggle=alert(1)>",
+            "<details open title=\n( ontoggle=alert(1)>",
         ] {
             let hit = XssCheck::new().check(&make_ctx("", body));
             assert_eq!(
@@ -402,6 +406,8 @@ mod tests {
             "a <b ? c : d; online = true",
             "<a href=/x?a=1&b=2 title=ok>link</a> online = yes",
             "if (a <b) { onDone = cb; }",
+            "<p class=x>Total = 5; online = 3</p>",
+            "if (x <y && z = 1) { onReady = go; }",
         ] {
             assert!(
                 XssCheck::new().check(&make_ctx("", body)).is_none(),
