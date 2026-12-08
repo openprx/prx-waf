@@ -2980,6 +2980,35 @@ mod tests {
         }
     }
 
+    /// B10 fix round 2 (review R1-2): one header call that runs past the
+    /// whole request deadline still leaves the body its share. The header
+    /// phase is charged at most its slice, so a 10 ms header detector stops
+    /// the header phase, and the body runs the detectors again.
+    #[test]
+    fn one_slow_header_call_does_not_spend_the_body_share() {
+        for mode in ["log_only", "enforce"] {
+            let time = FakeTime::new();
+            let (sub, calls) = deadline_subsystem(&time, Duration::from_millis(10), mode);
+            let req = one_view_header_ctx();
+            let mut st = sub_state(&sub);
+            let v = semantic(sub.evaluate_scoped(&req, InspectionScope::Header, &mut st));
+            assert_eq!(calls.get(), (1, 1, 0, 0), "{mode}: 10 ms in one call");
+            assert!(
+                !st.lane2_deadline_expired(),
+                "{mode}: the header phase is charged its 2 ms slice, not 10 ms"
+            );
+            assert!(st.lane2_header_deadline_expired() && v.degraded, "{mode}");
+
+            let _ = sub.evaluate_scoped(&ctx(), InspectionScope::Body, &mut st);
+            assert_eq!(
+                calls.get(),
+                (2, 2, 0, 0),
+                "{mode}: the body runs until its own 3 ms are spent"
+            );
+            assert!(st.lane2_deadline_expired(), "{mode}");
+        }
+    }
+
     /// Control: with the slice switched off (equal to the deadline) the same
     /// header phase runs in full, and nothing is degraded.
     #[test]
