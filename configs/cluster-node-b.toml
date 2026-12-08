@@ -37,7 +37,16 @@ enabled     = true
 node_id     = "node-b"
 role        = "worker"
 listen_addr = "0.0.0.0:16851"
-seeds       = ["node-a:16851"]    # Dial the main node to join
+# Full pinned mesh: every member dials every other member, so the cluster can
+# fail over when the Main goes away. `node_id@host:port` pins the identity the
+# link must authenticate as; a link that answers as anyone else is closed.
+seeds       = ["node-a@node-a:16851", "node-c@node-c:16851"]
+# Members that may stand for election and be followed as Main. Empty means
+# every declared member (PRXWAF_CLUSTER_MEMBERS). List the nodes that hold the
+# database and do not face the internet, e.g. ["node-a", "node-b"].
+main_eligible = []
+# Local override for the breadth guard on synced allow rules (never synced).
+accept_broad_synced_allow = false
 
 [cluster.crypto]
 ca_cert       = "/certs/cluster-ca.pem"

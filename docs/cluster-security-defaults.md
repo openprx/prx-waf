@@ -9,6 +9,8 @@ runs, it's just one incident away from a bad day.
 |---|---|---|
 | `cluster.replicate_ca_key` | `false` (keep it) | Your cluster CA private key leaves the main node and is held by every worker. |
 | `cluster.members` | unset in the shipped default, **but you must set it in production** | Election quorum silently shrinks with every dead/partitioned peer, down to 1 — a partitioned single node can crown itself Main. |
+| `cluster.main_eligible` | empty (every declared member may be Main) | See Section 4: list the nodes you would trust as the rule source. |
+| `cluster.accept_broad_synced_allow` | `false` (keep it) | Synced allow rules broad enough to exempt everyone from inspection are applied instead of dropped. |
 
 Read both sections before you touch either setting. They interact: a cluster
 with no declared `members` is also the cluster where a compromised CA key (from
@@ -350,14 +352,69 @@ a real partition drill in a staging cluster with production-shaped `members`:
    drop on UDP 16851 to/from one node in a 3-node cluster — so it can no
    longer reach the majority side, but keep the process running so it still
    evicts its now-unreachable peers.
-4. Watch the isolated node's logs. With `members` correctly declared, you
-   should see `"Declared cluster membership does not permit single-node
-   self-promotion; backing off"` — **not** `"Single-node cluster — claiming
-   Main role without election"`. The latter means quorum is not actually fixed
-   and you have a split-brain risk in production.
+4. Watch the isolated node. With `members` correctly declared, its term does
+   not change (its pre-votes cannot reach a majority, so it never becomes a
+   candidate) and it never logs `"Single-node cluster — claiming Main role
+   without election"`. That line means quorum is not actually fixed and you
+   have a split-brain risk in production.
 5. Heal the partition and confirm the isolated node rejoins as Worker and
    resyncs rules rather than fighting for Main.
 
 If step 4 shows the isolated node claiming Main, your `members` list is either
 missing, inconsistent across nodes, or effectively empty on that node — fix
 the config before going to production, not after the first real partition.
+
+---
+
+## 4. Election and Main hardening
+
+These protections are on by default. This section says what they do, what
+they need from your configuration, and what to watch.
+
+### Who can become Main
+
+* A node follows a Main only on a **proof**: the configured Main's genesis proof
+  (signed with the cluster CA key at startup, so the configured Main needs
+  `crypto.ca_key`), or the signed votes an elected Main won. A node's own claim,
+  in a heartbeat or in a join answer, carries no authority.
+* A node that hears a live Main, or that is the Main, grants no vote, and no
+  node grants or stands during its startup hold (5 s at default timings).
+* `cluster.main_eligible` narrows who may stand and be followed as Main. Every
+  entry must be in `members`. Keep internet-facing or lower-trust nodes off the
+  list: they still enforce rules, but never become the rule source.
+
+### Seeds
+
+Pin every seed as `node_id@host:port`. A pinned link that authenticates as any
+other node is closed (WARN "Pinned cluster seed answered with another
+identity"), so a wrong DNS answer or a hijacked address cannot put a different
+member on that link. A pinned id outside `members` fails startup. For failover,
+pin every other member on every node (the shipped configs do).
+
+### Synced allow rules
+
+A worker drops synced allow rules broad enough to exempt everyone from
+inspection: IP allows shorter than /8 (IPv4) or /32 (IPv6), the IPv4-mapped
+range as a whole, and URL allows that match every path. Each one is logged at
+WARN and counted; the rest of the sync applies. Set
+`accept_broad_synced_allow = true` only on a node where such a rule is really
+intended. The key is local and is never synced.
+
+### Key files
+
+The node key and the CA key must be owner-only (`chmod 600` or `400`). A node
+refuses to start otherwise, with the fix in the error message.
+
+### What to alert on
+
+All counters are `prxwaf_budget_events_total{subsystem="cluster",limit=...}`
+(see `docs/metrics.md`):
+
+| `limit` | Means |
+|---|---|
+| `vote_denied` | A member asked for a vote while a live Main exists. Repeated growth from one member needs investigating. |
+| `election_result_rejected` | A Main claim was refused (unverifiable, conflicting, stale, or from an ineligible member). |
+| `join_response_refused` | A join answer arrived unrequested or without a valid proof. |
+| `role_claim_ignored` | A member claimed to be Main in its heartbeats without being the verified Main. |
+| `synced_allow_refused` | A synced allow rule was dropped by the breadth guard. |
+| `main_change`, `role_change` | The verified Main or this node's role changed (also logged at WARN). Outside a planned failover, investigate. |

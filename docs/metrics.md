@@ -94,24 +94,25 @@ what is inside the fold; naming it is what the bound exists to prevent.
 | `prxwaf_detections_total` | 26 phases × 3 actions | 1 | 78 |
 | `prxwaf_degraded_requests_total` | — | 1 | 1 |
 | `prxwaf_inspection_duration_seconds` | 3 lanes | 21 (18 buckets + `+Inf` + sum + count) | 63 |
-| `prxwaf_budget_events_total` | 54 `(subsystem, limit)` pairs | 1 | 54 |
+| `prxwaf_budget_events_total` | 61 `(subsystem, limit)` pairs | 1 | 61 |
 | `prxwaf_queue_depth` | 5 queues | 1 | 5 |
 | `prxwaf_db_pool` | 2 states | 1 | 2 |
 
-Total = **`28H + 225`**, where `H` = `max_host_labels`.
+Total = **`28H + 232`**, where `H` = `max_host_labels`.
 
 | `max_host_labels` | Series |
 |--:|--:|
-| 0 (fold everything) | 225 |
-| 4 | 337 |
-| 16 | 673 |
-| **128 (default)** | **3 809** |
-| 4096 (the clamp) | 114 913 |
+| 0 (fold everything) | 232 |
+| 4 | 344 |
+| 16 | 680 |
+| **128 (default)** | **3 816** |
+| 4096 (the clamp) | 114 920 |
 
-The `4` row is measured, not calculated: a node configured with
-`max_host_labels = 4`, driven with six distinct hostnames plus its own, scrapes
-**exactly 337 series** — four host label values plus `__other__`, and the two
-extra hostnames folded into it.
+The `4` row was measured before the seven cluster election counters were
+added: a node configured with `max_host_labels = 4`, driven with six distinct
+hostnames plus its own, scraped **exactly 337 series** — four host label values
+plus `__other__`, and the two extra hostnames folded into it. The seven
+`subsystem="cluster"` pairs are unlabelled by host, so they add exactly 7.
 
 A **100-host deployment at the default** produces about **3 000 series** — the
 order of magnitude of a single small exporter, and roughly what one `node_exporter`
@@ -232,8 +233,8 @@ prxwaf_budget_events_total{subsystem, limit}
 ```
 
 `degraded` means part of a request was never inspected. `budget_events` says
-which bound was responsible. One family with 54 `(subsystem, limit)` pairs
-rather than 54 metric names, because the question is always the same shape.
+which bound was responsible. One family with 61 `(subsystem, limit)` pairs
+rather than 61 metric names, because the question is always the same shape.
 
 The full mapping — every bounded resource, its exceed behaviour and its counter
 — is in [`docs/dos-budget.md`](dos-budget.md), §8.
@@ -247,6 +248,28 @@ Three that are worth alerting on from day one:
 | `{subsystem="queue", limit="attack_log"}` and `{limit="security_event"}` | the WAF blocked a request and could not write the row proving it. Detection is unaffected; your evidence of it is not — this is the one drop an attacker benefits from |
 | `{subsystem="queue", ...}` (the rest) | audit records, Lane 2 observations or notifications are being dropped |
 | `{subsystem="request_headers", limit="non_utf8_value"}` | request header lines whose value is not valid UTF-8. They are inspected (decoded byte for byte as Latin-1), not dropped, so this is not coverage loss. Almost every client sends ASCII, so a burst from one client is worth a look; a low background rate is legacy clients sending Latin-1. `{subsystem="response_headers", limit="non_utf8_value"}` is the same count for inspected responses |
+
+### Cluster election and sync
+
+Seven series under `subsystem="cluster"` count refusals and changes in the
+cluster's control plane. They are not budget overruns; they share the family
+because each is a compile-time `(subsystem, limit)` pair and the question
+("how often did this happen") has the same shape. Each event is also logged at
+WARN (role and Main changes always; refusals rate-limited per peer).
+
+| `limit` | Counts |
+|---|---|
+| `role_change` | this node's own role changed (Main, Worker, Candidate) |
+| `main_change` | the Main this node follows changed |
+| `vote_denied` | a vote or pre-vote was refused because this node is the Main or hears a live Main |
+| `election_result_rejected` | a Main claim (election result, announcement, join proof) was refused |
+| `join_response_refused` | a join answer arrived with no request outstanding on that link, or without a valid proof |
+| `role_claim_ignored` | a peer's heartbeat claimed the Main role without that peer being the verified Main |
+| `synced_allow_refused` | a synced allow rule was dropped by the breadth guard (`cluster.accept_broad_synced_allow`) |
+
+Outside a planned failover, any growth of `main_change`, `vote_denied`,
+`election_result_rejected` or `join_response_refused` deserves a look; see
+[`docs/cluster-security-defaults.md`](cluster-security-defaults.md) §4.
 
 ### The write path behind the detection
 

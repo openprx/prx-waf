@@ -816,13 +816,45 @@ protocol, not Raft entries.
 
 1. Each node has a monotonically increasing **term** counter
 2. Worker starts election timeout (random 150-300ms)
-3. If no heartbeat from main within timeout → become Candidate
-4. Candidate increments term, votes for self, requests votes from all peers
-5. Node grants vote if: candidate term > current term AND haven't voted this term
-6. Candidate wins if: receives majority votes (N/2 + 1)
-7. Winner becomes Main, broadcasts `ElectionResult`
-8. Losers reset to Worker, accept new Main
+3. A node stands only if it is in `main_eligible` (empty = every member), is
+   past its startup hold (`max(2 × main_silence_ms, 5000)` ms), has not just
+   granted a vote, and hears no live verified Main for `main_silence_ms`
+   (`max(40 × heartbeat_interval_ms, 2 × timeout_max_ms, 1000)`)
+4. It first sends `PreVote{term + 1}`, which moves no state on any node; only
+   with a majority of pre-votes does it become Candidate, increment its term,
+   vote for itself and request signed votes. `PreVote` is sent only on
+   `prx-cluster/2` links
+5. A voter grants only if all of these hold, checked in this order (a denial
+   changes nothing): the candidate is a member, it is eligible, the voter is
+   not Main, the voter is past its startup hold, the voter hears no live
+   Main, the term is newer but at most `MAX_TERM_JUMP` (1024) ahead, the
+   candidate's `(log_term, last_log_index)` is not behind the voter's, the
+   same candidate has not advanced the voter's term within the cooldown
+   (`max(4 × timeout_max_ms, 1000)` ms), and the voter has not voted this term
+6. Candidate wins if: receives majority votes (N/2 + 1) over the declared
+   membership
+7. Winner becomes Main and broadcasts `ElectionResult` carrying the signed
+   grants; it re-announces it every `ANNOUNCE_INTERVAL_MS` (5 s)
+8. Every receiver recounts the grants before following. A single writer
+   (`NodeState::adopt_main`) records the verified Main; it refuses an
+   ineligible or non-member Main, an unverifiable proof, a different Main at
+   the same term (logged at ERROR), a replacement of a live Main, and a stale
+   term. Every role and Main change is logged at WARN and counted
 9. If split vote → random backoff, retry next term
+
+**Main proofs.** A node follows a Main only on a proof: `MainProof::Elected`
+(the signed grants of a majority at that term) or `MainProof::Genesis` (the
+configured Main's node id signed with the cluster CA key, accepted only while
+the receiver's term is 0). A heartbeat's `role` field and a join answer's
+cluster state carry no authority; a join answer is accepted only as the
+answer to the one join request outstanding on that link, and only with a
+proof.
+
+**Liveness.** The Main replies to every heartbeat with its own, so a worker in
+a star topology still measures the Main. Peers are evicted when phi passes
+`phi_dead` or when nothing was heard for `2 × main_silence_ms`. Failover
+needs a full mesh; the shipped configs pin every other member as a seed
+(`node_id@host:port`).
 
 ### 8.3 Failure Detection
 
@@ -949,8 +981,16 @@ role = "auto"
 listen_addr = "0.0.0.0:16851"
 
 # Static seed nodes. At least one reachable seed required to join a cluster.
+# `node_id@host:port` pins the identity the link must authenticate as.
 seeds = []
-# Example: seeds = ["10.0.0.1:16851", "10.0.0.2:16851"]
+# Example: seeds = ["node-a@10.0.0.1:16851", "node-b@10.0.0.2:16851"]
+
+# Declared membership and the members that may be Main (empty = all members).
+members = []
+main_eligible = []
+
+# Local override for the breadth guard on synced allow rules; never synced.
+accept_broad_synced_allow = false
 
 # ─── Crypto ───────────────────────────────────────────────────
 [cluster.crypto]
