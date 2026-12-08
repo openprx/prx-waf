@@ -48,6 +48,7 @@
 //! Because a truncated response is nonetheless a visibly broken one, enforcing
 //! is opt-in: the default mode observes and logs.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -57,7 +58,7 @@ use tracing::warn;
 use waf_common::metrics::{self, BudgetEvent};
 use waf_common::{RequestCtx, ResponseCtx, is_inspectable_response_media_type, is_opaque_content_encoding};
 
-use crate::context::{MAX_FOLDED_HEADER_BYTES, MAX_HEADER_VALUES_PER_NAME};
+use crate::context::{MAX_FOLDED_HEADER_BYTES, MAX_HEADER_VALUES_PER_NAME, decode_header_value};
 
 /// Bytes buffered per response inspection window (64 KiB).
 ///
@@ -330,6 +331,11 @@ pub fn gate(
 /// not refuse anything: the response has already been produced, and the honest
 /// answer to "this header is absurdly long" is to stop appending, not to break
 /// a page the origin considers valid.
+///
+/// Like the request fold, no line is skipped for not being UTF-8: it is decoded
+/// as Latin-1 ([`decode_header_value`]) and counted as
+/// `prxwaf_budget_events_total{subsystem="response_headers",
+/// limit="non_utf8_value"}`.
 #[must_use]
 pub fn fold_response_headers(headers: &HeaderMap) -> HashMap<String, String> {
     let mut folded: HashMap<String, (usize, String)> = HashMap::with_capacity(headers.keys_len());
@@ -337,9 +343,10 @@ pub fn fold_response_headers(headers: &HeaderMap) -> HashMap<String, String> {
     for (name, value) in headers {
         // `http::HeaderName` always stores its name lower-cased.
         let name = name.as_str();
-        let Ok(v) = std::str::from_utf8(value.as_bytes()) else {
-            continue;
-        };
+        let v = decode_header_value(value.as_bytes());
+        if matches!(v, Cow::Owned(_)) {
+            metrics::record_budget_event(BudgetEvent::NonUtf8ResponseHeaderValue);
+        }
 
         if let Some((count, acc)) = folded.get_mut(name) {
             *count = count.saturating_add(1);
@@ -348,11 +355,11 @@ pub fn fold_response_headers(headers: &HeaderMap) -> HashMap<String, String> {
                 continue;
             }
             acc.push_str(", ");
-            acc.push_str(v);
+            acc.push_str(&v);
             continue;
         }
 
-        folded.insert(name.to_string(), (1, v.to_string()));
+        folded.insert(name.to_string(), (1, v.into_owned()));
     }
 
     folded.into_iter().map(|(k, (_, v))| (k, v)).collect()

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
@@ -5,7 +6,7 @@ use std::time::Instant;
 use bytes::{Bytes, BytesMut};
 use http::HeaderMap;
 use tracing::warn;
-use waf_common::metrics::{HostSlot, RequestAction};
+use waf_common::metrics::{self, BudgetEvent, HostSlot, RequestAction};
 use waf_common::{HostConfig, RequestCtx};
 use waf_engine::ContentInspectionState;
 
@@ -21,6 +22,30 @@ use crate::lb::Backend;
 // all of them. The helpers below fold **every** value of a repeated name into
 // one RFC-shaped value so the flat `RequestCtx::headers` map the detectors read
 // still carries the complete request.
+//
+// The same reasoning applies to a value that is not valid UTF-8. HTTP/1.1
+// (httparse), h2 and h3 all accept bytes 0x80-0xFF in a header value, and the
+// origin receives them untouched, so skipping such a line would hide it from
+// every detector while the origin still acts on it. Every line therefore enters
+// the fold, decoded by [`decode_header_value`].
+
+/// Decode one header value for the detectors without ever dropping it.
+///
+/// Valid UTF-8, which includes every ASCII value, is borrowed as is. Anything
+/// else is decoded byte for byte as Latin-1 (ISO-8859-1): each byte becomes the
+/// code point with the same number. That is lossless and deterministic, keeps
+/// every ASCII byte of the value where it was, and is exactly the string a
+/// Latin-1 origin (Tomcat, for one) reconstructs from the same bytes.
+///
+/// Returns [`Cow::Owned`] exactly when the value was not valid UTF-8, which is
+/// what the folds count.
+#[must_use]
+pub fn decode_header_value(bytes: &[u8]) -> Cow<'_, str> {
+    std::str::from_utf8(bytes).map_or_else(
+        |_| Cow::Owned(bytes.iter().copied().map(char::from).collect()),
+        Cow::Borrowed,
+    )
+}
 
 /// Maximum number of same-named header lines folded into a single value.
 ///
@@ -51,6 +76,10 @@ pub struct FoldedHeaders {
     /// 9112 §3.2 requires such a request to be rejected: the WAF routes on one
     /// of them and the origin may pick the other.
     pub duplicate_host: bool,
+    /// Header lines whose value was not valid UTF-8. They are folded (decoded as
+    /// Latin-1) like every other line, never skipped; each one is also counted
+    /// as `BudgetEvent::NonUtf8HeaderValue`.
+    pub non_utf8_values: usize,
 }
 
 /// Separator used when several lines of the same header name are folded.
@@ -69,12 +98,18 @@ const fn fold_separator(name: &str) -> &'static str {
 
 /// Fold a parsed [`HeaderMap`] into the flat `name → value` map used by
 /// [`RequestCtx`], preserving **every** value of a repeated header name.
+///
+/// No line is ever skipped: a value that is not valid UTF-8 is decoded as
+/// Latin-1 (see [`decode_header_value`]) and counted, both here and in
+/// `prxwaf_budget_events_total{subsystem="request_headers",
+/// limit="non_utf8_value"}`.
 #[must_use]
 pub fn fold_request_headers(headers: &HeaderMap) -> FoldedHeaders {
     // (line count, folded value) per name; the count drives the fold bound.
     let mut folded: HashMap<String, (usize, String)> = HashMap::with_capacity(headers.keys_len());
     let mut overflow: Option<String> = None;
     let mut host_lines: usize = 0;
+    let mut non_utf8_values: usize = 0;
 
     for (name, value) in headers {
         // `http::HeaderName` always stores its name lower-cased, so the map key
@@ -83,9 +118,11 @@ pub fn fold_request_headers(headers: &HeaderMap) -> FoldedHeaders {
         if name == "host" {
             host_lines = host_lines.saturating_add(1);
         }
-        let Ok(v) = std::str::from_utf8(value.as_bytes()) else {
-            continue;
-        };
+        let v = decode_header_value(value.as_bytes());
+        if matches!(v, Cow::Owned(_)) {
+            non_utf8_values = non_utf8_values.saturating_add(1);
+            metrics::record_budget_event(BudgetEvent::NonUtf8HeaderValue);
+        }
 
         if let Some((count, acc)) = folded.get_mut(name) {
             *count = count.saturating_add(1);
@@ -98,17 +135,18 @@ pub fn fold_request_headers(headers: &HeaderMap) -> FoldedHeaders {
                 continue;
             }
             acc.push_str(sep);
-            acc.push_str(v);
+            acc.push_str(&v);
             continue;
         }
 
-        folded.insert(name.to_string(), (1, v.to_string()));
+        folded.insert(name.to_string(), (1, v.into_owned()));
     }
 
     FoldedHeaders {
         headers: folded.into_iter().map(|(k, (_, v))| (k, v)).collect(),
         overflow,
         duplicate_host: host_lines > 1,
+        non_utf8_values,
     }
 }
 
@@ -119,14 +157,24 @@ pub fn fold_request_headers(headers: &HeaderMap) -> FoldedHeaders {
 /// rule (M-1) would read the attacker's value. Walking every line and taking
 /// the last non-empty segment restores the intended semantics: the closest
 /// trusted hop always appends last.
+///
+/// The walk runs from the last line backwards and **stops** at a line that is
+/// not valid UTF-8: that line is the right-most hop, and it is unparsable.
+/// Skipping it instead would promote the hop written before it, which the
+/// client may have written itself, to the right-most position. `None` then
+/// means what an unparsable entry has always meant to the caller: fall back to
+/// the TCP peer.
 #[must_use]
 pub fn rightmost_forwarded_for(headers: &HeaderMap) -> Option<&str> {
-    headers
-        .get_all("x-forwarded-for")
-        .iter()
-        .filter_map(|v| std::str::from_utf8(v.as_bytes()).ok())
-        .flat_map(|s| s.split(',').map(str::trim))
-        .rfind(|seg| !seg.is_empty())
+    for line in headers.get_all("x-forwarded-for").iter().rev() {
+        let Ok(text) = std::str::from_utf8(line.as_bytes()) else {
+            return None;
+        };
+        if let Some(entry) = text.split(',').map(str::trim).rfind(|seg| !seg.is_empty()) {
+            return Some(entry);
+        }
+    }
+    None
 }
 
 // ─── Request body inspection policy ───────────────────────────────────────────
@@ -626,6 +674,80 @@ mod tests {
         assert_eq!(rightmost_forwarded_for(&map), Some("2.2.2.2"));
         // Absent header stays `None`.
         assert_eq!(rightmost_forwarded_for(&HeaderMap::new()), None);
+    }
+
+    // ── Non-UTF-8 values ─────────────────────────────────────────────────────
+
+    #[test]
+    fn decode_borrows_utf8_and_maps_other_bytes_one_to_one() {
+        assert!(matches!(
+            decode_header_value(b"plain ascii"),
+            Cow::Borrowed("plain ascii")
+        ));
+        assert!(matches!(
+            decode_header_value("caf\u{e9}".as_bytes()),
+            Cow::Borrowed("caf\u{e9}")
+        ));
+        // Every byte becomes the code point with the same number.
+        let decoded = decode_header_value(b"a\xffb\x80");
+        assert!(matches!(decoded, Cow::Owned(_)));
+        assert_eq!(decoded, "a\u{ff}b\u{80}");
+        let all: Vec<u8> = (0x80..=0xffu8).collect();
+        let decoded = decode_header_value(&all);
+        assert_eq!(
+            decoded.chars().map(u32::from).collect::<Vec<_>>(),
+            (0x80..=0xffu32).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn non_utf8_lines_are_folded_and_counted() {
+        let mut map = HeaderMap::new();
+        map.append("cookie", HeaderValue::from_bytes(b"a=1\xff").expect("obs-text value"));
+        map.append("cookie", HeaderValue::from_static("b=2"));
+        map.append("user-agent", HeaderValue::from_static("Mozilla/5.0"));
+        let folded = fold_request_headers(&map);
+        assert_eq!(folded.headers.get("cookie").map(String::as_str), Some("a=1\u{ff}; b=2"));
+        assert_eq!(folded.non_utf8_values, 1);
+        assert!(folded.overflow.is_none());
+    }
+
+    /// A non-UTF-8 line still counts towards the fold bound: it cannot be used
+    /// to slip past [`MAX_HEADER_VALUES_PER_NAME`].
+    #[test]
+    fn non_utf8_lines_count_towards_the_fold_bound() {
+        let mut map = HeaderMap::new();
+        for _ in 0..=MAX_HEADER_VALUES_PER_NAME {
+            map.append("x-junk", HeaderValue::from_bytes(b"\xff").expect("obs-text value"));
+        }
+        let folded = fold_request_headers(&map);
+        assert_eq!(folded.overflow.as_deref(), Some("x-junk"));
+    }
+
+    #[test]
+    fn rightmost_forwarded_for_stops_at_a_non_utf8_hop() {
+        let mut map = HeaderMap::new();
+        map.append("x-forwarded-for", HeaderValue::from_static("1.1.1.1"));
+        map.append(
+            "x-forwarded-for",
+            HeaderValue::from_bytes(b"2.2.2.2\xff").expect("obs-text value"),
+        );
+        assert_eq!(rightmost_forwarded_for(&map), None);
+
+        // A non-UTF-8 line that is not the right-most one changes nothing.
+        let mut map = HeaderMap::new();
+        map.append(
+            "x-forwarded-for",
+            HeaderValue::from_bytes(b"\xff").expect("obs-text value"),
+        );
+        map.append("x-forwarded-for", HeaderValue::from_static("3.3.3.3"));
+        assert_eq!(rightmost_forwarded_for(&map), Some("3.3.3.3"));
+
+        // Empty trailing lines are still skipped, as before.
+        let mut map = HeaderMap::new();
+        map.append("x-forwarded-for", HeaderValue::from_static("4.4.4.4"));
+        map.append("x-forwarded-for", HeaderValue::from_static(""));
+        assert_eq!(rightmost_forwarded_for(&map), Some("4.4.4.4"));
     }
 
     // ── Bypass 3: body inspection ────────────────────────────────────────────
