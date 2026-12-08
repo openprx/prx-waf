@@ -143,7 +143,9 @@ async fn lane1_and_crs_still_decide_after_the_lane2_deadline() -> TestResult {
             "{mode}: the block is CRS's, got {:?}",
             rule_id(&crs)
         );
-        assert!(state.lane2_deadline_expired(), "{mode}: the deadline passed");
+        // The header phase is charged at most its slice (B10 fix round 2), so
+        // it is the slice that passes here; the rest is the body's.
+        assert!(state.lane2_header_deadline_expired(), "{mode}: the header slice passed");
         assert!(state.is_degraded(), "{mode}: and the request is degraded");
 
         // Lane 1 on: it vetoes before Lane 2 is reached.
@@ -163,10 +165,10 @@ async fn lane1_and_crs_still_decide_after_the_lane2_deadline() -> TestResult {
             matches!(benign.action, WafAction::Allow),
             "{mode}: a benign request passes, got {benign:?}"
         );
-        assert!(state.lane2_deadline_expired() && state.is_degraded(), "{mode}");
+        assert!(state.lane2_header_deadline_expired() && state.is_degraded(), "{mode}");
 
-        // The body phase of a request whose deadline already passed runs no
-        // Lane 2 at all, and CRS still reads the body.
+        // The body phase spends the rest of the deadline before its first
+        // detector, and CRS still reads the body.
         let body = br#"{"q":"1' UNION SELECT username,password FROM users--"}"#;
         let mut ctx = request(host(false), "", &[("content-type", "application/json")], body);
         let mut state = engine.new_content_inspection_state();
