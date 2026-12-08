@@ -115,6 +115,23 @@ const XSS_MAX_ELEMENTS: usize = 256;
 /// (at most 64 comparisons per attribute). Ordinary markup stays far below it.
 const XSS_MAX_ATTRIBUTES_PER_TAG: u8 = 64;
 
+/// Most comparison work one view may buy in the tree builder's "Noah's Ark"
+/// check (B10 fix round 1), as `F x (F + 2A)` for `F` formatting start tags
+/// carrying `A` attributes between them.
+///
+/// Every start tag of a formatting element (`a`, `b`, `big`, `code`, `em`,
+/// `font`, `i`, `nobr`, `s`, `small`, `strike`, `strong`, `tt`, `u`) is
+/// compared with each element already in the list of active formatting
+/// elements, and html5ever clones and sorts both attribute lists for every
+/// comparison of two elements of one name (`Tag::equiv_modulo_attr_order`).
+/// The list grows only by those start tags, so one view's comparisons cost at
+/// most `F x (F + 2A)` attribute copies. 255 `<b>` tags of 15 attributes each
+/// are within the element and attribute caps, yet took 14.6 ms in one
+/// detector call; at this cap the same shape takes about 2 ms. Ordinary
+/// markup is far below it: 256 `<b>` tags without attributes are 65 536, an
+/// article of 200 links with two attributes each 200 000.
+const XSS_MAX_FORMATTING_WORK: usize = 262_144;
+
 /// What the pre-scan models of the tokenizer: the states a tag passes through
 /// (the WHATWG tag states, as html5ever 0.39 implements them in its
 /// `tokenizer/mod.rs`). The data state is implicit.
@@ -230,6 +247,44 @@ impl TagState {
     }
 }
 
+/// One reading of the tag being tokenized, as [`within_parse_caps`] follows
+/// it: the attributes it has started, and whether it began at a `<` that
+/// opens a formatting element.
+#[derive(Clone, Copy)]
+struct Reading {
+    attrs: u8,
+    formatting: bool,
+}
+
+impl Reading {
+    /// Two readings in the same tokenizer state make the same moves from here
+    /// on, so they are kept as one that is at least as costly as either.
+    fn merge(self, other: Option<Self>) -> Self {
+        other.map_or(self, |other| Self {
+            attrs: self.attrs.max(other.attrs),
+            formatting: self.formatting || other.formatting,
+        })
+    }
+}
+
+/// Whether `rest`, the bytes after a `<`, start a formatting element's start
+/// tag: one of the names the tree builder puts in the list of active
+/// formatting elements, in any case, ended where the tokenizer ends a tag
+/// name.
+fn opens_formatting_element(rest: &[u8]) -> bool {
+    const NAMES: [&[u8]; 14] = [
+        b"a", b"b", b"big", b"code", b"em", b"font", b"i", b"nobr", b"s", b"small", b"strike", b"strong", b"tt", b"u",
+    ];
+    NAMES.iter().any(|name| {
+        rest.get(..name.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(name))
+            && matches!(
+                rest.get(name.len()),
+                Some(b'\t' | b'\n' | b'\r' | 0x0c | b' ' | b'/' | b'>')
+            )
+    })
+}
+
 /// Whether `rest`, the bytes after a `</`, names an end tag that builds an
 /// element: `p` or `br`, in any case, ended where the tokenizer ends a tag
 /// name.
@@ -246,8 +301,9 @@ fn is_element_creating_end_tag(rest: &[u8]) -> bool {
 
 /// Cheap pre-scan that runs **before** any HTML parse (audit V1, CS-01; B10
 /// review F1): one linear pass that declines the view when it would build more
-/// than [`XSS_MAX_ELEMENTS`] elements or give one tag more than
-/// [`XSS_MAX_ATTRIBUTES_PER_TAG`] attributes.
+/// than [`XSS_MAX_ELEMENTS`] elements, give one tag more than
+/// [`XSS_MAX_ATTRIBUTES_PER_TAG`] attributes, or buy more than
+/// [`XSS_MAX_FORMATTING_WORK`] in formatting-element comparisons.
 ///
 /// **Elements.** A start tag here is `<` followed by an ASCII letter, which is
 /// what the HTML tokenizer needs to open one, counted wherever it appears;
@@ -268,19 +324,27 @@ fn is_element_creating_end_tag(rest: &[u8]) -> bool {
 /// a `<` inside a tag does not restart the count. CR, which the tokenizer reads
 /// as LF, is followed both ways. At most twelve readings, so the pass is
 /// linear.
+///
+/// **Formatting work.** `F` counts every `<` that starts a formatting
+/// element's name, wherever it appears, like the element count. A reading
+/// that began at such a `<` is marked, the mark survives merging, and `A`
+/// counts the bytes at which any marked reading starts an attribute; the
+/// tokenizer's own reading is among them, so `A` is never lower than the
+/// attributes the tree builder's formatting elements carry.
 fn within_parse_caps(s: &str) -> bool {
-    /// No reading in this state.
-    const NONE: u8 = u8::MAX;
     let bytes = s.as_bytes();
     let mut elements = 0usize;
-    // Attribute count of the current tag, per tokenizer state.
-    let mut readings = [NONE; TagState::COUNT];
+    let mut formatting_tags = 0usize;
+    let mut formatting_attrs = 0usize;
+    // The readings of the current tag, per tokenizer state.
+    let mut readings: [Option<Reading>; TagState::COUNT] = [None; TagState::COUNT];
     for (i, &b) in bytes.iter().enumerate() {
+        let mut opens_formatting = false;
         if b == b'<' {
-            let next = bytes.get(i + 1);
-            let creates_element = match next {
+            let rest = bytes.get(i + 1..).unwrap_or_default();
+            let creates_element = match rest.first() {
                 Some(c) if c.is_ascii_alphabetic() => true,
-                Some(b'/') => bytes.get(i + 2..).is_some_and(is_element_creating_end_tag),
+                Some(b'/') => rest.get(1..).is_some_and(is_element_creating_end_tag),
                 _ => false,
             };
             if creates_element {
@@ -289,44 +353,60 @@ fn within_parse_caps(s: &str) -> bool {
                     return false;
                 }
             }
+            opens_formatting = opens_formatting_element(rest);
+            formatting_tags += usize::from(opens_formatting);
         }
 
-        let mut next = [NONE; TagState::COUNT];
+        let mut next: [Option<Reading>; TagState::COUNT] = [None; TagState::COUNT];
+        let mut formatting_attr_starts = false;
         for state in TagState::ALL {
-            let Some(&attrs) = readings.get(state.index()) else {
+            let Some(&Some(reading)) = readings.get(state.index()) else {
                 continue;
             };
-            if attrs == NONE {
-                continue;
-            }
             let moves = if b == b'\r' {
                 [state.step(b'\n'), state.step(b'\r')]
             } else {
                 [state.step(b), None]
             };
             for (to, starts_attr) in moves.into_iter().flatten() {
-                let attrs = if starts_attr { attrs.saturating_add(1) } else { attrs };
+                let attrs = if starts_attr {
+                    reading.attrs.saturating_add(1)
+                } else {
+                    reading.attrs
+                };
                 if attrs > XSS_MAX_ATTRIBUTES_PER_TAG {
                     return false;
                 }
-                if let Some(slot) = next.get_mut(to.index())
-                    && (*slot == NONE || *slot < attrs)
-                {
-                    *slot = attrs;
+                formatting_attr_starts |= starts_attr && reading.formatting;
+                if let Some(slot) = next.get_mut(to.index()) {
+                    *slot = Some(
+                        Reading {
+                            attrs,
+                            formatting: reading.formatting,
+                        }
+                        .merge(*slot),
+                    );
                 }
             }
         }
+        formatting_attrs += usize::from(formatting_attr_starts);
         if b == b'<'
             && let Some(slot) = next.get_mut(TagState::TagOpen.index())
-            && *slot == NONE
         {
-            // From the data state: a new tag with no attributes yet. A reading
-            // already in this state is inside a tag and keeps its count.
-            *slot = 0;
+            // From the data state: a new tag with no attributes yet. No other
+            // state moves to this one, so there is nothing to merge with.
+            *slot = Some(
+                Reading {
+                    attrs: 0,
+                    formatting: opens_formatting,
+                }
+                .merge(*slot),
+            );
         }
         readings = next;
     }
-    true
+    formatting_tags.saturating_mul(formatting_tags.saturating_add(formatting_attrs.saturating_mul(2)))
+        <= XSS_MAX_FORMATTING_WORK
 }
 
 /// Test-only work counters for the HTML half of the detector: walk steps and
@@ -2055,6 +2135,87 @@ mod tests {
         for end in ["</pre>", "</b>", "</brr>", "</div>"] {
             let input = format!("{divs}{}", end.repeat(4 * XSS_MAX_ELEMENTS));
             assert_ne!(detect_counted(&input, InspectionScope::Body).1, (0, 0), "{end:?}");
+        }
+    }
+
+    /// `n` formatting elements `<b …>`, each with `k` shared attributes and a
+    /// distinct `x`.
+    fn formatting_run(n: usize, k: usize) -> String {
+        let mut s = String::new();
+        for i in 0..n {
+            s.push_str("<b");
+            for a in 0..k {
+                let _ = write!(s, " a{a:x}");
+            }
+            let _ = write!(s, " x={i:x}>");
+        }
+        s
+    }
+
+    /// B10 fix round 1: html5ever's Noah's Ark check compares every new
+    /// formatting element with each one already in the list of active
+    /// formatting elements, cloning and sorting both attribute lists. 255
+    /// `<b>` with 15 attributes each are within the element and attribute caps
+    /// and cost 14.6 ms in one call, so formatting tags and their attributes
+    /// have a cap of their own, `F x (F + 2A)`.
+    #[test]
+    fn formatting_element_comparisons_are_capped() {
+        for (label, input) in [
+            ("255 <b> x 15 attributes", formatting_run(255, 14)),
+            ("128 <b> x 31 attributes", formatting_run(128, 30)),
+            ("64 <b> x 63 attributes", formatting_run(64, 62)),
+            (
+                "256 tags, 385 attributes",
+                format!("{}{}<b y=1 x=f0>", formatting_run(128, 1), formatting_run(127, 0)),
+            ),
+            ("mixed names", {
+                let mut s = String::new();
+                for (i, name) in ["a", "b", "i", "em", "strong", "nobr", "font", "U"]
+                    .iter()
+                    .cycle()
+                    .take(255)
+                    .enumerate()
+                {
+                    let _ = write!(s, "<{name} c1 c2 c3 c4 c5 c6 x={i:x}>");
+                }
+                s
+            }),
+        ] {
+            let (found, walked, degraded) = detect_counted(&input, InspectionScope::Body);
+            assert!(found.is_none(), "{label}");
+            assert_eq!(walked, (0, 0), "{label}: must be declined before parsing");
+            assert!(degraded, "{label}: the decline degrades the request");
+        }
+        let payload = "<img src=x onerror=alert(document.cookie)>";
+        let mut links = String::new();
+        for i in 0..200 {
+            let _ = write!(links, "<a href=/p/{i} class=l>post {i}</a> ");
+        }
+        for (label, input, fires) in [
+            // Exactly at the cap: 256 x (256 + 2 x 384) = 262 144.
+            (
+                "256 tags, 384 attributes",
+                format!("{}{}", formatting_run(128, 1), formatting_run(128, 0)),
+                false,
+            ),
+            ("256 flat <b>x</b>", "<b>x</b>".repeat(256), false),
+            ("200 links with two attributes", links, false),
+            (
+                "255 <b x=i> then a payload",
+                format!("{}{payload}", formatting_run(255, 0)),
+                true,
+            ),
+            // Attributes of other elements do not count.
+            (
+                "64-attribute <div> tags",
+                format!("{}{}", one_tag_with_attrs("div", 64).repeat(40), formatting_run(200, 0)),
+                false,
+            ),
+        ] {
+            let (found, walked, degraded) = detect_counted(&input, InspectionScope::Body);
+            assert_ne!(walked, (0, 0), "{label}: must be parsed");
+            assert!(!degraded, "{label}");
+            assert_eq!(found.is_some(), fires, "{label}");
         }
     }
 
