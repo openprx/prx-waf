@@ -243,7 +243,7 @@ worker_threads  = 4          # optional; unset or 0 = the CPUs this process may 
 listen_addr = "127.0.0.1:9527"
 
 [storage]
-database_url    = "postgresql://prx_waf:prx_waf@127.0.0.1:5432/prx_waf"
+database_url    = "postgresql://prx_waf_app:<PRXWAF_DB_PASSWORD>@127.0.0.1:5432/prx_waf"
 max_connections = 20
 
 [cache]

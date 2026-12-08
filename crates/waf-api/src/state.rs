@@ -81,10 +81,11 @@ const JWT_SECRET_BLOCKLIST: &[&str] = &[
     "firedrill-jwt-secret-not-for-prod-please-change-me-32chars",
 ];
 
-/// Substrings that mark a secret as a placeholder wherever they appear
-/// (compared case-insensitively). Catches the shipped example values and the
-/// variations operators derive from them.
-const JWT_SECRET_PLACEHOLDER_MARKERS: &[&str] = &["not-for-prod", "change-me"];
+/// Markers that identify a secret as a placeholder wherever they appear. They
+/// are matched against the secret after lowercasing and dropping every
+/// non-alphanumeric character, so `not-for-prod`, `NOT_FOR_PROD`, `not for
+/// prod` and `notforprod` are all caught alike.
+const JWT_SECRET_PLACEHOLDER_MARKERS: &[&str] = &["notforprod", "changeme"];
 
 /// Validate a candidate `JWT_SECRET` for production use.
 ///
@@ -108,12 +109,13 @@ pub fn validate_jwt_secret(secret: &str) -> anyhow::Result<()> {
     {
         anyhow::bail!("JWT_SECRET matches a known placeholder value. Generate a unique random secret.");
     }
+    let normalised: String = lowered.chars().filter(char::is_ascii_alphanumeric).collect();
     if JWT_SECRET_PLACEHOLDER_MARKERS
         .iter()
-        .any(|marker| lowered.contains(marker))
+        .any(|marker| normalised.contains(marker))
     {
         anyhow::bail!(
-            "JWT_SECRET contains a placeholder marker (\"not-for-prod\" or \"change-me\"). Generate a unique random secret."
+            "JWT_SECRET contains a placeholder marker (\"not-for-prod\" or \"change-me\", in any spelling). Generate a unique random secret."
         );
     }
 
@@ -246,6 +248,23 @@ mod tests {
         assert!(validate_jwt_secret("Xk9$mP2vLq7w-change-me-Zr4nTb8yEc3jHu6s").is_err());
         assert!(validate_jwt_secret("Xk9$mP2vLq7w-CHANGE-ME-Zr4nTb8yEc3jHu6s").is_err());
         assert!(validate_jwt_secret("Xk9$mP2vLq7w-Not-For-Prod-Zr4nTb8yEc3jHu6s").is_err());
+    }
+
+    #[test]
+    fn rejects_placeholder_markers_with_other_separators() {
+        for secret in [
+            "Xk9$mP2vLq7w_not_for_prod_Zr4nTb8yEc3jHu6s",
+            "Xk9$mP2vLq7w notforprod Zr4nTb8yEc3jHu6s",
+            "Xk9$mP2vLq7wNOTFORPRODZr4nTb8yEc3jHu6s",
+            "Xk9$mP2vLq7w.not.for.prod.Zr4nTb8yEc3jHu6s",
+            "Xk9$mP2vLq7w_change_me_Zr4nTb8yEc3jHu6s",
+            "Xk9$mP2vLq7w change me Zr4nTb8yEc3jHu6s",
+            "Xk9$mP2vLq7wchangemeZr4nTb8yEc3jHu6s",
+            "Xk9$mP2vLq7w.Change.Me.Zr4nTb8yEc3jHu6s",
+            "firedrill-jwt-secret-not_for_prod-please-change_me-32chars",
+        ] {
+            assert!(validate_jwt_secret(secret).is_err(), "must be rejected: {secret}");
+        }
     }
 
     #[test]

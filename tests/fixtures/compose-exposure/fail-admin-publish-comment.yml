@@ -1,0 +1,23 @@
+services:
+  postgres:
+    image: docker.io/library/postgres:16-alpine
+    environment:
+      POSTGRES_USER: prx_waf
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set it}
+      PRXWAF_DB_PASSWORD: ${PRXWAF_DB_PASSWORD:?set it}
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
+  prx-waf:
+    image: example/prx-waf:latest
+    environment:
+      JWT_SECRET: ${JWT_SECRET:?set it}
+      MASTER_KEY: ${MASTER_KEY:?set it}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      DATABASE_URL: postgresql://prx_waf_app:${PRXWAF_DB_PASSWORD:?set it}@postgres:5432/prx_waf
+    ports:
+      - "16880:80"
+      - "16827:9527" # admin
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    cap_add: [NET_BIND_SERVICE]

@@ -27,7 +27,8 @@
   tests) must use `docker compose exec postgres psql` or
   `docker-compose.test.yml`. Operators who ever ran these files on a
   network-reachable host should rotate the database passwords, `JWT_SECRET` and
-  `MASTER_KEY`, and rebuild any fire-drill instance. Cluster volumes created by
-  the old layout hold the CA key and every node key in one shared volume:
-  recreate the cluster certificates (`down -v`, then `cluster-init`) so that
-  workers no longer have them.
+  `MASTER_KEY`, and rebuild any fire-drill instance. Cluster volumes created
+  by the old layout hold the CA key and every node key in one shared volume:
+  run `cluster-init` (it mints a new CA into the new private scratch volume),
+  start the cluster, then remove the old `<project>_cluster_certs` volume by
+  name. Do not use `down -v` for this: it also deletes the database volume.

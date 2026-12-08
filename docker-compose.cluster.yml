@@ -68,9 +68,17 @@ services:
   #   certs_a: cluster-ca.pem, cluster-ca.key, node-a.pem, node-a.key
   #   certs_b: cluster-ca.pem, node-b.pem, node-b.key
   #   certs_c: cluster-ca.pem, node-c.pem, node-c.key
-  # The scratch volume (with the CA key) is mounted nowhere but here. Re-running
-  # keeps an existing CA (cert-init itself refuses to overwrite one); to rotate
-  # the whole PKI, `down -v` the cluster and start over.
+  # The scratch volume (with the CA key) is mounted nowhere but here, and this
+  # container has no network and no capabilities. Re-running keeps an existing
+  # CA (cert-init itself refuses to overwrite one). To rotate the PKI on purpose,
+  # stop the nodes and remove ONLY the volumes <project>_cluster_ca_scratch and
+  # <project>_cluster_certs_{a,b,c}, then run cluster-init again. Never use
+  # `down -v` for this: it also deletes the database volume.
+  #
+  # Upgrading from the old layout: run cluster-init (it mints a new CA into the
+  # new scratch volume), start the cluster, then remove the old shared volume
+  # <project>_cluster_certs by name; it still holds the old CA key and every
+  # node key.
   #
   # Run manually before starting the cluster:
   #   podman-compose -f docker-compose.cluster.yml run --rm cluster-init
@@ -97,17 +105,13 @@ services:
       - cluster_certs_b:/certs-b
       - cluster_certs_c:/certs-c
     restart: "no"
+    # Root owns the fresh volumes and every file written here, so it needs no
+    # capability at all; the CA key never has a network to leave through.
+    network_mode: none
     cap_drop:
       - ALL
-    cap_add:
-      - NET_BIND_SERVICE
-      - CHOWN
-      - FOWNER
-      - DAC_OVERRIDE
     security_opt:
       - no-new-privileges:true
-    networks:
-      - cluster_net
 
   # ── Node A — Main ─────────────────────────────────────────────────────────────
   node-a:

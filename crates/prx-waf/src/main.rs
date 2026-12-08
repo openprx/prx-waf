@@ -1694,31 +1694,30 @@ fn run_cluster_cmd(cmd: ClusterCommands, config: &AppConfig) -> anyhow::Result<(
 /// Write `contents` to `path` as a new file readable only by its owner.
 ///
 /// Key material must never exist with a wider mode, not even briefly, so the
-/// mode is part of the `open(2)` call rather than a `chmod` afterwards. With
-/// `overwrite` false an existing file is an error (`create_new`); with it true
-/// the file is truncated and its mode re-asserted.
+/// mode is part of the `open(2)` call rather than a `chmod` afterwards. The
+/// file is always created with `create_new` (`O_EXCL`): with `overwrite` set,
+/// an existing entry is unlinked first, so a symlink or hard link planted at
+/// the path is never followed, and the new file never inherits the old owner
+/// or mode.
 fn write_secret_file(path: &std::path::Path, contents: &[u8], overwrite: bool) -> std::io::Result<()> {
     use std::io::Write;
 
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true);
     if overwrite {
-        options.create(true).truncate(true);
-    } else {
-        options.create_new(true);
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
     }
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
     let mut file = options.open(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        // A pre-existing file keeps its old mode through `open`; tighten it.
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    }
     file.write_all(contents)?;
     file.sync_all()
 }
@@ -5616,5 +5615,29 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    /// `--force` replaces a symlink at a key path instead of writing through it.
+    #[cfg(unix)]
+    #[test]
+    fn cert_init_force_does_not_follow_a_symlink() {
+        let dir = ScratchDir::new("symlink");
+        std::fs::create_dir_all(&dir.0).expect("create scratch directory");
+        let victim = dir.0.join("victim.txt");
+        std::fs::write(&victim, b"untouched").expect("write victim");
+        std::os::unix::fs::symlink(&victim, dir.0.join("node-a.key")).expect("plant symlink");
+
+        run_cert_init("node-a", dir.path_str(), 30, 30, true).expect("forced run succeeds");
+
+        assert_eq!(
+            std::fs::read(&victim).expect("victim still readable"),
+            b"untouched",
+            "the symlink target must not be written through"
+        );
+        let meta = std::fs::symlink_metadata(dir.0.join("node-a.key")).expect("key exists");
+        assert!(
+            meta.file_type().is_file(),
+            "the key path must be a regular file, not a symlink"
+        );
     }
 }

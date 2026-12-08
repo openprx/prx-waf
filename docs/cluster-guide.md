@@ -44,8 +44,15 @@ volume per node holding only what that node needs: `node-a` gets the CA
 certificate, the CA key and its own key pair (the main needs the CA key to
 verify join tokens); `node-b` and `node-c` get the CA certificate and their own
 key pair only. No node can read another node's key, and the workers cannot read
-the CA key. Re-running `cluster-init` keeps the existing CA; to rotate the PKI,
-remove the cluster volumes (`down -v`) and start again. Copy `.env.example` to
+the CA key. Re-running `cluster-init` keeps the existing CA. To rotate the PKI on purpose,
+stop the nodes, remove only the volumes `<project>_cluster_ca_scratch` and
+`<project>_cluster_certs_a`, `_b`, `_c` (`docker volume rm` or `podman volume
+rm`), and run `cluster-init` again. Do not use `down -v` for this: it also
+deletes the database volume. If you are upgrading a cluster created with the
+old single shared certificate volume, run `cluster-init` (it mints a new CA
+into the new scratch volume), start the cluster, then remove the old
+`<project>_cluster_certs` volume by name; it still holds the old CA key and
+every node key. Copy `.env.example` to
 `.env` first: the compose file refuses to start without `JWT_SECRET`,
 `MASTER_KEY`, `POSTGRES_PASSWORD`, `PRXWAF_DB_PASSWORD` and `ADMIN_PASSWORD`,
 and takes one join token per worker (`PRXWAF_CLUSTER_JOIN_TOKEN_B`, `_C`).
@@ -95,7 +102,7 @@ curl -s http://localhost:16827/api/cluster/status | python3 -m json.tool
 
 Open http://localhost:16827/ui/ in your browser.
 
-Default credentials: `admin` / `admin123`
+Default credentials: `admin` / the `ADMIN_PASSWORD` from your `.env`
 
 The Cluster section (sidebar) shows:
 - Node topology and health

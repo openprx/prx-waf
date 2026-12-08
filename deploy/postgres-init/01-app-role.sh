@@ -7,8 +7,11 @@
 # PRXWAF_DB_PASSWORD in the postgres container's environment.
 #
 # The role is not a superuser and cannot create databases or roles, so a
-# compromised WAF process or SQL injection in it cannot read server files,
-# run programs, or reach other databases. It owns the application database and
+# compromised WAF process or SQL injection in it cannot read server files or
+# run programs, and it owns nothing outside its own database. (By default
+# PostgreSQL still lets every role CONNECT to, and create temporary tables in,
+# the maintenance databases `postgres` and `template1`; that grants no write
+# access to any persistent object there.) It owns the application database and
 # the public schema, which is all the migrations need (they create tables,
 # indexes and functions; none creates an extension).
 set -eu

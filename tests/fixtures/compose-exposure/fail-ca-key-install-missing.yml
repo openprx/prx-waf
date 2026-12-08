@@ -1,0 +1,58 @@
+services:
+  postgres:
+    image: docker.io/library/postgres:16-alpine
+    environment:
+      POSTGRES_USER: prx_waf
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set it}
+      PRXWAF_DB_PASSWORD: ${PRXWAF_DB_PASSWORD:?set it}
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
+  cluster-init:
+    image: example/prx-waf:latest
+    command:
+      - "/bin/sh"
+      - "-ec"
+      - |
+        prx-waf cluster cert-init --nodes node-a,node-b --output-dir /scratch
+    volumes:
+      - ca_scratch:/scratch
+      - certs_a:/certs-a
+      - certs_b:/certs-b
+    network_mode: none
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+  node-a:
+    image: example/prx-waf:latest
+    environment:
+      JWT_SECRET: ${JWT_SECRET:?set it}
+      MASTER_KEY: ${MASTER_KEY:?set it}
+      DATABASE_URL: postgresql://prx_waf_app:${PRXWAF_DB_PASSWORD:?set it}@postgres:5432/prx_waf
+      PRXWAF_CLUSTER_CA_PASSPHRASE: ${PRXWAF_CLUSTER_CA_PASSPHRASE:-}
+    ports:
+      - "127.0.0.1:16827:9527"
+    volumes:
+      - ./configs:/app/configs:ro
+      - certs_a:/certs:ro
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    cap_add: [NET_BIND_SERVICE]
+  node-b:
+    image: example/prx-waf:latest
+    environment:
+      JWT_SECRET: ${JWT_SECRET:?set it}
+      MASTER_KEY: ${MASTER_KEY:?set it}
+      DATABASE_URL: postgresql://prx_waf_app:${PRXWAF_DB_PASSWORD:?set it}@postgres:5432/prx_waf
+      PRXWAF_CLUSTER_JOIN_TOKEN: ${PRXWAF_CLUSTER_JOIN_TOKEN_B:-}
+    ports:
+      - "127.0.0.1:16828:9527"
+    volumes:
+      - ./configs:/app/configs:ro
+      - certs_b:/certs:ro
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    cap_add: [NET_BIND_SERVICE]
+volumes:
+  ca_scratch: {}
+  certs_a: {}
+  certs_b: {}
