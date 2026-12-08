@@ -128,7 +128,9 @@ enabled     = true
 node_id     = "node-a"           # unique per node; auto-generated if empty
 role        = "main"             # "main" | "worker" | "auto"
 listen_addr = "0.0.0.0:16851"
-seeds       = []                 # main needs no seeds
+members     = ["node-a", "node-b", "node-c"]
+# Pinned mesh: dial every other member (see "Topology and failover").
+seeds       = ["node-b@node-b:16851", "node-c@node-c:16851"]
 
 [cluster.crypto]
 ca_cert       = "/certs/cluster-ca.pem"
@@ -146,7 +148,8 @@ enabled     = true
 node_id     = "node-b"
 role        = "worker"
 listen_addr = "0.0.0.0:16851"
-seeds       = ["node-a:16851"]   # or IP: ["10.0.0.1:16851"]
+members     = ["node-a", "node-b", "node-c"]
+seeds       = ["node-a@node-a:16851", "node-c@node-c:16851"]   # or IPs: "node-a@10.0.0.1:16851"
 
 [cluster.crypto]
 ca_cert       = "/certs/cluster-ca.pem"
@@ -164,7 +167,7 @@ listen on one family and dial peers on the other.
 ```toml
 [cluster]
 listen_addr = "[::]:16851"                 # or "[2001:db8::10]:16851"
-seeds       = ["[2001:db8::1]:16851"]      # brackets are required
+seeds       = ["node-a@[2001:db8::1]:16851"]   # brackets are required
 ```
 
 * `listen_addr` is parsed with `SocketAddr::parse`, so `[::]`, `[::1]` and a
@@ -214,9 +217,26 @@ role = "auto"
 # QUIC listen address for inter-node communication.
 listen_addr = "0.0.0.0:16851"
 
-# Static seed nodes. At least one reachable seed required to join.
-# Supports both IP addresses and hostnames (DNS resolution is attempted).
-seeds = ["10.0.0.1:16851"]
+# Static seed nodes: `host:port`, or `node_id@host:port` to pin the identity
+# the link must authenticate as (recommended; a link that answers with another
+# identity is closed). Supports IP addresses and hostnames. A malformed entry,
+# or a pinned id outside `members`, fails startup.
+seeds = ["node-a@10.0.0.1:16851", "node-c@10.0.0.3:16851"]
+
+# Declared membership. Fixes the quorum size and who may join and vote.
+members = ["node-a", "node-b", "node-c"]
+
+# Members that may stand for election and be followed as Main. Empty = every
+# declared member. Every entry must be in `members`. List the nodes that hold
+# the database and do not face the internet.
+main_eligible = []
+
+# Breadth guard on synced allow rules. A Main cannot push an allow broad enough
+# to exempt everyone from inspection (an IPv4 prefix shorter than /8, an IPv6
+# prefix shorter than /32, the whole IPv4-mapped range, or a URL allow matching
+# every path); such rules are dropped, logged and counted on this node. This
+# local key, which is never synced, lets them through.
+accept_broad_synced_allow = false
 
 [cluster.crypto]
 ca_cert              = "/app/certs/cluster-ca.pem"
@@ -250,6 +270,95 @@ phi_dead              = 12.0  # phi-accrual: dead threshold → trigger election
 check_interval_secs   = 5
 max_missed_heartbeats = 3
 ```
+
+### Topology and failover
+
+Failover needs every member to reach every other member, so the shipped
+`configs/cluster-node-{a,b,c}.toml` form a **full pinned mesh**: each node lists
+the two others as `node_id@host:port` seeds.
+
+* A star (workers dial only the Main) still works for normal operation, but it
+  cannot fail over. At startup a node logs a WARN for every declared member it
+  has no pinned seed for ("failover needs a link to every member").
+* The Main answers every heartbeat with its own, so a worker can tell when the
+  Main goes away even when nothing dials the worker.
+* A node elects a new Main only when it cannot hear a live, verified Main, and
+  never during the first seconds after it starts (the startup hold, 5 s at
+  default timings). A node that hears the Main does not vote for anybody else.
+* Which node is Main is decided from proofs, not from what a node says about
+  itself: the configured Main presents a proof signed with the cluster CA key,
+  and an elected Main presents the signed votes it won. A configured Main
+  therefore needs its CA key (`ca_key`) to be accepted by joining nodes.
+* Configure exactly one node with `role = "main"`. When `main_eligible` is set,
+  that node must be on it, or it refuses to start.
+* **Restarting the configured Main makes it the Main again**, provided its
+  clock was never more than 5 minutes ahead. At every start it opens a new
+  cluster epoch, dated by its clock, which outranks the epoch of a Main elected
+  while it was away; every node follows it within a few seconds and pulls a
+  full rule snapshot. A partition that heals without a restart keeps the
+  elected Main.
+* **Keep the cluster clocks within 5 minutes of each other (NTP), and alert
+  on the WARN that names the clocks.** A node refuses an epoch dated more than
+  5 minutes ahead of its own clock and logs that WARN ("Refusing a cluster
+  Main claim" ... "ahead of this node's clock"). A clock that is off by more
+  has these effects:
+  * **A node whose clock lags** refuses the configured Main's new epoch and,
+    until its clock is within 5 minutes of the epoch's date, behaves like a
+    node without an epoch: it can vote for and follow a Main elected without
+    an epoch, including one a compromised member wins (residual R2' in
+    `docs/cluster-security-defaults.md`). It does not simply stop following.
+  * **A configured Main whose clock runs ahead:** nodes that already follow it
+    keep following it by identity, in its previous epoch. Nodes that start
+    after it refuse it and may elect a Main without an epoch among themselves.
+    The configured Main then stays Main of itself next to that elected Main,
+    and admin writes made on it do not reach the nodes that follow the other
+    one. This lasts for as long as its epoch is dated more than 5 minutes
+    ahead of the other nodes' clocks (they then adopt it from its next
+    heartbeat and the elected Main steps down), or until the configured Main
+    restarts with a correct clock. Fixing its clock alone does not end it:
+    fix the clock, then restart the configured Main.
+  * **Every clock ahead together** (for example one wrong NTP source) is not
+    caught, because the bound compares each node's own clock: after fixing the
+    clocks, restart the configured Main once real time has passed the latest
+    time its clock showed at a start while the clocks were ahead (a restart
+    before that time does not help), or rotate the cluster CA.
+* With the configured Main down, restarting the elected Main of a three-member
+  cluster leaves the cluster without a Main until the configured Main returns
+  (the restarted node lost the cluster epoch the other member kept, and they
+  never vote for each other). The data plane keeps its last rules. Start the
+  configured Main to recover, or restart all remaining members together (they
+  then elect without an epoch). Persisted election state, planned for a later
+  release, removes this (residual R10 in `docs/cluster-security-defaults.md`).
+* A restarted worker waits up to 10 s (at default timings) to hear the current
+  Main before it follows an elected one.
+* In a star, a worker notices that the Main restarted only when its old link
+  times out (QUIC idle timeout, 30 s) and it dials again.
+
+### Key-file permissions
+
+The node key (`crypto.node_key`) and, when configured, the CA key
+(`crypto.ca_key`) must not be readable or writable by group or others. A node
+refuses to start otherwise, and the error names the fix:
+
+```
+cluster key file '/certs/node-b.key' is accessible to group or others (mode 644); refusing to start. Run `chmod 600 /certs/node-b.key` (or 400).
+```
+
+Symlinks are followed, so a Kubernetes secret mount is judged by its target;
+set `defaultMode: 0400` on the secret volume.
+
+### Upgrading to this release
+
+This release changes the cluster protocol (`prx-cluster/2`; `prx-cluster/1`
+peers are still accepted). Upgrade with a **whole-cluster restart, Main first**:
+stop all nodes, start the Main, then the workers. Introduce the pinned seed
+syntax and `main_eligible` only on nodes already running this release: an older
+binary cannot parse `node_id@host:port` and skips the seed.
+
+Votes are signed in a new format, so election certificates from earlier
+versions are not accepted (no CA rotation is needed for that). A cluster with
+nodes on both versions keeps following its Main, but **cannot fail over** until
+every node runs this release.
 
 ---
 
@@ -300,7 +409,8 @@ prx-waf cluster cert-init \
 # 3. Configure the new node:
 #    [cluster]
 #    role = "worker"
-#    seeds = ["<main-node>:16851"]
+#    seeds = ["<id>@<host>:16851", ...]   # every other member, pinned
+#    (and add the new node to `members` and to the seeds of every other node)
 #    [cluster.crypto]
 #    ca_cert = "/path/to/cluster-ca.pem"
 #    node_cert = "/path/to/node-d.pem"
@@ -329,7 +439,10 @@ firewall or private network to prevent external access.
 ### Nodes cannot connect to each other
 
 1. **Verify network reachability:** Each node must reach others on port 16851 UDP.
-2. **Check seeds configuration:** Workers need at least one seed pointing to the main.
+2. **Check seeds configuration:** Workers need at least one seed pointing to the main;
+   failover needs a pinned seed for every other member. A WARN "Pinned cluster seed
+   answered with another identity" means the address of a pinned seed reaches a
+   different node: fix the address.
 3. **Verify certificates:** All nodes must use certificates signed by the same CA.
    - `auto_generate = false` must point to cert files from `cert-init`
    - CA cert must be the same `cluster-ca.pem` across all nodes
@@ -345,6 +458,21 @@ podman-compose -f docker-compose.cluster.yml logs node-a
 
 ### Election not completing
 
+- No node stands while it still hears a live Main, or during its startup hold
+  (and, for a node that has not yet heard the configured Main, its 10 s
+  discovery window).
+- Nodes on different versions cannot elect each other: finish the upgrade.
+- Members in different cluster epochs do not vote for each other. With the
+  configured Main down, a member that restarted has none: start the configured
+  Main (see "Topology and failover").
+- A WARN "Refusing a cluster Main claim" that names the clock means a node's
+  clock is more than 5 minutes off: fix NTP on the cluster nodes, then restart
+  the configured Main if its clock was the one ahead (fixing the clock alone
+  does not end the refusal; see "Topology and failover").
+- A member listed outside `main_eligible` never stands, and a result naming it
+  is refused.
+- A failover needs links between the surviving members (see "Topology and
+  failover").
 - Default election timeout: 150-300ms. If heartbeats are delayed (high latency
   WAN), increase `timeout_min_ms` and `timeout_max_ms`.
 - The phi-accrual detector adapts automatically to network jitter.
@@ -389,12 +517,20 @@ significant. Reduce the rule set or increase node memory.
 PRX-WAF uses a simplified Raft election (no log replication — rules sync handles
 consistency separately):
 
-1. Workers start an election timer (random 150-300ms)
-2. If no heartbeat from main within timeout → become Candidate
-3. Candidate increments term, votes for self, requests votes from peers
-4. Needs majority votes (`N/2 + 1`) to win
-5. Winner broadcasts `ElectionResult` → becomes new Main
-6. Split vote → random backoff, retry next term
+1. Workers run an election timer (random 150-300ms)
+2. A node that hears no live, verified Main (and is past its startup hold, and
+   main-eligible) first asks for **pre-votes**, which change nothing anywhere
+3. With a majority of pre-votes it becomes Candidate: it increments the term,
+   votes for itself and requests signed votes from its peers
+4. A voter grants only if it is not Main, hears no live Main, is past its
+   startup hold, and the candidate is an eligible member in the voter's
+   cluster epoch whose log is not behind
+5. Needs majority votes (`N/2 + 1`) to win; the winner broadcasts
+   `ElectionResult` with the signed votes, and every node recounts them
+6. Every Main attaches its proof to a heartbeat every 5 s on every link, so a
+   node that missed the result (or a deposed Main back from a partition)
+   catches up
+7. Split vote → random backoff, retry next term
 
 ### Failure Detection
 

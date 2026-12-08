@@ -9,6 +9,8 @@ runs, it's just one incident away from a bad day.
 |---|---|---|
 | `cluster.replicate_ca_key` | `false` (keep it) | Your cluster CA private key leaves the main node and is held by every worker. |
 | `cluster.members` | unset in the shipped default, **but you must set it in production** | Election quorum silently shrinks with every dead/partitioned peer, down to 1 — a partitioned single node can crown itself Main. |
+| `cluster.main_eligible` | empty (every declared member may be Main) | See Section 4: list the nodes you would trust as the rule source. |
+| `cluster.accept_broad_synced_allow` | `false` (keep it) | Synced allow rules broad enough to exempt everyone from inspection are applied instead of dropped. |
 
 Read both sections before you touch either setting. They interact: a cluster
 with no declared `members` is also the cluster where a compromised CA key (from
@@ -350,14 +352,182 @@ a real partition drill in a staging cluster with production-shaped `members`:
    drop on UDP 16851 to/from one node in a 3-node cluster — so it can no
    longer reach the majority side, but keep the process running so it still
    evicts its now-unreachable peers.
-4. Watch the isolated node's logs. With `members` correctly declared, you
-   should see `"Declared cluster membership does not permit single-node
-   self-promotion; backing off"` — **not** `"Single-node cluster — claiming
-   Main role without election"`. The latter means quorum is not actually fixed
-   and you have a split-brain risk in production.
+4. Watch the isolated node. With `members` correctly declared, its term does
+   not change (its pre-votes cannot reach a majority, so it never becomes a
+   candidate) and it never logs `"Single-node cluster — claiming Main role
+   without election"`. That line means quorum is not actually fixed and you
+   have a split-brain risk in production.
 5. Heal the partition and confirm the isolated node rejoins as Worker and
    resyncs rules rather than fighting for Main.
 
 If step 4 shows the isolated node claiming Main, your `members` list is either
 missing, inconsistent across nodes, or effectively empty on that node — fix
 the config before going to production, not after the first real partition.
+
+---
+
+## 4. Election and Main hardening
+
+These protections are on by default. This section says what they do, what
+they need from your configuration, and what to watch.
+
+### Who can become Main
+
+* A node follows a Main only on a **proof**: the configured Main's genesis proof
+  (signed with the cluster CA key at startup, so the configured Main needs
+  `crypto.ca_key`), or the signed votes an elected Main won. A node's own claim,
+  in a heartbeat or in a join answer, carries no authority.
+* A node that hears a live Main, or that is the Main, grants no vote, not even
+  to that Main, and no node grants or stands during its startup hold (5 s at
+  default timings).
+* `cluster.main_eligible` narrows who may stand and be followed as Main. Every
+  entry must be in `members`, and a node with `role = "main"` must be on a
+  non-empty list (startup fails otherwise). Keep internet-facing or
+  lower-trust nodes off the list: they still enforce rules, but never become
+  the rule source.
+* Configure **exactly one** node with `role = "main"`. Two configured Mains that
+  both hold the CA key take the cluster from each other at every restart.
+
+### Cluster epochs and restarts
+
+Election state lives in memory, so a restart puts a node back at term 0. To
+keep an election certificate from an earlier run of the cluster from taking it
+over after a restart, every vote and every Main proof is bound to a *cluster
+epoch*:
+
+* The configured Main opens a new epoch at every start, signed with the cluster
+  CA key, and announces it on its heartbeats. Votes are signed over the epoch,
+  and a node never follows a proof from an older epoch than its own.
+* **Restarting the configured Main makes it the Main again**, even if another
+  node was elected while it was away: its new epoch outranks the old one. This
+  holds only if its clock was never more than 5 minutes ahead (see the next
+  point). A partition that heals without a restart keeps the elected Main.
+* **Cluster clocks must agree within 5 minutes (use NTP), and alert on the
+  WARN that names the clocks.** An epoch is dated by the configured Main's
+  clock, so one start with its clock far ahead would open an epoch that
+  outranks every later restart. Every node therefore refuses an epoch dated
+  more than 5 minutes ahead of its own clock, logged at WARN ("... ahead of
+  this node's clock ...; synchronise the cluster clocks (NTP)") and counted as
+  `election_result_rejected`. A clock that is off by more has these effects:
+  * A node whose clock lags refuses the configured Main's new epoch and, until
+    its clock is within 5 minutes of the epoch's date, is a node without an
+    epoch (R2'): it can grant and follow an election without an epoch, so a
+    compromised eligible member can become its Main. It does not fail closed.
+  * A configured Main whose clock runs ahead keeps the nodes that already
+    follow it (they follow it by identity, in its previous epoch). Nodes that
+    start after it refuse it and may elect a Main without an epoch, so the
+    configured Main stays Main of itself next to an elected Main, and admin
+    writes made on it reach no node that follows the other. This lasts for as
+    long as its epoch is dated more than 5 minutes ahead of the other nodes'
+    clocks, after which they adopt it from its next heartbeat, or until it
+    restarts with a correct clock. Fixing its clock alone does not end it:
+    fix the clock, then restart the configured Main.
+  * The bound compares each node's own clock, so it does not catch a cluster
+    whose clocks were all ahead together (for example one wrong NTP source).
+    After fixing the clocks, restart the configured Main once real time has
+    passed the latest time its clock showed at a start while the clocks were
+    ahead (a restart before that time does not help), or rotate the cluster
+    CA.
+  * A start whose clock ran ahead by less than 5 minutes is accepted. If a
+    member is elected in that epoch, a restart of the configured Main before
+    real time passes the epoch's date does not reclaim, and nothing reclaims
+    when the date passes; the first restart after that date does.
+* A node that starts without an epoch waits up to `startup hold + 5 s` (10 s
+  at default timings) to hear the current Main before it follows any elected
+  Main; a configured Main's genesis proof is followed at once.
+* Start the configured Main first after a whole-cluster restart.
+* Epochs need a configured Main that holds an Ed25519 cluster CA key, as in
+  the shipped configs. A cluster without one (every node `auto`, or a Main
+  without the CA key) runs without epochs and logs a WARN when it elects;
+  see the residual risks below.
+* Epochs do **not** separate clusters that share a CA. Never reuse a cluster
+  CA for a second cluster: a member of one would be a valid member of the
+  other.
+
+### Seeds
+
+Pin every seed as `node_id@host:port`. A pinned link that authenticates as any
+other node is closed (WARN "Pinned cluster seed answered with another
+identity"), so a wrong DNS answer or a hijacked address cannot put a different
+member on that link. A pinned id outside `members` fails startup. For failover,
+pin every other member on every node (the shipped configs do).
+
+### Synced allow rules
+
+A worker drops a synced allow rule that on its own exempts everyone from
+inspection: an IP allow shorter than /8 (IPv4) or /32 (IPv6), the IPv4-mapped
+range as a whole, and a URL allow that matches every path. Each one is logged
+at WARN and counted; the rest of the sync applies. Set
+`accept_broad_synced_allow = true` only on a node where such a rule is really
+intended. The key is local and is never synced.
+
+The guard judges each rule on its own. It does not stop a set of narrower
+rules that together cover the address space or every path, nor a synced
+custom rule with action `allow`. It is a guard against a mistake, not a
+boundary against a hostile Main: a node that legitimately wins an election
+keeps full rule authority. Use `main_eligible` to keep lower-trust nodes from
+ever becoming the rule source.
+
+### Key files
+
+The node key and the CA key must be owner-only (`chmod 600` or `400`). A node
+refuses to start otherwise, with the fix in the error message. The mode is
+checked on the open file that is then read. Embedders that call
+`run_with_certificates` directly hand over key material in memory, and that
+function performs no key-file check: they must apply the same rule to any key
+they read from disk.
+
+### CA rotation
+
+Rotating the cluster CA (`cert-init --force`, then re-issuing every node
+certificate) is incident response, not a routine upgrade step. Do it when a
+member may have been compromised **and** the CA key may have reached it:
+`replicate_ca_key` was enabled with a passphrase the members know, or a CA key
+file was readable by group or others. A member that holds the CA key can mint
+any certificate and any epoch.
+
+### Residual risks
+
+* **R1.** A member that legitimately wins an election while the Main is
+  unreachable is the Main, with full rule authority.
+* **R2'.** Until election state is persisted, a node that starts without an
+  epoch while the configured Main is down, and hears no current Main within
+  its discovery window (for example, a whole-cluster restart without the
+  configured Main), follows the highest-ranked proof it hears. That can be a
+  member's certificate from an earlier epoch, until the configured Main starts
+  or a higher proof arrives. A node whose clock lags the configured Main's by
+  more than 5 minutes is in the same state while it refuses the Main's epoch
+  (see "Cluster epochs and restarts"). Start the configured Main first, keep
+  the clocks synchronised, and use `main_eligible`.
+* **R8.** The synced-allow guard judges single rules (see above); a hostile
+  Main can still push many narrow allows or a custom allow. A local floor for
+  synced weakening is planned.
+* **R9.** A cluster without a configured Main holding the CA key has no
+  epochs, so an election certificate from an earlier run can be replayed after
+  a restart until election state is persisted. Configure a Main with the CA
+  key, as the shipped configs do.
+* **R10.** Until election state is persisted, a node that restarts while the
+  configured Main is down comes back without the epoch the other members
+  kept, and members in different epochs never vote for each other. In a
+  three-member cluster, restarting the elected Main while the configured Main
+  is down therefore leaves the cluster without a Main until the configured
+  Main returns; the same happens to a node that missed the configured Main's
+  last restart. This fails closed (no security impact): the data plane keeps
+  its last rules, but rule pushes stop and API writes forwarded to the Main
+  fail. Start the configured Main to recover; restarting all remaining members
+  together also recovers, but falls back to elections without an epoch (R2').
+  Persisted election state closes it.
+
+### What to alert on
+
+All counters are `prxwaf_budget_events_total{subsystem="cluster",limit=...}`
+(see `docs/metrics.md`):
+
+| `limit` | Means |
+|---|---|
+| `vote_denied` | A member asked for a vote while a live Main exists. Repeated growth from one member needs investigating. |
+| `election_result_rejected` | A Main claim was refused (unverifiable, conflicting, stale, from an older cluster epoch, dated too far ahead of this node's clock, or from an ineligible member). A refusal that names the clock means the cluster clocks disagree by more than 5 minutes. |
+| `join_response_refused` | A join answer arrived unrequested or without a valid proof. |
+| `role_claim_ignored` | A member claimed to be Main in its heartbeats without being the verified Main. |
+| `synced_allow_refused` | A synced allow rule was dropped by the breadth guard. |
+| `main_change`, `role_change` | The verified Main or this node's role changed (also logged at WARN). Outside a planned failover, investigate. |

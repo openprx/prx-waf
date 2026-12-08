@@ -8,15 +8,21 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use base64::Engine as _;
+use parking_lot::Mutex as ParkingMutex;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls_pki_types::pem::PemObject as _;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
+use waf_common::metrics::{BudgetEvent, record_budget_event};
 
 use crate::crypto::ca::CLUSTER_SERVER_NAME;
-use crate::node::NodeState;
-use crate::protocol::ClusterMessage;
-use crate::transport::{apply_election_result, frame, identity};
+use crate::node::{AdoptOutcome, AdoptPath, MainClaim, NodeState, RefuseReason};
+use crate::protocol::{ClusterMessage, JoinResponse, MainProof};
+use crate::transport::{LinkVersion, alpn_protocols, apply_election_result, frame, identity, link_version};
+
+/// How long an outstanding `JoinRequest` stays answerable (B11). A
+/// `JoinResponse` that arrives later, or with nothing outstanding, is dropped.
+pub(crate) const JOIN_REPLY_TIMEOUT_MS: u64 = 10_000;
 
 /// The wildcard address to bind this node's ephemeral QUIC socket to when
 /// dialling `peer`.
@@ -66,6 +72,92 @@ pub struct ClusterClient {
     node_cert_pem: String,
     /// Node private key (PEM) — never log
     node_key_pem: String,
+    /// The node id a pinned seed must authenticate as (B11).
+    expected_peer: Option<String>,
+}
+
+/// How one connection ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinkEnd {
+    /// The link closed; reconnect.
+    Closed,
+    /// The seed is this node itself; stop dialling it.
+    SelfDial,
+}
+
+/// Per-connection state shared by the send and receive loops (B11).
+struct LinkState {
+    version: LinkVersion,
+    /// When the outstanding `JoinRequest` was written, if one is. One slot per
+    /// link: a second request while one is outstanding refreshes the time.
+    join_outstanding_since: ParkingMutex<Option<u64>>,
+}
+
+impl LinkState {
+    const fn new(version: LinkVersion) -> Self {
+        Self {
+            version,
+            join_outstanding_since: ParkingMutex::new(None),
+        }
+    }
+
+    fn mark_join_sent(&self, now_ms: u64) {
+        *self.join_outstanding_since.lock() = Some(now_ms);
+    }
+
+    /// Consume the join slot: `true` only when a request is outstanding and
+    /// younger than [`JOIN_REPLY_TIMEOUT_MS`]. A response is single use.
+    fn take_join_slot(&self, now_ms: u64) -> bool {
+        self.join_outstanding_since
+            .lock()
+            .take()
+            .is_some_and(|sent| now_ms.saturating_sub(sent) <= JOIN_REPLY_TIMEOUT_MS)
+    }
+}
+
+/// Registers a connected dialled link with the node for as long as it lives.
+struct DialledLinkGuard<'a> {
+    node_state: &'a NodeState,
+    peer_id: String,
+    version: LinkVersion,
+}
+
+impl<'a> DialledLinkGuard<'a> {
+    fn new(node_state: &'a NodeState, peer_id: &str, version: LinkVersion) -> Self {
+        node_state.note_dialled_link(peer_id, version);
+        Self {
+            node_state,
+            peer_id: peer_id.to_string(),
+            version,
+        }
+    }
+}
+
+impl Drop for DialledLinkGuard<'_> {
+    fn drop(&mut self) {
+        self.node_state.drop_dialled_link(&self.peer_id, self.version);
+    }
+}
+
+/// Take everything queued for this link while it was down, keeping only what
+/// is still meaningful (B11). Vote and pre-vote requests belong to an election
+/// round that has moved on, and a fresh `JoinRequest` is written on connect, so
+/// those are dropped instead of being delivered late.
+fn drain_stale(msg_rx: &mut mpsc::Receiver<ClusterMessage>) -> Vec<ClusterMessage> {
+    let mut kept = Vec::new();
+    let mut dropped = 0usize;
+    while let Ok(msg) = msg_rx.try_recv() {
+        match msg {
+            ClusterMessage::ElectionVote(_) | ClusterMessage::PreVote(_) | ClusterMessage::JoinRequest(_) => {
+                dropped = dropped.saturating_add(1);
+            }
+            other => kept.push(other),
+        }
+    }
+    if dropped > 0 {
+        debug!(dropped, "Dropped stale election traffic queued while the link was down");
+    }
+    kept
 }
 
 impl ClusterClient {
@@ -83,7 +175,16 @@ impl ClusterClient {
             ca_cert_der,
             node_cert_pem,
             node_key_pem,
+            expected_peer: None,
         }
+    }
+
+    /// Pin this seed to `node_id` (B11): a connection that authenticates as
+    /// anyone else is closed before any frame is processed, and retried.
+    #[must_use]
+    pub fn with_expected_peer(mut self, node_id: String) -> Self {
+        self.expected_peer = Some(node_id);
+        self
     }
 
     /// Build the rustls `ClientConfig` with mTLS (client cert + CA root).
@@ -105,19 +206,20 @@ impl ClusterClient {
             .with_client_auth_cert(certs, key)
             .context("invalid node TLS certificate or key for client config")?;
 
-        tls_config.alpn_protocols = vec![b"prx-cluster/1".to_vec()];
+        // B11: offer `prx-cluster/2` first, `prx-cluster/1` for pre-B11 peers.
+        tls_config.alpn_protocols = alpn_protocols();
 
         Ok(tls_config)
     }
 
     /// Establish one QUIC connection to the peer and run the control stream loop.
     ///
-    /// Returns `Ok(())` when the peer closes gracefully, or an error on failure.
+    /// Returns how the link ended, or an error on failure.
     async fn connect_and_run(
         &self,
         node_state: &Arc<NodeState>,
         msg_rx: &mut mpsc::Receiver<ClusterMessage>,
-    ) -> Result<()> {
+    ) -> Result<LinkEnd> {
         let tls_config = self.build_tls_config()?;
         let quic_config = quinn::crypto::rustls::QuicClientConfig::try_from(tls_config)
             .map_err(|e| anyhow::anyhow!("QUIC client TLS config error: {e:?}"))?;
@@ -134,18 +236,53 @@ impl ClusterClient {
             .await
             .context("QUIC connect to cluster peer failed")?;
 
-        info!(
-            peer = %self.peer_addr,
-            node_id = %self.node_id,
-            "Connected to cluster peer"
-        );
-
         // H-9: bind this connection to the node_id proven by the server's mTLS
         // certificate so inbound messages can be checked against it.
         let auth_id = identity::authenticated_node_id(&conn)
             .context("failed to read authenticated identity from cluster peer certificate")?;
 
+        // B11: a pinned seed must be the node it names. Every certificate
+        // carries the shared cluster server name, so a redirected handshake
+        // succeeds; the pin is what refuses it. The pin runs first (P3-5): a
+        // pinned seed that answers as this node is a mismatch like any other,
+        // so it is retried and never silently dropped as a self-dial.
+        if let Some(expected) = self.expected_peer.as_deref()
+            && expected != auth_id
+        {
+            conn.close(quinn::VarInt::from_u32(0), b"unexpected peer identity");
+            if node_state.warn_allowed(&auth_id, "pinned_seed_mismatch") {
+                warn!(
+                    peer = %self.peer_addr,
+                    expected,
+                    authenticated = %auth_id,
+                    "Pinned cluster seed answered with another identity; link closed"
+                );
+            }
+            anyhow::bail!(
+                "pinned seed {} authenticated as '{auth_id}', expected '{expected}'",
+                self.peer_addr
+            );
+        }
+        // B11: an unpinned seed that resolves to this host is this node.
+        if auth_id == node_state.node_id {
+            conn.close(quinn::VarInt::from_u32(0), b"self-dial");
+            info!(peer = %self.peer_addr, "Cluster seed is this node itself; no longer dialling it");
+            return Ok(LinkEnd::SelfDial);
+        }
+
+        let version = link_version(&conn);
+        info!(
+            peer = %self.peer_addr,
+            node_id = %self.node_id,
+            authenticated = %auth_id,
+            version = ?version,
+            "Connected to cluster peer"
+        );
+
         let (mut send, mut recv) = conn.open_bi().await.context("failed to open cluster control stream")?;
+        let _registered = DialledLinkGuard::new(node_state, &auth_id, version);
+        let carried = drain_stale(msg_rx);
+        let link = LinkState::new(version);
 
         // Re-run the join handshake on every (re)connection rather than only
         // once at process start. This is what lets a node that has no verified
@@ -159,18 +296,21 @@ impl ClusterClient {
             frame::write_frame(&mut send, &join_req)
                 .await
                 .context("failed to send cluster JoinRequest")?;
+            link.mark_join_sent(unix_ms());
         }
 
         let state = Arc::clone(node_state);
         tokio::select! {
-            r = send_loop(&mut send, msg_rx) => r,
-            r = recv_loop(&mut recv, &state, &auth_id) => r,
+            r = send_loop(&mut send, msg_rx, &link, carried) => r.map(|()| LinkEnd::Closed),
+            r = recv_loop(&mut recv, &state, &auth_id, &link, self.peer_addr) => r.map(|()| LinkEnd::Closed),
         }
     }
 
     /// Connect to the peer and reconnect on failure with exponential back-off.
     ///
-    /// Runs until the process exits; call this inside a `tokio::spawn`.
+    /// Runs until the process exits — or, when the seed turns out to be this
+    /// node itself, returns `Ok(())` so the task ends and its channel closes;
+    /// [`NodeState::broadcast`] then prunes it. Call this inside a `tokio::spawn`.
     pub async fn run_with_reconnect(
         self,
         node_state: Arc<NodeState>,
@@ -179,7 +319,8 @@ impl ClusterClient {
         let mut delay_ms = BACKOFF_MIN_MS;
         loop {
             match self.connect_and_run(&node_state, &mut msg_rx).await {
-                Ok(()) => {
+                Ok(LinkEnd::SelfDial) => return Ok(()),
+                Ok(LinkEnd::Closed) => {
                     debug!(peer = %self.peer_addr, "Cluster peer closed cleanly; reconnecting");
                     delay_ms = BACKOFF_MIN_MS;
                 }
@@ -202,15 +343,37 @@ impl ClusterClient {
     }
 }
 
-/// Write queued outbound messages to the control stream.
+/// Write one outbound message, applying the link's version gate (B11).
+async fn write_gated(send: &mut quinn::SendStream, link: &LinkState, msg: &ClusterMessage) -> Result<()> {
+    if msg.min_version() > link.version {
+        // A v1 peer tears its stream down on a message tag it does not know.
+        debug!(version = ?link.version, "Not sending a message this link's protocol version cannot carry");
+        return Ok(());
+    }
+    if matches!(msg, ClusterMessage::JoinRequest(_)) {
+        link.mark_join_sent(unix_ms());
+    }
+    frame::write_frame(send, msg)
+        .await
+        .context("failed to write cluster frame to peer")
+}
+
+/// Write queued outbound messages to the control stream, starting with the
+/// messages carried over from before the connection.
 ///
 /// Returns `Ok(())` when `msg_rx` is closed (no more senders).
-async fn send_loop(send: &mut quinn::SendStream, msg_rx: &mut mpsc::Receiver<ClusterMessage>) -> Result<()> {
+async fn send_loop(
+    send: &mut quinn::SendStream,
+    msg_rx: &mut mpsc::Receiver<ClusterMessage>,
+    link: &LinkState,
+    carried: Vec<ClusterMessage>,
+) -> Result<()> {
+    for msg in carried {
+        write_gated(send, link, &msg).await?;
+    }
     loop {
         if let Some(msg) = msg_rx.recv().await {
-            frame::write_frame(send, &msg)
-                .await
-                .context("failed to write cluster frame to peer")?;
+            write_gated(send, link, &msg).await?;
         } else {
             debug!("Cluster outbound channel closed; send loop exiting");
             return Ok(());
@@ -219,12 +382,131 @@ async fn send_loop(send: &mut quinn::SendStream, msg_rx: &mut mpsc::Receiver<Clu
 }
 
 /// Read inbound messages from the control stream and dispatch them.
-async fn recv_loop(recv: &mut quinn::RecvStream, node_state: &Arc<NodeState>, auth_id: &str) -> Result<()> {
+async fn recv_loop(
+    recv: &mut quinn::RecvStream,
+    node_state: &Arc<NodeState>,
+    auth_id: &str,
+    link: &LinkState,
+    peer_addr: SocketAddr,
+) -> Result<()> {
     loop {
         let msg: ClusterMessage = frame::read_frame(recv)
             .await
             .context("failed to read cluster frame from peer")?;
-        dispatch_incoming(msg, node_state, auth_id).await;
+        dispatch_incoming(msg, node_state, auth_id, link, peer_addr).await;
+    }
+}
+
+/// Handle a `JoinResponse` on a dialled link (B11, MF-14).
+///
+/// 1. Only an answer to this link's outstanding, unexpired `JoinRequest` is
+///    considered; the slot is consumed, so a response is single use.
+/// 2. A rejection is logged as before.
+/// 3. An acceptance must carry a Main proof, and the proof goes through
+///    [`NodeState::adopt_main`] like any other: `cluster_state` (its Main id,
+///    node list and rule version) carries no authority and is never applied.
+///    A proof held back during this node's discovery window is not a refusal
+///    (B11, Addendum 1): it is logged at debug, not counted, and the answer's
+///    CA-key blob is dropped (replication comes with the next join).
+/// 4. Only after adoption is replicated CA key material stored.
+async fn handle_join_response(
+    resp: JoinResponse,
+    node_state: &NodeState,
+    auth_id: &str,
+    link: &LinkState,
+    peer_addr: SocketAddr,
+) {
+    if !link.take_join_slot(unix_ms()) {
+        refuse_join_response(
+            node_state,
+            auth_id,
+            "unsolicited or late JoinResponse (no outstanding JoinRequest)",
+        );
+        return;
+    }
+    if !resp.accepted {
+        let reason = resp.reason.as_deref().unwrap_or("unknown");
+        if reason == crate::transport::JOIN_REJECT_NOT_MAIN {
+            // Routine: this seed is a worker, or a failover moved the Main
+            // elsewhere. The re-join loop keeps asking the others.
+            debug!(peer = %auth_id, "Seed is not the cluster Main; join not accepted here");
+        } else {
+            warn!(reason, "JoinRequest rejected by main");
+        }
+        return;
+    }
+    let Some(proof) = resp.main_proof.as_ref() else {
+        refuse_join_response(node_state, auth_id, "responder sent no Main proof (pre-B11 Main?)");
+        return;
+    };
+    let claim = match proof {
+        MainProof::Elected(result) => {
+            if result.term != resp.cluster_state.term {
+                refuse_join_response(
+                    node_state,
+                    auth_id,
+                    "Main proof term does not match the advertised term",
+                );
+                return;
+            }
+            MainClaim::Elected(result)
+        }
+        MainProof::Genesis(genesis) => MainClaim::Genesis(genesis),
+    };
+    match node_state
+        .adopt_main(claim, auth_id, AdoptPath::Join, Some(peer_addr))
+        .await
+    {
+        AdoptOutcome::Adopted | AdoptOutcome::Refreshed => {}
+        AdoptOutcome::Refused(RefuseReason::DiscoveryPending) => {
+            debug!(
+                responder = %auth_id,
+                "Join answer held back: this node is in its discovery window"
+            );
+            return;
+        }
+        AdoptOutcome::Refused(reason) => {
+            refuse_join_response(node_state, auth_id, &format!("Main proof refused: {reason}"));
+            return;
+        }
+    }
+
+    // Invalidate our rule version against the Main we just joined.
+    //
+    // Rule versions are issued by the Main's changelog, which lives in memory
+    // and starts again at 0 with the process — so they are only comparable
+    // within one incarnation of one Main. The damaging case is a Main restart,
+    // because the versions do not just drift, they *collide*: the Main
+    // republishes its startup state at version 1, the worker is already at
+    // version 1 from the previous incarnation, and "changes after version 1" is
+    // legitimately empty. Both sides then report a healthy, caught-up sync while
+    // the worker serves the old Main's state indefinitely. A restarted Main
+    // presents the same proof, so adoption is a no-op refresh; the reset must
+    // therefore happen on every accepted join, not only on a Main change.
+    //
+    // Zero costs one full snapshot per join and cannot collide with anything,
+    // because the Main's first issued version is 1.
+    node_state.reset_rules_version_for_new_main();
+
+    // Store encrypted CA key for failover if the main provided one.
+    if let Some(enc_b64) = resp.encrypted_ca_key_b64 {
+        match base64::engine::general_purpose::STANDARD.decode(&enc_b64) {
+            Ok(enc_bytes) => {
+                *node_state.ca_key_encrypted.lock() = Some(enc_bytes);
+                debug!("Stored encrypted CA key from JoinResponse");
+            }
+            Err(e) => warn!("Failed to decode encrypted_ca_key_b64: {e}"),
+        }
+    }
+}
+
+/// Count and (rate-limited) log a refused `JoinResponse`.
+fn refuse_join_response(node_state: &NodeState, auth_id: &str, why: &str) {
+    record_budget_event(BudgetEvent::ClusterJoinResponseRefused);
+    if node_state.warn_allowed(auth_id, "join_response_refused") {
+        warn!(responder = %auth_id, "Refusing JoinResponse: {why}");
+    } else {
+        debug!(responder = %auth_id, "Refusing JoinResponse: {why}");
     }
 }
 
@@ -232,156 +514,23 @@ async fn recv_loop(recv: &mut quinn::RecvStream, node_state: &Arc<NodeState>, au
 ///
 /// `auth_id` is the identity proven by the peer's mTLS certificate (H-9);
 /// messages whose self-declared identity does not match it are dropped.
-async fn dispatch_incoming(msg: ClusterMessage, node_state: &NodeState, auth_id: &str) {
+/// `peer_addr` is the address this node dialled.
+async fn dispatch_incoming(
+    msg: ClusterMessage,
+    node_state: &NodeState,
+    auth_id: &str,
+    link: &LinkState,
+    peer_addr: SocketAddr,
+) {
     match msg {
         ClusterMessage::Heartbeat(hb) => {
-            if hb.node_id != auth_id {
-                warn!(
-                    declared = %hb.node_id,
-                    authenticated = %auth_id,
-                    "Dropping inbound heartbeat: node_id does not match peer certificate identity"
-                );
-                return;
-            }
-            let now_ms = unix_ms();
-            {
-                let mut peers = node_state.peers.write().await;
-                if let Some(peer) = peers.iter_mut().find(|p| p.node_id == hb.node_id) {
-                    peer.last_seen_ms = now_ms;
-                    peer.role = hb.role;
-                } else {
-                    // Auto-register unknown peer on first heartbeat
-                    peers.push(crate::node::PeerInfo {
-                        node_id: hb.node_id.clone(),
-                        addr: std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
-                        role: hb.role,
-                        last_seen_ms: now_ms,
-                    });
-                }
-            }
-            node_state.heartbeat_tracker.lock().record(&hb.node_id, now_ms);
-            debug!(
-                from = %hb.node_id,
-                seq = hb.sequence,
-                role = ?hb.role,
-                "Inbound heartbeat from peer"
-            );
+            node_state
+                .handle_heartbeat(auth_id, &hb, unix_ms(), Some(peer_addr))
+                .await;
         }
 
         ClusterMessage::JoinResponse(resp) => {
-            // H-9: the responder is the main we dialled; its declared main id
-            // must match the certificate it authenticated with.
-            if resp.accepted && resp.cluster_state.main_node_id != auth_id {
-                warn!(
-                    declared = %resp.cluster_state.main_node_id,
-                    authenticated = %auth_id,
-                    "Dropping JoinResponse: main_node_id does not match peer certificate identity"
-                );
-                return;
-            }
-            // N-M: the above check is satisfied by construction (a responder
-            // always names itself), so it proves only "the peer I dialled says
-            // it is Main". The real gate is server-side: a non-Main node now
-            // refuses to answer a join at all. Here we add the membership check
-            // — a seed outside the declared membership can never be our Main.
-            if resp.accepted && !node_state.election.is_declared_member(auth_id) {
-                warn!(
-                    authenticated = %auth_id,
-                    "Dropping JoinResponse: responder is not a declared cluster member"
-                );
-                return;
-            }
-            if resp.accepted {
-                // Adopt the cluster's term from the Main we just joined (clamped
-                // against an implausible jump) so a freshly (re)started node does
-                // not sit at term 0 and reject every subsequent election result.
-                node_state.election.advance_term(resp.cluster_state.term);
-
-                // Record the authenticated Main identity (validated above) so
-                // rule/config pushes from it are accepted (H-9).
-                node_state
-                    .set_main_node_id(resp.cluster_state.main_node_id.clone())
-                    .await;
-
-                // Invalidate our rule version against the Main we just joined.
-                //
-                // Rule versions are issued by the Main's changelog, which lives
-                // in memory and starts again at 0 with the process — so they are
-                // only comparable within one incarnation of one Main. Ours was
-                // issued by whoever we were talking to before this handshake,
-                // and carrying it across is how a worker ends up quoting a
-                // number that means something entirely different to the node
-                // answering it.
-                //
-                // The damaging case is a Main restart, because the versions do
-                // not just drift, they *collide*: the Main republishes its
-                // startup state at version 1, the worker is already at version 1
-                // from the previous incarnation, and "changes after version 1"
-                // is legitimately empty. Both sides then report a healthy,
-                // caught-up sync while the worker serves the old Main's state
-                // indefinitely. That is unbounded for the Lane 2 config in
-                // particular, whose only publication point is Main startup —
-                // restarting the Main is the only way to change it, and it was
-                // exactly the operation that could not propagate.
-                //
-                // Zero costs one full snapshot per join and cannot collide with
-                // anything, because the Main's first issued version is 1.
-                node_state.reset_rules_version_for_new_main();
-
-                // Store encrypted CA key for failover if the main provided one.
-                if let Some(enc_b64) = resp.encrypted_ca_key_b64 {
-                    match base64::engine::general_purpose::STANDARD.decode(&enc_b64) {
-                        Ok(enc_bytes) => {
-                            *node_state.ca_key_encrypted.lock() = Some(enc_bytes);
-                            debug!("Stored encrypted CA key from JoinResponse");
-                        }
-                        Err(e) => warn!("Failed to decode encrypted_ca_key_b64: {e}"),
-                    }
-                }
-
-                // Register main node in the cluster topology
-                let main_addr = node_state
-                    .config
-                    .seeds
-                    .first()
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or_else(|| std::net::SocketAddr::from(([0, 0, 0, 0], 0)));
-                node_state
-                    .add_or_update_peer(crate::node::PeerInfo {
-                        node_id: resp.cluster_state.main_node_id.clone(),
-                        addr: main_addr,
-                        role: waf_common::config::NodeRole::Main,
-                        last_seen_ms: unix_ms(),
-                    })
-                    .await;
-
-                // Also register any other known cluster members
-                for node_info in &resp.cluster_state.nodes {
-                    if node_info.node_id != node_state.node_id {
-                        let addr = node_info
-                            .listen_addr
-                            .parse()
-                            .unwrap_or_else(|_| std::net::SocketAddr::from(([0, 0, 0, 0], 0)));
-                        node_state
-                            .add_or_update_peer(crate::node::PeerInfo {
-                                node_id: node_info.node_id.clone(),
-                                addr,
-                                role: waf_common::config::NodeRole::Worker,
-                                last_seen_ms: unix_ms(),
-                            })
-                            .await;
-                    }
-                }
-            } else {
-                let reason = resp.reason.as_deref().unwrap_or("unknown");
-                if reason == crate::transport::JOIN_REJECT_NOT_MAIN {
-                    // Routine: this seed is a worker, or a failover moved the
-                    // Main elsewhere. The re-join loop keeps asking the others.
-                    debug!(peer = %auth_id, "Seed is not the cluster Main; join not accepted here");
-                } else {
-                    warn!(reason, "JoinRequest rejected by main");
-                }
-            }
+            handle_join_response(resp, node_state, auth_id, link, peer_addr).await;
         }
 
         ClusterMessage::ElectionVote(vote) => {
@@ -424,8 +573,27 @@ async fn dispatch_incoming(msg: ClusterMessage, node_state: &NodeState, auth_id:
             }
         }
 
+        ClusterMessage::PreVote(pre) => {
+            let Some(voter_id) = pre.voter_id.as_deref() else {
+                debug!(candidate = %pre.candidate_id, "Unexpected pre-vote request on client recv path");
+                return;
+            };
+            // H-9: a pre-vote grant binds to the link identity.
+            if voter_id != auth_id {
+                warn!(
+                    declared = %voter_id,
+                    authenticated = %auth_id,
+                    "Dropping pre-vote grant: voter_id does not match peer certificate identity"
+                );
+                return;
+            }
+            if pre.candidate_id == node_state.node_id && node_state.election.record_prevote(pre.term, auth_id) {
+                debug!(voter = %auth_id, term = pre.term, "Pre-vote grant received");
+            }
+        }
+
         ClusterMessage::ElectionResult(result) => {
-            apply_election_result(node_state, auth_id, &result).await;
+            apply_election_result(node_state, auth_id, &result, Some(peer_addr)).await;
         }
 
         // ── Data-plane sync (responses / pushes from the Main) ──────────────
@@ -478,7 +646,9 @@ fn unix_ms() -> u64 {
 mod tests {
     use super::*;
     use crate::node::StorageMode;
-    use crate::protocol::{ElectionVote, Heartbeat, SignedGrant};
+    use crate::protocol::{
+        ClusterState, ElectionResult, ElectionVote, GenesisProof, Heartbeat, NodeInfo, PreVote, SignedGrant,
+    };
     use crate::test_support::TestPki;
     use waf_common::config::{ClusterConfig, NodeRole};
 
@@ -496,6 +666,37 @@ mod tests {
         n
     }
 
+    fn member_node(id: &str, members: &[&str], pki: &TestPki) -> Arc<NodeState> {
+        let cfg = ClusterConfig {
+            node_id: id.to_string(),
+            members: members.iter().map(|s| (*s).to_string()).collect(),
+            ..ClusterConfig::default()
+        };
+        let n = Arc::new(NodeState::new(cfg, StorageMode::Full).expect("NodeState::new"));
+        n.attach_cluster_identity(pki.identity(id));
+        n
+    }
+
+    fn peer_addr() -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], 16851))
+    }
+
+    /// A v2 link with no outstanding join.
+    fn idle_link() -> LinkState {
+        LinkState::new(LinkVersion::V2)
+    }
+
+    /// A v2 link whose `JoinRequest` was just written.
+    fn joining_link() -> LinkState {
+        let link = LinkState::new(LinkVersion::V2);
+        link.mark_join_sent(unix_ms());
+        link
+    }
+
+    async fn dispatch(msg: ClusterMessage, n: &NodeState, auth_id: &str, link: &LinkState) {
+        dispatch_incoming(msg, n, auth_id, link, peer_addr()).await;
+    }
+
     fn vote_grant(candidate: &str, voter: &str, term: u64, grant: Option<SignedGrant>) -> ClusterMessage {
         ClusterMessage::ElectionVote(ElectionVote {
             term,
@@ -503,6 +704,83 @@ mod tests {
             last_log_index: 0,
             voter_id: Some(voter.to_string()),
             grant,
+            log_term: 0,
+            epoch: None,
+        })
+    }
+
+    /// A genesis proof for `node_id` in a fresh epoch, signed with the key of
+    /// `pki`'s cluster CA.
+    fn genesis(pki: &crate::crypto::ca::CertificateAuthority, node_id: &str) -> GenesisProof {
+        let epoch = crate::test_support::TestPki::epoch(unix_ms());
+        crate::crypto::vote::sign_genesis(pki.key_pem(), node_id, &epoch).expect("genesis proof")
+    }
+
+    /// A cluster CA plus identities under it, with access to the CA key so
+    /// genesis proofs can be signed (the shared `TestPki` keeps its CA private).
+    struct GenesisPki {
+        ca: crate::crypto::ca::CertificateAuthority,
+    }
+
+    impl GenesisPki {
+        fn new() -> Self {
+            let _ = rustls::crypto::ring::default_provider().install_default();
+            Self {
+                ca: crate::crypto::ca::CertificateAuthority::generate(365).expect("CA"),
+            }
+        }
+
+        fn identity(&self, node_id: &str) -> Arc<crate::crypto::vote::ClusterIdentity> {
+            let cert = crate::crypto::node_cert::NodeCertificate::generate(node_id, &self.ca, 365).expect("cert");
+            let ca_der = self.ca.cert_der().expect("CA DER");
+            Arc::new(
+                crate::crypto::vote::ClusterIdentity::new(&cert.cert_pem, &cert.key_pem, &ca_der).expect("identity"),
+            )
+        }
+
+        fn genesis(&self, node_id: &str) -> GenesisProof {
+            genesis(&self.ca, node_id)
+        }
+
+        fn grants(&self, voters: &[&str], term: u64, candidate: &str) -> Vec<SignedGrant> {
+            voters
+                .iter()
+                .map(|v| self.identity(v).sign_grant(None, term, candidate))
+                .collect()
+        }
+    }
+
+    /// A node that started a minute ago, so its discovery window is over.
+    fn joiner(id: &str, members: &[&str], pki: &GenesisPki) -> Arc<NodeState> {
+        joiner_started_at(id, members, pki, unix_ms().saturating_sub(60_000))
+    }
+
+    fn joiner_started_at(id: &str, members: &[&str], pki: &GenesisPki, started_ms: u64) -> Arc<NodeState> {
+        let cfg = ClusterConfig {
+            node_id: id.to_string(),
+            members: members.iter().map(|s| (*s).to_string()).collect(),
+            ..ClusterConfig::default()
+        };
+        let n = Arc::new(NodeState::new_at(cfg, StorageMode::Full, started_ms).expect("NodeState::new_at"));
+        n.attach_cluster_identity(pki.identity(id));
+        n
+    }
+
+    fn join_response(accepted: bool, main_node_id: &str, term: u64, proof: Option<MainProof>) -> ClusterMessage {
+        ClusterMessage::JoinResponse(JoinResponse {
+            accepted,
+            reason: None,
+            node_cert_pem: String::new(),
+            ca_cert_pem: String::new(),
+            cluster_state: ClusterState {
+                main_node_id: main_node_id.to_string(),
+                nodes: Vec::new(),
+                rules_version: 0,
+                config_version: 0,
+                term,
+            },
+            encrypted_ca_key_b64: None,
+            main_proof: proof,
         })
     }
 
@@ -516,10 +794,11 @@ mod tests {
         // Peer authenticated as "peer-P" forges a grant from "ghost-majority" —
         // and signs it with a real key, so only the H-9 binding catches it.
         let ghost = pki.grant("ghost-majority", term, "candidate-C");
-        dispatch_incoming(
+        dispatch(
             vote_grant("candidate-C", "ghost-majority", term, Some(ghost)),
             &c,
             "peer-P",
+            &idle_link(),
         )
         .await;
         assert_eq!(
@@ -530,7 +809,13 @@ mod tests {
 
         // A grant genuinely attributable to the authenticated peer IS counted.
         let real = pki.grant("peer-P", term, "candidate-C");
-        dispatch_incoming(vote_grant("candidate-C", "peer-P", term, Some(real)), &c, "peer-P").await;
+        dispatch(
+            vote_grant("candidate-C", "peer-P", term, Some(real)),
+            &c,
+            "peer-P",
+            &idle_link(),
+        )
+        .await;
         assert_eq!(
             c.election.vote_count_for_term(term),
             2,
@@ -547,7 +832,13 @@ mod tests {
         let c = node_with_identity("candidate-C", &pki);
         let term = c.election.increment_term_and_vote_for_self();
 
-        dispatch_incoming(vote_grant("candidate-C", "peer-P", term, None), &c, "peer-P").await;
+        dispatch(
+            vote_grant("candidate-C", "peer-P", term, None),
+            &c,
+            "peer-P",
+            &idle_link(),
+        )
+        .await;
         assert_eq!(
             c.election.vote_count_for_term(term),
             1,
@@ -556,7 +847,13 @@ mod tests {
 
         // …nor does a signature for a different candidate, replayed at us.
         let elsewhere = pki.grant("peer-P", term, "another-candidate");
-        dispatch_incoming(vote_grant("candidate-C", "peer-P", term, Some(elsewhere)), &c, "peer-P").await;
+        dispatch(
+            vote_grant("candidate-C", "peer-P", term, Some(elsewhere)),
+            &c,
+            "peer-P",
+            &idle_link(),
+        )
+        .await;
         assert_eq!(
             c.election.vote_count_for_term(term),
             1,
@@ -564,31 +861,49 @@ mod tests {
         );
     }
 
-    fn join_response(accepted: bool, main_node_id: &str, term: u64) -> ClusterMessage {
-        ClusterMessage::JoinResponse(crate::protocol::JoinResponse {
-            accepted,
-            reason: None,
-            node_cert_pem: String::new(),
-            ca_cert_pem: String::new(),
-            cluster_state: crate::protocol::ClusterState {
-                main_node_id: main_node_id.to_string(),
-                nodes: Vec::new(),
-                rules_version: 0,
-                config_version: 0,
+    /// Pre-vote echoes count only for the open round and only under the link
+    /// identity.
+    #[tokio::test]
+    async fn prevote_echoes_bind_to_the_link_identity() {
+        let pki = TestPki::new();
+        let a = member_node("a", &["a", "b", "c"], &pki);
+        a.election.begin_prevote(1);
+        let echo = |voter: &str, term: u64| {
+            ClusterMessage::PreVote(PreVote {
                 term,
-            },
-            encrypted_ca_key_b64: None,
-        })
+                candidate_id: "a".to_string(),
+                log_term: 0,
+                log_index: 0,
+                voter_id: Some(voter.to_string()),
+                epoch: None,
+            })
+        };
+        dispatch(echo("c", 1), &a, "b", &idle_link()).await;
+        assert_eq!(a.election.prevote_count(1), 0, "a forged voter id is not counted");
+        dispatch(echo("b", 2), &a, "b", &idle_link()).await;
+        assert_eq!(a.election.prevote_count(1), 0, "another round's echo is not counted");
+        dispatch(echo("b", 1), &a, "b", &idle_link()).await;
+        dispatch(echo("b", 1), &a, "b", &idle_link()).await;
+        assert_eq!(a.election.prevote_count(1), 1, "one voter counts once");
     }
 
     /// **Attack ②** — a peer that answers a join while naming *another* node as
-    /// Main is dropped (H-9); only a responder that authenticated as the Main it
-    /// names can be adopted, and the server side refuses to answer at all unless
-    /// it really is the Main (N-M).
+    /// Main is dropped (H-9).
+    ///
+    /// B11: the same check now runs inside `adopt_main` against the proof, so
+    /// this test carries a genuine genesis proof for the third party.
     #[tokio::test]
     async fn join_response_naming_a_third_party_main_is_dropped() {
-        let n = node("worker-1");
-        dispatch_incoming(join_response(true, "real-main", 3), &n, "rogue-seed").await;
+        let pki = GenesisPki::new();
+        let n = joiner("worker-1", &[], &pki);
+        let proof = MainProof::Genesis(pki.genesis("real-main"));
+        dispatch(
+            join_response(true, "real-main", 0, Some(proof)),
+            &n,
+            "rogue-seed",
+            &joining_link(),
+        )
+        .await;
         assert!(
             n.main_node_id().await.is_none(),
             "a responder may not nominate a third party as Main"
@@ -597,39 +912,229 @@ mod tests {
     }
 
     /// M-16: a seed outside the declared membership can never become our Main.
+    ///
+    /// B11: adoption needs a Main proof; `cluster_state.term` alone no longer
+    /// moves the term. The declared Main proves itself with a quorum
+    /// certificate for term 2, and that is the term adopted.
     #[tokio::test]
     async fn join_response_from_undeclared_member_is_dropped() {
-        let cfg = ClusterConfig {
-            node_id: "worker-1".to_string(),
-            members: ["worker-1", "main-A"].into_iter().map(String::from).collect(),
-            ..ClusterConfig::default()
-        };
-        let n = Arc::new(NodeState::new(cfg, StorageMode::Full).expect("NodeState::new"));
+        let pki = GenesisPki::new();
+        let n = joiner("worker-1", &["worker-1", "main-A"], &pki);
 
-        dispatch_incoming(join_response(true, "stranger", 2), &n, "stranger").await;
+        let stranger = MainProof::Genesis(pki.genesis("stranger"));
+        dispatch(
+            join_response(true, "stranger", 0, Some(stranger)),
+            &n,
+            "stranger",
+            &joining_link(),
+        )
+        .await;
         assert!(n.main_node_id().await.is_none());
 
-        // The declared Main is accepted, and its term is adopted.
-        dispatch_incoming(join_response(true, "main-A", 2), &n, "main-A").await;
+        // The declared Main is accepted, and its proof's term is adopted.
+        let qc = ElectionResult {
+            term: 2,
+            elected_id: "main-A".to_string(),
+            grants: pki.grants(&["main-A", "worker-1"], 2, "main-A"),
+            epoch: None,
+        };
+        dispatch(
+            join_response(true, "main-A", 2, Some(MainProof::Elected(qc))),
+            &n,
+            "main-A",
+            &joining_link(),
+        )
+        .await;
         assert_eq!(n.main_node_id().await.as_deref(), Some("main-A"));
         assert_eq!(
             n.election.current_term_sync(),
             2,
-            "a joined node adopts the cluster term so later results verify"
+            "a joined node adopts the proven term so later results verify"
         );
     }
 
     /// A rejected join must not record a Main or move the term.
     #[tokio::test]
     async fn rejected_join_response_records_nothing() {
-        let n = node("worker-1");
-        dispatch_incoming(join_response(false, "main-A", 9), &n, "main-A").await;
+        let pki = GenesisPki::new();
+        let n = joiner("worker-1", &[], &pki);
+        let proof = MainProof::Genesis(pki.genesis("main-A"));
+        dispatch(
+            join_response(false, "main-A", 9, Some(proof)),
+            &n,
+            "main-A",
+            &joining_link(),
+        )
+        .await;
         assert!(n.main_node_id().await.is_none());
         assert_eq!(n.election.current_term_sync(), 0);
     }
 
-    // ── Dial-time socket family ─────────────────────────────────────────────
+    /// T6 (unit half, CL-02): a `JoinResponse` with nothing outstanding is
+    /// refused however good its proof, and its node list is never registered.
+    #[tokio::test]
+    async fn unsolicited_join_response_is_refused() {
+        let pki = GenesisPki::new();
+        let n = joiner("b", &[], &pki);
+        let mut msg = join_response(true, "c", 1_000, Some(MainProof::Genesis(pki.genesis("c"))));
+        if let ClusterMessage::JoinResponse(r) = &mut msg {
+            r.cluster_state.nodes = (1..=5)
+                .map(|i| NodeInfo {
+                    node_id: format!("p{i}"),
+                    hostname: String::new(),
+                    version: String::new(),
+                    listen_addr: format!("127.0.0.{i}:1"),
+                    capabilities: Vec::new(),
+                })
+                .collect();
+        }
+        dispatch(msg, &n, "c", &idle_link()).await;
+        assert!(n.main_node_id().await.is_none());
+        assert_eq!(n.election.current_term_sync(), 0);
+        assert!(n.peers.read().await.is_empty(), "no phantom peers");
+        assert_eq!(n.quorum_total().await, 1);
+    }
 
+    /// T7 (unit half): an answer to an outstanding request still needs a proof
+    /// that verifies, and the slot is single use.
+    #[tokio::test]
+    async fn join_response_needs_a_verifying_proof() {
+        let pki = GenesisPki::new();
+        let foreign = GenesisPki::new();
+        let n = joiner("b", &["a", "b", "c"], &pki);
+
+        // (a) no proof
+        dispatch(join_response(true, "c", 0, None), &n, "c", &joining_link()).await;
+        // (b) a self-only ballot
+        let self_only = ElectionResult {
+            term: 1,
+            elected_id: "c".to_string(),
+            grants: pki.grants(&["c"], 1, "c"),
+            epoch: None,
+        };
+        dispatch(
+            join_response(true, "c", 1, Some(MainProof::Elected(self_only))),
+            &n,
+            "c",
+            &joining_link(),
+        )
+        .await;
+        // (c) genesis under a foreign CA
+        let forged = MainProof::Genesis(foreign.genesis("c"));
+        dispatch(join_response(true, "c", 0, Some(forged)), &n, "c", &joining_link()).await;
+        // (d) a valid genesis proof for somebody else
+        let borrowed = MainProof::Genesis(pki.genesis("a"));
+        dispatch(join_response(true, "a", 0, Some(borrowed)), &n, "c", &joining_link()).await;
+        assert!(n.main_node_id().await.is_none(), "every variant is refused");
+        assert_eq!(n.election.current_term_sync(), 0);
+
+        // A QC whose term disagrees with the advertised term is refused.
+        let qc = ElectionResult {
+            term: 1,
+            elected_id: "a".to_string(),
+            grants: pki.grants(&["a", "b"], 1, "a"),
+            epoch: None,
+        };
+        dispatch(
+            join_response(true, "a", 7, Some(MainProof::Elected(qc.clone()))),
+            &n,
+            "a",
+            &joining_link(),
+        )
+        .await;
+        assert!(n.main_node_id().await.is_none());
+
+        // The real Main's proof on an outstanding request is adopted, once.
+        let link = joining_link();
+        let real = join_response(true, "a", 0, Some(MainProof::Genesis(pki.genesis("a"))));
+        dispatch(real.clone(), &n, "a", &link).await;
+        assert_eq!(n.main_node_id().await.as_deref(), Some("a"));
+        assert!(!link.take_join_slot(unix_ms()), "the slot was consumed");
+        let peer = n.peers.read().await.iter().find(|p| p.node_id == "a").cloned();
+        assert_eq!(
+            peer.map(|p| p.addr),
+            Some(peer_addr()),
+            "the Main is registered at the address this node dialled"
+        );
+    }
+
+    /// A join answer whose QC arrives during the discovery window is held
+    /// back, not refused (B11, Addendum 1): nothing is adopted yet, the
+    /// answer's CA-key blob is dropped, and the claim is replayed once the
+    /// window is over.
+    #[tokio::test]
+    async fn join_answer_in_the_discovery_window_is_held_back_not_refused() {
+        let pki = GenesisPki::new();
+        let n = joiner_started_at("b", &["a", "b", "c"], &pki, unix_ms());
+        assert!(n.in_discovery_window(unix_ms()));
+        let qc = ElectionResult {
+            term: 1,
+            elected_id: "a".to_string(),
+            grants: pki.grants(&["a", "c"], 1, "a"),
+            epoch: None,
+        };
+        let mut msg = join_response(true, "a", 1, Some(MainProof::Elected(qc)));
+        if let ClusterMessage::JoinResponse(r) = &mut msg {
+            r.encrypted_ca_key_b64 = Some(base64::engine::general_purpose::STANDARD.encode(b"blob"));
+        }
+        dispatch(msg, &n, "a", &joining_link()).await;
+        assert!(n.main_node_id().await.is_none(), "held back, not adopted");
+        assert!(n.ca_key_encrypted.lock().is_none(), "the CA-key blob is dropped");
+
+        let after_window = n.discovery_end_ms();
+        assert_eq!(n.flush_pending_claim(after_window).await, Some(AdoptOutcome::Adopted));
+        assert_eq!(n.main_node_id().await.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn join_slot_expires() {
+        let link = LinkState::new(LinkVersion::V2);
+        assert!(!link.take_join_slot(1_000), "nothing outstanding");
+        link.mark_join_sent(1_000);
+        assert!(!link.take_join_slot(1_000 + JOIN_REPLY_TIMEOUT_MS + 1), "late");
+        link.mark_join_sent(1_000);
+        assert!(link.take_join_slot(1_000 + JOIN_REPLY_TIMEOUT_MS));
+        assert!(!link.take_join_slot(1_000 + JOIN_REPLY_TIMEOUT_MS), "single use");
+    }
+
+    #[tokio::test]
+    async fn reconnect_drops_stale_election_traffic_only() {
+        let (tx, mut rx) = mpsc::channel(8);
+        tx.try_send(ClusterMessage::PreVote(PreVote {
+            term: 1,
+            candidate_id: "a".to_string(),
+            log_term: 0,
+            log_index: 0,
+            voter_id: None,
+            epoch: None,
+        }))
+        .expect("queue");
+        tx.try_send(vote_grant("a", "b", 1, None)).expect("queue");
+        tx.try_send(ClusterMessage::NodeLeave {
+            node_id: "a".to_string(),
+        })
+        .expect("queue");
+        let kept = drain_stale(&mut rx);
+        assert_eq!(kept.len(), 1);
+        assert!(matches!(kept.first(), Some(ClusterMessage::NodeLeave { .. })));
+    }
+
+    #[test]
+    fn prevote_needs_a_v2_link() {
+        let pre = ClusterMessage::PreVote(PreVote {
+            term: 1,
+            candidate_id: "a".to_string(),
+            log_term: 0,
+            log_index: 0,
+            voter_id: None,
+            epoch: None,
+        });
+        assert_eq!(pre.min_version(), LinkVersion::V2);
+        assert_eq!(vote_grant("a", "b", 1, None).min_version(), LinkVersion::V1);
+        assert!(pre.min_version() > LinkVersion::V1);
+    }
+
+    // ── Dial-time socket family ─────────────────────────────────────────────
     #[test]
     fn ephemeral_bind_follows_the_peer_family() {
         let v4: SocketAddr = "192.0.2.10:16851".parse().expect("v4 peer");
@@ -694,8 +1199,9 @@ mod tests {
             blocked_requests: 0,
             rules_version: 0,
             config_version: 0,
+            main_proof: None,
         });
-        dispatch_incoming(hb, &n, "peer-P").await;
+        dispatch(hb, &n, "peer-P", &idle_link()).await;
         let registered = { n.peers.read().await.iter().any(|p| p.node_id == "victim") };
         assert!(!registered, "forged inbound heartbeat must not register a peer");
     }

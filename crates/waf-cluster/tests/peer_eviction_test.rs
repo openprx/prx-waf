@@ -44,14 +44,14 @@ fn test_node() -> Arc<NodeState> {
     Arc::new(NodeState::new(c, StorageMode::Full).unwrap())
 }
 
-/// Add a peer to `node_state`'s peer list.
-async fn add_peer(node_state: &Arc<NodeState>, node_id: &str, port: u16) {
+/// Add a peer to `node_state`'s peer list, last seen at `last_seen_ms`.
+async fn add_peer(node_state: &Arc<NodeState>, node_id: &str, port: u16, last_seen_ms: u64) {
     node_state
         .add_or_update_peer(PeerInfo {
             node_id: node_id.to_string(),
             addr: format!("127.0.0.1:{port}").parse::<SocketAddr>().unwrap(),
             role: NodeRole::Worker,
-            last_seen_ms: 0,
+            last_seen_ms,
         })
         .await;
 }
@@ -94,7 +94,7 @@ async fn eviction_removes_dead_peers() {
     let node_state = test_node();
 
     // Add the peer to the topology.
-    add_peer(&node_state, "dead-peer", 9001).await;
+    add_peer(&node_state, "dead-peer", 9001, 0).await;
 
     // Seed the tracker with two heartbeats anchored at the distant past so
     // that the current wall-clock time yields a huge elapsed value.
@@ -132,11 +132,14 @@ async fn eviction_removes_dead_peers() {
 async fn eviction_keeps_healthy_peers() {
     let node_state = test_node();
 
-    // Add the healthy peer.
-    add_peer(&node_state, "healthy-peer", 9002).await;
-
     // Record two fresh heartbeats close to the current wall-clock.
     let base_ms = now_ms();
+
+    // Add the healthy peer. B11 (phantom eviction, T14): a peer silent for
+    // more than `2 × main_silence_ms` by its `last_seen_ms` is now evicted even
+    // without a tracker verdict, so a healthy peer carries a fresh `last_seen_ms`
+    // (it used to be registered at 0, which the old rule never looked at).
+    add_peer(&node_state, "healthy-peer", 9002, base_ms).await;
     {
         let mut tracker = node_state.heartbeat_tracker.lock();
         tracker.record("healthy-peer", base_ms.saturating_sub(100));
@@ -166,7 +169,7 @@ async fn eviction_cleans_tracker_state() {
     let node_state = test_node();
 
     // Add the peer and seed stale tracker data (same as eviction_removes_dead_peers).
-    add_peer(&node_state, "stale-peer", 9003).await;
+    add_peer(&node_state, "stale-peer", 9003, 0).await;
     {
         let mut tracker = node_state.heartbeat_tracker.lock();
         tracker.record("stale-peer", 0);
