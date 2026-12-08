@@ -334,7 +334,10 @@ pub async fn run_with_certificates(
 ///
 /// A new epoch is minted at every start (Addendum 1), so a restarted
 /// configured Main outranks every proof from before its restart and reclaims
-/// the cluster. The node enters the epoch before any link is up.
+/// the cluster, provided its clock was never more than
+/// [`crate::election::MAX_EPOCH_CLOCK_SKEW_MS`] ahead: the other nodes refuse
+/// an epoch dated further ahead of their own clock. The node enters the epoch
+/// before any link is up.
 ///
 /// Without an Ed25519 CA key the Main still runs, but v2 joiners refuse its
 /// join answers and the cluster runs without epochs; the WARN says so.

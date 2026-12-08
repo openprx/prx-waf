@@ -291,10 +291,24 @@ the two others as `node_id@host:port` seeds.
   therefore needs its CA key (`ca_key`) to be accepted by joining nodes.
 * Configure exactly one node with `role = "main"`. When `main_eligible` is set,
   that node must be on it, or it refuses to start.
-* **Restarting the configured Main makes it the Main again.** At every start it
-  opens a new cluster epoch, which outranks the epoch of a Main elected while
-  it was away; every node follows it within a few seconds and pulls a full rule
-  snapshot. A partition that heals without a restart keeps the elected Main.
+* **Restarting the configured Main makes it the Main again**, provided its
+  clock was never more than 5 minutes ahead. At every start it opens a new
+  cluster epoch, dated by its clock, which outranks the epoch of a Main elected
+  while it was away; every node follows it within a few seconds and pulls a
+  full rule snapshot. A partition that heals without a restart keeps the
+  elected Main.
+* **Keep the cluster clocks within 5 minutes of each other (NTP).** A node
+  refuses an epoch dated more than 5 minutes ahead of its own clock and logs a
+  WARN that names the clocks. A configured Main whose clock runs ahead is
+  therefore not followed, and a node whose clock lags follows no Main, until
+  the clock is fixed.
+* With the configured Main down, restarting the elected Main of a three-member
+  cluster leaves the cluster without a Main until the configured Main returns
+  (the restarted node lost the cluster epoch the other member kept, and they
+  never vote for each other). The data plane keeps its last rules. Start the
+  configured Main to recover, or restart all remaining members together (they
+  then elect without an epoch). Persisted election state, planned for a later
+  release, removes this (residual R10 in `docs/cluster-security-defaults.md`).
 * A restarted worker waits up to 10 s (at default timings) to hear the current
   Main before it follows an elected one.
 * In a star, a worker notices that the Main restarted only when its old link
@@ -428,6 +442,11 @@ podman-compose -f docker-compose.cluster.yml logs node-a
   (and, for a node that has not yet heard the configured Main, its 10 s
   discovery window).
 - Nodes on different versions cannot elect each other: finish the upgrade.
+- Members in different cluster epochs do not vote for each other. With the
+  configured Main down, a member that restarted has none: start the configured
+  Main (see "Topology and failover").
+- A WARN "Refusing a cluster Main claim" that names the clock means a node's
+  clock is more than 5 minutes off: fix NTP on the cluster nodes.
 - A member listed outside `main_eligible` never stands, and a result naming it
   is refused.
 - A failover needs links between the surviving members (see "Topology and

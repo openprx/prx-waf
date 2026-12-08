@@ -399,8 +399,18 @@ epoch*:
   CA key, and announces it on its heartbeats. Votes are signed over the epoch,
   and a node never follows a proof from an older epoch than its own.
 * **Restarting the configured Main makes it the Main again**, even if another
-  node was elected while it was away: its new epoch outranks the old one. A
-  partition that heals without a restart keeps the elected Main.
+  node was elected while it was away: its new epoch outranks the old one. This
+  holds only if its clock was never more than 5 minutes ahead (see the next
+  point). A partition that heals without a restart keeps the elected Main.
+* **Cluster clocks must agree within 5 minutes (use NTP).** An epoch is dated
+  by the configured Main's clock, so one start with its clock far ahead would
+  open an epoch that outranks every later restart. Every node therefore
+  refuses an epoch dated more than 5 minutes ahead of its own clock, logged at
+  WARN ("... ahead of this node's clock ...; synchronise the cluster clocks
+  (NTP)") and counted as `election_result_rejected`. A node whose clock lags
+  by more than that refuses the configured Main and follows no Main until its
+  clock is fixed. A start whose clock ran ahead by less can delay the reclaim
+  after a restart by at most that much.
 * A node that starts without an epoch waits up to `startup hold + 5 s` (10 s
   at default timings) to hear the current Main before it follows any elected
   Main; a configured Main's genesis proof is followed at once.
@@ -473,6 +483,17 @@ any certificate and any epoch.
   epochs, so an election certificate from an earlier run can be replayed after
   a restart until election state is persisted. Configure a Main with the CA
   key, as the shipped configs do.
+* **R10.** Until election state is persisted, a node that restarts while the
+  configured Main is down comes back without the epoch the other members
+  kept, and members in different epochs never vote for each other. In a
+  three-member cluster, restarting the elected Main while the configured Main
+  is down therefore leaves the cluster without a Main until the configured
+  Main returns; the same happens to a node that missed the configured Main's
+  last restart. This fails closed (no security impact): the data plane keeps
+  its last rules, but rule pushes stop and API writes forwarded to the Main
+  fail. Start the configured Main to recover; restarting all remaining members
+  together also recovers, but falls back to elections without an epoch (R2').
+  Persisted election state closes it.
 
 ### What to alert on
 
@@ -482,7 +503,7 @@ All counters are `prxwaf_budget_events_total{subsystem="cluster",limit=...}`
 | `limit` | Means |
 |---|---|
 | `vote_denied` | A member asked for a vote while a live Main exists. Repeated growth from one member needs investigating. |
-| `election_result_rejected` | A Main claim was refused (unverifiable, conflicting, stale, from an older cluster epoch, or from an ineligible member). |
+| `election_result_rejected` | A Main claim was refused (unverifiable, conflicting, stale, from an older cluster epoch, dated too far ahead of this node's clock, or from an ineligible member). A refusal that names the clock means the cluster clocks disagree by more than 5 minutes. |
 | `join_response_refused` | A join answer arrived unrequested or without a valid proof. |
 | `role_claim_ignored` | A member claimed to be Main in its heartbeats without being the verified Main. |
 | `synced_allow_refused` | A synced allow rule was dropped by the breadth guard. |

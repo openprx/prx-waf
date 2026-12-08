@@ -885,7 +885,11 @@ proof is the epoch certificate). Grants are signed over
 `(epoch, term, candidate)` (`vote-grant/v2`), and a voter grants only within
 its own epoch, so a certificate from an earlier cluster lifetime never
 verifies in, or outranks, a later one. A restarted configured Main mints a
-newer epoch and reclaims the cluster. A node that starts without an epoch has
+newer epoch and reclaims the cluster. Epochs are dated by the minter's clock,
+so every node refuses an epoch certificate dated more than
+`MAX_EPOCH_CLOCK_SKEW_MS` (5 min) ahead of its own clock; cluster clocks must
+agree within that bound (NTP), and the reclaim holds only if the configured
+Main's clock was never further ahead. A node that starts without an epoch has
 a discovery window (`startup_hold + ANNOUNCE_INTERVAL_MS`, 10 s at defaults):
 it adopts a genesis proof at once, holds every other proof back and keeps only
 the highest-ranked one until the window ends. Clusters without such a Main run
