@@ -57,7 +57,9 @@ pub mod xss_js;
 #[cfg(test)]
 mod serde_json_0650_tests;
 
-use std::time::Instant;
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
@@ -68,7 +70,7 @@ use crate::checks::{Check, DirTraversalCheck, RceCheck, SqlInjectionCheck, XssCh
 
 pub use budget::{Budget, ContentInspectionState};
 pub use canary::{BreakerState, CircuitBreaker, canary_bucket, in_canary};
-pub use config::{Dialect, EnforcementMode, RuntimeContentSecurityConfig};
+pub use config::{Dialect, EnforcementMode, Lane2Clock, RuntimeContentSecurityConfig};
 pub use detectors::{
     AstSqlDetector, DeserStructuralDetector, LdapStructuralDetector, NoSqlStructuralDetector, RceAstDetector,
     RceStructuralDetector, RuleToggles, SemanticRuleInfo, SemanticRuleSource, SstiStructuralDetector,
@@ -106,6 +108,54 @@ pub enum ContentVerdict {
     Semantic(SemanticVerdict),
     /// No content-attack hit; fall through to the unchanged suffix pipeline.
     None,
+}
+
+/// Lane 2 deadline expiries since the process started (requests, not
+/// phases). Never reset; the throttled WARN prints it.
+static LANE2_DEADLINE_EXPIRIES: AtomicU64 = AtomicU64::new(0);
+
+/// Seconds since [`DEADLINE_WARN_EPOCH`] at the last deadline WARN, or
+/// `u64::MAX` before the first one.
+static LANE2_DEADLINE_LAST_WARN: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Monotonic anchor for the deadline WARN throttle.
+static DEADLINE_WARN_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+/// How often the deadline WARN may repeat, in seconds. Same cadence as the
+/// Lane 1 body-budget WARN.
+const DEADLINE_WARN_INTERVAL_SECS: u64 = 30;
+
+/// Say, at most once per [`DEADLINE_WARN_INTERVAL_SECS`], that the Lane 2
+/// deadline cut a request short (audit V1, CS-01).
+///
+/// The request itself is marked degraded, which `prxwaf_degraded_requests_total`
+/// and the persisted observation already count; this line is what names the
+/// deadline as the cause.
+fn warn_lane2_deadline(ctx: &RequestCtx, scope: InspectionScope, deadline: Duration) {
+    let total = LANE2_DEADLINE_EXPIRIES
+        .fetch_add(1, Ordering::Relaxed)
+        .saturating_add(1);
+    let now = DEADLINE_WARN_EPOCH.elapsed().as_secs();
+    let last = LANE2_DEADLINE_LAST_WARN.load(Ordering::Relaxed);
+    if last != u64::MAX && now.saturating_sub(last) < DEADLINE_WARN_INTERVAL_SECS {
+        return;
+    }
+    if LANE2_DEADLINE_LAST_WARN
+        .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    tracing::warn!(
+        expired_requests = total,
+        deadline_ms = deadline.as_millis(),
+        scope = scope.as_str(),
+        host = %ctx.host,
+        path = %ctx.path,
+        "Lane 2 deadline reached (content_security.budget.lane2_deadline_ms): the rest of this \
+         request's semantic inspection was skipped and the verdict is marked degraded. Lane 1 and \
+         OWASP CRS still decided the request."
+    );
 }
 
 /// Content-security subsystem — owns the Lane 1 detectors, the Lane 2 detector
@@ -454,21 +504,8 @@ impl ContentSecuritySubsystem {
         }
 
         let lane2_started = metrics::enabled().then(Instant::now);
-        state.begin_phase();
-        let views = semantic_preprocessor(scope, ctx, state);
-        let pctx = PreprocessCtx { scope, req: ctx };
-        let mut signals: Vec<DetectionSignal> = Vec::new();
-        for view in &views {
-            for detector in &self.detectors {
-                if let Some(finding) = detector.detect(view, &pctx, state) {
-                    // Pipeline-owned context (codex A-1): the detector returns a
-                    // context-free finding; provenance/field/scope/detector-id are
-                    // stamped here from the real view, so a detector cannot forge
-                    // the provenance that decides hard-veto eligibility.
-                    signals.push(view.to_signal(detector.id(), scope, finding));
-                }
-            }
-        }
+        state.begin_scope(scope);
+        let signals = self.run_lane2(ctx, scope, state);
 
         let verdict = score(&signals, &self.config.scoring, state.is_degraded());
         if let Some(started) = lane2_started {
@@ -479,6 +516,72 @@ impl ContentSecuritySubsystem {
             metrics::record_lane_duration(metrics::Lane::Lane2, started.elapsed());
         }
         ContentVerdict::Semantic(verdict)
+    }
+
+    /// Preprocess and run every Lane 2 detector over every view, inside the
+    /// request's Lane 2 deadline (audit V1, CS-01).
+    ///
+    /// The deadline is checked before the preprocessor and before every
+    /// detector, so between views and between detectors. Once it has passed
+    /// the remaining views and detectors are skipped: the signals already
+    /// produced stand (D1, exhaustion is never a retraction), the request is
+    /// marked degraded, and every later phase and body window of the request
+    /// skips Lane 2 from the start. Lane 1 has already run by the time this is
+    /// reached and CRS runs after it, so both still decide. The time spent
+    /// here is charged to the request whether or not the deadline passed.
+    fn run_lane2(
+        &self,
+        ctx: &RequestCtx,
+        scope: InspectionScope,
+        state: &mut ContentInspectionState,
+    ) -> Vec<DetectionSignal> {
+        let clock = &self.config.lane2_clock;
+        let started = clock.now();
+        let mut signals: Vec<DetectionSignal> = Vec::new();
+        if self.lane2_deadline_passed(ctx, scope, state, Duration::ZERO) {
+            return signals;
+        }
+        let views = semantic_preprocessor(scope, ctx, state);
+        let pctx = PreprocessCtx { scope, req: ctx };
+        'views: for view in &views {
+            for detector in &self.detectors {
+                let running = clock.now().saturating_duration_since(started);
+                if self.lane2_deadline_passed(ctx, scope, state, running) {
+                    break 'views;
+                }
+                if let Some(finding) = detector.detect(view, &pctx, state) {
+                    // Pipeline-owned context (codex A-1): the detector returns a
+                    // context-free finding; provenance/field/scope/detector-id are
+                    // stamped here from the real view, so a detector cannot forge
+                    // the provenance that decides hard-veto eligibility.
+                    signals.push(view.to_signal(detector.id(), scope, finding));
+                }
+            }
+        }
+        state.charge_lane2_time(clock.now().saturating_duration_since(started));
+        signals
+    }
+
+    /// Whether the request's Lane 2 deadline has passed, `running` being the
+    /// Lane 2 time of the current phase so far. The first time it is found
+    /// passed, the request is marked degraded and the expiry is logged.
+    fn lane2_deadline_passed(
+        &self,
+        ctx: &RequestCtx,
+        scope: InspectionScope,
+        state: &mut ContentInspectionState,
+        running: Duration,
+    ) -> bool {
+        if state.lane2_deadline_expired() {
+            return true;
+        }
+        if !state.lane2_deadline_reached(running) {
+            return false;
+        }
+        if state.expire_lane2_deadline() {
+            warn_lane2_deadline(ctx, scope, self.config.budget.lane2_deadline);
+        }
+        true
     }
 
     /// Whether the restart shadow latch has lifted at `now` (plan §13.3, codex
@@ -656,6 +759,15 @@ mod tests {
         }
     }
 
+    /// The subsystem on a clock that never moves, so the Lane 2 deadline can
+    /// never cut these tests short however slow the build or the machine is.
+    /// The deadline's own tests below drive a clock of their own.
+    fn frozen_subsystem(mut cfg: RuntimeContentSecurityConfig) -> ContentSecuritySubsystem {
+        let frozen = Instant::now();
+        cfg.lane2_clock = Lane2Clock::from_fn(move || frozen);
+        ContentSecuritySubsystem::with_config(cfg)
+    }
+
     fn ctx() -> RequestCtx {
         RequestCtx {
             req_id: "t".to_string(),
@@ -727,7 +839,7 @@ mod tests {
 
     /// The `rule_key`s the whole lane reports for one request, in one scope.
     fn fired_rule_keys(req: &RequestCtx, scope: InspectionScope) -> Vec<String> {
-        let sub = ContentSecuritySubsystem::with_config(nosql_only_cfg());
+        let sub = frozen_subsystem(nosql_only_cfg());
         let mut st = ContentInspectionState::default();
         match sub.evaluate_scoped(req, scope, &mut st) {
             ContentVerdict::Semantic(v) => v.signals.iter().map(|s| s.rule_key.to_string()).collect(),
@@ -808,7 +920,7 @@ mod tests {
         // The Main republishes on a timer, so re-anchoring here would keep a
         // worker permanently inside its warmup window — configured to enforce,
         // logging that it enforces, and never actually blocking.
-        let sub = ContentSecuritySubsystem::with_config(enabled_enforce_cfg());
+        let sub = frozen_subsystem(enabled_enforce_cfg());
         let next = sub.reconfigured(enabled_enforce_cfg());
         assert_eq!(
             next.created_at, sub.created_at,
@@ -816,7 +928,7 @@ mod tests {
         );
 
         // Concretely: a subsystem that was already warm stays warm across the swap.
-        let mut warmed = ContentSecuritySubsystem::with_config(enabled_enforce_cfg());
+        let mut warmed = frozen_subsystem(enabled_enforce_cfg());
         warmed.detectors.push(Box::new(MockSqliDetector { confidence: 100 }));
         let warm_instant = warmed.created_at + Duration::from_secs(301);
         assert!(warmed.enforcement_warmed_up(warm_instant));
@@ -832,7 +944,7 @@ mod tests {
         // Otherwise a config write is a way around the one control that stops a
         // misfiring detector: push any config, breaker back to Closed, blocking
         // resumes immediately.
-        let sub = ContentSecuritySubsystem::with_config(enabled_enforce_cfg());
+        let sub = frozen_subsystem(enabled_enforce_cfg());
         let now = Instant::now();
         let tripped = {
             // Drive it Open: every sample an anomaly, past min_samples.
@@ -867,7 +979,7 @@ mod tests {
         // Lane enabled + enforce, production StructuralSqlDetector registered, but
         // a benign body → no signal → Semantic with score 0 and recommendation
         // None. The detector never fires on clean traffic.
-        let sub = ContentSecuritySubsystem::with_config(enabled_enforce_cfg());
+        let sub = frozen_subsystem(enabled_enforce_cfg());
         let mut st = ContentInspectionState::default();
         match sub.evaluate_scoped(&ctx(), InspectionScope::Body, &mut st) {
             ContentVerdict::Semantic(v) => {
@@ -884,7 +996,7 @@ mod tests {
         // The block-capable NEXT-STAGE resolver (`resolve_enforced_action`, NOT
         // wired in P1b) would block in enforce, and host log_only_mode downgrades
         // it — proving the plumbing works while the P1b engine path stays inert.
-        let mut sub = ContentSecuritySubsystem::with_config(enabled_enforce_cfg());
+        let mut sub = frozen_subsystem(enabled_enforce_cfg());
         sub.detectors.push(Box::new(MockSqliDetector { confidence: 100 }));
         let mut st = ContentInspectionState::default();
         let rec = match sub.evaluate_scoped(&ctx(), InspectionScope::Body, &mut st) {
@@ -919,7 +1031,7 @@ mod tests {
         // NEXT-STAGE resolver holds a would-be Block to shadow Log until the health
         // warmup window elapses since subsystem start — a restart cannot resume
         // blocking immediately.
-        let mut sub = ContentSecuritySubsystem::with_config(enabled_enforce_cfg());
+        let mut sub = frozen_subsystem(enabled_enforce_cfg());
         sub.detectors.push(Box::new(MockSqliDetector { confidence: 100 }));
 
         // Inside the warmup window → shadow Log.
@@ -956,7 +1068,7 @@ mod tests {
     #[test]
     fn per_family_override_enforces_only_the_named_family() {
         // Global posture is log_only; only sql_injection is overridden to enforce.
-        let sub = ContentSecuritySubsystem::with_config(per_family_enforce_sqli_rt());
+        let sub = frozen_subsystem(per_family_enforce_sqli_rt());
         let warm = sub.created_at + Duration::from_secs(301);
         // The overridden family blocks (warmed, 100% canary, enforce_safe, non
         // host-log-only).
@@ -1000,7 +1112,7 @@ mod tests {
         // A2 at the resolver: enforce + warmed + 100% canary + host not log_only.
         // A blind-only Block (enforce_safe = false) is held to shadow Log; the same
         // context with non-synthetic corroboration (enforce_safe = true) blocks.
-        let sub = ContentSecuritySubsystem::with_config(enabled_enforce_cfg());
+        let sub = frozen_subsystem(enabled_enforce_cfg());
         let warm = sub.created_at + Duration::from_secs(301);
         assert_eq!(
             sub.resolve_enforced_action(SemanticAction::Block, None, false, "h", "k", false, warm),
@@ -1117,7 +1229,7 @@ mod tests {
             max_preprocess_output_bytes_total: 4,
             ..Budget::default()
         };
-        let mut sub = ContentSecuritySubsystem::with_config(cfg);
+        let mut sub = frozen_subsystem(cfg);
         sub.detectors.push(Box::new(MockSqliDetector { confidence: 100 }));
 
         let mut req = ctx();
@@ -1161,7 +1273,7 @@ mod tests {
             max_preprocess_output_bytes_total: 4,
             ..Budget::default()
         };
-        let sub = ContentSecuritySubsystem::with_config(cfg);
+        let sub = frozen_subsystem(cfg);
         let mut req = ctx();
         req.path = "/a".to_string();
         req.query = "greeting=hello_there_this_is_a_benign_long_value".to_string();
@@ -1187,7 +1299,7 @@ mod tests {
             ..enabled_enforce_source()
         };
         let rt = RuntimeContentSecurityConfig::compile(&cfg).expect("valid");
-        let mut sub = ContentSecuritySubsystem::with_config(rt);
+        let mut sub = frozen_subsystem(rt);
         sub.detectors.push(Box::new(MockSqliDetector { confidence: 100 }));
         assert_eq!(
             sub.resolve_action(SemanticAction::Block),
@@ -1217,7 +1329,7 @@ mod tests {
         // artefact of a sub-threshold score. Lane 1 would veto this raw payload
         // first inside `evaluate_scoped`, so we drive the Lane 2 detector →
         // scoring → shadow-resolve pipeline directly to isolate it.
-        let sub = ContentSecuritySubsystem::with_config(sqli_log_only_rt());
+        let sub = frozen_subsystem(sqli_log_only_rt());
         let det = StructuralSqlDetector::new();
         let req = ctx();
         let pctx = PreprocessCtx {
@@ -1287,7 +1399,7 @@ mod tests {
         // default log_only posture downgrades the effective action to Log. Lane 1
         // would veto this raw payload first, so we drive the Lane 2 pipeline
         // directly (as the SQLi shadow test does).
-        let sub = ContentSecuritySubsystem::with_config(single_family_log_only_rt("rce", "rce"));
+        let sub = frozen_subsystem(single_family_log_only_rt("rce", "rce"));
         let det = RceStructuralDetector::new();
         let req = ctx();
         let pctx = PreprocessCtx {
@@ -1325,7 +1437,7 @@ mod tests {
     fn real_traversal_detector_fires_but_shadow_never_blocks() {
         // The Traversal T1 detector fires on an overlong-encoded traversal (conf
         // 82 ≥ block threshold 80) → scorer recommends Block → shadow → Log.
-        let sub = ContentSecuritySubsystem::with_config(single_family_log_only_rt("traversal", "traversal"));
+        let sub = frozen_subsystem(single_family_log_only_rt("traversal", "traversal"));
         let det = TraversalStructuralDetector::new();
         let req = ctx();
         let pctx = PreprocessCtx {
@@ -1368,7 +1480,7 @@ mod tests {
         // production `AstSqlDetector` fires — driven through the REAL
         // `evaluate_scoped` (preprocess → extraction → detector → score). Shadow
         // keeps it advisory.
-        let sub = ContentSecuritySubsystem::with_config(single_family_log_only_rt("sql_injection", "ast"));
+        let sub = frozen_subsystem(single_family_log_only_rt("sql_injection", "ast"));
         // The body carries the LITERAL six-byte `'` sequences (JSON escape for
         // an apostrophe); only JSON parsing turns them into the `'` quotes that form
         // the tautology, so the whole-body view never sees a quote-breakout.
@@ -1427,7 +1539,7 @@ mod tests {
         // 1 clean (→ Semantic, not LegacyVeto) and (b) produce an RCE signal on a
         // BlindDecoded (shell-normalised) view — a default-on rule the OLD gate
         // dropped. Shadow resolves the Block recommendation to Log.
-        let sub = ContentSecuritySubsystem::with_config(single_family_log_only_rt("rce", "rce"));
+        let sub = frozen_subsystem(single_family_log_only_rt("rce", "rce"));
         let mut req = ctx();
         req.body_preview = Bytes::from_static(b"cmd=pyth''on3$IFS-c$IFSid");
         req.content_length = req.body_preview.len() as u64;
@@ -1470,7 +1582,7 @@ mod tests {
         // BlindDecoded view through the production pipeline, and shadow keeps it
         // advisory (Log).
         use base64::Engine as _;
-        let sub = ContentSecuritySubsystem::with_config(single_family_log_only_rt("traversal", "traversal"));
+        let sub = frozen_subsystem(single_family_log_only_rt("traversal", "traversal"));
         let payload = base64::engine::general_purpose::STANDARD.encode("../../../etc/passwd");
         let mut req = ctx();
         req.body_preview = Bytes::from(format!("file={payload}"));
@@ -1515,7 +1627,7 @@ mod tests {
         // invisible: the gate only recognised a further encoded *dot* as a valid
         // continuation, never the fully double-encoded separator itself.
         use base64::Engine as _;
-        let sub = ContentSecuritySubsystem::with_config(single_family_log_only_rt("traversal", "traversal"));
+        let sub = frozen_subsystem(single_family_log_only_rt("traversal", "traversal"));
         let payload = base64::engine::general_purpose::STANDARD.encode("%252e%252e%252fetc%252fpasswd");
         let mut req = ctx();
         req.body_preview = Bytes::from(format!("file={payload}"));
@@ -1584,7 +1696,7 @@ mod tests {
         // Lane 2 detector → scoring → shadow-resolve pipeline directly. With ast
         // weight 0.5, a single detector reaches only Log; the point here is that the
         // AST detector genuinely fires and shadow never blocks.
-        let sub = ContentSecuritySubsystem::with_config(sqli_two_detector_log_only_rt());
+        let sub = frozen_subsystem(sqli_two_detector_log_only_rt());
         let det = AstSqlDetector::new();
         let req = ctx();
         let pctx = PreprocessCtx {
@@ -1624,7 +1736,7 @@ mod tests {
         // BOTH detectors is what crosses the Block bar (neither alone can — 0.5·85 =
         // 42.5 is only Log) — yet shadow still downgrades the effective action to
         // Log. The primary is the deterministic within-group winner (struct_rule).
-        let sub = ContentSecuritySubsystem::with_config(sqli_two_detector_log_only_rt());
+        let sub = frozen_subsystem(sqli_two_detector_log_only_rt());
         let req = ctx();
         let pctx = PreprocessCtx {
             scope: InspectionScope::Body,
@@ -1688,7 +1800,7 @@ mod tests {
         // encoding-bypass → decode-chain → AST path, and that a BlindDecoded AST
         // signal is (correctly) never hard-veto-capable.
         use base64::Engine as _;
-        let sub = ContentSecuritySubsystem::with_config(sqli_two_detector_log_only_rt());
+        let sub = frozen_subsystem(sqli_two_detector_log_only_rt());
         let payload = base64::engine::general_purpose::STANDARD.encode("1 union select null,null,null from users");
         let mut req = ctx();
         req.body_preview = Bytes::from(format!("q={payload}"));
@@ -1726,7 +1838,7 @@ mod tests {
         // log_only posture downgrades the effective action to Log. Lane 1 would veto
         // this raw payload first, so we drive the Lane 2 pipeline directly (as the
         // sibling SQLi/RCE/Traversal shadow tests do).
-        let sub = ContentSecuritySubsystem::with_config(single_family_log_only_rt("xss", "xss_dom"));
+        let sub = frozen_subsystem(single_family_log_only_rt("xss", "xss_dom"));
         let det = XssDomDetector::new();
         let req = ctx();
         let pctx = PreprocessCtx {
@@ -1766,7 +1878,7 @@ mod tests {
         // encoding-bypass → decode-chain → DOM path, and that a BlindDecoded XSS
         // signal is (correctly) never hard-veto-capable.
         use base64::Engine as _;
-        let sub = ContentSecuritySubsystem::with_config(single_family_log_only_rt("xss", "xss_dom"));
+        let sub = frozen_subsystem(single_family_log_only_rt("xss", "xss_dom"));
         // Payload chosen so its STANDARD base64 has no `+` (which URL-decode would
         // turn into a space and corrupt the token before the blind decoder sees it).
         let payload = base64::engine::general_purpose::STANDARD.encode("<svg onload=alert(11)>");
@@ -1808,7 +1920,7 @@ mod tests {
         // the document reparse, through the real `evaluate_scoped` pipeline. Shadow
         // keeps it advisory.
         use base64::Engine as _;
-        let sub = ContentSecuritySubsystem::with_config(single_family_log_only_rt("xss", "xss_dom"));
+        let sub = frozen_subsystem(single_family_log_only_rt("xss", "xss_dom"));
         // STANDARD base64 of `<body onload=alert(11)>` has no `+`/`/` (a `+` would
         // URL-decode to a space and corrupt the token before the blind decoder).
         let payload = base64::engine::general_purpose::STANDARD.encode("<body onload=alert(11)>");
@@ -1876,7 +1988,7 @@ mod tests {
         // "this is JS"). Their 0.5/0.5 sum reaches the Block threshold, yet shadow
         // (log_only) downgrades the effective action to Log.
         use base64::Engine as _;
-        let sub = ContentSecuritySubsystem::with_config(xss_corroboration_rt());
+        let sub = frozen_subsystem(xss_corroboration_rt());
         // STANDARD base64 of `<svg onload=eval(document.cookie)>` has no `+`/`/` (a `+`
         // would url-decode to a space and corrupt the token before the blind decoder).
         let payload = base64::engine::general_purpose::STANDARD.encode("<svg onload=eval(document.cookie)>");
@@ -1924,7 +2036,7 @@ mod tests {
         // (structure) fires. Its lone 0.5 × 88 = 44 stays at Log, never Block —
         // corroboration is reserved for genuinely attack-specific JS.
         use base64::Engine as _;
-        let sub = ContentSecuritySubsystem::with_config(xss_corroboration_rt());
+        let sub = frozen_subsystem(xss_corroboration_rt());
         let payload = base64::engine::general_purpose::STANDARD.encode("<svg onload=setTimeout(f,9)>");
         let mut req = ctx();
         req.body_preview = Bytes::from(format!("q={payload}"));
@@ -1969,7 +2081,7 @@ mod tests {
         // enabled=true but enforcement_mode=off → the lane does NO work: no
         // preprocessing, no detection, no verdict. `evaluate_scoped` returns None
         // exactly like a disabled lane, so nothing is ever logged or persisted.
-        let mut sub = ContentSecuritySubsystem::with_config(enabled_rt_with_mode("off"));
+        let mut sub = frozen_subsystem(enabled_rt_with_mode("off"));
         sub.detectors.push(Box::new(MockSqliDetector { confidence: 100 }));
         let mut st = ContentInspectionState::default();
         let v = sub.evaluate_scoped(&ctx(), InspectionScope::Body, &mut st);
@@ -1985,7 +2097,7 @@ mod tests {
         // signals). The difference between them is only in `resolve_action`, and
         // in P1b even enforce is shadow at the engine dispatch (never blocks).
         for mode in ["log_only", "enforce"] {
-            let mut sub = ContentSecuritySubsystem::with_config(enabled_rt_with_mode(mode));
+            let mut sub = frozen_subsystem(enabled_rt_with_mode(mode));
             sub.detectors.push(Box::new(MockSqliDetector { confidence: 100 }));
             let mut st = ContentInspectionState::default();
             match sub.evaluate_scoped(&ctx(), InspectionScope::Body, &mut st) {
@@ -2007,7 +2119,7 @@ mod tests {
         // codex A-2: the P1b engine-facing resolver's EFFECTIVE action per mode.
         // off → None, log_only → Log, enforce → Log (enforce is EXACTLY log_only
         // in P1b — never Block). A `None` recommendation always stays `None`.
-        let off = ContentSecuritySubsystem::with_config(enabled_rt_with_mode("off"));
+        let off = frozen_subsystem(enabled_rt_with_mode("off"));
         assert_eq!(
             off.resolve_action(SemanticAction::Block),
             SemanticAction::None,
@@ -2015,7 +2127,7 @@ mod tests {
         );
         assert_eq!(off.resolve_action(SemanticAction::None), SemanticAction::None);
 
-        let log_only = ContentSecuritySubsystem::with_config(enabled_rt_with_mode("log_only"));
+        let log_only = frozen_subsystem(enabled_rt_with_mode("log_only"));
         assert_eq!(
             log_only.resolve_action(SemanticAction::Block),
             SemanticAction::Log,
@@ -2027,7 +2139,7 @@ mod tests {
             "log_only: a None recommendation stays None"
         );
 
-        let enforce = ContentSecuritySubsystem::with_config(enabled_rt_with_mode("enforce"));
+        let enforce = frozen_subsystem(enabled_rt_with_mode("enforce"));
         assert_eq!(
             enforce.resolve_action(SemanticAction::Block),
             SemanticAction::Log,
@@ -2086,7 +2198,7 @@ mod tests {
         };
 
         // `max_body_bytes = 0`: no budget. Both payloads are vetoed by Lane 1.
-        let unbudgeted = ContentSecuritySubsystem::with_config(RuntimeContentSecurityConfig {
+        let unbudgeted = frozen_subsystem(RuntimeContentSecurityConfig {
             lane1_body_budget: crate::checks::Lane1BodyBudget::UNLIMITED,
             ..RuntimeContentSecurityConfig::default()
         });
@@ -2135,7 +2247,7 @@ mod tests {
         // and under the old contract degradation reset `request_score` to 0,
         // `recommendation` to None and `primary_result` to None, silencing a payload
         // the pipeline had ALREADY fully inspected. The verdict must now survive.
-        let sub = ContentSecuritySubsystem::with_config(wide_body_sqli_rt());
+        let sub = frozen_subsystem(wide_body_sqli_rt());
         // JSON-unicode-escaped tautology: the raw body carries only the literal
         // `'` text so Lane 1 stays clean and Lane 2 gets to run; extraction
         // unescapes the leaf to `1' OR '1'='1` (same fixture as the Lane B test).
@@ -2191,7 +2303,7 @@ mod tests {
         // Negative control for the test above: the SAME padding shape with NO
         // payload must degrade and score nothing. Keeping the score on a degraded
         // request adds no false positives — only real detector hits are scored.
-        let sub = ContentSecuritySubsystem::with_config(wide_body_sqli_rt());
+        let sub = frozen_subsystem(wide_body_sqli_rt());
         let body = wide_json_body(80, "an ordinary product description");
         let mut req = ctx();
         req.headers
@@ -2263,7 +2375,7 @@ mod tests {
         // reported request scores; `late_query_traversal_payload_scores_through_lower_trunc`
         // and `late_cookie_traversal_payload_scores_through_lower_trunc` below are the
         // fix-dependent ones.
-        let sub = ContentSecuritySubsystem::with_config(single_family_log_only_rt("xss", "xss_dom"));
+        let sub = frozen_subsystem(single_family_log_only_rt("xss", "xss_dom"));
         let mut req = ctx();
         req.query = padded_query("<script>alert(1)</script>");
         let verdict = score_header_scope(&sub, &req);
@@ -2288,7 +2400,7 @@ mod tests {
         // truncated surface itself), so this fixture is silent without the D2 fix:
         // `TraversalStructuralDetector` matches `view.lower_trunc`, which used to
         // stop at byte 64.
-        let sub = ContentSecuritySubsystem::with_config(single_family_log_only_rt("traversal", "traversal"));
+        let sub = frozen_subsystem(single_family_log_only_rt("traversal", "traversal"));
         let mut req = ctx();
         req.query = format!("id=1&user=admin&note={}&file=../../../../etc/passwd", "a".repeat(60));
         let verdict = score_header_scope(&sub, &req);
@@ -2313,7 +2425,7 @@ mod tests {
         // without the space — a whitespace-free cookie is one token, so a session id
         // alone (64+ bytes) used to bury everything after it. The payload here is
         // space-free end to end, so no URL-decode round can re-tokenise it either.
-        let sub = ContentSecuritySubsystem::with_config(single_family_log_only_rt("traversal", "traversal"));
+        let sub = frozen_subsystem(single_family_log_only_rt("traversal", "traversal"));
         let mut req = ctx();
         req.headers.insert(
             "cookie".to_string(),
@@ -2345,7 +2457,7 @@ mod tests {
             ("traversal", "traversal"),
             ("rce", "rce"),
         ] {
-            let sub = ContentSecuritySubsystem::with_config(single_family_log_only_rt(family, detector));
+            let sub = frozen_subsystem(single_family_log_only_rt(family, detector));
             let mut req = ctx();
             req.path = format!("/catalog/{}/details", "category-segment/".repeat(8));
             req.query = benign_query.clone();
@@ -2409,7 +2521,7 @@ mod tests {
     /// clean", when the body was never looked at by Lane 1 at all.
     #[test]
     fn an_over_budget_body_degrades_the_verdict() {
-        let sub = ContentSecuritySubsystem::with_config(lane1_budget_isolated_rt(TEST_LANE1_BUDGET));
+        let sub = frozen_subsystem(lane1_budget_isolated_rt(TEST_LANE1_BUDGET));
         let mut st = ContentInspectionState::default();
         match sub.evaluate_scoped(&over_budget_ctx(), InspectionScope::Body, &mut st) {
             ContentVerdict::Semantic(v) => {
@@ -2426,7 +2538,7 @@ mod tests {
     /// And at the shipped size, with the shipped budgets, end to end.
     #[test]
     fn the_shipped_default_degrades_an_over_sized_body() {
-        let sub = ContentSecuritySubsystem::with_config(enabled_enforce_cfg());
+        let sub = frozen_subsystem(enabled_enforce_cfg());
         assert_eq!(
             sub.config().lane1_body_budget,
             crate::checks::Lane1BodyBudget::DEFAULT,
@@ -2459,7 +2571,7 @@ mod tests {
     /// admits.
     #[test]
     fn an_in_budget_body_does_not_degrade_the_verdict() {
-        let sub = ContentSecuritySubsystem::with_config(lane1_budget_isolated_rt(TEST_LANE1_BUDGET));
+        let sub = frozen_subsystem(lane1_budget_isolated_rt(TEST_LANE1_BUDGET));
         let mut st = ContentInspectionState::default();
         match sub.evaluate_scoped(&ctx(), InspectionScope::Body, &mut st) {
             ContentVerdict::Semantic(v) => assert!(!v.degraded),
@@ -2473,7 +2585,7 @@ mod tests {
     fn an_unlimited_budget_never_degrades() {
         let rt = lane1_budget_isolated_rt(0);
         assert!(rt.lane1_body_budget.is_unlimited());
-        let sub = ContentSecuritySubsystem::with_config(rt);
+        let sub = frozen_subsystem(rt);
         let mut st = ContentInspectionState::default();
         match sub.evaluate_scoped(&over_budget_ctx(), InspectionScope::Body, &mut st) {
             ContentVerdict::Semantic(v) => assert!(!v.degraded, "unlimited inspects everything"),
@@ -2486,7 +2598,7 @@ mod tests {
     /// devalues the flag on the requests where it matters.
     #[test]
     fn a_host_with_lane1_off_is_not_degraded_by_the_budget() {
-        let sub = ContentSecuritySubsystem::with_config(lane1_budget_isolated_rt(TEST_LANE1_BUDGET));
+        let sub = frozen_subsystem(lane1_budget_isolated_rt(TEST_LANE1_BUDGET));
         let mut req = over_budget_ctx();
         let mut host = HostConfig::default();
         host.defense_config.sqli = false;
@@ -2522,5 +2634,264 @@ mod tests {
             attacks,
             ..ContentSecurityConfig::default()
         }
+    }
+
+    // ── Lane 2 deadline (audit V1, CS-01) ───────────────────────────────────
+
+    /// A clock the test moves by hand: `now()` reads a fixed base plus an
+    /// offset that only [`SlowDetector`] advances, so no deadline test depends
+    /// on how fast the machine is.
+    #[derive(Clone)]
+    struct FakeTime {
+        base: Instant,
+        offset_us: Arc<AtomicU64>,
+    }
+
+    impl FakeTime {
+        fn new() -> Self {
+            Self {
+                base: Instant::now(),
+                offset_us: Arc::new(AtomicU64::new(0)),
+            }
+        }
+
+        fn clock(&self) -> Lane2Clock {
+            let time = self.clone();
+            Lane2Clock::from_fn(move || time.base + Duration::from_micros(time.offset_us.load(Ordering::SeqCst)))
+        }
+
+        fn advance(&self, by: Duration) {
+            let us = u64::try_from(by.as_micros()).expect("test durations fit");
+            self.offset_us.fetch_add(us, Ordering::SeqCst);
+        }
+    }
+
+    /// A synthetic slow detector: each call moves the fake clock by `cost`, as
+    /// a detector that takes that long would.
+    struct SlowDetector {
+        time: FakeTime,
+        cost: Duration,
+        calls: Arc<AtomicU64>,
+    }
+
+    impl SemanticDetector for SlowDetector {
+        fn id(&self) -> DetectorId {
+            DetectorId::StructRule
+        }
+
+        fn detect(
+            &self,
+            _view: &View<'_>,
+            _ctx: &PreprocessCtx<'_>,
+            _state: &mut ContentInspectionState,
+        ) -> Option<DetectionFinding> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.time.advance(self.cost);
+            None
+        }
+    }
+
+    /// Counts its calls and fires the mock `SQLi` signal on every view.
+    struct ProbeDetector {
+        calls: Arc<AtomicU64>,
+    }
+
+    impl SemanticDetector for ProbeDetector {
+        fn id(&self) -> DetectorId {
+            DetectorId::StructRule
+        }
+
+        fn detect(
+            &self,
+            view: &View<'_>,
+            ctx: &PreprocessCtx<'_>,
+            state: &mut ContentInspectionState,
+        ) -> Option<DetectionFinding> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            MockSqliDetector { confidence: 100 }.detect(view, ctx, state)
+        }
+    }
+
+    /// Calls of the detectors registered before, as, and after the slow one.
+    struct DeadlineCalls {
+        before: Arc<AtomicU64>,
+        slow: Arc<AtomicU64>,
+        after: [Arc<AtomicU64>; 2],
+    }
+
+    impl DeadlineCalls {
+        fn get(&self) -> (u64, u64, u64, u64) {
+            (
+                self.before.load(Ordering::SeqCst),
+                self.slow.load(Ordering::SeqCst),
+                self.after[0].load(Ordering::SeqCst),
+                self.after[1].load(Ordering::SeqCst),
+            )
+        }
+    }
+
+    /// The subsystem in `mode` on the fake clock, with the shipped 5 ms
+    /// deadline and only four detectors: a probe, the slow detector, and two
+    /// probes after it.
+    fn deadline_subsystem(time: &FakeTime, cost: Duration, mode: &str) -> (ContentSecuritySubsystem, DeadlineCalls) {
+        let mut src = enabled_enforce_source();
+        src.enforcement_mode = mode.to_string();
+        let mut cfg = RuntimeContentSecurityConfig::compile(&src).expect("valid");
+        assert_eq!(
+            cfg.budget.lane2_deadline,
+            Duration::from_millis(5),
+            "the shipped deadline"
+        );
+        cfg.lane2_clock = time.clock();
+        let mut sub = ContentSecuritySubsystem::with_config(cfg);
+        let calls = DeadlineCalls {
+            before: Arc::new(AtomicU64::new(0)),
+            slow: Arc::new(AtomicU64::new(0)),
+            after: [Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0))],
+        };
+        sub.detectors = vec![
+            Box::new(ProbeDetector {
+                calls: Arc::clone(&calls.before),
+            }),
+            Box::new(SlowDetector {
+                time: time.clone(),
+                cost,
+                calls: Arc::clone(&calls.slow),
+            }),
+            Box::new(ProbeDetector {
+                calls: Arc::clone(&calls.after[0]),
+            }),
+            Box::new(ProbeDetector {
+                calls: Arc::clone(&calls.after[1]),
+            }),
+        ];
+        (sub, calls)
+    }
+
+    /// A header-scope request with exactly one Lane 2 view (the path `/`).
+    fn one_view_header_ctx() -> RequestCtx {
+        let req = RequestCtx {
+            method: "GET".to_string(),
+            body_preview: Bytes::new(),
+            content_length: 0,
+            ..ctx()
+        };
+        let mut st = ContentInspectionState::default();
+        st.begin_scope(InspectionScope::Header);
+        assert_eq!(
+            semantic_preprocessor(InspectionScope::Header, &req, &mut st).len(),
+            1,
+            "precondition: one view"
+        );
+        req
+    }
+
+    fn semantic(v: ContentVerdict) -> SemanticVerdict {
+        match v {
+            ContentVerdict::Semantic(v) => v,
+            other => panic!("expected a Lane 2 verdict, got {other:?}"),
+        }
+    }
+
+    /// A detector that runs past the deadline stops the lane at the next
+    /// check: the detectors after it never run, on this view or any other, the
+    /// signal already produced stands, and the request is degraded. In both
+    /// `log_only` and `enforce`.
+    #[test]
+    fn a_slow_detector_trips_the_deadline_and_the_rest_do_not_run() {
+        for mode in ["log_only", "enforce"] {
+            let time = FakeTime::new();
+            let (sub, calls) = deadline_subsystem(&time, Duration::from_millis(10), mode);
+            let req = ctx();
+            let mut st = sub_state(&sub);
+            let v = semantic(sub.evaluate_scoped(&req, InspectionScope::Body, &mut st));
+            assert_eq!(
+                calls.get(),
+                (1, 1, 0, 0),
+                "{mode}: only the detectors before the deadline ran, on the first view only"
+            );
+            assert!(st.lane2_deadline_expired(), "{mode}");
+            assert!(v.degraded, "{mode}: the skipped work is a degraded verdict");
+            assert_eq!(v.signals.len(), 1, "{mode}: the signal produced before it stands");
+
+            // Every later phase or body window of the request skips the lane.
+            let v = semantic(sub.evaluate_scoped(&req, InspectionScope::Body, &mut st));
+            assert_eq!(calls.get(), (1, 1, 0, 0), "{mode}: a later window runs nothing");
+            assert!(v.degraded && v.signals.is_empty(), "{mode}");
+        }
+    }
+
+    /// Control: the same detectors under the deadline all run on every view.
+    #[test]
+    fn a_detector_within_the_deadline_lets_every_detector_run() {
+        let time = FakeTime::new();
+        let (sub, calls) = deadline_subsystem(&time, Duration::from_micros(100), "log_only");
+        let req = ctx();
+        let mut st = sub_state(&sub);
+        let v = semantic(sub.evaluate_scoped(&req, InspectionScope::Body, &mut st));
+        let (before, slow, after_a, after_b) = calls.get();
+        assert!(before >= 1, "at least one view");
+        assert_eq!((slow, after_a, after_b), (before, before, before));
+        assert!(!st.lane2_deadline_expired());
+        assert!(!v.degraded);
+    }
+
+    /// The deadline is per request: the time one phase spends counts against
+    /// the next, and the next phase stops when the sum passes it.
+    #[test]
+    fn the_deadline_is_summed_over_the_phases_of_a_request() {
+        let time = FakeTime::new();
+        let (sub, calls) = deadline_subsystem(&time, Duration::from_millis(3), "log_only");
+        let req = one_view_header_ctx();
+        let mut st = sub_state(&sub);
+        let _ = sub.evaluate_scoped(&req, InspectionScope::Header, &mut st);
+        assert_eq!(calls.get(), (1, 1, 1, 1), "3 ms of 5: the first phase runs in full");
+        assert!(!st.lane2_deadline_expired());
+        let v = semantic(sub.evaluate_scoped(&req, InspectionScope::Header, &mut st));
+        assert_eq!(
+            calls.get(),
+            (2, 2, 1, 1),
+            "6 ms of 5: the second phase stops after the slow one"
+        );
+        assert!(st.lane2_deadline_expired() && v.degraded);
+    }
+
+    /// Lane 1 runs before Lane 2 and is never skipped by the deadline: a
+    /// request whose Lane 2 deadline has already passed is still vetoed.
+    #[test]
+    fn lane1_still_decides_after_the_deadline() {
+        for mode in ["log_only", "enforce"] {
+            let time = FakeTime::new();
+            let (sub, calls) = deadline_subsystem(&time, Duration::from_millis(10), mode);
+            let mut st = sub_state(&sub);
+            let _ = sub.evaluate_scoped(&ctx(), InspectionScope::Body, &mut st);
+            assert!(st.lane2_deadline_expired(), "{mode}");
+            let attack = RequestCtx {
+                query: "id=1' UNION SELECT password FROM users--".to_string(),
+                ..ctx()
+            };
+            assert!(
+                matches!(
+                    sub.evaluate_scoped(&attack, InspectionScope::Header, &mut st),
+                    ContentVerdict::LegacyVeto { .. }
+                ),
+                "{mode}: Lane 1 still vetoes"
+            );
+            assert_eq!(calls.get(), (1, 1, 0, 0), "{mode}: and Lane 2 still does not run");
+        }
+    }
+
+    /// The production clock is the system clock, and a config compiled from a
+    /// file always gets it.
+    #[test]
+    fn compiled_configs_use_the_system_clock() {
+        let cfg = RuntimeContentSecurityConfig::compile(&enabled_enforce_source()).expect("valid");
+        assert_eq!(format!("{:?}", cfg.lane2_clock), "Lane2Clock(system)");
+        let before = Instant::now();
+        assert!(cfg.lane2_clock.now() >= before);
+    }
+
+    fn sub_state(sub: &ContentSecuritySubsystem) -> ContentInspectionState {
+        ContentInspectionState::new(sub.config().budget)
     }
 }

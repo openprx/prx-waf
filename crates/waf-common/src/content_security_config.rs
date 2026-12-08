@@ -195,6 +195,35 @@ pub struct SemanticBudgetConfig {
     /// Bounded recursive-decode rounds for the Lane 2 preprocessor. Default 3,
     /// tighter than the legacy `MAX_DECODE_PASSES = 5` (plan §7.1).
     pub max_decode_rounds: u8,
+    /// Per-field input cap for the **header** scope (path, query, cookie and
+    /// the curated request headers), in bytes. Default 8 KiB, the per-line
+    /// limit common origins enforce (nginx `large_client_header_buffers`,
+    /// Apache `LimitRequestFieldSize`). The header scope uses the smaller of
+    /// this and [`Self::max_field_input_bytes`]; a field over it is refused
+    /// exactly like one over `max_field_input_bytes` (counted, request
+    /// degraded) and still reaches Lane 1 and CRS. Audit V1, CS-01: seven
+    /// 16 KiB header fields are the cheapest way to buy Lane 2 work.
+    pub max_header_field_input_bytes: usize,
+    /// How many of the request's [`Self::max_ast_attempts_per_request`] the
+    /// header phase may use. Default 3, so the header fields can never spend
+    /// the attempts the body needs. The smaller of the two applies.
+    pub max_header_ast_attempts: u32,
+    /// How many of the request's
+    /// [`Self::max_html_parse_attempts_per_request`] the header phase may
+    /// use. Default 3; the smaller of the two applies.
+    pub max_header_html_parse_attempts: u32,
+    /// Lane 2 time budget per request, in milliseconds. Default 5.
+    ///
+    /// Summed over the request's header phase and every body window, and
+    /// measured only while Lane 2 runs, so a slow client never spends it. The
+    /// subsystem checks it between views and between detectors; once it has
+    /// passed, the rest of the request's Lane 2 work is skipped and the
+    /// request is marked degraded. Lane 1 and OWASP CRS run regardless and
+    /// still decide, in `log_only` and in `enforce` mode. A detector already
+    /// running is not interrupted, so one view can overrun it by at most one
+    /// detector's bounded work. Audit V1, CS-01: without it one request held
+    /// a proxy worker thread for 220 ms.
+    pub lane2_deadline_ms: u64,
 }
 
 impl Default for SemanticBudgetConfig {
@@ -210,6 +239,10 @@ impl Default for SemanticBudgetConfig {
             max_preprocess_output_bytes_total: 512 * 1024,
             max_field_input_bytes: 16 * 1024,
             max_decode_rounds: 3,
+            max_header_field_input_bytes: 8 * 1024,
+            max_header_ast_attempts: 3,
+            max_header_html_parse_attempts: 3,
+            lane2_deadline_ms: 5,
         }
     }
 }
@@ -396,7 +429,7 @@ impl ContentSecurityConfig {
 
 impl SemanticBudgetConfig {
     fn validate(&self) -> Result<(), String> {
-        let checks: [(&str, u64); 10] = [
+        let checks: [(&str, u64); 14] = [
             ("max_fields_per_phase", u64::from(self.max_fields_per_phase)),
             ("max_views_per_field", u64::from(self.max_views_per_field)),
             (
@@ -419,6 +452,13 @@ impl SemanticBudgetConfig {
             ),
             ("max_field_input_bytes", self.max_field_input_bytes as u64),
             ("max_decode_rounds", u64::from(self.max_decode_rounds)),
+            ("max_header_field_input_bytes", self.max_header_field_input_bytes as u64),
+            ("max_header_ast_attempts", u64::from(self.max_header_ast_attempts)),
+            (
+                "max_header_html_parse_attempts",
+                u64::from(self.max_header_html_parse_attempts),
+            ),
+            ("lane2_deadline_ms", self.lane2_deadline_ms),
         ];
         for (field, value) in checks {
             if value == 0 {
@@ -795,6 +835,69 @@ mod tests {
             bad.validate(),
             Err("content_security.uninspectable_body must be one of block/allow, got 'log'".to_string())
         );
+    }
+
+    /// Audit V1, CS-01: the Lane 2 deadline and the header-scope caps ship
+    /// with their defaults when a config file never names them, and a zero
+    /// is refused like every other budget key.
+    #[test]
+    fn lane2_deadline_and_header_caps_default_and_validate() {
+        let absent: ContentSecurityConfig = toml::from_str("enabled = true").expect("parses");
+        assert_eq!(absent.budget.lane2_deadline_ms, 5);
+        assert_eq!(absent.budget.max_header_field_input_bytes, 8 * 1024);
+        assert_eq!(absent.budget.max_header_ast_attempts, 3);
+        assert_eq!(absent.budget.max_header_html_parse_attempts, 3);
+        assert!(absent.validate().is_ok());
+
+        let set: ContentSecurityConfig = toml::from_str(
+            "[budget]\nlane2_deadline_ms = 20\nmax_header_field_input_bytes = 4096\n\
+             max_header_ast_attempts = 1\nmax_header_html_parse_attempts = 2\n",
+        )
+        .expect("parses");
+        assert_eq!(set.budget.lane2_deadline_ms, 20);
+        assert_eq!(set.budget.max_header_field_input_bytes, 4096);
+        assert_eq!(set.budget.max_header_ast_attempts, 1);
+        assert_eq!(set.budget.max_header_html_parse_attempts, 2);
+
+        for (key, zeroed) in [
+            (
+                "lane2_deadline_ms",
+                SemanticBudgetConfig {
+                    lane2_deadline_ms: 0,
+                    ..SemanticBudgetConfig::default()
+                },
+            ),
+            (
+                "max_header_field_input_bytes",
+                SemanticBudgetConfig {
+                    max_header_field_input_bytes: 0,
+                    ..SemanticBudgetConfig::default()
+                },
+            ),
+            (
+                "max_header_ast_attempts",
+                SemanticBudgetConfig {
+                    max_header_ast_attempts: 0,
+                    ..SemanticBudgetConfig::default()
+                },
+            ),
+            (
+                "max_header_html_parse_attempts",
+                SemanticBudgetConfig {
+                    max_header_html_parse_attempts: 0,
+                    ..SemanticBudgetConfig::default()
+                },
+            ),
+        ] {
+            let cfg = ContentSecurityConfig {
+                budget: zeroed,
+                ..ContentSecurityConfig::default()
+            };
+            assert_eq!(
+                cfg.validate(),
+                Err(format!("content_security.budget.{key} must be > 0"))
+            );
+        }
     }
 
     #[test]

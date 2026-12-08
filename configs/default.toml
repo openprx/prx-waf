@@ -976,6 +976,19 @@ max_tokens_per_view = 512
 max_preprocess_output_bytes_total = 524288
 max_field_input_bytes = 16384         # per-field input cap, checked before any decode/alloc
 max_decode_rounds = 3
+# Header scope (path, query, cookie, the curated headers): lower caps, so the
+# header fields cannot buy the request's whole Lane 2 budget. A header field over
+# 8 KiB (the per-line limit nginx and Apache enforce) is refused by Lane 2,
+# counted and marked degraded; Lane 1 and CRS still read it.
+max_header_field_input_bytes = 8192
+max_header_ast_attempts = 3           # of max_ast_attempts_per_request
+max_header_html_parse_attempts = 3    # of max_html_parse_attempts_per_request
+# Lane 2 time per request, summed over the header phase and every body window
+# and measured only while Lane 2 runs. Checked between views and detectors; when
+# it passes, the rest of the request's Lane 2 work is skipped and the request is
+# marked degraded, while Lane 1 and CRS still decide (log_only and enforce). See
+# docs/dos-budget.md §2.1. Raising it is the runtime rollback.
+lane2_deadline_ms = 5
 
 # ── Lane 1 body budget — ON BY DEFAULT at 64 KiB, and here is what it costs ───
 # The only work budget that applies to Lane 1: the four frozen legacy regex

@@ -7,6 +7,9 @@
 //! engine's `DetectorId`.
 
 use std::collections::HashMap;
+use std::fmt;
+use std::sync::Arc;
+use std::time::Instant;
 
 use waf_common::content_security_config::ContentSecurityConfig;
 
@@ -71,6 +74,50 @@ pub enum Dialect {
     Generic,
 }
 
+/// The monotonic clock the Lane 2 deadline reads (audit V1, CS-01).
+///
+/// Production reads [`Instant::now`]. A test injects its own, so a deadline
+/// test trips on a clock it advances itself and never depends on how fast the
+/// machine running it is.
+#[derive(Clone)]
+pub struct Lane2Clock(Option<Arc<dyn Fn() -> Instant + Send + Sync>>);
+
+impl Lane2Clock {
+    /// The system's monotonic clock.
+    #[must_use]
+    pub const fn system() -> Self {
+        Self(None)
+    }
+
+    /// A clock that reads `now` instead of the system clock.
+    #[must_use]
+    pub fn from_fn(now: impl Fn() -> Instant + Send + Sync + 'static) -> Self {
+        Self(Some(Arc::new(now)))
+    }
+
+    /// The current instant on this clock.
+    #[must_use]
+    pub fn now(&self) -> Instant {
+        self.0.as_ref().map_or_else(Instant::now, |now| now())
+    }
+}
+
+impl Default for Lane2Clock {
+    fn default() -> Self {
+        Self::system()
+    }
+}
+
+impl fmt::Debug for Lane2Clock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "Lane2Clock(injected)"
+        } else {
+            "Lane2Clock(system)"
+        })
+    }
+}
+
 /// Compiled, immutable Lane 2 configuration held by the subsystem.
 #[derive(Debug, Clone)]
 pub struct RuntimeContentSecurityConfig {
@@ -105,6 +152,10 @@ pub struct RuntimeContentSecurityConfig {
     /// `enabled`; it lives here because this is the config that already
     /// reaches the engine and travels with the cluster's Lane 2 sync.
     pub uninspectable_body: UninspectableBodyPolicy,
+    /// The clock the Lane 2 deadline (`budget.lane2_deadline`) is measured
+    /// on. Always the system clock when compiled from a config file; tests
+    /// replace it.
+    pub lane2_clock: Lane2Clock,
 }
 
 impl Default for RuntimeContentSecurityConfig {
@@ -127,6 +178,7 @@ impl Default for RuntimeContentSecurityConfig {
             scoring: RuntimeScoringConfig::default(),
             rule_toggles: RuleToggles::default(),
             uninspectable_body: UninspectableBodyPolicy::Block,
+            lane2_clock: Lane2Clock::system(),
         }
     }
 }
@@ -178,6 +230,7 @@ impl RuntimeContentSecurityConfig {
             // turns that into a refused startup.
             rule_toggles: RuleToggles::resolve(&cfg.rules_enabled, &cfg.rules_disabled)?,
             uninspectable_body: parse_uninspectable_body(&cfg.uninspectable_body)?,
+            lane2_clock: Lane2Clock::system(),
         })
     }
 }
@@ -196,6 +249,28 @@ mod tests {
         assert!(!rt.enabled);
         assert_eq!(rt.enforcement_mode, EnforcementMode::LogOnly);
         assert_eq!(rt.dialect, Dialect::Generic);
+    }
+
+    /// Audit V1, CS-01: the deadline and the header-scope caps compile into
+    /// the runtime budget, and the clock is the system's.
+    #[test]
+    fn lane2_deadline_and_header_caps_compile() {
+        let mut cfg = ContentSecurityConfig::default();
+        cfg.budget.lane2_deadline_ms = 12;
+        cfg.budget.max_header_field_input_bytes = 1024;
+        cfg.budget.max_header_ast_attempts = 2;
+        cfg.budget.max_header_html_parse_attempts = 1;
+        let rt = RuntimeContentSecurityConfig::compile(&cfg).expect("valid");
+        assert_eq!(rt.budget.lane2_deadline, std::time::Duration::from_millis(12));
+        assert_eq!(rt.budget.max_header_field_input_bytes, 1024);
+        assert_eq!(rt.budget.max_header_ast_attempts, 2);
+        assert_eq!(rt.budget.max_header_html_parse_attempts, 1);
+        assert_eq!(format!("{:?}", rt.lane2_clock), "Lane2Clock(system)");
+
+        let fixed = Instant::now();
+        let injected = Lane2Clock::from_fn(move || fixed);
+        assert_eq!(format!("{injected:?}"), "Lane2Clock(injected)");
+        assert_eq!(injected.now(), fixed);
     }
 
     #[test]

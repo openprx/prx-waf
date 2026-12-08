@@ -45,10 +45,14 @@
 //! the miss window stays observable without weakening the scored result
 //! ([`super::scoring::score`]).
 
+use std::time::Duration;
+
 use waf_common::content_security_config::SemanticBudgetConfig;
 use waf_common::metrics::{self, BudgetEvent};
 
 use crate::checks::body_processors::StructuredBodyScanner;
+
+use super::types::InspectionScope;
 
 /// Immutable work-budget caps for one request (compiled from
 /// [`SemanticBudgetConfig`]).
@@ -64,6 +68,19 @@ pub struct Budget {
     pub max_preprocess_output_bytes_total: usize,
     pub max_field_input_bytes: usize,
     pub max_decode_rounds: u8,
+    /// Header-scope per-field input cap. The effective cap in the header
+    /// scope is the smaller of this and [`Self::max_field_input_bytes`].
+    pub max_header_field_input_bytes: usize,
+    /// Header-scope AST attempts: the header phase may take at most this many
+    /// of [`Self::max_ast_attempts_per_request`].
+    pub max_header_ast_attempts: u32,
+    /// Header-scope HTML parse attempts: the header phase may take at most
+    /// this many of [`Self::max_html_parse_attempts_per_request`].
+    pub max_header_html_parse_attempts: u32,
+    /// Lane 2 time budget per request, summed over its phases and body
+    /// windows (audit V1, CS-01). Checked by the subsystem between views and
+    /// between detectors.
+    pub lane2_deadline: Duration,
 }
 
 impl Default for Budget {
@@ -87,6 +104,44 @@ impl Budget {
             max_preprocess_output_bytes_total: cfg.max_preprocess_output_bytes_total,
             max_field_input_bytes: cfg.max_field_input_bytes,
             max_decode_rounds: cfg.max_decode_rounds,
+            max_header_field_input_bytes: cfg.max_header_field_input_bytes,
+            max_header_ast_attempts: cfg.max_header_ast_attempts,
+            max_header_html_parse_attempts: cfg.max_header_html_parse_attempts,
+            lane2_deadline: Duration::from_millis(cfg.lane2_deadline_ms),
+        }
+    }
+
+    /// The per-field input cap for `scope`: the header scope takes the
+    /// smaller of its own cap and the request-wide one.
+    const fn field_input_cap(&self, scope: InspectionScope) -> usize {
+        match scope {
+            InspectionScope::Header if self.max_header_field_input_bytes < self.max_field_input_bytes => {
+                self.max_header_field_input_bytes
+            }
+            _ => self.max_field_input_bytes,
+        }
+    }
+
+    /// How many AST attempts the request may have used by the end of `scope`.
+    const fn ast_attempt_cap(&self, scope: InspectionScope) -> u32 {
+        match scope {
+            InspectionScope::Header if self.max_header_ast_attempts < self.max_ast_attempts_per_request => {
+                self.max_header_ast_attempts
+            }
+            _ => self.max_ast_attempts_per_request,
+        }
+    }
+
+    /// How many HTML parse attempts the request may have used by the end of
+    /// `scope`.
+    const fn html_parse_attempt_cap(&self, scope: InspectionScope) -> u32 {
+        match scope {
+            InspectionScope::Header
+                if self.max_header_html_parse_attempts < self.max_html_parse_attempts_per_request =>
+            {
+                self.max_header_html_parse_attempts
+            }
+            _ => self.max_html_parse_attempts_per_request,
         }
     }
 }
@@ -107,6 +162,16 @@ pub struct ContentInspectionState {
     html_parse_input_bytes_used: usize,
     preprocess_output_bytes_used: usize,
     degraded: bool,
+    /// The scope of the phase in progress, set by [`Self::begin_scope`]. It
+    /// selects the header-scope caps. A state that never entered a scope
+    /// (the preprocessor's own unit tests) uses the request-wide caps.
+    scope: InspectionScope,
+    /// Lane 2 time already spent on this request by earlier phases and body
+    /// windows, charged by [`Self::charge_lane2_time`].
+    lane2_spent: Duration,
+    /// Set once the Lane 2 deadline has expired; every later phase and window
+    /// of the request skips Lane 2.
+    lane2_deadline_expired: bool,
     /// Telemetry: number of Lane 2 evaluations performed on this request
     /// (per-phase). Used for the observation/pipeline counters (plan §3.4).
     semantic_evaluations: u32,
@@ -149,6 +214,9 @@ impl ContentInspectionState {
             html_parse_input_bytes_used: 0,
             preprocess_output_bytes_used: 0,
             degraded: false,
+            scope: InspectionScope::Body,
+            lane2_spent: Duration::ZERO,
+            lane2_deadline_expired: false,
             semantic_evaluations: 0,
             xss_js_contexts: Vec::new(),
             structured: StructuredBodyScanner::new(),
@@ -165,6 +233,43 @@ impl ContentInspectionState {
     pub const fn begin_phase(&mut self) {
         self.fields_used = 0;
         self.semantic_evaluations = self.semantic_evaluations.saturating_add(1);
+    }
+
+    /// [`Self::begin_phase`] for a phase of `scope`, whose caps then apply:
+    /// the header scope uses the lower header-scope field and attempt caps
+    /// (audit V1, CS-01), the body scope the request-wide ones.
+    pub const fn begin_scope(&mut self, scope: InspectionScope) {
+        self.begin_phase();
+        self.scope = scope;
+    }
+
+    /// Whether the Lane 2 deadline has passed, given `running`, the Lane 2
+    /// time spent so far in the current phase or window. Earlier phases and
+    /// windows count through [`Self::charge_lane2_time`].
+    #[must_use]
+    pub fn lane2_deadline_reached(&self, running: Duration) -> bool {
+        self.lane2_spent.saturating_add(running) >= self.budget.lane2_deadline
+    }
+
+    /// Add the Lane 2 time one phase or window spent to the request's total.
+    pub const fn charge_lane2_time(&mut self, spent: Duration) {
+        self.lane2_spent = self.lane2_spent.saturating_add(spent);
+    }
+
+    /// Record that the Lane 2 deadline expired: the rest of this request's
+    /// Lane 2 work is skipped, so the request is degraded. Returns `true` the
+    /// first time only, so the caller counts and logs once per request.
+    pub const fn expire_lane2_deadline(&mut self) -> bool {
+        self.degraded = true;
+        let first = !self.lane2_deadline_expired;
+        self.lane2_deadline_expired = true;
+        first
+    }
+
+    /// Whether the Lane 2 deadline expired on this request.
+    #[must_use]
+    pub const fn lane2_deadline_expired(&self) -> bool {
+        self.lane2_deadline_expired
     }
 
     #[must_use]
@@ -282,9 +387,13 @@ impl ContentInspectionState {
     /// rejected without doing the work. Non-cumulative: it bounds one field's
     /// size, not the request total. Marks degraded and returns `false` when the
     /// field exceeds `max_field_input_bytes`.
+    ///
+    /// In the header scope the cap is `max_header_field_input_bytes` when that
+    /// is lower (audit V1, CS-01); a refusal there is counted on the same
+    /// `field_input_bytes` label.
     #[must_use]
     pub fn try_admit_field_input(&mut self, n: usize) -> bool {
-        if n > self.budget.max_field_input_bytes {
+        if n > self.budget.field_input_cap(self.scope) {
             metrics::record_budget_event(BudgetEvent::Lane2FieldInputBytes);
             self.degraded = true;
             return false;
@@ -292,10 +401,11 @@ impl ContentInspectionState {
         true
     }
 
-    /// Try to admit one more AST parse attempt for this request.
+    /// Try to admit one more AST parse attempt for this request. The header
+    /// scope may use at most `max_header_ast_attempts` of them.
     #[must_use]
     pub fn try_take_ast_attempt(&mut self) -> bool {
-        if self.ast_attempts_used >= self.budget.max_ast_attempts_per_request {
+        if self.ast_attempts_used >= self.budget.ast_attempt_cap(self.scope) {
             metrics::record_budget_event(BudgetEvent::Lane2AstAttempts);
             self.degraded = true;
             return false;
@@ -321,10 +431,11 @@ impl ContentInspectionState {
     }
 
     /// Try to admit one more HTML5 fragment-parse attempt for this request
-    /// (XSS DOM detector, P-XSS-1). Mirrors [`Self::try_take_ast_attempt`].
+    /// (XSS DOM detector, P-XSS-1). Mirrors [`Self::try_take_ast_attempt`],
+    /// including the header-scope cap (`max_header_html_parse_attempts`).
     #[must_use]
     pub fn try_take_html_parse_attempt(&mut self) -> bool {
-        if self.html_parse_attempts_used >= self.budget.max_html_parse_attempts_per_request {
+        if self.html_parse_attempts_used >= self.budget.html_parse_attempt_cap(self.scope) {
             metrics::record_budget_event(BudgetEvent::Lane2HtmlParseAttempts);
             self.degraded = true;
             return false;
@@ -382,6 +493,10 @@ mod tests {
             max_preprocess_output_bytes_total: 8,
             max_field_input_bytes: 8,
             max_decode_rounds: 2,
+            max_header_field_input_bytes: 4,
+            max_header_ast_attempts: 1,
+            max_header_html_parse_attempts: 1,
+            lane2_deadline: Duration::from_millis(5),
         }
     }
 
@@ -443,5 +558,84 @@ mod tests {
         assert_eq!(b.max_fields_per_phase, 64);
         assert_eq!(b.max_ast_attempts_per_request, 6);
         assert_eq!(b.max_decode_rounds, 3);
+        assert_eq!(b.max_header_field_input_bytes, 8 * 1024);
+        assert_eq!(b.max_header_ast_attempts, 3);
+        assert_eq!(b.max_header_html_parse_attempts, 3);
+        assert_eq!(b.lane2_deadline, Duration::from_millis(5));
+    }
+
+    /// Audit V1, CS-01: the header scope admits smaller fields than the body,
+    /// and refuses one over its cap exactly like an oversized body field.
+    #[test]
+    fn header_scope_uses_the_lower_field_cap() {
+        let mut st = ContentInspectionState::new(tiny_budget());
+        st.begin_scope(InspectionScope::Header);
+        assert!(st.try_admit_field_input(4));
+        assert!(!st.is_degraded());
+        assert!(!st.try_admit_field_input(5), "over the 4-byte header cap");
+        assert!(st.is_degraded());
+
+        let mut st = ContentInspectionState::new(tiny_budget());
+        st.begin_scope(InspectionScope::Body);
+        assert!(st.try_admit_field_input(8), "the body keeps the request-wide cap");
+        assert!(!st.try_admit_field_input(9));
+
+        // A header cap above the request-wide one cannot raise it.
+        let mut st = ContentInspectionState::new(Budget {
+            max_header_field_input_bytes: 64,
+            ..tiny_budget()
+        });
+        st.begin_scope(InspectionScope::Header);
+        assert!(st.try_admit_field_input(8));
+        assert!(!st.try_admit_field_input(9));
+    }
+
+    /// The header phase may use only its share of the request's AST and HTML
+    /// parse attempts; the body phase keeps the rest.
+    #[test]
+    fn header_scope_takes_only_its_share_of_the_attempts() {
+        let budget = Budget {
+            max_ast_attempts_per_request: 3,
+            max_header_ast_attempts: 1,
+            max_html_parse_attempts_per_request: 3,
+            max_header_html_parse_attempts: 2,
+            ..tiny_budget()
+        };
+        let mut st = ContentInspectionState::new(budget);
+        st.begin_scope(InspectionScope::Header);
+        assert!(st.try_take_ast_attempt());
+        assert!(!st.try_take_ast_attempt(), "the header share of AST attempts is 1");
+        assert!(st.try_take_html_parse_attempt());
+        assert!(st.try_take_html_parse_attempt());
+        assert!(
+            !st.try_take_html_parse_attempt(),
+            "the header share of HTML parses is 2"
+        );
+        assert!(st.is_degraded());
+
+        st.begin_scope(InspectionScope::Body);
+        assert!(st.try_take_ast_attempt());
+        assert!(st.try_take_ast_attempt());
+        assert!(!st.try_take_ast_attempt(), "the request total is 3");
+        assert!(st.try_take_html_parse_attempt());
+        assert!(!st.try_take_html_parse_attempt(), "the request total is 3");
+    }
+
+    /// The Lane 2 deadline is summed over the request's phases, and its
+    /// expiry degrades the request and reports itself once.
+    #[test]
+    fn lane2_deadline_is_per_request_and_expires_once() {
+        let mut st = ContentInspectionState::new(tiny_budget());
+        assert!(!st.lane2_deadline_reached(Duration::from_millis(4)));
+        assert!(st.lane2_deadline_reached(Duration::from_millis(5)));
+        st.charge_lane2_time(Duration::from_millis(3));
+        assert!(!st.lane2_deadline_reached(Duration::from_millis(1)));
+        assert!(st.lane2_deadline_reached(Duration::from_millis(2)));
+        assert!(!st.lane2_deadline_expired());
+        assert!(!st.is_degraded());
+        assert!(st.expire_lane2_deadline(), "the first expiry reports");
+        assert!(!st.expire_lane2_deadline(), "a second one does not");
+        assert!(st.lane2_deadline_expired());
+        assert!(st.is_degraded());
     }
 }
