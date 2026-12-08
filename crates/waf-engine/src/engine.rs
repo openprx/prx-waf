@@ -1509,7 +1509,7 @@ fn feed_structured_body(
     let content_type = ctx.headers.get("content-type").map(String::as_str);
     let scanner = state.structured_mut();
     let members = scanner.feed(content_type, &ctx.body_preview, window.offset);
-    record_structured_signals(ctx, scanner.take_signals());
+    record_structured_signals(scanner.take_signals());
     Some(members)
 }
 
@@ -1556,24 +1556,41 @@ fn log_uninspectable(ctx: &RequestCtx, route: BodyRoute, lost: Uninspectable, po
     );
 }
 
-/// What the scanner noticed in this window.
-fn record_structured_signals(ctx: &RequestCtx, signals: StructuredSignals) {
-    if signals == StructuredSignals::default() {
-        return;
+/// Count what the scanner noticed in this window. The scanner raises each
+/// signal at most once per request, so these counters count requests. Not
+/// logged: they fire per request and a client controls them, so a log line
+/// here would be a write-amplification surface (the decision itself is
+/// logged by [`log_uninspectable`]).
+fn record_structured_signals(signals: StructuredSignals) {
+    if let Some(reason) = signals.uninspectable {
+        metrics::record_budget_event(uninspectable_event(reason));
     }
-    debug!(
-        req_id = %ctx.req_id,
-        uninspectable = signals.uninspectable.map(UninspectableReason::label),
-        json_tolerated = signals.tolerated,
-        sniffed_fallback = signals.sniffed_fallback,
-        "structured request body scanner signals"
-    );
+    if signals.tolerated {
+        metrics::record_budget_event(metrics::BudgetEvent::StructuredJsonTolerated);
+    }
+    if signals.sniffed_fallback {
+        metrics::record_budget_event(metrics::BudgetEvent::StructuredSniffedFallback);
+    }
+}
+
+/// The `structured_body` counter of an uninspectable condition.
+const fn uninspectable_event(reason: UninspectableReason) -> metrics::BudgetEvent {
+    match reason {
+        UninspectableReason::JsonSyntax => metrics::BudgetEvent::StructuredJsonSyntax,
+        UninspectableReason::JsonDepth => metrics::BudgetEvent::StructuredJsonDepth,
+        UninspectableReason::JsonEncoding => metrics::BudgetEvent::StructuredJsonEncoding,
+        UninspectableReason::XmlSyntax => metrics::BudgetEvent::StructuredXmlSyntax,
+        UninspectableReason::XmlMarkupBytes => metrics::BudgetEvent::StructuredXmlMarkupBytes,
+        UninspectableReason::XmlEncoding => metrics::BudgetEvent::StructuredXmlEncoding,
+        UninspectableReason::WindowDesync => metrics::BudgetEvent::StructuredWindowDesync,
+    }
 }
 
 /// Count a body forwarded under `uninspectable_body = "allow"` and, at most
 /// once every [`OPT_OUT_WARN_INTERVAL_SECS`], say so out loud.
 #[cold]
 fn record_opt_out_allow(ctx: &RequestCtx, route: BodyRoute, lost: Uninspectable) {
+    metrics::record_budget_event(metrics::BudgetEvent::StructuredOptOutAllow);
     let total = OPT_OUT_ALLOWS.fetch_add(1, Ordering::Relaxed).saturating_add(1);
     let now = OPT_OUT_EPOCH.elapsed().as_secs();
     let previous_warn = OPT_OUT_LAST_WARN.load(Ordering::Relaxed);

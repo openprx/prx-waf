@@ -376,25 +376,48 @@ pub enum BudgetEvent {
     MultipartPartHeaderLinesExceeded,
 
     // ── §1.3 CRS body processors ─────────────────────────────────────────────
-    /// Body over 64 KiB: the JSON processor is skipped, so no `ARGS_POST`.
-    CrsJsonBodyTooLarge,
-    /// Body over 64 KiB: the XML processor is skipped, so no `XML:` targets.
-    CrsXmlBodyTooLarge,
-    /// JSON nested past 64 bracket levels — parse declined outright.
-    CrsJsonInputTooDeep,
-    /// A JSON subtree past 32 levels is not descended.
-    CrsJsonDepthExceeded,
-    /// The JSON walk stopped at 512 members or 16 384 node visits.
+    /// A body window held more than 512 named JSON members (or 64 KiB of
+    /// names): the rest of that window is folded into one anonymous member.
+    /// Values still reach `ARGS`, names no longer reach `ARGS_NAMES`.
+    /// **Unit: windows.**
     CrsJsonArgsExceeded,
-    /// The XML reader stopped at 20 000 events.
-    CrsXmlEventsExceeded,
-    /// XML text accumulation truncated at 64 KiB.
-    CrsXmlTextTruncated,
-    /// Attributes past the 512th on one element are dropped.
+    /// A body window held more than 512 XML attribute values: the rest of
+    /// that window is folded into one member. **Unit: windows.**
     CrsXmlAttrsExceeded,
     /// urlencoded parameters past the 256th are folded into one anonymous
     /// member: values still reach `ARGS`, names no longer reach `ARGS_NAMES`.
     FormArgsFolded,
+
+    // ── §1.3 structured-body scanner ─────────────────────────────────────────
+    // The first uninspectable condition of a JSON or XML body routed by its
+    // `Content-Type`, counted once per request whatever
+    // `content_security.uninspectable_body` then decides (`403` rule
+    // `BODY-200002` under `block`, forwarded under `allow`).
+    /// A byte the lenient JSON dialect cannot place inside the first value.
+    StructuredJsonSyntax,
+    /// JSON nested deeper than 512 containers.
+    StructuredJsonDepth,
+    /// A UTF-16/32 JSON body.
+    StructuredJsonEncoding,
+    /// An XML error other than a construct cut by a window end.
+    StructuredXmlSyntax,
+    /// One XML start tag, PI, declaration or DOCTYPE over 64 KiB.
+    StructuredXmlMarkupBytes,
+    /// A UTF-16/32 or EBCDIC XML body.
+    StructuredXmlEncoding,
+    /// The caller skipped body bytes between two inspection windows.
+    StructuredWindowDesync,
+    /// An uninspectable routed body forwarded because
+    /// `uninspectable_body = "allow"`.
+    StructuredOptOutAllow,
+    /// A body read as JSON by sniffing (no or an unclaimed `Content-Type`)
+    /// hit an error or the depth cap and fell back to literal extraction.
+    /// Not refused.
+    StructuredSniffedFallback,
+    /// A routed JSON body used a deviation from RFC 8259 that the lenient
+    /// dialect reads (comments, single quotes, `NaN`, …). Not refused; a
+    /// burst from one client is differential probing. **Unit: requests.**
+    StructuredJsonTolerated,
 
     // ── §2.1 Lane 2 work budget ──────────────────────────────────────────────
     /// `max_fields_per_phase`.
@@ -520,7 +543,7 @@ impl BudgetEvent {
     /// Every variant, in declaration order. The exposition walks this, so a new
     /// variant appears in `/metrics` (at zero) the moment it is added — a
     /// counter an operator has never seen fire still has to be graphable.
-    const ALL: [Self; 54] = [
+    const ALL: [Self; 58] = [
         Self::HeaderValueCountExceeded,
         Self::HeaderFoldBytesExceeded,
         Self::DuplicateHost,
@@ -536,15 +559,19 @@ impl BudgetEvent {
         Self::MultipartPartsExceeded,
         Self::MultipartPartHeaderBytesExceeded,
         Self::MultipartPartHeaderLinesExceeded,
-        Self::CrsJsonBodyTooLarge,
-        Self::CrsXmlBodyTooLarge,
-        Self::CrsJsonInputTooDeep,
-        Self::CrsJsonDepthExceeded,
         Self::CrsJsonArgsExceeded,
-        Self::CrsXmlEventsExceeded,
-        Self::CrsXmlTextTruncated,
         Self::CrsXmlAttrsExceeded,
         Self::FormArgsFolded,
+        Self::StructuredJsonSyntax,
+        Self::StructuredJsonDepth,
+        Self::StructuredJsonEncoding,
+        Self::StructuredXmlSyntax,
+        Self::StructuredXmlMarkupBytes,
+        Self::StructuredXmlEncoding,
+        Self::StructuredWindowDesync,
+        Self::StructuredOptOutAllow,
+        Self::StructuredSniffedFallback,
+        Self::StructuredJsonTolerated,
         Self::Lane2FieldsPerPhase,
         Self::Lane2FieldInputBytes,
         Self::Lane2AstAttempts,
@@ -615,15 +642,19 @@ impl BudgetEvent {
             Self::MultipartPartsExceeded => ("multipart", "parts"),
             Self::MultipartPartHeaderBytesExceeded => ("multipart", "part_header_bytes"),
             Self::MultipartPartHeaderLinesExceeded => ("multipart", "part_header_lines"),
-            Self::CrsJsonBodyTooLarge => ("crs_body_processor", "json_body_bytes"),
-            Self::CrsXmlBodyTooLarge => ("crs_body_processor", "xml_body_bytes"),
-            Self::CrsJsonInputTooDeep => ("crs_body_processor", "json_parse_input_depth"),
-            Self::CrsJsonDepthExceeded => ("crs_body_processor", "json_depth"),
             Self::CrsJsonArgsExceeded => ("crs_body_processor", "json_args"),
-            Self::CrsXmlEventsExceeded => ("crs_body_processor", "xml_events"),
-            Self::CrsXmlTextTruncated => ("crs_body_processor", "xml_text_bytes"),
             Self::CrsXmlAttrsExceeded => ("crs_body_processor", "xml_attrs"),
             Self::FormArgsFolded => ("crs_body_processor", "form_args"),
+            Self::StructuredJsonSyntax => ("structured_body", "json_syntax"),
+            Self::StructuredJsonDepth => ("structured_body", "json_depth"),
+            Self::StructuredJsonEncoding => ("structured_body", "json_encoding"),
+            Self::StructuredXmlSyntax => ("structured_body", "xml_syntax"),
+            Self::StructuredXmlMarkupBytes => ("structured_body", "xml_markup_bytes"),
+            Self::StructuredXmlEncoding => ("structured_body", "xml_encoding"),
+            Self::StructuredWindowDesync => ("structured_body", "window_desync"),
+            Self::StructuredOptOutAllow => ("structured_body", "opt_out_allow"),
+            Self::StructuredSniffedFallback => ("structured_body", "sniffed_fallback"),
+            Self::StructuredJsonTolerated => ("structured_body", "json_tolerated"),
             Self::Lane2FieldsPerPhase => ("lane2_budget", "fields_per_phase"),
             Self::Lane2FieldInputBytes => ("lane2_budget", "field_input_bytes"),
             Self::Lane2AstAttempts => ("lane2_budget", "ast_attempts"),
@@ -1682,6 +1713,40 @@ mod tests {
         }
     }
 
+    /// The structured-body family is exactly the reasons the scanner can
+    /// report, and the CRS processor limits the scanner removed stay removed.
+    #[test]
+    fn structured_body_labels_are_the_scanner_reasons() {
+        let structured: Vec<&str> = BudgetEvent::ALL
+            .iter()
+            .map(|e| e.labels())
+            .filter(|(subsystem, _)| *subsystem == "structured_body")
+            .map(|(_, limit)| limit)
+            .collect();
+        assert_eq!(
+            structured,
+            [
+                "json_syntax",
+                "json_depth",
+                "json_encoding",
+                "xml_syntax",
+                "xml_markup_bytes",
+                "xml_encoding",
+                "window_desync",
+                "opt_out_allow",
+                "sniffed_fallback",
+                "json_tolerated",
+            ]
+        );
+        let crs: Vec<&str> = BudgetEvent::ALL
+            .iter()
+            .map(|e| e.labels())
+            .filter(|(subsystem, _)| *subsystem == "crs_body_processor")
+            .map(|(_, limit)| limit)
+            .collect();
+        assert_eq!(crs, ["json_args", "xml_attrs", "form_args"]);
+    }
+
     #[test]
     fn budget_event_list_is_complete_and_indexes_uniquely() {
         for (i, event) in BudgetEvent::ALL.iter().enumerate() {
@@ -1776,6 +1841,11 @@ mod tests {
             "{text}"
         );
         assert!(text.contains(r#"subsystem="queue",limit="cluster_peer""#), "{text}");
+        assert!(
+            text.contains(r#"subsystem="structured_body",limit="json_syntax""#),
+            "{text}"
+        );
+        assert!(!text.contains(r#"limit="json_body_bytes""#), "{text}");
         assert!(text.contains("prxwaf_detections_total"), "{text}");
         assert!(text.contains(r#"phase="sql_injection",action="block""#), "{text}");
         assert!(text.contains("prxwaf_inspection_duration_seconds_bucket"), "{text}");

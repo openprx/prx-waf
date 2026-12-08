@@ -156,6 +156,7 @@ folded hosts stays out of both surfaces. See [§7.3](#73-announce-the-host-fold-
 | `request_headers` / `contradicted_authority` | see §1 | `proxy.rs:619` / `:621` | see §1 |
 | `request_headers` / `values_per_name` \| `folded_bytes` | one log line covers **both** metric values | `proxy.rs:563-569` / `:571` | **partial** — the metric splits what the log conflates |
 | `http3_body` / `buffer_ceiling` | `"H3 request body exceeds N byte limit: …"` | `http3.rs:729` / `:733` | words differ, meaning matches |
+| `structured_body` / `json_syntax` \| `json_depth` \| `json_encoding` \| `xml_syntax` \| `xml_markup_bytes` \| `xml_encoding` \| `window_desync` | DEBUG `"structured request body could not be fully inspected"` with a `reason` field, once per decided request; under `block` also the `BODY-200002` security event, whose detail names the reason | metric `engine.rs:1566`, log `engine.rs:1373` / `:1541` | **YES** — the log's `reason` and the metric's `limit` are both `UninspectableReason::label()` |
 | `response_cache` / `entry_bytes` | DEBUG `"skipping cache: entry exceeds the per-entry size cap"` on the `put` path only | metric `cache.rs:314` + `cache.rs:224`, log `cache.rs:308` | **partial** — `note_oversize_reject` (`cache.rs:223-226`) is the path the proxy actually takes for a streamed oversize body, and it has no log at all |
 
 ### 4.2 Aggregated into a periodic WARN
@@ -176,6 +177,7 @@ Text below is **as it was before this pass**; §7.2 says what it is now.
 | `queue` / `notifications` | `"Notification queue full — events dropped (back-pressure); delivery is degraded"` | metric `waf-common/src/notify.rs:185`, log `waf-api/src/notify_runtime.rs:259-265` (reads `NotificationBus::take_dropped`) | **NO** — "Notification", not `notifications` |
 | `queue` / `community_reporter` | `"Community signal channel full — dropped signals (back-pressure)"` | metric `community/reporter.rs:161`, log `:238-246` | **NO** — nothing in the line resembles `community_reporter` |
 | `queue` / `cluster_peer` | — none | metric `waf-cluster/src/node.rs:324` | **NO** — counter only; the only queue with no periodic WARN at all |
+| `structured_body` / `opt_out_allow` | WARN at most every 30 s with a running `forwarded_bodies` count and the latest example, naming `content_security.uninspectable_body = "allow"` | metric `engine.rs:1593`, log in `record_opt_out_allow` (`engine.rs:1592`) | **YES** — the line names the key the counter is about |
 
 **The finding.** `docs/metrics.md` tells operators to alert on
 `prxwaf_budget_events_total{subsystem="queue", limit="attack_log"}`. When that
@@ -202,6 +204,7 @@ answer.**
 | `lane2_detector` / `input_cap` | `checks/content_security/detectors.rs:1970,3088,3101,3109`, `xss_dom.rs:679` |
 | `lane1_body` / `max_body_bytes` | `checks/mod.rs:410` |
 | `crs_body_processor` / `form_args` | `waf-common/src/types.rs:135` |
+| `structured_body` / `json_tolerated`, `sniffed_fallback` | `engine.rs:1569,1572` — once per request; neither is a decision, and both are client-controlled |
 | `response_body` / `inspect_ceiling` | `gateway/src/response.rs:500` — latched once per response, still per response |
 | `response_cache` / `total_bytes` (eviction) | `gateway/src/cache.rs:185`, inside moka's eviction listener |
 | `crowdsec` / `appsec_timeout`, `decision_cache_blind` | `engine.rs:627`, `engine.rs:1106` — per request during an outage, i.e. potentially *every* request |
