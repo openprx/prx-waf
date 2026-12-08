@@ -16,7 +16,7 @@ use waf_engine::WafEngine;
 use waf_engine::checks::ResponseCheckSet;
 
 use crate::authority::{RequestAuthority, RouteAuthority, rewrite_absolute_form_to_origin, route_request_authority};
-use crate::cache::{ResponseCache, cacheable_request};
+use crate::cache::{CacheKey, ResponseCache, request_key};
 use crate::context::{
     CACHE_BODY_LIMIT, FoldedHeaders, GatewayCtx, MAX_HEADER_VALUES_PER_NAME, body_inspection_policy,
     fold_request_headers, rightmost_forwarded_for,
@@ -225,39 +225,30 @@ impl WafProxy {
     ///
     /// The site must be opted in (`[cache] hosts`, see
     /// [`ResponseCache::admits_host`]) and the request must pass
-    /// [`cacheable_request`]: `GET`/`HEAD` with no body, credentials,
-    /// `Upgrade`, range or conditional headers. Anything else returns `None`,
-    /// so it is never served from — nor stored in — the shared cache. Returns
-    /// `None` unless a host is resolved.
-    fn cacheable_request_key(session: &mut Session, ctx: &GatewayCtx, cache: &ResponseCache) -> Option<String> {
+    /// [`request_key`]: `GET`/`HEAD` with no body, credentials, `Upgrade`,
+    /// range or conditional headers, the site's own authority, a UTF-8 target
+    /// and an `Accept-Encoding` that fits a bucket. Anything else returns
+    /// `None`, so it is never served from — nor stored in — the shared cache.
+    /// Returns `None` unless a host is resolved.
+    fn cacheable_request_key(session: &mut Session, ctx: &GatewayCtx, cache: &ResponseCache) -> Option<CacheKey> {
         let host_config = ctx.host_config.as_ref()?;
         if !cache.admits_host(&host_config.host) {
             return None;
         }
+        let authority = ctx.routed_authority.as_deref()?;
 
         let scheme = if session.digest().and_then(|d| d.ssl_digest.as_ref()).is_some() {
             "https"
         } else {
             "http"
         };
-        let head = session.req_header();
-        let method = head.method.as_str();
-        let accept_encoding = match cacheable_request(method, &head.headers) {
-            Ok(bucket) => bucket,
+        let key = match request_key(scheme, authority, host_config, session.req_header()) {
+            Ok(key) => key,
             Err(reason) => {
                 debug!(?reason, "Response cache bypassed for this request");
                 return None;
             }
         };
-        let key = ResponseCache::make_key(
-            scheme,
-            method,
-            &host_config.host,
-            host_config.port,
-            head.uri.path(),
-            head.uri.query().unwrap_or(""),
-            accept_encoding,
-        );
 
         // h2 announces a request body by leaving the HEADERS frame's stream
         // open, which no header shows; HTTP/1.1 bodies were judged above from
@@ -1137,9 +1128,9 @@ impl ProxyHttp for WafProxy {
         let Some(cache) = self.cache.as_ref() else {
             return Ok(());
         };
-        if ctx.cache_key.is_none() {
+        let Some(bucket) = ctx.cache_key.as_ref().map(CacheKey::bucket) else {
             return Ok(());
-        }
+        };
 
         // Early rejection, so a response that may not be stored is never
         // buffered. `put()` runs the same decision again as a safety net.
@@ -1149,7 +1140,7 @@ impl ProxyHttp for WafProxy {
             ctx.cache_key = None;
             return Ok(());
         };
-        if let Err(reason) = cache.store_lifetime(status, &headers) {
+        if let Err(reason) = cache.store_lifetime(bucket, status, &headers) {
             debug!(?reason, "Not caching the upstream response");
             ctx.cache_key = None;
             return Ok(());
@@ -1507,7 +1498,7 @@ mod tests {
         assert_eq!(captured.len(), 3);
         let cache = ResponseCache::new(8, 60, 3600);
         assert_eq!(
-            cache.store_lifetime(200, &captured),
+            cache.store_lifetime(crate::cache::EncodingBucket::Identity, 200, &captured),
             Err(crate::cache::StoreRefusal::Forbidden)
         );
     }

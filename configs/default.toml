@@ -340,11 +340,15 @@ retention_prune_batch_size = 5000       # rows per DELETE; clamped to 1..=100000
 # For a listed site the cache admits only:
 #   - GET/HEAD requests without a body, Authorization, Proxy-Authorization,
 #     Cookie, Upgrade, Range, If-Range, If-Match, If-None-Match,
-#     If-Modified-Since or If-Unmodified-Since;
+#     If-Modified-Since or If-Unmodified-Since; whose Host is the site's own
+#     (another port is another site); whose path and query are valid UTF-8; and
+#     whose Accept-Encoding still accepts an unencoded body;
 #   - 200 responses (never 206) without Set-Cookie, whose Vary names nothing but
-#     Accept-Encoding, and whose Cache-Control explicitly opts in to shared
-#     caching: `public` or `s-maxage=N`, with none of no-store, no-cache or
-#     private. A bare `max-age=N` does NOT qualify: an API that answers per
+#     Accept-Encoding, whose Content-Encoding (if any) is the one coding the
+#     request's encoding bucket names (br, gzip or deflate; zstd and other
+#     codings are never stored), and whose Cache-Control explicitly opts in to
+#     shared caching: `public` or `s-maxage=N`, with none of no-store, no-cache
+#     or private. A bare `max-age=N` does NOT qualify: an API that answers per
 #     user (an API key in a custom header, say) may send one, so an origin that
 #     wants a response shared must say `public` or `s-maxage`.
 # TTL: s-maxage, else max-age, capped at `max_ttl_secs`. A `public` response with

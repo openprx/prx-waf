@@ -537,9 +537,10 @@ pub struct GatewayCtx {
     /// Cache key for a cacheable request that missed. `Some` iff the request is
     /// eligible for caching (cache enabled for this host, `GET`/`HEAD` with no
     /// body, credentials, range or conditional headers — see
-    /// [`crate::cache::cacheable_request`]) and was not served from cache —
-    /// meaning the upstream response is a store candidate.
-    pub cache_key: Option<String>,
+    /// [`crate::cache::request_key`]) and was not served from cache —
+    /// meaning the upstream response is a store candidate. The key carries the
+    /// request's encoding bucket, which the stored response must fit.
+    pub cache_key: Option<crate::cache::CacheKey>,
     /// Upstream status captured for a potential cache store.
     pub cache_status: u16,
     /// Upstream response headers captured for a potential cache store.

@@ -10,20 +10,23 @@
 //!
 //! # Admission
 //!
-//! * Request side ([`cacheable_request`]): `GET`/`HEAD` only, and never with a
-//!   body, `Authorization`, `Proxy-Authorization`, `Cookie`, `Upgrade`,
-//!   `Range`, `If-Range`,
-//!   `If-Match`, `If-None-Match`, `If-Modified-Since` or `If-Unmodified-Since`.
+//! * Request side ([`request_key`], [`cacheable_request`]): `GET`/`HEAD` only,
+//!   and never with a body, `Authorization`, `Proxy-Authorization`, `Cookie`,
+//!   `Upgrade`, `Range`, `If-Range`, `If-Match`, `If-None-Match`,
+//!   `If-Modified-Since` or `If-Unmodified-Since`; never with a `Host` other
+//!   than the configured site's, a target that is not valid UTF-8, or an
+//!   `Accept-Encoding` that refuses an unencoded body — see [`RequestBypass`].
 //! * Response side ([`ResponseCache::store_lifetime`], checked before the body
 //!   is buffered and again in [`ResponseCache::put`]): status `200` only (never
-//!   `206`), no `Set-Cookie`, no `Vary` other than `Accept-Encoding`, and an
+//!   `206`), no `Set-Cookie`, no `Vary` other than `Accept-Encoding`, no
+//!   `Content-Encoding` the request's encoding bucket does not name, and an
 //!   explicit opt-in to shared caching in `Cache-Control` (`public` or
 //!   `s-maxage`) — see [`StoreRefusal`] and [`ResponseCache::store_lifetime`]
 //!   for the exact rules and the TTL.
 //!
-//! Cache key = `scheme|method|host|port|path?query|ae=<normalised Accept-Encoding>`
-//! (see [`ResponseCache::make_key`]). Each entry expires after its own
-//! lifetime, not after the cache-wide `max_ttl_secs`.
+//! Cache key = `scheme|method|host|port|path?query|ae=<encoding bucket>`
+//! (see [`ResponseCache::make_key`] and [`EncodingBucket`]). Each entry
+//! expires after its own lifetime, not after the cache-wide `max_ttl_secs`.
 //!
 //! The cache is bounded **by bytes, not by entries**: `cache.max_size_mb` is
 //! converted to a byte budget and handed to moka as a weighted capacity, with
@@ -40,7 +43,9 @@ use http::header;
 use moka::Expiry;
 use moka::future::Cache;
 use moka::notification::RemovalCause;
+use pingora_http::RequestHeader;
 use tracing::{debug, trace};
+use waf_common::HostConfig;
 use waf_common::config::CacheConfig;
 
 // ─── Memory accounting constants ──────────────────────────────────────────────
@@ -159,6 +164,91 @@ pub struct CacheStatsSnapshot {
     pub evictions: u64,
     pub stores: u64,
     pub oversize_rejects: u64,
+}
+
+/// The `Accept-Encoding` dimension of a cache key: the one content-coding,
+/// besides none at all (`identity`), that an entry filed under it may be in.
+///
+/// Every request filed under a bucket accepts its coding and an unencoded
+/// body (see [`cacheable_request`]), and [`ResponseCache::store_lifetime`]
+/// refuses any other `Content-Encoding`, so an entry is only ever served to
+/// clients that can decode it. Other codings (`zstd`, `compress`, ...) have no
+/// bucket: a response in one of them is not stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EncodingBucket {
+    Br,
+    Gzip,
+    Deflate,
+    /// No coding accepted besides none at all; also the bucket of a request
+    /// without `Accept-Encoding`.
+    Identity,
+}
+
+impl EncodingBucket {
+    /// The bucket as it appears in a key (`ae=<bucket>`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Br => "br",
+            Self::Gzip => "gzip",
+            Self::Deflate => "deflate",
+            Self::Identity => "identity",
+        }
+    }
+
+    /// The bucket whose coding `coding` names (`x-gzip` is `gzip`), if any.
+    /// `identity` names no coding and so no bucket.
+    const fn of_coding(coding: &str) -> Option<Self> {
+        if coding.eq_ignore_ascii_case("br") {
+            Some(Self::Br)
+        } else if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {
+            Some(Self::Gzip)
+        } else if coding.eq_ignore_ascii_case("deflate") {
+            Some(Self::Deflate)
+        } else {
+            None
+        }
+    }
+
+    /// Whether a body with these `Content-Encoding` lines may be filed under
+    /// this bucket: an unencoded body under any bucket, an encoded one only
+    /// under the bucket of its single coding. Stacked codings never.
+    fn admits_content_encoding<'a>(self, lines: impl Iterator<Item = &'a str>) -> bool {
+        let mut codings = lines
+            .flat_map(|line| line.split(','))
+            .map(str::trim)
+            .filter(|coding| !coding.is_empty() && !coding.eq_ignore_ascii_case("identity"));
+        match (codings.next(), codings.next()) {
+            (None, _) => true,
+            (Some(coding), None) => Self::of_coding(coding) == Some(self),
+            (Some(_), Some(_)) => false,
+        }
+    }
+}
+
+/// A cache key, and the [`EncodingBucket`] it files entries under.
+///
+/// Made only by [`ResponseCache::make_key`], so the bucket
+/// [`ResponseCache::put`] checks a response against is always the one in the
+/// key it is stored at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheKey {
+    text: String,
+    bucket: EncodingBucket,
+}
+
+impl CacheKey {
+    /// The key as stored (`scheme|method|host|port|path?query|ae=<bucket>`).
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    /// The encoding bucket the key files entries under.
+    #[must_use]
+    pub const fn bucket(&self) -> EncodingBucket {
+        self.bucket
+    }
 }
 
 /// Expires every entry after its own lifetime ([`CachedResponse::max_age`]).
@@ -351,11 +441,13 @@ impl ResponseCache {
     ///   `https://a.com:443` must not be served from an `http://a.com:80` entry.
     /// * `method` — `GET` and `HEAD` are cached under distinct keys.
     /// * `path` + `query`.
-    /// * the `Accept-Encoding` Vary dimension (normalised) — prevents handing a
-    ///   `br`-encoded body to a client that only advertised `gzip`.
+    /// * the request's [`EncodingBucket`] (the `Accept-Encoding` Vary
+    ///   dimension) — together with the `Content-Encoding` check in
+    ///   [`Self::store_lifetime`], prevents handing a `br`-encoded body to a
+    ///   client that only advertised `gzip`.
     ///
     /// Fields are `|`-separated (a byte that cannot appear in a host, scheme,
-    /// method or normalised encoding token) so the segments are unambiguous.
+    /// method or bucket name) so the segments are unambiguous.
     pub fn make_key(
         scheme: &str,
         method: &str,
@@ -363,14 +455,18 @@ impl ResponseCache {
         port: u16,
         path: &str,
         query: &str,
-        accept_encoding: &str,
-    ) -> String {
-        let ae = normalize_accept_encoding(accept_encoding);
-        format!("{scheme}|{method}|{host}|{port}|{path}?{query}|ae={ae}")
+        bucket: EncodingBucket,
+    ) -> CacheKey {
+        let ae = bucket.as_str();
+        CacheKey {
+            text: format!("{scheme}|{method}|{host}|{port}|{path}?{query}|ae={ae}"),
+            bucket,
+        }
     }
 
     /// Look up a cached response.  Returns `None` on miss.
-    pub async fn get(&self, key: &str) -> Option<Arc<CachedResponse>> {
+    pub async fn get(&self, key: &CacheKey) -> Option<Arc<CachedResponse>> {
+        let key = key.as_str();
         let result = self.inner.get(key).await;
         if result.is_some() {
             self.stats.hits.fetch_add(1, Ordering::Relaxed);
@@ -388,12 +484,16 @@ impl ResponseCache {
     /// and again by [`Self::put`]. `headers` are the response headers as
     /// `(name, value)` pairs, every line of a repeated name included.
     ///
-    /// Stored only when **all** of these hold:
+    /// `bucket` is the [`EncodingBucket`] of the key the response would be
+    /// stored at. Stored only when **all** of these hold:
     ///
     /// * the status is `200` — never `206` or any other status;
     /// * there is no `Set-Cookie`;
-    /// * `Vary` is absent or names only `Accept-Encoding`, which the key
-    ///   already covers; `Vary: *` or any other member refuses the store;
+    /// * `Vary` is absent or names only `Accept-Encoding`, which the bucket
+    ///   and the `Content-Encoding` check cover; `Vary: *` or any other member
+    ///   refuses the store;
+    /// * `Content-Encoding` is absent or `identity`, or names the bucket's own
+    ///   coding (`gzip`/`x-gzip`, `br` or `deflate`) and nothing else;
     /// * `Cache-Control` explicitly opts in to shared caching: it has `public`
     ///   or `s-maxage`, and none of `no-store`, `no-cache` or `private`. A bare
     ///   `max-age` does not qualify (a response to a request this cache cannot
@@ -408,7 +508,12 @@ impl ResponseCache {
     /// repeated `s-maxage`/`max-age`, `must-revalidate`/`proxy-revalidate`
     /// without a lifetime, and a `Cache-Control` line with an unterminated
     /// quoted string all mean not stored: this cache never revalidates.
-    pub fn store_lifetime(&self, status: u16, headers: &[(String, String)]) -> Result<Duration, StoreRefusal> {
+    pub fn store_lifetime(
+        &self,
+        bucket: EncodingBucket,
+        status: u16,
+        headers: &[(String, String)],
+    ) -> Result<Duration, StoreRefusal> {
         if status != 200 {
             return Err(StoreRefusal::Status);
         }
@@ -421,6 +526,12 @@ impl ResponseCache {
         if !vary_is_covered_by_key(header_lines(headers, "vary")) {
             return Err(StoreRefusal::Vary);
         }
+        // What the origin negotiated is what decides who can decode the body,
+        // not what the key assumed: a `br, zstd` request answered in `zstd`
+        // must not be filed where a `gzip, deflate, br` client will find it.
+        if !bucket.admits_content_encoding(header_lines(headers, "content-encoding")) {
+            return Err(StoreRefusal::ContentEncoding);
+        }
         let directives =
             CacheDirectives::parse(header_lines(headers, "cache-control")).ok_or(StoreRefusal::Malformed)?;
         let lifetime = directives.shared_lifetime(self.default_ttl)?;
@@ -431,14 +542,15 @@ impl ResponseCache {
         Ok(ttl)
     }
 
-    /// Store a response if [`Self::store_lifetime`] admits it.
+    /// Store a response if [`Self::store_lifetime`] admits it under the key's
+    /// own [`EncodingBucket`].
     ///
     /// Returns `false` if the response must not be cached.
-    pub async fn put(&self, key: String, status: u16, headers: Vec<(String, String)>, body: Bytes) -> bool {
-        let ttl = match self.store_lifetime(status, &headers) {
+    pub async fn put(&self, key: CacheKey, status: u16, headers: Vec<(String, String)>, body: Bytes) -> bool {
+        let ttl = match self.store_lifetime(key.bucket, status, &headers) {
             Ok(ttl) => ttl,
             Err(reason) => {
-                debug!(key = %key, ?reason, "skipping cache: response not storable");
+                debug!(key = %key.text, ?reason, "skipping cache: response not storable");
                 return false;
             }
         };
@@ -446,10 +558,10 @@ impl ResponseCache {
         // Per-entry admission cap. Refuse the whole response — never store a
         // truncated body, which would serve a corrupt response on every
         // subsequent hit.
-        let weight = entry_weight(key.len(), &headers, body.len());
+        let weight = entry_weight(key.text.len(), &headers, body.len());
         if u64::from(weight) > self.max_entry_bytes {
             debug!(
-                key = %key,
+                key = %key.text,
                 weight,
                 max_entry_bytes = self.max_entry_bytes,
                 "skipping cache: entry exceeds the per-entry size cap"
@@ -467,7 +579,7 @@ impl ResponseCache {
             weight,
         });
 
-        self.inner.insert(key, entry).await;
+        self.inner.insert(key.text, entry).await;
         self.stats.stores.fetch_add(1, Ordering::Relaxed);
         true
     }
@@ -543,17 +655,102 @@ pub enum RequestBypass {
     Body,
     /// `Upgrade`: a protocol switch, never a cacheable exchange.
     Upgrade,
-    /// An `Accept-Encoding` line that is not valid UTF-8, so the key's
-    /// encoding dimension cannot be derived from it.
+    /// An `Accept-Encoding` line that is not valid UTF-8 or whose weights
+    /// cannot be read, or one that refuses an unencoded body (`identity;q=0`,
+    /// or `*;q=0` without `identity`): no [`EncodingBucket`] fits it.
     AcceptEncoding,
+    /// The authority the request was routed on is not the configured site
+    /// (another port, say): the origin receives that `Host`, which the key
+    /// does not cover.
+    Authority,
+    /// A request target (path or query) that is not valid UTF-8: the key could
+    /// only hold a lossy rendering of it, shared by every target that renders
+    /// alike.
+    Target,
+}
+
+/// The cache key of a request to an opted-in site, or why the request
+/// bypasses the shared cache.
+///
+/// `scheme` is the scheme the client used (`http`/`https`), `authority` the
+/// authority the request was routed on (`Host`, or `:authority` on h2), and
+/// `site` the site it was routed to. On top of [`cacheable_request`], the
+/// target must be valid UTF-8 and `authority` must name `site` exactly, up
+/// to ASCII case, one trailing dot and the scheme's default port.
+///
+/// Site opt-in ([`ResponseCache::admits_host`]) and an h2 body announced only
+/// by the stream state are the caller's to check.
+pub fn request_key(
+    scheme: &str,
+    authority: &str,
+    site: &HostConfig,
+    head: &RequestHeader,
+) -> Result<CacheKey, RequestBypass> {
+    let method = head.method.as_str();
+    let bucket = cacheable_request(method, &head.headers)?;
+    if !head.raw_path_is_utf8() {
+        return Err(RequestBypass::Target);
+    }
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    if !authority_names_site(authority, default_port, &site.host, site.port) {
+        return Err(RequestBypass::Authority);
+    }
+    Ok(ResponseCache::make_key(
+        scheme,
+        method,
+        &site.host,
+        site.port,
+        head.uri.path(),
+        head.uri.query().unwrap_or(""),
+        bucket,
+    ))
+}
+
+/// Whether `authority` (`host[:port]`) names the site `site_host` on
+/// `site_port`, after normalising what does not change the URL the origin
+/// sees: ASCII case, one trailing dot on the host, and a missing port, which
+/// is `default_port`. An empty or non-numeric port never matches.
+fn authority_names_site(authority: &str, default_port: u16, site_host: &str, site_port: u16) -> bool {
+    let (host, port) = match authority.strip_prefix('[') {
+        // IPv6 literal: `[addr]` or `[addr]:port`.
+        Some(rest) => match rest.split_once(']') {
+            Some((addr, "")) => (addr, None),
+            Some((addr, tail)) => match tail.strip_prefix(':') {
+                Some(port) => (addr, Some(port)),
+                None => return false,
+            },
+            None => return false,
+        },
+        None => match authority.rsplit_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        },
+    };
+    let port = match port {
+        None => default_port,
+        Some(digits) if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) => {
+            match digits.parse::<u16>() {
+                Ok(port) => port,
+                Err(_) => return false,
+            }
+        }
+        Some(_) => return false,
+    };
+    let normalise = |h: &str| -> String {
+        let h = h.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(h);
+        h.strip_suffix('.').unwrap_or(h).to_ascii_lowercase()
+    };
+    port == site_port && !host.is_empty() && normalise(host) == normalise(site_host)
 }
 
 /// Whether a request may use the shared cache, judged from its method and
-/// headers alone; on success, the normalised `Accept-Encoding` key dimension.
+/// headers alone; on success, the request's [`EncodingBucket`] (the
+/// `Accept-Encoding` key dimension).
 ///
 /// Site opt-in ([`ResponseCache::admits_host`]) and an h2 body announced only
 /// by the stream state are the caller's to check: neither is visible here.
-pub fn cacheable_request(method: &str, headers: &HeaderMap) -> Result<&'static str, RequestBypass> {
+/// [`request_key`] adds the authority and target checks.
+pub fn cacheable_request(method: &str, headers: &HeaderMap) -> Result<EncodingBucket, RequestBypass> {
     if method != "GET" && method != "HEAD" {
         return Err(RequestBypass::Method);
     }
@@ -594,7 +791,7 @@ pub fn cacheable_request(method: &str, headers: &HeaderMap) -> Result<&'static s
         .map(|value| std::str::from_utf8(value.as_bytes()))
         .collect::<Result<Vec<&str>, _>>()
         .map_err(|_| RequestBypass::AcceptEncoding)?;
-    Ok(normalize_accept_encoding(&lines.join(", ")))
+    encoding_bucket(&lines.join(", ")).ok_or(RequestBypass::AcceptEncoding)
 }
 
 // ─── Response admission ───────────────────────────────────────────────────────
@@ -609,6 +806,10 @@ pub enum StoreRefusal {
     /// `Vary: *`, or a `Vary` member other than `Accept-Encoding`: the response
     /// depends on a request header the key does not cover.
     Vary,
+    /// A `Content-Encoding` other than `identity` that is not the coding of
+    /// the key's [`EncodingBucket`], or more than one coding: the entry would
+    /// be served to clients that may not decode it.
+    ContentEncoding,
     /// `no-store`, `no-cache` or `private`.
     Forbidden,
     /// No explicit opt-in to shared caching: no `Cache-Control`, or one with
@@ -633,8 +834,9 @@ fn header_lines<'a>(headers: &'a [(String, String)], name: &'a str) -> impl Iter
         .map(|(_, v)| v.as_str())
 }
 
-/// `true` when every `Vary` member is `Accept-Encoding`, which the key's
-/// encoding dimension already covers (or there is no `Vary` at all).
+/// `true` when every `Vary` member is `Accept-Encoding` (or there is no `Vary`
+/// at all), which the key's [`EncodingBucket`] and the `Content-Encoding` check
+/// in [`ResponseCache::store_lifetime`] cover together.
 fn vary_is_covered_by_key<'a>(lines: impl Iterator<Item = &'a str>) -> bool {
     lines
         .flat_map(|line| line.split(','))
@@ -771,24 +973,73 @@ impl CacheDirectives {
     }
 }
 
-/// Normalise an `Accept-Encoding` request header into a single canonical token
-/// used as the cache Vary dimension.
+/// The [`EncodingBucket`] of a request's (joined) `Accept-Encoding` value, or
+/// `None` when no bucket fits it.
 ///
-/// The upstream may choose at most one content-coding; by collapsing the header
-/// to the single best coding the client advertised we ensure two requests only
-/// share a cache entry when they would accept the same encoding. Preference
-/// order mirrors what most origins pick: `br` > `gzip` > `deflate` > `identity`.
-fn normalize_accept_encoding(header: &str) -> &'static str {
-    let lower = header.to_ascii_lowercase();
-    let accepts = |tok: &str| lower.split(',').any(|part| part.trim().starts_with(tok));
-    if accepts("br") {
-        "br"
-    } else if accepts("gzip") {
-        "gzip"
-    } else if accepts("deflate") {
-        "deflate"
+/// Codings are matched as whole tokens, case-insensitively, `x-gzip` as
+/// `gzip`. A coding is accepted when listed with a weight above zero, or not
+/// listed while `*` is (RFC 9110 §12.5.3); `q=0` refuses it, and a coding
+/// listed more than once is accepted only if every listing accepts it. The
+/// bucket is the first accepted of `br`, `gzip`, `deflate`, which mirrors what
+/// most origins pick, else `identity`; an empty value is `identity`.
+///
+/// `None` when the value refuses an unencoded body (`identity;q=0`, or `*;q=0`
+/// without `identity`), since every bucket must be able to serve one, or when
+/// a parameter is not a readable weight (`q=` with a qvalue).
+fn encoding_bucket(value: &str) -> Option<EncodingBucket> {
+    // Per coding: `None` when not listed, else whether every listing accepts it.
+    let (mut br, mut gzip, mut deflate, mut identity, mut any) = (None, None, None, None, None);
+    for element in value.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+        let (coding, params) = element.split_once(';').unwrap_or((element, ""));
+        let mut accepted = true;
+        for param in params.split(';').map(str::trim).filter(|p| !p.is_empty()) {
+            let (name, weight) = param.split_once('=')?;
+            if !name.trim().eq_ignore_ascii_case("q") {
+                return None;
+            }
+            accepted = qvalue_is_positive(weight.trim())?;
+        }
+        let coding = coding.trim();
+        let slot = if coding == "*" {
+            &mut any
+        } else if coding.eq_ignore_ascii_case("identity") {
+            &mut identity
+        } else {
+            match EncodingBucket::of_coding(coding) {
+                Some(EncodingBucket::Br) => &mut br,
+                Some(EncodingBucket::Gzip) => &mut gzip,
+                Some(EncodingBucket::Deflate) => &mut deflate,
+                Some(EncodingBucket::Identity) | None => continue,
+            }
+        };
+        *slot = Some(slot.unwrap_or(true) && accepted);
+    }
+    if !identity.or(any).unwrap_or(true) {
+        return None;
+    }
+    let accepts = |listed: Option<bool>| listed.or(any).unwrap_or(false);
+    Some(if accepts(br) {
+        EncodingBucket::Br
+    } else if accepts(gzip) {
+        EncodingBucket::Gzip
+    } else if accepts(deflate) {
+        EncodingBucket::Deflate
     } else {
-        "identity"
+        EncodingBucket::Identity
+    })
+}
+
+/// Whether a qvalue (RFC 9110 §12.4.2: `0` to `1` with at most three
+/// decimals) is above zero; `None` when it is not a qvalue.
+fn qvalue_is_positive(qvalue: &str) -> Option<bool> {
+    let (int, frac) = qvalue.split_once('.').unwrap_or((qvalue, ""));
+    if frac.len() > 3 || !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    match int {
+        "0" => Some(frac.bytes().any(|b| b != b'0')),
+        "1" if frac.bytes().all(|b| b == b'0') => Some(true),
+        _ => None,
     }
 }
 
@@ -812,40 +1063,86 @@ mod tests {
 
     #[test]
     fn make_key_includes_scheme_host_port_and_method() {
-        let http = ResponseCache::make_key("http", "GET", "a.com", 80, "/x", "", "");
-        let https = ResponseCache::make_key("https", "GET", "a.com", 443, "/x", "", "");
-        let head = ResponseCache::make_key("http", "HEAD", "a.com", 80, "/x", "", "");
+        let http = ResponseCache::make_key("http", "GET", "a.com", 80, "/x", "", EncodingBucket::Identity);
+        let https = ResponseCache::make_key("https", "GET", "a.com", 443, "/x", "", EncodingBucket::Identity);
+        let head = ResponseCache::make_key("http", "HEAD", "a.com", 80, "/x", "", EncodingBucket::Identity);
         // scheme+port and method are part of the key → no collisions.
         assert_ne!(http, https);
         assert_ne!(http, head);
     }
 
     #[test]
-    fn make_key_varies_on_accept_encoding() {
-        let gz = ResponseCache::make_key("http", "GET", "a.com", 80, "/x", "", "gzip, deflate");
-        let br = ResponseCache::make_key("http", "GET", "a.com", 80, "/x", "", "br, gzip");
-        let none = ResponseCache::make_key("http", "GET", "a.com", 80, "/x", "", "");
+    fn make_key_varies_on_the_encoding_bucket() {
+        let key = |bucket| ResponseCache::make_key("http", "GET", "a.com", 80, "/x", "", bucket);
+        let gz = key(EncodingBucket::Gzip);
         // A br-capable client must not share an entry with a gzip-only client.
-        assert_ne!(gz, br);
-        assert_ne!(gz, none);
-        // Clients that both prefer the same coding share the entry.
-        let gz2 = ResponseCache::make_key("http", "GET", "a.com", 80, "/x", "", "gzip");
-        assert_eq!(gz, gz2);
+        assert_ne!(gz, key(EncodingBucket::Br));
+        assert_ne!(gz, key(EncodingBucket::Identity));
+        assert_eq!(gz, key(EncodingBucket::Gzip));
+        assert_eq!(gz.bucket(), EncodingBucket::Gzip);
+        assert_eq!(gz.as_str(), "http|GET|a.com|80|/x?|ae=gzip");
     }
 
     #[test]
-    fn normalize_accept_encoding_prefers_br_then_gzip() {
-        assert_eq!(normalize_accept_encoding("gzip, deflate, br"), "br");
-        assert_eq!(normalize_accept_encoding("gzip, deflate"), "gzip");
-        assert_eq!(normalize_accept_encoding("deflate"), "deflate");
-        assert_eq!(normalize_accept_encoding(""), "identity");
-        assert_eq!(normalize_accept_encoding("identity"), "identity");
+    fn encoding_bucket_prefers_br_then_gzip_then_deflate() {
+        assert_eq!(encoding_bucket("gzip, deflate, br"), Some(EncodingBucket::Br));
+        assert_eq!(encoding_bucket("gzip, deflate, br, zstd"), Some(EncodingBucket::Br));
+        assert_eq!(encoding_bucket("gzip, deflate"), Some(EncodingBucket::Gzip));
+        assert_eq!(encoding_bucket("deflate"), Some(EncodingBucket::Deflate));
+        assert_eq!(encoding_bucket(""), Some(EncodingBucket::Identity));
+        assert_eq!(encoding_bucket("identity"), Some(EncodingBucket::Identity));
+        assert_eq!(encoding_bucket("GZip, BR"), Some(EncodingBucket::Br));
+    }
+
+    #[test]
+    fn encoding_bucket_reads_weights_wildcards_and_aliases() {
+        // q=0 refuses a coding, in any spelling of zero.
+        assert_eq!(encoding_bucket("br;q=0, gzip"), Some(EncodingBucket::Gzip));
+        assert_eq!(encoding_bucket("br; q=0.000, gzip;Q=0.5"), Some(EncodingBucket::Gzip));
+        assert_eq!(encoding_bucket("gzip;q=0"), Some(EncodingBucket::Identity));
+        assert_eq!(encoding_bucket("gzip;q=0, identity"), Some(EncodingBucket::Identity));
+        assert_eq!(encoding_bucket("gzip, br;q=0.1"), Some(EncodingBucket::Br));
+        assert_eq!(encoding_bucket("gzip;q=1.0"), Some(EncodingBucket::Gzip));
+        // A coding listed twice is accepted only if every listing accepts it.
+        assert_eq!(encoding_bucket("br, br;q=0, gzip"), Some(EncodingBucket::Gzip));
+        // `*` accepts every coding not listed.
+        assert_eq!(encoding_bucket("*"), Some(EncodingBucket::Br));
+        assert_eq!(encoding_bucket("br;q=0, *"), Some(EncodingBucket::Gzip));
+        assert_eq!(encoding_bucket("*;q=0, identity"), Some(EncodingBucket::Identity));
+        // `x-gzip` is `gzip`; tokens are matched whole, never as prefixes.
+        assert_eq!(encoding_bucket("x-gzip"), Some(EncodingBucket::Gzip));
+        assert_eq!(encoding_bucket("brotli"), Some(EncodingBucket::Identity));
+        assert_eq!(encoding_bucket("gzipped, deflated"), Some(EncodingBucket::Identity));
+        // A coding without a bucket leaves the request in `identity`.
+        assert_eq!(encoding_bucket("zstd"), Some(EncodingBucket::Identity));
+    }
+
+    #[test]
+    fn encoding_bucket_refuses_what_no_bucket_fits() {
+        for value in [
+            // No unencoded body accepted.
+            "identity;q=0",
+            "gzip, identity;q=0",
+            "*;q=0",
+            "br;q=0, *;q=0",
+            // Unreadable weights or parameters.
+            "gzip;q=2",
+            "gzip;q=0.0001",
+            "gzip;q=+1",
+            "gzip;q=",
+            "gzip;level=9",
+            "gzip;q",
+        ] {
+            assert_eq!(encoding_bucket(value), None, "{value}");
+        }
+        // `identity` listed with a weight overrides `*;q=0`.
+        assert_eq!(encoding_bucket("*;q=0, identity;q=0.5"), Some(EncodingBucket::Identity));
     }
 
     #[tokio::test]
     async fn does_not_cache_response_with_set_cookie() {
         let cache = ResponseCache::new(8, 60, 3600);
-        let key = ResponseCache::make_key("http", "GET", "a.com", 80, "/x", "", "");
+        let key = ResponseCache::make_key("http", "GET", "a.com", 80, "/x", "", EncodingBucket::Identity);
         let stored = cache
             .put(
                 key.clone(),
@@ -861,7 +1158,7 @@ mod tests {
     #[tokio::test]
     async fn caches_plain_get_and_serves_hit() {
         let cache = ResponseCache::new(8, 60, 3600);
-        let key = ResponseCache::make_key("http", "GET", "a.com", 80, "/x", "", "");
+        let key = ResponseCache::make_key("http", "GET", "a.com", 80, "/x", "", EncodingBucket::Identity);
         let stored = cache
             .put(
                 key.clone(),
@@ -879,7 +1176,7 @@ mod tests {
     #[tokio::test]
     async fn respects_no_store_cache_control() {
         let cache = ResponseCache::new(8, 60, 3600);
-        let key = ResponseCache::make_key("http", "GET", "a.com", 80, "/x", "", "");
+        let key = ResponseCache::make_key("http", "GET", "a.com", 80, "/x", "", EncodingBucket::Identity);
         let stored = cache
             .put(
                 key.clone(),
@@ -936,7 +1233,7 @@ mod tests {
         // 1 MiB budget → 64 KiB per-entry cap.
         let cache = ResponseCache::new(1, 60, 3600);
         assert_eq!(cache.max_entry_bytes(), 64 * 1024);
-        let key = ResponseCache::make_key("http", "GET", "a.com", 80, "/big", "", "");
+        let key = ResponseCache::make_key("http", "GET", "a.com", 80, "/big", "", EncodingBucket::Identity);
         let body = Bytes::from(vec![b'x'; 128 * 1024]);
         let stored = cache.put(key.clone(), 200, shared(&[]), body).await;
         assert!(!stored, "an entry over the per-entry cap must be refused");
@@ -946,7 +1243,7 @@ mod tests {
         assert_eq!(cache.stats().stores, 0);
 
         // A response just under the cap is still cached, byte-exact.
-        let small_key = ResponseCache::make_key("http", "GET", "a.com", 80, "/small", "", "");
+        let small_key = ResponseCache::make_key("http", "GET", "a.com", 80, "/small", "", EncodingBucket::Identity);
         let small = Bytes::from(vec![b'y'; 60 * 1024]);
         assert!(cache.put(small_key.clone(), 200, shared(&[]), small.clone()).await);
         let hit = cache.get(&small_key).await.expect("under-cap entry should be cached");
@@ -960,7 +1257,15 @@ mod tests {
         let cache = ResponseCache::new(4, 60, 3600);
         let body = Bytes::from(vec![b'z'; 64 * 1024]);
         for i in 0..1280 {
-            let key = ResponseCache::make_key("http", "GET", "a.com", 80, &format!("/{i}"), "", "");
+            let key = ResponseCache::make_key(
+                "http",
+                "GET",
+                "a.com",
+                80,
+                &format!("/{i}"),
+                "",
+                EncodingBucket::Identity,
+            );
             cache.put(key, 200, shared(&[]), body.clone()).await;
         }
         let (entries, bytes) = cache.usage().await;
@@ -980,8 +1285,8 @@ mod tests {
     #[tokio::test]
     async fn purge_host_removes_only_matching_host() {
         let cache = ResponseCache::new(8, 60, 3600);
-        let a = ResponseCache::make_key("http", "GET", "a.com", 80, "/x", "", "");
-        let b = ResponseCache::make_key("http", "GET", "b.com", 80, "/x", "", "");
+        let a = ResponseCache::make_key("http", "GET", "a.com", 80, "/x", "", EncodingBucket::Identity);
+        let b = ResponseCache::make_key("http", "GET", "b.com", 80, "/x", "", EncodingBucket::Identity);
         cache.put(a.clone(), 200, shared(&[]), Bytes::from_static(b"a")).await;
         cache.put(b.clone(), 200, shared(&[]), Bytes::from_static(b"b")).await;
         cache.purge_host("a.com").await;
@@ -992,7 +1297,11 @@ mod tests {
     // ── Store admission ──────────────────────────────────────────────────────
 
     fn lifetime(cache_control: &str) -> Result<Duration, StoreRefusal> {
-        ResponseCache::new(8, 60, 3600).store_lifetime(200, &lines(&[("cache-control", cache_control)]))
+        ResponseCache::new(8, 60, 3600).store_lifetime(
+            EncodingBucket::Identity,
+            200,
+            &lines(&[("cache-control", cache_control)]),
+        )
     }
 
     #[test]
@@ -1017,10 +1326,17 @@ mod tests {
     #[test]
     fn forbidden_or_missing_freshness_is_not_stored() {
         let cache = ResponseCache::new(8, 60, 3600);
-        assert_eq!(cache.store_lifetime(200, &[]), Err(StoreRefusal::NoSharedFreshness));
+        assert_eq!(
+            cache.store_lifetime(EncodingBucket::Identity, 200, &[]),
+            Err(StoreRefusal::NoSharedFreshness)
+        );
         // `Expires` alone does not qualify.
         assert_eq!(
-            cache.store_lifetime(200, &lines(&[("expires", "Thu, 01 Jan 2099 00:00:00 GMT")])),
+            cache.store_lifetime(
+                EncodingBucket::Identity,
+                200,
+                &lines(&[("expires", "Thu, 01 Jan 2099 00:00:00 GMT")])
+            ),
             Err(StoreRefusal::NoSharedFreshness)
         );
         assert_eq!(lifetime("must-revalidate"), Err(StoreRefusal::NoSharedFreshness));
@@ -1101,10 +1417,73 @@ mod tests {
     }
 
     #[test]
+    fn content_encoding_must_be_the_buckets_own_coding() {
+        let cache = ResponseCache::new(8, 60, 3600);
+        let store =
+            |bucket, encoding: &str| cache.store_lifetime(bucket, 200, &shared(&[("content-encoding", encoding)]));
+        // The bucket's own coding, and an unencoded body under any bucket.
+        assert!(store(EncodingBucket::Br, "br").is_ok());
+        assert!(store(EncodingBucket::Gzip, "gzip").is_ok());
+        assert!(store(EncodingBucket::Gzip, "X-GZIP").is_ok());
+        assert!(store(EncodingBucket::Deflate, "deflate").is_ok());
+        for bucket in [
+            EncodingBucket::Br,
+            EncodingBucket::Gzip,
+            EncodingBucket::Deflate,
+            EncodingBucket::Identity,
+        ] {
+            assert!(store(bucket, "identity").is_ok(), "{bucket:?}");
+            assert!(cache.store_lifetime(bucket, 200, &shared(&[])).is_ok(), "{bucket:?}");
+        }
+        // Anything else would reach clients that may not decode it.
+        for (bucket, encoding) in [
+            (EncodingBucket::Br, "zstd"),
+            (EncodingBucket::Br, "gzip"),
+            (EncodingBucket::Gzip, "br"),
+            (EncodingBucket::Identity, "gzip"),
+            (EncodingBucket::Identity, "br"),
+            (EncodingBucket::Gzip, "gzip, br"),
+            (EncodingBucket::Gzip, "compress"),
+        ] {
+            assert_eq!(
+                store(bucket, encoding),
+                Err(StoreRefusal::ContentEncoding),
+                "{bucket:?} {encoding}"
+            );
+        }
+        // A second Content-Encoding line is read too.
+        assert_eq!(
+            cache.store_lifetime(
+                EncodingBucket::Gzip,
+                200,
+                &shared(&[("content-encoding", "gzip"), ("content-encoding", "br")])
+            ),
+            Err(StoreRefusal::ContentEncoding)
+        );
+    }
+
+    /// `put` checks the response against the bucket of the key it would be
+    /// stored at, even without the proxy's early check.
+    #[tokio::test]
+    async fn put_refuses_a_body_its_key_bucket_cannot_decode() {
+        let cache = ResponseCache::new(8, 60, 3600);
+        let br = ResponseCache::make_key("http", "GET", "a.com", 80, "/x", "", EncodingBucket::Br);
+        let zstd = shared(&[("content-encoding", "zstd")]);
+        assert!(!cache.put(br.clone(), 200, zstd, Bytes::from_static(b"z")).await);
+        assert!(cache.get(&br).await.is_none());
+        let plain = shared(&[("content-type", "text/plain")]);
+        assert!(cache.put(br.clone(), 200, plain, Bytes::from_static(b"p")).await);
+        assert!(cache.get(&br).await.is_some());
+    }
+
+    #[test]
     fn repeated_cache_control_lines_are_all_read() {
         let cache = ResponseCache::new(8, 60, 3600);
         let headers = lines(&[("cache-control", "public, max-age=60"), ("Cache-Control", "private")]);
-        assert_eq!(cache.store_lifetime(200, &headers), Err(StoreRefusal::Forbidden));
+        assert_eq!(
+            cache.store_lifetime(EncodingBucket::Identity, 200, &headers),
+            Err(StoreRefusal::Forbidden)
+        );
     }
 
     #[test]
@@ -1112,12 +1491,16 @@ mod tests {
         let cache = ResponseCache::new(8, 60, 3600);
         for status in [201, 203, 204, 206, 301, 304, 404, 500] {
             assert_eq!(
-                cache.store_lifetime(status, &shared(&[])),
+                cache.store_lifetime(EncodingBucket::Identity, status, &shared(&[])),
                 Err(StoreRefusal::Status),
                 "{status}"
             );
         }
-        assert!(cache.store_lifetime(200, &shared(&[])).is_ok());
+        assert!(
+            cache
+                .store_lifetime(EncodingBucket::Identity, 200, &shared(&[]))
+                .is_ok()
+        );
     }
 
     #[test]
@@ -1125,24 +1508,32 @@ mod tests {
         let cache = ResponseCache::new(8, 60, 3600);
         for vary in ["*", "Origin", "X-Forwarded-Host", "accept-encoding, origin"] {
             assert_eq!(
-                cache.store_lifetime(200, &shared(&[("vary", vary)])),
+                cache.store_lifetime(EncodingBucket::Identity, 200, &shared(&[("vary", vary)])),
                 Err(StoreRefusal::Vary),
                 "{vary}"
             );
         }
         // A second Vary line is read too.
         assert_eq!(
-            cache.store_lifetime(200, &shared(&[("vary", "Accept-Encoding"), ("vary", "Cookie")])),
+            cache.store_lifetime(
+                EncodingBucket::Identity,
+                200,
+                &shared(&[("vary", "Accept-Encoding"), ("vary", "Cookie")])
+            ),
             Err(StoreRefusal::Vary)
         );
         assert!(
             cache
-                .store_lifetime(200, &shared(&[("vary", "Accept-Encoding")]))
+                .store_lifetime(EncodingBucket::Identity, 200, &shared(&[("vary", "Accept-Encoding")]))
                 .is_ok()
         );
         assert!(
             cache
-                .store_lifetime(200, &shared(&[("Vary", " accept-encoding ,")]))
+                .store_lifetime(
+                    EncodingBucket::Identity,
+                    200,
+                    &shared(&[("Vary", " accept-encoding ,")])
+                )
                 .is_ok()
         );
     }
@@ -1154,13 +1545,18 @@ mod tests {
         let cache = ResponseCache::new(8, u64::MAX, u64::MAX);
         let year = Duration::from_secs(CacheConfig::TTL_LIMIT_SECS);
         assert_eq!(
-            cache.store_lifetime(200, &lines(&[("cache-control", "public")])),
+            cache.store_lifetime(EncodingBucket::Identity, 200, &lines(&[("cache-control", "public")])),
             Ok(year)
         );
-        assert_eq!(
-            cache.store_lifetime(200, &lines(&[("cache-control", "s-maxage=18446744073709551615")])),
-            Ok(year)
-        );
+        assert_eq!(lifetime_with(&cache, "s-maxage=18446744073709551615"), Ok(year));
+    }
+
+    fn lifetime_with(cache: &ResponseCache, cache_control: &str) -> Result<Duration, StoreRefusal> {
+        cache.store_lifetime(
+            EncodingBucket::Identity,
+            200,
+            &lines(&[("cache-control", cache_control)]),
+        )
     }
 
     #[test]
@@ -1168,12 +1564,15 @@ mod tests {
         // default_ttl_secs = 0: a bare `public` has no lifetime left.
         let cache = ResponseCache::new(8, 0, 3600);
         assert_eq!(
-            cache.store_lifetime(200, &lines(&[("cache-control", "public")])),
+            cache.store_lifetime(EncodingBucket::Identity, 200, &lines(&[("cache-control", "public")])),
             Err(StoreRefusal::NoLifetime)
         );
         // max_ttl_secs = 0 caps every lifetime to nothing.
         let cache = ResponseCache::new(8, 60, 0);
-        assert_eq!(cache.store_lifetime(200, &shared(&[])), Err(StoreRefusal::NoLifetime));
+        assert_eq!(
+            cache.store_lifetime(EncodingBucket::Identity, 200, &shared(&[])),
+            Err(StoreRefusal::NoLifetime)
+        );
     }
 
     /// moka's cache-wide `time_to_live` is `max_ttl_secs` (3600 s here); the
@@ -1181,7 +1580,7 @@ mod tests {
     #[tokio::test]
     async fn each_entry_expires_after_its_own_lifetime() {
         let cache = ResponseCache::new(8, 60, 3600);
-        let key = ResponseCache::make_key("http", "GET", "a.com", 80, "/short", "", "");
+        let key = ResponseCache::make_key("http", "GET", "a.com", 80, "/short", "", EncodingBucket::Identity);
         let stored = cache
             .put(
                 key.clone(),
@@ -1200,6 +1599,36 @@ mod tests {
     }
 
     // ── Host opt-in ──────────────────────────────────────────────────────────
+
+    #[test]
+    fn authority_must_name_the_site_and_its_port() {
+        let names = |authority, default_port, port| authority_names_site(authority, default_port, "shop.example", port);
+        // Case, one trailing dot and the scheme's default port normalise away.
+        assert!(names("shop.example", 80, 80));
+        assert!(names("SHOP.Example", 80, 80));
+        assert!(names("shop.example.", 80, 80));
+        assert!(names("shop.example:80", 80, 80));
+        assert!(names("shop.example", 443, 443));
+        assert!(names("shop.example:443", 443, 443));
+        assert!(names("shop.example:8080", 80, 8080));
+        // Another port is another authority, whichever site it routed to.
+        assert!(!names("shop.example:443", 80, 80));
+        assert!(!names("shop.example:80", 443, 443));
+        assert!(!names("shop.example", 80, 8080));
+        assert!(!names("shop.example:8443", 443, 443));
+        // An empty, signed or oversized port, another host, an empty host.
+        assert!(!names("shop.example:", 80, 80));
+        assert!(!names("shop.example:+80", 80, 80));
+        assert!(!names("shop.example:65616", 80, 80));
+        assert!(!names("www.shop.example", 80, 80));
+        assert!(!names("shop.example..", 80, 80));
+        assert!(!names(":80", 80, 80));
+        // IPv6 literals, bracketed or not in the configuration.
+        assert!(authority_names_site("[::1]:8080", 80, "::1", 8080));
+        assert!(authority_names_site("[::1]", 443, "[::1]", 443));
+        assert!(!authority_names_site("[::1]:80", 443, "::1", 443));
+        assert!(!authority_names_site("[::1]x", 80, "::1", 80));
+    }
 
     #[test]
     fn a_cache_built_without_hosts_admits_no_site() {

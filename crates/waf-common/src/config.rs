@@ -1483,14 +1483,18 @@ pub struct HostEntry {
 /// * requests: `GET`/`HEAD` only, never with a body, `Authorization`,
 ///   `Proxy-Authorization`, `Cookie`, `Upgrade`, `Range`, `If-Range`,
 ///   `If-Match`, `If-None-Match`, `If-Modified-Since` or
-///   `If-Unmodified-Since`;
+///   `If-Unmodified-Since`; never with a `Host` other than the site's own
+///   (another port, say), a path or query that is not valid UTF-8, or an
+///   `Accept-Encoding` that refuses an unencoded body;
 /// * responses: status `200` only (never `206`), no `Set-Cookie`, no `Vary`
-///   other than `Accept-Encoding` (`Vary: *` included), and `Cache-Control`
-///   that explicitly opts in to shared caching: `public` or `s-maxage=N`, with
-///   none of `no-store`, `no-cache` or `private`. A bare `max-age=N` does
-///   **not** qualify: an origin whose responses depend on a request header
-///   the cache does not see (an API key in a custom header, say) may send
-///   one, so a shared response must say `public` or `s-maxage`.
+///   other than `Accept-Encoding` (`Vary: *` included), no `Content-Encoding`
+///   but the one the request's encoding bucket names (`br`, `gzip` or
+///   `deflate`; an unencoded body always qualifies), and `Cache-Control` that
+///   explicitly opts in to shared caching: `public` or `s-maxage=N`, with none
+///   of `no-store`, `no-cache` or `private`. A bare `max-age=N` does **not**
+///   qualify: an origin whose responses depend on a request header the cache
+///   does not see (an API key in a custom header, say) may send one, so a
+///   shared response must say `public` or `s-maxage`.
 ///
 /// Lifetime (TTL): `s-maxage` if present, else `max-age`, capped at
 /// [`Self::max_ttl_secs`]. A `public` response with neither is held for
@@ -1498,9 +1502,9 @@ pub struct HostEntry {
 /// `Cache-Control` at all (an `Expires` header alone does not qualify), a
 /// lifetime of zero, an unparsable (anything but digits), negative or repeated
 /// `max-age`/`s-maxage`, and `must-revalidate`/`proxy-revalidate` without a
-/// lifetime, since this cache never revalidates. Each entry expires after its own lifetime. Both
-/// TTL settings are at most one year ([`Self::TTL_LIMIT_SECS`]); a config
-/// naming more fails to load.
+/// lifetime, since this cache never revalidates. Each entry expires after its
+/// own lifetime. Both TTL settings are at most one year
+/// ([`Self::TTL_LIMIT_SECS`]); a config naming more fails to load.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CacheConfig {
