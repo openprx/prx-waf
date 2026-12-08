@@ -111,7 +111,7 @@ override the matching TOML fields.
 
 ### Manual Build
 
-**Prerequisites:** Rust 1.94+, PostgreSQL 16+
+**Prerequisites:** Rust 1.95+, PostgreSQL 16+
 
 The Rust floor is `rust-version` in the workspace manifest, so `cargo` names it
 before it compiles anything rather than failing somewhere in the dependency
