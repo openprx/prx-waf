@@ -291,3 +291,91 @@ fn benign_html_and_json_fields_keep_their_lane2_verdicts() -> TestResult {
     assert!(!v.degraded, "xss in json");
     Ok(())
 }
+
+/// A clock that moves a millisecond on every read until it is frozen, then
+/// stays where it is: the header phase looks slow and the body phase free.
+struct HeaderOnlyTime {
+    base: Instant,
+    offset_us: Arc<AtomicU64>,
+    stepping: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl HeaderOnlyTime {
+    fn new() -> Self {
+        Self {
+            base: Instant::now(),
+            offset_us: Arc::new(AtomicU64::new(0)),
+            stepping: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        }
+    }
+
+    fn clock(&self) -> Lane2Clock {
+        let (base, offset, stepping) = (self.base, Arc::clone(&self.offset_us), Arc::clone(&self.stepping));
+        Lane2Clock::from_fn(move || {
+            let step = if stepping.load(Ordering::SeqCst) { 1_000 } else { 0 };
+            base + Duration::from_micros(offset.fetch_add(step, Ordering::SeqCst))
+        })
+    }
+
+    fn freeze(&self) {
+        self.stepping.store(false, Ordering::SeqCst);
+    }
+}
+
+/// `<b><p>` pairs closed by `</b>`: the costliest markup the element cap
+/// admits, 256 start tags that the adoption agency grows to 8 260 elements.
+fn adoption(pairs: usize) -> String {
+    let mut s = String::new();
+    for i in 0..pairs {
+        let _ = write!(s, "<b x={i}><p>");
+    }
+    s.push_str(&"</b>".repeat(pairs));
+    s
+}
+
+/// B10 review F2: the header phase may spend only its own slice of the Lane 2
+/// deadline, so expensive header fields cannot starve the body. Two headers of
+/// 256-tag adoption-agency markup and a clock that runs a millisecond per read
+/// while the header phase is inspected: the header phase stops, and the body's
+/// XSS is still scored. Before the slice existed, the header phase spent the
+/// whole 5 ms and the body ran no Lane 2 at all.
+#[test]
+fn expensive_headers_cannot_starve_the_body() -> TestResult {
+    let cfg = shipped_config()?;
+    let markup = adoption(128);
+    let headers = [("referer", markup.as_str()), ("x-forwarded-for", markup.as_str())];
+    let body = br#"{"bio":"<img src=x onerror=alert(document.cookie)>"}"#;
+    for mode in ["log_only", "enforce"] {
+        let time = HeaderOnlyTime::new();
+        let sub = ContentSecuritySubsystem::with_config(compile(&cfg, mode, time.clock())?);
+        // Lane 1 is off for this host: its XSS regex would veto the body
+        // before Lane 2 runs.
+        let mut map: Vec<(&str, &str)> = headers.to_vec();
+        map.push(("content-type", "application/json"));
+        let ctx = request(host(false), "", &map, body);
+        let mut state = ContentInspectionState::new(sub.config().budget);
+
+        let header = sub.evaluate_scoped(&ctx, InspectionScope::Header, &mut state);
+        assert!(
+            matches!(header, ContentVerdict::Semantic(ref v) if v.degraded),
+            "{mode}: the header phase stops and is degraded, got {header:?}"
+        );
+        assert!(
+            !state.lane2_deadline_expired(),
+            "{mode}: the request-wide deadline is not spent by the header phase"
+        );
+
+        time.freeze();
+        let ContentVerdict::Semantic(body_verdict) = sub.evaluate_scoped(&ctx, InspectionScope::Body, &mut state)
+        else {
+            return Err(format!("{mode}: expected a Lane 2 body verdict").into());
+        };
+        let keys = rule_keys(&body_verdict);
+        assert!(
+            keys.contains(&"xss.event_handler") && keys.contains(&"xss.js_exfil"),
+            "{mode}: the body XSS is still scored: {keys:?}"
+        );
+        assert_eq!(body_verdict.recommendation, SemanticAction::Block, "{mode}");
+    }
+    Ok(())
+}

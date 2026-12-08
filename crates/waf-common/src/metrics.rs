@@ -84,7 +84,7 @@ pub struct MetricsConfig {
     ///
     /// This is the only number in the file that decides how many time series
     /// this process can produce, so it is worth setting deliberately: at most
-    /// `28 x max_host_labels + 236` series (`docs/metrics.md`). The default of
+    /// `28 x max_host_labels + 245` series (`docs/metrics.md`). The default of
     /// 128 fits every deployment that fits in one node's routing table with
     /// room to spare.
     pub max_host_labels: usize,
@@ -560,13 +560,26 @@ pub enum BudgetEvent {
     /// The `CrowdSec` bouncer had no decision cache and could not reach LAPI, so
     /// `crowdsec.fallback_action` was applied.
     CrowdSecFallback,
+
+    // ── §2.1 Lane 2 deadline ─────────────────────────────────────────────────
+    // Appended rather than placed beside the other `lane2_budget` rows, so the
+    // variants other batches add stay where they are.
+    /// `lane2_deadline_ms` passed: the rest of the request's Lane 2 work was
+    /// skipped and the request degraded. **Unit: requests.** In `enforce`
+    /// mode an expiry is a request Lane 2 could not block, which is the
+    /// number to alert on.
+    Lane2Deadline,
+    /// `lane2_header_deadline_ms` passed in the header phase: the rest of the
+    /// header phase's Lane 2 work was skipped and the request degraded, and
+    /// the body keeps the rest of `lane2_deadline_ms`. **Unit: requests.**
+    Lane2HeaderDeadline,
 }
 
 impl BudgetEvent {
     /// Every variant, in declaration order. The exposition walks this, so a new
     /// variant appears in `/metrics` (at zero) the moment it is added — a
     /// counter an operator has never seen fire still has to be graphable.
-    const ALL: [Self; 66] = [
+    const ALL: [Self; 68] = [
         Self::HeaderValueCountExceeded,
         Self::HeaderFoldBytesExceeded,
         Self::DuplicateHost,
@@ -633,6 +646,8 @@ impl BudgetEvent {
         Self::UpstreamWriteTimeout,
         Self::AppSecUnavailable,
         Self::CrowdSecFallback,
+        Self::Lane2Deadline,
+        Self::Lane2HeaderDeadline,
     ];
 
     const fn index(self) -> usize {
@@ -724,6 +739,8 @@ impl BudgetEvent {
             Self::UpstreamWriteTimeout => ("upstream_timeout", "write"),
             Self::AppSecUnavailable => ("crowdsec", "appsec_timeout"),
             Self::CrowdSecFallback => ("crowdsec", "decision_cache_blind"),
+            Self::Lane2Deadline => ("lane2_budget", "deadline_ms"),
+            Self::Lane2HeaderDeadline => ("lane2_budget", "header_deadline_ms"),
         }
     }
 }
@@ -2220,15 +2237,15 @@ mod tests {
         assert_eq!(distinct, 17, "16 bounded hosts plus __other__");
     }
 
-    /// `docs/metrics.md` gives the worst case as `28H + 236` series, `H` being
+    /// `docs/metrics.md` gives the worst case as `28H + 245` series, `H` being
     /// `max_host_labels`: 28 per host label value (4 request actions, 5 status
-    /// classes, 19 duration samples) for `H` hosts plus `__other__`, and 208
+    /// classes, 19 duration samples) for `H` hosts plus `__other__`, and 217
     /// without a host label. Counted here on the real exposition, with more
     /// hostnames than the bound admits, so the documented figures and the code
     /// cannot drift apart.
     #[test]
     fn the_documented_series_count_is_the_exposition() {
-        for (bound, documented) in [(0, 243), (4, 355), (16, 691), (128, 3_827)] {
+        for (bound, documented) in [(0, 245), (4, 357), (16, 693), (128, 3_829)] {
             let m = Metrics::new(bound);
             for i in 0..bound + 3 {
                 m.state.hosts.resolve(&format!("host-{i}.example"));
@@ -2238,7 +2255,7 @@ mod tests {
                 .lines()
                 .filter(|line| !line.is_empty() && !line.starts_with('#'))
                 .count();
-            assert_eq!(series, 28 * bound + 243, "max_host_labels = {bound}");
+            assert_eq!(series, 28 * bound + 245, "max_host_labels = {bound}");
             assert_eq!(series, documented, "the docs/metrics.md row for {bound}");
         }
     }

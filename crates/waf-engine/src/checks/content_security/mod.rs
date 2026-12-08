@@ -118,6 +118,14 @@ static LANE2_DEADLINE_EXPIRIES: AtomicU64 = AtomicU64::new(0);
 /// `u64::MAX` before the first one.
 static LANE2_DEADLINE_LAST_WARN: AtomicU64 = AtomicU64::new(u64::MAX);
 
+/// Header-slice expiries since the process started (requests). Never reset;
+/// the throttled WARN prints it.
+static LANE2_HEADER_DEADLINE_EXPIRIES: AtomicU64 = AtomicU64::new(0);
+
+/// Seconds since [`DEADLINE_WARN_EPOCH`] at the last header-slice WARN, or
+/// `u64::MAX` before the first one.
+static LANE2_HEADER_DEADLINE_LAST_WARN: AtomicU64 = AtomicU64::new(u64::MAX);
+
 /// Monotonic anchor for the deadline WARN throttle.
 static DEADLINE_WARN_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
 
@@ -135,15 +143,7 @@ fn warn_lane2_deadline(ctx: &RequestCtx, scope: InspectionScope, deadline: Durat
     let total = LANE2_DEADLINE_EXPIRIES
         .fetch_add(1, Ordering::Relaxed)
         .saturating_add(1);
-    let now = DEADLINE_WARN_EPOCH.elapsed().as_secs();
-    let last = LANE2_DEADLINE_LAST_WARN.load(Ordering::Relaxed);
-    if last != u64::MAX && now.saturating_sub(last) < DEADLINE_WARN_INTERVAL_SECS {
-        return;
-    }
-    if LANE2_DEADLINE_LAST_WARN
-        .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-        .is_err()
-    {
+    if !deadline_warn_due(&LANE2_DEADLINE_LAST_WARN) {
         return;
     }
     tracing::warn!(
@@ -156,6 +156,43 @@ fn warn_lane2_deadline(ctx: &RequestCtx, scope: InspectionScope, deadline: Durat
          request's semantic inspection was skipped and the verdict is marked degraded. Lane 1 and \
          OWASP CRS still decided the request."
     );
+}
+
+/// Say, at most once per [`DEADLINE_WARN_INTERVAL_SECS`], that the header
+/// phase's slice of the Lane 2 deadline cut a header phase short (B10 review
+/// F2).
+fn warn_lane2_header_deadline(ctx: &RequestCtx, slice: Duration) {
+    let total = LANE2_HEADER_DEADLINE_EXPIRIES
+        .fetch_add(1, Ordering::Relaxed)
+        .saturating_add(1);
+    if !deadline_warn_due(&LANE2_HEADER_DEADLINE_LAST_WARN) {
+        return;
+    }
+    tracing::warn!(
+        expired_requests = total,
+        header_deadline_ms = slice.as_millis(),
+        host = %ctx.host,
+        path = %ctx.path,
+        "Lane 2 header-phase deadline reached (content_security.budget.lane2_header_deadline_ms): the \
+         rest of this request's header-phase semantic inspection was skipped and the verdict is marked \
+         degraded. The body keeps the rest of lane2_deadline_ms. Lane 1 and OWASP CRS still decided \
+         the request."
+    );
+}
+
+/// Whether a throttled deadline WARN may be emitted now: the first call, and
+/// then at most once per [`DEADLINE_WARN_INTERVAL_SECS`]. `last_warn` holds
+/// the seconds since [`DEADLINE_WARN_EPOCH`] at the last emitted line; a
+/// caller that loses the race to another thread emits nothing.
+fn deadline_warn_due(last_warn: &AtomicU64) -> bool {
+    let now = DEADLINE_WARN_EPOCH.elapsed().as_secs();
+    let last = last_warn.load(Ordering::Relaxed);
+    if last != u64::MAX && now.saturating_sub(last) < DEADLINE_WARN_INTERVAL_SECS {
+        return false;
+    }
+    last_warn
+        .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
 }
 
 /// Content-security subsystem — owns the Lane 1 detectors, the Lane 2 detector
@@ -226,6 +263,16 @@ impl ContentSecuritySubsystem {
                 max_body_bytes = lane1_body_budget.max_body_bytes(),
                 "Lane 1 body budget ACTIVE: request bodies larger than this are not inspected by the \
                  sqli/xss/rce/traversal detectors (content_security.lane1.max_body_bytes)"
+            );
+        }
+        // A header-scope cap above the request-wide cap it lowers changes
+        // nothing; say so once per load instead of clamping it in silence
+        // (B10 review F5).
+        for (header_key, header_value, request_key, request_value) in config.budget.ineffective_header_caps() {
+            tracing::warn!(
+                "content_security.budget.{header_key} = {header_value} is above \
+                 content_security.budget.{request_key} = {request_value} and has no effect: the header \
+                 scope uses the smaller of the two"
             );
         }
         let legacy_checkers: Vec<Box<dyn Check>> = vec![
@@ -562,9 +609,15 @@ impl ContentSecuritySubsystem {
         signals
     }
 
-    /// Whether the request's Lane 2 deadline has passed, `running` being the
-    /// Lane 2 time of the current phase so far. The first time it is found
-    /// passed, the request is marked degraded and the expiry is logged.
+    /// Whether the current phase's Lane 2 deadline has passed, `running`
+    /// being the Lane 2 time of the phase so far. The first time it is found
+    /// passed, the request is marked degraded and the expiry is counted and
+    /// logged.
+    ///
+    /// In the header scope the deadline is the header slice (B10 review F2).
+    /// When only the slice has passed, the header phase stops and the body
+    /// windows keep the rest of the request's deadline; when the request's
+    /// deadline has passed too, every later phase and window skips Lane 2.
     fn lane2_deadline_passed(
         &self,
         ctx: &RequestCtx,
@@ -572,14 +625,21 @@ impl ContentSecuritySubsystem {
         state: &mut ContentInspectionState,
         running: Duration,
     ) -> bool {
-        if state.lane2_deadline_expired() {
+        if state.lane2_deadline_expired() || (scope == InspectionScope::Header && state.lane2_header_deadline_expired())
+        {
             return true;
         }
         if !state.lane2_deadline_reached(running) {
             return false;
         }
-        if state.expire_lane2_deadline() {
-            warn_lane2_deadline(ctx, scope, self.config.budget.lane2_deadline);
+        if state.lane2_request_deadline_reached(running) {
+            if state.expire_lane2_deadline() {
+                metrics::record_budget_event(metrics::BudgetEvent::Lane2Deadline);
+                warn_lane2_deadline(ctx, scope, self.config.budget.lane2_deadline);
+            }
+        } else if state.expire_lane2_header_deadline() {
+            metrics::record_budget_event(metrics::BudgetEvent::Lane2HeaderDeadline);
+            warn_lane2_header_deadline(ctx, self.config.budget.lane2_header_deadline);
         }
         true
     }
@@ -2734,6 +2794,17 @@ mod tests {
     /// deadline and only four detectors: a probe, the slow detector, and two
     /// probes after it.
     fn deadline_subsystem(time: &FakeTime, cost: Duration, mode: &str) -> (ContentSecuritySubsystem, DeadlineCalls) {
+        deadline_subsystem_sliced(time, cost, mode, None)
+    }
+
+    /// [`deadline_subsystem`], with `header_slice` in place of the shipped
+    /// `lane2_header_deadline_ms` when it is given.
+    fn deadline_subsystem_sliced(
+        time: &FakeTime,
+        cost: Duration,
+        mode: &str,
+        header_slice: Option<Duration>,
+    ) -> (ContentSecuritySubsystem, DeadlineCalls) {
         let mut src = enabled_enforce_source();
         src.enforcement_mode = mode.to_string();
         let mut cfg = RuntimeContentSecurityConfig::compile(&src).expect("valid");
@@ -2742,6 +2813,14 @@ mod tests {
             Duration::from_millis(5),
             "the shipped deadline"
         );
+        assert_eq!(
+            cfg.budget.lane2_header_deadline,
+            Duration::from_millis(2),
+            "the shipped header slice"
+        );
+        if let Some(slice) = header_slice {
+            cfg.budget.lane2_header_deadline = slice;
+        }
         cfg.lane2_clock = time.clock();
         let mut sub = ContentSecuritySubsystem::with_config(cfg);
         let calls = DeadlineCalls {
@@ -2837,11 +2916,17 @@ mod tests {
     }
 
     /// The deadline is per request: the time one phase spends counts against
-    /// the next, and the next phase stops when the sum passes it.
+    /// the next, and the next phase stops when the sum passes it. The header
+    /// slice is the whole deadline here, so only the sum is under test.
     #[test]
     fn the_deadline_is_summed_over_the_phases_of_a_request() {
         let time = FakeTime::new();
-        let (sub, calls) = deadline_subsystem(&time, Duration::from_millis(3), "log_only");
+        let (sub, calls) = deadline_subsystem_sliced(
+            &time,
+            Duration::from_millis(3),
+            "log_only",
+            Some(Duration::from_millis(5)),
+        );
         let req = one_view_header_ctx();
         let mut st = sub_state(&sub);
         let _ = sub.evaluate_scoped(&req, InspectionScope::Header, &mut st);
@@ -2854,6 +2939,64 @@ mod tests {
             "6 ms of 5: the second phase stops after the slow one"
         );
         assert!(st.lane2_deadline_expired() && v.degraded);
+        assert!(
+            !st.lane2_header_deadline_expired(),
+            "the request-wide deadline, not the slice"
+        );
+    }
+
+    /// B10 review F2: the header phase stops at its slice of the deadline, and
+    /// the body keeps the rest of it. A slow detector in the header phase used
+    /// to spend the whole deadline there and leave the body no Lane 2 at all.
+    /// In both modes, and an expiry is never a refusal.
+    #[test]
+    fn the_header_phase_stops_at_its_slice_and_the_body_keeps_the_rest() {
+        for mode in ["log_only", "enforce"] {
+            let time = FakeTime::new();
+            let (sub, calls) = deadline_subsystem(&time, Duration::from_millis(2), mode);
+            let req = one_view_header_ctx();
+            let mut st = sub_state(&sub);
+            let v = semantic(sub.evaluate_scoped(&req, InspectionScope::Header, &mut st));
+            assert_eq!(
+                calls.get(),
+                (1, 1, 0, 0),
+                "{mode}: 2 ms of the 2 ms slice: the phase stops"
+            );
+            assert!(st.lane2_header_deadline_expired() && v.degraded, "{mode}");
+            assert!(!st.lane2_deadline_expired(), "{mode}: 2 ms of 5: the request goes on");
+
+            // A second header phase of the same request runs nothing.
+            let _ = sub.evaluate_scoped(&req, InspectionScope::Header, &mut st);
+            assert_eq!(calls.get(), (1, 1, 0, 0), "{mode}: the slice is spent");
+
+            // The body runs the detectors the header phase never reached.
+            let _ = sub.evaluate_scoped(&ctx(), InspectionScope::Body, &mut st);
+            let (before, slow, after_a, after_b) = calls.get();
+            assert!(
+                before >= 2 && slow >= 2 && after_a >= 1 && after_b >= 1,
+                "{mode}: the body keeps 3 ms, got {:?}",
+                calls.get()
+            );
+        }
+    }
+
+    /// Control: with the slice switched off (equal to the deadline) the same
+    /// header phase runs in full, and nothing is degraded.
+    #[test]
+    fn a_header_slice_equal_to_the_deadline_is_no_slice() {
+        let time = FakeTime::new();
+        let (sub, calls) = deadline_subsystem_sliced(
+            &time,
+            Duration::from_millis(2),
+            "log_only",
+            Some(Duration::from_millis(5)),
+        );
+        let req = one_view_header_ctx();
+        let mut st = sub_state(&sub);
+        let v = semantic(sub.evaluate_scoped(&req, InspectionScope::Header, &mut st));
+        assert_eq!(calls.get(), (1, 1, 1, 1));
+        assert!(!st.lane2_header_deadline_expired() && !st.lane2_deadline_expired());
+        assert!(!v.degraded);
     }
 
     /// Lane 1 runs before Lane 2 and is never skipped by the deadline: a

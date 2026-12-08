@@ -94,25 +94,25 @@ what is inside the fold; naming it is what the bound exists to prevent.
 | `prxwaf_detections_total` | 26 phases × 3 actions | 1 | 78 |
 | `prxwaf_degraded_requests_total` | — | 1 | 1 |
 | `prxwaf_inspection_duration_seconds` | 3 lanes | 21 (18 buckets + `+Inf` + sum + count) | 63 |
-| `prxwaf_budget_events_total` | 66 `(subsystem, limit)` pairs | 1 | 66 |
+| `prxwaf_budget_events_total` | 68 `(subsystem, limit)` pairs | 1 | 68 |
 | `prxwaf_queue_depth` | 5 queues | 1 | 5 |
 | `prxwaf_db_pool` | 2 states | 1 | 2 |
 
-Total = **`28H + 243`**, where `H` = `max_host_labels`.
+Total = **`28H + 245`**, where `H` = `max_host_labels`.
 
 | `max_host_labels` | Series |
 |--:|--:|
-| 0 (fold everything) | 243 |
-| 4 | 355 |
-| 16 | 691 |
-| **128 (default)** | **3 827** |
-| 4096 (the clamp) | 114 931 |
+| 0 (fold everything) | 245 |
+| 4 | 357 |
+| 16 | 693 |
+| **128 (default)** | **3 829** |
+| 4096 (the clamp) | 114 933 |
 
 The rows up to 128 are measured, not only calculated: the `waf-common` unit
 test `the_documented_series_count_is_the_exposition` builds the registry in
 process with each bound, resolves three more hostnames than the bound admits,
-and counts the sample lines of the exposition — **exactly 243, 355, 691 and
-3 827 series**, the host label values plus `__other__`, with the extra
+and counts the sample lines of the exposition — **exactly 245, 357, 693 and
+3 829 series**, the host label values plus `__other__`, with the extra
 hostnames folded into it. A family, label value or bucket added without
 updating the formula there fails that test.
 

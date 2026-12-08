@@ -89,7 +89,14 @@ impl Lane2Clock {
         Self(None)
     }
 
-    /// A clock that reads `now` instead of the system clock.
+    /// **Test only.** A clock that reads `now` instead of the system clock.
+    ///
+    /// Public, and hidden from the documentation, only because the deadline
+    /// tests in `tests/`, in the gateway crate and in the fuzz targets are
+    /// separate crates and cannot see a `#[cfg(test)]` item. Production code
+    /// never calls it: a config compiled from a file always has
+    /// [`Self::system`] (B10 review F8).
+    #[doc(hidden)]
     #[must_use]
     pub fn from_fn(now: impl Fn() -> Instant + Send + Sync + 'static) -> Self {
         Self(Some(Arc::new(now)))
@@ -154,7 +161,8 @@ pub struct RuntimeContentSecurityConfig {
     pub uninspectable_body: UninspectableBodyPolicy,
     /// The clock the Lane 2 deadline (`budget.lane2_deadline`) is measured
     /// on. Always the system clock when compiled from a config file; tests
-    /// replace it.
+    /// replace it (see [`Lane2Clock::from_fn`]), and nothing else should.
+    #[doc(hidden)]
     pub lane2_clock: Lane2Clock,
 }
 

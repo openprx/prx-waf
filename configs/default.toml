@@ -989,6 +989,11 @@ max_header_html_parse_attempts = 3    # of max_html_parse_attempts_per_request
 # marked degraded, while Lane 1 and CRS still decide (log_only and enforce). See
 # docs/dos-budget.md §2.1. Raising it is the runtime rollback.
 lane2_deadline_ms = 5
+# The header phase's slice of lane2_deadline_ms: the header phase stops here and
+# the body windows keep the rest, so expensive header fields cannot spend the
+# deadline the body's inspection needs. Must be > 0 and at most lane2_deadline_ms;
+# equal to it means no separate slice.
+lane2_header_deadline_ms = 2
 
 # ── Lane 1 body budget — ON BY DEFAULT at 64 KiB, and here is what it costs ───
 # The only work budget that applies to Lane 1: the four frozen legacy regex
