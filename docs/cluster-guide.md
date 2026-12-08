@@ -82,45 +82,67 @@ Generated cluster CA:
 
 ### 3. Start the cluster
 
-A worker cannot join from a plain `up -d`: the main admits only a worker that
-presents a join token minted by the main. Tokens are signed with the CA key, which
-only `node-a` holds, and each token is single-use, so mint one per worker. Start
-the main first, mint the tokens through its admin API, then start the workers with
-them:
+A worker cannot join from a plain `up -d`: the join handshake needs a join token
+minted by the main. (The token gates the handshake and its answer, not the whole
+cluster: a declared member with a valid node certificate can still heartbeat and
+sync rules without one. The admission boundary today is the node certificate plus
+`cluster.members`; closing that gap is tracked separately.) Tokens are signed with
+the CA key, which only `node-a` holds. A token binds to the first worker that uses
+it; that worker may present it again, for example after a restart, until it
+expires, and no other node can use it. Mint one token per worker. Start the main
+first, mint the tokens through its admin API, then start the workers with them.
+Run this on the cluster host. Secrets are read without echo and handed to curl on
+stdin, so they never appear in a process listing or in shell history:
 
 ```bash
-# 1. Start the main (and the database).
+# 1. Start the main (and the database) and wait until it is healthy.
 podman-compose -f docker-compose.cluster.yml up -d node-a
+until curl -sf http://127.0.0.1:16827/health >/dev/null; do sleep 2; done
 
 # 2. Log in to the main as admin and keep the access token.
-ADMIN_JWT=$(curl -sf -X POST http://127.0.0.1:16827/api/auth/login \
-    -H 'Content-Type: application/json' \
-    -d "{\"username\":\"admin\",\"password\":\"$ADMIN_PASSWORD\"}" \
+read -rs -p 'Admin password: ' ADMIN_PASSWORD; echo
+esc=$(printf '%s' "$ADMIN_PASSWORD" | sed 's/\\/\\\\/g; s/"/\\"/g')
+ADMIN_JWT=$(printf '{"username":"admin","password":"%s"}' "$esc" \
+    | curl -sf -X POST http://127.0.0.1:16827/api/auth/login \
+        -H 'Content-Type: application/json' --data-binary @- \
     | grep -o '"access_token":"[^"]*"' | cut -d'"' -f4)
+unset esc
+[ -n "$ADMIN_JWT" ] || { echo 'login failed' >&2; return 1 2>/dev/null || exit 1; }
 
 # 3. Mint one join token per worker (ttl_ms is the lifetime; default 1 hour).
 mint() {
-    curl -sf -X POST http://127.0.0.1:16827/api/cluster/token \
-        -H "Authorization: Bearer $ADMIN_JWT" \
-        -H 'Content-Type: application/json' \
-        -d '{"ttl_ms":600000}' | grep -o '"token":"[^"]*"' | cut -d'"' -f4
+    printf 'header = "Authorization: Bearer %s"\n' "$ADMIN_JWT" \
+        | curl -sf -K - -X POST http://127.0.0.1:16827/api/cluster/token \
+            -H 'Content-Type: application/json' -d '{"ttl_ms":600000}' \
+        | grep -o '"token":"[^"]*"' | cut -d'"' -f4
 }
-export PRXWAF_CLUSTER_JOIN_TOKEN_B=$(mint)
-export PRXWAF_CLUSTER_JOIN_TOKEN_C=$(mint)
+PRXWAF_CLUSTER_JOIN_TOKEN_B=$(mint)
+PRXWAF_CLUSTER_JOIN_TOKEN_C=$(mint)
+[ -n "$PRXWAF_CLUSTER_JOIN_TOKEN_B" ] && [ -n "$PRXWAF_CLUSTER_JOIN_TOKEN_C" ] \
+    || { echo 'token mint failed' >&2; return 1 2>/dev/null || exit 1; }
+export PRXWAF_CLUSTER_JOIN_TOKEN_B PRXWAF_CLUSTER_JOIN_TOKEN_C
 
 # 4. Start the workers; the compose file passes each token to its worker as
 #    PRXWAF_CLUSTER_JOIN_TOKEN (cluster.join_token).
 podman-compose -f docker-compose.cluster.yml up -d node-b node-c
+
+# 5. Confirm the joins in the main's log, then drop the secrets from this shell.
+podman logs cluster-node-a 2>&1 | grep -E 'JoinRequest'   # Accepting ... from=node-b / node-c
+unset ADMIN_PASSWORD ADMIN_JWT PRXWAF_CLUSTER_JOIN_TOKEN_B PRXWAF_CLUSTER_JOIN_TOKEN_C
 ```
 
-The endpoint exists on the main only and needs the admin login; it answers 404 on
-a node without the CA key. Treat a join token as a credential: do not log it, and
-let it expire (or be used once) rather than reusing it. A worker that is restarted
-after its token was spent or expired needs a fresh token. To keep tokens out of
-your shell history, put them in `.env` as `PRXWAF_CLUSTER_JOIN_TOKEN_B` and `_C`
-instead of exporting them. `tests/e2e-cluster.sh` follows exactly this sequence
-with per-run generated secrets and fails if the workers do not join within a
-bounded wait.
+The route exists on every node, and needs the admin login; it refuses with 404 on
+a node that has no CA key. Treat a join token as a credential: do not log it, and
+let it expire. A worker restarted after its token expired needs a fresh token. If
+you would rather keep the tokens in `.env` as `PRXWAF_CLUSTER_JOIN_TOKEN_B` and
+`_C`, give the file mode 0600 and delete those lines once the workers have joined.
+Join tokens, like `JWT_SECRET`, `MASTER_KEY` and the admin password, are passed to
+the containers as environment variables, so they are visible through
+`podman inspect` (and podman-compose hands them to podman as `-e` arguments while
+it creates the containers): restrict access to the container host, and do not run
+compose with `--verbose` on a production host. `tests/e2e-cluster.sh` follows the
+same sequence with per-run generated secrets, asserts the joins from the main's
+log, and fails if the workers do not join within a bounded wait.
 
 ### 4. Verify the cluster is healthy
 
@@ -147,6 +169,10 @@ The Cluster section (sidebar) shows:
 - Join token management
 
 ### 6. Run the end-to-end test
+
+> **Warning:** `tests/e2e-cluster.sh` ends with `compose down -v` and its generated
+> secrets override `.env`. It deletes the database and every certificate volume,
+> including the CA. Never run it against a cluster you want to keep.
 
 ```bash
 ./tests/e2e-cluster.sh

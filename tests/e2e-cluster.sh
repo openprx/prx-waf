@@ -5,7 +5,11 @@
 # Spins up a 3-node cluster (1 main + 2 workers) using docker-compose.cluster.yml,
 # then verifies:
 #   1. All 3 nodes become healthy and both workers join the main with a join
-#      token minted per worker through node-a `POST /api/cluster/token`
+#      token minted per worker through node-a `POST /api/cluster/token`. The join
+#      is asserted from node-a's log (`Accepting JoinRequest` for node-b and
+#      node-c, no `Rejecting JoinRequest` for them), not from the peer count:
+#      a declared member that heartbeats is counted as a peer even when its join
+#      was rejected.
 #   2. Rule created on main (node-a) is synced to workers (node-b, node-c)
 #   3. Stopping node-a triggers election; a new main is elected
 #
@@ -17,6 +21,16 @@
 # Usage:
 #   chmod +x tests/e2e-cluster.sh
 #   ./tests/e2e-cluster.sh
+#   E2E_CORRUPT_TOKEN=1 ./tests/e2e-cluster.sh   # negative self-check: node-c gets
+#                                                # a corrupted token; must go RED
+#
+# WARNING: this script ends with `compose down -v` and its generated secrets
+# override .env. It deletes the database and every certificate volume, including
+# the CA. Never run it against a cluster you want to keep.
+#
+# Join tokens are bound to the first node that uses them (that node may present
+# one again until it expires); each worker gets its own. Secrets are sent to curl
+# on stdin, never in its argument list.
 # ─────────────────────────────────────────────────────────────────────────────
 
 set -euo pipefail
@@ -88,32 +102,76 @@ JOIN_WAIT="${JOIN_WAIT:-90}"           # bounded wait (s) for the workers to joi
 # behind the same authentication as every other read on the admin API, so an
 # unauthenticated probe reads 401 as "unknown" and every role assertion below
 # fails for a reason that has nothing to do with the cluster.
+# The password goes to curl on stdin (the secret is hex, so no JSON escaping).
 login() {
     local url="$1"
-    curl -sf --max-time 10 \
-        -X POST "$url/api/auth/login" \
-        -H "Content-Type: application/json" \
-        -d "{\"username\":\"admin\",\"password\":\"$ADMIN_PASSWORD\"}" 2>/dev/null \
+    printf '{"username":"admin","password":"%s"}' "$ADMIN_PASSWORD" \
+        | curl -sf --max-time 10 \
+            -X POST "$url/api/auth/login" \
+            -H "Content-Type: application/json" \
+            --data-binary @- 2>/dev/null \
         | grep -o '"access_token":"[^"]*"' | cut -d'"' -f4 || true
+}
+
+# curl with the admin bearer header read from a config on stdin, so the token
+# never appears in the argument list. Arguments are passed through to curl.
+auth_curl() {
+    printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" | curl -K - "$@"
 }
 
 cluster_status() {
     local url="$1"
-    curl -sf --max-time 5 -H "Authorization: Bearer $TOKEN" "$url/api/cluster/status" 2>/dev/null || echo "{}"
+    auth_curl -sf --max-time 5 "$url/api/cluster/status" 2>/dev/null || echo "{}"
 }
 
 # Mint one join token on node-a (the main: it alone holds the CA key; the call
-# needs the admin JWT). Tokens are single-use, so every worker gets its own.
-# Prints the token, or nothing on failure.
+# needs the admin JWT). A token binds to the first node that uses it, so every
+# worker gets its own. Prints the token, or nothing on failure.
 mint_join_token() {
-    curl -sf --max-time 10 \
+    auth_curl -sf --max-time 10 \
         -X POST "$NODE_A_API/api/cluster/token" \
-        -H "Authorization: Bearer $TOKEN" \
         -H "Content-Type: application/json" \
         -d "{\"ttl_ms\":$JOIN_TTL_MS}" 2>/dev/null \
         | grep -o '"token":"[^"]*"' | cut -d'"' -f4 || true
 }
 
+# node-a's log with colour codes removed.
+node_a_log() {
+    $COMPOSE_CMD -f "$COMPOSE_FILE" logs node-a 2>&1 | sed $'s/\033\\[[0-9;]*m//g' || true
+}
+
+# Assert the join handshakes themselves from node-a's log: an `Accepting
+# JoinRequest` line for each worker, and no `Rejecting JoinRequest` for either
+# after the workers were started. Bounded by $2 seconds; fails on the first
+# rejection seen.
+wait_joins() {
+    local max_wait="$1"
+    local started=$SECONDS
+    local logs ok_b ok_c rejected
+
+    log "Waiting for node-a to accept the join of node-b and node-c (max ${max_wait}s)..."
+    while [ $((SECONDS - started)) -lt "$max_wait" ]; do
+        logs="$(node_a_log)"
+        rejected=0; ok_b=0; ok_c=0
+        grep -Eq 'Rejecting JoinRequest.*from=node-[bc]' <<<"$logs" && rejected=1
+        grep -Eq 'Accepting JoinRequest.*from=node-b' <<<"$logs" && ok_b=1
+        grep -Eq 'Accepting JoinRequest.*from=node-c' <<<"$logs" && ok_c=1
+        if [ "$rejected" -eq 1 ]; then
+            fail "node-a rejected a worker's JoinRequest (see the 'Rejecting JoinRequest' lines in the logs below)"
+            return 1
+        fi
+        if [ "$ok_b" -eq 1 ] && [ "$ok_c" -eq 1 ]; then
+            pass "node-a accepted the JoinRequest of node-b and node-c"
+            return 0
+        fi
+        sleep 2
+    done
+    fail "node-a did not accept both joins within ${max_wait}s (node-b accepted: $ok_b, node-c accepted: $ok_c)"
+    return 1
+}
+
+# Secondary check only: node-a counts a declared member as a peer as soon as it
+# heartbeats, joined or not, so this alone never proves a join (see wait_joins).
 # Wait until node-a reports at least $1 cluster members; fail loudly otherwise.
 wait_members() {
     local want="$1"
@@ -203,6 +261,12 @@ if [ "$PRXWAF_CLUSTER_JOIN_TOKEN_B" = "$PRXWAF_CLUSTER_JOIN_TOKEN_C" ]; then
     fail "node-a minted the same join token twice; tokens must be unique per worker"
     exit 1
 fi
+# Negative self-check: corrupt node-c's token; the join assertions below must
+# then fail and the whole run must end red.
+if [ "${E2E_CORRUPT_TOKEN:-0}" = "1" ]; then
+    log "E2E_CORRUPT_TOKEN=1: corrupting node-c's join token on purpose (expect FAIL)"
+    PRXWAF_CLUSTER_JOIN_TOKEN_C="v2.corrupted"
+fi
 # docker-compose.cluster.yml hands these to node-b and node-c as
 # PRXWAF_CLUSTER_JOIN_TOKEN. Never printed.
 export PRXWAF_CLUSTER_JOIN_TOKEN_B PRXWAF_CLUSTER_JOIN_TOKEN_C
@@ -210,7 +274,10 @@ pass "minted one join token per worker (ttl ${JOIN_TTL_MS} ms)"
 $COMPOSE_CMD -f "$COMPOSE_FILE" up -d node-b node-c
 wait_healthy "node-b (worker1)" "$NODE_B_API" 60 || true
 wait_healthy "node-c (worker2)" "$NODE_C_API" 60 || true
+wait_joins "$JOIN_WAIT" || true
 wait_members 3 "$JOIN_WAIT" || true
+# The tokens have done their job; do not keep them in this shell's environment.
+unset PRXWAF_CLUSTER_JOIN_TOKEN_B PRXWAF_CLUSTER_JOIN_TOKEN_C
 log ""
 
 # ── Step 2b: Per-node key separation ─────────────────────────────────────────
