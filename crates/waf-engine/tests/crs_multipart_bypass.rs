@@ -2,7 +2,11 @@
 //!
 //! Every case runs a real `WafEngine` built from the shipped
 //! `configs/default.toml` with the OWASP CRS loaded, a benign browser
-//! `User-Agent`, and the request driven the way the gateway drives it: the
+//! `User-Agent`, the prx-waf-native Lane 1 detectors off for the host (as the
+//! ftw harness isolates CRS, `tests/ftw/run.sh`: these cases pin the strict
+//! multipart refusal and the CRS verdict, which a Lane 1 rule reading the
+//! same payload first would otherwise decide; one case keeps Lane 1 on), and
+//! the request driven the way the gateway drives it: the
 //! header phase through `inspect_with_state`, then the body cut into 64 KiB
 //! windows with a 4 KiB overlap, each in its own `RequestCtx` carrying the
 //! declared `Content-Length` (or none, for a chunked body), one
@@ -72,13 +76,31 @@ fn shipped_engine() -> Result<WafEngine, Box<dyn std::error::Error>> {
     Ok(engine)
 }
 
-fn host() -> Arc<HostConfig> {
-    Arc::new(HostConfig {
+/// The host as the shipped configuration sets it up, Lane 1 included.
+fn shipped_host() -> HostConfig {
+    HostConfig {
         code: "h1".into(),
         host: "example.com".into(),
         guard_status: true,
         ..HostConfig::default()
-    })
+    }
+}
+
+/// The host every case but one runs under: the shipped one with the
+/// prx-waf-native Lane 1 detectors off, as `tests/ftw/run.sh` configures its
+/// hosts, so the strict multipart refusal and CRS decide.
+fn host() -> Arc<HostConfig> {
+    let mut host = shipped_host();
+    let defense = &mut host.defense_config;
+    defense.bot = false;
+    defense.sqli = false;
+    defense.xss = false;
+    defense.scan = false;
+    defense.rce = false;
+    defense.sensitive = false;
+    defense.dir_traversal = false;
+    defense.owasp_set = true;
+    Arc::new(host)
 }
 
 /// A distinct documentation-range client per request, so the shipped CC
@@ -177,16 +199,27 @@ fn gateway_windows(body: &[u8]) -> Vec<(usize, &[u8])> {
 /// every body window in order with one shared state. Returns the first
 /// decision that is not `Allow`, or `Allow`.
 async fn drive_framed(engine: &WafEngine, ip: IpAddr, content_type: &str, body: &[u8], framing: Framing) -> Verdict {
-    let host = host();
+    drive_framed_on(engine, &host(), ip, content_type, body, framing).await
+}
+
+/// [`drive_framed`] under `host`.
+async fn drive_framed_on(
+    engine: &WafEngine,
+    host: &Arc<HostConfig>,
+    ip: IpAddr,
+    content_type: &str,
+    body: &[u8],
+    framing: Framing,
+) -> Verdict {
     let declared = (framing == Framing::Declared).then_some(body.len());
     let mut state = engine.new_content_inspection_state();
-    let mut header = ctx(&host, ip, content_type, &[], declared);
+    let mut header = ctx(host, ip, content_type, &[], declared);
     let decision = engine.inspect_with_state(&mut header, &mut state).await;
     if !matches!(decision.action, WafAction::Allow) {
         return Verdict::of(decision);
     }
     for (offset, window) in gateway_windows(body) {
-        let mut window_ctx = ctx(&host, ip, content_type, window, declared);
+        let mut window_ctx = ctx(host, ip, content_type, window, declared);
         let offset = u64::try_from(offset).unwrap_or(u64::MAX);
         let decision = engine
             .inspect_body_window(&mut window_ctx, &mut state, BodyWindow { offset })
@@ -746,6 +779,35 @@ async fn php_parser_differentials_block() -> TestResult {
         }
     }
     assert!(wrong.is_empty(), "unexpected outcome for {wrong:#?}");
+    Ok(())
+}
+
+/// The cases above run with Lane 1 off so that the strict refusal and CRS
+/// decide them. With the shipped host, Lane 1 on, every probe the review
+/// found must still be blocked, by whichever rule reads it first.
+#[tokio::test]
+async fn the_shipped_host_blocks_the_probe_bodies() -> TestResult {
+    let engine = shipped_engine()?;
+    let shipped = Arc::new(shipped_host());
+    assert!(
+        shipped.defense_config.xss && shipped.defense_config.sqli,
+        "Lane 1 is on by default"
+    );
+    let mut wrong = Vec::new();
+    let mut ip = 800usize;
+    for probe in DIFFERENTIALS
+        .iter()
+        .filter(|probe| !matches!(probe.expect, Expect::Allow))
+    {
+        for framing in [Framing::Declared, Framing::Chunked] {
+            ip += 1;
+            let verdict = drive_framed_on(&engine, &shipped, client(ip), probe.content_type, probe.body, framing).await;
+            if !verdict.blocked() {
+                wrong.push(format!("{} ({framing:?}): got {verdict:?}", probe.name));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "not blocked with Lane 1 on: {wrong:#?}");
     Ok(())
 }
 

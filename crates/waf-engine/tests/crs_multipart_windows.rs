@@ -2,7 +2,8 @@
 //!
 //! Every case runs a real `WafEngine` built from the shipped
 //! `configs/default.toml` with the OWASP CRS loaded, a benign browser
-//! `User-Agent`, and the request driven the way the gateway drives it: the
+//! `User-Agent`, the prx-waf-native Lane 1 detectors off for the host (see
+//! [`host`]), and the request driven the way the gateway drives it: the
 //! header phase with no body, then the body in windows of at least 64 KiB that
 //! replay the last 4 KiB of the previous one, each in its own `RequestCtx`
 //! carrying the declared `Content-Length` and its true offset, one
@@ -96,14 +97,29 @@ fn shipped_engine() -> Result<WafEngine, Box<dyn std::error::Error>> {
     Ok(engine)
 }
 
+/// The shipped host with the prx-waf-native Lane 1 detectors off, as
+/// `tests/ftw/run.sh` configures its hosts: these cases pin the strict
+/// multipart refusal and the CRS verdict, which a Lane 1 rule reading the
+/// same payload first would otherwise decide. `crs_multipart_bypass.rs`
+/// keeps one case with Lane 1 on.
 fn host(log_only: bool) -> Arc<HostConfig> {
-    Arc::new(HostConfig {
+    let mut host = HostConfig {
         code: "h1".into(),
         host: "example.com".into(),
         guard_status: true,
         log_only_mode: log_only,
         ..HostConfig::default()
-    })
+    };
+    let defense = &mut host.defense_config;
+    defense.bot = false;
+    defense.sqli = false;
+    defense.xss = false;
+    defense.scan = false;
+    defense.rce = false;
+    defense.sensitive = false;
+    defense.dir_traversal = false;
+    defense.owasp_set = true;
+    Arc::new(host)
 }
 
 /// A distinct documentation-range client per request, so the shipped CC
