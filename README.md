@@ -718,7 +718,7 @@ Every parser reachable from a request is fuzzed with [cargo-fuzz](https://github
 
 ## License
 
-Copyright (c) 2026 Span Brain LLC.
+Copyright (c) 2026 [Sylvode LLC](https://sylvode.org).
 
 Licensed under either of
 
