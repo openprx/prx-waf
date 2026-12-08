@@ -13,13 +13,14 @@
 //! stream of transport reads produces, where a window closes on the first
 //! read that brings it to 64 KiB, so it is 64 KiB plus up to one read.
 //!
-//! The regression cases (M1-M19) place an attack where a per-window parse of
+//! The regression cases (M1-M23) place an attack where a per-window parse of
 //! the envelope cannot see it: in the continuation of a field past a window
 //! edge, behind a forged delimiter at a window start, in a part whose header
 //! block straddles the overlap, past the part budget or the header caps, on a
 //! delimiter line only PHP reads as one, behind a header terminator some
 //! parsers miss, in the preamble or epilogue, and two windows after a strict
-//! error a `log_only_mode` host logged. The controls must block before and
+//! error a `log_only_mode` host logged; and (M20-M23) where PHP's 5 KiB line
+//! buffer or a NUL makes it parse a field the rules would not see. The controls must block before and
 //! after; the benign cases pin what must pass.
 
 use std::collections::HashMap;
@@ -59,6 +60,13 @@ const CONTENT_TYPE: &str = "multipart/form-data; boundary=----WebKitFormBoundary
 const SQLI: &str = "1' UNION SELECT password FROM users-- -";
 /// A script tag (CRS-941xxx).
 const XSS: &str = "<script>alert(document.cookie)</script>";
+/// An event-handler XSS that Lane 1 lets pass and CRS refuses (CRS-941xxx):
+/// the payload of the review probes.
+const DETAILS: &str = "<details open ontoggle=alert(1)>";
+/// The strict reasons of the PHP header-reading probes.
+const HEADER_NUL: &str = "invalid_part_header";
+const HEADER_LINE: &str = "part_header_line_bytes";
+const EMBEDDED: &str = "embedded_delimiter";
 /// A command injection (CRS-932xxx).
 const RCE: &str = "127.0.0.1;cat /etc/passwd";
 /// A Java class name, read in `REQUEST_BODY` too (CRS-944100).
@@ -486,6 +494,25 @@ async fn m5_a_forged_delimiter_at_a_window_start_is_field_data() -> TestResult {
 /// A pad part, then a part whose delimiter line starts `before` bytes ahead
 /// of the first window's end, with `header` as its header block and
 /// `content` as its payload, then the close delimiter.
+/// `X-Pad-<n>` header lines of at most 3000 bytes each, about `len` bytes
+/// in all, joined by CRLF: a long header block of lines under the per-line
+/// cap.
+fn pad_headers(len: usize) -> String {
+    let mut out = String::new();
+    let mut n = 0;
+    while out.len() < len {
+        if !out.is_empty() {
+            out.push_str("\r\n");
+        }
+        let name = format!("X-Pad-{n}: ");
+        let room = len.saturating_sub(out.len()).min(3000);
+        out.push_str(&name);
+        out.push_str(&"x".repeat(room.saturating_sub(name.len()).max(1)));
+        n += 1;
+    }
+    out
+}
+
 fn straddling(read: Option<usize>, before: usize, header: &str, content: &[u8]) -> Vec<u8> {
     let at = first_window_end(read) - before;
     let mut body = pad_part(at).into_bytes();
@@ -507,8 +534,8 @@ async fn m6_a_header_block_straddling_the_overlap_is_read_whole() -> TestResult 
     let engine = shipped_engine()?;
     let mut ips = Clients(600);
     let header = format!(
-        "Content-Disposition: form-data; name=\"q\"\r\nX-Pad: {}",
-        "x".repeat(6 * 1024 - 50)
+        "Content-Disposition: form-data; name=\"q\"\r\n{}",
+        pad_headers(6 * 1024 - 50)
     );
     let mut wrong = Vec::new();
     for read in schemes() {
@@ -555,8 +582,8 @@ async fn m8_a_file_name_in_a_straddling_header_block_reaches_files() -> TestResu
     let mut ips = Clients(800);
     let header = format!(
         "Content-Disposition: form-data; name=\"upload\"; filename=\"shell.php\"\r\n\
-         Content-Type: application/octet-stream\r\nX-Pad: {}",
-        "x".repeat(6 * 1024 - 140)
+         Content-Type: application/octet-stream\r\n{}",
+        pad_headers(6 * 1024 - 140)
     );
     let mut wrong = Vec::new();
     for read in schemes() {
@@ -643,9 +670,9 @@ async fn m11_a_part_header_block_over_eight_kib_is_refused() -> TestResult {
     let engine = shipped_engine()?;
     let mut ips = Clients(1100);
     let long = format!(
-        "{}Content-Disposition: form-data; name=\"q\"\r\nX-Pad: {}\r\n\r\n",
+        "{}Content-Disposition: form-data; name=\"q\"\r\n{}\r\n\r\n",
         delimiter(),
-        "x".repeat(9 * 1024)
+        pad_headers(9 * 1024)
     );
     let mut wrong = Vec::new();
     for (label, body) in [
@@ -799,6 +826,200 @@ async fn m18_a_header_block_ended_by_lf_then_crlf_is_read() -> TestResult {
             if !verdict.blocked_by_crs() {
                 wrong.push(format!("pad {pad}, {}: {verdict:?}", scheme_label(read)));
             }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}
+
+// ── What PHP reads through its 5 KiB line buffer ─────────────────────────────
+//
+// M20-M23 are the review probes P1-P4: PHP reads part header lines, and the
+// lines before the first and after the last delimiter, through a 5 KiB
+// buffer, ends a header block at a line that starts with a NUL, and hands a
+// line that fills the buffer over as a line of its own. Each shape makes PHP
+// parse a field the rules would not read as one; each is refused.
+
+/// A small `title` field, then the close delimiter.
+fn title_part() -> String {
+    field("title", "hello")
+}
+
+/// M20 (probe P1): a NUL in a part header block. PHP ends the block at the
+/// line that starts with it, so the line after it is the value of `bio`.
+#[tokio::test]
+async fn m20_a_nul_in_a_part_header_block_is_refused() -> TestResult {
+    let engine = shipped_engine()?;
+    let mut ips = Clients(2000);
+    let bio = |block: &str| format!("{}--{BOUNDARY}\r\n{block}\r\n{DETAILS}\r\n{}", title_part(), close());
+    let mut wrong = Vec::new();
+    for (label, body) in [
+        ("probe P1", bio("Content-Disposition: form-data; name=\"bio\"\r\n\0")),
+        (
+            "NUL inside a line",
+            bio("Content-Disposition: form-data; name=\"bio\"\r\nX-Note: a\0b\r\n"),
+        ),
+    ] {
+        let verdict = drive(&engine, &mut ips, body.as_bytes(), None).await;
+        if !verdict.strict(HEADER_NUL) {
+            wrong.push(format!("{label}: {verdict:?}"));
+        }
+    }
+    // A header block that straddles the first window's edge, the NUL line in
+    // the second window.
+    let header = format!(
+        "Content-Disposition: form-data; name=\"bio\"\r\n{}\r\n\0",
+        pad_headers(6 * 1024 - 60)
+    );
+    for read in schemes() {
+        let body = straddling(read, 5 * 1024, &header, DETAILS.as_bytes());
+        let verdict = drive(&engine, &mut ips, &body, read).await;
+        if !verdict.strict(HEADER_NUL) {
+            wrong.push(format!("straddling, {}: {verdict:?}", scheme_label(read)));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}
+
+/// M21 (probes P2, P2b): a part header line of 5119 or 5120 bytes. PHP hands
+/// the first 5120 bytes over as a line and reads the line break after them as
+/// the empty line that ends the block, so the header line after it is the
+/// value of `bio`. Also a line over the cap that straddles the window edge.
+#[tokio::test]
+async fn m21_a_part_header_line_over_four_kib_is_refused() -> TestResult {
+    let engine = shipped_engine()?;
+    let mut ips = Clients(2100);
+    let pad = |len: usize| format!("X-Pad: {}", "a".repeat(len - 7));
+    let mut wrong = Vec::new();
+    for len in [5120, 5119, 4097] {
+        let body = format!(
+            "{}--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"bio\"\r\n{}\r\n{DETAILS}\r\n\r\nok\r\n{}",
+            title_part(),
+            pad(len),
+            close()
+        );
+        let verdict = drive(&engine, &mut ips, body.as_bytes(), None).await;
+        if !verdict.strict(HEADER_LINE) {
+            wrong.push(format!("{len}-byte line: {verdict:?}"));
+        }
+    }
+    let header = format!("Content-Disposition: form-data; name=\"bio\"\r\n{}", pad(5120));
+    for read in schemes() {
+        let body = straddling(read, 2 * 1024, &header, DETAILS.as_bytes());
+        let verdict = drive(&engine, &mut ips, &body, read).await;
+        if !verdict.strict(HEADER_LINE) {
+            wrong.push(format!("straddling, {}: {verdict:?}", scheme_label(read)));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}
+
+/// M22 (probe P3): the delimiter inside a preamble line. PHP cuts the line
+/// after 5120 bytes and reads the delimiter line after the cut, so the part
+/// after it is `bio`; here it is preamble text. Refused wherever in the line
+/// the delimiter stands.
+#[tokio::test]
+async fn m22_the_delimiter_inside_a_preamble_line_is_refused() -> TestResult {
+    let engine = shipped_engine()?;
+    let mut ips = Clients(2200);
+    let mut wrong = Vec::new();
+    for lead in [5120usize, 10_240, 3, 40_000] {
+        let body = format!(
+            "{}--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"bio\"\r\n\r\n{DETAILS}\r\n{}{}",
+            "A".repeat(lead),
+            title_part(),
+            close()
+        );
+        for read in schemes() {
+            let verdict = drive(&engine, &mut ips, body.as_bytes(), read).await;
+            if !verdict.strict(EMBEDDED) {
+                wrong.push(format!("lead {lead}, {}: {verdict:?}", scheme_label(read)));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}
+
+/// M23 (probe P4): the delimiter inside an epilogue line, with the hidden
+/// part terminated by a later close or not terminated at all, and in a long
+/// epilogue where the window edge cuts the delimiter.
+#[tokio::test]
+async fn m23_the_delimiter_inside_an_epilogue_line_is_refused() -> TestResult {
+    let engine = shipped_engine()?;
+    let mut ips = Clients(2300);
+    let hidden = format!("--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"bio\"\r\n\r\n{DETAILS}\r\n");
+    let head = format!("{}{}", title_part(), close());
+    let mut wrong = Vec::new();
+    for (label, body) in [
+        ("probe P4, unterminated", format!("{head}{}{hidden}", "x".repeat(5120))),
+        (
+            "probe P4, terminated",
+            format!("{head}{}{hidden}{}", "x".repeat(5120), close()),
+        ),
+    ] {
+        let verdict = drive(&engine, &mut ips, body.as_bytes(), None).await;
+        if !verdict.strict(EMBEDDED) {
+            wrong.push(format!("{label}: {verdict:?}"));
+        }
+    }
+    for read in schemes() {
+        for cut in [1usize, 2, 10] {
+            // The delimiter starts `cut` bytes before the first window's end.
+            let lead = first_window_end(read) - cut - head.len();
+            let body = format!("{head}{}{hidden}", "x".repeat(lead));
+            let verdict = drive(&engine, &mut ips, body.as_bytes(), read).await;
+            if !verdict.strict(EMBEDDED) {
+                wrong.push(format!("cut {cut}, {}: {verdict:?}", scheme_label(read)));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}
+
+/// Controls for M20-M23: header lines at the 4096-byte cap, one of them
+/// across the window edge, and 5 KiB preamble and epilogue lines without
+/// the delimiter pass.
+#[tokio::test]
+async fn benign_long_lines_without_a_delimiter_or_nul_pass() -> TestResult {
+    let engine = shipped_engine()?;
+    let mut ips = Clients(2400);
+    let at_cap = format!("X-Pad: {}", "a".repeat(4096 - 7));
+    let mut wrong = Vec::new();
+    for (label, body) in [
+        (
+            "a header line at the cap",
+            format!(
+                "{}--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"bio\"\r\n{at_cap}\r\n\r\nok\r\n{}",
+                title_part(),
+                close()
+            ),
+        ),
+        (
+            "5 KiB preamble and epilogue lines",
+            format!(
+                "{}\r\n{}{}{}\r\n",
+                "A".repeat(5120),
+                title_part(),
+                close(),
+                "x".repeat(5120)
+            ),
+        ),
+    ] {
+        let verdict = drive(&engine, &mut ips, body.as_bytes(), None).await;
+        if !verdict.allowed() {
+            wrong.push(format!("{label}: {verdict:?}"));
+        }
+    }
+    let header = format!("Content-Disposition: form-data; name=\"bio\"\r\n{at_cap}");
+    for read in schemes() {
+        let body = straddling(read, 2 * 1024, &header, b"nothing to see here");
+        let verdict = drive(&engine, &mut ips, &body, read).await;
+        if !verdict.allowed() {
+            wrong.push(format!("straddling, {}: {verdict:?}", scheme_label(read)));
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");

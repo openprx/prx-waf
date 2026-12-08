@@ -147,6 +147,17 @@ const MAX_PART_HEADER_LINES: usize = 32;
 /// a [`StrictError::InvalidDelimiter`].
 const MAX_TRANSPORT_PADDING: usize = 64;
 
+/// Maximum length of one part header line, before its line break.
+///
+/// PHP reads part header lines through a 5 KiB buffer (`FILLUNIT` in
+/// `main/rfc1867.c`) and hands a line that fills it over as a line of its
+/// own: the rest of it, even its bare line break, is read as the next line,
+/// so a long line can end PHP's header block early and turn the header lines
+/// after it into the part's value. `ModSecurity` likewise refuses a part
+/// header line longer than its 4 KiB line buffer. A longer line is a
+/// [`StrictError::PartHeaderLineBytes`].
+const MAX_PART_HEADER_LINE_BYTES: usize = 4096;
+
 /// Read `body` as a whole multipart body, from its first byte: the scanner
 /// fed once, at offset 0.
 ///
@@ -209,18 +220,27 @@ pub enum StrictError {
     /// delimiter, and a part the rules read as data is a part there.
     InvalidDelimiter,
     /// A part header line that is folded onto the one before it, has no `:`,
-    /// or holds a NUL or a bare CR, or a second or misspelt
-    /// `Content-Disposition`.
+    /// or holds a bare CR, a second or misspelt `Content-Disposition`, or a
+    /// NUL anywhere in a part header block, even one a delimiter line cuts
+    /// short: PHP ends the block at a line that starts with one, and
+    /// `ModSecurity` refuses one anywhere in it.
     InvalidPartHeader,
     /// A `Content-Disposition` whose `name` or `filename` PHP and RFC readers
     /// would take differently.
     InvalidDisposition,
+    /// The delimiter stands inside a line of the preamble or the epilogue.
+    /// PHP reads the lines there through a 5 KiB buffer, so it cuts a longer
+    /// line into pieces and may read a delimiter line in the middle of one: a
+    /// part the rules read as text is a part there.
+    EmbeddedDelimiter,
     /// More than 1 000 parts in one request.
     Parts,
     /// A part header block over [`MAX_PART_HEADER_BYTES`].
     PartHeaderBytes,
     /// A part header block over [`MAX_PART_HEADER_LINES`] lines.
     PartHeaderLines,
+    /// A part header line over [`MAX_PART_HEADER_LINE_BYTES`].
+    PartHeaderLineBytes,
     /// The caller skipped bytes between two windows.
     WindowDesync,
 }
@@ -238,9 +258,11 @@ impl StrictError {
             Self::InvalidDelimiter => "invalid_delimiter",
             Self::InvalidPartHeader => "invalid_part_header",
             Self::InvalidDisposition => "invalid_disposition",
+            Self::EmbeddedDelimiter => "embedded_delimiter",
             Self::Parts => "parts",
             Self::PartHeaderBytes => "part_header_bytes",
             Self::PartHeaderLines => "part_header_lines",
+            Self::PartHeaderLineBytes => "part_header_line_bytes",
             Self::WindowDesync => "window_desync",
         }
     }
@@ -1058,9 +1080,10 @@ mod tests {
     /// read of it is shown raw rather than dropped.
     #[test]
     fn an_over_long_part_header_block_is_refused() {
-        let filler = "X".repeat(MAX_PART_HEADER_BYTES + 1);
+        // Lines under the per-line cap, adding up to more than the block's.
+        let filler = format!("X-Pad: {}\r\n", "X".repeat(MAX_PART_HEADER_LINE_BYTES - 7)).repeat(3);
         let body = format!(
-            "--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\nX-Pad: {filler}\r\n\r\nx\r\n--b--\r\n"
+            "--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n{filler}\r\nx\r\n--b--\r\n"
         );
         let mp = parse(body.as_bytes(), "b");
         assert_eq!(strict(&mp), Some(StrictError::PartHeaderBytes));
@@ -1407,6 +1430,8 @@ mod tests {
             StrictError::InvalidDelimiter,
             StrictError::InvalidPartHeader,
             StrictError::InvalidDisposition,
+            StrictError::EmbeddedDelimiter,
+            StrictError::PartHeaderLineBytes,
             StrictError::Parts,
             StrictError::PartHeaderBytes,
             StrictError::PartHeaderLines,
@@ -1419,7 +1444,8 @@ mod tests {
     }
 
     /// A line starting with the delimiter after the close is reported, whatever
-    /// follows it, and the parts before the close are still read.
+    /// follows it, and so is the delimiter anywhere else in the epilogue; the
+    /// parts before the close are still read.
     #[test]
     fn a_delimiter_line_after_the_close_is_reported() {
         let part = "--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n";
@@ -1439,13 +1465,6 @@ mod tests {
             ("--bX\r\n", true),
             ("--b\0\r\n", true),
             ("--b", true),
-            // An epilogue without a delimiter line is ignored, as RFC 2046 says.
-            ("", false),
-            ("\r\n", false),
-            ("trailing words\r\n", false),
-            ("x--b\r\n", false),
-            (" --b\r\n", false),
-            ("-b\r\n", false),
         ] {
             let body = format!("{part}--b--\r\n{epilogue}");
             let mp = parse(body.as_bytes(), "b");
@@ -1458,6 +1477,25 @@ mod tests {
                 "after a refusal the body is read raw: {epilogue:?}"
             );
         }
+        // The delimiter inside a line of the epilogue is refused too; an
+        // epilogue without it is ignored, as RFC 2046 says. On the close's own
+        // line only padding may follow it.
+        for (epilogue, want) in [
+            ("x--b\r\n", Some(StrictError::EmbeddedDelimiter)),
+            (" --b\r\n", Some(StrictError::EmbeddedDelimiter)),
+            ("", None),
+            ("\r\n", None),
+            ("trailing words\r\n", None),
+            ("-b\r\n", None),
+            ("--c -b\r\n", None),
+        ] {
+            let body = format!("{part}--b--\r\n{epilogue}");
+            assert_eq!(strict(&parse(body.as_bytes(), "b")), want, "{epilogue:?}");
+        }
+        assert_eq!(
+            strict(&parse(format!("{part}--b----b\r\n").as_bytes(), "b")),
+            Some(StrictError::InvalidDelimiter)
+        );
         // Without a close there is no epilogue.
         for body in [
             format!("{part}--b\r\nContent-Disposition: form-data; name=\"c\"\r\n\r\n2\r\n"),

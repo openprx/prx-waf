@@ -43,10 +43,12 @@
 //! (`--<boundary>X`, `--<boundary>--X`, or padding over
 //! [`MAX_TRANSPORT_PADDING`]; PHP may read one there, as it compares delimiter
 //! lines as C strings), a line that starts with the delimiter after the close
-//! delimiter, a part header block or `Content-Disposition` PHP reads
-//! differently ([`is_disposition`], [`disposition_params`]), more than
-//! [`MAX_PARTS`] parts, a header block over the caps, and a gap between
-//! windows. From that point the
+//! delimiter, the delimiter anywhere else in the preamble or the epilogue (PHP
+//! cuts lines there at 5 KiB), a part header block or `Content-Disposition`
+//! PHP reads differently ([`is_disposition`], [`disposition_params`]), a NUL
+//! anywhere in a header block (PHP ends the block at a line that starts with
+//! one), more than [`MAX_PARTS`] parts, a header block or header line over the
+//! caps, and a gap between windows. From that point the
 //! scanner reads the rest of the body raw ([`Phase::Raw`]), so a request let
 //! through by `log_only_mode` is still inspected. Conditions that lose
 //! nothing (a short preamble, an epilogue without a delimiter line, nameless
@@ -67,10 +69,11 @@
 //!
 //! # Bounds
 //!
-//! Between windows the scanner keeps the delimiter, the head of a line that
-//! may still be a delimiter line, an open header block (at most
-//! [`MAX_PART_HEADER_BYTES`]), the open field's name and the 4 KiB fragment
-//! overlap: under 5 KiB in the steady state and about 12.5 KiB at most.
+//! Between windows the scanner keeps the delimiter and its search table, the
+//! head of a line that may still be a delimiter line, an open header block
+//! (at most [`MAX_PART_HEADER_BYTES`]), the open field's name and the 4 KiB
+//! fragment overlap: under 5 KiB in the steady state and about 12.5 KiB at
+//! most.
 //! Nothing can panic: all indexing goes through `get`.
 
 use std::mem;
@@ -79,8 +82,8 @@ use waf_common::MAX_FORM_ARGS;
 use waf_common::metrics::{self, BudgetEvent};
 
 use super::{
-    MAX_BOUNDARY_LEN, MAX_PART_HEADER_BYTES, MAX_PART_HEADER_LINES, MAX_TRANSPORT_PADDING, StrictError,
-    disposition_params, is_disposition, text,
+    MAX_BOUNDARY_LEN, MAX_PART_HEADER_BYTES, MAX_PART_HEADER_LINE_BYTES, MAX_PART_HEADER_LINES, MAX_TRANSPORT_PADDING,
+    StrictError, disposition_params, is_disposition, text,
 };
 use crate::checks::body_processors::{FOLD_SEPARATOR, FRAGMENT_BYTES, FRAGMENT_OVERLAP_BYTES, incomplete_utf8_tail};
 
@@ -335,6 +338,14 @@ impl HeaderBlock {
         }
     }
 
+    /// The length of the line being read, without its line break or a CR
+    /// that may start one.
+    fn line_len(&self) -> usize {
+        let line = self.buf.get(self.line_start..).unwrap_or_default();
+        let line = line.strip_suffix(b"\n").unwrap_or(line);
+        line.strip_suffix(b"\r").unwrap_or(line).len()
+    }
+
     /// The header lines, without the line break of the last one.
     fn block(&self) -> &[u8] {
         self.buf
@@ -356,6 +367,12 @@ struct Field {
 pub struct MultipartScanner {
     /// `--` and the boundary.
     delimiter: Vec<u8>,
+    /// The search table of `delimiter`: for each prefix, the length of its
+    /// longest proper prefix that is also its suffix.
+    fallback: Vec<usize>,
+    /// How much of the delimiter ends the preamble or epilogue text read so
+    /// far, so an occurrence a window edge cuts is still found.
+    text_match: usize,
     phase: Phase,
     head: Head,
     /// The bytes of the current line while it may still be a delimiter line.
@@ -403,8 +420,11 @@ impl MultipartScanner {
         let mut delimiter = Vec::with_capacity(boundary.len().saturating_add(2));
         delimiter.extend_from_slice(b"--");
         delimiter.extend_from_slice(boundary.as_bytes());
+        let fallback = fallback(&delimiter);
         Self {
             delimiter,
+            fallback,
+            text_match: 0,
             phase: if usable { Phase::Preamble } else { Phase::Raw },
             head: Head::Prefix(0),
             line: Vec::new(),
@@ -577,24 +597,28 @@ impl MultipartScanner {
     fn diverge(&mut self, rest: &[u8], out: &mut Out) -> usize {
         let held = mem::take(&mut self.held);
         let line = mem::take(&mut self.line);
-        self.ordinary(held, out);
-        self.ordinary(&line, out);
+        let at = self.line_at;
+        self.ordinary(held, at.saturating_sub(len_u64(held.len())), out);
+        self.ordinary(&line, at, out);
         self.line = line;
         self.line.clear();
         self.head = Head::Body;
         self.run(rest, out)
     }
 
-    /// Bytes known to be data of the current phase, line breaks included.
-    fn ordinary(&mut self, bytes: &[u8], out: &mut Out) {
+    /// Bytes known to be data of the current phase, line breaks included,
+    /// `bytes[0]` at absolute offset `at`.
+    fn ordinary(&mut self, bytes: &[u8], at: u64, out: &mut Out) {
         if bytes.is_empty() {
             return;
         }
         match self.phase {
-            Phase::Preamble | Phase::Epilogue => self.text.push(bytes, Sink::Text, out),
+            Phase::Preamble | Phase::Epilogue => self.text_bytes(bytes, at, out),
             Phase::Headers => {
                 self.header.buf.extend_from_slice(bytes);
-                self.check_header_bytes(out);
+                if self.check_header_line(bytes, out) {
+                    self.check_header_bytes(out);
+                }
             }
             Phase::FieldBody => self
                 .field
@@ -615,7 +639,7 @@ impl MultipartScanner {
         let run = rest.get(..used).unwrap_or(rest);
         let ends_line = eol.is_some();
         match self.phase {
-            Phase::Preamble | Phase::Epilogue => self.text.push(run, Sink::Text, out),
+            Phase::Preamble | Phase::Epilogue => self.text_bytes(run, self.pos, out),
             Phase::Headers => self.header_bytes(run, ends_line, out),
             Phase::FieldBody => self.field_bytes(run, ends_line, out),
             Phase::Raw => self.raw.push(run, Sink::Raw, out),
@@ -627,6 +651,46 @@ impl MultipartScanner {
             self.line_at = self.pos.saturating_add(len_u64(used));
         }
         used
+    }
+
+    /// Preamble or epilogue bytes, `bytes[0]` at absolute offset `at`: shown
+    /// as text, and searched for the delimiter, which may stand nowhere in
+    /// either but at the start of a line (where it is a delimiter line, or
+    /// refused on its own). PHP reads the lines there through a 5 KiB buffer,
+    /// so it cuts a longer line into pieces at arbitrary points and may read
+    /// a delimiter line in the middle of one.
+    fn text_bytes(&mut self, bytes: &[u8], at: u64, out: &mut Out) {
+        let Some(end) = self.find_delimiter(bytes) else {
+            self.text.push(bytes, Sink::Text, out);
+            return;
+        };
+        let (head, tail) = bytes.split_at_checked(end).unwrap_or((bytes, &[]));
+        self.text.push(head, Sink::Text, out);
+        let start = at
+            .saturating_add(len_u64(end))
+            .saturating_sub(len_u64(self.delimiter.len()));
+        self.fail(StrictError::EmbeddedDelimiter, start, out);
+        self.raw.push(tail, Sink::Raw, out);
+    }
+
+    /// Carry the delimiter search through `bytes`: the length of the head of
+    /// `bytes` that completes an occurrence, if one does.
+    fn find_delimiter(&mut self, bytes: &[u8]) -> Option<usize> {
+        for (i, &b) in bytes.iter().enumerate() {
+            let mut k = self.text_match;
+            while k > 0 && self.delimiter.get(k) != Some(&b) {
+                k = self.fallback.get(k.saturating_sub(1)).copied().unwrap_or(0);
+            }
+            if self.delimiter.get(k) == Some(&b) {
+                k = k.saturating_add(1);
+            }
+            if k >= self.delimiter.len() {
+                self.text_match = 0;
+                return Some(i.saturating_add(1));
+            }
+            self.text_match = k;
+        }
+        None
     }
 
     /// Field bytes up to and including a line's LF, or up to the window end.
@@ -665,6 +729,9 @@ impl MultipartScanner {
     /// window end.
     fn header_bytes(&mut self, run: &[u8], ends_line: bool, out: &mut Out) {
         self.header.buf.extend_from_slice(run);
+        if !self.check_header_line(run, out) {
+            return;
+        }
         if !ends_line {
             self.check_header_bytes(out);
             return;
@@ -687,6 +754,22 @@ impl MultipartScanner {
             return;
         }
         self.check_header_bytes(out);
+    }
+
+    /// The rules on the header line being read, checked as its bytes arrive
+    /// (`new` the latest of them), so a block fails at the same byte whatever
+    /// window edge cuts it: no NUL, and no line over
+    /// [`MAX_PART_HEADER_LINE_BYTES`]. `false` when the block failed.
+    fn check_header_line(&mut self, new: &[u8], out: &mut Out) -> bool {
+        let reason = if new.contains(&0) {
+            StrictError::InvalidPartHeader
+        } else if self.header.line_len() > MAX_PART_HEADER_LINE_BYTES {
+            StrictError::PartHeaderLineBytes
+        } else {
+            return true;
+        };
+        self.fail(reason, self.header_at, out);
+        false
     }
 
     fn check_header_bytes(&mut self, out: &mut Out) {
@@ -759,6 +842,7 @@ impl MultipartScanner {
     /// start, never in the epilogue. Its bytes are in `self.line`.
     fn delimiter_line(&mut self, close: bool, out: &mut Out) {
         let at = self.line_at;
+        self.text_match = 0;
         self.held = b"";
         self.end_part(out);
         if close {
@@ -858,6 +942,7 @@ impl MultipartScanner {
     pub fn retained_bytes(&self) -> usize {
         [
             self.delimiter.len(),
+            self.fallback.len().saturating_mul(size_of::<usize>()),
             self.line.len(),
             self.held.len(),
             self.header.buf.len(),
@@ -869,6 +954,26 @@ impl MultipartScanner {
         .iter()
         .sum()
     }
+}
+
+/// The search table of `needle` (Knuth-Morris-Pratt): entry `i` is the
+/// length of the longest proper prefix of `needle[..=i]` that is also its
+/// suffix.
+fn fallback(needle: &[u8]) -> Vec<usize> {
+    let mut table = vec![0; needle.len()];
+    let mut k = 0usize;
+    for (i, &b) in needle.iter().enumerate().skip(1) {
+        while k > 0 && needle.get(k) != Some(&b) {
+            k = table.get(k.saturating_sub(1)).copied().unwrap_or(0);
+        }
+        if needle.get(k) == Some(&b) {
+            k = k.saturating_add(1);
+        }
+        if let Some(slot) = table.get_mut(i) {
+            *slot = k;
+        }
+    }
+    table
 }
 
 /// `usize` to `u64`, saturating (lossless on every supported target).
@@ -1056,12 +1161,12 @@ mod tests {
     #[test]
     fn a_preamble_and_an_epilogue_are_text_not_parts() {
         let body = "{\"q\":\"preamble\"}\r\n--b\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nx\r\n\
-                    --b--\r\nThis is the epilogue. --b\r\n";
+                    --b--\r\nThis is the epilogue. -b\r\n";
         let run = whole(B, body.as_bytes());
         assert_eq!(run.args, pairs(&[("f", "x")]));
         assert_eq!(
             run.body(),
-            "{\"q\":\"preamble\"}\r\n\nf\nx\nThis is the epilogue. --b\r\n"
+            "{\"q\":\"preamble\"}\r\n\nf\nx\nThis is the epilogue. -b\r\n"
         );
         assert_eq!(run.strict, NO_STRICT);
         assert!(!run.partless);
@@ -1206,7 +1311,7 @@ mod tests {
             ),
             (
                 b"preamble line\r\n--not\r\n--b\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nv\r\n\
-                  --b--\r\nepilogue --b\r\n-bX\r\n"
+                  --b--\r\nepilogue -b\r\n-bX\r\n"
                     .to_vec(),
                 vec![],
             ),
@@ -1378,10 +1483,27 @@ mod tests {
         let block_at = u64::try_from(first.len() + "--b\r\n".len()).unwrap();
 
         let preamble = "x".repeat(70 * 1024);
+        // Lines at the per-line cap, adding up to more than the block's.
         let header_bytes = format!(
-            "{first}--b\r\nContent-Disposition: form-data; name=\"q\"\r\nX: {}\r\n\r\nSECRET\r\n--b--",
-            "y".repeat(MAX_PART_HEADER_BYTES)
+            "{first}--b\r\nContent-Disposition: form-data; name=\"q\"\r\n{}\r\nSECRET\r\n--b--",
+            format!("X: {}\r\n", "y".repeat(MAX_PART_HEADER_LINE_BYTES - 3)).repeat(3)
         );
+        let header_line = format!(
+            "{first}--b\r\nContent-Disposition: form-data; name=\"q\"\r\nX: {}\r\n\r\nSECRET\r\n--b--",
+            "y".repeat(MAX_PART_HEADER_LINE_BYTES - 2)
+        );
+        // PHP ends the block at the NUL line, so SECRET is the value of `q`.
+        let header_nul = format!("{first}--b\r\nContent-Disposition: form-data; name=\"q\"\r\n\0\r\nSECRET\r\n--b--");
+        // PHP cuts the 5 KiB line and reads a delimiter line after it.
+        let embedded_preamble = format!(
+            "{}--b\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\nSECRET\r\n{first}--b--",
+            "x".repeat(5120)
+        );
+        let embedded_epilogue = format!(
+            "{first}--b--\r\n{}--b\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\nSECRET\r\n",
+            "x".repeat(5120)
+        );
+        let embedded_epilogue_at = u64::try_from(embedded_epilogue.rfind("--b\r\n").unwrap()).unwrap();
         let mut header_lines = format!("{first}--b\r\n");
         for i in 0..=MAX_PART_HEADER_LINES {
             let _ = write!(header_lines, "X-{i}: v\r\n");
@@ -1444,6 +1566,30 @@ mod tests {
             ),
             ("invalid_delimiter", nul, StrictError::InvalidDelimiter, nul_at),
             ("parts", parts, StrictError::Parts, parts_at),
+            (
+                "part_header_line_bytes",
+                header_line,
+                StrictError::PartHeaderLineBytes,
+                block_at,
+            ),
+            (
+                "invalid_part_header",
+                header_nul,
+                StrictError::InvalidPartHeader,
+                block_at,
+            ),
+            (
+                "embedded_delimiter",
+                embedded_preamble,
+                StrictError::EmbeddedDelimiter,
+                5120,
+            ),
+            (
+                "embedded_delimiter",
+                embedded_epilogue,
+                StrictError::EmbeddedDelimiter,
+                embedded_epilogue_at,
+            ),
         ] {
             assert_eq!(reason.label(), label);
             for (step, overlap) in [(body.len(), 0), (997, 13), (64 * 1024, 4 * 1024), (1, 4)] {
@@ -1624,6 +1770,98 @@ mod tests {
         }
     }
 
+    /// A part header line is capped at [`MAX_PART_HEADER_LINE_BYTES`] before
+    /// its line break, whatever window edge cuts it: a CR counts only when an
+    /// LF follows it.
+    #[test]
+    fn a_part_header_line_is_capped_before_its_line_break() {
+        let cap = MAX_PART_HEADER_LINE_BYTES;
+        let line = |content: &str, brk: &str| {
+            format!("--b\r\nContent-Disposition: form-data; name=\"f\"\r\n{content}{brk}{brk}v\r\n--b--")
+        };
+        let at_cap = format!("X: {}", "y".repeat(cap - 3));
+        let over = format!("{at_cap}y");
+        let cr_inside = format!("{}\rz", "y".repeat(cap - 1));
+        let refused = vec![(StrictError::PartHeaderLineBytes, 5)];
+        for (body, want) in [
+            (line(&at_cap, "\r\n"), vec![]),
+            (line(&at_cap, "\n"), vec![]),
+            (line(&over, "\r\n"), refused.clone()),
+            (line(&over, "\n"), refused.clone()),
+            (line(&cr_inside, "\r\n"), refused),
+        ] {
+            for step in [body.len(), 1, 7, cap - 1, cap + 2] {
+                let run = scan(B, body.as_bytes(), step, 0);
+                assert_eq!(run.strict, want, "step {step}: {:?}", body.get(..60));
+            }
+        }
+    }
+
+    /// A NUL anywhere in a part header block is refused, the block counting
+    /// from the byte after its delimiter line; in a value it is data.
+    #[test]
+    fn a_nul_in_a_part_header_block_is_refused() {
+        let cd = "Content-Disposition: form-data; name=\"f\"";
+        for block in [
+            format!("\0\r\n{cd}\r\n\r\n"),
+            format!("{cd}\r\n\0\r\n\r\n"),
+            format!("{cd}\0\r\n\r\n"),
+            format!("{cd}\r\nX: a\0b\r\n\r\n"),
+            format!("{cd}\r\n\0"),
+            // In a block a delimiter line then cuts short.
+            format!("{cd}\r\nX: \0\r\n"),
+        ] {
+            let body = format!("--b\r\n{block}SECRET\r\n--b--");
+            for step in [body.len(), 1, 5] {
+                let run = scan(B, body.as_bytes(), step, 0);
+                assert_eq!(
+                    run.strict,
+                    [(StrictError::InvalidPartHeader, 5)],
+                    "{block:?} step {step}"
+                );
+                assert!(run.bodies.concat().contains("SECRET"), "{block:?}: read raw");
+            }
+        }
+        let body = format!("--b\r\n{cd}\r\n\r\na\0b\r\n--b--");
+        assert_eq!(whole(B, body.as_bytes()).strict, NO_STRICT);
+    }
+
+    /// The delimiter anywhere in the preamble or the epilogue is refused at
+    /// its first byte, whatever window edges cut it, also where an earlier
+    /// partial match overlaps it; partial delimiters are text.
+    #[test]
+    fn the_delimiter_inside_the_preamble_or_epilogue_is_refused() {
+        let part = "--b\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nv\r\n";
+        for (body, at) in [
+            (format!("x--b\r\n{part}--b--"), 1),
+            (format!("pre\r\n \t--b{part}--b--"), 7),
+            (format!("pre\r\n---b\r\n{part}--b--"), 6),
+            (format!("{part}--b--\r\nepi--b"), part.len() + 10),
+            (format!("{part}--b--\r\n\r\n-\r\n ---b"), part.len() + 14),
+        ] {
+            for step in [body.len(), 1, 2, 3] {
+                let run = scan(B, body.as_bytes(), step, 0);
+                let at = u64::try_from(at).unwrap();
+                assert_eq!(
+                    run.strict,
+                    [(StrictError::EmbeddedDelimiter, at)],
+                    "{body:?} step {step}"
+                );
+            }
+        }
+        // A boundary whose delimiter overlaps itself: `---x-` in `----x-`.
+        let boundary = "-x-";
+        let body = "----x-\r\n---x-\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nv\r\n---x---";
+        for step in [body.len(), 1, 4] {
+            let run = scan(boundary, body.as_bytes(), step, 0);
+            assert_eq!(run.strict, [(StrictError::EmbeddedDelimiter, 1)], "step {step}");
+        }
+        for text in ["-b", "--", "--c", "- -b", "-\r\n-b", "--\r\nb"] {
+            let body = format!("{text}\r\n{part}--b--\r\n{text}");
+            assert_eq!(whole(B, body.as_bytes()).strict, NO_STRICT, "{text:?}");
+        }
+    }
+
     #[test]
     fn no_parts_waits_for_a_delimiter_cut_by_the_window_edge() {
         let mut body = "x".repeat(usize::try_from(NO_PARTS_WITHIN).unwrap() - 3);
@@ -1660,8 +1898,8 @@ mod tests {
     #[test]
     fn a_refused_header_block_is_shown_raw() {
         let body = format!(
-            "--b\r\nContent-Disposition: form-data; name=\"' OR 1=1--\"\r\nX: {}",
-            "y".repeat(MAX_PART_HEADER_BYTES)
+            "--b\r\nContent-Disposition: form-data; name=\"' OR 1=1--\"\r\n{}",
+            format!("X: {}\r\n", "y".repeat(MAX_PART_HEADER_LINE_BYTES - 3)).repeat(3)
         );
         let run = whole(B, body.as_bytes());
         assert_eq!(
@@ -1677,7 +1915,7 @@ mod tests {
     fn retained_state_stays_small() {
         let field = format!(
             "--b\r\nContent-Disposition: form-data; name=\"{}\"\r\n\r\n{}\r\n--b--",
-            "n".repeat(4 * 1024),
+            "n".repeat(4000),
             "v".repeat(1 << 20)
         );
         let mut file = b"--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.bin\"\r\n\r\n".to_vec();
@@ -1690,9 +1928,10 @@ mod tests {
         }
         file.extend_from_slice(b"\r\n--b--");
         let header = format!(
-            "--b\r\nContent-Disposition: form-data; name=\"{}\"\r\nX: {}\r\n\r\nv\r\n--b--",
-            "n".repeat(4 * 1024),
-            "y".repeat(3 * 1024)
+            "--b\r\nContent-Disposition: form-data; name=\"{}\"\r\nX: {}\r\nY: {}\r\n\r\nv\r\n--b--",
+            "n".repeat(4000),
+            "y".repeat(4000),
+            "z".repeat(MAX_PART_HEADER_BYTES - 8150)
         );
         for (label, body) in [
             ("1 MiB field", field.as_bytes()),
