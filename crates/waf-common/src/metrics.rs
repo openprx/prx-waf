@@ -494,6 +494,25 @@ pub enum BudgetEvent {
     /// silent and uncounted, which is how a congested peer link contributes to
     /// spurious elections without leaving a trace.
     ClusterPeerDrop,
+    /// This node's cluster role changed (Worker, Candidate, Main).
+    ClusterRoleChange,
+    /// This node adopted a different verified cluster Main.
+    ClusterMainChange,
+    /// A vote or pre-vote was denied while this node is, or follows, a live
+    /// Main: a member asking to depose a Main the cluster can hear.
+    ClusterVoteDenied,
+    /// A `JoinResponse` was refused: unsolicited, late, or without a valid
+    /// Main proof.
+    ClusterJoinResponseRefused,
+    /// A peer that is not the verified Main claimed the Main role in its
+    /// heartbeat; the claim was ignored.
+    ClusterRoleClaimIgnored,
+    /// An `ElectionResult` or Main proof failed verification or the adoption
+    /// rule.
+    ClusterResultRejected,
+    /// A synced allow rule broad enough to refuse inspection to everyone was
+    /// dropped by the local breadth guard.
+    ClusterSyncAllowRefused,
 
     // ── §4.1 response cache ──────────────────────────────────────────────────
     /// A response too large for the cache: streamed through un-cached.
@@ -520,7 +539,7 @@ impl BudgetEvent {
     /// Every variant, in declaration order. The exposition walks this, so a new
     /// variant appears in `/metrics` (at zero) the moment it is added — a
     /// counter an operator has never seen fire still has to be graphable.
-    const ALL: [Self; 54] = [
+    const ALL: [Self; 61] = [
         Self::HeaderValueCountExceeded,
         Self::HeaderFoldBytesExceeded,
         Self::DuplicateHost,
@@ -568,6 +587,13 @@ impl BudgetEvent {
         Self::NotificationDrop,
         Self::CommunityReportDrop,
         Self::ClusterPeerDrop,
+        Self::ClusterRoleChange,
+        Self::ClusterMainChange,
+        Self::ClusterVoteDenied,
+        Self::ClusterJoinResponseRefused,
+        Self::ClusterRoleClaimIgnored,
+        Self::ClusterResultRejected,
+        Self::ClusterSyncAllowRefused,
         Self::CacheOversizeReject,
         Self::CacheEviction,
         Self::UpstreamConnectTimeout,
@@ -647,6 +673,13 @@ impl BudgetEvent {
             Self::NotificationDrop => ("queue", "notifications"),
             Self::CommunityReportDrop => ("queue", "community_reporter"),
             Self::ClusterPeerDrop => ("queue", "cluster_peer"),
+            Self::ClusterRoleChange => ("cluster", "role_change"),
+            Self::ClusterMainChange => ("cluster", "main_change"),
+            Self::ClusterVoteDenied => ("cluster", "vote_denied"),
+            Self::ClusterJoinResponseRefused => ("cluster", "join_response_refused"),
+            Self::ClusterRoleClaimIgnored => ("cluster", "role_claim_ignored"),
+            Self::ClusterResultRejected => ("cluster", "election_result_rejected"),
+            Self::ClusterSyncAllowRefused => ("cluster", "synced_allow_refused"),
             Self::CacheOversizeReject => ("response_cache", "entry_bytes"),
             Self::CacheEviction => ("response_cache", "total_bytes"),
             Self::UpstreamConnectTimeout => ("upstream_timeout", "connect"),
