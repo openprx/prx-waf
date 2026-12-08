@@ -76,7 +76,15 @@ const JWT_SECRET_BLOCKLIST: &[&str] = &[
     "secret",
     "your-secret-key",
     "please-change-me",
+    // The literal secret of the fire-drill compose profile (docker-compose.firedrill.yml
+    // shipped it in cleartext through the audited commit 79a1778 and earlier).
+    "firedrill-jwt-secret-not-for-prod-please-change-me-32chars",
 ];
+
+/// Substrings that mark a secret as a placeholder wherever they appear
+/// (compared case-insensitively). Catches the shipped example values and the
+/// variations operators derive from them.
+const JWT_SECRET_PLACEHOLDER_MARKERS: &[&str] = &["not-for-prod", "change-me"];
 
 /// Validate a candidate `JWT_SECRET` for production use.
 ///
@@ -99,6 +107,14 @@ pub fn validate_jwt_secret(secret: &str) -> anyhow::Result<()> {
         .any(|bad| lowered == bad.to_ascii_lowercase())
     {
         anyhow::bail!("JWT_SECRET matches a known placeholder value. Generate a unique random secret.");
+    }
+    if JWT_SECRET_PLACEHOLDER_MARKERS
+        .iter()
+        .any(|marker| lowered.contains(marker))
+    {
+        anyhow::bail!(
+            "JWT_SECRET contains a placeholder marker (\"not-for-prod\" or \"change-me\"). Generate a unique random secret."
+        );
     }
 
     let distinct = secret.chars().collect::<std::collections::HashSet<_>>().len();
@@ -217,6 +233,19 @@ mod tests {
     fn rejects_compose_default_secrets() {
         assert!(validate_jwt_secret("change-me-in-production-with-a-long-random-secret").is_err());
         assert!(validate_jwt_secret("cluster-demo-jwt-secret-change-in-production").is_err());
+    }
+
+    #[test]
+    fn rejects_fire_drill_secret() {
+        assert!(validate_jwt_secret("firedrill-jwt-secret-not-for-prod-please-change-me-32chars").is_err());
+    }
+
+    #[test]
+    fn rejects_secrets_containing_placeholder_markers() {
+        // High-entropy-looking, long enough, not on the exact blocklist.
+        assert!(validate_jwt_secret("Xk9$mP2vLq7w-change-me-Zr4nTb8yEc3jHu6s").is_err());
+        assert!(validate_jwt_secret("Xk9$mP2vLq7w-CHANGE-ME-Zr4nTb8yEc3jHu6s").is_err());
+        assert!(validate_jwt_secret("Xk9$mP2vLq7w-Not-For-Prod-Zr4nTb8yEc3jHu6s").is_err());
     }
 
     #[test]

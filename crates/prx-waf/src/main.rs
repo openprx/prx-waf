@@ -146,6 +146,10 @@ enum ClusterCommands {
         /// Node certificate validity in days
         #[arg(long, default_value_t = 365)]
         node_validity_days: u32,
+        /// Overwrite an existing cluster CA in `OUTPUT_DIR` (rotates the whole
+        /// PKI; every node certificate must be re-issued and redistributed)
+        #[arg(long, default_value_t = false)]
+        force: bool,
     },
 }
 
@@ -1678,16 +1682,59 @@ fn run_cluster_cmd(cmd: ClusterCommands, config: &AppConfig) -> anyhow::Result<(
             output_dir,
             ca_validity_days,
             node_validity_days,
+            force,
         } => {
-            run_cert_init(&nodes, &output_dir, ca_validity_days, node_validity_days)?;
+            run_cert_init(&nodes, &output_dir, ca_validity_days, node_validity_days, force)?;
         }
     }
 
     Ok(())
 }
 
+/// Write `contents` to `path` as a new file readable only by its owner.
+///
+/// Key material must never exist with a wider mode, not even briefly, so the
+/// mode is part of the `open(2)` call rather than a `chmod` afterwards. With
+/// `overwrite` false an existing file is an error (`create_new`); with it true
+/// the file is truncated and its mode re-asserted.
+fn write_secret_file(path: &std::path::Path, contents: &[u8], overwrite: bool) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true);
+    if overwrite {
+        options.create(true).truncate(true);
+    } else {
+        options.create_new(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // A pre-existing file keeps its old mode through `open`; tighten it.
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(contents)?;
+    file.sync_all()
+}
+
 /// Generate cluster CA and per-node certificates and write them to `output_dir`.
-fn run_cert_init(nodes: &str, output_dir: &str, ca_validity_days: u32, node_validity_days: u32) -> anyhow::Result<()> {
+///
+/// Key files are created with mode 0600. An existing cluster CA in
+/// `output_dir` is never replaced unless `force` is set: re-running `cert-init`
+/// silently would invalidate every node certificate already distributed.
+fn run_cert_init(
+    nodes: &str,
+    output_dir: &str,
+    ca_validity_days: u32,
+    node_validity_days: u32,
+    force: bool,
+) -> anyhow::Result<()> {
     use std::fs;
     use std::path::Path;
 
@@ -1697,15 +1744,23 @@ fn run_cert_init(nodes: &str, output_dir: &str, ca_validity_days: u32, node_vali
     let output = Path::new(output_dir);
     fs::create_dir_all(output).map_err(|e| anyhow::anyhow!("failed to create output directory '{output_dir}': {e}"))?;
 
+    let ca_cert_path = output.join("cluster-ca.pem");
+    let ca_key_path = output.join("cluster-ca.key");
+    if !force && (ca_cert_path.exists() || ca_key_path.exists()) {
+        anyhow::bail!(
+            "a cluster CA already exists in '{output_dir}'; refusing to overwrite it. \
+             Re-running cert-init replaces the whole PKI and invalidates every issued node certificate. \
+             Pass --force to rotate it deliberately."
+        );
+    }
+
     // Generate cluster CA.
     let ca = CertificateAuthority::generate(ca_validity_days)
         .map_err(|e| anyhow::anyhow!("failed to generate cluster CA: {e}"))?;
 
-    let ca_cert_path = output.join("cluster-ca.pem");
-    let ca_key_path = output.join("cluster-ca.key");
-    fs::write(&ca_cert_path, ca.cert_pem())
+    write_secret_file(&ca_cert_path, ca.cert_pem().as_bytes(), force)
         .map_err(|e| anyhow::anyhow!("failed to write CA cert to '{}': {e}", ca_cert_path.display()))?;
-    fs::write(&ca_key_path, ca.key_pem())
+    write_secret_file(&ca_key_path, ca.key_pem().as_bytes(), force)
         .map_err(|e| anyhow::anyhow!("failed to write CA key to '{}': {e}", ca_key_path.display()))?;
 
     println!("Generated cluster CA:");
@@ -1725,9 +1780,9 @@ fn run_cert_init(nodes: &str, output_dir: &str, ca_validity_days: u32, node_vali
 
         let cert_path = output.join(format!("{node_name}.pem"));
         let key_path = output.join(format!("{node_name}.key"));
-        fs::write(&cert_path, &node_cert.cert_pem)
+        write_secret_file(&cert_path, node_cert.cert_pem.as_bytes(), force)
             .map_err(|e| anyhow::anyhow!("failed to write cert for '{node_name}': {e}"))?;
-        fs::write(&key_path, &node_cert.key_pem)
+        write_secret_file(&key_path, node_cert.key_pem.as_bytes(), force)
             .map_err(|e| anyhow::anyhow!("failed to write key for '{node_name}': {e}"))?;
 
         println!("  Node '{node_name}':");
@@ -1737,8 +1792,8 @@ fn run_cert_init(nodes: &str, output_dir: &str, ca_validity_days: u32, node_vali
 
     println!();
     println!("Certificates generated for nodes: {}", node_names.join(", "));
-    println!("Distribute 'cluster-ca.pem' to all nodes (read-only mount).");
-    println!("Each node loads its own cert/key pair from the output directory.");
+    println!("Give each node only 'cluster-ca.pem' plus its own '<node>.pem' and '<node>.key'.");
+    println!("Never hand one node another node's key.");
     println!("The CA key 'cluster-ca.key' is only needed on the main node.");
 
     Ok(())
@@ -5468,5 +5523,98 @@ mod tests {
             cfg.proxy.worker_thread_plan().source,
             WorkerThreadSource::DefaultFollowsCpus
         );
+    }
+
+    // ── cert-init ──────────────────────────────────────────────────────────
+
+    /// A scratch directory that removes itself, unique per test.
+    struct ScratchDir(std::path::PathBuf);
+
+    impl ScratchDir {
+        fn new(tag: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let dir = std::env::temp_dir().join(format!("prx-waf-cert-init-{tag}-{}-{nanos}", std::process::id()));
+            Self(dir)
+        }
+
+        fn path_str(&self) -> &str {
+            self.0.to_str().expect("scratch path is valid UTF-8")
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Every file `cert-init` writes, key or certificate, is owner-only.
+    #[cfg(unix)]
+    #[test]
+    fn cert_init_writes_owner_only_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = ScratchDir::new("modes");
+        run_cert_init("node-a,node-b", dir.path_str(), 30, 30, false)
+            .expect("cert-init succeeds in an empty directory");
+
+        for name in [
+            "cluster-ca.pem",
+            "cluster-ca.key",
+            "node-a.pem",
+            "node-a.key",
+            "node-b.pem",
+            "node-b.key",
+        ] {
+            let mode = std::fs::metadata(dir.0.join(name))
+                .unwrap_or_else(|e| panic!("{name} must exist: {e}"))
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "{name} must be 0600, found {mode:o}");
+        }
+    }
+
+    /// A second run must not silently replace a CA that nodes already trust.
+    #[test]
+    fn cert_init_refuses_an_existing_ca_without_force() {
+        let dir = ScratchDir::new("refuse");
+        run_cert_init("node-a", dir.path_str(), 30, 30, false).expect("first run succeeds");
+        let before = std::fs::read(dir.0.join("cluster-ca.key")).expect("CA key written");
+
+        let err = run_cert_init("node-a", dir.path_str(), 30, 30, false).expect_err("second run must be refused");
+        assert!(err.to_string().contains("--force"), "error should name --force: {err}");
+        assert_eq!(
+            before,
+            std::fs::read(dir.0.join("cluster-ca.key")).expect("CA key still there"),
+            "the refused run must leave the CA key untouched"
+        );
+    }
+
+    /// `--force` rotates the PKI and keeps the files owner-only.
+    #[test]
+    fn cert_init_force_replaces_the_ca() {
+        let dir = ScratchDir::new("force");
+        run_cert_init("node-a", dir.path_str(), 30, 30, false).expect("first run succeeds");
+        let before = std::fs::read(dir.0.join("cluster-ca.key")).expect("CA key written");
+
+        run_cert_init("node-a", dir.path_str(), 30, 30, true).expect("forced run succeeds");
+        assert_ne!(
+            before,
+            std::fs::read(dir.0.join("cluster-ca.key")).expect("CA key rewritten"),
+            "a forced run must generate a fresh CA"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.0.join("cluster-ca.key"))
+                .expect("CA key exists")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
     }
 }
