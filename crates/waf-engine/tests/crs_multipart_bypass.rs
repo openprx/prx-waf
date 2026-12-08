@@ -5,8 +5,9 @@
 //! `User-Agent`, and the request driven the way the gateway drives it: the
 //! header phase through `inspect_with_state`, then the body cut into 64 KiB
 //! windows with a 4 KiB overlap, each in its own `RequestCtx` carrying the
-//! declared `Content-Length`, one `ContentInspectionState` for the whole
-//! request, and a request that blocks as soon as one phase or window blocks.
+//! declared `Content-Length` (or none, for a chunked body), one
+//! `ContentInspectionState` for the whole request, and a request that blocks
+//! as soon as one phase or window blocks.
 //!
 //! The regression cases keep the audit's proof-of-concept inputs verbatim
 //! (the `REAL` / `zz` boundaries, the `ontoggle` payload, the `A\xff.TXT`
@@ -23,7 +24,10 @@ use bytes::Bytes;
 use waf_common::config::load_config;
 use waf_common::{HostConfig, RequestCtx, WafAction, WafDecision};
 use waf_engine::engine::BodyWindow;
-use waf_engine::{RuntimeContentSecurityConfig, WafEngine, WafEngineConfig};
+use waf_engine::{
+    CommunityClient, CommunityReporter, ContentInspectionState, RuntimeContentSecurityConfig, WafEngine,
+    WafEngineConfig,
+};
 use waf_storage::Database;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -84,10 +88,22 @@ fn client(n: usize) -> IpAddr {
     IpAddr::from([198, 18, high, low])
 }
 
-fn ctx(host: &Arc<HostConfig>, ip: IpAddr, content_type: &str, window: &[u8], declared: usize) -> RequestCtx {
+/// How a request frames its body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Framing {
+    /// `Content-Length` of the whole body.
+    Declared,
+    /// `Transfer-Encoding: chunked`: the gateway knows no length (`0`).
+    Chunked,
+}
+
+fn ctx(host: &Arc<HostConfig>, ip: IpAddr, content_type: &str, window: &[u8], declared: Option<usize>) -> RequestCtx {
     let mut headers = HashMap::new();
     headers.insert("content-type".to_string(), content_type.to_string());
-    headers.insert("content-length".to_string(), declared.to_string());
+    match declared {
+        Some(length) => headers.insert("content-length".to_string(), length.to_string()),
+        None => headers.insert("transfer-encoding".to_string(), "chunked".to_string()),
+    };
     headers.insert("user-agent".to_string(), BROWSER_UA.to_string());
     RequestCtx {
         req_id: "crs-multipart".into(),
@@ -100,15 +116,15 @@ fn ctx(host: &Arc<HostConfig>, ip: IpAddr, content_type: &str, window: &[u8], de
         query: String::new(),
         headers,
         body_preview: Bytes::copy_from_slice(window),
-        content_length: u64::try_from(declared).unwrap_or(u64::MAX),
+        content_length: declared.map_or(0, |length| u64::try_from(length).unwrap_or(u64::MAX)),
         is_tls: false,
         host_config: Arc::clone(host),
         geo: None,
     }
 }
 
-/// What the engine decided for a whole request.
-#[derive(Debug)]
+/// What the engine decided for a whole request, or for one window.
+#[derive(Debug, PartialEq, Eq)]
 struct Verdict {
     action: String,
     rule: String,
@@ -160,16 +176,17 @@ fn gateway_windows(body: &[u8]) -> Vec<(usize, &[u8])> {
 /// One request, as the gateway runs it: the header phase with no body, then
 /// every body window in order with one shared state. Returns the first
 /// decision that is not `Allow`, or `Allow`.
-async fn drive_from(engine: &WafEngine, ip: IpAddr, content_type: &str, body: &[u8]) -> Verdict {
+async fn drive_framed(engine: &WafEngine, ip: IpAddr, content_type: &str, body: &[u8], framing: Framing) -> Verdict {
     let host = host();
+    let declared = (framing == Framing::Declared).then_some(body.len());
     let mut state = engine.new_content_inspection_state();
-    let mut header = ctx(&host, ip, content_type, &[], body.len());
+    let mut header = ctx(&host, ip, content_type, &[], declared);
     let decision = engine.inspect_with_state(&mut header, &mut state).await;
     if !matches!(decision.action, WafAction::Allow) {
         return Verdict::of(decision);
     }
     for (offset, window) in gateway_windows(body) {
-        let mut window_ctx = ctx(&host, ip, content_type, window, body.len());
+        let mut window_ctx = ctx(&host, ip, content_type, window, declared);
         let offset = u64::try_from(offset).unwrap_or(u64::MAX);
         let decision = engine
             .inspect_body_window(&mut window_ctx, &mut state, BodyWindow { offset })
@@ -179,6 +196,10 @@ async fn drive_from(engine: &WafEngine, ip: IpAddr, content_type: &str, body: &[
         }
     }
     Verdict::of(WafDecision::allow())
+}
+
+async fn drive_from(engine: &WafEngine, ip: IpAddr, content_type: &str, body: &[u8]) -> Verdict {
+    drive_framed(engine, ip, content_type, body, Framing::Declared).await
 }
 
 async fn drive(engine: &WafEngine, content_type: &str, body: &[u8]) -> Verdict {
@@ -310,7 +331,9 @@ async fn strict_multipart_errors_block() -> TestResult {
     let long = "x".repeat(71);
     let long_body = bio_envelope(&long, 0, "hello");
     let long_type = format!("multipart/form-data; boundary={long}");
-    let cases: [(&str, &str, &[u8]); 8] = [
+    let semicolon_body = browser_form("AaB03x;type=part");
+    let comma_body = browser_form("AaB03x,part");
+    let cases: [(&str, &str, &[u8]); 10] = [
         ("multipart/form-data", "missing_boundary", &benign),
         ("multipart/form-data; charset=utf-8", "missing_boundary", &benign),
         // The only `boundary=` is inside a quoted value: a parameter parser
@@ -332,6 +355,18 @@ async fn strict_multipart_errors_block() -> TestResult {
         ),
         ("multipart/form-data; boundary=\"REAL", "invalid_boundary", &benign),
         (&long_type, "invalid_boundary", &long_body),
+        // A regex reader such as Rack's cuts a quoted boundary at `;` or `,`,
+        // and so parses another envelope than this one.
+        (
+            "multipart/form-data; boundary=\"AaB03x;type=part\"",
+            "invalid_boundary",
+            &semicolon_body,
+        ),
+        (
+            "multipart/form-data; boundary=\"AaB03x,part\"",
+            "invalid_boundary",
+            &comma_body,
+        ),
         ("multipart/form-data; boundary=REAL", "no_parts", b"hello world"),
     ];
 
@@ -357,7 +392,7 @@ async fn a_header_level_strict_error_holds_past_the_first_window() -> TestResult
     for content_type in ["multipart/form-data", "multipart/form-data; boundary=zz; boundary=REAL"] {
         for (offset, window) in gateway_windows(&body) {
             let mut state = engine.new_content_inspection_state();
-            let mut window_ctx = ctx(&host, client(1), content_type, window, body.len());
+            let mut window_ctx = ctx(&host, client(1), content_type, window, Some(body.len()));
             let offset = u64::try_from(offset).unwrap_or(u64::MAX);
             let verdict = Verdict::of(
                 engine
@@ -392,9 +427,9 @@ fn browser_form(boundary: &str) -> Vec<u8> {
 }
 
 /// What the strict rule must not refuse: the boundaries real clients send,
-/// quoted or not, a quoted boundary that carries a `;`, several files, an
-/// empty form, and an upload large enough that most windows hold no
-/// delimiter at all.
+/// quoted or not, several files, an empty form, and an upload large enough
+/// that most windows hold no delimiter at all, with a declared length and
+/// chunked.
 #[tokio::test]
 async fn benign_multipart_uploads_pass() -> TestResult {
     let engine = shipped_engine()?;
@@ -410,7 +445,7 @@ async fn benign_multipart_uploads_pass() -> TestResult {
     ));
     big_upload.extend_from_slice(&mp_close("----WebKitFormBoundary7MA4YWxkTrZu0gW"));
 
-    let cases: [(&str, Vec<u8>); 7] = [
+    let cases: [(&str, Vec<u8>); 6] = [
         (
             "multipart/form-data; boundary=----WebKitFormBoundary7MA4YWxkTrZu0gW",
             browser_form("----WebKitFormBoundary7MA4YWxkTrZu0gW"),
@@ -422,13 +457,6 @@ async fn benign_multipart_uploads_pass() -> TestResult {
         (
             "multipart/form-data; boundary=\"----WebKitFormBoundary7MA4YWxkTrZu0gW\"",
             browser_form("----WebKitFormBoundary7MA4YWxkTrZu0gW"),
-        ),
-        // A quoted boundary holding a `;`: the `;` is data, not the end of
-        // the parameter. What follows it reads as an allowed parameter, so
-        // CRS-920470's own header check (unchanged) accepts the header.
-        (
-            "multipart/form-data; boundary=\"AaB03x;type=part\"",
-            browser_form("AaB03x;type=part"),
         ),
         (
             "multipart/form-data; boundary=--------------------------123456789012345678901234",
@@ -447,12 +475,243 @@ async fn benign_multipart_uploads_pass() -> TestResult {
 
     let mut wrong = Vec::new();
     for (index, (content_type, body)) in cases.iter().enumerate() {
-        let verdict = drive_from(&engine, client(index), content_type, body).await;
-        if !verdict.allowed() {
-            wrong.push(format!("{content_type} ({} bytes): {verdict:?}", body.len()));
+        for (n, framing) in [Framing::Declared, Framing::Chunked].into_iter().enumerate() {
+            let verdict = drive_framed(&engine, client(index * 2 + n), content_type, body, framing).await;
+            if !verdict.allowed() {
+                wrong.push(format!(
+                    "{content_type} ({} bytes, {framing:?}): {verdict:?}",
+                    body.len()
+                ));
+            }
         }
     }
     assert!(wrong.is_empty(), "benign upload refused: {wrong:#?}");
+    Ok(())
+}
+
+// ── The envelope ends at its close, and starts the body ──────────────────────
+
+/// A part after the closing delimiter: RFC 2046 makes it an epilogue to
+/// ignore, which is all this engine used to read, while PHP parses it. The
+/// payload was never inspected; the delimiter line after the close is now a
+/// strict error, in the first window and past it, with either framing.
+#[tokio::test]
+async fn a_part_after_the_closing_delimiter_blocks() -> TestResult {
+    let engine = shipped_engine()?;
+    let content_type = "multipart/form-data; boundary=REAL";
+    let mut wrong = Vec::new();
+    for (index, pad) in [0usize, 66_000].into_iter().enumerate() {
+        let mut body = bio_envelope("REAL", pad, "hello");
+        body.extend_from_slice(&mp_field("REAL", "bio", XSS));
+        body.extend_from_slice(&mp_close("REAL"));
+        for (n, framing) in [Framing::Declared, Framing::Chunked].into_iter().enumerate() {
+            let verdict = drive_framed(&engine, client(100 + index * 2 + n), content_type, &body, framing).await;
+            if !verdict.strict("delimiter_after_close") {
+                wrong.push(format!("pad {pad}, {framing:?}: {verdict:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "unexpected outcome for {wrong:#?}");
+    Ok(())
+}
+
+/// A body that yields no part in the window that starts it is refused
+/// whatever length it declares: the whole body, the first window of a larger
+/// one, and a chunked body of unknown length alike. A conforming client opens
+/// its body with the first delimiter line.
+#[tokio::test]
+async fn a_body_that_starts_without_a_part_blocks_whatever_its_length() -> TestResult {
+    let engine = shipped_engine()?;
+    let content_type = "multipart/form-data; boundary=REAL";
+    let mut late = vec![b'A'; 70_000];
+    late.extend_from_slice(&bio_envelope("REAL", 0, "hello"));
+    let filler = vec![b'A'; 70_000];
+    let cases: [(&str, &[u8]); 3] = [
+        ("one window", b"hello world"),
+        ("no delimiter in the first window", &late),
+        ("no delimiter at all, past the first window", &filler),
+    ];
+    let mut wrong = Vec::new();
+    for (index, (case, body)) in cases.into_iter().enumerate() {
+        for (n, framing) in [Framing::Declared, Framing::Chunked].into_iter().enumerate() {
+            let verdict = drive_framed(&engine, client(200 + index * 2 + n), content_type, body, framing).await;
+            if !verdict.strict("no_parts") {
+                wrong.push(format!("{case}, {framing:?}: {verdict:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "unexpected outcome for {wrong:#?}");
+    Ok(())
+}
+
+// ── Community feed ───────────────────────────────────────────────────────────
+
+/// A strict multipart refusal blocks but is not a community signal, since a
+/// broken client trips it as readily as an evasion does. An ordinary CRS
+/// block made after it is reported, so the reporter did run, and with a batch
+/// of one in order, the refusal would have been sent first.
+#[tokio::test]
+async fn a_strict_multipart_refusal_is_not_reported_to_the_community_feed() -> TestResult {
+    // reqwest is built without a crypto provider; production installs one.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let engine = shipped_engine()?;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let sink = std::thread::spawn(move || capture_posts(&listener, &tx, "CRS-941100"));
+    let community = Arc::new(CommunityClient::new(&format!("http://{addr}"))?);
+    let reporter = Arc::new(CommunityReporter::new(community, "test-key".to_string(), 1, 1));
+    engine.set_community_reporter(Arc::clone(&reporter));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let flush = tokio::spawn(Arc::clone(&reporter).run_flush_task(shutdown_rx));
+
+    let content_type = "multipart/form-data; boundary=REAL";
+    let refusal = drive_from(&engine, client(300), content_type, b"hello world").await;
+    assert!(refusal.strict("no_parts"), "{refusal:?}");
+    let control = drive_from(&engine, client(301), content_type, &bio_envelope("REAL", 0, XSS)).await;
+    assert!(control.blocked() && control.rule == "CRS-941100", "{control:?}");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut posts = Vec::new();
+    while !posts.iter().any(|post: &String| post.contains("CRS-941100")) {
+        match rx.try_recv() {
+            Ok(post) => posts.push(post),
+            Err(std::sync::mpsc::TryRecvError::Empty) if std::time::Instant::now() < deadline => {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            Err(error) => panic!("the control block was not reported ({error}); posts: {posts:#?}"),
+        }
+    }
+    shutdown_tx.send(true)?;
+    flush.await?;
+    sink.join().unwrap_or_else(|_| panic!("the sink thread panicked"));
+    let leaked: Vec<&String> = posts.iter().filter(|post| post.contains(STRICT)).collect();
+    assert!(leaked.is_empty(), "strict refusal reported: {leaked:#?}");
+    Ok(())
+}
+
+/// A minimal HTTP sink for the community reporter: answers every request
+/// `200` and passes it on, until one contains `last` or ten seconds pass.
+fn capture_posts(listener: &std::net::TcpListener, tx: &std::sync::mpsc::Sender<String>, last: &str) {
+    use std::io::{Read, Write};
+
+    if listener.set_nonblocking(true).is_err() {
+        return;
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        let Ok((mut stream, _)) = listener.accept() else {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            continue;
+        };
+        if stream.set_nonblocking(false).is_err()
+            || stream
+                .set_read_timeout(Some(std::time::Duration::from_millis(300)))
+                .is_err()
+        {
+            continue;
+        }
+        let mut request = Vec::new();
+        let mut chunk = [0u8; 4096];
+        while let Ok(n) = stream.read(&mut chunk) {
+            match chunk.get(..n) {
+                Some(bytes) if n > 0 => request.extend_from_slice(bytes),
+                _ => break,
+            }
+        }
+        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let request = String::from_utf8_lossy(&request).into_owned();
+        let done = request.contains(last);
+        if tx.send(request).is_err() || done {
+            return;
+        }
+    }
+}
+
+// ── Upstream retry ───────────────────────────────────────────────────────────
+
+/// Every window of `body` from byte 0, each decided on its own and none
+/// stopping the walk, with the request's `state`: what one attempt of a
+/// request shows the engine when its decisions are logged rather than
+/// enforced.
+async fn attempt(
+    engine: &WafEngine,
+    ip: IpAddr,
+    content_type: &str,
+    body: &[u8],
+    windows: usize,
+    state: &mut ContentInspectionState,
+) -> Vec<Verdict> {
+    let host = host();
+    let mut verdicts = Vec::new();
+    for (offset, window) in gateway_windows(body).into_iter().take(windows) {
+        let mut window_ctx = ctx(&host, ip, content_type, window, Some(body.len()));
+        let offset = u64::try_from(offset).unwrap_or(u64::MAX);
+        verdicts.push(Verdict::of(
+            engine
+                .inspect_body_window(&mut window_ctx, state, BodyWindow { offset })
+                .await,
+        ));
+    }
+    verdicts
+}
+
+/// When Pingora retries upstream, the gateway restarts body inspection and
+/// replays the body from byte 0 to the same request state. The replay must be
+/// decided exactly as a fresh request is, window by window: nothing the first
+/// attempt saw (a part, the close, a strict error, a block) may carry over,
+/// whether the first attempt stopped after one window or ran to the end.
+#[tokio::test]
+async fn a_retried_request_is_inspected_afresh_from_byte_zero() -> TestResult {
+    let engine = shipped_engine()?;
+    let boundary = "----WebKitFormBoundary7MA4YWxkTrZu0gW";
+    let content_type = format!("multipart/form-data; boundary={boundary}");
+    let mut upload = mp_field(boundary, "title", "Holiday video");
+    upload.extend_from_slice(&mp_file_raw(boundary, "video", b"holiday.mp4", &vec![b'v'; 150_000]));
+    upload.extend_from_slice(&mp_close(boundary));
+    let mut after_close = bio_envelope(boundary, 66_000, "hello");
+    after_close.extend_from_slice(&mp_field(boundary, "bio", XSS));
+    let mut late = vec![b'A'; 70_000];
+    late.extend_from_slice(&bio_envelope(boundary, 0, "hello"));
+    let cases: [(&str, Vec<u8>); 5] = [
+        ("benign upload", upload),
+        ("field past the first window", bio_envelope(boundary, 66_000, XSS)),
+        ("part after the close", after_close),
+        ("no part in the first window", late),
+        ("one-window envelope", bio_envelope(boundary, 0, XSS)),
+    ];
+
+    let mut wrong = Vec::new();
+    for (index, (case, body)) in cases.iter().enumerate() {
+        let windows = gateway_windows(body).len();
+        let ip = client(400 + index);
+        let fresh = attempt(
+            &engine,
+            ip,
+            &content_type,
+            body,
+            windows,
+            &mut engine.new_content_inspection_state(),
+        )
+        .await;
+        for first_attempt in [1, windows] {
+            let mut state = engine.new_content_inspection_state();
+            let mut header = ctx(&host(), ip, &content_type, &[], Some(body.len()));
+            let _ = engine.inspect_with_state(&mut header, &mut state).await;
+            let first = attempt(&engine, ip, &content_type, body, first_attempt, &mut state).await;
+            let replay = attempt(&engine, ip, &content_type, body, windows, &mut state).await;
+            if fresh.get(..first.len()) != Some(first.as_slice()) || replay != fresh {
+                wrong.push(format!(
+                    "{case}, retried after {first_attempt} window(s):\n fresh {fresh:?}\n first {first:?}\n replay {replay:?}"
+                ));
+            }
+        }
+        // The cases are chosen so the replay has something to get right.
+        if fresh.iter().all(Verdict::allowed) && index != 0 {
+            wrong.push(format!("{case}: nothing to decide: {fresh:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "a retry was not inspected afresh: {wrong:#?}");
     Ok(())
 }
 
