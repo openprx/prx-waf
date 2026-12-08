@@ -328,6 +328,10 @@ pub fn body_inspection_policy() -> &'static BodyInspectionPolicy {
 pub struct BodyStep {
     /// Bytes to scan (previous-window overlap + the new window), if any.
     pub inspect: Option<Bytes>,
+    /// Absolute offset in the request body of the first byte of `inspect`.
+    /// The engine's structured-body scanner uses it to skip the replayed
+    /// overlap; meaningless when `inspect` is `None`.
+    pub inspect_offset: u64,
     /// Bytes cleared to travel upstream once `inspect` comes back clean.
     pub forward: Option<Bytes>,
     /// The body exceeded the inspected-byte ceiling under
@@ -353,6 +357,9 @@ pub struct BodyInspector {
     carry: BytesMut,
     /// Total body bytes seen so far.
     total: usize,
+    /// Body bytes already handed out in an inspected window, i.e. the absolute
+    /// offset of the next window's first new byte.
+    emitted: u64,
     /// Ceiling crossed under [`BodyOverflowAction::LogAndForward`]: everything
     /// from here on is passed through without inspection.
     passthrough: bool,
@@ -373,6 +380,7 @@ impl BodyInspector {
             pending: BytesMut::new(),
             carry: BytesMut::new(),
             total: 0,
+            emitted: 0,
             passthrough: false,
         }
     }
@@ -424,6 +432,9 @@ impl BodyInspector {
         }
 
         let window = self.pending.split().freeze();
+        // The replayed overlap starts `carry.len()` bytes before this window.
+        let inspect_offset = self.emitted.saturating_sub(as_offset(self.carry.len()));
+        self.emitted = self.emitted.saturating_add(as_offset(window.len()));
         let inspect = if self.carry.is_empty() {
             window.clone()
         } else {
@@ -442,11 +453,19 @@ impl BodyInspector {
 
         BodyStep {
             inspect: Some(inspect),
+            inspect_offset,
             forward: Some(window),
             reject: false,
             over_cap,
         }
     }
+}
+
+/// A body position as the engine's window offset. Lossless on every supported
+/// target; a value that did not fit would read as a gap, which the engine
+/// treats as a desync and refuses, never as a silent skip.
+fn as_offset(len: usize) -> u64 {
+    u64::try_from(len).unwrap_or(u64::MAX)
 }
 
 /// Overlapping windows over an already-buffered body.
@@ -481,12 +500,14 @@ impl<'a> BodyWindows<'a> {
     pub fn with_policy(data: &'a [u8], policy: &BodyInspectionPolicy) -> Self {
         Self::new(data, policy.window_bytes, policy.overlap_bytes)
     }
-}
 
-impl<'a> Iterator for BodyWindows<'a> {
-    type Item = &'a [u8];
+    /// The same windows, each paired with the absolute offset of its first
+    /// byte in `data` (the engine's `BodyWindow::offset`).
+    pub fn with_offsets(mut self) -> impl Iterator<Item = (u64, &'a [u8])> {
+        std::iter::from_fn(move || self.next_with_start().map(|(start, slice)| (as_offset(start), slice)))
+    }
 
-    fn next(&mut self) -> Option<Self::Item> {
+    fn next_with_start(&mut self) -> Option<(usize, &'a [u8])> {
         if self.pos >= self.data.len() {
             return None;
         }
@@ -494,7 +515,15 @@ impl<'a> Iterator for BodyWindows<'a> {
         let end = self.pos.saturating_add(self.window).min(self.data.len());
         let slice = self.data.get(start..end)?;
         self.pos = end;
-        Some(slice)
+        Some((start, slice))
+    }
+}
+
+impl<'a> Iterator for BodyWindows<'a> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next_with_start().map(|(_, slice)| slice)
     }
 }
 
@@ -916,6 +945,153 @@ mod tests {
     #[test]
     fn body_windows_on_empty_input_yield_nothing() {
         assert_eq!(BodyWindows::new(&[], 100, 10).count(), 0);
+        assert_eq!(BodyWindows::new(&[], 100, 10).with_offsets().count(), 0);
+    }
+
+    // ── Window offsets (the structured-body scanner's contract) ─────────────
+    //
+    // Every inspected buffer must be exactly `body[offset..offset + len]`, and
+    // the buffers must cover the body without a gap: the engine skips bytes it
+    // has already read and refuses a gap as a desync.
+
+    /// A body of distinct-looking bytes, so a misplaced offset cannot match.
+    fn numbered_body(len: usize) -> Vec<u8> {
+        (0..len).map(|i| u8::try_from(i % 251).unwrap_or(0)).collect()
+    }
+
+    /// Assert every step's `inspect` sits at its `inspect_offset` in `body`
+    /// and that the steps cover `body[..covered]` with no gap.
+    fn assert_offsets(body: &[u8], steps: &[BodyStep], covered: usize) {
+        let mut reached = 0u64;
+        for (i, step) in steps.iter().enumerate() {
+            let Some(inspect) = &step.inspect else {
+                continue;
+            };
+            let start = usize::try_from(step.inspect_offset).unwrap_or(usize::MAX);
+            let expected = body.get(start..start + inspect.len());
+            assert_eq!(
+                expected,
+                Some(inspect.as_ref()),
+                "step {i}: inspect does not sit at offset {start}"
+            );
+            assert!(
+                step.inspect_offset <= reached,
+                "step {i}: gap before offset {start} (read up to {reached})"
+            );
+            reached = reached.max(step.inspect_offset + inspect.len() as u64);
+        }
+        assert_eq!(reached, covered as u64, "the inspected windows end at the wrong byte");
+    }
+
+    fn offset_policy(overflow: BodyOverflowAction, max_total_bytes: usize) -> BodyInspectionPolicy {
+        BodyInspectionPolicy {
+            window_bytes: 1024,
+            overlap_bytes: 64,
+            max_total_bytes,
+            overflow,
+        }
+    }
+
+    #[test]
+    fn a_single_chunk_is_inspected_at_offset_zero() {
+        let body = numbered_body(700);
+        let mut inspector = BodyInspector::with_policy(offset_policy(BodyOverflowAction::Reject, 0));
+        let step = inspector.push(Some(Bytes::from(body.clone())), true);
+        assert_eq!(step.inspect_offset, 0);
+        assert_offsets(&body, &[step], body.len());
+    }
+
+    #[test]
+    fn many_small_chunks_carry_the_overlap_offset() {
+        let body = numbered_body(5000);
+        let mut inspector = BodyInspector::with_policy(offset_policy(BodyOverflowAction::Reject, 0));
+        let mut steps = Vec::new();
+        let mut chunks = body.chunks(100).peekable();
+        while let Some(chunk) = chunks.next() {
+            steps.push(inspector.push(Some(Bytes::copy_from_slice(chunk)), chunks.peek().is_none()));
+        }
+        let offsets: Vec<u64> = steps
+            .iter()
+            .filter(|s| s.inspect.is_some())
+            .map(|s| s.inspect_offset)
+            .collect();
+        // 100-byte chunks fill a 1024-byte window at 1100, 2200, 3300, 4400;
+        // each later window starts 64 bytes (the overlap) before its new bytes.
+        assert_eq!(offsets, vec![0, 1100 - 64, 2200 - 64, 3300 - 64, 4400 - 64]);
+        assert_offsets(&body, &steps, body.len());
+    }
+
+    #[test]
+    fn an_oversized_chunk_is_one_window_and_the_next_offset_follows_it() {
+        let body = numbered_body(4000);
+        let mut inspector = BodyInspector::with_policy(offset_policy(BodyOverflowAction::Reject, 0));
+        let first = inspector.push(
+            Some(Bytes::copy_from_slice(body.get(..3000).unwrap_or_default())),
+            false,
+        );
+        let second = inspector.push(Some(Bytes::copy_from_slice(body.get(3000..).unwrap_or_default())), true);
+        assert_eq!(first.inspect.as_ref().map(Bytes::len), Some(3000));
+        assert_eq!(second.inspect_offset, 3000 - 64);
+        assert_offsets(&body, &[first, second], body.len());
+    }
+
+    #[test]
+    fn end_of_stream_flushes_a_short_last_window_at_its_offset() {
+        let body = numbered_body(1500);
+        let mut inspector = BodyInspector::with_policy(offset_policy(BodyOverflowAction::Reject, 0));
+        let first = inspector.push(
+            Some(Bytes::copy_from_slice(body.get(..1024).unwrap_or_default())),
+            false,
+        );
+        let middle = inspector.push(
+            Some(Bytes::copy_from_slice(body.get(1024..1400).unwrap_or_default())),
+            false,
+        );
+        assert!(middle.inspect.is_none(), "a short window waits for more bytes");
+        let tail = inspector.push(
+            Some(Bytes::copy_from_slice(body.get(1400..).unwrap_or_default())),
+            false,
+        );
+        assert!(tail.inspect.is_none());
+        let last = inspector.push(None, true);
+        assert_eq!(last.inspect_offset, 1024 - 64);
+        assert_offsets(&body, &[first, middle, tail, last], body.len());
+    }
+
+    #[test]
+    fn log_and_forward_offsets_stop_where_inspection_stops() {
+        let body = numbered_body(6000);
+        let mut inspector = BodyInspector::with_policy(offset_policy(BodyOverflowAction::LogAndForward, 2500));
+        let steps: Vec<BodyStep> = body
+            .chunks(1000)
+            .map(|chunk| inspector.push(Some(Bytes::copy_from_slice(chunk)), false))
+            .collect();
+        // The first window closes at 2000 bytes (offset 0). The third chunk
+        // crosses the 2500-byte ceiling, so its buffered bytes are inspected
+        // once (offset 1936) and everything after is relayed without an
+        // inspect buffer.
+        let offsets: Vec<u64> = steps
+            .iter()
+            .filter(|s| s.inspect.is_some())
+            .map(|s| s.inspect_offset)
+            .collect();
+        assert_eq!(offsets, vec![0, 2000 - 64]);
+        assert!(steps.iter().skip(3).all(|s| s.inspect.is_none() && s.forward.is_some()));
+        assert_offsets(&body, &steps, 3000);
+    }
+
+    #[test]
+    fn body_window_offsets_match_the_slices() {
+        let body = numbered_body(250);
+        let windows: Vec<(u64, &[u8])> = BodyWindows::new(&body, 100, 10).with_offsets().collect();
+        assert_eq!(windows.iter().map(|(o, _)| *o).collect::<Vec<_>>(), vec![0, 90, 190]);
+        for (offset, slice) in &windows {
+            let start = usize::try_from(*offset).unwrap_or(usize::MAX);
+            assert_eq!(body.get(start..start + slice.len()), Some(*slice));
+        }
+        // The iterator without offsets yields the same slices.
+        let plain: Vec<&[u8]> = BodyWindows::new(&body, 100, 10).collect();
+        assert_eq!(plain, windows.iter().map(|(_, s)| *s).collect::<Vec<_>>());
     }
 
     // ── Policy plumbing ──────────────────────────────────────────────────────

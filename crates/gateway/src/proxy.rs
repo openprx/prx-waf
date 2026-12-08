@@ -14,6 +14,7 @@ use waf_common::metrics::{self, BudgetEvent, RequestAction};
 use waf_common::{HostConfig, RequestCtx, WafAction};
 use waf_engine::WafEngine;
 use waf_engine::checks::ResponseCheckSet;
+use waf_engine::engine::BodyWindow;
 
 use crate::authority::{RequestAuthority, RouteAuthority, rewrite_absolute_form_to_origin, route_request_authority};
 use crate::cache::{CacheKey, ResponseCache, request_key};
@@ -997,6 +998,9 @@ impl ProxyHttp for WafProxy {
             *body = release_body(step.forward, end_of_stream);
             return Ok(());
         };
+        let window_at = BodyWindow {
+            offset: step.inspect_offset,
+        };
 
         // Build a RequestCtx clone with body_preview populated
         let Some(mut request_ctx) = ctx.request_ctx.clone() else {
@@ -1008,10 +1012,12 @@ impl ProxyHttp for WafProxy {
 
         // Run body-phase WAF inspection (content detectors only — CC / IP / URL
         // / geo / bouncer / community already ran once in the header phase).
-        // Shares the header phase's Lane 2 budget (plan §12.3).
+        // Shares the header phase's Lane 2 budget (plan §12.3). The window's
+        // offset lets the structured-body scanner skip the replayed overlap and
+        // carry one JSON/XML parse across the whole body.
         let decision = self
             .engine
-            .inspect_body_with_state(&mut request_ctx, &mut ctx.content_inspection)
+            .inspect_body_window(&mut request_ctx, &mut ctx.content_inspection, window_at)
             .await;
 
         if let Some(action) = request_action_of(&decision.action) {

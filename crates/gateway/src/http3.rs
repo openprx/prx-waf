@@ -28,6 +28,7 @@ use uuid::Uuid;
 use waf_common::metrics::{self, HostSlot, RequestAction};
 use waf_common::{HostConfig, RequestCtx, WafAction};
 use waf_engine::WafEngine;
+use waf_engine::engine::BodyWindow;
 
 use crate::authority::{RouteAuthority, route_authority};
 use crate::context::{BodyOverflowAction, BodyWindows, body_inspection_policy, fold_request_headers};
@@ -742,10 +743,10 @@ where
         };
         let inspectable = body_buf.get(..inspect_len).unwrap_or(&body_buf);
 
-        for window in BodyWindows::with_policy(inspectable, policy) {
+        for (offset, window) in BodyWindows::with_policy(inspectable, policy).with_offsets() {
             request_ctx.body_preview = Bytes::copy_from_slice(window);
             let decision = engine
-                .inspect_body_with_state(&mut request_ctx, &mut content_inspection)
+                .inspect_body_window(&mut request_ctx, &mut content_inspection, BodyWindow { offset })
                 .await;
             // A window that allows leaves an earlier phase's real decision
             // standing — `request_action_of` returns `None` for a plain allow
