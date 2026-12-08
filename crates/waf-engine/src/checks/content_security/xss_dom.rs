@@ -78,49 +78,253 @@ use super::types::{AttackKind, Confidence, DetectionFinding, DetectorId};
 /// [`XSS_MAX_ELEMENTS`] is the bound on that half.
 const XSS_MAX_INPUT_BYTES: usize = 16 * 1024;
 
-/// Most start tags one view may hand the HTML parser (audit V1, CS-01).
+/// Most elements one view may hand the HTML parser (audit V1, CS-01).
 ///
 /// The HTML parse is charged in elements, not bytes: the tree builder's cost
 /// is set by the elements it builds and how deep they nest, and 16 KiB of
 /// input buys more than 3 000 of them. Counted by the linear
-/// [`within_element_cap`] pre-scan before any parse; a view over the cap is
-/// declined like an oversized one (no signal, counted as
-/// `lane2_detector/input_cap`).
+/// [`within_parse_caps`] pre-scan before any parse, as every start tag plus
+/// every `</p>` and `</br>` end tag (the tree builder inserts a `<p>` for a
+/// `</p>` with none open, and treats `</br>` as `<br>`); a view over the cap
+/// is declined like an oversized one (no signal, counted as
+/// `lane2_detector/input_cap`, request degraded).
 ///
 /// The same cap bounds the unclosed-tag nesting depth, because the stack of
-/// open elements grows only by start tags and by clones of the formatting
-/// elements those tags opened, so there is no separate depth cap. It does not
+/// open elements grows only by those tags and by clones of the formatting
+/// elements they opened, so there is no separate depth cap. It does not
 /// bound the elements built: the tree builder's recovery paths clone. Measured
 /// per parse in a release build (`tests/lane2_html_cost_timing.rs`): 256
-/// nested `<div>` about 0.14 ms, and the worst tree-builder shape found within
-/// the cap, 128 `<b><p>` pairs closed by 128 `</b>` (the adoption agency clones
-/// every open formatting element, 8 260 elements), about 1.2 ms. The same shape
-/// at 1 024 start tags builds 131 332 elements in about 20 ms, which is why the
-/// cap is not higher.
+/// nested `<div>` about 0.14 ms, and 128 `<b><p>` pairs closed by 128 `</b>`
+/// (the adoption agency clones every open formatting element, 8 260 elements)
+/// about 1.2 ms. The same shape at 1 024 start tags builds 131 332 elements in
+/// about 20 ms, which is why the cap is not higher. `docs/dos-budget.md` §1.3
+/// has the worst shapes the cap admits and what one detector call costs on
+/// them.
 /// The per-request attempt caps bound how many such parses one request buys,
 /// and the Lane 2 deadline stops the lane between detectors.
 const XSS_MAX_ELEMENTS: usize = 256;
 
-/// Cheap tag pre-scan that runs **before** any HTML parse (audit V1, CS-01):
-/// one linear pass that counts start tags and stops at the first one past
-/// [`XSS_MAX_ELEMENTS`].
+/// Most attributes one tag may carry into the HTML parser (B10 review F1).
 ///
-/// A start tag here is `<` followed by an ASCII letter, which is what the HTML
-/// tokenizer needs to open one. The scan does not model comments, rawtext or
-/// attribute values, so text such as `a<b` inside a `<script>` is counted as a
-/// tag. Every miscount is an over-count: it can only decline a view early,
-/// never admit one the tokenizer would find more start tags in.
-fn within_element_cap(s: &str) -> bool {
-    let mut start_tags = 0usize;
-    for pair in s.as_bytes().windows(2) {
-        if let [b'<', next] = pair
-            && next.is_ascii_alphabetic()
-        {
-            start_tags += 1;
-            if start_tags > XSS_MAX_ELEMENTS {
-                return false;
+/// html5ever checks every new attribute of a tag against each one the tag
+/// already has (`Tokenizer::finish_attribute`), so one tag with *n* attributes
+/// costs O(n²): a single `<x a0 a1 …>` of 3 330 attributes took about 14 ms to
+/// parse at 16 KiB, and twice that as `<body …>`, which the detector parses a
+/// second time as a document. That is one start tag to [`XSS_MAX_ELEMENTS`].
+/// Capping each tag at 64 keeps the sum of squares linear in the input
+/// (at most 64 comparisons per attribute). Ordinary markup stays far below it.
+const XSS_MAX_ATTRIBUTES_PER_TAG: u8 = 64;
+
+/// What the pre-scan models of the tokenizer: the states a tag passes through
+/// (the WHATWG tag states, as html5ever 0.39 implements them in its
+/// `tokenizer/mod.rs`). The data state is implicit.
+#[derive(Clone, Copy)]
+enum TagState {
+    TagOpen,
+    EndTagOpen,
+    TagName,
+    BeforeAttrName,
+    AttrName,
+    AfterAttrName,
+    BeforeAttrValue,
+    AttrValueDoubleQuoted,
+    AttrValueSingleQuoted,
+    AttrValueUnquoted,
+    AfterAttrValueQuoted,
+    SelfClosingStartTag,
+}
+
+impl TagState {
+    const COUNT: usize = 12;
+
+    const ALL: [Self; Self::COUNT] = [
+        Self::TagOpen,
+        Self::EndTagOpen,
+        Self::TagName,
+        Self::BeforeAttrName,
+        Self::AttrName,
+        Self::AfterAttrName,
+        Self::BeforeAttrValue,
+        Self::AttrValueDoubleQuoted,
+        Self::AttrValueSingleQuoted,
+        Self::AttrValueUnquoted,
+        Self::AfterAttrValueQuoted,
+        Self::SelfClosingStartTag,
+    ];
+
+    const fn index(self) -> usize {
+        self as usize
+    }
+
+    /// The tokenizer's move on byte `b` in this state: the next state, or
+    /// `None` when the tag ends or never started (back to data), and whether
+    /// the move starts a new attribute. `b` is one byte of UTF-8; every byte
+    /// of a multi-byte character is "anything else" in every state here, as
+    /// the character is, so the first one alone can start an attribute.
+    const fn step(self, b: u8) -> Option<(Self, bool)> {
+        let ws = matches!(b, b'\t' | b'\n' | 0x0c | b' ');
+        match self {
+            Self::TagOpen => match b {
+                b'/' => Some((Self::EndTagOpen, false)),
+                _ if b.is_ascii_alphabetic() => Some((Self::TagName, false)),
+                // `<!`, `<?` and anything else open no tag.
+                _ => None,
+            },
+            Self::EndTagOpen => {
+                if b.is_ascii_alphabetic() {
+                    Some((Self::TagName, false))
+                } else {
+                    None
+                }
+            }
+            Self::TagName => match b {
+                _ if ws => Some((Self::BeforeAttrName, false)),
+                b'/' => Some((Self::SelfClosingStartTag, false)),
+                b'>' => None,
+                _ => Some((Self::TagName, false)),
+            },
+            // After a quoted value and after `/`, anything but whitespace, `/`
+            // and `>` is reconsumed in the before-attribute-name state, which
+            // starts an attribute with it.
+            Self::BeforeAttrName | Self::AfterAttrValueQuoted | Self::SelfClosingStartTag => match b {
+                _ if ws => Some((Self::BeforeAttrName, false)),
+                b'/' => Some((Self::SelfClosingStartTag, false)),
+                b'>' => None,
+                _ => Some((Self::AttrName, true)),
+            },
+            Self::AttrName => match b {
+                _ if ws => Some((Self::AfterAttrName, false)),
+                b'/' => Some((Self::SelfClosingStartTag, false)),
+                b'=' => Some((Self::BeforeAttrValue, false)),
+                b'>' => None,
+                _ => Some((Self::AttrName, false)),
+            },
+            Self::AfterAttrName => match b {
+                _ if ws => Some((Self::AfterAttrName, false)),
+                b'/' => Some((Self::SelfClosingStartTag, false)),
+                b'=' => Some((Self::BeforeAttrValue, false)),
+                b'>' => None,
+                _ => Some((Self::AttrName, true)),
+            },
+            Self::BeforeAttrValue => match b {
+                _ if ws => Some((Self::BeforeAttrValue, false)),
+                b'"' => Some((Self::AttrValueDoubleQuoted, false)),
+                b'\'' => Some((Self::AttrValueSingleQuoted, false)),
+                b'>' => None,
+                _ => Some((Self::AttrValueUnquoted, false)),
+            },
+            Self::AttrValueDoubleQuoted => match b {
+                b'"' => Some((Self::AfterAttrValueQuoted, false)),
+                _ => Some((Self::AttrValueDoubleQuoted, false)),
+            },
+            Self::AttrValueSingleQuoted => match b {
+                b'\'' => Some((Self::AfterAttrValueQuoted, false)),
+                _ => Some((Self::AttrValueSingleQuoted, false)),
+            },
+            Self::AttrValueUnquoted => match b {
+                _ if ws => Some((Self::BeforeAttrName, false)),
+                b'>' => None,
+                _ => Some((Self::AttrValueUnquoted, false)),
+            },
+        }
+    }
+}
+
+/// Whether `rest`, the bytes after a `</`, names an end tag that builds an
+/// element: `p` or `br`, in any case, ended where the tokenizer ends a tag
+/// name.
+fn is_element_creating_end_tag(rest: &[u8]) -> bool {
+    let ends_name = |b: Option<&u8>| matches!(b, Some(b'\t' | b'\n' | b'\r' | 0x0c | b' ' | b'/' | b'>'));
+    match rest {
+        [p, after @ ..] if p.eq_ignore_ascii_case(&b'p') => ends_name(after.first()),
+        [b, r, after @ ..] if b.eq_ignore_ascii_case(&b'b') && r.eq_ignore_ascii_case(&b'r') => {
+            ends_name(after.first())
+        }
+        _ => false,
+    }
+}
+
+/// Cheap pre-scan that runs **before** any HTML parse (audit V1, CS-01; B10
+/// review F1): one linear pass that declines the view when it would build more
+/// than [`XSS_MAX_ELEMENTS`] elements or give one tag more than
+/// [`XSS_MAX_ATTRIBUTES_PER_TAG`] attributes.
+///
+/// **Elements.** A start tag here is `<` followed by an ASCII letter, which is
+/// what the HTML tokenizer needs to open one, counted wherever it appears;
+/// `</p` and `</br` (see [`XSS_MAX_ELEMENTS`]) count too. The count does not
+/// model comments, rawtext or attribute values, so text such as `a<b` inside a
+/// `<script>` is counted as a tag. Every miscount is an over-count.
+///
+/// **Attributes.** The tag states of the tokenizer are followed exactly, but
+/// the scan cannot know when the tokenizer is in a comment, a rawtext element
+/// or CDATA instead of the data state, because that depends on the tree
+/// builder. So it follows every reading at once: the data state is assumed
+/// possible at every byte, every `<` there starts a tag reading, and the
+/// readings are merged per tokenizer state, keeping the largest attribute
+/// count. Whatever state the real tokenizer enters a tag from, one reading
+/// starts at the same `<` and then makes exactly the tokenizer's moves, so the
+/// count for the tag it builds is never lower than the tokenizer's. A quote
+/// the tokenizer never sees (in a comment) cannot hide the tags after it, and
+/// a `<` inside a tag does not restart the count. CR, which the tokenizer reads
+/// as LF, is followed both ways. At most twelve readings, so the pass is
+/// linear.
+fn within_parse_caps(s: &str) -> bool {
+    /// No reading in this state.
+    const NONE: u8 = u8::MAX;
+    let bytes = s.as_bytes();
+    let mut elements = 0usize;
+    // Attribute count of the current tag, per tokenizer state.
+    let mut readings = [NONE; TagState::COUNT];
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'<' {
+            let next = bytes.get(i + 1);
+            let creates_element = match next {
+                Some(c) if c.is_ascii_alphabetic() => true,
+                Some(b'/') => bytes.get(i + 2..).is_some_and(is_element_creating_end_tag),
+                _ => false,
+            };
+            if creates_element {
+                elements += 1;
+                if elements > XSS_MAX_ELEMENTS {
+                    return false;
+                }
             }
         }
+
+        let mut next = [NONE; TagState::COUNT];
+        for state in TagState::ALL {
+            let Some(&attrs) = readings.get(state.index()) else {
+                continue;
+            };
+            if attrs == NONE {
+                continue;
+            }
+            let moves = if b == b'\r' {
+                [state.step(b'\n'), state.step(b'\r')]
+            } else {
+                [state.step(b), None]
+            };
+            for (to, starts_attr) in moves.into_iter().flatten() {
+                let attrs = if starts_attr { attrs.saturating_add(1) } else { attrs };
+                if attrs > XSS_MAX_ATTRIBUTES_PER_TAG {
+                    return false;
+                }
+                if let Some(slot) = next.get_mut(to.index())
+                    && (*slot == NONE || *slot < attrs)
+                {
+                    *slot = attrs;
+                }
+            }
+        }
+        if b == b'<'
+            && let Some(slot) = next.get_mut(TagState::TagOpen.index())
+            && *slot == NONE
+        {
+            // From the data state: a new tag with no attributes yet. A reading
+            // already in this state is inside a tag and keeps its count.
+            *slot = 0;
+        }
+        readings = next;
     }
     true
 }
@@ -876,12 +1080,20 @@ impl SemanticDetector for XssDomDetector {
             return None;
         }
         // Stack/DoS backstops BEFORE spending budget: decline oversized input, or
-        // markup with more elements or deeper nesting than one parse may build
-        // (fail-open, no signal — same posture as the AST depth guard). The tag
-        // pre-scan is linear and runs before any parse, so a view the tree
-        // builder would spend O(n·depth) on never reaches it (audit V1, CS-01).
-        if text.len() > XSS_MAX_INPUT_BYTES || !within_element_cap(text) {
+        // markup with more elements, deeper nesting or more attributes per tag
+        // than one parse may build (no signal). The pre-scan is linear and runs
+        // before any parse, so a view the tree builder would spend O(n·depth)
+        // on, or the tokenizer O(n²) on, never reaches them (audit V1, CS-01;
+        // B10 review F1).
+        //
+        // The request is degraded, unlike the other detectors' input caps (B10
+        // review F3). The token detector only classifies the contexts this one
+        // stashes, so a declined view has no Lane 2 XSS coverage at all, and
+        // padding a browser never renders (tags in a comment or an attribute
+        // value) is enough to cause it.
+        if text.len() > XSS_MAX_INPUT_BYTES || !within_parse_caps(text) {
             waf_common::metrics::record_budget_event(waf_common::metrics::BudgetEvent::Lane2DetectorDegrade);
+            state.mark_degraded();
             return None;
         }
         // Per-request HTML-parse budget (attempt + cumulative bytes). Exhaustion
@@ -953,6 +1165,7 @@ impl SemanticDetector for XssDomDetector {
 mod tests {
     use std::borrow::Cow;
     use std::collections::HashMap;
+    use std::fmt::Write as _;
     use std::sync::Arc;
 
     use bytes::Bytes;
@@ -1622,8 +1835,8 @@ mod tests {
                 "{label}: the view must be declined before it is parsed"
             );
             assert!(
-                !st.is_degraded(),
-                "{label}: a detector input cap is a metric, not a degraded request"
+                st.is_degraded(),
+                "{label}: a declined view has no Lane 2 XSS coverage, so the request is degraded"
             );
 
             // The walk alone, on the parsed tree: one entry and one exit per node.
@@ -1677,16 +1890,201 @@ mod tests {
         assert!(fire(&over).is_none(), "one start tag over the cap declines the view");
         assert_eq!(work::take(), (0, 0), "a declined view is never parsed");
 
-        assert!(within_element_cap(&"<div>".repeat(XSS_MAX_ELEMENTS)));
-        assert!(!within_element_cap(&"<div>".repeat(XSS_MAX_ELEMENTS + 1)));
+        assert!(within_parse_caps(&"<div>".repeat(XSS_MAX_ELEMENTS)));
+        assert!(!within_parse_caps(&"<div>".repeat(XSS_MAX_ELEMENTS + 1)));
         // End tags, comments, declarations and a `<` not followed by a letter
         // open no element.
-        assert!(within_element_cap(&"</b>".repeat(4 * XSS_MAX_ELEMENTS)));
-        assert!(within_element_cap(
+        assert!(within_parse_caps(&"</b>".repeat(4 * XSS_MAX_ELEMENTS)));
+        assert!(within_parse_caps(
             &"a < b <1 <!-- c --> <!doctype html>".repeat(XSS_MAX_ELEMENTS)
         ));
         // Case does not matter to the tokenizer, nor to the count.
-        assert!(!within_element_cap(&"<DiV>".repeat(XSS_MAX_ELEMENTS + 1)));
+        assert!(!within_parse_caps(&"<DiV>".repeat(XSS_MAX_ELEMENTS + 1)));
+    }
+
+    /// Run the detector once in `scope` and return what it found, the walk
+    /// work it did (`(0, 0)` means it never parsed), and whether the request
+    /// came out degraded.
+    fn detect_counted(text: &str, scope: InspectionScope) -> (Option<DetectionFinding>, (u64, u64), bool) {
+        let req = throwaway_req();
+        let pctx = PreprocessCtx { scope, req: &req };
+        let mut st = ContentInspectionState::default();
+        st.begin_scope(scope);
+        let _ = work::take();
+        let found = XssDomDetector::new().detect(&view(text), &pctx, &mut st);
+        (found, work::take(), st.is_degraded())
+    }
+
+    /// One start tag carrying `attrs` distinct attributes, `a0 a1 …`.
+    fn one_tag_with_attrs(tag: &str, attrs: usize) -> String {
+        let mut s = format!("<{tag}");
+        for i in 0..attrs {
+            let _ = write!(s, " a{i:x}");
+        }
+        s.push('>');
+        s
+    }
+
+    /// The reviewer's attribute flood: one tag with distinct attributes until
+    /// `cap` bytes. html5ever checks each new attribute against every earlier
+    /// one of the same tag, so this one tag is quadratic work.
+    fn attr_flood(tag: &str, cap: usize) -> String {
+        let mut s = format!("<{tag}");
+        let mut i = 0usize;
+        while s.len() < cap - 8 {
+            let _ = write!(s, " a{i:x}");
+            i += 1;
+        }
+        s.push('>');
+        s
+    }
+
+    /// B10 review F1: one start tag with thousands of distinct attributes is a
+    /// single start tag to the element cap, yet html5ever spends O(n²) on it
+    /// (14 ms at 16 KiB, about 49 ms for `<body …>` with its document reparse).
+    /// The pre-scan declines it before any parse, and the decline degrades the
+    /// request (F3).
+    #[test]
+    fn attribute_flood_is_declined_before_parsing() {
+        for (label, input, scope) in [
+            ("<x> 16 KiB", attr_flood("x", 16 * 1024), InspectionScope::Body),
+            ("<body> 16 KiB", attr_flood("body", 16 * 1024), InspectionScope::Body),
+            ("<x> 8 KiB", attr_flood("x", 8 * 1024), InspectionScope::Header),
+            ("<body> 8 KiB", attr_flood("body", 8 * 1024), InspectionScope::Header),
+        ] {
+            assert!(input.len() <= XSS_MAX_INPUT_BYTES, "{label}: within the byte backstop");
+            let (found, walked, degraded) = detect_counted(&input, scope);
+            assert!(found.is_none(), "{label}");
+            assert_eq!(walked, (0, 0), "{label}: declined before any parse");
+            assert!(degraded, "{label}: a declined view has no Lane 2 XSS coverage");
+        }
+
+        // The cap counts attribute starts per tag: 64 are parsed, 65 are not.
+        let img = |attrs: usize| {
+            format!(
+                "{} src=x onerror=alert(1)>",
+                one_tag_with_attrs("img", attrs).trim_end_matches('>')
+            )
+        };
+        let (found, walked, degraded) = detect_counted(&img(62), InspectionScope::Body);
+        assert_eq!(found.map(|f| f.rule_key), Some("xss.event_handler"), "64 attributes");
+        assert_ne!(walked, (0, 0));
+        assert!(!degraded);
+        let (found, walked, degraded) = detect_counted(&img(63), InspectionScope::Body);
+        assert!(found.is_none() && walked == (0, 0) && degraded, "65 attributes");
+    }
+
+    /// The attribute count follows the tokenizer through quoted values, end
+    /// tags and attribute names that hold a `<`, and cannot be thrown off by a
+    /// quote the tokenizer never sees (inside a comment). Each input below is
+    /// one tag with 70 or more attributes to html5ever.
+    #[test]
+    fn attribute_count_follows_the_tokenizer() {
+        // `n` attributes `{before}{prefix}{i:x}{after}`, numbered in hex.
+        let joined = |before: &str, prefix: &str, after: &str, n: usize| -> String {
+            let mut s = String::new();
+            for i in 0..n {
+                let _ = write!(s, "{before}{prefix}{i:x}{after}");
+            }
+            s
+        };
+        let many = |prefix: &str, n: usize| joined(" ", prefix, "", n);
+        let cases = [
+            // A `>` inside a quoted value does not end the tag.
+            ("quoted >", format!("<x a=\"> \"{}>", many("b", 70))),
+            ("single-quoted >", format!("<x a='>'{}>", many("b", 70))),
+            // Attributes on an end tag are tokenized (and deduplicated) too.
+            ("end tag", format!("</x{}>", many("b", 70))),
+            // `<y` inside a tag is an attribute name, not a new tag.
+            ("< in names", format!("<x{} <y{}>", many("a", 40), many("b", 40))),
+            // A quote after an unquoted value is part of the value.
+            ("unquoted quote", format!("<x a=b\"{}>", many("c", 70))),
+            // A closing quote followed by a name byte starts an attribute.
+            ("quote-glued", format!("<x {}>", joined("", "a", "=\"v\"", 70))),
+            // A quote inside a comment opens nothing; the real tag after it counts.
+            ("comment quote", format!("<!-- <y a=\" --><x{}>\"", many("b", 70))),
+            // A `/` between attributes separates them.
+            ("slashes", format!("<x{}>", joined("/", "a", "", 70))),
+            // CR is whitespace to the tokenizer.
+            ("carriage returns", format!("<x{}>", joined("\r", "a", "", 70))),
+        ];
+        for (label, input) in cases {
+            let (found, walked, degraded) = detect_counted(&input, InspectionScope::Body);
+            assert!(
+                found.is_none() && walked == (0, 0) && degraded,
+                "{label}: must be declined before parsing: {input:?}"
+            );
+        }
+
+        // Ordinary markup and prose are admitted: a rich tag, many tags with a
+        // few attributes each, and a long text with no tag at all.
+        let rich = "<a href=\"/p?q=1&amp;r=2\" class=\"btn btn-primary\" id=x title='a > b' \
+                    data-x=1 data-y=2 aria-label=\"Open\" target=_blank rel=\"noopener noreferrer\">go</a>";
+        let many_tags = "<span class=a id=b title=c>x</span>".repeat(200);
+        let prose = format!("<p>{}</p>", "word ".repeat(3000));
+        for (label, input) in [("rich", rich.to_string()), ("many tags", many_tags), ("prose", prose)] {
+            let (_, walked, degraded) = detect_counted(&input, InspectionScope::Body);
+            assert_ne!(walked, (0, 0), "{label}: parsed");
+            assert!(!degraded, "{label}");
+        }
+    }
+
+    /// B10 review F1: `</p>` and `</br>` build an element without a start tag
+    /// (the tree builder inserts a `<p>`, and treats `</br>` as `<br>`), so
+    /// they count toward the element cap. Other end tags do not.
+    #[test]
+    fn element_creating_end_tags_count_toward_the_cap() {
+        let divs = "<div>".repeat(XSS_MAX_ELEMENTS - 1);
+        for end in ["</p>", "</br>", "</P >", "</BR/>", "</p\t>", "</br\n>"] {
+            let at_cap = format!("{divs}{end}");
+            let (_, walked, degraded) = detect_counted(&at_cap, InspectionScope::Body);
+            assert_ne!(walked, (0, 0), "{end:?}: 256 elements are parsed");
+            assert!(!degraded, "{end:?}");
+            let over = format!("{divs}{end}{end}");
+            let (_, walked, degraded) = detect_counted(&over, InspectionScope::Body);
+            assert_eq!(walked, (0, 0), "{end:?}: 257 elements are declined");
+            assert!(degraded, "{end:?}");
+        }
+        // The reviewer's flood: 255 `<div>` and `</p>` to 16 KiB, 4 034 elements.
+        let mut flood = divs.clone();
+        while flood.len() + 4 <= 16 * 1024 {
+            flood.push_str("</p>");
+        }
+        assert_eq!(detect_counted(&flood, InspectionScope::Body).1, (0, 0), "</p> flood");
+        // End tags that build nothing stay free.
+        for end in ["</pre>", "</b>", "</brr>", "</div>"] {
+            let input = format!("{divs}{}", end.repeat(4 * XSS_MAX_ELEMENTS));
+            assert_ne!(detect_counted(&input, InspectionScope::Body).1, (0, 0), "{end:?}");
+        }
+    }
+
+    /// B10 review F3: a view the pre-scan declines has no Lane 2 XSS coverage
+    /// at all (the token detector only reads what this detector stashes), and
+    /// padding the browser never renders is enough to trigger it. The decline
+    /// must therefore degrade the request, like a field over its byte cap.
+    #[test]
+    fn a_declined_view_degrades_the_request() {
+        let payload = "<img src=x onerror=alert(document.cookie)>";
+        let pad = "<a".repeat(XSS_MAX_ELEMENTS + 1);
+        for (label, input) in [
+            (
+                "257 real <a> first",
+                format!("{}{payload}", "<a>".repeat(XSS_MAX_ELEMENTS + 1)),
+            ),
+            ("257 '<a' in a comment", format!("<!--{pad}-->{payload}")),
+            (
+                "257 '<a' in an attribute value",
+                format!("<img title=\"{pad}\" src=x onerror=alert(document.cookie)>"),
+            ),
+        ] {
+            let (found, walked, degraded) = detect_counted(&input, InspectionScope::Body);
+            assert!(found.is_none() && walked == (0, 0), "{label}: declined");
+            assert!(degraded, "{label}: the decline is visible on the request");
+        }
+        // Control: the payload alone fires and degrades nothing.
+        let (found, _, degraded) = detect_counted(payload, InspectionScope::Body);
+        assert_eq!(found.map(|f| f.rule_key), Some("xss.event_handler"));
+        assert!(!degraded);
     }
 
     /// The pre-order walk visits every element of the arena exactly once,

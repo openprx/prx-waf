@@ -211,9 +211,10 @@ async fn v1_inputs_complete_with_a_degrade_reason() -> TestResult {
     // The same nested markup in fields within the header-scope cap (7 KiB, so
     // the folded `User-Agent` fits too): the fields are admitted, and the tag
     // pre-scan declines every view of them before it is parsed, so the
-    // phase's three HTML parses are never used up and the request is not
-    // degraded. Without the pre-scan the first three views are parsed at
-    // about 8 ms each and the rest are refused for want of parses.
+    // phase's three HTML parses are never used up. The request is degraded,
+    // because a declined view has no Lane 2 XSS coverage (B10 review F3).
+    // Without the pre-scan the first three views are parsed at about 8 ms
+    // each and the rest are refused for want of parses.
     let (action, degraded, moved) = header_phase(&engine, request(&fill("<div>", "<template>", 7 * 1024))).await?;
     assert!(matches!(action, WafAction::Allow), "7 KiB nested: {action:?}");
     assert_eq!(moved.fields_refused, 0, "7 KiB nested: every field admitted");
@@ -222,7 +223,10 @@ async fn v1_inputs_complete_with_a_degrade_reason() -> TestResult {
         moved.views_declined >= 7,
         "7 KiB nested: at least one declined view per field, got {moved:?}"
     );
-    assert!(!degraded, "7 KiB nested: a declined view is counted, not degraded");
+    assert!(
+        degraded,
+        "7 KiB nested: a declined view is counted and degrades the request"
+    );
 
     // Control: a typical browser request moves no counter and is not
     // degraded.
