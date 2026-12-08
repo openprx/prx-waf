@@ -49,6 +49,11 @@
 //! parses, and the caller refuses the request as `ModSecurity`'s rule 200003
 //! does on `MULTIPART_STRICT_ERROR`.
 //!
+//! The envelope ends at its closing delimiter, but not for every origin: PHP
+//! goes on looking for the next delimiter line and parses the parts after it.
+//! A delimiter line after the close is therefore a [`StrictError`] as well
+//! ([`Multipart::delimiter_after_close`]).
+//!
 //! # Bounds
 //!
 //! Every input here is attacker-chosen, so nothing in this module allocates in
@@ -150,6 +155,7 @@ impl<'a> Part<'a> {
 pub struct Multipart<'a> {
     parts: Vec<Part<'a>>,
     malformed: bool,
+    delimiter_after_close: bool,
 }
 
 impl<'a> Multipart<'a> {
@@ -162,6 +168,12 @@ impl<'a> Multipart<'a> {
     /// header lines and decides for itself.
     pub const fn malformed(&self) -> bool {
         self.malformed
+    }
+
+    /// `true` when a delimiter line follows the closing delimiter; see
+    /// [`delimiter_after_close`].
+    pub const fn delimiter_after_close(&self) -> bool {
+        self.delimiter_after_close
     }
 
     /// How many parts were recognised.
@@ -331,11 +343,13 @@ pub enum StrictError {
     /// One `boundary` parameter, but the word also stands where a parser that
     /// searches the header for it as a substring would read a boundary from.
     AmbiguousBoundary,
-    /// The value is empty, longer than RFC 2046 allows, or not a clean token or
-    /// quoted-string.
+    /// The value is empty, longer than RFC 2046 allows, not a clean token or
+    /// quoted-string, or a quoted-string holding a `;` or `,`.
     InvalidBoundary,
-    /// A body known to be the whole request body yielded no part.
+    /// A buffer known to start the request body yielded no part.
     NoParts,
+    /// A delimiter line follows the closing delimiter.
+    DelimiterAfterClose,
 }
 
 impl StrictError {
@@ -347,6 +361,7 @@ impl StrictError {
             Self::AmbiguousBoundary => "ambiguous_boundary",
             Self::InvalidBoundary => "invalid_boundary",
             Self::NoParts => "no_parts",
+            Self::DelimiterAfterClose => "delimiter_after_close",
         }
     }
 }
@@ -372,10 +387,12 @@ pub enum Boundary<'a> {
 ///
 /// The value must also be one the substring-based parsers read the same way,
 /// because they are common origins: a quoted value holding a quoted-pair (PHP
-/// stops at the escaped quote, the grammar does not), an unquoted value holding
-/// `"` or `,` (PHP and regex readers stop there), and any other occurrence of
-/// the word `boundary` a substring search would land on (see
-/// [`substring_ambiguous`]) are all refused rather than guessed.
+/// stops at the escaped quote, the grammar does not), a value holding `;` or
+/// `,` quoted or not (regex readers such as Rack's stop there; RFC 2046 has no
+/// `;` in a boundary, and no common client puts a `,` in one), an unquoted
+/// value holding `"` (PHP stops there), and any other occurrence of the word
+/// `boundary` a substring search would land on (see [`substring_ambiguous`])
+/// are all refused rather than guessed.
 pub fn boundary(content_type: &str) -> Boundary<'_> {
     let media_end = content_type.find(';').unwrap_or(content_type.len());
     let media = content_type.get(..media_end).unwrap_or_default().trim_start();
@@ -405,7 +422,7 @@ pub fn boundary(content_type: &str) -> Boundary<'_> {
 
     let value = match param.value {
         ParamValue::Token(value) if !value.contains(['"', ',']) => value,
-        ParamValue::Quoted { text, clean: true } => text,
+        ParamValue::Quoted { text, clean: true } if !text.contains([';', ',']) => text,
         _ => return Boundary::Strict(StrictError::InvalidBoundary),
     };
     if value.is_empty() {
@@ -607,6 +624,7 @@ pub fn parse<'a>(body: &'a [u8], boundary: &str) -> Multipart<'a> {
         return Multipart {
             parts: Vec::new(),
             malformed: true,
+            delimiter_after_close: false,
         };
     }
 
@@ -617,6 +635,7 @@ pub fn parse<'a>(body: &'a [u8], boundary: &str) -> Multipart<'a> {
     let mut parts: Vec<Part<'a>> = Vec::new();
     let mut malformed = false;
     let mut closed = false;
+    let mut after_close = false;
     // Offset at which the currently open part's content begins, if one is open.
     let mut open: Option<usize> = None;
     let mut saw_delimiter = false;
@@ -645,6 +664,7 @@ pub fn parse<'a>(body: &'a [u8], boundary: &str) -> Multipart<'a> {
                         close_part(body, content, start, &mut parts, &mut malformed);
                     }
                     closed = true;
+                    after_close = delimiter_after_close(body, start, &delimiter);
                     break;
                 }
                 BoundaryLine::Truncated => {
@@ -676,7 +696,31 @@ pub fn parse<'a>(body: &'a [u8], boundary: &str) -> Multipart<'a> {
         malformed = true;
     }
 
-    Multipart { parts, malformed }
+    Multipart {
+        parts,
+        malformed,
+        delimiter_after_close: after_close,
+    }
+}
+
+/// `true` when a line after the closing delimiter on the line starting at
+/// `close` starts with the delimiter `--<boundary>`.
+///
+/// RFC 2046 makes what follows the close an epilogue to ignore, and [`parse`]
+/// stops there. PHP does not: it skips lines until the next `--<boundary>`
+/// line and parses the parts after it, so a part placed there would reach such
+/// an origin uninspected. Every line that starts with the delimiter counts,
+/// whatever follows it, so a line PHP reads as a delimiter and [`classify`]
+/// would not is not missed; no conforming client writes one in the epilogue.
+fn delimiter_after_close(body: &[u8], close: usize, delimiter: &[u8]) -> bool {
+    let mut line = next_line(body, close);
+    while let Some(start) = line {
+        if body.get(start..).is_some_and(|rest| rest.starts_with(delimiter)) {
+            return true;
+        }
+        line = next_line(body, start);
+    }
+    false
 }
 
 /// Close the part whose content starts at `content` and ends at the delimiter
@@ -1392,8 +1436,8 @@ mod tests {
             ("multipart/form-data; boundary=REAL;", "REAL"),
             ("multipart/form-data; charset=utf-8; boundary=REAL", "REAL"),
             ("multipart/form-data; boundary=REAL; charset=utf-8", "REAL"),
-            // `;` inside quotes is data, in the boundary and before it.
-            ("multipart/form-data; boundary=\"a;b\"", "a;b"),
+            // `;` inside quotes is data: a quoted value before the boundary
+            // does not end the parameter list.
             ("multipart/form-data; charset=\"utf-8;x\"; boundary=AaB03x", "AaB03x"),
             ("multipart/form-data; boundary=\"simple boundary\"", "simple boundary"),
             // Browser boundaries carry the word itself, where no substring
@@ -1529,6 +1573,13 @@ mod tests {
             // PHP and regex readers stop at `"` and `,` in an unquoted value.
             "multipart/form-data; boundary=zz\"",
             "multipart/form-data; boundary=REAL,zz",
+            // Regex readers such as Rack's stop at `;` and `,` inside quotes
+            // as well.
+            "multipart/form-data; boundary=\"a;b\"",
+            "multipart/form-data; boundary=\"AaB03x;type=part\"",
+            "multipart/form-data; boundary=\"REAL;\"",
+            "multipart/form-data; boundary=\"a,b\"",
+            "multipart/form-data; boundary=\",REAL\"",
             too_long.as_str(),
         ] {
             assert_eq!(
@@ -1548,10 +1599,57 @@ mod tests {
             StrictError::AmbiguousBoundary,
             StrictError::InvalidBoundary,
             StrictError::NoParts,
+            StrictError::DelimiterAfterClose,
         ]
         .map(StrictError::label);
         for (i, label) in labels.iter().enumerate() {
             assert!(!labels.iter().skip(i + 1).any(|other| other == label), "{label}");
+        }
+    }
+
+    /// A line starting with the delimiter after the close is reported, whatever
+    /// follows it, and the parts before the close are still read.
+    #[test]
+    fn a_delimiter_line_after_the_close_is_reported() {
+        let part = "--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n";
+        for (epilogue, want) in [
+            // PHP parses this part; RFC 2046 says it is not one.
+            (
+                "--b\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\nevil\r\n--b--\r\n",
+                true,
+            ),
+            (
+                "\r\n\r\n--b\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\nevil\r\n",
+                true,
+            ),
+            ("--b\nContent-Disposition: form-data; name=\"x\"\n\nevil\n", true),
+            ("--b  \r\n", true),
+            ("--b--\r\n", true),
+            ("--bX\r\n", true),
+            ("--b\0\r\n", true),
+            ("--b", true),
+            // An epilogue without a delimiter line is ignored, as RFC 2046 says.
+            ("", false),
+            ("\r\n", false),
+            ("trailing words\r\n", false),
+            ("x--b\r\n", false),
+            (" --b\r\n", false),
+            ("-b\r\n", false),
+        ] {
+            let body = format!("{part}--b--\r\n{epilogue}");
+            let mp = parse(body.as_bytes(), "b");
+            assert_eq!(mp.delimiter_after_close(), want, "{epilogue:?}");
+            assert_eq!(mp.part_count(), 1, "{epilogue:?}");
+            assert!(!mp.malformed(), "{epilogue:?}");
+        }
+        // Without a close there is no epilogue, and the close's own line
+        // does not count.
+        for body in [
+            format!("{part}--b\r\nContent-Disposition: form-data; name=\"c\"\r\n\r\n2\r\n"),
+            format!("{part}--b----b\r\n"),
+            format!("{part}--b--"),
+        ] {
+            assert!(!parse(body.as_bytes(), "b").delimiter_after_close(), "{body:?}");
         }
     }
 

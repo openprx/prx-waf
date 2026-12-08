@@ -778,14 +778,17 @@ impl WafEngine {
         // no work and their cost ordering inverts with body size. An operator
         // deciding which layer to turn off needs the individual number, and
         // `tests/perf/RESULTS.md` can only be re-measured offline. In the body
-        // phase, `ARGS_POST` and `XML:` come from the structured-body scanner.
+        // phase, `ARGS_POST` and `XML:` come from the structured-body scanner,
+        // and the window's offset tells the strict multipart rule whether the
+        // buffer starts the body. Its refusal stays out of the community feed.
         let crs_started = metrics::enabled().then(Instant::now);
-        let crs_result = self.owasp.check_with_body(ctx, structured);
+        let crs_result = self.owasp.check_with_body(ctx, structured, body_window);
         if let Some(started) = crs_started {
             metrics::record_lane_duration(metrics::Lane::Crs, started.elapsed());
         }
         if let Some(result) = crs_result {
-            return Some(self.record_block(ctx, result, true));
+            let report_community = OWASPCheck::reports_to_community(&result);
+            return Some(self.record_block(ctx, result, report_community));
         }
 
         // ── Phase 13b: structured-body integrity (fail-closed) ─────────────────

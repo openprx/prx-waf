@@ -40,6 +40,7 @@ use super::body_processors;
 use super::multipart::{self, Boundary, Multipart, StrictError};
 use super::{Check, ResponseCheck};
 use crate::audit_log::{AuditLogSink, RuleHit, ScorePhase, ScoreVerdict};
+use crate::engine::BodyWindow;
 
 /// How many contributing rules are named in the `detail` of a score-triggered
 /// block before the list is elided.
@@ -1405,8 +1406,14 @@ struct WindowMembers {
 
 impl<'a> RequestView<'a> {
     fn new(ctx: &'a RequestCtx) -> Self {
+        Self::in_body(ctx, None)
+    }
+
+    /// The view of a request whose body buffer is `window` of the request
+    /// body; `None` is a buffer that is not a window and starts the body.
+    fn in_body(ctx: &'a RequestCtx, window: Option<BodyWindow>) -> Self {
         let content_type = ctx.headers.get("content-type").map(String::as_str);
-        let (multipart, multipart_error) = multipart_envelope(ctx, content_type);
+        let (multipart, multipart_error) = multipart_envelope(ctx, content_type, window);
         // A multipart envelope is not `ARGS`, and a file part inside one is not
         // `ARGS` even by approximation; see `Multipart::payload_surface`.
         //
@@ -1460,9 +1467,13 @@ impl<'a> RequestView<'a> {
 
     /// The body-phase view of one window: `ARGS_POST` and `XML:` come from the
     /// streaming scanner, which carries state across windows, rather than from
-    /// a parse of this window alone.
-    fn with_window(ctx: &'a RequestCtx, window: Option<body_processors::StructuredWindow>) -> Self {
-        let mut view = Self::new(ctx);
+    /// a parse of this window alone. `at` places the window in the body.
+    fn with_window(
+        ctx: &'a RequestCtx,
+        window: Option<body_processors::StructuredWindow>,
+        at: Option<BodyWindow>,
+    ) -> Self {
+        let mut view = Self::in_body(ctx, at);
         view.structured = window.map(|window| WindowMembers {
             args: Cell::new(window.args),
             xml: Cell::new(window.xml),
@@ -1642,18 +1653,22 @@ const MULTIPART_STRICT_RULE_ID: &str = "BODY-200003";
 ///
 /// Only a buffer that carries body bytes can fail: `ModSecurity`'s multipart
 /// processor never runs without a body, and the header phase, which has none,
-/// must not refuse what the body phase has not seen.
+/// must not refuse what the body phase has not seen. A header-level error and
+/// a delimiter line after the close fail any window that shows them.
 ///
 /// [`StrictError::NoParts`] needs one more fact, that this buffer starts the
-/// body. A gateway inspection window after the first legitimately holds no
-/// delimiter line — the middle of a large upload — so an envelope that yielded
-/// nothing there is an unparsed slice, not an error. The view is not told a
-/// window's offset, so the check is limited to a buffer that holds the whole
-/// declared body, which every single-window request does. A header-level error
-/// fails every window alike.
+/// body: `window` is `None` (not a window, so the body from its first byte)
+/// or sits at offset 0, whatever the declared length, chunked included. A
+/// later window legitimately holds no delimiter line — the middle of a large
+/// upload — so an envelope that yielded nothing there is an unparsed slice,
+/// not an error. The gateway's first window is the whole body or a full
+/// window (64 KiB as shipped), and a conforming client's first delimiter line
+/// opens the body. A retried request is inspected again from offset 0, and
+/// nothing here outlives the view, so the retry is decided afresh.
 fn multipart_envelope<'a>(
     ctx: &'a RequestCtx,
     content_type: Option<&'a str>,
+    window: Option<BodyWindow>,
 ) -> (Option<Multipart<'a>>, Option<StrictError>) {
     let has_body = !ctx.body_preview.is_empty();
     match content_type.map_or(Boundary::NotMultipart, multipart::boundary) {
@@ -1661,16 +1676,17 @@ fn multipart_envelope<'a>(
         Boundary::Strict(error) => (None, has_body.then_some(error)),
         Boundary::Declared(boundary) => {
             let envelope = multipart::parse(&ctx.body_preview, boundary);
-            let no_parts = has_body && envelope.yielded_nothing() && holds_whole_body(ctx);
-            (Some(envelope), no_parts.then_some(StrictError::NoParts))
+            let starts_body = window.is_none_or(|window| window.offset == 0);
+            let error = if envelope.delimiter_after_close() {
+                Some(StrictError::DelimiterAfterClose)
+            } else if has_body && starts_body && envelope.yielded_nothing() {
+                Some(StrictError::NoParts)
+            } else {
+                None
+            };
+            (Some(envelope), error)
         }
     }
-}
-
-/// `true` when `ctx.body_preview` is the whole request body: it reaches a
-/// declared `Content-Length`. An unknown length (`0`, chunked) is not whole.
-fn holds_whole_body(ctx: &RequestCtx) -> bool {
-    ctx.content_length > 0 && u64::try_from(ctx.body_preview.len()).is_ok_and(|len| len >= ctx.content_length)
 }
 
 /// The security-event record of a strict multipart refusal.
@@ -4622,15 +4638,30 @@ impl OWASPCheck {
     /// score. Carrying a running total between the two would double-count every
     /// header-surface rule.
     pub fn check(&self, ctx: &RequestCtx) -> Option<DetectionResult> {
-        self.check_with_body(ctx, None)
+        self.check_with_body(ctx, None, None)
+    }
+
+    /// Whether a result of [`Self::check_with_body`] belongs in the community
+    /// feed.
+    ///
+    /// A strict multipart refusal does not, as the structured-body refusal
+    /// `BODY-200002` does not: it says the envelope is ambiguous, not that it
+    /// carries an attack, and a client bug (a hand-set multipart
+    /// `Content-Type` without its boundary) produces one as readily as an
+    /// evasion does. Reported, it would put the addresses of broken clients in
+    /// a shared blocklist.
+    pub(crate) fn reports_to_community(result: &DetectionResult) -> bool {
+        result.rule_id.as_deref() != Some(MULTIPART_STRICT_RULE_ID)
     }
 
     /// [`Self::check`] for one body window, with the structured-body scanner's
-    /// members for that window (`None` parses the preview on its own).
+    /// members for that window (`None` parses the preview on its own) and the
+    /// window's place in the body (`None`: the preview starts the body).
     pub(crate) fn check_with_body(
         &self,
         ctx: &RequestCtx,
         body: Option<body_processors::StructuredWindow>,
+        window: Option<BodyWindow>,
     ) -> Option<DetectionResult> {
         if !ctx.host_config.defense_config.owasp_set {
             return None;
@@ -4641,7 +4672,7 @@ impl OWASPCheck {
 
         // Normalise each request surface once, not once per rule: every rule
         // that reads the query reads the same decoded query.
-        let view = RequestView::with_window(ctx, body);
+        let view = RequestView::with_window(ctx, body, window);
 
         // A multipart body that fails strict validation is refused before any
         // rule reads it, as `ModSecurity`'s rule 200003 is evaluated at the
@@ -8950,19 +8981,19 @@ rules:
             fires(&checker, "CRS-944100", &ctx),
             "the fallback body is read by the `REQUEST_BODY` rules"
         );
-        // Holding the whole declared body, it is refused outright: a non-empty
-        // body that yields no part is a strict multipart error.
+        // Starting the body, it is refused outright: a non-empty body that
+        // yields no part is a strict multipart error.
         let verdict = checker.check(&ctx);
         assert_eq!(
             verdict.as_ref().and_then(|d| d.rule_id.as_deref()),
             Some(MULTIPART_STRICT_RULE_ID),
             "{verdict:?}"
         );
-        // One window of a larger body is an unparsed slice, not an error, and
-        // the fallback alone has to catch the payload.
+        // A later window of a larger body is an unparsed slice, not an error,
+        // and the fallback alone has to catch the payload.
         let mut window = multipart_ctx("nothing-matches-this", payload, 1);
         window.content_length = 1 << 20;
-        let verdict = checker.check(&window);
+        let verdict = checker.check_with_body(&window, None, Some(BodyWindow { offset: 61_440 }));
         assert_eq!(
             verdict.as_ref().and_then(|d| d.rule_id.as_deref()),
             Some("CRS-944100"),
@@ -8971,47 +9002,106 @@ rules:
     }
 
     /// Strict multipart errors are decided per buffer: only one that carries
-    /// body bytes can fail, and "no part" only for a buffer known to hold the
-    /// whole body, because a later gateway window of a large upload holds no
-    /// delimiter at all.
+    /// body bytes can fail, and "no part" only for a buffer that starts the
+    /// body, whatever length the request declared, because a later gateway
+    /// window of a large upload holds no delimiter at all.
     #[test]
-    fn strict_multipart_errors_need_a_body_and_no_parts_needs_all_of_it() {
-        let strict = |content_type: &str, body: &str, content_length: u64| {
+    fn strict_multipart_errors_need_a_body_and_no_parts_needs_the_body_start() {
+        const LATER: Option<u64> = Some(61_440);
+        let strict = |content_type: &str, body: &str, content_length: u64, offset: Option<u64>| {
             let mut ctx = make_ctx_with_body(body, 1);
             ctx.content_length = content_length;
             ctx.headers.insert("content-type".to_owned(), content_type.to_owned());
-            RequestView::new(&ctx).multipart_error
+            RequestView::in_body(&ctx, offset.map(|offset| BodyWindow { offset })).multipart_error
         };
         let honest = "--b\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nx\r\n--b--\r\n";
         let whole = u64::try_from(honest.len()).unwrap_or(u64::MAX);
+        let after_close = format!("{honest}--b\r\nContent-Disposition: form-data; name=\"g\"\r\n\r\ny\r\n");
 
         // The header phase has no body and refuses nothing.
-        assert_eq!(strict("multipart/form-data", "", 100), None);
-        assert_eq!(strict("multipart/form-data; boundary=a; boundary=b", "", 100), None);
+        assert_eq!(strict("multipart/form-data", "", 100, None), None);
+        assert_eq!(
+            strict("multipart/form-data; boundary=a; boundary=b", "", 100, None),
+            None
+        );
         // A header-level error fails any buffer with bytes in it.
-        assert_eq!(
-            strict("multipart/form-data", honest, whole),
-            Some(StrictError::MissingBoundary)
-        );
-        assert_eq!(
-            strict("multipart/form-data; boundary=a; boundary=b", honest, 1 << 20),
-            Some(StrictError::DuplicateBoundary)
-        );
-        assert_eq!(
-            strict("multipart/form-data; charset=\"boundary=zz\"; boundary=b", honest, 0),
-            Some(StrictError::AmbiguousBoundary)
-        );
-        // No part: only for the whole declared body.
-        assert_eq!(
-            strict("multipart/form-data; boundary=b", "hello world", 11),
-            Some(StrictError::NoParts)
-        );
-        assert_eq!(strict("multipart/form-data; boundary=b", "hello world", 1 << 20), None);
-        assert_eq!(strict("multipart/form-data; boundary=b", "hello world", 0), None);
+        for offset in [None, Some(0), LATER] {
+            assert_eq!(
+                strict("multipart/form-data", honest, whole, offset),
+                Some(StrictError::MissingBoundary)
+            );
+            assert_eq!(
+                strict("multipart/form-data; boundary=a; boundary=b", honest, 1 << 20, offset),
+                Some(StrictError::DuplicateBoundary)
+            );
+            assert_eq!(
+                strict(
+                    "multipart/form-data; charset=\"boundary=zz\"; boundary=b",
+                    honest,
+                    0,
+                    offset
+                ),
+                Some(StrictError::AmbiguousBoundary)
+            );
+            assert_eq!(
+                strict("multipart/form-data; boundary=\"a;b\"", honest, whole, offset),
+                Some(StrictError::InvalidBoundary)
+            );
+            // So does a delimiter line after the close, in any window.
+            assert_eq!(
+                strict("multipart/form-data; boundary=b", &after_close, 1 << 20, offset),
+                Some(StrictError::DelimiterAfterClose)
+            );
+        }
+        // No part: for a buffer that starts the body, be it the whole body,
+        // the first window of a larger one, or a chunked body of unknown
+        // length; never for a later window.
+        for content_length in [11, 1 << 20, 0] {
+            for offset in [None, Some(0)] {
+                assert_eq!(
+                    strict("multipart/form-data; boundary=b", "hello world", content_length, offset),
+                    Some(StrictError::NoParts),
+                    "{content_length} @ {offset:?}"
+                );
+            }
+            assert_eq!(
+                strict("multipart/form-data; boundary=b", "hello world", content_length, LATER),
+                None
+            );
+        }
         // Neither a well-formed envelope nor an empty form is an error.
-        assert_eq!(strict("multipart/form-data; boundary=b", honest, whole), None);
-        assert_eq!(strict("multipart/form-data; boundary=b", "--b--\r\n", 7), None);
-        assert_eq!(strict("application/json", "hello world", 11), None);
+        for offset in [None, Some(0), LATER] {
+            assert_eq!(strict("multipart/form-data; boundary=b", honest, whole, offset), None);
+            assert_eq!(strict("multipart/form-data; boundary=b", "--b--\r\n", 7, offset), None);
+            assert_eq!(strict("application/json", "hello world", 11, offset), None);
+        }
+    }
+
+    /// A strict multipart refusal stays out of the community feed; every other
+    /// CRS verdict goes in, as before.
+    #[test]
+    fn only_a_strict_multipart_refusal_stays_out_of_the_community_feed() {
+        let checker = OWASPCheck::from_directory(&crs_dir());
+        let mut strict = make_ctx_with_body("hello world", 1);
+        strict
+            .headers
+            .insert("content-type".to_owned(), "multipart/form-data; boundary=b".to_owned());
+        let refusal = checker
+            .check(&strict)
+            .unwrap_or_else(|| panic!("no-part body must be refused"));
+        assert_eq!(refusal.rule_id.as_deref(), Some(MULTIPART_STRICT_RULE_ID));
+        assert!(!OWASPCheck::reports_to_community(&refusal));
+
+        let attack = multipart_ctx(
+            "b",
+            "--b\r\nContent-Disposition: form-data; name=\"bio\"\r\n\r\n<details open ontoggle=alert(1)>\r\n--b--\r\n",
+            1,
+        );
+        let verdict = checker
+            .check(&attack)
+            .unwrap_or_else(|| panic!("the XSS must be caught"));
+        assert_ne!(verdict.rule_id.as_deref(), Some(MULTIPART_STRICT_RULE_ID));
+        assert!(OWASPCheck::reports_to_community(&verdict));
     }
 
     /// A strict error is refused before any rule reads the body, with its own
