@@ -1451,15 +1451,18 @@ impl NodeState {
     }
 
     /// Install a verified Main record directly, bypassing the proof (unit tests
-    /// whose subject is not adoption).
+    /// whose subject is not adoption), last heard at `contact_ms`.
+    ///
+    /// The caller passes the contact time so a test that checks liveness at an
+    /// exact boundary measures from the same clock reading it installed.
     #[cfg(test)]
-    pub(crate) async fn install_main_for_test(&self, node_id: &str, term: u64) {
+    pub(crate) async fn install_main_for_test(&self, node_id: &str, term: u64, contact_ms: u64) {
         *self.main.write().await = Some(VerifiedMain {
             node_id: node_id.to_string(),
             term,
             kind: MainProofKind::Elected,
             epoch: self.election.current_epoch_id(),
-            contact_ms: crate::health::now_unix_ms(),
+            contact_ms,
         });
     }
 
@@ -2060,8 +2063,8 @@ mod tests {
     #[tokio::test]
     async fn a_silent_main_stops_being_live_after_the_silence_ceiling() {
         let node = NodeState::new(mesh_config("b", "worker"), StorageMode::Full).unwrap();
-        node.install_main_for_test("a", 0).await;
         let now = crate::health::now_unix_ms();
+        node.install_main_for_test("a", 0, now).await;
         assert!(node.main_is_live(now).await);
         assert!(node.main_is_live(now + node.main_silence_ms()).await);
         assert!(!node.main_is_live(now + node.main_silence_ms() + 1).await);
@@ -2071,8 +2074,8 @@ mod tests {
     #[tokio::test]
     async fn heartbeat_role_claims_carry_no_authority() {
         let node = NodeState::new(mesh_config("b", "worker"), StorageMode::Full).unwrap();
-        node.install_main_for_test("a", 0).await;
         let now = crate::health::now_unix_ms();
+        node.install_main_for_test("a", 0, now).await;
 
         node.record_peer_heartbeat("c", &heartbeat_from("c", NodeRole::Main), now)
             .await;
@@ -2104,8 +2107,8 @@ mod tests {
     #[tokio::test]
     async fn the_verified_main_heartbeating_as_a_worker_lapses() {
         let node = NodeState::new(mesh_config("b", "worker"), StorageMode::Full).unwrap();
-        node.install_main_for_test("a", 3).await;
         let now = crate::health::now_unix_ms();
+        node.install_main_for_test("a", 3, now).await;
         let before = node.verified_main().await.map(|m| m.contact_ms);
 
         let silence = node.main_silence_ms();

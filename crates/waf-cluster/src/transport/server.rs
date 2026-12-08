@@ -982,7 +982,7 @@ mod tests {
         let n = node_with_identity("worker-1", &pki);
         // B11: `set_main_node_id` is gone (only `adopt_main` writes the Main);
         // the test installs the record directly.
-        n.install_main_for_test("main-A", 0).await;
+        n.install_main_for_test("main-A", 0, crate::health::now_unix_ms()).await;
         dispatch_message(
             election_result(7, "challenger", pki.grants(&["challenger"], 7, "challenger")),
             &n,
@@ -1248,7 +1248,7 @@ mod tests {
     async fn t2_worker_with_a_live_main_denies_votes() {
         let pki = TestPki::new();
         let b = member_node("b", &["a", "b", "c"], &pki);
-        b.install_main_for_test("a", 0).await;
+        b.install_main_for_test("a", 0, crate::health::now_unix_ms()).await;
 
         let resp = dispatch_message(vote_request(1, "c"), &b, "c").await;
         assert!(resp.is_none(), "a live Main means no grant");

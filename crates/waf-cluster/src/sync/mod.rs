@@ -173,7 +173,8 @@ mod tests {
     #[tokio::test]
     async fn rule_sync_from_non_main_is_rejected() {
         let node = worker("worker-1");
-        node.install_main_for_test("main-A", 1).await;
+        node.install_main_for_test("main-A", 1, crate::health::now_unix_ms())
+            .await;
 
         // A peer authenticated as "attacker-B" (not the Main) pushes rules.
         apply_incoming_rule_sync(&node, "attacker-B", full_snapshot_response(7, &[rule("r1")])).await;
@@ -202,7 +203,8 @@ mod tests {
     #[tokio::test]
     async fn rule_sync_from_authenticated_main_is_applied_and_takes_effect() {
         let node = worker("worker-1");
-        node.install_main_for_test("main-A", 1).await;
+        node.install_main_for_test("main-A", 1, crate::health::now_unix_ms())
+            .await;
 
         // Full snapshot from the authenticated Main.
         apply_incoming_rule_sync(&node, "main-A", full_snapshot_response(9, &[rule("r1")])).await;
@@ -246,7 +248,8 @@ mod tests {
     #[tokio::test]
     async fn full_snapshot_replaces_removed_rules() {
         let node = worker("worker-1");
-        node.install_main_for_test("main-A", 1).await;
+        node.install_main_for_test("main-A", 1, crate::health::now_unix_ms())
+            .await;
 
         apply_incoming_rule_sync(&node, "main-A", full_snapshot_response(1, &[rule("r1"), rule("r2")])).await;
         assert_eq!(snapshot(&node).0.len(), 2);
@@ -264,7 +267,8 @@ mod tests {
     #[tokio::test]
     async fn config_sync_is_gated_to_the_authenticated_main() {
         let node = worker("worker-1");
-        node.install_main_for_test("main-A", 1).await;
+        node.install_main_for_test("main-A", 1, crate::health::now_unix_ms())
+            .await;
 
         let sync = ConfigSync {
             version: 5,
