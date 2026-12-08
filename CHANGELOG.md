@@ -18,6 +18,921 @@ a merge conflict that was committed to `main` with its markers intact. See
 
 ---
 
+## [0.3.0] — 2026-12-08
+
+This release carries everything since 0.2.119: the Pingora 0.9 upgrade, dependency security updates, the wasmtime 48 upgrade, a fix for a parser resource-exhaustion denial of service, and the other changes listed below. Upgrading is recommended. Read the Breaking Changes section first: it lists what to do before or while upgrading.
+
+### Security
+
+In this section, in short:
+
+- A crafted request could exhaust the process's memory through the shell-syntax analyser. Fixed; found by the project's scheduled fuzzing (issue #81).
+- `serde_json` is updated past RUSTSEC-2026-0650, a process abort on a crafted JSON body of about 54 KiB.
+- Pingora 0.9 clears RUSTSEC-2026-0388 and RUSTSEC-2026-0390.
+- `wasmtime` 48.0.11 clears all 43 of its advisories.
+- The other Rust dependency advisories are cleared or exempted with a dated reason; every cleared ID is listed at the end of this section.
+
+In detail:
+
+- **Every Rust dependency advisory is cleared or exempted with a dated
+  reason.** A semver-compatible lockfile update moves
+  `serde_json` (floor now 1.0.157, which fixes a process abort on a crafted
+  JSON body of about 54 KiB), `lettre`, `rustls`, `rustls-webpki`,
+  `webpki-root-certs`, `quinn-proto`, `quinn-udp`, `url`, `ctutils`,
+  `libsqlite3-sys`, `zstd`, `tokio` and `rustix` past their published
+  advisories, together with Pingora 0.9.1, which tokio 1.54 needs. The same
+  update replaces the yanked `pin-project-lite` 0.2.17; that release was
+  yanked, not named in an advisory.
+  `cargo audit` and `cargo deny` now report no advisory beyond five dated
+  exemptions: `curve25519-dalek` (RUSTSEC-2026-0620), which does not affect
+  stable builds because its vulnerable AVX-512 backend is compiled only by a
+  nightly compiler, and the unmaintained notices for `chrono`
+  (RUSTSEC-2026-0543), `unsafe-libyaml` (RUSTSEC-2024-0449), `derivative`
+  (RUSTSEC-2024-0388) and `rustls-pemfile` (RUSTSEC-2025-0134), the last two
+  re-verified against Pingora 0.9.1. The withdrawn RUSTSEC-2026-0249
+  exemption is removed.
+
+  `sqlx` now enables its rustls TLS feature (ring provider, webpki roots), and
+  this changes how database connections behave. With the default
+  `sslmode=prefer`, a Postgres server that supports TLS is now used over TLS,
+  without certificate verification, and a failed TLS handshake is a connection
+  error instead of a fall back to cleartext. `sslmode=require` and the
+  `verify-*` modes, which used to refuse to start, now work. Use
+  `sslmode=verify-full` for a remote database: it is the only mode that
+  authenticates the server. `lettre` enables its rustls feature, matching the
+  `ring` provider the binary installs; nothing uses it yet. `rustls` is held
+  at 0.23.47 because 0.23.48 deprecates the `ring` default provider that the
+  process and its tests install. `ip2region` is pinned to a fixed commit
+  instead of tracking `master`, and the unused `mime_guess` dependency is
+  removed.
+
+  `http` moves to 1.6, whose string-to-header conversions now reject non-ASCII
+  characters. No shipped rule or setting produces a redirect verdict, so this
+  release changes no response; a redirect target with raw non-ASCII characters
+  could not be sent as a `Location` header and must be percent-encoded.
+
+  Tests gain a `Database` that never connects (behind a `test-support`
+  feature that release builds do not enable), a smoke test that builds the
+  engine from `configs/default.toml` with the OWASP CRS loaded and blocks a
+  plain SQL injection, and regression tests for the `serde_json` abort.
+
+- **An HTTP/1.1 request target that carries an authority is routed by one
+  rule set, and the forms this proxy cannot vouch for are refused.** Pingora
+  0.8 failed to parse absolute-form (`GET http://a.example/x HTTP/1.1`) and
+  authority-form targets, so HTTP/1.1 routing could only ever read `Host`;
+  Pingora 0.9 parses them, keeps the authority out of `Uri` and writes the
+  original target to the origin verbatim. The resolver now reads the raw
+  target through Pingora's own classifier: `Host` alone routes; a target
+  authority alone routes; a byte-unequal pair is refused with 400 exactly as
+  the h2/h3 contradiction is; and a target that is neither origin-form nor
+  absolute-form — authority-form outside CONNECT, an opaque `scheme:rest`, a
+  non-HTTP scheme — is refused with 400, since the origin would be asked to
+  interpret bytes the detectors never saw. That last refusal is counted as
+  `prxwaf_budget_events_total{subsystem="request_headers",limit="unsupported_request_target"}`
+  and logged with `action="block"`; a non-zero value is a probe. The unit
+  tests that pin what Pingora hands the resolver were rewritten from the 0.8
+  tripwire into assertions of the 0.9 boundary, so the next change there fails
+  a test before it can change routing.
+
+- **A crafted request can no longer exhaust the process's memory through the
+  shell-syntax analyser.** A crafted input could exhaust memory in the
+  shell-syntax analyser of the content-security lane: the third-party parser
+  it uses never finished on certain inputs, and memory grew until the
+  operating system killed the process. The lane is enabled in the shipped
+  `configs/default.toml` and parses in `log_only` mode too, so on such a node
+  any client able to send a request could take the whole proxy down. If you
+  cannot upgrade at once, set `[content_security] enabled = false` in every
+  node's configuration file until you do. Such inputs are now recognised by a
+  linear pre-check and
+  never reach the parser; the field is still inspected by the structural
+  command-injection checks, and the skip is counted as
+  `prxwaf_budget_events_total{subsystem="lane2_detector",limit="input_cap"}`.
+
+- **`wasmtime` moves from 47.0.4 to 48.0.11, clearing all 43 of its
+  advisories.** The WASM plugin runtime is kept and patched; behaviour is
+  unchanged. Fuel metering and the 512 KiB `max_wasm_stack` are configured as
+  before and the plugin manager needed no source change. New tests compile a
+  minimal module under fuel, check that an infinite loop is stopped by the fuel
+  budget, and check that a non-wasm upload is refused.
+  The minimum supported Rust version is now 1.95, because wasmtime 48 needs it.
+
+- **Advisory IDs cleared since 0.2.119.** `cargo audit` reports each of these
+  against the 0.2.119 lockfile and none of them against this release's
+  (RustSec advisory database of 2026-12-08):
+  - Pingora: RUSTSEC-2026-0388 (CVE-2026-105298, `pingora-core`) and
+    RUSTSEC-2026-0390 (CVE-2026-105299, `pingora-proxy`), cleared by the
+    Pingora 0.9 upgrade.
+  - `serde_json`: RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659.
+  - `rustls`: RUSTSEC-2026-0285, RUSTSEC-2026-0346, RUSTSEC-2026-0348,
+    RUSTSEC-2026-0349; `rustls-webpki`: RUSTSEC-2026-0382;
+    `webpki-root-certs`: RUSTSEC-2026-0383.
+  - `h2`: RUSTSEC-2026-0258. `quinn-proto`: RUSTSEC-2026-0338,
+    RUSTSEC-2026-0339, RUSTSEC-2026-0340, RUSTSEC-2026-0341,
+    RUSTSEC-2026-0342, RUSTSEC-2026-0523, RUSTSEC-2026-0524; `quinn-udp`:
+    RUSTSEC-2026-0538.
+  - `lettre`: RUSTSEC-2026-0560, RUSTSEC-2026-0561, RUSTSEC-2026-0562,
+    RUSTSEC-2026-0563, RUSTSEC-2026-0564, RUSTSEC-2026-0565. `url`:
+    RUSTSEC-2026-0592. `libsqlite3-sys`: RUSTSEC-2026-0459.
+  - `zstd`: RUSTSEC-2026-0391; `zstd-safe`: RUSTSEC-2026-0398,
+    RUSTSEC-2026-0403; `zstd-sys`: RUSTSEC-2026-0410. `ctutils`:
+    RUSTSEC-2026-0385; `crypto-bigint`: RUSTSEC-2026-0387.
+  - Crates no longer in the tree: `rsa`, RUSTSEC-2023-0071; `protobuf`,
+    RUSTSEC-2024-0437.
+  - `wasmtime` (47.0.2 in 0.2.119): RUSTSEC-2026-0222, RUSTSEC-2026-0223,
+    RUSTSEC-2026-0268, RUSTSEC-2026-0269, RUSTSEC-2026-0315,
+    RUSTSEC-2026-0316, RUSTSEC-2026-0325, RUSTSEC-2026-0326,
+    RUSTSEC-2026-0327, RUSTSEC-2026-0353, RUSTSEC-2026-0354,
+    RUSTSEC-2026-0355, RUSTSEC-2026-0356, RUSTSEC-2026-0357,
+    RUSTSEC-2026-0358, RUSTSEC-2026-0359, RUSTSEC-2026-0361,
+    RUSTSEC-2026-0362, RUSTSEC-2026-0363, RUSTSEC-2026-0364,
+    RUSTSEC-2026-0378, RUSTSEC-2026-0379, RUSTSEC-2026-0422,
+    RUSTSEC-2026-0423, RUSTSEC-2026-0424, RUSTSEC-2026-0566,
+    RUSTSEC-2026-0567, RUSTSEC-2026-0568, RUSTSEC-2026-0569,
+    RUSTSEC-2026-0570, RUSTSEC-2026-0571, RUSTSEC-2026-0572,
+    RUSTSEC-2026-0573, RUSTSEC-2026-0633, RUSTSEC-2026-0634,
+    RUSTSEC-2026-0635, RUSTSEC-2026-0636, RUSTSEC-2026-0637,
+    RUSTSEC-2026-0638, RUSTSEC-2026-0639, RUSTSEC-2026-0640,
+    RUSTSEC-2026-0641, RUSTSEC-2026-0642, RUSTSEC-2026-0643,
+    RUSTSEC-2026-0646, RUSTSEC-2026-0647, RUSTSEC-2026-0648.
+  - Unsound or unmaintained notices no longer reported: RUSTSEC-2026-0386
+    (`tokio`), RUSTSEC-2026-0486 (`rustix`), RUSTSEC-2026-0221
+    (`event-listener`), RUSTSEC-2026-0253 (`lru`), RUSTSEC-2025-0069
+    (`daemonize`), and RUSTSEC-2026-0395, RUSTSEC-2026-0396,
+    RUSTSEC-2026-0397, RUSTSEC-2026-0399, RUSTSEC-2026-0400,
+    RUSTSEC-2026-0401, RUSTSEC-2026-0402, RUSTSEC-2026-0404,
+    RUSTSEC-2026-0405, RUSTSEC-2026-0406 (`zstd-safe`).
+
+### Breaking Changes
+
+- **Source builds need Rust 1.95 or newer.** `wasmtime` 48 requires it. This affects builds from source only; released binaries and images are unaffected. Update the toolchain before building.
+- **Database connections now use TLS when the server offers it.** With the default `sslmode=prefer`, a TLS-capable Postgres server is used over TLS without certificate verification, and a failed TLS handshake is a connection error instead of a fall back to cleartext. Set `sslmode=verify-full` for a remote database (the only mode that authenticates the server), or `sslmode=disable` to keep cleartext on a trusted local link. `sslmode=require` and the `verify-*` modes now work.
+- **Pingora 0.9 refuses some malformed requests before the WAF sees them.** A request with two `Host` lines, or whose absolute-form target authority (HTTP/1.1) or `:authority` (h2) contradicts its `Host`, now receives a bodiless 400 with no `prxwaf_requests_total` row and no WAF log line. Pingora logs these refusals only at debug level, so at the default log level they leave no line in this proxy's log. Update any client, test or monitor that sent such requests; to observe the refusals, count 400 responses in front of the proxy, or raise the `pingora_proxy` and `pingora_core` log targets to `debug` through `RUST_LOG` while investigating (this is verbose). The WAF's own checks of the same requests remain as the second layer.
+- **HTTP/1.1 request targets the proxy cannot vouch for are refused with 400.** This covers authority-form targets outside CONNECT, opaque `scheme:rest` targets and non-HTTP schemes. The refusals are counted as `prxwaf_budget_events_total{subsystem="request_headers",limit="unsupported_request_target"}`; a non-zero value is a probe. Clients that send these forms must send origin-form or absolute-form targets.
+- **The root `Dockerfile` is removed.** Use the published image (built from `Dockerfile.release`). To build an image from a source checkout, first build the admin UI (`npm ci && npm run build` in `web/admin-ui`, Node 20+; otherwise the binary embeds an empty admin UI), then run `cargo build --release`, `mkdir -p data` (or `prx-waf geoip download`) and `docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build`, which uses `Dockerfile.prebuilt`.
+- **`start_status = false` on a `[[hosts]]` entry now takes effect.** Earlier releases ignored the key in the configuration file, so such a host kept serving; after the upgrade it answers `503 Service Unavailable`. Before upgrading, search your configuration files for `start_status = false` and delete the line for every host that should stay open.
+- **In a cluster, workers now take `[content_security]` from the Main.** The Lane 2 configuration travels with the synced rule registry. Set `[content_security]` on the Main so that every node applies it.
+- **The TLS listener now negotiates HTTP/2.** ALPN advertises `h2` ahead of `http/1.1`; clients that only speak HTTP/1.1 are still served. The connection to the origin stays HTTP/1.1, and there is no switch to turn HTTP/2 off: if a client or a TLS-inspecting device in front of the listener mishandles HTTP/2, test it before upgrading.
+- **Sensitive-data detection now scans request headers.** A word on a host's configured word list can now match a header value (except in credential headers such as `Authorization`, `Cookie` and `X-Api-Key`, which get only the built-in patterns). Review host word lists for words common in headers before upgrading.
+
+### Added
+
+- **`[acme] directory_url` and `ca_root_pem` let issuance target a CA other
+  than Let's Encrypt.** The endpoint used to be picked from a single boolean,
+  which admitted exactly the production and staging directories. Operators
+  running step-ca, ZeroSSL or Buypass can now name the directory, and supply
+  the root the client should trust when that CA is private. Both default to
+  unset, and with them unset the URL resolution is byte-identical to before.
+
+  The same seam is what makes the certificate path testable at all: it is how
+  the new end-to-end test points issuance at a Pebble container.
+
+- **Certificate issuance is exercised against a real ACME server on every CI
+  run.** The path had no coverage at all: two unit tests around the challenge
+  store and the self-signed fallback, and nothing that spoke ACME. The
+  `instant-acme` 0.8 upgrade rewrote `request_certificate` end to end — account
+  construction, a borrowing authorization stream, challenge handles,
+  `finalize_csr`, the polling loop — with the compiler as the only witness.
+
+  A Pebble container now issues a genuine certificate through our own
+  `ChallengeStore`, and the test asserts what the compiler cannot: that the
+  certificate's `SubjectPublicKeyInfo` equals the public key of the private key
+  we stored. 0.8's `finalize()` generates a key of its own, and swapping it in
+  keeps issuance green — the key check is what catches it. Two more cases cover
+  a challenge the CA cannot fetch and a CA that accepts a connection and never
+  answers, so the deadline is observed rather than assumed. Pebble's injected
+  chaos is left on.
+
+- **A request whose authority contradicts its `Host` is refused with 400**, and
+  counted as
+  `prxwaf_budget_events_total{subsystem="request_headers",limit="contradicted_authority"}`.
+  Reachable on h2, where a client may send both and neither `h2` nor Pingora
+  compares them; not reachable on HTTP/1.1 under Pingora 0.8, whose request
+  targets carry no authority. Picking a side would be the desync itself — this proxy would apply
+  one site's policy to a request the origin resolves as another's — so the
+  request is refused instead. Any non-zero value on that counter is an
+  attempted request desync, not a tuning signal.
+
+- **Lane 2 semantic configuration now reaches every node in a cluster.** It
+  never had a way to travel: there is no `content_security` table, no admin
+  API, and the only source was each node's own TOML — so the three configs in
+  `docker-compose.cluster.yml`, none of which mention `[content_security]`, all
+  ran the compiled-in `enabled = false`. The gap was wider than the DB-less
+  edge nodes it was filed against; no node could be configured remotely,
+  database or not.
+
+  The config now rides the rule registry — the one synced channel a worker
+  actually applies — as a singleton `Rule` under `category =
+  "cluster-semantic"`, the same shape `cluster-custom` already uses. Two
+  properties made this safe to add to a live wire format: `SyncedKind` is never
+  serialized, so a category an older peer does not know falls through its
+  existing catch-all, and an absent entry decodes to "unconfigured" rather than
+  "disabled", so an older Main cannot silently switch Lane 2 off across a
+  cluster.
+
+- **The rules that decide in code are switchable.** `[content_security]
+  rules_enabled` / `rules_disabled` reached 97 rule keys and refused 18 more that
+  the engine emits: the five SQL-AST structures, the nine XSS DOM constructs, the
+  two XSS JS token classes and the two pickle opcode grades. The inventory
+  `prx-waf rules semantic` prints is now **115 keys, 81 on and 34 off**.
+
+  The reason those keys were out of reach was that their detectors judge parsed
+  structure rather than match a pattern, so there was no regex row to leave out of
+  a compile step — a fact about how a rule is evaluated that had quietly become a
+  fact about what an operator could configure. `docs/lane2-latent-pressure.md`
+  priced that: three of the ten benign-corpus false positives come from
+  `xss.script_tag` and `xss.event_handler` alone, and the only ways to silence
+  either were the whole `xss` family or the whole lane.
+
+  Switching a code-decided rule off leaves its detector running — still parsing,
+  still feeding the XSS corroboration channel — and stops it naming that one
+  construct, so the next-strongest enabled construct on the same input is still
+  reported. `rules semantic` prints a DECIDES column (`table` / `code`, also
+  `decided_by` in `--format json`) saying which kind a rule is.
+
+  Three XSS DOM constructs that shipped default-off behind a `#[cfg(test)]`
+  constructor — `xss.object_embed`, `xss.base_href`, `xss.dangling_open_tag` —
+  are reachable from `rules_enabled` for the first time, so `tests/lane2/` can
+  price them. `deser.py_pickle_dangerous_global`, which has never been observed
+  firing, is in the inventory for the same reason.
+
+  `ast.comment_obfusc` is deliberately **not** switchable and naming it is refused
+  with that explanation: it is the label the AST detector puts on whichever
+  structure it already matched when the view carried a comment marker, so it has
+  no confidence of its own and disabling it has two irreconcilable readings.
+  Disabling the structure reaches it.
+
+  Default behaviour is unchanged to the byte. With both lists empty every
+  detector reproduces its shipped construct set: lane 2 shadow 139/10/2, enforce
+  75/2/2, `tests/ftw/` 1824/860/373.
+
+- **CI refuses a tree with unresolved merge conflict markers in it.** A
+  `CHANGELOG.md` holding eighty lines of markers was pushed to `main` and every
+  gate passed, because fmt, clippy, check, machete, test, audit and deny
+  between them read Rust source and Cargo metadata and nothing reads prose.
+  Prose is precisely where parallel branches collide, and the commit was caught
+  days later by accident. `scripts/check-conflict-markers.sh` reads every
+  tracked file; it is the first job in `ci.yml` and gates the rest, so a
+  conflicted tree costs a runner-minute rather than a thirty-minute build, and
+  it runs again in the release gate because `ci.yml` triggers on branches and a
+  tag can point anywhere.
+
+  The scan keys on the angle markers alone. Git emits all of them together for
+  every conflict it leaves behind, so nothing is lost, whereas a bare
+  seven-equals line is ordinary content — a setext underline, an ASCII rule in
+  a docstring — and this repository has seven of those today. Requiring the
+  angles is what keeps the check at zero false positives, and a check with
+  false positives is a check people learn to scroll past.
+
+- **The thirty-one default-off prices are reconciled with the post-`v0.2.188`
+  baseline.** Those prices were taken before seven rules went default-on, so they
+  carried a stale premise. The two baselines differ on **twelve attack rows and
+  no benign row**, and the widened synthetic-view gate cannot reach further —
+  only two corpus rows carry the pattern that widening added, in raw, percent-,
+  base64- or hex-decoded form, and both are already among the twelve. Seven
+  detector-disjoint group runs check the argument instead of trusting it: all
+  thirty-one reproduce their recorded benign contact exactly, and only four touch
+  any of the twelve rows, all cross-family and all far below the score the
+  expected family already carries there.
+
+  **One price moved.** `traversal.plain_dotdot` is `+1` detection for two false
+  positives, not `+2`: `traversal.sensitive_abs_ops` now recovers `trav-005` in
+  the baseline, so `trav-016` is the whole of what the rule buys. It is the only
+  rule in the default-off set whose detections are outnumbered by its false
+  positives. Nothing was switched.
+
+- **The eighteen code-decided Lane 2 rules have prices.** `docs/lane2-rule-pricing.md`
+  gains a section for them: fifteen priced by taking each away from the shipped
+  posture, three by switching each on. Baseline shadow 139/10/2, enforce 75/2/2,
+  reproduced in both directions.
+
+  `xss.script_tag` is the most expensive rule in the inventory and the most
+  valuable — **eight detections and two false positives**, at an identical score
+  of 45 on both, so no threshold separates them. `xss.event_handler` carries four
+  detections, a block and the third false positive. Taking both away is measured
+  as its own run rather than summed: shadow 139 → **127**, false positives 10 →
+  **7**, one block lost, blocking false positives unmoved. The five SQL-AST
+  structures carry five of the corpus's seventy-five blocks and five detections
+  on ten distinct rows, and two of the five carry blocks and no detection at
+  all — the corroborating half of a two-detector family doing exactly what it is
+  weighted to do.
+
+  Of the three that shipped off behind a `#[cfg(test)]` constructor,
+  `xss.object_embed` costs the eleventh false positive — a CMS page embedding a
+  hosted PDF — for no detection. `xss.base_href` reads as free and is not: the
+  corpus carries its shape, and `xss.script_tag` outranks it on the same field,
+  so with the masking rule switched off it flags that row at 40.
+  `xss.dangling_open_tag` scores one benign row under the line and nothing else.
+
+  Two rules fire on nothing in either half: `xss.data_html_url`, because the one
+  corpus row with a `data:text/html` payload delivers it in a query parameter
+  rather than a URL attribute, and `deser.py_pickle_dangerous_global`, which has
+  still never been observed firing. Both are recorded as no information rather
+  than as clean.
+
+- **Lane 2 rules can be switched on and off from config.** `[content_security]`
+  takes `rules_enabled` and `rules_disabled`, two lists of rule keys that amend
+  the state each detector rule ships in. Both are empty by default and the
+  shipped detector sets are unchanged.
+
+  Every Lane 2 rule carried a `default_on` flag that was a `bool` literal in a
+  Rust table, read at construction, with the "compile everything" path reachable
+  only from `#[cfg(test)]`. So a rule that shipped off could not be turned on
+  without editing the engine and cutting a release — which meant
+  `docs/lane2-blind-spots.md` could attribute fifteen of the forty blind corpus
+  rows to rules that already exist and already clear their thresholds, and could
+  not verify a single one of them. That number was arithmetic. The rules are
+  default-off because nobody has priced their false positives, `tests/lane2/` is
+  the instrument that would price them, and until now the experiment could not
+  be set up.
+
+  This ships the capability and none of the decisions: no rule changes state.
+
+  A key that names no rule **stops startup**, quoting the key back and
+  suggesting the near miss when there is exactly one. It is not warned about and
+  not ignored, because a rule switch that silently does nothing is
+  indistinguishable from one that works — the defect this repository already
+  shipped as `start_status`, `max_list_items` and `listen_addr_tls`. The same
+  key in both lists is refused too; there is no precedence rule because there is
+  no obvious reading of that config.
+
+  The switch is two-directional. Disabling a rule is a detection this WAF stops
+  performing, so every disabled key is named in a startup `WARN` — but the
+  alternative for an operator with one misfiring rule is turning off its family
+  or the whole lane, which costs more detection than the rule was producing.
+  `prx-waf rules disable` has offered the same thing for CRS rules for far
+  longer.
+
+- **`block_page_template` can now be set on a `[[hosts]]` entry.** The renderer
+  has honoured a per-host block page since block pages existed, but only for
+  hosts whose `hosts` row someone had edited by hand: the admin API does not
+  surface the column and `HostEntry` had no field, so a config file that
+  defined one served the built-in 403 page instead. It now reaches the runtime;
+  the three placeholders (`{{req_id}}`, `{{rule_name}}`, `{{client_ip}}`) are
+  substituted and HTML-escaped as before, and an entry without the key keeps
+  the built-in template.
+
+  The three other `HostConfig` fields a `[[hosts]]` block still cannot set —
+  `remote_ip`, `remarks` and `exclude_url_log` — are left out on purpose and
+  now say so in `configs/default.toml`. None has a reader in the request path:
+  the upstream is dialled from `remote_host`/`remote_port`, `remarks` is a
+  description for the admin UI's database-backed host list, and
+  `exclude_url_log` is read by no code in any crate. Accepting them would
+  reproduce the `start_status` failure — a key that parses and does nothing.
+
+- **`tests/perf/scaling.sh` drives the two multi-invocation performance
+  experiments that only mean anything as a set.** `scaling.sh curve` sweeps
+  `[proxy] worker_threads` over 1/2/4 against one fixed core set, and
+  `scaling.sh smt` runs the same four workers on two physical cores and then on
+  four. Both hold two things a reader retyping the commands would lose: the
+  harness process is itself pinned off the subject's cores, because run.sh's
+  shell, its awk/jq children and the RSS sampler otherwise inherit an affinity
+  that can overlap them, and the arms are named so that "4 workers on 4 CPUs"
+  is never mistaken for "4 workers on 4 cores" on a host whose CPUs 0-3 are two
+  SMT pairs. It writes summaries to a scratch directory and never into
+  `results/`, so a published figure stays something a human chose to publish.
+
+- **The deserialization detector reads pickle opcodes.** The shipped
+  `deser.py_pickle_global_exec` rule matches the *text* `GLOBAL` opcode,
+  `c<module>\n<callable>`. `save_global` stops emitting that at protocol 4, and
+  protocol 4 has been `pickle.DEFAULT_PROTOCOL` since Python 3.8: from there the
+  module and the callable are two length-prefixed strings joined by a one-byte
+  `STACK_GLOBAL`, with non-UTF-8 framing around them that reaches any text view
+  as `U+FFFD`. So the rule caught an attacker who asked for an obsolete protocol
+  and missed everything a bare `pickle.dumps()` has produced for seven years.
+  That is not a tuning gap and no further regex closes it — the two names are
+  never adjacent tokens in a text view.
+
+  `deser.py_pickle_reduce_exec` (92) and `deser.py_pickle_dangerous_global` (85)
+  come from an opcode walker instead. It reads the byte stream and nothing else:
+  it constructs no object, imports no module, instantiates no class, and does
+  not recurse — a pickle stream is flat, and a pickle nested inside another's
+  `BINBYTES` payload is skipped as opaque bytes rather than re-entered. A
+  module/callable pair is compared byte-wise against a closed table of execution
+  primitives, and a hit reports the *table's* strings, so the detector cannot be
+  made to echo the payload. Protocols 0 through 5 are covered and measured
+  against byte-for-byte CPython output, including the `_compat_pickle` rewrite
+  that turns `subprocess` into `commands` below protocol 3.
+
+  Every argument length is validated against the remaining buffer before the
+  read, input is capped at 4 KiB, and the simulated stack bound is set *equal* to
+  that input bound so it cannot be reached — a smaller stack would have been a
+  free evasion (pad with `NONE` until the walker gives up, then reduce). The
+  parse is metered on `budget.max_ast_input_bytes_total`, so exhaustion marks
+  `degraded` like any other parse. Base64 and hex wrappers are decoded by the
+  walker itself: the preprocessor's blind gate requires the decoded bytes to be
+  ≥ 85 % printable ASCII, which a binary pickle is not, and `lower_trunc`
+  destroys the case a base64 token depends on.
+
+  Measured on `tests/lane2/`: shadow detection **127 → 128** of 170
+  (`deser-009`, a protocol-4 pickle base64-wrapped in a JSON field, goes from
+  `blind` to detected), enforce blocking **74 → 75**, and the benign half is
+  unchanged — the same **10** false positives and the same **2** blocking false
+  positives, by name.
+
+- **`[proxy.http2]` tunes the HTTP/2 frame-layer DoS ceilings.**
+  `max_concurrent_streams`, `max_header_list_size_bytes`, and
+  `max_pending_accept_reset_streams` were fixed at whatever Pingora's
+  `default_h2_options` and the `h2` crate chose. The three now default to those
+  same values — so leaving the table out changes nothing — but can be lowered
+  to harden the listener, and setting them explicitly pins the Rapid-Reset
+  (CVE-2023-44487) reset ceiling that `default_h2_options` otherwise left
+  floating at whatever `h2` version is compiled in. Startup announces the
+  effective limits; a wedging value (zero streams, zero resets, a sub-1-KiB
+  header ceiling) is a hard startup error. The guards themselves are the `h2`
+  crate's, which already answers Rapid Reset, the CONTINUATION flood
+  (CVE-2024-27316), and the control-frame floods before a request reaches any
+  detector — the evidence, and why no guard is duplicated here, is in
+  `docs/http2-attack-surface.md`, with an end-to-end regression in
+  `tests/e2e-h2-flood.sh`.
+
+- **`prx-waf rules semantic`** prints the Lane 2 rule inventory — key, family,
+  detector, confidence, the state it ships in, and the state the loaded config
+  gives it — with `--family`, `--state on|off|overridden` and `--format json`.
+  It is the only way to read the vocabulary `rules_enabled` / `rules_disabled`
+  accept, and it resolves the switches leniently so it still runs against the
+  config whose typo just refused to start. (When this shipped it also stated what
+  it did not cover — the AST SQLi detector and both XSS detectors decided in code
+  and exposed no switchable rule. That gap is closed above; the command now prints
+  a DECIDES column instead.)
+
+- **Sensitive-data detection decodes what it scans.** It matched raw bytes only,
+  so percent-encoding, an HTML character reference or a base64 wrapper was
+  enough to walk a private key past it. It now scans the field as it arrived
+  plus up to three decode layers below it — percent-decoding (iterated to its
+  fixed point, counting as one layer), HTML entities, and base64 tokens gated on
+  the decode looking like text — reusing the Lane 2 preprocessor's decoders
+  rather than growing a second copy.
+
+  A blind base64 decode is a **guess**, so its result is scanned with the
+  built-in patterns only, never with the operator's word list: a short word
+  matching in guessed bytes would block a request over a coincidence. This is
+  the same distinction the Lane 2 preprocessor draws between
+  `Provenance::BlindDecoded` and `Provenance::HtmlEntityDecoded`.
+
+  Bounded at 3 layers, 48 decoded texts and 128 KiB of decoded bytes per
+  request. All three decoders shrink their input, so depth cannot bomb; the
+  branch count is what the budgets hold. A body preview over 8 KiB is scanned
+  raw, exactly as before — decoding it would re-introduce the cost that tracks
+  upload size. Recorded in `docs/dos-budget.md` §1.4.
+
+  **Neither corpus baseline moved, and neither file was touched.** Both
+  harnesses configure `sensitive = false` (`tests/lane2/run.sh:375`,
+  `tests/ftw/run.sh:318`) so that a hit is attributable to exactly one engine,
+  which makes this a structural guarantee rather than luck — but it was replayed
+  rather than argued. On `56c23e1f`: Lane 2 shadow 141 detected / 10 FP / 2
+  block-FP and enforce 75 / 2 / 2, with the named `fp-block` and `fp-log` rows
+  unchanged; go-ftw log **and** cloud at PL1/PL2/PL4, all six cells identical to
+  the committed numbers down to every bucket, `over-block` included. Writing a
+  new `recorded_from` onto numbers that did not change is how that field came to
+  point at the wrong tree twice, so it still names the run that produced them.
+
+- **Sensitive-data detection now reads request headers.** It scanned the path,
+  the query string and the body preview and nothing else, so a private key, an
+  AWS credential marker or an operator's own configured word travelling in
+  `X-Api-Key`, `Authorization` or any custom header was invisible to it.
+
+  Headers are scanned with **two pattern tiers**, because the two pattern sets
+  have opposite false-positive profiles. `Authorization`, `Cookie`,
+  `X-Api-Key` and the other headers whose value *is* a credential by
+  construction get the built-in patterns only — seven long literals that a JWT
+  or a session cookie never contains, so a PEM key pasted into `Authorization`
+  is still found while a normal login flow is not flagged. Every other header
+  additionally gets the host's configured word list, which is where words like
+  `token` and `secret` belong and where they do not fire on every request.
+
+  Bounded: at most 64 headers, 16 KiB per value, 64 KiB per request, values
+  over the per-value cap skipped rather than truncated (the rule
+  `Lane1BodyBudget` already applies to an over-budget body). Names are
+  inspected in sorted order so the caps cut deterministically.
+
+- **The TLS listener speaks HTTP/2.** ALPN now advertises `h2` ahead of
+  `http/1.1`, so a browser negotiates HTTP/2 and a client that only speaks
+  HTTP/1.1 is still served. Nothing else about the endpoint changes: the same
+  routing, the same detectors, the same body inspection, and the same
+  certificate.
+
+  It could not be switched on before, because routing read the `Host` header
+  and Pingora's h2 server does not write one — it delivers `:authority` in the
+  request URI and passes the field map through untouched, so every compliant h2
+  request would have routed on the empty string and got a 404. That is the same
+  defect HTTP/3 shipped with, and it now has one fix rather than three:
+  `gateway::authority::route_authority` decides which site a request addressed,
+  for all three protocols. On HTTP/1.1, a request target that carries an
+  authority is routed and checked as described under Security.
+
+- **`upstream_ssl` splits "the site is TLS" from "the origin is TLS".** `ssl`
+  was answering both questions with one bit. It is the flag ACME issues a
+  certificate against — a statement about what clients speak to the site — and
+  it was also, on HTTP/1.1 and HTTP/3 alike, the switch that decided whether
+  this proxy dialled the origin over TLS. Those are independent in the
+  commonest reverse proxy there is: public HTTPS in front, plaintext
+  `127.0.0.1:8080` behind. Writing the only thing that expresses the first
+  (`ssl = true`) silently asserted the second, and every request to that host
+  returned `502 Bad Gateway` with nothing in the log tying the two together.
+
+  `upstream_ssl = false` now gives a TLS site a cleartext origin, and
+  `upstream_ssl = true` gives a plaintext site an encrypted one. Both data
+  paths read it through one predicate, so they cannot drift apart on the
+  question again.
+
+- **The controlled `worker_threads` scaling curve and the SMT control that
+  `tests/perf/RESULTS.md` owed are now measured, on one tree and one quiet
+  host.** `results/worker-threads-{1,2,4}.json` replace the cross-tree ×2.32
+  ratio §1 warned not to read as a scaling factor: four workers are worth
+  **×2.0–2.4** over one, never ×4, on every posture and every benign workload,
+  with round-to-round spread at or below 2.4%. `results/smt-control-*.json`
+  separate why: moving the same four workers from two physical cores
+  (CPUs 0–3, SMT siblings) to four physical cores (0,2,4,6) buys **+23% on
+  `passthrough` and +33–42% on `full`** and *lowers* CPU µs/req by ~20% at
+  unchanged core occupancy, so roughly a fifth of the shortfall is SMT and the
+  rest is not. RESULTS.md is not yet rewritten around these files.
+
+### Changed
+
+- **The admin UI lockfile takes the September patch releases.** axios 1.20.0,
+  vue 3.5.42, pinia 4.0.3, vite 8.3.0, vue-tsc 3.3.11, postcss 8.5.28 and
+  autoprefixer 10.5.6, landed from the Dependabot group after `npm ci`,
+  `npm run typecheck` and `npm run build` passed locally; no source change.
+
+- **The dependency tree is clear of the advisories that accumulated while the
+  project was idle.** A semver-compatible `cargo update` moves h2 to 0.4.19
+  (RUSTSEC-2026-0258), rustls to 0.23.45 (RUSTSEC-2026-0285), wasmtime to
+  47.0.4 (RUSTSEC-2026-0222/0223/0268/0269) and replaces the yanked
+  chacha20 0.10.1, which is also what the open Dependabot lockfile group would
+  have done. The one advisory no upgrade can reach, smartstring
+  (RUSTSEC-2026-0249, an unmaintained notice reached only through rhai, the
+  custom-rule script engine), is exempted in `deny.toml` with the evaluated and
+  rejected removal paths written down, a review date, and the upstream issue
+  that retires the entry. The advisory was later withdrawn and this release removes the exemption (see Security).
+
+- **Changelog entries are written as one file per change under `changelog.d/`,
+  not appended to `[Unreleased]`.** That section was the single place every
+  branch in flight wrote to, so two branches that touched no common source file
+  still collided there, and one such collision was committed to `main` with its
+  conflict markers intact. A fragment is a plain Markdown file named
+  `<category>-<slug>.md` whose body is one bullet; two branches adding entries
+  now add two files and git has nothing to reconcile.
+
+  `scripts/changelog.py release <version>` groups the fragments by the category
+  in their names, concatenates them verbatim under one `###` heading each, and
+  splices the result into `CHANGELOG.md` as a new version section. It runs at
+  step 3 of `docs/RELEASING.md`, on the operator's machine, before the tag
+  exists — `release.yml` is a six-job pipeline and an assembly step inside it
+  would be a seventh way for a release to fail after it had already started
+  publishing. Nothing in the release workflow changed.
+
+  towncrier and scriv were the serious alternatives and both would have worked;
+  each needs a Python install in CI and a config file re-encoding the heading
+  format that `release.yml` already pins, to do a job that is grouping files by
+  a filename prefix. towncrier additionally keys fragments on an issue number
+  that this changelog has never once cited. changesets wants to own version
+  bumping and publishing, which `[workspace.package] version` and the tag-match
+  gate already own, and wraps each fragment in YAML front matter; changie and
+  reno put the prose inside a YAML scalar, where a forty-line entry stops being
+  reviewable. git-cliff generates from commit messages rather than fragments,
+  which is a different model — entries here routinely span several commits and
+  most commits produce no entry at all.
+
+  The twenty-five entries that were sitting in `[Unreleased]` are now
+  twenty-five fragments. Every prose line survives byte for byte; the eight
+  `###` headings that section had accumulated — `Added` twice, `Changed` twice,
+  `Removed` twice, `Fixed` twice — collapse to four.
+
+- **Every in-code and documentation reference to Pingora source now cites
+  0.9.0.** The graceful-upgrade, worker-thread, drain, ALPN, h2 routing,
+  upstream-timeout, TLS listener and HTTP/2 attack-surface notes pointed at
+  `pingora-core-0.8.1` / `pingora-proxy-0.8.1` line numbers; each was
+  re-read against 0.9.0 and re-pointed, and the HTTP/2 note gained the
+  per-connection budget Pingora 0.9 applies to streams it rejects at accept.
+  One statement changed in substance: the "no SNI" caveat on
+  `[proxy] listen_addr_tls` no longer says Pingora's rustls backend cannot
+  select a certificate per hostname — since 0.9 it can, through
+  `set_cert_resolver` — but that this proxy does not yet wire that hook, so
+  one certificate per TLS port remains the contract.
+
+- **A host relying on `ssl` to imply its upstream scheme is named at startup.**
+  Leaving `upstream_ssl` unset still falls back to `ssl`, so no existing
+  deployment changes behaviour — defaulting to plaintext instead would have
+  silently downgraded an origin connection that really was encrypted, and a
+  proxy that quietly stops encrypting is worse than a loud 502. The
+  compatibility path is now a `WARN` per affected host instead, naming the host
+  and the upstream it is about to dial over TLS. Setting `upstream_ssl` either
+  way silences it.
+
+- **The performance harness records the load average of every round, and stops
+  reporting its own affinity mask as the machine's CPU count.** `tests/perf/run.sh`
+  read `/proc/loadavg` once before the matrix and once after, which brackets a
+  spike without showing it and cannot say which round was the noisy one; each
+  round now carries its own reading into `raw.jsonl` and into `summary.json`,
+  reduced to min/median/max across the run. The environment block reported
+  `len(sched_getaffinity(0))` as `cpus`, so a harness pinned away from the
+  subject's cores printed "12 cpus" beside a CPU model that has 16; `cpus` is now
+  the machine and the mask is recorded separately as `harness_cpu_affinity`,
+  which matters when the subject is pinned to alternating physical cores and the
+  harness must be kept off them.
+
+- **The proxy runs on Pingora 0.9** (0.9.1 in this release; `pingora-core`, `pingora-proxy`,
+  `pingora-http`, `pingora-timeout`, all from 0.8.1), and the workspace's own
+  `nix` moved from 0.24 to 0.31 so that the tree carries one copy again.
+  Nothing in the configuration changes. What an operator can observe does:
+  Pingora 0.9 now refuses a request with two `Host` lines, or whose
+  absolute-form target authority (HTTP/1.1) or `:authority` (h2) contradicts
+  its `Host`, *before* the WAF's `request_filter` runs — with a bodiless 400,
+  no `prxwaf_requests_total` row and no WAF log line. The WAF's own refusals
+  of the same requests remain as the second layer, and the three E2E scripts
+  that exercised them now pin which layer answers. Pingora 0.9 also strips
+  hop-by-hop and `Connection`-nominated headers from upstream requests by
+  default, which this proxy accepts: the smuggling detector reads the
+  downstream headers before that point, and no upstream contract depended on
+  `Connection`, `Keep-Alive`, `TE` or `Proxy-*` fields being relayed.
+
+- **Seven Lane 2 rules now ship on.** `nosql.comparison_operator`,
+  `nosql.regex_operator`, `nosql.logical_operator`, `nosql.expr_operator`,
+  `deser.php_object_injection`, `traversal.sensitive_abs_ops` and
+  `xxe.entity_expansion` had `default_on = false`; they now have `true`.
+
+  `docs/lane2-rule-pricing.md` priced all thirty-eight default-off rules one at a
+  time against the 390-row corpus. These seven recover eleven attacks between
+  them and fire on **none** of the 220 benign rows — not "fired and stayed under
+  a threshold", which the false-positive column cannot tell apart from silence,
+  but never fired. They shipped off because "pending holdout calibration" was the
+  only honest thing to say about a rule nobody could price, and leaving them off
+  after the calibration would mean the measurement changed nothing for anyone who
+  does not hand-edit a config.
+
+  Shadow detection moves **128 → 139 of 170** (75.29% → 81.76%), and the eleven
+  rows are the eleven the sweep named. `nosql_injection` goes 40.0% → 86.7%,
+  `deserialization` 86.7% → 100%, `traversal` 90% → 95%, `xxe` 80% → 86.7%; the
+  other six families do not move a row. `tests/lane2/baseline.json` is updated to
+  the new shadow numbers.
+
+  **Nothing about blocking changes.** Enforce mode is 75 blocked / 2 false
+  positives / 2 blocking false positives before and after, byte for byte: every
+  one of the seven carries a confidence between 45 and 75 against a
+  `block_threshold` of 80, and none corroborates anything that was near the line.
+  The lane still ships `log_only` with `rollout_bps = 0`. The benign columns do
+  not move either — still 10 false positives, still 2 that would block, still the
+  same named rows.
+
+  One consequence the pricing sweep could not have measured: it enabled rules
+  through `rules_enabled`, a runtime amendment, while `default_on` is compiled in
+  and is read directly by the gate both synthetic-view emitters share. Flipping
+  `traversal.sensitive_abs_ops` therefore also means a payload that *decodes* to
+  `/etc/hosts` is now worth a blind base64/hex view. That is the gate's invariant
+  working — it must never reject a structure a default-on detector accepts — and
+  it is why the corpus was re-run against the flip instead of trusting the
+  sweep's deltas. On this corpus the widening moved nothing.
+
+  `traversal.sensitive_abs_ops` does now fire on a sentence that merely mentions
+  `/etc/hosts` or `/proc/self`. No benign corpus row does, which is why it priced
+  at zero, but "not in this corpus" is not "not in any traffic" — so that cost is
+  written down as its own test rather than left implicit. Every one of the seven
+  is switchable off by key: `rules_disabled = ["traversal.sensitive_abs_ops"]`.
+
+  The rules that stay off stay off on evidence, not caution.
+  `traversal.plain_dotdot` costs two false positives for one attack
+  `traversal.sensitive_abs_ops` already catches. `ssti.jinja_arith_probe` scores
+  `{{7*7}}` at 45 and scores a defensive security article *about* `{{7*7}}` at
+  45 — the same number, so there is no threshold that separates them.
+  At that point `prx-waf rules semantic` reported 66 rules running and 31 not; with the code-decided rules added (see Added) the inventory is 115 keys, 81 on and 34 off.
+
+### Removed
+
+- **`[content_security.budget] max_list_items` is gone.** It never bounded
+  anything: the key was parsed, validated non-zero and compiled into the
+  per-request budget, and no code path read it. It is deleted rather than
+  wired up, because the only limit it could plausibly have driven —
+  the structured extractor's `MAX_VALUE_NODES = 256` — bounds nodes visited
+  while walking a single GraphQL argument value, not list items, and adopting
+  the key's 1 024 there would have quadrupled an attacker-reachable walk to make
+  a name come true. A configuration file that still sets the key loads
+  unchanged; the key is ignored, as it always was. Detection is unaffected —
+  both the Lane 2 corpus and the go-ftw CRS baselines are unmoved.
+
+- **Two advisory exemptions are gone with the Pingora 0.9 upgrade.**
+  RUSTSEC-2024-0437 (`protobuf` v2, reached only through `pingora-core` ->
+  `prometheus` 0.13) and RUSTSEC-2025-0069 (`daemonize`, unmaintained, reached
+  only through `pingora-core`) are deleted from `deny.toml` and
+  `.cargo/audit.toml`: Pingora 0.9.0 moved its Prometheus integration into a
+  separate optional crate this workspace does not take and replaced
+  `daemonize` with `daemonix`, and `cargo tree -i` no longer matches either
+  crate. The two entries the same crate family still needs — `derivative`
+  (RUSTSEC-2024-0388, `pingora-core` 0.9.0) and `rustls-pemfile`
+  (RUSTSEC-2025-0134, `pingora-rustls` 0.9.0, directly and through
+  `rustls-native-certs` 0.7.3) — were re-verified against the new tree and
+  the evidence written into the entries; both were re-verified again against
+  Pingora 0.9.1 for this release (see Security).
+
+- **The root `Dockerfile` is gone.** It compiled the workspace inside a
+  `rust:1.86-slim-bookworm` builder, and nothing in the repository built it —
+  no compose file, no workflow, no documented command. Left alone since the
+  Phase 5 commit that introduced it, it had stopped working: the dependency
+  graph now floors at rustc 1.95 (wasmtime 48, cranelift 0.135, sqlx 0.9), and
+  a real `podman build` of it dies with `error: rustc 1.86.0 is not supported by
+  the following packages`. Bumping the pin would not have been enough — the
+  builder installs no cmake, which `aws-lc-sys` needs, and no Node, so
+  `rust-embed` would compile an empty `web/admin-ui/dist` into the binary and
+  the admin UI would 404 out of a container reporting itself healthy.
+
+  Building an image from a source checkout is still possible and still
+  documented: `cargo build --release` followed by
+  `docker compose -f docker-compose.yml -f docker-compose.build.yml up -d
+  --build`, which is the path `Dockerfile.prebuilt` serves and which three
+  compose files exercise. Released images come from `Dockerfile.release`.
+
+- **The `rsa` crate is out of the dependency graph, and its advisory exemption
+  with it.** RUSTSEC-2023-0071 (Marvin timing sidechannel, no fixed release)
+  was the longest-argued entry in `deny.toml`: `rsa` arrived through
+  jsonwebtoken's `rust_crypto` feature, which bundles it with the HMAC code
+  this WAF actually uses and offers no way to take one without the other. The
+  admin API now signs and verifies its JWTs through jsonwebtoken's `aws_lc_rs`
+  backend instead, which drops `rsa` and twenty-one of its transitive
+  dependencies. Nothing new is linked in for it: aws-lc-rs has been in the tree
+  since the Pingora TLS backend was wired up.
+
+  Tokens issued by an older build stay valid across the upgrade, and tokens
+  issued by this build are accepted by an older one — both backends compute the
+  same RFC 7515 HMAC-SHA256, and both directions were tested against a real
+  process before the exemption was deleted. Operators need do nothing; no
+  re-login, no secret rotation.
+
+- **The `pingora-timeout` workspace dependency is gone.** No crate in the
+  workspace referenced it — the upstream timeouts go through `PeerOptions` and
+  Pingora's own timers — and `cargo machete` does not audit
+  `[workspace.dependencies]`, so the entry had outlived any use unnoticed.
+
+### Fixed
+
+- **A routed absolute-form request reaches the origin in origin-form, with a
+  `Host`.** Pingora 0.9 writes the request target to an HTTP/1.1 origin exactly
+  as received, so a client sending `GET http://a.example/x HTTP/1.1` had its
+  path inspected as `/x` while the origin was handed the whole URL — the same
+  bytes on a compliant origin, a different request on one that treats the
+  target as a path. The upstream request filter now rewrites the target to its
+  path and query and, when the client sent no `Host`, supplies the routed
+  authority as `Host` (Pingora's own egress only does that while the target
+  still carries an authority). Origin-form, asterisk-form and h2 requests are
+  untouched. `tests/e2e-http3-authority.sh` asserts the origin's request line.
+
+  Two smaller tightenings ride along. The routing verdict `request_filter`
+  acts on is a pure function with a unit test per verdict, so the wiring from
+  the resolver to the two refusals no longer depends on an E2E run to notice a
+  change; and an absolute-form request whose `Host` is present but empty or not
+  UTF-8 is refused as a contradiction rather than routed on the authority,
+  matching the byte comparison Pingora makes one layer down.
+
+- **`{cat,/etc/passwd}` is now attributed to RCE.** A brace expansion on the
+  command side is one word to a parser and two words to a shell, and the two
+  words are the reader and the file it opens — no space appears in the request
+  at all. The existing brace rule only covers the path side (`cat /etc/{passwd,
+  shadow}`), so this form was logged as directory traversal. The new rule keeps
+  the same bound as its sibling: a reader first, one flat closed group, the
+  sensitive path within 64 bytes. Character-splitting spellings (`{c,a,t}`) are
+  deliberately not covered — brace expansion yields separate words, so they run
+  nothing.
+
+- **A stored certificate now records the validity window the CA issued, not a
+  guess.** The row was written with `not_before = now`, `not_after = now + 90
+  days` and the literal issuer `"Let's Encrypt"` — a description of what a
+  Let's Encrypt certificate typically looks like rather than of the certificate
+  in hand. Renewal selection is a comparison against `not_after` and nothing
+  else, so any CA issuing a shorter window put the WAF to sleep past the
+  expiry: against a CA configured for 30 days, a certificate expiring on
+  2026-08-30 was recorded as good until 2026-10-29, and every column still
+  looked right for the sixty days it would have served something no client
+  accepts.
+
+  The leaf is now parsed with the inspection already used by the TLS listener,
+  and validated on the way in, so a certificate that does not match its key
+  fails the write instead of surfacing later as a listener that will not start.
+
+- **The lint gate passes on Rust 1.100.** The new `assert_is_empty` lint
+  flagged 64 `assert!(x.is_empty())` assertions in the tests, so those
+  assertions now compare against an empty value with `assert_eq!` or
+  `assert_ne!` and show the offending value when they fail. `redundant_clone` also reached two
+  production sites, `tx.clone()` when a cluster peer channel is registered
+  and `cert.host_code.clone()` in the certificate renewal loop; both values
+  were not used again, so they are now moved instead of cloned, with no
+  behaviour change.
+
+- **The lint gate passes on Rust 1.98.** The new `manual_is_variant_and`,
+  `chunks_exact_to_as_chunks`, `unused_async_trait_impl` and widened
+  `missing_const_for_fn` lints flagged thirteen sites; each is rewritten in
+  the idiom the lint asks for (`is_ok_and`, `as_chunks`, `std::future::ready`
+  in the test mocks, `const fn`) with no behaviour change. The 8-byte lane
+  scan in `contains_marker` loses its unreachable `try_from` fallback because
+  `as_chunks` proves the chunk width at compile time.
+
+- **`tests/e2e-cluster.sh` reads the cluster's own answers again.** The script
+  probed `/api/cluster/status` without a token, and that route has sat behind
+  the admin API's authentication since the cluster work landed, so every role
+  read came back as `unknown` and the election assertion failed regardless of
+  what the cluster did. It now logs in once (`/api/auth/login`, the
+  `access_token` field, `ADMIN_PASSWORD` defaulting to the compose file's
+  seed) and sends the token with every status read. The rule-sync step, which
+  called `/api/v1/rules` — a path the API never had — is marked as not
+  exercised instead of silently skipping; rewriting it against
+  `/api/custom-rules` in a way that proves propagation rather than a shared
+  database is separate work.
+
+- **A restarted Main can correct its workers again, and a synced config no
+  longer disarms enforcement.** Three defects in rule synchronisation, each of
+  which reported itself healthy while doing the wrong thing.
+
+  The registry version is a counter that restarts at 1, so a Main that came
+  back up reissued a version its workers already held. `delta_since` then
+  answered "nothing has changed since 1" — truthfully, for the wrong
+  incarnation — and both sides logged a successful sync while the worker went
+  on serving the previous Main's state. Since restarting the Main was the only
+  way to change Lane 2 configuration, that made the new channel unusable. A
+  worker joining a Main now forgets the version it holds; the rules stay live
+  and the next pull is a full snapshot. A worker that had somehow advanced past
+  the Main is likewise sent a snapshot instead of an empty delta.
+
+  Applying a synced semantic config rebuilt the detection subsystem, and the
+  pull loop runs every five seconds. That subsystem anchors the restart shadow
+  latch and the detector circuit breaker, both measured in minutes, so
+  rebuilding on every tick meant the latch never lifted: a cluster configured
+  to enforce would enforce nothing while logging that it did. The config is now
+  compared by payload identity, and a genuine change carries `created_at` and
+  the breaker's trip state across — resetting the breaker would have turned any
+  config write into a way around the one control that stops a misfiring
+  detector.
+
+- **A fuzz crash reproducer now survives a job timeout.** The workflow step that
+  uploads `fuzz/artifacts/` ran `if: failure()`, which is false while a job is
+  being cancelled — so a soak that exceeded `timeout-minutes: 60`, or one killed
+  by `cancel-in-progress`, threw away the crashing input. Those are the runs most
+  likely to be holding one: a target that crashes late in a 1800-second soak, or
+  one that wrote a `crash-*` file and then hung on the next input. The step now
+  runs `always()`, and the retention rises from 30 days to 90 — a scheduled run
+  reports to no pull request, and the 2026-07-27 soak crash sat unread for over a
+  day before anyone looked.
+
+- **`docs/http2-attack-surface.md` describes the h2 options this build really
+  passes.** The document said the listener ran with Pingora's built-in
+  `default_h2_options()` because `h2_options` was `None`; `main.rs` has always
+  passed `Some(build_h2_options(..))`, which starts from those defaults and
+  then applies the three `[proxy.http2]` values. The limits it lists were
+  right, the reasoning was not. The `h2` line references now all point at the
+  locked 0.4.19 rather than a mix of 0.4.15 and 0.4.19, each re-read against
+  that source.
+
+- **`cat${IFS}/etc/passwd` now reads as a command execution rather than a path
+  disclosure.** The semantic preprocessor's shell de-obfuscation always claimed
+  to collapse `${IFS}` to a space, and its replacement step always did — but the
+  fast-path guard in front of it tested for the substring `$IFS`, which `${IFS}`
+  does not contain, so the braced spelling was declined at the door and no
+  normalised view was ever produced. The braced form is the one attackers
+  actually send (it needs no separator behind it), and it was reaching the
+  detectors as an unadorned `/etc/passwd`: logged, but attributed to directory
+  traversal instead of RCE, and invisible entirely when the target was
+  `/proc/self/environ`, which no default-on traversal rule covers.
+
+- **`Dockerfile.release` no longer declares a `HEALTHCHECK` that no published
+  image has ever had.** `HEALTHCHECK` is a Docker extension: the OCI image
+  configuration reserves the `Healthcheck` key without defining it, buildkit
+  exports OCI media types for every image result, and the field is dropped on
+  the way out. `ghcr.io/openprx/prx-waf:v0.2.119` was built from a Dockerfile
+  that declared one, and the config under its
+  `application/vnd.oci.image.index.v1+json` holds no healthcheck anywhere.
+  Podman is blunter about the same mechanism and prints "HEALTHCHECK is not
+  supported for OCI image format and will be ignored" on every build.
+
+  Keeping the instruction would mean exporting Docker media types, and buildkit
+  refuses that for an annotated image — `cannot export annotations with
+  "oci-mediatypes=false"` — so the trade is the annotated OCI index the
+  release's metadata rides on against a field Kubernetes ignores in favour of
+  its own probes. The instruction is gone and the reasoning is written where it
+  stood.
+
+  No deployment loses a check. `docker-compose.yml` and
+  `docker-compose.firedrill.yml` each define one that curls `/health`; the
+  image was rebuilt and brought up under compose to watch the container go
+  `starting` → `healthy`. Bare `docker run` never had one, and the README and
+  `docs/RELEASING.md` now say to pass `--health-cmd` for it.
+
+- **A per-host sensitive pattern no longer appears in the detection detail.**
+  The detail read `Sensitive pattern '<the operator's pattern>' found in …`,
+  and it is persisted to `security_events`, shown in the admin UI and pushed
+  off the box by the community reporter. For this feature the needle routinely
+  *is* the secret — an operator blocking a leaked API key pastes the key in as
+  the pattern — so the check re-leaked exactly what it exists to stop. Custom
+  hits now report `custom #<n>`, the pattern's 1-based position in the list
+  `GET /api/sensitive-patterns` returns in the same order. Built-in hits still
+  name the literal; those are compile-time constants in the source.
+
+- **`start_status = false` in the configuration file now closes the site.** It
+  never did. `[[hosts]]` entries are deserialized into a struct that had no
+  `start_status` field, and serde drops unknown keys without a word, so the key
+  parsed cleanly and the host kept its default `true`: an operator who wrote
+  `start_status = false` to take a site down got a successful startup and a site
+  that carried on serving. The switch worked only through the admin API or a
+  direct database row. A closed host answers `503 Service Unavailable` on both
+  HTTP/1.1 and HTTP/3, as it always has when the flag came from the database.
+
+---
+
 ## [0.2.119] — 2026-07-28
 
 The first release since 0.2.31. Eighty-eight versions of work land together, so
