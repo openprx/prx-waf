@@ -28,10 +28,10 @@
   instead of tracking `master`, and the unused `mime_guess` dependency is
   removed.
 
-  `http` moves to 1.6, which rejects non-ASCII characters when a string is
-  converted to a header value. A redirect whose target URL contains raw
-  non-ASCII characters may now be refused when the `Location` header is built,
-  instead of being sent as it was; percent-encode such URLs in redirect rules.
+  `http` moves to 1.6, whose string-to-header conversions now reject non-ASCII
+  characters. No shipped rule or setting produces a redirect verdict, so this
+  release changes no response; a redirect target with raw non-ASCII characters
+  could not be sent as a `Location` header and must be percent-encoded.
 
   Tests gain a `Database` that never connects (behind a `test-support`
   feature that release builds do not enable), a smoke test that builds the
