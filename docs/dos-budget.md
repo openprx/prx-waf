@@ -141,20 +141,23 @@ Rejecting is deliberately not offered on the response side.
 All hardcoded. All fail-open except the structured-body scanner, which refuses
 a JSON or XML body it cannot inspect (below). None of the others reject.
 
-**multipart/form-data** — `crates/waf-engine/src/checks/multipart.rs`
+**multipart/form-data** — `crates/waf-engine/src/checks/multipart.rs` and the
+resumable scanner `crates/waf-engine/src/checks/multipart/stream.rs`
 
 | Limit | Value | Exceed behaviour |
 |---|---|---|
-| `MAX_BOUNDARY_LEN` (`:56`) | 70 bytes (RFC 2046) | envelope not parsed at all; zero parts, `malformed = true` |
-| `MAX_PARTS` (`:66`) | 256 parts | first 256 kept, envelope marked malformed; remainder **falls back to whole-body inspection** |
-| `MAX_PART_HEADER_BYTES` (`:74`) | 8 KiB per part | that single part is **dropped entirely** |
-| `MAX_PART_HEADER_LINES` (`:81`) | 32 lines per part | that single part is **dropped entirely** |
+| `MAX_BOUNDARY_LEN` | 70 bytes (RFC 2046) | `BODY-200003` (`invalid_boundary`) |
+| `MAX_PARTS` (`stream.rs`) | 1000 parts per request | `BODY-200003` (`parts`) |
+| `MAX_PART_HEADER_BYTES` | 8 KiB per part header block | `BODY-200003` (`part_header_bytes`) |
+| `MAX_PART_HEADER_LINES` | 32 lines per part header block | `BODY-200003` (`part_header_lines`) |
+| `MAX_PART_HEADER_LINE_BYTES` | 4096 bytes per part header line | `BODY-200003` (`part_header_line_bytes`) |
+| `MAX_FORM_ARGS` (`waf-common`) | members per window | the window's further members are folded into one more member |
 
-Note the second-order effect: a part whose header block is oversized is dropped
-*whole* — its `name`, `filename` and body never reach the detectors. An attacker
-who can attach 33 header lines to a part removes that part from inspection.
-The envelope is flagged `malformed`, which is the only signal that this
-happened.
+No part is dropped. A limit exceeded is a strict error, refused like
+ModSecurity's rule 200003, and the scanner reads the rest of the body raw from
+there, so a host in `log_only_mode` still has CRS inspect every byte. The
+scanner carries one envelope across all inspection windows and holds at most
+about 12.5 KiB between them.
 
 **Structured-body scanner (CRS JSON and XML)** — `crates/waf-engine/src/checks/body_processors.rs`
 
@@ -1278,10 +1281,10 @@ counters and need none: they bound peak memory, not coverage, and cannot be
 
 | Limit | Behaviour | `subsystem` | `limit` |
 |---|---|---|---|
-| `MAX_BOUNDARY_LEN` | envelope not parsed | `multipart` | `boundary_len` |
-| `MAX_PARTS` | remainder → whole-body | `multipart` | `parts` |
-| `MAX_PART_HEADER_BYTES` | part dropped whole | `multipart` | `part_header_bytes` |
-| `MAX_PART_HEADER_LINES` | part dropped whole | `multipart` | `part_header_lines` |
+| `MAX_BOUNDARY_LEN` | `BODY-200003` | `multipart` | `boundary_len` |
+| `MAX_FORM_ARGS` members in one window | folded into one member | `multipart` | `parts` |
+| `MAX_PART_HEADER_BYTES` | `BODY-200003` | `multipart` | `part_header_bytes` |
+| `MAX_PART_HEADER_LINES` | `BODY-200003` | `multipart` | `part_header_lines` |
 | JSON syntax error inside the first value (routed) | fail-closed | `structured_body` | `json_syntax` |
 | `JSON_MAX_DEPTH` (routed) | fail-closed | `structured_body` | `json_depth` |
 | `charset` off the allowlist, given twice, or disagreeing with the bytes, or a JSON zero-byte pattern without a BOM or a UTF-16/32 `charset` (routed) | fail-closed | `structured_body` | `charset` |

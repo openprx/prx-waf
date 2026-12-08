@@ -140,13 +140,6 @@ const MAX_PART_HEADER_BYTES: usize = 8 * 1024;
 /// use. A longer list is a [`StrictError::PartHeaderLines`].
 const MAX_PART_HEADER_LINES: usize = 32;
 
-/// Most transport padding accepted between a delimiter and its line break.
-///
-/// RFC 2046 allows linear whitespace there and sets no limit; no client sends
-/// any. A bound keeps the line a resumable scanner has to hold short. More is
-/// a [`StrictError::InvalidDelimiter`].
-const MAX_TRANSPORT_PADDING: usize = 64;
-
 /// Maximum length of one part header line, before its line break.
 ///
 /// PHP reads part header lines through a 5 KiB buffer (`FILLUNIT` in
@@ -213,11 +206,13 @@ pub enum StrictError {
     /// never saw.
     DelimiterAfterClose,
     /// A line that starts with the delimiter but is neither a delimiter line
-    /// (transport padding, then the line break) nor the close delimiter (the
-    /// same, after `--`), as `ModSecurity` refuses it; more than
-    /// [`MAX_TRANSPORT_PADDING`] bytes of padding count too. PHP compares
-    /// delimiter lines as C strings, so to it `--<boundary>` and a NUL is a
-    /// delimiter, and a part the rules read as data is a part there.
+    /// (the line break, CRLF or LF, at once) nor the close delimiter (the
+    /// same, after `--`), as `ModSecurity` refuses it: RFC 2046 transport
+    /// padding is refused too. PHP compares delimiter lines as C strings, so
+    /// to it `--<boundary>` and a NUL is a delimiter, and a part the rules
+    /// read as data is a part there; a padded line is none to PHP, which then
+    /// skips lines to the next exact one, even one its 5 KiB line buffer cuts
+    /// out of the middle of what the rules read as a part.
     InvalidDelimiter,
     /// A part header line that is folded onto the one before it, has no `:`,
     /// or holds a bare CR, a second or misspelt `Content-Disposition`, or a
@@ -566,12 +561,21 @@ const fn is_disposition_tchar(byte: u8) -> bool {
     is_tchar(byte) && byte != b'\''
 }
 
-/// The `name` and `filename` a `Content-Disposition` binds, either absent.
-type Disposition<'a> = (Option<&'a [u8]>, Option<&'a [u8]>);
+/// What a `Content-Disposition` binds; any of it may be absent.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Disposition<'a> {
+    /// `name`.
+    name: Option<&'a [u8]>,
+    /// `filename`: the file name PHP and `ModSecurity` read.
+    filename: Option<&'a [u8]>,
+    /// `filename*`, decoded: the file name an RFC 6266 reader prefers. Only
+    /// beside a `filename`, and only in the form [`ext_filename`] reads.
+    filename_star: Option<Cow<'a, str>>,
+}
 
-/// `(name, filename)` from a `Content-Disposition` header line, or
-/// [`StrictError::InvalidDisposition`] where PHP and RFC readers could take
-/// them differently.
+/// `name`, `filename` and `filename*` from a `Content-Disposition` header
+/// line, or [`StrictError::InvalidDisposition`] where PHP and RFC readers
+/// could take them differently.
 ///
 /// Accepted is one grammar every common origin parser reads the same way:
 /// `type *( OWS ";" OWS key "=" value ) OWS [";" OWS]`, where `type` and `key`
@@ -580,8 +584,11 @@ type Disposition<'a> = (Option<&'a [u8]>, Option<&'a [u8]>);
 /// reader agree on every `name` and `filename`. Outside it they do not, and
 /// the header is refused:
 ///
-/// * a repeated `name` or `filename` (PHP keeps the last, others the first);
-/// * a `name*` or `filename*` (RFC 5987 readers take it, PHP ignores it);
+/// * a repeated `name` or `filename` (PHP keeps the last, others the first),
+///   and a repeated `filename*` (RFC readers differ on which one counts);
+/// * a `name*`, any other `*` key, and a `filename*` in any form but the one
+///   [`ext_filename`] reads or without a `filename` beside it (RFC 5987
+///   readers take it, PHP ignores it);
 /// * a `'` outside a quoted value (PHP quotes with it; it is a token byte to
 ///   everyone else);
 /// * a backslash before a `"` or another backslash in a quoted value (an
@@ -595,14 +602,18 @@ type Disposition<'a> = (Option<&'a [u8]>, Option<&'a [u8]>);
 /// parameter, which is exactly what CRS-920120 test 3 sends, and a lone
 /// backslash stays a byte, which CRS-920120 tests 40/41
 /// (`filename="1.j\s\p"`) exist to catch.
+///
+/// The one `filename*` accepted is what .NET's `MultipartFormDataContent`
+/// writes beside every `filename`. The two names are not compared, as .NET
+/// writes a non-ASCII name in `filename` as an RFC 2047 encoded-word; the
+/// caller shows both to the file-name rules instead.
 fn disposition_params(line: &[u8]) -> Result<Disposition<'_>, StrictError> {
     const INVALID: StrictError = StrictError::InvalidDisposition;
     let Some(colon) = line.iter().position(|&b| b == b':') else {
         return Err(INVALID);
     };
     let value = line.get(colon.saturating_add(1)..).unwrap_or_default();
-    let mut name: Option<&[u8]> = None;
-    let mut filename: Option<&[u8]> = None;
+    let mut read = Disposition::default();
 
     let type_at = skip_ows(value, 0);
     let type_end = scan_until(value, type_at, |b| !is_disposition_tchar(b));
@@ -620,10 +631,19 @@ fn disposition_params(line: &[u8]) -> Result<Disposition<'_>, StrictError> {
         }
         let key_end = scan_until(value, key_at, |b| !is_disposition_tchar(b));
         let key = value.get(key_at..key_end).unwrap_or_default();
-        if key.is_empty() || key.contains(&b'*') || value.get(key_end) != Some(&b'=') {
+        let star = key.eq_ignore_ascii_case(b"filename*");
+        if key.is_empty() || (key.contains(&b'*') && !star) || value.get(key_end) != Some(&b'=') {
             return Err(INVALID);
         }
         let value_at = key_end.saturating_add(1);
+        if star {
+            let (decoded, end) = ext_filename(value, value_at).ok_or(INVALID)?;
+            if read.filename_star.replace(decoded).is_some() {
+                return Err(INVALID);
+            }
+            at = skip_ows(value, end);
+            continue;
+        }
         let (found, value_end) = if value.get(value_at) == Some(&b'"') {
             let open = value_at.saturating_add(1);
             let close = scan_until(value, open, |b| b == b'"');
@@ -640,9 +660,9 @@ fn disposition_params(line: &[u8]) -> Result<Disposition<'_>, StrictError> {
             (value.get(value_at..end).unwrap_or_default(), end)
         };
         let slot = if key.eq_ignore_ascii_case(b"name") {
-            Some(&mut name)
+            Some(&mut read.name)
         } else if key.eq_ignore_ascii_case(b"filename") {
-            Some(&mut filename)
+            Some(&mut read.filename)
         } else {
             None
         };
@@ -653,7 +673,58 @@ fn disposition_params(line: &[u8]) -> Result<Disposition<'_>, StrictError> {
         }
         at = skip_ows(value, value_end);
     }
-    Ok((name, filename))
+    if read.filename_star.is_some() && read.filename.is_none() {
+        return Err(INVALID);
+    }
+    Ok(read)
+}
+
+/// The `filename*` value starting at `at`, decoded, and the offset after it:
+/// RFC 8187's `ext-value` in the one form .NET writes, `UTF-8''` (the charset
+/// in any case, no language tag) and percent-encoded `attr-char`s. `None`
+/// for anything else, and for a name that does not decode to UTF-8 or holds
+/// a control character, which readers would drop or stop at.
+///
+/// PHP's `php_ap_getword` takes the two `'` for an empty quoted string, so it
+/// reads the parameter whole and skips it, as it skips any key but `name`
+/// and `filename`; an `attr-char` is never a quote or a `;`.
+fn ext_filename(value: &[u8], at: usize) -> Option<(Cow<'_, str>, usize)> {
+    const PREFIX: &[u8] = b"utf-8''";
+    let start = at.checked_add(PREFIX.len())?;
+    if !value.get(at..start)?.eq_ignore_ascii_case(PREFIX) {
+        return None;
+    }
+    let mut end = start;
+    let mut decoded: Option<Vec<u8>> = None;
+    loop {
+        match value.get(end).copied() {
+            Some(b'%') => {
+                let high = value.get(end.saturating_add(1)).copied().and_then(hex_digit)?;
+                let low = value.get(end.saturating_add(2)).copied().and_then(hex_digit)?;
+                decoded
+                    .get_or_insert_with(|| value.get(start..end).unwrap_or_default().to_vec())
+                    .push((high << 4) | low);
+                end = end.saturating_add(3);
+            }
+            Some(byte) if is_tchar(byte) && !matches!(byte, b'*' | b'\'' | b'%') => {
+                if let Some(decoded) = decoded.as_mut() {
+                    decoded.push(byte);
+                }
+                end = end.saturating_add(1);
+            }
+            _ => break,
+        }
+    }
+    let name = match decoded {
+        Some(bytes) => Cow::Owned(String::from_utf8(bytes).ok()?),
+        None => Cow::Borrowed(std::str::from_utf8(value.get(start..end)?).ok()?),
+    };
+    (!name.chars().any(char::is_control)).then_some((name, end))
+}
+
+/// The value of one hexadecimal digit.
+fn hex_digit(byte: u8) -> Option<u8> {
+    char::from(byte).to_digit(16).and_then(|digit| u8::try_from(digit).ok())
 }
 
 /// First offset of `needle` in `hay`.
@@ -942,13 +1013,16 @@ mod tests {
     /// A line that starts with the delimiter is a delimiter line, the close,
     /// or a strict error. `--b` and a NUL is a delimiter to PHP, which compares
     /// C strings, and data to a byte reader, wherever the line stands: in the
-    /// preamble, in a field, in a file, or at the close.
+    /// preamble, in a field, in a file, or at the close. Transport padding is
+    /// refused as `ModSecurity` refuses it: PHP takes no padded line for a
+    /// delimiter.
     #[test]
     fn a_line_starting_with_the_delimiter_is_a_delimiter_or_a_strict_error() {
         let field = "--b\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\n";
         let file = "--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\r\n";
         let hidden = "Content-Disposition: form-data; name=\"bio\"\r\n\r\nevil\r\n--b--\r\n";
-        let padded = " ".repeat(MAX_TRANSPORT_PADDING + 1);
+        let padded = " ".repeat(65);
+        let sixty_four = " ".repeat(64);
         for body in [
             format!("--b\0\r\n{hidden}"),
             format!("{field}x\r\n--b\0\r\n{hidden}"),
@@ -960,24 +1034,22 @@ mod tests {
             format!("{field}x\r\n--b--X\r\n"),
             format!("{field}x\r\n--b--\0\r\n"),
             format!("{field}x\r\n--b---\r\n"),
+            format!("{field}x\r\n--b \t\r\nContent-Disposition: form-data; name=\"g\"\r\n\r\ny\r\n--b--\r\n"),
+            format!("{field}x\r\n--b{sixty_four}\nContent-Disposition: form-data; name=\"g\"\n\ny\n--b--\n"),
+            format!("{field}x\r\n--b-- \t\r\n"),
+            format!("{field}x\r\n--b  "),
         ] {
             let mp = parse(body.as_bytes(), "b");
             assert_eq!(strict(&mp), Some(StrictError::InvalidDelimiter), "{body:?}");
         }
 
-        // Delimiters with transport padding, a close at the end of the body
-        // or followed by padding, and a buffer that ends inside what can still
-        // become a delimiter line are not errors.
-        let at_limit = " ".repeat(MAX_TRANSPORT_PADDING);
+        // A close at the end of the body, and a buffer that ends inside what
+        // can still become a delimiter line, are not errors.
         for body in [
-            format!("{field}x\r\n--b \t\r\nContent-Disposition: form-data; name=\"g\"\r\n\r\ny\r\n--b--\r\n"),
-            format!("{field}x\r\n--b{at_limit}\nContent-Disposition: form-data; name=\"g\"\n\ny\n--b--\n"),
             format!("{field}x\r\n--b--"),
-            format!("{field}x\r\n--b-- \t\r\n"),
             format!("{field}x\r\n--b--\r"),
             format!("{field}x\r\n--b-"),
             format!("{field}x\r\n--b"),
-            format!("{field}x\r\n--b  "),
             format!("{field}x\r\n--b\r"),
         ] {
             let mp = parse(body.as_bytes(), "b");
@@ -1014,13 +1086,15 @@ mod tests {
         assert_eq!(mp.body, "f\nx--b\r\ny");
     }
 
-    /// RFC 2046 transport padding between the boundary and the line break.
+    /// RFC 2046 transport padding between the boundary and the line break is
+    /// refused, as `ModSecurity` refuses it, and the rest is read raw.
     #[test]
-    fn transport_padding_after_a_delimiter_is_tolerated() {
+    fn transport_padding_after_a_delimiter_is_refused() {
         let body = "--b  \r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\r\nx\r\n--b--\r\n";
         let mp = parse(body.as_bytes(), "b");
-        assert_eq!(strict(&mp), None);
-        assert_eq!(mp.files, strings(&["a.txt"]));
+        assert_eq!(mp.strict, Some((StrictError::InvalidDelimiter, 0)));
+        assert_eq!(mp.files, strings(&[]));
+        assert!(mp.body.contains("filename"), "read raw: {:?}", mp.body);
     }
 
     /// A boundary longer than RFC 2046 allows, or an empty one, delimits
@@ -1548,7 +1622,7 @@ mod tests {
         ];
         for (value, (name, filename)) in cases {
             let line = format!("Content-Disposition: {value}");
-            let read = disposition_params(line.as_bytes());
+            let read = disposition_params(line.as_bytes()).map(|read| (read.name, read.filename));
             assert_eq!(
                 read,
                 Ok((name.map(str::as_bytes), filename.map(str::as_bytes))),
@@ -1574,10 +1648,11 @@ mod tests {
             "form-data; name=\"a\\\"",
             "form-data; name=\"a\"; filename=\"dir\\\\\"",
             "form-data; name=\"a\"; filename=\"a\\\\b.php\"",
-            // D6 and RFC 2231 continuations: PHP ignores them, others do not.
-            "form-data; name=\"doc\"; filename=\"a.txt\"; filename*=UTF-8''shell.php",
+            // RFC 2231 continuations and `*` keys but the one `filename*`
+            // form: PHP ignores them, others do not.
             "form-data; name*=UTF-8''bio",
             "form-data; name=\"doc\"; filename*0=\"shell\"; filename*1=\".php\"",
+            "form-data; name=\"doc\"; filename=\"a.txt\"; filename*0*=UTF-8''shell.php",
             // PHP keeps the key as written, so `name ` is another parameter.
             "form-data; name =\"a\"",
             "form-data; name= \"a\"",
@@ -1598,6 +1673,90 @@ mod tests {
             "form-data; filename",
             "form-data;; name=\"a\"",
             "form-data, name=\"a\"",
+        ] {
+            let line = format!("Content-Disposition: {value}");
+            assert_eq!(
+                disposition_params(line.as_bytes()),
+                Err(StrictError::InvalidDisposition),
+                "{value}"
+            );
+        }
+    }
+
+    /// .NET's `filename*=utf-8''<percent-encoded>` beside a `filename` is
+    /// read and decoded, whatever the two names say; every other `filename*`
+    /// is refused. D6 (`filename="a.txt"; filename*=UTF-8''shell.php`) is
+    /// read as both names, for the file-name rules to judge.
+    #[test]
+    fn one_filename_star_form_is_read_beside_filename() {
+        for (value, filename, star) in [
+            (
+                "form-data; name=file; filename=report.pdf; filename*=utf-8''report.pdf",
+                "report.pdf",
+                "report.pdf",
+            ),
+            (
+                "form-data; name=file; filename=\"my report.pdf\"; filename*=utf-8''my%20report.pdf",
+                "my report.pdf",
+                "my report.pdf",
+            ),
+            (
+                "form-data; name=file; filename=\"=?utf-8?B?w6l0w6kucGRm?=\"; filename*=utf-8''%C3%A9t%C3%A9.pdf",
+                "=?utf-8?B?w6l0w6kucGRm?=",
+                "\u{e9}t\u{e9}.pdf",
+            ),
+            (
+                "form-data; name=\"doc\"; filename=\"a.txt\"; filename*=UTF-8''shell.php",
+                "a.txt",
+                "shell.php",
+            ),
+            (
+                "form-data; name=file; filename*=UTF-8''sh%65ll.php ; filename=a.txt",
+                "a.txt",
+                "shell.php",
+            ),
+            ("form-data; name=file; filename=a; filename*=Utf-8''", "a", ""),
+        ] {
+            let line = format!("Content-Disposition: {value}");
+            let read = disposition_params(line.as_bytes());
+            let want = Disposition {
+                name: Some(if value.contains("\"doc\"") { b"doc" } else { b"file" }),
+                filename: Some(filename.as_bytes()),
+                filename_star: Some(Cow::Borrowed(star)),
+            };
+            assert_eq!(read, Ok(want), "{value}");
+        }
+        for value in [
+            // No `filename` beside it.
+            "form-data; name=\"file\"; filename*=UTF-8''%C3%A9t%C3%A9.pdf",
+            // Twice.
+            "form-data; name=file; filename=a; filename*=UTF-8''a; filename*=UTF-8''b.php",
+            "form-data; name=file; filename=a; filename*=UTF-8''a; FILENAME*=UTF-8''b.php",
+            // Another charset, a language tag, quoted, or not RFC 8187 at all.
+            "form-data; name=file; filename=a; filename*=iso-8859-1''a",
+            "form-data; name=file; filename=a; filename*=UTF-8'en'a",
+            "form-data; name=file; filename=a; filename*=\"UTF-8''a\"",
+            "form-data; name=file; filename=a; filename*=UTF-8'a",
+            "form-data; name=file; filename=a; filename*=UTF8''a",
+            "form-data; name=file; filename=a; filename*=a.php",
+            "form-data; name=file; filename=a; filename*=",
+            // Not an `attr-char`, or a broken percent-encoding.
+            "form-data; name=file; filename=a; filename*=UTF-8''a'b",
+            "form-data; name=file; filename=a; filename*=UTF-8''a*b",
+            "form-data; name=file; filename=a; filename*=UTF-8''a b",
+            "form-data; name=file; filename=a; filename*=UTF-8''a\"b\"",
+            "form-data; name=file; filename=a; filename*=UTF-8''a%2",
+            "form-data; name=file; filename=a; filename*=UTF-8''a%",
+            "form-data; name=file; filename=a; filename*=UTF-8''a%zz",
+            // Not UTF-8 once decoded, or a control character in it.
+            "form-data; name=file; filename=a; filename*=UTF-8''shell.p%FFhp",
+            "form-data; name=file; filename=a; filename*=UTF-8''shell.php%00.txt",
+            "form-data; name=file; filename=a; filename*=UTF-8''a%0Ab",
+            "form-data; name=file; filename=a; filename*=UTF-8''a%7F",
+            "form-data; name=file; filename=a; filename*=UTF-8''a%C2%85",
+            // Space around `=`.
+            "form-data; name=file; filename=a; filename* =UTF-8''a",
+            "form-data; name=file; filename=a; filename*= UTF-8''a",
         ] {
             let line = format!("Content-Disposition: {value}");
             assert_eq!(

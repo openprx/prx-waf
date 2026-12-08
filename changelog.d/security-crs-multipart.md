@@ -9,12 +9,20 @@
   whose first inspection window holds no part (whatever length the request
   declares, chunked included), a delimiter line after the closing
   delimiter, a line that starts with the delimiter but is neither a delimiter
-  nor the close, a part header continued on the next line or holding a NUL,
-  more than one `Content-Disposition` in a part, or a `Content-Disposition`
-  that common origin parsers would read differently (a repeated `name` or
-  `filename`, `name*`/`filename*`, single quotes, backslash escapes, or
-  anything outside the token and quoted-string grammar). The boundary
-  parameter must follow `boundary=` directly, and an unquoted boundary must be
-  a token. An unquoted `name` or `filename` token is now read as an upload
-  name. A host in `log_only_mode` logs it instead; a host with CRS off is not
+  nor the close (spaces or tabs after the boundary included, as ModSecurity
+  refuses them), a part header block cut short by a delimiter line, a part
+  header continued on the next line or holding a NUL, more than one
+  `Content-Disposition` in a part, or a `Content-Disposition` that common
+  origin parsers would read differently (a repeated `name` or `filename`,
+  `name*`, a `filename*` other than one `filename*=UTF-8''<percent-encoded>`
+  beside a `filename`, single quotes, backslash escapes, or anything outside
+  the token and quoted-string grammar). The boundary parameter must follow
+  `boundary=` directly, and an unquoted boundary must be a token. An unquoted
+  `name` or `filename` token is now read as an upload name, and the
+  `filename*` that .NET's `HttpClient` sends beside every `filename` is read
+  too: CRS inspects both names. File names holding an escaped quote or
+  backslash (`\"`, `\\`), as Go and some older curl and urllib3 versions
+  write them, are now refused as `BODY-200003`; the shipped CRS-920120
+  already blocked them, so only a host that excludes that rule sees the
+  change. A host in `log_only_mode` logs it instead; a host with CRS off is not
   affected. `BODY-200003` is not reported to the community feed.

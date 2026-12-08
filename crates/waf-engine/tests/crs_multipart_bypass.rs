@@ -658,12 +658,13 @@ const DIFFERENTIALS: [Probe; 14] = [
         body: b"--REAL\r\nContent-Disposition: form-data; name=\"doc\"\r\n\t; filename=\"shell.php\"\r\n\r\n<?=`$_GET[0]`?>\r\n--REAL--\r\n",
         expect: Expect::Strict("invalid_part_header"),
     },
-    // PHP: `a.txt`; RFC 5987 readers: `shell.php`.
+    // PHP: `a.txt`; RFC 5987 readers: `shell.php`. The one `filename*` form
+    // .NET writes is accepted, and both names reach `FILES`.
     Probe {
         name: "D6-filename-star-after-decoy",
         content_type: "multipart/form-data; boundary=REAL",
         body: b"--REAL\r\nContent-Disposition: form-data; name=\"doc\"; filename=\"a.txt\"; filename*=UTF-8''shell.php\r\n\r\n<?=`$_GET[0]`?>\r\n--REAL--\r\n",
-        expect: Expect::Strict("invalid_disposition"),
+        expect: Expect::Rule("CRS-933110"),
     },
     // Variant of D3. `php_ap_getword` skips `\"` but not `\\`, so to PHP
     // `x`'s value runs on over `filename=` and `bio` holds the XSS; to an
@@ -684,9 +685,11 @@ const DIFFERENTIALS: [Probe; 14] = [
     },
 ];
 
-/// The review's controls: the payload in an honest field, the web shell
-/// under an honest name, and transport padding after a delimiter, which PHP
-/// does not take for a delimiter and so sees less than the engine.
+/// The review's controls: the payload in an honest field and the web shell
+/// under an honest name. The third was a control until PHP showed that it
+/// skips lines past a padded delimiter line (see
+/// [`php_line_buffer_differentials_block`]): padding is now refused, as
+/// `ModSecurity` refuses it.
 const CONTROLS: [Probe; 3] = [
     Probe {
         name: "C0-control-field",
@@ -704,7 +707,7 @@ const CONTROLS: [Probe; 3] = [
         name: "E2-padding-delimiter-control",
         content_type: "multipart/form-data; boundary=REAL",
         body: b"--REAL\r\nContent-Disposition: form-data; name=\"bio\"\r\n\r\nhello\r\n--REAL \r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\r\n<details open ontoggle=alert(1)>\r\n--REAL--\r\n",
-        expect: Expect::Allow,
+        expect: Expect::Strict("invalid_delimiter"),
     },
 ];
 
@@ -743,14 +746,15 @@ async fn php_parser_differentials_block() -> TestResult {
 }
 
 /// What the stricter reading must still accept: the boundaries browsers
-/// send, a quoted boundary and whitespace after its closing quote, transport
-/// padding after a delimiter and the close, LF-only lines, an unquoted field
-/// name, an empty file input, a close with no line break after it, and a
-/// `multipart/related` attachment. Each with a declared length and chunked.
+/// send, a quoted boundary and whitespace after its closing quote, LF-only
+/// lines, an unquoted field name, an empty file input, a close with no line
+/// break after it, and a `multipart/related` attachment. Each with a declared
+/// length and chunked. Transport padding after a delimiter is not among
+/// them: no client writes it, and `ModSecurity` refuses it.
 #[tokio::test]
 async fn benign_shapes_the_strict_reading_accepts() -> TestResult {
     let engine = shipped_engine()?;
-    let cases: [(&str, Vec<u8>); 10] = [
+    let cases: [(&str, Vec<u8>); 9] = [
         (
             "multipart/form-data; boundary=----WebKitFormBoundaryX",
             browser_form("----WebKitFormBoundaryX"),
@@ -765,10 +769,6 @@ async fn benign_shapes_the_strict_reading_accepts() -> TestResult {
         (
             "multipart/form-data; boundary=\"AaB03x\" ; charset=utf-8",
             browser_form("AaB03x"),
-        ),
-        (
-            "multipart/form-data; boundary=AaB03x",
-            b"--AaB03x \t\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nhello\r\n--AaB03x--  \r\n".to_vec(),
         ),
         (
             "multipart/form-data; boundary=AaB03x",
@@ -816,6 +816,241 @@ async fn benign_shapes_the_strict_reading_accepts() -> TestResult {
         }
     }
     assert!(wrong.is_empty(), "benign upload refused: {wrong:#?}");
+    Ok(())
+}
+
+/// The review's round-3 probes, built byte for byte. PHP reads delimiter
+/// lines through a 5 KiB line buffer, so a `--REAL` right after 5120 (or
+/// 10240) bytes of one line is a delimiter line to it. A padded delimiter
+/// line is none to PHP, which then skips lines up to such a split one, inside
+/// what the engine read as file content (S1, S6). A header block a delimiter
+/// cuts short is read on across the delimiter by PHP, which files the next
+/// payload under the cut block's name (S4, S5). Each made PHP parse the XSS
+/// as a form field while the engine allowed the request. S2 is the control:
+/// without the padding, PHP and the engine both read a file.
+#[tokio::test]
+async fn php_line_buffer_differentials_block() -> TestResult {
+    let engine = shipped_engine()?;
+    let title = "--REAL\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nhello\r\n";
+    let file = "Content-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\r\n";
+    let bio = format!("--REAL\r\nContent-Disposition: form-data; name=\"bio\"\r\n\r\n{XSS}\r\n");
+    let split = |pad: &str, filler: &str| format!("{title}--REAL{pad}\r\n{file}{filler}{bio}--REAL--\r\n");
+    let cases: [(&str, String, Expect, bool); 7] = [
+        (
+            "R3-S1-padding-then-5120-line-split",
+            split(" ", &"A".repeat(5120)),
+            Expect::Strict("invalid_delimiter"),
+            true,
+        ),
+        (
+            "R3-S6-tab-padding-then-10240-line-split",
+            split("\t", &"B".repeat(10_240)),
+            Expect::Strict("invalid_delimiter"),
+            true,
+        ),
+        (
+            "S7-close-padding-then-epilogue-split",
+            format!("{title}--REAL-- \r\n{}{bio}", "x".repeat(5120)),
+            Expect::Strict("invalid_delimiter"),
+            true,
+        ),
+        (
+            "R3-S4-header-block-interrupted-by-delimiter",
+            format!(
+                "--REAL\r\nContent-Disposition: form-data; name=\"a\"\r\n\
+                 --REAL\r\nContent-Disposition: form-data; name=\"b\"; filename=\"x.txt\"\r\n\r\n{XSS}\r\n--REAL--\r\n"
+            ),
+            Expect::Strict("invalid_part_header"),
+            true,
+        ),
+        (
+            "R3-S5-header-block-interrupted-then-field",
+            format!(
+                "{title}--REAL\r\nContent-Disposition: form-data; name=\"a\"\r\n\
+                 --REAL\r\nContent-Type: text/plain\r\n\r\n{XSS}\r\n--REAL--\r\n"
+            ),
+            Expect::Strict("invalid_part_header"),
+            true,
+        ),
+        (
+            "R3-S3-preamble-5120-line-split",
+            format!(
+                "{}{bio}--REAL\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nhello\r\n--REAL--\r\n",
+                "A".repeat(5120)
+            ),
+            Expect::Strict("embedded_delimiter"),
+            false,
+        ),
+        (
+            "R3-S2-5120-line-split-no-padding-control",
+            split("", &"A".repeat(5120)),
+            Expect::Allow,
+            true,
+        ),
+    ];
+    let content_type = "multipart/form-data; boundary=REAL";
+    let mut wrong = Vec::new();
+    let mut ip = 900usize;
+    for (name, body, expect, movable) in &cases {
+        let probe = Probe {
+            name,
+            content_type,
+            body: &[],
+            expect: *expect,
+        };
+        let mut padded = mp_field("REAL", "pad", &"A".repeat(66_000));
+        padded.extend_from_slice(body.as_bytes());
+        let mut bodies: Vec<(&str, &[u8])> = vec![("as sent", body.as_bytes())];
+        if *movable {
+            bodies.push(("past the first window", &padded));
+        }
+        for (placement, body) in bodies {
+            for framing in [Framing::Declared, Framing::Chunked] {
+                ip += 1;
+                let verdict = drive_framed(&engine, client(ip), content_type, body, framing).await;
+                if !probe.holds(&verdict) {
+                    wrong.push(format!(
+                        "{name} ({placement}, {framing:?}): expected {expect:?}, got {verdict:?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "unexpected outcome for {wrong:#?}");
+    Ok(())
+}
+
+/// The upload `MultipartFormDataContent.Add(content, name, fileName)` sends:
+/// a quoted GUID boundary, `Content-Type` before `Content-Disposition`,
+/// unquoted tokens, and `filename*` beside `filename` (`disposition` is the
+/// file part's `Content-Disposition` value).
+fn dotnet_upload(disposition: &str) -> Vec<u8> {
+    let b = "3c2d1e0f-1111-2222-3333-444455556666";
+    format!(
+        "--{b}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Disposition: form-data; name=title\r\n\r\n\
+         Quarterly report\r\n--{b}\r\nContent-Type: application/pdf\r\nContent-Disposition: {disposition}\r\n\r\n\
+         %PDF-1.7 hello\r\n--{b}--\r\n"
+    )
+    .into_bytes()
+}
+
+/// .NET's uploads pass: `filename*=utf-8''<percent-encoded>` beside a
+/// `filename` is accepted once, and both names reach `FILES`, so a `.php` in
+/// either is the CRS file-name rule's to block. A non-ASCII name, which .NET
+/// writes as an RFC 2047 encoded-word in `filename`, meets `CRS-920120` as it
+/// did before the strict reading. Every other `*` parameter, and a
+/// `filename*` in any other form, is refused.
+#[tokio::test]
+async fn dotnet_uploads_pass_and_both_file_names_are_inspected() -> TestResult {
+    let engine = shipped_engine()?;
+    let dotnet = "multipart/form-data; boundary=\"3c2d1e0f-1111-2222-3333-444455556666\"";
+    let cases: [(&str, &str, Expect); 16] = [
+        (
+            "N1-dotnet-httpclient-ascii",
+            "form-data; name=file; filename=report.pdf; filename*=utf-8''report.pdf",
+            Expect::Allow,
+        ),
+        (
+            "N3-dotnet-httpclient-space",
+            "form-data; name=file; filename=\"my report.pdf\"; filename*=utf-8''my%20report.pdf",
+            Expect::Allow,
+        ),
+        (
+            "N2-dotnet-httpclient-non-ascii",
+            "form-data; name=file; filename=\"=?utf-8?B?w6l0w6kucGRm?=\"; filename*=utf-8''%C3%A9t%C3%A9.pdf",
+            Expect::Rule("CRS-920120"),
+        ),
+        (
+            "the star name before the plain one",
+            "form-data; name=file; filename*=UTF-8''report.pdf; filename=\"report.pdf\"",
+            Expect::Allow,
+        ),
+        (
+            "a .php star name behind a decoy",
+            "form-data; name=file; filename=\"a.txt\"; filename*=UTF-8''shell.php",
+            Expect::Rule("CRS-933110"),
+        ),
+        (
+            "a .php star name, percent-encoded",
+            "form-data; name=file; filename=\"a.txt\"; filename*=utf-8''shell%2Ephp",
+            Expect::Rule("CRS-933110"),
+        ),
+        (
+            "N13-filename-star-only",
+            "form-data; name=\"file\"; filename*=UTF-8''%C3%A9t%C3%A9.pdf",
+            Expect::Strict("invalid_disposition"),
+        ),
+        (
+            "N12-aiohttp-non-ascii-field-name",
+            "form-data; name*=utf-8''%C3%A9t%C3%A9; filename=\"a.pdf\"",
+            Expect::Strict("invalid_disposition"),
+        ),
+        (
+            "two star names",
+            "form-data; name=file; filename=a.pdf; filename*=UTF-8''a.pdf; filename*=UTF-8''b.php",
+            Expect::Strict("invalid_disposition"),
+        ),
+        (
+            "a continuation",
+            "form-data; name=file; filename=a.pdf; filename*0*=UTF-8''shell; filename*1=.php",
+            Expect::Strict("invalid_disposition"),
+        ),
+        (
+            "another charset",
+            "form-data; name=file; filename=a.pdf; filename*=iso-8859-1''a.pdf",
+            Expect::Strict("invalid_disposition"),
+        ),
+        (
+            "a language tag",
+            "form-data; name=file; filename=a.pdf; filename*=UTF-8'en'a.pdf",
+            Expect::Strict("invalid_disposition"),
+        ),
+        (
+            "a quoted star value",
+            "form-data; name=file; filename=a.pdf; filename*=\"UTF-8''a.pdf\"",
+            Expect::Strict("invalid_disposition"),
+        ),
+        (
+            "a broken percent-encoding",
+            "form-data; name=file; filename=a.pdf; filename*=UTF-8''a%2.pdf",
+            Expect::Strict("invalid_disposition"),
+        ),
+        (
+            "a star name that is not UTF-8",
+            "form-data; name=file; filename=a.pdf; filename*=UTF-8''shell.p%FFhp",
+            Expect::Strict("invalid_disposition"),
+        ),
+        (
+            "a control byte in the star name",
+            "form-data; name=file; filename=a.pdf; filename*=UTF-8''shell.php%01.pdf",
+            Expect::Strict("invalid_disposition"),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    let mut ip = 1_300usize;
+    for (name, disposition, expect) in cases {
+        let probe = Probe {
+            name,
+            content_type: dotnet,
+            body: &[],
+            expect,
+        };
+        let body = dotnet_upload(disposition);
+        let mut padded = mp_field("3c2d1e0f-1111-2222-3333-444455556666", "pad", &"A".repeat(66_000));
+        padded.extend_from_slice(&body);
+        for (placement, body) in [("as sent", &body), ("past the first window", &padded)] {
+            for framing in [Framing::Declared, Framing::Chunked] {
+                ip += 1;
+                let verdict = drive_framed(&engine, client(ip), dotnet, body, framing).await;
+                if !probe.holds(&verdict) {
+                    wrong.push(format!(
+                        "{name} ({placement}, {framing:?}): expected {expect:?}, got {verdict:?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "unexpected outcome for {wrong:#?}");
     Ok(())
 }
 
