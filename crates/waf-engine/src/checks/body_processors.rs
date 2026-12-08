@@ -46,18 +46,23 @@
 //!
 //! # Encodings
 //!
-//! The bytes decide the encoding. A UTF-16 or UTF-32 byte-order mark, or the
-//! RFC 4627 zero-byte pattern of the first four bytes (the one Python's
-//! `json.loads` applies), makes the scanner transcode the body to UTF-8 as it
-//! streams: a code unit or surrogate pair cut by a window end is carried into
-//! the next window, and an invalid sequence becomes U+FFFD. A routed body's
-//! `charset` parameter must be on an allowlist and agree with the bytes —
-//! for JSON `utf-8`, `us-ascii` and the UTF-16 / UTF-32 names, for XML
-//! `utf-8`, `us-ascii`, `iso-8859-1` (transcoded) and the UTF-16 names, the
-//! same list applying to the XML declaration's `encoding`. Anything else is
-//! reported ([`UninspectableReason::Charset`],
-//! [`UninspectableReason::XmlEncoding`]). A sniffed body is read by its bytes
-//! alone.
+//! A UTF-16 or UTF-32 byte-order mark, or the RFC 4627 zero-byte pattern of
+//! the first four bytes (the one Python's `json.loads` applies), makes the
+//! scanner transcode the body to UTF-8 as it streams: a code unit or
+//! surrogate pair cut by a window end is carried into the next window, and an
+//! invalid sequence becomes U+FFFD. A routed body's `charset` parameter must
+//! be on an allowlist and agree with the bytes — for JSON `utf-8`,
+//! `us-ascii` and the UTF-16 / UTF-32 names, for XML `utf-8`, `us-ascii`,
+//! `iso-8859-1` (transcoded) and the UTF-16 names, the same list applying to
+//! the XML declaration's `encoding`. Anything else is reported
+//! ([`UninspectableReason::Charset`], [`UninspectableReason::XmlEncoding`]).
+//!
+//! The zero-byte pattern alone is a guess: read as UTF-8 by an origin that
+//! skips NULs (Json.NET between tokens), the same bytes can be another
+//! document. A routed JSON body is therefore transcoded on it only when its
+//! `charset` names UTF-16 or UTF-32, and reported as `charset` otherwise; a
+//! sniffed body, read by its bytes alone, is transcoded and also inspected as
+//! UTF-8 text with the NULs removed.
 //!
 //! # Streaming, not a size cap
 //!
@@ -87,11 +92,14 @@
 //! (`content_security.uninspectable_body`); this module only reports it.
 //! Sniffed bodies are never reported.
 //!
-//! XML attribute values reach the `XML:/*` value as well as `XML://@*`, unlike
-//! upstream: only a few CRS rules read the attribute collection. A DOCTYPE
-//! that declares an entity or names an external subset is reported for a
-//! routed body, and the literal value of every declared entity is inspected
-//! as text.
+//! XML attribute values, namespace declarations included, reach the `XML:/*`
+//! value as well as `XML://@*`, unlike upstream: only a few CRS rules read the
+//! attribute collection. A DOCTYPE that declares an entity or an attribute
+//! list, or names an external subset, is reported for a routed body, and the
+//! literal values of those declarations (entity values, attribute defaults)
+//! are inspected as text. Markup the XML scanner cannot parse or carry (a
+//! syntax error, or a start tag or DOCTYPE over the carry cap) is inspected as
+//! text up to its `>` instead of being skipped.
 //!
 //! # Bounds
 //!
@@ -163,7 +171,8 @@ const FRAGMENT_OVERLAP_BYTES: usize = 4 * 1024;
 /// Longest incomplete XML construct carried into the next window. A CDATA
 /// section or comment never needs a carry (both stream); a start tag, PI, XML
 /// declaration or DOCTYPE longer than this is reported as
-/// [`UninspectableReason::XmlMarkupBytes`].
+/// [`UninspectableReason::XmlMarkupBytes`]; one still incomplete at this size
+/// is inspected as text up to its `>` rather than parsed.
 const XML_CARRY_MAX_BYTES: usize = 64 * 1024;
 
 /// `XML://@*` members per window; the rest are folded into one member.
@@ -172,6 +181,13 @@ const MAX_XML_ATTRS: usize = 512;
 /// Bytes of the previous window's `XML:/*` text replayed ahead of this
 /// window's, so a payload straddling a window boundary is seen contiguously.
 const XML_TEXT_OVERLAP_BYTES: usize = 4 * 1024;
+
+/// Longest reference name decoded in an entity or attribute literal, leading
+/// zeros of a numeric reference not counted. The longest valid one is
+/// `#x10FFFF` (8 bytes) or `#1114111` (8 bytes); a longer name stays as
+/// written. The cap is what keeps decoding linear: without it, each `&` of a
+/// literal full of them searched the rest of the literal for a `;`.
+const REFERENCE_NAME_MAX_BYTES: usize = 32;
 
 /// UTF-8 byte-order mark.
 const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
@@ -243,8 +259,8 @@ pub enum UninspectableReason {
     /// A UTF-32 or EBCDIC document, or an XML declaration whose `encoding`
     /// is not on the allowlist or disagrees with the bytes.
     XmlEncoding,
-    /// A DOCTYPE that declares an entity (general or parameter) or names an
-    /// external subset.
+    /// A DOCTYPE that declares an entity (general or parameter) or an
+    /// attribute list, or names an external subset.
     XmlEntity,
     /// The caller skipped bytes between two windows.
     WindowDesync,
@@ -294,7 +310,9 @@ pub struct StructuredSignals {
 #[derive(Debug, Default)]
 pub struct StructuredWindow {
     pub route: BodyRoute,
-    /// `ARGS_POST` members from the JSON scanner; empty for other routes.
+    /// `ARGS_POST` members from the JSON scanner, and the anonymous members
+    /// of a body transcoded on its zero bytes alone (its UTF-8 reading, see
+    /// [`StructuredBodyScanner`]); empty otherwise.
     pub args: Vec<(String, String)>,
     /// `XML:/*` and `XML://@*` from the XML scanner; `None` for other routes.
     pub xml: Option<XmlBody>,
@@ -314,12 +332,14 @@ pub struct XmlBody {
     /// therefore absent, which is the difference between this surface and the
     /// raw body.
     ///
-    /// Two additions depart from upstream on purpose. The window's attribute
-    /// values other than namespace declarations follow its text, separated by
-    /// spaces, because the injection rules read this surface and not
-    /// `XML://@*`. The literal values of entities a DOCTYPE declares are
-    /// included where the DOCTYPE is, because the parsers that expand them
-    /// deliver that text wherever the entity is referenced.
+    /// Three additions depart from upstream on purpose. The window's
+    /// attribute values, namespace declarations included, follow its text,
+    /// separated by spaces, because the injection rules read this surface and
+    /// not `XML://@*`. The literal values of entities and attribute defaults
+    /// a DOCTYPE declares are included where the DOCTYPE is, because the
+    /// parsers that expand and apply them deliver that text. Markup the
+    /// scanner skips (a syntax error, a construct over the carry cap) is
+    /// included as text, references decoded.
     ///
     /// In the body phase this is one window's text, preceded by the last
     /// [`XML_TEXT_OVERLAP_BYTES`] of the text before it (attribute values are
@@ -576,6 +596,10 @@ struct Plan {
     lost: Option<UninspectableReason>,
     /// A routed JSON body that is not UTF-8.
     tolerated: bool,
+    /// The encoding rests on zero bytes alone: no byte-order mark, and no
+    /// `charset` that names it. The body's UTF-8 reading, NULs removed, is
+    /// inspected as text as well (see [`StructuredBodyScanner`]).
+    mirror: bool,
 }
 
 impl Plan {
@@ -586,6 +610,7 @@ impl Plan {
             bom,
             lost: None,
             tolerated: false,
+            mirror: bom == 0 && !matches!(encoding, Encoding::Utf8),
         }
     }
 
@@ -596,16 +621,27 @@ impl Plan {
         }
     }
 
-    /// A routed JSON body: the bytes decide, the `charset` must be allowed and
-    /// must not claim UTF-16 / UTF-32 for bytes that are not.
+    /// A routed JSON body: the `charset` must be allowed and must not claim
+    /// UTF-16 / UTF-32 for bytes that are not. A byte-order mark decides the
+    /// encoding on its own; the zero-byte pattern only together with a
+    /// UTF-16 / UTF-32 `charset`. Without one, the same bytes read as UTF-8
+    /// are a different document (Json.NET skips a NUL between tokens), so
+    /// the body is refused.
     fn json(charset: &Charset, first: &[u8]) -> Self {
         let mut plan = Self::by_bytes(first);
         match HttpCharset::of(charset, json_charset) {
             HttpCharset::Refused => plan.lose(UninspectableReason::Charset),
-            HttpCharset::Allowed(Declared::Utf16 | Declared::Utf32) if plan.encoding == Encoding::Utf8 => {
-                plan.lose(UninspectableReason::Charset);
+            HttpCharset::Allowed(Declared::Utf16 | Declared::Utf32) => {
+                if plan.encoding == Encoding::Utf8 {
+                    plan.lose(UninspectableReason::Charset);
+                }
+                plan.mirror = false;
             }
-            HttpCharset::Absent | HttpCharset::Allowed(_) => {}
+            HttpCharset::Absent | HttpCharset::Allowed(_) => {
+                if plan.mirror {
+                    plan.lose(UninspectableReason::Charset);
+                }
+            }
         }
         plan.tolerated = plan.encoding != Encoding::Utf8;
         plan
@@ -614,8 +650,11 @@ impl Plan {
     /// A routed XML body: a UTF-16 signature is transcoded and a UTF-32 or
     /// EBCDIC one is refused; otherwise the declaration's `encoding`, or the
     /// `charset` when there is none, decides between UTF-8 and ISO-8859-1.
+    /// Never mirrored: XML processors reject a NUL, so a UTF-16 body's UTF-8
+    /// reading is no document an XML origin reads.
     fn xml(charset: &Charset, first: &[u8]) -> Self {
         let mut plan = Self::by_bytes(first);
+        plan.mirror = false;
         let http = HttpCharset::of(charset, xml_charset);
         if http == HttpCharset::Refused {
             plan.lose(UninspectableReason::Charset);
@@ -851,6 +890,12 @@ enum Lexer {
 /// Lives in [`super::ContentInspectionState`], the one per-request object that
 /// survives from window to window, and is fed before any body-phase detector
 /// can short-circuit, so every window reaches it.
+///
+/// A body transcoded on the zero-byte pattern alone has a second reading: an
+/// origin that decodes it as UTF-8 and skips NULs (Json.NET between tokens)
+/// sees other text than the transcoded one. Such a body is mirrored: each
+/// window's bytes, NULs removed, are also emitted as anonymous members, like
+/// literal extraction's text.
 #[derive(Debug, Clone, Default)]
 pub struct StructuredBodyScanner {
     /// Absolute end of the bytes already fed.
@@ -862,6 +907,8 @@ pub struct StructuredBodyScanner {
     /// Bytes the transcoder has handed the lexer: the lexer's positions.
     decoded: u64,
     lexer: Lexer,
+    /// The UTF-8 reading of a body transcoded on zero bytes alone.
+    mirror: Option<RawText>,
     findings: Findings,
 }
 
@@ -876,6 +923,7 @@ impl StructuredBodyScanner {
             transcoder: None,
             decoded: 0,
             lexer: Lexer::Inactive,
+            mirror: None,
             findings: Findings::new(),
         }
     }
@@ -939,6 +987,9 @@ impl StructuredBodyScanner {
         if plan.encoding != Encoding::Utf8 {
             self.transcoder = Some(Transcoder::new(plan.encoding, plan.bom));
         }
+        if plan.mirror {
+            self.mirror = Some(RawText::default());
+        }
         self.lexer = Lexer::Json(Box::new(JsonScanner::new(opening)));
     }
 
@@ -960,17 +1011,16 @@ impl StructuredBodyScanner {
             }
         };
         let mut handoff = None;
+        let mut emitter = Emitter::default();
         match &mut self.lexer {
             Lexer::Inactive => {}
             Lexer::Json(json) => {
                 if gap {
                     json.desync(abs, at, &mut self.findings);
                 }
-                let mut emitter = Emitter::default();
                 if !text.is_empty() {
                     handoff = json.feed(text, at, &mut emitter, &mut self.findings);
                 }
-                out.args = emitter.finish();
             }
             Lexer::Xml(xml) => {
                 if gap {
@@ -994,6 +1044,16 @@ impl StructuredBodyScanner {
             out.xml = Some(xml.feed(rest, at, &mut self.findings));
             self.lexer = Lexer::Xml(xml);
         }
+        if let Some(mirror) = &mut self.mirror {
+            if gap {
+                mirror.close(&mut emitter);
+            }
+            for run in new.split(|b| *b == 0) {
+                mirror.push(run, &mut emitter);
+            }
+            mirror.flush(&mut emitter);
+        }
+        out.args = emitter.finish();
     }
 
     /// The route this body took. A sniffed body is [`BodyRoute::None`] until
@@ -1052,7 +1112,8 @@ impl StructuredBodyScanner {
             Lexer::Json(json) => json.retained_bytes(),
             Lexer::Xml(xml) => xml.carry.len().saturating_add(xml.tail.len()),
         };
-        transcoder.saturating_add(lexer)
+        let mirror = self.mirror.as_ref().map_or(0, |mirror| mirror.buf.len());
+        transcoder.saturating_add(lexer).saturating_add(mirror)
     }
 }
 
@@ -2555,7 +2616,7 @@ impl XmlScanner {
                 XmlMode::Markup => self.markup(rest, at, acc, f),
                 XmlMode::CData => self.cdata(rest, acc),
                 XmlMode::Comment => self.comment(rest),
-                XmlMode::SkipToGt => self.skip_to_gt(rest),
+                XmlMode::SkipToGt => self.skip_to_gt(rest, acc),
             };
             pos = pos.saturating_add(used.max(1));
         }
@@ -2618,7 +2679,7 @@ impl XmlScanner {
         match err {
             XmlError::Syntax(kind) => Some(match incomplete_markup(*kind, tail) {
                 Incomplete::Carry => {
-                    self.hold_markup(tail, pos, f);
+                    self.hold_markup(tail, pos, acc, f);
                     rest.len()
                 }
                 Incomplete::CData => {
@@ -2631,7 +2692,10 @@ impl XmlScanner {
                 }
                 Incomplete::Invalid => {
                     f.lose(UninspectableReason::XmlSyntax, pos);
-                    at.saturating_add(self.skip_to_gt(tail.get(1..).unwrap_or_default()).saturating_add(1))
+                    at.saturating_add(
+                        self.skip_to_gt(tail.get(1..).unwrap_or_default(), acc)
+                            .saturating_add(1),
+                    )
                 }
             }),
             XmlError::IllFormed(IllFormedError::UnclosedReference)
@@ -2652,16 +2716,24 @@ impl XmlScanner {
             }
             _ => {
                 f.lose(UninspectableReason::XmlSyntax, pos);
-                Some(at.saturating_add(self.skip_to_gt(tail.get(1..).unwrap_or_default()).saturating_add(1)))
+                Some(
+                    at.saturating_add(
+                        self.skip_to_gt(tail.get(1..).unwrap_or_default(), acc)
+                            .saturating_add(1),
+                    ),
+                )
             }
         }
     }
 
     /// Carry an incomplete start tag, PI, declaration or DOCTYPE, unless it is
-    /// already over the carry cap.
-    fn hold_markup(&mut self, tail: &[u8], pos: u64, f: &mut Findings) {
+    /// already over the carry cap: then it is inspected as text up to its end
+    /// instead, as an over-long JSON string is in fragments, so an attribute
+    /// value or entity literal past the cap is still seen.
+    fn hold_markup(&mut self, tail: &[u8], pos: u64, acc: &mut XmlAcc, f: &mut Findings) {
         if tail.len() > XML_CARRY_MAX_BYTES {
             f.lose(UninspectableReason::XmlMarkupBytes, pos);
+            push_entity_value(&mut acc.text, tail);
             self.mode = XmlMode::SkipToGt;
         } else {
             self.carry = tail.to_vec();
@@ -2694,12 +2766,16 @@ impl XmlScanner {
         rest.len()
     }
 
-    /// Resume lexing after the next `>`.
-    fn skip_to_gt(&mut self, rest: &[u8]) -> usize {
+    /// Resume lexing after the next `>`. The bytes skipped are inspected as
+    /// text, references decoded: a construct the scanner cannot parse is
+    /// still read, the way literal extraction reads a JSON body.
+    fn skip_to_gt(&mut self, rest: &[u8], acc: &mut XmlAcc) -> usize {
         if let Some(gt) = rest.iter().position(|b| *b == b'>') {
+            push_entity_value(&mut acc.text, rest.get(..gt).unwrap_or_default());
             self.mode = XmlMode::Markup;
             return gt.saturating_add(1);
         }
+        push_entity_value(&mut acc.text, rest);
         self.mode = XmlMode::SkipToGt;
         rest.len()
     }
@@ -2765,22 +2841,35 @@ fn markup_event(event: &Event<'_>, pos: u64, len: u64, acc: &mut XmlAcc, f: &mut
 
 /// A DOCTYPE, its content between `<!DOCTYPE` and the closing `>`.
 ///
-/// An external subset, or an entity declaration (general or parameter) in
-/// the internal subset, is reported: the parsers that expand entities
-/// deliver text this scanner does not resolve. The literal value of every
-/// declaration is added to the text as well, character references decoded,
-/// which is what an expanding parser delivers wherever the entity is
-/// referenced; nothing is ever expanded here, so nesting entities costs
-/// nothing.
+/// An external subset, an entity declaration (general or parameter) or an
+/// attribute-list declaration in the internal subset is reported: the
+/// parsers that expand entities and apply attribute defaults deliver text
+/// this scanner does not resolve. The literal values of every such
+/// declaration (an entity's value, an attribute's default) are added to the
+/// text as well, references decoded, which is what such a parser delivers
+/// wherever the entity is referenced or the attribute left out; nothing is
+/// ever expanded here, so nesting entities costs nothing, and decoding is
+/// linear (see [`push_entity_value`]).
 fn doctype_entities(content: &[u8], pos: u64, acc: &mut XmlAcc, f: &mut Findings) {
-    const ENTITY: &[u8] = b"<!ENTITY";
+    const DECLARATIONS: [&[u8]; 2] = [b"ENTITY", b"ATTLIST"];
     if names_external_subset(content) {
         f.lose(UninspectableReason::XmlEntity, pos);
     }
     let mut rest = content;
-    while let Some(at) = rest.windows(ENTITY.len()).position(|w| w.eq_ignore_ascii_case(ENTITY)) {
-        f.lose(UninspectableReason::XmlEntity, pos);
-        rest = entity_literals(rest.get(at + ENTITY.len()..).unwrap_or_default(), &mut acc.text);
+    while let Some(at) = find_seq(rest, b"<!") {
+        let after = rest.get(at + 2..).unwrap_or_default();
+        let declaration = DECLARATIONS.iter().find(|keyword| {
+            after
+                .get(..keyword.len())
+                .is_some_and(|word| word.eq_ignore_ascii_case(keyword))
+        });
+        rest = match declaration {
+            Some(keyword) => {
+                f.lose(UninspectableReason::XmlEntity, pos);
+                entity_literals(after.get(keyword.len()..).unwrap_or_default(), &mut acc.text)
+            }
+            None => after,
+        };
     }
 }
 
@@ -2830,29 +2919,91 @@ fn entity_literals<'a>(mut rest: &'a [u8], text: &mut String) -> &'a [u8] {
 
 /// An entity's literal value with character references and the predefined
 /// entities resolved; any other reference stays as written.
+///
+/// Linear in the literal: the search for a reference's `;` stops after
+/// [`REFERENCE_NAME_MAX_BYTES`] and at the next `&`, so no byte is examined
+/// for more than a bounded number of references.
 fn push_entity_value(text: &mut String, literal: &[u8]) {
     let value = String::from_utf8_lossy(literal);
     let mut rest = value.as_ref();
     while let Some(amp) = rest.find('&') {
         let (head, tail) = rest.split_at(amp);
         text.push_str(head);
-        let resolved = tail.get(1..).and_then(|after| {
-            let end = after.find(';')?;
-            let name = after.get(..end)?;
-            let c = decode_numeric_char_ref(name)
-                .map(String::from)
-                .or_else(|| quick_xml::escape::resolve_predefined_entity(name).map(str::to_owned))?;
-            Some((c, end + 2))
-        });
-        if let Some((c, used)) = resolved {
-            text.push_str(&c);
-            rest = tail.get(used..).unwrap_or_default();
+        let after = tail.get(1..).unwrap_or_default();
+        if let Some((c, used)) = literal_reference(after) {
+            text.push(c);
+            rest = after.get(used..).unwrap_or_default();
         } else {
             text.push('&');
-            rest = tail.get(1..).unwrap_or_default();
+            rest = after;
         }
     }
     text.push_str(rest);
+}
+
+/// The character a reference stands for, given the text after its `&`, and
+/// the bytes it takes up to and including its `;`: a numeric character
+/// reference or one of the five predefined entities. `None` leaves it as
+/// written.
+///
+/// XML allows any number of leading zeros in a numeric reference, so they
+/// are skipped before the cap applies: `&#x0000…0027;` still decodes.
+fn literal_reference(after: &str) -> Option<(char, usize)> {
+    let bytes = after.as_bytes();
+    let (radix, digits_at) = match bytes {
+        [b'#', b'x' | b'X', ..] => (16, 2),
+        [b'#', ..] => (10, 1),
+        _ => {
+            let end = reference_end(bytes, 0)?;
+            let replacement = quick_xml::escape::resolve_predefined_entity(after.get(..end)?)?;
+            return Some((replacement.chars().next()?, end + 1));
+        }
+    };
+    let zeros = count_reference_bytes(bytes.get(digits_at..)?.iter().take_while(|b| **b == b'0').count());
+    let from = digits_at + zeros;
+    let end = reference_end(bytes, from)?;
+    let digits = after.get(from..end)?;
+    let code = if digits.is_empty() {
+        (zeros > 0).then_some(0)?
+    } else if digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        u32::from_str_radix(digits, radix).ok()?
+    } else {
+        return None;
+    };
+    Some((char::from_u32(code)?, end + 1))
+}
+
+/// Where the `;` that ends a reference name starting at `from` is: within
+/// [`REFERENCE_NAME_MAX_BYTES`], and before any other `&`.
+fn reference_end(bytes: &[u8], from: usize) -> Option<usize> {
+    let name = bytes.get(from..)?;
+    let at = name
+        .iter()
+        .take(REFERENCE_NAME_MAX_BYTES)
+        .position(|b| matches!(b, b';' | b'&'));
+    let examined = at.map_or_else(|| name.len().min(REFERENCE_NAME_MAX_BYTES), |at| at + 1);
+    count_reference_bytes(examined);
+    let at = at?;
+    (name.get(at) == Some(&b';')).then_some(from + at)
+}
+
+/// `n`, the bytes examined while looking for a reference's end. Tests count
+/// them to pin the decoder's cost without a clock.
+#[cfg(not(test))]
+const fn count_reference_bytes(n: usize) -> usize {
+    n
+}
+
+#[cfg(test)]
+fn count_reference_bytes(n: usize) -> usize {
+    REFERENCE_BYTES_EXAMINED.with(|examined| examined.set(examined.get().saturating_add(n)));
+    n
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Bytes [`count_reference_bytes`] counted on this thread.
+    static REFERENCE_BYTES_EXAMINED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Classify a quick-xml syntax error whose construct starts at `tail`.
@@ -2909,7 +3060,9 @@ fn declared_xml_encoding(body: &[u8]) -> Option<String> {
 }
 
 /// Collect one element's attribute values into the `XML://@*` collection
-/// and, unless the attribute declares a namespace, the `XML:/*` value.
+/// and the `XML:/*` value. Namespace declarations count too: `ElementTree` puts
+/// the URI into the tag name, and a DOM that is not namespace-aware returns
+/// it from `getAttribute`.
 ///
 /// Duplicate names are kept (the duplicate check would hide the second
 /// value), a value that is not UTF-8 or names an unknown entity is kept
@@ -2924,13 +3077,10 @@ fn collect_attrs(element: &BytesStart<'_>, acc: &mut XmlAcc, pos: u64, f: &mut F
                 if value.is_empty() {
                     continue;
                 }
-                let name = attr.key.as_ref();
-                if name != b"xmlns" && !name.starts_with(b"xmlns:") {
-                    if !acc.attr_text.is_empty() {
-                        acc.attr_text.push_str(FOLD_SEPARATOR);
-                    }
-                    acc.attr_text.push_str(&value);
+                if !acc.attr_text.is_empty() {
+                    acc.attr_text.push_str(FOLD_SEPARATOR);
                 }
+                acc.attr_text.push_str(&value);
                 acc.attrs.push(value);
             }
             Err(_) => f.lose(UninspectableReason::XmlSyntax, pos),
@@ -4002,14 +4152,27 @@ mod tests {
         let doc = format!(" {{\"q\":\"{SQLI}\",\"e\":\"\u{1F600}\\u0041\"}}");
         let expected = pairs(&[("q", SQLI), ("e", "\u{1F600}A")]);
         for (form, body) in wide_forms(&doc) {
+            // Without a byte-order mark the zero bytes alone chose the
+            // encoding: a routed body is refused, and every body is mirrored
+            // (anonymous members) as well (R1-1).
+            let mirrored = form.ends_with("bom=false");
             for content_type in [JSON, PLAIN, None, Some("application/octet-stream")] {
                 let mut run = whole(content_type, &body);
-                assert_eq!(run.lost(), None, "{form} {content_type:?}");
-                assert_eq!(run.args, expected, "{form} {content_type:?}");
+                let refused = mirrored && content_type == JSON;
+                let context = format!("{form} {content_type:?}");
+                assert_eq!(
+                    run.reason(),
+                    refused.then_some(UninspectableReason::Charset),
+                    "{context}"
+                );
+                let (named, mirror): (Vec<_>, Vec<_>) = run.args.into_iter().partition(|(name, _)| !name.is_empty());
+                assert_eq!(named, expected, "{context}");
+                assert_eq!(mirror.is_empty(), !mirrored, "{context}");
             }
             for step in 1..=9 {
                 let run = scan(JSON, &body, step, 3);
-                assert_same_modulo_fragments(&expected, &run.args, &format!("{form} step {step}"));
+                let named: Vec<_> = run.args.into_iter().filter(|(name, _)| !name.is_empty()).collect();
+                assert_same_modulo_fragments(&expected, &named, &format!("{form} step {step}"));
             }
         }
         // A routed wide body is read, and flagged as a deviation.
@@ -4019,7 +4182,8 @@ mod tests {
         let mut broken = utf16("{\"q\":\"", false, false);
         broken.extend_from_slice(&[0x00, 0xD8, b'x', 0x00, 0x00, 0xDC]);
         broken.extend_from_slice(&utf16("\"}", false, false));
-        assert_eq!(json_args(&broken), pairs(&[("q", "\u{FFFD}x\u{FFFD}")]));
+        let broken = scan_whole(Some("application/json; charset=utf-16le"), &broken).args;
+        assert_eq!(broken, pairs(&[("q", "\u{FFFD}x\u{FFFD}")]));
         // XML in UTF-16 too.
         let xml = format!("<r a=\"v\">{SQLI}</r>");
         for big_endian in [false, true] {
@@ -4102,6 +4266,85 @@ mod tests {
         assert_eq!(latin.text(), "caf\u{e9}");
     }
 
+    /// The review's J15 body: UTF-16LE by its zero bytes, while its UTF-8
+    /// reading, NULs skipped, is an object with `q` holding the payload.
+    fn dual_view(pad_len: usize) -> Vec<u8> {
+        let mut body = utf16("{\"a\":\"", false, false);
+        let mut inner = format!("x\",\"q\":\"{SQLI}\",\"pad\":\"{}", "A".repeat(pad_len));
+        if inner.len() % 2 == 1 {
+            inner.push('A');
+        }
+        body.extend_from_slice(inner.as_bytes());
+        body.extend_from_slice(&utf16("\"}", false, false));
+        body
+    }
+
+    /// R1-1: the zero-byte pattern alone does not outvote a UTF-8 reading. A
+    /// routed JSON body is transcoded on it only under a UTF-16 / UTF-32
+    /// `charset` and refused otherwise; a sniffed body is transcoded and its
+    /// UTF-8 reading, NULs removed, inspected too.
+    #[test]
+    fn the_zero_bytes_alone_do_not_outvote_a_utf8_reading() {
+        let hidden = |run: &Run| {
+            run.args
+                .iter()
+                .any(|(name, value)| name.is_empty() && value.contains(SQLI))
+        };
+        for pad_len in [10, 70_000] {
+            let body = dual_view(pad_len);
+            for content_type in [JSON, Some("application/json; charset=utf-8")] {
+                let mut run = gateway(content_type, &body);
+                assert_eq!(run.reason(), Some(UninspectableReason::Charset), "{content_type:?}");
+                assert!(
+                    hidden(&run),
+                    "{content_type:?} {pad_len}: mirrored under the opt-out too"
+                );
+            }
+            for content_type in [PLAIN, None, Some("application/octet-stream")] {
+                let mut run = gateway(content_type, &body);
+                assert_eq!(run.lost(), None, "{content_type:?}: sniffed never fails closed");
+                assert!(hidden(&run), "{content_type:?} {pad_len}: {:?}", run.args);
+            }
+            // A charset that names the width is what the origin reads: the
+            // UTF-16 view alone, one string with no payload.
+            let mut declared = gateway(Some("application/json; charset=utf-16"), &body);
+            assert_eq!(declared.lost(), None);
+            assert!(!hidden(&declared));
+            assert!(declared.args.iter().all(|(name, _)| name == "a"), "{:?}", declared.args);
+        }
+        // XML processors reject a NUL: a routed XML body is never mirrored.
+        let xml = whole(XML, &utf16(&format!("<r>{SQLI}</r>"), false, false));
+        assert!(xml.args.is_empty(), "{:?}", xml.args);
+        assert_eq!(xml.text(), SQLI);
+        // A byte-order mark decides on its own and is never mirrored: a UTF-8
+        // reader sees U+FFFD, not a NUL it can skip.
+        let marked = utf16(&format!("{{\"q\":\"{SQLI}\"}}"), false, true);
+        for content_type in [JSON, PLAIN] {
+            let mut run = whole(content_type, &marked);
+            assert_eq!(run.lost(), None);
+            assert_eq!(run.args, pairs(&[("q", SQLI)]));
+        }
+        // The mirror keeps no more than the text overlap between windows, and
+        // a payload cut by a window end reads whole in the next window.
+        let mut body = dual_view(64 * 1024 - 40);
+        body.extend_from_slice(&dual_view(10));
+        let mut scanner = StructuredBodyScanner::new();
+        let mut seen = false;
+        for (offset, window) in windows(&body, 64 * 1024, 4 * 1024) {
+            let out = scanner.feed(PLAIN, window, offset);
+            seen |= out
+                .args
+                .iter()
+                .any(|(name, value)| name.is_empty() && value.matches(SQLI).count() > 0);
+            assert!(
+                scanner.retained_bytes() <= 4 * 1024 + 64 * 1024,
+                "{}",
+                scanner.retained_bytes()
+            );
+        }
+        assert!(seen);
+    }
+
     #[test]
     fn the_charset_parameter_is_read_with_the_parameter_grammar() {
         let cases: &[(Option<&str>, Charset)] = &[
@@ -4122,11 +4365,12 @@ mod tests {
 
     // ── XML surfaces and routing (fix round 1) ───────────────────────────────
 
-    /// F-6: attribute values reach `XML:/*`, namespace declarations do not.
+    /// F-6 and R1-6: attribute values reach `XML:/*`, namespace
+    /// declarations included.
     #[test]
-    fn attribute_values_reach_the_xml_text_except_namespace_declarations() {
+    fn attribute_values_and_namespace_declarations_reach_the_xml_text() {
         let parsed = parse_xml(br#"<r xmlns="urn:x" xmlns:a="urn:y"><q a:b="1' OR 1=1">t</q></r>"#);
-        assert_eq!(parsed.text, "t 1' OR 1=1");
+        assert_eq!(parsed.text, "t urn:x urn:y 1' OR 1=1");
         assert_eq!(
             parsed.attrs,
             vec!["urn:x".to_owned(), "urn:y".to_owned(), "1' OR 1=1".to_owned()]
@@ -4165,6 +4409,97 @@ mod tests {
         assert_eq!(sniffed.lost(), None);
         assert!(sniffed.scanner.take_signals().sniffed_fallback);
         assert_eq!(sniffed.text(), "1' OR 1=1 pe&");
+    }
+
+    /// R1-2: an attribute-list declaration is reported like an entity one,
+    /// and its defaults, which `ElementTree` and a Java DOM apply to the
+    /// element, are inspected.
+    #[test]
+    fn attribute_list_declarations_are_reported_and_their_defaults_inspected() {
+        let doc = br#"<!DOCTYPE r [<!ATTLIST r a CDATA "1&#39; OR 1=1" b CDATA #FIXED 'f&amp;'><!attlist r c (x|y) "x">]><r/>"#;
+        let mut routed = whole(XML, doc);
+        assert_eq!(routed.reason(), Some(UninspectableReason::XmlEntity));
+        assert_eq!(routed.text(), "1' OR 1=1 f& x");
+        let mut bare = whole(XML, b"<!DOCTYPE r [<!ATTLIST r a CDATA #IMPLIED>]><r/>");
+        assert_eq!(bare.reason(), Some(UninspectableReason::XmlEntity));
+        let mut sniffed = whole(PLAIN, doc);
+        assert_eq!(sniffed.lost(), None);
+        assert_eq!(sniffed.text(), "1' OR 1=1 f& x");
+        // Other declarations deliver no text and are not reported.
+        let mut element = whole(XML, b"<!DOCTYPE r [<!ELEMENT r (#PCDATA)>]><r>t</r>");
+        assert_eq!(element.lost(), None);
+    }
+
+    /// R1-3: decoding an entity literal is linear. The bytes examined for
+    /// reference ends stay within the literal's length whatever its shape;
+    /// the unbounded search examined the rest of the literal at every `&`.
+    #[test]
+    fn entity_literal_decoding_examines_each_byte_a_bounded_number_of_times() {
+        const LEN: usize = 60 * 1024;
+        let shapes = [
+            ("&", "&".repeat(LEN)),
+            ("&#", "&#".repeat(LEN / 2)),
+            ("&#x", "&#x".repeat(LEN / 3)),
+            ("&#1", "&#1".repeat(LEN / 3)),
+            ("&lt", "&lt".repeat(LEN / 3)),
+            ("& and 31 bytes", format!("&{}", "A".repeat(31)).repeat(LEN / 32)),
+            ("& and 40 bytes", format!("&{}", "A".repeat(40)).repeat(LEN / 41)),
+            ("&#x and zeros", format!("&#x{}", "0".repeat(1021)).repeat(LEN / 1024)),
+            ("& then one ;", format!("{};", "&".repeat(LEN))),
+            ("references", "&#39;&amp;&#x41;x".repeat(LEN / 16)),
+        ];
+        for (shape, literal) in shapes {
+            REFERENCE_BYTES_EXAMINED.with(|examined| examined.set(0));
+            let mut text = String::new();
+            push_entity_value(&mut text, literal.as_bytes());
+            let examined = REFERENCE_BYTES_EXAMINED.with(std::cell::Cell::get);
+            assert!(
+                examined <= literal.len(),
+                "{shape}: {examined} bytes examined for a {}-byte literal",
+                literal.len()
+            );
+        }
+        // The cap does not lose a reference: leading zeros do not count, and
+        // the longest valid name is far below it.
+        let mut text = String::new();
+        let zeros = "0".repeat(100);
+        push_entity_value(
+            &mut text,
+            format!("1&#x{zeros}27;&#{zeros}39;&#x10FFFF;&apos;").as_bytes(),
+        );
+        assert_eq!(text, "1''\u{10FFFF}'");
+        let mut text = String::new();
+        push_entity_value(&mut text, b"&#x0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000z27; &#+39; &#xD800;");
+        assert_eq!(
+            text,
+            "&#x0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000z27; &#+39; &#xD800;"
+        );
+    }
+
+    /// R1-4: a start tag or DOCTYPE over the carry cap is reported for a
+    /// routed body and, routed or sniffed, inspected as text up to its end,
+    /// as an over-long JSON string is.
+    #[test]
+    fn an_oversized_construct_is_inspected_as_text() {
+        let (p, sq) = ("A".repeat(66_000), SQLI.replace('\'', "&apos;"));
+        let attribute = format!("<r a=\"{p}{p} {sq}\">x</r>");
+        let doctype = format!("<!DOCTYPE r [<!ENTITY pad \"{p}{p}\"><!ENTITY e \"{sq}\">]><r>&e;</r>");
+        for body in [&attribute, &doctype] {
+            for content_type in [PLAIN, None, XML] {
+                let mut run = gateway(content_type, body.as_bytes());
+                let seen = run.xml.iter().any(|xml| xml.text.contains(SQLI));
+                assert!(seen, "{content_type:?} {}", &body[..12]);
+                let lost = run.reason();
+                if content_type == XML {
+                    assert_eq!(lost, Some(UninspectableReason::XmlMarkupBytes));
+                } else {
+                    assert_eq!(lost, None);
+                }
+            }
+        }
+        // Every byte a resync skips is text too.
+        let run = whole(PLAIN, format!("<r><x y=>{sq}</x></r>").as_bytes());
+        assert!(run.text().contains(SQLI), "{}", run.text());
     }
 
     /// F-9 and F-12: JSON under an XML type is read as sniffed JSON, and XML

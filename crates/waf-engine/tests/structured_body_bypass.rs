@@ -685,9 +685,9 @@ async fn f2_utf16_and_utf32_json_is_inspected_on_every_route() -> TestResult {
         Some("text/plain"),
         Some("application/octet-stream"),
         Some("application/x-www-form-urlencoded"),
-        Some("application/json"),
     ];
     let mut cases = Vec::new();
+    let mut refused = Vec::new();
     for (size, pp) in [("small", ""), ("big", p.as_str())] {
         for (form, body) in wide_forms(&format!("{{\"pad\":\"{pp}\",\"q\":\"{SQLI}\"}}")) {
             for content_type in content_types {
@@ -697,9 +697,24 @@ async fn f2_utf16_and_utf32_json_is_inspected_on_every_route() -> TestResult {
                     body.clone(),
                 ));
             }
+            // Routed: a byte-order mark, or a `charset` naming the width,
+            // decides; the zero bytes alone do not (R1-1).
+            let declared = if form.starts_with("UTF-16") {
+                "application/json; charset=utf-16"
+            } else {
+                "application/json; charset=utf-32"
+            };
+            cases.push((format!("F-2 {form} {declared} {size}"), Some(declared), body.clone()));
+            let label = format!("F-2 {form} application/json {size}");
+            if form.ends_with("bom=true") {
+                cases.push((label, Some("application/json"), body));
+            } else {
+                refused.push((label, Some("application/json"), body));
+            }
         }
     }
     expect_detected(&engine, &cases).await;
+    expect_refused(&engine, &refused, None).await;
     Ok(())
 }
 
@@ -898,6 +913,182 @@ async fn f11_json5_hex_escapes_are_decoded() -> TestResult {
     expect_detected(
         &engine,
         &[("F-11 hex escapes".into(), Some("application/json"), body.into_bytes())],
+    )
+    .await;
+    Ok(())
+}
+
+// ── Engine re-audit: the review's reproducers (R1-1 to R1-6) ─────────────────
+
+/// Each case must fail closed with `reason`, or, when `reason` is `None`,
+/// be blocked by any rule: refused, or its payload seen.
+async fn expect_refused(engine: &WafEngine, cases: &[(String, Option<&str>, Vec<u8>)], reason: Option<&str>) {
+    let mut wrong = Vec::new();
+    for (label, content_type, body) in cases {
+        let verdict = drive_body(engine, *content_type, body).await;
+        let refused = reason.map_or_else(|| verdict.blocked(), |reason| verdict.failed_closed(reason));
+        if !refused {
+            wrong.push(format!("{label}: {verdict:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "not refused as {reason:?} for {wrong:#?}");
+}
+
+/// The shipped engine with `uninspectable_body = "allow"`.
+fn allowing_engine() -> Result<WafEngine, Box<dyn std::error::Error>> {
+    let mut cfg = shipped_config()?;
+    cfg.content_security.uninspectable_body = "allow".to_string();
+    build_engine(&cfg)
+}
+
+/// The review's J15 body. Its first bytes show the UTF-16LE zero pattern and
+/// its UTF-16 reading is one string of CJK text, while its UTF-8 reading,
+/// NULs skipped as Json.NET skips them between tokens, is an object whose
+/// member `q` holds `value`.
+fn dual_view(value: &str, pad_len: usize) -> Vec<u8> {
+    let mut body = utf16("{\"a\":\"", false, false);
+    let mut inner = format!("x\",\"q\":\"{value}\",\"pad\":\"{}", "A".repeat(pad_len));
+    if inner.len() % 2 == 1 {
+        inner.push('A');
+    }
+    body.extend_from_slice(inner.as_bytes());
+    body.extend_from_slice(&utf16("\"}", false, false));
+    body
+}
+
+/// R1-1: the zero bytes alone no longer outvote a UTF-8 reading. A routed
+/// body is transcoded on them only when its `charset` names UTF-16 or
+/// UTF-32, and is refused otherwise; a sniffed body is also inspected as
+/// UTF-8 with the NULs removed.
+#[tokio::test]
+async fn r1_1_a_dual_view_body_is_refused_or_read_both_ways() -> TestResult {
+    let engine = shipped_engine()?;
+    let mut routed = Vec::new();
+    let mut benign = Vec::new();
+    let mut sniffed = Vec::new();
+    for (size, pad_len) in [("small", 10), ("big", 66_000)] {
+        let body = dual_view(SQLI, pad_len);
+        for content_type in ["application/json", "application/json; charset=utf-8"] {
+            routed.push((format!("J15 {content_type} {size}"), Some(content_type), body.clone()));
+            let quiet = dual_view("hello", pad_len);
+            benign.push((format!("J15 benign {content_type} {size}"), Some(content_type), quiet));
+        }
+        for content_type in [Some("text/plain"), None] {
+            sniffed.push((format!("J15 {content_type:?} {size}"), content_type, body.clone()));
+        }
+    }
+    // CRS reads the UTF-8 reading first when it holds a payload; the refusal
+    // itself shows on a benign body.
+    expect_refused(&engine, &routed, None).await;
+    expect_refused(&engine, &benign, Some("charset")).await;
+    expect_detected(&engine, &sniffed).await;
+    // A `charset` that names UTF-16 is what an origin honouring it reads.
+    let declared = drive_body(
+        &engine,
+        Some("application/json; charset=utf-16"),
+        &dual_view(SQLI, 66_000),
+    )
+    .await;
+    assert!(declared.allowed(), "J15 charset=utf-16: {declared:?}");
+    // Under the opt-out the UTF-8 reading is inspected as well.
+    expect_detected(&allowing_engine()?, &routed).await;
+    Ok(())
+}
+
+/// R1-2: Python's `ElementTree` and a Java DOM apply an `<!ATTLIST>` default
+/// to the element, so the application reads it as an attribute value.
+#[tokio::test]
+async fn r1_2_an_attribute_list_default_cannot_hide_a_payload() -> TestResult {
+    let engine = shipped_engine()?;
+    let (p, sq) = (pad(), SQLI.replace('\'', "&apos;"));
+    let mut routed = Vec::new();
+    let mut benign = Vec::new();
+    let mut sniffed = Vec::new();
+    for (form, fixed) in [("default", ""), ("#FIXED", "#FIXED ")] {
+        let body = format!("<!DOCTYPE r [<!ATTLIST r a CDATA {fixed}\"{sq}\">]><r>{p}</r>").into_bytes();
+        let quiet = format!("<!DOCTYPE r [<!ATTLIST r a CDATA {fixed}\"hello\">]><r>{p}</r>").into_bytes();
+        for content_type in ["application/xml", "text/xml"] {
+            routed.push((format!("X1 {form} {content_type}"), Some(content_type), body.clone()));
+            benign.push((
+                format!("X1 benign {form} {content_type}"),
+                Some(content_type),
+                quiet.clone(),
+            ));
+        }
+        for content_type in [Some("text/plain"), None] {
+            sniffed.push((format!("X1 {form} {content_type:?}"), content_type, body.clone()));
+        }
+    }
+    expect_refused(&engine, &routed, None).await;
+    expect_refused(&engine, &benign, Some("xml_entity")).await;
+    expect_detected(&engine, &sniffed).await;
+    let allowing = allowing_engine()?;
+    let routed = routed
+        .into_iter()
+        .map(|(label, _, body)| (label, Some("application/xml"), body));
+    expect_detected(&allowing, &routed.collect::<Vec<_>>()).await;
+    Ok(())
+}
+
+/// R1-4: a sniffed XML attribute value or DOCTYPE over the 64 KiB carry cap
+/// was skipped to the next `>`, unread; its bytes are now inspected as text.
+#[tokio::test]
+async fn r1_4_an_oversized_xml_construct_is_inspected_as_text() -> TestResult {
+    let engine = shipped_engine()?;
+    let (p, sq) = (pad(), SQLI.replace('\'', "&apos;"));
+    let attribute = format!("<r a=\"{p}{p} {sq}\">x</r>").into_bytes();
+    let doctype = format!("<!DOCTYPE r [<!ENTITY pad \"{p}{p}\"><!ENTITY e \"{sq}\">]><r>&e;</r>").into_bytes();
+    // Completed from the carry: over the cap, under two windows.
+    let carried = format!(
+        "<!DOCTYPE r [<!ENTITY pad \"{}\"><!ENTITY e \"{sq}\">]><r>&e;</r>",
+        "A".repeat(90_000)
+    )
+    .into_bytes();
+    let mut cases = Vec::new();
+    for content_type in [Some("text/plain"), None] {
+        cases.push((
+            format!("X8 attribute {content_type:?}"),
+            content_type,
+            attribute.clone(),
+        ));
+        cases.push((format!("X9 DOCTYPE {content_type:?}"), content_type, doctype.clone()));
+        cases.push((
+            format!("X9b carried DOCTYPE {content_type:?}"),
+            content_type,
+            carried.clone(),
+        ));
+    }
+    expect_detected(&engine, &cases).await;
+    let xml = Some("application/xml");
+    let routed = [
+        ("X8 attribute application/xml".to_string(), xml, attribute),
+        ("X9 DOCTYPE application/xml".to_string(), xml, doctype),
+    ];
+    expect_refused(&engine, &routed, None).await;
+    expect_detected(&allowing_engine()?, &routed).await;
+    Ok(())
+}
+
+/// R1-6: `ElementTree` puts a namespace URI into the tag name, and a DOM that
+/// is not namespace-aware returns `xmlns:x` from `getAttribute`.
+#[tokio::test]
+async fn r1_6_namespace_declarations_reach_the_injection_rules() -> TestResult {
+    let engine = shipped_engine()?;
+    let (p, sq) = (pad(), SQLI.replace('\'', "&apos;"));
+    expect_detected(
+        &engine,
+        &[
+            (
+                "X7 xmlns:x".into(),
+                Some("application/xml"),
+                format!("<r xmlns:x=\"{sq}\"><x:a>{p}</x:a></r>").into_bytes(),
+            ),
+            (
+                "X7b default xmlns".into(),
+                Some("application/xml"),
+                format!("<r xmlns=\"{sq}\">{p}</r>").into_bytes(),
+            ),
+        ],
     )
     .await;
     Ok(())
