@@ -1,10 +1,10 @@
-//! `multipart/form-data` envelope parsing (RFC 2046 §5.1, RFC 7578).
+//! `multipart/form-data` request bodies (RFC 2046 §5.1, RFC 7578): the
+//! boundary a `Content-Type` declares, and the envelope it delimits.
 //!
 //! Two jobs, and the second one is what keeps ordinary uploads out of the block
 //! log: telling the rule set which parts are *files*, so their contents can be
-//! kept out of the parameter surface ([`Multipart::payload_surface`]), and
-//! backing three `ModSecurity` variables that cannot be approximated by any
-//! other surface:
+//! kept out of the parameter surface, and backing three `ModSecurity`
+//! variables that cannot be approximated by any other surface:
 //!
 //! * `FILES` — the `filename="…"` of every part that declares one, i.e. the
 //!   name the file had on the client. CRS-920120, CRS-920121, CRS-932180,
@@ -26,18 +26,63 @@
 //! `\r\n…content-type:` as a response-splitting payload and every ordinary file
 //! upload contains that verbatim.
 //!
-//! # The two failure modes are not the same failure
+//! # One scanner, fed whole or in windows
 //!
-//! [`parse`] is only reached once the `Content-Type` really did announce
-//! `multipart/*` **and** name a boundary; "this is not a multipart body" is
-//! answered by the caller before it gets here and is a *non-event*. What this
-//! module reports through [`Multipart::malformed`] is the other thing: this is a
-//! multipart envelope and it does not hold together — no delimiter line, a part
-//! with no header terminator, a limit exceeded, or no closing delimiter. Those
-//! two must not be conflated, because the caller draws opposite conclusions from
-//! them: a non-multipart body is parsed as a body, while an envelope that
-//! yielded nothing must still be shown to the `body` rules rather than silently
-//! disappearing (see [`Multipart::yielded_nothing`]).
+//! The envelope is read by [`MultipartScanner`], which carries its parse state
+//! from one gateway inspection window to the next: the body phase feeds it
+//! each window through the structured-body scanner, and [`parse`] feeds it a
+//! whole buffer at once for every other caller. Either way it hands over a
+//! [`MultipartWindow`] — the `ARGS_POST` members, `FILES`, `FILES_NAMES`,
+//! `MULTIPART_PART_HEADERS` and `REQUEST_BODY` text of the bytes it was given —
+//! and the first [`StrictError`] the body showed.
+//!
+//! "This is not a multipart body" is answered before the scanner is built and
+//! is a *non-event*. A multipart body that yields no part is something else:
+//! its bytes are preamble, and they reach the `REQUEST_BODY` rules as text
+//! rather than silently disappearing. [`MultipartWindow::partless`] tells the
+//! caller, which refuses such a body when the buffer starts it.
+//!
+//! # A file part's content is not a parameter, and that is upstream's rule
+//!
+//! A part that declares `filename=` is a file, and no engine this rule set
+//! was written for lets a file's bytes reach an `ARGS`-family or
+//! `REQUEST_BODY` variable:
+//!
+//! * `ModSecurity` v2 sorts each part into `MULTIPART_FILE` or
+//!   `MULTIPART_FORMDATA` purely on whether `filename=` was present
+//!   (`apache2/msc_multipart.c`), and `multipart_get_arguments()` walks the
+//!   `MULTIPART_FORMDATA` parts only — there is no file branch. `REQUEST_BODY`
+//!   itself is never even generated for a multipart request.
+//! * `ModSecurity` v3 routes file parts to `FILES*` and only the remaining
+//!   parts to `ARGS_POST`. It *does* also expose the whole raw body as
+//!   `REQUEST_BODY`, which is the known false-positive defect
+//!   `owasp-modsecurity/ModSecurity#2146` — open since 2019 and reported
+//!   against exactly this symptom.
+//! * Coraza copies a file part to a temp file or to `io.Discard` and adds
+//!   only non-file parts to `ARGS_POST`; it sets no `REQUEST_BODY` at all.
+//!
+//! CRS states the same assumption in its own corpus rather than only in its
+//! engines: `tests/.../942540.yaml` test 6 uploads a `text/markdown` part
+//! whose content is `my name is 'foo'; and I work on CRS.` and asserts
+//! CRS-942540 must **not** fire. That pattern (`^(?:[^']*'…)[\s\x0b]*;`)
+//! matches those bytes exactly, so the test can only pass on an engine that
+//! keeps file content out of `ARGS`. It also rules out the tempting
+//! half-measure of scanning "text-like" uploads by `Content-Type`: the file
+//! CRS insists must go unscanned *is* text.
+//!
+//! The split is not a concession to false positives either. It mirrors how
+//! the origin parses the same envelope — PHP's `$_FILES` vs `$_POST`, and the
+//! equivalent split in Rails, Django, multer and Spring, all key off
+//! `filename=` too — so a payload moved into a file part is a payload the
+//! application will not evaluate as a parameter. What it *does* become is a
+//! stored file, which is the `FILES` rules' beat: CRS-933110, CRS-933111,
+//! CRS-932180, CRS-944140 and friends read the declared file name.
+//!
+//! `filename=""` is a file part too: it is what a browser sends for an
+//! untouched file input, and upstream v2 and v3 both classify it on the
+//! parameter's presence. A part whose `Content-Disposition` is malformed
+//! enough that no `filename=` can be read out of it is *not* a file part and
+//! keeps its payload, which is the safe direction to be wrong in.
 //!
 //! # The boundary is a parameter, and only one
 //!
@@ -53,9 +98,10 @@
 //! the delimiter but is not a delimiter line, a delimiter line after the
 //! close (PHP parses on past it), a folded part header, and a
 //! `Content-Disposition` whose `name` or `filename` PHP and RFC readers would
-//! take differently are all [`StrictError`]s ([`Multipart::strict_error`]):
-//! wherever PHP's `rfc1867.c` and this parser could disagree about which bytes
-//! are a part, a field or a file, the request is refused rather than guessed.
+//! take differently are all [`StrictError`]s: wherever PHP's `rfc1867.c` and
+//! this parser could disagree about which bytes are a part, a field or a file,
+//! the request is refused rather than guessed. So is every other way a body
+//! can hide bytes an origin parses (see [`MultipartScanner`]).
 //!
 //! # Bounds
 //!
@@ -68,9 +114,9 @@ use std::borrow::Cow;
 
 use waf_common::metrics::{self, BudgetEvent};
 
-// The resumable scanner. Test-only until the body phase reads it.
-#[cfg(test)]
 mod stream;
+
+pub use stream::{MultipartScanner, MultipartWindow};
 
 /// Longest `boundary=` value accepted, from RFC 2046 §5.1.1 (`1*70 bchars`).
 ///
@@ -79,244 +125,37 @@ mod stream;
 /// needle no legitimate body contains.
 const MAX_BOUNDARY_LEN: usize = 70;
 
-/// Maximum number of parts extracted from one envelope.
-///
-/// Deliberately the same budget as [`waf_common::MAX_FORM_ARGS`]: a multipart
-/// form is a form, every part is evaluated by every loaded rule exactly as an
-/// `ARGS` member is, and the per-part cost does not shrink with the part. The
-/// limit is a *precision* budget and not a parse limit — exceeding it stops the
-/// part walk and marks the envelope malformed, which makes the remainder fall
-/// back to whole-body inspection rather than vanish.
-const MAX_PARTS: usize = 256;
-
 /// Maximum size of one part's header block.
 ///
 /// 8 KiB is the request-header ceiling nginx (`large_client_header_buffers`) and
 /// Apache (`LimitRequestFieldSize`) ship by default; a *part* header block has
 /// less to carry than a request's, so anything past it is not a header block.
-/// Bounding it is what keeps the line split below proportional to a constant.
+/// A longer block is a [`StrictError::PartHeaderBytes`].
 const MAX_PART_HEADER_BYTES: usize = 8 * 1024;
 
 /// Maximum number of header lines in one part.
 ///
 /// RFC 7578 parts carry `Content-Disposition` and at most a couple of
 /// `Content-*` companions. 32 is an order of magnitude above any legitimate
-/// use and bounds the per-part work independently of the byte ceiling above.
+/// use. A longer list is a [`StrictError::PartHeaderLines`].
 const MAX_PART_HEADER_LINES: usize = 32;
 
-// ── Parsed shape ──────────────────────────────────────────────────────────────
-
-/// One `multipart/*` part, as slices of the body it was parsed from.
+/// Most transport padding accepted between a delimiter and its line break.
 ///
-/// Nothing is copied: every field borrows the inspection window, and the
-/// conversion to `str` happens at the use site so a part of a binary upload
-/// costs an allocation only if a rule actually reads it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Part<'a> {
-    /// The part's header block, verbatim, without the blank line that ends it.
-    headers: &'a [u8],
-    /// The part's payload, verbatim, without the line break that introduces the
-    /// next delimiter.
-    payload: &'a [u8],
-    /// `name="…"` of the part's `Content-Disposition`, if it declared one.
-    name: Option<&'a [u8]>,
-    /// `filename="…"` of the part's `Content-Disposition`.
-    ///
-    /// `Some` is what makes a part a *file* part upstream, which is why `FILES`
-    /// and `FILES_NAMES` are both keyed off this and not off `name`.
-    filename: Option<&'a [u8]>,
-}
+/// RFC 2046 allows linear whitespace there and sets no limit; no client sends
+/// any. A bound keeps the line a resumable scanner has to hold short. More is
+/// a [`StrictError::InvalidDelimiter`].
+const MAX_TRANSPORT_PADDING: usize = 64;
 
-impl<'a> Part<'a> {
-    /// The part's header lines, verbatim, one per header.
-    ///
-    /// Verbatim matters: CRS-922130 (`[^\x21-\x7E][\x21-\x39\x3B-\x7E]*:`) is
-    /// looking for exactly the bytes a normaliser would remove, so the leading
-    /// `\x0e` of `\x0eContent-Disposition:` has to survive to the matcher. Only
-    /// the line terminator itself is dropped, and empty lines are skipped
-    /// because `ModSecurity` creates no collection member for them.
-    fn header_lines(&self) -> impl Iterator<Item = &'a [u8]> {
-        self.headers
-            .split(|&b| b == b'\n')
-            .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
-            .filter(|line| !line.is_empty())
-            .take(MAX_PART_HEADER_LINES)
-    }
-
-    /// The quoted parameter values in the part's header block.
-    ///
-    /// These are the part's `name` and `filename` (and any other quoted
-    /// parameter), and they are the only piece of the MIME envelope that
-    /// upstream shows an `ARGS`-family rule — as collection members, never as
-    /// part of the raw body. See [`Multipart::payload_surface`].
-    fn quoted_values(&self) -> impl Iterator<Item = &'a [u8]> {
-        self.headers
-            .split(|&b| b == b'"')
-            .enumerate()
-            .filter_map(|(index, chunk)| (index % 2 == 1).then_some(chunk))
-    }
-}
-
-/// A parsed `multipart/*` envelope.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Multipart<'a> {
-    parts: Vec<Part<'a>>,
-    malformed: bool,
-    strict: Option<StrictError>,
-}
-
-impl<'a> Multipart<'a> {
-    /// `true` when this *is* a multipart envelope but it does not hold together.
-    ///
-    /// Structural failures only — a missing delimiter line, a part with no
-    /// header terminator, a limit exceeded, a missing closing delimiter. What
-    /// an origin would read differently is not malformed but a
-    /// [`Self::strict_error`].
-    pub const fn malformed(&self) -> bool {
-        self.malformed
-    }
-
-    /// The first strict error the walk met, which also ended it: an invalid
-    /// delimiter line, a delimiter line after the close, or a part header block
-    /// PHP would read differently. The parts read before it are kept.
-    pub const fn strict_error(&self) -> Option<StrictError> {
-        self.strict
-    }
-
-    /// How many parts were recognised.
-    pub const fn part_count(&self) -> usize {
-        self.parts.len()
-    }
-
-    /// `true` when the envelope is malformed **and** produced no parts at all.
-    ///
-    /// This is the case the caller must not treat as "the body was empty": a
-    /// `Content-Type: multipart/form-data; boundary=x` carrying a body with no
-    /// such boundary in it would otherwise hide every byte of that body from
-    /// every `REQUEST_BODY` rule, which is a bypass, not a parse result.
-    pub const fn yielded_nothing(&self) -> bool {
-        self.malformed && self.parts.is_empty()
-    }
-
-    /// `FILES`: the `filename="…"` of every file part, in envelope order.
-    pub fn files(&self) -> impl Iterator<Item = Cow<'a, str>> {
-        self.parts.iter().filter_map(|part| part.filename.map(text))
-    }
-
-    /// `FILES_NAMES`: the form field name of every **file** part.
-    ///
-    /// A part that declares no `filename` is an ordinary form field and
-    /// contributes nothing here — upstream `FILES_NAMES` is the key set of the
-    /// `FILES` collection, not the key set of all parts. A file part that
-    /// declares no `name` cannot be a key and is skipped.
-    pub fn files_names(&self) -> impl Iterator<Item = Cow<'a, str>> {
-        self.parts
-            .iter()
-            .filter(|part| part.filename.is_some())
-            .filter_map(|part| part.name.map(text))
-    }
-
-    /// `MULTIPART_PART_HEADERS`: every part's header lines, one value per line.
-    pub fn part_headers(&self) -> impl Iterator<Item = Cow<'a, str>> {
-        self.parts.iter().flat_map(Part::header_lines).map(|line| text(line))
-    }
-
-    /// `ARGS_POST`: the `name="…"` and payload of every part that is **not** a
-    /// file part, which is exactly what upstream's `MULTIPART` body processor
-    /// puts in the parameter collection.
-    ///
-    /// `ModSecurity` v2 sorts parts into `MULTIPART_FILE` / `MULTIPART_FORMDATA`
-    /// on the presence of `filename=` and `multipart_get_arguments()` walks the
-    /// form-data half only; Coraza does the same. The file half is
-    /// [`Self::files`] / [`Self::files_names`] and its *content* is nobody's
-    /// parameter — see [`Self::payload_surface`] for the full argument and for
-    /// the CRS test that pins it.
-    ///
-    /// A part with no `name=` cannot be a parameter and is skipped, matching
-    /// upstream's requirement that a collection member have a key.
-    pub fn form_args(&self) -> impl Iterator<Item = (Cow<'a, str>, Cow<'a, str>)> {
-        self.parts
-            .iter()
-            .filter(|part| part.filename.is_none())
-            .filter_map(|part| part.name.map(|name| (text(name), text(part.payload))))
-    }
-
-    /// What the `ARGS` / `REQUEST_BODY` rules see of this envelope: every
-    /// part's quoted parameter values, plus the payload of every part that is
-    /// **not a file part**, newline-separated.
-    ///
-    /// # The MIME envelope is absent
-    ///
-    /// Boundary lines and header *names* are deliberately left out. Handing
-    /// them over is a false-positive generator: CRS-921120 hunts
-    /// `\r\n…content-type:` as a response-splitting payload, which every
-    /// ordinary file upload contains verbatim.
-    ///
-    /// # A file part's *content* is absent, and that is upstream's rule
-    ///
-    /// A part that declares `filename=` is a file, and no engine this rule set
-    /// was written for lets a file's bytes reach an `ARGS`-family or
-    /// `REQUEST_BODY` variable:
-    ///
-    /// * `ModSecurity` v2 sorts each part into `MULTIPART_FILE` or
-    ///   `MULTIPART_FORMDATA` purely on whether `filename=` was present
-    ///   (`apache2/msc_multipart.c`), and `multipart_get_arguments()` walks the
-    ///   `MULTIPART_FORMDATA` parts only — there is no file branch. `REQUEST_BODY`
-    ///   itself is never even generated for a multipart request.
-    /// * `ModSecurity` v3 routes file parts to `FILES*` and only the remaining
-    ///   parts to `ARGS_POST`. It *does* also expose the whole raw body as
-    ///   `REQUEST_BODY`, which is the known false-positive defect
-    ///   `owasp-modsecurity/ModSecurity#2146` — open since 2019 and reported
-    ///   against exactly this symptom.
-    /// * Coraza copies a file part to a temp file or to `io.Discard` and adds
-    ///   only non-file parts to `ARGS_POST`; it sets no `REQUEST_BODY` at all.
-    ///
-    /// CRS states the same assumption in its own corpus rather than only in its
-    /// engines: `tests/.../942540.yaml` test 6 uploads a `text/markdown` part
-    /// whose content is `my name is 'foo'; and I work on CRS.` and asserts
-    /// CRS-942540 must **not** fire. That pattern (`^(?:[^']*'…)[\s\x0b]*;`)
-    /// matches those bytes exactly, so the test can only pass on an engine that
-    /// keeps file content out of `ARGS`. It also rules out the tempting
-    /// half-measure of scanning "text-like" uploads by `Content-Type`: the file
-    /// CRS insists must go unscanned *is* text.
-    ///
-    /// The split is not a concession to false positives either. It mirrors how
-    /// the origin parses the same envelope — PHP's `$_FILES` vs `$_POST`, and
-    /// the equivalent split in Rails, Django, multer and Spring, all key off
-    /// `filename=` too — so a payload moved into a file part is a payload the
-    /// application will not evaluate as a parameter. What it *does* become is a
-    /// stored file, which is the `FILES` rules' beat: CRS-933110, CRS-933111,
-    /// CRS-932180, CRS-944140 and friends read the declared file name, and
-    /// [`Self::files`] feeds them.
-    ///
-    /// A part whose `Content-Disposition` is malformed enough that no
-    /// `filename=` can be read out of it is *not* a file part and keeps its
-    /// payload here, which is the safe direction to be wrong in.
-    pub fn payload_surface(&self) -> String {
-        let mut out = String::new();
-        let mut push = |bytes: &[u8]| {
-            if bytes.is_empty() {
-                return;
-            }
-            if !out.is_empty() {
-                out.push('\n');
-            }
-            out.push_str(&text(bytes));
-        };
-        for part in &self.parts {
-            for quoted in part.quoted_values() {
-                push(quoted);
-            }
-            // `filename.is_some()` and not "a non-empty file name": `filename=""`
-            // is what a browser sends for an untouched file input, upstream v2
-            // and v3 both classify it as a file part, and it is the same test
-            // `files()` and `files_names()` above already apply.
-            if part.filename.is_none() {
-                push(part.payload);
-            }
-        }
-        out
-    }
+/// Read `body` as a whole multipart body, from its first byte: the scanner
+/// fed once, at offset 0.
+///
+/// `boundary` is the value [`boundary`] declared for the `Content-Type`,
+/// already unquoted; the caller has established that the body claims to be
+/// multipart, so the result always describes an envelope and never "this was
+/// something else".
+pub fn parse(body: &[u8], boundary: &str) -> MultipartWindow {
+    MultipartScanner::new(boundary).feed(body, 0)
 }
 
 /// Lossy UTF-8 view of a slice, borrowing whenever it already is UTF-8.
@@ -339,7 +178,8 @@ const BOUNDARY_PARAM: &[u8] = b"boundary";
 /// Every variant means the same thing for the caller: the parts this module
 /// would hand to the rules are not necessarily the parts the origin parses, and
 /// inspecting one envelope while the origin acts on another is how a payload
-/// walks past every `ARGS` rule.
+/// walks past every `ARGS` rule. The first four are read from the
+/// `Content-Type`; the rest from the body, by [`MultipartScanner`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StrictError {
     /// A `multipart/*` type without a `boundary` parameter.
@@ -353,21 +193,36 @@ pub enum StrictError {
     /// The value is empty, longer than RFC 2046 allows, not a clean token or
     /// quoted-string, or a quoted-string holding a `;` or `,`.
     InvalidBoundary,
-    /// A buffer known to start the request body yielded no part.
+    /// No part: a buffer that starts the request body ends before any part
+    /// header block completed, or the first 64 KiB of the body hold no
+    /// delimiter line.
     NoParts,
-    /// A delimiter line follows the closing delimiter.
+    /// A line that starts with the delimiter follows the closing delimiter: a
+    /// parser that reads past the close (PHP does) parses a part the rules
+    /// never saw.
     DelimiterAfterClose,
     /// A line that starts with the delimiter but is neither a delimiter line
-    /// (transport padding, then the line break) nor the closing one. PHP
-    /// compares the line as a C string, so `--boundary` and a NUL is a
-    /// delimiter there.
+    /// (transport padding, then the line break) nor the close delimiter (the
+    /// same, after `--`), as `ModSecurity` refuses it; more than
+    /// [`MAX_TRANSPORT_PADDING`] bytes of padding count too. PHP compares
+    /// delimiter lines as C strings, so to it `--<boundary>` and a NUL is a
+    /// delimiter, and a part the rules read as data is a part there.
     InvalidDelimiter,
     /// A part header line that is folded onto the one before it, has no `:`,
-    /// or holds a NUL, or a second or misspelt `Content-Disposition`.
+    /// or holds a NUL or a bare CR, or a second or misspelt
+    /// `Content-Disposition`.
     InvalidPartHeader,
     /// A `Content-Disposition` whose `name` or `filename` PHP and RFC readers
     /// would take differently.
     InvalidDisposition,
+    /// More than 1 000 parts in one request.
+    Parts,
+    /// A part header block over [`MAX_PART_HEADER_BYTES`].
+    PartHeaderBytes,
+    /// A part header block over [`MAX_PART_HEADER_LINES`] lines.
+    PartHeaderLines,
+    /// The caller skipped bytes between two windows.
+    WindowDesync,
 }
 
 impl StrictError {
@@ -383,6 +238,10 @@ impl StrictError {
             Self::InvalidDelimiter => "invalid_delimiter",
             Self::InvalidPartHeader => "invalid_part_header",
             Self::InvalidDisposition => "invalid_disposition",
+            Self::Parts => "parts",
+            Self::PartHeaderBytes => "part_header_bytes",
+            Self::PartHeaderLines => "part_header_lines",
+            Self::WindowDesync => "window_desync",
         }
     }
 }
@@ -638,316 +497,7 @@ fn scan_until(bytes: &[u8], at: usize, stop: impl Fn(u8) -> bool) -> usize {
         .map_or(bytes.len(), |offset| at.saturating_add(offset))
 }
 
-// ── Parsing ───────────────────────────────────────────────────────────────────
-
-/// Most transport padding accepted between a delimiter and its line break.
-///
-/// RFC 2046 allows linear whitespace there and sets no limit; no client sends
-/// any. A bound keeps the line a resumable scanner has to hold short.
-const MAX_TRANSPORT_PADDING: usize = 64;
-
-/// What a line beginning with `--<boundary>` turned out to be.
-enum BoundaryLine {
-    /// A real delimiter; a part begins after this many further bytes
-    /// (transport padding + the line break).
-    Part(usize),
-    /// The closing `--<boundary>--`, then transport padding and the line break
-    /// or the end of the buffer.
-    Close,
-    /// Neither: `--<boundary>` followed by anything else. A strict error,
-    /// because origins disagree on what it is.
-    Invalid,
-    /// The buffer ends inside what can still become a delimiter line — the
-    /// inspection window cut the envelope here.
-    Truncated,
-}
-
-/// Parse a `multipart/*` body into its parts.
-///
-/// `boundary` is the value [`boundary`] declared for the `Content-Type`,
-/// already unquoted; the caller has established that the body claims to be
-/// multipart, so the result always describes an envelope and never "this was
-/// something else".
-pub fn parse<'a>(body: &'a [u8], boundary: &str) -> Multipart<'a> {
-    // A boundary no conforming client could have sent cannot delimit anything;
-    // report the envelope as malformed rather than scanning for a needle that
-    // is not a boundary.
-    if boundary.is_empty() || boundary.len() > MAX_BOUNDARY_LEN {
-        metrics::record_budget_event(BudgetEvent::MultipartBoundaryTooLong);
-        return Multipart {
-            parts: Vec::new(),
-            malformed: true,
-            strict: None,
-        };
-    }
-
-    let mut delimiter = Vec::with_capacity(boundary.len().saturating_add(2));
-    delimiter.extend_from_slice(b"--");
-    delimiter.extend_from_slice(boundary.as_bytes());
-
-    let mut parts: Vec<Part<'a>> = Vec::new();
-    let mut malformed = false;
-    let mut closed = false;
-    let mut strict: Option<StrictError> = None;
-    // Offset at which the currently open part's content begins, if one is open.
-    let mut open: Option<usize> = None;
-    let mut saw_delimiter = false;
-    let mut line = Some(0usize);
-
-    while let Some(start) = line {
-        let Some(rest) = body.get(start..) else {
-            break;
-        };
-        if rest.starts_with(&delimiter) {
-            let after = start.saturating_add(delimiter.len());
-            match classify(body.get(after..).unwrap_or_default()) {
-                BoundaryLine::Part(skip) => {
-                    saw_delimiter = true;
-                    if let Some(content) = open.take()
-                        && !close_part(body, content, start, &mut parts, &mut malformed, &mut strict)
-                    {
-                        malformed = true;
-                        break;
-                    }
-                    open = Some(after.saturating_add(skip));
-                }
-                BoundaryLine::Close => {
-                    saw_delimiter = true;
-                    if let Some(content) = open.take() {
-                        close_part(body, content, start, &mut parts, &mut malformed, &mut strict);
-                    }
-                    closed = true;
-                    if strict.is_none() && delimiter_after_close(body, start, &delimiter) {
-                        strict = Some(StrictError::DelimiterAfterClose);
-                    }
-                    break;
-                }
-                BoundaryLine::Truncated => {
-                    saw_delimiter = true;
-                    if let Some(content) = open.take() {
-                        close_part(body, content, start, &mut parts, &mut malformed, &mut strict);
-                    }
-                    malformed = true;
-                    break;
-                }
-                BoundaryLine::Invalid => {
-                    strict = Some(StrictError::InvalidDelimiter);
-                    break;
-                }
-            }
-        }
-        line = next_line(body, start);
-    }
-
-    // A part still open at the end of the buffer ran off the edge of the
-    // inspection window (or of a body whose final delimiter never arrived).
-    // It is still shown to the rules — a complete header block followed by a
-    // truncated payload is exactly what a large upload looks like in the first
-    // window — but the envelope is recorded as malformed. After a strict error
-    // the walk is over, and the part it interrupted is not read.
-    if let Some(content) = open.take()
-        && strict.is_none()
-    {
-        close_part(body, content, body.len(), &mut parts, &mut malformed, &mut strict);
-        malformed = true;
-    }
-    if !saw_delimiter || !closed {
-        malformed = true;
-    }
-
-    Multipart {
-        parts,
-        malformed,
-        strict,
-    }
-}
-
-/// `true` when a line after the closing delimiter on the line starting at
-/// `close` starts with the delimiter `--<boundary>`.
-///
-/// RFC 2046 makes what follows the close an epilogue to ignore, and [`parse`]
-/// stops there. PHP does not: it skips lines until the next `--<boundary>`
-/// line and parses the parts after it, so a part placed there would reach such
-/// an origin uninspected. Every line that starts with the delimiter counts,
-/// whatever follows it; no conforming client writes one in the epilogue.
-fn delimiter_after_close(body: &[u8], close: usize, delimiter: &[u8]) -> bool {
-    let mut line = next_line(body, close);
-    while let Some(start) = line {
-        if body.get(start..).is_some_and(|rest| rest.starts_with(delimiter)) {
-            return true;
-        }
-        line = next_line(body, start);
-    }
-    false
-}
-
-/// Close the part whose content starts at `content` and ends at the delimiter
-/// line starting at `delimiter_line`.
-///
-/// Returns `false` when the walk must stop: the part budget is spent, or the
-/// part's header block is a strict error, which is recorded in `strict`.
-fn close_part<'a>(
-    body: &'a [u8],
-    content: usize,
-    delimiter_line: usize,
-    parts: &mut Vec<Part<'a>>,
-    malformed: &mut bool,
-    strict: &mut Option<StrictError>,
-) -> bool {
-    if parts.len() >= MAX_PARTS {
-        metrics::record_budget_event(BudgetEvent::MultipartPartsExceeded);
-        return false;
-    }
-    let end = strip_trailing_eol(body, delimiter_line);
-    let Some(raw) = body.get(content..end.max(content)) else {
-        *malformed = true;
-        return true;
-    };
-    match parse_part(raw) {
-        Ok(Some(part)) => parts.push(part),
-        Ok(None) => *malformed = true,
-        Err(error) => {
-            *strict = Some(error);
-            return false;
-        }
-    }
-    true
-}
-
-/// Decide what a `--<boundary>` occurrence at a line start actually is, given
-/// the bytes that follow it.
-///
-/// `ModSecurity`'s rule: a delimiter is followed by transport padding and the
-/// line break, the close by `--`, padding and the line break (or the end of
-/// the body), and any other line that starts with the delimiter is invalid.
-/// RFC 2046 forbids the delimiter inside a part, so no conforming client
-/// writes one, and origins read it differently: PHP compares the line as a C
-/// string, so a NUL right after the boundary makes it a delimiter there and
-/// ordinary data here.
-fn classify(rest: &[u8]) -> BoundaryLine {
-    // The buffer ends inside the `--` of what may be the close.
-    if rest == b"-" {
-        return BoundaryLine::Truncated;
-    }
-    let (close, after) = rest.strip_prefix(b"--").map_or((false, rest), |after| (true, after));
-    let padding = after
-        .iter()
-        .position(|&b| b != b' ' && b != b'\t')
-        .unwrap_or(after.len());
-    if padding > MAX_TRANSPORT_PADDING {
-        return BoundaryLine::Invalid;
-    }
-    match (close, after.get(padding..)) {
-        (false, Some([b'\r', b'\n', ..])) => BoundaryLine::Part(padding.saturating_add(2)),
-        (false, Some([b'\n', ..])) => BoundaryLine::Part(padding.saturating_add(1)),
-        (false, Some([] | [b'\r'])) => BoundaryLine::Truncated,
-        (true, Some([] | [b'\r'] | [b'\r', b'\n', ..] | [b'\n', ..])) => BoundaryLine::Close,
-        _ => BoundaryLine::Invalid,
-    }
-}
-
-/// Start offset of the line after the one beginning at `start`, or `None` at the
-/// end of the buffer.
-fn next_line(body: &[u8], start: usize) -> Option<usize> {
-    let rest = body.get(start..)?;
-    let at = rest.iter().position(|&b| b == b'\n')?;
-    let next = start.saturating_add(at).saturating_add(1);
-    (next < body.len()).then_some(next)
-}
-
-/// `delimiter_line` minus the line break that introduces it, so a part's payload
-/// does not absorb the CRLF that belongs to the boundary.
-fn strip_trailing_eol(body: &[u8], delimiter_line: usize) -> usize {
-    let without_lf = match delimiter_line.checked_sub(1) {
-        Some(index) if body.get(index) == Some(&b'\n') => index,
-        _ => return delimiter_line,
-    };
-    match without_lf.checked_sub(1) {
-        Some(index) if body.get(index) == Some(&b'\r') => index,
-        _ => without_lf,
-    }
-}
-
-/// Split one part into its header block and payload.
-///
-/// `Ok(None)` means the part is malformed: no blank line separating headers
-/// from payload, or a header block past one of the ceilings above. Nothing
-/// partial is emitted — a half-read `Content-Disposition` must not produce a
-/// half-read file name, because a rule such as CRS-920120 asserts a *property*
-/// of that name and would read the truncation as a violation. An error is a
-/// complete header block an origin would read differently; see
-/// [`is_disposition`] and [`disposition_params`].
-fn parse_part(raw: &[u8]) -> Result<Option<Part<'_>>, StrictError> {
-    let Some((headers, payload)) = split_header_block(raw) else {
-        return Ok(None);
-    };
-    if headers.len() > MAX_PART_HEADER_BYTES {
-        // The part is dropped whole — name, filename and body never reach a
-        // detector — so an attacker who can attach an oversized header block to
-        // a part removes that part from inspection. The envelope is flagged
-        // malformed, but that is one bit for four different causes; this says
-        // which.
-        metrics::record_budget_event(BudgetEvent::MultipartPartHeaderBytesExceeded);
-        return Ok(None);
-    }
-    let mut lines = 0usize;
-    let mut disposition: Option<&[u8]> = None;
-    for line in headers.split(|&b| b == b'\n') {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        if line.is_empty() {
-            continue;
-        }
-        lines = lines.saturating_add(1);
-        if lines > MAX_PART_HEADER_LINES {
-            metrics::record_budget_event(BudgetEvent::MultipartPartHeaderLinesExceeded);
-            return Ok(None);
-        }
-        if is_disposition(line)? && disposition.replace(line).is_some() {
-            // PHP binds the first, other parsers the last.
-            return Err(StrictError::InvalidPartHeader);
-        }
-    }
-    let (name, filename) = match disposition {
-        Some(line) => disposition_params(line)?,
-        None => (None, None),
-    };
-    Ok(Some(Part {
-        headers,
-        payload,
-        name,
-        filename,
-    }))
-}
-
-/// Split a part at the blank line that ends its header block.
-///
-/// Both spellings are accepted because both occur in the wild and in the CRS
-/// corpus: the official regression tests write their bodies as YAML block
-/// scalars, which are LF-only.
-fn split_header_block(raw: &[u8]) -> Option<(&[u8], &[u8])> {
-    // A part that opens on the blank line carries no headers at all. It has to
-    // be recognised here rather than by the double-terminator search below,
-    // which would not find one: there is no header line in front of the blank
-    // line for the first terminator to end.
-    if let Some(payload) = raw.strip_prefix(b"\r\n").or_else(|| raw.strip_prefix(b"\n")) {
-        return Some((&[], payload));
-    }
-    let crlf = find(raw, b"\r\n\r\n").map(|at| (at, 4usize));
-    let lf = find(raw, b"\n\n").map(|at| (at, 2usize));
-    let (at, len) = match (crlf, lf) {
-        (Some(a), Some(b)) => {
-            if a.0 <= b.0 {
-                a
-            } else {
-                b
-            }
-        }
-        (Some(a), None) => a,
-        (None, Some(b)) => b,
-        (None, None) => return None,
-    };
-    Some((raw.get(..at)?, raw.get(at.saturating_add(len)..)?))
-}
+// ── Part headers ──────────────────────────────────────────────────────────────
 
 /// Whether the part header `line` (its line break removed) is the
 /// `Content-Disposition`, or the strict error a line PHP reads differently is.
@@ -1098,13 +648,21 @@ mod tests {
 
     use super::*;
 
-    /// Collect an iterator of `Cow<str>` into owned strings, for assertions.
-    fn owned<'a>(values: impl Iterator<Item = Cow<'a, str>>) -> Vec<String> {
-        values.map(std::borrow::Cow::into_owned).collect()
-    }
-
     fn envelope(boundary: &str, body: &str) -> String {
         body.replace("--B", &format!("--{boundary}"))
+    }
+
+    fn strings(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    fn pairs(items: &[(&str, &str)]) -> Vec<(String, String)> {
+        items.iter().map(|(n, v)| ((*n).to_owned(), (*v).to_owned())).collect()
+    }
+
+    /// The strict error a body shows, without its offset.
+    fn strict(mp: &MultipartWindow) -> Option<StrictError> {
+        mp.strict.map(|(error, _)| error)
     }
 
     #[test]
@@ -1113,20 +671,21 @@ mod tests {
                     Content-Type: application/pdf\r\n\r\n%PDF-1.4 hello\r\n\
                     --b\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nhi\r\n--b--\r\n";
         let mp = parse(body.as_bytes(), "b");
-        assert!(!mp.malformed(), "a complete envelope is not malformed");
-        assert_eq!(owned(mp.files()), ["report.pdf"]);
-        assert_eq!(owned(mp.files_names()), ["file"], "only file parts are keys");
+        assert_eq!(strict(&mp), None);
+        assert!(!mp.partless, "a complete envelope has parts");
+        assert_eq!(mp.files, strings(&["report.pdf"]));
+        assert_eq!(mp.files_names, strings(&["file"]), "only file parts are keys");
         assert_eq!(
-            owned(mp.part_headers()),
-            [
+            mp.part_headers,
+            strings(&[
                 "Content-Disposition: form-data; name=\"file\"; filename=\"report.pdf\"",
                 "Content-Type: application/pdf",
                 "Content-Disposition: form-data; name=\"note\"",
-            ]
+            ])
         );
+        assert_eq!(mp.args, pairs(&[("note", "hi")]));
         assert_eq!(
-            mp.payload_surface(),
-            "file\nreport.pdf\nnote\nhi",
+            mp.body, "file\nreport.pdf\nnote\nhi",
             "the file part's content is not a parameter; the ordinary field's is"
         );
     }
@@ -1145,7 +704,7 @@ mod tests {
             "--b\r\nContent-Disposition: form-data; name=\"doc\"; filename=\"q.pdf\"\r\n\r\n{sqlish}\r\n--b--\r\n"
         );
         assert_eq!(
-            parse(as_file.as_bytes(), "b").payload_surface(),
+            parse(as_file.as_bytes(), "b").body,
             "doc\nq.pdf",
             "a file part contributes its declared names and nothing else"
         );
@@ -1154,34 +713,37 @@ mod tests {
         // field, exactly as `ARGS_POST` would carry them upstream.
         let as_field = format!("--b\r\nContent-Disposition: form-data; name=\"doc\"\r\n\r\n{sqlish}\r\n--b--\r\n");
         assert_eq!(
-            parse(as_field.as_bytes(), "b").payload_surface(),
+            parse(as_field.as_bytes(), "b").body,
             format!("doc\n{sqlish}"),
             "a non-file part is a parameter and must stay visible"
         );
 
         // `filename=""` is what a browser sends for a file input the user never
         // touched. Upstream v2 and v3 both sort it as a file part on the
-        // parameter's presence, and so do `files()` / `files_names()` here.
+        // parameter's presence, and so does the scanner.
         let empty_name =
             format!("--b\r\nContent-Disposition: form-data; name=\"doc\"; filename=\"\"\r\n\r\n{sqlish}\r\n--b--\r\n");
-        assert_eq!(parse(empty_name.as_bytes(), "b").payload_surface(), "doc");
+        assert_eq!(parse(empty_name.as_bytes(), "b").body, "doc");
 
         // An unquoted token is a file name to PHP, and so here: the part is a
         // file, and its name reaches `FILES`.
         let unquoted =
             format!("--b\r\nContent-Disposition: form-data; name=\"doc\"; filename=q.pdf\r\n\r\n{sqlish}\r\n--b--\r\n");
         let mp = parse(unquoted.as_bytes(), "b");
-        assert_eq!(owned(mp.files()), ["q.pdf"]);
-        assert!(!mp.payload_surface().contains(sqlish));
+        assert_eq!(mp.files, strings(&["q.pdf"]));
+        assert!(!mp.body.contains(sqlish));
 
         // A `Content-Disposition` origins would read differently withholds
-        // nothing: it is a strict error, which refuses the request.
+        // nothing: it is a strict error, which refuses the request, and the
+        // rest of the body is read raw.
         let broken = format!(
             "--b\r\nContent-Disposition: form-data; name=\"doc\"; filename=\"q.pdf\r\n\r\n{sqlish}\r\n--b--\r\n"
         );
-        assert_eq!(
-            parse(broken.as_bytes(), "b").strict_error(),
-            Some(StrictError::InvalidDisposition)
+        let mp = parse(broken.as_bytes(), "b");
+        assert_eq!(strict(&mp), Some(StrictError::InvalidDisposition));
+        assert!(
+            mp.body.contains(sqlish),
+            "an unreadable filename parameter must not withhold the payload"
         );
     }
 
@@ -1190,9 +752,9 @@ mod tests {
     fn bare_lf_line_endings_parse() {
         let body = "--b\nContent-Disposition: form-data; name=\"f\"; filename=\"a.php\"\n\nx\n--b--\n";
         let mp = parse(body.as_bytes(), "b");
-        assert!(!mp.malformed());
-        assert_eq!(owned(mp.files()), ["a.php"]);
-        assert_eq!(mp.payload_surface(), "f\na.php", "`x` is file content, not a parameter");
+        assert_eq!(strict(&mp), None);
+        assert_eq!(mp.files, strings(&["a.php"]));
+        assert_eq!(mp.body, "f\na.php", "`x` is file content, not a parameter");
     }
 
     /// A semicolon inside a quoted parameter is part of the value, not a
@@ -1201,8 +763,8 @@ mod tests {
     fn a_quoted_parameter_may_contain_a_semicolon() {
         let body = "--b\nContent-Disposition: form-data; name=\"fi;le\"; filename=\"test\"\n\nx\n--b--\n";
         let mp = parse(body.as_bytes(), "b");
-        assert_eq!(owned(mp.files_names()), ["fi;le"]);
-        assert_eq!(owned(mp.files()), ["test"]);
+        assert_eq!(mp.files_names, strings(&["fi;le"]));
+        assert_eq!(mp.files, strings(&["test"]));
     }
 
     /// A backslash is a literal byte, not an escape (CRS-920120 tests 40/41).
@@ -1210,8 +772,8 @@ mod tests {
     fn a_backslash_in_a_quoted_parameter_is_literal() {
         let body = "--b\nContent-Disposition: form-data; name=\"cv.p\\d\\f\"; filename=\"1.j\\s\\p\"\n\nx\n--b--\n";
         let mp = parse(body.as_bytes(), "b");
-        assert_eq!(owned(mp.files()), ["1.j\\s\\p"]);
-        assert_eq!(owned(mp.files_names()), ["cv.p\\d\\f"]);
+        assert_eq!(mp.files, strings(&["1.j\\s\\p"]));
+        assert_eq!(mp.files_names, strings(&["cv.p\\d\\f"]));
     }
 
     /// Empty parameter values are values, not absences (CRS-920120 test 39).
@@ -1219,8 +781,8 @@ mod tests {
     fn empty_parameter_values_are_preserved() {
         let body = "--b\nContent-Disposition: form-data; name=\"\"; filename=\"\"\n\nx\n--b--\n";
         let mp = parse(body.as_bytes(), "b");
-        assert_eq!(owned(mp.files()), [""]);
-        assert_eq!(owned(mp.files_names()), [""]);
+        assert_eq!(mp.files, strings(&[""]));
+        assert_eq!(mp.files_names, strings(&[""]));
     }
 
     /// A part with no `filename` is an ordinary form field, not a file.
@@ -1228,8 +790,9 @@ mod tests {
     fn a_part_without_a_filename_is_not_a_file() {
         let body = "--b\nContent-Disposition: form-data; name=\"note\"\n\nhi\n--b--\n";
         let mp = parse(body.as_bytes(), "b");
-        assert_eq!(owned(mp.files()), [] as [String; 0]);
-        assert_eq!(owned(mp.files_names()), [] as [String; 0]);
+        assert_eq!(mp.files, strings(&[]));
+        assert_eq!(mp.files_names, strings(&[]));
+        assert_eq!(mp.args, pairs(&[("note", "hi")]));
     }
 
     /// Two parts may legitimately carry the same file name.
@@ -1238,8 +801,8 @@ mod tests {
         let body = "--b\nContent-Disposition: form-data; name=\"a\"; filename=\"x.php\"\n\n1\n\
                     --b\nContent-Disposition: form-data; name=\"b\"; filename=\"x.php\"\n\n2\n--b--\n";
         let mp = parse(body.as_bytes(), "b");
-        assert_eq!(owned(mp.files()), ["x.php", "x.php"]);
-        assert_eq!(owned(mp.files_names()), ["a", "b"]);
+        assert_eq!(mp.files, strings(&["x.php", "x.php"]));
+        assert_eq!(mp.files_names, strings(&["a", "b"]));
     }
 
     /// A parameter repeated inside one `Content-Disposition` is a strict
@@ -1259,8 +822,12 @@ mod tests {
                  --b\r\nContent-Disposition: form-data; {repeated}\r\n\r\nx\r\n--b--\r\n"
             );
             let mp = parse(body.as_bytes(), "b");
-            assert_eq!(mp.strict_error(), Some(StrictError::InvalidDisposition), "{repeated}");
-            assert_eq!(mp.part_count(), 1, "{repeated}");
+            assert_eq!(strict(&mp), Some(StrictError::InvalidDisposition), "{repeated}");
+            assert_eq!(
+                mp.args.first(),
+                Some(&("first".to_owned(), "1".to_owned())),
+                "{repeated}"
+            );
         }
     }
 
@@ -1273,8 +840,9 @@ mod tests {
               content-disposition: form-data; name=\"z\"; filename=\"two.php\"\r\n\r\nx\r\n--b--\r\n",
             "b",
         );
-        assert_eq!(mp.strict_error(), Some(StrictError::InvalidPartHeader));
-        assert_eq!(mp.part_count(), 0);
+        assert_eq!(strict(&mp), Some(StrictError::InvalidPartHeader));
+        assert_eq!(mp.files, strings(&[]));
+        assert!(mp.args.iter().all(|(name, _)| name.is_empty()), "no part is read");
     }
 
     /// Header lines reach the rules byte for byte, including the control
@@ -1284,46 +852,47 @@ mod tests {
         let body = "--b\r\n\x0eContent-Disposition: form-data; name=\"file\"; filename=\"1.php\"\r\n\
                     Content-Disposition: form-data; name=\"post\"\r\n\r\nx\r\n--b--";
         let mp = parse(body.as_bytes(), "b");
-        let headers = owned(mp.part_headers());
-        assert_eq!(headers.len(), 2);
+        assert_eq!(mp.part_headers.len(), 2);
         assert!(
-            headers.first().is_some_and(|line| line.starts_with('\u{0e}')),
-            "the control byte survives: {headers:?}"
+            mp.part_headers.first().is_some_and(|line| line.starts_with('\u{0e}')),
+            "the control byte survives: {:?}",
+            mp.part_headers
         );
         // The mangled line is not a `Content-Disposition`, so the second one is.
-        assert!(owned(mp.files()).is_empty(), "no part declares a parseable filename");
-        assert_eq!(owned(mp.files_names()), Vec::<String>::new());
+        assert_eq!(mp.files, strings(&[]), "no part declares a parseable filename");
+        assert_eq!(mp.files_names, strings(&[]));
     }
 
-    /// A body that names a boundary it does not contain is malformed, and the
-    /// caller must be able to tell that apart from an empty envelope.
+    /// A body that names a boundary it does not contain yields no part, and
+    /// its bytes are the `REQUEST_BODY` text, not nothing: the caller must be
+    /// able to tell it apart from an empty envelope.
     #[test]
-    fn a_body_without_the_boundary_is_malformed_and_yields_nothing() {
+    fn a_body_without_the_boundary_yields_no_part_and_is_shown_whole() {
         let mp = parse(b"<?php system($_GET['c']); ?>", "b");
-        assert!(mp.malformed());
-        assert!(mp.yielded_nothing());
-        assert_eq!(mp.payload_surface(), "");
+        assert!(mp.partless);
+        assert_eq!(mp.body, "<?php system($_GET['c']); ?>");
+        assert_eq!(mp.args, pairs(&[]), "no part, no parameter");
+        assert_eq!(strict(&mp), None, "under 64 KiB the caller decides");
     }
 
-    /// Parts with no blank line are malformed and contribute no members
-    /// (CRS-922130 test 8).
+    /// Parts with no blank line contribute no members (CRS-922130 test 8),
+    /// and an envelope made only of them yields no part.
     #[test]
-    fn parts_without_a_header_terminator_are_malformed() {
+    fn parts_without_a_header_terminator_yield_no_part() {
         let mp = parse(b"--b\ntest\n--b\nyet another test\n--b--\n", "b");
-        assert!(mp.malformed());
-        assert!(mp.yielded_nothing());
-        assert_eq!(owned(mp.part_headers()), [] as [String; 0]);
+        assert!(mp.partless);
+        assert_eq!(mp.part_headers, strings(&[]));
     }
 
-    /// A missing closing delimiter is malformed but does not discard the parts
-    /// that did arrive — that is what the first window of a large upload is.
+    /// A missing closing delimiter does not discard the parts that did arrive
+    /// — that is what the first window of a large upload is.
     #[test]
     fn a_missing_closing_delimiter_keeps_the_parts_it_read() {
         let body = "--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\r\nhello";
         let mp = parse(body.as_bytes(), "b");
-        assert!(mp.malformed());
-        assert!(!mp.yielded_nothing());
-        assert_eq!(owned(mp.files()), ["a.txt"]);
+        assert!(!mp.partless);
+        assert_eq!(strict(&mp), None);
+        assert_eq!(mp.files, strings(&["a.txt"]));
     }
 
     /// A header block cut off mid-parameter must not produce a truncated file
@@ -1332,19 +901,20 @@ mod tests {
     fn a_truncated_quoted_parameter_yields_no_file_name() {
         let body = "--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"repo";
         let mp = parse(body.as_bytes(), "b");
-        assert!(mp.malformed());
-        assert!(owned(mp.files()).is_empty(), "no closing quote, no file name");
+        assert!(mp.partless, "the header block never completed");
+        assert_eq!(mp.files, strings(&[]), "no closing quote, no file name");
     }
 
-    /// A window that starts in the middle of an envelope still parses the
-    /// complete parts it contains and invents nothing from the partial one.
+    /// A preamble before the first delimiter line is not a part, and its text
+    /// is still `REQUEST_BODY`.
     #[test]
-    fn a_window_starting_mid_envelope_parses_only_complete_parts() {
+    fn a_preamble_is_text_and_the_parts_after_it_parse() {
         let body = "…tail of a payload\r\n--b\r\nContent-Disposition: form-data; name=\"f\"; \
                     filename=\"second.txt\"\r\n\r\npayload\r\n--b--\r\n";
         let mp = parse(body.as_bytes(), "b");
-        assert_eq!(owned(mp.files()), ["second.txt"]);
-        assert!(!mp.malformed(), "a closing delimiter was present");
+        assert_eq!(mp.files, strings(&["second.txt"]));
+        assert!(!mp.partless);
+        assert!(mp.body.starts_with("…tail of a payload"), "{:?}", mp.body);
     }
 
     /// A line that starts with the delimiter is a delimiter line, the close,
@@ -1370,7 +940,7 @@ mod tests {
             format!("{field}x\r\n--b---\r\n"),
         ] {
             let mp = parse(body.as_bytes(), "b");
-            assert_eq!(mp.strict_error(), Some(StrictError::InvalidDelimiter), "{body:?}");
+            assert_eq!(strict(&mp), Some(StrictError::InvalidDelimiter), "{body:?}");
         }
 
         // Delimiters with transport padding, a close at the end of the body
@@ -1389,9 +959,28 @@ mod tests {
             format!("{field}x\r\n--b\r"),
         ] {
             let mp = parse(body.as_bytes(), "b");
-            assert_eq!(mp.strict_error(), None, "{body:?}");
-            assert!(mp.part_count() >= 1, "{body:?}");
+            assert_eq!(strict(&mp), None, "{body:?}");
+            assert!(!mp.partless, "{body:?}");
         }
+    }
+
+    /// `--boundaryX` is not a delimiter line, and PHP may read one there: it
+    /// is refused at its first byte, and the rest of the body is read raw.
+    /// A line that starts with only part of the delimiter is payload.
+    #[test]
+    fn a_line_that_only_starts_with_the_delimiter_is_refused() {
+        let body = "--b\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nx\r\n--bXtra\r\n--b--\r\n";
+        let mp = parse(body.as_bytes(), "b");
+        let at = body.find("--bX").and_then(|at| u64::try_from(at).ok());
+        assert_eq!(mp.strict.map(|(_, offset)| offset), at);
+        assert_eq!(strict(&mp), Some(StrictError::InvalidDelimiter));
+        assert_eq!(mp.args, pairs(&[("f", "x"), ("", "\r\n--bXtra\r\n--b--\r\n")]));
+
+        let body = "--bound\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\n--bounXtra\r\n--bound--\r\n";
+        let mp = parse(body.as_bytes(), "bound");
+        assert_eq!(strict(&mp), None);
+        assert_eq!(mp.args, pairs(&[("f", "--bounXtra")]));
+        assert_eq!(mp.body, "f\n--bounXtra");
     }
 
     /// A delimiter that is not at the start of a line is not a delimiter.
@@ -1399,8 +988,8 @@ mod tests {
     fn a_mid_line_boundary_is_not_a_delimiter() {
         let body = "--b\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nx--b\r\ny\r\n--b--\r\n";
         let mp = parse(body.as_bytes(), "b");
-        assert_eq!(mp.parts.len(), 1);
-        assert_eq!(mp.payload_surface(), "f\nx--b\r\ny");
+        assert_eq!(mp.args, pairs(&[("f", "x--b\r\ny")]));
+        assert_eq!(mp.body, "f\nx--b\r\ny");
     }
 
     /// RFC 2046 transport padding between the boundary and the line break.
@@ -1408,21 +997,25 @@ mod tests {
     fn transport_padding_after_a_delimiter_is_tolerated() {
         let body = "--b  \r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\r\nx\r\n--b--\r\n";
         let mp = parse(body.as_bytes(), "b");
-        assert!(!mp.malformed());
-        assert_eq!(owned(mp.files()), ["a.txt"]);
+        assert_eq!(strict(&mp), None);
+        assert_eq!(mp.files, strings(&["a.txt"]));
     }
 
-    /// A boundary longer than RFC 2046 allows is refused outright.
+    /// A boundary longer than RFC 2046 allows, or an empty one, delimits
+    /// nothing: the body is read raw. [`boundary`] refuses such a header.
     #[test]
-    fn an_over_long_boundary_is_refused() {
-        let boundary = "x".repeat(MAX_BOUNDARY_LEN + 1);
+    fn an_unusable_boundary_reads_the_body_raw() {
+        let long = "x".repeat(MAX_BOUNDARY_LEN + 1);
         let body = envelope(
-            &boundary,
+            &long,
             "--B\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nx\r\n--B--\r\n",
         );
-        let mp = parse(body.as_bytes(), &boundary);
-        assert!(mp.malformed());
-        assert!(mp.yielded_nothing());
+        for (boundary, body) in [(long.as_str(), body.as_str()), ("", "--\r\n\r\nx\r\n----\r\n")] {
+            let mp = parse(body.as_bytes(), boundary);
+            assert_eq!(mp.args, pairs(&[("", body)]), "{boundary:?}");
+            assert_eq!(mp.files, strings(&[]), "{boundary:?}");
+            assert!(mp.partless, "{boundary:?}");
+        }
     }
 
     /// A boundary of exactly the RFC maximum still works.
@@ -1434,36 +1027,35 @@ mod tests {
             "--B\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\r\nx\r\n--B--\r\n",
         );
         let mp = parse(body.as_bytes(), &boundary);
-        assert!(!mp.malformed());
-        assert_eq!(owned(mp.files()), ["a.txt"]);
+        assert_eq!(strict(&mp), None);
+        assert_eq!(mp.files, strings(&["a.txt"]));
     }
 
-    /// An empty boundary is not a boundary.
+    /// Every part of a large form is read, up to 1 000 per request; past
+    /// that the request is refused rather than cut short.
     #[test]
-    fn an_empty_boundary_is_refused() {
-        let mp = parse(b"--\r\n\r\nx\r\n----\r\n", "");
-        assert!(mp.malformed());
-        assert!(mp.yielded_nothing());
+    fn the_part_count_is_bounded_by_a_refusal() {
+        let form = |count: usize| {
+            let mut body = String::new();
+            for i in 0..count {
+                let _ = write!(
+                    body,
+                    "--b\r\nContent-Disposition: form-data; name=\"f{i}\"; filename=\"f{i}.txt\"\r\n\r\nx\r\n"
+                );
+            }
+            body.push_str("--b--\r\n");
+            body
+        };
+        let mp = parse(form(1000).as_bytes(), "b");
+        assert_eq!(mp.files.len(), 1000, "every part is read");
+        assert_eq!(strict(&mp), None);
+        let mp = parse(form(1001).as_bytes(), "b");
+        assert_eq!(strict(&mp), Some(StrictError::Parts));
+        assert_eq!(mp.files.len(), 1000);
     }
 
-    /// The part budget bounds the work an attacker can buy with a fixed body.
-    #[test]
-    fn the_part_count_is_bounded() {
-        let mut body = String::new();
-        for i in 0..(MAX_PARTS * 2) {
-            let _ = write!(
-                body,
-                "--b\r\nContent-Disposition: form-data; name=\"f{i}\"; filename=\"f{i}.txt\"\r\n\r\nx\r\n"
-            );
-        }
-        body.push_str("--b--\r\n");
-        let mp = parse(body.as_bytes(), "b");
-        assert_eq!(mp.parts.len(), MAX_PARTS);
-        assert!(mp.malformed(), "the budget was spent, so the envelope is incomplete");
-        assert!(!mp.yielded_nothing());
-    }
-
-    /// A part header block past the byte ceiling is refused rather than split.
+    /// A part header block past the byte ceiling is refused, and what was
+    /// read of it is shown raw rather than dropped.
     #[test]
     fn an_over_long_part_header_block_is_refused() {
         let filler = "X".repeat(MAX_PART_HEADER_BYTES + 1);
@@ -1471,8 +1063,9 @@ mod tests {
             "--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\nX-Pad: {filler}\r\n\r\nx\r\n--b--\r\n"
         );
         let mp = parse(body.as_bytes(), "b");
-        assert!(mp.malformed());
-        assert_eq!(owned(mp.files()), [] as [String; 0]);
+        assert_eq!(strict(&mp), Some(StrictError::PartHeaderBytes));
+        assert_eq!(mp.files, strings(&[]));
+        assert!(mp.body.contains("filename=\"a.txt\""), "the block is read raw");
     }
 
     /// So is a part with an unreasonable number of headers.
@@ -1486,8 +1079,8 @@ mod tests {
             "--b\r\n{headers}Content-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\r\nx\r\n--b--\r\n"
         );
         let mp = parse(body.as_bytes(), "b");
-        assert!(mp.malformed());
-        assert_eq!(owned(mp.files()), [] as [String; 0]);
+        assert_eq!(strict(&mp), Some(StrictError::PartHeaderLines));
+        assert_eq!(mp.files, strings(&[]));
     }
 
     /// A nested `multipart/mixed` part is one part of the outer envelope; its
@@ -1499,32 +1092,30 @@ mod tests {
                     --inner\r\nContent-Disposition: attachment; filename=\"deep.php\"\r\n\r\nz\r\n\
                     --inner--\r\n--outer--\r\n";
         let mp = parse(body.as_bytes(), "outer");
-        assert_eq!(mp.parts.len(), 1);
-        assert!(
-            owned(mp.files()).is_empty(),
+        assert_eq!(mp.args.len(), 1);
+        assert_eq!(
+            mp.files,
+            strings(&[]),
             "the inner part's file name is not an outer FILES member"
         );
-        assert!(
-            mp.payload_surface().contains("deep.php"),
-            "but its bytes are still body"
-        );
+        assert!(mp.body.contains("deep.php"), "but its bytes are still body");
     }
 
     /// An empty body is an envelope that never started.
     #[test]
-    fn an_empty_body_is_malformed() {
+    fn an_empty_body_yields_no_part() {
         let mp = parse(b"", "b");
-        assert!(mp.malformed());
-        assert!(mp.yielded_nothing());
+        assert!(mp.partless);
+        assert_eq!(mp.body, "");
     }
 
     /// A body that is only the closing delimiter is well formed and empty.
     #[test]
     fn a_closing_delimiter_alone_is_well_formed() {
         let mp = parse(b"--b--\r\n", "b");
-        assert!(!mp.malformed());
-        assert!(!mp.yielded_nothing());
-        assert_eq!(mp.payload_surface(), "");
+        assert!(!mp.partless);
+        assert_eq!(strict(&mp), None);
+        assert_eq!(mp.body, "");
     }
 
     /// Invalid UTF-8 in a part must not panic and must not be dropped.
@@ -1534,20 +1125,21 @@ mod tests {
         body.extend_from_slice(&[0x89, 0x50, 0x4e, 0x47, 0xff, 0xfe]);
         body.extend_from_slice(b"\r\n--b--\r\n");
         let mp = parse(&body, "b");
-        let files = owned(mp.files());
         // The invalid byte becomes U+FFFD; everything around it is preserved,
         // so the file name is still recognisable rather than dropped.
-        assert_eq!(files, ["a\u{fffd}.txt"]);
-        assert_ne!(mp.payload_surface(), "");
+        assert_eq!(mp.files, strings(&["a\u{fffd}.txt"]));
+        assert_ne!(mp.body, "");
     }
 
-    /// A `Content-Disposition` with no parameters at all is still a part.
+    /// A `Content-Disposition` with no parameters at all is still a part, and
+    /// its payload reaches `REQUEST_BODY` without a name.
     #[test]
     fn a_bare_content_disposition_yields_no_parameters() {
         let mp = parse(b"--b\r\nContent-Disposition: form-data\r\n\r\nx\r\n--b--\r\n", "b");
-        assert_eq!(mp.parts.len(), 1);
-        assert_eq!(owned(mp.files()), [] as [String; 0]);
-        assert_eq!(owned(mp.files_names()), [] as [String; 0]);
+        assert_eq!(mp.files, strings(&[]));
+        assert_eq!(mp.files_names, strings(&[]));
+        assert_eq!(mp.args, pairs(&[]));
+        assert_eq!(mp.body, "x");
     }
 
     /// An unquoted token value is read as PHP reads it: `filename=a.php` makes
@@ -1559,15 +1151,10 @@ mod tests {
               --b\r\nContent-Disposition: form-data; name=bio\r\n\r\nhello\r\n--b--\r\n",
             "b",
         );
-        assert_eq!(mp.strict_error(), None);
-        assert_eq!(owned(mp.files()), ["a.php"]);
-        assert_eq!(owned(mp.files_names()), ["f"]);
-        assert_eq!(
-            mp.form_args()
-                .map(|(name, value)| format!("{name}={value}"))
-                .collect::<Vec<_>>(),
-            ["bio=hello"]
-        );
+        assert_eq!(strict(&mp), None);
+        assert_eq!(mp.files, strings(&["a.php"]));
+        assert_eq!(mp.files_names, strings(&["f"]));
+        assert_eq!(mp.args, pairs(&[("bio", "hello")]));
     }
 
     /// `filename` must not be confused with `name`.
@@ -1577,21 +1164,19 @@ mod tests {
             b"--b\r\nContent-Disposition: form-data; filename=\"a.php\"; name=\"f\"\r\n\r\nx\r\n--b--\r\n",
             "b",
         );
-        assert_eq!(owned(mp.files()), ["a.php"]);
-        assert_eq!(owned(mp.files_names()), ["f"]);
+        assert_eq!(mp.files, strings(&["a.php"]));
+        assert_eq!(mp.files_names, strings(&["f"]));
     }
 
     /// A part header block with no headers at all.
     #[test]
     fn a_headerless_part_is_payload_only() {
         let mp = parse(b"--b\r\n\r\njust payload\r\n--b--\r\n", "b");
-        assert_eq!(mp.parts.len(), 1);
-        assert_eq!(owned(mp.part_headers()), [] as [String; 0]);
-        assert_eq!(mp.payload_surface(), "just payload");
+        assert_eq!(mp.part_headers, strings(&[]));
+        assert_eq!(mp.body, "just payload");
     }
 
-    /// Every byte offset the walk produces must stay inside the buffer, for any
-    /// input at all. The assertion is that nothing panics.
+    /// Nothing panics, for any input at all.
     #[test]
     fn arbitrary_bytes_never_panic() {
         let seeds: [&[u8]; 12] = [
@@ -1609,21 +1194,14 @@ mod tests {
             b"--b\r\n:\r\n\r\n\r\n--b--",
         ];
         for seed in seeds {
-            let mp = parse(seed, "b");
-            let _ = mp.payload_surface();
-            let _ = owned(mp.files());
-            let _ = owned(mp.files_names());
-            let _ = owned(mp.part_headers());
+            let _ = parse(seed, "b");
         }
         // Every prefix of a realistic envelope, which is what a window boundary
         // produces.
         let full = "--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\
                     Content-Type: text/plain\r\n\r\npayload\r\n--b--\r\n";
         for end in 0..=full.len() {
-            let mp = parse(full.get(..end).unwrap_or_default().as_bytes(), "b");
-            let _ = mp.payload_surface();
-            let _ = owned(mp.files());
-            let _ = owned(mp.part_headers());
+            let _ = parse(full.get(..end).unwrap_or_default().as_bytes(), "b");
         }
     }
 
@@ -1829,6 +1407,10 @@ mod tests {
             StrictError::InvalidDelimiter,
             StrictError::InvalidPartHeader,
             StrictError::InvalidDisposition,
+            StrictError::Parts,
+            StrictError::PartHeaderBytes,
+            StrictError::PartHeaderLines,
+            StrictError::WindowDesync,
         ]
         .map(StrictError::label);
         for (i, label) in labels.iter().enumerate() {
@@ -1867,17 +1449,21 @@ mod tests {
         ] {
             let body = format!("{part}--b--\r\n{epilogue}");
             let mp = parse(body.as_bytes(), "b");
-            let after_close = want.then_some(StrictError::DelimiterAfterClose);
-            assert_eq!(mp.strict_error(), after_close, "{epilogue:?}");
-            assert_eq!(mp.part_count(), 1, "{epilogue:?}");
-            assert!(!mp.malformed(), "{epilogue:?}");
+            let want = want.then_some(StrictError::DelimiterAfterClose);
+            assert_eq!(strict(&mp), want, "{epilogue:?}");
+            let (first, rest) = mp.args.split_first().unwrap_or_else(|| panic!("{epilogue:?}"));
+            assert_eq!(first, &("a".to_owned(), "1".to_owned()), "{epilogue:?}");
+            assert!(
+                rest.iter().all(|(name, _)| name.is_empty()),
+                "after a refusal the body is read raw: {epilogue:?}"
+            );
         }
         // Without a close there is no epilogue.
         for body in [
             format!("{part}--b\r\nContent-Disposition: form-data; name=\"c\"\r\n\r\n2\r\n"),
             format!("{part}--b--"),
         ] {
-            assert_eq!(parse(body.as_bytes(), "b").strict_error(), None, "{body:?}");
+            assert_eq!(strict(&parse(body.as_bytes(), "b")), None, "{body:?}");
         }
     }
 
@@ -2009,7 +1595,7 @@ mod tests {
         ] {
             let body = part(headers);
             assert_eq!(
-                parse(body.as_bytes(), "b").strict_error(),
+                strict(&parse(body.as_bytes(), "b")),
                 Some(StrictError::InvalidPartHeader),
                 "{headers:?}"
             );
@@ -2024,8 +1610,8 @@ mod tests {
         ] {
             let body = part(headers);
             let mp = parse(body.as_bytes(), "b");
-            assert_eq!(mp.strict_error(), None, "{headers:?}");
-            assert_eq!(mp.part_count(), 1, "{headers:?}");
+            assert_eq!(strict(&mp), None, "{headers:?}");
+            assert!(!mp.partless, "{headers:?}");
         }
     }
 

@@ -31,17 +31,39 @@
 //! completed in it; the `REQUEST_BODY` text of the window; and the first
 //! body-level [`StrictError`], once.
 //!
+//! The preamble and the epilogue are not parts, but they are body bytes an
+//! origin may read some other way (a JSON preamble to a handler that sniffs
+//! the body), so they reach `REQUEST_BODY` as text, fragmented like a field.
+//!
 //! # Lost inspection is refused, not tolerated
 //!
 //! A condition under which some byte the origin parses would go uninspected is
-//! a [`StrictError`]: no delimiter line in the first 64 KiB, a delimiter line
-//! after the close delimiter, more than [`MAX_PARTS`] parts, a header block
-//! over the caps, delimiter padding over [`MAX_DELIMITER_PADDING`], and a gap
-//! between windows. From that point the scanner reads the rest of the body
-//! raw ([`Phase::Raw`]), so a request let through by `log_only_mode` is still
-//! inspected. Conditions that lose nothing (a short preamble, an epilogue
-//! without a delimiter line, `--<boundary>X` lines, nameless parts, LF-only
-//! line breaks, a body that ends inside a part) are tolerated.
+//! a [`StrictError`]: no delimiter line in the first 64 KiB, a line that
+//! starts with the delimiter but is neither a delimiter line nor the close
+//! (`--<boundary>X`, `--<boundary>--X`, or padding over
+//! [`MAX_TRANSPORT_PADDING`]; PHP may read one there, as it compares delimiter
+//! lines as C strings), a line that starts with the delimiter after the close
+//! delimiter, a part header block or `Content-Disposition` PHP reads
+//! differently ([`is_disposition`], [`disposition_params`]), more than
+//! [`MAX_PARTS`] parts, a header block over the caps, and a gap between
+//! windows. From that point the
+//! scanner reads the rest of the body raw ([`Phase::Raw`]), so a request let
+//! through by `log_only_mode` is still inspected. Conditions that lose
+//! nothing (a short preamble, an epilogue without a delimiter line, nameless
+//! parts, LF-only line breaks, a body that ends inside a part) are tolerated.
+//!
+//! Whether a body yields a part at all depends on where the caller's buffer
+//! ends, so that is the caller's decision: [`MultipartWindow::partless`] says
+//! no part has opened yet, and a caller whose buffer starts the body refuses
+//! it as [`StrictError::NoParts`].
+//!
+//! # Residuals
+//!
+//! A header block that a delimiter line cuts short is dropped, as no origin
+//! parses a part without its header terminator. PHP reads such a block on
+//! past the delimiter line, so a `name=` in it can name the value PHP reads
+//! after it; that value still reaches `REQUEST_BODY` here, but not under that
+//! name. A header block still open when the body ends is never shown.
 //!
 //! # Bounds
 //!
@@ -56,7 +78,10 @@ use std::mem;
 use waf_common::MAX_FORM_ARGS;
 use waf_common::metrics::{self, BudgetEvent};
 
-use super::{MAX_BOUNDARY_LEN, MAX_PART_HEADER_BYTES, MAX_PART_HEADER_LINES, disposition_params, is_disposition, text};
+use super::{
+    MAX_BOUNDARY_LEN, MAX_PART_HEADER_BYTES, MAX_PART_HEADER_LINES, MAX_TRANSPORT_PADDING, StrictError,
+    disposition_params, is_disposition, text,
+};
 use crate::checks::body_processors::{FOLD_SEPARATOR, FRAGMENT_BYTES, FRAGMENT_OVERLAP_BYTES, incomplete_utf8_tail};
 
 /// Parts one request may carry before it is refused.
@@ -67,53 +92,8 @@ use crate::checks::body_processors::{FOLD_SEPARATOR, FRAGMENT_BYTES, FRAGMENT_OV
 /// to bound the scanner.
 const MAX_PARTS: u32 = 1000;
 
-/// Transport padding (SP and HT) allowed between a boundary and the line break
-/// of its delimiter line.
-///
-/// RFC 2046 allows padding but bounds nothing; real clients send none. The
-/// bound is what keeps the line head the scanner carries across a window edge
-/// to a constant.
-const MAX_DELIMITER_PADDING: usize = 64;
-
 /// A body whose first 64 KiB hold no delimiter line holds no part.
 const NO_PARTS_WITHIN: u64 = 64 * 1024;
-
-/// Why a multipart body is refused, decided from the body bytes and their
-/// offsets. One is latched per request, at its first occurrence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StrictError {
-    /// No delimiter line in the first 64 KiB of the body.
-    NoParts,
-    /// A delimiter line after the close delimiter: a parser that reads past
-    /// the close (PHP does) parses a part the rules never saw.
-    DelimiterAfterClose,
-    /// More than [`MAX_PARTS`] parts in one request.
-    Parts,
-    /// A part header block over [`MAX_PART_HEADER_BYTES`].
-    PartHeaderBytes,
-    /// A part header block over [`MAX_PART_HEADER_LINES`] lines.
-    PartHeaderLines,
-    /// More than [`MAX_DELIMITER_PADDING`] bytes of transport padding after a
-    /// boundary.
-    DelimiterPadding,
-    /// The caller skipped bytes between two windows.
-    WindowDesync,
-}
-
-impl StrictError {
-    /// The reason as it appears in the block detail and the log.
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::NoParts => "no_parts",
-            Self::DelimiterAfterClose => "delimiter_after_close",
-            Self::Parts => "parts",
-            Self::PartHeaderBytes => "part_header_bytes",
-            Self::PartHeaderLines => "part_header_lines",
-            Self::DelimiterPadding => "delimiter_padding",
-            Self::WindowDesync => "window_desync",
-        }
-    }
-}
 
 /// What one window of a multipart body shows the rules. Everything is owned,
 /// so each value keeps one address for as long as the caller holds it.
@@ -132,19 +112,19 @@ pub struct MultipartWindow {
     /// `MULTIPART_PART_HEADERS`: the lines of every header block that
     /// completed in this window, verbatim.
     pub part_headers: Vec<String>,
-    /// `REQUEST_BODY`: the quoted parameter values of the header blocks and
-    /// the field fragments of this window, newline-separated. File content is
-    /// absent (see `super::Multipart::payload_surface`). While no delimiter
-    /// line has been seen, the window's bytes themselves; after a strict
-    /// error, the raw window.
+    /// `REQUEST_BODY`: the preamble and epilogue text, the quoted parameter
+    /// values of the header blocks and the field fragments of this window,
+    /// newline-separated. File content is absent (see the module
+    /// documentation of `super`). After a strict error, the raw window.
     pub body: String,
     /// The first strict error of the request and its absolute offset, handed
     /// over in the window it was found in and never again.
     pub strict: Option<(StrictError, u64)>,
-    /// No delimiter line has been seen by the end of this window: every byte
-    /// so far was preamble. A caller that knows this window ends the body
-    /// refuses it as [`StrictError::NoParts`].
-    pub in_preamble: bool,
+    /// No part has opened by the end of this window: no part header block
+    /// has completed, and the body has not ended its envelope with a close
+    /// delimiter that cut no header block short. A caller whose buffer starts
+    /// the body refuses it as [`StrictError::NoParts`].
+    pub partless: bool,
 }
 
 /// Where the scanner is in the envelope.
@@ -177,6 +157,22 @@ enum Head {
     Dash,
     /// The whole delimiter, then `n` bytes of padding and a CR.
     Cr(usize),
+    /// The close delimiter, then `n` bytes of transport padding.
+    Close(usize),
+    /// The close delimiter, padding and a CR.
+    CloseCr,
+}
+
+/// Whether a part has opened yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Opening {
+    /// No part header block has completed or been cut short.
+    None,
+    /// No part header block has completed, and a delimiter line cut one
+    /// short.
+    Dropped,
+    /// A part header block has completed.
+    Opened,
 }
 
 /// Where emitted text goes.
@@ -185,6 +181,8 @@ enum Sink<'a> {
     /// A field's value: an `ARGS_POST` member when it is named, and
     /// `REQUEST_BODY` either way.
     Field(Option<&'a str>),
+    /// The preamble and the epilogue: `REQUEST_BODY` only.
+    Text,
     /// Raw bytes after a strict error: an anonymous member and `REQUEST_BODY`.
     Raw,
 }
@@ -195,9 +193,6 @@ struct Out {
     window: MultipartWindow,
     /// Members past [`MAX_FORM_ARGS`], as `name=value` entries.
     fold: String,
-    /// The window's preamble bytes, shown only if the window never leaves the
-    /// preamble.
-    preamble: Vec<u8>,
 }
 
 impl Out {
@@ -207,7 +202,10 @@ impl Out {
                 self.body(&value);
                 self.member(name, value);
             }
-            Sink::Field(None) => self.body(&value),
+            // The line break after the close delimiter, or before the first
+            // one, is not text a rule can read anything in.
+            Sink::Text if value.trim_ascii().is_empty() => {}
+            Sink::Field(None) | Sink::Text => self.body(&value),
             Sink::Raw => {
                 self.body(&value);
                 self.member("", value);
@@ -323,10 +321,10 @@ struct HeaderBlock {
 }
 
 impl HeaderBlock {
-    /// The block as `super::Multipart` measured it: up to the end of the last
-    /// header line, without its line break. A line still being read counts
-    /// once it holds more than a lone CR, because only an empty line can end
-    /// the block.
+    /// The block as the caps measure it: up to the end of the last header
+    /// line, without its line break. A line still being read counts once it
+    /// holds more than a lone CR, because only an empty line can end the
+    /// block.
     fn measured(&self) -> usize {
         let partial = self.buf.get(self.line_start..).unwrap_or_default();
         let partial = partial.strip_suffix(b"\r").unwrap_or(partial);
@@ -375,10 +373,14 @@ pub struct MultipartScanner {
     /// Absolute offset of the open header block's first byte.
     header_at: u64,
     field: Field,
+    /// The preamble or epilogue text being shown.
+    text: Fragment,
     /// The raw text shown after a strict error.
     raw: Fragment,
     /// Parts opened so far in this request.
     parts: u32,
+    /// Whether a part header block has completed, or been cut short.
+    opening: Opening,
     /// The first strict error and its offset.
     strict: Option<(StrictError, u64)>,
     /// `strict` was handed over.
@@ -394,8 +396,8 @@ impl MultipartScanner {
     ///
     /// `boundary` is the declared value, unquoted. One that cannot delimit
     /// lines (empty, longer than RFC 2046 allows, or holding a line break)
-    /// leaves the scanner reading the body raw; the caller refuses such a
-    /// header on its own.
+    /// leaves the scanner reading the body raw; [`super::boundary`] refuses
+    /// such a header on its own.
     pub fn new(boundary: &str) -> Self {
         let usable = !boundary.is_empty() && boundary.len() <= MAX_BOUNDARY_LEN && !boundary.contains(['\r', '\n']);
         let mut delimiter = Vec::with_capacity(boundary.len().saturating_add(2));
@@ -412,8 +414,10 @@ impl MultipartScanner {
             header: HeaderBlock::default(),
             header_at: 0,
             field: Field::default(),
+            text: Fragment::default(),
             raw: Fragment::default(),
             parts: 0,
+            opening: Opening::None,
             strict: None,
             reported: false,
             gap: None,
@@ -439,7 +443,11 @@ impl MultipartScanner {
             }
         }
         self.end_of_window(&mut out);
-        out.window.in_preamble = self.phase == Phase::Preamble;
+        out.window.partless = match self.opening {
+            Opening::None => self.phase != Phase::Epilogue,
+            Opening::Dropped => true,
+            Opening::Opened => false,
+        };
         if !self.reported && self.strict.is_some() {
             out.window.strict = self.strict;
             self.reported = true;
@@ -475,33 +483,30 @@ impl MultipartScanner {
         };
         match self.head {
             Head::Body => self.run(rest, out),
-            Head::Prefix(n) => {
-                if self.delimiter.get(n) == Some(&b) {
-                    self.line.push(b);
-                    let n = n.saturating_add(1);
-                    self.head = if n == self.delimiter.len() {
-                        Head::Padding(0)
-                    } else {
-                        Head::Prefix(n)
-                    };
-                    1
+            Head::Prefix(n) if self.delimiter.get(n) == Some(&b) => {
+                self.line.push(b);
+                let n = n.saturating_add(1);
+                if n < self.delimiter.len() {
+                    self.head = Head::Prefix(n);
+                } else if self.phase == Phase::Epilogue {
+                    // PHP goes on parsing after the close, and it takes any
+                    // line that starts with the delimiter for one.
+                    self.fail(StrictError::DelimiterAfterClose, self.line_at, out);
                 } else {
-                    self.diverge(rest, out)
+                    self.head = Head::Padding(0);
                 }
+                1
             }
+            Head::Prefix(_) => self.diverge(rest, out),
             Head::Padding(n) => match b {
                 b'-' if n == 0 => {
                     self.line.push(b);
                     self.head = Head::Dash;
                     1
                 }
-                b' ' | b'\t' => {
+                b' ' | b'\t' if n < MAX_TRANSPORT_PADDING => {
                     self.line.push(b);
-                    if n >= MAX_DELIMITER_PADDING {
-                        self.fail(StrictError::DelimiterPadding, self.line_at, out);
-                    } else {
-                        self.head = Head::Padding(n.saturating_add(1));
-                    }
+                    self.head = Head::Padding(n.saturating_add(1));
                     1
                 }
                 b'\r' => {
@@ -514,7 +519,7 @@ impl MultipartScanner {
                     self.delimiter_line(false, out);
                     1
                 }
-                _ => self.diverge(rest, out),
+                _ => self.invalid_delimiter(rest, out),
             },
             Head::Dash if b == b'-' => {
                 self.line.push(b);
@@ -526,8 +531,44 @@ impl MultipartScanner {
                 self.delimiter_line(false, out);
                 1
             }
-            Head::Dash | Head::Cr(_) => self.diverge(rest, out),
+            Head::Close(n) => match b {
+                b' ' | b'\t' if n < MAX_TRANSPORT_PADDING => {
+                    self.line.push(b);
+                    self.head = Head::Close(n.saturating_add(1));
+                    1
+                }
+                b'\r' => {
+                    self.line.push(b);
+                    self.head = Head::CloseCr;
+                    1
+                }
+                b'\n' => self.close_line_end(),
+                _ => self.invalid_delimiter(rest, out),
+            },
+            Head::CloseCr if b == b'\n' => self.close_line_end(),
+            Head::Dash | Head::Cr(_) | Head::CloseCr => self.invalid_delimiter(rest, out),
         }
+    }
+
+    /// The LF that ends the close delimiter's line: the epilogue starts at
+    /// the next byte.
+    fn close_line_end(&mut self) -> usize {
+        self.line.clear();
+        self.head = Head::Prefix(0);
+        self.line_at = self.pos.saturating_add(1);
+        1
+    }
+
+    /// The current line starts with the whole delimiter but is neither a
+    /// delimiter line nor the close: transport padding (at most
+    /// [`MAX_TRANSPORT_PADDING`]) and the line break must follow, after `--`
+    /// for the close. An origin that compares delimiter lines as C strings, or
+    /// by prefix, reads one there (PHP does), so it is refused as
+    /// `ModSecurity` refuses it, and `rest` is read raw.
+    fn invalid_delimiter(&mut self, rest: &[u8], out: &mut Out) -> usize {
+        self.fail(StrictError::InvalidDelimiter, self.line_at, out);
+        self.raw.push(rest, Sink::Raw, out);
+        rest.len()
     }
 
     /// The current line is not a delimiter line: the line break before it and
@@ -550,7 +591,7 @@ impl MultipartScanner {
             return;
         }
         match self.phase {
-            Phase::Preamble => out.preamble.extend_from_slice(bytes),
+            Phase::Preamble | Phase::Epilogue => self.text.push(bytes, Sink::Text, out),
             Phase::Headers => {
                 self.header.buf.extend_from_slice(bytes);
                 self.check_header_bytes(out);
@@ -560,10 +601,9 @@ impl MultipartScanner {
                 .value
                 .push(bytes, Sink::Field(self.field.name.as_deref()), out),
             Phase::Raw => self.raw.push(bytes, Sink::Raw, out),
-            // File content is never copied (upstream's rule, see
-            // `super::Multipart::payload_surface`) and the epilogue carries
-            // nothing: only their line starts are read.
-            Phase::FileBody | Phase::Epilogue => {}
+            // File content is never copied (upstream's rule, see the module
+            // documentation of `super`): only its line starts are read.
+            Phase::FileBody => {}
         }
     }
 
@@ -575,12 +615,12 @@ impl MultipartScanner {
         let run = rest.get(..used).unwrap_or(rest);
         let ends_line = eol.is_some();
         match self.phase {
-            Phase::Preamble => out.preamble.extend_from_slice(run),
+            Phase::Preamble | Phase::Epilogue => self.text.push(run, Sink::Text, out),
             Phase::Headers => self.header_bytes(run, ends_line, out),
             Phase::FieldBody => self.field_bytes(run, ends_line, out),
             Phase::Raw => self.raw.push(run, Sink::Raw, out),
             // Not copied; see `ordinary`.
-            Phase::FileBody | Phase::Epilogue => {}
+            Phase::FileBody => {}
         }
         if ends_line && self.phase != Phase::Raw {
             self.head = Head::Prefix(0);
@@ -662,14 +702,22 @@ impl MultipartScanner {
         let header = mem::take(&mut self.header);
         let block = header.block();
         let mut disposition = None;
+        let mut invalid = None;
         for line in block.split(|&b| b == b'\n') {
             let line = line.strip_suffix(b"\r").unwrap_or(line);
             if line.is_empty() {
                 continue;
             }
             out.window.part_headers.push(text(line).into_owned());
-            if disposition.is_none() && is_disposition(line) == Ok(true) {
-                disposition = Some(line);
+            if invalid.is_some() {
+                continue;
+            }
+            match is_disposition(line) {
+                // PHP binds the first, other parsers the last.
+                Ok(true) if disposition.is_some() => invalid = Some(StrictError::InvalidPartHeader),
+                Ok(true) => disposition = Some(line),
+                Ok(false) => {}
+                Err(error) => invalid = Some(error),
             }
         }
         // The quoted parameter values are the only part of the envelope an
@@ -677,12 +725,21 @@ impl MultipartScanner {
         for quoted in block.split(|&b| b == b'"').skip(1).step_by(2) {
             out.body(&text(quoted));
         }
-        // The header lines and dispositions these helpers refuse are refused
-        // once the scanner reports `super::StrictError`; until then such a
-        // part is read as a nameless field.
-        let (name, filename) = disposition
-            .and_then(|line| disposition_params(line).ok())
-            .unwrap_or_default();
+        let read = match (invalid, disposition) {
+            (Some(error), _) => Err(error),
+            (None, Some(line)) => disposition_params(line),
+            (None, None) => Ok((None, None)),
+        };
+        // A header block PHP reads differently is refused; its lines were
+        // shown, and its payload is read raw.
+        let (name, filename) = match read {
+            Ok(read) => read,
+            Err(error) => {
+                self.fail(error, self.header_at, out);
+                return;
+            }
+        };
+        self.opening = Opening::Opened;
         if let Some(filename) = filename {
             out.window.files.push(text(filename).into_owned());
             if let Some(name) = name {
@@ -699,22 +756,20 @@ impl MultipartScanner {
     }
 
     /// A complete delimiter line (`close`: the close delimiter) at a true line
-    /// start. Its bytes are in `self.line`.
+    /// start, never in the epilogue. Its bytes are in `self.line`.
     fn delimiter_line(&mut self, close: bool, out: &mut Out) {
         let at = self.line_at;
-        if self.phase == Phase::Epilogue {
-            self.fail(StrictError::DelimiterAfterClose, at, out);
-            return;
-        }
         self.held = b"";
-        self.line.clear();
         self.end_part(out);
         if close {
-            // The rest of the close line, and everything after it, is epilogue.
+            // Everything after the close line is epilogue. The line itself
+            // runs on to its line break with transport padding only, and its
+            // bytes stay in `self.line` until then.
             self.phase = Phase::Epilogue;
-            self.head = Head::Body;
+            self.head = Head::Close(0);
             return;
         }
+        self.line.clear();
         self.phase = Phase::Headers;
         self.header = HeaderBlock::default();
         self.parts = self.parts.saturating_add(1);
@@ -727,25 +782,33 @@ impl MultipartScanner {
         self.header_at = self.line_at;
     }
 
-    /// A delimiter line ends the open part. A header block it cuts short is
-    /// dropped: no origin parses a part without its header terminator.
+    /// A delimiter line ends the preamble or the open part. A header block it
+    /// cuts short is dropped: no origin parses a part without its header
+    /// terminator.
     fn end_part(&mut self, out: &mut Out) {
         match self.phase {
+            Phase::Preamble => self.text.finish(Sink::Text, out),
             Phase::FieldBody => {
                 let mut field = mem::take(&mut self.field);
                 field.value.finish(Sink::Field(field.name.as_deref()), out);
             }
-            Phase::Headers => self.header = HeaderBlock::default(),
-            // Nothing of these is held.
-            Phase::Preamble | Phase::FileBody | Phase::Epilogue | Phase::Raw => {}
+            Phase::Headers => {
+                self.header = HeaderBlock::default();
+                if self.opening == Opening::None {
+                    self.opening = Opening::Dropped;
+                }
+            }
+            // Nothing of these is held, and the epilogue never ends.
+            Phase::FileBody | Phase::Epilogue | Phase::Raw => {}
         }
         self.pending_cr = false;
     }
 
     /// Latch `reason` (if it is the first) and read the rest of the body raw,
     /// starting with whatever was in flight: the open field's last bytes as
-    /// its final fragment, an unfinished header block, this window's
-    /// preamble, and the line head.
+    /// its final fragment, an unfinished header block, the preamble or
+    /// epilogue text (whose fragment the raw text continues), and the line
+    /// head.
     fn fail(&mut self, reason: StrictError, at: u64, out: &mut Out) {
         if self.strict.is_none() {
             self.strict = Some((reason, at));
@@ -762,12 +825,9 @@ impl MultipartScanner {
                 let block = mem::take(&mut self.header).buf;
                 self.raw.push(&block, Sink::Raw, out);
             }
-            Phase::Preamble => {
-                let preamble = mem::take(&mut out.preamble);
-                self.raw.push(&preamble, Sink::Raw, out);
-            }
+            Phase::Preamble | Phase::Epilogue => self.raw = mem::take(&mut self.text),
             // Nothing of these is held, or it is already raw.
-            Phase::FileBody | Phase::Epilogue | Phase::Raw => {}
+            Phase::FileBody | Phase::Raw => {}
         }
         let held = mem::take(&mut self.held);
         let line = mem::take(&mut self.line);
@@ -785,23 +845,17 @@ impl MultipartScanner {
                 let Field { name, value } = &mut self.field;
                 value.flush(Sink::Field(name.as_deref()), out);
             }
-            Phase::Preamble => {
-                // Nothing parsed yet: the window's bytes are what the
-                // `REQUEST_BODY` rules read, as for an envelope that yields
-                // nothing.
-                let preamble = mem::take(&mut out.preamble);
-                out.body(&String::from_utf8_lossy(&preamble));
-            }
+            Phase::Preamble | Phase::Epilogue => self.text.flush(Sink::Text, out),
             Phase::Raw => self.raw.flush(Sink::Raw, out),
             // Nothing is open in these.
-            Phase::Headers | Phase::FileBody | Phase::Epilogue => {}
+            Phase::Headers | Phase::FileBody => {}
         }
     }
 
     /// Bytes the scanner holds between windows. Exists so tests can pin the
     /// memory bound.
     #[cfg(test)]
-    fn retained_bytes(&self) -> usize {
+    pub fn retained_bytes(&self) -> usize {
         [
             self.delimiter.len(),
             self.line.len(),
@@ -809,6 +863,7 @@ impl MultipartScanner {
             self.header.buf.len(),
             self.field.name.as_ref().map_or(0, String::len),
             self.field.value.buf.len(),
+            self.text.buf.len(),
             self.raw.buf.len(),
         ]
         .iter()
@@ -840,7 +895,7 @@ mod tests {
         part_headers: Vec<String>,
         bodies: Vec<String>,
         strict: Vec<(StrictError, u64)>,
-        in_preamble: bool,
+        partless: bool,
         max_retained: usize,
     }
 
@@ -852,7 +907,7 @@ mod tests {
             self.part_headers.extend(window.part_headers);
             self.bodies.push(window.body);
             self.strict.extend(window.strict);
-            self.in_preamble = window.in_preamble;
+            self.partless = window.partless;
         }
 
         fn body(&self) -> String {
@@ -916,7 +971,7 @@ mod tests {
         );
         assert_eq!(run.body(), "file\nreport.pdf\nnote\nhi", "file content is absent");
         assert_eq!(run.strict, NO_STRICT);
-        assert!(!run.in_preamble);
+        assert!(!run.partless);
     }
 
     /// The same bytes are a parameter in a field and withheld in a file,
@@ -974,11 +1029,11 @@ mod tests {
         assert_eq!(run.body(), "empty\njust payload\nnameless\nlast");
     }
 
-    /// `--<boundary>` is a delimiter only at a true line start and only when a
-    /// line break, padding or `--` follows it.
+    /// `--<boundary>` is a delimiter only at a true line start; a line that
+    /// starts with part of it, or holds it later, is field data.
     #[test]
     fn delimiter_lookalikes_are_field_data() {
-        let value = "x--b\r\n--bXtra\r\n--b-\r\n--b \tz\r\n--b\rq\r\n\r\r\n-";
+        let value = "x--b\r\n--\r\n-b\r\n--c\r\n --b\r\n\t--b\r\n\r--b\r\n\r\r\n-";
         let body = format!("--b\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\n{value}\r\n--b--\r\n");
         let run = whole(B, body.as_bytes());
         assert_eq!(run.args, pairs(&[("f", value)]));
@@ -987,7 +1042,7 @@ mod tests {
     /// RFC 2046 transport padding after a delimiter, up to the bound.
     #[test]
     fn transport_padding_is_tolerated_up_to_its_bound() {
-        let pad = " ".repeat(MAX_DELIMITER_PADDING);
+        let pad = " ".repeat(MAX_TRANSPORT_PADDING);
         let body =
             format!("--b{pad}\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nx\r\n--b\t\r\n\r\ny\r\n--b--");
         let run = whole(B, body.as_bytes());
@@ -996,13 +1051,37 @@ mod tests {
         assert_eq!(run.body(), "f\nx\ny");
     }
 
+    /// The preamble and the epilogue are not parts, but their text is
+    /// `REQUEST_BODY`: an origin may read either some other way.
     #[test]
-    fn a_preamble_and_an_epilogue_are_not_parts() {
-        let body = "This is the preamble.\r\n--b\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nx\r\n\
+    fn a_preamble_and_an_epilogue_are_text_not_parts() {
+        let body = "{\"q\":\"preamble\"}\r\n--b\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nx\r\n\
                     --b--\r\nThis is the epilogue. --b\r\n";
         let run = whole(B, body.as_bytes());
         assert_eq!(run.args, pairs(&[("f", "x")]));
-        assert_eq!(run.body(), "f\nx", "neither is shown once a part was parsed");
+        assert_eq!(
+            run.body(),
+            "{\"q\":\"preamble\"}\r\n\nf\nx\nThis is the epilogue. --b\r\n"
+        );
+        assert_eq!(run.strict, NO_STRICT);
+        assert!(!run.partless);
+    }
+
+    /// The epilogue's text is shown window by window in fragments that share
+    /// 4 KiB, so a payload cut by a window edge is still whole in one of them.
+    #[test]
+    fn a_long_epilogue_is_shown_in_overlapping_fragments() {
+        let mut body = String::from("--b\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nx\r\n--b--\r\n");
+        body.push_str(&"e".repeat(100_000));
+        let payload = "java.lang.Runtime.getRuntime().exec(\"id\")";
+        let at = 64 * 1024 - 10;
+        body.replace_range(at..at + payload.len(), payload);
+        let run = scan(B, body.as_bytes(), 64 * 1024, 4 * 1024);
+        assert!(run.bodies.len() >= 2);
+        assert!(
+            run.bodies.iter().any(|window| window.contains(payload)),
+            "the payload across the window edge is whole in one window"
+        );
         assert_eq!(run.strict, NO_STRICT);
     }
 
@@ -1011,33 +1090,67 @@ mod tests {
     #[test]
     fn a_body_without_a_delimiter_is_shown_whole_and_flagged() {
         let run = whole(B, b"<?php system($_GET['c']); ?>");
-        assert!(run.in_preamble);
+        assert!(run.partless);
         assert_eq!(run.body(), "<?php system($_GET['c']); ?>");
         assert!(run.strict.is_empty(), "under 64 KiB the caller decides");
         let closed = whole(B, b"--b--\r\n");
-        assert!(!closed.in_preamble, "the close delimiter alone is an empty form");
+        assert!(!closed.partless, "the close delimiter alone is an empty form");
         assert_eq!(closed.body(), "");
     }
 
+    /// Whether a part opened decides `partless`: a header block cut short by
+    /// a delimiter line opens none, nor does one the window cuts.
     #[test]
-    fn a_header_block_cut_by_a_delimiter_is_dropped() {
+    fn partless_until_a_header_block_completes() {
         let run = whole(B, b"--b\ntest\n--b\nyet another test\n--b--\n");
         assert_eq!(run.part_headers, strings(&[]));
         assert_eq!(run.args, pairs(&[]));
         assert_eq!(run.strict, NO_STRICT);
-        assert!(!run.in_preamble);
+        assert!(run.partless, "every header block was cut short");
+
+        let body = b"pre\r\n--b\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nv\r\n--b--";
+        let terminator = body.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        for (end, partless) in [
+            (0, true),
+            (5, true),
+            (12, true),
+            (terminator + 3, true),
+            (terminator + 4, false),
+        ] {
+            let mut scanner = MultipartScanner::new(B);
+            let first = scanner.feed(body.get(..end).unwrap(), 0);
+            assert_eq!(first.partless, partless, "cut at {end}");
+            let rest = scanner.feed(body.get(end..).unwrap(), u64::try_from(end).unwrap());
+            assert!(!rest.partless, "cut at {end}: the part opened later");
+            assert_eq!(rest.strict, None, "cut at {end}");
+        }
+        assert!(
+            !whole(B, b"--b\r\n\r\nv\r\n--b\nX: 1\n--b--").partless,
+            "one part opened"
+        );
     }
 
+    /// Header lines reach the rules verbatim. A line whose name is not spelt
+    /// `Content-Disposition` is another header, and a second
+    /// `Content-Disposition` is refused: PHP binds the first, other parsers
+    /// the last.
     #[test]
-    fn header_lines_are_verbatim_and_the_first_disposition_binds() {
-        let body = "--b\r\n\x0eContent-Disposition: form-data; name=\"file\"; filename=\"1.php\"\r\n\
-                    Content-Disposition: form-data; name=\"post\"\r\n\
-                    Content-Disposition: form-data; name=\"z\"; filename=\"z.php\"\r\n\r\nx\r\n--b--";
+    fn header_lines_are_verbatim_and_one_disposition_binds() {
+        let lines = "--b\r\n\x0eContent-Disposition: form-data; name=\"file\"; filename=\"1.php\"\r\n\
+                     Content-Disposition: form-data; name=\"post\"\r\n";
+        let body = format!("{lines}\r\nx\r\n--b--");
         let run = whole(B, body.as_bytes());
-        assert_eq!(run.part_headers.len(), 3);
+        assert_eq!(run.part_headers.len(), 2);
         assert!(run.part_headers.first().is_some_and(|line| line.starts_with('\u{0e}')));
         assert!(run.files.is_empty(), "the second line binds, and it is not a file");
         assert_eq!(run.args, pairs(&[("post", "x")]));
+        assert_eq!(run.strict, NO_STRICT);
+
+        let second = format!("{lines}Content-Disposition: form-data; name=\"z\"; filename=\"z.php\"\r\n\r\nx\r\n--b--");
+        let run = whole(B, second.as_bytes());
+        assert_eq!(run.part_headers.len(), 3);
+        assert_eq!(run.strict, [(StrictError::InvalidPartHeader, 5)]);
+        assert_eq!(run.files, strings(&[]));
     }
 
     #[test]
@@ -1071,7 +1184,7 @@ mod tests {
         let mut binary = b"--b\r\nContent-Disposition: form-data; name=\"bin\"; filename=\"a.bin\"\r\n\
                            Content-Type: application/octet-stream\r\n\r\n"
             .to_vec();
-        binary.extend_from_slice(b"\x00\r\n--\r\n--b\x00\r\n--bX\r\n--b-\r\n\n--b \tq\r\r\n\xff\xfe--b");
+        binary.extend_from_slice(b"\x00\r\n--\r\n-b\x01\r\n--c\r\n -b-\r\n\n\t--b \tq\r\r\n\xff\xfe--b");
         binary.extend_from_slice(b"\r\n--b\r\nContent-Disposition: form-data; name=\"after\"\r\n\r\nok\r\n--b--\r\n");
         vec![
             (
@@ -1093,7 +1206,7 @@ mod tests {
             ),
             (
                 b"preamble line\r\n--not\r\n--b\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nv\r\n\
-                  --b--\r\nepilogue --b\r\n--bX\r\n"
+                  --b--\r\nepilogue --b\r\n-bX\r\n"
                     .to_vec(),
                 vec![],
             ),
@@ -1276,10 +1389,20 @@ mod tests {
         header_lines.push_str("\r\nSECRET\r\n--b--");
         let padding = format!(
             "{first}--b{}\r\n\r\nSECRET\r\n--b--",
-            " ".repeat(MAX_DELIMITER_PADDING + 1)
+            " ".repeat(MAX_TRANSPORT_PADDING + 1)
         );
         let after_close = format!("{first}--b--\r\nepilogue\r\n{}--b--", part("q", "SECRET"));
         let after_close_at = u64::try_from(after_close.rfind("--b\r\nContent").unwrap()).unwrap();
+        // Any line that starts with the delimiter counts after the close.
+        let prefix_after_close = format!("{first}--b--\r\nepilogue\r\n--bX SECRET\r\n");
+        let prefix_after_close_at = u64::try_from(prefix_after_close.rfind("--bX").unwrap()).unwrap();
+        // A line that starts with the delimiter and holds a NUL, in a file
+        // part, smuggles a field PHP parses: the part after it.
+        let nul = format!(
+            "{first}--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\r\n\
+             data\r\n--b\0\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\nSECRET\r\n--b--"
+        );
+        let nul_at = u64::try_from(nul.find("--b\0").unwrap()).unwrap();
         let mut parts = String::new();
         for i in 0..=MAX_PARTS {
             parts.push_str(&part(&format!("f{i}"), "1"));
@@ -1302,9 +1425,9 @@ mod tests {
                 block_at,
             ),
             (
-                "delimiter_padding",
+                "invalid_delimiter",
                 padding,
-                StrictError::DelimiterPadding,
+                StrictError::InvalidDelimiter,
                 u64::try_from(first.len()).unwrap(),
             ),
             (
@@ -1313,6 +1436,13 @@ mod tests {
                 StrictError::DelimiterAfterClose,
                 after_close_at,
             ),
+            (
+                "delimiter_after_close",
+                prefix_after_close,
+                StrictError::DelimiterAfterClose,
+                prefix_after_close_at,
+            ),
+            ("invalid_delimiter", nul, StrictError::InvalidDelimiter, nul_at),
             ("parts", parts, StrictError::Parts, parts_at),
         ] {
             assert_eq!(reason.label(), label);
@@ -1340,9 +1470,157 @@ mod tests {
             at_cap.push_str(&part(&format!("f{i}"), "1"));
         }
         at_cap.push_str("--b--");
-        let padded = format!("--b{}\r\n\r\nv\r\n--b--", " ".repeat(MAX_DELIMITER_PADDING));
+        let padded = format!("--b{}\r\n\r\nv\r\n--b--", " ".repeat(MAX_TRANSPORT_PADDING));
         for body in [at_cap, padded] {
             assert_eq!(whole(B, body.as_bytes()).strict, NO_STRICT);
+        }
+    }
+
+    /// A line that starts with the whole delimiter and is neither a delimiter
+    /// line nor the close is refused at its first byte, in every phase before
+    /// the close, whatever window edge cuts it; the rest is read raw. A line
+    /// that holds the delimiter anywhere but at its start, or starts with
+    /// part of it, is data.
+    #[test]
+    fn a_line_that_only_starts_with_the_delimiter_is_refused() {
+        let field = "--b\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nv\r\n";
+        let file = "--b\r\nContent-Disposition: form-data; name=\"u\"; filename=\"u.bin\"\r\n\r\nbin\r\n";
+        for (label, head) in [
+            ("preamble", "pre\r\n"),
+            ("field", field),
+            ("file", file),
+            ("headers", "--b\r\nX: 1\r\n"),
+        ] {
+            for line in [
+                "--b\0",
+                "--b\0\r\n",
+                "--b \0\r\n",
+                "--b\r\0\n",
+                "--b-\0\n",
+                "--bX\n",
+                "--bXtra\r\n",
+                "--b-\r\n",
+                "--b-x--\r\n",
+                "--b \tz\r\n",
+                "--b\rq\r\n",
+                "--b\r\r\n",
+                "--bXYZ abc",
+            ] {
+                let body = format!("{head}{line}tail SECRET\r\n--b--");
+                let at = u64::try_from(head.len()).unwrap();
+                for step in [body.len(), 1, 3, 7] {
+                    let run = scan(B, body.as_bytes(), step, 0);
+                    assert_eq!(
+                        run.strict,
+                        [(StrictError::InvalidDelimiter, at)],
+                        "{label} {line:?} step {step}"
+                    );
+                    assert!(run.bodies.concat().contains("SECRET"), "{label} {line:?}: read raw");
+                }
+            }
+        }
+        // Not a delimiter line: a NUL before the delimiter or inside it, the
+        // delimiter later on the line, or only part of it.
+        for value in ["\0--b", "--\0b", "x--b\0", " --b\0", "--c", "-b"] {
+            let body = format!("--b\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\n{value}\r\n--b--");
+            let run = whole(B, body.as_bytes());
+            assert_eq!(run.strict, NO_STRICT, "{value:?}");
+        }
+        // The close delimiter is followed by transport padding and the line
+        // break, as `ModSecurity` requires: anything else on its line is
+        // refused at the line start, whatever window edge cuts it.
+        let at = u64::try_from(field.len()).unwrap();
+        let over = format!("--b--{}", " ".repeat(MAX_TRANSPORT_PADDING + 1));
+        for close in [
+            "--b--\0",
+            "--b--X",
+            "--b----b",
+            "--b---",
+            "--b-- x",
+            "--b--\rX",
+            "--b--\r\r",
+            over.as_str(),
+        ] {
+            let body = format!("{field}{close}\r\ntail SECRET\r\n");
+            for step in [body.len(), 1, 3, 7] {
+                let run = scan(B, body.as_bytes(), step, 0);
+                assert_eq!(
+                    run.strict,
+                    [(StrictError::InvalidDelimiter, at)],
+                    "{close:?} step {step}"
+                );
+                assert!(run.bodies.concat().contains("SECRET"), "{close:?}: read raw");
+            }
+        }
+        let at_cap = format!("--b--{}\n", " ".repeat(MAX_TRANSPORT_PADDING));
+        for close in ["--b--\r\n", "--b--\n", "--b-- \t\r\n", at_cap.as_str()] {
+            let body = format!("{field}{close}tail\r\n");
+            for step in [body.len(), 1, 3, 7] {
+                let run = scan(B, body.as_bytes(), step, 0);
+                assert_eq!(run.strict, NO_STRICT, "{close:?} step {step}");
+                assert_eq!(run.args, pairs(&[("f", "v")]), "{close:?} step {step}");
+            }
+            assert_eq!(whole(B, body.as_bytes()).body(), "f\nv\ntail\r\n", "{close:?}");
+        }
+        // A body that ends on its close line, or inside it, has nothing after
+        // it to refuse.
+        for close in ["--b--", "--b-- \t", "--b--\r", "--b-"] {
+            let body = format!("{field}{close}");
+            let run = whole(B, body.as_bytes());
+            assert_eq!(run.strict, NO_STRICT, "{close:?}");
+            assert_eq!(run.args, pairs(&[("f", "v")]), "{close:?}");
+        }
+    }
+
+    /// A part header block PHP reads differently (`super::is_disposition`,
+    /// `super::disposition_params`) is refused at the block's first byte once
+    /// the block completes, whatever window edge cuts it. Its lines are still
+    /// shown, and the rest of the body is read raw.
+    #[test]
+    fn a_part_header_block_php_reads_differently_is_refused() {
+        let first = part("a", "1");
+        let at = u64::try_from(first.len() + "--b\r\n".len()).unwrap();
+        for (headers, reason) in [
+            (
+                "Content-Disposition: form-data; name=\"doc\"\r\n\t; filename=\"shell.php\"",
+                StrictError::InvalidPartHeader,
+            ),
+            (
+                "Content-Disposition: form-data; name=\"a\"\r\ncontent-disposition: form-data; name=\"z\"",
+                StrictError::InvalidPartHeader,
+            ),
+            (
+                "X-Note: a\rContent-Disposition: form-data; name=\"a\"; filename=\"x.php\"",
+                StrictError::InvalidPartHeader,
+            ),
+            (
+                "Content-Disposition : form-data; name=\"a\"",
+                StrictError::InvalidPartHeader,
+            ),
+            (
+                "Content-Disposition: form-data; name=\"doc\"; filename=\"a.txt\"; filename=\"shell.php\"",
+                StrictError::InvalidDisposition,
+            ),
+            (
+                "Content-Disposition: form-data; name=\"doc\"; filename*=UTF-8''shell.php",
+                StrictError::InvalidDisposition,
+            ),
+            (
+                "Content-Disposition: form-data; name='doc'",
+                StrictError::InvalidDisposition,
+            ),
+        ] {
+            let body = format!("{first}--b\r\n{headers}\r\n\r\nSECRET\r\n--b--\r\n");
+            for step in [body.len(), 1, 3, 7] {
+                let run = scan(B, body.as_bytes(), step, 0);
+                let context = format!("{headers:?} step {step}");
+                assert_eq!(run.strict, [(reason, at)], "{context}");
+                assert_eq!(run.files, strings(&[]), "{context}");
+                assert!(run.args.contains(&("a".to_owned(), "1".to_owned())), "{context}");
+                assert!(run.bodies.concat().contains("SECRET"), "{context}: read raw");
+                let line = headers.split("\r\n").next().unwrap().to_owned();
+                assert!(run.part_headers.contains(&line), "{context}: the lines are shown");
+            }
         }
     }
 
@@ -1354,7 +1632,7 @@ mod tests {
         let mut scanner = MultipartScanner::new(B);
         let first = scanner.feed(body.as_bytes().get(..edge).unwrap(), 0);
         assert_eq!(first.strict, None, "the line at the edge may still be a delimiter");
-        assert!(first.in_preamble);
+        assert!(first.partless);
         let second = scanner.feed(body.as_bytes().get(edge..).unwrap(), NO_PARTS_WITHIN);
         assert_eq!(second.strict, None);
         assert_eq!(second.args, pairs(&[("f", "v")]));

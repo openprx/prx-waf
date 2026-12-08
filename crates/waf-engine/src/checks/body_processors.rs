@@ -83,7 +83,9 @@
 //! bytes arrived in it. An open JSON value is flushed at every window end, so
 //! nothing in a JSON body waits for the end of the body to be inspected; an
 //! XML construct still incomplete when the body ends is never inspected, which
-//! is harmless because origins reject an unterminated construct.
+//! is harmless because origins reject an unterminated construct. A
+//! `multipart/*` body with a declared boundary is carried the same way, by
+//! [`MultipartScanner`].
 //!
 //! The JSON dialect is a lenient superset of what mainstream origins accept
 //! (BOM, `NaN`, lone surrogates, comments, trailing commas, single quotes,
@@ -122,6 +124,8 @@ use quick_xml::events::attributes::Attribute;
 use quick_xml::events::{BytesRef, BytesStart, Event};
 use quick_xml::reader::Reader;
 use waf_common::metrics::{self, BudgetEvent};
+
+use super::multipart::{self, Boundary, MultipartScanner, MultipartWindow};
 
 /// Pre-parse structural nesting guard for Lane 2's recursive parsers
 /// (`content_security::struct_extract`). A body whose bracket / paren nesting
@@ -322,6 +326,8 @@ pub struct StructuredWindow {
     pub args: Vec<(String, String)>,
     /// `XML:/*` and `XML://@*` from the XML scanner; `None` for other routes.
     pub xml: Option<XmlBody>,
+    /// Everything CRS reads of a `multipart/*` body; `None` for other bodies.
+    pub multipart: Option<MultipartWindow>,
 }
 
 /// What `ModSecurity`'s XML body processor exposes to the two `XPath` selectors
@@ -373,8 +379,9 @@ enum ContentClass {
     /// [`is_envelope_stream`]): sniffed as JSON, where a root string opens
     /// the document too, as Json.NET reads `\0"…"`.
     EnvelopeStream,
-    /// Claimed by a processor that is not structured (multipart), or not
-    /// classified yet.
+    /// `multipart/*`: the multipart scanner, never JSON or XML.
+    Multipart,
+    /// Not classified yet.
     #[default]
     Other,
 }
@@ -417,7 +424,7 @@ fn classify(content_type: Option<&str>, charset: &Charset, first: &[u8]) -> Cont
         return ContentClass::Xml;
     }
     if media.starts_with("multipart/") {
-        return ContentClass::Other;
+        return ContentClass::Multipart;
     }
     // An HTML document is not read as XML: its markup is not data.
     ContentClass::Sniff {
@@ -958,6 +965,9 @@ enum Lexer {
     /// XML-typed body, also the one that decides whether it is JSON at all.
     Json(Box<JsonScanner>),
     Xml(Box<XmlScanner>),
+    /// The multipart scanner, for a body whose `Content-Type` declares a
+    /// boundary; a header that does not is refused by CRS on its own.
+    Multipart(Box<MultipartScanner>),
 }
 
 /// Resumable, linear JSON / XML scanner for one request body, fed one
@@ -1078,6 +1088,12 @@ impl StructuredBodyScanner {
                 if xml { Opening::JsonOrXml } else { Opening::Json },
             ),
             ContentClass::EnvelopeStream => (Plan::by_bytes(first), Opening::JsonOrString),
+            ContentClass::Multipart => {
+                if let Some(Boundary::Declared(boundary)) = content_type.map(multipart::boundary) {
+                    self.lexer = Lexer::Multipart(Box::new(MultipartScanner::new(boundary)));
+                }
+                return;
+            }
             ContentClass::Other => return,
         };
         if let Some(reason) = plan.lost {
@@ -1140,6 +1156,12 @@ impl StructuredBodyScanner {
                     xml.feed(text, at, &mut self.findings)
                 });
             }
+            Lexer::Multipart(scanner) => {
+                if gap {
+                    scanner.desync(abs);
+                }
+                out.multipart = Some(scanner.feed(text, at));
+            }
         }
         if let Some(from) = handoff {
             // The body is XML from here: sniffed unless its type routed it.
@@ -1184,10 +1206,13 @@ impl StructuredBodyScanner {
             Lexer::Json(json) if json.is_json() => BodyRoute::Json {
                 sniffed: json.sniffed(),
             },
-            Lexer::Inactive | Lexer::Json(_) => match self.class {
+            Lexer::Inactive | Lexer::Json(_) | Lexer::Multipart(_) => match self.class {
                 ContentClass::Json => BodyRoute::Json { sniffed: false },
                 ContentClass::Xml => BodyRoute::Xml,
-                ContentClass::Sniff { .. } | ContentClass::EnvelopeStream | ContentClass::Other => BodyRoute::None,
+                ContentClass::Sniff { .. }
+                | ContentClass::EnvelopeStream
+                | ContentClass::Multipart
+                | ContentClass::Other => BodyRoute::None,
             },
         }
     }
@@ -1230,6 +1255,7 @@ impl StructuredBodyScanner {
             Lexer::Inactive => 0,
             Lexer::Json(json) => json.retained_bytes(),
             Lexer::Xml(xml) => xml.carry.len().saturating_add(xml.tail.len()),
+            Lexer::Multipart(scanner) => scanner.retained_bytes(),
         };
         let mirror = self.mirror.as_ref().map_or(0, |mirror| mirror.retained_bytes());
         transcoder.saturating_add(lexer).saturating_add(mirror)
