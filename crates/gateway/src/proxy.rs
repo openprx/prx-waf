@@ -7,7 +7,7 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use pingora_core::upstreams::peer::HttpPeer;
-use pingora_http::RequestHeader;
+use pingora_http::{RequestHeader, ResponseHeader};
 use pingora_proxy::{ProxyHttp, Session};
 
 use waf_common::metrics::{self, BudgetEvent, RequestAction};
@@ -379,6 +379,38 @@ impl WafProxy {
     }
 }
 
+/// Content type of the block page written for a WAF `Block` verdict.
+const BLOCK_CONTENT_TYPE: &str = "text/html; charset=utf-8";
+
+/// Content type of the WAF's short plain-text refusals (400, 404, 413, 431, 503).
+const REFUSAL_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
+
+/// Header for a response the WAF writes itself instead of the origin's.
+///
+/// Every such response says what its body is (`content-type`), forbids MIME
+/// sniffing (`x-content-type-options: nosniff`), and forbids any cache between
+/// this WAF and the client from keeping it (`cache-control: no-store`), so one
+/// client's refusal is never replayed to another.
+fn waf_response_header(status: u16, content_type: &'static str) -> pingora_core::Result<Box<ResponseHeader>> {
+    let mut response = ResponseHeader::build(status, Some(3))?;
+    response.insert_header(http::header::CONTENT_TYPE, content_type)?;
+    response.insert_header(http::header::CACHE_CONTROL, "no-store")?;
+    response.insert_header(http::header::X_CONTENT_TYPE_OPTIONS, "nosniff")?;
+    Ok(Box::new(response))
+}
+
+/// Header of the block page written for a WAF `Block` verdict, in the header
+/// or the body phase.
+fn block_response_header(status: u16) -> pingora_core::Result<Box<ResponseHeader>> {
+    waf_response_header(status, BLOCK_CONTENT_TYPE)
+}
+
+/// Header of a plain-text refusal (unroutable, closed site, oversized headers
+/// or body).
+fn refusal_response_header(status: u16) -> pingora_core::Result<Box<ResponseHeader>> {
+    waf_response_header(status, REFUSAL_CONTENT_TYPE)
+}
+
 /// Hop-by-hop headers (RFC 7230 §6.1) that must not be forwarded from a cached
 /// response, plus `set-cookie` which is already rejected at store time. These
 /// are connection-specific and would corrupt a replayed response.
@@ -574,8 +606,9 @@ impl ProxyHttp for WafProxy {
                 "Rejecting request with duplicate Host headers: ip={}",
                 self.extract_client_ip(session)
             );
-            let response = pingora_http::ResponseHeader::build(400, None)?;
-            session.write_response_header(Box::new(response), false).await?;
+            session
+                .write_response_header(refusal_response_header(400)?, false)
+                .await?;
             session
                 .write_response_body(Some(Bytes::from_static(b"Bad Request")), true)
                 .await?;
@@ -601,8 +634,9 @@ impl ProxyHttp for WafProxy {
                 "Rejecting request: header '{name}' exceeds the fold limits: ip={}",
                 self.extract_client_ip(session)
             );
-            let response = pingora_http::ResponseHeader::build(431, None)?;
-            session.write_response_header(Box::new(response), false).await?;
+            session
+                .write_response_header(refusal_response_header(431)?, false)
+                .await?;
             session
                 .write_response_body(Some(Bytes::from_static(b"Request Header Fields Too Large")), true)
                 .await?;
@@ -643,8 +677,9 @@ impl ProxyHttp for WafProxy {
                     "Rejecting request {reason}: ip={}",
                     self.extract_client_ip(session)
                 );
-                let response = pingora_http::ResponseHeader::build(400, None)?;
-                session.write_response_header(Box::new(response), false).await?;
+                session
+                    .write_response_header(refusal_response_header(400)?, false)
+                    .await?;
                 session
                     .write_response_body(Some(Bytes::from_static(b"Bad Request")), true)
                     .await?;
@@ -685,8 +720,9 @@ impl ProxyHttp for WafProxy {
             // itself, so the two together separate "refused by routing" from
             // "refused by detection", which `prxwaf_detections_total` answers.
             ctx.metric_action = Some(RequestAction::Block);
-            let response = pingora_http::ResponseHeader::build(404, None)?;
-            session.write_response_header(Box::new(response), false).await?;
+            session
+                .write_response_header(refusal_response_header(404)?, false)
+                .await?;
             session
                 .write_response_body(Some(Bytes::from_static(b"Not Found")), true)
                 .await?;
@@ -700,8 +736,9 @@ impl ProxyHttp for WafProxy {
                 "Site closed for host: {host_header}"
             );
             ctx.metric_action = Some(RequestAction::Block);
-            let response = pingora_http::ResponseHeader::build(503, None)?;
-            session.write_response_header(Box::new(response), false).await?;
+            session
+                .write_response_header(refusal_response_header(503)?, false)
+                .await?;
             session
                 .write_response_body(Some(Bytes::from_static(b"Service Unavailable")), true)
                 .await?;
@@ -772,8 +809,9 @@ impl ProxyHttp for WafProxy {
                     let status_code = *status;
                     let body_str = body.clone().unwrap_or_else(|| "Access Denied".to_string());
 
-                    let response = pingora_http::ResponseHeader::build(status_code, None)?;
-                    session.write_response_header(Box::new(response), false).await?;
+                    session
+                        .write_response_header(block_response_header(status_code)?, false)
+                        .await?;
                     let body_bytes = Bytes::from(body_str);
                     session.write_response_body(Some(body_bytes), true).await?;
                     return Ok(true);
@@ -892,8 +930,9 @@ impl ProxyHttp for WafProxy {
                 "WAF rejected request body over the {} byte inspection ceiling: ip={ip} path={path} host={host}",
                 policy.max_total_bytes,
             );
-            let response = pingora_http::ResponseHeader::build(413, None)?;
-            session.write_response_header(Box::new(response), false).await?;
+            session
+                .write_response_header(refusal_response_header(413)?, false)
+                .await?;
             session
                 .write_response_body(Some(Bytes::from_static(b"Payload Too Large")), true)
                 .await?;
@@ -965,8 +1004,9 @@ impl ProxyHttp for WafProxy {
                     let status_code = *status;
                     let body_str = block_body.clone().unwrap_or_else(|| "Access Denied".to_string());
 
-                    let response = pingora_http::ResponseHeader::build(status_code, None)?;
-                    session.write_response_header(Box::new(response), false).await?;
+                    session
+                        .write_response_header(block_response_header(status_code)?, false)
+                        .await?;
                     let body_bytes = Bytes::from(body_str);
                     session.write_response_body(Some(body_bytes), true).await?;
 
@@ -1376,6 +1416,35 @@ mod tests {
         // An unparseable name cannot index a HeaderMap; report zero rather than
         // failing the refusal path that is trying to emit a metric.
         assert_eq!(header_line_count(&headers, "not a header name"), 0);
+    }
+
+    // ── Responses the WAF writes itself ─────────────────────────────────────
+
+    fn header_str<'a>(response: &'a ResponseHeader, name: &str) -> Option<&'a str> {
+        response.headers.get(name).and_then(|v| v.to_str().ok())
+    }
+
+    /// GW-17: a block page is typed, never sniffed and never cached.
+    #[test]
+    fn block_responses_carry_type_nosniff_and_no_store() {
+        for status in [403, 406, 429] {
+            let response = block_response_header(status).expect("block header builds");
+            assert_eq!(response.status.as_u16(), status);
+            assert_eq!(header_str(&response, "content-type"), Some("text/html; charset=utf-8"));
+            assert_eq!(header_str(&response, "cache-control"), Some("no-store"));
+            assert_eq!(header_str(&response, "x-content-type-options"), Some("nosniff"));
+        }
+    }
+
+    #[test]
+    fn plain_refusals_carry_type_nosniff_and_no_store() {
+        for status in [400, 404, 413, 431, 503] {
+            let response = refusal_response_header(status).expect("refusal header builds");
+            assert_eq!(response.status.as_u16(), status);
+            assert_eq!(header_str(&response, "content-type"), Some("text/plain; charset=utf-8"));
+            assert_eq!(header_str(&response, "cache-control"), Some("no-store"));
+            assert_eq!(header_str(&response, "x-content-type-options"), Some("nosniff"));
+        }
     }
 
     #[test]
