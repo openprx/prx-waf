@@ -116,7 +116,7 @@ override the matching TOML fields.
 
 ### Manual Build
 
-**Prerequisites:** Rust 1.94+, PostgreSQL 16+
+**Prerequisites:** Rust 1.95+, PostgreSQL 16+
 
 The Rust floor is `rust-version` in the workspace manifest, so `cargo` names it
 before it compiles anything rather than failing somewhere in the dependency
@@ -721,9 +721,13 @@ Every parser reachable from a request is fuzzed with [cargo-fuzz](https://github
 - [Community](https://community.openprx.dev) — OpenPRX community forum
 - [OpenPRX](https://openprx.dev) — Project homepage
 
+## Security
+
+Report vulnerabilities privately through [GitHub Security Advisories](https://github.com/openprx/prx-waf/security/advisories/new) (preferred) or to soc@sylvode.org. Do not open a public issue. See [SECURITY.md](SECURITY.md) for the disclosure process and response times.
+
 ## License
 
-Copyright (c) 2026 Span Brain LLC.
+Copyright (c) 2026 [Sylvode LLC](https://sylvode.org).
 
 Licensed under either of
 

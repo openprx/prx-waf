@@ -48,7 +48,9 @@
 //! all, no matter what the Main was configured to do.
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 
+use ipnet::IpNet;
 use tracing::warn;
 use uuid::Uuid;
 use waf_common::content_security_config::ContentSecurityConfig;
@@ -307,6 +309,104 @@ pub fn semantic_config_to_rule(cfg: &ContentSecurityConfig) -> Result<Rule, serd
         tags: Vec::new(),
         metadata,
     })
+}
+
+// ─── Breadth guard: synced allows that refuse inspection to everyone ───────────
+
+/// Shortest IPv4 prefix a synced `cluster-allow-ip` may carry (B11).
+///
+/// A synced allow short-circuits Phase 1 for every address it covers, in the
+/// bucket it names, on every worker that applies it. A /8 is already sixteen
+/// million addresses; anything wider is an "inspect nobody" switch, which is
+/// exactly what a compromised or hostile Main would push.
+pub const MIN_SYNCED_ALLOW_PREFIX_V4: u8 = 8;
+
+/// Shortest IPv6 prefix a synced `cluster-allow-ip` may carry (B11). A /32 is
+/// the allocation a whole ISP receives.
+pub const MIN_SYNCED_ALLOW_PREFIX_V6: u8 = 32;
+
+/// Why a synced allow was judged too broad to apply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BroadAllow {
+    /// An IP allow wider than [`MIN_SYNCED_ALLOW_PREFIX_V4`] /
+    /// [`MIN_SYNCED_ALLOW_PREFIX_V6`], or one covering the IPv4-mapped range at
+    /// an effective IPv4 prefix below /8.
+    IpPrefix { cidr: String },
+    /// A URL allow whose pattern matches every path.
+    UrlMatchAll { pattern: String },
+}
+
+/// Classify a synced rule as a broad allow, or `None` when it may be applied.
+///
+/// Only `source = "cluster"` rules of category [`CAT_ALLOW_IP`] or
+/// [`CAT_ALLOW_URL`] are considered, in **every** host bucket: narrowing the
+/// check to the global `"*"` bucket would leave a per-host allow-all open, and
+/// the Main knows every host code. A CIDR that does not parse is left to the
+/// loader, which already drops it with a warning.
+#[must_use]
+pub fn broad_allow(rule: &Rule) -> Option<BroadAllow> {
+    if rule.source != SOURCE_CLUSTER {
+        return None;
+    }
+    let pattern = rule.pattern.as_deref()?;
+    match rule.category.as_str() {
+        CAT_ALLOW_IP => ip_allow_is_broad(pattern).then(|| BroadAllow::IpPrefix {
+            cidr: pattern.to_string(),
+        }),
+        CAT_ALLOW_URL => {
+            let match_type = UrlMatchType::parse_str(rule.metadata.get("match_type").map_or("exact", String::as_str));
+            url_allow_matches_every_path(pattern, &match_type).then(|| BroadAllow::UrlMatchAll {
+                pattern: pattern.to_string(),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// `true` when the CIDR (or bare address, read as /32 or /128) covers more
+/// than the breadth guard allows. Parsed exactly the way [`IpRuleSet::load`]
+/// parses it, so the guard judges the same network the data plane would load.
+fn ip_allow_is_broad(entry: &str) -> bool {
+    let Ok(net) = entry
+        .parse::<IpNet>()
+        .or_else(|_| entry.parse::<IpAddr>().map(IpNet::from))
+    else {
+        return false;
+    };
+    match net {
+        IpNet::V4(v4) => v4.prefix_len() < MIN_SYNCED_ALLOW_PREFIX_V4,
+        IpNet::V6(v6) => {
+            if v6.prefix_len() < MIN_SYNCED_ALLOW_PREFIX_V6 {
+                return true;
+            }
+            // `::ffff:0:0/96` carries the whole IPv4 space. A network of at
+            // most /96 that contains its first address contains all of it.
+            let mapped_base = std::net::Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0, 0);
+            if v6.prefix_len() <= 96 && v6.contains(&mapped_base) {
+                return true;
+            }
+            // Inside the mapped range the effective IPv4 prefix is `len - 96`.
+            let segments = v6.network().segments();
+            let inside_mapped = v6.prefix_len() >= 96 && segments.get(..6) == Some(&[0, 0, 0, 0, 0, 0xffff][..]);
+            inside_mapped && v6.prefix_len() - 96 < MIN_SYNCED_ALLOW_PREFIX_V4
+        }
+    }
+}
+
+/// `true` when a URL allow of `match_type` with `pattern` matches every path.
+///
+/// `Prefix` and `Contains` match everything when the pattern is empty or `/`
+/// (every request path starts with `/`); `Suffix` only when it is empty;
+/// `Exact` never. Whitespace is trimmed first, which errs on the side of
+/// refusing: a padded `" / "` would not match in the data plane, but nobody
+/// pushes it for a narrow purpose either.
+fn url_allow_matches_every_path(pattern: &str, match_type: &UrlMatchType) -> bool {
+    let trimmed = pattern.trim();
+    match match_type {
+        UrlMatchType::Prefix | UrlMatchType::Contains => trimmed.is_empty() || trimmed == "/",
+        UrlMatchType::Suffix => trimmed.is_empty(),
+        UrlMatchType::Exact => false,
+    }
 }
 
 // ─── Decode: synced RuleRegistry → typed request-path store (consume side) ───────
@@ -817,5 +917,121 @@ mod tests {
         let store = SyncedRuleStore::from_registry(&registry);
         assert_eq!(store.block_ips.len(), 0);
         assert_eq!(store.custom_rules.len(), 0);
+    }
+
+    // ── B11 breadth guard ────────────────────────────────────────────────────
+
+    fn allow_ip(cidr: &str, host: &str) -> Rule {
+        allow_ip_to_rule(&AllowIp {
+            id: Uuid::new_v4(),
+            host_code: host.to_string(),
+            ip_cidr: cidr.to_string(),
+            remarks: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        })
+    }
+
+    fn allow_url(pattern: &str, match_type: &str) -> Rule {
+        allow_url_to_rule(&AllowUrl {
+            id: Uuid::new_v4(),
+            host_code: "h1".to_string(),
+            url_pattern: pattern.to_string(),
+            match_type: match_type.to_string(),
+            remarks: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        })
+    }
+
+    #[test]
+    fn broad_ip_allows_are_flagged_in_every_bucket() {
+        for cidr in [
+            "0.0.0.0/0",
+            "10.0.0.0/7",
+            "128.0.0.0/1",
+            "::/0",
+            "2000::/3",
+            "2001:db8::/31",
+            // The whole IPv4-mapped range, and IPv6 nets that contain it.
+            "::ffff:0:0/96",
+            "::/32",
+            "::/64",
+            // Inside the mapped range at an effective IPv4 prefix below /8.
+            "::ffff:0:0/100",
+            "::ffff:10.0.0.0/103",
+        ] {
+            for host in ["*", "h1"] {
+                assert_eq!(
+                    broad_allow(&allow_ip(cidr, host)),
+                    Some(BroadAllow::IpPrefix { cidr: cidr.to_string() }),
+                    "{cidr} in bucket {host} must be refused"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_ip_allows_pass_the_guard() {
+        for cidr in [
+            "10.0.0.0/8",
+            "192.0.2.0/24",
+            "203.0.113.9",
+            "2001:db8::/32",
+            "2001:db8::1",
+            "::ffff:10.0.0.0/104",
+            "::ffff:192.0.2.1",
+            "fe80::/64",
+            // Not parseable: left to the loader, which drops it with a warning.
+            "not-a-cidr",
+        ] {
+            assert_eq!(broad_allow(&allow_ip(cidr, "h1")), None, "{cidr} must not be refused");
+        }
+    }
+
+    #[test]
+    fn match_all_url_allows_are_flagged() {
+        for (pattern, mt) in [
+            ("/", "prefix"),
+            ("", "prefix"),
+            ("  /  ", "prefix"),
+            ("/", "contains"),
+            ("", "contains"),
+            ("", "suffix"),
+        ] {
+            assert_eq!(
+                broad_allow(&allow_url(pattern, mt)),
+                Some(BroadAllow::UrlMatchAll {
+                    pattern: pattern.to_string()
+                }),
+                "{mt} {pattern:?} matches every path"
+            );
+        }
+        for (pattern, mt) in [
+            ("/", "exact"),
+            ("", "exact"),
+            ("/", "suffix"),
+            ("/admin", "prefix"),
+            ("/api/health", "contains"),
+            (".png", "suffix"),
+        ] {
+            assert_eq!(broad_allow(&allow_url(pattern, mt)), None, "{mt} {pattern:?} is narrow");
+        }
+    }
+
+    #[test]
+    fn the_guard_ignores_blocks_and_non_cluster_rules() {
+        let mut block = block_ip_to_rule(&BlockIp {
+            id: Uuid::new_v4(),
+            host_code: "*".to_string(),
+            ip_cidr: "0.0.0.0/0".to_string(),
+            remarks: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        });
+        assert_eq!(broad_allow(&block), None, "a broad block narrows nothing");
+        block.category = CAT_ALLOW_IP.to_string();
+        block.source = "owasp".to_string();
+        assert_eq!(broad_allow(&block), None, "only cluster-synced rules are judged");
     }
 }

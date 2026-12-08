@@ -94,25 +94,25 @@ what is inside the fold; naming it is what the bound exists to prevent.
 | `prxwaf_detections_total` | 26 phases × 3 actions | 1 | 78 |
 | `prxwaf_degraded_requests_total` | — | 1 | 1 |
 | `prxwaf_inspection_duration_seconds` | 3 lanes | 21 (18 buckets + `+Inf` + sum + count) | 63 |
-| `prxwaf_budget_events_total` | 59 `(subsystem, limit)` pairs | 1 | 59 |
+| `prxwaf_budget_events_total` | 66 `(subsystem, limit)` pairs | 1 | 66 |
 | `prxwaf_queue_depth` | 5 queues | 1 | 5 |
 | `prxwaf_db_pool` | 2 states | 1 | 2 |
 
-Total = **`28H + 236`**, where `H` = `max_host_labels`.
+Total = **`28H + 243`**, where `H` = `max_host_labels`.
 
 | `max_host_labels` | Series |
 |--:|--:|
-| 0 (fold everything) | 236 |
-| 4 | 348 |
-| 16 | 684 |
-| **128 (default)** | **3 820** |
-| 4096 (the clamp) | 114 924 |
+| 0 (fold everything) | 243 |
+| 4 | 355 |
+| 16 | 691 |
+| **128 (default)** | **3 827** |
+| 4096 (the clamp) | 114 931 |
 
 The rows up to 128 are measured, not only calculated: the `waf-common` unit
 test `the_documented_series_count_is_the_exposition` builds the registry in
 process with each bound, resolves three more hostnames than the bound admits,
-and counts the sample lines of the exposition — **exactly 236, 348, 684 and
-3 820 series**, the host label values plus `__other__`, with the extra
+and counts the sample lines of the exposition — **exactly 243, 355, 691 and
+3 827 series**, the host label values plus `__other__`, with the extra
 hostnames folded into it. A family, label value or bucket added without
 updating the formula there fails that test.
 
@@ -235,8 +235,8 @@ prxwaf_budget_events_total{subsystem, limit}
 ```
 
 `degraded` means part of a request was never inspected. `budget_events` says
-which bound was responsible. One family with 59 `(subsystem, limit)` pairs
-rather than 59 metric names, because the question is always the same shape.
+which bound was responsible. One family with 66 `(subsystem, limit)` pairs
+rather than 66 metric names, because the question is always the same shape.
 
 The full mapping — every bounded resource, its exceed behaviour and its counter
 — is in [`docs/dos-budget.md`](dos-budget.md), §8.
@@ -250,6 +250,28 @@ Three that are worth alerting on from day one:
 | `{subsystem="queue", limit="attack_log"}` and `{limit="security_event"}` | the WAF blocked a request and could not write the row proving it. Detection is unaffected; your evidence of it is not — this is the one drop an attacker benefits from |
 | `{subsystem="queue", ...}` (the rest) | audit records, Lane 2 observations or notifications are being dropped |
 | `{subsystem="request_headers", limit="non_utf8_value"}` | request header lines whose value is not valid UTF-8. They are inspected (decoded byte for byte as Latin-1), not dropped, so this is not coverage loss. Almost every client sends ASCII, so a burst from one client is worth a look; a low background rate is legacy clients sending Latin-1. `{subsystem="response_headers", limit="non_utf8_value"}` is the same count for inspected responses |
+
+### Cluster election and sync
+
+Seven series under `subsystem="cluster"` count refusals and changes in the
+cluster's control plane. They are not budget overruns; they share the family
+because each is a compile-time `(subsystem, limit)` pair and the question
+("how often did this happen") has the same shape. Each event is also logged at
+WARN (role and Main changes always; refusals rate-limited per peer).
+
+| `limit` | Counts |
+|---|---|
+| `role_change` | this node's own role changed (Main, Worker, Candidate) |
+| `main_change` | the Main this node follows changed |
+| `vote_denied` | a vote or pre-vote was refused because this node is the Main or hears a live Main |
+| `election_result_rejected` | a Main claim (election result, announcement, join proof) was refused |
+| `join_response_refused` | a join answer arrived with no request outstanding on that link, or without a valid proof |
+| `role_claim_ignored` | a peer's heartbeat claimed the Main role without that peer being the verified Main |
+| `synced_allow_refused` | a synced allow rule was dropped by the breadth guard (`cluster.accept_broad_synced_allow`) |
+
+Outside a planned failover, any growth of `main_change`, `vote_denied`,
+`election_result_rejected` or `join_response_refused` deserves a look; see
+[`docs/cluster-security-defaults.md`](cluster-security-defaults.md) §4.
 
 ### The write path behind the detection
 

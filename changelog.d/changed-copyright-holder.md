@@ -1,0 +1,1 @@
+- **The copyright holder is now Sylvode LLC (https://sylvode.org).** `LICENSE-MIT` and the README name Sylvode LLC as the copyright holder. The licence terms (MIT OR Apache-2.0) are unchanged.

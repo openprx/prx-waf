@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 
 use waf_common::config::NodeRole;
 
+use crate::crypto::vote::EpochId;
+
 /// Top-level cluster message envelope dispatched over QUIC streams
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -13,7 +15,9 @@ pub enum ClusterMessage {
     ElectionResult(ElectionResult),
     JoinRequest(JoinRequest),
     JoinResponse(JoinResponse),
-    NodeLeave { node_id: String },
+    NodeLeave {
+        node_id: String,
+    },
     RuleSyncRequest(RuleSyncRequest),
     RuleSyncResponse(RuleSyncResponse),
     ConfigSync(ConfigSync),
@@ -21,6 +25,9 @@ pub enum ClusterMessage {
     StatsBatch(StatsBatch),
     ApiForward(ApiForward),
     ApiForwardResponse(ApiForwardResponse),
+    /// Non-binding pre-vote (B11). Only ever written on a `prx-cluster/2` link:
+    /// a v1 peer tears the stream down on an enum tag it does not know.
+    PreVote(PreVote),
 }
 
 /// Periodic liveness + stats message sent by every node
@@ -37,6 +44,12 @@ pub struct Heartbeat {
     pub blocked_requests: u64,
     pub rules_version: u64,
     pub config_version: u64,
+    /// The sender's Main proof (B11, Addendum 1). Attached only by a Main, at
+    /// most once per `ANNOUNCE_INTERVAL_MS` per link, so every node that hears
+    /// the Main learns its proof without a join. It goes through the same
+    /// adoption rule as any other proof; v1 peers ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_proof: Option<MainProof>,
 }
 
 /// One voter's cryptographic proof that it granted its vote (H-12).
@@ -63,6 +76,34 @@ pub struct SignedGrant {
     pub signature_b64: String,
 }
 
+/// Pre-vote request from a would-be candidate, or a pre-vote grant echo (B11).
+///
+/// A candidate asks for pre-votes at `term + 1` before it moves its own term,
+/// and only runs the signed election when a majority says it would vote. A
+/// pre-vote is advisory and changes no state on either side, so a partitioned
+/// or misconfigured node can no longer inflate anybody's term. It is unsigned on
+/// purpose: it binds to the link identity (`candidate_id` or `voter_id` must
+/// equal the peer certificate), and a forged one can at worst make an honest
+/// candidate run a signed vote that every honest voter still checks in full.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreVote {
+    /// The term the candidate proposes: its current term + 1.
+    pub term: u64,
+    /// The candidate; on a request it must equal the link identity (H-9).
+    pub candidate_id: String,
+    /// Term of the candidate's log position (see `election::LogPosition`).
+    pub log_term: u64,
+    /// Index of the candidate's log position.
+    pub log_index: u64,
+    /// `Some` marks a grant echo; it must equal the link identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voter_id: Option<String>,
+    /// The candidate's cluster epoch id (canonical 48-hex); `None` = legacy.
+    /// A voter in another epoch denies (B11, Addendum 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<String>,
+}
+
 /// Vote cast by a candidate during an election, or a vote-grant echo from a peer.
 ///
 /// When `voter_id` is `None` → this is a vote **request** from the candidate.
@@ -72,6 +113,8 @@ pub struct SignedGrant {
 pub struct ElectionVote {
     pub term: u64,
     pub candidate_id: String,
+    /// Index of the candidate's log position: the rule-registry version in its
+    /// current Main's numbering (B11; before B11 the telemetry counter).
     pub last_log_index: u64,
     /// Present only in vote-grant responses; identifies the voter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -83,6 +126,14 @@ pub struct ElectionVote {
     /// stream on a deserialization error.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant: Option<SignedGrant>,
+    /// Term of the candidate's log position (B11). Absent (0) from a v1 peer.
+    #[serde(default)]
+    pub log_term: u64,
+    /// The candidate's cluster epoch id (canonical 48-hex); `None` = legacy.
+    /// A voter grants only within its own epoch, and signs its grant over it
+    /// (B11, Addendum 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<String>,
 }
 
 /// Broadcast by the winner after receiving a majority of votes.
@@ -99,6 +150,23 @@ pub struct ElectionResult {
     /// behaviour for a partially upgraded cluster.
     #[serde(default)]
     pub grants: Vec<SignedGrant>,
+    /// The certificate of the cluster epoch the election ran in (B11,
+    /// Addendum 1); `None` = legacy. Every grant is verified over this epoch,
+    /// so a certificate from an earlier cluster lifetime never verifies as one
+    /// from a later one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<GenesisProof>,
+}
+
+impl ElectionResult {
+    /// The epoch this result claims, unverified: `Ok(None)` is legacy.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the epoch certificate carries a malformed id.
+    pub fn epoch_id(&self) -> anyhow::Result<Option<EpochId>> {
+        self.epoch.as_ref().map(GenesisProof::epoch_id).transpose()
+    }
 }
 
 /// Initial join handshake from a new worker to main
@@ -122,6 +190,51 @@ pub struct JoinResponse {
     /// main can take over CA duties after failover.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encrypted_ca_key_b64: Option<String>,
+    /// Proof that the responder is the cluster Main (B11). A v2 joiner adopts
+    /// the responder only on a proof that verifies and names it; `cluster_state`
+    /// carries no authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_proof: Option<MainProof>,
+}
+
+/// Evidence that a node is the cluster Main (B11).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MainProof {
+    /// The quorum certificate the node won, with its epoch certificate.
+    Elected(ElectionResult),
+    /// The bootstrap Main's CA-signed genesis proof, which also opens an epoch.
+    Genesis(GenesisProof),
+}
+
+/// The configured bootstrap Main's proof of office, and the certificate of the
+/// cluster epoch it opens (B11, Addendum 1).
+///
+/// An Ed25519 signature by the **cluster CA key** over
+/// `prx-waf/cluster/genesis-main/v2\n{epoch}\n{node_id}`, minted by the
+/// configured Main at every process start. Only a CA-key holder can mint one,
+/// and a CA-key holder can already mint a certificate for any node id, so
+/// trusting it adds no new trust assumption. Receivers rank it by its epoch:
+/// a newer epoch is adopted, an older one refused.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GenesisProof {
+    pub node_id: String,
+    /// Canonical 48-hex epoch id; empty or malformed is invalid.
+    #[serde(default)]
+    pub epoch: String,
+    /// Ed25519 signature (64 bytes), base64.
+    pub signature_b64: String,
+}
+
+impl GenesisProof {
+    /// The epoch this certificate claims to open, unverified.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the id is not in its canonical form.
+    pub fn epoch_id(&self) -> anyhow::Result<EpochId> {
+        EpochId::parse(&self.epoch)
+    }
 }
 
 /// Static metadata advertised by a node during join

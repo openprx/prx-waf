@@ -19,9 +19,9 @@ fn install_crypto_provider() {
 use waf_cluster::{
     ClusterMessage, NodeState, RuleReloader, StorageMode,
     crypto::{ca::CertificateAuthority, node_cert::NodeCertificate, token::generate_token},
-    node::PeerInfo,
+    node::{AdoptOutcome, AdoptPath, MainClaim, PeerInfo},
     protocol::{ChangeOp, ElectionResult, ElectionVote, RuleSyncRequest, RuleSyncResponse, SyncType},
-    sync::rules::{RuleChangelog, apply_sync_response, handle_sync_request, snapshot_rules},
+    sync::rules::{AllowGuard, RuleChangelog, apply_sync_response, handle_sync_request, snapshot_rules},
     transport::{client::ClusterClient, server::ClusterServer},
 };
 use waf_common::config::{ClusterConfig, NodeRole};
@@ -85,6 +85,18 @@ fn make_node_state(node_id: &str, config: ClusterConfig) -> Arc<NodeState> {
 /// exactly as `ClusterNode::run` wires it in production.
 fn make_signing_node_state(node_id: &str, config: ClusterConfig, pki: &TestPki) -> Arc<NodeState> {
     let node = make_node_state(node_id, config);
+    node.attach_cluster_identity(pki.identity(node_id));
+    node
+}
+
+/// Helper: like [`make_signing_node_state`], for a node whose startup hold is
+/// already over (B11: a member of a multi-node cluster grants no vote during
+/// its first seconds).
+fn make_settled_signing_node_state(node_id: &str, config: ClusterConfig, pki: &TestPki) -> Arc<NodeState> {
+    let mut cfg = config;
+    cfg.node_id = node_id.to_string();
+    let started = common::now_ms().saturating_sub(60_000);
+    let node = Arc::new(NodeState::new_at(cfg, StorageMode::Full, started).expect("NodeState::new_at failed"));
     node.attach_cluster_identity(pki.identity(node_id));
     node
 }
@@ -175,6 +187,7 @@ async fn two_nodes_connect_and_exchange_heartbeat() {
         blocked_requests: 0,
         rules_version: 0,
         config_version: 0,
+        main_proof: None,
     };
 
     tx.send(ClusterMessage::Heartbeat(hb)).await.expect("send heartbeat");
@@ -258,7 +271,7 @@ async fn rule_created_on_main_synced_to_worker() {
     // ── Worker: apply the full snapshot ───────────────────────────────────
     let mut worker_registry = RuleRegistry::new();
     let reloader = NoopReloader;
-    apply_sync_response(resp_full, &mut worker_registry, &reloader)
+    apply_sync_response(resp_full, &mut worker_registry, &reloader, AllowGuard::default())
         .await
         .expect("apply_sync_response (full) failed");
 
@@ -293,7 +306,7 @@ async fn rule_created_on_main_synced_to_worker() {
     let incr_version = resp_incr.version;
 
     // ── Worker: apply the incremental diff ────────────────────────────────
-    apply_sync_response(resp_incr, &mut worker_registry, &reloader)
+    apply_sync_response(resp_incr, &mut worker_registry, &reloader, AllowGuard::default())
         .await
         .expect("apply_sync_response (incremental) failed");
 
@@ -326,7 +339,7 @@ async fn rule_created_on_main_synced_to_worker() {
     );
     assert_eq!(resp_delete.changes.len(), 1, "one deletion change");
 
-    apply_sync_response(resp_delete, &mut worker_registry, &reloader)
+    apply_sync_response(resp_delete, &mut worker_registry, &reloader, AllowGuard::default())
         .await
         .expect("apply_sync_response (delete) failed");
 
@@ -393,7 +406,7 @@ async fn synced_rule_from_main_takes_effect_on_worker_request_path() {
 
     // ── Worker: apply the sync, then rebuild the request-path store ───────
     let mut worker_registry = RuleRegistry::new();
-    apply_sync_response(response, &mut worker_registry, &NoopReloader)
+    apply_sync_response(response, &mut worker_registry, &NoopReloader, AllowGuard::default())
         .await
         .expect("apply sync");
 
@@ -453,7 +466,7 @@ async fn synced_semantic_config_from_main_reaches_a_worker_with_none_of_its_own(
 
     // ── Worker: apply, rebuild, and read the posture it is now running ───────
     let mut worker_registry = RuleRegistry::new();
-    apply_sync_response(response, &mut worker_registry, &NoopReloader)
+    apply_sync_response(response, &mut worker_registry, &NoopReloader, AllowGuard::default())
         .await
         .expect("apply sync");
 
@@ -488,7 +501,7 @@ async fn synced_semantic_config_from_main_reaches_a_worker_with_none_of_its_own(
         changes: vec![],
         snapshot_lz4: waf_cluster::sync::rules::snapshot_rules(&rules).expect("snapshot"),
     };
-    apply_sync_response(response, &mut worker_registry, &NoopReloader)
+    apply_sync_response(response, &mut worker_registry, &NoopReloader, AllowGuard::default())
         .await
         .expect("apply sync");
     assert_eq!(
@@ -525,7 +538,7 @@ async fn rule_sync_falls_back_to_full_when_worker_too_far_behind() {
 
     let mut registry = RuleRegistry::new();
     let reloader = NoopReloader;
-    apply_sync_response(resp, &mut registry, &reloader)
+    apply_sync_response(resp, &mut registry, &reloader, AllowGuard::default())
         .await
         .expect("apply full snapshot after fallback failed");
 
@@ -550,10 +563,12 @@ async fn e2e_rule_sync_applied_only_from_authenticated_main() {
     let server_addr = random_loopback_addr();
     let client_addr = random_loopback_addr();
 
-    let ca = CertificateAuthority::generate(365).expect("CA generate");
-    let ca_cert_der = ca.cert_der().expect("CA DER");
-    let main_cert = NodeCertificate::generate("e2e-main", &ca, 1).expect("main cert");
-    let worker_cert = NodeCertificate::generate("e2e-worker", &ca, 1).expect("worker cert");
+    // B11: the worker verifies the Main's proof against the cluster CA, so the
+    // nodes share a `TestPki` instead of a bare CA.
+    let pki = TestPki::new();
+    let ca_cert_der = pki.ca().cert_der().expect("CA DER");
+    let main_cert = pki.node_cert("e2e-main");
+    let worker_cert = pki.node_cert("e2e-worker");
 
     // ── Main node (role = main) with a rule already recorded ──────────────
     let mut main_cfg = minimal_config(server_addr);
@@ -582,7 +597,7 @@ async fn e2e_rule_sync_applied_only_from_authenticated_main() {
     tokio::time::sleep(Duration::from_millis(60)).await;
 
     // ── Worker node (role = worker), main identity NOT yet known ──────────
-    let worker_state = make_node_state("e2e-worker", minimal_config(client_addr));
+    let worker_state = make_signing_node_state("e2e-worker", minimal_config(client_addr), &pki);
     let (tx, rx) = mpsc::channel::<ClusterMessage>(16);
     let client = ClusterClient::new(
         server_addr,
@@ -610,7 +625,15 @@ async fn e2e_rule_sync_applied_only_from_authenticated_main() {
     );
 
     // ── Record the authenticated main identity (as a real join/election would) ──
-    worker_state.set_main_node_id("e2e-main".to_string()).await;
+    // B11: `set_main_node_id` is gone; the Main is adopted from its proof, as
+    // the join handshake does it.
+    let genesis = pki.genesis("e2e-main");
+    assert_eq!(
+        worker_state
+            .adopt_main(MainClaim::Genesis(&genesis), "e2e-main", AdoptPath::Join, None)
+            .await,
+        AdoptOutcome::Adopted
+    );
 
     // ── Pull again → now applied over the real dispatch path ──────────────
     tx.send(ClusterMessage::RuleSyncRequest(RuleSyncRequest { current_version: 0 }))
@@ -685,6 +708,7 @@ async fn e2e_forged_election_result_cannot_hijack_the_rule_registry() {
         term: u64::MAX,
         elected_id: "rogue".to_string(),
         grants: vec![],
+        epoch: None,
     }))
     .await
     .expect("send forged result");
@@ -750,7 +774,9 @@ async fn e2e_minority_usurper_cannot_forge_a_quorum() {
         .into_iter()
         .map(String::from)
         .collect();
-    let victim_state = make_signing_node_state("victim", victim_cfg, &pki);
+    // B11 (startup hold): the victim must be past its hold to grant the vote
+    // this scenario needs.
+    let victim_state = make_settled_signing_node_state("victim", victim_cfg, &pki);
 
     let server = ClusterServer::new(
         victim_addr,
@@ -796,6 +822,8 @@ async fn e2e_minority_usurper_cannot_forge_a_quorum() {
         last_log_index: 0,
         voter_id: None,
         grant: None,
+        log_term: 0,
+        epoch: None,
     }))
     .await
     .expect("send vote request");
@@ -818,6 +846,7 @@ async fn e2e_minority_usurper_cannot_forge_a_quorum() {
         term,
         elected_id: "rogue".to_string(),
         grants: ballot,
+        epoch: None,
     }))
     .await
     .expect("send padded result");
@@ -870,7 +899,9 @@ async fn e2e_proven_quorum_installs_the_new_main() {
         .collect();
     let mut follower_cfg = minimal_config(victim_addr);
     follower_cfg.members = members.clone();
-    let follower_state = make_signing_node_state("follower", follower_cfg, &pki);
+    // Past its discovery window: a quorum certificate is decided at once
+    // instead of held back (B11, Addendum 1).
+    let follower_state = make_settled_signing_node_state("follower", follower_cfg, &pki);
 
     let server = ClusterServer::new(
         victim_addr,
@@ -910,6 +941,7 @@ async fn e2e_proven_quorum_installs_the_new_main() {
         term: 1,
         elected_id: "winner".to_string(),
         grants: pki.grants(&["winner", "n3", "n4"], 1, "winner"),
+        epoch: None,
     }))
     .await
     .expect("send genuine result");
@@ -955,16 +987,24 @@ async fn e2e_worker_joins_main_with_a_token_and_syncs_rules() {
     install_crypto_provider();
 
     let main_addr = random_loopback_addr();
-    let ca = CertificateAuthority::generate(365).expect("CA generate");
+    let pki = TestPki::new();
+    let ca = pki.ca();
     let ca_cert_der = ca.cert_der().expect("CA DER");
-    let main_cert = NodeCertificate::generate("join-main", &ca, 1).expect("main cert");
-    let worker_cert = NodeCertificate::generate("join-worker", &ca, 1).expect("worker cert");
+    let main_cert = pki.node_cert("join-main");
+    let worker_cert = pki.node_cert("join-worker");
 
     // ── Main: role=main, holds the CA key, mints a join token ──────────────
+    // B11: the Main hands joiners its genesis proof (`ClusterNode::run` signs
+    // it at startup with the CA key), and the worker adopts the Main only on
+    // that proof.
     let mut main_cfg = minimal_config(main_addr);
     main_cfg.role = "main".to_string();
-    let main_state = make_node_state("join-main", main_cfg);
+    let main_state = make_signing_node_state("join-main", main_cfg, &pki);
     *main_state.ca_key_pem.lock() = Some(ca.key_pem().to_string());
+    main_state
+        .install_own_genesis(pki.genesis("join-main"))
+        .await
+        .expect("open the Main's epoch");
     let token = generate_token(ca.key_pem(), 3_600_000).expect("mint join token");
     main_state
         .record_rule_change(
@@ -991,7 +1031,7 @@ async fn e2e_worker_joins_main_with_a_token_and_syncs_rules() {
     // ── Worker: same token in its config, no Main known yet ────────────────
     let mut worker_cfg = minimal_config(random_loopback_addr());
     worker_cfg.join_token = token;
-    let worker_state = make_node_state("join-worker", worker_cfg);
+    let worker_state = make_signing_node_state("join-worker", worker_cfg, &pki);
     assert!(worker_state.main_node_id().await.is_none());
 
     let (tx, rx) = mpsc::channel::<ClusterMessage>(16);

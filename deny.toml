@@ -38,11 +38,25 @@ unsound = "workspace"
 # The "Ignore expiry review" job asserts the two sets are identical.
 #
 # Verification baseline: every entry below was re-checked against the live
-# dependency tree on 2026-07-25 using cargo-deny 0.20.2 — the version pinned by
-# EmbarkStudios/cargo-deny-action@v2, which is what CI actually runs. Older
-# local cargo-deny builds (0.19.x) evaluate `unsound = "workspace"` differently
+# dependency tree on 2026-12-08 using cargo-deny 0.22.2 (the version pinned by
+# EmbarkStudios/cargo-deny-action@v2) after the semver-compatible `cargo update`
+# of the same day. Older local cargo-deny builds (0.19.x) evaluate `unsound = "workspace"` differently
 # and will under-report; reproduce CI with the pinned version, not with
 # whatever `cargo install cargo-deny` left on your machine.
+#
+# Removed on 2026-12-08:
+#   RUSTSEC-2026-0249 (smartstring) — the advisory was withdrawn upstream on
+#       2026-12-03; cargo-deny reports `advisory-withdrawn` for the entry.
+#   Re-verified and re-dated to 2027-03-08 with evidence from the 2026-12-08
+#       tree (pingora-core 0.9.1, pingora-rustls 0.9.1): RUSTSEC-2024-0388
+#       (derivative) and RUSTSEC-2025-0134 (rustls-pemfile), see each entry.
+#   libsqlite3-sys needs no entry: the lockfile now carries 0.40.0, which the
+#       C SQLite advisory no longer matches (0.37.0 did). It is reached only by
+#       sqlx-sqlite, which no enabled feature compiles; `cargo tree --all-features
+#       -e normal,build -i libsqlite3-sys` prints "nothing to print".
+#   The rustls TLS advisories are cleared by the lockfile update. rustls is held
+#       at 0.23.47: 0.23.48 deprecates `rustls::crypto::ring::default_provider`,
+#       which the `-D warnings` gate rejects at every call site.
 #
 # Removed on 2026-07-25 after a semver-compatible `cargo update` (lockfile only):
 #   RUSTSEC-2026-0190 (anyhow)          — fixed by anyhow 1.0.102 -> 1.0.104
@@ -81,14 +95,14 @@ unsound = "workspace"
 ignore = [
     # derivative 2.2.0 unmaintained — path: pingora-core. Build-time derive macro only,
     # not part of the shipped runtime.
-    # 2026-09-15 re-check against pingora-core 0.9.0: still present. pingora-core 0.9.0's
+    # 2026-12-08 re-check against pingora-core 0.9.1: still present. pingora-core 0.9.1's
     # manifest declares `derivative = "2.2.0"` unconditionally, and
     # `cargo tree -i derivative --all-features` reports exactly one path:
     #   derivative v2.2.0 (proc-macro)
-    #   └── pingora-core v0.9.0
-    # review-by: 2026-12-01
+    #   └── pingora-core v0.9.1
+    # review-by: 2027-03-08
     # remove-when: pingora-core migrates off derivative (e.g. to derive-where / educe).
-    { id = "RUSTSEC-2024-0388", reason = "derivative: unmaintained build-time derive macro, pingora-core 0.9.0 transitive" },
+    { id = "RUSTSEC-2024-0388", reason = "derivative: unmaintained build-time derive macro, pingora-core 0.9.1 transitive" },
     # rustls-pemfile 2.2.0 unmaintained (repository archived August 2025) — arrived on
     # 2026-07-29 with `pingora-core/rustls`, the feature that makes the proxy able to
     # terminate TLS at all. Two paths, both inside pingora-rustls:
@@ -98,14 +112,14 @@ ignore = [
     # manifest pins `rustls-pemfile = "2.1.2"` and there is no 3.x to move to;
     # the crate was archived rather than superseded, its functionality having been
     # folded into rustls-pki-types' PemObject trait.
-    # 2026-09-15 re-check against pingora-rustls 0.9.0 (the pingora 0.9.0 upgrade): still
-    # present, same two paths. pingora-rustls 0.9.0's manifest still declares
+    # 2026-12-08 re-check against pingora-rustls 0.9.1 (the pingora 0.9.1 refresh): still
+    # present, same two paths. pingora-rustls 0.9.1's manifest still declares
     # `rustls-pemfile = "2.1.2"` and `rustls-native-certs = "0.7.1"`, and
     # `cargo tree -i rustls-pemfile --all-features --depth 1` reports:
     #   rustls-pemfile v2.2.0
-    #   ├── pingora-rustls v0.9.0
+    #   ├── pingora-rustls v0.9.1
     #   └── rustls-native-certs v0.7.3
-    # (rustls-native-certs 0.7.3 is itself reached only through pingora-rustls 0.9.0.)
+    # (rustls-native-certs 0.7.3 is itself reached only through pingora-rustls 0.9.1.)
     #
     # This is an unmaintained advisory, not a vulnerability: no CVE, no known defect,
     # no attacker-reachable claim. The code is a PEM tokenizer that pingora runs once
@@ -129,43 +143,53 @@ ignore = [
     #      REJECTED: `[sources] unknown-git = "deny"` and vendoring a Cloudflare crate
     #      to carry a one-line manifest change is a larger and more permanent supply
     #      chain liability than one archived PEM parser.
-    # review-by: 2026-12-01
+    # review-by: 2027-03-08
     # remove-when: pingora-rustls drops rustls-pemfile for rustls-pki-types' PemObject
     #              (upstream tracking issue rustls/pemfile#61), or pingora publishes a
     #              release whose rustls backend no longer depends on it.
-    { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile: unmaintained (archived), pingora-rustls 0.9.0 transitive with no upgrade path; parses only files this process wrote, never network input; the alternative backends are banned by [bans] in this file" },
-    # smartstring 1.0.1 unmaintained (repository archived 2026-05-03; last release
-    # 2022-03-24) — arrived in the advisory database after 2026-07-31. One path:
-    #   rhai 1.26.1 -> smartstring 1.0.1
-    # rhai is the sandboxed expression language behind custom rules
-    # (`crates/waf-engine/src/rules/engine.rs`, `CustomRulesEngine::eval_script`);
-    # rhai's `ImmutableString` is a `SmartString`, so request-derived values pushed
-    # into the script scope (path, query, user-agent, ...) do pass through it.
-    #
-    # What the advisory is and is not: RUSTSEC-2026-0249 is an unmaintained notice,
-    # not a vulnerability; cargo-deny with `unsound = "workspace"` raises nothing
-    # else for the crate. The one known defect is bodil/smartstring#49 (open since
-    # 2023-08-26): Miri reports a Stacked Borrows violation in
-    # `From<String> for BoxedString` when a heap string is re-allocated through
-    # `Allocator::grow`. It is a provenance rule violation with no known
-    # miscompilation on stable rustc and no attacker-controlled input beyond the
-    # string bytes themselves; it is tracked upstream in rhaiscript/rhai#816.
-    #
-    # Removal paths evaluated & rejected on 2026-09-15:
-    #   1. Upgrade rhai — REJECTED as unavailable: 1.26.1 is the newest release,
-    #      its manifest lists `smartstring = "1.0.0"` unconditionally (no feature
-    #      turns it off), and rhai `main` still carries the same line.
-    #   2. `[patch.crates-io]` smartstring to a fork with the PR-34 fix — REJECTED
-    #      for the same reason as the pingora-rustls option above: `[sources]
-    #      unknown-git = "deny"`, and carrying a fork of an unsafe-heavy string
-    #      crate is a larger supply-chain liability than the notice it silences.
-    #   3. Replace rhai — REJECTED for this release: custom-rule scripts are a
-    #      documented operator-facing feature and no drop-in engine exists; this
-    #      is a product change, not a lockfile change.
-    # review-by: 2026-12-01
-    # remove-when: rhai ships a release that drops smartstring (rhaiscript/rhai#816),
-    #              or smartstring is adopted again and RUSTSEC-2026-0249 is withdrawn.
-    { id = "RUSTSEC-2026-0249", reason = "smartstring: unmaintained, rhai 1.26.1 transitive with no upgrade path; unmaintained notice only, not a vulnerability; forking is barred by [sources] in this file" },
+    { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile: unmaintained (archived), pingora-rustls 0.9.1 transitive with no upgrade path; parses only files this process wrote, never network input; the alternative backends are banned by [bans] in this file" },
+    # chrono 0.4.45 unmaintained (RUSTSEC-2026-0543) — added to the advisory database
+    # after the 2026-07 baseline. chrono is a direct dependency of gateway, waf-api,
+    # waf-engine and waf-storage and of sqlx-core and pingora-core
+    # (`cargo tree -i chrono --depth 1`), so there is no single upgrade or removal.
+    # This is an unmaintained notice, not a vulnerability: no defect is named and
+    # no safe upgrade exists to move to. Replacing the date-time type across the
+    # workspace and the sqlx column mappings is a product-wide change, not a
+    # dependency bump.
+    # review-by: 2027-03-08
+    # remove-when: chrono is maintained again (advisory withdrawn), or the workspace
+    #              migrates to `time` / `jiff` together with sqlx and pingora-core.
+    { id = "RUSTSEC-2026-0543", reason = "chrono: unmaintained notice only, direct and transitive (sqlx, pingora-core) with no safe upgrade; migrating the workspace date-time type is not a dependency fix" },
+    # unsafe-libyaml 0.2.11 unmaintained (RUSTSEC-2024-0449) — two paths, verified
+    # with `cargo tree --all-features -i unsafe-libyaml`:
+    #   pingora-core 0.9.1 -> serde_yaml 0.9.34 -> unsafe-libyaml 0.2.11
+    #   waf-engine -> serde_yaml_ng 0.10.0 -> unsafe-libyaml 0.2.11
+    # The first comes from Pingora's own server-config parser and cannot be changed
+    # here. The second is the rule-file loader; both parse operator-supplied YAML
+    # files, not network input. The advisory names no vulnerability, only that bugs
+    # will not be fixed upstream. Replacing the YAML parser is a feature-level change
+    # and would not remove the Pingora path anyway.
+    # review-by: 2027-03-08
+    # remove-when: pingora-core drops serde_yaml and waf-engine moves to a maintained
+    #              YAML crate (saphyr / serde-saphyr).
+    { id = "RUSTSEC-2024-0449", reason = "unsafe-libyaml: unmaintained notice only; Pingora's serde_yaml (no upgrade path) and the rule-file YAML loader, operator-supplied files only" },
+    # curve25519-dalek 4.1.3 (RUSTSEC-2026-0620) — scalar multiplication bug in the
+    # AVX-512 backend only; the advisory states `serial`, `fiat` and the AVX2 `simd`
+    # backend are unaffected. In 4.1.3 the AVX-512 IFMA backend is compiled only when
+    # build.rs detects a nightly compiler (`cfg(nightly)`, backend/mod.rs), and it is
+    # then selected at run time on CPUs with avx512ifma and avx512vl. Release builds
+    # (release.yml, the Dockerfiles) use the stable toolchain, so the vulnerable
+    # backend is not in a shipped binary. The nightly fuzz.yml builds do compile it;
+    # those binaries are never shipped. The only user is ed25519-dalek 2.2.0 in
+    # waf-engine, for the community blocklist signature check
+    # (crates/waf-engine/src/community/blocklist.rs), which verifies against the
+    # configured server key, not an attacker-chosen point.
+    # Fix path: ed25519-dalek 3.0.0 exists and requires curve25519-dalek 5.x (5.1.0
+    # is patched). Moving to it is a semver-major migration (`signature` 3, `rand_core`
+    # 0.10) outside a dependency-refresh batch; it is tracked as a follow-up batch.
+    # review-by: 2027-03-08
+    # remove-when: waf-engine migrates to ed25519-dalek 3 (curve25519-dalek >= 5.1.0).
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek: AVX-512 backend is compiled only by a nightly compiler, releases build on stable; only user is the community blocklist signature check; fix is the ed25519-dalek 3 migration, tracked as a follow-up" },
 ]
 
 [licenses]
@@ -228,3 +252,6 @@ allow-registry = [
 allow-git = [
     "https://github.com/lionsoul2014/ip2region.git",
 ]
+# A git dependency must be pinned by `rev`, never by branch or tag, so a source
+# edit cannot quietly return to a moving ref.
+required-git-spec = "rev"

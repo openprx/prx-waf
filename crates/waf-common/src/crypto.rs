@@ -32,6 +32,50 @@ const FIELD_HEADER_LEN: usize = FIELD_MAGIC_V1.len() + SALT_LEN + NONCE_LEN;
 /// CA passphrase (which keeps its own 16-char minimum in `waf-cluster`).
 pub const MASTER_KEY_MIN_LEN: usize = 32;
 
+/// Known placeholder and example secrets that must never protect real data.
+///
+/// The same list `waf-api`'s `validate_jwt_secret` refuses, plus the literal
+/// `MASTER_KEY` the fire-drill compose profile shipped in cleartext through the
+/// audited commit 79a1778. Compared after ASCII lowercasing.
+const PLACEHOLDER_SECRET_BLOCKLIST: &[&str] = &[
+    "change-me-in-production-with-a-long-random-secret",
+    "cluster-demo-jwt-secret-change-in-production",
+    "change-me-in-production",
+    "changeme",
+    "change_me",
+    "secret",
+    "your-secret-key",
+    "please-change-me",
+    "firedrill-jwt-secret-not-for-prod-please-change-me-32chars",
+    "firedrill-master-key-not-for-prod-please-change-32c",
+];
+
+/// Markers that identify a placeholder wherever they appear in a secret. They
+/// are matched after lowercasing and dropping every non-alphanumeric character,
+/// so `not-for-prod`, `NOT_FOR_PROD`, `not for prod` and `change me` are all
+/// caught alike.
+const PLACEHOLDER_SECRET_MARKERS: &[&str] = &["notforprod", "changeme"];
+
+/// Returns `true` when `secret` is a known placeholder rather than a real,
+/// operator-chosen secret.
+///
+/// Applies the exact-match blocklist and the marker rule `waf-api` uses for
+/// `JWT_SECRET`, so a secret refused there is refused here too.
+#[must_use]
+pub fn is_placeholder_secret(secret: &str) -> bool {
+    let lowered = secret.to_ascii_lowercase();
+    if PLACEHOLDER_SECRET_BLOCKLIST
+        .iter()
+        .any(|bad| lowered == bad.to_ascii_lowercase())
+    {
+        return true;
+    }
+    let normalised: String = lowered.chars().filter(char::is_ascii_alphanumeric).collect();
+    PLACEHOLDER_SECRET_MARKERS
+        .iter()
+        .any(|marker| normalised.contains(marker))
+}
+
 /// Derive a 32-byte value from an arbitrary master password string via SHA-256.
 ///
 /// Retained for the legacy decryption path and as the input keying material fed
@@ -48,8 +92,9 @@ pub fn derive_key(master_password: &str) -> [u8; 32] {
 
 /// Load master key from `MASTER_KEY` env var.
 ///
-/// Returns an error if the variable is unset or shorter than
-/// [`MASTER_KEY_MIN_LEN`]. Operators **must** set `MASTER_KEY` to a strong
+/// Returns an error if the variable is unset, shorter than
+/// [`MASTER_KEY_MIN_LEN`], or a known placeholder (see
+/// [`is_placeholder_secret`]). Operators **must** set `MASTER_KEY` to a strong
 /// random value in production.
 pub fn master_key() -> anyhow::Result<[u8; 32]> {
     master_key_from(std::env::var("MASTER_KEY").ok().as_deref())
@@ -61,6 +106,12 @@ pub fn master_key() -> anyhow::Result<[u8; 32]> {
 /// mutating process-global environment state.
 fn master_key_from(value: Option<&str>) -> anyhow::Result<[u8; 32]> {
     match value {
+        Some(s) if is_placeholder_secret(s) => Err(anyhow::anyhow!(
+            "MASTER_KEY is a known placeholder value (it contains \"not-for-prod\" or \"change-me\" in some \
+             spelling, or is a published example). Set a unique random value of at least {MASTER_KEY_MIN_LEN} \
+             characters. Secrets already encrypted under the placeholder (CrowdSec API key, notification \
+             channel secrets) must be re-entered after the key is changed."
+        )),
         Some(s) if s.len() >= MASTER_KEY_MIN_LEN => Ok(derive_key(s)),
         Some(_) => Err(anyhow::anyhow!(
             "MASTER_KEY is too short: set at least {MASTER_KEY_MIN_LEN} characters for encryption at rest."
@@ -225,5 +276,40 @@ mod tests {
         );
 
         assert!(master_key_from(None).is_err(), "an unset MASTER_KEY must be rejected");
+    }
+
+    /// T17 (B11, routed from the B01 review): the fire-drill `MASTER_KEY` and
+    /// every spelling of the placeholder markers are refused, while a random
+    /// value of the required length is still accepted.
+    #[test]
+    fn master_key_rejects_placeholders() {
+        for placeholder in [
+            // The literal the fire-drill compose profile shipped through 79a1778.
+            "firedrill-master-key-not-for-prod-please-change-32c",
+            "Xk9$mP2vLq7w-NOT_FOR_PROD-Zr4nTb8yEc3jHu6sAd0F",
+            "Xk9$mP2vLq7w not for prod Zr4nTb8yEc3jHu6sAd0F",
+            "Xk9$mP2vLq7w-change me-Zr4nTb8yEc3jHu6sAd0F1234",
+            "Xk9$mP2vLq7w.Change.Me.Zr4nTb8yEc3jHu6sAd0F1234",
+            "change-me-in-production-with-a-long-random-secret",
+        ] {
+            assert!(
+                is_placeholder_secret(placeholder),
+                "must be a placeholder: {placeholder}"
+            );
+            let err = master_key_from(Some(placeholder)).expect_err("a placeholder MASTER_KEY must be refused");
+            let msg = err.to_string();
+            assert!(msg.contains("placeholder"), "{msg}");
+            assert!(
+                msg.contains("re-entered"),
+                "the refusal must tell the operator what happens to data already encrypted: {msg}"
+            );
+        }
+
+        let random = "Xk9$mP2vLq7wZr4nTb8yEc3jHu6sAd0F";
+        assert!(!is_placeholder_secret(random));
+        assert!(
+            master_key_from(Some(random)).is_ok(),
+            "a random 32-character value is accepted"
+        );
     }
 }

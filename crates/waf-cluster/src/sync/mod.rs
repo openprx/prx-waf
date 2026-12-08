@@ -4,7 +4,7 @@ pub mod rules;
 pub mod scheduler;
 
 use async_trait::async_trait;
-use tracing::warn;
+use tracing::{Instrument as _, warn};
 use waf_engine::RuleReloader;
 
 use crate::node::NodeState;
@@ -47,9 +47,16 @@ impl RuleReloader for NoopRuleReloader {
 /// peer's mTLS certificate — is the current cluster Main, as recorded from an
 /// accepted `JoinResponse` or an authenticated `ElectionResult`. A worker never
 /// accepts rule state from a non-Main source; doing so would be an
-/// unauthenticated cluster-wide rule write (`apply_full_snapshot` clears and
+/// unauthenticated cluster-wide rule write (a full snapshot clears and
 /// replaces the registry), which is exactly the risk H-9 exists to prevent.
 /// Pushes from any other identity are dropped with a warning.
+///
+/// # Breadth guard (B11)
+///
+/// Even the verified Main cannot exempt everyone from inspection: synced allow
+/// rules broad enough to do that are dropped unless this node's own
+/// `cluster.accept_broad_synced_allow` is set (see
+/// [`rules::apply_sync_response_shared`]).
 pub async fn apply_incoming_rule_sync(node_state: &NodeState, auth_id: &str, response: RuleSyncResponse) {
     if !node_state.is_current_main(auth_id).await {
         warn!(
@@ -63,7 +70,14 @@ pub async fn apply_incoming_rule_sync(node_state: &NodeState, auth_id: &str, res
     // applier so we can advance the telemetry counter after a successful apply.
     let version = response.version;
     let reloader = node_state.rule_reloader();
-    if let Err(e) = rules::apply_sync_response_shared(response, &node_state.rule_registry, reloader.as_ref()).await {
+    let guard = rules::AllowGuard {
+        accept_broad: node_state.config.accept_broad_synced_allow,
+    };
+    // The span names the sender on every refusal the applier logs.
+    let applied = rules::apply_sync_response_shared(response, &node_state.rule_registry, reloader.as_ref(), guard)
+        .instrument(tracing::warn_span!("cluster_rule_sync", sender = %auth_id))
+        .await;
+    if let Err(e) = applied {
         warn!("Failed to apply rule sync from main: {e}");
         return;
     }
@@ -159,7 +173,8 @@ mod tests {
     #[tokio::test]
     async fn rule_sync_from_non_main_is_rejected() {
         let node = worker("worker-1");
-        node.set_main_node_id("main-A".to_string()).await;
+        node.install_main_for_test("main-A", 1, crate::health::now_unix_ms())
+            .await;
 
         // A peer authenticated as "attacker-B" (not the Main) pushes rules.
         apply_incoming_rule_sync(&node, "attacker-B", full_snapshot_response(7, &[rule("r1")])).await;
@@ -179,7 +194,7 @@ mod tests {
 
     #[tokio::test]
     async fn rule_sync_with_no_known_main_is_rejected() {
-        // main_node_id is None until the worker has joined / seen an election.
+        // No verified Main until the worker has adopted a Main proof.
         let node = worker("worker-1");
         apply_incoming_rule_sync(&node, "anyone", full_snapshot_response(3, &[rule("r1")])).await;
         assert!(!snapshot(&node).0.contains_key("r1"));
@@ -188,7 +203,8 @@ mod tests {
     #[tokio::test]
     async fn rule_sync_from_authenticated_main_is_applied_and_takes_effect() {
         let node = worker("worker-1");
-        node.set_main_node_id("main-A".to_string()).await;
+        node.install_main_for_test("main-A", 1, crate::health::now_unix_ms())
+            .await;
 
         // Full snapshot from the authenticated Main.
         apply_incoming_rule_sync(&node, "main-A", full_snapshot_response(9, &[rule("r1")])).await;
@@ -232,7 +248,8 @@ mod tests {
     #[tokio::test]
     async fn full_snapshot_replaces_removed_rules() {
         let node = worker("worker-1");
-        node.set_main_node_id("main-A".to_string()).await;
+        node.install_main_for_test("main-A", 1, crate::health::now_unix_ms())
+            .await;
 
         apply_incoming_rule_sync(&node, "main-A", full_snapshot_response(1, &[rule("r1"), rule("r2")])).await;
         assert_eq!(snapshot(&node).0.len(), 2);
@@ -250,7 +267,8 @@ mod tests {
     #[tokio::test]
     async fn config_sync_is_gated_to_the_authenticated_main() {
         let node = worker("worker-1");
-        node.set_main_node_id("main-A".to_string()).await;
+        node.install_main_for_test("main-A", 1, crate::health::now_unix_ms())
+            .await;
 
         let sync = ConfigSync {
             version: 5,

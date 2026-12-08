@@ -1909,8 +1909,10 @@ fn parse_env_list(raw: &str) -> Vec<String> {
 /// | `PRXWAF_WORKER_THREADS` | `proxy.worker_threads` | integer, `0` = follow available CPUs |
 /// | `PRXWAF_CLUSTER_JOIN_TOKEN` | `cluster.join_token` | string |
 /// | `PRXWAF_CLUSTER_MEMBERS` | `cluster.members` | comma-separated node ids |
-/// | `PRXWAF_CLUSTER_SEEDS` | `cluster.seeds` | comma-separated host:port |
+/// | `PRXWAF_CLUSTER_MAIN_ELIGIBLE` | `cluster.main_eligible` | comma-separated node ids |
+/// | `PRXWAF_CLUSTER_SEEDS` | `cluster.seeds` | comma-separated `host:port` or `node_id@host:port` |
 /// | `PRXWAF_CLUSTER_REPLICATE_CA_KEY` | `cluster.replicate_ca_key` | bool |
+/// | `PRXWAF_CLUSTER_ACCEPT_BROAD_SYNCED_ALLOW` | `cluster.accept_broad_synced_allow` | bool |
 /// | `PRXWAF_CLUSTER_AUTO_GENERATE` | `cluster.crypto.auto_generate` | bool |
 /// | `PRXWAF_CLUSTER_CA_PASSPHRASE` | `cluster.crypto.ca_passphrase` | string |
 pub fn apply_env_overrides(config: &mut AppConfig) -> anyhow::Result<()> {
@@ -1990,11 +1992,17 @@ where
         if let Some(v) = get("PRXWAF_CLUSTER_MEMBERS") {
             cluster.members = parse_env_list(&v);
         }
+        if let Some(v) = get("PRXWAF_CLUSTER_MAIN_ELIGIBLE") {
+            cluster.main_eligible = parse_env_list(&v);
+        }
         if let Some(v) = get("PRXWAF_CLUSTER_SEEDS") {
             cluster.seeds = parse_env_list(&v);
         }
         if let Some(v) = get("PRXWAF_CLUSTER_REPLICATE_CA_KEY") {
             cluster.replicate_ca_key = parse_env_bool("PRXWAF_CLUSTER_REPLICATE_CA_KEY", &v)?;
+        }
+        if let Some(v) = get("PRXWAF_CLUSTER_ACCEPT_BROAD_SYNCED_ALLOW") {
+            cluster.accept_broad_synced_allow = parse_env_bool("PRXWAF_CLUSTER_ACCEPT_BROAD_SYNCED_ALLOW", &v)?;
         }
         if let Some(v) = get("PRXWAF_CLUSTER_AUTO_GENERATE") {
             cluster.crypto.auto_generate = parse_env_bool("PRXWAF_CLUSTER_AUTO_GENERATE", &v)?;
@@ -2234,6 +2242,10 @@ pub struct ClusterConfig {
     #[serde(default = "default_cluster_addr")]
     pub listen_addr: String,
     /// Static seed nodes. At least one reachable seed required to join an existing cluster.
+    ///
+    /// Each entry is `host:port`, or the pinned form `node_id@host:port`: a
+    /// pinned link that authenticates as anyone other than `node_id` is closed.
+    /// Failover needs a pinned link to every other declared member.
     #[serde(default)]
     pub seeds: Vec<String>,
     /// Join token presented to the main during the join handshake (H-10).
@@ -2250,6 +2262,22 @@ pub struct ClusterConfig {
     /// from each electing their own Main (split-brain).
     #[serde(default)]
     pub members: Vec<String>,
+    /// Members that may stand for election and be followed as Main.
+    ///
+    /// Empty (the default) makes every declared member eligible. The hardening
+    /// step is to list only database-holding, non-edge nodes, so a compromised
+    /// edge node can never become Main, even while the real Main is down. When
+    /// `members` is declared, every entry here must be one of them.
+    #[serde(default)]
+    pub main_eligible: Vec<String>,
+    /// Let synced allow rules that refuse inspection to everyone through.
+    ///
+    /// A worker drops a synced `cluster-allow-ip` wider than /8 (IPv4) or /32
+    /// (IPv6) and a synced `cluster-allow-url` that matches every path, unless
+    /// this local override is `true`. It is never synced: a Main cannot turn it
+    /// on for its workers.
+    #[serde(default)]
+    pub accept_broad_synced_allow: bool,
     /// Whether the main replicates its (encrypted) CA private key to workers in
     /// the `JoinResponse` for failover (H-10). Defaults to `false`: CA key
     /// material never leaves the main unless explicitly enabled.
@@ -2286,12 +2314,40 @@ impl Default for ClusterConfig {
             seeds: Vec::new(),
             join_token: String::new(),
             members: Vec::new(),
+            main_eligible: Vec::new(),
+            accept_broad_synced_allow: false,
             replicate_ca_key: false,
             crypto: ClusterCryptoConfig::default(),
             sync: ClusterSyncConfig::default(),
             election: ClusterElectionConfig::default(),
             health: ClusterHealthConfig::default(),
         }
+    }
+}
+
+impl ClusterConfig {
+    /// Cross-field checks on the cluster membership settings.
+    ///
+    /// Run by the cluster node at startup, after the environment overrides, so
+    /// a `PRXWAF_CLUSTER_MAIN_ELIGIBLE` that names an undeclared node fails as
+    /// loudly as the same mistake in the TOML. Seed syntax is checked by the
+    /// cluster crate, which owns the seed parser.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message naming the offending entry when `main_eligible` lists
+    /// a node outside the declared `members`.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.members.is_empty() {
+            return Ok(());
+        }
+        if let Some(stranger) = self.main_eligible.iter().find(|id| !self.members.contains(id)) {
+            return Err(format!(
+                "cluster.main_eligible names '{stranger}', which is not in cluster.members; \
+                 only declared members may stand for election"
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -2635,6 +2691,8 @@ mod env_override_tests {
             ("PRXWAF_CLUSTER_REPLICATE_CA_KEY", "yes"),
             ("PRXWAF_CLUSTER_AUTO_GENERATE", "false"),
             ("PRXWAF_CLUSTER_CA_PASSPHRASE", "env-pass"),
+            ("PRXWAF_CLUSTER_MAIN_ELIGIBLE", "env-a"),
+            ("PRXWAF_CLUSTER_ACCEPT_BROAD_SYNCED_ALLOW", "true"),
         ]);
 
         apply_env_overrides_from(&mut cfg, get).expect("overrides should apply cleanly");
@@ -2649,6 +2707,57 @@ mod env_override_tests {
         assert!(c.replicate_ca_key);
         assert!(!c.crypto.auto_generate);
         assert_eq!(c.crypto.ca_passphrase, "env-pass");
+        assert_eq!(c.main_eligible, vec!["env-a"]);
+        assert!(c.accept_broad_synced_allow);
+    }
+
+    /// The breadth-guard override is a boolean like every other switch: a typo
+    /// fails startup instead of silently leaving the guard in whatever state.
+    #[test]
+    fn accept_broad_synced_allow_rejects_garbage() {
+        let mut cfg = AppConfig {
+            cluster: Some(toml_cluster()),
+            ..AppConfig::default()
+        };
+        let err = apply_env_overrides_from(
+            &mut cfg,
+            getter(&[("PRXWAF_CLUSTER_ACCEPT_BROAD_SYNCED_ALLOW", "sure")]),
+        )
+        .expect_err("a non-boolean override must be rejected");
+        assert!(
+            err.to_string().contains("PRXWAF_CLUSTER_ACCEPT_BROAD_SYNCED_ALLOW"),
+            "{err}"
+        );
+    }
+
+    /// The B11 keys default to the safe values: every member eligible, and the
+    /// breadth guard on.
+    #[test]
+    fn b11_cluster_keys_default_safe() {
+        let c = ClusterConfig::default();
+        assert_eq!(c.main_eligible, Vec::<String>::new());
+        assert!(!c.accept_broad_synced_allow);
+        let parsed: ClusterConfig = toml::from_str("enabled = true").expect("parse");
+        assert_eq!(parsed.main_eligible, Vec::<String>::new());
+        assert!(!parsed.accept_broad_synced_allow);
+    }
+
+    /// P12 (B11): `main_eligible` may only name declared members.
+    #[test]
+    fn main_eligible_outside_members_fails_validation() {
+        let mut c = ClusterConfig {
+            members: vec!["a".to_string(), "b".to_string(), "c".to_string()],
+            main_eligible: vec!["a".to_string(), "b".to_string()],
+            ..ClusterConfig::default()
+        };
+        assert!(c.validate().is_ok());
+        c.main_eligible.push("stranger".to_string());
+        let err = c.validate().expect_err("an undeclared eligible node must fail");
+        assert!(err.contains("stranger"), "{err}");
+
+        // Without a declared membership there is nothing to check against.
+        c.members.clear();
+        assert!(c.validate().is_ok());
     }
 
     /// `PRXWAF_WORKER_THREADS` sizes the data plane from the environment, so

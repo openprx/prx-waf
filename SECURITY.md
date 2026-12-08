@@ -16,8 +16,9 @@ older minor series.
 
 | Version | Supported          | Notes                                                     |
 | ------- | ------------------ | --------------------------------------------------------- |
-| 0.2.x   | :white_check_mark: | Current series. Fixes ship as a new `0.2.z` patch release. |
-| 0.1.x   | :x:                | Upgrade to 0.2.x.                                          |
+| 0.3.x   | :white_check_mark: | Current series. Fixes ship as a new `0.3.z` patch release. |
+| 0.2.x   | :x:                | Upgrade to 0.3.x.                                          |
+| 0.1.x   | :x:                | Upgrade to 0.3.x.                                          |
 | 0.0.x   | :x:                | Pre-release, never supported.                              |
 
 If you run a fork or a vendored build, you are responsible for rebasing the
@@ -28,12 +29,15 @@ fix. We will tell you exactly which commits carry it.
 **Do not open a public issue, pull request, or discussion for a security
 problem.**
 
-Report privately through GitHub Security Advisories:
+Report privately through one of two channels. GitHub Security Advisories is
+preferred:
 
 **https://github.com/openprx/prx-waf/security/advisories/new**
 
-This creates a private thread visible only to you and the maintainers, and it
-is the only channel we monitor for embargoed reports.
+This creates a private thread visible only to you and the maintainers.
+
+You can also email **soc@sylvode.org**. Both channels are private and both are
+monitored for embargoed reports.
 
 A useful report contains:
 
