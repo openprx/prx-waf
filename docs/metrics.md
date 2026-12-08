@@ -94,23 +94,23 @@ what is inside the fold; naming it is what the bound exists to prevent.
 | `prxwaf_detections_total` | 26 phases × 3 actions | 1 | 78 |
 | `prxwaf_degraded_requests_total` | — | 1 | 1 |
 | `prxwaf_inspection_duration_seconds` | 3 lanes | 21 (18 buckets + `+Inf` + sum + count) | 63 |
-| `prxwaf_budget_events_total` | 58 `(subsystem, limit)` pairs | 1 | 58 |
+| `prxwaf_budget_events_total` | 59 `(subsystem, limit)` pairs | 1 | 59 |
 | `prxwaf_queue_depth` | 5 queues | 1 | 5 |
 | `prxwaf_db_pool` | 2 states | 1 | 2 |
 
-Total = **`28H + 229`**, where `H` = `max_host_labels`.
+Total = **`28H + 230`**, where `H` = `max_host_labels`.
 
 | `max_host_labels` | Series |
 |--:|--:|
-| 0 (fold everything) | 229 |
-| 4 | 341 |
-| 16 | 677 |
-| **128 (default)** | **3 813** |
-| 4096 (the clamp) | 114 917 |
+| 0 (fold everything) | 230 |
+| 4 | 342 |
+| 16 | 678 |
+| **128 (default)** | **3 814** |
+| 4096 (the clamp) | 114 918 |
 
 The `4` row is measured, not calculated: a node configured with
 `max_host_labels = 4`, driven with six distinct hostnames plus its own, scrapes
-**exactly 341 series** — four host label values plus `__other__`, and the two
+**exactly 342 series** — four host label values plus `__other__`, and the two
 extra hostnames folded into it.
 
 A **100-host deployment at the default** produces about **3 000 series** — the
@@ -232,8 +232,8 @@ prxwaf_budget_events_total{subsystem, limit}
 ```
 
 `degraded` means part of a request was never inspected. `budget_events` says
-which bound was responsible. One family with 58 `(subsystem, limit)` pairs
-rather than 58 metric names, because the question is always the same shape.
+which bound was responsible. One family with 59 `(subsystem, limit)` pairs
+rather than 59 metric names, because the question is always the same shape.
 
 The full mapping — every bounded resource, its exceed behaviour and its counter
 — is in [`docs/dos-budget.md`](dos-budget.md), §8.

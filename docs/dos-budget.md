@@ -138,20 +138,45 @@ happened.
 The scanner streams. It keeps its JSON or XML lexer in the request's
 inspection state and carries it from one gateway window (§1.2) to the next, so
 a structured body is inspected up to the body ceiling (10 MiB), not up to a
-parser cap. Between windows it holds a few KiB per request (the open value's
-4 KiB tail, the name path, the container stack), plus at most one 64 KiB
-incomplete XML construct. Each window contributes the `ARGS_POST` members (or
-`XML:` text and attributes) whose bytes arrived in it; an open value is flushed
-at every window end, so no byte waits for the end of the body.
+parser cap. Between windows it holds a few KiB per request (the open value's or
+comment's 4 KiB tail, the name path, the container stack, a code unit cut by
+the window end), plus at most one 64 KiB incomplete XML construct. Each window
+contributes the `ARGS_POST` members (or `XML:` text and attributes) whose
+bytes arrived in it. An open JSON value or comment is flushed at every window
+end, so nothing in a JSON body waits for the end of the body; an XML construct
+still incomplete when the body ends is never inspected, which is harmless
+because origins reject an unterminated construct.
 
 Routing: `application/json…`, `text/json` and `application/*+json` go to the
 JSON scanner by their `Content-Type`; `text/xml`, `application/xml` and
-`application/soap+xml` go to the XML scanner (upstream rule 200000). Any other
-type no processor claims (missing, `text/plain`, `application/octet-stream`,
-and urlencoded, which then gets both processors) is *sniffed*: it is read as
-JSON when its first byte after an optional BOM and whitespace is `{` or `[`.
-The JSON dialect is lenient (BOM, comments, single quotes, unquoted keys,
-trailing commas, `NaN`, lone surrogates, trailing values) because origins are.
+`application/soap+xml` go to the XML scanner (upstream rule 200000), unless
+the body's first significant byte is `{` or `[`, in which case it is read as
+sniffed JSON. Any other type no processor claims (missing, `text/plain`,
+`application/octet-stream`, and urlencoded, which then gets both processors)
+is *sniffed*: it is read as JSON when its first significant byte is `{` or
+`[` (whitespace, a BOM, comments and the XSSI prefixes `)]}'`, `)]}',`,
+`for(;;);` and `while(1);` may come first), and, except under `text/html` and
+`application/xhtml+xml`, as XML when it is `<`. The JSON dialect is lenient
+(BOM, comments, single quotes, unquoted keys, trailing commas, `NaN`, lone
+surrogates, trailing values, JSON5 escapes) because origins are. The text of
+every comment is inspected as an anonymous value, so a parser that ends a
+comment elsewhere cannot hide a member in it.
+
+Encodings: the body's bytes decide. A UTF-16 or UTF-32 byte-order mark, or
+the RFC 4627 zero-byte pattern of the first four bytes, makes the scanner
+transcode the body to UTF-8 as it streams (bounded: at most twice the window,
+one cut code unit carried between windows, invalid sequences to U+FFFD); this
+holds for routed and sniffed bodies alike, and Lane 1 also reads such a body
+transcoded (`body(transcoded)`). A routed body's `charset` parameter must be
+on an allowlist and agree with the bytes: for JSON `utf-8`, `us-ascii` and
+the UTF-16 / UTF-32 names; for XML `utf-8`, `us-ascii`, `iso-8859-1`
+(transcoded) and the UTF-16 names, the same list applying to the XML
+declaration's `encoding`. A sniffed body's `charset` is not read.
+
+XML attribute values reach `XML:/*` as well as `XML://@*` (namespace
+declarations excepted), a deliberate departure from upstream: the CRS
+injection rules read `XML:/*`, and only a few rules read the attribute
+collection.
 
 | Limit | Value | Exceed behaviour |
 |---|---|---|
@@ -160,7 +185,7 @@ trailing commas, `NaN`, lone surrogates, trailing values) because origins are.
 | `JSON_NAME_BYTES_PER_WINDOW` | 64 KiB of names per window | same fold |
 | `JSON_NAME_MAX_BYTES` | 1 KiB per name | name shortened from the left at a segment boundary; the leaf's own key is kept |
 | `JSON_KEY_NAME_BYTES` | 256 bytes of a key in a name | a longer key is also inspected in full as a value |
-| `FRAGMENT_BYTES` / `FRAGMENT_OVERLAP_BYTES` | 64 KiB / 4 KiB | a long value is emitted in fragments sharing 4 KiB, so any substring up to 4 KiB lies in one fragment |
+| `FRAGMENT_BYTES` / `FRAGMENT_OVERLAP_BYTES` | 64 KiB / 4 KiB | a long value, comment or extracted text is emitted in fragments sharing 4 KiB, so any substring up to 4 KiB lies in one fragment |
 | `XML_CARRY_MAX_BYTES` | 64 KiB | CDATA and comments stream and never hit it; a start tag, PI, XML declaration or DOCTYPE longer than this: **fail-closed** (`xml_markup_bytes`) |
 | `MAX_XML_ATTRS` | 512 attribute values per window | the rest folded into one member |
 | `XML_TEXT_OVERLAP_BYTES` | 4 KiB | the previous window's text tail is replayed ahead of the next window's text |
@@ -174,17 +199,23 @@ file for Lane 2's extractor below; the CRS scanner has no recursion to guard.
 refused with `403`, rule `BODY-200002`, the role `ModSecurity` rule 200002
 plays for `REQBODY_ERROR`. The conditions are: a byte the lenient dialect
 cannot place inside the first JSON value (`json_syntax`), nesting deeper than
-512 (`json_depth`), UTF-16/32 JSON (`json_encoding`), an XML error
-(`xml_syntax`), an oversized XML construct (`xml_markup_bytes`), UTF-16/32 or
-EBCDIC XML (`xml_encoding`), and a caller that skipped bytes between windows
-(`window_desync`). Not refused: dialect deviations, trailing data, the member
-fold, long values, a body that simply ends early, invalid UTF-8 inside strings,
-and every sniffed body. The decision runs after CRS, so a body that also
-carries an attack keeps its CRS attribution, and it applies only where the
-host's CRS is on. A host in `log_only_mode` logs instead of refusing.
-`uninspectable_body = "allow"` (default `"block"`) forwards such bodies,
-counted (`structured_body/opt_out_allow`) and WARNed at most every 30 s, while
-CRS keeps reading every quoted literal of them. The key is global and is
+512 (`json_depth`), a `charset` parameter off the allowlist, given twice, or
+naming UTF-16 / UTF-32 for bytes that are not (`charset`), an XML error
+(`xml_syntax`), an oversized XML construct (`xml_markup_bytes`), UTF-32 or
+EBCDIC XML or an XML declaration whose `encoding` is off the allowlist or
+disagrees with the bytes (`xml_encoding`), a DOCTYPE that declares an entity
+(general or parameter) or names an external subset (`xml_entity`), and a
+caller that skipped bytes between windows (`window_desync`). Not refused:
+dialect deviations, trailing data, the member fold, long values, a body that
+simply ends early, invalid UTF-8 inside strings, a UTF-16 / UTF-32 body (it is
+transcoded), and every sniffed body. Once the JSON dialect fails, CRS is handed
+the rest of the body as text, JSON-unescaped once and fragmented like a long
+value, besides every quoted literal. The decision runs after CRS, so a body
+that also carries an attack keeps its CRS attribution, and it applies only
+where the host's CRS is on. A host in `log_only_mode` logs instead of
+refusing. `uninspectable_body = "allow"` (default `"block"`) forwards such
+bodies, counted (`structured_body/opt_out_allow`) and WARNed at most every
+30 s, while CRS keeps reading their text. The key is global and is
 honoured whether or not Lane 2 is enabled. Under
 `PRXWAF_BODY_INSPECT_OVERFLOW=log` (§1.1) the bytes past the 10 MiB ceiling
 are forwarded uninspected for every content type, as that setting says; the
@@ -201,9 +232,10 @@ limits as fits. Upstream `ModSecurity`'s recommended configuration
 
 XML entity expansion: there is no billion-laughs counter, and none is needed —
 custom `<!ENTITY>` DTD definitions are never expanded, only predefined and
-numeric character references are resolved
-(`body_processors.rs:149-161`). Amplification is structurally impossible rather
-than counted.
+numeric character references are resolved. A declaration's literal value is
+added to the inspected text once, where the DOCTYPE is, and a routed body that
+declares one is refused (`xml_entity`). Amplification is structurally
+impossible rather than counted.
 
 **Lane 2 structured extractor** — `crates/waf-engine/src/checks/content_security/struct_extract.rs`
 
@@ -1101,13 +1133,14 @@ counters and need none: they bound peak memory, not coverage, and cannot be
 | `MAX_PART_HEADER_LINES` | part dropped whole | `multipart` | `part_header_lines` |
 | JSON syntax error inside the first value (routed) | fail-closed | `structured_body` | `json_syntax` |
 | `JSON_MAX_DEPTH` (routed) | fail-closed | `structured_body` | `json_depth` |
-| UTF-16/32 JSON (routed) | fail-closed | `structured_body` | `json_encoding` |
+| `charset` off the allowlist, given twice, or disagreeing with the bytes (routed) | fail-closed | `structured_body` | `charset` |
 | XML error | fail-closed | `structured_body` | `xml_syntax` |
 | `XML_CARRY_MAX_BYTES` | fail-closed | `structured_body` | `xml_markup_bytes` |
-| UTF-16/32 or EBCDIC XML | fail-closed | `structured_body` | `xml_encoding` |
+| UTF-32 or EBCDIC XML, or a declared `encoding` off the allowlist | fail-closed | `structured_body` | `xml_encoding` |
+| DOCTYPE declaring an entity or naming an external subset | fail-closed | `structured_body` | `xml_entity` |
 | bytes skipped between windows | fail-closed (routed) | `structured_body` | `window_desync` |
 | any of the above with `uninspectable_body = "allow"` | forwarded | `structured_body` | `opt_out_allow` |
-| syntax error or `JSON_MAX_DEPTH` in a sniffed body | literal extraction | `structured_body` | `sniffed_fallback` |
+| syntax error or `JSON_MAX_DEPTH` in a sniffed JSON body, or any of the XML conditions in a sniffed XML body | text and literal extraction | `structured_body` | `sniffed_fallback` |
 | RFC 8259 deviation in a routed JSON body | read, flagged | `structured_body` | `json_tolerated` |
 | `MAX_JSON_ARGS` / `JSON_NAME_BYTES_PER_WINDOW` | rest of window folded | `crs_body_processor` | `json_args` |
 | `MAX_XML_ATTRS` | rest of window folded | `crs_body_processor` | `xml_attrs` |
@@ -1305,8 +1338,10 @@ If you are deploying prx-waf, the short version:
    inspected by CRS up to the body ceiling; there is no 64 KiB structured
    boundary any more. A JSON or XML body routed by its `Content-Type` that the
    scanner cannot fully inspect (a syntax error inside the document, nesting
-   deeper than 512, UTF-16/32, an XML construct over 64 KiB) is refused with
-   `403`, rule `BODY-200002`. If legitimate clients send such bodies, set
+   deeper than 512, a `charset` other than UTF-8, US-ASCII, UTF-16 or UTF-32
+   (XML: ISO-8859-1 instead of UTF-32), UTF-32 or EBCDIC XML, an XML construct
+   over 64 KiB, a DOCTYPE that declares an entity) is refused with `403`, rule
+   `BODY-200002`. If legitimate clients send such bodies, set
    `[content_security] uninspectable_body = "allow"` (forwarded, counted and
    WARNed) or put the host in `log_only_mode` while you find them; watch
    `{subsystem="structured_body"}`. At paranoia 2 or higher, very large JSON
