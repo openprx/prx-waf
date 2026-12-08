@@ -245,7 +245,16 @@ async fn a_non_public_response_to_an_api_key_request_is_not_served_to_a_keyless_
     let key = request_key(&cache, "/api/me", &victim).expect("custom credential headers cannot be enumerated");
     let body = Bytes::from_static(b"{\"user\":\"victim-key-9f2c\",\"email\":\"victim-key-9f2c@corp.example\"}");
 
-    for cache_control in [None, Some("private, max-age=60"), Some("no-store"), Some("no-cache")] {
+    for cache_control in [
+        None,
+        Some("private, max-age=60"),
+        Some("no-store"),
+        Some("no-cache"),
+        // A bare max-age is no opt-in to shared caching (F7): an API that
+        // forgot `private` is not shared either.
+        Some("max-age=60"),
+        Some("max-age=60, must-revalidate"),
+    ] {
         let mut lines = vec![("content-type", "application/json")];
         if let Some(cc) = cache_control {
             lines.push(("cache-control", cc));
@@ -259,6 +268,35 @@ async fn a_non_public_response_to_an_api_key_request_is_not_served_to_a_keyless_
     let attacker_key = request_key(&cache, "/api/me", &headers(&[])).expect("keyless GET is cacheable");
     assert_eq!(attacker_key, key);
     assert!(cache.get(&attacker_key).await.is_none(), "the victim's response leaked");
+}
+
+/// The same exchange where the API's answer says only `max-age=60`: the
+/// keyless request that follows is a miss, not the victim's data.
+#[tokio::test]
+async fn a_bare_max_age_response_to_an_api_key_request_is_not_shared() {
+    let cache = opted_in_cache();
+    let victim = headers(&[("x-api-key", "victim-key-9f2c")]);
+    let key = request_key(&cache, "/api/me", &victim).expect("cacheable request");
+    let personal = response(&[("content-type", "application/json"), ("cache-control", "max-age=60")]);
+    assert_eq!(
+        cache.store_lifetime(200, &personal),
+        Err(StoreRefusal::NoSharedFreshness)
+    );
+    assert!(
+        !cache
+            .put(key.clone(), 200, personal, Bytes::from_static(b"{\"user\":\"victim\"}"))
+            .await
+    );
+    let keyless = request_key(&cache, "/api/me", &headers(&[])).expect("keyless GET is cacheable");
+    assert!(
+        cache.get(&keyless).await.is_none(),
+        "a bare max-age response was shared"
+    );
+
+    // Positive control: an origin that opts in with `public` is shared.
+    let shared = response(&[("cache-control", "public, max-age=60")]);
+    assert!(cache.put(key, 200, shared, Bytes::from_static(b"{}")).await);
+    assert!(cache.get(&keyless).await.is_some());
 }
 
 #[test]
@@ -283,6 +321,10 @@ fn credentials_methods_and_upgrades_bypass_the_cache() {
     );
     assert_eq!(
         cacheable_request("GET", &headers(&[("cookie", "sid=1")])),
+        Err(RequestBypass::Credentials)
+    );
+    assert_eq!(
+        cacheable_request("GET", &headers(&[("proxy-authorization", "Basic eA==")])),
         Err(RequestBypass::Credentials)
     );
     assert_eq!(
@@ -328,10 +370,18 @@ fn lifetimes_follow_explicit_freshness_and_the_caps() {
     let cache = opted_in_cache(); // default_ttl_secs = 60, max_ttl_secs = 3600
     let ttl = |cc: &str| cache.store_lifetime(200, &response(&[("cache-control", cc)]));
     assert_eq!(ttl("s-maxage=120, max-age=10").map(|d| d.as_secs()), Ok(120));
-    assert_eq!(ttl("max-age=30").map(|d| d.as_secs()), Ok(30));
+    assert_eq!(ttl("public, max-age=30").map(|d| d.as_secs()), Ok(30));
+    assert_eq!(ttl("max-age=30"), Err(StoreRefusal::NoSharedFreshness));
     assert_eq!(ttl("public").map(|d| d.as_secs()), Ok(60));
     assert_eq!(ttl("public, max-age=86400").map(|d| d.as_secs()), Ok(3600));
-    assert_eq!(ttl("max-age=0"), Err(StoreRefusal::NoLifetime));
+    assert_eq!(ttl("public, max-age=0"), Err(StoreRefusal::NoLifetime));
+    // F6: lifetimes are digits only, and a quoted string grants nothing.
+    assert_eq!(ttl("public, max-age=+60"), Err(StoreRefusal::NoLifetime));
+    assert_eq!(ttl("ext=\"a, s-maxage=3600\""), Err(StoreRefusal::NoSharedFreshness));
+    assert_eq!(
+        ttl("ext=\"a, max-age=3600\", public"),
+        Ok(std::time::Duration::from_secs(60))
+    );
     assert_eq!(ttl("public, must-revalidate"), Err(StoreRefusal::NoLifetime));
     assert_eq!(ttl("public, proxy-revalidate"), Err(StoreRefusal::NoLifetime));
     assert_eq!(

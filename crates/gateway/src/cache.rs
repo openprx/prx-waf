@@ -11,13 +11,15 @@
 //! # Admission
 //!
 //! * Request side ([`cacheable_request`]): `GET`/`HEAD` only, and never with a
-//!   body, `Authorization`, `Cookie`, `Upgrade`, `Range`, `If-Range`,
+//!   body, `Authorization`, `Proxy-Authorization`, `Cookie`, `Upgrade`,
+//!   `Range`, `If-Range`,
 //!   `If-Match`, `If-None-Match`, `If-Modified-Since` or `If-Unmodified-Since`.
 //! * Response side ([`ResponseCache::store_lifetime`], checked before the body
 //!   is buffered and again in [`ResponseCache::put`]): status `200` only (never
-//!   `206`), no `Set-Cookie`, no `Vary` other than `Accept-Encoding`, and
-//!   explicit shared freshness in `Cache-Control` — see [`StoreRefusal`] and
-//!   [`ResponseCache::store_lifetime`] for the exact rules and the TTL.
+//!   `206`), no `Set-Cookie`, no `Vary` other than `Accept-Encoding`, and an
+//!   explicit opt-in to shared caching in `Cache-Control` (`public` or
+//!   `s-maxage`) — see [`StoreRefusal`] and [`ResponseCache::store_lifetime`]
+//!   for the exact rules and the TTL.
 //!
 //! Cache key = `scheme|method|host|port|path?query|ae=<normalised Accept-Encoding>`
 //! (see [`ResponseCache::make_key`]). Each entry expires after its own
@@ -392,17 +394,20 @@ impl ResponseCache {
     /// * there is no `Set-Cookie`;
     /// * `Vary` is absent or names only `Accept-Encoding`, which the key
     ///   already covers; `Vary: *` or any other member refuses the store;
-    /// * `Cache-Control` explicitly allows a shared cache to keep it: it has
-    ///   `s-maxage`, `max-age` or `public`, and none of `no-store`, `no-cache`
-    ///   or `private`. No `Cache-Control` means not stored; `Expires` alone
-    ///   does not qualify.
+    /// * `Cache-Control` explicitly opts in to shared caching: it has `public`
+    ///   or `s-maxage`, and none of `no-store`, `no-cache` or `private`. A bare
+    ///   `max-age` does not qualify (a response to a request this cache cannot
+    ///   see was personal, such as one with an API key in a custom header, may
+    ///   carry one), nor does `Expires`, nor a response without
+    ///   `Cache-Control`.
     ///
     /// The lifetime is `s-maxage` if present, else `max-age`, capped at
     /// `max_ttl_secs`. A `public` response with neither is held for
     /// `default_ttl_secs`, also capped at `max_ttl_secs`. A lifetime of zero,
-    /// an unparsable, negative or repeated `s-maxage`/`max-age`, and
-    /// `must-revalidate`/`proxy-revalidate` without a lifetime all mean not
-    /// stored: this cache never revalidates.
+    /// an unparsable (anything but digits, optionally quoted), negative or
+    /// repeated `s-maxage`/`max-age`, `must-revalidate`/`proxy-revalidate`
+    /// without a lifetime, and a `Cache-Control` line with an unterminated
+    /// quoted string all mean not stored: this cache never revalidates.
     pub fn store_lifetime(&self, status: u16, headers: &[(String, String)]) -> Result<Duration, StoreRefusal> {
         if status != 200 {
             return Err(StoreRefusal::Status);
@@ -416,7 +421,8 @@ impl ResponseCache {
         if !vary_is_covered_by_key(header_lines(headers, "vary")) {
             return Err(StoreRefusal::Vary);
         }
-        let directives = CacheDirectives::parse(header_lines(headers, "cache-control"));
+        let directives =
+            CacheDirectives::parse(header_lines(headers, "cache-control")).ok_or(StoreRefusal::Malformed)?;
         let lifetime = directives.shared_lifetime(self.default_ttl)?;
         let ttl = lifetime.min(self.max_ttl);
         if ttl.is_zero() {
@@ -524,7 +530,8 @@ impl ResponseCache {
 pub enum RequestBypass {
     /// Not `GET` or `HEAD`.
     Method,
-    /// `Authorization` or `Cookie`: the response is specific to this client.
+    /// `Authorization`, `Proxy-Authorization` or `Cookie`: the response is
+    /// specific to this client.
     Credentials,
     /// `Range` or `If-Range`: the origin may answer with a fragment (`206`).
     Range,
@@ -550,7 +557,10 @@ pub fn cacheable_request(method: &str, headers: &HeaderMap) -> Result<&'static s
     if method != "GET" && method != "HEAD" {
         return Err(RequestBypass::Method);
     }
-    if headers.contains_key(header::AUTHORIZATION) || headers.contains_key(header::COOKIE) {
+    if headers.contains_key(header::AUTHORIZATION)
+        || headers.contains_key(header::PROXY_AUTHORIZATION)
+        || headers.contains_key(header::COOKIE)
+    {
         return Err(RequestBypass::Credentials);
     }
     if headers.contains_key(header::RANGE) || headers.contains_key(header::IF_RANGE) {
@@ -601,13 +611,17 @@ pub enum StoreRefusal {
     Vary,
     /// `no-store`, `no-cache` or `private`.
     Forbidden,
-    /// No explicit shared freshness: no `Cache-Control`, or one with none of
-    /// `public`, `s-maxage` or `max-age`. `Expires` alone does not qualify.
+    /// No explicit opt-in to shared caching: no `Cache-Control`, or one with
+    /// neither `public` nor `s-maxage`. A bare `max-age` and `Expires` do not
+    /// qualify.
     NoSharedFreshness,
     /// A lifetime of zero, an unparsable, negative or repeated `s-maxage` /
     /// `max-age`, or `must-revalidate` / `proxy-revalidate` without a
     /// lifetime. This cache never revalidates.
     NoLifetime,
+    /// A `Cache-Control` line with an unterminated quoted string: what it
+    /// allows cannot be read.
+    Malformed,
 }
 
 /// The values of every line of `name` (ASCII case-insensitive) in a header
@@ -641,12 +655,53 @@ enum Lifetime {
 }
 
 impl Lifetime {
+    /// Record one occurrence of the directive. The value must be
+    /// delta-seconds (RFC 9111 §1.2.2): ASCII digits only, optionally in the
+    /// quoted-string form recipients accept; `+60`, `-1`, `6.5` and the like
+    /// are invalid, as is a number beyond `u64`.
     fn record(&mut self, value: Option<&str>) {
-        *self = match (*self, value.map(|v| v.trim().trim_matches('"').parse::<u64>())) {
-            (Self::Absent, Some(Ok(secs))) => Self::Secs(secs),
+        let secs = value.and_then(|v| {
+            let v = v.trim();
+            let v = v.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(v);
+            if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            v.parse::<u64>().ok()
+        });
+        *self = match (*self, secs) {
+            (Self::Absent, Some(secs)) => Self::Secs(secs),
             _ => Self::Invalid,
         };
     }
+}
+
+/// Split one `Cache-Control` line at the commas that separate directives,
+/// leaving a comma inside a quoted string (RFC 9110 §5.6.4) alone, so
+/// `ext="a, max-age=3600"` stays one (unknown) directive. `None` when a quoted
+/// string is not closed.
+fn split_directives(line: &str) -> Option<Vec<&str>> {
+    let mut quoted = false;
+    let mut escaped = false;
+    let directives: Vec<&str> = line
+        .split(|c: char| {
+            if quoted {
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == '"' {
+                    quoted = false;
+                }
+                false
+            } else if c == '"' {
+                quoted = true;
+                false
+            } else {
+                c == ','
+            }
+        })
+        .collect();
+    (!quoted).then_some(directives)
 }
 
 /// The `Cache-Control` directives the store decision reads.
@@ -662,10 +717,16 @@ struct CacheDirectives {
 impl CacheDirectives {
     /// Parse every `Cache-Control` line. Directive names are matched whole and
     /// case-insensitively; `private="field"` and `no-cache="field"` forbid the
-    /// store as their bare forms do. Unknown directives are ignored.
-    fn parse<'a>(lines: impl Iterator<Item = &'a str>) -> Self {
+    /// store as their bare forms do. Commas inside quoted strings do not split
+    /// directives. Unknown directives are ignored. `None` when a line has an
+    /// unterminated quoted string.
+    fn parse<'a>(lines: impl Iterator<Item = &'a str>) -> Option<Self> {
         let mut d = Self::default();
-        for directive in lines.flat_map(|line| line.split(',')) {
+        let mut directives = Vec::new();
+        for line in lines {
+            directives.extend(split_directives(line)?);
+        }
+        for directive in directives {
             let (name, value) = match directive.split_once('=') {
                 Some((name, value)) => (name.trim(), Some(value)),
                 None => (directive.trim(), None),
@@ -685,23 +746,27 @@ impl CacheDirectives {
                 d.max_age.record(value);
             }
         }
-        d
+        Some(d)
     }
 
     /// The lifetime a shared cache may keep this response for, before the
     /// `max_ttl` cap; `public_default` is what a bare `public` gets.
-    fn shared_lifetime(&self, public_default: Duration) -> Result<Duration, StoreRefusal> {
+    ///
+    /// Only `public` or `s-maxage` opts a response in to shared caching. A
+    /// bare `max-age` is a lifetime for whoever may keep the response, which a
+    /// response personalised by a request header this cache does not see (an
+    /// API key in a custom header, say) carries just as well.
+    const fn shared_lifetime(&self, public_default: Duration) -> Result<Duration, StoreRefusal> {
         if self.forbidden {
             return Err(StoreRefusal::Forbidden);
         }
-        if self.s_maxage == Lifetime::Invalid || self.max_age == Lifetime::Invalid {
-            return Err(StoreRefusal::NoLifetime);
-        }
         match (self.s_maxage, self.max_age) {
+            (Lifetime::Invalid, _) | (_, Lifetime::Invalid) => Err(StoreRefusal::NoLifetime),
+            (Lifetime::Absent, _) if !self.public => Err(StoreRefusal::NoSharedFreshness),
+            // `s-maxage` opts in on its own; `max-age` only behind `public`.
             (Lifetime::Secs(secs), _) | (Lifetime::Absent, Lifetime::Secs(secs)) => Ok(Duration::from_secs(secs)),
-            _ if self.public && self.must_revalidate => Err(StoreRefusal::NoLifetime),
-            _ if self.public => Ok(public_default),
-            _ => Err(StoreRefusal::NoSharedFreshness),
+            (Lifetime::Absent, Lifetime::Absent) if self.must_revalidate => Err(StoreRefusal::NoLifetime),
+            (Lifetime::Absent, Lifetime::Absent) => Ok(public_default),
         }
     }
 }
@@ -932,11 +997,12 @@ mod tests {
 
     #[test]
     fn explicit_shared_freshness_sets_the_lifetime() {
-        // s-maxage wins over max-age for a shared cache.
+        // s-maxage opts in on its own, and wins over max-age.
         assert_eq!(lifetime("max-age=30, s-maxage=120"), Ok(Duration::from_secs(120)));
-        assert_eq!(lifetime("max-age=30"), Ok(Duration::from_secs(30)));
         assert_eq!(lifetime("S-MaxAge=45"), Ok(Duration::from_secs(45)));
-        assert_eq!(lifetime("max-age=\"30\""), Ok(Duration::from_secs(30)));
+        // max-age counts once `public` opts in.
+        assert_eq!(lifetime("public, max-age=30"), Ok(Duration::from_secs(30)));
+        assert_eq!(lifetime("public, max-age=\"30\""), Ok(Duration::from_secs(30)));
         // A bare `public` gets default_ttl_secs.
         assert_eq!(lifetime("public"), Ok(Duration::from_secs(60)));
         // Every lifetime is capped at max_ttl_secs.
@@ -958,6 +1024,10 @@ mod tests {
             Err(StoreRefusal::NoSharedFreshness)
         );
         assert_eq!(lifetime("must-revalidate"), Err(StoreRefusal::NoSharedFreshness));
+        // A bare max-age is no opt-in to shared caching.
+        for cc in ["max-age=60", "max-age=60, must-revalidate", "max-age=0"] {
+            assert_eq!(lifetime(cc), Err(StoreRefusal::NoSharedFreshness), "{cc}");
+        }
         for cc in [
             "private, max-age=60",
             "no-store",
@@ -967,7 +1037,7 @@ mod tests {
             assert_eq!(lifetime(cc), Err(StoreRefusal::Forbidden), "{cc}");
         }
         for cc in [
-            "max-age=0",
+            "public, max-age=0",
             "public, s-maxage=0, max-age=60",
             "max-age=-1",
             "max-age=soon",
@@ -979,7 +1049,55 @@ mod tests {
             assert_eq!(lifetime(cc), Err(StoreRefusal::NoLifetime), "{cc}");
         }
         // Directive names are matched whole, not as substrings.
-        assert_eq!(lifetime("x-private-ext, max-age=5"), Ok(Duration::from_secs(5)));
+        assert_eq!(lifetime("x-private-ext, public, max-age=5"), Ok(Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn lifetimes_are_digits_only() {
+        for cc in [
+            "public, max-age=+60",
+            "public, max-age=6.5",
+            "public, max-age=0x10",
+            "public, max-age=\"+60\"",
+            "s-maxage= 6 0",
+            "s-maxage=99999999999999999999999",
+        ] {
+            assert_eq!(lifetime(cc), Err(StoreRefusal::NoLifetime), "{cc}");
+        }
+        // Whitespace around the value is tolerated, and so is the quoted form.
+        assert_eq!(lifetime("s-maxage = 60 "), Ok(Duration::from_secs(60)));
+        assert_eq!(lifetime("s-maxage=\"60\""), Ok(Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn commas_inside_quoted_strings_do_not_split_directives() {
+        // The directives inside the quoted string are part of `ext`'s value.
+        assert_eq!(
+            lifetime("ext=\"a, max-age=3600\""),
+            Err(StoreRefusal::NoSharedFreshness)
+        );
+        assert_eq!(lifetime("ext=\"a, public\""), Err(StoreRefusal::NoSharedFreshness));
+        assert_eq!(
+            lifetime("ext=\"a, s-maxage=3600\""),
+            Err(StoreRefusal::NoSharedFreshness)
+        );
+        // An escaped quote does not close the string.
+        assert_eq!(
+            lifetime("ext=\"a\\\", s-maxage=3600\""),
+            Err(StoreRefusal::NoSharedFreshness)
+        );
+        // Directives after a closed string are read as usual.
+        assert_eq!(
+            lifetime("ext=\"a, b\", public, s-maxage=30"),
+            Ok(Duration::from_secs(30))
+        );
+        assert_eq!(
+            lifetime("no-cache=\"set-cookie, x-user\", public, max-age=30"),
+            Err(StoreRefusal::Forbidden)
+        );
+        // An unterminated string makes the line unreadable.
+        assert_eq!(lifetime("public, ext=\"a, max-age=60"), Err(StoreRefusal::Malformed));
+        assert_eq!(lifetime("s-maxage=60, ext=\"open"), Err(StoreRefusal::Malformed));
     }
 
     #[test]

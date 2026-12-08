@@ -338,19 +338,22 @@ retention_prune_batch_size = 5000       # rows per DELETE; clamped to 1..=100000
 # no wildcards). `enabled = true` with an empty `hosts` caches nothing.
 #
 # For a listed site the cache admits only:
-#   - GET/HEAD requests without a body, Authorization, Cookie, Upgrade, Range,
-#     If-Range, If-Match, If-None-Match, If-Modified-Since or If-Unmodified-Since;
+#   - GET/HEAD requests without a body, Authorization, Proxy-Authorization,
+#     Cookie, Upgrade, Range, If-Range, If-Match, If-None-Match,
+#     If-Modified-Since or If-Unmodified-Since;
 #   - 200 responses (never 206) without Set-Cookie, whose Vary names nothing but
-#     Accept-Encoding, and whose Cache-Control explicitly allows a shared cache:
-#     `s-maxage=N`, or `max-age=N`, or `public`, with none of no-store, no-cache
-#     or private.
+#     Accept-Encoding, and whose Cache-Control explicitly opts in to shared
+#     caching: `public` or `s-maxage=N`, with none of no-store, no-cache or
+#     private. A bare `max-age=N` does NOT qualify: an API that answers per
+#     user (an API key in a custom header, say) may send one, so an origin that
+#     wants a response shared must say `public` or `s-maxage`.
 # TTL: s-maxage, else max-age, capped at `max_ttl_secs`. A `public` response with
 # neither is held for `default_ttl_secs` (also capped). Not stored: no
 # Cache-Control at all (an Expires header alone does not qualify), a lifetime of
-# 0, and must-revalidate / proxy-revalidate without a lifetime, since this cache
-# never revalidates. Each entry expires after its own lifetime.
-# `default_ttl_secs` and `max_ttl_secs` are at most one year (31536000); a
-# larger value fails config validation at startup.
+# 0 or one that is not plain digits, and must-revalidate / proxy-revalidate
+# without a lifetime, since this cache never revalidates. Each entry expires
+# after its own lifetime. `default_ttl_secs` and `max_ttl_secs` are at most one
+# year (31536000); a larger value fails config validation at startup.
 #
 # `max_size_mb` is a real byte budget for resident response bodies, not an entry
 # count: each entry is charged its body + headers + cache key + a fixed 256 B of
