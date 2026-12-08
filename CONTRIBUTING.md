@@ -92,4 +92,5 @@ Everything on GitHub is written in English.
 
 ## Reporting a vulnerability
 
-Do not open an issue. [SECURITY.md](SECURITY.md) has the disclosure process.
+Do not open an issue. Report privately through GitHub Security Advisories (preferred) or
+to soc@sylvode.org. [SECURITY.md](SECURITY.md) has the disclosure process.

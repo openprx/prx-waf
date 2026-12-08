@@ -721,6 +721,10 @@ Every parser reachable from a request is fuzzed with [cargo-fuzz](https://github
 - [Community](https://community.openprx.dev) — OpenPRX community forum
 - [OpenPRX](https://openprx.dev) — Project homepage
 
+## Security
+
+Report vulnerabilities privately through [GitHub Security Advisories](https://github.com/openprx/prx-waf/security/advisories/new) (preferred) or to soc@sylvode.org. Do not open a public issue. See [SECURITY.md](SECURITY.md) for the disclosure process and response times.
+
 ## License
 
 Copyright (c) 2026 [Sylvode LLC](https://sylvode.org).
