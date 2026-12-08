@@ -98,20 +98,23 @@ what is inside the fold; naming it is what the bound exists to prevent.
 | `prxwaf_queue_depth` | 5 queues | 1 | 5 |
 | `prxwaf_db_pool` | 2 states | 1 | 2 |
 
-Total = **`28H + 230`**, where `H` = `max_host_labels`.
+Total = **`28H + 236`**, where `H` = `max_host_labels`.
 
 | `max_host_labels` | Series |
 |--:|--:|
-| 0 (fold everything) | 230 |
-| 4 | 342 |
-| 16 | 678 |
-| **128 (default)** | **3 814** |
-| 4096 (the clamp) | 114 918 |
+| 0 (fold everything) | 236 |
+| 4 | 348 |
+| 16 | 684 |
+| **128 (default)** | **3 820** |
+| 4096 (the clamp) | 114 924 |
 
-The `4` row is measured, not calculated: a node configured with
-`max_host_labels = 4`, driven with six distinct hostnames plus its own, scrapes
-**exactly 342 series** — four host label values plus `__other__`, and the two
-extra hostnames folded into it.
+The rows up to 128 are measured, not only calculated: the `waf-common` unit
+test `the_documented_series_count_is_the_exposition` builds the registry in
+process with each bound, resolves three more hostnames than the bound admits,
+and counts the sample lines of the exposition — **exactly 236, 348, 684 and
+3 820 series**, the host label values plus `__other__`, with the extra
+hostnames folded into it. A family, label value or bucket added without
+updating the formula there fails that test.
 
 A **100-host deployment at the default** produces about **3 000 series** — the
 order of magnitude of a single small exporter, and roughly what one `node_exporter`

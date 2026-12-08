@@ -83,10 +83,10 @@ pub struct MetricsConfig {
     /// are folded into `__other__`.
     ///
     /// This is the only number in the file that decides how many time series
-    /// this process can produce, so it is worth setting deliberately: total
-    /// series is roughly `(max_host_labels + 1) x 26` plus a fixed ~200. The
-    /// default of 128 fits every deployment that fits in one node's routing
-    /// table with room to spare.
+    /// this process can produce, so it is worth setting deliberately: at most
+    /// `28 x max_host_labels + 236` series (`docs/metrics.md`). The default of
+    /// 128 fits every deployment that fits in one node's routing table with
+    /// room to spare.
     pub max_host_labels: usize,
 }
 
@@ -2185,6 +2185,29 @@ mod tests {
         }
         let distinct = s.hosts.occupied().count();
         assert_eq!(distinct, 17, "16 bounded hosts plus __other__");
+    }
+
+    /// `docs/metrics.md` gives the worst case as `28H + 236` series, `H` being
+    /// `max_host_labels`: 28 per host label value (4 request actions, 5 status
+    /// classes, 19 duration samples) for `H` hosts plus `__other__`, and 208
+    /// without a host label. Counted here on the real exposition, with more
+    /// hostnames than the bound admits, so the documented figures and the code
+    /// cannot drift apart.
+    #[test]
+    fn the_documented_series_count_is_the_exposition() {
+        for (bound, documented) in [(0, 236), (4, 348), (16, 684), (128, 3_820)] {
+            let m = Metrics::new(bound);
+            for i in 0..bound + 3 {
+                m.state.hosts.resolve(&format!("host-{i}.example"));
+            }
+            let text = m.encode().expect("encode");
+            let series = text
+                .lines()
+                .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                .count();
+            assert_eq!(series, 28 * bound + 236, "max_host_labels = {bound}");
+            assert_eq!(series, documented, "the docs/metrics.md row for {bound}");
+        }
     }
 
     #[test]
