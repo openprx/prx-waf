@@ -70,7 +70,7 @@ toml = "1.1"
 # RUSTSEC-2023-0071 (Marvin) with no fixed release. Turning it on here would put
 # that crate back in the graph — the jsonwebtoken backend below is the other
 # half of keeping it out.
-sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio", "macros", "migrate", "chrono", "uuid", "json"] }
+sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-ring-webpki", "macros", "migrate", "chrono", "uuid", "json"] }
 
 # Utilities
 uuid = { version = "1", features = ["v4", "serde"] }
@@ -119,9 +119,8 @@ argon2 = { version = "0.5", features = ["std"] }
 jsonwebtoken = { version = "11", default-features = false, features = ["aws_lc_rs"] }
 aes-gcm = "0.11"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
-lettre = { version = "0.11", default-features = false, features = ["tokio1", "smtp-transport", "builder"] }
+lettre = { version = "0.11", default-features = false, features = ["tokio1", "tokio1-rustls-tls", "smtp-transport", "builder"] }
 rust-embed = "8"
-mime_guess = "2"
 sha2 = "0.11"
 hex = "0.4"
 rand = "0.8"
