@@ -108,6 +108,15 @@ reach the origin unscanned — but it means request-body latency is additive, no
 overlapped, and a large body pays scan time per window. This shows up directly
 in the measured numbers for large-body workloads.
 
+**An upstream retry restarts request-body inspection.** Pingora retries an
+idempotent request whose upstream connection failed, as long as it still holds
+every body byte read so far (at most 64 KiB), and replays those bytes before
+reading on. The gateway then starts a fresh inspector, so the replay is
+scanned again from byte 0, as the one body the new upstream receives, instead
+of as more bytes after the first attempt's (`GatewayCtx::restart_body_inspection`).
+A retry costs at most one more 64 KiB of scanning per attempt; nothing else
+restarts inspection.
+
 **The response ceiling is 512 KiB and is truncate, not reject.** Past 512 KiB
 the remainder is delivered uninspected; the partial view is flagged to the rules
 via `ResponseCtx::body_truncated` (`crates/gateway/src/response.rs:517-523`).
@@ -172,6 +181,14 @@ on an allowlist and agree with the bytes: for JSON `utf-8`, `us-ascii` and
 the UTF-16 / UTF-32 names; for XML `utf-8`, `us-ascii`, `iso-8859-1`
 (transcoded) and the UTF-16 names, the same list applying to the XML
 declaration's `encoding`. A sniffed body's `charset` is not read.
+
+**Residual R7: sniffed bodies ignore the `charset`.** A body under an
+unclaimed type (`text/plain`, `application/octet-stream`, none) is read by its
+bytes alone, so `text/plain; charset=utf-7` with a UTF-7 JSON document is read
+as the raw UTF-7 bytes. There is no UTF-7 decoder, and a sniffed body never
+fails closed. An origin that decodes UTF-7 under a type no processor claims is
+outside what sniffing follows. Under a JSON or XML type the same `charset` is
+refused (`charset`).
 
 XML attribute values reach `XML:/*` as well as `XML://@*` (namespace
 declarations excepted), a deliberate departure from upstream: the CRS
