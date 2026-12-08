@@ -418,6 +418,20 @@ fn refusal_response_header(status: u16) -> pingora_core::Result<Box<ResponseHead
     waf_response_header(status, REFUSAL_CONTENT_TYPE)
 }
 
+/// Header of the `302` written for a WAF `Redirect` verdict, in the header or
+/// the body phase.
+///
+/// It has no body, so no `content-type`; like the block page it forbids MIME
+/// sniffing and any cache between this WAF and the client, so the redirect
+/// one client earned is never replayed to another.
+fn redirect_response_header(location: &str) -> pingora_core::Result<Box<ResponseHeader>> {
+    let mut response = ResponseHeader::build(302, Some(3))?;
+    response.insert_header(http::header::LOCATION, location)?;
+    response.insert_header(http::header::CACHE_CONTROL, "no-store")?;
+    response.insert_header(http::header::X_CONTENT_TYPE_OPTIONS, "nosniff")?;
+    Ok(Box::new(response))
+}
+
 /// Hop-by-hop headers (RFC 7230 §6.1) that must not be forwarded from a cached
 /// response, plus `set-cookie` which is already rejected at store time. These
 /// are connection-specific and would corrupt a replayed response.
@@ -857,9 +871,9 @@ impl ProxyHttp for WafProxy {
                         phase = detected_phase,
                         "WAF redirected request: ip={client_ip} path={path} host={host} to={url}"
                     );
-                    let mut response = pingora_http::ResponseHeader::build(302, None)?;
-                    response.insert_header("location", url.as_str())?;
-                    session.write_response_header(Box::new(response), true).await?;
+                    session
+                        .write_response_header(redirect_response_header(url)?, true)
+                        .await?;
                     return Ok(true);
                 }
                 _ => {}
@@ -1052,9 +1066,9 @@ impl ProxyHttp for WafProxy {
                         request_ctx.path,
                         request_ctx.host,
                     );
-                    let mut response = pingora_http::ResponseHeader::build(302, None)?;
-                    response.insert_header("location", url.as_str())?;
-                    session.write_response_header(Box::new(response), true).await?;
+                    session
+                        .write_response_header(redirect_response_header(url)?, true)
+                        .await?;
 
                     return Err(pingora_core::Error::explain(
                         pingora_core::ErrorType::HTTPStatus(302),
@@ -1457,6 +1471,16 @@ mod tests {
             assert_eq!(header_str(&response, "cache-control"), Some("no-store"));
             assert_eq!(header_str(&response, "x-content-type-options"), Some("nosniff"));
         }
+    }
+
+    /// The WAF's redirect is never cached or sniffed either.
+    #[test]
+    fn redirects_carry_location_nosniff_and_no_store() {
+        let response = redirect_response_header("https://shop.example/blocked").expect("redirect header builds");
+        assert_eq!(response.status.as_u16(), 302);
+        assert_eq!(header_str(&response, "location"), Some("https://shop.example/blocked"));
+        assert_eq!(header_str(&response, "cache-control"), Some("no-store"));
+        assert_eq!(header_str(&response, "x-content-type-options"), Some("nosniff"));
     }
 
     #[test]
