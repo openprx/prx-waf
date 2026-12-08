@@ -243,7 +243,7 @@ Three that are worth alerting on from day one:
 | Series | Why |
 |---|---|
 | `{subsystem="lane1_body", limit="max_body_bytes"}` | bodies over 64 KiB are not scanned by `sqli`/`xss`/`rce`/`dir_traversal` **at all**. A steady rate means an application whose real traffic exceeds the budget |
-| `{subsystem="crs_body_processor", limit="json_body_bytes"}` | JSON over 64 KiB produces no `ARGS_POST` targets, so the CRS rules that read them are not protecting that endpoint |
+| `{subsystem="structured_body"}` | a JSON or XML body routed by its `Content-Type` could not be fully inspected: refused with `403` `BODY-200002` (`limit` names the reason), or forwarded under `uninspectable_body = "allow"` (`opt_out_allow`). A steady rate of a reason means clients whose bodies the scanner cannot read, or someone probing it |
 | `{subsystem="queue", limit="attack_log"}` and `{limit="security_event"}` | the WAF blocked a request and could not write the row proving it. Detection is unaffected; your evidence of it is not — this is the one drop an attacker benefits from |
 | `{subsystem="queue", ...}` (the rest) | audit records, Lane 2 observations or notifications are being dropped |
 | `{subsystem="request_headers", limit="non_utf8_value"}` | request header lines whose value is not valid UTF-8. They are inspected (decoded byte for byte as Latin-1), not dropped, so this is not coverage loss. Almost every client sends ASCII, so a burst from one client is worth a look; a low background rate is legacy clients sending Latin-1. `{subsystem="response_headers", limit="non_utf8_value"}` is the same count for inspected responses |

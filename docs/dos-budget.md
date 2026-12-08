@@ -115,7 +115,8 @@ Rejecting is deliberately not offered on the response side.
 
 ### 1.3 Parsers
 
-All hardcoded. All fail-open. None reject.
+All hardcoded. All fail-open except the structured-body scanner, which refuses
+a JSON or XML body it cannot inspect (below). None of the others reject.
 
 **multipart/form-data** — `crates/waf-engine/src/checks/multipart.rs`
 
@@ -132,29 +133,71 @@ who can attach 33 header lines to a part removes that part from inspection.
 The envelope is flagged `malformed`, which is the only signal that this
 happened.
 
-**Body processors** — `crates/waf-engine/src/checks/body_processors.rs`
+**Structured-body scanner (CRS JSON and XML)** — `crates/waf-engine/src/checks/body_processors.rs`
+
+The scanner streams. It keeps its JSON or XML lexer in the request's
+inspection state and carries it from one gateway window (§1.2) to the next, so
+a structured body is inspected up to the body ceiling (10 MiB), not up to a
+parser cap. Between windows it holds a few KiB per request (the open value's
+4 KiB tail, the name path, the container stack), plus at most one 64 KiB
+incomplete XML construct. Each window contributes the `ARGS_POST` members (or
+`XML:` text and attributes) whose bytes arrived in it; an open value is flushed
+at every window end, so no byte waits for the end of the body.
+
+Routing: `application/json…`, `text/json` and `application/*+json` go to the
+JSON scanner by their `Content-Type`; `text/xml`, `application/xml` and
+`application/soap+xml` go to the XML scanner (upstream rule 200000). Any other
+type no processor claims (missing, `text/plain`, `application/octet-stream`,
+and urlencoded, which then gets both processors) is *sniffed*: it is read as
+JSON when its first byte after an optional BOM and whitespace is `{` or `[`.
+The JSON dialect is lenient (BOM, comments, single quotes, unquoted keys,
+trailing commas, `NaN`, lone surrogates, trailing values) because origins are.
 
 | Limit | Value | Exceed behaviour |
 |---|---|---|
-| `MAX_BODY_BYTES` (`:48`) | 64 KiB | **processor skipped entirely** — no `ARGS_POST`, no `XML:` targets at all |
-| `MAX_PARSE_INPUT_DEPTH` (`:43`) | 64 bracket levels | JSON parse declined outright (stack-overflow guard) |
-| `MAX_JSON_DEPTH` (`:51`) | 32 levels | that subtree not descended; siblings continue |
-| `MAX_JSON_ARGS` (`:58`) | 512 members | walk breaks, members found so far kept |
-| `MAX_JSON_NODES` (`:63`) | 16 384 visits | walk breaks |
-| `MAX_XML_EVENTS` (`:66`) | 20 000 events | reader stops, returns what it has |
-| `MAX_XML_TEXT_BYTES` (`:69`) | 64 KiB | truncated on a char boundary, silently |
-| `MAX_XML_ATTRS` (`:72`) | 512 attributes | remaining attributes of that element dropped |
+| `JSON_MAX_DEPTH` | 512 levels | routed body: **fail-closed** (`json_depth`); sniffed body: literal extraction. Scanning continues either way, so a sibling after a deep decoy is still seen |
+| `MAX_JSON_ARGS` | 512 named members per window | the rest of that window folded into **one anonymous member** (`key=value` entries joined by a space) — values still seen by `ARGS` rules, names not seen by `ARGS_NAMES` rules |
+| `JSON_NAME_BYTES_PER_WINDOW` | 64 KiB of names per window | same fold |
+| `JSON_NAME_MAX_BYTES` | 1 KiB per name | name shortened from the left at a segment boundary; the leaf's own key is kept |
+| `JSON_KEY_NAME_BYTES` | 256 bytes of a key in a name | a longer key is also inspected in full as a value |
+| `FRAGMENT_BYTES` / `FRAGMENT_OVERLAP_BYTES` | 64 KiB / 4 KiB | a long value is emitted in fragments sharing 4 KiB, so any substring up to 4 KiB lies in one fragment |
+| `XML_CARRY_MAX_BYTES` | 64 KiB | CDATA and comments stream and never hit it; a start tag, PI, XML declaration or DOCTYPE longer than this: **fail-closed** (`xml_markup_bytes`) |
+| `MAX_XML_ATTRS` | 512 attribute values per window | the rest folded into one member |
+| `XML_TEXT_OVERLAP_BYTES` | 4 KiB | the previous window's text tail is replayed ahead of the next window's text |
 | `MAX_FORM_ARGS` (`waf-common/src/types.rs:83`) | 256 urlencoded params | remainder folded into **one anonymous member** — values still seen by `ARGS` rules, names not seen by `ARGS_NAMES` rules |
 
-**The 64 KiB `MAX_BODY_BYTES` is the most important number in this section.**
-A JSON body of 64 KiB + 1 produces *no structured targets at all* — every
-`ARGS_POST`-based CRS rule sees nothing. The raw-body surface is unaffected, so
-rules reading `REQUEST_BODY` still fire; but structured-target coverage stops
-dead at 64 KiB while the *body* ceiling is 10 MiB. The gap between those two
-numbers (64 KiB vs 10 MiB) is the structured-inspection blind spot, and it is
-not configurable. It is also the number the Lane 1 body budget (§2.2) now
-defaults to, deliberately: past 64 KiB both detection chains stop reading a
-request body, so there is one boundary to reason about rather than two.
+`MAX_PARSE_INPUT_DEPTH` (64 bracket levels) and `nesting_depth` stay in this
+file for Lane 2's extractor below; the CRS scanner has no recursion to guard.
+
+**Fail-closed: `[content_security] uninspectable_body`.** A body routed by its
+`Content-Type` (never a sniffed one) that the scanner cannot fully inspect is
+refused with `403`, rule `BODY-200002`, the role `ModSecurity` rule 200002
+plays for `REQBODY_ERROR`. The conditions are: a byte the lenient dialect
+cannot place inside the first JSON value (`json_syntax`), nesting deeper than
+512 (`json_depth`), UTF-16/32 JSON (`json_encoding`), an XML error
+(`xml_syntax`), an oversized XML construct (`xml_markup_bytes`), UTF-16/32 or
+EBCDIC XML (`xml_encoding`), and a caller that skipped bytes between windows
+(`window_desync`). Not refused: dialect deviations, trailing data, the member
+fold, long values, a body that simply ends early, invalid UTF-8 inside strings,
+and every sniffed body. The decision runs after CRS, so a body that also
+carries an attack keeps its CRS attribution, and it applies only where the
+host's CRS is on. A host in `log_only_mode` logs instead of refusing.
+`uninspectable_body = "allow"` (default `"block"`) forwards such bodies,
+counted (`structured_body/opt_out_allow`) and WARNed at most every 30 s, while
+CRS keeps reading every quoted literal of them. The key is global and is
+honoured whether or not Lane 2 is enabled. Under
+`PRXWAF_BODY_INSPECT_OVERFLOW=log` (§1.1) the bytes past the 10 MiB ceiling
+are forwarded uninspected for every content type, as that setting says; the
+scanner never sees them and does not override that choice.
+
+**Residual R6: paranoia 2 and the fold.** At paranoia level 2 or higher, very
+large JSON arrays (more than 512 leaves in one 64 KiB window) are inspected
+through the fold as one combined value, and PL2 rules that score a value as a
+whole (observed: CRS-932200, CRS-942200, CRS-942430) can fire on benign data.
+Paranoia 1, the shipped level, is not affected. For such endpoints, stay at
+PL1, add a path-scoped rule exclusion, or set `uninspectable_body` and the body
+limits as fits. Upstream `ModSecurity`'s recommended configuration
+(`SecArgumentsLimit 1000` with rule 200007) refuses such bodies outright.
 
 XML entity expansion: there is no billion-laughs counter, and none is needed —
 custom `<!ENTITY>` DTD definitions are never expanded, only predefined and
@@ -422,11 +465,11 @@ The bound costs nothing on the traffic it does not apply to: a small GET, a
 1 KiB JSON POST and a 512 B form POST all carry bodies inside 64 KiB and are
 inspected exactly as before, for the price of one integer comparison.
 
-**The alignment is the point.** 64 KiB is the CRS body processors'
-`MAX_BODY_BYTES` (§1.3), so both detection chains now stop reading a request
-body at the same size. Before this default, a 100 KiB JSON body produced no
-`ARGS_POST` targets for CRS and full regex scanning for Lane 1 — two boundaries,
-one of them invisible. Now there is one number to know.
+**What covers a body past it.** 64 KiB is one gateway inspection window
+(§1.2). CRS no longer stops there: its structured-body scanner (§1.3) reads
+JSON and XML bodies of any size window by window, and its raw-body rules read
+every window, so a body over Lane 1's budget is still inspected by CRS and
+Lane 2.
 
 **Why the knob exists at all.** Lane 1 is where the CPU goes. CPU µs/request
 over the same binary with detection off
@@ -439,8 +482,10 @@ over the same binary with detection off
 | CRS PL1 | +144 | +801 | +295 | +7,099 |
 | Lane 2 | +66 | +221 | +55 | +342 |
 
-Lane 2 barely moves because §2.1 bounds it; CRS gets *cheaper* at 64 KiB because
-`MAX_BODY_BYTES` skips its body processors past that point (§1.3). Lane 1 had
+Lane 2 barely moves because §2.1 bounds it; CRS got *cheaper* at 64 KiB in this
+measurement because its body processors then stopped at 64 KiB. The streaming
+scanner (§1.3) removed that cap, so the CRS figures above predate it and must be
+re-measured. Lane 1 had
 neither, and that cost was the throughput of the entire process: **15 rps of
 1 MiB bodies, reachable by any unauthenticated client that can POST.** That is
 what the default removes — and note what removing it exposes, in the two
@@ -482,12 +527,13 @@ hiding:
   the exact term the budget exists to delete. Bounding the *request* instead
   needs cumulative cross-window state, which Lane 1's frozen
   `Check::check(&RequestCtx)` signature cannot carry;
-* **skip** is already what this codebase does at the same boundary — the CRS
-  body processors (`body_processors.rs:130`, `:226`) — so there is one rule to
-  learn, not two.
+* an over-budget body is not left uninspected: CRS reads JSON and XML bodies
+  of any size through the streaming scanner (§1.3), and its raw-body rules
+  read every window.
 
-What still inspects an over-budget body: every CRS rule (its own 64 KiB
-structured cap, unlimited raw-body scan), Lane 2 under §2.1, and the
+What still inspects an over-budget body: every CRS rule (structured JSON and
+XML members through the streaming scanner, and the raw-body scan), Lane 2
+under §2.1, and the
 `sensitive` detector. What still inspects the *request*: path, query string,
 cookies and the seven scanned headers (§1.4) — the budget gates the body
 targets only.
@@ -1053,14 +1099,18 @@ counters and need none: they bound peak memory, not coverage, and cannot be
 | `MAX_PARTS` | remainder → whole-body | `multipart` | `parts` |
 | `MAX_PART_HEADER_BYTES` | part dropped whole | `multipart` | `part_header_bytes` |
 | `MAX_PART_HEADER_LINES` | part dropped whole | `multipart` | `part_header_lines` |
-| `MAX_BODY_BYTES` (JSON) | processor skipped | `crs_body_processor` | `json_body_bytes` |
-| `MAX_BODY_BYTES` (XML) | processor skipped | `crs_body_processor` | `xml_body_bytes` |
-| `MAX_PARSE_INPUT_DEPTH` | parse declined | `crs_body_processor` | `json_parse_input_depth` |
-| `MAX_JSON_DEPTH` | subtree not descended | `crs_body_processor` | `json_depth` |
-| `MAX_JSON_ARGS` / `MAX_JSON_NODES` | walk breaks | `crs_body_processor` | `json_args` |
-| `MAX_XML_EVENTS` | reader stops | `crs_body_processor` | `xml_events` |
-| `MAX_XML_TEXT_BYTES` | truncate | `crs_body_processor` | `xml_text_bytes` |
-| `MAX_XML_ATTRS` | attributes dropped | `crs_body_processor` | `xml_attrs` |
+| JSON syntax error inside the first value (routed) | fail-closed | `structured_body` | `json_syntax` |
+| `JSON_MAX_DEPTH` (routed) | fail-closed | `structured_body` | `json_depth` |
+| UTF-16/32 JSON (routed) | fail-closed | `structured_body` | `json_encoding` |
+| XML error | fail-closed | `structured_body` | `xml_syntax` |
+| `XML_CARRY_MAX_BYTES` | fail-closed | `structured_body` | `xml_markup_bytes` |
+| UTF-16/32 or EBCDIC XML | fail-closed | `structured_body` | `xml_encoding` |
+| bytes skipped between windows | fail-closed (routed) | `structured_body` | `window_desync` |
+| any of the above with `uninspectable_body = "allow"` | forwarded | `structured_body` | `opt_out_allow` |
+| syntax error or `JSON_MAX_DEPTH` in a sniffed body | literal extraction | `structured_body` | `sniffed_fallback` |
+| RFC 8259 deviation in a routed JSON body | read, flagged | `structured_body` | `json_tolerated` |
+| `MAX_JSON_ARGS` / `JSON_NAME_BYTES_PER_WINDOW` | rest of window folded | `crs_body_processor` | `json_args` |
+| `MAX_XML_ATTRS` | rest of window folded | `crs_body_processor` | `xml_attrs` |
 | `MAX_FORM_ARGS` | remainder folded anonymous | `crs_body_processor` | `form_args` |
 | `MAX_EXTRACT_INPUT_BYTES` | extraction skipped | `lane2_extract` | `input_bytes` |
 | `MAX_GRAPHQL_RAW_OPENS` | parse declined | `lane2_extract` | `graphql_raw_opens` |
@@ -1068,9 +1118,11 @@ counters and need none: they bound peak memory, not coverage, and cannot be
 
 Two notes on the two rows that share a counter with something else.
 
-`MAX_JSON_ARGS` and `MAX_JSON_NODES` are one condition in the source and one
-counter here. They are the same event from an operator's point of view — the
-JSON walk stopped early and members are missing — and the remedy is the same.
+`MAX_JSON_ARGS` and `JSON_NAME_BYTES_PER_WINDOW` share one counter: both fold
+the rest of a window's leaves into one member, so names stop reaching
+`ARGS_NAMES` while every value is still inspected. Each `structured_body`
+reason counts requests, not windows: a request reports its first
+uninspectable condition once.
 
 The five Lane 2 detector caps share `lane2_detector/input_cap` and are
 deliberately **not** counted as `degraded`. They are per-view: the lane still
@@ -1249,25 +1301,29 @@ If you are deploying prx-waf, the short version:
 5. **Decide the body-overflow posture deliberately.** The default (413) is
    fail-closed and correct for most deployments. `PRXWAF_BODY_INSPECT_OVERFLOW=log`
    is a decision to stop inspecting past 10 MiB.
-6. **Know the 64 KiB structured-inspection boundary.** JSON/XML bodies past
-   64 KiB produce no structured targets. If your API takes large JSON, the
-   `ARGS_POST` rules are not protecting it. This boundary is visible in the
-   performance data too: the CRS layer gets *cheaper* on a 64 KiB multipart body
-   (+295 µs) than on a 1 KiB JSON one (+801 µs), precisely because it stopped
-   inspecting. With Lane 1 now bounded at the same 64 KiB, CRS is the layer that
-   costs the most on a body past it (+7,099 µs on 1 MiB).
+6. **Know when a structured body is refused (§1.3).** JSON and XML bodies are
+   inspected by CRS up to the body ceiling; there is no 64 KiB structured
+   boundary any more. A JSON or XML body routed by its `Content-Type` that the
+   scanner cannot fully inspect (a syntax error inside the document, nesting
+   deeper than 512, UTF-16/32, an XML construct over 64 KiB) is refused with
+   `403`, rule `BODY-200002`. If legitimate clients send such bodies, set
+   `[content_security] uninspectable_body = "allow"` (forwarded, counted and
+   WARNed) or put the host in `log_only_mode` while you find them; watch
+   `{subsystem="structured_body"}`. At paranoia 2 or higher, very large JSON
+   arrays can score on their folded members (residual R6, §1.3).
 7. **Know that the Lane 1 body budget is on, at 64 KiB (§2.2).** Lane 1 is where
    the time goes: unbounded, on a 64 KiB upload the native regex detectors cost
    42.7 ms of CPU per request against Lane 2's 55 µs, and on a 1 MiB body 258 ms.
    `[content_security.lane1] max_body_bytes = 65536` bounds it out of the box,
    and neither answer is free:
    * **as shipped**, a body larger than 64 KiB is not scanned by `sqli` / `xss` /
-     `rce` / `dir_traversal` at all. Not truncated: not scanned. CRS (past its
-     own 64 KiB structured cap), Lane 2 and the non-body surfaces still inspect
-     it, every skip is counted and WARNed, and the verdict is marked `degraded`.
-     If your application legitimately posts bodies larger than this, **raise the
-     number to just above them** — that restores Lane 1 coverage for your traffic
-     while still bounding what an attacker can spend;
+     `rce` / `dir_traversal` at all. Not truncated: not scanned. CRS (JSON and
+     XML members through its streaming scanner, and the raw body), Lane 2 and
+     the non-body surfaces still inspect it, every skip is counted and WARNed,
+     and the verdict is marked `degraded`. Raising the number does not move a
+     boundary an attacker respects: body size is the attacker's choice, so a
+     higher budget buys Lane 1 coverage of larger bodies at a CPU cost any
+     client can trigger, and structured bodies are already covered by CRS;
    * **`0` = unlimited** restores full coverage and the DoS with it: body size,
      not request rate, becomes what exhausts you — **15 rps of 1 MiB bodies for
      the whole process** (§5.3), attacker-chosen. Choose it only behind a rate
@@ -1283,8 +1339,9 @@ If you are deploying prx-waf, the short version:
    `/metrics` (§8), including the queue drops that used to be visible only as a
    WARN every 30 seconds. The three worth a rule on day one are
    `{subsystem="lane1_body"}` (bodies your four native detectors are not
-   reading), `{subsystem="crs_body_processor", limit="json_body_bytes"}` (JSON
-   your `ARGS_POST` rules are not protecting) and any `{subsystem="queue"}`
+   reading), `{subsystem="structured_body"}` (JSON and XML bodies refused, or
+   forwarded under the opt-out, because they could not be inspected) and any
+   `{subsystem="queue"}`
    (records you are losing). The endpoint is on by default on
    `127.0.0.1:9127`; see [`docs/metrics.md`](metrics.md).
 9. **Expect memory to grow under attack, and budget in gigabytes.** Ten seconds

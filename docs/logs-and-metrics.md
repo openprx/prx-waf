@@ -195,7 +195,7 @@ answer.**
 
 | Metric labels | Site |
 |---|---|
-| `crs_body_processor` / 9 limits | `checks/body_processors.rs:139,183,192,199,215,255,259,269,276,292` — no log statement exists anywhere in that file |
+| `crs_body_processor` / `json_args`, `xml_attrs` | `checks/body_processors.rs:1046,1946` — once per folded window; no log statement exists anywhere in that file |
 | `multipart` / 4 limits | `checks/multipart.rs:325,413,482,494` — no log statement in the file |
 | `lane2_budget` / 9 limits | `checks/content_security/budget.rs:198,207,237,254,265,282,294,311,327` — no log statement in the file |
 | `lane2_extract` / 2 limits | `checks/content_security/struct_extract.rs:143,472` — no log statement in the file |
