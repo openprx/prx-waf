@@ -3,8 +3,10 @@
   `serde_json` (floor now 1.0.157, which fixes a process abort on a crafted
   JSON body of about 54 KiB), `lettre`, `rustls`, `rustls-webpki`,
   `webpki-root-certs`, `quinn-proto`, `quinn-udp`, `url`, `ctutils`,
-  `libsqlite3-sys`, `zstd`, `tokio` and `pin-project-lite` past their
-  published advisories, together with Pingora 0.9.1, which tokio 1.54 needs.
+  `libsqlite3-sys`, `zstd`, `tokio` and `rustix` past their published
+  advisories, together with Pingora 0.9.1, which tokio 1.54 needs. The same
+  update replaces the yanked `pin-project-lite` 0.2.17; that release was
+  yanked, not named in an advisory.
   `cargo audit` and `cargo deny` now report only `wasmtime` (fixed by the
   separate wasmtime upgrade) plus dated exemptions for `chrono`,
   `unsafe-libyaml` and `curve25519-dalek`. The last one is not affected in
@@ -25,6 +27,11 @@
   process and its tests install. `ip2region` is pinned to a fixed commit
   instead of tracking `master`, and the unused `mime_guess` dependency is
   removed.
+
+  `http` moves to 1.6, which rejects non-ASCII characters when a string is
+  converted to a header value. A redirect whose target URL contains raw
+  non-ASCII characters may now be refused when the `Location` header is built,
+  instead of being sent as it was; percent-encode such URLs in redirect rules.
 
   Tests gain a `Database` that never connects (behind a `test-support`
   feature that release builds do not enable), a smoke test that builds the
