@@ -48,6 +48,29 @@ impl Database {
         })
     }
 
+    /// Build a `Database` whose pool never connects until a query is issued.
+    ///
+    /// Test-only: lets tests construct a `WafEngine` (and anything else that
+    /// takes an `Arc<Database>`) without a Postgres server. Any code path that
+    /// does reach the pool fails with a connection error instead of hanging on
+    /// a missing server, so a test that unexpectedly touches the database
+    /// fails loudly. Compiled only under `cfg(test)` or the `test-support`
+    /// feature; production builds do not contain it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn connect_lazy_for_tests() -> Result<Self, StorageError> {
+        // Port 1 is never listening; the URL carries no real credentials.
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(std::time::Duration::from_millis(200))
+            .connect_lazy("postgres://test:test@127.0.0.1:1/test")?;
+        let (event_tx, _) = broadcast::channel(1024);
+        Ok(Self {
+            pool,
+            event_tx,
+            notification_bus: OnceLock::new(),
+        })
+    }
+
     /// Run embedded migrations
     pub async fn migrate(&self) -> Result<(), StorageError> {
         info!("Running database migrations");
