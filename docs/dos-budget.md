@@ -54,13 +54,18 @@ These are the only places a client can be refused for a resource reason.
 | Limit | Value | Response | Where | Tunable |
 |---|---|---|---|---|
 | `MAX_HEADER_VALUES_PER_NAME` | 64 lines of one header name | **431** | `crates/gateway/src/context.rs:29` | no (rebuild) |
-| `MAX_FOLDED_HEADER_BYTES` | 32 KiB folded per header name | **431** | `crates/gateway/src/context.rs:36` | no (rebuild) |
+| `MAX_FOLDED_HEADER_BYTES` | 32 KiB folded per header name, after decoding | **431** | `crates/gateway/src/context.rs:36` | no (rebuild) |
 | `MAX_INSPECTED_BODY_BYTES` | 10 MiB request body | **413** | `crates/gateway/src/context.rs:149` | env `PRXWAF_BODY_INSPECT_MAX_BYTES` |
 | `MAX_H3_REQUEST_BODY` | 10 MiB (HTTP/3 buffer) | **413** | `crates/gateway/src/http3.rs:41` | no (rebuild) |
 
 The header limits reject rather than truncate deliberately: a truncated header
 fold *is* a bypass, so refusing is the only safe answer
-(`crates/gateway/src/context.rs:24-28`). Note the asymmetry — the **response**
+(`crates/gateway/src/context.rs:24-28`). `MAX_FOLDED_HEADER_BYTES` bounds the
+value the detectors read, so it is counted after the gateway decodes a non-UTF-8
+value as Latin-1, which widens every byte 0x80-0xFF to two, and it applies to a
+name's first line as much as to the lines folded onto it. Until the audit-V1 fix
+a single line was never measured: 60 KiB of `0xff` in one header folded to a
+120 KiB value with no refusal. Note the asymmetry — the **response**
 side applies the same two constants but never refuses anything
 (`crates/gateway/src/response.rs:323-331`); an oversized response header set is
 simply delivered with the fold cut short.
@@ -387,7 +392,50 @@ Lane 2's own copy, independent of the Lane 1 constant), `MAX_VALUE_NODES` 256
 `AST_MAX_INPUT_BYTES` 256 B (`:1836`), `MAX_AST_NESTING` 12 (`:1819`),
 `SHELL_AST_MAX_INPUT_BYTES` 2 KiB (`:2263`), `SHELL_MAX_NESTING_DEPTH` 20
 (`:2280`), `SHELL_WALK_MAX_DEPTH` 32 (`:2268`), `SHELL_MAX_WORD_PARSES` 32
-(`:2286`), `XSS_MAX_INPUT_BYTES` 16 KiB (`xss_dom.rs:72`).
+(`:2286`), `XSS_MAX_INPUT_BYTES` 16 KiB and `XSS_MAX_ELEMENTS` 256 start tags
+(`xss_dom.rs`).
+
+**The HTML parse is charged in elements, not bytes.** The XSS DOM detector
+hands each view that looks like markup to `html5ever`, whose tokenizer is linear
+but whose tree builder is not: every start tag scans the stack of open elements,
+the list of active formatting elements, or both, so a parse costs O(elements x
+open depth), and a few recovery paths (the adoption agency algorithm, formatting
+reconstruction) grow the tree itself faster than the input. Bytes do not bound
+that, so before any parse a linear pre-scan counts the view's start tags (`<`
+followed by a letter) and declines the view above 256. A tag that is opened and
+never closed adds one to the depth, so the same count bounds the nesting depth;
+there is no separate depth cap. Cost of one parse, release build, median of 15
+(`tests/lane2_html_cost_timing.rs`, `html_parse_cost_by_shape`):
+
+| Shape | Bytes | Start tags | Elements built | One parse | Pre-scan |
+|---|---|---|---|---|---|
+| nested `<div>` (the audit's V1) | 16 380 | 3 276 | 3 278 | 15.4 ms | declined |
+| nested `<div>` | 1 280 | 256 | 258 | 0.14 ms | parsed |
+| flat `<b>x</b>` | 8 192 | 1 024 | 1 026 | 0.28 ms | declined |
+| article (headings, links, lists) | 10 082 | 512 | 514 | 0.21 ms | declined |
+| adoption agency, `<b><p>` ... `</b>` | 1 938 | 256 | 8 260 | 1.2 ms | parsed |
+| adoption agency, `<b><p>` ... `</b>` | 8 082 | 1 024 | 131 332 | 19.5 ms | declined |
+| formatting reconstruction | 2 568 | 255 | 384 | 0.53 ms | parsed |
+| formatting reconstruction | 10 653 | 1 025 | 1 539 | 7.3 ms | declined |
+
+So the costliest view one parse admits is about 1.2 ms, and a request admits at
+most `max_html_parse_attempts_per_request` parses (6), of which the header phase
+may take `max_header_html_parse_attempts` (3), all inside the Lane 2 deadline
+(§2.1). The cap is not higher because the adoption-agency shape quadruples its
+tree for every doubling of the cap. A declined view is counted under
+`lane2_detector{limit="input_cap"}` like the byte cap, and, like the other
+detector input caps, is not `degraded`: the view is still scored by the lane's
+other detectors and by Lane 1. Ordinary markup sits far below the cap; a page
+fragment of 512 elements does not, and is left to Lane 1's XSS rules and the
+lane's token detectors, as a fragment over 16 KiB always was.
+
+The walk over the parsed tree is O(nodes). Until the audit-V1 fix the comment on
+the byte cap called the whole detector O(n); it was not. The tree builder was
+O(n x depth) as above, and the walk that skips `<template>` contents climbed
+every element's ancestor chain, so a 16 KiB view of 3 275 nested `<div>` ending
+in `<template>` cost 5.4 million steps on top of the parse. The walk now carries
+an "inside a template" count down one pre-order traversal, and a unit test
+counts its steps (`nested_div_work_is_declined_and_the_walk_is_linear`).
 
 `SHELL_MAX_NESTING_DEPTH` is not a performance cap: exceeding it declines the
 parse *before* `brush-parser` is called, because the lexer's stack overflow
@@ -471,20 +519,30 @@ this budget**, so an exhausted budget costs decode coverage only.
 | `max_preprocess_output_bytes_total` | 524 288 | **total normalised bytes per request** |
 | `max_field_input_bytes` | 16 384 | per field, checked before any decode/alloc |
 | `max_decode_rounds` | 3 | decode passes |
+| `max_header_field_input_bytes` | 8 192 | per field in the header scope (path, query, cookie, headers) |
+| `max_header_ast_attempts` | 3 | the header phase's share of `max_ast_attempts_per_request` |
+| `max_header_html_parse_attempts` | 3 | the header phase's share of `max_html_parse_attempts_per_request` |
+| `lane2_deadline_ms` | 5 | Lane 2 time per request, summed over every phase |
 
-Exceed behaviour is **degrade** for all ten keys: the unit of work is skipped
-and `SemanticVerdict::degraded` is set. Crucially, exhaustion does **not**
-retract signals already found — the comment at `budget.rs:38-45` explains why:
-letting exhaustion clear the verdict would hand an attacker a one-request kill
-switch.
+Exceed behaviour is **degrade** for all fourteen keys: the unit of work is
+skipped and `SemanticVerdict::degraded` is set. Crucially, exhaustion does
+**not** retract signals already found — the comment at `budget.rs:38-45`
+explains why: letting exhaustion clear the verdict would hand an attacker a
+one-request kill switch.
 
-Seven of the ten degrade through the budget's own `try_take_*` accounting
-(`budget.rs:256-355`). The other three — `max_views_per_field`,
+Ten of the fourteen degrade through the budget's own `try_take_*` accounting
+(`budget.rs:374-478`). The three header-scope keys are not separate counters:
+while the header phase runs, `try_admit_field_input`, `try_take_ast_attempt` and
+`try_take_html_parse_attempt` apply the lower of the header cap and the
+request-wide cap, so the header fields can no longer buy the request's whole
+budget before the body is read, and a header cap set above the request-wide one
+changes nothing. The deadline is checked by the subsystem itself (below). The
+other three — `max_views_per_field`,
 `max_tokens_per_view` and `max_decode_rounds` — are enforced inside the
 preprocessor's loops, because the unit they bound (a field, a view, a decode
 round) is not visible to the per-request budget state; they report through
 `ContentInspectionState::record_view_cap_miss` / `record_token_cap_miss` /
-`record_decode_round_miss` (`budget.rs:197`, `budget.rs:206`, `budget.rs:226`)
+`record_decode_round_miss` (`budget.rs:316`, `budget.rs:325`, `budget.rs:345`)
 instead. Until `v0.2.91` the first two reported nothing at all; the third
 reported nothing until `v0.2.146`, and hitting any of them narrowed what the
 lane looked at with no flag and no counter.
@@ -578,6 +636,43 @@ remains as stated there: Lane 1 has no `degraded` channel to report through.
 `max_preprocess_output_bytes_total = 512 KiB` is the de-facto cap on Lane 2's
 regex work per request. It is the primary Lane 2 knob if the WAF is CPU-bound —
 but on a large body it is not the term that dominates; §2.2 is.
+
+**The Lane 2 deadline is the backstop for everything the counts above miss.**
+Each count bounds one kind of work; none bounds their product, and the audit's
+V1 request showed what that costs: seven 16 KiB headers of nested `<div>` took
+150 ms in the header phase (230 ms ending in `<template>`), all of it Lane 2,
+on one Pingora worker. `lane2_deadline_ms` is wall-clock time, measured only
+while Lane 2 runs and summed over the header phase and every body window. It is
+checked before each view and before each detector, so a detector that is already
+running is never cut short and the overshoot is at most one detector call: about
+1.2 ms for the costliest HTML parse the pre-scan admits (§1.3). When it passes,
+the request's remaining Lane 2 work is skipped, the request is marked
+`degraded`, and signals already found stand. Lane 1 and CRS run before Lane 2 in
+every phase and are never skipped, so they still decide, in `log_only` and in
+`enforce` alike. The expiry has no `prxwaf_budget_events_total` label of its
+own: it is counted by `prxwaf_degraded_requests_total` and logged at `WARN`,
+at most once every 30 seconds per process, with the host, path and scope of the
+request that tripped it and the number of expiries since the process started. Lane 2 stays on the request's worker
+thread; moving it to a blocking pool would trade a bounded stall for a queue
+and is not done.
+
+Measured on the audit's inputs, release build, median of 15, header phase
+through a real `WafEngine` with the shipped config and CRS
+(`tests/lane2_html_cost_timing.rs`; the machine was under load, so read the
+columns against each other rather than as absolutes):
+
+| Input | Engine, before | Engine, after | Lane 2 off | Lane 1 alone |
+|---|---|---|---|---|
+| typical browser request | 0.19 ms | 0.19 ms | 0.16 ms | 0.07 ms |
+| 7 x 16 KiB plain text | 39 ms | 39 ms | 38 ms | 35 ms |
+| 7 x 16 KiB nested `<div>` | 149 ms | 55 ms | 54 ms | 41 ms |
+| 7 x 16 KiB nested `<div>` + `<template>` | 226 ms | 54 ms | 54 ms | 40 ms |
+| 7 x 7 KiB nested `<div>` + `<template>` | 55 ms | 24 ms | 24 ms | 18 ms |
+| 7 x 256-tag adoption-agency markup | 15 ms | 10 ms | 6 ms | 5 ms |
+
+Lane 2's share of these requests is now at most a few milliseconds. What
+remains is Lane 1's regex work on 112 KiB of header text (§2.2 describes the
+same term for bodies) and CRS, neither of which this budget governs.
 
 ### 2.2 The Lane 1 body budget — 64 KiB, on by default
 
@@ -1290,7 +1385,7 @@ counters and need none: they bound peak memory, not coverage, and cannot be
 | `MAX_FORM_ARGS` | remainder folded anonymous | `crs_body_processor` | `form_args` |
 | `MAX_EXTRACT_INPUT_BYTES` | extraction skipped | `lane2_extract` | `input_bytes` |
 | `MAX_GRAPHQL_RAW_OPENS` | parse declined | `lane2_extract` | `graphql_raw_opens` |
-| `AST_MAX_INPUT_BYTES`, `MAX_AST_NESTING`, `SHELL_AST_MAX_INPUT_BYTES`, `SHELL_MAX_NESTING_DEPTH`, `XSS_MAX_INPUT_BYTES` | detector declines the view | `lane2_detector` | `input_cap` |
+| `AST_MAX_INPUT_BYTES`, `MAX_AST_NESTING`, `SHELL_AST_MAX_INPUT_BYTES`, `SHELL_MAX_NESTING_DEPTH`, `XSS_MAX_INPUT_BYTES`, `XSS_MAX_ELEMENTS` | detector declines the view | `lane2_detector` | `input_cap` |
 
 Two notes on the two rows that share a counter with something else.
 
@@ -1300,7 +1395,7 @@ the rest of a window's leaves into one member, so names stop reaching
 reason counts requests, not windows: a request reports its first
 uninspectable condition once.
 
-The five Lane 2 detector caps share `lane2_detector/input_cap` and are
+The six Lane 2 detector caps share `lane2_detector/input_cap` and are
 deliberately **not** counted as `degraded`. They are per-view: the lane still
 scores that view from its other detectors, so the request is not blind. It is
 still a view one detector never saw, which previously had no signal of any kind.
@@ -1332,6 +1427,10 @@ coverage boundary, not a threshold, so there is no moment at which it "binds".
 | `max_tokens_per_view` | `lane2_budget` | `tokens_per_view` |
 | `max_decode_rounds` | `lane2_budget` | `decode_rounds` |
 | `max_preprocess_output_bytes_total` | `lane2_budget` | `preprocess_output_bytes` |
+| `max_header_field_input_bytes` | `lane2_budget` | `field_input_bytes` |
+| `max_header_ast_attempts` | `lane2_budget` | `ast_attempts` |
+| `max_header_html_parse_attempts` | `lane2_budget` | `html_parse_attempts` |
+| `lane2_deadline_ms` | — | none; `prxwaf_degraded_requests_total` and a `WARN` |
 | `[content_security.lane1] max_body_bytes` | `lane1_body` | `max_body_bytes` |
 
 The three loop-enforced `lane2_budget` rows count **events**, not requests:
@@ -1344,7 +1443,11 @@ revision described — enforced in the preprocessor's loops rather than through
 `try_take_*`, so they narrowed inspection without setting `degraded` and without
 a counter. §2.1 states what each one deliberately stays quiet about.
 
-**Every configurable Lane 2 key is now counted.** `max_decode_rounds` was the
+**Every configurable Lane 2 key but the deadline is now counted.** The three
+header-scope caps count under the labels of the request-wide caps they lower;
+`lane2_deadline_ms` has no label yet, and its expiry is counted only by
+`prxwaf_degraded_requests_total` and named by its throttled `WARN` (§2.1).
+Before that, `max_decode_rounds` was the
 last exception, on the argument that exhausting it leaves the field inspected
 with a residual encoded layer rather than uninspected — the argument this section
 still makes for `MAX_DECODE_PASSES` above, which has no `degraded` channel to
