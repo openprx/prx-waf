@@ -16,7 +16,7 @@ use tracing::{debug, info, warn};
 use waf_common::metrics::{BudgetEvent, record_budget_event};
 
 use crate::crypto::ca::CLUSTER_SERVER_NAME;
-use crate::node::{AdoptOutcome, AdoptPath, MainClaim, NodeState};
+use crate::node::{AdoptOutcome, AdoptPath, MainClaim, NodeState, RefuseReason};
 use crate::protocol::{ClusterMessage, JoinResponse, MainProof};
 use crate::transport::{LinkVersion, alpn_protocols, apply_election_result, frame, identity, link_version};
 
@@ -241,15 +241,11 @@ impl ClusterClient {
         let auth_id = identity::authenticated_node_id(&conn)
             .context("failed to read authenticated identity from cluster peer certificate")?;
 
-        // B11: an unpinned seed that resolves to this host is this node.
-        if auth_id == node_state.node_id {
-            conn.close(quinn::VarInt::from_u32(0), b"self-dial");
-            info!(peer = %self.peer_addr, "Cluster seed is this node itself; no longer dialling it");
-            return Ok(LinkEnd::SelfDial);
-        }
         // B11: a pinned seed must be the node it names. Every certificate
         // carries the shared cluster server name, so a redirected handshake
-        // succeeds; the pin is what refuses it.
+        // succeeds; the pin is what refuses it. The pin runs first (P3-5): a
+        // pinned seed that answers as this node is a mismatch like any other,
+        // so it is retried and never silently dropped as a self-dial.
         if let Some(expected) = self.expected_peer.as_deref()
             && expected != auth_id
         {
@@ -266,6 +262,12 @@ impl ClusterClient {
                 "pinned seed {} authenticated as '{auth_id}', expected '{expected}'",
                 self.peer_addr
             );
+        }
+        // B11: an unpinned seed that resolves to this host is this node.
+        if auth_id == node_state.node_id {
+            conn.close(quinn::VarInt::from_u32(0), b"self-dial");
+            info!(peer = %self.peer_addr, "Cluster seed is this node itself; no longer dialling it");
+            return Ok(LinkEnd::SelfDial);
         }
 
         let version = link_version(&conn);
@@ -403,6 +405,9 @@ async fn recv_loop(
 /// 3. An acceptance must carry a Main proof, and the proof goes through
 ///    [`NodeState::adopt_main`] like any other: `cluster_state` (its Main id,
 ///    node list and rule version) carries no authority and is never applied.
+///    A proof held back during this node's discovery window is not a refusal
+///    (B11, Addendum 1): it is logged at debug, not counted, and the answer's
+///    CA-key blob is dropped (replication comes with the next join).
 /// 4. Only after adoption is replicated CA key material stored.
 async fn handle_join_response(
     resp: JoinResponse,
@@ -453,6 +458,13 @@ async fn handle_join_response(
         .await
     {
         AdoptOutcome::Adopted | AdoptOutcome::Refreshed => {}
+        AdoptOutcome::Refused(RefuseReason::DiscoveryPending) => {
+            debug!(
+                responder = %auth_id,
+                "Join answer held back: this node is in its discovery window"
+            );
+            return;
+        }
         AdoptOutcome::Refused(reason) => {
             refuse_join_response(node_state, auth_id, &format!("Main proof refused: {reason}"));
             return;
@@ -512,7 +524,9 @@ async fn dispatch_incoming(
 ) {
     match msg {
         ClusterMessage::Heartbeat(hb) => {
-            node_state.record_peer_heartbeat(auth_id, &hb, unix_ms()).await;
+            node_state
+                .handle_heartbeat(auth_id, &hb, unix_ms(), Some(peer_addr))
+                .await;
         }
 
         ClusterMessage::JoinResponse(resp) => {
@@ -691,12 +705,15 @@ mod tests {
             voter_id: Some(voter.to_string()),
             grant,
             log_term: 0,
+            epoch: None,
         })
     }
 
-    /// A genesis proof for `node_id` signed with the key of `pki`'s cluster CA.
+    /// A genesis proof for `node_id` in a fresh epoch, signed with the key of
+    /// `pki`'s cluster CA.
     fn genesis(pki: &crate::crypto::ca::CertificateAuthority, node_id: &str) -> GenesisProof {
-        crate::crypto::vote::sign_genesis(pki.key_pem(), node_id).expect("genesis proof")
+        let epoch = crate::test_support::TestPki::epoch(unix_ms());
+        crate::crypto::vote::sign_genesis(pki.key_pem(), node_id, &epoch).expect("genesis proof")
     }
 
     /// A cluster CA plus identities under it, with access to the CA key so
@@ -728,18 +745,23 @@ mod tests {
         fn grants(&self, voters: &[&str], term: u64, candidate: &str) -> Vec<SignedGrant> {
             voters
                 .iter()
-                .map(|v| self.identity(v).sign_grant(term, candidate))
+                .map(|v| self.identity(v).sign_grant(None, term, candidate))
                 .collect()
         }
     }
 
+    /// A node that started a minute ago, so its discovery window is over.
     fn joiner(id: &str, members: &[&str], pki: &GenesisPki) -> Arc<NodeState> {
+        joiner_started_at(id, members, pki, unix_ms().saturating_sub(60_000))
+    }
+
+    fn joiner_started_at(id: &str, members: &[&str], pki: &GenesisPki, started_ms: u64) -> Arc<NodeState> {
         let cfg = ClusterConfig {
             node_id: id.to_string(),
             members: members.iter().map(|s| (*s).to_string()).collect(),
             ..ClusterConfig::default()
         };
-        let n = Arc::new(NodeState::new(cfg, StorageMode::Full).expect("NodeState::new"));
+        let n = Arc::new(NodeState::new_at(cfg, StorageMode::Full, started_ms).expect("NodeState::new_at"));
         n.attach_cluster_identity(pki.identity(id));
         n
     }
@@ -853,6 +875,7 @@ mod tests {
                 log_term: 0,
                 log_index: 0,
                 voter_id: Some(voter.to_string()),
+                epoch: None,
             })
         };
         dispatch(echo("c", 1), &a, "b", &idle_link()).await;
@@ -913,6 +936,7 @@ mod tests {
             term: 2,
             elected_id: "main-A".to_string(),
             grants: pki.grants(&["main-A", "worker-1"], 2, "main-A"),
+            epoch: None,
         };
         dispatch(
             join_response(true, "main-A", 2, Some(MainProof::Elected(qc))),
@@ -986,6 +1010,7 @@ mod tests {
             term: 1,
             elected_id: "c".to_string(),
             grants: pki.grants(&["c"], 1, "c"),
+            epoch: None,
         };
         dispatch(
             join_response(true, "c", 1, Some(MainProof::Elected(self_only))),
@@ -1008,6 +1033,7 @@ mod tests {
             term: 1,
             elected_id: "a".to_string(),
             grants: pki.grants(&["a", "b"], 1, "a"),
+            epoch: None,
         };
         dispatch(
             join_response(true, "a", 7, Some(MainProof::Elected(qc.clone()))),
@@ -1032,6 +1058,34 @@ mod tests {
         );
     }
 
+    /// A join answer whose QC arrives during the discovery window is held
+    /// back, not refused (B11, Addendum 1): nothing is adopted yet, the
+    /// answer's CA-key blob is dropped, and the claim is replayed once the
+    /// window is over.
+    #[tokio::test]
+    async fn join_answer_in_the_discovery_window_is_held_back_not_refused() {
+        let pki = GenesisPki::new();
+        let n = joiner_started_at("b", &["a", "b", "c"], &pki, unix_ms());
+        assert!(n.in_discovery_window(unix_ms()));
+        let qc = ElectionResult {
+            term: 1,
+            elected_id: "a".to_string(),
+            grants: pki.grants(&["a", "c"], 1, "a"),
+            epoch: None,
+        };
+        let mut msg = join_response(true, "a", 1, Some(MainProof::Elected(qc)));
+        if let ClusterMessage::JoinResponse(r) = &mut msg {
+            r.encrypted_ca_key_b64 = Some(base64::engine::general_purpose::STANDARD.encode(b"blob"));
+        }
+        dispatch(msg, &n, "a", &joining_link()).await;
+        assert!(n.main_node_id().await.is_none(), "held back, not adopted");
+        assert!(n.ca_key_encrypted.lock().is_none(), "the CA-key blob is dropped");
+
+        let after_window = n.discovery_end_ms();
+        assert_eq!(n.flush_pending_claim(after_window).await, Some(AdoptOutcome::Adopted));
+        assert_eq!(n.main_node_id().await.as_deref(), Some("a"));
+    }
+
     #[test]
     fn join_slot_expires() {
         let link = LinkState::new(LinkVersion::V2);
@@ -1052,6 +1106,7 @@ mod tests {
             log_term: 0,
             log_index: 0,
             voter_id: None,
+            epoch: None,
         }))
         .expect("queue");
         tx.try_send(vote_grant("a", "b", 1, None)).expect("queue");
@@ -1072,6 +1127,7 @@ mod tests {
             log_term: 0,
             log_index: 0,
             voter_id: None,
+            epoch: None,
         });
         assert_eq!(pre.min_version(), LinkVersion::V2);
         assert_eq!(vote_grant("a", "b", 1, None).min_version(), LinkVersion::V1);
@@ -1143,6 +1199,7 @@ mod tests {
             blocked_requests: 0,
             rules_version: 0,
             config_version: 0,
+            main_proof: None,
         });
         dispatch(hb, &n, "peer-P", &idle_link()).await;
         let registered = { n.peers.read().await.iter().any(|p| p.node_id == "victim") };

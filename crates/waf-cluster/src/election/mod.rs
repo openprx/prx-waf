@@ -76,8 +76,9 @@
 //! 1. the candidate is a declared member;
 //! 2. it is main-eligible;
 //! 3. this node is not itself the Main;
-//! 4. this node is past its startup hold;
-//! 5. this node hears no live Main other than the candidate;
+//! 4. this node is past its startup hold (and its discovery window);
+//! 5. this node hears no live Main — not even the candidate itself — and
+//!    (5a) the candidate is in this node's cluster epoch;
 //! 6. the term is plausible (no clamping: a far-ahead request is denied);
 //! 7. the candidate's log is at least as recent as ours;
 //! 8. the candidate has not advanced our term within the cooldown;
@@ -86,8 +87,21 @@
 //!
 //! A non-binding pre-vote round runs the same checks before any term moves, so
 //! a partitioned or misconfigured node can no longer inflate everybody's term.
-//! [`TermState::commit`] is the only place `term` and `voted_for` change after
-//! construction, which is where B27 will persist them.
+//! [`TermState::commit`] is the only place `term`, `voted_for` and the epoch
+//! change after construction, which is where B27 will persist them.
+//!
+//! # Cluster epochs (B11, Addendum 1)
+//!
+//! Terms live in memory until B27, so every restart put a node back at term 0,
+//! and a quorum certificate from an earlier cluster lifetime outranked a live
+//! Main after any restart. Every grant and every Main proof is therefore bound
+//! to a *cluster epoch*: an incarnation the configured Main signs with the
+//! cluster CA key at every process start (the genesis proof doubles as the
+//! epoch certificate). Grants are signed over `(epoch, term, candidate)`
+//! (`vote-grant/v2`), a voter grants only within its own epoch (check 5a), and
+//! proofs are ranked by `(epoch, term)` in
+//! [`crate::node::NodeState::adopt_main`]. Clusters without such a Main run in
+//! the `legacy` epoch, which ranks below every minted one.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -102,17 +116,20 @@ use tokio::time::Duration;
 use tracing::{debug, info, warn};
 use waf_common::config::NodeRole;
 
-use crate::crypto::vote::ClusterIdentity;
+use crate::crypto::vote::{ClusterIdentity, EpochId};
 use crate::node::{AdoptOutcome, AdoptPath, MainClaim, NodeState};
-use crate::protocol::{ClusterMessage, ElectionResult, ElectionVote, GenesisProof, MainProof, PreVote, SignedGrant};
+use crate::protocol::{ClusterMessage, ElectionResult, ElectionVote, GenesisProof, PreVote, SignedGrant};
 
-/// Maximum number of terms a single inbound message may advance this node's term.
+/// Maximum number of terms a single vote or pre-vote request may advance this
+/// node's term.
 ///
-/// Votes and pre-votes further ahead than this are **denied** (B11; they used
-/// to be clamped and then granted on the next request). [`ElectionManager::advance_term`]
-/// still clamps, for callers that move the term on verified evidence. What the
-/// bound prevents is a single forged message pinning the term at (or near)
-/// `u64::MAX`, which would deadlock every future election.
+/// Requests further ahead than this are **denied** (B11; they used to be
+/// clamped and then granted on the next request). What the bound prevents is a
+/// single unverified message pinning the term at (or near) `u64::MAX`, which
+/// would deadlock every future election. It does not apply to a fully verified
+/// quorum certificate (B11 P3-2): one member cannot forge the term of a real
+/// quorum, and a restarted node must be able to follow a Main whose term grew
+/// past the ceiling.
 pub const MAX_TERM_JUMP: u64 = 1024;
 
 /// Fallback cap on the number of grants examined in one announced ballot.
@@ -124,11 +141,14 @@ pub const MAX_TERM_JUMP: u64 = 1024;
 /// without a declared membership. No real cluster fields this many voters.
 pub const MAX_BALLOT_GRANTS: usize = 512;
 
-/// How often an elected Main rebroadcasts its quorum certificate (B11).
+/// How often a Main attaches its proof to a heartbeat on each link (B11).
 ///
 /// A Main that was partitioned away while the rest of the cluster elected a
 /// successor learns from this announcement that it is stale and steps down; a
-/// node that missed the original result catches up without a join.
+/// node that missed the original result catches up without a join; and a node
+/// in its discovery window hears the current Main's proof at least once before
+/// the window ends. Both proof kinds are announced, so a restarted configured
+/// Main reclaims the cluster through the same path.
 pub const ANNOUNCE_INTERVAL_MS: u64 = 5_000;
 
 /// The vote this node granted, together with the term it was granted in.
@@ -142,24 +162,49 @@ struct GrantedVote {
     candidate_id: String,
 }
 
-/// Term, vote and per-candidate term-advance stamps, behind one lock so that a
-/// vote decision and its commit are a single atomic step (no double vote).
+/// The cluster epoch this node is in (B11, Addendum 1): its id, and the
+/// certificate that proves it. The certificate is kept whole so this node can
+/// attach it to a quorum certificate it builds.
+#[derive(Debug, Clone)]
+struct NodeEpoch {
+    id: EpochId,
+    cert: GenesisProof,
+}
+
+/// Term, vote, epoch and per-candidate term-advance stamps, behind one lock so
+/// that a vote decision and its commit are a single atomic step (no double
+/// vote).
 #[derive(Debug, Default)]
 struct TermState {
     term: u64,
     voted_for: Option<GrantedVote>,
     /// Candidate id -> when (Unix ms) a vote for it last advanced our term.
     advanced_by: HashMap<String, u64>,
+    /// The cluster epoch; `None` = legacy (no epoch learned).
+    epoch: Option<NodeEpoch>,
 }
 
 impl TermState {
-    /// The single mutation point of `term` and `voted_for` after construction.
+    fn epoch_id(&self) -> Option<EpochId> {
+        self.epoch.as_ref().map(|e| e.id)
+    }
+
+    /// The single mutation point of `term`, `voted_for` and the epoch after
+    /// construction.
     ///
-    /// A higher `term` resets the vote; `vote` is then recorded when it is for
-    /// the (new) current term. B27 persists the state here, before a grant
-    /// echo leaves the node, and turns a failed write into a denial.
-    fn commit(&mut self, term: u64, vote: Option<GrantedVote>) {
-        if term > self.term {
+    /// Without an epoch transition a higher `term` resets the vote. With one,
+    /// the node enters `epoch` at `term` — which may be lower than before,
+    /// because terms count within an epoch — and its vote and cooldown stamps
+    /// are cleared. `vote` is then recorded when it is for the (new) current
+    /// term. B27 persists the state here, before a grant echo leaves the node,
+    /// and turns a failed write into a denial.
+    fn commit(&mut self, term: u64, vote: Option<GrantedVote>, epoch: Option<NodeEpoch>) {
+        if let Some(epoch) = epoch {
+            self.epoch = Some(epoch);
+            self.term = term;
+            self.voted_for = None;
+            self.advanced_by.clear();
+        } else if term > self.term {
             self.term = term;
             self.voted_for = None;
         }
@@ -169,6 +214,15 @@ impl TermState {
             self.voted_for = Some(vote);
         }
     }
+}
+
+/// `true` when a request's epoch text names `own` (`None` = legacy on both
+/// sides). A malformed id never matches.
+fn same_epoch(requested: Option<&str>, own: Option<EpochId>) -> bool {
+    requested.map_or_else(
+        || own.is_none(),
+        |text| EpochId::parse(text).is_ok_and(|id| own == Some(id)),
+    )
 }
 
 /// The candidates' pre-vote round this node is running, if any.
@@ -217,6 +271,8 @@ pub enum DenyReason {
     TermAdvanceCooldown,
     AlreadyVoted,
     NoIdentity,
+    /// The candidate is in another cluster epoch (B11, Addendum 1).
+    EpochMismatch,
 }
 
 impl DenyReason {
@@ -241,6 +297,7 @@ impl fmt::Display for DenyReason {
             Self::TermAdvanceCooldown => "candidate advanced this node's term too recently",
             Self::AlreadyVoted => "already voted for another candidate in this term",
             Self::NoIdentity => "no signing identity attached",
+            Self::EpochMismatch => "candidate is in another cluster epoch",
         };
         f.write_str(text)
     }
@@ -267,10 +324,9 @@ pub enum PreVoteDecision {
 pub enum ResultRejection {
     /// Term 0 is never the product of an election.
     ZeroTerm,
-    /// The announced term is older than ours (classic fencing).
+    /// The announced term is older than ours (classic fencing; only
+    /// [`ElectionManager::process_result`] reports it — adoption ranks proofs).
     StaleTerm { result_term: u64, current_term: u64 },
-    /// The announced term is further ahead than a single message may carry us.
-    ImplausibleTerm { result_term: u64, ceiling: u64 },
     /// The winner is not part of the declared cluster membership (M-16).
     IneligibleWinner { elected_id: String },
     /// The winner is a member but not listed in `main_eligible` (B11).
@@ -284,9 +340,9 @@ pub enum ResultRejection {
     WinnerNotInBallot { elected_id: String },
     /// The verified grants do not add up to a quorum.
     QuorumShortfall { counted: usize, quorum_total: usize },
-    /// A genesis proof arrived after this node left term 0: from then on Main
-    /// changes are elections only (B11).
-    GenesisAfterElection { current_term: u64 },
+    /// The result's epoch certificate does not verify, names an undeclared
+    /// minter, or is from another epoch than this node's (B11, Addendum 1).
+    EpochInvalid { reason: String },
     /// The genesis proof names a node other than the peer presenting it.
     GenesisWrongNode { named: String, responder: String },
     /// The genesis proof does not verify under the cluster CA key.
@@ -301,10 +357,6 @@ impl fmt::Display for ResultRejection {
                 result_term,
                 current_term,
             } => write!(f, "stale term {result_term} < current term {current_term}"),
-            Self::ImplausibleTerm { result_term, ceiling } => write!(
-                f,
-                "term {result_term} is beyond the per-message ceiling {ceiling}; catching up through the join handshake instead"
-            ),
             Self::IneligibleWinner { elected_id } => {
                 write!(f, "winner '{elected_id}' is not a declared cluster member")
             }
@@ -328,11 +380,7 @@ impl fmt::Display for ResultRejection {
                 f,
                 "announced ballot holds {counted} verified vote(s), short of a majority of {quorum_total}"
             ),
-            Self::GenesisAfterElection { current_term } => write!(
-                f,
-                "genesis proof refused: this node is at term {current_term}, and after the first election only \
-                 elections change the Main"
-            ),
+            Self::EpochInvalid { reason } => write!(f, "election result's epoch is not valid here: {reason}"),
             Self::GenesisWrongNode { named, responder } => {
                 write!(f, "genesis proof names '{named}' but was presented by '{responder}'")
             }
@@ -437,13 +485,6 @@ impl ElectionManager {
         self.identity.read().clone()
     }
 
-    /// Sign a vote grant for `candidate_id` in `term`.
-    ///
-    /// Returns `None` when no certificate identity is attached.
-    pub fn sign_grant(&self, term: u64, candidate_id: &str) -> Option<SignedGrant> {
-        self.identity().map(|id| id.sign_grant(term, candidate_id))
-    }
-
     /// Declare the fixed cluster membership used for vote eligibility (M-16).
     ///
     /// An empty slice clears the membership constraint (any authenticated peer's
@@ -493,6 +534,51 @@ impl ElectionManager {
     /// Current term (async-compatible wrapper).
     pub fn current_term(&self) -> u64 {
         self.current_term_sync()
+    }
+
+    /// The certificate of this node's cluster epoch; `None` = legacy.
+    pub fn current_epoch(&self) -> Option<GenesisProof> {
+        self.state.lock().epoch.as_ref().map(|e| e.cert.clone())
+    }
+
+    /// This node's cluster epoch id; `None` = legacy.
+    pub fn current_epoch_id(&self) -> Option<EpochId> {
+        self.state.lock().epoch_id()
+    }
+
+    /// Enter the cluster epoch that `cert` opens, at `term` (B11, Addendum 1).
+    ///
+    /// The node's term becomes `term` — which may be lower than before, since
+    /// terms count within an epoch — and its vote, the grants it collected and
+    /// its pre-vote round are cleared. Refused unless the epoch is newer than
+    /// this node's (legacy is the oldest). Returns the epoch entered.
+    ///
+    /// Does **not** verify the CA signature: callers pass a certificate that
+    /// [`ClusterIdentity::verify_genesis`] accepted, or one this node minted.
+    ///
+    /// # Errors
+    ///
+    /// `Err(current epoch)` when the certificate's id is malformed or not newer
+    /// than the current epoch.
+    pub fn enter_epoch(&self, cert: &GenesisProof, term: u64) -> Result<EpochId, Option<EpochId>> {
+        let mut state = self.state.lock();
+        let current = state.epoch_id();
+        let Ok(id) = cert.epoch_id() else {
+            return Err(current);
+        };
+        if Some(id) <= current {
+            return Err(current);
+        }
+        state.commit(term, None, Some(NodeEpoch { id, cert: cert.clone() }));
+        drop(state);
+        self.votes_for_me.lock().clear();
+        {
+            let mut round = self.prevotes.lock();
+            round.term = 0;
+            round.voters.clear();
+        }
+        info!(node_id = %self.node_id, epoch = %id, term, "Entered cluster epoch");
+        Ok(id)
     }
 
     /// The term-advance cooldown in milliseconds.
@@ -545,7 +631,7 @@ impl ElectionManager {
     /// identity the self-vote cannot be signed and the election will simply not
     /// reach a verifiable quorum — the fail-closed outcome.
     pub fn increment_term_and_vote_for_self(&self) -> u64 {
-        let new_term = {
+        let (new_term, epoch) = {
             let mut state = self.state.lock();
             // Saturating: a term pushed to u64::MAX must never wrap (wrapping
             // would silently roll the cluster back to term 0) nor panic.
@@ -556,12 +642,16 @@ impl ElectionManager {
                     term: next,
                     candidate_id: self.node_id.clone(),
                 }),
+                None,
             );
-            state.term
+            (state.term, state.epoch_id())
         };
         // Sign before taking the ballot lock: verification and signing are pure
         // and must not be done while holding a lock the transport also wants.
-        let self_grant = self.sign_grant(new_term, &self.node_id);
+        // The self-grant is signed over the epoch the term was taken in.
+        let self_grant = self
+            .identity()
+            .map(|id| id.sign_grant(epoch.as_ref(), new_term, &self.node_id));
         if self_grant.is_none() {
             warn!(
                 node_id = %self.node_id,
@@ -592,15 +682,18 @@ impl ElectionManager {
         // only while it is standing (it voted for itself). A grant for a term we
         // never ran in — including a fabricated far-future term — is discarded
         // instead of being parked in the ballot map (H-11).
-        let standing = {
+        let standing_epoch = {
             let state = self.state.lock();
-            term == state.term
+            let standing = term == state.term
                 && matches!(
                     state.voted_for.as_ref(),
                     Some(v) if v.term == term && v.candidate_id == self.node_id
-                )
+                );
+            let epoch = state.epoch_id();
+            drop(state);
+            standing.then_some(epoch)
         };
-        if !standing {
+        let Some(epoch) = standing_epoch else {
             debug!(
                 node_id = %self.node_id,
                 voter = %authenticated_voter,
@@ -608,7 +701,7 @@ impl ElectionManager {
                 "Ignoring vote grant: this node is not a candidate in that term"
             );
             return false;
-        }
+        };
         // M-16: a voter outside the declared membership does not count toward quorum.
         if !self.is_declared_member(authenticated_voter) {
             debug!(
@@ -628,7 +721,7 @@ impl ElectionManager {
         // H-12: verify before storing. A grant we cannot verify would poison the
         // ballot we later broadcast — and would make this node believe it had
         // won an election that no peer will accept.
-        let signer = match identity.verify_grant(grant, term, &self.node_id) {
+        let signer = match identity.verify_grant(grant, epoch.as_ref(), term, &self.node_id) {
             Ok(signer) => signer,
             Err(e) => {
                 warn!(
@@ -697,46 +790,30 @@ impl ElectionManager {
         incoming_term >= self.state.lock().term
     }
 
-    /// Try to update the term if `incoming_term` is larger. Resets `voted_for` on
-    /// term advance. Returns the new current term.
-    ///
-    /// The advance is clamped to [`MAX_TERM_JUMP`] terms per call so a single
-    /// message cannot pin the term near `u64::MAX`. Only for callers holding
-    /// verified evidence; vote requests are judged by [`Self::process_vote`],
-    /// which denies instead of clamping.
-    pub fn advance_term(&self, incoming_term: u64) -> u64 {
+    /// Move the term to a verified proof's `term` within the proof's `epoch`,
+    /// atomically refusing when the node has meanwhile moved to another epoch
+    /// or past the term. `Err` carries the current `(epoch, term)`.
+    pub(crate) fn advance_to_proof_term(
+        &self,
+        epoch: Option<EpochId>,
+        term: u64,
+    ) -> Result<(), (Option<EpochId>, u64)> {
         let mut state = self.state.lock();
-        if incoming_term > state.term {
-            let ceiling = state.term.saturating_add(MAX_TERM_JUMP);
-            let capped = incoming_term.min(ceiling);
-            if capped < incoming_term {
-                warn!(
-                    node_id = %self.node_id,
-                    incoming_term,
-                    current_term = state.term,
-                    clamped_to = capped,
-                    "Implausible term jump clamped (possible forged term)"
-                );
-            }
-            state.commit(capped, None);
+        if state.epoch_id() != epoch || term < state.term {
+            return Err((state.epoch_id(), state.term));
         }
-        state.term
-    }
-
-    /// Move the term to a verified proof's `term`, atomically refusing when the
-    /// node has already moved past it. `Err` carries the current term.
-    pub(crate) fn advance_to_proof_term(&self, term: u64) -> Result<(), u64> {
-        let mut state = self.state.lock();
-        if term < state.term {
-            return Err(state.term);
-        }
-        state.commit(term, None);
+        state.commit(term, None, None);
         drop(state);
         self.votes_for_me.lock().retain(|&t, _| t >= term);
         Ok(())
     }
 
     /// Checks 1-5 of the grant predicate, shared by votes and pre-votes.
+    ///
+    /// Check 5 has no exemption (B11, Addendum 1): a voter that hears a live
+    /// Main denies even that Main. A legitimate Main never needs a grant from
+    /// its own followers, and the exemption is what turned a replayed
+    /// certificate into an honest grant for the replayer.
     fn check_candidate(&self, candidate: &str, view: &VoterView) -> Result<(), DenyReason> {
         if !self.is_declared_member(candidate) {
             return Err(DenyReason::NotMember);
@@ -750,9 +827,7 @@ impl ElectionManager {
         if view.in_startup_hold {
             return Err(DenyReason::StartupHold);
         }
-        if let Some(live) = view.live_main.as_deref()
-            && live != candidate
-        {
+        if view.live_main.is_some() {
             return Err(DenyReason::LiveMain);
         }
         Ok(())
@@ -760,13 +835,19 @@ impl ElectionManager {
 
     /// Decide a pre-vote request (B11). Never changes state.
     ///
-    /// Checks 1-7 of the grant predicate, with the term rule
+    /// Checks 1-7 of the grant predicate (5a included), with the term rule
     /// `current < req.term <= current + MAX_TERM_JUMP`.
     pub fn process_prevote(&self, req: &PreVote, view: &VoterView) -> PreVoteDecision {
         if let Err(reason) = self.check_candidate(&req.candidate_id, view) {
             return PreVoteDecision::Deny(reason);
         }
-        let current = self.current_term_sync();
+        let (current, epoch) = {
+            let state = self.state.lock();
+            (state.term, state.epoch_id())
+        };
+        if !same_epoch(req.epoch.as_deref(), epoch) {
+            return PreVoteDecision::Deny(DenyReason::EpochMismatch);
+        }
         if req.term <= current {
             return PreVoteDecision::Deny(DenyReason::StaleTerm);
         }
@@ -788,13 +869,22 @@ impl ElectionManager {
     /// Applies the full grant predicate in its fixed order (see the module
     /// documentation). Every denial leaves the term, the vote and the cooldown
     /// stamps untouched; a grant commits the term and the vote in the same
-    /// critical section that decided it.
+    /// critical section that decided it, and is signed over this node's epoch.
+    ///
+    /// Only a grant that advanced the term or recorded a new vote holds back
+    /// this node's own candidacy (B11 P3-1): an idempotent re-grant to the same
+    /// candidate in the same term does not, so a candidate that re-asks cannot
+    /// keep this node from ever standing.
     pub fn process_vote(&self, req: &ElectionVote, view: &VoterView) -> VoteDecision {
         if let Err(reason) = self.check_candidate(&req.candidate_id, view) {
             return VoteDecision::Deny(reason);
         }
         let identity = self.identity();
         let mut state = self.state.lock();
+        let epoch = state.epoch_id();
+        if !same_epoch(req.epoch.as_deref(), epoch) {
+            return VoteDecision::Deny(DenyReason::EpochMismatch);
+        }
         let current = state.term;
         if req.term == 0 || req.term < current {
             return VoteDecision::Deny(DenyReason::StaleTerm);
@@ -825,12 +915,17 @@ impl ElectionManager {
         let Some(identity) = identity else {
             return VoteDecision::Deny(DenyReason::NoIdentity);
         };
+        let new_vote = !matches!(
+            state.voted_for.as_ref(),
+            Some(v) if v.term == req.term && v.candidate_id == req.candidate_id
+        );
         state.commit(
             req.term,
             Some(GrantedVote {
                 term: req.term,
                 candidate_id: req.candidate_id.clone(),
             }),
+            None,
         );
         if advances {
             let cooldown = self.term_advance_cooldown_ms;
@@ -839,14 +934,23 @@ impl ElectionManager {
             state.advanced_by.insert(req.candidate_id.clone(), now);
         }
         drop(state);
-        self.last_grant_ms.store(view.now_ms, Ordering::Relaxed);
-        info!(
-            node_id = %self.node_id,
-            candidate = %req.candidate_id,
-            term = req.term,
-            "Granted election vote"
-        );
-        VoteDecision::Grant(identity.sign_grant(req.term, &req.candidate_id))
+        if new_vote {
+            self.last_grant_ms.store(view.now_ms, Ordering::Relaxed);
+            info!(
+                node_id = %self.node_id,
+                candidate = %req.candidate_id,
+                term = req.term,
+                "Granted election vote"
+            );
+        } else {
+            debug!(
+                node_id = %self.node_id,
+                candidate = %req.candidate_id,
+                term = req.term,
+                "Repeated an election vote already granted"
+            );
+        }
+        VoteDecision::Grant(identity.sign_grant(epoch.as_ref(), req.term, &req.candidate_id))
     }
 
     /// Open this node's pre-vote round for `term`, discarding any earlier one.
@@ -876,42 +980,40 @@ impl ElectionManager {
 
     /// Verify an [`ElectionResult`] as a Main proof, without changing state.
     ///
-    /// # Security (H-12)
+    /// Returns the epoch the result was verified in (`None` = legacy). How it
+    /// ranks against this node's own epoch and term is decided by
+    /// [`crate::node::NodeState::adopt_main`], not here: this check is pure.
+    ///
+    /// # Security (H-12, B11)
     ///
     /// `result.grants` is a quorum certificate, so the ballot is **recounted**
     /// rather than believed:
     ///
-    /// 1. the term must be non-zero, not stale, and not further ahead than a
-    ///    single message may carry us ([`MAX_TERM_JUMP`]);
+    /// 1. the term must be non-zero;
     /// 2. the winner must be a declared cluster member (M-16) and main-eligible
     ///    (B11);
-    /// 3. the ballot must be of a sane size, and every grant in it must
-    ///    chain-validate to the cluster CA, resolve (via its certificate SAN) to
-    ///    a distinct declared member, and carry a signature over exactly this
-    ///    `(term, elected_id)` pair — anything else is dropped silently;
-    /// 4. the winner's own grant must be among them, and the distinct verified
+    /// 3. the ballot must be of a sane size;
+    /// 4. an epoch certificate, when present, must verify under the cluster CA
+    ///    and name a declared member as its minter;
+    /// 5. every grant must chain-validate to the cluster CA, resolve (via its
+    ///    certificate SAN) to a distinct declared member, and carry a signature
+    ///    over exactly this `(epoch, term, elected_id)` — anything else is
+    ///    dropped silently;
+    /// 6. the winner's own grant must be among them, and the distinct verified
     ///    voters must be a majority of `quorum_total`.
     ///
+    /// There is no staleness test and no term ceiling (B11 P3-2): a verified
+    /// certificate cannot carry a forged term, and staleness is a rank question.
     /// `quorum_total` is the cluster size quorum is measured against — see
     /// [`crate::node::NodeState::quorum_total`].
-    pub fn verify_result(&self, result: &ElectionResult, quorum_total: usize) -> Result<(), ResultRejection> {
+    pub fn verify_result(
+        &self,
+        result: &ElectionResult,
+        quorum_total: usize,
+    ) -> Result<Option<EpochId>, ResultRejection> {
         self.verifications.fetch_add(1, Ordering::Relaxed);
         if result.term == 0 {
             return Err(ResultRejection::ZeroTerm);
-        }
-        let current_term = self.current_term_sync();
-        if result.term < current_term {
-            return Err(ResultRejection::StaleTerm {
-                result_term: result.term,
-                current_term,
-            });
-        }
-        let ceiling = current_term.saturating_add(MAX_TERM_JUMP);
-        if result.term > ceiling {
-            return Err(ResultRejection::ImplausibleTerm {
-                result_term: result.term,
-                ceiling,
-            });
         }
         if !self.is_declared_member(&result.elected_id) {
             return Err(ResultRejection::IneligibleWinner {
@@ -939,12 +1041,30 @@ impl ElectionManager {
             return Err(ResultRejection::NoClusterIdentity);
         };
 
+        // The epoch certificate names the epoch's minter, not the winner, so it
+        // is not bound to the presenter; it must only be genuine.
+        let epoch = match result.epoch.as_ref() {
+            None => None,
+            Some(cert) => {
+                let (minter, id) = identity
+                    .verify_genesis(cert)
+                    .map_err(|e| ResultRejection::EpochInvalid { reason: e.to_string() })?;
+                if !self.is_declared_member(&minter) {
+                    return Err(ResultRejection::EpochInvalid {
+                        reason: format!("the epoch was opened by '{minter}', not a declared cluster member"),
+                    });
+                }
+                Some(id)
+            }
+        };
+
         // Recount: only distinct declared members whose signature really covers
-        // this term and this winner are counted. Our own vote gets no special
-        // treatment — if we granted it, our signed grant is in the ballot.
+        // this epoch, this term and this winner are counted. Our own vote gets
+        // no special treatment — if we granted it, our signed grant is in the
+        // ballot.
         let mut ballot: HashSet<String> = HashSet::new();
         for grant in &result.grants {
-            match identity.verify_grant(grant, result.term, &result.elected_id) {
+            match identity.verify_grant(grant, epoch.as_ref(), result.term, &result.elected_id) {
                 Ok(voter_id) if self.is_declared_member(&voter_id) => {
                     ballot.insert(voter_id);
                 }
@@ -972,21 +1092,18 @@ impl ElectionManager {
                 quorum_total,
             });
         }
-        Ok(())
+        Ok(epoch)
     }
 
     /// Verify a genesis proof presented by `responder`, without changing state
-    /// (B11).
+    /// (B11). Returns the epoch it opens.
     ///
-    /// Accepted only while this node is at term 0, only when it names the
-    /// responder itself, only for a declared, main-eligible member, and only
-    /// when the cluster CA key signed it.
-    pub fn verify_genesis(&self, proof: &GenesisProof, responder: &str) -> Result<(), ResultRejection> {
+    /// Accepted only when it names the responder itself, only for a declared,
+    /// main-eligible member, and only when the cluster CA key signed it over its
+    /// epoch and node id. Whether the epoch is new enough to adopt is a rank
+    /// question for [`crate::node::NodeState::adopt_main`].
+    pub fn verify_genesis(&self, proof: &GenesisProof, responder: &str) -> Result<EpochId, ResultRejection> {
         self.verifications.fetch_add(1, Ordering::Relaxed);
-        let current_term = self.current_term_sync();
-        if current_term != 0 {
-            return Err(ResultRejection::GenesisAfterElection { current_term });
-        }
         if proof.node_id != responder {
             return Err(ResultRejection::GenesisWrongNode {
                 named: proof.node_id.clone(),
@@ -1008,24 +1125,30 @@ impl ElectionManager {
         };
         identity
             .verify_genesis(proof)
-            .map(|_| ())
+            .map(|(_, epoch)| epoch)
             .map_err(|e| ResultRejection::GenesisInvalid { reason: e.to_string() })
     }
 
     /// Validate a broadcast `ElectionResult` and, when it verifies, adopt its
     /// term.
     ///
-    /// [`Self::verify_result`] plus the term commit. A rejected result changes
-    /// **nothing**: not the term, not the role, not the recorded Main identity.
-    /// In particular the term is never advanced from an unverified result,
-    /// which is what closes the `term: u64::MAX` lockout. The transport goes
-    /// through [`crate::node::NodeState::adopt_main`], which adds the
+    /// [`Self::verify_result`] plus a same-epoch term commit: a result from
+    /// another epoch than this node's, or behind its term, is refused. A
+    /// rejected result changes **nothing**: not the term, not the role, not the
+    /// recorded Main identity. The transport goes through
+    /// [`crate::node::NodeState::adopt_main`], which ranks epochs and adds the
     /// live-Main and conflict rules on top of this.
     pub fn process_result(&self, result: &ElectionResult, quorum_total: usize) -> ResultDecision {
-        if let Err(rejection) = self.verify_result(result, quorum_total) {
-            return ResultDecision::Rejected(rejection);
-        }
-        if let Err(current_term) = self.advance_to_proof_term(result.term) {
+        let epoch = match self.verify_result(result, quorum_total) {
+            Ok(epoch) => epoch,
+            Err(rejection) => return ResultDecision::Rejected(rejection),
+        };
+        if let Err((current_epoch, current_term)) = self.advance_to_proof_term(epoch, result.term) {
+            if current_epoch != epoch {
+                return ResultDecision::Rejected(ResultRejection::EpochInvalid {
+                    reason: "the result is from another cluster epoch than this node's".to_string(),
+                });
+            }
             return ResultDecision::Rejected(ResultRejection::StaleTerm {
                 result_term: result.term,
                 current_term,
@@ -1054,29 +1177,26 @@ impl ElectionManager {
 
 /// Long-running election loop (B11).
 ///
-/// * As Main: rebroadcast the quorum certificate every
-///   [`ANNOUNCE_INTERVAL_MS`] when this node holds one (an elected Main).
-/// * Otherwise, when this node may stand (eligible, past its startup hold, no
-///   live verified Main, at least one dialled link): run a pre-vote round at
-///   `term + 1`. Only a pre-vote majority moves the term; then run the signed
-///   election and, on a verified majority, adopt itself as Main through
-///   [`NodeState::adopt_main`] and announce the result.
+/// * Every tick first replays a Main claim held back during the discovery
+///   window, once the window no longer applies (Addendum 1).
+/// * A Main does nothing here: its proof rides on its heartbeats.
+/// * Otherwise, when this node may stand (eligible, past its startup hold and
+///   discovery window, no live verified Main, at least one dialled link): run a
+///   pre-vote round at `term + 1` in this node's epoch. Only a pre-vote majority
+///   moves the term; then run the signed election and, on a verified majority,
+///   adopt itself as Main through [`NodeState::adopt_main`] and announce the
+///   result once.
 /// * A lone node (no seeds, membership of at most itself) claims Main at once.
 ///
 /// Runs until the tokio task is cancelled.
 pub async fn run_election_loop(node_state: Arc<NodeState>) {
-    let mut next_announce_ms: u64 = 0;
+    let mut warned_without_epoch = false;
     loop {
         tokio::time::sleep(Duration::from_millis(node_state.election.election_timeout_ms())).await;
         let now_ms = unix_ms();
+        node_state.flush_pending_claim(now_ms).await;
 
         if node_state.current_role().await == NodeRole::Main {
-            if let Some(MainProof::Elected(qc)) = node_state.own_proof()
-                && now_ms >= next_announce_ms
-            {
-                node_state.broadcast(&ClusterMessage::ElectionResult(qc));
-                next_announce_ms = now_ms.saturating_add(ANNOUNCE_INTERVAL_MS);
-            }
             continue;
         }
 
@@ -1105,6 +1225,20 @@ pub async fn run_election_loop(node_state: Arc<NodeState>) {
             continue;
         }
 
+        // The epoch this round runs in: every request names it, voters grant
+        // only within it, and the certificate travels with the result.
+        let epoch_cert = node_state.election.current_epoch();
+        let epoch_id = node_state.election.current_epoch_id();
+        if epoch_id.is_none() && !warned_without_epoch {
+            warned_without_epoch = true;
+            warn!(
+                node_id = %node_state.node_id,
+                "Running cluster elections without a cluster epoch: no configured Main with the cluster CA key \
+                 was heard, so this node has no protection against replayed election certificates until one is"
+            );
+        }
+        let epoch_text = epoch_id.map(|id| id.to_string());
+
         // ── Pre-vote: nothing changes anywhere unless a majority would vote ──
         let log = node_state.log_position().await;
         let proposed = node_state.election.current_term_sync().saturating_add(1);
@@ -1115,15 +1249,14 @@ pub async fn run_election_loop(node_state: Arc<NodeState>) {
             log_term: log.term,
             log_index: log.index,
             voter_id: None,
+            epoch: epoch_text.clone(),
         }));
         tokio::time::sleep(Duration::from_millis(node_state.election.election_timeout_ms())).await;
 
-        // A v1 peer is never sent a pre-vote; each connected v1 link counts as a
-        // possible yes, so an honest candidate can still reach the signed vote,
-        // where v1 voters behave as before and v2 voters apply the full predicate.
-        let yes = 1usize
-            .saturating_add(node_state.election.prevote_count(proposed))
-            .saturating_add(node_state.connected_v1_links());
+        // A v1 peer is never sent a pre-vote, and no longer counts as a
+        // possible yes: its grant could not verify anyway (Addendum 1, a mixed
+        // v1/v2 cluster cannot fail over).
+        let yes = 1usize.saturating_add(node_state.election.prevote_count(proposed));
         // Stand only if nothing happened meanwhile: no majority, a Main heard
         // again, or a vote granted to another candidate (whose win may be on
         // its way) all mean "not now". `term >= proposed` is that last case
@@ -1132,6 +1265,7 @@ pub async fn run_election_loop(node_state: Arc<NodeState>) {
         if !ElectionManager::is_majority(yes, total_nodes)
             || node_state.election.granted_recently(after_prevote_ms)
             || node_state.election.current_term_sync() >= proposed
+            || node_state.election.current_epoch_id() != epoch_id
             || node_state.main_is_live(after_prevote_ms).await
         {
             debug!(
@@ -1160,6 +1294,7 @@ pub async fn run_election_loop(node_state: Arc<NodeState>) {
             voter_id: None,
             grant: None,
             log_term: log.term,
+            epoch: epoch_text,
         }));
         tokio::time::sleep(Duration::from_millis(node_state.election.election_timeout_ms())).await;
 
@@ -1177,12 +1312,14 @@ pub async fn run_election_loop(node_state: Arc<NodeState>) {
         }
 
         // The ballot travels with the announcement: every peer recounts it from
-        // the signatures instead of taking our word for it (H-12). This node
-        // adopts itself through the same rule every peer applies.
+        // the signatures instead of taking our word for it (H-12), over the
+        // epoch whose certificate travels with it. This node adopts itself
+        // through the same rule every peer applies.
         let qc = ElectionResult {
             term: new_term,
             elected_id: node_state.node_id.clone(),
             grants: node_state.election.grants_for_term(new_term),
+            epoch: epoch_cert,
         };
         let own_id = node_state.node_id.clone();
         match node_state
@@ -1191,7 +1328,6 @@ pub async fn run_election_loop(node_state: Arc<NodeState>) {
         {
             AdoptOutcome::Adopted | AdoptOutcome::Refreshed => {
                 node_state.broadcast(&ClusterMessage::ElectionResult(qc));
-                next_announce_ms = unix_ms().saturating_add(ANNOUNCE_INTERVAL_MS);
                 info!(
                     node_id = %node_state.node_id,
                     term = new_term,
@@ -1228,6 +1364,12 @@ mod tests {
 
     fn ids(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    /// Move `em`'s term to `term` through the single mutation point (what a
+    /// verified proof or a granted vote would do).
+    fn set_term(em: &ElectionManager, term: u64) {
+        em.state.lock().commit(term, None, None);
     }
 
     /// An election manager wired to a freshly minted identity under `pki`.
@@ -1310,13 +1452,14 @@ mod tests {
         let em = ElectionManager::new("n1".to_string(), 150, 300);
         em.increment_term_and_vote_for_self();
         assert_eq!(em.vote_count_for_term(1), 0, "no identity, no self-grant");
-        assert!(em.sign_grant(1, "n2").is_none());
+        assert!(em.identity().is_none());
 
         let decision = em.process_result(
             &ElectionResult {
                 term: 1,
                 elected_id: "n2".to_string(),
                 grants: Vec::new(),
+                epoch: None,
             },
             3,
         );
@@ -1344,6 +1487,7 @@ mod tests {
             voter_id: None,
             grant: None,
             log_term: 0,
+            epoch: None,
         }
     }
 
@@ -1354,6 +1498,7 @@ mod tests {
             log_term: 0,
             log_index: 0,
             voter_id: None,
+            epoch: None,
         }
     }
 
@@ -1430,12 +1575,81 @@ mod tests {
             }
         }
 
-        // The live Main may re-stand (a fast restart keeps its identity).
+        // T23: check 5 has no exemption (B11, Addendum 1). A voter that
+        // hears a live Main denies that Main too, and nothing changes.
         let view = VoterView {
             live_main: Some("a".to_string()),
             ..open_view()
         };
-        assert!(denied(&em.process_vote(&vote(1, "a"), &view)).is_none());
+        assert_eq!(
+            denied(&em.process_vote(&vote(1, "a"), &view)),
+            Some(DenyReason::LiveMain)
+        );
+        assert_eq!(
+            em.process_prevote(&prevote(1, "a"), &view),
+            PreVoteDecision::Deny(DenyReason::LiveMain)
+        );
+        assert_eq!(state_of(&em), before, "the live Main's own request changes nothing");
+    }
+
+    /// T27 (unit), check 5a: a voter grants only within its own cluster
+    /// epoch, and signs the grant over it.
+    #[test]
+    fn requests_from_another_epoch_are_denied_and_grants_bind_the_epoch() {
+        let pki = TestPki::new();
+        let em = manager("voter", &pki);
+        let checker = pki.identity("checker");
+        let (e1, e2) = (TestPki::epoch(1_000), TestPki::epoch(2_000));
+        em.enter_epoch(&pki.genesis_in("main", &e1), 0).expect("enter E1");
+        let before = state_of(&em);
+
+        let in_epoch = |term: u64, epoch: Option<&EpochId>| ElectionVote {
+            epoch: epoch.map(ToString::to_string),
+            ..vote(term, "c")
+        };
+        let pre_in = |epoch: Option<String>| PreVote {
+            epoch,
+            ..prevote(1, "c")
+        };
+        for other in [None, Some(e2.to_string()), Some("not-an-epoch".to_string())] {
+            assert_eq!(
+                denied(&em.process_vote(
+                    &ElectionVote {
+                        epoch: other.clone(),
+                        ..vote(1, "c")
+                    },
+                    &open_view()
+                )),
+                Some(DenyReason::EpochMismatch),
+                "{other:?}"
+            );
+            assert_eq!(
+                em.process_prevote(&pre_in(other), &open_view()),
+                PreVoteDecision::Deny(DenyReason::EpochMismatch)
+            );
+        }
+        assert_eq!(state_of(&em), before, "an epoch mismatch changes nothing");
+
+        assert_eq!(
+            em.process_prevote(&pre_in(Some(e1.to_string())), &open_view()),
+            PreVoteDecision::Grant
+        );
+        let grant = match em.process_vote(&in_epoch(1, Some(&e1)), &open_view()) {
+            VoteDecision::Grant(grant) => Some(grant),
+            VoteDecision::Deny(_) => None,
+        }
+        .expect("a request in the voter's epoch is granted");
+        assert!(checker.verify_grant(&grant, Some(&e1), 1, "c").is_ok());
+        assert!(checker.verify_grant(&grant, Some(&e2), 1, "c").is_err());
+        assert!(checker.verify_grant(&grant, None, 1, "c").is_err());
+
+        // A legacy voter grants a legacy request only.
+        let legacy = manager("voter", &pki);
+        assert!(denied(&legacy.process_vote(&vote(1, "c"), &open_view())).is_none());
+        assert_eq!(
+            denied(&legacy.process_vote(&in_epoch(2, Some(&e1)), &open_view())),
+            Some(DenyReason::EpochMismatch)
+        );
     }
 
     /// P1: a pre-vote never changes state, granted or denied.
@@ -1475,7 +1689,7 @@ mod tests {
             log: LogPosition { term: 2, index: 10 },
             ..open_view()
         };
-        em.advance_term(2);
+        set_term(&em, 2);
 
         let mut behind = vote(3, "c");
         behind.log_term = 2;
@@ -1548,8 +1762,8 @@ mod tests {
     #[test]
     fn commit_keeps_the_term_monotonic() {
         let mut st = TermState::default();
-        st.commit(3, None);
-        st.commit(1, None);
+        st.commit(3, None, None);
+        st.commit(1, None, None);
         assert_eq!(st.term, 3);
         st.commit(
             3,
@@ -1557,6 +1771,7 @@ mod tests {
                 term: 3,
                 candidate_id: "c".to_string(),
             }),
+            None,
         );
         assert_eq!(st.voted_for.as_ref().map(|v| v.candidate_id.as_str()), Some("c"));
         // A vote for a term that is not current is never recorded.
@@ -1566,9 +1781,167 @@ mod tests {
                 term: 2,
                 candidate_id: "x".to_string(),
             }),
+            None,
         );
         assert_eq!(st.term, 4);
         assert!(st.voted_for.is_none(), "a term advance resets the vote");
+    }
+
+    /// An epoch transition through the single mutation point: the term may go
+    /// down (terms count within an epoch), and the vote and the cooldown
+    /// stamps are cleared.
+    #[test]
+    fn commit_with_an_epoch_transition_restarts_the_term_count() {
+        let pki = TestPki::new();
+        let cert = pki.genesis_in("main", &TestPki::epoch(1_000));
+        let id = cert.epoch_id().expect("id");
+        let mut st = TermState::default();
+        st.commit(
+            9,
+            Some(GrantedVote {
+                term: 9,
+                candidate_id: "c".to_string(),
+            }),
+            None,
+        );
+        st.advanced_by.insert("c".to_string(), 1);
+        st.commit(2, None, Some(NodeEpoch { id, cert }));
+        assert_eq!((st.term, st.epoch_id()), (2, Some(id)));
+        assert!(st.voted_for.is_none());
+        assert!(st.advanced_by.is_empty());
+    }
+
+    /// `enter_epoch` accepts only a newer epoch, and clears this node's ballot
+    /// and pre-vote round.
+    #[test]
+    fn enter_epoch_moves_only_forward_and_clears_the_rounds() {
+        let pki = TestPki::new();
+        let em = manager("n1", &pki);
+        em.set_members(&ids(&["n1", "n2", "n3"]));
+        let older = pki.genesis_in("n3", &TestPki::epoch(1_000));
+        let newer = pki.genesis_in("n3", &TestPki::epoch(2_000));
+
+        em.increment_term_and_vote_for_self();
+        em.begin_prevote(1);
+        assert!(em.record_prevote(1, "n2"));
+        assert_eq!(em.vote_count_for_term(1), 1);
+
+        let entered = em.enter_epoch(&newer, 0).expect("legacy -> newer");
+        assert_eq!(Some(entered), em.current_epoch_id());
+        assert_eq!(em.current_term_sync(), 0, "the term restarts in the new epoch");
+        assert_eq!(em.vote_count_for_term(1), 0, "the old ballot is gone");
+        assert_eq!(em.prevote_count(1), 0, "the old pre-vote round is gone");
+        assert_eq!(
+            em.current_epoch().map(|c| c.epoch),
+            Some(newer.epoch.clone()),
+            "the whole certificate is kept, to attach to a QC"
+        );
+
+        assert_eq!(em.enter_epoch(&older, 0), Err(Some(entered)), "never backwards");
+        assert_eq!(em.enter_epoch(&newer, 5), Err(Some(entered)), "nor sideways");
+        let malformed = GenesisProof {
+            epoch: "junk".to_string(),
+            ..newer
+        };
+        assert_eq!(em.enter_epoch(&malformed, 0), Err(Some(entered)));
+        assert_eq!(em.current_term_sync(), 0);
+    }
+
+    /// A self-vote in an epoch is signed over that epoch, and the epoch's
+    /// QC verifies only with its certificate attached.
+    #[test]
+    fn a_quorum_certificate_is_verified_over_its_epoch() {
+        let pki = TestPki::new();
+        let em = manager("n1", &pki);
+        em.set_members(&ids(&["n1", "n2", "n3"]));
+        let cert = pki.genesis_in("n3", &TestPki::epoch(1_000));
+        let id = cert.epoch_id().expect("id");
+
+        let qc = pki.election_result_in(&cert, 4, "n2", &["n2", "n3"]);
+        assert_eq!(em.verify_result(&qc, 3), Ok(Some(id)));
+
+        // Stripped of its certificate, the grants are checked as legacy and
+        // none verifies.
+        let stripped = ElectionResult {
+            epoch: None,
+            ..qc.clone()
+        };
+        assert_eq!(
+            em.verify_result(&stripped, 3),
+            Err(ResultRejection::WinnerNotInBallot {
+                elected_id: "n2".to_string()
+            })
+        );
+        // Moved to another (genuine) epoch: the grants do not verify there.
+        let moved = ElectionResult {
+            epoch: Some(pki.genesis_in("n3", &TestPki::epoch(2_000))),
+            ..qc.clone()
+        };
+        assert!(matches!(
+            em.verify_result(&moved, 3),
+            Err(ResultRejection::WinnerNotInBallot { .. })
+        ));
+        // A certificate from a foreign CA, or minted for a non-member.
+        let foreign = ElectionResult {
+            epoch: Some(TestPki::new().genesis_in("n3", &id)),
+            ..qc
+        };
+        assert!(matches!(
+            em.verify_result(&foreign, 3),
+            Err(ResultRejection::EpochInvalid { .. })
+        ));
+        let outsider = pki.genesis_in("outsider", &id);
+        let undeclared = pki.election_result_in(&outsider, 4, "n2", &["n2", "n3"]);
+        assert!(matches!(
+            em.verify_result(&undeclared, 3),
+            Err(ResultRejection::EpochInvalid { .. })
+        ));
+        let zero = pki.election_result_in(&cert, 0, "n2", &["n2", "n3"]);
+        assert_eq!(em.verify_result(&zero, 3), Err(ResultRejection::ZeroTerm));
+    }
+
+    /// P3-2: no term ceiling on a verified QC, and `verify_result` is pure:
+    /// staleness is a rank question for the adoption rule.
+    #[test]
+    fn a_verified_quorum_certificate_has_no_term_ceiling() {
+        let pki = TestPki::new();
+        let em = manager("n1", &pki);
+        em.set_members(&ids(&["n1", "n2", "n3"]));
+        let far = pki.election_result_in(&pki.genesis_in("n3", &TestPki::epoch(1)), 1_030, "n2", &["n2", "n3"]);
+        assert!(em.verify_result(&far, 3).is_ok(), "term 1030 from term 0");
+        set_term(&em, 5_000);
+        assert!(em.verify_result(&far, 3).is_ok(), "pure: a lower term still verifies");
+        assert_eq!(em.current_term_sync(), 5_000);
+    }
+
+    /// `process_result` refuses a result from another epoch than this node's.
+    #[test]
+    fn process_result_stays_within_this_nodes_epoch() {
+        let pki = TestPki::new();
+        let em = manager("n1", &pki);
+        em.set_members(&ids(&["n1", "n2", "n3"]));
+        let cert = pki.genesis_in("n3", &TestPki::epoch(1_000));
+        em.enter_epoch(&cert, 0).expect("enter");
+
+        let legacy = ElectionResult {
+            term: 3,
+            elected_id: "n2".to_string(),
+            grants: pki.grants(&["n2", "n3"], 3, "n2"),
+            epoch: None,
+        };
+        assert!(matches!(
+            em.process_result(&legacy, 3),
+            ResultDecision::Rejected(ResultRejection::EpochInvalid { .. })
+        ));
+        let other = pki.election_result_in(&pki.genesis_in("n3", &TestPki::epoch(2_000)), 3, "n2", &["n2", "n3"]);
+        assert!(matches!(
+            em.process_result(&other, 3),
+            ResultDecision::Rejected(ResultRejection::EpochInvalid { .. })
+        ));
+        assert_eq!(em.current_term_sync(), 0);
+        let same = pki.election_result_in(&cert, 3, "n2", &["n2", "n3"]);
+        assert_eq!(em.process_result(&same, 3), ResultDecision::Accepted(NodeRole::Worker));
+        assert_eq!(em.current_term_sync(), 3);
     }
 
     #[test]
@@ -1605,6 +1978,38 @@ mod tests {
         assert!(!em.granted_recently(1_000_600), "2 x 300 ms later it may stand");
     }
 
+    /// PB (probe B inverted, P3-1): a candidate that keeps re-asking for the
+    /// same term gets the same grant back, but cannot keep this node's own
+    /// candidacy on hold: only a term advance or a new vote stamps the hold.
+    #[test]
+    fn idempotent_re_grants_do_not_refresh_the_candidacy_hold() {
+        let pki = TestPki::new();
+        let em = manager("b", &pki);
+        em.set_members(&ids(&["a", "b", "c"]));
+        let t0 = 1_000_000u64;
+        let at = |now_ms: u64| VoterView { now_ms, ..open_view() };
+        assert!(matches!(
+            em.process_vote(&vote(1, "c"), &at(t0)),
+            VoteDecision::Grant(_)
+        ));
+        let mut t = t0;
+        for _ in 0..20 {
+            t += 500;
+            assert!(
+                matches!(em.process_vote(&vote(1, "c"), &at(t)), VoteDecision::Grant(_)),
+                "re-grant at the same term"
+            );
+        }
+        assert!(
+            !em.granted_recently(t0 + 2 * 300),
+            "2 x timeout_max_ms after the first grant the hold is over"
+        );
+        assert!(!em.granted_recently(t + 1));
+        // A real new vote (a term advance) still holds candidacy back.
+        assert!(matches!(em.process_vote(&vote(2, "a"), &at(t)), VoteDecision::Grant(_)));
+        assert!(em.granted_recently(t + 1));
+    }
+
     /// P11: a hostile `timeout_min_ms` does not overflow.
     #[test]
     fn election_timeout_does_not_overflow() {
@@ -1615,47 +2020,24 @@ mod tests {
         assert!((150..=300).contains(&t));
     }
 
-    /// A cluster CA whose private key is at hand, for genesis proofs (the
-    /// shared `TestPki` keeps its CA private).
-    struct GenesisPki {
-        ca: crate::crypto::ca::CertificateAuthority,
-    }
-
-    impl GenesisPki {
-        fn new() -> Self {
-            let _ = rustls::crypto::ring::default_provider().install_default();
-            Self {
-                ca: crate::crypto::ca::CertificateAuthority::generate(365).expect("CA"),
-            }
-        }
-
-        fn identity(&self, node_id: &str) -> Arc<ClusterIdentity> {
-            let cert = crate::crypto::node_cert::NodeCertificate::generate(node_id, &self.ca, 365).expect("cert");
-            let ca_der = self.ca.cert_der().expect("CA DER");
-            Arc::new(ClusterIdentity::new(&cert.cert_pem, &cert.key_pem, &ca_der).expect("identity"))
-        }
-
-        fn genesis(&self, node_id: &str) -> GenesisProof {
-            crate::crypto::vote::sign_genesis(self.ca.key_pem(), node_id).expect("genesis")
-        }
-    }
-
-    /// P6 (unit): genesis only at term 0, only for the presenting node, only
-    /// under the cluster CA.
+    /// P6 (unit): a genesis proof verifies only for the presenting node, only
+    /// for an eligible member, and only under the cluster CA. Verification is
+    /// pure: whether its epoch is new enough is the adoption rule's question,
+    /// so a higher term does not refuse it here.
     #[test]
-    fn genesis_is_accepted_only_at_term_zero_for_the_signed_node() {
-        let pki = GenesisPki::new();
-        let em = ElectionManager::new("worker".to_string(), 150, 300);
-        em.attach_identity(pki.identity("worker"));
+    fn genesis_is_verified_for_the_signed_node_under_the_cluster_ca() {
+        let pki = TestPki::new();
+        let em = manager("worker", &pki);
         em.set_members(&ids(&["worker", "main", "other"]));
-        let proof = pki.genesis("main");
+        let epoch = TestPki::epoch(1_000);
+        let proof = pki.genesis_in("main", &epoch);
 
-        assert_eq!(em.verify_genesis(&proof, "main"), Ok(()));
+        assert_eq!(em.verify_genesis(&proof, "main"), Ok(epoch));
         assert!(matches!(
             em.verify_genesis(&proof, "other"),
             Err(ResultRejection::GenesisWrongNode { .. })
         ));
-        let foreign = GenesisPki::new().genesis("main");
+        let foreign = TestPki::new().genesis_in("main", &epoch);
         assert!(matches!(
             em.verify_genesis(&foreign, "main"),
             Err(ResultRejection::GenesisInvalid { .. })
@@ -1667,11 +2049,8 @@ mod tests {
         ));
         em.set_main_eligible(&[]);
 
-        em.advance_term(1);
-        assert_eq!(
-            em.verify_genesis(&proof, "main"),
-            Err(ResultRejection::GenesisAfterElection { current_term: 1 })
-        );
+        set_term(&em, 1);
+        assert_eq!(em.verify_genesis(&proof, "main"), Ok(epoch), "no term-0 test any more");
     }
 
     /// P5 (unit): an ineligible winner's result is refused even with a quorum.
@@ -1685,6 +2064,7 @@ mod tests {
             term: 1,
             elected_id: "c".to_string(),
             grants: pki.grants(&["c", "a", "b"], 1, "c"),
+            epoch: None,
         };
         assert_eq!(
             em.verify_result(&result, 3),

@@ -15,7 +15,7 @@ use rustls::server::WebPkiClientVerifier;
 use rustls_pki_types::pem::PemObject as _;
 use tracing::{debug, info, warn};
 
-use crate::election::{PreVoteDecision, VoteDecision};
+use crate::election::{ANNOUNCE_INTERVAL_MS, PreVoteDecision, VoteDecision};
 use crate::node::{NodeState, PeerInfo};
 use crate::protocol::{
     ApiForwardResponse, ClusterMessage, ClusterState, ElectionVote, JoinResponse, NodeInfo, PreVote,
@@ -166,11 +166,36 @@ async fn handle_stream(
     node_state: Arc<NodeState>,
     auth_id: &str,
 ) -> Result<()> {
+    // When this stream last carried the Main proof (B11, Addendum 1).
+    let mut last_proof_ms: Option<u64> = None;
     loop {
         let msg: ClusterMessage = frame::read_frame(recv).await?;
-        if let Some(response) = dispatch_message(msg, &node_state, auth_id).await {
+        if let Some(mut response) = dispatch_message(msg, &node_state, auth_id).await {
+            attach_announcement(&mut response, &node_state, &mut last_proof_ms, unix_ms()).await;
             frame::write_frame(send, &response).await?;
         }
+    }
+}
+
+/// Attach this node's Main proof to a heartbeat reply on one stream: on the
+/// stream's first reply, then once per `ANNOUNCE_INTERVAL_MS` (B11, Addendum
+/// 1). The reply path is how a Main's proof reaches the nodes that dial it —
+/// in a star topology, every worker. Only a Main has a proof to attach.
+async fn attach_announcement(
+    response: &mut ClusterMessage,
+    node_state: &NodeState,
+    last_proof_ms: &mut Option<u64>,
+    now_ms: u64,
+) {
+    let ClusterMessage::Heartbeat(hb) = response else {
+        return;
+    };
+    if last_proof_ms.is_some_and(|at| now_ms.saturating_sub(at) < ANNOUNCE_INTERVAL_MS) {
+        return;
+    }
+    hb.main_proof = node_state.main_announcement().await;
+    if hb.main_proof.is_some() {
+        *last_proof_ms = Some(now_ms);
     }
 }
 
@@ -183,7 +208,7 @@ async fn handle_stream(
 async fn dispatch_message(msg: ClusterMessage, node_state: &NodeState, auth_id: &str) -> Option<ClusterMessage> {
     match msg {
         ClusterMessage::Heartbeat(hb) => {
-            node_state.record_peer_heartbeat(auth_id, &hb, unix_ms()).await;
+            node_state.handle_heartbeat(auth_id, &hb, unix_ms(), None).await;
             // B11 (MF-61, CL-08): the Main answers every heartbeat with its own on
             // the same stream, so a worker hears the Main on every link it
             // dialled — in a star topology too — and can tell when it goes away.
@@ -340,6 +365,7 @@ async fn dispatch_message(msg: ClusterMessage, node_state: &NodeState, auth_id: 
                     voter_id: Some(node_state.node_id.clone()),
                     grant: Some(grant),
                     log_term: vote.log_term,
+                    epoch: vote.epoch,
                 })),
                 VoteDecision::Deny(reason) => {
                     note_vote_denial(node_state, auth_id, vote.term, reason, "vote");
@@ -620,6 +646,7 @@ mod tests {
             blocked_requests: 0,
             rules_version: 0,
             config_version: 0,
+            main_proof: None,
         })
     }
 
@@ -653,6 +680,7 @@ mod tests {
             voter_id: None,
             grant: None,
             log_term: 0,
+            epoch: None,
         });
         // Authenticated as "peer-P" but claims candidacy for "impersonated".
         let resp = dispatch_message(forged, &n, "peer-P").await;
@@ -673,7 +701,7 @@ mod tests {
                 // candidate, which is exactly the point.
                 let signer = pki
                     .identity("bystander")
-                    .verify_grant(&grant, 1, "peer-P")
+                    .verify_grant(&grant, None, 1, "peer-P")
                     .expect("the grant must verify against the cluster CA");
                 assert_eq!(signer, "self");
             }
@@ -698,6 +726,7 @@ mod tests {
             term: 5,
             elected_id: "usurper".to_string(),
             grants: pki.grants(&["a", "b"], 5, "usurper"),
+            epoch: None,
         });
         let resp = dispatch_message(forged, &n, "peer-P").await;
         assert!(resp.is_none());
@@ -715,6 +744,7 @@ mod tests {
             voter_id: None,
             grant: None,
             log_term: 0,
+            epoch: None,
         })
     }
 
@@ -723,6 +753,7 @@ mod tests {
             term,
             elected_id: elected.to_string(),
             grants,
+            epoch: None,
         })
     }
 
@@ -929,7 +960,10 @@ mod tests {
             members: ["old-main", "challenger", "n3"].into_iter().map(String::from).collect(),
             ..ClusterConfig::default()
         };
-        let n = Arc::new(NodeState::new(cfg, StorageMode::Full).expect("NodeState::new"));
+        // Started a minute ago: past its discovery window, so a quorum
+        // certificate is decided at once instead of held back (Addendum 1).
+        let started = unix_ms().saturating_sub(60_000);
+        let n = Arc::new(NodeState::new_at(cfg, StorageMode::Full, started).expect("NodeState::new_at"));
         n.attach_cluster_identity(pki.identity("old-main"));
         assert_eq!(n.current_role().await, NodeRole::Main);
 
@@ -1084,6 +1118,7 @@ mod tests {
         let proof = MainProof::Genesis(crate::protocol::GenesisProof {
             node_id: "main".to_string(),
             signature_b64: "c2ln".to_string(),
+            epoch: String::new(),
         });
         n.set_own_proof(Some(proof));
         let resp = as_join_response(dispatch_message(join_request("worker-1", &token), &n, "worker-1").await);
@@ -1100,6 +1135,7 @@ mod tests {
         n.set_own_proof(Some(MainProof::Genesis(crate::protocol::GenesisProof {
             node_id: "main".to_string(),
             signature_b64: "c2ln".to_string(),
+            epoch: String::new(),
         })));
         let resp = as_join_response(dispatch_message(join_request("worker-1", "bad.token"), &n, "worker-1").await);
         assert!(!resp.accepted);
@@ -1198,6 +1234,7 @@ mod tests {
                 log_term: 0,
                 log_index: 0,
                 voter_id: None,
+                epoch: None,
             }),
             &n,
             "c",
@@ -1250,6 +1287,7 @@ mod tests {
             voter_id: None,
             grant: None,
             log_term: 1,
+            epoch: None,
         });
         match dispatch_message(req, &n, "c").await {
             Some(ClusterMessage::ElectionVote(v)) => {
@@ -1273,6 +1311,7 @@ mod tests {
                 log_term: 0,
                 log_index: 0,
                 voter_id: None,
+                epoch: None,
             })
         };
         match dispatch_message(pre("c"), &n, "c").await {

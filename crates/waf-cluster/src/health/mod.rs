@@ -10,6 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
+use crate::election::ANNOUNCE_INTERVAL_MS;
 use crate::node::NodeState;
 use crate::protocol::ClusterMessage;
 
@@ -22,12 +23,25 @@ use crate::protocol::ClusterMessage;
 /// worker hears the Main in a star topology too. Goes through
 /// [`NodeState::broadcast`], which counts a dropped heartbeat.
 ///
+/// While this node is Main, its proof rides on the heartbeat once per
+/// `ANNOUNCE_INTERVAL_MS` (B11, Addendum 1): a deposed Main, a node that missed
+/// the election result and a node in its discovery window all learn the
+/// current Main from it.
+///
 /// Runs until the process exits (tokio task cancellation).
 pub async fn run_heartbeat_broadcast(node_state: Arc<NodeState>, interval_ms: u64) {
     let mut ticker = tokio::time::interval(tokio::time::Duration::from_millis(interval_ms.max(1)));
+    let mut next_announce_ms = 0u64;
     loop {
         ticker.tick().await;
-        let hb = node_state.own_heartbeat().await;
+        let mut hb = node_state.own_heartbeat().await;
+        let now_ms = now_unix_ms();
+        if now_ms >= next_announce_ms {
+            hb.main_proof = node_state.main_announcement().await;
+            if hb.main_proof.is_some() {
+                next_announce_ms = now_ms.saturating_add(ANNOUNCE_INTERVAL_MS);
+            }
+        }
         node_state.broadcast(&ClusterMessage::Heartbeat(hb));
     }
 }

@@ -53,6 +53,7 @@ fn vote_request(term: u64, candidate: &str) -> ElectionVote {
         voter_id: None,
         grant: None,
         log_term: 0,
+        epoch: None,
     }
 }
 
@@ -104,6 +105,7 @@ fn unsigned_claim(term: u64, elected: &str) -> ElectionResult {
         term,
         elected_id: elected.to_string(),
         grants: Vec::new(),
+        epoch: None,
     }
 }
 
@@ -276,6 +278,7 @@ async fn concurrent_election_only_majority_wins() {
         term: 1,
         elected_id: "node-2".to_string(),
         grants: em_b.grants_for_term(1),
+        epoch: None,
     };
 
     // node-4 granted its vote to B and follows it.
@@ -355,11 +358,14 @@ async fn forged_election_result_with_empty_ballot_and_max_term_is_rejected() {
         AdoptOutcome::Adopted
     );
 
+    // P3-2 (B11, Addendum 1): there is no term ceiling on a result any more —
+    // a verified certificate cannot carry a forged term — so the empty ballot
+    // is what refuses this one: the winner's own grant is not in it.
     let forged = unsigned_claim(u64::MAX, "usurper");
     assert!(
         matches!(
             node.election.process_result(&forged, node.quorum_total().await),
-            ResultDecision::Rejected(ResultRejection::ImplausibleTerm { .. })
+            ResultDecision::Rejected(ResultRejection::WinnerNotInBallot { .. })
         ),
         "a zero-vote takeover claim must be rejected"
     );
@@ -410,6 +416,7 @@ async fn minority_winner_cannot_pad_the_ballot_to_a_quorum() {
             // Fabricated: a grant peer-3 really signed, but for another term.
             pki.grant("peer-3", 2, "usurper"),
         ],
+        epoch: None,
     };
 
     assert!(
@@ -442,6 +449,7 @@ async fn grants_cannot_be_moved_between_candidates() {
         term: 1,
         elected_id: "usurper".to_string(),
         grants: ballot,
+        epoch: None,
     };
     assert!(
         matches!(
@@ -469,6 +477,7 @@ async fn duplicate_voters_are_counted_once() {
         term: 1,
         elected_id: "usurper".to_string(),
         grants,
+        epoch: None,
     };
     assert!(matches!(
         em.process_result(&stuffed, 5),
@@ -491,6 +500,7 @@ async fn oversized_ballots_are_refused_before_verification() {
         term: 1,
         elected_id: "usurper".to_string(),
         grants: vec![filler; MAX_BALLOT_GRANTS + 1],
+        epoch: None,
     };
     assert!(
         matches!(
@@ -507,6 +517,7 @@ async fn oversized_ballots_are_refused_before_verification() {
         term: 1,
         elected_id: "n2".to_string(),
         grants: pki.grants(&["n2", "n3", "victim", "ghost"], 1, "n2"),
+        epoch: None,
     };
     assert!(matches!(
         em.process_result(&over, 3),
@@ -568,7 +579,7 @@ async fn ineligible_winner_and_zero_term_are_rejected() {
         Err(DenyReason::NotMember),
         "a non-member must not be granted a vote"
     );
-    em.advance_term(1);
+    grant_vote(&em, "n2", 1);
     assert!(matches!(
         em.process_result(&pki.election_result(1, "outsider", &["outsider", "voter", "n2"]), 3),
         ResultDecision::Rejected(ResultRejection::IneligibleWinner { .. })
@@ -584,6 +595,7 @@ async fn ineligible_winner_and_zero_term_are_rejected() {
             g.extend(pki.grants(&["outsider-a", "outsider-b"], 1, "n2"));
             g
         },
+        epoch: None,
     };
     assert!(matches!(
         em.process_result(&padded, 3),
@@ -591,49 +603,47 @@ async fn ineligible_winner_and_zero_term_are_rejected() {
     ));
 }
 
-/// **Attack ①e** — term inflation. A single forged message may move the term by
-/// at most `MAX_TERM_JUMP`, so it cannot saturate `u64` and freeze every future
-/// election (`voted_for` is only released when the term advances).
+/// **Attack ①e** — term inflation. A single unverified request may move the
+/// term by at most `MAX_TERM_JUMP`, so it cannot saturate `u64` and freeze
+/// every future election (`voted_for` is only released when the term
+/// advances).
 ///
-/// P4 (B11, `TermTooFar`): a vote request beyond `MAX_TERM_JUMP` is now denied
-/// *without* moving the term; it used to be denied and still clamp the term
-/// upward. `advance_term`, which only verified evidence reaches, still clamps.
+/// P4 (B11, `TermTooFar`): a vote request beyond `MAX_TERM_JUMP` is denied
+/// *without* moving the term. P3-2 (B11, Addendum 1): the ceiling applies to
+/// unverified requests only; a verified quorum certificate is followed to any
+/// term, and terms saturate instead of wrapping.
 #[tokio::test]
-async fn term_jumps_are_clamped_and_never_overflow() {
+async fn term_jumps_are_bounded_and_never_overflow() {
     let pki = TestPki::new();
     let em = manager("victim", &pki);
 
-    let reached = em.advance_term(u64::MAX);
-    assert_eq!(reached, MAX_TERM_JUMP, "a single message may only jump MAX_TERM_JUMP");
-
     // A vote request implausibly far ahead is denied and moves nothing (B11:
     // a denial never changes state).
-    assert_eq!(
-        decide(&em, &vote_request(u64::MAX, "flooder")),
-        Err(DenyReason::TermTooFar),
-        "an implausible term jump must not win our vote"
-    );
-    assert_eq!(
-        em.current_term_sync(),
-        MAX_TERM_JUMP,
-        "a denied request leaves the term"
-    );
+    for far in [u64::MAX, MAX_TERM_JUMP + 1] {
+        assert_eq!(
+            decide(&em, &vote_request(far, "flooder")),
+            Err(DenyReason::TermTooFar),
+            "an implausible term jump must not win our vote"
+        );
+        assert_eq!(em.current_term_sync(), 0, "a denied request leaves the term");
+    }
 
-    // A node that is genuinely a few terms ahead still converges immediately.
-    let ahead = MAX_TERM_JUMP + 3;
+    // A node that is genuinely ahead, within the bound, converges at once.
     assert_eq!(
-        decide(&em, &vote_request(ahead, "peer")),
+        decide(&em, &vote_request(MAX_TERM_JUMP, "peer")),
         Ok(()),
         "a plausible term advance is still granted a vote"
     );
-    assert_eq!(em.current_term_sync(), ahead);
+    assert_eq!(em.current_term_sync(), MAX_TERM_JUMP);
 
-    // Terms saturate instead of wrapping back to 0.
+    // Terms saturate instead of wrapping back to 0: a verified certificate at
+    // u64::MAX is followed, and the next self-vote stays at u64::MAX.
     let em2 = manager("edge", &pki);
-    for _ in 0..u64::MAX.div_euclid(MAX_TERM_JUMP).min(4) {
-        em2.advance_term(u64::MAX);
-    }
-    assert!(em2.increment_term_and_vote_for_self() > 0);
+    em2.set_members(&["edge", "n2", "n3"].map(String::from));
+    let top = pki.election_result(u64::MAX, "n2", &["n2", "n3"]);
+    assert_eq!(em2.process_result(&top, 3), ResultDecision::Accepted(NodeRole::Worker));
+    assert_eq!(em2.current_term_sync(), u64::MAX);
+    assert_eq!(em2.increment_term_and_vote_for_self(), u64::MAX);
 }
 
 /// A grant fabricated for a term this node never ran in is discarded instead of

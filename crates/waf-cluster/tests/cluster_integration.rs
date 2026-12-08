@@ -20,7 +20,7 @@ use waf_cluster::{
     ClusterMessage, NodeState, RuleReloader, StorageMode,
     crypto::{ca::CertificateAuthority, node_cert::NodeCertificate, token::generate_token},
     node::{AdoptOutcome, AdoptPath, MainClaim, PeerInfo},
-    protocol::{ChangeOp, ElectionResult, ElectionVote, MainProof, RuleSyncRequest, RuleSyncResponse, SyncType},
+    protocol::{ChangeOp, ElectionResult, ElectionVote, RuleSyncRequest, RuleSyncResponse, SyncType},
     sync::rules::{AllowGuard, RuleChangelog, apply_sync_response, handle_sync_request, snapshot_rules},
     transport::{client::ClusterClient, server::ClusterServer},
 };
@@ -187,6 +187,7 @@ async fn two_nodes_connect_and_exchange_heartbeat() {
         blocked_requests: 0,
         rules_version: 0,
         config_version: 0,
+        main_proof: None,
     };
 
     tx.send(ClusterMessage::Heartbeat(hb)).await.expect("send heartbeat");
@@ -707,6 +708,7 @@ async fn e2e_forged_election_result_cannot_hijack_the_rule_registry() {
         term: u64::MAX,
         elected_id: "rogue".to_string(),
         grants: vec![],
+        epoch: None,
     }))
     .await
     .expect("send forged result");
@@ -821,6 +823,7 @@ async fn e2e_minority_usurper_cannot_forge_a_quorum() {
         voter_id: None,
         grant: None,
         log_term: 0,
+        epoch: None,
     }))
     .await
     .expect("send vote request");
@@ -843,6 +846,7 @@ async fn e2e_minority_usurper_cannot_forge_a_quorum() {
         term,
         elected_id: "rogue".to_string(),
         grants: ballot,
+        epoch: None,
     }))
     .await
     .expect("send padded result");
@@ -895,7 +899,9 @@ async fn e2e_proven_quorum_installs_the_new_main() {
         .collect();
     let mut follower_cfg = minimal_config(victim_addr);
     follower_cfg.members = members.clone();
-    let follower_state = make_signing_node_state("follower", follower_cfg, &pki);
+    // Past its discovery window: a quorum certificate is decided at once
+    // instead of held back (B11, Addendum 1).
+    let follower_state = make_settled_signing_node_state("follower", follower_cfg, &pki);
 
     let server = ClusterServer::new(
         victim_addr,
@@ -935,6 +941,7 @@ async fn e2e_proven_quorum_installs_the_new_main() {
         term: 1,
         elected_id: "winner".to_string(),
         grants: pki.grants(&["winner", "n3", "n4"], 1, "winner"),
+        epoch: None,
     }))
     .await
     .expect("send genuine result");
@@ -994,7 +1001,10 @@ async fn e2e_worker_joins_main_with_a_token_and_syncs_rules() {
     main_cfg.role = "main".to_string();
     let main_state = make_signing_node_state("join-main", main_cfg, &pki);
     *main_state.ca_key_pem.lock() = Some(ca.key_pem().to_string());
-    main_state.set_own_proof(Some(MainProof::Genesis(pki.genesis("join-main"))));
+    main_state
+        .install_own_genesis(pki.genesis("join-main"))
+        .await
+        .expect("open the Main's epoch");
     let token = generate_token(ca.key_pem(), 3_600_000).expect("mint join token");
     main_state
         .record_rule_change(

@@ -30,7 +30,6 @@ use crate::crypto::node_cert::NodeCertificate;
 use crate::discovery::{SeedSpec, parse_seed};
 use crate::election::run_election_loop;
 use crate::health::{run_heartbeat_broadcast, run_peer_eviction};
-use crate::protocol::MainProof;
 use crate::transport::client::ClusterClient;
 use crate::transport::server::ClusterServer;
 
@@ -151,12 +150,9 @@ impl ClusterNode {
             // a missing or unreadable one stays a warning.
             let ca_key_path = &self.config.crypto.ca_key;
             if !ca_key_path.is_empty() {
-                if std::fs::metadata(ca_key_path).is_ok() {
-                    ensure_private_file(ca_key_path)?;
-                }
-                match std::fs::read_to_string(ca_key_path) {
+                match read_private_file(ca_key_path)? {
                     Ok(key_pem) => *node_state.ca_key_pem.lock() = Some(key_pem),
-                    Err(e) => warn!(path = %ca_key_path, "CA key file not readable: {e}"),
+                    Err(e) => warn!(path = %ca_key_path, "CA key file not readable: {e:#}"),
                 }
             }
 
@@ -164,8 +160,7 @@ impl ClusterNode {
             let node_cert_pem = std::fs::read_to_string(node_cert_path)
                 .with_context(|| format!("failed to read node cert from '{node_cert_path}'"))?;
             let node_key_path = &self.config.crypto.node_key;
-            ensure_private_file(node_key_path)?;
-            let node_key_pem = std::fs::read_to_string(node_key_path)
+            let node_key_pem = read_private_file(node_key_path)?
                 .with_context(|| format!("failed to read node key from '{node_key_path}'"))?;
             let node_cert = NodeCertificate::from_pem(node_cert_pem, node_key_pem);
 
@@ -184,6 +179,11 @@ impl ClusterNode {
 /// tests and embedders with in-memory material call it directly. A CA private
 /// key, when this node holds one, must already be in `node_state.ca_key_pem`.
 ///
+/// This function performs **no key-file check**: it never sees a file. An
+/// embedder that reads the node key or the CA key from disk must refuse a file
+/// that group or others can access itself, as [`ClusterNode::run`] does (B11,
+/// MF-15).
+///
 /// This function does not return under normal operation.
 ///
 /// # Errors
@@ -196,7 +196,7 @@ pub async fn run_with_certificates(
     ca_cert_der: CertificateDer<'static>,
     node_cert: NodeCertificate,
 ) -> Result<()> {
-    validate_cluster_topology(&node_state.config)?;
+    validate_cluster_topology(&node_state.config, &node_state.node_id)?;
 
     // ── Election signing identity (H-12) ─────────────────────────────────
     // Built from the same certificate material the QUIC transport presents,
@@ -328,11 +328,16 @@ pub async fn run_with_certificates(
     server.serve(node_state).await
 }
 
-/// Give a configured Main its genesis proof (B11): a CA-key signature over its
-/// node id, which joiners verify before they follow it.
+/// Give a configured Main its genesis proof (B11): a CA-key signature over a
+/// cluster epoch minted now and its node id, which every node verifies before
+/// it follows it.
+///
+/// A new epoch is minted at every start (Addendum 1), so a restarted
+/// configured Main outranks every proof from before its restart and reclaims
+/// the cluster. The node enters the epoch before any link is up.
 ///
 /// Without an Ed25519 CA key the Main still runs, but v2 joiners refuse its
-/// join answers; the WARN says so.
+/// join answers and the cluster runs without epochs; the WARN says so.
 async fn attach_genesis_proof(node_state: &NodeState) {
     if node_state.current_role().await != NodeRole::Main {
         return;
@@ -345,11 +350,23 @@ async fn attach_genesis_proof(node_state: &NodeState) {
         );
         return;
     };
-    match crate::crypto::vote::sign_genesis(&ca_key, &node_state.node_id) {
-        Ok(proof) => node_state.set_own_proof(Some(MainProof::Genesis(proof))),
+    let minted = crate::crypto::vote::EpochId::mint(crate::health::now_unix_ms())
+        .and_then(|epoch| crate::crypto::vote::sign_genesis(&ca_key, &node_state.node_id, &epoch));
+    let proof = match minted {
+        Ok(proof) => proof,
+        Err(e) => {
+            warn!(
+                node_id = %node_state.node_id,
+                "Configured Main cannot sign a genesis proof ({e}); nodes joining it will refuse to follow it"
+            );
+            return;
+        }
+    };
+    match node_state.install_own_genesis(proof).await {
+        Ok(epoch) => info!(node_id = %node_state.node_id, %epoch, "Opened a new cluster epoch as the configured Main"),
         Err(e) => warn!(
             node_id = %node_state.node_id,
-            "Configured Main cannot sign a genesis proof ({e}); nodes joining it will refuse to follow it"
+            "Configured Main cannot open a cluster epoch ({e}); nodes joining it will refuse to follow it"
         ),
     }
 }
@@ -362,13 +379,24 @@ fn parsed_seeds(config: &ClusterConfig) -> Result<Vec<SeedSpec>> {
 /// Startup validation of the cluster topology (B11).
 ///
 /// * `main_eligible` must be a subset of a declared `members` list;
+/// * a node configured with `role = "main"` must be listed in a non-empty
+///   `main_eligible` (P3-9): every other node would refuse its genesis proof;
 /// * every seed must parse;
 /// * every pinned seed id must be a declared member (when `members` is
 ///   declared).
-fn validate_cluster_topology(config: &ClusterConfig) -> Result<()> {
+///
+/// `node_id` is this node's effective id (the configured one, or the one
+/// resolved at startup).
+fn validate_cluster_topology(config: &ClusterConfig, node_id: &str) -> Result<()> {
     config
         .validate()
         .map_err(|e| anyhow::anyhow!("invalid cluster configuration: {e}"))?;
+    if config.role == "main" && !config.main_eligible.is_empty() && !config.main_eligible.iter().any(|m| m == node_id) {
+        anyhow::bail!(
+            "invalid cluster configuration: this node '{node_id}' has role = \"main\" but is not in \
+             cluster.main_eligible; no other node would follow it"
+        );
+    }
     let seeds = parsed_seeds(config)?;
     if !config.members.is_empty() {
         for seed in &seeds {
@@ -404,17 +432,41 @@ fn warn_about_mesh_gaps(config: &ClusterConfig, own_id: &str, seeds: &[SeedSpec]
     }
 }
 
-/// Refuse a key file that group or others can access (B11, MF-15).
+/// Read a key file, refusing one that group or others can access (B11,
+/// MF-15).
 ///
-/// Symlinks are followed, so a Kubernetes secret mount is judged by its
-/// target.
+/// The file is opened once, and the mode is read from that open handle
+/// (`fstat`), then the contents from the same handle: no path is resolved
+/// twice, so the file checked is the file read (P3-3). Symlinks are followed,
+/// so a Kubernetes secret mount is judged by its target.
+///
+/// The outer error is fatal (the file is open and too widely readable); the
+/// inner one is an open or read failure, which the caller judges: the node key
+/// is required, the CA key optional.
 #[cfg(unix)]
-fn ensure_private_file(path: &str) -> Result<()> {
+fn read_private_file(path: &str) -> Result<Result<String>> {
+    match std::fs::File::open(path) {
+        Ok(file) => read_private_handle(file, path),
+        Err(e) => Ok(Err(
+            anyhow::Error::new(e).context(format!("failed to open key file '{path}'"))
+        )),
+    }
+}
+
+/// [`read_private_file`] on an open handle: the mode and the contents both come
+/// from `file`; `path` only names it in messages.
+#[cfg(unix)]
+fn read_private_handle(mut file: std::fs::File, path: &str) -> Result<Result<String>> {
+    use std::io::Read as _;
     use std::os::unix::fs::PermissionsExt as _;
-    let mode = std::fs::metadata(path)
-        .with_context(|| format!("failed to read the permissions of cluster key file '{path}'"))?
-        .permissions()
-        .mode();
+    let mode = match file.metadata() {
+        Ok(meta) => meta.permissions().mode(),
+        Err(e) => {
+            return Ok(Err(
+                anyhow::Error::new(e).context(format!("failed to read the permissions of key file '{path}'"))
+            ));
+        }
+    };
     if mode & 0o077 != 0 {
         anyhow::bail!(
             "cluster key file '{path}' is accessible to group or others (mode {:o}); refusing to start. \
@@ -422,14 +474,18 @@ fn ensure_private_file(path: &str) -> Result<()> {
             mode & 0o7777
         );
     }
-    Ok(())
+    let mut contents = String::new();
+    Ok(file
+        .read_to_string(&mut contents)
+        .map(|_| contents)
+        .with_context(|| format!("failed to read key file '{path}'")))
 }
 
-/// Refuse a key file that group or others can access: a no-op off Unix.
+/// Read a key file: off Unix there is no mode to check.
 #[cfg(not(unix))]
-fn ensure_private_file(path: &str) -> Result<()> {
+fn read_private_file(path: &str) -> Result<Result<String>> {
     debug!(path, "Key-file permission check skipped on this platform");
-    Ok(())
+    Ok(std::fs::read_to_string(path).with_context(|| format!("failed to read key file '{path}'")))
 }
 
 /// Validate that the configured crypto topology can actually form a cluster (M-17).
@@ -562,30 +618,56 @@ mod tests {
         let mut cfg = config(false, &["b@10.0.0.2:16851", "c@10.0.0.3:16851"]);
         cfg.node_id = "a".to_string();
         cfg.members = ["a", "b", "c"].into_iter().map(String::from).collect();
-        assert!(validate_cluster_topology(&cfg).is_ok());
+        assert!(validate_cluster_topology(&cfg, "a").is_ok());
 
         cfg.main_eligible = vec!["a".to_string(), "x".to_string()];
         assert!(
-            validate_cluster_topology(&cfg).is_err(),
+            validate_cluster_topology(&cfg, "a").is_err(),
             "main_eligible outside members"
         );
         cfg.main_eligible = vec!["a".to_string(), "b".to_string()];
-        assert!(validate_cluster_topology(&cfg).is_ok());
+        assert!(validate_cluster_topology(&cfg, "a").is_ok());
 
         cfg.seeds.push("x@10.0.0.9:16851".to_string());
-        let err = validate_cluster_topology(&cfg).expect_err("pinned seed outside members");
+        let err = validate_cluster_topology(&cfg, "a").expect_err("pinned seed outside members");
         assert!(err.to_string().contains("not in cluster.members"), "{err}");
         cfg.seeds.pop();
 
         cfg.seeds.push("not a seed".to_string());
-        assert!(validate_cluster_topology(&cfg).is_err(), "malformed seed");
+        assert!(validate_cluster_topology(&cfg, "a").is_err(), "malformed seed");
         cfg.seeds.pop();
 
         // Without a declared membership, pins are not constrained.
         cfg.members.clear();
         cfg.main_eligible.clear();
         cfg.seeds.push("x@10.0.0.9:16851".to_string());
-        assert!(validate_cluster_topology(&cfg).is_ok());
+        assert!(validate_cluster_topology(&cfg, "a").is_ok());
+    }
+
+    /// P3-9: a node configured as the Main must be main-eligible when the list
+    /// is declared — every other node would refuse its genesis proof.
+    #[test]
+    fn a_configured_main_outside_main_eligible_fails_startup() {
+        let mut cfg = config(false, &[]);
+        cfg.node_id = "a".to_string();
+        cfg.role = "main".to_string();
+        cfg.members = ["a", "b", "c"].into_iter().map(String::from).collect();
+        assert!(
+            validate_cluster_topology(&cfg, "a").is_ok(),
+            "no list: every member is eligible"
+        );
+
+        cfg.main_eligible = vec!["b".to_string(), "c".to_string()];
+        let err = validate_cluster_topology(&cfg, "a").expect_err("a Main outside main_eligible");
+        assert!(err.to_string().contains("main_eligible"), "{err}");
+
+        // The effective id is what counts, and only `role = "main"` is bound.
+        assert!(validate_cluster_topology(&cfg, "b").is_ok());
+        cfg.role = "auto".to_string();
+        assert!(validate_cluster_topology(&cfg, "a").is_ok());
+        cfg.role = "main".to_string();
+        cfg.main_eligible.push("a".to_string());
+        assert!(validate_cluster_topology(&cfg, "a").is_ok());
     }
 
     /// A directory for key-mode fixtures, removed on drop.
@@ -617,23 +699,54 @@ mod tests {
     }
 
     /// T16 (MF-15): key files readable by group or others are refused with the
-    /// `chmod` hint; owner-only modes pass.
+    /// `chmod` hint; owner-only modes pass and are read from the same handle
+    /// (P3-3); a missing file is an open error for the caller to judge, not a
+    /// mode refusal.
     #[cfg(unix)]
     #[test]
     fn key_files_must_be_private() {
         let dir = KeyDir::new("t16");
         for mode in [0o644, 0o640, 0o604, 0o660, 0o606] {
             let path = dir.key_with_mode(&format!("key-{mode:o}.pem"), mode);
-            let err = ensure_private_file(&path).expect_err("group/other bits must be refused");
+            let err = read_private_file(&path).expect_err("group/other bits must be refused");
             let text = err.to_string();
             assert!(text.contains(&format!("chmod 600 {path}")), "{text}");
             assert!(text.contains(&format!("mode {mode:o}")), "{text}");
         }
         for mode in [0o600, 0o400] {
             let path = dir.key_with_mode(&format!("key-{mode:o}.pem"), mode);
-            assert!(ensure_private_file(&path).is_ok(), "mode {mode:o} must pass");
+            let read = read_private_file(&path).expect("mode must pass");
+            assert_eq!(
+                read.expect("readable"),
+                "fixture",
+                "mode {mode:o} is read from the handle"
+            );
         }
-        assert!(ensure_private_file(&dir.0.join("missing.pem").to_string_lossy()).is_err());
+        let missing = read_private_file(&dir.0.join("missing.pem").to_string_lossy()).expect("not a mode refusal");
+        assert!(missing.is_err(), "a missing file is an open error");
+    }
+
+    /// P3-3: the mode is judged on the handle that is read, not on the path.
+    /// A private key file that is swapped for a world-readable one after it
+    /// was opened is still judged, and read, as the file that was opened; a
+    /// check by path would judge the replacement instead.
+    #[cfg(unix)]
+    #[test]
+    fn key_file_is_checked_and_read_through_one_handle() {
+        let dir = KeyDir::new("p3-3");
+        let path = dir.key_with_mode("node.key", 0o600);
+        let opened = std::fs::File::open(&path).expect("open");
+
+        let swap = dir.key_with_mode("swap.key", 0o644);
+        std::fs::write(&swap, "replacement").expect("write");
+        std::fs::rename(&swap, &path).expect("swap the path");
+
+        let read = read_private_handle(opened, &path).expect("the opened file is private");
+        assert_eq!(read.expect("readable"), "fixture", "the opened file is the one read");
+        assert!(
+            read_private_file(&path).is_err(),
+            "the replacement is refused when opened"
+        );
     }
 
     /// T16, end to end: `ClusterNode::run` refuses a world-readable node key and

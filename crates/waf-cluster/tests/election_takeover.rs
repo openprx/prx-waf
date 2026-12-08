@@ -24,12 +24,13 @@ use std::time::Duration;
 
 use tokio::sync::mpsc;
 use waf_cluster::election::{
-    DenyReason, ElectionManager, LogPosition, PreVoteDecision, VoteDecision, VoterView, run_election_loop,
+    DenyReason, ElectionManager, LogPosition, PreVoteDecision, ResultRejection, VoteDecision, VoterView,
+    run_election_loop,
 };
 use waf_cluster::node::{AdoptOutcome, AdoptPath, MainClaim, MainProofKind, RefuseReason};
 use waf_cluster::protocol::{
-    ChangeOp, ClusterState, ElectionResult, ElectionVote, Heartbeat, JoinResponse, MainProof, NodeInfo, PreVote,
-    RuleChange, RuleSyncResponse, SyncType,
+    ChangeOp, ClusterState, ElectionResult, ElectionVote, GenesisProof, Heartbeat, JoinResponse, MainProof, NodeInfo,
+    PreVote, RuleChange, RuleSyncResponse, SyncType,
 };
 use waf_cluster::sync::rules::snapshot_rules;
 use waf_cluster::transport::client::ClusterClient;
@@ -98,6 +99,7 @@ fn heartbeat_claiming_main(node_id: &str, sequence: u64) -> ClusterMessage {
         blocked_requests: 0,
         rules_version: 0,
         config_version: 0,
+        main_proof: None,
     })
 }
 
@@ -109,6 +111,7 @@ fn vote_request(term: u64, candidate: &str) -> ElectionVote {
         voter_id: None,
         grant: None,
         log_term: 0,
+        epoch: None,
     }
 }
 
@@ -249,6 +252,7 @@ async fn t3_rogue_member_cannot_take_over_a_live_cluster() {
         term,
         elected_id: "c".to_string(),
         grants: c.election.grants_for_term(term),
+        epoch: None,
     };
     let allow_all = allow_ip(1, "0.0.0.0/0");
     for tx in [&to_a, &to_b] {
@@ -978,6 +982,7 @@ async fn p5_ineligible_members_neither_win_nor_stand() {
         log_term: 0,
         log_index: 0,
         voter_id: None,
+        epoch: None,
     };
     assert_eq!(
         b.election.process_prevote(&pre, &view),
@@ -1066,11 +1071,23 @@ fn reject_joins() -> common::RogueScript {
 
 /// P8. Version gating: a peer that speaks only `prx-cluster/1` is never sent a
 /// `PreVote` and its stream stays up; a v2 peer negotiates v2 and gets one.
+///
+/// A v1 peer no longer counts as a possible pre-vote (B11, Addendum 1: its
+/// grant could not verify anyway), so the v2 peer grants the pre-vote here to
+/// give `b` its majority and let the signed vote reach the v1 link.
 #[tokio::test(flavor = "multi_thread")]
 async fn p8_prevote_is_only_sent_on_v2_links() {
     let pki = TestPki::new();
     let v1 = RogueServer::start(&pki, "r1", &[ALPN_V1], reject_joins());
-    let v2 = RogueServer::start(&pki, "r2", &[ALPN_V2, ALPN_V1], reject_joins());
+    let grant_prevotes: common::RogueScript = Arc::new(|_, msg: &ClusterMessage| match msg {
+        ClusterMessage::JoinRequest(_) => RogueReply::Send(vec![join_response(false, "x", 0, None)]),
+        ClusterMessage::PreVote(pre) => RogueReply::Send(vec![ClusterMessage::PreVote(PreVote {
+            voter_id: Some("r2".to_string()),
+            ..pre.clone()
+        })]),
+        _ => RogueReply::Send(Vec::new()),
+    });
+    let v2 = RogueServer::start(&pki, "r2", &[ALPN_V2, ALPN_V1], grant_prevotes);
     let b_state = started_long_ago(node_config(
         "b",
         free_addr(),
@@ -1103,10 +1120,7 @@ async fn p8_prevote_is_only_sent_on_v2_links() {
         }
     })
     .await;
-    assert!(
-        saw_vote,
-        "a v1 peer still counts as a possible pre-vote and gets the signed vote"
-    );
+    assert!(saw_vote, "after a pre-vote majority the v1 peer gets the signed vote");
     tokio::time::sleep(Duration::from_millis(500)).await;
 
     let frames = v1.frames();
@@ -1192,6 +1206,7 @@ fn p1_denied_prevote_changes_no_term() {
         log_term: 0,
         log_index: 0,
         voter_id: None,
+        epoch: None,
     };
     for em in &voters {
         assert_eq!(
@@ -1200,4 +1215,709 @@ fn p1_denied_prevote_changes_no_term() {
         );
         assert_eq!(em.current_term_sync(), 0);
     }
+}
+
+// ─── 11.3 Addendum 1: cluster epochs ──────────────────────────────────────────
+
+/// A configured Main `id` past its startup hold, in the epoch `genesis` opens.
+async fn epoch_main(pki: &TestPki, id: &str, members: &[&str], genesis: GenesisProof) -> Arc<NodeState> {
+    let node = started_long_ago(node_config(id, free_addr(), "main", members, Vec::new(), String::new()));
+    node.attach_cluster_identity(pki.identity(id));
+    node.install_own_genesis(genesis).await.expect("open the epoch");
+    node
+}
+
+/// A node started now: inside its startup hold and discovery window.
+fn fresh_node(pki: &TestPki, id: &str, members: &[&str]) -> Arc<NodeState> {
+    let cfg = node_config(id, free_addr(), "worker", members, Vec::new(), String::new());
+    let node = Arc::new(NodeState::new(cfg, StorageMode::Full).expect("NodeState::new"));
+    node.attach_cluster_identity(pki.identity(id));
+    node
+}
+
+const fn is_stale_epoch(outcome: &AdoptOutcome) -> bool {
+    matches!(outcome, AdoptOutcome::Refused(RefuseReason::StaleEpoch { .. }))
+}
+
+/// Wait until the UDP port of a stopped node can be bound again.
+async fn wait_port_free(addr: SocketAddr) {
+    let free = wait_until(Duration::from_secs(5), || async move {
+        std::net::UdpSocket::bind(addr).is_ok()
+    })
+    .await;
+    assert!(free, "{addr} is released by the stopped node");
+}
+
+/// T18 (probe A inverted, P1-1). After a whole-cluster restart the configured
+/// Main `a` is live on its genesis in epoch `E2`, and `b` follows it. `c`
+/// replays the quorum certificate it won in an earlier lifetime (`E1`), and a
+/// legacy one. Both are refused at the worker and at the genesis Main, and no
+/// term moves.
+#[tokio::test]
+async fn t18_a_certificate_from_an_older_epoch_is_refused_everywhere() {
+    let pki = TestPki::new();
+    let members = ["a", "b", "c"];
+    let (e1, e2) = (TestPki::epoch(now_ms() - 3_600_000), TestPki::epoch(now_ms()));
+    let old_qc = pki.election_result_in(&pki.genesis_in("a", &e1), 5, "c", &["c", "b"]);
+    let legacy_qc = pki.election_result(5, "c", &["c", "b"]);
+
+    let genesis = pki.genesis_in("a", &e2);
+    let a = epoch_main(&pki, "a", &members, genesis.clone()).await;
+    let b = bare_node(&pki, "b", &members);
+    assert_eq!(
+        b.adopt_main(MainClaim::Genesis(&genesis), "a", AdoptPath::Join, None)
+            .await,
+        AdoptOutcome::Adopted
+    );
+    assert!(b.main_is_live(now_ms()).await);
+
+    for qc in [&old_qc, &legacy_qc] {
+        for node in [&b, &a] {
+            let outcome = node
+                .adopt_main(MainClaim::Elected(qc), "c", AdoptPath::Announcement, None)
+                .await;
+            assert!(is_stale_epoch(&outcome), "{}: {outcome:?}", node.node_id);
+        }
+    }
+    assert_eq!(a.current_role().await, NodeRole::Main, "a stays Main");
+    assert!(
+        matches!(a.own_proof(), Some(MainProof::Genesis(_))),
+        "a keeps its proof"
+    );
+    assert_eq!(b.main_node_id().await.as_deref(), Some("a"));
+    for node in [&a, &b] {
+        assert_eq!(node.election.current_term_sync(), 0, "no term moves");
+        assert_eq!(node.election.current_epoch_id(), Some(e2));
+    }
+}
+
+/// T18, the other half of the rank rule: a newer epoch is adopted, even over
+/// a live Main at a higher term, and the term restarts in it.
+#[tokio::test]
+async fn t18_a_newer_epoch_is_adopted_over_a_higher_term() {
+    let pki = TestPki::new();
+    let members = ["a", "b", "c"];
+    let (e1, e2) = (TestPki::epoch(now_ms() - 60_000), TestPki::epoch(now_ms()));
+    let b = bare_node(&pki, "b", &members);
+    let c_won = pki.election_result_in(&pki.genesis_in("a", &e1), 7, "c", &["c", "b"]);
+    assert_eq!(
+        b.adopt_main(MainClaim::Elected(&c_won), "c", AdoptPath::Announcement, None)
+            .await,
+        AdoptOutcome::Adopted
+    );
+    assert!(b.main_is_live(now_ms()).await);
+
+    let reclaim = pki.genesis_in("a", &e2);
+    assert_eq!(
+        b.adopt_main(MainClaim::Genesis(&reclaim), "a", AdoptPath::Announcement, None)
+            .await,
+        AdoptOutcome::Adopted
+    );
+    let main = b.verified_main().await.expect("main");
+    assert_eq!((main.node_id.as_str(), main.epoch, main.term), ("a", Some(e2), 0));
+    assert_eq!(b.election.current_term_sync(), 0, "the term restarts in the new epoch");
+    // And the old epoch is now refused, the genesis of E1 included.
+    let old_genesis = pki.genesis_in("a", &e1);
+    assert!(is_stale_epoch(
+        &b.adopt_main(MainClaim::Genesis(&old_genesis), "a", AdoptPath::Announcement, None)
+            .await
+    ));
+    assert!(is_stale_epoch(
+        &b.adopt_main(MainClaim::Elected(&c_won), "c", AdoptPath::Announcement, None)
+            .await
+    ));
+}
+
+/// T19. A quorum certificate minted before the upgrade carries `vote-grant/v1`
+/// grants, which no longer verify: refused at a worker without an epoch, at a
+/// worker in an epoch, and at the genesis Main. Nothing changes.
+#[tokio::test]
+async fn t19_certificates_from_before_the_upgrade_do_not_verify() {
+    let pki = TestPki::new();
+    let members = ["a", "b", "c"];
+    let v1_qc = pki.v1_election_result(5, "c", &["c", "b"]);
+    let genesis = pki.genesis("a");
+    let a = epoch_main(&pki, "a", &members, genesis.clone()).await;
+    let b = bare_node(&pki, "b", &members);
+    b.adopt_main(MainClaim::Genesis(&genesis), "a", AdoptPath::Join, None)
+        .await;
+    let legacy_b = bare_node(&pki, "b", &members);
+
+    for node in [&legacy_b, &b, &a] {
+        let outcome = node
+            .adopt_main(MainClaim::Elected(&v1_qc), "c", AdoptPath::Announcement, None)
+            .await;
+        assert!(
+            matches!(
+                outcome,
+                AdoptOutcome::Refused(RefuseReason::Proof(ResultRejection::WinnerNotInBallot { .. }))
+            ),
+            "{}: {outcome:?}",
+            node.node_id
+        );
+        assert_eq!(node.election.current_term_sync(), 0);
+    }
+    assert!(legacy_b.main_node_id().await.is_none());
+    assert_eq!(b.main_node_id().await.as_deref(), Some("a"));
+    assert_eq!(a.current_role().await, NodeRole::Main);
+}
+
+/// T20 (reclaim). Mesh `a`, `b`, `c`. `a` stops and `b` or `c` wins in
+/// `a`'s epoch `E1`; `a` restarts with a new `NodeState`, mints `E2` and
+/// reclaims the cluster through its heartbeat-carried genesis proof.
+#[tokio::test(flavor = "multi_thread")]
+async fn t20_a_restarted_configured_main_reclaims_the_cluster() {
+    let pki = TestPki::new();
+    let (addr_a, addr_b, addr_c) = (free_addr(), free_addr(), free_addr());
+    let members = ["a", "b", "c"];
+    let a_config = || {
+        node_config(
+            "a",
+            addr_a,
+            "main",
+            &members,
+            vec![pinned("b", addr_b), pinned("c", addr_c)],
+            String::new(),
+        )
+    };
+    let mut a = LiveNode::start(&pki, a_config());
+    let b = LiveNode::start(
+        &pki,
+        node_config(
+            "b",
+            addr_b,
+            "worker",
+            &members,
+            vec![pinned("a", addr_a), pinned("c", addr_c)],
+            pki.join_token("b"),
+        ),
+    );
+    let c = LiveNode::start(
+        &pki,
+        node_config(
+            "c",
+            addr_c,
+            "worker",
+            &members,
+            vec![pinned("a", addr_a), pinned("b", addr_b)],
+            pki.join_token("c"),
+        ),
+    );
+    let hold = b.state.startup_hold_ms();
+    let joined = wait_until(Duration::from_secs(5), || {
+        let (b, c) = (Arc::clone(&b.state), Arc::clone(&c.state));
+        async move { b.main_node_id().await.as_deref() == Some("a") && c.main_node_id().await.as_deref() == Some("a") }
+    })
+    .await;
+    assert!(joined, "b and c follow a");
+    let e1 = a.state.election.current_epoch_id();
+    assert!(e1.is_some(), "the configured Main opened an epoch");
+    tokio::time::sleep(Duration::from_millis(hold + 300)).await;
+
+    a.stop();
+    let elected = wait_until(Duration::from_secs(8), || {
+        let (b, c) = (Arc::clone(&b.state), Arc::clone(&c.state));
+        async move { single_elected_main(&[&b, &c]).await.is_some() }
+    })
+    .await;
+    assert!(elected, "b or c wins; {}", describe(&[&b.state, &c.state]).await);
+    let winner = single_elected_main(&[&b.state, &c.state]).await.expect("winner");
+    for node in [&b.state, &c.state] {
+        assert_eq!(node.election.current_epoch_id(), e1, "the election ran in E1");
+    }
+
+    wait_port_free(addr_a).await;
+    let a2 = LiveNode::start(&pki, a_config());
+    let restarted = std::time::Instant::now();
+    let reclaimed = wait_until(
+        Duration::from_millis(waf_cluster::election::ANNOUNCE_INTERVAL_MS + 1_000),
+        || {
+            let (a2, b, c) = (Arc::clone(&a2.state), Arc::clone(&b.state), Arc::clone(&c.state));
+            async move {
+                let e2 = a2.election.current_epoch_id();
+                let mut all = e2.is_some();
+                for node in [&b, &c] {
+                    all &= node
+                        .verified_main()
+                        .await
+                        .is_some_and(|m| m.node_id == "a" && m.epoch == e2 && m.term == 0);
+                    all &= node.current_role().await == NodeRole::Worker && node.own_proof().is_none();
+                }
+                all
+            }
+        },
+    )
+    .await;
+    assert!(
+        reclaimed,
+        "within ANNOUNCE_INTERVAL_MS + 1 s b and c follow the restarted a at (E2, 0) and {winner} stepped \
+         down; {}",
+        describe(&[&a2.state, &b.state, &c.state]).await
+    );
+    assert!(a2.state.election.current_epoch_id() > e1, "E2 outranks E1");
+    tracing::info!(elapsed_ms = restarted.elapsed().as_millis(), "T20 reclaim");
+}
+
+/// T21 (discovery window). A fresh `d` (four members) hears `c`'s certificate
+/// for `(E, 1)` and then the current Main `b`'s for `(E, 2)`. Inside the
+/// window both are held back and only the higher is kept; when the window
+/// ends `d` follows `b` and never followed `c`.
+#[tokio::test]
+async fn t21_the_discovery_window_keeps_the_highest_ranked_certificate() {
+    let pki = TestPki::new();
+    let members = ["a", "b", "c", "d"];
+    let d = fresh_node(&pki, "d", &members);
+    assert!(d.in_discovery_window(now_ms()));
+    let epoch = pki.genesis_in("a", &TestPki::epoch(now_ms()));
+    let replay = pki.election_result_in(&epoch, 1, "c", &["c", "a", "b"]);
+    let current = pki.election_result_in(&epoch, 2, "b", &["b", "a", "c"]);
+
+    for (qc, from) in [(&replay, "c"), (&current, "b"), (&replay, "c")] {
+        assert_eq!(
+            d.adopt_main(MainClaim::Elected(qc), from, AdoptPath::Announcement, None)
+                .await,
+            AdoptOutcome::Refused(RefuseReason::DiscoveryPending)
+        );
+    }
+    assert!(d.main_node_id().await.is_none(), "d follows nobody inside the window");
+    assert_eq!(d.election.current_term_sync(), 0);
+    assert_eq!(
+        d.flush_pending_claim(now_ms()).await,
+        None,
+        "nothing replays inside the window"
+    );
+
+    let end = d.discovery_end_ms();
+    assert_eq!(d.flush_pending_claim(end).await, Some(AdoptOutcome::Adopted));
+    assert_eq!(d.main_node_id().await.as_deref(), Some("b"));
+    assert_eq!(d.election.current_term_sync(), 2);
+    assert_eq!(d.flush_pending_claim(end).await, None, "only the highest was kept");
+}
+
+/// T22. A fresh `b` holds back a certificate from `E1`, then receives `a`'s
+/// genesis in `E2`: the genesis is adopted at once, and the next tick refuses
+/// the held-back certificate as stale.
+#[tokio::test]
+async fn t22_a_genesis_ends_the_window_and_the_held_back_replay_is_refused() {
+    let pki = TestPki::new();
+    let members = ["a", "b", "c"];
+    let (e1, e2) = (TestPki::epoch(now_ms() - 60_000), TestPki::epoch(now_ms()));
+    let b = fresh_node(&pki, "b", &members);
+    let replay = pki.election_result_in(&pki.genesis_in("a", &e1), 5, "c", &["c", "b"]);
+    assert_eq!(
+        b.adopt_main(MainClaim::Elected(&replay), "c", AdoptPath::Announcement, None)
+            .await,
+        AdoptOutcome::Refused(RefuseReason::DiscoveryPending)
+    );
+
+    let genesis = pki.genesis_in("a", &e2);
+    assert_eq!(
+        b.adopt_main(MainClaim::Genesis(&genesis), "a", AdoptPath::Join, None)
+            .await,
+        AdoptOutcome::Adopted,
+        "a genesis is adopted inside the window"
+    );
+    assert!(!b.in_discovery_window(now_ms()), "an epoch ends the window");
+    let replayed = b
+        .flush_pending_claim(now_ms())
+        .await
+        .expect("the held-back claim is replayed");
+    assert!(is_stale_epoch(&replayed), "{replayed:?}");
+    let main = b.verified_main().await.expect("main");
+    assert_eq!((main.node_id.as_str(), main.epoch, main.term), ("a", Some(e2), 0));
+}
+
+/// T23 (check 5 without the exemption). A voter that follows a live Main
+/// denies that Main's own vote and pre-vote, and nothing changes.
+#[tokio::test]
+async fn t23_a_voter_denies_even_its_own_live_main() {
+    let pki = TestPki::new();
+    let b = bare_node(&pki, "b", &["a", "b", "c"]);
+    let genesis = pki.genesis("a");
+    b.adopt_main(MainClaim::Genesis(&genesis), "a", AdoptPath::Join, None)
+        .await;
+    let view = b.voter_view(now_ms()).await;
+    assert_eq!(view.live_main.as_deref(), Some("a"));
+    let epoch = Some(genesis.epoch.clone());
+    let vote = ElectionVote {
+        epoch: epoch.clone(),
+        ..vote_request(1, "a")
+    };
+    assert!(matches!(
+        b.election.process_vote(&vote, &view),
+        VoteDecision::Deny(DenyReason::LiveMain)
+    ));
+    let pre = PreVote {
+        term: 1,
+        candidate_id: "a".to_string(),
+        log_term: 0,
+        log_index: 0,
+        voter_id: None,
+        epoch,
+    };
+    assert_eq!(
+        b.election.process_prevote(&pre, &view),
+        PreVoteDecision::Deny(DenyReason::LiveMain)
+    );
+    assert_eq!(b.election.current_term_sync(), 0);
+    assert!(!b.election.granted_recently(now_ms()));
+}
+
+/// A three-node mesh with one UDP relay per directed link, so links can be
+/// cut one direction at a time. `relay[(from, to)]` carries `from`'s dial to
+/// `to`.
+struct RelayedMesh {
+    nodes: HashMap<&'static str, LiveNode>,
+    addrs: HashMap<&'static str, SocketAddr>,
+    relays: HashMap<(&'static str, &'static str), UdpProxy>,
+}
+
+const MESH: [&str; 3] = ["a", "b", "c"];
+
+impl RelayedMesh {
+    async fn start(pki: &TestPki) -> Self {
+        let addrs: HashMap<&'static str, SocketAddr> = MESH.iter().map(|id| (*id, free_addr())).collect();
+        let mut relays = HashMap::new();
+        for from in MESH {
+            for to in MESH.iter().copied().filter(|to| *to != from) {
+                relays.insert((from, to), UdpProxy::start(addrs[to]).await);
+            }
+        }
+        let mut mesh = Self {
+            nodes: HashMap::new(),
+            addrs,
+            relays,
+        };
+        for id in MESH {
+            let node = LiveNode::start(pki, mesh.config(pki, id));
+            mesh.nodes.insert(id, node);
+        }
+        mesh
+    }
+
+    /// `id`'s config: `a` is the configured Main, `b` and `c` join it.
+    fn config(&self, pki: &TestPki, id: &'static str) -> ClusterConfig {
+        let seeds = MESH
+            .iter()
+            .filter(|to| **to != id)
+            .map(|to| pinned(to, self.relays[&(id, *to)].addr))
+            .collect();
+        let (role, token) = if id == "a" {
+            ("main", String::new())
+        } else {
+            ("worker", pki.join_token(id))
+        };
+        node_config(id, self.addrs[id], role, &MESH, seeds, token)
+    }
+
+    fn state(&self, id: &str) -> Arc<NodeState> {
+        Arc::clone(&self.nodes[id].state)
+    }
+
+    /// Cut (or heal) every link to and from `id`.
+    fn isolate(&self, id: &str, cut: bool) {
+        for ((from, to), relay) in &self.relays {
+            if *from == id || *to == id {
+                relay.set_cut(cut);
+            }
+        }
+    }
+
+    /// Wait until `b` and `c` follow `a`, then let their startup holds end.
+    async fn settle(&self) {
+        let (b, c) = (self.state("b"), self.state("c"));
+        let hold = b.startup_hold_ms();
+        let joined =
+            wait_until(Duration::from_secs(5), || {
+                let (b, c) = (Arc::clone(&b), Arc::clone(&c));
+                async move {
+                    b.main_node_id().await.as_deref() == Some("a") && c.main_node_id().await.as_deref() == Some("a")
+                }
+            })
+            .await;
+        assert!(joined, "b and c follow a");
+        tokio::time::sleep(Duration::from_millis(hold + 300)).await;
+    }
+
+    /// Cut `a` off until `b` or `c` wins; returns the winner (still cut).
+    async fn depose_a(&self) -> &'static str {
+        self.isolate("a", true);
+        let (b, c) = (self.state("b"), self.state("c"));
+        let elected = wait_until(Duration::from_secs(8), || {
+            let (b, c) = (Arc::clone(&b), Arc::clone(&c));
+            async move { single_elected_main(&[&b, &c]).await.is_some() }
+        })
+        .await;
+        assert!(elected, "b or c wins while a is cut off; {}", describe(&[&b, &c]).await);
+        if single_elected_main(&[&b, &c]).await.as_deref() == Some("b") {
+            "b"
+        } else {
+            "c"
+        }
+    }
+}
+
+/// `a` has stepped down and follows `winner`.
+async fn follows(node: &NodeState, winner: &str) -> bool {
+    node.current_role().await == NodeRole::Worker
+        && node.main_node_id().await.as_deref() == Some(winner)
+        && node.own_proof().is_none()
+}
+
+/// T24 (the ghost-Main deadlock). The elected Main `W` restarts as a Worker
+/// and keeps heartbeating. Its followers stop treating it as live, and they
+/// elect a new Main in the same epoch.
+#[tokio::test(flavor = "multi_thread")]
+async fn t24_a_restarted_elected_main_does_not_stay_live_as_a_ghost() {
+    let pki = TestPki::new();
+    let mut mesh = RelayedMesh::start(&pki).await;
+    mesh.settle().await;
+    let winner = mesh.depose_a().await;
+    mesh.isolate("a", false);
+    let a = mesh.state("a");
+    let healed = wait_until(
+        Duration::from_millis(waf_cluster::election::ANNOUNCE_INTERVAL_MS + 1_000),
+        || {
+            let a = Arc::clone(&a);
+            async move { follows(&a, winner).await }
+        },
+    )
+    .await;
+    assert!(healed, "a follows {winner}; {}", describe(&[&a]).await);
+    let other = if winner == "b" { "c" } else { "b" };
+    let other_state = mesh.state(other);
+    let deposed_term = other_state.election.current_term_sync();
+    let epoch = other_state.election.current_epoch_id();
+
+    // W restarts: a new process, a Worker by configuration, without an epoch.
+    let cfg = mesh.config(&pki, winner);
+    if let Some(mut node) = mesh.nodes.remove(winner) {
+        node.stop();
+    }
+    wait_port_free(mesh.addrs[winner]).await;
+    mesh.nodes.insert(winner, LiveNode::start(&pki, cfg));
+    let restarted = mesh.state(winner);
+
+    // The followers keep hearing W's Worker heartbeats, but only a heartbeat
+    // that says Main refreshes the Main's liveness: they elect.
+    let silence = a.main_silence_ms();
+    let re_elected = wait_until(Duration::from_millis(silence + 6_000), || {
+        let (a, other_state) = (Arc::clone(&a), Arc::clone(&other_state));
+        async move {
+            let Some(new_main) = single_elected_main(&[&a, &other_state]).await else {
+                return false;
+            };
+            let follower = if new_main == "a" { &other_state } else { &a };
+            follower.main_node_id().await.as_deref() == Some(new_main.as_str())
+        }
+    })
+    .await;
+    assert!(
+        re_elected,
+        "a and {other} elect a new Main after {winner} restarted; {}",
+        describe(&[&a, &other_state, &restarted]).await
+    );
+    assert!(a.election.current_term_sync() > deposed_term, "a later term");
+    assert_eq!(a.election.current_epoch_id(), epoch, "in the same epoch");
+}
+
+/// T25 (P3-6, the announcement path). After `W` wins, only `a`'s own dial to
+/// `W` comes back; `W`'s links to `a` stay cut, so its `ElectionResult` and
+/// its own heartbeats never reach `a`. `a` steps down on the proof `W`
+/// attaches to its heartbeat replies.
+#[tokio::test(flavor = "multi_thread")]
+async fn t25_a_deposed_main_steps_down_on_the_heartbeat_reply_proof() {
+    let pki = TestPki::new();
+    let mesh = RelayedMesh::start(&pki).await;
+    mesh.settle().await;
+    let winner = mesh.depose_a().await;
+    mesh.relays[&("a", winner)].set_cut(false);
+    let (a, w) = (mesh.state("a"), mesh.state(winner));
+    assert_eq!(a.current_role().await, NodeRole::Main, "a has not heard the result");
+
+    let healed = wait_until(
+        Duration::from_millis(waf_cluster::election::ANNOUNCE_INTERVAL_MS + 1_000),
+        || {
+            let a = Arc::clone(&a);
+            async move { follows(&a, winner).await }
+        },
+    )
+    .await;
+    assert!(
+        healed,
+        "a steps down on {winner}'s heartbeat reply; {}",
+        describe(&[&a, &w]).await
+    );
+}
+
+/// The QUIC idle timeout the cluster transport runs with (quinn's default; no
+/// transport config overrides it). A link whose far end died without closing
+/// it is only noticed after this long.
+const QUIC_IDLE_TIMEOUT_MS: u64 = 30_000;
+
+/// T26 (star topology). `a` dials nobody; `b` dials `a` without a join token,
+/// so it learns the Main only from the proof on `a`'s heartbeat replies. After
+/// `a` restarts, `b` adopts the new epoch through the same path.
+///
+/// The restarted `a` cannot dial `b`, so `b` hears it only once its own link
+/// to the dead `a` has timed out and been re-dialled: the bound is the QUIC
+/// idle timeout plus the first reconnect back-off, then one announcement.
+#[tokio::test(flavor = "multi_thread")]
+async fn t26_a_star_worker_follows_the_restarted_main_through_the_reply_path() {
+    let pki = TestPki::new();
+    let (addr_a, addr_b) = (free_addr(), free_addr());
+    let members = ["a", "b"];
+    let a_config = || node_config("a", addr_a, "main", &members, Vec::new(), String::new());
+    let mut a = LiveNode::start(&pki, a_config());
+    let b = LiveNode::start(
+        &pki,
+        node_config(
+            "b",
+            addr_b,
+            "worker",
+            &members,
+            vec![pinned("a", addr_a)],
+            String::new(),
+        ),
+    );
+    let follows_epoch = |b: Arc<NodeState>, a: Arc<NodeState>| async move {
+        let epoch = a.election.current_epoch_id();
+        epoch.is_some()
+            && b.verified_main()
+                .await
+                .is_some_and(|m| m.node_id == "a" && m.epoch == epoch)
+    };
+    let joined = wait_until(Duration::from_secs(5), || {
+        follows_epoch(Arc::clone(&b.state), Arc::clone(&a.state))
+    })
+    .await;
+    assert!(joined, "b follows a; {}", describe(&[&b.state]).await);
+    let e1 = a.state.election.current_epoch_id();
+
+    a.stop();
+    wait_port_free(addr_a).await;
+    let a2 = LiveNode::start(&pki, a_config());
+    let restarted = std::time::Instant::now();
+    let reclaimed = wait_until(
+        Duration::from_millis(QUIC_IDLE_TIMEOUT_MS + 1_000 + waf_cluster::election::ANNOUNCE_INTERVAL_MS + 1_000),
+        || follows_epoch(Arc::clone(&b.state), Arc::clone(&a2.state)),
+    )
+    .await;
+    tracing::info!(elapsed_ms = restarted.elapsed().as_millis(), "T26 reclaim");
+    assert!(
+        reclaimed,
+        "b adopts the restarted a's epoch; {}",
+        describe(&[&a2.state, &b.state]).await
+    );
+    assert!(a2.state.election.current_epoch_id() > e1);
+}
+
+/// T27 (a legacy cluster still elects). Three `auto` nodes, no configured
+/// Main and no CA key: no epoch exists, the nodes elect in the legacy epoch
+/// once their discovery windows are over, and each logs the R9 warning.
+#[tokio::test(flavor = "multi_thread")]
+async fn t27_a_cluster_without_epochs_still_elects() {
+    let log = global_log();
+    let pki = TestPki::new();
+    let addrs: Vec<SocketAddr> = MESH.iter().map(|_| free_addr()).collect();
+    let mut nodes = Vec::new();
+    for (i, id) in MESH.iter().enumerate() {
+        let seeds = MESH
+            .iter()
+            .zip(&addrs)
+            .filter(|(other, _)| *other != id)
+            .map(|(other, addr)| pinned(other, *addr))
+            .collect();
+        let state = started_long_ago(node_config(id, addrs[i], "auto", &MESH, seeds, String::new()));
+        nodes.push(LiveNode::start_with_state(&pki, state));
+    }
+    let states: Vec<Arc<NodeState>> = nodes.iter().map(|n| Arc::clone(&n.state)).collect();
+    let elected = wait_until(Duration::from_secs(8), || {
+        let states = states.clone();
+        async move {
+            let refs: Vec<&Arc<NodeState>> = states.iter().collect();
+            let Some(main) = single_elected_main(&refs).await else {
+                return false;
+            };
+            let mut all = true;
+            for node in &states {
+                all &= node.main_node_id().await.as_deref() == Some(main.as_str());
+            }
+            all
+        }
+    })
+    .await;
+    let refs: Vec<&Arc<NodeState>> = states.iter().collect();
+    assert!(elected, "one Main, followed by all; {}", describe(&refs).await);
+    for node in &states {
+        assert_eq!(node.election.current_epoch_id(), None, "legacy");
+        assert_eq!(node.verified_main().await.and_then(|m| m.epoch), None);
+    }
+    assert!(
+        log.contains(tracing::Level::WARN, "without a cluster epoch"),
+        "R9: a node that stands without an epoch says so"
+    );
+}
+
+/// PD (probe D inverted, P3-2). A node without an epoch, past its window,
+/// follows a genuine certificate far above the old term ceiling, and so does a
+/// node that learns the epoch from the certificate.
+#[tokio::test]
+async fn pd_a_verified_certificate_above_the_term_ceiling_is_followed() {
+    let pki = TestPki::new();
+    let members = ["a", "b", "c"];
+    let c = bare_node(&pki, "c", &members);
+    let legacy = pki.election_result(1_030, "a", &["a", "b"]);
+    assert_eq!(
+        c.adopt_main(MainClaim::Elected(&legacy), "a", AdoptPath::Join, None)
+            .await,
+        AdoptOutcome::Adopted
+    );
+    assert_eq!(c.election.current_term_sync(), 1_030);
+
+    let c2 = bare_node(&pki, "c", &members);
+    let epoch = pki.genesis("b");
+    let in_epoch = pki.election_result_in(&epoch, 50_000, "a", &["a", "b"]);
+    assert_eq!(
+        c2.adopt_main(MainClaim::Elected(&in_epoch), "a", AdoptPath::Join, None)
+            .await,
+        AdoptOutcome::Adopted
+    );
+    assert_eq!(c2.election.current_term_sync(), 50_000);
+    assert_eq!(c2.election.current_epoch_id(), epoch.epoch_id().ok());
+}
+
+/// P3-5. A pinned seed that authenticates as this node is a pin mismatch: the
+/// link is closed and retried, not dropped for good as a self-dial.
+#[tokio::test(flavor = "multi_thread")]
+async fn p3_5_a_pinned_seed_answering_as_this_node_is_retried() {
+    let pki = TestPki::new();
+    let mirror = RogueServer::start(
+        &pki,
+        "a",
+        &[ALPN_V2, ALPN_V1],
+        Arc::new(|_, _| RogueReply::Send(Vec::new())),
+    );
+    let a = bare_node(&pki, "a", &["a", "b"]);
+    let cert = pki.node_cert("a");
+    let client = ClusterClient::new(
+        mirror.addr,
+        "b".to_string(),
+        pki.ca().cert_der().expect("CA DER"),
+        cert.cert_pem,
+        cert.key_pem,
+    )
+    .with_expected_peer("b".to_string());
+    let (_tx, rx) = mpsc::channel::<ClusterMessage>(8);
+    let task = tokio::spawn(client.run_with_reconnect(Arc::clone(&a), rx));
+    let connections = Arc::clone(&mirror.connections);
+    let retried = wait_until(Duration::from_secs(5), || {
+        let connections = Arc::clone(&connections);
+        async move { connections.load(std::sync::atomic::Ordering::SeqCst) >= 2 }
+    })
+    .await;
+    assert!(retried, "the pinned seed is dialled again");
+    assert!(!task.is_finished(), "the client task keeps running");
+    assert!(!a.has_dialled_link(), "a mismatched link is never registered");
+    task.abort();
 }

@@ -122,7 +122,8 @@ pub(crate) async fn apply_election_result(
         "ElectionResult received"
     );
     // A result for a term beyond ours is a catch-up from an election this node
-    // did not take part in (or a periodic announcement it missed).
+    // did not take part in (or whose result it missed). The path is only a log
+    // label: `adopt_main` ranks the claim by (epoch, term) either way.
     let path = if result.term > node_state.election.current_term_sync() {
         AdoptPath::Announcement
     } else {

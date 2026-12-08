@@ -12,6 +12,16 @@
 //! `cluster_state` of a join response carry no authority. One function,
 //! [`NodeState::adopt_main`], decides every Main change, whichever path the
 //! proof arrived on, and it is the only writer of the verified Main record.
+//!
+//! # Cluster epochs (B11, Addendum 1)
+//!
+//! Proofs are ranked by `(epoch, term)`. A proof from an older epoch than this
+//! node's is refused everywhere, a newer epoch is adopted, and within one epoch
+//! the term rules apply. A node that starts without an epoch has a *discovery
+//! window*: it adopts a genesis proof at once, but holds every quorum
+//! certificate back and keeps only the highest-ranked one until the window
+//! ends, so a certificate replayed from an earlier cluster lifetime never wins
+//! the race against the current Main's announcement.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -32,8 +42,8 @@ use waf_engine::{Rule, RuleRegistry, RuleReloader};
 
 use crate::cluster_forward::PendingForwards;
 use crate::crypto::token::{JoinTokenClaims, UsedJoinTokens};
-use crate::crypto::vote::ClusterIdentity;
-use crate::election::{ElectionManager, LogPosition, ResultRejection, VoterView};
+use crate::crypto::vote::{ClusterIdentity, EpochId};
+use crate::election::{ANNOUNCE_INTERVAL_MS, ElectionManager, LogPosition, ResultRejection, VoterView};
 use crate::health::HeartbeatTracker;
 use crate::protocol::{
     ChangeOp, ClusterMessage, ConfigSync, ElectionResult, GenesisProof, Heartbeat, MainProof, RuleChange,
@@ -94,6 +104,8 @@ pub struct VerifiedMain {
     /// Term of the proof (0 for genesis).
     pub term: u64,
     pub kind: MainProofKind,
+    /// The cluster epoch of the proof; `None` = legacy.
+    pub epoch: Option<EpochId>,
     /// Last heartbeat from this id, or the adoption time (Unix ms).
     pub contact_ms: u64,
 }
@@ -127,6 +139,23 @@ impl MainClaim<'_> {
         }
     }
 
+    /// The epoch the claim names, unverified: `Ok(None)` is legacy.
+    fn epoch_id(&self) -> Result<Option<EpochId>> {
+        match self {
+            Self::Elected(result) => result.epoch_id(),
+            Self::Genesis(proof) => proof.epoch_id().map(Some),
+        }
+    }
+
+    /// The certificate of the epoch the claim names: the genesis proof itself,
+    /// or the one a quorum certificate carries.
+    const fn epoch_cert(&self) -> Option<&GenesisProof> {
+        match self {
+            Self::Elected(result) => result.epoch.as_ref(),
+            Self::Genesis(proof) => Some(proof),
+        }
+    }
+
     fn to_proof(self) -> MainProof {
         match self {
             Self::Elected(result) => MainProof::Elected(result.clone()),
@@ -135,13 +164,39 @@ impl MainClaim<'_> {
     }
 }
 
+impl<'a> From<&'a MainProof> for MainClaim<'a> {
+    fn from(proof: &'a MainProof) -> Self {
+        match proof {
+            MainProof::Elected(result) => Self::Elected(result),
+            MainProof::Genesis(proof) => Self::Genesis(proof),
+        }
+    }
+}
+
+/// An epoch for the logs: its id, or `legacy`.
+fn epoch_label(epoch: Option<EpochId>) -> String {
+    epoch.map_or_else(|| "legacy".to_string(), |id| id.to_string())
+}
+
+/// A verified quorum certificate held back during the discovery window
+/// (B11, Addendum 1), replayed through [`NodeState::adopt_main`] once the
+/// window no longer applies.
+#[derive(Debug, Clone)]
+struct PendingClaim {
+    result: ElectionResult,
+    epoch: Option<EpochId>,
+    auth_id: String,
+    peer_addr: Option<SocketAddr>,
+    path: AdoptPath,
+}
+
 /// Where a Main claim arrived from (for the logs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdoptPath {
     /// An `ElectionResult` for the term this node took part in, or its own win.
     Election,
-    /// An `ElectionResult` for a later term: a catch-up or a periodic
-    /// announcement.
+    /// An `ElectionResult` for a later term (a catch-up), or a proof carried
+    /// on a heartbeat.
     Announcement,
     /// The proof in a `JoinResponse`.
     Join,
@@ -174,6 +229,16 @@ pub enum RefuseReason {
     LiveMain { current_main: String, current_term: u64 },
     /// The claim's term is behind this node's term.
     Stale { claim_term: u64, current_term: u64 },
+    /// The claim is from an older cluster epoch than this node's (B11,
+    /// Addendum 1). `None` is the legacy epoch.
+    StaleEpoch {
+        claim: Option<EpochId>,
+        current: Option<EpochId>,
+    },
+    /// The claim verified but is held back: this node is in its discovery
+    /// window and keeps only the highest-ranked certificate until the window
+    /// ends. Not a rejection; it is replayed later.
+    DiscoveryPending,
 }
 
 impl fmt::Display for RefuseReason {
@@ -200,6 +265,16 @@ impl fmt::Display for RefuseReason {
                 claim_term,
                 current_term,
             } => write!(f, "claim term {claim_term} is behind this node's term {current_term}"),
+            Self::StaleEpoch { claim, current } => write!(
+                f,
+                "claim is from cluster epoch {}, older than this node's epoch {}",
+                epoch_label(*claim),
+                epoch_label(*current)
+            ),
+            Self::DiscoveryPending => write!(
+                f,
+                "held back: this node is in its discovery window and keeps the highest-ranked certificate"
+            ),
         }
     }
 }
@@ -267,6 +342,12 @@ pub struct NodeState {
     main: RwLock<Option<VerifiedMain>>,
     /// The proof that makes *this* node Main, handed to joiners and announced.
     own_proof: ParkingRwLock<Option<MainProof>>,
+    /// The highest-ranked quorum certificate heard during the discovery window
+    /// (B11, Addendum 1).
+    pending_claim: ParkingMutex<Option<PendingClaim>>,
+    /// Last Main proof taken from each peer's heartbeats (Unix ms), so a peer
+    /// gets at most one verification per `ANNOUNCE_INTERVAL_MS / 2`.
+    proof_limiter: ParkingMutex<HashMap<String, u64>>,
     /// Serialises [`Self::adopt_main`], so two proofs cannot interleave their
     /// checks and commits.
     adopt_lock: TokioMutex<()>,
@@ -333,6 +414,7 @@ impl NodeState {
             node_id: node_id.clone(),
             term: 0,
             kind: MainProofKind::Genesis,
+            epoch: None,
             contact_ms: started_ms,
         });
 
@@ -362,6 +444,8 @@ impl NodeState {
             pending_forwards: PendingForwards::new(),
             main: RwLock::new(main),
             own_proof: ParkingRwLock::new(None),
+            pending_claim: ParkingMutex::new(None),
+            proof_limiter: ParkingMutex::new(HashMap::new()),
             adopt_lock: TokioMutex::new(()),
             started_ms,
             heartbeat_sequence: AtomicU64::new(0),
@@ -642,8 +726,59 @@ impl NodeState {
     }
 
     /// Set (or clear) the proof that makes this node Main.
+    ///
+    /// A bare setter: it does not move this node into the proof's epoch. The
+    /// configured Main installs its genesis proof with
+    /// [`Self::install_own_genesis`].
     pub fn set_own_proof(&self, proof: Option<MainProof>) {
         *self.own_proof.write() = proof;
+    }
+
+    /// Make this node the Main of the epoch that `proof` opens (B11,
+    /// Addendum 1).
+    ///
+    /// Called by the configured Main at startup with the genesis proof it has
+    /// just minted, before any link is up: the node enters the epoch at term 0,
+    /// records itself as the verified Main in it, and keeps the proof to hand
+    /// to joiners and to announce.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the proof names another node, or its epoch is
+    /// malformed or not newer than this node's.
+    pub async fn install_own_genesis(&self, proof: GenesisProof) -> Result<EpochId> {
+        anyhow::ensure!(
+            proof.node_id == self.node_id,
+            "genesis proof names '{}', not this node '{}'",
+            proof.node_id,
+            self.node_id
+        );
+        // The single-writer discipline of `adopt_main` holds here too.
+        let _serial = self.adopt_lock.lock().await;
+        let epoch = self.election.enter_epoch(&proof, 0).map_err(|current| {
+            anyhow::anyhow!(
+                "genesis proof epoch is malformed or not newer than this node's epoch {}",
+                epoch_label(current)
+            )
+        })?;
+        *self.main.write().await = Some(VerifiedMain {
+            node_id: self.node_id.clone(),
+            term: 0,
+            kind: MainProofKind::Genesis,
+            epoch: Some(epoch),
+            contact_ms: crate::health::now_unix_ms(),
+        });
+        self.set_own_proof(Some(MainProof::Genesis(proof)));
+        Ok(epoch)
+    }
+
+    /// The proof this node attaches to its heartbeats: its own proof while it
+    /// is Main, otherwise none (B11, Addendum 1).
+    pub async fn main_announcement(&self) -> Option<MainProof> {
+        if self.current_role().await != NodeRole::Main {
+            return None;
+        }
+        self.own_proof()
     }
 
     /// How long the Main may stay silent before it is considered gone:
@@ -670,13 +805,35 @@ impl NodeState {
         }
     }
 
+    /// When the discovery window of a node without an epoch ends (Unix ms):
+    /// `started + startup_hold_ms + ANNOUNCE_INTERVAL_MS`, 10 s at defaults.
+    pub const fn discovery_end_ms(&self) -> u64 {
+        self.started_ms
+            .saturating_add(self.startup_hold_ms())
+            .saturating_add(ANNOUNCE_INTERVAL_MS)
+    }
+
+    /// `true` while this node is in its discovery window (B11, Addendum 1):
+    /// it has no cluster epoch yet, and the window has not ended. A lone node
+    /// has none.
+    ///
+    /// Inside the window a genesis proof is adopted at once, but quorum
+    /// certificates are held back (only the highest-ranked is kept) until the
+    /// window ends, by which time the current Main has announced its proof at
+    /// least once.
+    pub fn in_discovery_window(&self, now_ms: u64) -> bool {
+        !self.is_lone_node() && now_ms < self.discovery_end_ms() && self.election.current_epoch_id().is_none()
+    }
+
     /// `true` while this node may neither grant nor stand (B11).
     ///
     /// A just-restarted voter has no Main and no persisted vote; without the
     /// hold it would be the one honest grant a rogue member needs to depose a
-    /// live Main. A lone node has no hold.
+    /// live Main. The hold also covers the discovery window of a node without
+    /// an epoch (Addendum 1). A lone node has no hold.
     pub fn in_startup_hold(&self, now_ms: u64) -> bool {
-        !self.is_lone_node() && now_ms < self.started_ms.saturating_add(self.startup_hold_ms())
+        !self.is_lone_node()
+            && (now_ms < self.started_ms.saturating_add(self.startup_hold_ms()) || self.in_discovery_window(now_ms))
     }
 
     /// `true` when this node follows a verified Main it can still hear.
@@ -759,6 +916,51 @@ impl NodeState {
             blocked_requests: 0,
             rules_version: *self.rules_version.read().await,
             config_version: *self.config_version.read().await,
+            main_proof: None,
+        }
+    }
+
+    /// Handle a heartbeat from the authenticated peer `auth_id`, on either
+    /// path (B11, Addendum 1).
+    ///
+    /// Records it ([`Self::record_peer_heartbeat`]) and, when it carries a Main
+    /// proof, runs the proof through [`Self::adopt_main`] as an announcement —
+    /// at most once per peer per `ANNOUNCE_INTERVAL_MS / 2`. A repeat of the
+    /// current Main's proof is the cheap no-op. `peer_addr` is the address of a
+    /// link this node dialled (`None` on the server path).
+    pub async fn handle_heartbeat(&self, auth_id: &str, hb: &Heartbeat, now_ms: u64, peer_addr: Option<SocketAddr>) {
+        self.record_peer_heartbeat(auth_id, hb, now_ms).await;
+        let Some(proof) = hb.main_proof.as_ref() else {
+            return;
+        };
+        if hb.node_id != auth_id || !self.proof_allowed(auth_id, now_ms) {
+            return;
+        }
+        let outcome = self
+            .adopt_main_at(
+                MainClaim::from(proof),
+                auth_id,
+                AdoptPath::Announcement,
+                peer_addr,
+                now_ms,
+            )
+            .await;
+        debug!(peer = %auth_id, ?outcome, "Main proof carried on a heartbeat");
+    }
+
+    /// `true` when a heartbeat-carried proof from `peer` may be verified now.
+    fn proof_allowed(&self, peer: &str, now_ms: u64) -> bool {
+        let interval = ANNOUNCE_INTERVAL_MS / 2;
+        let mut limiter = self.proof_limiter.lock();
+        if limiter.len() >= WARN_LIMITER_PRUNE_AT {
+            limiter.retain(|_, at| now_ms.saturating_sub(*at) < interval);
+        }
+        match limiter.get(peer) {
+            Some(at) if now_ms.saturating_sub(*at) < interval => false,
+            _ => {
+                limiter.insert(peer.to_string(), now_ms);
+                true
+            }
         }
     }
 
@@ -768,6 +970,12 @@ impl NodeState {
     /// is never read as authority: a peer that claims Main without being the
     /// verified Main is counted and (rate-limited) logged, and nothing else
     /// changes.
+    ///
+    /// The one way `role` is read can only lower the sender's own standing
+    /// (Addendum 1, the ghost-Main fix): a heartbeat from the verified Main
+    /// refreshes its liveness only when it says it is Main. An elected Main
+    /// that restarted comes back as a Worker and keeps heartbeating; without
+    /// this its followers would hear a live Main forever and never elect.
     pub async fn record_peer_heartbeat(&self, auth_id: &str, hb: &Heartbeat, now_ms: u64) {
         if hb.node_id != auth_id {
             warn!(
@@ -802,13 +1010,19 @@ impl NodeState {
             debug!(peer = %auth_id, "Heartbeat from a node outside the declared membership; not registered");
         }
         self.heartbeat_tracker.lock().record(auth_id, now_ms);
-        if is_main {
+        if is_main && hb.role == NodeRole::Main {
             let mut main = self.main.write().await;
             if let Some(m) = main.as_mut()
                 && m.node_id == auth_id
             {
                 m.contact_ms = m.contact_ms.max(now_ms);
             }
+        } else if is_main {
+            debug!(
+                peer = %auth_id,
+                role = ?hb.role,
+                "The verified Main no longer heartbeats as Main; its liveness is not refreshed"
+            );
         } else if hb.role == NodeRole::Main {
             record_budget_event(BudgetEvent::ClusterRoleClaimIgnored);
             if self.warn_allowed(auth_id, "role_claim") {
@@ -869,16 +1083,6 @@ impl NodeState {
         !self.dialled_links.lock().is_empty()
     }
 
-    /// Declared members reachable only over v1 links: each counts as a possible
-    /// pre-vote, because a v1 peer is never asked (B11, rolling upgrade).
-    pub fn connected_v1_links(&self) -> usize {
-        self.dialled_links
-            .lock()
-            .iter()
-            .filter(|(peer, versions)| self.election.is_declared_member(peer) && !versions.contains(&LinkVersion::V2))
-            .count()
-    }
-
     /// Lone-node path: claim Main without an election (B11: only a node with
     /// no seeds and a membership of at most itself gets here).
     pub async fn install_sole_main(&self) {
@@ -888,6 +1092,7 @@ impl NodeState {
             node_id: self.node_id.clone(),
             term,
             kind: MainProofKind::Genesis,
+            epoch: self.election.current_epoch_id(),
             contact_ms: now_ms,
         });
         if previous.as_ref().map(|m| m.node_id.as_str()) != Some(self.node_id.as_str()) {
@@ -908,19 +1113,24 @@ impl NodeState {
     ///
     /// 1. **Identity** — the claim names `auth_id`, the authenticated peer (H-9).
     /// 2. **Eligibility** — `auth_id` is a declared, main-eligible member.
-    /// 3. **No-op** — the claim repeats the current Main's `(id, term, kind)`:
-    ///    refresh the contact time only. This runs *before* the proof check on
-    ///    purpose: the identity is already bound by step 1 and the record was
-    ///    verified when it was adopted, so a repeated announcement costs no
-    ///    signature checks and logs nothing.
-    /// 4. **Proof** — the quorum certificate or genesis proof verifies.
-    /// 5. **Conflict** — a different node holding a proof for the same term is
-    ///    refused, at ERROR.
-    /// 6. **Live Main** — while this node hears a live Main, only a strictly
-    ///    higher term is adopted.
-    /// 7. **Stale** — a term behind this node's term is refused.
-    /// 8. **Commit** — term, Main record, peer roles, version reset, an
-    ///    immediate rule pull, role change; WARN and count.
+    /// 3. **No-op** — the claim repeats the current Main's
+    ///    `(id, epoch, term, kind)`: refresh the contact time only. This runs
+    ///    *before* the proof check on purpose: the identity is already bound by
+    ///    step 1 and the record was verified when it was adopted, so a repeated
+    ///    announcement costs no signature checks and logs nothing.
+    /// 4. **Proof** — the quorum certificate (with its epoch certificate) or the
+    ///    genesis proof verifies. Pure: no freshness test here.
+    /// 5. **Epoch rank** (Addendum 1), against this node's epoch:
+    ///    a. an older epoch is refused (`StaleEpoch`);
+    ///    b. a quorum certificate that arrives during the discovery window is
+    ///    held back, keeping only the highest-ranked (`DiscoveryPending`);
+    ///    c. a newer epoch is adopted: the node enters it at the claim's term;
+    ///    d. in the same epoch: a different node holding a proof for the same
+    ///    term is refused at ERROR (`Conflict`); while this node hears a live
+    ///    Main only a strictly higher term is adopted (`LiveMain`); a term
+    ///    behind this node's is refused (`Stale`).
+    /// 6. **Commit** — epoch and term, Main record, peer roles, version reset,
+    ///    an immediate rule pull, role change; WARN and count.
     ///
     /// `peer_addr` is the remote address of a link this node dialled, used to
     /// register the Main; `None` keeps the known address.
@@ -930,6 +1140,20 @@ impl NodeState {
         auth_id: &str,
         path: AdoptPath,
         peer_addr: Option<SocketAddr>,
+    ) -> AdoptOutcome {
+        self.adopt_main_at(claim, auth_id, path, peer_addr, crate::health::now_unix_ms())
+            .await
+    }
+
+    /// [`Self::adopt_main`] at `now_ms` (the discovery window and liveness are
+    /// judged at that time).
+    async fn adopt_main_at(
+        &self,
+        claim: MainClaim<'_>,
+        auth_id: &str,
+        path: AdoptPath,
+        peer_addr: Option<SocketAddr>,
+        now_ms: u64,
     ) -> AdoptOutcome {
         let _serial = self.adopt_lock.lock().await;
         let claim_term = claim.term();
@@ -952,11 +1176,13 @@ impl NodeState {
             return self.refuse_claim(RefuseReason::Ineligible, auth_id, claim_term, path);
         }
 
-        let now_ms = crate::health::now_unix_ms();
-        {
+        // 3. No-op. An unparseable epoch never matches a record, so it falls
+        // through to the proof check, which refuses it.
+        if let Ok(claim_epoch) = claim.epoch_id() {
             let mut main = self.main.write().await;
             if let Some(current) = main.as_mut()
                 && current.node_id == auth_id
+                && current.epoch == claim_epoch
                 && current.term == claim_term
                 && current.kind == kind
             {
@@ -965,6 +1191,7 @@ impl NodeState {
             }
         }
 
+        // 4. Proof.
         let verified = match claim {
             MainClaim::Elected(result) => {
                 // The denominator is never smaller than two. `quorum_total`
@@ -976,13 +1203,56 @@ impl NodeState {
                 let quorum_total = self.quorum_total().await.max(2);
                 self.election.verify_result(result, quorum_total)
             }
-            MainClaim::Genesis(proof) => self.election.verify_genesis(proof, auth_id),
+            MainClaim::Genesis(proof) => self.election.verify_genesis(proof, auth_id).map(Some),
         };
-        if let Err(rejection) = verified {
-            return self.refuse_claim(RefuseReason::Proof(rejection), auth_id, claim_term, path);
+        let claim_epoch = match verified {
+            Ok(epoch) => epoch,
+            Err(rejection) => return self.refuse_claim(RefuseReason::Proof(rejection), auth_id, claim_term, path),
+        };
+
+        // 5. Epoch rank.
+        let own_epoch = self.election.current_epoch_id();
+        if claim_epoch < own_epoch {
+            return self.refuse_claim(
+                RefuseReason::StaleEpoch {
+                    claim: claim_epoch,
+                    current: own_epoch,
+                },
+                auth_id,
+                claim_term,
+                path,
+            );
+        }
+        if let MainClaim::Elected(result) = claim
+            && self.in_discovery_window(now_ms)
+        {
+            self.hold_back_claim(result, claim_epoch, auth_id, peer_addr, path);
+            return AdoptOutcome::Refused(RefuseReason::DiscoveryPending);
+        }
+        let current = self.verified_main().await;
+        if claim_epoch > own_epoch {
+            // c. An epoch upgrade: the term may move down, to the claim's.
+            let entered = claim
+                .epoch_cert()
+                .ok_or(own_epoch)
+                .and_then(|cert| self.election.enter_epoch(cert, claim_term));
+            if let Err(now_current) = entered {
+                return self.refuse_claim(
+                    RefuseReason::StaleEpoch {
+                        claim: claim_epoch,
+                        current: now_current,
+                    },
+                    auth_id,
+                    claim_term,
+                    path,
+                );
+            }
+            self.commit_main(claim, auth_id, path, peer_addr, now_ms, current, claim_epoch)
+                .await;
+            return AdoptOutcome::Adopted;
         }
 
-        let current = self.verified_main().await;
+        // d. The same epoch: the term rules.
         if let Some(current) = current.as_ref() {
             if current.term == claim_term && current.node_id != auth_id {
                 record_budget_event(BudgetEvent::ClusterResultRejected);
@@ -1011,19 +1281,7 @@ impl NodeState {
                 );
             }
         }
-        let current_term = self.election.current_term_sync();
-        if claim_term < current_term {
-            return self.refuse_claim(
-                RefuseReason::Stale {
-                    claim_term,
-                    current_term,
-                },
-                auth_id,
-                claim_term,
-                path,
-            );
-        }
-        if let Err(current_term) = self.election.advance_to_proof_term(claim_term) {
+        if let Err((_, current_term)) = self.election.advance_to_proof_term(claim_epoch, claim_term) {
             return self.refuse_claim(
                 RefuseReason::Stale {
                     claim_term,
@@ -1035,12 +1293,69 @@ impl NodeState {
             );
         }
 
-        self.commit_main(claim, auth_id, path, peer_addr, now_ms, current).await;
+        self.commit_main(claim, auth_id, path, peer_addr, now_ms, current, claim_epoch)
+            .await;
         AdoptOutcome::Adopted
     }
 
-    /// Step 8 of [`Self::adopt_main`]: install the verified Main and apply
+    /// Step 5b of [`Self::adopt_main`]: keep a verified quorum certificate
+    /// heard during the discovery window if it outranks the one already kept.
+    fn hold_back_claim(
+        &self,
+        result: &ElectionResult,
+        epoch: Option<EpochId>,
+        auth_id: &str,
+        peer_addr: Option<SocketAddr>,
+        path: AdoptPath,
+    ) {
+        let mut pending = self.pending_claim.lock();
+        let outranks = pending
+            .as_ref()
+            .is_none_or(|kept| (epoch, result.term) > (kept.epoch, kept.result.term));
+        if outranks {
+            *pending = Some(PendingClaim {
+                result: result.clone(),
+                epoch,
+                auth_id: auth_id.to_string(),
+                peer_addr,
+                path,
+            });
+        }
+        drop(pending);
+        debug!(
+            claimant = %auth_id,
+            epoch = %epoch_label(epoch),
+            term = result.term,
+            kept = outranks,
+            "Holding a Main claim back during the discovery window"
+        );
+    }
+
+    /// Replay the claim held back during the discovery window through
+    /// [`Self::adopt_main`] (which verifies it again), once the window no
+    /// longer applies: it ended, or this node gained an epoch from a genesis
+    /// proof. Returns the outcome, or `None` when nothing was replayed.
+    pub async fn flush_pending_claim(&self, now_ms: u64) -> Option<AdoptOutcome> {
+        if self.in_discovery_window(now_ms) {
+            return None;
+        }
+        let pending = self.pending_claim.lock().take()?;
+        let outcome = self
+            .adopt_main_at(
+                MainClaim::Elected(&pending.result),
+                &pending.auth_id,
+                pending.path,
+                pending.peer_addr,
+                now_ms,
+            )
+            .await;
+        debug!(claimant = %pending.auth_id, ?outcome, "Replayed the Main claim held back during discovery");
+        Some(outcome)
+    }
+
+    /// Step 6 of [`Self::adopt_main`]: install the verified Main and apply
     /// everything that follows from it.
+    #[allow(clippy::too_many_arguments)]
     async fn commit_main(
         &self,
         claim: MainClaim<'_>,
@@ -1049,12 +1364,14 @@ impl NodeState {
         peer_addr: Option<SocketAddr>,
         now_ms: u64,
         previous: Option<VerifiedMain>,
+        epoch: Option<EpochId>,
     ) {
         let term = claim.term();
         *self.main.write().await = Some(VerifiedMain {
             node_id: auth_id.to_string(),
             term,
             kind: claim.kind(),
+            epoch,
             contact_ms: now_ms,
         });
         let is_self = auth_id == self.node_id;
@@ -1106,6 +1423,7 @@ impl NodeState {
             node_id = %self.node_id,
             old_main = previous.as_ref().map_or("none", |m| m.node_id.as_str()),
             new_main = %auth_id,
+            epoch = %epoch_label(epoch),
             term,
             kind = ?claim.kind(),
             path = path.label(),
@@ -1140,6 +1458,7 @@ impl NodeState {
             node_id: node_id.to_string(),
             term,
             kind: MainProofKind::Elected,
+            epoch: self.election.current_epoch_id(),
             contact_ms: crate::health::now_unix_ms(),
         });
     }
@@ -1547,8 +1866,8 @@ mod tests {
     async fn fencing_check_accepts_current_term() {
         let config = test_config("n1", "main");
         let node = NodeState::new(config, StorageMode::Full).unwrap();
-        // Advance the election manager's term to 2
-        node.election.advance_term(2);
+        // Move the election manager's term to 2, as a verified proof would.
+        node.election.advance_to_proof_term(None, 2).expect("legacy term 2");
         // incoming term == current election term → accepted
         assert!(node.fencing_check(2));
     }
@@ -1557,8 +1876,8 @@ mod tests {
     async fn fencing_check_rejects_stale_term() {
         let config = test_config("n1", "main");
         let node = NodeState::new(config, StorageMode::Full).unwrap();
-        // Advance the election manager's term to 2
-        node.election.advance_term(2);
+        // Move the election manager's term to 2, as a verified proof would.
+        node.election.advance_to_proof_term(None, 2).expect("legacy term 2");
         // stale terms are rejected
         assert!(!node.fencing_check(1));
         assert!(!node.fencing_check(0));
@@ -1591,6 +1910,7 @@ mod tests {
             blocked_requests: 5,
             rules_version: 1,
             config_version: 1,
+            main_proof: None,
         });
 
         node.broadcast(&msg);
@@ -1625,6 +1945,7 @@ mod tests {
             blocked_requests: 10,
             rules_version: 2,
             config_version: 2,
+            main_proof: None,
         });
 
         // Should not panic even though channel is closed
@@ -1666,6 +1987,7 @@ mod tests {
             blocked_requests: 0,
             rules_version: 0,
             config_version: 0,
+            main_proof: None,
         }
     }
 
@@ -1691,7 +2013,24 @@ mod tests {
         assert!(!node.is_lone_node());
         assert!(node.in_startup_hold(start));
         assert!(node.in_startup_hold(start + 4_999));
-        assert!(!node.in_startup_hold(start + 5_000));
+        // Without an epoch the hold extends over the discovery window
+        // (Addendum 1): startup_hold_ms + ANNOUNCE_INTERVAL_MS.
+        assert_eq!(node.discovery_end_ms(), start + 10_000);
+        assert!(node.in_discovery_window(start + 9_999));
+        assert!(node.in_startup_hold(start + 9_999));
+        assert!(!node.in_discovery_window(start + 10_000));
+        assert!(!node.in_startup_hold(start + 10_000));
+
+        // A node with an epoch has no discovery window: only the hold.
+        let pki = crate::test_support::TestPki::new();
+        let with_epoch = NodeState::new_at(mesh_config("a", "worker"), StorageMode::Full, start).unwrap();
+        with_epoch
+            .election
+            .enter_epoch(&pki.genesis_in("c", &crate::test_support::TestPki::epoch(1)), 0)
+            .expect("enter");
+        assert!(with_epoch.in_startup_hold(start + 4_999));
+        assert!(!with_epoch.in_discovery_window(start + 5_000));
+        assert!(!with_epoch.in_startup_hold(start + 5_000));
 
         let lone = NodeState::new_at(test_config("solo", "worker"), StorageMode::Full, start).unwrap();
         assert!(lone.is_lone_node());
@@ -1758,6 +2097,108 @@ mod tests {
         assert_eq!(node.verified_main().await.map(|m| m.contact_ms), after);
     }
 
+    /// T24 (unit), the ghost-Main fix: a heartbeat from the verified Main
+    /// refreshes its liveness only while it says it is Main. A restarted
+    /// elected Main comes back as a Worker and keeps heartbeating; its
+    /// followers must let it lapse.
+    #[tokio::test]
+    async fn the_verified_main_heartbeating_as_a_worker_lapses() {
+        let node = NodeState::new(mesh_config("b", "worker"), StorageMode::Full).unwrap();
+        node.install_main_for_test("a", 3).await;
+        let now = crate::health::now_unix_ms();
+        let before = node.verified_main().await.map(|m| m.contact_ms);
+
+        let silence = node.main_silence_ms();
+        for step in 1..=4 {
+            node.record_peer_heartbeat("a", &heartbeat_from("a", NodeRole::Worker), now + step * silence / 2)
+                .await;
+        }
+        assert_eq!(
+            node.verified_main().await.map(|m| m.contact_ms),
+            before,
+            "Worker heartbeats from the Main's id do not refresh it"
+        );
+        assert!(!node.main_is_live(now + silence + 1).await, "the ghost lapses");
+        assert!(
+            node.peers.read().await.iter().any(|p| p.node_id == "a"),
+            "it is still heard as a peer"
+        );
+    }
+
+    /// A Main proof carried on a heartbeat is adopted (A1.2.8), only from the
+    /// peer it names and at most once per peer per `ANNOUNCE_INTERVAL_MS / 2`.
+    #[tokio::test]
+    async fn heartbeat_carried_proofs_are_adopted_rate_limited_per_peer() {
+        let pki = crate::test_support::TestPki::new();
+        let started = crate::health::now_unix_ms().saturating_sub(60_000);
+        let node = NodeState::new_at(mesh_config("b", "worker"), StorageMode::Full, started).unwrap();
+        node.attach_cluster_identity(pki.identity("b"));
+        let now = crate::health::now_unix_ms();
+
+        let genesis = pki.genesis_in("a", &crate::test_support::TestPki::epoch(now));
+        let with_proof = |from: &str, proof: GenesisProof| Heartbeat {
+            main_proof: Some(MainProof::Genesis(proof)),
+            ..heartbeat_from(from, NodeRole::Main)
+        };
+
+        // Relayed by another peer: the heartbeat names a, the link is c.
+        node.handle_heartbeat("c", &with_proof("a", genesis.clone()), now, None)
+            .await;
+        assert!(node.main_node_id().await.is_none(), "a relayed proof is ignored");
+
+        node.handle_heartbeat("a", &with_proof("a", genesis.clone()), now, None)
+            .await;
+        assert_eq!(node.main_node_id().await.as_deref(), Some("a"));
+        let epoch = genesis.epoch_id().ok();
+        assert_eq!(node.election.current_epoch_id(), epoch);
+
+        // A newer epoch from a inside the limiter window is not even looked at;
+        // after the window it is adopted.
+        let newer = pki.genesis_in("a", &crate::test_support::TestPki::epoch(now + 1));
+        node.handle_heartbeat("a", &with_proof("a", newer.clone()), now + 1, None)
+            .await;
+        assert_eq!(node.election.current_epoch_id(), epoch, "rate-limited");
+        node.handle_heartbeat(
+            "a",
+            &with_proof("a", newer.clone()),
+            now + ANNOUNCE_INTERVAL_MS / 2 + 1,
+            None,
+        )
+        .await;
+        assert_eq!(node.election.current_epoch_id(), newer.epoch_id().ok());
+    }
+
+    /// Only a Main announces, and it announces its own proof.
+    #[tokio::test]
+    async fn only_a_main_announces_its_proof() {
+        let pki = crate::test_support::TestPki::new();
+        let node = NodeState::new(mesh_config("a", "main"), StorageMode::Full).unwrap();
+        node.attach_cluster_identity(pki.identity("a"));
+        assert!(node.main_announcement().await.is_none(), "no proof yet");
+
+        let proof = pki.genesis_in("a", &crate::test_support::TestPki::epoch(1));
+        let epoch = node.install_own_genesis(proof.clone()).await.expect("install");
+        assert_eq!(node.election.current_epoch_id(), Some(epoch));
+        assert_eq!(node.verified_main().await.and_then(|m| m.epoch), Some(epoch));
+        assert!(matches!(
+            node.main_announcement().await,
+            Some(MainProof::Genesis(ref g)) if g.epoch == proof.epoch
+        ));
+        assert!(
+            node.install_own_genesis(proof).await.is_err(),
+            "the same epoch cannot be opened twice"
+        );
+        assert!(
+            node.install_own_genesis(pki.genesis_in("b", &crate::test_support::TestPki::epoch(2)))
+                .await
+                .is_err(),
+            "nor one naming another node"
+        );
+
+        node.demote_to_worker().await;
+        assert!(node.main_announcement().await.is_none(), "a Worker announces nothing");
+    }
+
     #[tokio::test]
     async fn heartbeats_from_undeclared_nodes_do_not_register_peers() {
         let node = NodeState::new(mesh_config("b", "worker"), StorageMode::Full).unwrap();
@@ -1777,17 +2218,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dialled_links_track_versions_per_peer() {
+    async fn dialled_links_track_each_link_per_peer() {
         let node = NodeState::new(mesh_config("a", "worker"), StorageMode::Full).unwrap();
         assert!(!node.has_dialled_link());
         node.note_dialled_link("b", LinkVersion::V1);
         node.note_dialled_link("c", LinkVersion::V2);
         node.note_dialled_link("stranger", LinkVersion::V1);
         assert!(node.has_dialled_link());
-        assert_eq!(node.connected_v1_links(), 1, "only declared members count");
         node.note_dialled_link("b", LinkVersion::V2);
-        assert_eq!(node.connected_v1_links(), 0, "b is reachable over v2 as well");
         node.drop_dialled_link("b", LinkVersion::V2);
+        assert!(node.has_dialled_link(), "b still has its v1 link");
         node.drop_dialled_link("b", LinkVersion::V1);
         node.drop_dialled_link("c", LinkVersion::V2);
         node.drop_dialled_link("stranger", LinkVersion::V1);

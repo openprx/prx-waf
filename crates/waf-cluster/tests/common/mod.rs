@@ -6,10 +6,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use base64::Engine as _;
 use parking_lot::Mutex;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls_pki_types::pem::PemObject as _;
-use waf_cluster::crypto::{ca::CertificateAuthority, node_cert::NodeCertificate, vote::ClusterIdentity};
+use waf_cluster::crypto::{
+    ca::CertificateAuthority,
+    node_cert::NodeCertificate,
+    vote::{ClusterIdentity, EpochId},
+};
 use waf_cluster::protocol::{ClusterMessage, ElectionResult, GenesisProof, SignedGrant};
 use waf_cluster::{ClusterConfig, NodeState, StorageMode};
 
@@ -47,19 +52,81 @@ impl TestPki {
         Arc::new(ClusterIdentity::new(&cert.cert_pem, &cert.key_pem, &ca_der).expect("cluster identity"))
     }
 
-    /// A single grant: `voter` votes for `candidate` in `term`.
+    /// A single legacy grant: `voter` votes for `candidate` in `term`, with no
+    /// cluster epoch.
     pub fn grant(&self, voter: &str, term: u64, candidate: &str) -> SignedGrant {
-        self.identity(voter).sign_grant(term, candidate)
+        self.identity(voter).sign_grant(None, term, candidate)
     }
 
-    /// A whole ballot: every listed voter grants `candidate` its vote in `term`.
+    /// A whole legacy ballot: every listed voter grants `candidate` its vote in
+    /// `term`.
     pub fn grants(&self, voters: &[&str], term: u64, candidate: &str) -> Vec<SignedGrant> {
         voters.iter().map(|v| self.grant(v, term, candidate)).collect()
     }
 
-    /// A genesis proof for `node_id`, signed with this cluster's CA key (B11).
+    /// A cluster epoch minted at `issued_at_ms` (random nonce), so tests can
+    /// order epochs by time.
+    pub fn epoch(issued_at_ms: u64) -> EpochId {
+        EpochId::mint(issued_at_ms).expect("mint epoch")
+    }
+
+    /// The genesis proof (epoch certificate) that opens `epoch` with `node_id`
+    /// as its Main, signed with this cluster's CA key (B11, Addendum 1).
+    pub fn genesis_in(&self, node_id: &str, epoch: &EpochId) -> GenesisProof {
+        waf_cluster::crypto::vote::sign_genesis(self.ca.key_pem(), node_id, epoch).expect("genesis proof")
+    }
+
+    /// A genesis proof for `node_id` in a fresh epoch minted now. Two calls
+    /// give two different epochs: keep the proof to present the same one twice.
     pub fn genesis(&self, node_id: &str) -> GenesisProof {
-        waf_cluster::crypto::vote::sign_genesis(self.ca.key_pem(), node_id).expect("genesis proof")
+        self.genesis_in(node_id, &Self::epoch(now_ms()))
+    }
+
+    /// A quorum certificate in the epoch `cert` opens: every listed voter
+    /// grants `elected` its vote in `term`, signed over that epoch.
+    pub fn election_result_in(&self, cert: &GenesisProof, term: u64, elected: &str, voters: &[&str]) -> ElectionResult {
+        let epoch = cert.epoch_id().expect("canonical epoch");
+        ElectionResult {
+            term,
+            elected_id: elected.to_string(),
+            grants: voters
+                .iter()
+                .map(|v| self.identity(v).sign_grant(Some(&epoch), term, elected))
+                .collect(),
+            epoch: Some(cert.clone()),
+        }
+    }
+
+    /// A quorum certificate as a pre-epoch build signed it: every grant is over
+    /// the old `vote-grant/v1` payload (no epoch). Used to show that every
+    /// certificate minted before the upgrade is dead (T19).
+    pub fn v1_election_result(&self, term: u64, elected: &str, voters: &[&str]) -> ElectionResult {
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let grants = voters
+            .iter()
+            .map(|voter| {
+                let cert = self.node_cert(voter);
+                let key_der = PrivateKeyDer::from_pem_slice(cert.key_pem.as_bytes()).expect("key");
+                let key = ring::signature::Ed25519KeyPair::from_pkcs8_maybe_unchecked(key_der.secret_der())
+                    .expect("ed25519 node key");
+                let leaf = CertificateDer::pem_slice_iter(cert.cert_pem.as_bytes())
+                    .next()
+                    .expect("leaf")
+                    .expect("parse leaf");
+                let payload = format!("prx-waf/cluster/vote-grant/v1\n{term:016x}\n{elected}");
+                SignedGrant {
+                    cert_b64: b64.encode(leaf.as_ref()),
+                    chain_b64: Vec::new(),
+                    signature_b64: b64.encode(key.sign(payload.as_bytes()).as_ref()),
+                }
+            })
+            .collect();
+        ElectionResult {
+            term,
+            elected_id: elected.to_string(),
+            grants,
+            epoch: None,
+        }
     }
 
     /// A join token bound to `node_id`, minted with this cluster's CA key.
@@ -67,12 +134,14 @@ impl TestPki {
         waf_cluster::crypto::token::generate_token_for_node(self.ca.key_pem(), 3_600_000, node_id).expect("join token")
     }
 
-    /// An `ElectionResult` whose quorum certificate really is signed by `voters`.
+    /// A legacy `ElectionResult` (no epoch) whose quorum certificate really is
+    /// signed by `voters`.
     pub fn election_result(&self, term: u64, elected: &str, voters: &[&str]) -> ElectionResult {
         ElectionResult {
             term,
             elected_id: elected.to_string(),
             grants: self.grants(voters, term, elected),
+            epoch: None,
         }
     }
 }
