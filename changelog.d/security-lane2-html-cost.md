@@ -5,19 +5,30 @@
   with seven headers of nested `<div>` tags held a worker thread for about
   150 ms, and about 230 ms when the markup ended in `<template>`. The lane is on
   by default and parses in `log_only` mode too, so any client able to send a
-  request could stall the proxy with a few of them in flight. A linear pre-scan
-  now declines any field with more than 256 tags before it is parsed (counted
-  as `prxwaf_budget_events_total{subsystem="lane2_detector",limit="input_cap"}`),
-  the walk over the parsed tree is linear, and the lane's work per request is
-  capped by a new `[content_security.budget] lane2_deadline_ms` (default 5),
-  checked between views and detectors. When it passes, the rest of the lane's
-  work for that request is skipped and the request is marked degraded; the
-  pattern rules and the OWASP CRS still inspect and decide the request in
-  `log_only` and in `enforce` mode. Header fields now have their own, lower
+  request could stall the proxy with a few of them in flight; one tag carrying
+  thousands of attributes did the same in a single field. A linear pre-scan
+  now declines, before it is parsed, any field that would build more than 256
+  elements, give one tag more than 64 attributes, or make the parser compare
+  formatting tags such as `<b>` and `<a>` and their attributes beyond a fixed
+  budget. Such a field is counted as
+  `prxwaf_budget_events_total{subsystem="lane2_detector",limit="input_cap"}`
+  and the request is marked degraded. The walk over the parsed tree is linear,
+  and the lane's work per request is capped by a new
+  `[content_security.budget] lane2_deadline_ms` (default 5), checked between
+  views and detectors, of which the header phase may spend
+  `lane2_header_deadline_ms` (default 2) so that header fields cannot leave a
+  body with no inspection. When either passes, the rest of the lane's work for
+  that phase or request is skipped, the request is marked degraded, and it is
+  counted as `limit="header_deadline_ms"` or `limit="deadline_ms"` under
+  `subsystem="lane2_budget"`; the pattern rules and the OWASP CRS still
+  inspect and decide the request in `log_only` and in `enforce` mode. Header
+  fields now have their own, lower
   caps: `max_header_field_input_bytes` (default 8192; a longer header field is
   left to the pattern rules and the CRS, counted as `field_input_bytes` and
   marked degraded), `max_header_ast_attempts` (default 3) and
-  `max_header_html_parse_attempts` (default 3). Separately, the gateway's
+  `max_header_html_parse_attempts` (default 3); one set above its
+  request-wide cap has no effect and is named in a warning when the
+  configuration is loaded. Separately, the gateway's
   32 KiB limit on one header's folded value now also applies to a header sent
   on a single line, measured after a non-UTF-8 value is widened for
   inspection, and such a request is refused with 431 like an oversized folded

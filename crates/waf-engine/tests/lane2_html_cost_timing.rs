@@ -27,7 +27,8 @@ use bytes::Bytes;
 use waf_common::config::{AppConfig, load_config};
 use waf_common::{HostConfig, RequestCtx};
 use waf_engine::checks::content_security::{
-    ContentInspectionState, ContentSecuritySubsystem, InspectionScope, RuntimeContentSecurityConfig,
+    ContentInspectionState, ContentSecuritySubsystem, InspectionScope, PreprocessCtx, Provenance,
+    RuntimeContentSecurityConfig, SemanticDetector, View, XssDomDetector, XssJsTokenDetector,
 };
 use waf_engine::checks::{Check, DirTraversalCheck, RceCheck, SqlInjectionCheck, XssCheck};
 use waf_engine::{Lane1BodyBudget, WafEngine, WafEngineConfig};
@@ -308,6 +309,202 @@ fn html_parse_cost_by_shape() -> TestResult {
             "  {label:<40}: {:>12?} ({} bytes, {start_tags} start tags, {elements} elements)",
             median(t),
             input.len()
+        );
+    }
+    Ok(())
+}
+
+/// One call of the XSS DOM detector and the JS token detector after it, as
+/// they are registered, on one body view: the most one view can spend between
+/// two Lane 2 deadline checks. Returns the time and whether the DOM detector
+/// admitted the view (a declined view degrades the request; nothing else does
+/// on a fresh request state).
+fn detector_pair(text: &str) -> (Duration, bool) {
+    let req = request(0, &[], &Arc::new(HostConfig::default()));
+    let ctx = PreprocessCtx {
+        scope: InspectionScope::Body,
+        req: &req,
+    };
+    let view = View {
+        location: "body".into(),
+        round: 0,
+        text: text.into(),
+        lower_trunc: text.to_ascii_lowercase(),
+        provenance: Provenance::Raw,
+    };
+    let (dom, js) = (XssDomDetector::new(), XssJsTokenDetector::new());
+    let mut st = ContentInspectionState::default();
+    let started = Instant::now();
+    let a = dom.detect(&view, &ctx, &mut st);
+    let b = js.detect(&view, &ctx, &mut st);
+    let took = started.elapsed();
+    std::hint::black_box((a, b));
+    (took, !st.is_degraded())
+}
+
+/// `s`, then `unit` repeated while the result stays within `cap` bytes.
+fn fill_to(mut s: String, unit: &str, cap: usize) -> String {
+    while s.len() + unit.len() <= cap {
+        s.push_str(unit);
+    }
+    s
+}
+
+/// One `tag` with distinct attributes `a0 a1 …` up to `cap` bytes, or `attrs`
+/// of them when that is given.
+fn attr_tag(tag: &str, attrs: Option<usize>, cap: usize) -> Result<String, std::fmt::Error> {
+    let mut s = format!("<{tag}");
+    let mut i = 0usize;
+    while attrs.map_or(s.len() < cap - 8, |n| i < n) {
+        write!(s, " a{i:x}")?;
+        i += 1;
+    }
+    s.push('>');
+    Ok(s)
+}
+
+/// `n` formatting elements of one name, each with `k` shared attributes and a
+/// distinct `x`: html5ever's Noah's Ark check compares every new one with
+/// every earlier one, cloning and sorting both attribute lists each time.
+fn noahs_ark(n: usize, k: usize) -> Result<String, std::fmt::Error> {
+    let mut s = String::new();
+    for i in 0..n {
+        s.push_str("<b");
+        for a in 0..k {
+            write!(s, " a{a:x}")?;
+        }
+        write!(s, " x={i:x}>")?;
+    }
+    Ok(s)
+}
+
+/// The worst single detector call (B10 review F1): the XSS DOM detector and
+/// the JS token detector on one 16 KiB body view, by markup shape, with
+/// whether the pre-scan admits it. The Lane 2 deadline is checked between
+/// detectors, so the slowest admitted call here is how far one view can run
+/// past it. `docs/dos-budget.md` §1.3 quotes these figures.
+#[test]
+#[ignore = "timing evidence; run in release with --ignored --nocapture"]
+fn xss_detector_cost_by_shape() -> TestResult {
+    const KIB16: usize = 16 * 1024;
+    let mut shapes: Vec<(String, String)> = vec![
+        // The review's shapes (`review-probe-lane2.rs`).
+        ("adoption agency, 256 tags".into(), adoption(128)?),
+        (
+            "255 <div> + </p> flood".into(),
+            fill_to("<div>".repeat(255), "</p>", KIB16),
+        ),
+        (
+            "255 <div> + </br> flood".into(),
+            fill_to("<div>".repeat(255), "</br>", KIB16),
+        ),
+        ("<x> attribute flood".into(), attr_tag("x", None, KIB16)?),
+        ("<body> attribute flood".into(), attr_tag("body", None, KIB16)?),
+        (
+            "<body> attribute flood, 8 KiB".into(),
+            attr_tag("body", None, 8 * 1024)?,
+        ),
+        (
+            "adoption(128) + </b> flood".into(),
+            fill_to(adoption(128)?, "</b>", KIB16),
+        ),
+        (
+            "adoption(127) + <div> + </p> flood".into(),
+            fill_to(format!("{}<div>", adoption(127)?), "</p>", KIB16),
+        ),
+        ("<table> + 250 <b x=i> + x</p> flood".into(), {
+            let mut s = String::from("<table>");
+            for i in 0..250 {
+                write!(s, "<b x={i}>")?;
+            }
+            fill_to(s, "x</p>", KIB16)
+        }),
+        // What the caps still admit.
+        ("<table> + 250 <b x=i> + text".into(), {
+            let mut s = String::from("<table>");
+            for i in 0..250 {
+                write!(s, "<b x={i}>")?;
+            }
+            fill_to(s, "x", KIB16)
+        }),
+        ("<table> + 250 <b x=i> + text + </b> flood".into(), {
+            let mut s = String::from("<table>");
+            for i in 0..250 {
+                write!(s, "<b x={i}>")?;
+            }
+            fill_to(s, "x</b>", KIB16)
+        }),
+        ("<body> with 64 attributes".into(), attr_tag("body", Some(64), KIB16)?),
+        (
+            "<body> with 64 attributes + adoption(127)".into(),
+            format!("{}{}", attr_tag("body", Some(64), KIB16)?, adoption(127)?),
+        ),
+        ("64-attribute tags to 16 KiB".into(), {
+            let tag = attr_tag("x", Some(64), KIB16)?;
+            fill_to(String::new(), &tag, KIB16)
+        }),
+        ("255 <div> + 255 formatting reconstruction".into(), reconstruction(127)?),
+        // A leading `<body` adds the detector's document reparse of the same
+        // markup: the costliest admitted shapes, parsed twice.
+        (
+            "<body> + adoption(127) + </b> flood".into(),
+            fill_to(format!("<body>{}", adoption(127)?), "</b>", KIB16),
+        ),
+        ("<body> + <table> + 250 <b x=i> + text + </b> flood".into(), {
+            let mut s = String::from("<body><table>");
+            for i in 0..250 {
+                write!(s, "<b x={i}>")?;
+            }
+            fill_to(s, "x</b>", KIB16)
+        }),
+        (
+            "<body> + Noah's Ark, 64 <b> x 30 shared attrs".into(),
+            format!("<body>{}", noahs_ark(64, 30)?),
+        ),
+        (
+            "<body> + Noah's Ark, 128 <b> x 6 shared attrs".into(),
+            format!("<body>{}", noahs_ark(128, 6)?),
+        ),
+    ];
+    // Over the formatting-work cap, then the costliest shapes within it:
+    // F x (F + 2A) <= 262 144 with F tags of k + 1 attributes each.
+    for (n, k) in [
+        (255, 4),
+        (255, 8),
+        (255, 14),
+        (128, 30),
+        (64, 62),
+        (255, 0),
+        (170, 2),
+        (128, 6),
+        (90, 12),
+        (64, 30),
+        (32, 62),
+    ] {
+        let markup = noahs_ark(n, k)?;
+        if markup.len() <= KIB16 {
+            shapes.push((format!("Noah's Ark, {n} <b> x {k} shared attrs"), markup));
+        }
+    }
+    println!("XSS DOM + JS token detector, one body view, median of {RUNS} runs");
+    for (label, input) in &shapes {
+        let mut t = Vec::new();
+        let mut admitted = false;
+        for _ in 0..RUNS {
+            let (took, ok) = detector_pair(input);
+            t.push(took);
+            admitted = ok;
+        }
+        let start_tags = input
+            .as_bytes()
+            .windows(2)
+            .filter(|w| matches!(w, [b'<', next] if next.is_ascii_alphabetic()))
+            .count();
+        println!(
+            "  {label:<44}: {:>12?} ({} bytes, {start_tags} start tags, {})",
+            median(t),
+            input.len(),
+            if admitted { "admitted" } else { "declined" }
         );
     }
     Ok(())

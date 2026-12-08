@@ -392,7 +392,8 @@ Lane 2's own copy, independent of the Lane 1 constant), `MAX_VALUE_NODES` 256
 `AST_MAX_INPUT_BYTES` 256 B (`:1836`), `MAX_AST_NESTING` 12 (`:1819`),
 `SHELL_AST_MAX_INPUT_BYTES` 2 KiB (`:2263`), `SHELL_MAX_NESTING_DEPTH` 20
 (`:2280`), `SHELL_WALK_MAX_DEPTH` 32 (`:2268`), `SHELL_MAX_WORD_PARSES` 32
-(`:2286`), `XSS_MAX_INPUT_BYTES` 16 KiB and `XSS_MAX_ELEMENTS` 256 start tags
+(`:2286`), `XSS_MAX_INPUT_BYTES` 16 KiB, `XSS_MAX_ELEMENTS` 256 elements,
+`XSS_MAX_ATTRIBUTES_PER_TAG` 64 and `XSS_MAX_FORMATTING_WORK` 262 144
 (`xss_dom.rs`).
 
 **The HTML parse is charged in elements, not bytes.** The XSS DOM detector
@@ -400,11 +401,21 @@ hands each view that looks like markup to `html5ever`, whose tokenizer is linear
 but whose tree builder is not: every start tag scans the stack of open elements,
 the list of active formatting elements, or both, so a parse costs O(elements x
 open depth), and a few recovery paths (the adoption agency algorithm, formatting
-reconstruction) grow the tree itself faster than the input. Bytes do not bound
-that, so before any parse a linear pre-scan counts the view's start tags (`<`
-followed by a letter) and declines the view above 256. A tag that is opened and
-never closed adds one to the depth, so the same count bounds the nesting depth;
-there is no separate depth cap. Cost of one parse, release build, median of 15
+reconstruction) grow the tree itself faster than the input. Two more costs are
+quadratic in what one tag carries: the tokenizer checks every new attribute of
+a tag against the tag's earlier ones, and every formatting start tag (`a`, `b`,
+`i`, `font`, `nobr` and the like) is compared with each formatting element
+already open, cloning and sorting both attribute lists ("Noah's Ark"). Bytes
+bound none of that, so before any parse one linear pre-scan declines the view
+when it would build more than 256 elements (every start tag, `<` followed by a
+letter, plus every `</p>` and `</br>`, which build an element too), give one
+tag more than 64 attributes, or buy formatting comparisons over `F x (F + 2A)`
+= 262 144, for `F` formatting start tags carrying `A` attributes between them.
+The pre-scan follows the tokenizer's tag states, and every reading of them at
+once, so a quote or a tag in a comment cannot hide the attributes after it
+(B10 review F1). A tag that is opened and never closed adds one to the depth,
+so the element count bounds the nesting depth; there is no separate depth cap.
+Cost of one parse, release build, median of 15
 (`tests/lane2_html_cost_timing.rs`, `html_parse_cost_by_shape`):
 
 | Shape | Bytes | Start tags | Elements built | One parse | Pre-scan |
@@ -418,16 +429,43 @@ there is no separate depth cap. Cost of one parse, release build, median of 15
 | formatting reconstruction | 2 568 | 255 | 384 | 0.53 ms | parsed |
 | formatting reconstruction | 10 653 | 1 025 | 1 539 | 7.3 ms | declined |
 
-So the costliest view one parse admits is about 1.2 ms, and a request admits at
+The element cap is not higher because the adoption-agency shape quadruples its
+tree for every doubling of the cap.
+
+What one detector call costs is what matters for the deadline (§2.1), and it is
+more than one parse: a view that opens `<body`, `<frameset>` or `<html>` is
+parsed a second time as a document, and the JS token detector runs after the
+DOM detector on the same view. The XSS DOM detector and the JS token detector
+on one 16 KiB view, release build, median of 15
+(`xss_detector_cost_by_shape`; the host was loaded, load average 15-19 on 12
+cores):
+
+| Shape | Before B10 round 1 | Now | Pre-scan |
+|---|---|---|---|
+| one tag, 3 330 distinct attributes | 14.5 ms | 2.5 µs | declined (attributes) |
+| `<body>` with 3 330 distinct attributes (two parses) | 29-49 ms | 2.5 µs | declined (attributes) |
+| 255 `<div>`, then `</p>` to 16 KiB (4 034 elements) | 3.1 ms | 16 µs | declined (elements) |
+| `<table>`, 250 `<b x=i>`, then `x</p>` to 16 KiB | 4-12 ms | 22 µs | declined (elements) |
+| 255 `<b>` of 15 attributes each | 14.6 ms | 0.13 ms | declined (formatting work) |
+| 256-tag adoption agency | 1.5 ms | 1.5 ms | parsed |
+| 256-tag adoption agency, then `</b>` to 16 KiB | 2.1 ms | 2.1 ms | parsed |
+| `<table>`, 250 `<b x=i>`, then `x</b>` to 16 KiB | 2.5 ms | 2.5 ms | parsed |
+| 64 `<b>` of 31 attributes each (at the formatting cap) | 3.0 ms | 3.0 ms | parsed |
+| `<body>`, then 64 `<b>` of 31 attributes each (two parses) | 6.0 ms | 6.0 ms | parsed |
+
+So the costliest view one detector call admits is about **3 ms**, and about
+**6 ms** when the view also earns the document reparse. A request admits at
 most `max_html_parse_attempts_per_request` parses (6), of which the header phase
 may take `max_header_html_parse_attempts` (3), all inside the Lane 2 deadline
-(§2.1). The cap is not higher because the adoption-agency shape quadruples its
-tree for every doubling of the cap. A declined view is counted under
-`lane2_detector{limit="input_cap"}` like the byte cap, and, like the other
-detector input caps, is not `degraded`: the view is still scored by the lane's
-other detectors and by Lane 1. Ordinary markup sits far below the cap; a page
-fragment of 512 elements does not, and is left to Lane 1's XSS rules and the
-lane's token detectors, as a fragment over 16 KiB always was.
+(§2.1). A declined view is counted under `lane2_detector{limit="input_cap"}`
+like the byte cap, and, unlike the other detectors' input caps, it degrades the
+request (B10 review F3): the JS token detector only classifies the contexts this
+detector extracts, so a declined view has no Lane 2 XSS coverage at all, and
+padding a browser never renders (tags in a comment or an attribute value) is
+enough to cause it. Lane 1's XSS rules still read the view. Ordinary markup sits
+far below the caps; a page fragment of 512 elements, or of more than about 220
+links with two attributes each, does not, and is left to Lane 1's XSS rules, as
+a fragment over 16 KiB always was.
 
 The walk over the parsed tree is O(nodes). Until the audit-V1 fix the comment on
 the byte cap called the whole detector O(n); it was not. The tree builder was
@@ -523,20 +561,23 @@ this budget**, so an exhausted budget costs decode coverage only.
 | `max_header_ast_attempts` | 3 | the header phase's share of `max_ast_attempts_per_request` |
 | `max_header_html_parse_attempts` | 3 | the header phase's share of `max_html_parse_attempts_per_request` |
 | `lane2_deadline_ms` | 5 | Lane 2 time per request, summed over every phase |
+| `lane2_header_deadline_ms` | 2 | the header phase's share of `lane2_deadline_ms` (at most it) |
 
-Exceed behaviour is **degrade** for all fourteen keys: the unit of work is
+Exceed behaviour is **degrade** for all fifteen keys: the unit of work is
 skipped and `SemanticVerdict::degraded` is set. Crucially, exhaustion does
 **not** retract signals already found — the comment at `budget.rs:38-45`
 explains why: letting exhaustion clear the verdict would hand an attacker a
 one-request kill switch.
 
-Ten of the fourteen degrade through the budget's own `try_take_*` accounting
+Ten of the fifteen degrade through the budget's own `try_take_*` accounting
 (`budget.rs:374-478`). The three header-scope keys are not separate counters:
 while the header phase runs, `try_admit_field_input`, `try_take_ast_attempt` and
 `try_take_html_parse_attempt` apply the lower of the header cap and the
 request-wide cap, so the header fields can no longer buy the request's whole
-budget before the body is read, and a header cap set above the request-wide one
-changes nothing. The deadline is checked by the subsystem itself (below). The
+budget before the body is read. A header cap set above the request-wide one
+changes nothing, and a `WARN` names it when the config is loaded (B10 review
+F5). The deadline and its header slice are checked by the subsystem itself
+(below). The
 other three — `max_views_per_field`,
 `max_tokens_per_view` and `max_decode_rounds` — are enforced inside the
 preprocessor's loops, because the unit they bound (a field, a view, a decode
@@ -644,17 +685,38 @@ V1 request showed what that costs: seven 16 KiB headers of nested `<div>` took
 on one Pingora worker. `lane2_deadline_ms` is wall-clock time, measured only
 while Lane 2 runs and summed over the header phase and every body window. It is
 checked before each view and before each detector, so a detector that is already
-running is never cut short and the overshoot is at most one detector call: about
-1.2 ms for the costliest HTML parse the pre-scan admits (§1.3). When it passes,
-the request's remaining Lane 2 work is skipped, the request is marked
-`degraded`, and signals already found stand. Lane 1 and CRS run before Lane 2 in
-every phase and are never skipped, so they still decide, in `log_only` and in
-`enforce` alike. The expiry has no `prxwaf_budget_events_total` label of its
-own: it is counted by `prxwaf_degraded_requests_total` and logged at `WARN`,
-at most once every 30 seconds per process, with the host, path and scope of the
-request that tripped it and the number of expiries since the process started. Lane 2 stays on the request's worker
-thread; moving it to a blocking pool would trade a bounded stall for a queue
-and is not done.
+running is never cut short and the overshoot is at most one detector call:
+measured, about 3 ms for the costliest view the XSS pre-scan admits, and about
+6 ms when that view also earns the detector's document reparse (§1.3). When it
+passes, the request's remaining Lane 2 work is skipped, the request is marked
+`degraded`, and signals already found stand. In every phase Lane 1 runs before
+Lane 2 and CRS (phase 13) after it, and the deadline skips neither, so they
+still decide, in `log_only` and in `enforce` alike. The expiry is counted under
+`prxwaf_budget_events_total{subsystem="lane2_budget", limit="deadline_ms"}`,
+once per request, besides `prxwaf_degraded_requests_total`, and logged at
+`WARN`, at most once every 30 seconds per process, with the host, path and
+scope of the request that tripped it and the number of expiries since the
+process started. Lane 2 stays on the request's worker thread; moving it to a
+blocking pool would trade a bounded stall for a queue and is not done.
+
+**The header phase has a slice of its own.** `lane2_header_deadline_ms` (2 of
+the 5 ms) is where the header phase stops; the body windows keep the rest of
+`lane2_deadline_ms`, minus what the header phase spent. Without it, header
+fields of the costliest admitted markup could spend the whole deadline before
+the body was read and leave a body payload with no Lane 2 inspection, without
+the body itself doing anything unusual (B10 review F2). A header-phase expiry
+degrades the request, counts under `limit="header_deadline_ms"` and has its own
+throttled `WARN`; the request-wide expiry is still counted once, under
+`deadline_ms`, if the body then runs out too. Setting the slice equal to
+`lane2_deadline_ms` turns it off.
+
+**Residual R12: a deadline expiry never refuses.** In `enforce` mode an expiry
+is a request Lane 2 could not finish, and so could not block; it is degraded,
+counted and logged, and Lane 1 and CRS still decide it, but nothing refuses it
+for the expiry alone. Whether a host in `enforce` mode should refuse a request
+whose Lane 2 deadline expired (and with which status) is an owner decision,
+recorded as a follow-up; until then `deadline_ms` in `enforce` mode is the
+number to alert on.
 
 Measured on the audit's inputs, release build, median of 15, header phase
 through a real `WafEngine` with the shipped config and CRS
@@ -1430,7 +1492,8 @@ coverage boundary, not a threshold, so there is no moment at which it "binds".
 | `max_header_field_input_bytes` | `lane2_budget` | `field_input_bytes` |
 | `max_header_ast_attempts` | `lane2_budget` | `ast_attempts` |
 | `max_header_html_parse_attempts` | `lane2_budget` | `html_parse_attempts` |
-| `lane2_deadline_ms` | — | none; `prxwaf_degraded_requests_total` and a `WARN` |
+| `lane2_deadline_ms` | `lane2_budget` | `deadline_ms` |
+| `lane2_header_deadline_ms` | `lane2_budget` | `header_deadline_ms` |
 | `[content_security.lane1] max_body_bytes` | `lane1_body` | `max_body_bytes` |
 
 The three loop-enforced `lane2_budget` rows count **events**, not requests:
@@ -1443,11 +1506,10 @@ revision described — enforced in the preprocessor's loops rather than through
 `try_take_*`, so they narrowed inspection without setting `degraded` and without
 a counter. §2.1 states what each one deliberately stays quiet about.
 
-**Every configurable Lane 2 key but the deadline is now counted.** The three
-header-scope caps count under the labels of the request-wide caps they lower;
-`lane2_deadline_ms` has no label yet, and its expiry is counted only by
-`prxwaf_degraded_requests_total` and named by its throttled `WARN` (§2.1).
-Before that, `max_decode_rounds` was the
+**Every configurable Lane 2 key is now counted.** The three header-scope caps
+count under the labels of the request-wide caps they lower; the deadline and
+its header slice each have a label of their own, counted once per request
+(§2.1). Before the deadline, `max_decode_rounds` was the
 last exception, on the argument that exhausting it leaves the field inspected
 with a residual encoded layer rather than uninspected — the argument this section
 still makes for `MAX_DECODE_PASSES` above, which has no `degraded` channel to
