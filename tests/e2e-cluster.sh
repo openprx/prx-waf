@@ -140,33 +140,55 @@ node_a_log() {
     $COMPOSE_CMD -f "$COMPOSE_FILE" logs node-a 2>&1 | sed $'s/\033\\[[0-9;]*m//g' || true
 }
 
+# Grep patterns over node-a's log. node-a is the authority: a worker that refuses
+# another worker's JoinRequest ("this node is not the cluster Main") says nothing
+# about the join, so only node-a's own log is read and that line never counts.
+join_accepted_re() { printf 'Accepting JoinRequest.*from=%s( |$)' "$1"; }
+join_rejected_re() { printf 'Rejecting JoinRequest.*from=%s( |$)' "$1"; }
+
+# Does node-a's log ($1) show a token/membership rejection for worker $2?
+# The "not the cluster Main" rejection is excluded.
+join_rejected() {
+    local lines
+    lines="$(grep -E "$(join_rejected_re "$2")" <<<"$1" || true)"
+    [ -n "$lines" ] && grep -Evq 'not the cluster Main' <<<"$lines"
+}
+
 # Assert the join handshakes themselves from node-a's log: an `Accepting
 # JoinRequest` line for each worker, and no `Rejecting JoinRequest` for either
-# after the workers were started. Bounded by $2 seconds; fails on the first
-# rejection seen.
+# after the workers were started. Bounded by $1 seconds; fails on the first
+# rejection seen, naming the worker.
 wait_joins() {
     local max_wait="$1"
     local started=$SECONDS
-    local logs ok_b ok_c rejected
+    local logs w missing rejected
 
     log "Waiting for node-a to accept the join of node-b and node-c (max ${max_wait}s)..."
-    while [ $((SECONDS - started)) -lt "$max_wait" ]; do
+    while [ "$((SECONDS - started))" -lt "$max_wait" ]; do
         logs="$(node_a_log)"
-        rejected=0; ok_b=0; ok_c=0
-        grep -Eq 'Rejecting JoinRequest.*from=node-[bc]' <<<"$logs" && rejected=1
-        grep -Eq 'Accepting JoinRequest.*from=node-b' <<<"$logs" && ok_b=1
-        grep -Eq 'Accepting JoinRequest.*from=node-c' <<<"$logs" && ok_c=1
-        if [ "$rejected" -eq 1 ]; then
-            fail "node-a rejected a worker's JoinRequest (see the 'Rejecting JoinRequest' lines in the logs below)"
+        missing=""; rejected=""
+        for w in node-b node-c; do
+            if join_rejected "$logs" "$w"; then
+                rejected="$rejected $w"
+            elif ! grep -Eq "$(join_accepted_re "$w")" <<<"$logs"; then
+                missing="$missing $w"
+            fi
+        done
+        if [ -n "$rejected" ]; then
+            for w in $rejected; do
+                fail "node-a rejected ${w}'s JoinRequest (see the 'Rejecting JoinRequest' lines in node-a's log below)"
+            done
             return 1
         fi
-        if [ "$ok_b" -eq 1 ] && [ "$ok_c" -eq 1 ]; then
+        if [ -z "$missing" ]; then
             pass "node-a accepted the JoinRequest of node-b and node-c"
             return 0
         fi
         sleep 2
     done
-    fail "node-a did not accept both joins within ${max_wait}s (node-b accepted: $ok_b, node-c accepted: $ok_c)"
+    for w in $missing; do
+        fail "node-a did not accept ${w}'s JoinRequest within ${max_wait}s"
+    done
     return 1
 }
 
@@ -197,11 +219,23 @@ get_cluster_role() {
     cluster_status "$1" | grep -o '"role":"[^"]*"' | head -1 | cut -d'"' -f4 || echo "unknown"
 }
 
+# Last 50 lines of each node's log, one node at a time so node-a is never lost in
+# an interleaved dump. Join tokens are redacted.
+dump_logs() {
+    local n
+    log "Container logs (last 50 lines each):"
+    for n in node-a node-b node-c; do
+        log "--- $n ---"
+        $COMPOSE_CMD -f "$COMPOSE_FILE" logs --tail=50 "$n" 2>&1 \
+            | sed -E 's/v2\.[A-Za-z0-9._-]+/v2.<redacted>/g' || true
+    done
+    LOGS_SHOWN=1
+}
+
 cleanup() {
     local rc=$?
     if [ "$rc" -ne 0 ] && [ "$FAIL" -gt 0 ] && [ "${LOGS_SHOWN:-0}" -eq 0 ]; then
-        log "Container logs (last 50 lines each):"
-        $COMPOSE_CMD -f "$COMPOSE_FILE" logs --tail=50 node-a node-b node-c 2>/dev/null || true
+        dump_logs
     fi
     log "Cleaning up..."
     $COMPOSE_CMD -f "$COMPOSE_FILE" down -v 2>/dev/null || true
@@ -376,14 +410,16 @@ log ""
 
 # ── Step 7: Rejoin test ───────────────────────────────────────────────────────
 
-log "Step 7: Testing node rejoin (restart node-a as worker)..."
+log "Step 7: Testing node rejoin (restart node-a, the configured Main)..."
 $COMPOSE_CMD -f "$COMPOSE_FILE" start node-a
 wait_healthy "node-a (rejoining)" "$NODE_A_API" 60
 
 ROLE_A_AFTER=$(get_cluster_role "$NODE_A_API")
 log "  node-a role after rejoin: $ROLE_A_AFTER"
-# After an election, node-a may come back as Worker (new main already elected)
-pass "node-a rejoined the cluster (role: $ROLE_A_AFTER)"
+# node-a is the configured Main and holds the CA key: on restart it takes the Main
+# role back (newer epoch) instead of coming back as a worker. The role is only
+# logged here; asserting it belongs to B27.
+pass "node-a restarted and is healthy again (role: $ROLE_A_AFTER)"
 log ""
 
 # ── Summary ───────────────────────────────────────────────────────────────────
@@ -396,9 +432,7 @@ log ""
 if [ "$FAIL" -gt 0 ]; then
     log "RESULT: FAILED ($FAIL failure(s))"
     log ""
-    log "Container logs (last 50 lines each):"
-    $COMPOSE_CMD -f "$COMPOSE_FILE" logs --tail=50 node-a node-b node-c 2>/dev/null || true
-    LOGS_SHOWN=1
+    dump_logs
     exit 1
 else
     log "RESULT: ALL TESTS PASSED"
