@@ -16,6 +16,12 @@ uuid = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 
+[features]
+# Exposes `Database::connect_lazy_for_tests`, a never-connecting pool for tests
+# of crates that take an `Arc<Database>`. Enabled only through dev-dependencies;
+# it must never appear in a normal-profile feature tree.
+test-support = []
+
 [dev-dependencies]
 # Test-only: `#[tokio::test(start_paused = true)]` drives the retention
 # scheduler's multi-hour timers deterministically without real sleeps.
