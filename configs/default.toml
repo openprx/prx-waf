@@ -332,6 +332,24 @@ retention_prune_interval_hours = 6      # sweep cadence; clamped to >= 1
 retention_prune_batch_size = 5000       # rows per DELETE; clamped to 1..=100000
 
 # ── Phase 5: Response Caching ─────────────────────────────────────────────────
+# OFF by default, and opt-in per site. A WAF is not a CDN: nothing is cached
+# unless `enabled = true` AND `hosts` lists the site (the `host` of a
+# `[[hosts]]` entry or admin-UI site, exactly as configured, case-insensitive,
+# no wildcards). `enabled = true` with an empty `hosts` caches nothing.
+#
+# For a listed site the cache admits only:
+#   - GET/HEAD requests without a body, Authorization, Cookie, Upgrade, Range,
+#     If-Range, If-Match, If-None-Match, If-Modified-Since or If-Unmodified-Since;
+#   - 200 responses (never 206) without Set-Cookie, whose Vary names nothing but
+#     Accept-Encoding, and whose Cache-Control explicitly allows a shared cache:
+#     `s-maxage=N`, or `max-age=N`, or `public`, with none of no-store, no-cache
+#     or private.
+# TTL: s-maxage, else max-age, capped at `max_ttl_secs`. A `public` response with
+# neither is held for `default_ttl_secs` (also capped). Not stored: no
+# Cache-Control at all (an Expires header alone does not qualify), a lifetime of
+# 0, and must-revalidate / proxy-revalidate without a lifetime, since this cache
+# never revalidates. Each entry expires after its own lifetime.
+#
 # `max_size_mb` is a real byte budget for resident response bodies, not an entry
 # count: each entry is charged its body + headers + cache key + a fixed 256 B of
 # bookkeeping, and the cache evicts (LRU/TinyLFU) to stay within the total. A
@@ -346,7 +364,8 @@ retention_prune_batch_size = 5000       # rows per DELETE; clamped to 1..=100000
 # un-cached, never truncated, and counted as `oversize_rejects`. Separately the
 # proxy never caches a body over 8 MiB regardless of this setting.
 [cache]
-enabled = true
+enabled = false
+hosts = []                      # e.g. ["static.example.com"]
 max_size_mb = 256
 default_ttl_secs = 60
 max_ttl_secs = 3600

@@ -1,9 +1,27 @@
 //! In-memory LRU response cache backed by `moka`.
 //!
+//! # Off by default, opt-in per host
+//!
+//! A WAF is not a CDN. Serving one client's origin response to another is
+//! only safe when the origin says so, so this cache is built only when
+//! `[cache] enabled = true` **and** `[cache] hosts` names at least one site
+//! ([`ResponseCache::from_config`]), and it only ever serves or stores
+//! responses for the sites listed there ([`ResponseCache::admits_host`]).
+//!
+//! # Admission
+//!
+//! * Request side ([`cacheable_request`]): `GET`/`HEAD` only, and never with a
+//!   body, `Authorization`, `Cookie`, `Upgrade`, `Range`, `If-Range`,
+//!   `If-Match`, `If-None-Match`, `If-Modified-Since` or `If-Unmodified-Since`.
+//! * Response side ([`ResponseCache::store_lifetime`], checked before the body
+//!   is buffered and again in [`ResponseCache::put`]): status `200` only (never
+//!   `206`), no `Set-Cookie`, no `Vary` other than `Accept-Encoding`, and
+//!   explicit shared freshness in `Cache-Control` — see [`StoreRefusal`] and
+//!   [`ResponseCache::store_lifetime`] for the exact rules and the TTL.
+//!
 //! Cache key = `scheme|method|host|port|path?query|ae=<normalised Accept-Encoding>`
-//! (see [`ResponseCache::make_key`]).
-//! Respects Cache-Control directives: `no-cache`, `no-store`, `private`, `max-age=N`,
-//! and never stores a response carrying `Set-Cookie`.
+//! (see [`ResponseCache::make_key`]). Each entry expires after its own
+//! lifetime, not after the cache-wide `max_ttl_secs`.
 //!
 //! The cache is bounded **by bytes, not by entries**: `cache.max_size_mb` is
 //! converted to a byte budget and handed to moka as a weighted capacity, with
@@ -12,12 +30,16 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use http::HeaderMap;
+use http::header;
+use moka::Expiry;
 use moka::future::Cache;
 use moka::notification::RemovalCause;
 use tracing::{debug, trace};
+use waf_common::config::CacheConfig;
 
 // ─── Memory accounting constants ──────────────────────────────────────────────
 
@@ -91,7 +113,8 @@ pub struct CachedResponse {
     /// Response headers as (name, value) pairs
     pub headers: Vec<(String, String)>,
     pub body: Bytes,
-    /// Seconds until expiry (from insertion time)
+    /// Seconds until expiry (from insertion time). Enforced per entry (a moka
+    /// expiry policy); the cache-wide `max_ttl_secs` is only the ceiling.
     pub max_age: u64,
     /// Precomputed memory footprint in bytes (see [`entry_weight`]).
     ///
@@ -136,19 +159,82 @@ pub struct CacheStatsSnapshot {
     pub oversize_rejects: u64,
 }
 
+/// Expires every entry after its own lifetime ([`CachedResponse::max_age`]).
+///
+/// Without it moka knows only the cache-wide `time_to_live` (`max_ttl_secs`),
+/// so every entry lived that long whatever lifetime the origin had given it.
+struct EntryLifetime;
+
+impl Expiry<String, Arc<CachedResponse>> for EntryLifetime {
+    fn expire_after_create(
+        &self,
+        _key: &String,
+        value: &Arc<CachedResponse>,
+        _created_at: Instant,
+    ) -> Option<Duration> {
+        Some(Duration::from_secs(value.max_age))
+    }
+
+    /// A re-insert under the same key (two concurrent misses both storing)
+    /// carries its own lifetime; the default would keep the old one.
+    fn expire_after_update(
+        &self,
+        _key: &String,
+        value: &Arc<CachedResponse>,
+        _updated_at: Instant,
+        _duration_until_expiry: Option<Duration>,
+    ) -> Option<Duration> {
+        Some(Duration::from_secs(value.max_age))
+    }
+}
+
 /// Shared response cache
 pub struct ResponseCache {
     inner: Cache<String, Arc<CachedResponse>>,
     stats: Arc<CacheStats>,
+    /// Lifetime of a `public` response that names no lifetime of its own,
+    /// already capped at `max_ttl` (see [`Self::store_lifetime`]).
     default_ttl: Duration,
     max_ttl: Duration,
     /// Total byte budget (`max_size_mb` × 1 MiB, floored at [`MIN_CACHE_BYTES`]).
     max_bytes: u64,
     /// Largest single entry that will be admitted, in bytes.
     max_entry_bytes: u64,
+    /// Sites whose responses may be cached, lower-cased: `HostConfig::host`
+    /// values from `[cache] hosts`. Empty means no site.
+    hosts: Box<[String]>,
 }
 
 impl ResponseCache {
+    /// Build the proxy's cache from `[cache]`, or `None` when nothing may be
+    /// cached: `enabled = false` (the default), or no site listed in `hosts`.
+    ///
+    /// The cache is opt-in per host. `enabled = true` on its own caches
+    /// nothing, which is what keeps a configuration written for the old
+    /// cache-every-host default from silently turning this WAF into a shared
+    /// cache for every site.
+    #[must_use]
+    pub fn from_config(config: &CacheConfig) -> Option<Arc<Self>> {
+        if !config.enabled {
+            return None;
+        }
+        let hosts: Vec<String> = config
+            .hosts
+            .iter()
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect();
+        if hosts.is_empty() {
+            return None;
+        }
+        Some(Self::build(
+            config.max_size_mb,
+            config.default_ttl_secs,
+            config.max_ttl_secs,
+            hosts.into_boxed_slice(),
+        ))
+    }
+
     /// Create a new cache bounded by **bytes**.
     ///
     /// `max_size_mb` is converted to a byte budget and handed to moka as a
@@ -165,7 +251,15 @@ impl ResponseCache {
     /// A single entry may not exceed `budget / 16` (see [`MAX_ENTRY_FRACTION`]);
     /// larger responses are refused by [`Self::put`] rather than admitted and
     /// never truncated.
+    ///
+    /// A cache built here admits **no** site ([`Self::admits_host`] is always
+    /// `false`); it is what the management API holds when the proxy has no
+    /// cache. The proxy's cache comes from [`Self::from_config`].
     pub fn new(max_size_mb: u64, default_ttl_secs: u64, max_ttl_secs: u64) -> Arc<Self> {
+        Self::build(max_size_mb, default_ttl_secs, max_ttl_secs, Box::default())
+    }
+
+    fn build(max_size_mb: u64, default_ttl_secs: u64, max_ttl_secs: u64, hosts: Box<[String]>) -> Arc<Self> {
         // MiB → bytes. Saturating: an absurd `max_size_mb` clamps to u64::MAX
         // instead of wrapping to a tiny budget.
         let max_bytes = max_size_mb.saturating_mul(1024 * 1024).max(MIN_CACHE_BYTES);
@@ -186,17 +280,34 @@ impl ResponseCache {
                     evict_stats.evictions.fetch_add(1, Ordering::Relaxed);
                 }
             })
+            // Per-entry lifetime; `time_to_live` stays as the hard ceiling.
+            .expire_after(EntryLifetime)
             .time_to_live(Duration::from_secs(max_ttl_secs))
             .build();
 
         Arc::new(Self {
             inner,
             stats,
-            default_ttl: Duration::from_secs(default_ttl_secs),
+            default_ttl: Duration::from_secs(default_ttl_secs.min(max_ttl_secs)),
             max_ttl: Duration::from_secs(max_ttl_secs),
             max_bytes,
             max_entry_bytes,
+            hosts,
         })
+    }
+
+    /// Whether responses for this site may be served from, or stored in, the
+    /// cache: `host` (a `HostConfig::host`) is listed in `[cache] hosts`,
+    /// compared ASCII case-insensitively. No wildcards.
+    #[must_use]
+    pub fn admits_host(&self, host: &str) -> bool {
+        self.hosts.iter().any(|h| h.eq_ignore_ascii_case(host))
+    }
+
+    /// The opted-in sites, lower-cased, in configuration order.
+    #[must_use]
+    pub fn hosts(&self) -> &[String] {
+        &self.hosts
     }
 
     /// Total byte budget this cache will keep its contents within.
@@ -265,39 +376,61 @@ impl ResponseCache {
         result
     }
 
-    /// Store a response, honouring Cache-Control directives.
+    /// How long a response may be stored, or why it may not be stored at all.
     ///
-    /// Returns `false` if the response must not be cached.
-    pub async fn put(
-        &self,
-        key: String,
-        status: u16,
-        headers: Vec<(String, String)>,
-        body: Bytes,
-        cache_control: Option<&str>,
-    ) -> bool {
-        // Only cache 2xx responses.
-        if !(200..300).contains(&status) {
-            return false;
+    /// The single store decision, run by the proxy before it buffers a body
+    /// and again by [`Self::put`]. `headers` are the response headers as
+    /// `(name, value)` pairs, every line of a repeated name included.
+    ///
+    /// Stored only when **all** of these hold:
+    ///
+    /// * the status is `200` — never `206` or any other status;
+    /// * there is no `Set-Cookie`;
+    /// * `Vary` is absent or names only `Accept-Encoding`, which the key
+    ///   already covers; `Vary: *` or any other member refuses the store;
+    /// * `Cache-Control` explicitly allows a shared cache to keep it: it has
+    ///   `s-maxage`, `max-age` or `public`, and none of `no-store`, `no-cache`
+    ///   or `private`. No `Cache-Control` means not stored; `Expires` alone
+    ///   does not qualify.
+    ///
+    /// The lifetime is `s-maxage` if present, else `max-age`, capped at
+    /// `max_ttl_secs`. A `public` response with neither is held for
+    /// `default_ttl_secs`, also capped at `max_ttl_secs`. A lifetime of zero,
+    /// an unparsable, negative or repeated `s-maxage`/`max-age`, and
+    /// `must-revalidate`/`proxy-revalidate` without a lifetime all mean not
+    /// stored: this cache never revalidates.
+    pub fn store_lifetime(&self, status: u16, headers: &[(String, String)]) -> Result<Duration, StoreRefusal> {
+        if status != 200 {
+            return Err(StoreRefusal::Status);
         }
-
         // Never cache a response that sets a cookie: it is, by definition,
         // user/session specific and caching it would serve one user's cookie
-        // (and cached body) to everyone else — a cache-poisoning / cross-user
-        // leak. This is a hard safety net independent of the request-side
-        // Authorization/Cookie checks performed by the proxy.
-        if headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("set-cookie")) {
-            debug!(key = %key, "skipping cache: response carries Set-Cookie");
-            return false;
+        // (and cached body) to everyone else.
+        if header_lines(headers, "set-cookie").next().is_some() {
+            return Err(StoreRefusal::SetCookie);
         }
+        if !vary_is_covered_by_key(header_lines(headers, "vary")) {
+            return Err(StoreRefusal::Vary);
+        }
+        let directives = CacheDirectives::parse(header_lines(headers, "cache-control"));
+        let lifetime = directives.shared_lifetime(self.default_ttl)?;
+        let ttl = lifetime.min(self.max_ttl);
+        if ttl.is_zero() {
+            return Err(StoreRefusal::NoLifetime);
+        }
+        Ok(ttl)
+    }
 
-        let ttl = match parse_cache_control(cache_control) {
-            CacheDecision::NoStore | CacheDecision::NoCache | CacheDecision::Private => {
-                debug!(key = %key, "skipping cache: Cache-Control directive");
+    /// Store a response if [`Self::store_lifetime`] admits it.
+    ///
+    /// Returns `false` if the response must not be cached.
+    pub async fn put(&self, key: String, status: u16, headers: Vec<(String, String)>, body: Bytes) -> bool {
+        let ttl = match self.store_lifetime(status, &headers) {
+            Ok(ttl) => ttl,
+            Err(reason) => {
+                debug!(key = %key, ?reason, "skipping cache: response not storable");
                 return false;
             }
-            CacheDecision::MaxAge(secs) => Duration::from_secs(secs.min(self.max_ttl.as_secs())),
-            CacheDecision::Default => self.default_ttl,
         };
 
         // Per-entry admission cap. Refuse the whole response — never store a
@@ -380,6 +513,195 @@ impl ResponseCache {
     }
 }
 
+// ─── Request admission ────────────────────────────────────────────────────────
+
+/// Why a request is neither served from nor stored in the shared cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestBypass {
+    /// Not `GET` or `HEAD`.
+    Method,
+    /// `Authorization` or `Cookie`: the response is specific to this client.
+    Credentials,
+    /// `Range` or `If-Range`: the origin may answer with a fragment (`206`).
+    Range,
+    /// `If-Match`, `If-None-Match`, `If-Modified-Since` or
+    /// `If-Unmodified-Since`: the answer depends on what this client holds.
+    Conditional,
+    /// The request carries a body (`Transfer-Encoding`, or a `Content-Length`
+    /// other than `0`), which the key does not cover.
+    Body,
+    /// `Upgrade`: a protocol switch, never a cacheable exchange.
+    Upgrade,
+    /// An `Accept-Encoding` line that is not valid UTF-8, so the key's
+    /// encoding dimension cannot be derived from it.
+    AcceptEncoding,
+}
+
+/// Whether a request may use the shared cache, judged from its method and
+/// headers alone; on success, the normalised `Accept-Encoding` key dimension.
+///
+/// Site opt-in ([`ResponseCache::admits_host`]) and an h2 body announced only
+/// by the stream state are the caller's to check: neither is visible here.
+pub fn cacheable_request(method: &str, headers: &HeaderMap) -> Result<&'static str, RequestBypass> {
+    if method != "GET" && method != "HEAD" {
+        return Err(RequestBypass::Method);
+    }
+    if headers.contains_key(header::AUTHORIZATION) || headers.contains_key(header::COOKIE) {
+        return Err(RequestBypass::Credentials);
+    }
+    if headers.contains_key(header::RANGE) || headers.contains_key(header::IF_RANGE) {
+        return Err(RequestBypass::Range);
+    }
+    if headers.contains_key(header::IF_MATCH)
+        || headers.contains_key(header::IF_NONE_MATCH)
+        || headers.contains_key(header::IF_MODIFIED_SINCE)
+        || headers.contains_key(header::IF_UNMODIFIED_SINCE)
+    {
+        return Err(RequestBypass::Conditional);
+    }
+    if headers.contains_key(header::TRANSFER_ENCODING)
+        || headers
+            .get_all(header::CONTENT_LENGTH)
+            .iter()
+            .any(|v| v.as_bytes().trim_ascii() != b"0")
+    {
+        return Err(RequestBypass::Body);
+    }
+    if headers.contains_key(header::UPGRADE) {
+        return Err(RequestBypass::Upgrade);
+    }
+
+    // Every `Accept-Encoding` line counts, not just the first: the origin
+    // joins them, so a key built from the first alone could file one
+    // encoding's body under another's bucket.
+    let lines = headers
+        .get_all(header::ACCEPT_ENCODING)
+        .iter()
+        .map(|value| std::str::from_utf8(value.as_bytes()))
+        .collect::<Result<Vec<&str>, _>>()
+        .map_err(|_| RequestBypass::AcceptEncoding)?;
+    Ok(normalize_accept_encoding(&lines.join(", ")))
+}
+
+// ─── Response admission ───────────────────────────────────────────────────────
+
+/// Why a response is not stored. See [`ResponseCache::store_lifetime`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreRefusal {
+    /// Any status but `200`; `206` in particular is only a fragment.
+    Status,
+    /// `Set-Cookie`: the response belongs to one client.
+    SetCookie,
+    /// `Vary: *`, or a `Vary` member other than `Accept-Encoding`: the response
+    /// depends on a request header the key does not cover.
+    Vary,
+    /// `no-store`, `no-cache` or `private`.
+    Forbidden,
+    /// No explicit shared freshness: no `Cache-Control`, or one with none of
+    /// `public`, `s-maxage` or `max-age`. `Expires` alone does not qualify.
+    NoSharedFreshness,
+    /// A lifetime of zero, an unparsable, negative or repeated `s-maxage` /
+    /// `max-age`, or `must-revalidate` / `proxy-revalidate` without a
+    /// lifetime. This cache never revalidates.
+    NoLifetime,
+}
+
+/// The values of every line of `name` (ASCII case-insensitive) in a header
+/// list.
+fn header_lines<'a>(headers: &'a [(String, String)], name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+    headers
+        .iter()
+        .filter(move |(n, _)| n.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+/// `true` when every `Vary` member is `Accept-Encoding`, which the key's
+/// encoding dimension already covers (or there is no `Vary` at all).
+fn vary_is_covered_by_key<'a>(lines: impl Iterator<Item = &'a str>) -> bool {
+    lines
+        .flat_map(|line| line.split(','))
+        .map(str::trim)
+        .filter(|member| !member.is_empty())
+        .all(|member| member.eq_ignore_ascii_case("accept-encoding"))
+}
+
+/// A `max-age` / `s-maxage` directive as parsed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Lifetime {
+    #[default]
+    Absent,
+    Secs(u64),
+    /// Unparsable, negative, missing its value, or given twice (RFC 9111
+    /// §4.2.1 allows treating a repeated directive as stale).
+    Invalid,
+}
+
+impl Lifetime {
+    fn record(&mut self, value: Option<&str>) {
+        *self = match (*self, value.map(|v| v.trim().trim_matches('"').parse::<u64>())) {
+            (Self::Absent, Some(Ok(secs))) => Self::Secs(secs),
+            _ => Self::Invalid,
+        };
+    }
+}
+
+/// The `Cache-Control` directives the store decision reads.
+#[derive(Debug, Default)]
+struct CacheDirectives {
+    public: bool,
+    forbidden: bool,
+    must_revalidate: bool,
+    s_maxage: Lifetime,
+    max_age: Lifetime,
+}
+
+impl CacheDirectives {
+    /// Parse every `Cache-Control` line. Directive names are matched whole and
+    /// case-insensitively; `private="field"` and `no-cache="field"` forbid the
+    /// store as their bare forms do. Unknown directives are ignored.
+    fn parse<'a>(lines: impl Iterator<Item = &'a str>) -> Self {
+        let mut d = Self::default();
+        for directive in lines.flat_map(|line| line.split(',')) {
+            let (name, value) = match directive.split_once('=') {
+                Some((name, value)) => (name.trim(), Some(value)),
+                None => (directive.trim(), None),
+            };
+            if name.eq_ignore_ascii_case("public") {
+                d.public = true;
+            } else if name.eq_ignore_ascii_case("private")
+                || name.eq_ignore_ascii_case("no-store")
+                || name.eq_ignore_ascii_case("no-cache")
+            {
+                d.forbidden = true;
+            } else if name.eq_ignore_ascii_case("must-revalidate") || name.eq_ignore_ascii_case("proxy-revalidate") {
+                d.must_revalidate = true;
+            } else if name.eq_ignore_ascii_case("s-maxage") {
+                d.s_maxage.record(value);
+            } else if name.eq_ignore_ascii_case("max-age") {
+                d.max_age.record(value);
+            }
+        }
+        d
+    }
+
+    /// The lifetime a shared cache may keep this response for, before the
+    /// `max_ttl` cap; `public_default` is what a bare `public` gets.
+    fn shared_lifetime(&self, public_default: Duration) -> Result<Duration, StoreRefusal> {
+        if self.forbidden {
+            return Err(StoreRefusal::Forbidden);
+        }
+        if self.s_maxage == Lifetime::Invalid || self.max_age == Lifetime::Invalid {
+            return Err(StoreRefusal::NoLifetime);
+        }
+        match (self.s_maxage, self.max_age) {
+            (Lifetime::Secs(secs), _) | (Lifetime::Absent, Lifetime::Secs(secs)) => Ok(Duration::from_secs(secs)),
+            _ if self.public && self.must_revalidate => Err(StoreRefusal::NoLifetime),
+            _ if self.public => Ok(public_default),
+            _ => Err(StoreRefusal::NoSharedFreshness),
+        }
+    }
+}
+
 /// Normalise an `Accept-Encoding` request header into a single canonical token
 /// used as the cache Vary dimension.
 ///
@@ -401,44 +723,23 @@ fn normalize_accept_encoding(header: &str) -> &'static str {
     }
 }
 
-// ─── Cache-Control parser ─────────────────────────────────────────────────────
-
-enum CacheDecision {
-    Default,
-    NoStore,
-    NoCache,
-    Private,
-    MaxAge(u64),
-}
-
-fn parse_cache_control(header: Option<&str>) -> CacheDecision {
-    let Some(header) = header else {
-        return CacheDecision::Default;
-    };
-    let lower = header.to_lowercase();
-    if lower.contains("no-store") {
-        return CacheDecision::NoStore;
-    }
-    if lower.contains("no-cache") {
-        return CacheDecision::NoCache;
-    }
-    if lower.contains("private") {
-        return CacheDecision::Private;
-    }
-    for part in lower.split(',') {
-        let part = part.trim();
-        if let Some(rest) = part.strip_prefix("max-age=")
-            && let Ok(secs) = rest.trim().parse::<u64>()
-        {
-            return CacheDecision::MaxAge(secs);
-        }
-    }
-    CacheDecision::Default
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Headers of a response that explicitly allows shared caching.
+    fn shared(extra: &[(&str, &str)]) -> Vec<(String, String)> {
+        let mut headers = vec![("cache-control".to_string(), "public, max-age=60".to_string())];
+        headers.extend(extra.iter().map(|(n, v)| ((*n).to_string(), (*v).to_string())));
+        headers
+    }
+
+    fn lines(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(n, v)| ((*n).to_string(), (*v).to_string()))
+            .collect()
+    }
 
     #[test]
     fn make_key_includes_scheme_host_port_and_method() {
@@ -480,9 +781,8 @@ mod tests {
             .put(
                 key.clone(),
                 200,
-                vec![("set-cookie".to_string(), "sid=abc".to_string())],
+                shared(&[("set-cookie", "sid=abc")]),
                 Bytes::from_static(b"body"),
-                None,
             )
             .await;
         assert!(!stored, "responses with Set-Cookie must never be cached");
@@ -497,9 +797,8 @@ mod tests {
             .put(
                 key.clone(),
                 200,
-                vec![("content-type".to_string(), "text/plain".to_string())],
+                shared(&[("content-type", "text/plain")]),
                 Bytes::from_static(b"hello"),
-                None,
             )
             .await;
         assert!(stored);
@@ -513,7 +812,12 @@ mod tests {
         let cache = ResponseCache::new(8, 60, 3600);
         let key = ResponseCache::make_key("http", "GET", "a.com", 80, "/x", "", "");
         let stored = cache
-            .put(key.clone(), 200, Vec::new(), Bytes::from_static(b"x"), Some("no-store"))
+            .put(
+                key.clone(),
+                200,
+                lines(&[("cache-control", "no-store")]),
+                Bytes::from_static(b"x"),
+            )
             .await;
         assert!(!stored);
         assert!(cache.get(&key).await.is_none());
@@ -565,7 +869,7 @@ mod tests {
         assert_eq!(cache.max_entry_bytes(), 64 * 1024);
         let key = ResponseCache::make_key("http", "GET", "a.com", 80, "/big", "", "");
         let body = Bytes::from(vec![b'x'; 128 * 1024]);
-        let stored = cache.put(key.clone(), 200, Vec::new(), body, None).await;
+        let stored = cache.put(key.clone(), 200, shared(&[]), body).await;
         assert!(!stored, "an entry over the per-entry cap must be refused");
         // Refused entirely: no truncated body is served on a later request.
         assert!(cache.get(&key).await.is_none());
@@ -575,7 +879,7 @@ mod tests {
         // A response just under the cap is still cached, byte-exact.
         let small_key = ResponseCache::make_key("http", "GET", "a.com", 80, "/small", "", "");
         let small = Bytes::from(vec![b'y'; 60 * 1024]);
-        assert!(cache.put(small_key.clone(), 200, Vec::new(), small.clone(), None).await);
+        assert!(cache.put(small_key.clone(), 200, shared(&[]), small.clone()).await);
         let hit = cache.get(&small_key).await.expect("under-cap entry should be cached");
         assert_eq!(hit.body, small);
     }
@@ -588,7 +892,7 @@ mod tests {
         let body = Bytes::from(vec![b'z'; 64 * 1024]);
         for i in 0..1280 {
             let key = ResponseCache::make_key("http", "GET", "a.com", 80, &format!("/{i}"), "", "");
-            cache.put(key, 200, Vec::new(), body.clone(), None).await;
+            cache.put(key, 200, shared(&[]), body.clone()).await;
         }
         let (entries, bytes) = cache.usage().await;
         assert!(
@@ -609,14 +913,186 @@ mod tests {
         let cache = ResponseCache::new(8, 60, 3600);
         let a = ResponseCache::make_key("http", "GET", "a.com", 80, "/x", "", "");
         let b = ResponseCache::make_key("http", "GET", "b.com", 80, "/x", "", "");
-        cache
-            .put(a.clone(), 200, Vec::new(), Bytes::from_static(b"a"), None)
-            .await;
-        cache
-            .put(b.clone(), 200, Vec::new(), Bytes::from_static(b"b"), None)
-            .await;
+        cache.put(a.clone(), 200, shared(&[]), Bytes::from_static(b"a")).await;
+        cache.put(b.clone(), 200, shared(&[]), Bytes::from_static(b"b")).await;
         cache.purge_host("a.com").await;
         assert!(cache.get(&a).await.is_none(), "a.com entry should be purged");
         assert!(cache.get(&b).await.is_some(), "b.com entry should remain");
+    }
+
+    // ── Store admission ──────────────────────────────────────────────────────
+
+    fn lifetime(cache_control: &str) -> Result<Duration, StoreRefusal> {
+        ResponseCache::new(8, 60, 3600).store_lifetime(200, &lines(&[("cache-control", cache_control)]))
+    }
+
+    #[test]
+    fn explicit_shared_freshness_sets_the_lifetime() {
+        // s-maxage wins over max-age for a shared cache.
+        assert_eq!(lifetime("max-age=30, s-maxage=120"), Ok(Duration::from_secs(120)));
+        assert_eq!(lifetime("max-age=30"), Ok(Duration::from_secs(30)));
+        assert_eq!(lifetime("S-MaxAge=45"), Ok(Duration::from_secs(45)));
+        assert_eq!(lifetime("max-age=\"30\""), Ok(Duration::from_secs(30)));
+        // A bare `public` gets default_ttl_secs.
+        assert_eq!(lifetime("public"), Ok(Duration::from_secs(60)));
+        // Every lifetime is capped at max_ttl_secs.
+        assert_eq!(lifetime("public, max-age=86400"), Ok(Duration::from_secs(3600)));
+        // must-revalidate with a lifetime is fine: the entry is dropped at expiry.
+        assert_eq!(
+            lifetime("public, max-age=10, must-revalidate"),
+            Ok(Duration::from_secs(10))
+        );
+    }
+
+    #[test]
+    fn forbidden_or_missing_freshness_is_not_stored() {
+        let cache = ResponseCache::new(8, 60, 3600);
+        assert_eq!(cache.store_lifetime(200, &[]), Err(StoreRefusal::NoSharedFreshness));
+        // `Expires` alone does not qualify.
+        assert_eq!(
+            cache.store_lifetime(200, &lines(&[("expires", "Thu, 01 Jan 2099 00:00:00 GMT")])),
+            Err(StoreRefusal::NoSharedFreshness)
+        );
+        assert_eq!(lifetime("must-revalidate"), Err(StoreRefusal::NoSharedFreshness));
+        for cc in [
+            "private, max-age=60",
+            "no-store",
+            "public, no-cache",
+            "max-age=60, private=\"set-cookie\"",
+        ] {
+            assert_eq!(lifetime(cc), Err(StoreRefusal::Forbidden), "{cc}");
+        }
+        for cc in [
+            "max-age=0",
+            "public, s-maxage=0, max-age=60",
+            "max-age=-1",
+            "max-age=soon",
+            "max-age",
+            "max-age=60, max-age=60",
+            "public, must-revalidate",
+            "public, proxy-revalidate",
+        ] {
+            assert_eq!(lifetime(cc), Err(StoreRefusal::NoLifetime), "{cc}");
+        }
+        // Directive names are matched whole, not as substrings.
+        assert_eq!(lifetime("x-private-ext, max-age=5"), Ok(Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn repeated_cache_control_lines_are_all_read() {
+        let cache = ResponseCache::new(8, 60, 3600);
+        let headers = lines(&[("cache-control", "public, max-age=60"), ("Cache-Control", "private")]);
+        assert_eq!(cache.store_lifetime(200, &headers), Err(StoreRefusal::Forbidden));
+    }
+
+    #[test]
+    fn only_200_is_stored() {
+        let cache = ResponseCache::new(8, 60, 3600);
+        for status in [201, 203, 204, 206, 301, 304, 404, 500] {
+            assert_eq!(
+                cache.store_lifetime(status, &shared(&[])),
+                Err(StoreRefusal::Status),
+                "{status}"
+            );
+        }
+        assert!(cache.store_lifetime(200, &shared(&[])).is_ok());
+    }
+
+    #[test]
+    fn vary_other_than_accept_encoding_is_not_stored() {
+        let cache = ResponseCache::new(8, 60, 3600);
+        for vary in ["*", "Origin", "X-Forwarded-Host", "accept-encoding, origin"] {
+            assert_eq!(
+                cache.store_lifetime(200, &shared(&[("vary", vary)])),
+                Err(StoreRefusal::Vary),
+                "{vary}"
+            );
+        }
+        // A second Vary line is read too.
+        assert_eq!(
+            cache.store_lifetime(200, &shared(&[("vary", "Accept-Encoding"), ("vary", "Cookie")])),
+            Err(StoreRefusal::Vary)
+        );
+        assert!(
+            cache
+                .store_lifetime(200, &shared(&[("vary", "Accept-Encoding")]))
+                .is_ok()
+        );
+        assert!(
+            cache
+                .store_lifetime(200, &shared(&[("Vary", " accept-encoding ,")]))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn zero_ttl_caps_refuse_the_store() {
+        // default_ttl_secs = 0: a bare `public` has no lifetime left.
+        let cache = ResponseCache::new(8, 0, 3600);
+        assert_eq!(
+            cache.store_lifetime(200, &lines(&[("cache-control", "public")])),
+            Err(StoreRefusal::NoLifetime)
+        );
+        // max_ttl_secs = 0 caps every lifetime to nothing.
+        let cache = ResponseCache::new(8, 60, 0);
+        assert_eq!(cache.store_lifetime(200, &shared(&[])), Err(StoreRefusal::NoLifetime));
+    }
+
+    /// moka's cache-wide `time_to_live` is `max_ttl_secs` (3600 s here); the
+    /// entry must still expire after its own one-second lifetime.
+    #[tokio::test]
+    async fn each_entry_expires_after_its_own_lifetime() {
+        let cache = ResponseCache::new(8, 60, 3600);
+        let key = ResponseCache::make_key("http", "GET", "a.com", 80, "/short", "", "");
+        let stored = cache
+            .put(
+                key.clone(),
+                200,
+                lines(&[("cache-control", "public, max-age=1")]),
+                Bytes::from_static(b"x"),
+            )
+            .await;
+        assert!(stored);
+        assert!(cache.get(&key).await.is_some(), "fresh entry must be served");
+        tokio::time::sleep(Duration::from_millis(1_300)).await;
+        assert!(
+            cache.get(&key).await.is_none(),
+            "an entry outlived its own max-age (cache-wide TTL used instead)"
+        );
+    }
+
+    // ── Host opt-in ──────────────────────────────────────────────────────────
+
+    #[test]
+    fn a_cache_built_without_hosts_admits_no_site() {
+        assert!(!ResponseCache::new(8, 60, 3600).admits_host("a.com"));
+    }
+
+    #[test]
+    fn from_config_needs_enabled_and_a_listed_host() {
+        let mut config = CacheConfig::default();
+        assert!(
+            ResponseCache::from_config(&config).is_none(),
+            "the default must cache nothing"
+        );
+        config.enabled = true;
+        assert!(
+            ResponseCache::from_config(&config).is_none(),
+            "enabled without hosts must cache nothing"
+        );
+        config.hosts = vec!["  ".to_string()];
+        assert!(ResponseCache::from_config(&config).is_none());
+        config.hosts = vec![" Static.Example.COM ".to_string()];
+        let cache = ResponseCache::from_config(&config).expect("enabled with a host");
+        assert!(cache.admits_host("static.example.com"));
+        assert!(cache.admits_host("STATIC.example.com"));
+        assert!(!cache.admits_host("www.example.com"));
+        assert!(!cache.admits_host("example.com"));
+        assert_eq!(cache.hosts(), ["static.example.com".to_string()]);
+        config.enabled = false;
+        assert!(
+            ResponseCache::from_config(&config).is_none(),
+            "hosts without enabled must cache nothing"
+        );
     }
 }

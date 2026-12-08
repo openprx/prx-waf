@@ -3753,25 +3753,30 @@ async fn init_async(config: &AppConfig) -> anyhow::Result<InitResult> {
     let mut api_state = AppState::new(Arc::clone(&db), Arc::clone(&engine), Arc::clone(&router))?;
 
     // Response cache. Built from config so the proxy and the management API
-    // (cache stats / purge endpoints) share a single instance. When caching is
-    // disabled the proxy receives `None` and behaves exactly as before.
-    let response_cache = if config.cache.enabled {
-        let cache = ResponseCache::new(
+    // (cache stats / purge endpoints) share a single instance. The cache is
+    // opt-in per host: it exists only with `[cache] enabled = true` and at
+    // least one site in `[cache] hosts`; otherwise the proxy receives `None`
+    // and performs no cache lookups or stores.
+    let response_cache = ResponseCache::from_config(&config.cache);
+    if let Some(cache) = &response_cache {
+        // Share the same cache with the API layer (stats/purge operate on it).
+        api_state.cache = Arc::clone(cache);
+        info!(
+            "Response cache enabled for {} host(s): {} (max {} MiB, bare-`public` TTL {}s, max TTL {}s)",
+            cache.hosts().len(),
+            cache.hosts().join(", "),
             config.cache.max_size_mb,
             config.cache.default_ttl_secs,
             config.cache.max_ttl_secs,
         );
-        // Share the same cache with the API layer (stats/purge operate on it).
-        api_state.cache = Arc::clone(&cache);
-        info!(
-            "Response cache enabled (max {} MiB, default TTL {}s, max TTL {}s)",
-            config.cache.max_size_mb, config.cache.default_ttl_secs, config.cache.max_ttl_secs,
+    } else if config.cache.enabled {
+        tracing::warn!(
+            "[cache] enabled = true but [cache] hosts lists no host: nothing is cached. The response cache is \
+             opt-in per host; list the sites to cache in [cache] hosts"
         );
-        Some(cache)
     } else {
         info!("Response cache disabled");
-        None
-    };
+    }
 
     // Apply security configuration
     api_state.cors_origins = config.security.cors_origins.clone();

@@ -16,7 +16,7 @@ use waf_engine::WafEngine;
 use waf_engine::checks::ResponseCheckSet;
 
 use crate::authority::{RequestAuthority, RouteAuthority, rewrite_absolute_form_to_origin, route_request_authority};
-use crate::cache::ResponseCache;
+use crate::cache::{ResponseCache, cacheable_request};
 use crate::context::{
     CACHE_BODY_LIMIT, FoldedHeaders, GatewayCtx, MAX_HEADER_VALUES_PER_NAME, body_inspection_policy,
     fold_request_headers, rightmost_forwarded_for,
@@ -221,45 +221,52 @@ impl WafProxy {
         }
     }
 
-    /// Compute the cache key for a request **iff** it is safe to cache.
+    /// Compute the cache key for a request **iff** it may use the shared cache.
     ///
-    /// Only `GET`/`HEAD` requests that carry no credentials (`Authorization` /
-    /// `Cookie`) are cacheable. Anything else returns `None` so it is never
-    /// served from — nor stored in — the shared cache (prevents cross-user
-    /// leakage / cache poisoning). Returns `None` unless a host is resolved.
-    fn cacheable_request_key(session: &Session, ctx: &GatewayCtx) -> Option<String> {
-        let head = session.req_header();
-        let method = head.method.as_str();
-        if method != "GET" && method != "HEAD" {
-            return None;
-        }
-        // Requests that carry credentials are user-specific: never share them.
-        if session.get_header("authorization").is_some() || session.get_header("cookie").is_some() {
+    /// The site must be opted in (`[cache] hosts`, see
+    /// [`ResponseCache::admits_host`]) and the request must pass
+    /// [`cacheable_request`]: `GET`/`HEAD` with no body, credentials,
+    /// `Upgrade`, range or conditional headers. Anything else returns `None`,
+    /// so it is never served from — nor stored in — the shared cache. Returns
+    /// `None` unless a host is resolved.
+    fn cacheable_request_key(session: &mut Session, ctx: &GatewayCtx, cache: &ResponseCache) -> Option<String> {
+        let host_config = ctx.host_config.as_ref()?;
+        if !cache.admits_host(&host_config.host) {
             return None;
         }
 
-        let host_config = ctx.host_config.as_ref()?;
         let scheme = if session.digest().and_then(|d| d.ssl_digest.as_ref()).is_some() {
             "https"
         } else {
             "http"
         };
-        let accept_encoding = session
-            .get_header("accept-encoding")
-            .and_then(|v| std::str::from_utf8(v.as_bytes()).ok())
-            .unwrap_or("");
-        let path = head.uri.path();
-        let query = head.uri.query().unwrap_or("");
-
-        Some(ResponseCache::make_key(
+        let head = session.req_header();
+        let method = head.method.as_str();
+        let accept_encoding = match cacheable_request(method, &head.headers) {
+            Ok(bucket) => bucket,
+            Err(reason) => {
+                debug!(?reason, "Response cache bypassed for this request");
+                return None;
+            }
+        };
+        let key = ResponseCache::make_key(
             scheme,
             method,
             &host_config.host,
             host_config.port,
-            path,
-            query,
+            head.uri.path(),
+            head.uri.query().unwrap_or(""),
             accept_encoding,
-        ))
+        );
+
+        // h2 announces a request body by leaving the HEADERS frame's stream
+        // open, which no header shows; HTTP/1.1 bodies were judged above from
+        // `Content-Length` / `Transfer-Encoding`.
+        if session.is_http2() && !session.is_body_empty() {
+            debug!("Response cache bypassed for an h2 request with a body");
+            return None;
+        }
+        Some(key)
     }
 
     /// Feed one response-body chunk to the response-phase detectors.
@@ -427,6 +434,25 @@ fn is_uncacheable_header(name: &str) -> bool {
             | "upgrade"
             | "set-cookie"
     )
+}
+
+/// Every upstream response header line as a `(name, value)` pair, or `None`
+/// when a value is not valid UTF-8.
+///
+/// A cached response is replayed from these strings, so a value that cannot be
+/// held as one would be replayed altered or not at all; such a response is not
+/// stored. Every line is kept, repeated names included, so the store decision
+/// sees every `Cache-Control`, `Vary` and `Set-Cookie` line rather than the
+/// first.
+fn storable_headers(headers: &http::HeaderMap) -> Option<Vec<(String, String)>> {
+    headers
+        .iter()
+        .map(|(name, value)| {
+            std::str::from_utf8(value.as_bytes())
+                .ok()
+                .map(|v| (name.as_str().to_string(), v.to_string()))
+        })
+        .collect()
 }
 
 /// Body value that withholds the current chunk from the upstream.
@@ -844,14 +870,16 @@ impl ProxyHttp for WafProxy {
         // Runs only after the WAF has cleared the request (a cache hit still
         // must pass every detection above; it only lets us skip the upstream).
         if let Some(cache) = &self.cache
-            && let Some(key) = Self::cacheable_request_key(session, ctx)
+            && let Some(key) = Self::cacheable_request_key(session, ctx, cache)
         {
             if let Some(hit) = cache.get(&key).await {
-                let mut response = pingora_http::ResponseHeader::build(hit.status, None)?;
+                let mut response = ResponseHeader::build(hit.status, None)?;
                 for (name, value) in &hit.headers {
-                    // Individual malformed headers must not fail the whole
-                    // response; skip them rather than aborting.
-                    let _ = response.insert_header(name.clone(), value.clone());
+                    // `append`, not `insert`: a repeated header (several `Link`
+                    // lines, say) is replayed line for line. Individual
+                    // malformed headers must not fail the whole response; skip
+                    // them rather than aborting.
+                    let _ = response.append_header(name.clone(), value.clone());
                 }
                 let _ = response.insert_header("x-cache", "HIT");
                 session.write_response_header(Box::new(response), false).await?;
@@ -1092,45 +1120,32 @@ impl ProxyHttp for WafProxy {
             }
         }
 
-        if self.cache.is_none() || ctx.cache_key.is_none() {
+        let Some(cache) = self.cache.as_ref() else {
+            return Ok(());
+        };
+        if ctx.cache_key.is_none() {
             return Ok(());
         }
 
+        // Early rejection, so a response that may not be stored is never
+        // buffered. `put()` runs the same decision again as a safety net.
         let status = upstream_response.status.as_u16();
-        let has_set_cookie = upstream_response.headers.contains_key("set-cookie");
-        let cache_control = upstream_response
-            .headers
-            .get("cache-control")
-            .and_then(|v| std::str::from_utf8(v.as_bytes()).ok())
-            .map(str::to_string);
-
-        // Early rejection so a no-store / private / non-2xx / cookie-bearing
-        // response is never buffered. `put()` re-checks these as a safety net.
-        let cc_forbids = cache_control.as_deref().is_some_and(|cc| {
-            let lower = cc.to_ascii_lowercase();
-            lower.contains("no-store") || lower.contains("no-cache") || lower.contains("private")
-        });
-        let storable = (200..300).contains(&status) && !has_set_cookie && !cc_forbids;
-        if !storable {
-            // Abandon the store; leave nothing to buffer.
+        let Some(headers) = storable_headers(&upstream_response.headers) else {
+            debug!("Not caching: a response header value is not UTF-8 and could not be replayed verbatim");
+            ctx.cache_key = None;
+            return Ok(());
+        };
+        if let Err(reason) = cache.store_lifetime(status, &headers) {
+            debug!(?reason, "Not caching the upstream response");
             ctx.cache_key = None;
             return Ok(());
         }
 
-        let mut headers = Vec::new();
-        for (name, value) in &upstream_response.headers {
-            let name = name.as_str();
-            if is_uncacheable_header(name) {
-                continue;
-            }
-            if let Ok(v) = std::str::from_utf8(value.as_bytes()) {
-                headers.push((name.to_string(), v.to_string()));
-            }
-        }
-
         ctx.cache_status = status;
-        ctx.cache_headers = headers;
-        ctx.cache_control = cache_control;
+        ctx.cache_headers = headers
+            .into_iter()
+            .filter(|(name, _)| !is_uncacheable_header(name))
+            .collect();
         ctx.cache_store = true;
         Ok(())
     }
@@ -1207,14 +1222,11 @@ impl ProxyHttp for WafProxy {
             let status = ctx.cache_status;
             let headers = std::mem::take(&mut ctx.cache_headers);
             let body_bytes = Bytes::copy_from_slice(&ctx.cache_body);
-            let cache_control = ctx.cache_control.take();
             ctx.cache_store = false;
             ctx.cache_body.clear();
 
             tokio::spawn(async move {
-                cache
-                    .put(key, status, headers, body_bytes, cache_control.as_deref())
-                    .await;
+                cache.put(key, status, headers, body_bytes).await;
             });
         }
 
@@ -1455,5 +1467,38 @@ mod tests {
         // Nothing to release yet: withhold rather than terminate the stream.
         assert_eq!(release_body(None, false), Some(Bytes::new()));
         assert_eq!(release_body(None, true), None);
+    }
+
+    // ── Cache store capture ──────────────────────────────────────────────────
+
+    /// Every line is captured, so the store decision reads the second
+    /// `Cache-Control` line too, not only the first.
+    #[test]
+    fn storable_headers_keep_every_line() {
+        let mut headers = http::HeaderMap::new();
+        headers.append("cache-control", http::HeaderValue::from_static("public, max-age=60"));
+        headers.append("cache-control", http::HeaderValue::from_static("private"));
+        headers.append("link", http::HeaderValue::from_static("</a.css>; rel=preload"));
+        let captured = storable_headers(&headers).expect("all values are UTF-8");
+        assert_eq!(captured.len(), 3);
+        let cache = ResponseCache::new(8, 60, 3600);
+        assert_eq!(
+            cache.store_lifetime(200, &captured),
+            Err(crate::cache::StoreRefusal::Forbidden)
+        );
+    }
+
+    /// A value a `String` cannot hold verbatim makes the response unstorable,
+    /// rather than stored with that header silently missing.
+    #[test]
+    fn storable_headers_refuse_a_non_utf8_value() {
+        let mut headers = http::HeaderMap::new();
+        headers.append("cache-control", http::HeaderValue::from_static("public, max-age=60"));
+        headers.append(
+            "content-disposition",
+            http::HeaderValue::from_bytes(b"attachment; filename=\"r\xe9sum\xe9.pdf\"")
+                .expect("obs-text is a valid value"),
+        );
+        assert!(storable_headers(&headers).is_none());
     }
 }
