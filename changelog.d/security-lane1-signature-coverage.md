@@ -12,9 +12,9 @@
   The converted OWASP CRS rules were checked against the signed upstream
   v4.25.0 release and keep every transformation upstream applies. The
   per-rule record is now committed as `rules/owasp-crs/upstream-transforms.tsv`
-  and enforced by a test. The added checks cost about 10% more CPU in the
+  and enforced by a test. The added checks cost 10–16% more CPU in the
   SQL-injection detector and about 5% more in the XSS detector on large
-  bodies. The command-injection detector as a whole costs about twice as much
-  on benign input (still under 1 ms per 64 KiB) and 30–90% more on
+  bodies. The command-injection detector as a whole costs about 2.9 times as
+  much on benign JSON bodies (still under 1 ms per 64 KiB) and 30–90% more on
   adversarial input; only its main pattern set is unchanged. The traversal
   detector is unchanged. No configuration change is needed.
