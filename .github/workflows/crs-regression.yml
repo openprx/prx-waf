@@ -23,7 +23,9 @@ name: crs-regression
 
 on:
   push:
-    branches: [main]
+    # hotfix/** too: a hotfix release is tagged on the strength of the runs on
+    # its branch, and they must cover what a release from `next` gets.
+    branches: [main, next, 'hotfix/**']
     paths:
       - 'rules/owasp-crs/**'
       - 'crates/waf-engine/**'
@@ -67,9 +69,13 @@ on:
 permissions:
   contents: read
 
+# Cancel superseded runs on pull requests only. Branch pushes and dispatches
+# each get a group of their own (`run_id`): promotion needs every gate green on
+# the exact commit, and a group keyed on the branch cancels a queued run as
+# soon as a later one queues behind it, even with cancel-in-progress off.
 concurrency:
-  group: crs-regression-${{ github.ref }}
-  cancel-in-progress: true
+  group: crs-regression-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   ftw:

@@ -1,5 +1,11 @@
 version: 2
 
+# No `target-branch` anywhere in this file, on purpose. Without it, version and
+# security updates both go to the default branch, `next`, and every option
+# below applies to both. Setting it on an ecosystem would not move that
+# ecosystem's security updates, which always go to the default branch; it
+# would only stop its groups, labels and commit-message prefix from applying
+# to them, silently disabling the `*-security` groups.
 updates:
   # Rust workspace (all 7 crates share the root Cargo.toml / Cargo.lock).
   - package-ecosystem: cargo

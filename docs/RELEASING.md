@@ -5,7 +5,11 @@ This is the operator runbook for cutting a prx-waf release. Everything after
 [`.github/workflows/release.yml`](../.github/workflows/release.yml); everything
 before it is on you.
 
-Releases are cut from `main` only.
+Releases are cut from `main` only. Day-to-day work, including the version bump
+and the CHANGELOG assembly, lands on `next`, the default branch. `main` only
+ever moves by fast-forward: to a `next` commit that GitHub CI has passed
+(section 4), or, on the hotfix route in section 7, to a `hotfix/<version>`
+commit that it has passed.
 
 ---
 
@@ -16,7 +20,7 @@ tree invalidates the result, because the pipeline will build the committed
 state, not your working copy.
 
 ```bash
-git switch main && git pull --ff-only
+git switch next && git pull --ff-only
 git status --porcelain   # must be empty
 
 # The admin UI is embedded by rust-embed at compile time and web/admin-ui/dist/
@@ -116,19 +120,82 @@ Commit the bump:
 ```bash
 git add Cargo.toml Cargo.lock CHANGELOG.md changelog.d
 git commit -m "chore: release 0.2.28"
-git push origin main
+git push origin next
 ```
 
-Wait for CI on `main` to go green before tagging.
+If the push is rejected, something reached `next` while you worked. Do not
+rebase the release commit onto it: that change would ship in 0.2.28 while its
+changelog fragment waited for the next release. Drop the commit and start
+again from section 1:
+
+```bash
+git fetch origin && git reset --hard origin/next
+```
+
+Once the push succeeds, pin the commit you pushed. Every later step checks,
+promotes and tags this SHA, never a branch name, because `next` keeps moving
+as other work lands:
+
+```bash
+REL=$(git rev-parse HEAD)
+echo "$REL"
+# In a new shell before promotion, recover it with:
+# REL=$(git log -1 --format=%H --grep='^chore: release 0.2.28$' origin/next)
+```
+
+Wait for GitHub to finish every run on `$REL` itself; a green run on a later
+`next` commit says nothing about this one:
+
+```bash
+gh run list --commit "$REL" --branch next --event push \
+  --json workflowName,status,conclusion
+```
+
+`CI` must be in the list, and every run in it must be `completed` with
+conclusion `success` (`Scorecard` aside: it scores, it does not gate). Wait
+out anything queued or in progress; re-run anything cancelled. Anything else
+means you do not promote: run `git revert "$REL"` on `next`, which puts the
+fragments and the old version back, land the fix there, and start again from
+section 1.
 
 ---
 
-## 4. Tag and push
+## 4. Promote, tag and push
 
-The tag must be `v` + the exact workspace version, matching `v*.*.*`.
+Fast-forward `main` to the pinned commit:
 
 ```bash
-git tag -a v0.2.28 -m "prx-waf 0.2.28"
+git switch main && git pull --ff-only
+git merge --ff-only "$REL"
+git push origin main
+```
+
+`--ff-only` makes `main` land on exactly `$REL`, not on a merge of it. If it
+refuses, `main` has diverged from `next`: do not force it, find out why first.
+From here on `main`'s tip is `$REL` by construction, so a new shell recovers
+it with `git fetch origin && REL=$(git rev-parse origin/main)`.
+
+The push runs CI on `$REL` again, on `main`; wait for that too before tagging:
+
+```bash
+gh run list --commit "$REL" --branch main --event push \
+  --json workflowName,status,conclusion
+```
+
+The criterion is the one from section 3: `CI` is in the list, and every run
+is `completed` with conclusion `success`, `Scorecard` aside. These runs can
+fail where the ones on `next` passed: an advisory published in between fails
+`Sec Audit`, and the push to `main` diffs the whole release range, so a
+path-filtered workflow can run here that did not run for `$REL` on `next`.
+If one fails, do not tag. `main` is still an ancestor of `next`, so fix it as
+in the first case of section 7: the fix lands on `next`, is pinned as the new
+`REL`, and `main` is fast-forwarded to it again.
+
+The tag must be `v` + the exact workspace version, matching `v*.*.*`. Tag
+`$REL`, which is now `main`'s tip — never a commit that only `next` has.
+
+```bash
+git tag -a v0.2.28 -m "prx-waf 0.2.28" "$REL"
 git push origin v0.2.28
 ```
 
@@ -326,13 +393,24 @@ for why the second one is expected rather than a defect.
 ## 7. When something goes wrong
 
 **The pipeline failed before the Release was created.** Nothing was published.
-Fix the problem on `main`, then delete and re-push the tag:
+Delete the tag, land the fix on `next`, and treat the fix commit as the
+release commit: pin it as `REL` once it is pushed and wait for its runs
+(section 3), fast-forward `main` to it and wait again (section 4), then tag it.
+Pin it with `REL=$(git rev-parse HEAD)` straight after the push. Section 3's
+`--grep` recovery would find the old release commit instead, so a new shell
+takes the fix's SHA from `git log origin/next` until `main` has been
+fast-forwarded to it, and from `origin/main` after that.
+If anything besides the fix has reached `next` since the release commit, it
+would ship under notes that do not mention it. Take the hotfix route below
+instead, keeping the version: cherry-pick the fix, skip the bump and the
+assembly, and pin the cherry-picked commit as `REL`.
 
 ```bash
 git tag -d v0.2.28
 git push origin :refs/tags/v0.2.28
-# ... fix, commit, push main ...
-git tag -a v0.2.28 -m "prx-waf 0.2.28" && git push origin v0.2.28
+# ... fix pushed to next and pinned as REL, its runs green, main
+#     fast-forwarded to REL, the runs on main green ...
+git tag -a v0.2.28 -m "prx-waf 0.2.28" "$REL" && git push origin v0.2.28
 ```
 
 Re-using a tag is only acceptable while **no release assets have been
@@ -346,11 +424,81 @@ version. Roll forward:
    with a bold "**DO NOT USE — see v0.2.29**" line. Leave the assets in place;
    deleting them breaks checksum verification for people who already have them
    and destroys the transparency-log trail.
-2. Fix the defect on `main`, bump to the next patch version, add a CHANGELOG
-   entry that names the broken version explicitly.
-3. Cut the new release and verify it per section 6.
+2. Fix the defect on `next`, with a `changelog.d/` fragment that names the
+   broken version explicitly.
+3. Cut the next patch version through sections 1-4 and verify it per section
+   6. If `next` holds unreleased work that must not ship, cut it through the
+   hotfix route below instead.
 4. If the defect is a security regression, open a GitHub Security Advisory as
    well — see [SECURITY.md](../SECURITY.md).
+
+**`next` holds unreleased work that must not ship.** This is the one exception
+to promoting `next`. Land the fix on `next` as usual, with its `changelog.d/`
+fragment, then cut `hotfix/<version>` from `main` and cherry-pick the fix:
+
+```bash
+git switch main && git pull --ff-only
+git switch -c hotfix/0.2.29
+git cherry-pick -x <fix-commit-on-next>
+```
+
+Run sections 1-3 on this branch, section 1 included: the pre-flight checks
+(all of that block except its first line, which would switch to `next`), the
+version bump, and the CHANGELOG assembly, which consumes the fix's fragment.
+Commit as in section 3, but push the hotfix branch and pin its tip:
+
+```bash
+git add Cargo.toml Cargo.lock CHANGELOG.md changelog.d
+git commit -m "chore: release 0.2.29"
+git push origin hotfix/0.2.29
+REL=$(git rev-parse HEAD)
+# In a new shell before promotion, recover it with:
+# REL=$(git rev-parse origin/hotfix/0.2.29)
+```
+
+Every workflow that gates `next` also runs on `hotfix/**` pushes. Wait for the
+runs on `$REL` exactly as in section 3, with `--branch hotfix/0.2.29`. If one
+fails, do not promote: commit the fix on the hotfix branch, push it, and pin
+the new tip as `REL`. Then fast-forward `main` to it, wait for the runs on
+`main`, and tag it, as in section 4:
+
+```bash
+git switch main && git pull --ff-only
+git merge --ff-only "$REL"
+git push origin main
+# ... the runs on main green (section 4) ...
+git tag -a v0.2.29 -m "prx-waf 0.2.29" "$REL" && git push origin v0.2.29
+```
+
+Finally merge `main` back into `next`, so `next` contains the release commit
+and later promotions are fast-forwards again. A plain merge is not enough. On
+`main`, the cherry-pick added the fix's fragment and the release commit
+deleted it, so `main` shows no change to that file since the hotfix was cut,
+while `next` still holds the copy that came with the original fix. The merge
+keeps that copy, and the next release would publish the entry a second time.
+Inside the merge commit, delete every fragment that a commit on `main` but not
+on `next` deleted. Outside this route `main` only fast-forwards to `next`
+commits, so those are exactly the hotfix branch's commits: the cherry-picks,
+the release commit, and any fix that followed it:
+
+```bash
+git switch next && git pull --ff-only
+git merge --no-ff --no-commit main
+# Resolve any conflicts first. Then drop every fragment the hotfix deleted:
+git log --no-renames --format= --name-only --diff-filter=D HEAD..MERGE_HEAD \
+  -- changelog.d/ | sort -u | xargs -r git rm --quiet --ignore-unmatch --
+scripts/changelog.py check
+scripts/changelog.py render  # must repeat nothing from the [0.2.29] section
+git commit -m "Merge main into next after the 0.2.29 hotfix" \
+  -m "Drop the changelog fragments the 0.2.29 release already consumed."
+git push origin next
+git push origin --delete hotfix/0.2.29 && git branch -d hotfix/0.2.29
+```
+
+`render` reports an error and no section when the hotfix consumed the only
+fragment `next` had; that is the expected result, not a failure. The list
+comes from the merge in progress (`HEAD..MERGE_HEAD` is what `main` has and
+`next` lacks), so this step needs no `REL` and works from a new shell.
 
 **The Release exists but assets are missing or unsigned.** Re-running the
 `publish` job alone is safe only if the `build` artifacts are still retained (7
@@ -390,7 +538,8 @@ constraint as above.
 
 ## 8. Post-release
 
-- Confirm the OpenSSF Scorecard run on `main` did not regress.
+- Confirm the latest OpenSSF Scorecard run did not regress. Scorecard scores
+  the default branch, `next`, and nothing else; `main` is never scored.
 - Confirm the pinned versions in the README and `docker-compose.yml` comments
   still name a version that exists.
 - On the **first** release after this pipeline changed: check that the GHCR

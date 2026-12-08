@@ -2,7 +2,9 @@ name: Fuzz
 
 on:
   push:
-    branches: [main]
+    # hotfix/** too: a hotfix release is tagged on the strength of the runs on
+    # its branch, and they must cover what a release from `next` gets.
+    branches: [main, next, 'hotfix/**']
     paths:
       - "fuzz/**"
       - "crates/waf-engine/src/checks/content_security/**"
@@ -12,7 +14,7 @@ on:
       - "crates/waf-common/src/url_validator.rs"
       - ".github/workflows/fuzz.yml"
   pull_request:
-    branches: [main]
+    branches: [main, next]
     paths:
       - "fuzz/**"
       - "crates/waf-engine/src/checks/content_security/**"
@@ -32,9 +34,15 @@ on:
         required: false
         default: "600"
 
+# Cancel superseded runs on pull requests only. Branch pushes, scheduled soaks
+# and dispatches each get a group of their own (`run_id`): promotion needs
+# every gate green on the exact commit, a group keyed on the branch cancels a
+# queued run as soon as a later one queues behind it, even with
+# cancel-in-progress off, and a push to the default branch must not cancel a
+# soak that may be holding the only copy of a crash reproducer.
 concurrency:
-  group: fuzz-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: fuzz-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Read-only by default: this workflow never writes to the repository. Crash
 # reproducers leave as build artifacts, not commits, because a committed
@@ -184,13 +192,13 @@ jobs:
       #   * Branch scoping is GitHub's, not ours, and it works in our favour:
       #     a cache save is scoped to the branch it ran on, while restore may
       #     read the current branch, its PR base branch, or the repo default
-      #     branch. `schedule` only ever fires on the default branch, so in
-      #     practice only `main`'s own runs write this cache. A manually
-      #     dispatched soak on a feature branch *can* still read main's
+      #     branch. `schedule` only ever fires on the default branch, `next`,
+      #     so in practice only `next`'s own runs write this cache. A manually
+      #     dispatched soak on any other branch *can* still read `next`'s
       #     accumulated corpus (good — full coverage from the first second)
       #     but its own save lands in a cache scoped to that branch, so it can
-      #     never leak into (or evict) main's entry. Nothing here can pollute
-      #     main from a branch.
+      #     never leak into (or evict) `next`'s entry. Nothing here can
+      #     pollute the default branch from another branch.
       - name: Restore fuzz corpus
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         uses: actions/cache@v6

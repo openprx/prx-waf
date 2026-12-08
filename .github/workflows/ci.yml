@@ -2,13 +2,26 @@ name: CI
 
 on:
   push:
-    branches: [main, develop]
+    branches:
+      - main
+      - next
+      - 'hotfix/**'
   pull_request:
-    branches: [main]
+    branches: [main, next]
 
+# A newer push to a pull request supersedes its run in progress. A push to a
+# branch never does: promoting `next` to `main` needs this workflow green on
+# that exact commit. Branch pushes therefore get a group of their own
+# (`run_id`), because in a group keyed on the branch a queued run is cancelled
+# as soon as a later one queues behind it, even with cancel-in-progress off.
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Every job only reads the repository. A job that ever needs more declares it
+# for itself.
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always

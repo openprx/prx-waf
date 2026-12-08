@@ -7,9 +7,12 @@ commit to the response times below.
 
 ## Supported Versions
 
-prx-waf is pre-1.0. Security fixes land on `main` and are shipped as a new
-patch release of the current minor series. We do not backport to older minor
-series.
+prx-waf is pre-1.0. Security fixes land on `next`, the development branch, and
+ship as a new patch release of the current minor series, promoted to `main`
+and tagged there like any other release. When `next` holds unreleased work
+that cannot ship yet, the fix is cherry-picked onto a `hotfix/<version>`
+branch cut from `main` and released from there instead. We do not backport to
+older minor series.
 
 | Version | Supported          | Notes                                                     |
 | ------- | ------------------ | --------------------------------------------------------- |

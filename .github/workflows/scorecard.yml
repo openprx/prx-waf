@@ -9,8 +9,12 @@ on:
   branch_protection_rule:
   schedule:
     - cron: "0 7 * * 1"
+  # Scorecard scores the default branch only; `publish_results` works from no
+  # other. That branch is `next`. `main` stays listed so that pushes are scored
+  # whichever of the two the repository setting names, and the job's `if:`
+  # skips a push to the one that is not the default.
   push:
-    branches: [main]
+    branches: [main, next]
 
 concurrency:
   group: scorecard-${{ github.ref }}
@@ -21,6 +25,7 @@ permissions: read-all
 jobs:
   analysis:
     name: Scorecard analysis
+    if: github.event_name != 'push' || github.ref_name == github.event.repository.default_branch
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:

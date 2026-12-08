@@ -23,7 +23,9 @@ name: Sec Audit
 
 on:
   push:
-    branches: [main]
+    # hotfix/** too: a hotfix release is tagged on the strength of the runs on
+    # its branch, and they must cover what a release from `next` gets.
+    branches: [main, next, 'hotfix/**']
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
@@ -31,7 +33,7 @@ on:
       - "deny.toml"
       - '.cargo/audit.toml'
   pull_request:
-    branches: [main]
+    branches: [main, next]
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
@@ -41,9 +43,13 @@ on:
   schedule:
     - cron: "0 6 * * 1"
 
+# Cancel superseded runs on pull requests only. Branch pushes and scheduled
+# runs each get a group of their own (`run_id`): promotion needs every gate
+# green on the exact commit, and a group keyed on the branch cancels a queued
+# run as soon as a later one queues behind it, even with cancel-in-progress off.
 concurrency:
-  group: security-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: security-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read

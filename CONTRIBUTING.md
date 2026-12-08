@@ -1,5 +1,17 @@
 # Contributing to prx-waf
 
+## Branches
+
+`next` is the development branch and the repository's default branch. Cut
+your work branch from `next` and open pull requests against `next`.
+
+`main` holds stable releases only. It moves by fast-forwarding to a `next`
+commit that has passed CI, with one exception: a fix that cannot wait for
+`next` to be releasable ships from a `hotfix/<version>` branch cut from
+`main`, and `main` is then merged back into `next` (see
+[docs/RELEASING.md](docs/RELEASING.md), section 7). Do not open pull requests
+against `main`.
+
 ## Changelog entries go in `changelog.d/`, not in `CHANGELOG.md`
 
 Add a file, do not edit the changelog.
@@ -28,12 +40,12 @@ The body is one Markdown bullet, continuation lines indented by two spaces:
 
 Because that section is a single file that every branch in flight writes to.
 Two branches can touch no common source file, pass review independently, and
-still conflict there — and one such conflict was merged and pushed to `main`
-with eighty lines of markers still in it, because every gate in the pipeline
-reads Rust source or Cargo metadata and none of them reads prose. Two branches
-adding two files give git nothing to reconcile. The `[Unreleased]` heading
-still exists in `CHANGELOG.md`, but its body is a static pointer to this
-directory and nobody edits it.
+still conflict there — and one such conflict was merged and pushed to the
+integration branch with eighty lines of markers still in it, because every gate
+in the pipeline reads Rust source or Cargo metadata and none of them reads
+prose. Two branches adding two files give git nothing to reconcile. The
+`[Unreleased]` heading still exists in `CHANGELOG.md`, but its body is a static
+pointer to this directory and nobody edits it.
 
 Entries are grouped by category and, within a category, ordered by filename.
 That ordering is arbitrary but deterministic, which is the property that

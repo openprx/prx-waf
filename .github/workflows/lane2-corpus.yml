@@ -28,7 +28,9 @@ name: lane2-corpus
 
 on:
   push:
-    branches: [main]
+    # hotfix/** too: a hotfix release is tagged on the strength of the runs on
+    # its branch, and they must cover what a release from `next` gets.
+    branches: [main, next, 'hotfix/**']
     paths:
       - 'crates/waf-engine/src/checks/content_security/**'
       - 'crates/waf-engine/src/engine.rs'
@@ -61,9 +63,13 @@ on:
 permissions:
   contents: read
 
+# Cancel superseded runs on pull requests only. Branch pushes and dispatches
+# each get a group of their own (`run_id`): promotion needs every gate green on
+# the exact commit, and a group keyed on the branch cancels a queued run as
+# soon as a later one queues behind it, even with cancel-in-progress off.
 concurrency:
-  group: lane2-corpus-${{ github.ref }}
-  cancel-in-progress: true
+  group: lane2-corpus-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   corpus:
