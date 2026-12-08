@@ -10,11 +10,13 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 use bytes::Bytes;
 use waf_common::config::{AppConfig, load_config};
 use waf_common::metrics::{self, MetricsConfig};
 use waf_common::{HostConfig, RequestCtx, WafAction, WafDecision};
+use waf_engine::checks::content_security::Lane2Clock;
 use waf_engine::engine::BodyWindow;
 use waf_engine::{RuntimeContentSecurityConfig, WafEngine, WafEngineConfig};
 use waf_storage::Database;
@@ -45,8 +47,17 @@ fn shipped_config() -> Result<AppConfig, Box<dyn std::error::Error>> {
     Ok(load_config("configs/default.toml")?)
 }
 
+/// A Lane 2 clock that never moves: the shipped 5 ms Lane 2 deadline
+/// (`lane2_deadline_ms`) can then never decide this test's outcome, however
+/// slow the build or the machine. The deadline has its own tests.
+fn frozen_lane2_clock() -> Lane2Clock {
+    let frozen = Instant::now();
+    Lane2Clock::from_fn(move || frozen)
+}
+
 fn build_engine(cfg: &AppConfig) -> Result<WafEngine, Box<dyn std::error::Error>> {
-    let content_security = RuntimeContentSecurityConfig::compile(&cfg.content_security)?;
+    let mut content_security = RuntimeContentSecurityConfig::compile(&cfg.content_security)?;
+    content_security.lane2_clock = frozen_lane2_clock();
     let db = Arc::new(Database::connect_lazy_for_tests()?);
     Ok(WafEngine::new(
         db,

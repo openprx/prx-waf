@@ -26,10 +26,12 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 use bytes::Bytes;
 use waf_common::content_security_config::{ContentSecurityConfig, SemanticBudgetConfig};
 use waf_common::{HostConfig, Phase, RequestCtx, WafAction};
+use waf_engine::checks::content_security::Lane2Clock;
 use waf_engine::crowdsec::{
     AppSecClient, AppSecConfig, CrowdSecChecker, CrowdSecConfig, Decision, DecisionCache, DecisionStream,
     FallbackAction,
@@ -40,6 +42,17 @@ use waf_engine::rules::engine::{
 use waf_engine::{CommunityClient, CommunityReporter, RuntimeContentSecurityConfig, WafEngine, WafEngineConfig};
 use waf_storage::Database;
 use waf_storage::models::SecurityEventQuery;
+
+/// Compile `cfg` for an engine whose Lane 2 clock never moves: the shipped
+/// 5 ms Lane 2 deadline (`lane2_deadline_ms`) can then never decide these
+/// tests' outcome, however slow the build or the machine. The deadline has
+/// its own tests.
+fn lane2_on_a_frozen_clock(cfg: &ContentSecurityConfig) -> RuntimeContentSecurityConfig {
+    let mut content_security = RuntimeContentSecurityConfig::compile(cfg).expect("valid semantic config");
+    let frozen = Instant::now();
+    content_security.lane2_clock = Lane2Clock::from_fn(move || frozen);
+    content_security
+}
 
 fn database_url() -> String {
     std::env::var("DATABASE_URL").unwrap_or_else(|_| "postgresql://prx_waf:prx_waf@127.0.0.1:15432/prx_waf".to_string())
@@ -839,7 +852,7 @@ async fn engine_with_semantic_enforce() -> WafEngine {
         rollout_bps: 10_000,
         ..ContentSecurityConfig::default()
     };
-    let content_security = RuntimeContentSecurityConfig::compile(&cfg).expect("valid semantic config");
+    let content_security = lane2_on_a_frozen_clock(&cfg);
     WafEngine::new(
         db,
         WafEngineConfig {
@@ -918,7 +931,7 @@ async fn engine_with_semantic_enforce_tiny_budget() -> WafEngine {
         },
         ..ContentSecurityConfig::default()
     };
-    let content_security = RuntimeContentSecurityConfig::compile(&cfg).expect("valid semantic config");
+    let content_security = lane2_on_a_frozen_clock(&cfg);
     WafEngine::new(
         db,
         WafEngineConfig {
@@ -997,7 +1010,7 @@ async fn engine_with_shadow_sqli() -> (WafEngine, Arc<Database>) {
         attacks,
         ..ContentSecurityConfig::default()
     };
-    let content_security = RuntimeContentSecurityConfig::compile(&cfg).expect("valid semantic config");
+    let content_security = lane2_on_a_frozen_clock(&cfg);
     let eng = WafEngine::new(
         Arc::clone(&db),
         WafEngineConfig {
@@ -1110,7 +1123,7 @@ async fn engine_with_enforce_sqli() -> (WafEngine, Arc<Database>) {
         attacks,
         ..ContentSecurityConfig::default()
     };
-    let content_security = RuntimeContentSecurityConfig::compile(&cfg).expect("valid semantic config");
+    let content_security = lane2_on_a_frozen_clock(&cfg);
     let eng = WafEngine::new(
         Arc::clone(&db),
         WafEngineConfig {
@@ -1282,7 +1295,7 @@ async fn engine_with_shadow_rce_traversal() -> (WafEngine, Arc<Database>) {
         attacks,
         ..ContentSecurityConfig::default()
     };
-    let content_security = RuntimeContentSecurityConfig::compile(&cfg).expect("valid semantic config");
+    let content_security = lane2_on_a_frozen_clock(&cfg);
     let eng = WafEngine::new(
         Arc::clone(&db),
         WafEngineConfig {
@@ -1476,7 +1489,7 @@ async fn engine_with_shadow_all_families() -> WafEngine {
         attacks,
         ..ContentSecurityConfig::default()
     };
-    let content_security = RuntimeContentSecurityConfig::compile(&cfg).expect("valid semantic config");
+    let content_security = lane2_on_a_frozen_clock(&cfg);
     WafEngine::new(
         db,
         WafEngineConfig {
