@@ -7,8 +7,9 @@ use bytes::{Bytes, BytesMut};
 use http::HeaderMap;
 use tracing::warn;
 use waf_common::metrics::{self, BudgetEvent, HostSlot, RequestAction};
-use waf_common::{HostConfig, RequestCtx};
-use waf_engine::ContentInspectionState;
+use waf_common::{HostConfig, RequestCtx, WafDecision};
+use waf_engine::engine::BodyWindow;
+use waf_engine::{ContentInspectionState, WafEngine};
 
 use crate::lb::Backend;
 
@@ -342,6 +343,61 @@ pub struct BodyStep {
     pub over_cap: bool,
 }
 
+impl BodyStep {
+    /// The window to scan, paired with its offset: what the HTTP/1.1 path
+    /// hands the engine.
+    #[must_use]
+    pub fn window(&self) -> Option<InspectWindow> {
+        self.inspect.as_ref().map(|bytes| InspectWindow {
+            bytes: bytes.clone(),
+            at: BodyWindow {
+                offset: self.inspect_offset,
+            },
+        })
+    }
+}
+
+/// One request-body window as the engine takes it: the bytes, the replayed
+/// overlap included, and the body offset of the first of them.
+///
+/// The two travel together because the engine's structured-body scanner
+/// trusts the offset. Handed over at the wrong offset, a window is re-read or
+/// skipped, and offset 0 restarts the parse, which turns a later window of an
+/// ordinary body into a syntax error and lets a payload past the first window
+/// go unparsed. Only [`BodyStep::window`] and [`BodyWindows::windows`] build
+/// one, and both protocol paths hand it to the engine through
+/// [`Self::inspect`], so neither call site holds an offset of its own.
+#[derive(Debug, Clone)]
+pub struct InspectWindow {
+    bytes: Bytes,
+    at: BodyWindow,
+}
+
+impl InspectWindow {
+    /// The bytes to scan.
+    #[must_use]
+    pub const fn bytes(&self) -> &Bytes {
+        &self.bytes
+    }
+
+    /// Body offset of the first byte.
+    #[must_use]
+    pub const fn offset(&self) -> u64 {
+        self.at.offset
+    }
+
+    /// Run the engine's body phase over this window as `request_ctx`'s body.
+    pub async fn inspect(
+        self,
+        engine: &WafEngine,
+        request_ctx: &mut RequestCtx,
+        state: &mut ContentInspectionState,
+    ) -> WafDecision {
+        request_ctx.body_preview = self.bytes;
+        engine.inspect_body_window(request_ctx, state, self.at).await
+    }
+}
+
 /// Streaming request-body inspector.
 ///
 /// Buffers the body into windows, hands each window to the detectors **before**
@@ -501,10 +557,17 @@ impl<'a> BodyWindows<'a> {
         Self::new(data, policy.window_bytes, policy.overlap_bytes)
     }
 
-    /// The same windows, each paired with the absolute offset of its first
-    /// byte in `data` (the engine's `BodyWindow::offset`).
-    pub fn with_offsets(mut self) -> impl Iterator<Item = (u64, &'a [u8])> {
-        std::iter::from_fn(move || self.next_with_start().map(|(start, slice)| (as_offset(start), slice)))
+    /// The same windows, each paired with the offset of its first byte in
+    /// `data`: what the HTTP/3 path hands the engine.
+    pub fn windows(mut self) -> impl Iterator<Item = InspectWindow> {
+        std::iter::from_fn(move || {
+            self.next_with_start().map(|(start, slice)| InspectWindow {
+                bytes: Bytes::copy_from_slice(slice),
+                at: BodyWindow {
+                    offset: as_offset(start),
+                },
+            })
+        })
     }
 
     fn next_with_start(&mut self) -> Option<(usize, &'a [u8])> {
@@ -613,6 +676,40 @@ pub struct GatewayCtx {
     /// `Option` test per chunk and behaves exactly as it did before the response
     /// phase existed.
     pub response_inspection: Option<crate::response::ResponseInspector>,
+}
+
+impl GatewayCtx {
+    /// Start request-body inspection over because Pingora is about to retry
+    /// the request on another upstream connection.
+    ///
+    /// On a retry Pingora replays its retry buffer, every body byte read from
+    /// the client so far, through `request_body_filter` from byte 0, and then
+    /// goes on reading the client. Fed to the old inspector, the replay would
+    /// read as new bytes past the ones already seen: the offsets would keep
+    /// climbing while the content starts over, and the structured-body scanner
+    /// would parse `prefix + prefix + rest`, refusing an ordinary JSON body.
+    /// A fresh inspector numbers the replay from 0, which the engine's scanner
+    /// takes as a restart (`BodyWindow`), so the new attempt is parsed as the
+    /// one body the new upstream receives.
+    ///
+    /// Why this opens no gap:
+    /// - It runs only from the proxy's retry hooks, once Pingora's own policy
+    ///   has decided to retry. Pingora retries only when its retry buffer
+    ///   still holds every byte read so far (not truncated) and replays all of
+    ///   it before reading on, so every byte the new upstream receives passes
+    ///   the fresh inspector, from 0, under the same rules. Bytes forwarded to
+    ///   the failed upstream were inspected before they left; that connection
+    ///   is gone.
+    /// - A client cannot call it. The most it can do is provoke an upstream
+    ///   error, and what that buys is a second inspection of the same bytes,
+    ///   never a skipped one. A refusal is not retried: the WAF's own errors
+    ///   are not retryable, and neither is a non-idempotent request.
+    /// - The ceiling and the windows start over with the replay, so they bound
+    ///   what the new upstream receives. Pingora's retry count and its 64 KiB
+    ///   retry buffer bound the extra work.
+    pub fn restart_body_inspection(&mut self) {
+        self.body_inspector = BodyInspector::default();
+    }
 }
 
 #[cfg(test)]
@@ -945,7 +1042,7 @@ mod tests {
     #[test]
     fn body_windows_on_empty_input_yield_nothing() {
         assert_eq!(BodyWindows::new(&[], 100, 10).count(), 0);
-        assert_eq!(BodyWindows::new(&[], 100, 10).with_offsets().count(), 0);
+        assert_eq!(BodyWindows::new(&[], 100, 10).windows().count(), 0);
     }
 
     // ── Window offsets (the structured-body scanner's contract) ─────────────
@@ -1083,15 +1180,72 @@ mod tests {
     #[test]
     fn body_window_offsets_match_the_slices() {
         let body = numbered_body(250);
-        let windows: Vec<(u64, &[u8])> = BodyWindows::new(&body, 100, 10).with_offsets().collect();
-        assert_eq!(windows.iter().map(|(o, _)| *o).collect::<Vec<_>>(), vec![0, 90, 190]);
-        for (offset, slice) in &windows {
-            let start = usize::try_from(*offset).unwrap_or(usize::MAX);
-            assert_eq!(body.get(start..start + slice.len()), Some(*slice));
+        let windows: Vec<InspectWindow> = BodyWindows::new(&body, 100, 10).windows().collect();
+        assert_eq!(
+            windows.iter().map(InspectWindow::offset).collect::<Vec<_>>(),
+            vec![0, 90, 190]
+        );
+        for window in &windows {
+            let start = usize::try_from(window.offset()).unwrap_or(usize::MAX);
+            assert_eq!(
+                body.get(start..start + window.bytes().len()),
+                Some(window.bytes().as_ref())
+            );
         }
         // The iterator without offsets yields the same slices.
         let plain: Vec<&[u8]> = BodyWindows::new(&body, 100, 10).collect();
-        assert_eq!(plain, windows.iter().map(|(_, s)| *s).collect::<Vec<_>>());
+        assert_eq!(plain, windows.iter().map(|w| w.bytes().as_ref()).collect::<Vec<_>>());
+    }
+
+    /// `BodyStep::window` pairs the step's bytes with the step's own offset,
+    /// for every step that has a window.
+    #[test]
+    fn body_step_windows_carry_their_offsets() {
+        let body = numbered_body(300);
+        let mut inspector = BodyInspector::with_policy(BodyInspectionPolicy {
+            window_bytes: 100,
+            overlap_bytes: 10,
+            max_total_bytes: 0,
+            overflow: BodyOverflowAction::Reject,
+        });
+        let mut offsets = Vec::new();
+        for (i, chunk) in body.chunks(37).enumerate() {
+            let end = (i + 1) * 37 >= body.len();
+            let step = inspector.push(Some(Bytes::copy_from_slice(chunk)), end);
+            assert_eq!(step.window().is_some(), step.inspect.is_some());
+            if let Some(window) = step.window() {
+                assert_eq!(window.offset(), step.inspect_offset);
+                assert_eq!(Some(window.bytes()), step.inspect.as_ref());
+                let start = usize::try_from(window.offset()).unwrap_or(usize::MAX);
+                assert_eq!(
+                    body.get(start..start + window.bytes().len()),
+                    Some(window.bytes().as_ref())
+                );
+                offsets.push(window.offset());
+            }
+        }
+        assert!(
+            offsets.len() >= 3 && offsets.iter().skip(1).all(|o| *o > 0),
+            "{offsets:?}"
+        );
+    }
+
+    /// The retry restart hands Pingora's replay a fresh inspector: the replay
+    /// is windowed from offset 0 again and counts against the ceiling anew.
+    #[test]
+    fn a_retry_restart_numbers_the_replay_from_zero() {
+        let body = numbered_body(70_000);
+        let mut ctx = GatewayCtx::default();
+        let first = ctx.body_inspector.push(Some(Bytes::copy_from_slice(&body)), false);
+        assert_eq!(first.window().map(|w| w.offset()), Some(0));
+        assert_eq!(ctx.body_inspector.total(), body.len());
+
+        ctx.restart_body_inspection();
+        assert_eq!(ctx.body_inspector.total(), 0);
+        let replay = ctx.body_inspector.push(Some(Bytes::copy_from_slice(&body)), true);
+        let window = replay.window().expect("the replay is inspected");
+        assert_eq!(window.offset(), 0);
+        assert_eq!(window.bytes().as_ref(), body.as_slice());
     }
 
     // ── Policy plumbing ──────────────────────────────────────────────────────

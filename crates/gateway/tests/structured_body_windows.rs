@@ -6,8 +6,10 @@
 //! be skipped twice. These tests cut the body with the gateway's real
 //! [`BodyInspector`] (HTTP/1.1: transport chunks of several sizes, default
 //! policy) and [`BodyWindows`] (HTTP/3: the buffered body), hand each window
-//! to `WafEngine::inspect_body_window` at the offset the gateway reports, and
-//! stop at the first decision that is not an allow, as both protocol paths do.
+//! to the engine through the gateway's own [`InspectWindow`], and stop at the
+//! first decision that is not an allow, as both protocol paths do. The last
+//! tests drive the two call sites themselves: `request_body_filter`, with
+//! Pingora's upstream retry hooks, and `inspect_buffered_body`.
 //!
 //! The body is a JSON API payload of about 260 KiB, past Lane 1's 64 KiB body
 //! budget, with the attack past 192 KiB and written with JSON escapes, so only
@@ -19,10 +21,16 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use gateway::context::{BodyInspectionPolicy, BodyInspector, BodyWindows};
+use gateway::context::{BodyInspectionPolicy, BodyInspector, BodyWindows, GatewayCtx};
+use gateway::http3::inspect_buffered_body;
+use gateway::proxy::WafProxy;
+use gateway::router::HostRouter;
+use pingora_core::upstreams::peer::HttpPeer;
+use pingora_core::{Error, ErrorType, RetryType};
+use pingora_proxy::{ProxyHttp, Session};
+use tokio::io::{AsyncWriteExt, DuplexStream};
 use waf_common::config::load_config;
 use waf_common::{HostConfig, RequestCtx, WafAction, WafDecision};
-use waf_engine::engine::BodyWindow;
 use waf_engine::{RuntimeContentSecurityConfig, WafEngine, WafEngineConfig};
 use waf_storage::Database;
 
@@ -150,15 +158,13 @@ async fn through_http1(engine: &WafEngine, body: &[u8], chunk: usize) -> Outcome
     while let Some(read) = reads.next() {
         let step = inspector.push(Some(Bytes::copy_from_slice(read)), reads.peek().is_none());
         assert!(!step.reject, "the test bodies are under the inspection ceiling");
-        let Some(window) = step.inspect else {
+        let Some(window) = step.window() else {
             continue;
         };
         windows += 1;
-        let mut ctx = body_ctx(window, body.len());
-        let offset = step.inspect_offset;
-        let decision = engine
-            .inspect_body_window(&mut ctx, &mut state, BodyWindow { offset })
-            .await;
+        let mut ctx = body_ctx(Bytes::new(), body.len());
+        let offset = window.offset();
+        let decision = window.inspect(engine, &mut ctx, &mut state).await;
         if !decision.is_allowed() {
             return Outcome {
                 decision,
@@ -179,12 +185,11 @@ async fn through_http1(engine: &WafEngine, body: &[u8], chunk: usize) -> Outcome
 async fn through_http3(engine: &WafEngine, body: &[u8]) -> Outcome {
     let mut state = engine.new_content_inspection_state();
     let mut windows = 0;
-    for (offset, window) in BodyWindows::with_policy(body, &BodyInspectionPolicy::default()).with_offsets() {
+    for window in BodyWindows::with_policy(body, &BodyInspectionPolicy::default()).windows() {
         windows += 1;
-        let mut ctx = body_ctx(Bytes::copy_from_slice(window), body.len());
-        let decision = engine
-            .inspect_body_window(&mut ctx, &mut state, BodyWindow { offset })
-            .await;
+        let mut ctx = body_ctx(Bytes::new(), body.len());
+        let offset = window.offset();
+        let decision = window.inspect(engine, &mut ctx, &mut state).await;
         if !decision.is_allowed() {
             return Outcome {
                 decision,
@@ -330,5 +335,389 @@ async fn a_utf16_body_is_transcoded_across_the_windows_on_both_protocol_paths() 
         wrong.push(describe("HTTP/3, benign", &outcome));
     }
     assert!(wrong.is_empty(), "a UTF-16 body was misread: {wrong:#?}");
+    Ok(())
+}
+
+// ─── The call sites themselves ────────────────────────────────────────────────
+
+/// What one `request_body_filter` run did: the bytes it released upstream,
+/// and the status it refused with, if it did.
+#[derive(Debug, Default)]
+struct Filtered {
+    forwarded: Vec<u8>,
+    refused: Option<u16>,
+}
+
+/// The gateway's HTTP/1.1 proxy over `engine`, a request context for a `PUT`
+/// (or `method`) of `len` bytes of `content_type`, and a Pingora session that
+/// has read that request's head, with retry buffering on as Pingora turns it
+/// on before it proxies. The duplex end returned is the client.
+async fn proxied(
+    engine: WafEngine,
+    method: &str,
+    content_type: &str,
+    len: usize,
+) -> Result<(WafProxy, GatewayCtx, Session, DuplexStream), Box<dyn std::error::Error>> {
+    let mut ctx = GatewayCtx {
+        content_inspection: engine.new_content_inspection_state(),
+        ..GatewayCtx::default()
+    };
+    let mut request = body_ctx(Bytes::new(), len);
+    request.method = method.to_string();
+    request
+        .headers
+        .insert("content-type".to_string(), content_type.to_string());
+    ctx.request_ctx = Some(request);
+    let proxy = WafProxy::new(Arc::new(HostRouter::new()), Arc::new(engine));
+
+    let (mut client, server) = tokio::io::duplex(1 << 20);
+    let mut session = Session::new_h1(Box::new(server));
+    let head = format!(
+        "{method} /api/v1/items/7 HTTP/1.1\r\nHost: example.com\r\nContent-Type: {content_type}\r\n\
+         Content-Length: {len}\r\n\r\n"
+    );
+    client.write_all(head.as_bytes()).await?;
+    assert!(session.read_request().await?, "the request head is read");
+    session.as_mut().enable_retry_buffering();
+    Ok((proxy, ctx, session, client))
+}
+
+/// Run one body chunk through the real `request_body_filter`.
+async fn filter(
+    proxy: &WafProxy,
+    session: &mut Session,
+    ctx: &mut GatewayCtx,
+    chunk: Option<Bytes>,
+    end_of_stream: bool,
+    out: &mut Filtered,
+) {
+    let mut body = chunk;
+    match proxy.request_body_filter(session, &mut body, end_of_stream, ctx).await {
+        Ok(()) => {
+            if let Some(released) = body {
+                out.forwarded.extend_from_slice(&released);
+            }
+        }
+        Err(e) => {
+            out.refused = Some(match e.etype() {
+                ErrorType::HTTPStatus(status) => *status,
+                _ => 0,
+            });
+        }
+    }
+}
+
+/// Have the client send `bytes`, and read them through the session as
+/// Pingora does, so they land in its retry buffer; run each read through
+/// `request_body_filter`, the last with `end_of_stream` when `last`.
+async fn send_and_filter(
+    proxy: &WafProxy,
+    session: &mut Session,
+    client: &mut DuplexStream,
+    ctx: &mut GatewayCtx,
+    bytes: &[u8],
+    last: bool,
+    out: &mut Filtered,
+) -> TestResult {
+    client.write_all(bytes).await?;
+    let mut read = 0;
+    while read < bytes.len() && out.refused.is_none() {
+        let chunk = session.read_request_body().await?.ok_or("the client sent more body")?;
+        read += chunk.len();
+        filter(proxy, session, ctx, Some(chunk), last && read >= bytes.len(), out).await;
+    }
+    Ok(())
+}
+
+/// The errors the tests hand Pingora's retry hooks.
+#[derive(Debug, Clone, Copy)]
+enum Failure {
+    /// A reused keep-alive connection the origin had closed: the error Pingora
+    /// retries, on a reused connection only.
+    ReusedConnectionClosed,
+    /// The WAF's own refusal from `request_body_filter`.
+    WafRefusal,
+}
+
+impl Failure {
+    /// The error; Pingora hands the hooks it boxed.
+    fn error(self) -> Error {
+        match self {
+            Self::ReusedConnectionClosed => {
+                let mut e = *Error::new(ErrorType::ConnectionClosed);
+                e.retry = RetryType::ReusedOnly;
+                e
+            }
+            Self::WafRefusal => *Error::explain(ErrorType::HTTPStatus(403), "WAF blocked request body"),
+        }
+    }
+}
+
+fn peer() -> HttpPeer {
+    HttpPeer::new("127.0.0.1:9", false, String::new())
+}
+
+/// G-1: Pingora retries an idempotent request on a reused upstream connection
+/// that died, and replays the body it read so far (here exactly 64 KiB, the
+/// most its retry buffer holds) through `request_body_filter`. The replay must
+/// be inspected as the body from byte 0, not as more bytes after the first
+/// attempt's: before the restart, this benign JSON `PUT` was refused with
+/// `BODY-200002`. The new upstream receives exactly the body.
+#[tokio::test]
+async fn a_retried_request_body_is_inspected_again_from_byte_zero() -> TestResult {
+    let body = records(ATTACK_AT, "Delivered on time, thank you.");
+    let (head, rest) = body.split_at(64 * 1024);
+    let (proxy, mut ctx, mut session, mut client) =
+        proxied(shipped_engine()?, "PUT", "application/json", body.len()).await?;
+
+    let mut first = Filtered::default();
+    send_and_filter(&proxy, &mut session, &mut client, &mut ctx, head, false, &mut first).await?;
+    assert_eq!(first.refused, None, "the first attempt passes");
+    assert_eq!(first.forwarded.as_slice(), head, "the first window went upstream");
+    assert!(!session.as_ref().retry_buffer_truncated());
+
+    let e = proxy.error_while_proxy(
+        &peer(),
+        &mut session,
+        Box::new(Failure::ReusedConnectionClosed.error()),
+        &mut ctx,
+        true,
+    );
+    assert!(e.retry(), "Pingora's own policy retries this request");
+
+    let mut second = Filtered::default();
+    let replay = session.as_ref().get_retry_buffer();
+    assert_eq!(
+        replay.as_deref(),
+        Some(head),
+        "the retry buffer is the body read so far"
+    );
+    filter(&proxy, &mut session, &mut ctx, replay, false, &mut second).await;
+    assert_eq!(
+        second.refused, None,
+        "the replay is the same body from byte 0, not a second document"
+    );
+    send_and_filter(&proxy, &mut session, &mut client, &mut ctx, rest, true, &mut second).await?;
+    assert_eq!(second.refused, None, "the retried body passes");
+    assert!(
+        second.forwarded == body,
+        "the new upstream receives exactly the body ({} of {} bytes)",
+        second.forwarded.len(),
+        body.len()
+    );
+    Ok(())
+}
+
+/// The restart opens no gap: bytes the failed attempt still held back are in
+/// the replay and are inspected there, and a payload later in the body is
+/// still found by the parse the replay started.
+#[tokio::test]
+async fn a_retry_skips_no_byte_of_the_body() -> TestResult {
+    let early = records(10, &escaped_sqli());
+    let late = records(ATTACK_AT, &escaped_sqli());
+    for (label, body, at, read_first) in [
+        ("held back", &early, 10, 30_000),
+        ("later", &late, ATTACK_AT, 64 * 1024),
+    ] {
+        let (head, rest) = body.split_at(read_first);
+        let (proxy, mut ctx, mut session, mut client) =
+            proxied(shipped_engine()?, "PUT", "application/json", body.len()).await?;
+        let mut first = Filtered::default();
+        send_and_filter(&proxy, &mut session, &mut client, &mut ctx, head, false, &mut first).await?;
+        assert_eq!(first.refused, None, "{label}: the first attempt saw no payload yet");
+
+        let e = proxy.error_while_proxy(
+            &peer(),
+            &mut session,
+            Box::new(Failure::ReusedConnectionClosed.error()),
+            &mut ctx,
+            true,
+        );
+        assert!(e.retry(), "{label}: retried");
+        let mut second = Filtered::default();
+        let replay = session.as_ref().get_retry_buffer();
+        filter(&proxy, &mut session, &mut ctx, replay, false, &mut second).await;
+        if second.refused.is_none() {
+            send_and_filter(&proxy, &mut session, &mut client, &mut ctx, rest, true, &mut second).await?;
+        }
+        assert_eq!(
+            second.refused,
+            Some(403),
+            "{label}: the payload is refused after the retry"
+        );
+        let marker = format!(r#""id":{at},"#);
+        let start = body
+            .windows(marker.len())
+            .position(|w| w == marker.as_bytes())
+            .ok_or("the attack record is in the body")?;
+        assert!(
+            second.forwarded.len() < start,
+            "{label}: nothing from the payload on went upstream"
+        );
+    }
+    Ok(())
+}
+
+/// Only a retry restarts inspection. A request Pingora does not retry (not
+/// idempotent, or with more body read than its retry buffer holds) and the
+/// WAF's own refusal leave the inspector as it is, so no client-side move
+/// resets it mid-body.
+#[tokio::test]
+async fn nothing_but_a_retry_restarts_body_inspection() -> TestResult {
+    let body = records(ATTACK_AT, "Delivered on time, thank you.");
+    let cases = [
+        ("POST", "not idempotent", 30_000, Failure::ReusedConnectionClosed),
+        (
+            "PUT",
+            "retry buffer truncated",
+            64 * 1024 + 1,
+            Failure::ReusedConnectionClosed,
+        ),
+        ("PUT", "the WAF refused", 30_000, Failure::WafRefusal),
+    ];
+    for (method, label, read_first, failure) in cases {
+        let (proxy, mut ctx, mut session, mut client) =
+            proxied(shipped_engine()?, method, "application/json", body.len()).await?;
+        let head = body.get(..read_first).ok_or("the body is long enough")?;
+        let mut first = Filtered::default();
+        send_and_filter(&proxy, &mut session, &mut client, &mut ctx, head, false, &mut first).await?;
+        let seen = ctx.body_inspector.total();
+        assert_eq!(seen, read_first, "{label}: the inspector saw the body read");
+
+        let e = proxy.error_while_proxy(&peer(), &mut session, Box::new(failure.error()), &mut ctx, true);
+        assert!(!e.retry(), "{label}: not retried");
+        assert_eq!(
+            ctx.body_inspector.total(),
+            seen,
+            "{label}: the inspector was not restarted"
+        );
+    }
+
+    // A connect error is retried as the connector marked it; only a retried
+    // one restarts inspection, since only then does a replay follow.
+    for retry in [false, true] {
+        let (proxy, mut ctx, mut session, mut client) =
+            proxied(shipped_engine()?, "PUT", "application/json", body.len()).await?;
+        let head = body.get(..30_000).ok_or("the body is long enough")?;
+        let mut first = Filtered::default();
+        send_and_filter(&proxy, &mut session, &mut client, &mut ctx, head, false, &mut first).await?;
+        let mut e = Error::new(ErrorType::ConnectTimedout);
+        e.set_retry(retry);
+        let e = proxy.fail_to_connect(&mut session, &peer(), &mut ctx, e);
+        assert_eq!(e.retry(), retry);
+        let expected = if retry { 0 } else { head.len() };
+        assert_eq!(ctx.body_inspector.total(), expected, "connect retry {retry}");
+    }
+    Ok(())
+}
+
+/// A JSON array of 4 KiB objects laid out so that every gateway window after
+/// the first starts on the `}` closing an object: windows start 4 KiB (the
+/// overlap) before a multiple of 64 KiB on both paths when reads divide
+/// 64 KiB. Read from the right offset, the body is one document; restarted at
+/// a window, it starts with a `}` no JSON value can, and is refused.
+/// Object `attack_at` carries `note`.
+fn tiled(attack_at: usize, note: &str) -> Vec<u8> {
+    // Each object and its comma fill 4 KiB, and the two bytes `[ ` put every
+    // closing brace on a multiple of 4 KiB.
+    const OBJECT: usize = 4096 - 1;
+    let mut body = String::from("[ ");
+    for i in 0..72 {
+        if i > 0 {
+            body.push(',');
+        }
+        let text = if i == attack_at {
+            note
+        } else {
+            "Delivered on time, thank you. "
+        };
+        let mut object = format!(r#"{{"id":{i:02},"comment":"{text}"#);
+        while object.len() < OBJECT - 2 {
+            object.push('.');
+        }
+        object.push_str(r#""}"#);
+        body.push_str(&object);
+    }
+    body.push(']');
+    body.into_bytes()
+}
+
+/// G-3, HTTP/1.1: the real `request_body_filter` hands each window to the
+/// engine at its own offset. Handed over at offset 0, a later window of the
+/// benign body restarts the parse on a `}` and is refused.
+#[tokio::test]
+async fn request_body_filter_hands_each_window_its_offset() -> TestResult {
+    let benign = tiled(60, "Delivered on time, thank you.");
+    let attack = tiled(60, &escaped_sqli());
+    assert_eq!(
+        benign.get(61_440),
+        Some(&b'}'),
+        "the second window starts on a closing brace"
+    );
+    for (label, body) in [("benign", &benign), ("attack", &attack)] {
+        let (proxy, mut ctx, mut session, _client) =
+            proxied(shipped_engine()?, "POST", "application/json", body.len()).await?;
+        let mut out = Filtered::default();
+        let mut reads = body.chunks(16 * 1024).peekable();
+        while let Some(read) = reads.next() {
+            let last = reads.peek().is_none();
+            filter(
+                &proxy,
+                &mut session,
+                &mut ctx,
+                Some(Bytes::copy_from_slice(read)),
+                last,
+                &mut out,
+            )
+            .await;
+            if out.refused.is_some() {
+                break;
+            }
+        }
+        if label == "benign" {
+            assert_eq!(out.refused, None, "the benign body passes");
+            assert!(out.forwarded == *body, "and goes upstream whole");
+        } else {
+            assert_eq!(out.refused, Some(403), "the payload in a later window is refused");
+            assert!(
+                out.forwarded.len() >= 3 * 64 * 1024,
+                "by a later window: {} bytes had gone upstream",
+                out.forwarded.len()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// G-3, HTTP/3: the real `inspect_buffered_body` hands each window to the
+/// engine at its own offset, with the same two outcomes.
+#[tokio::test]
+async fn inspect_buffered_body_hands_each_window_its_offset() -> TestResult {
+    let engine = shipped_engine()?;
+    let policy = BodyInspectionPolicy::default();
+    let benign = tiled(60, "Delivered on time, thank you.");
+    let mut state = engine.new_content_inspection_state();
+    let mut ctx = body_ctx(Bytes::new(), benign.len());
+    let mut action = None;
+    let refusal = inspect_buffered_body(&engine, &mut ctx, &mut state, &benign, &policy, &mut action).await;
+    assert!(
+        refusal.is_none(),
+        "the benign body passes: {:?}",
+        refusal.map(|d| d.result)
+    );
+    assert_eq!(action, None);
+
+    let attack = tiled(60, &escaped_sqli());
+    let mut state = engine.new_content_inspection_state();
+    let mut ctx = body_ctx(Bytes::new(), attack.len());
+    let refusal = inspect_buffered_body(&engine, &mut ctx, &mut state, &attack, &policy, &mut action)
+        .await
+        .ok_or("the payload is refused")?;
+    let rule = refusal.result.and_then(|r| r.rule_id).unwrap_or_default();
+    assert!(
+        rule.starts_with("CRS-"),
+        "refused by CRS, not by the fail-closed rule: {rule}"
+    );
+    assert!(action.is_some(), "the refusal is recorded");
     Ok(())
 }

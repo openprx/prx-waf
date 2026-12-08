@@ -26,12 +26,13 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use waf_common::metrics::{self, HostSlot, RequestAction};
-use waf_common::{HostConfig, RequestCtx, WafAction};
-use waf_engine::WafEngine;
-use waf_engine::engine::BodyWindow;
+use waf_common::{HostConfig, RequestCtx, WafAction, WafDecision};
+use waf_engine::{ContentInspectionState, WafEngine};
 
 use crate::authority::{RouteAuthority, route_authority};
-use crate::context::{BodyOverflowAction, BodyWindows, body_inspection_policy, fold_request_headers};
+use crate::context::{
+    BodyInspectionPolicy, BodyOverflowAction, BodyWindows, body_inspection_policy, fold_request_headers,
+};
 use crate::proxy::request_action_of;
 use crate::router::HostRouter;
 use crate::upstream_timeout::{UpstreamTimeouts, headers_are_streaming};
@@ -743,22 +744,19 @@ where
         };
         let inspectable = body_buf.get(..inspect_len).unwrap_or(&body_buf);
 
-        for (offset, window) in BodyWindows::with_policy(inspectable, policy).with_offsets() {
-            request_ctx.body_preview = Bytes::copy_from_slice(window);
-            let decision = engine
-                .inspect_body_window(&mut request_ctx, &mut content_inspection, BodyWindow { offset })
-                .await;
-            // A window that allows leaves an earlier phase's real decision
-            // standing — `request_action_of` returns `None` for a plain allow
-            // precisely so this loop cannot erase it.
-            if let Some(action) = request_action_of(&decision.action) {
-                outcome.action = Some(action);
-            }
-            if !decision.is_allowed()
-                && let Some(handled) = respond_waf_action(&mut stream, &decision.action, &request_ctx, outcome).await?
-            {
-                return handled;
-            }
+        let refusal = inspect_buffered_body(
+            engine,
+            &mut request_ctx,
+            &mut content_inspection,
+            inspectable,
+            policy,
+            &mut outcome.action,
+        )
+        .await;
+        if let Some(decision) = refusal
+            && let Some(handled) = respond_waf_action(&mut stream, &decision.action, &request_ctx, outcome).await?
+        {
+            return handled;
         }
     }
 
@@ -887,6 +885,33 @@ fn log_upstream_failure(err: &reqwest::Error, host: &str, target: &str, phase: &
 /// Returns `Ok(Some(Ok(())))` when the action produced a terminal response
 /// (Block / Redirect) — the caller must then return.  Returns `Ok(None)` for
 /// non-terminal actions (e.g. `LogOnly`) so the caller continues forwarding.
+/// The body phase of an HTTP/3 request over its buffered body: every window in
+/// order, until one is refused. Each window's action is recorded in `action`;
+/// returns the refusing decision, or `None` when every window allowed.
+///
+/// A window that allows leaves an earlier phase's real decision standing —
+/// `request_action_of` returns `None` for a plain allow precisely so this loop
+/// cannot erase it.
+pub async fn inspect_buffered_body(
+    engine: &WafEngine,
+    request_ctx: &mut RequestCtx,
+    state: &mut ContentInspectionState,
+    body: &[u8],
+    policy: &BodyInspectionPolicy,
+    action: &mut Option<RequestAction>,
+) -> Option<WafDecision> {
+    for window in BodyWindows::with_policy(body, policy).windows() {
+        let decision = window.inspect(engine, request_ctx, state).await;
+        if let Some(recorded) = request_action_of(&decision.action) {
+            *action = Some(recorded);
+        }
+        if !decision.is_allowed() {
+            return Some(decision);
+        }
+    }
+    None
+}
+
 async fn respond_waf_action<C>(
     stream: &mut h3::server::RequestStream<C, Bytes>,
     action: &WafAction,
