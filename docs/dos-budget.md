@@ -159,6 +159,19 @@ there, so a host in `log_only_mode` still has CRS inspect every byte. The
 scanner carries one envelope across all inspection windows and holds at most
 about 12.5 KiB between them.
 
+**Multipart residual: a file part without a part `Content-Type`.** formidable
+3.x (and koa-body and the frameworks built on it) reads a part that has a
+`filename` but no `Content-Type` as a form field. The engine, like
+ModSecurity, PHP, Werkzeug and busboy, reads it as a file: its name reaches
+the file-name rules, its content no `ARGS` rule. Inspecting every untyped file
+part as a field would refuse binary uploads from clients that send no part
+`Content-Type` (Python `requests`, .NET `StreamContent`, OkHttp), and a
+text-only bound is defeated by one leading NUL or a file signature. An
+application on formidable should take user input from `fields` only for parts
+it expects as fields. A per-host switch that also reads such parts as fields
+is a possible follow-up. A part with an *empty* `filename` is a field to
+busboy and formidable, and is read as one.
+
 **Structured-body scanner (CRS JSON and XML)** — `crates/waf-engine/src/checks/body_processors.rs`
 
 The scanner streams. It keeps its JSON or XML lexer in the request's
@@ -1302,6 +1315,10 @@ counters and need none: they bound peak memory, not coverage, and cannot be
 | `MAX_EXTRACT_INPUT_BYTES` | extraction skipped | `lane2_extract` | `input_bytes` |
 | `MAX_GRAPHQL_RAW_OPENS` | parse declined | `lane2_extract` | `graphql_raw_opens` |
 | `AST_MAX_INPUT_BYTES`, `MAX_AST_NESTING`, `SHELL_AST_MAX_INPUT_BYTES`, `SHELL_MAX_NESTING_DEPTH`, `XSS_MAX_INPUT_BYTES` | detector declines the view | `lane2_detector` | `input_cap` |
+
+`multipart/parts` counts the windows whose members past `MAX_FORM_ARGS` were
+folded, not the 1000-part refusal; that refusal and `part_header_line_bytes`
+record no budget event and show only as `BODY-200003` with their reason.
 
 Two notes on the two rows that share a counter with something else.
 

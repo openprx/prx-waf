@@ -553,6 +553,9 @@ enum Expect {
     Strict(&'static str),
     /// A block attributed to this CRS rule.
     Rule(&'static str),
+    /// A block by any rule but the strict multipart refusal: the payload was
+    /// read.
+    Read,
     Allow,
 }
 
@@ -572,6 +575,7 @@ impl Probe {
         match self.expect {
             Expect::Strict(reason) => verdict.strict(reason),
             Expect::Rule(rule) => verdict.blocked() && verdict.rule == rule,
+            Expect::Read => verdict.blocked() && verdict.rule != STRICT,
             Expect::Allow => verdict.allowed(),
         }
     }
@@ -1050,6 +1054,323 @@ async fn dotnet_uploads_pass_and_both_file_names_are_inspected() -> TestResult {
             }
         }
     }
+    assert!(wrong.is_empty(), "unexpected outcome for {wrong:#?}");
+    Ok(())
+}
+
+/// The round-4 origin shape: a `title` field, then one part with the
+/// `Content-Disposition` value `disposition`, the part `Content-Type` if any,
+/// and `content`, delimited by `REAL`.
+fn origin_part(disposition: &str, content_type: Option<&str>, content: &str) -> Vec<u8> {
+    let content_type = content_type.map_or_else(String::new, |value| format!("Content-Type: {value}\r\n"));
+    format!(
+        "--REAL\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nhello\r\n\
+         --REAL\r\nContent-Disposition: {disposition}\r\n{content_type}\r\n{content}\r\n--REAL--\r\n"
+    )
+    .into_bytes()
+}
+
+/// Run each case declared and chunked, as sent and behind a field that fills
+/// the first inspection window, and list every verdict that is not the
+/// expected one.
+async fn decide_origin_cases(
+    engine: &WafEngine,
+    cases: &[(&'static str, Vec<u8>, Expect)],
+    first_ip: usize,
+) -> Vec<String> {
+    let content_type = "multipart/form-data; boundary=REAL";
+    let mut wrong = Vec::new();
+    let mut ip = first_ip;
+    for (name, body, expect) in cases {
+        let probe = Probe {
+            name,
+            content_type,
+            body: &[],
+            expect: *expect,
+        };
+        let mut padded = mp_field("REAL", "pad", &"A".repeat(66_000));
+        padded.extend_from_slice(body);
+        for (placement, body) in [("as sent", body), ("past the first window", &padded)] {
+            for framing in [Framing::Declared, Framing::Chunked] {
+                ip += 1;
+                let verdict = drive_framed(engine, client(ip), content_type, body, framing).await;
+                if !probe.holds(&verdict) {
+                    wrong.push(format!(
+                        "{name} ({placement}, {framing:?}): expected {expect:?}, got {verdict:?}"
+                    ));
+                }
+            }
+        }
+    }
+    wrong
+}
+
+/// A part with an empty `filename` is a field to busboy (multer,
+/// `@fastify/multipart`) and, without a part `Content-Type`, to formidable:
+/// its content is read as one (R4-1, the review's O1, O2 and O15). A browser
+/// sends an untouched file input with no content, which still passes, as
+/// does an empty-named part holding plain text.
+#[tokio::test]
+async fn an_empty_file_name_does_not_hide_a_field() -> TestResult {
+    let engine = shipped_engine()?;
+    let cases = [
+        (
+            "O1-empty-filename-text-plain",
+            origin_part("form-data; name=\"bio\"; filename=\"\"", Some("text/plain"), XSS),
+            Expect::Read,
+        ),
+        (
+            "O2-empty-filename-no-type",
+            origin_part("form-data; name=\"bio\"; filename=\"\"", None, XSS),
+            Expect::Read,
+        ),
+        (
+            "O15-empty-filename-sqli",
+            origin_part(
+                "form-data; name=\"id\"; filename=\"\"",
+                Some("text/plain"),
+                "1' UNION SELECT password FROM users-- -",
+            ),
+            Expect::Read,
+        ),
+        (
+            "an untouched file input",
+            origin_part(
+                "form-data; name=\"attachment\"; filename=\"\"",
+                Some("application/octet-stream"),
+                "",
+            ),
+            Expect::Allow,
+        ),
+        (
+            "plain text under an empty file name",
+            origin_part(
+                "form-data; name=\"bio\"; filename=\"\"",
+                Some("text/plain"),
+                "hello world",
+            ),
+            Expect::Allow,
+        ),
+    ];
+    let wrong = decide_origin_cases(&engine, &cases, 1_500).await;
+    assert!(wrong.is_empty(), "unexpected outcome for {wrong:#?}");
+    Ok(())
+}
+
+/// `filename*=UTF-8''` is read differently by every RFC reader (Werkzeug
+/// keeps `UTF-8''`, busboy drops the part, PHP reads the plain name), and no
+/// client writes it: it is refused (R4-3, the review's O7 and O16).
+#[tokio::test]
+async fn an_empty_filename_star_is_refused() -> TestResult {
+    let engine = shipped_engine()?;
+    let octet = Some("application/octet-stream");
+    let cases = [
+        (
+            "an empty star name beside a plain one",
+            origin_part(
+                "form-data; name=\"doc\"; filename=\"a.txt\"; filename*=UTF-8''",
+                octet,
+                "hello",
+            ),
+            Expect::Strict("invalid_disposition"),
+        ),
+        (
+            "O7-star-empty-plain-shell",
+            origin_part(
+                "form-data; name=\"doc\"; filename=\"shell.php\"; filename*=UTF-8''",
+                octet,
+                "<?=`$_GET[0]`?>",
+            ),
+            Expect::Strict("invalid_disposition"),
+        ),
+        (
+            "O16-empty-filename-and-star",
+            origin_part(
+                "form-data; name=\"bio\"; filename=\"\"; filename*=UTF-8''",
+                Some("text/plain"),
+                XSS,
+            ),
+            Expect::Strict("invalid_disposition"),
+        ),
+        (
+            "a star name beside a plain one",
+            origin_part(
+                "form-data; name=\"doc\"; filename=\"a.txt\"; filename*=UTF-8''a.txt",
+                octet,
+                "hello",
+            ),
+            Expect::Allow,
+        ),
+    ];
+    let wrong = decide_origin_cases(&engine, &cases, 1_700).await;
+    assert!(wrong.is_empty(), "unexpected outcome for {wrong:#?}");
+    Ok(())
+}
+
+/// formidable takes `filename` and `name` with `/\bfilename=…/i` and
+/// `/\bname=…/i` over the whole `Content-Disposition` value, so a decoy key
+/// or a decoy inside another quoted value names the part for it (R4-2, the
+/// review's O5 and O14). A value holding more `filename=`, `filename*=` or
+/// `name=` than the parser read is refused; field and file names that only
+/// contain the words, and RFC 2183 parameters, pass, as do the parts browsers,
+/// Go, curl, Python `requests` and .NET send.
+#[tokio::test]
+async fn a_decoy_file_or_field_name_is_refused() -> TestResult {
+    let engine = shipped_engine()?;
+    let octet = Some("application/octet-stream");
+    let strict = Expect::Strict("invalid_disposition");
+    let cases = [
+        (
+            "O5-x-filename-decoy",
+            origin_part(
+                "form-data; name=\"doc\"; x-filename=\"shell.php\"; filename=\"a.txt\"",
+                octet,
+                "<?=`$_GET[0]`?>",
+            ),
+            strict,
+        ),
+        (
+            "O14-quoted-param-decoy",
+            origin_part(
+                "form-data; name=\"doc\"; x=\"a; filename=shell.php; b\"; filename=\"a.txt\"",
+                octet,
+                "<?=`$_GET[0]`?>",
+            ),
+            strict,
+        ),
+        (
+            "a case variant of the decoy key",
+            origin_part(
+                "form-data; name=\"doc\"; X-FileName=\"shell.php\"; filename=\"a.txt\"",
+                octet,
+                "hello",
+            ),
+            strict,
+        ),
+        (
+            "a decoy in a field's name",
+            origin_part(
+                "form-data; name=\"x; filename=shell.php; \"",
+                Some("text/plain"),
+                "hello",
+            ),
+            strict,
+        ),
+        (
+            "a decoy in a file part's name",
+            origin_part(
+                "form-data; name=\"d; filename=s.php\"; filename=\"a.txt\"",
+                octet,
+                "hello",
+            ),
+            strict,
+        ),
+        (
+            "a decoy after the real file name",
+            origin_part(
+                "form-data; name=\"doc\"; filename=\"a.txt\"; x=\"filename=s.php\"",
+                octet,
+                "hello",
+            ),
+            strict,
+        ),
+        (
+            "a decoy field name",
+            origin_part("form-data; x-name=\"bio\"; name=\"safe\"", None, "hello"),
+            strict,
+        ),
+        (
+            "a decoy star name",
+            origin_part(
+                "form-data; name=\"doc\"; x=\"y; filename*=UTF-8''shell.php\"; filename=\"a.txt\"",
+                octet,
+                "hello",
+            ),
+            strict,
+        ),
+        (
+            "a field named filename",
+            origin_part("form-data; name=\"filename\"", None, "hello"),
+            Expect::Allow,
+        ),
+        (
+            "a field named upload_filename",
+            origin_part("form-data; name=\"upload_filename\"", None, "hello"),
+            Expect::Allow,
+        ),
+        (
+            "a file named filename.txt",
+            origin_part(
+                "form-data; name=\"doc\"; filename=\"filename.txt\"",
+                Some("text/plain"),
+                "hello",
+            ),
+            Expect::Allow,
+        ),
+        (
+            "both words in the names",
+            origin_part(
+                "form-data; name=\"username\"; filename=\"my filename (1).txt\"",
+                Some("text/plain"),
+                "hello",
+            ),
+            Expect::Allow,
+        ),
+        (
+            "a browser upload",
+            origin_part(
+                "form-data; name=\"file\"; filename=\"report.pdf\"",
+                Some("application/pdf"),
+                "%PDF-1.7",
+            ),
+            Expect::Allow,
+        ),
+        (
+            "a Go or curl upload",
+            origin_part("form-data; name=\"file\"; filename=\"notes.txt\"", octet, "plain notes"),
+            Expect::Allow,
+        ),
+        (
+            "a Python requests upload",
+            origin_part("form-data; name=\"file\"; filename=\"notes.txt\"", None, "plain notes"),
+            Expect::Allow,
+        ),
+        (
+            "a .NET upload",
+            origin_part(
+                "form-data; name=file; filename=report.pdf; filename*=utf-8''report.pdf",
+                Some("application/pdf"),
+                "%PDF-1.7",
+            ),
+            Expect::Allow,
+        ),
+        (
+            "RFC 2183 parameters",
+            origin_part(
+                "form-data; name=\"f\"; filename=\"a.txt\"; size=1234; x-unknown=\"kept\"",
+                Some("text/plain"),
+                "hello",
+            ),
+            Expect::Allow,
+        ),
+        (
+            // Accepted by the guard; the time's `:` after a space is what
+            // CRS-922130 reads as a header name in the part headers.
+            "an RFC 2183 date",
+            origin_part(
+                "form-data; name=\"f\"; filename=\"a.txt\"; creation-date=\"Wed, 12 Feb 1997 16:29:51 -0500\"",
+                Some("text/plain"),
+                "hello",
+            ),
+            Expect::Rule("CRS-922130"),
+        ),
+        (
+            "an empty file name",
+            origin_part("form-data; name=\"attachment\"; filename=\"\"", octet, ""),
+            Expect::Allow,
+        ),
+    ];
+    let wrong = decide_origin_cases(&engine, &cases, 1_900).await;
     assert!(wrong.is_empty(), "unexpected outcome for {wrong:#?}");
     Ok(())
 }

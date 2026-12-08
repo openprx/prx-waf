@@ -108,7 +108,8 @@ pub struct MultipartWindow {
     /// After a strict error, the raw body bytes as members with an empty name.
     pub args: Vec<(String, String)>,
     /// `FILES`: the `filename` of every file part whose header block completed
-    /// in this window.
+    /// in this window, and its `filename*` where it has one. A part whose
+    /// `filename` is empty is in `FILES` and read as a field as well.
     pub files: Vec<String>,
     /// `FILES_NAMES`: the `name` of those file parts.
     pub files_names: Vec<String>,
@@ -826,14 +827,19 @@ impl MultipartScanner {
             if let Some(name) = name {
                 out.window.files_names.push(text(name).into_owned());
             }
-            self.phase = Phase::FileBody;
-        } else {
-            self.field = Field {
-                name: name.map(|name| text(name).into_owned()),
-                value: Fragment::default(),
-            };
-            self.phase = Phase::FieldBody;
+            // busboy, and formidable without a part `Content-Type`, read a
+            // part with an empty file name as a field: its content is read
+            // as one too.
+            if !filename.is_empty() {
+                self.phase = Phase::FileBody;
+                return;
+            }
         }
+        self.field = Field {
+            name: name.map(|name| text(name).into_owned()),
+            value: Fragment::default(),
+        };
+        self.phase = Phase::FieldBody;
     }
 
     /// A complete delimiter line (`close`: the close delimiter) at a true line
@@ -1079,8 +1085,9 @@ mod tests {
         assert!(!run.partless);
     }
 
-    /// The same bytes are a parameter in a field and withheld in a file,
-    /// `filename=""` included (an untouched browser file input).
+    /// The same bytes are a parameter in a field and withheld in a file, but
+    /// not in a part with an empty file name, which some origins read as a
+    /// field.
     #[test]
     fn only_a_file_parts_content_is_withheld() {
         let sqlish = "a';-- b || c";
@@ -1088,14 +1095,27 @@ mod tests {
         let run = whole(B, field.as_bytes());
         assert_eq!(run.args, pairs(&[("doc", sqlish)]));
         assert_eq!(run.body(), format!("doc\n{sqlish}"));
-        for filename in ["q.pdf", ""] {
-            let file = format!(
-                "--b\r\nContent-Disposition: form-data; name=\"doc\"; filename=\"{filename}\"\r\n\r\n{sqlish}\r\n--b--\r\n"
-            );
-            let run = whole(B, file.as_bytes());
-            assert!(run.args.is_empty(), "{filename:?}");
-            assert_eq!(run.files, strings(&[filename]));
-            assert!(!run.body().contains(sqlish), "{filename:?}");
+        let file = format!(
+            "--b\r\nContent-Disposition: form-data; name=\"doc\"; filename=\"q.pdf\"\r\n\r\n{sqlish}\r\n--b--\r\n"
+        );
+        let run = whole(B, file.as_bytes());
+        assert_eq!(run.args, pairs(&[]));
+        assert_eq!(run.files, strings(&["q.pdf"]));
+        assert!(!run.body().contains(sqlish));
+        // An empty file name is a field to busboy, and to formidable without
+        // a part `Content-Type`: its content is read as one, in every window
+        // split, and the empty name still reaches `FILES`.
+        let empty =
+            format!("--b\r\nContent-Disposition: form-data; name=\"doc\"; filename=\"\"\r\n\r\n{sqlish}\r\n--b--\r\n");
+        let run = whole(B, empty.as_bytes());
+        assert_eq!(run.args, pairs(&[("doc", sqlish)]));
+        assert_eq!(run.files, strings(&[""]));
+        assert_eq!(run.files_names, strings(&["doc"]));
+        assert!(run.body().contains(sqlish));
+        for step in [empty.len(), 1, 3, 7] {
+            let split = scan(B, empty.as_bytes(), step, 0);
+            assert_same_modulo_fragments(&run.args, &split.args, &format!("step {step}"));
+            assert_eq!(split.files, run.files, "step {step}");
         }
         // An unquoted file name is a file name, as PHP reads it.
         let unquoted =
@@ -1359,6 +1379,12 @@ mod tests {
             ),
             (
                 b"--b\nContent-Disposition: form-data; name=\"f\"\n\nline one\nline two\n--b--\n".to_vec(),
+                vec![],
+            ),
+            (
+                b"--b\r\nContent-Disposition: form-data; name=\"bio\"; filename=\"\"\r\n\
+                  Content-Type: text/plain\r\n\r\nread as a field\r\n--b--\r\n"
+                    .to_vec(),
                 vec![],
             ),
             (

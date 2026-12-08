@@ -14,13 +14,18 @@
   header continued on the next line or holding a NUL, more than one
   `Content-Disposition` in a part, or a `Content-Disposition` that common
   origin parsers would read differently (a repeated `name` or `filename`,
-  `name*`, a `filename*` other than one `filename*=UTF-8''<percent-encoded>`
-  beside a `filename`, single quotes, backslash escapes, or anything outside
-  the token and quoted-string grammar). The boundary parameter must follow
+  `name*`, a `filename*` other than one non-empty
+  `filename*=UTF-8''<percent-encoded>` beside a `filename`, a `name=`,
+  `filename=` or `filename*=` elsewhere in the header value, such as in
+  another parameter's name or value, single quotes, backslash escapes, or
+  anything outside the token and quoted-string grammar; other parameters,
+  such as RFC 2183's `size`, stay accepted). The boundary parameter must follow
   `boundary=` directly, and an unquoted boundary must be a token. An unquoted
   `name` or `filename` token is now read as an upload name, and the
   `filename*` that .NET's `HttpClient` sends beside every `filename` is read
-  too: CRS inspects both names. File names holding an escaped quote or
+  too: CRS inspects both names. The content of a part with an empty file
+  name, which some origin parsers read as a form field, is now inspected as
+  one; a browser sends an untouched file input with no content. File names holding an escaped quote or
   backslash (`\"`, `\\`), as Go and some older curl and urllib3 versions
   write them, are now refused as `BODY-200003`; the shipped CRS-920120
   already blocked them, so only a host that excludes that rule sees the

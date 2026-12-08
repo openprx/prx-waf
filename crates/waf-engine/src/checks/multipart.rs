@@ -78,11 +78,15 @@
 //! stored file, which is the `FILES` rules' beat: CRS-933110, CRS-933111,
 //! CRS-932180, CRS-944140 and friends read the declared file name.
 //!
-//! `filename=""` is a file part too: it is what a browser sends for an
-//! untouched file input, and upstream v2 and v3 both classify it on the
-//! parameter's presence. A part whose `Content-Disposition` is malformed
-//! enough that no `filename=` can be read out of it is *not* a file part and
-//! keeps its payload, which is the safe direction to be wrong in.
+//! `filename=""` is where the split stops following upstream. It is what a
+//! browser sends for an untouched file input, with no content, and upstream v2
+//! and v3 sort it as a file on the parameter's presence; but busboy (multer,
+//! `@fastify/multipart`) reads a part with an empty file name as a field, and
+//! so does formidable when the part has no `Content-Type`. Such a part's
+//! empty name still reaches `FILES`, and its content is read as a field as
+//! well, which costs a browser's empty file input nothing. A part whose
+//! `Content-Disposition` is malformed enough that no `filename=` can be read
+//! out of it is a strict error (see below), which refuses the request.
 //!
 //! # The boundary is a parameter, and only one
 //!
@@ -97,10 +101,11 @@
 //! The envelope must read the same way inside, too. A line that starts with
 //! the delimiter but is not a delimiter line, a delimiter line after the
 //! close (PHP parses on past it), a folded part header, and a
-//! `Content-Disposition` whose `name` or `filename` PHP and RFC readers would
-//! take differently are all [`StrictError`]s: wherever PHP's `rfc1867.c` and
-//! this parser could disagree about which bytes are a part, a field or a file,
-//! the request is refused rather than guessed. So is every other way a body
+//! `Content-Disposition` whose `name` or `filename` PHP, RFC and
+//! regular-expression readers would take differently are all
+//! [`StrictError`]s: wherever PHP's `rfc1867.c` and this parser could
+//! disagree about which bytes are a part, a field or a file, the request is
+//! refused rather than guessed. So is every other way a body
 //! can hide bytes an origin parses (see [`MultipartScanner`]).
 //!
 //! # Bounds
@@ -596,7 +601,15 @@ struct Disposition<'a> {
 /// * an unterminated quoted value, or anything but whitespace and `;` after
 ///   one (PHP drops the rest of the parameter);
 /// * whitespace around `=` (PHP does not trim the key), an empty or non-token
-///   unquoted value, and a missing disposition type.
+///   unquoted value, and a missing disposition type;
+/// * a `filename=`, `filename*=` or `name=` anywhere in the value beyond the
+///   one parameter read for it ([`parameter_patterns_match_what_was_read`]):
+///   formidable and multiparty take `filename` and `name` with a regular
+///   expression over the whole value, so a decoy key such as `x-filename=`,
+///   or a decoy inside another quoted value, names the part for them.
+///
+/// Any other key is accepted and ignored, as every reader ignores it: the
+/// RFC 2183 parameters (`size`, `creation-date`, ...) among them.
 ///
 /// A quoted value keeps every other byte, `;` included: `name="fi;le"` is one
 /// parameter, which is exactly what CRS-920120 test 3 sends, and a lone
@@ -676,14 +689,62 @@ fn disposition_params(line: &[u8]) -> Result<Disposition<'_>, StrictError> {
     if read.filename_star.is_some() && read.filename.is_none() {
         return Err(INVALID);
     }
+    if !parameter_patterns_match_what_was_read(value, &read) {
+        return Err(INVALID);
+    }
     Ok(read)
+}
+
+/// Whether `value`, the bytes after a `Content-Disposition`'s colon, holds
+/// each of `filename=`, `filename*=` and `name=` exactly as often as `read`
+/// holds the parameter: once if it was read, never if not.
+///
+/// formidable 3.x takes the file name with `/\bfilename=…/i` and the field
+/// name with `/\bname=…/i` over the whole value, and multiparty does the same
+/// for quoted values, so `x-filename="shell.php"; filename="a.txt"`, or a
+/// `filename=` inside another parameter's quoted value, names the part
+/// `shell.php` for them while every grammar reader, and the rules, see
+/// `a.txt`. A value that holds the pattern only where no such reader matches
+/// it, such as a field named `filename` or a file named `filename.txt`, is
+/// accepted.
+fn parameter_patterns_match_what_was_read(value: &[u8], read: &Disposition<'_>) -> bool {
+    [
+        (b"filename=".as_slice(), read.filename.is_some()),
+        (b"filename*=".as_slice(), read.filename_star.is_some()),
+        (b"name=".as_slice(), read.name.is_some()),
+    ]
+    .into_iter()
+    .all(|(pattern, was_read)| parameter_occurrences(value, pattern) == usize::from(was_read))
+}
+
+/// How often `pattern`, compared ASCII case-insensitively, starts in `value`
+/// at a word boundary: at the first byte, or after a byte that is not an
+/// ASCII letter, digit or `_`. That is JavaScript's `\b` without the `u` flag,
+/// which takes a byte of `0x80` or above for a non-word character.
+fn parameter_occurrences(value: &[u8], pattern: &[u8]) -> usize {
+    if pattern.is_empty() {
+        return 0;
+    }
+    value
+        .windows(pattern.len())
+        .enumerate()
+        .filter(|&(at, window)| {
+            window.eq_ignore_ascii_case(pattern)
+                && at
+                    .checked_sub(1)
+                    .and_then(|before| value.get(before))
+                    .is_none_or(|&byte| !(byte.is_ascii_alphanumeric() || byte == b'_'))
+        })
+        .count()
 }
 
 /// The `filename*` value starting at `at`, decoded, and the offset after it:
 /// RFC 8187's `ext-value` in the one form .NET writes, `UTF-8''` (the charset
 /// in any case, no language tag) and percent-encoded `attr-char`s. `None`
-/// for anything else, and for a name that does not decode to UTF-8 or holds
-/// a control character, which readers would drop or stop at.
+/// for anything else, for an empty name (Werkzeug reads `UTF-8''` as the
+/// name, busboy drops the part, PHP reads `filename`, and no client writes
+/// one), and for a name that does not decode to UTF-8 or holds a control
+/// character, which readers would drop or stop at.
 ///
 /// PHP's `php_ap_getword` takes the two `'` for an empty quoted string, so it
 /// reads the parameter whole and skips it, as it skips any key but `name`
@@ -719,7 +780,7 @@ fn ext_filename(value: &[u8], at: usize) -> Option<(Cow<'_, str>, usize)> {
         Some(bytes) => Cow::Owned(String::from_utf8(bytes).ok()?),
         None => Cow::Borrowed(std::str::from_utf8(value.get(start..end)?).ok()?),
     };
-    (!name.chars().any(char::is_control)).then_some((name, end))
+    (!name.is_empty() && !name.chars().any(char::is_control)).then_some((name, end))
 }
 
 /// The value of one hexadecimal digit.
@@ -811,12 +872,17 @@ mod tests {
             "a non-file part is a parameter and must stay visible"
         );
 
-        // `filename=""` is what a browser sends for a file input the user never
-        // touched. Upstream v2 and v3 both sort it as a file part on the
-        // parameter's presence, and so does the scanner.
+        // `filename=""` is what a browser sends, with no content, for a file
+        // input the user never touched. Upstream v2 and v3 sort it as a file
+        // part on the parameter's presence, but busboy, and formidable
+        // without a part `Content-Type`, read it as a field: its content is
+        // read as one, and the empty name still reaches `FILES`.
         let empty_name =
             format!("--b\r\nContent-Disposition: form-data; name=\"doc\"; filename=\"\"\r\n\r\n{sqlish}\r\n--b--\r\n");
-        assert_eq!(parse(empty_name.as_bytes(), "b").body, "doc");
+        let mp = parse(empty_name.as_bytes(), "b");
+        assert_eq!(mp.body, format!("doc\n{sqlish}"));
+        assert_eq!(mp.args, pairs(&[("doc", sqlish)]));
+        assert_eq!(mp.files, strings(&[""]));
 
         // An unquoted token is a file name to PHP, and so here: the part is a
         // file, and its name reaches `FILES`.
@@ -1715,7 +1781,6 @@ mod tests {
                 "a.txt",
                 "shell.php",
             ),
-            ("form-data; name=file; filename=a; filename*=Utf-8''", "a", ""),
         ] {
             let line = format!("Content-Disposition: {value}");
             let read = disposition_params(line.as_bytes());
@@ -1740,6 +1805,10 @@ mod tests {
             "form-data; name=file; filename=a; filename*=UTF8''a",
             "form-data; name=file; filename=a; filename*=a.php",
             "form-data; name=file; filename=a; filename*=",
+            // Empty: Werkzeug reads `UTF-8''`, busboy drops the part, PHP
+            // reads `filename`.
+            "form-data; name=file; filename=a; filename*=Utf-8''",
+            "form-data; name=file; filename=\"\"; filename*=UTF-8''",
             // Not an `attr-char`, or a broken percent-encoding.
             "form-data; name=file; filename=a; filename*=UTF-8''a'b",
             "form-data; name=file; filename=a; filename*=UTF-8''a*b",
@@ -1762,6 +1831,119 @@ mod tests {
             assert_eq!(
                 disposition_params(line.as_bytes()),
                 Err(StrictError::InvalidDisposition),
+                "{value}"
+            );
+        }
+    }
+
+    /// A pattern counts at the value's first byte or after a byte that is not
+    /// an ASCII letter, digit or `_`, in any ASCII case: JavaScript's `\b`
+    /// without the `u` flag, as formidable's and multiparty's regular
+    /// expressions match it.
+    #[test]
+    fn parameter_patterns_count_at_word_boundaries() {
+        for (value, pattern, count) in [
+            ("filename=a", "filename=", 1),
+            (" form-data; filename=a", "filename=", 1),
+            ("; x-filename=a; filename=b", "filename=", 2),
+            ("; X-FileName=a; FILENAME=b", "filename=", 2),
+            ("; x=\"a; filename=b\"", "filename=", 1),
+            ("; x=\"a\u{e9}filename=b\"", "filename=", 1),
+            ("; x=\"a\tfilename=b\"", "filename=", 1),
+            ("; x=\"a.filename=b\"", "filename=", 1),
+            ("; x=\"a_filename=b\"", "filename=", 0),
+            ("; x=\"a1filename=b\"", "filename=", 0),
+            ("; x=\"afilename=b\"", "filename=", 0),
+            ("; filename*=UTF-8''a", "filename=", 0),
+            ("; filename =a", "filename=", 0),
+            ("; name=\"filename\"", "filename=", 0),
+            ("; filename=\"filename.txt\"", "filename=", 1),
+            ("; filename*=UTF-8''a", "filename*=", 1),
+            ("; x=\"filename*=UTF-8''a\"; FILENAME*=UTF-8''b", "filename*=", 2),
+            ("; filename=a", "name=", 0),
+            ("; name=a; filename=b", "name=", 1),
+            ("; x-name=a; name=b", "name=", 2),
+            ("; username=a", "name=", 0),
+            ("; user_name=a", "name=", 0),
+            ("; user-name=a", "name=", 1),
+            ("; name=\"upload_filename\"", "name=", 1),
+            ("", "name=", 0),
+            ("name", "name=", 0),
+        ] {
+            assert_eq!(
+                parameter_occurrences(value.as_bytes(), pattern.as_bytes()),
+                count,
+                "{pattern} in {value:?}"
+            );
+        }
+        // A byte of 0x80 or above is a boundary, as in a non-`u` regex.
+        assert_eq!(parameter_occurrences(b"; x=\"\x80filename=b\"", b"filename="), 1);
+        assert_eq!(parameter_occurrences(b"\xfffilename=b", b"filename="), 1);
+        assert_eq!(parameter_occurrences(b"filename=", b""), 0);
+    }
+
+    /// A `filename=`, `filename*=` or `name=` a regular-expression reader
+    /// would match beyond the one parameter read for it is refused: a decoy
+    /// key, a decoy inside another quoted value, before or after the real
+    /// one. Names that only contain the words, and keys no reader binds,
+    /// RFC 2183's among them, are accepted.
+    #[test]
+    fn a_decoy_parameter_is_refused() {
+        for value in [
+            "form-data; name=\"doc\"; x-filename=\"shell.php\"; filename=\"a.txt\"",
+            "form-data; name=\"doc\"; x=\"a; filename=shell.php; b\"; filename=\"a.txt\"",
+            "form-data; name=\"doc\"; X-FileName=\"shell.php\"; filename=\"a.txt\"",
+            "form-data; name=\"x; filename=shell.php; \"",
+            "form-data; name=\"d; filename=s.php\"; filename=\"a.txt\"",
+            "form-data; name=\"doc\"; filename=\"a.txt\"; x=\"filename=s.php\"",
+            "form-data; x-name=\"bio\"; name=\"safe\"",
+            "form-data; name=\"doc\"; x=\"y; filename*=UTF-8''shell.php\"; filename=\"a.txt\"",
+            "form-data; name=\"doc\"; filename=\"a.txt\"; x-filename*=UTF-8''shell.php",
+            "form-data; name=\"a\u{e9}filename=s.php\"",
+            "form-data; x-filename=\"shell.php\"",
+            "form-data; name=\"a\"; x=\"name=b\"",
+        ] {
+            let line = format!("Content-Disposition: {value}");
+            assert_eq!(
+                disposition_params(line.as_bytes()),
+                Err(StrictError::InvalidDisposition),
+                "{value}"
+            );
+        }
+        for (value, name, filename) in [
+            ("form-data; name=\"filename\"", Some("filename"), None),
+            ("form-data; name=\"upload_filename\"", Some("upload_filename"), None),
+            (
+                "form-data; name=\"doc\"; filename=\"filename.txt\"",
+                Some("doc"),
+                Some("filename.txt"),
+            ),
+            (
+                "form-data; name=\"username\"; filename=\"my filename (1).txt\"",
+                Some("username"),
+                Some("my filename (1).txt"),
+            ),
+            ("form-data; name=\"a_filename=b\"", Some("a_filename=b"), None),
+            (
+                "form-data; name=\"f\"; filename=\"a.txt\"; size=1234; \
+                 creation-date=\"Wed, 12 Feb 1997 16:29:51 -0500\"; \
+                 modification-date=\"Wed, 12 Feb 1997 16:29:51 -0500\"; \
+                 read-date=\"Wed, 12 Feb 1997 16:29:51 -0500\"",
+                Some("f"),
+                Some("a.txt"),
+            ),
+            (
+                "form-data; name=\"attachment\"; filename=\"\"",
+                Some("attachment"),
+                Some(""),
+            ),
+            ("form-data", None, None),
+        ] {
+            let line = format!("Content-Disposition: {value}");
+            let read = disposition_params(line.as_bytes()).map(|read| (read.name, read.filename));
+            assert_eq!(
+                read,
+                Ok((name.map(str::as_bytes), filename.map(str::as_bytes))),
                 "{value}"
             );
         }
