@@ -8,10 +8,10 @@
   escapes) and inspects comment text too; it transcodes UTF-16 and UTF-32
   bodies, and also inspects the UTF-8 reading of a body whose encoding only
   its zero bytes suggest, when that reading starts like JSON; it routes
-  `application/*+json` (except the enveloped streaming types
+  `application/*+json` (except envelope streams of the streaming RPC types
   `application/connect+json`, `application/grpc+json` and
-  `application/grpc-web+json`, which are read as text) and `text/json` as
-  JSON; and it reads
+  `application/grpc-web+json`, which are read as text; see R11) and
+  `text/json` as JSON; and it reads
   a body with no or an unclaimed `Content-Type` (`text/plain`,
   `application/octet-stream`) as JSON or XML when it starts like one, and a
   JSON body sent with an XML type as JSON. Where the JSON cannot be parsed, CRS
