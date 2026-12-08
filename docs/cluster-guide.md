@@ -289,6 +289,16 @@ the two others as `node_id@host:port` seeds.
   itself: the configured Main presents a proof signed with the cluster CA key,
   and an elected Main presents the signed votes it won. A configured Main
   therefore needs its CA key (`ca_key`) to be accepted by joining nodes.
+* Configure exactly one node with `role = "main"`. When `main_eligible` is set,
+  that node must be on it, or it refuses to start.
+* **Restarting the configured Main makes it the Main again.** At every start it
+  opens a new cluster epoch, which outranks the epoch of a Main elected while
+  it was away; every node follows it within a few seconds and pulls a full rule
+  snapshot. A partition that heals without a restart keeps the elected Main.
+* A restarted worker waits up to 10 s (at default timings) to hear the current
+  Main before it follows an elected one.
+* In a star, a worker notices that the Main restarted only when its old link
+  times out (QUIC idle timeout, 30 s) and it dials again.
 
 ### Key-file permissions
 
@@ -310,6 +320,11 @@ peers are still accepted). Upgrade with a **whole-cluster restart, Main first**:
 stop all nodes, start the Main, then the workers. Introduce the pinned seed
 syntax and `main_eligible` only on nodes already running this release: an older
 binary cannot parse `node_id@host:port` and skips the seed.
+
+Votes are signed in a new format, so election certificates from earlier
+versions are not accepted (no CA rotation is needed for that). A cluster with
+nodes on both versions keeps following its Main, but **cannot fail over** until
+every node runs this release.
 
 ---
 
@@ -409,7 +424,10 @@ podman-compose -f docker-compose.cluster.yml logs node-a
 
 ### Election not completing
 
-- No node stands while it still hears a live Main, or during its startup hold.
+- No node stands while it still hears a live Main, or during its startup hold
+  (and, for a node that has not yet heard the configured Main, its 10 s
+  discovery window).
+- Nodes on different versions cannot elect each other: finish the upgrade.
 - A member listed outside `main_eligible` never stands, and a result naming it
   is refused.
 - A failover needs links between the surviving members (see "Topology and
@@ -464,11 +482,13 @@ consistency separately):
 3. With a majority of pre-votes it becomes Candidate: it increments the term,
    votes for itself and requests signed votes from its peers
 4. A voter grants only if it is not Main, hears no live Main, is past its
-   startup hold, and the candidate is an eligible member whose log is not behind
+   startup hold, and the candidate is an eligible member in the voter's
+   cluster epoch whose log is not behind
 5. Needs majority votes (`N/2 + 1`) to win; the winner broadcasts
    `ElectionResult` with the signed votes, and every node recounts them
-6. The elected Main re-announces its result every 5 s, so a node that missed it
-   (or a deposed Main back from a partition) catches up
+6. Every Main attaches its proof to a heartbeat every 5 s on every link, so a
+   node that missed the result (or a deposed Main back from a partition)
+   catches up
 7. Split vote → random backoff, retry next term
 
 ### Failure Detection

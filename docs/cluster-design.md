@@ -381,17 +381,18 @@ pub struct Heartbeat {
     pub blocked_requests: u64,
     pub rules_version: u64,
     pub config_version: u64,
+    pub main_proof: Option<MainProof>, // only from a Main, once per ANNOUNCE_INTERVAL_MS per link
 }
 
 /// A vote grant, verifiable by any holder of the cluster CA certificate.
-/// The voter signs `(term, candidate_id)` with the Ed25519 key behind its mTLS
-/// identity; the voter's node_id is read from the certificate SAN, never from a
-/// self-declared field.
+/// The voter signs `(epoch, term, candidate_id)` with the Ed25519 key behind
+/// its mTLS identity; the voter's node_id is read from the certificate SAN,
+/// never from a self-declared field.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SignedGrant {
     pub cert_b64: String,       // voter leaf certificate, DER, base64
     pub chain_b64: Vec<String>, // intermediates, if any (empty for the built-in single-level PKI)
-    pub signature_b64: String,  // Ed25519 signature over "prx-waf/cluster/vote-grant/v1\n{term:016x}\n{candidate}"
+    pub signature_b64: String,  // Ed25519 signature over "prx-waf/cluster/vote-grant/v2\n{epoch}\n{term:016x}\n{candidate}"
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -401,16 +402,29 @@ pub struct ElectionVote {
     pub last_log_index: u64,
     pub voter_id: Option<String>,  // Some(id) => this is a grant echo
     pub grant: Option<SignedGrant>, // present on grant echoes
+    pub log_term: u64,
+    pub epoch: Option<String>,      // the candidate's cluster epoch; None = legacy
 }
 
 /// `grants` is the election's quorum certificate — one signature per voter,
-/// including the winner's vote for itself. Receivers recount it; an announcement
-/// without a verifiable majority is rejected.
+/// including the winner's vote for itself. Receivers recount it over the
+/// epoch the certificate names; an announcement without a verifiable majority
+/// is rejected.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ElectionResult {
     pub term: u64,
     pub elected_id: String,
     pub grants: Vec<SignedGrant>,
+    pub epoch: Option<GenesisProof>, // the epoch certificate; None = legacy
+}
+
+/// The configured Main's proof of office, which also opens a cluster epoch:
+/// the cluster CA's signature over "prx-waf/cluster/genesis-main/v2\n{epoch}\n{node_id}".
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GenesisProof {
+    pub node_id: String,
+    pub epoch: String, // 48 lowercase hex characters: issue time (ms) and a random nonce
+    pub signature_b64: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -826,29 +840,57 @@ protocol, not Raft entries.
    `prx-cluster/2` links
 5. A voter grants only if all of these hold, checked in this order (a denial
    changes nothing): the candidate is a member, it is eligible, the voter is
-   not Main, the voter is past its startup hold, the voter hears no live
-   Main, the term is newer but at most `MAX_TERM_JUMP` (1024) ahead, the
-   candidate's `(log_term, last_log_index)` is not behind the voter's, the
-   same candidate has not advanced the voter's term within the cooldown
-   (`max(4 × timeout_max_ms, 1000)` ms), and the voter has not voted this term
+   not Main, the voter is past its startup hold (and its discovery window),
+   the voter hears no live Main (not even the candidate itself), the
+   candidate is in the voter's cluster epoch, the term is newer but at most
+   `MAX_TERM_JUMP` (1024) ahead, the candidate's `(log_term, last_log_index)`
+   is not behind the voter's, the same candidate has not advanced the voter's
+   term within the cooldown (`max(4 × timeout_max_ms, 1000)` ms), and the
+   voter has not voted this term. Only a grant that advanced the term or
+   recorded a new vote holds back the voter's own candidacy
 6. Candidate wins if: receives majority votes (N/2 + 1) over the declared
    membership
 7. Winner becomes Main and broadcasts `ElectionResult` carrying the signed
-   grants; it re-announces it every `ANNOUNCE_INTERVAL_MS` (5 s)
+   grants and its epoch certificate once. From then on every Main (elected or
+   genesis) attaches its proof to a heartbeat once per `ANNOUNCE_INTERVAL_MS`
+   (5 s) on every link: on its own dialled links, and on its replies to the
+   heartbeats of the nodes that dial it
 8. Every receiver recounts the grants before following. A single writer
-   (`NodeState::adopt_main`) records the verified Main; it refuses an
-   ineligible or non-member Main, an unverifiable proof, a different Main at
-   the same term (logged at ERROR), a replacement of a live Main, and a stale
-   term. Every role and Main change is logged at WARN and counted
+   (`NodeState::adopt_main`) records the verified Main and ranks proofs by
+   `(epoch, term)`: it refuses an ineligible or non-member Main, an
+   unverifiable proof, and a proof from an older epoch than its own. A proof
+   from a newer epoch is adopted, even over a live Main. Within one epoch it
+   refuses a different Main at the same term (logged at ERROR), and replaces
+   a live Main only for a strictly higher term; a stale term is refused.
+   Every role and Main change is logged at WARN and counted
 9. If split vote → random backoff, retry next term
 
 **Main proofs.** A node follows a Main only on a proof: `MainProof::Elected`
-(the signed grants of a majority at that term) or `MainProof::Genesis` (the
-configured Main's node id signed with the cluster CA key, accepted only while
-the receiver's term is 0). A heartbeat's `role` field and a join answer's
-cluster state carry no authority; a join answer is accepted only as the
-answer to the one join request outstanding on that link, and only with a
-proof.
+(the signed grants of a majority at that term, with the certificate of the
+epoch they were cast in) or `MainProof::Genesis` (the configured Main's node
+id and a new epoch, signed with the cluster CA key). A heartbeat's `role`
+field and a join answer's cluster state carry no authority; a join answer is
+accepted only as the answer to the one join request outstanding on that link,
+and only with a proof. The one way `role` is read can only lower the sender:
+a heartbeat from the verified Main refreshes its liveness only while it says
+it is Main, so an elected Main that restarts as a Worker lapses and its
+followers elect.
+
+**Epochs.** Terms are not persisted, so every restart puts a node back at
+term 0. Every grant and every Main proof is therefore bound to a *cluster
+epoch*, which the configured Main (`role = "main"`, holding the Ed25519 CA
+key) mints at every process start: 48 hex characters of issue time and a
+random nonce, signed together with its node id by the cluster CA (the genesis
+proof is the epoch certificate). Grants are signed over
+`(epoch, term, candidate)` (`vote-grant/v2`), and a voter grants only within
+its own epoch, so a certificate from an earlier cluster lifetime never
+verifies in, or outranks, a later one. A restarted configured Main mints a
+newer epoch and reclaims the cluster. A node that starts without an epoch has
+a discovery window (`startup_hold + ANNOUNCE_INTERVAL_MS`, 10 s at defaults):
+it adopts a genesis proof at once, holds every other proof back and keeps only
+the highest-ranked one until the window ends. Clusters without such a Main run
+in the `legacy` epoch, which ranks below every minted one, and keep the
+term-only rules until terms are persisted.
 
 **Liveness.** The Main replies to every heartbeat with its own, so a worker in
 a star topology still measures the Main. Peers are evicted when phi passes
