@@ -260,6 +260,10 @@ impl ResponseCache {
     }
 
     fn build(max_size_mb: u64, default_ttl_secs: u64, max_ttl_secs: u64, hosts: Box<[String]>) -> Arc<Self> {
+        // `[cache]` validation already refuses more; clamped again here so a
+        // cache built from an unvalidated config can never hand moka a
+        // time-to-live it refuses by panicking.
+        let max_ttl_secs = max_ttl_secs.min(CacheConfig::TTL_LIMIT_SECS);
         // MiB → bytes. Saturating: an absurd `max_size_mb` clamps to u64::MAX
         // instead of wrapping to a tiny budget.
         let max_bytes = max_size_mb.saturating_mul(1024 * 1024).max(MIN_CACHE_BYTES);
@@ -1022,6 +1026,22 @@ mod tests {
             cache
                 .store_lifetime(200, &shared(&[("Vary", " accept-encoding ,")]))
                 .is_ok()
+        );
+    }
+
+    /// A lifetime moka would refuse by panicking is clamped, never handed
+    /// over: `[cache]` validation refuses it first, this is the backstop.
+    #[test]
+    fn absurd_ttl_caps_are_clamped_to_one_year() {
+        let cache = ResponseCache::new(8, u64::MAX, u64::MAX);
+        let year = Duration::from_secs(CacheConfig::TTL_LIMIT_SECS);
+        assert_eq!(
+            cache.store_lifetime(200, &lines(&[("cache-control", "public")])),
+            Ok(year)
+        );
+        assert_eq!(
+            cache.store_lifetime(200, &lines(&[("cache-control", "s-maxage=18446744073709551615")])),
+            Ok(year)
         );
     }
 

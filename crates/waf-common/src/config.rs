@@ -188,6 +188,7 @@ impl AppConfig {
         self.owasp.validate()?;
         self.notifications.validate()?;
         self.proxy.http2.validate()?;
+        self.cache.validate()?;
         self.audit_log.validate()
     }
 }
@@ -1494,7 +1495,9 @@ pub struct HostEntry {
 /// `Cache-Control` at all (an `Expires` header alone does not qualify), a
 /// lifetime of zero, an unparsable, negative or repeated `max-age`/`s-maxage`,
 /// and `must-revalidate`/`proxy-revalidate` without a lifetime, since this
-/// cache never revalidates. Each entry expires after its own lifetime.
+/// cache never revalidates. Each entry expires after its own lifetime. Both
+/// TTL settings are at most one year ([`Self::TTL_LIMIT_SECS`]); a config
+/// naming more fails to load.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CacheConfig {
@@ -1535,6 +1538,33 @@ impl Default for CacheConfig {
             max_ttl_secs: 3600,
             hosts: Vec::new(),
         }
+    }
+}
+
+impl CacheConfig {
+    /// Largest `default_ttl_secs` / `max_ttl_secs` accepted: one year (365
+    /// days).
+    pub const TTL_LIMIT_SECS: u64 = 365 * 24 * 60 * 60;
+
+    /// Reject a lifetime no response cache should hold anything for.
+    ///
+    /// The bound is far above any sensible setting. It also keeps startup
+    /// from aborting: the cache library refuses a time-to-live beyond 1 000
+    /// years by panicking, so a mistyped `max_ttl_secs` must fail here, as a
+    /// configuration error, instead.
+    pub fn validate(&self) -> Result<(), String> {
+        for (name, secs) in [
+            ("default_ttl_secs", self.default_ttl_secs),
+            ("max_ttl_secs", self.max_ttl_secs),
+        ] {
+            if secs > Self::TTL_LIMIT_SECS {
+                return Err(format!(
+                    "[cache] {name} must be at most {} (one year), got {secs}",
+                    Self::TTL_LIMIT_SECS
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -2815,5 +2845,44 @@ mod cache_config_tests {
         assert_eq!(partial.max_size_mb, 256);
         assert_eq!(partial.default_ttl_secs, 60);
         assert_eq!(partial.max_ttl_secs, 3600);
+    }
+
+    /// A lifetime above one year is a configuration error, not a startup
+    /// panic; one year itself loads.
+    #[test]
+    fn cache_lifetimes_above_one_year_are_refused() {
+        assert_eq!(CacheConfig::default().validate(), Ok(()));
+        let year = CacheConfig {
+            default_ttl_secs: CacheConfig::TTL_LIMIT_SECS,
+            max_ttl_secs: CacheConfig::TTL_LIMIT_SECS,
+            ..CacheConfig::default()
+        };
+        assert_eq!(year.validate(), Ok(()));
+
+        for (name, config) in [
+            (
+                "max_ttl_secs",
+                CacheConfig {
+                    max_ttl_secs: 40_000_000_000,
+                    ..CacheConfig::default()
+                },
+            ),
+            (
+                "default_ttl_secs",
+                CacheConfig {
+                    default_ttl_secs: CacheConfig::TTL_LIMIT_SECS + 1,
+                    ..CacheConfig::default()
+                },
+            ),
+        ] {
+            let err = config.validate().expect_err("over one year is refused");
+            assert!(err.contains(name), "{err}");
+        }
+
+        // Through the loader: `[cache]` is validated with the rest.
+        let mut app = AppConfig::default();
+        app.cache.max_ttl_secs = u64::MAX;
+        let err = app.validate().expect_err("the app config is refused");
+        assert!(err.contains("[cache] max_ttl_secs"), "{err}");
     }
 }

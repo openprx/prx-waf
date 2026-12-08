@@ -349,6 +349,8 @@ retention_prune_batch_size = 5000       # rows per DELETE; clamped to 1..=100000
 # Cache-Control at all (an Expires header alone does not qualify), a lifetime of
 # 0, and must-revalidate / proxy-revalidate without a lifetime, since this cache
 # never revalidates. Each entry expires after its own lifetime.
+# `default_ttl_secs` and `max_ttl_secs` are at most one year (31536000); a
+# larger value fails config validation at startup.
 #
 # `max_size_mb` is a real byte budget for resident response bodies, not an entry
 # count: each entry is charged its body + headers + cache key + a fixed 256 B of

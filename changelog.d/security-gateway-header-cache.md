@@ -23,7 +23,8 @@
   `Cache-Control` (an `Expires` header alone does not count), with a zero
   lifetime, or with `must-revalidate`/`proxy-revalidate` and no lifetime is not
   stored, and each entry now expires after its own lifetime rather than after
-  `max_ttl_secs`. Over HTTP/1.1 and HTTP/2, block pages and the WAF's
+  `max_ttl_secs`. A `default_ttl_secs` or `max_ttl_secs` above one year is now
+  a configuration error instead of a startup abort. Over HTTP/1.1 and HTTP/2, block pages and the WAF's
   plain-text refusals carry `Content-Type`, `Cache-Control: no-store` and
   `X-Content-Type-Options: nosniff`, and the WAF's own `302` redirects carry
   the last two. **Operator action:** a deployment that
