@@ -72,13 +72,13 @@ static RCE_DESCS: &[&str] = &[
 // `|id|name|` (a field list) out while `;id` at the end of a value and
 // `;id ` in front of an argument still fire.
 //
-// Two further shapes are recognised, each scoped so the prose and field-list
+// Three further shapes are recognised, each scoped so the prose and field-list
 // cases above stay clean. They are separate patterns ([`RCE_001_PIPE`],
-// [`RCE_001_LINE`]) reported as RCE-001, not alternatives of this one: added
-// to [`RCE_SET`] they multiply the states its lazy DFA has to build, and on a
-// 64 KiB body the set falls off the DFA and runs some 90 times slower. On
-// their own each costs about as much as one more pass of the set, and each
-// runs only on a value that holds its separator.
+// [`RCE_001_LINE`], [`RCE_001_QUOTED`]) reported as RCE-001, not alternatives
+// of this one: added to [`RCE_SET`] they multiply the states its lazy DFA has
+// to build, and on a 64 KiB body the set falls off the DFA and runs some 90
+// times slower. On their own each costs about as much as one more pass of the
+// set, and each runs only on a value that holds the characters it needs.
 //
 //  4. **A lone `|` in front of an ambiguous name** (`127.0.0.1|id`). Branch (b)
 //     refuses a single pipe because `?sort=name|id` is a field list, and that
@@ -96,11 +96,22 @@ static RCE_DESCS: &[&str] = &[
 //     separator, and an ambiguous one must stand alone on its line or carry a
 //     flag, path or numeric argument. `Skills:\npython`, `Hello\ncat food`,
 //     a YAML `id: 5` line and a pretty-printed JSON `"id": 1` key all stay
-//     clean.
+//     clean. A shell skips blank lines and trailing blanks, so up to four
+//     blanks may precede the break and up to eight more breaks or blanks may
+//     follow it (`127.0.0.1 \n\nid`).
+//  6. **A command word wrapped whole in quotes right behind a separator**
+//     (`127.0.0.1;'curl' http://…`). The shell strips the quotes, but the
+//     same text is a quoted CSV field (`"a";"id"`) or a JSON string, so this
+//     shape takes RCE-001's value-boundary prefix and a separator, and then
+//     asks for an argument that looks like one: a flag, or a token holding a
+//     `/`, `.`, `:` or digit. `whoami` and `uname` need no argument, but then
+//     must end the value (or the JSON string holding it) or be followed by
+//     another separator, so `x;'whoami' is a command` stays clean.
 //
-// [`RceCheck::check`] also runs all three over a copy of each value with the
-// shell's word-splitting quotes removed (see [`without_shell_quoting`]), so
-// `w'h'oami` and `c"u"rl` read as the commands a shell would run.
+// [`RceCheck::check`] also runs all four over a copy of each value with the
+// shell's word-splitting quotes and empty expansions removed (see
+// [`without_shell_quoting`]), so `w'h'oami`, `c"u"rl` and `who$()ami` read as
+// the commands a shell would run.
 const RCE_001: &str = concat!(
     // (1) value-boundary prefix
     r#"(?:^[^\s|;&`]{1,64}|[=?:,"'\[{(][^\s|;&`]{0,64})"#,
@@ -141,10 +152,23 @@ const RCE_001_PIPE: &str = concat!(
 /// opening the value.
 const RCE_001_LINE: &str = concat!(
     r#"(?:(?:^|[=?:,"'\[{(])(?:[^\s|;&`]{0,63}[0-9]|[^\s|;&`]{0,64}[./][A-Za-z0-9_-][^\s|;&`]{0,64})|^|=)"#,
-    r"[\r\n]{1,2}[ \t]{0,4}",
+    r"[ \t]{0,4}[\r\n][\r\n \t]{0,8}",
     r"(?:(?:whoami|uname|passthru|popen|mkfifo|chmod|nmap|ncat|wget|curl|bash|zsh)(?:$|[\s;|&`])",
     r"|(?:cat|ls|dir|sh|fish|nc|netcat|python[23]?|perl|ruby|php|exec|system|id|rm|echo|base64|chown|dd|shred)",
     r"(?:[ \t]{0,4}(?:$|[\r\n;|&`])|[ \t]{1,4}(?:[-+]{1,2}[A-Za-z0-9]|[^\s;|&`]{0,40}/|[0-9])))",
+);
+
+/// RCE-001 shape 6: a command word wrapped whole in quotes right behind a
+/// separator, followed by an argument, or (`whoami`, `uname`) by the end of the
+/// value or another separator. A `"` counts as the end of the value: it closes
+/// the JSON string the value sits in (`{"host":"1;'whoami'"}`).
+const RCE_001_QUOTED: &str = concat!(
+    r#"(?:^[^\s|;&`]{0,64}|[=?:,"'\[{(][^\s|;&`]{0,64})"#,
+    r"(?:[;&`\r\n]{1,2}|\|\|?)[ \t]{0,4}",
+    r#"(?:(?:'(?:whoami|uname)'|"(?:whoami|uname)")[ \t]{0,4}(?:$|[;|&`\r\n"])"#,
+    r"|(?:'(?:whoami|uname|curl|wget|nc|ncat|netcat|nmap|bash|zsh|sh|python[23]?|perl|ruby|php|cat|rm|chmod|base64|mkfifo)'",
+    r#"|"(?:whoami|uname|curl|wget|nc|ncat|netcat|nmap|bash|zsh|sh|python[23]?|perl|ruby|php|cat|rm|chmod|base64|mkfifo)")"#,
+    r#"[ \t]{1,4}(?:[-+]{1,2}[a-z0-9]|[^\s;,'"|&]{0,40}[/.:0-9]))"#,
 );
 
 /// Fail-closed compile result (Low-1): see the equivalent comment in
@@ -248,20 +272,25 @@ static RCE_SET: LazyLock<Option<RegexSet>> = LazyLock::new(|| {
     }
 });
 
-/// RCE-001's three patterns as standalone matchers: the two scoped shapes for
-/// every value, and all three for the copy of a value with its word-splitting
-/// quotes removed.
+/// RCE-001's four patterns as standalone matchers: the three scoped shapes for
+/// every value, and all four for the copy of a value with its word-splitting
+/// quotes and empty expansions removed.
 struct Rce001 {
     base: Regex,
     pipe: Regex,
     line: Regex,
+    quoted: Regex,
 }
 
 impl Rce001 {
-    /// Shapes 4 and 5, each only on a value that holds its separator.
+    /// Shapes 4, 5 and 6, each only on a value that holds its separator (and,
+    /// for shape 6, a quote).
     fn scoped_shapes_match(&self, value: &str) -> bool {
         (value.contains('|') && self.pipe.is_match(value))
             || (value.contains(['\r', '\n']) && self.line.is_match(value))
+            || (value.contains(['\'', '"'])
+                && value.contains([';', '&', '|', '`', '\r', '\n'])
+                && self.quoted.is_match(value))
     }
 
     /// Every RCE-001 shape.
@@ -278,6 +307,7 @@ static RCE_001_MATCHERS: LazyLock<Option<Rce001>> = LazyLock::new(|| {
             base,
             pipe: Regex::new(RCE_001_PIPE)?,
             line: Regex::new(RCE_001_LINE)?,
+            quoted: Regex::new(RCE_001_QUOTED)?,
         })
     });
     match compiled {
@@ -292,8 +322,64 @@ static RCE_001_MATCHERS: LazyLock<Option<Rce001>> = LazyLock::new(|| {
     }
 });
 
+/// `value` with the empty shell expansions and the shell quoting that splits a
+/// word removed, or `None` when nothing was removed, so the common case
+/// allocates nothing.
+///
+/// Empty expansions go first (see [`without_empty_expansions`]), so the
+/// quoting they leave behind (`wh$'o'ami` becomes `wh'o'ami`) is removed as
+/// below.
+fn without_shell_quoting(value: &str) -> Option<String> {
+    let expanded = without_empty_expansions(value);
+    let text = expanded.as_deref().unwrap_or(value);
+    without_split_quotes(text).or(expanded)
+}
+
+/// `value` with the shell expansions that expand to nothing removed, and with
+/// the `$` of an ANSI-C quote dropped so `$'…'` reads as a plain `'…'`; `None`
+/// when there is neither.
+///
+/// Outside a function `$@` and `$*` are empty, and so are `$()` and `${}`, so a
+/// shell joins `w$@hoami` and `who$()ami` back into `whoami`. An empty pair of
+/// backticks expands to nothing as well, but a backtick is also RCE-001's
+/// separator and a run of three opens a Markdown code fence, so a pair is
+/// dropped only between two word characters (`w``hoami`).
+fn without_empty_expansions(value: &str) -> Option<String> {
+    if !value.contains(['$', '`']) {
+        return None;
+    }
+    let bytes = value.as_bytes();
+    let word_at = |k: Option<usize>| k.and_then(|k| bytes.get(k)).copied().is_some_and(is_shell_word);
+
+    // Byte offsets to drop, ascending; every one is an ASCII byte.
+    let mut drop = Vec::new();
+    let mut at = 0;
+    while let Some(&b) = bytes.get(at) {
+        let len = match (b, bytes.get(at + 1), bytes.get(at + 2)) {
+            (b'$', Some(b'@' | b'*'), _) => 2,
+            (b'$', Some(b'('), Some(b')')) | (b'$', Some(b'{'), Some(b'}')) => 3,
+            (b'$', Some(b'\''), _) => 1,
+            (b'`', Some(b'`'), _) if word_at(at.checked_sub(1)) && word_at(Some(at + 2)) => 2,
+            _ => 0,
+        };
+        drop.extend(at..at + len);
+        at += len.max(1);
+    }
+    (!drop.is_empty()).then(|| without_offsets(value, &drop))
+}
+
+/// `value` without the bytes at `drop` (ascending offsets of ASCII bytes, so
+/// each is also the offset of a whole `char`).
+fn without_offsets(value: &str, drop: &[usize]) -> String {
+    value
+        .char_indices()
+        .filter(|(at, _)| drop.binary_search(at).is_err())
+        .map(|(_, c)| c)
+        .collect()
+}
+
 /// `value` with the shell quoting that splits a word removed, or `None` when
-/// nothing was removed, so the common case allocates nothing.
+/// nothing was removed.
 ///
 /// A shell joins `w'h'oami`, `c"u"rl`, `n\c` and `who^ami` (the last under
 /// `cmd.exe`) back into `whoami`, `curl`, `nc` and `whoami`; this is the
@@ -312,7 +398,7 @@ static RCE_001_MATCHERS: LazyLock<Option<Rce001>> = LazyLock::new(|| {
 /// deliberately not applied: RCE-001 anchors on `;` as a command separator, so
 /// mapping it away would hide `;w'h'oami` from the very pattern this copy
 /// exists for.
-fn without_shell_quoting(value: &str) -> Option<String> {
+fn without_split_quotes(value: &str) -> Option<String> {
     let bytes = value.as_bytes();
     if !bytes.iter().copied().any(is_shell_quoting) {
         return None;
@@ -329,16 +415,7 @@ fn without_shell_quoting(value: &str) -> Option<String> {
         // `split` consumes exactly one separator byte after each word.
         offset += word.len() + 1;
     }
-    if drop.is_empty() {
-        return None;
-    }
-    Some(
-        value
-            .char_indices()
-            .filter(|(at, _)| drop.binary_search(at).is_err())
-            .map(|(_, c)| c)
-            .collect(),
-    )
+    (!drop.is_empty()).then(|| without_offsets(value, &drop))
 }
 
 const fn is_shell_quoting(b: u8) -> bool {
@@ -868,5 +945,126 @@ mod tests {
         assert_eq!(without_shell_quoting(";'whoami'").as_deref(), None);
         // Multi-byte text around the removed bytes survives intact.
         assert_eq!(without_shell_quoting("é;c'u'rl ü").as_deref(), Some("é;curl ü"));
+    }
+
+    /// Shape 6: a command word wrapped whole in quotes behind a separator,
+    /// with an argument, or ending the value (`whoami`, `uname`).
+    #[test]
+    fn whole_quoted_command_after_a_separator_is_detected() {
+        for (query, body) in [
+            ("host=192.0.2.1;'whoami'", ""),
+            ("host=192.0.2.1;'whoami'&port=80", ""),
+            ("", "192.0.2.1;'whoami'"),
+            ("", "192.0.2.1;\"uname\" -a"),
+            ("", "192.0.2.1;'curl' http://example.invalid/x"),
+            ("", "192.0.2.1|'cat' /etc/hosts"),
+            ("", "192.0.2.1\n'uname' -a"),
+            ("", r#"{"host":"192.0.2.1;'whoami'"}"#),
+        ] {
+            assert_eq!(
+                rule_of(query, body).as_deref(),
+                Some("RCE-001"),
+                "whole-quoted command must fire: {query:?} {body:?}"
+            );
+        }
+    }
+
+    /// A quoted word behind a separator that is not followed by an argument
+    /// or the end of the value is a CSV field or prose.
+    #[test]
+    fn whole_quoted_word_in_text_stays_clean() {
+        for body in [
+            "x;'whoami' is a command",
+            "x;'curl' is a tool",
+            "\"tool\";\"curl\"",
+            "tool,'curl','wget'",
+            "Options: \"bash\"; \"zsh\"; \"fish\"",
+            "Use 'curl' or 'wget'; either works.",
+        ] {
+            assert!(rule_of("", body).is_none(), "quoted word must not fire: {body:?}");
+        }
+    }
+
+    /// A shell skips blank lines and trailing blanks around a line break.
+    #[test]
+    fn newline_separator_with_blank_padding_is_detected() {
+        for body in [
+            "192.0.2.1\n\n\nid",
+            "192.0.2.1 \nid",
+            "192.0.2.1\t\nid",
+            "192.0.2.1\n \nid",
+            "192.0.2.1\r\n\r\nuname -a",
+        ] {
+            assert_eq!(
+                rule_of("", body).as_deref(),
+                Some("RCE-001"),
+                "padded newline-separated command must fire: {body:?}"
+            );
+        }
+    }
+
+    /// Blank lines in ordinary multi-line text change nothing.
+    #[test]
+    fn multi_line_text_with_blank_lines_stays_clean() {
+        for body in [
+            "Order 42\n\n\nid: 7",
+            "Room 101\n\ncat litter",
+            "Release 1.2\n\n\nls output below",
+            "build 7 \nwhoami returned root",
+            "version 2\n\ncurl: (7) Failed to connect",
+        ] {
+            assert!(rule_of("", body).is_none(), "multi-line text must not fire: {body:?}");
+        }
+    }
+
+    /// An expansion that expands to nothing splits a word as quotes do.
+    #[test]
+    fn empty_expansion_split_commands_are_detected() {
+        for body in [
+            "192.0.2.1;w$@hoami",
+            "192.0.2.1;w$*hoami",
+            "192.0.2.1;who$()ami",
+            "192.0.2.1;who${}ami",
+            "192.0.2.1;wh$'o'ami",
+            "192.0.2.1;$'whoami'",
+            "192.0.2.1;w``hoami",
+        ] {
+            assert_eq!(
+                rule_of("", body).as_deref(),
+                Some("RCE-001"),
+                "expansion-split command must fire: {body:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_expansions_are_removed() {
+        for (value, expected) in [
+            (";w$@hoami", ";whoami"),
+            (";w$*hoami", ";whoami"),
+            (";who$()ami", ";whoami"),
+            (";who${}ami", ";whoami"),
+            (";wh$'o'ami", ";whoami"),
+            (";$'whoami'", ";'whoami'"),
+            (";w``hoami", ";whoami"),
+            ("é$@ü", "éü"),
+        ] {
+            assert_eq!(without_shell_quoting(value).as_deref(), Some(expected), "{value:?}");
+        }
+        // Nothing to remove: no expansion, a non-empty one, or a backtick pair
+        // that does not sit between two word characters (a code fence).
+        for value in [
+            "cost: $5",
+            "$HOME/x",
+            "$(id)",
+            "a ``b`` c",
+            r#"{"md":"```sh\nls -la\n```"}"#,
+        ] {
+            assert_eq!(without_empty_expansions(value).as_deref(), None, "{value:?}");
+        }
+        assert!(
+            rule_of("", r#"{"md":"```bash\nls -la\n```"}"#).is_none(),
+            "a Markdown code fence must not fire"
+        );
     }
 }

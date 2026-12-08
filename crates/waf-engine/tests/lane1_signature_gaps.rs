@@ -13,7 +13,14 @@
 //! A `text/plain` body is not parsed by any CRS body processor, so Lane 1 is
 //! the only blocking layer that reads it; that is why the body cases matter.
 //!
-//! The payload lists keep the audit proof-of-concept inputs verbatim.
+//! The payload lists keep the audit proof-of-concept inputs verbatim. The
+//! rows of the later security review live in `tests/fixtures/lane1/*.tsv`, one
+//! row per line: `<scope>\t<verdict>\t<input>`, where the scope is `query`
+//! (the raw value of a `host` query parameter), `text/plain` (the body shapes
+//! of [`text_plain_bodies`]), `form` (a `host=` form body) or `path` (the
+//! request path), the verdict is `block` or `pass`, and the input is a Rust
+//! string literal (`\n`, `\r`, `\t`, `\"`, `\'` and `\\` escapes). Lines
+//! starting with `#` are comments.
 
 // Each request's verdict is printed: the per-row output is the evidence a
 // red or green run leaves behind.
@@ -69,12 +76,6 @@ const RCE_BLOCKED_ROWS: &[&str] = &[
     "127.0.0.1;b'a'sh -c x",
     "127.0.0.1;c'a't /etc/passwd",
 ];
-
-/// The one row of [`RCE_BLOCKED_ROWS`] checked in the query string only. A
-/// quote that wraps a whole word (`;'whoami'`) has the same shape as a quoted
-/// CSV field (`"a";"id"`), so Lane 1 removes only quotes that split a word;
-/// CRS-932235 blocks this row wherever CRS reads the value.
-const WHOLE_QUOTED_ROW: &str = "127.0.0.1;'whoami'";
 
 /// Payloads Lane 1 missed in a `text/plain` body (MF-36). CRS blocks all of
 /// them in a query string; in a body CRS does not parse, nothing did.
@@ -334,9 +335,6 @@ async fn rce_rows_blocked_before_stay_blocked() -> TestResult {
         if !v.blocked_by_content_rule() {
             failures.push(format!("REGRESSION in query: {raw:?} ({v:?})"));
         }
-        if *raw == WHOLE_QUOTED_ROW {
-            continue;
-        }
         for body in text_plain_bodies(raw) {
             let v = body_verdict(&engine, "text/plain", body.as_bytes()).await;
             println!("[text/plain] {body:?} -> blocked={} rule={}", v.blocked, v.rule);
@@ -391,6 +389,12 @@ async fn benign_corpus_is_not_blocked_by_the_engine() -> TestResult {
 /// even where another layer would have let it through.
 #[test]
 fn benign_corpus_passes_every_lane1_detector() {
+    let failures = lane1_false_positives(BENIGN_CORPUS.iter().copied());
+    report(&failures, "benign input(s) raised a Lane 1 detection");
+}
+
+/// Every Lane 1 detection `texts` raise, as a body and as a query value.
+fn lane1_false_positives<'a>(texts: impl Iterator<Item = &'a str>) -> Vec<String> {
     let checks: [(&str, Box<dyn Check>); 4] = [
         ("sqli", Box::new(SqlInjectionCheck::new())),
         ("xss", Box::new(XssCheck::new())),
@@ -398,7 +402,7 @@ fn benign_corpus_passes_every_lane1_detector() {
         ("traversal", Box::new(DirTraversalCheck::new())),
     ];
     let mut failures = Vec::new();
-    for text in BENIGN_CORPUS {
+    for text in texts {
         let mut as_body = base_ctx("POST", "/api/v1/items", String::new(), HashMap::new());
         as_body.body_preview = Bytes::copy_from_slice(text.as_bytes());
         as_body.content_length = text.len() as u64;
@@ -414,5 +418,205 @@ fn benign_corpus_passes_every_lane1_detector() {
             }
         }
     }
-    report(&failures, "benign input(s) raised a Lane 1 detection");
+    failures
+}
+
+// ── Security review rows (fixtures) ─────────────────────────────────────────
+
+const QUOTED_COMMAND_WORD: &str = include_str!("fixtures/lane1/quoted_command_word.tsv");
+const LINE_BREAK_PADDING: &str = include_str!("fixtures/lane1/line_break_padding.tsv");
+const XSS_UNQUOTED_ATTRIBUTE_VALUE: &str = include_str!("fixtures/lane1/xss_unquoted_attribute_value.tsv");
+const TRAVERSAL_LONG_PATH_PARAMETER: &str = include_str!("fixtures/lane1/traversal_long_path_parameter.tsv");
+const SHELL_EXPANSION_SPLIT: &str = include_str!("fixtures/lane1/shell_expansion_split.tsv");
+const BENIGN_NEAR_MISSES: &str = include_str!("fixtures/lane1/benign_near_misses.tsv");
+
+/// Where a fixture row's input goes.
+#[derive(Debug, Clone, Copy)]
+enum Scope {
+    Query,
+    TextPlain,
+    Form,
+    Path,
+}
+
+#[derive(Debug)]
+struct Row {
+    line: usize,
+    scope: Scope,
+    block: bool,
+    input: String,
+}
+
+/// The rows of one fixture; any malformed line is an error naming it.
+fn parse_rows(fixture: &str) -> Result<Vec<Row>, String> {
+    let mut rows = Vec::new();
+    for (k, text) in fixture.lines().enumerate() {
+        let line = k + 1;
+        if text.is_empty() || text.starts_with('#') {
+            continue;
+        }
+        let mut fields = text.split('\t');
+        let (Some(scope), Some(verdict), Some(literal), None) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            return Err(format!("line {line}: expected three tab-separated fields: {text:?}"));
+        };
+        let scope = match scope {
+            "query" => Scope::Query,
+            "text/plain" => Scope::TextPlain,
+            "form" => Scope::Form,
+            "path" => Scope::Path,
+            other => return Err(format!("line {line}: unknown scope {other:?}")),
+        };
+        let block = match verdict {
+            "block" => true,
+            "pass" => false,
+            other => return Err(format!("line {line}: unknown verdict {other:?}")),
+        };
+        let input = unescape(literal).map_err(|e| format!("line {line}: {e}"))?;
+        rows.push(Row {
+            line,
+            scope,
+            block,
+            input,
+        });
+    }
+    if rows.is_empty() {
+        return Err("fixture has no rows".into());
+    }
+    Ok(rows)
+}
+
+/// The value of a double-quoted Rust string literal with simple escapes.
+fn unescape(literal: &str) -> Result<String, String> {
+    let inner = literal
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .ok_or_else(|| format!("not a quoted literal: {literal:?}"))?;
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        out.push(match chars.next() {
+            Some('n') => '\n',
+            Some('r') => '\r',
+            Some('t') => '\t',
+            Some(e @ ('"' | '\'' | '\\')) => e,
+            other => return Err(format!("unsupported escape {other:?} in {literal:?}")),
+        });
+    }
+    Ok(out)
+}
+
+/// Every engine verdict a row's scope stands for, labelled for the output.
+async fn row_verdicts(engine: &WafEngine, row: &Row) -> Vec<(String, Verdict)> {
+    let raw = row.input.as_str();
+    match row.scope {
+        Scope::Query => vec![(
+            format!("query host={raw:?}"),
+            query_verdict(engine, format!("host={}", pct(raw))).await,
+        )],
+        Scope::TextPlain => {
+            let mut out = Vec::new();
+            for body in text_plain_bodies(raw) {
+                let v = body_verdict(engine, "text/plain", body.as_bytes()).await;
+                out.push((format!("text/plain {body:?}"), v));
+            }
+            out
+        }
+        Scope::Form => {
+            let body = format!("host={}", pct(raw));
+            let v = body_verdict(engine, "application/x-www-form-urlencoded", body.as_bytes()).await;
+            vec![(format!("form host={raw:?}"), v)]
+        }
+        Scope::Path => {
+            let mut headers = HashMap::new();
+            headers.insert("user-agent".into(), BROWSER_UA.into());
+            let mut ctx = base_ctx("GET", raw, String::new(), headers);
+            let mut state = engine.new_content_inspection_state();
+            let d = engine.inspect_with_state(&mut ctx, &mut state).await;
+            vec![(format!("path {raw:?}"), Verdict::from_decision(&d))]
+        }
+    }
+}
+
+/// Drive every row of `fixture` through the engine and fail on any row whose
+/// verdict differs from the expected one: a `block` row must be blocked by a
+/// content rule, a `pass` row must not be blocked at all.
+async fn check_fixture(name: &str, fixture: &str) -> TestResult {
+    let engine = build_engine()?;
+    let rows = parse_rows(fixture).map_err(|e| format!("{name}: {e}"))?;
+    let mut failures = Vec::new();
+    for row in &rows {
+        for (label, v) in row_verdicts(&engine, row).await {
+            println!("[{name}:{}] {label} -> blocked={} rule={}", row.line, v.blocked, v.rule);
+            if row.block && !v.blocked_by_content_rule() {
+                failures.push(format!("NOT BLOCKED {name}:{}: {label} ({v:?})", row.line));
+            } else if !row.block && v.blocked {
+                failures.push(format!("FALSE POSITIVE {name}:{}: {label} ({v:?})", row.line));
+            }
+        }
+    }
+    report(&failures, &format!("request(s) of {name} with the wrong verdict"));
+    Ok(())
+}
+
+/// Review finding 1: `;'curl' http://…` and the like.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quoted_command_word_rows_block() -> TestResult {
+    check_fixture("quoted_command_word", QUOTED_COMMAND_WORD).await
+}
+
+/// Review finding 2: `127.0.0.1 \n\nid` and the like.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn line_break_padding_rows_block() -> TestResult {
+    check_fixture("line_break_padding", LINE_BREAK_PADDING).await
+}
+
+/// Review finding 3: `<details open title=; ontoggle=…>` and the like.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn xss_unquoted_attribute_value_rows_block() -> TestResult {
+    check_fixture("xss_unquoted_attribute_value", XSS_UNQUOTED_ATTRIBUTE_VALUE).await
+}
+
+/// Review finding 4: `..;<65 or more bytes>/`, in a value and in the path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn traversal_long_path_parameter_rows_block() -> TestResult {
+    check_fixture("traversal_long_path_parameter", TRAVERSAL_LONG_PATH_PARAMETER).await
+}
+
+/// Review finding 5: `w$@hoami`, `who$()ami`, `wh$'o'ami` and the like.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shell_expansion_split_rows_block() -> TestResult {
+    check_fixture("shell_expansion_split", SHELL_EXPANSION_SPLIT).await
+}
+
+/// The review's benign rows (quoted CSV, contractions, prose that names a
+/// command, multi-line text, code next to markup) pass the engine...
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn benign_near_miss_rows_pass_the_engine() -> TestResult {
+    check_fixture("benign_near_misses", BENIGN_NEAR_MISSES).await
+}
+
+/// ...and every Lane 1 detector directly, as a body and as a query value.
+#[test]
+fn benign_near_miss_rows_pass_every_lane1_detector() -> TestResult {
+    let rows = parse_rows(BENIGN_NEAR_MISSES)?;
+    assert!(rows.iter().all(|r| !r.block), "benign fixture holds a block row");
+    let failures = lane1_false_positives(rows.iter().map(|r| r.input.as_str()));
+    report(&failures, "benign near-miss input(s) raised a Lane 1 detection");
+    Ok(())
+}
+
+#[test]
+fn fixture_literals_unescape() -> TestResult {
+    assert_eq!(unescape(r#""a\nb\t\"c\" \'d\' \\""#)?, "a\nb\t\"c\" 'd' \\");
+    assert!(unescape(r#""\x41""#).is_err());
+    assert!(unescape("no quotes").is_err());
+    assert!(parse_rows("query\tblock\n").is_err());
+    assert!(parse_rows("body\tblock\t\"x\"\n").is_err());
+    Ok(())
 }

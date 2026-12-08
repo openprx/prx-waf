@@ -27,10 +27,12 @@ static TRAVERSAL_SET: LazyLock<Option<RegexSet>> = LazyLock::new(|| {
         // Also with a path parameter on the dot segment (`..;/`,
         // `..;jsessionid=x/`): Tomcat and Spring strip `;…` from a segment
         // before resolving it, so `/a/..;/WEB-INF/web.xml` climbs out exactly
-        // as `/a/../WEB-INF/web.xml` does. The parameter is bounded and may
-        // not cross a separator, so an ellipsis in prose (`wait..; then`,
-        // `1..;2`) does not match.
-        r"\.\.(?:;[^/\\?#\s]{0,64})?[/\\]",
+        // as `/a/../WEB-INF/web.xml` does. The parameter may be any length
+        // (a bound is a bypass: Tomcat strips `..;<65 bytes>/` all the same)
+        // but may not cross a separator, so an ellipsis in prose
+        // (`wait..; then`, `1..;2`) does not match. The run is a single
+        // character class, so the match stays linear.
+        r"\.\.(?:;[^/\\?#\s]*)?[/\\]",
         // URL single-encoded: %2e%2e or %2E%2E (with / or %2f after)
         r"(?i)%2e%2e(%2f|%5c|/|\\)",
         // Double URL-encoded: %252e%252e
@@ -320,6 +322,26 @@ mod tests {
                 hit.and_then(|r| r.rule_id).as_deref(),
                 Some("TRAV-001"),
                 "dot segment with a path parameter must fire: {path} {query}"
+            );
+        }
+    }
+
+    /// The path parameter has no length limit on the server, so neither does
+    /// the pattern.
+    #[test]
+    fn dot_segment_with_a_long_path_parameter_is_detected() {
+        let checker = DirTraversalCheck::new();
+        let long = "a".repeat(200);
+        for (path, query) in [
+            (format!("/static/..;{long}/admin/users"), String::new()),
+            ("/".to_string(), format!("f=..;jsessionid={long}/WEB-INF/web.xml")),
+            ("/".to_string(), format!("f=..;{long}\\boot.ini")),
+        ] {
+            let hit = checker.check(&make_ctx(&path, &query));
+            assert_eq!(
+                hit.and_then(|r| r.rule_id).as_deref(),
+                Some("TRAV-001"),
+                "dot segment with a long path parameter must fire: {path} {query}"
             );
         }
     }
