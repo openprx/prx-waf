@@ -2316,7 +2316,6 @@ mod tests {
     const METER_BOUND: u64 = XSS_MAX_PARSE_WORK + 4_096;
 
     /// One detector call on a fresh body-scope request.
-    #[derive(Debug)]
     struct Call {
         found: Option<&'static str>,
         degraded: bool,
@@ -2329,6 +2328,27 @@ mod tests {
         declines: u64,
         /// What the call stashed for the token detector.
         contexts: Vec<String>,
+    }
+
+    /// The contexts are summarised: a view that was parsed when it should
+    /// not have been can stash megabytes of them.
+    impl std::fmt::Debug for Call {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            let first: Vec<String> = self
+                .contexts
+                .iter()
+                .take(3)
+                .map(|c| c.chars().take(24).collect())
+                .collect();
+            f.debug_struct("Call")
+                .field("found", &self.found)
+                .field("degraded", &self.degraded)
+                .field("spent", &self.spent)
+                .field("parses", &self.parses)
+                .field("declines", &self.declines)
+                .field("contexts", &(self.contexts.len(), first))
+                .finish()
+        }
     }
 
     fn call(text: &str) -> Call {
