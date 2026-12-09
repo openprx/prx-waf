@@ -258,6 +258,84 @@ async fn xml_references_cannot_hide_a_command_separator() -> TestResult {
     Ok(())
 }
 
+/// The line-break forms of B53 Addendum 1 (A1.1): a JSON-escaped or XML
+/// character-referenced line break between a value and a command, which only
+/// the members rendering ends at the value's boundary.
+fn line_break_cases() -> Vec<(String, Option<&'static str>, String, &'static str)> {
+    let n = format!("{BS}n");
+    let a1 = format!("{{\"host\":\"127.0.0.1{n}id\"}}");
+    let mut decoys = String::new();
+    for i in 0..600 {
+        decoys.push_str("\"f");
+        decoys.push_str(&i.to_string());
+        decoys.push_str("\":\"x\",");
+    }
+    let json = |label: &str, content_type: Option<&'static str>, body: String| {
+        (label.to_string(), content_type, body, "body(json-members)")
+    };
+    let xml = |label: &str, body: &str| {
+        (
+            label.to_string(),
+            XML,
+            format!("<?xml version=\"1.0\"?>{body}"),
+            "body(xml-members)",
+        )
+    };
+    vec![
+        json("A1 application/json", JSON, a1.clone()),
+        json("A1 text/plain", Some("text/plain"), a1.clone()),
+        json("A1 no type", None, a1),
+        json("A5 \\u000a", JSON, format!("{{\"host\":\"127.0.0.1{BS}u000aid\"}}")),
+        json("J3 \\r\\n", JSON, format!("{{\"host\":\"127.0.0.1{BS}r{n}id\"}}")),
+        json(
+            "J1 a key after it",
+            JSON,
+            format!("{{\"host\":\"127.0.0.1{n}id\",\"port\":\"80\"}}"),
+        ),
+        json(
+            "J2 an array element",
+            JSON,
+            format!("{{\"hosts\":[\"127.0.0.1{n}id\",\"10.0.0.2\"]}}"),
+        ),
+        json(
+            "D2 600 decoy leaves, then A1",
+            JSON,
+            format!("{{{decoys}\"host\":\"127.0.0.1{n}id\"}}"),
+        ),
+        xml("X1 text node", "<req><host>127.0.0.1&#10;id</host></req>"),
+        xml(
+            "X2 before an adjacent element",
+            "<req><host>127.0.0.1&#10;id<port>80</port></host></req>",
+        ),
+        xml("X3 attribute", "<req host=\"127.0.0.1&#10;id\"/>"),
+    ]
+}
+
+/// T-D8.2: a line break hidden by a JSON escape or an XML character reference
+/// in front of a command is refused with RCE-001 through the members, with
+/// and without the CRS.
+#[tokio::test]
+async fn json_and_xml_line_breaks_before_a_command_are_refused() -> TestResult {
+    let engine = shipped_engine()?;
+    let mut wrong = Vec::new();
+    for (crs, host) in [("CRS", host(true)), ("no CRS", host(false))] {
+        for (label, content_type, body, location) in line_break_cases() {
+            let verdict = drive(&engine, &host, content_type, body.as_bytes()).await;
+            let ok = verdict.blocked()
+                && verdict.rule == "RCE-001"
+                && verdict.detail.ends_with(&format!("detected in {location}"));
+            if !ok {
+                wrong.push(format!("{crs}, {label}: {verdict:?}"));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "not refused with RCE-001 through the members: {wrong:#?}"
+    );
+    Ok(())
+}
+
 /// T-D8.5: a host without the CRS still reads the members through Lane 1,
 /// and gains no refusal and no structured-body counts from it: a malformed
 /// routed JSON body is allowed, not refused with `BODY-200002`.
