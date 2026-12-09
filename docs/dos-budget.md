@@ -681,7 +681,12 @@ over the same binary with detection off
 Lane 2 barely moves because §2.1 bounds it; CRS got *cheaper* at 64 KiB in this
 measurement because its body processors then stopped at 64 KiB. The streaming
 scanner (§1.3) removed that cap, so the CRS figures above predate it and must be
-re-measured. Lane 1 had
+re-measured. They also predate `multiMatch` on the eight CRS rules upstream
+marks with it, which test a value once more per transformation step that
+changes it: about 1-15% more CRS time on benign bodies and header sets at
+paranoia level 1, up to about 20% at level 2, and a crafted, heavily encoded
+value can raise the CRS time of its request to about 1.5-2.3x, about 10-20 ms
+per 60 KiB body window, within the existing worst cases. Lane 1 had
 neither, and that cost was the throughput of the entire process: **15 rps of
 1 MiB bodies, reachable by any unauthenticated client that can POST.** That is
 what the default removes — and note what removing it exposes, in the two

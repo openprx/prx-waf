@@ -9069,6 +9069,86 @@ rules:
         );
     }
 
+    /// The forms of one value are remembered per chain: two `multiMatch` rules
+    /// with different chains on the same value in one request each test their
+    /// own chain's forms, whichever runs first.
+    #[test]
+    fn multi_match_rules_with_different_chains_keep_their_own_forms() {
+        let yaml = format!(
+            "{}{}",
+            multi_match_rule("TEST-LOWER", true, "^ywjj$", &["lowercase"], ""),
+            multi_match_rule("TEST-BASE64", true, "^abc$", &["base64Decode"], "")
+                .trim_start_matches("version: \"1.0\"\nrules:\n")
+        );
+        let checker = OWASPCheck::from_yaml(&yaml);
+        assert_eq!(checker.rule_count(), 2);
+        // `YWJj` lower-cases to `ywjj` and base64-decodes to `abc`: each rule
+        // matches only through its own chain's form.
+        let ctx = make_ctx_with_header("referer", "YWJj");
+        for order in [[0, 1], [1, 0]] {
+            let view = RequestView::new(&ctx);
+            let fired: Vec<&str> = order
+                .iter()
+                .filter_map(|&i| checker.rules.get(i))
+                .filter(|r| r.matches(&view))
+                .map(|r| r.id.as_str())
+                .collect();
+            assert_eq!(fired.len(), 2, "order {order:?}: only {fired:?} fired");
+        }
+    }
+
+    /// A negated operator under `multiMatch` holds when some form fails the
+    /// pattern, as upstream negates each operator call (`ModSecurity` v2
+    /// `execute_operator` applies `op_negated` per form; libmodsecurity v3
+    /// runs the operator once per form). So `!@rx` with `multiMatch` fires
+    /// unless every form matches, where the single-match path asks only
+    /// whether the final form fails.
+    #[test]
+    fn a_negated_multi_match_operator_holds_when_any_form_fails_it() {
+        let negated = |multi_match: bool, pattern: &str, transform: &[&str], extra: &str| {
+            let yaml = multi_match_rule("TEST-NEG", multi_match, pattern, transform, extra)
+                .replace("    action: block", "    negate: true\n    action: block");
+            let checker = OWASPCheck::from_yaml(&yaml);
+            assert_eq!(checker.rule_count(), 1);
+            checker
+        };
+
+        // `YWJj` fails `^abc$`; its decoded form `abc` passes it. One failing
+        // form is enough under `multiMatch`; the single-match path sees only
+        // `abc`.
+        let encoded = make_ctx_with_header("referer", "YWJj");
+        let multi = negated(true, "^abc$", &["base64Decode"], "");
+        let single = negated(false, "^abc$", &["base64Decode"], "");
+        assert!(
+            fires(&multi, "TEST-NEG", &encoded),
+            "the untransformed form fails the pattern"
+        );
+        assert!(!fires(&single, "TEST-NEG", &encoded), "the final form passes it");
+
+        // Every form passes: neither fires. No form passes: both fire.
+        let multi = negated(true, "(?i)^abc$", &["lowercase"], "");
+        let single = negated(false, "(?i)^abc$", &["lowercase"], "");
+        let upper = make_ctx_with_header("referer", "ABC");
+        assert!(!fires(&multi, "TEST-NEG", &upper), "`ABC` and `abc` both pass");
+        assert!(!fires(&single, "TEST-NEG", &upper));
+        let other = make_ctx_with_header("referer", "ABD");
+        assert!(fires(&multi, "TEST-NEG", &other));
+        assert!(fires(&single, "TEST-NEG", &other));
+
+        // A chained rule: the hit is the form for which the negated operator
+        // held, which is the text upstream records as `MATCHED_VAR`.
+        let matched = |want: &str| {
+            format!("    chain:\n      - field: matched_value\n        operator: equals\n        value: {want}\n")
+        };
+        let raw = negated(true, "^abc$", &["base64Decode"], &matched("YWJj"));
+        let decoded = negated(true, "^abc$", &["base64Decode"], &matched("abc"));
+        assert!(fires(&raw, "TEST-NEG", &encoded));
+        assert!(
+            !fires(&decoded, "TEST-NEG", &encoded),
+            "`abc` passed the pattern, so it is no hit"
+        );
+    }
+
     /// The shipped rule set: exactly the eight rules upstream marks
     /// `multiMatch` are loaded with it, on their head.
     #[test]
