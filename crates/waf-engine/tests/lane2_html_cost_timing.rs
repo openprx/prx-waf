@@ -746,6 +746,7 @@ fn xss_detector_cost_by_shape() -> TestResult {
         }
     }
     shapes.extend(round3_shapes());
+    shapes.extend(review_r3_shapes()?);
     println!(
         "XSS DOM + JS token detector, one body view, thread CPU time, min / median of {RUNS} runs; load: {}",
         load_average()
@@ -1044,6 +1045,158 @@ fn round3_shapes() -> Vec<(String, String)> {
     v
 }
 
+/// `count` distinct attribute names in descending byte order: the two- and
+/// three-character strings over an alphabet the tokenizer reads as names.
+fn descending_names(count: usize) -> Vec<String> {
+    let alphabet: Vec<char> = "abcdefghijklmnopqrstuvwxyz0123456789-_.:@!#$%^*()+[]{}|~;,?`"
+        .chars()
+        .collect();
+    let mut names: Vec<String> = Vec::new();
+    for a in &alphabet {
+        for b in &alphabet {
+            names.push(format!("{a}{b}"));
+        }
+    }
+    'three: for a in &alphabet {
+        for b in &alphabet {
+            for c in &alphabet {
+                if names.len() >= count {
+                    break 'three;
+                }
+                names.push(format!("{a}{b}{c}"));
+            }
+        }
+    }
+    names.truncate(count);
+    names.sort();
+    names.reverse();
+    names
+}
+
+/// `prefix`, then `<{host}` with `per_tag` of `names` per tag: the tree
+/// builder adds every tag's names to the one `html` element (in the document
+/// reparse, `body` to the body element), and scraper inserts each into the
+/// element's sorted attributes (B10 review R3-1).
+fn host_attrs(host: &str, prefix: &str, names: &[String], per_tag: usize) -> String {
+    let mut s = String::from(prefix);
+    for tag in names.chunks(per_tag.max(1)) {
+        let _ = write!(s, "<{host}");
+        for name in tag {
+            let _ = write!(s, " {name}");
+        }
+        s.push('>');
+    }
+    s
+}
+
+/// Real event handlers, each a JS context the walk stashes and the token
+/// detector classifies.
+const HANDLERS: [&str; 24] = [
+    "onabort",
+    "onblur",
+    "onchange",
+    "onclick",
+    "oncopy",
+    "oncut",
+    "ondblclick",
+    "ondrag",
+    "ondrop",
+    "onerror",
+    "onfocus",
+    "oninput",
+    "onkeydown",
+    "onkeyup",
+    "onload",
+    "onmousedown",
+    "onmouseover",
+    "onmouseup",
+    "onpaste",
+    "onreset",
+    "onresize",
+    "onscroll",
+    "onselect",
+    "onsubmit",
+];
+
+/// `<p>`, then `n` identical `<b>` carrying every handler of [`HANDLERS`]
+/// with `value`, then `rounds` `<p>x`: every round rebuilds the `<b>`
+/// elements, handlers included.
+fn handler_recon(n: usize, value: &str, rounds: usize) -> String {
+    let mut tag = String::from("<b");
+    for h in HANDLERS {
+        let _ = write!(tag, " {h}={value}");
+    }
+    tag.push('>');
+    format!("<p>{}{}", tag.repeat(n), "<p>x".repeat(rounds))
+}
+
+/// The largest `r` up to `hi` for which the detector parses `make(r)` whole,
+/// by bisection; 0 if none is.
+fn largest_admitted(make: &dyn Fn(usize) -> String, hi: usize) -> Result<usize, nix::Error> {
+    let (mut lo, mut hi) = (0usize, hi);
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let text = make(mid);
+        if text.len() <= 16 * 1024 && detector_pair(&text)?.1 == Decision::Parsed {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    Ok(lo)
+}
+
+/// The round-3 review's shapes: attributes gathered on the root or body
+/// element (R3-1), the tokenizer's run to the next tag after the budget is
+/// spent (R3-3), and both with handler reconstruction.
+fn review_r3_shapes() -> Result<Vec<(String, String)>, nix::Error> {
+    const KIB16: usize = 16 * 1024;
+    let mut v: Vec<(String, String)> = Vec::new();
+    let names = descending_names(76 * 64);
+    let ascending: Vec<String> = names.iter().rev().cloned().collect();
+    v.push((
+        "R3-1 <html> x 76 of 64 new names, descending".into(),
+        host_attrs("html", "", &names, 64),
+    ));
+    v.push((
+        "R3-1 the same names ascending".into(),
+        host_attrs("html", "", &ascending, 64),
+    ));
+    v.push((
+        "R3-1 the same after <p>x".into(),
+        host_attrs("html", "<p>x", &names, 64),
+    ));
+    v.push((
+        "R3-1 x<body> x 76, descending (reparse)".into(),
+        host_attrs("body", "x", &names, 64),
+    ));
+    v.push((
+        "R3-1 <html> x 41 (8 KiB header form)".into(),
+        host_attrs("html", "", &descending_names(41 * 64), 64),
+    ));
+    // R3-3: 28 misnested <a> run out on the last `x` of `x<p>` rounds, then
+    // a NUL tail the gate never suspends on.
+    let make = |r: usize| format!("{}<p>{}", misnested("", "a", 28, 63, 8), "x<p>".repeat(r));
+    let r = largest_admitted(&make, 200)? + 1;
+    let prefix = make(r).trim_end_matches("<p>").to_string();
+    v.push((
+        format!("R3-3 28 misnested <a> + {r} x<p>, run out on the last x"),
+        prefix.clone(),
+    ));
+    v.push(("R3-3 the same + NUL to 16 KiB".into(), fill_to(prefix, "\0", KIB16)));
+    // R3-1 and handler reconstruction in one view.
+    for count in [256usize, 512, 768] {
+        let acc = host_attrs("html", "", &descending_names(count), 64);
+        let make = |r: usize| format!("{acc}{}", handler_recon(3, "id()", r));
+        let r = largest_admitted(&make, 300)?;
+        v.push((
+            format!("R3-1 <html> {count} names + 3 <b> of 24 handlers + {r} <p>x"),
+            make(r),
+        ));
+    }
+    Ok(v)
+}
+
 /// `n` formatting tags of 59 short attributes, spread over the twelve
 /// formatting names other than `a` and `nobr`.
 fn spread_pool(n: usize) -> String {
@@ -1200,6 +1353,37 @@ fn xss_detector_worst_case_search() -> TestResult {
             }
         }
     }
+    // B10 review R3-1: attributes gathered on the root element, or the body
+    // element in the reparse, descending or ascending, alone or before a
+    // reconstruction that spends the rest of the budget.
+    let root_params = ["html", "body"].into_iter().flat_map(|host| {
+        [16usize, 32, 64].into_iter().flat_map(move |per_tag| {
+            [4usize, 8, 12, 14, 16, 20, 24, 32, 48, 76]
+                .into_iter()
+                .flat_map(move |tags| {
+                    [false, true].into_iter().flat_map(move |asc| {
+                        ["x", "<p>x"]
+                            .into_iter()
+                            .map(move |prefix| (host, per_tag, tags, asc, prefix))
+                    })
+                })
+        })
+    });
+    for (host, per_tag, tags, asc, prefix) in root_params {
+        let mut names = descending_names(tags * per_tag);
+        if asc {
+            names.reverse();
+        }
+        let order = if asc { "asc" } else { "desc" };
+        let input = host_attrs(host, prefix, &names, per_tag);
+        let tail = format!("{input}{}", recon("<p>", "b", 3, 63, "<p>x", 40));
+        for (more, text) in [("", input), (" + recon", tail)] {
+            if text.len() <= KIB16 {
+                candidates.push((format!("root <{host}> {tags} x {per_tag} {order} {prefix}{more}"), text));
+            }
+        }
+    }
+    candidates.extend(review_r3_shapes()?);
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     for i in 0..2_000 {
         candidates.push((format!("random heavy #{i}"), random_heavy(&mut rng)));
