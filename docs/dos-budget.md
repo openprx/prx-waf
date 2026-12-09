@@ -622,12 +622,19 @@ one unit (`reports/.../B10/timing-r3c-b954c76-worst-case-search.txt`), and at
 | tags the tree builder ignores | not searched | | 2.04 | none |
 | mixes of two families (A1.8) | not searched | | 3.64 | 2.95 |
 
-The costliest call found is about **3.6 ms**, the document reparse included:
-3.49 / 3.64 ms (min / median of 15, load about 2) for a mix the search's mix
-stage built: 12 KiB of `<body>` tags of 64 names after `x`, which the fragment
-parse ignores and the reparse merges into the body element, then 15 Noah's Ark
-tags, `<body>` and a character-reference tail. Close behind come the shapes
-that spend the budget and then run a tag-free tail to the end of the view
+The costliest call measured is about **4.2 ms**, the document reparse
+included, for a mix the B10 review found (round 3c, R3c-2) and the search
+missed: about 11 KiB of `<head>` tags of 64 two-letter names, which the tree
+builder ignores in body, put first so that both parses tokenize them before
+the budget runs out, then 20 formatting tags of 62 short attributes and a
+`<div>` tail. It is admitted at 22 943 units in 3.95 / 4.11 ms (min / median,
+load 4-6), and with 22 formatting tags the reparse is declined in 4.02 /
+4.23 ms. The costliest call the search itself found is 3.49 / 3.64 ms (min /
+median of 15, load about 2), for a mix its mix stage built: 12 KiB of `<body>`
+tags of 64 names after `x`, which the fragment parse ignores and the reparse
+merges into the body element, then 15 Noah's Ark tags, `<body>` and a
+character-reference tail. Close behind come the shapes that spend the budget
+and then run a tag-free tail to the end of the view
 (S8, S9: 30 or 31 Noah's Ark tags of 62 attributes, then NUL or
 `&CounterClockwiseContourIntegra` to 16 KiB, 3.43-3.46 ms), and the S3 mixes
 of held-name `<html>` tags and Noah's Ark (3.2-3.3 ms). That is the result of
@@ -644,7 +651,15 @@ builder ignores, each with and without `<body>` and in the 8 KiB header form,
 2 000 random heavy views, and a mix stage that pairs the families with the
 most ns per unit with those that spend the most units per byte, at every
 sixteenth of the view (B10 design, Addendum 1, A1.8). The figure this document
-uses for one detector call is **about 4 ms**.
+uses for one detector call is **about 4.5 ms**.
+
+**Known exception: many concurrent parses.** The HTML parser keeps one table
+of element and attribute names that every parse in the process shares. Many
+concurrent parses of crafted markup can contend on that table, and the
+parse-work budget, which counts the work of one call, cannot see it. Under
+that load the per-call figure above, and the per-request figure in §2.1, are
+not a bound. The behaviour predates the budget, and a fix is tracked (B10
+review R3c-1).
 
 The computed ceiling of one call is the budget times the costliest unit, plus
 the one token that crosses the budget, plus the tokenizer work the sink never
@@ -655,15 +670,19 @@ ignores, which are tokenized, attributes and all, and never charged: `<body>`
 in the fragment parse, `<head>` in body, `<html>` in `<template>`, an
 unmatched end tag. With the costliest charged unit at about 145 ns (the
 calibration is 148 ns) the budget comes to about 3.6 ms; the uncharged work is
-bounded by the view, about 1 ms for each parse of a 16 KiB view of NUL or of
-ignored tags of 64 attributes. Bytes spent on uncharged work are bytes the
-charged work cannot use, which is why no shape or mix found comes near the
-sum. The search prints each row's units and ns per unit and flags a family
-whose admitted views over a quarter of the budget cost more than 148 ns per
-unit; the rows it flags are all of that uncharged kind: the ignored `<body>`
-tags (243 ns per unit), a Noah's Ark prefix before a character-reference tail
-(205) and 1-byte attribute values, which the per-16-bytes value charge rounds
-to nothing (157). A request admits at most
+bounded by the view, up to about 1.2 ms for each parse of a 16 KiB view of NUL
+or of ignored tags of 64 attributes. The tokenizer's work on ignored tags and
+on attribute values under 16 bytes, which the per-16-bytes value charge rounds
+to nothing, is not charged, and in a mix it adds to the charged work: the
+charged families need few bytes to spend the budget, so the rest of the view
+can carry ignored tags that both parses tokenize for nothing. That is the
+4.11 / 4.23 ms mix above, and why the figure is about 4.5 ms, not the 3.6 ms
+the budget alone comes to. The search prints each row's units and ns per unit
+and flags a family whose admitted views over a quarter of the budget cost more
+than 148 ns per unit; the rows it flags are all of that uncharged kind: the
+ignored `<body>` tags (243 ns per unit), a Noah's Ark prefix before a
+character-reference tail (205) and 1-byte attribute values (157). A request
+admits at most
 `max_html_parse_attempts_per_request` parses (6), of which the header phase may
 take `max_header_html_parse_attempts` (3), all inside the Lane 2 deadline
 (§2.1). A declined view, by the pre-scan or by the budget, is counted under
@@ -897,11 +916,11 @@ while Lane 2 runs and summed over the header phase and every body window. It is
 checked before each view and before each detector. A detector call that is
 already running is never cut short; a request's Lane 2 time is bounded by the
 deadline plus one detector call per phase (the header phase, and the body window
-in which the deadline passes), about 4 ms each at the defaults: the XSS DOM
+in which the deadline passes), about 4.5 ms each at the defaults: the XSS DOM
 detector's parse-work budget bounds its costliest call, the document reparse
-and the tokenizer work the meter never sees included, measured up to 3.6 ms
-(§1.3). When it
-passes, the request's remaining Lane 2 work is skipped, the request is marked
+and the tokenizer work the meter never sees included, measured up to 4.2 ms
+(§1.3), except under the many concurrent parses of §1.3's known exception. When
+it passes, the request's remaining Lane 2 work is skipped, the request is marked
 `degraded`, and signals already found stand. In every phase Lane 1 runs before
 Lane 2 and CRS (phase 13) after it, and the deadline skips neither, so they
 still decide, in `log_only` and in `enforce` alike. The expiry is counted under
@@ -923,7 +942,7 @@ past the whole deadline; the header phase is therefore charged at most its
 slice against the request, all its charges together (B10 fix rounds 2 and 3),
 and the body windows keep at least `lane2_deadline_ms` minus the slice, 3 ms by
 default. That leaves the bound above: the deadline plus one detector call per
-phase, at most about 5 + 2 x 4 = 13 ms at the defaults. A header-phase expiry
+phase, at most about 5 + 2 x 4.5 = 14 ms at the defaults. A header-phase expiry
 degrades the request, counts under `limit="header_deadline_ms"` and has its own
 throttled `WARN`; the request-wide expiry is still counted once, under
 `deadline_ms`, if the body then runs out too. Setting the slice equal to

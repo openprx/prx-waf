@@ -18,8 +18,9 @@
   declines, before any parse, a field with more than 256 start tags or 256
   end tags, or a tag with more than 64 attributes; `</p>` and `</br>` no
   longer count as tags, which had declined ordinary articles. The costliest
-  field found now takes about 3.6 ms, stated as about 4 ms, including the
-  parser's run to the next tag after the budget is spent. The engine now
+  field found now takes about 4.2 ms, stated as about 4.5 ms, including the
+  parser work the budget does not charge: its run to the next tag after the
+  budget is spent, tags it ignores and short attribute values. The engine now
   depends on `html5ever` 0.39 directly, the version `scraper` already uses;
   both are pinned exactly, and no crate is added to `Cargo.lock`.
   A declined field is counted as

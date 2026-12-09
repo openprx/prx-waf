@@ -104,10 +104,11 @@ const XSS_MAX_INPUT_BYTES: usize = 16 * 1024;
 /// units, 90 links of ten attributes about 2 700, 255 nested `<div>` about
 /// 4 600, and 120 `<font>` tags with all-distinct styles, the largest benign
 /// shape found, about 18 100 (74 %). The costliest call measured, the
-/// document reparse included, took up to 3.6 ms in a release build: the
-/// tokenizer work the meter never sees, its run to the next tag once the
-/// budget is spent and the tags the tree builder ignores, adds up to about
-/// 1 ms per parse to what the budget charges. The documents state about 4 ms
+/// document reparse included, took up to 4.2 ms in a release build: the
+/// tokenizer work the meter never charges, its run to the next tag once the
+/// budget is spent, the tags the tree builder ignores and attribute values
+/// under 16 bytes, costs up to about 1.2 ms per parse of 16 KiB and adds to
+/// what the budget charges. The documents state about 4.5 ms
 /// (`docs/dos-budget.md` §1.3).
 const XSS_MAX_PARSE_WORK: u64 = 24_576;
 
