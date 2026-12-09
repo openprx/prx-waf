@@ -1265,6 +1265,41 @@ the same answer, so decisions are unchanged. A header phase that found an
 attack records nothing, so in a `log_only` host the body phase reports the hit
 again exactly as before.
 
+#### JSON and XML members as delimited values
+
+The four detectors read an urlencoded form as `name=value&name=value`, where
+each value ends at `&` or at the end of the body. They used to read a JSON or
+XML body only as raw text and as a few decoded copies, in which a value still
+ends at a quote or a `<`, so a value that an origin's parser decodes to a
+command or a statement could reach the application in a shape the rules did
+not match. Every admitted body window of a JSON or XML body now gets one more
+target, `body(json-members)` or `body(xml-members)`: the members the
+structured-body scanner (§1.3) decoded in that window, rendered as a form
+without the percent-encoding.
+
+* **Names.** A JSON value is named by its own key, at most 256 bytes; an array
+  element, a comment's text and a literal extracted after a syntax error have
+  an empty name. A key longer than 256 bytes is an entry of its own and its
+  value is not named. An XML text run is named by the local name of the
+  element tag before it, and an attribute value by the attribute's local name.
+  Whitespace-only runs between elements are skipped.
+* **Windows.** A value cut by the end of a window is rendered in both windows,
+  the second repeating its last 4 KiB, as the scanner does for the CRS.
+* **Cost.** The rendering reads only the window's own bytes. It is at most 1.5
+  times the window plus 4 KiB (about 100 KiB for a 64 KiB window), and smaller
+  for ordinary documents because quotes and punctuation are dropped. The rest
+  of a body after a JSON syntax error is not rendered a second time: Lane 1
+  already reads it as `body` and `body(json-unescaped)`, and its literals are
+  rendered.
+* **What does not change.** No key and no refusal is added, and Lane 1's 64 KiB
+  body budget (§2.2) still decides which bodies are read: the members of a
+  larger body are not rendered, exactly as the body itself is not scanned.
+  Multipart part values are not rendered.
+* **Hosts without the CRS.** The scanner now also runs there, for Lane 1 alone,
+  while every window of the request so far was admitted. It refuses nothing
+  there and counts no structured-body signal; a JSON or XML body it cannot
+  read simply renders nothing.
+
 ### 2.3 The CRS per-window cost — no knob
 
 The CRS runs once in the header phase and once per body window (§1.2), and each
