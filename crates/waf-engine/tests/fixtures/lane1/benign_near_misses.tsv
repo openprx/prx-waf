@@ -18,6 +18,11 @@
 # separator and a command word: "2024\u{a0}; ls des fichiers", "12,50\u{a0}; cat food",
 # "{\"a\":\"1\u{a0}; id est\"}", "{\"t\":\"v2\u{a0}; echo du texte\"}", "x=5\u{a0}; sh",
 # "3\u{a0}| id | nom", "v1.2\u{a0}| ls".
+# Known hits of RCE-001 shape 7 branch (f) and of RCE-007, accepted in the B55b review: text
+# whose lines end in a bare CR (no LF), where a line opens with a separator and a command-like
+# word; the same text with CRLF line ends does not match: "2024\r;ls des fichiers\r",
+# "0.5\r;id\r", "Nom\r;id\r;email\r", "intro:\r`curl` fetches it\r" (RCE-001),
+# "x=1\r&&echo\r" (RCE-007).
 # Pre-existing and unchanged by B55b: "name;id;email\r\n1;id;x\r\n" is an RCE-001 branch (b) hit.
 # Known false positives of RCE-001 shape 6, accepted in review (a version after a quoted tool
 # name in a ;-separated row, and its JSON-escaped twin): "\"cmd\";\"curl\" 7.88.1", "\"tools\";\"wget\" 1.21;\"curl\" 8.0",
