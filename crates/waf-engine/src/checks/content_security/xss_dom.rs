@@ -65,6 +65,10 @@ use super::detectors::{CodeRule, RuleToggles};
 use super::preprocess::{PreprocessCtx, SemanticDetector, View};
 use super::types::{AttackKind, Confidence, DetectionFinding, DetectorId};
 
+mod parse;
+
+use parse::{ParseKind, ParseMeter, parse_bounded};
+
 /// Per-parse byte backstop (plan §5.3). An input longer than this is declined
 /// for the HTML parser (no signal — fail-open) regardless of the per-request
 /// byte budget. Coordinated with `max_field_input_bytes` (default 16 KiB).
@@ -75,64 +79,63 @@ use super::types::{AttackKind, Confidence, DetectionFinding, DetectorId};
 /// run a scope check that walks the stack of open elements, so `<div>` nested
 /// `d` deep costs O(d) per tag and O(n·d) for the parse. 3 275 nested `<div>`
 /// (16 KiB) cost about 16 ms per parse in a release build (audit V1, CS-01).
-/// [`XSS_MAX_ELEMENTS`] is the bound on that half.
+/// [`XSS_MAX_PARSE_WORK`] is the bound on that half. The bytes still bound
+/// the tokenizer, whose per-byte work (error paths, a tag's attributes) the
+/// parse-work meter does not see, and the attribute-value bytes it charges.
 const XSS_MAX_INPUT_BYTES: usize = 16 * 1024;
 
-/// Most elements one view may hand the HTML parser (audit V1, CS-01).
+/// Work units one detector call may spend parsing: the fragment parse and the
+/// document reparse together (B10 fix round 3).
 ///
-/// The HTML parse is charged in elements, not bytes: the tree builder's cost
-/// is set by the elements it builds and how deep they nest, and 16 KiB of
-/// input buys more than 3 000 of them. Counted by the linear
-/// [`within_parse_caps`] pre-scan before any parse, as every start tag plus
-/// every `</p>` and `</br>` end tag (the tree builder inserts a `<p>` for a
-/// `</p>` with none open, and treats `</br>` as `<br>`); a view over the cap
-/// is declined like an oversized one (no signal, counted as
-/// `lane2_detector/input_cap`, request degraded).
+/// The tree builder's work is metered as it happens, not predicted from the
+/// bytes: one unit per element, per attribute, per 16 attribute-value bytes,
+/// per tree mutation and per child moved, one per 16 tree-builder lookups,
+/// one per parse error, and the Noah's Ark comparisons of every formatting
+/// start tag, charged before they run (`xss_dom/parse.rs`). A unit is about
+/// 100 to 150 ns of parse, walk and token detection. A parse that runs out is
+/// stopped at the next tag and its tree dropped; the view is declined like an
+/// oversized one (no signal, counted as `lane2_detector/input_cap`, request
+/// degraded). If only the reparse runs out, the fragment's findings stand and
+/// the request is degraded.
 ///
-/// The same cap bounds the unclosed-tag nesting depth, because the stack of
-/// open elements grows only by those tags and by clones of the formatting
-/// elements they opened, so there is no separate depth cap. It does not
-/// bound the elements built: the tree builder's recovery paths clone. Measured
-/// per parse in a release build (`tests/lane2_html_cost_timing.rs`): 256
-/// nested `<div>` about 0.14 ms, and 128 `<b><p>` pairs closed by 128 `</b>`
-/// (the adoption agency clones every open formatting element, 8 260 elements)
-/// about 1.2 ms. The same shape at 1 024 start tags builds 131 332 elements in
-/// about 20 ms, which is why the cap is not higher. `docs/dos-budget.md` §1.3
-/// has the worst shapes the cap admits and what one detector call costs on
-/// them.
-/// The per-request attempt caps bound how many such parses one request buys,
-/// and the Lane 2 deadline stops the lane between detectors.
+/// Ordinary markup stays far below it: a 31-section article uses about 1 200
+/// units, 90 links of ten attributes about 1 800, 255 nested `<div>` about
+/// 4 600, and 120 `<font>` tags with all-distinct styles, the largest benign
+/// shape found, about 17 700. The costliest call measured, the document reparse
+/// included, took 3.0 to 3.2 ms in a release build on a loaded host
+/// (`docs/dos-budget.md` §1.3).
+const XSS_MAX_PARSE_WORK: u64 = 24_576;
+
+/// Most start tags one view may hand the HTML parser (audit V1, CS-01).
+///
+/// A fast decline, not the cost bound: [`XSS_MAX_PARSE_WORK`] bounds what the
+/// tree builder does with the elements, including those its recovery paths
+/// build without a start tag (a `<p>` for a `</p>`, clones of formatting
+/// elements). Counted by the linear [`within_parse_caps`] pre-scan before any
+/// parse, so an element flood is declined in microseconds instead of after
+/// spending the budget; a view over the cap is declined like an oversized one
+/// (no signal, counted as `lane2_detector/input_cap`, request degraded).
+///
+/// End tags are not counted here (B10 fix round 3): `</p>` and `</br>` build
+/// an element, but the meter charges it, and counting them declined ordinary
+/// articles and forum pages. End tags have a cap of their own,
+/// [`XSS_MAX_END_TAGS`]. The per-request attempt caps bound how many parses
+/// one request buys, and the Lane 2 deadline stops the lane between
+/// detectors.
 const XSS_MAX_ELEMENTS: usize = 256;
 
 /// Most end tags one view may hand the HTML parser (B10 fix round 2).
 ///
-/// An end tag the tree builder cannot match still costs it work: "any other
-/// end tag" walks the open elements back to a match, and a formatting end tag
-/// runs the adoption agency, up to eight steps that each move one formatting
-/// element past one special element and clone it. 128 `<b>`, 128 `<div>` and
-/// 2 048 `</b>` built 15 682 elements in 7.6 ms, all within the element cap.
+/// A fast decline since fix round 3: [`XSS_MAX_PARSE_WORK`] charges what an
+/// end tag makes the tree builder do ("any other end tag" walks the open
+/// elements back to a match, a formatting end tag runs the adoption agency,
+/// `</p>` builds a `<p>`), and this cap declines an end-tag flood, the `</p>`
+/// flood included, in microseconds instead of after spending the budget.
 /// Counted by [`within_parse_caps`] as every `</` followed by an ASCII letter,
 /// which is what the tokenizer needs to open an end tag. Well-formed markup has
 /// at most one end tag per element, so the cap is [`XSS_MAX_ELEMENTS`]: it
-/// declines nothing the element cap admits as well-formed, and it bounds the
-/// adoption agency at eight steps per end tag and every other end tag at one
-/// walk of the open elements.
+/// declines nothing the element cap admits as well-formed.
 const XSS_MAX_END_TAGS: usize = XSS_MAX_ELEMENTS;
-
-/// Most clone work one view may buy in the tree builder's adoption agency
-/// (B10 fix round 2), as `E x (1 + a)` for `E` formatting end tags and `a`
-/// the most attributes on one formatting start tag.
-///
-/// Every end tag of a formatting element that the tree builder cannot simply
-/// pop runs the adoption agency: up to eight steps, each cloning formatting
-/// elements, and each clone copies the cloned element's attributes. The
-/// end-tag cap bounds the steps, not what one clone copies: 32 `<b>` of 63
-/// attributes, 223 `<div>` and 256 `</b>` are within the element, end-tag and
-/// formatting-work caps, yet took 10.3 ms in one call and 20.3 ms with the
-/// document reparse. At this cap the clone work costs about as much as the
-/// end tags' own walks. Ordinary markup is far below it: 256 `<b>x</b>` are
-/// 256, 100 links of five attributes 600.
-const XSS_MAX_FORMATTING_CLONE_WORK: usize = 2_048;
 
 /// Most attributes one tag may carry into the HTML parser (B10 review F1).
 ///
@@ -143,24 +146,9 @@ const XSS_MAX_FORMATTING_CLONE_WORK: usize = 2_048;
 /// second time as a document. That is one start tag to [`XSS_MAX_ELEMENTS`].
 /// Capping each tag at 64 keeps the sum of squares linear in the input
 /// (at most 64 comparisons per attribute). Ordinary markup stays far below it.
+/// The tokenizer does this before the tree builder sees the tag, so the
+/// parse-work meter cannot bound it; this cap does.
 const XSS_MAX_ATTRIBUTES_PER_TAG: u8 = 64;
-
-/// Most comparison work one view may buy in the tree builder's "Noah's Ark"
-/// check (B10 fix round 1), as `F x (F + 2A)` for `F` formatting start tags
-/// carrying `A` attributes between them.
-///
-/// Every start tag of a formatting element (`a`, `b`, `big`, `code`, `em`,
-/// `font`, `i`, `nobr`, `s`, `small`, `strike`, `strong`, `tt`, `u`) is
-/// compared with each element already in the list of active formatting
-/// elements, and html5ever clones and sorts both attribute lists for every
-/// comparison of two elements of one name (`Tag::equiv_modulo_attr_order`).
-/// The list grows only by those start tags, so one view's comparisons cost at
-/// most `F x (F + 2A)` attribute copies. 255 `<b>` tags of 15 attributes each
-/// are within the element and attribute caps, yet took 14.6 ms in one
-/// detector call; at this cap the same shape takes about 2 ms. Ordinary
-/// markup is far below it: 256 `<b>` tags without attributes are 65 536, an
-/// article of 200 links with two attributes each 200 000.
-const XSS_MAX_FORMATTING_WORK: usize = 262_144;
 
 /// What the pre-scan models of the tokenizer: the states a tag passes through
 /// (the WHATWG tag states, as html5ever 0.39 implements them in its
@@ -278,12 +266,10 @@ impl TagState {
 }
 
 /// One reading of the tag being tokenized, as [`within_parse_caps`] follows
-/// it: the attributes it has started, and whether it began at a `<` that
-/// opens a formatting element.
+/// it: the attributes it has started.
 #[derive(Clone, Copy)]
 struct Reading {
     attrs: u8,
-    formatting: bool,
 }
 
 impl Reading {
@@ -292,58 +278,23 @@ impl Reading {
     fn merge(self, other: Option<Self>) -> Self {
         other.map_or(self, |other| Self {
             attrs: self.attrs.max(other.attrs),
-            formatting: self.formatting || other.formatting,
         })
     }
 }
 
-/// Whether `rest`, the bytes after a `<` or a `</`, name a formatting
-/// element: one of the names the tree builder puts in the list of active
-/// formatting elements, in any case, ended where the tokenizer ends a tag
-/// name.
-fn names_formatting_element(rest: &[u8]) -> bool {
-    const NAMES: [&[u8]; 14] = [
-        b"a", b"b", b"big", b"code", b"em", b"font", b"i", b"nobr", b"s", b"small", b"strike", b"strong", b"tt", b"u",
-    ];
-    NAMES.iter().any(|name| {
-        rest.get(..name.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(name))
-            && matches!(
-                rest.get(name.len()),
-                Some(b'\t' | b'\n' | b'\r' | 0x0c | b' ' | b'/' | b'>')
-            )
-    })
-}
-
-/// Whether `rest`, the bytes after a `</`, names an end tag that builds an
-/// element: `p` or `br`, in any case, ended where the tokenizer ends a tag
-/// name.
-fn is_element_creating_end_tag(rest: &[u8]) -> bool {
-    let ends_name = |b: Option<&u8>| matches!(b, Some(b'\t' | b'\n' | b'\r' | 0x0c | b' ' | b'/' | b'>'));
-    match rest {
-        [p, after @ ..] if p.eq_ignore_ascii_case(&b'p') => ends_name(after.first()),
-        [b, r, after @ ..] if b.eq_ignore_ascii_case(&b'b') && r.eq_ignore_ascii_case(&b'r') => {
-            ends_name(after.first())
-        }
-        _ => false,
-    }
-}
-
 /// Cheap pre-scan that runs **before** any HTML parse (audit V1, CS-01; B10
-/// review F1): one linear pass that declines the view when it would build more
-/// than [`XSS_MAX_ELEMENTS`] elements, close more than [`XSS_MAX_END_TAGS`]
-/// end tags, give one tag more than [`XSS_MAX_ATTRIBUTES_PER_TAG`]
-/// attributes, or buy more than [`XSS_MAX_FORMATTING_WORK`] in
-/// formatting-element comparisons or [`XSS_MAX_FORMATTING_CLONE_WORK`] in
-/// adoption-agency clones.
+/// review F1): one linear pass that declines the view when it has more than
+/// [`XSS_MAX_ELEMENTS`] start tags or [`XSS_MAX_END_TAGS`] end tags, or gives
+/// one tag more than [`XSS_MAX_ATTRIBUTES_PER_TAG`] attributes. The tree
+/// builder's work is not predicted here; [`XSS_MAX_PARSE_WORK`] meters it
+/// (B10 fix round 3).
 ///
 /// **Elements and end tags.** A start tag here is `<` followed by an ASCII
 /// letter, which is what the HTML tokenizer needs to open one, counted
-/// wherever it appears; `</p` and `</br` (see [`XSS_MAX_ELEMENTS`]) count too.
-/// An end tag is `</` followed by an ASCII letter, counted the same way. The
-/// counts do not model comments, rawtext or attribute values, so text such as
-/// `a<b` inside a `<script>` is counted as a tag. Every miscount is an
-/// over-count.
+/// wherever it appears. An end tag is `</` followed by an ASCII letter,
+/// counted the same way. The counts do not model comments, rawtext or
+/// attribute values, so text such as `a<b` inside a `<script>` is counted as
+/// a tag. Every miscount is an over-count.
 ///
 /// **Attributes.** The tag states of the tokenizer are followed exactly, but
 /// the scan cannot know when the tokenizer is in a comment, a rawtext element
@@ -358,59 +309,32 @@ fn is_element_creating_end_tag(rest: &[u8]) -> bool {
 /// a `<` inside a tag does not restart the count. CR, which the tokenizer reads
 /// as LF, is followed both ways. At most twelve readings, so the pass is
 /// linear.
-///
-/// **Formatting work.** `F` counts every `<` that starts a formatting
-/// element's name, wherever it appears, like the element count. A reading
-/// that began at such a `<` is marked, the mark survives merging, and `A`
-/// counts the bytes at which any marked reading starts an attribute; the
-/// tokenizer's own reading is among them, so `A` is never lower than the
-/// attributes the tree builder's formatting elements carry.
-///
-/// **Clone work.** `E` counts every end tag that names a formatting element,
-/// like the end-tag count, and `a` is the most attributes any marked reading
-/// reached, so it is never lower than the attributes of the formatting
-/// element with the most.
 fn within_parse_caps(s: &str) -> bool {
     let bytes = s.as_bytes();
     let mut elements = 0usize;
     let mut end_tags = 0usize;
-    let mut formatting_tags = 0usize;
-    let mut formatting_attrs = 0usize;
-    let mut formatting_end_tags = 0usize;
-    let mut formatting_attrs_max = 0u8;
     // The readings of the current tag, per tokenizer state.
     let mut readings: [Option<Reading>; TagState::COUNT] = [None; TagState::COUNT];
     for (i, &b) in bytes.iter().enumerate() {
-        let mut opens_formatting = false;
         if b == b'<' {
-            let rest = bytes.get(i + 1..).unwrap_or_default();
-            let creates_element = match rest.first() {
-                Some(c) if c.is_ascii_alphabetic() => true,
-                Some(b'/') => {
-                    let name = rest.get(1..).unwrap_or_default();
-                    if name.first().is_some_and(u8::is_ascii_alphabetic) {
-                        end_tags += 1;
-                        if end_tags > XSS_MAX_END_TAGS {
-                            return false;
-                        }
-                        formatting_end_tags += usize::from(names_formatting_element(name));
+            match bytes.get(i + 1) {
+                Some(c) if c.is_ascii_alphabetic() => {
+                    elements += 1;
+                    if elements > XSS_MAX_ELEMENTS {
+                        return false;
                     }
-                    is_element_creating_end_tag(name)
                 }
-                _ => false,
-            };
-            if creates_element {
-                elements += 1;
-                if elements > XSS_MAX_ELEMENTS {
-                    return false;
+                Some(b'/') if bytes.get(i + 2).is_some_and(u8::is_ascii_alphabetic) => {
+                    end_tags += 1;
+                    if end_tags > XSS_MAX_END_TAGS {
+                        return false;
+                    }
                 }
+                _ => {}
             }
-            opens_formatting = names_formatting_element(rest);
-            formatting_tags += usize::from(opens_formatting);
         }
 
         let mut next: [Option<Reading>; TagState::COUNT] = [None; TagState::COUNT];
-        let mut formatting_attr_starts = false;
         for state in TagState::ALL {
             let Some(&Some(reading)) = readings.get(state.index()) else {
                 continue;
@@ -429,40 +353,21 @@ fn within_parse_caps(s: &str) -> bool {
                 if attrs > XSS_MAX_ATTRIBUTES_PER_TAG {
                     return false;
                 }
-                if starts_attr && reading.formatting {
-                    formatting_attr_starts = true;
-                    formatting_attrs_max = formatting_attrs_max.max(attrs);
-                }
                 if let Some(slot) = next.get_mut(to.index()) {
-                    *slot = Some(
-                        Reading {
-                            attrs,
-                            formatting: reading.formatting,
-                        }
-                        .merge(*slot),
-                    );
+                    *slot = Some(Reading { attrs }.merge(*slot));
                 }
             }
         }
-        formatting_attrs += usize::from(formatting_attr_starts);
         if b == b'<'
             && let Some(slot) = next.get_mut(TagState::TagOpen.index())
         {
             // From the data state: a new tag with no attributes yet. No other
             // state moves to this one, so there is nothing to merge with.
-            *slot = Some(
-                Reading {
-                    attrs: 0,
-                    formatting: opens_formatting,
-                }
-                .merge(*slot),
-            );
+            *slot = Some(Reading { attrs: 0 }.merge(*slot));
         }
         readings = next;
     }
-    formatting_tags.saturating_mul(formatting_tags.saturating_add(formatting_attrs.saturating_mul(2)))
-        <= XSS_MAX_FORMATTING_WORK
-        && formatting_end_tags.saturating_mul(1 + usize::from(formatting_attrs_max)) <= XSS_MAX_FORMATTING_CLONE_WORK
+    true
 }
 
 /// Test-only work counters for the HTML half of the detector: walk steps and
@@ -475,6 +380,28 @@ mod work {
     thread_local! {
         static WALK_STEPS: Cell<u64> = const { Cell::new(0) };
         static ELEMENTS: Cell<u64> = const { Cell::new(0) };
+        static DECLINES: Cell<u64> = const { Cell::new(0) };
+        static PARSE_WORK: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// One `Lane2DetectorDegrade` recorded by this detector.
+    pub(super) fn decline() {
+        DECLINES.with(|c| c.set(c.get() + 1));
+    }
+
+    /// Declines since the last call; resets the count.
+    pub(super) fn take_declines() -> u64 {
+        DECLINES.with(|c| c.replace(0))
+    }
+
+    /// The parse work the last detector call spent.
+    pub(super) fn set_parse_work(units: u64) {
+        PARSE_WORK.with(|c| c.set(units));
+    }
+
+    /// The parse work the last detector call that parsed spent.
+    pub(super) fn parse_work() -> u64 {
+        PARSE_WORK.with(Cell::get)
     }
 
     pub(super) fn walk_step() {
@@ -689,7 +616,8 @@ const URL_ATTRS: &[&str] = &["href", "src", "action", "formaction"];
 /// pointer/touch families, and the `<body>`/`<frameset>` window-reflected set —
 /// the same surface `DOMPurify` strips. A bare `on` prefix is **not** enough: this
 /// is what keeps `once` / `online` / `onward` / `ongoing` and custom `on-*` data
-/// attributes clean (FP-2), while every genuine handler still fires.
+/// attributes clean (FP-2), while every genuine handler still fires. Sorted and
+/// unique, for [`is_event_handler`]'s binary search.
 const EVENT_HANDLERS: &[&str] = &[
     "onabort",
     "onafterprint",
@@ -900,8 +828,11 @@ pub(super) const XSS_DOM_RULES: &[CodeRule] = &[
 
 /// Is `attr` a genuine event-handler content attribute? Cheap `on` prefix reject
 /// first, then an allowlist membership test — a bare `on` prefix never matches.
+/// A binary search, because [`EVENT_HANDLERS`] is sorted and unique (pinned by
+/// a test): a linear scan of its 126 names per `on…` attribute made the walk
+/// of a view full of such attributes the costliest part of a call.
 fn is_event_handler(attr: &str) -> bool {
-    attr.starts_with("on") && EVENT_HANDLERS.contains(&attr)
+    attr.starts_with("on") && EVENT_HANDLERS.binary_search(&attr).is_ok()
 }
 
 /// Classify a URL attribute value's scheme the way a browser's URL parser reads
@@ -1193,6 +1124,15 @@ impl Default for XssDomDetector {
     }
 }
 
+/// A view or reparse this detector declines: counted as
+/// `lane2_detector/input_cap`, and the request is degraded (B10 review F3).
+fn decline(state: &mut ContentInspectionState) {
+    #[cfg(test)]
+    work::decline();
+    waf_common::metrics::record_budget_event(waf_common::metrics::BudgetEvent::Lane2DetectorDegrade);
+    state.mark_degraded();
+}
+
 impl SemanticDetector for XssDomDetector {
     fn id(&self) -> DetectorId {
         DetectorId::XssDom
@@ -1216,11 +1156,12 @@ impl SemanticDetector for XssDomDetector {
             return None;
         }
         // Stack/DoS backstops BEFORE spending budget: decline oversized input, or
-        // markup with more elements, deeper nesting or more attributes per tag
-        // than one parse may build (no signal). The pre-scan is linear and runs
-        // before any parse, so a view the tree builder would spend O(n·depth)
-        // on, or the tokenizer O(n²) on, never reaches them (audit V1, CS-01;
-        // B10 review F1).
+        // markup with more start tags, end tags or attributes per tag than one
+        // parse may take (no signal). The pre-scan is linear and runs before
+        // any parse, so a flood never reaches the parser, and a tag the
+        // tokenizer would spend O(n²) on never reaches it (audit V1, CS-01; B10
+        // review F1). What the tree builder does with the rest is metered
+        // during the parse (`XSS_MAX_PARSE_WORK`).
         //
         // The request is degraded, unlike the other detectors' input caps (B10
         // review F3). The token detector only classifies the contexts this one
@@ -1228,8 +1169,7 @@ impl SemanticDetector for XssDomDetector {
         // padding a browser never renders (tags in a comment or an attribute
         // value) is enough to cause it.
         if text.len() > XSS_MAX_INPUT_BYTES || !within_parse_caps(text) {
-            waf_common::metrics::record_budget_event(waf_common::metrics::BudgetEvent::Lane2DetectorDegrade);
-            state.mark_degraded();
+            decline(state);
             return None;
         }
         // Per-request HTML-parse budget (attempt + cumulative bytes). Exhaustion
@@ -1248,7 +1188,18 @@ impl SemanticDetector for XssDomDetector {
         // detector can still classify (a benign handler value simply carries no
         // dangerous token).
         let mut js_contexts: Vec<String> = Vec::new();
-        let html = Html::parse_fragment(text);
+        // One meter for the call: the document reparse below spends what the
+        // fragment parse left (B10 fix round 3). A parse that runs out is
+        // declined like an oversized view; the contexts stashed above stay
+        // empty.
+        let meter = ParseMeter::new(XSS_MAX_PARSE_WORK);
+        let parsed = parse_bounded(text, ParseKind::Fragment, &meter);
+        #[cfg(test)]
+        work::set_parse_work(meter.spent());
+        let Some(html) = parsed else {
+            decline(state);
+            return None;
+        };
         let mut best = Self::scan_fragment(&html, &self.toggles, &mut js_contexts);
         // FN-1/FN-2: the body-context fragment parse drops `<body>`/`<frameset>`
         // start-tag event handlers (asymmetric with `<html>`, which it keeps), and
@@ -1258,7 +1209,9 @@ impl SemanticDetector for XssDomDetector {
         // host start-tag attributes onto the document element AND starts with a
         // fresh frameset-ok, recovering both. It takes its own parse-budget
         // attempt/bytes so it never bypasses the cap; if the budget is spent the
-        // recovery is simply skipped (fail-open).
+        // recovery is simply skipped (fail-open). If the reparse runs out of
+        // the call's parse work, it is declined and the request degraded, and
+        // the fragment's findings and contexts stand.
         //
         // The suffix reparse strips whatever wrapped the host tag-open, so it must
         // only run when the host is genuinely at document/data level in the full
@@ -1271,9 +1224,18 @@ impl SemanticDetector for XssDomDetector {
             && let Some(doc_input) = text.get(host_idx..)
             && state.try_take_html_parse_attempt()
             && state.try_take_html_parse_input_bytes(doc_input.len())
-            && let Some(cand) = Self::scan_fragment(&Html::parse_document(doc_input), &self.toggles, &mut js_contexts)
         {
-            keep_stronger(&mut best, cand, &self.toggles);
+            let reparsed = parse_bounded(doc_input, ParseKind::Document, &meter);
+            #[cfg(test)]
+            work::set_parse_work(meter.spent());
+            match reparsed {
+                Some(document) => {
+                    if let Some(cand) = Self::scan_fragment(&document, &self.toggles, &mut js_contexts) {
+                        keep_stronger(&mut best, cand, &self.toggles);
+                    }
+                }
+                None => decline(state),
+            }
         }
         // Hand the extracted JS contexts to the token detector (P-XSS-2). Done
         // before the weak-signal fallback: `dangling_open_tag` is text-level and
@@ -2171,33 +2133,39 @@ mod tests {
     }
 
     /// B10 review F1: `</p>` and `</br>` build an element without a start tag
-    /// (the tree builder inserts a `<p>`, and treats `</br>` as `<br>`), so
-    /// they count toward the element cap. Other end tags do not; they have a
-    /// cap of their own (`end_tags_are_capped`).
+    /// (the tree builder inserts a `<p>`, and treats `</br>` as `<br>`). Since
+    /// fix round 3 the parse-work meter charges those elements, so they no
+    /// longer count toward the element cap, which declined ordinary articles;
+    /// a `</p>` flood is still declined, by the end-tag cap, before parsing.
     #[test]
-    fn element_creating_end_tags_count_toward_the_cap() {
+    fn element_creating_end_tags_are_metered() {
         let divs = "<div>".repeat(XSS_MAX_ELEMENTS - 1);
         for end in ["</p>", "</br>", "</P >", "</BR/>", "</p\t>", "</br\n>"] {
-            let at_cap = format!("{divs}{end}");
-            let (_, walked, degraded) = detect_counted(&at_cap, InspectionScope::Body);
-            assert_ne!(walked, (0, 0), "{end:?}: 256 elements are parsed");
+            // 255 `<div>` and two element-building end tags: 257 elements, all
+            // parsed now.
+            let input = format!("{divs}{end}{end}");
+            let (_, walked, degraded) = detect_counted(&input, InspectionScope::Body);
+            assert_ne!(walked, (0, 0), "{end:?}: parsed");
             assert!(!degraded, "{end:?}");
-            let over = format!("{divs}{end}{end}");
-            let (_, walked, degraded) = detect_counted(&over, InspectionScope::Body);
-            assert_eq!(walked, (0, 0), "{end:?}: 257 elements are declined");
-            assert!(degraded, "{end:?}");
         }
+        // 200 bare `</p>` build 200 `<p>`, each charged as an element and an
+        // append.
+        let (_, walked, degraded) = detect_counted(&"</p>".repeat(200), InspectionScope::Body);
+        assert_ne!(walked, (0, 0), "200 </p>: parsed");
+        assert!(!degraded, "200 </p>");
+        assert!(
+            work::parse_work() >= 400,
+            "200 </p>: {} units, the elements they build are charged",
+            work::parse_work()
+        );
         // The reviewer's flood: 255 `<div>` and `</p>` to 16 KiB, 4 034 elements.
-        let mut flood = divs.clone();
+        let mut flood = divs;
         while flood.len() + 4 <= 16 * 1024 {
             flood.push_str("</p>");
         }
-        assert_eq!(detect_counted(&flood, InspectionScope::Body).1, (0, 0), "</p> flood");
-        // End tags that build nothing are not elements.
-        for end in ["</pre>", "</b>", "</brr>", "</div>"] {
-            let input = format!("{divs}{}", end.repeat(XSS_MAX_ELEMENTS));
-            assert_ne!(detect_counted(&input, InspectionScope::Body).1, (0, 0), "{end:?}");
-        }
+        let (_, walked, degraded) = detect_counted(&flood, InspectionScope::Body);
+        assert_eq!(walked, (0, 0), "</p> flood: declined before parsing");
+        assert!(degraded, "</p> flood");
     }
 
     /// B10 fix round 2 (review R1-1): an end tag that builds no element still
@@ -2265,93 +2233,17 @@ mod tests {
     /// `n` formatting elements `<b …>`, each with `k` shared attributes and a
     /// distinct `x`.
     fn formatting_run(n: usize, k: usize) -> String {
-        let mut s = String::new();
-        for i in 0..n {
-            s.push_str("<b");
-            for a in 0..k {
-                let _ = write!(s, " a{a:x}");
-            }
-            let _ = write!(s, " x={i:x}>");
-        }
-        s
+        (0..n).map(|i| fmt_tag("b", k, i)).collect()
     }
 
-    /// B10 fix round 1: html5ever's Noah's Ark check compares every new
-    /// formatting element with each one already in the list of active
-    /// formatting elements, cloning and sorting both attribute lists. 255
-    /// `<b>` with 15 attributes each are within the element and attribute caps
-    /// and cost 14.6 ms in one call, so formatting tags and their attributes
-    /// have a cap of their own, `F x (F + 2A)`.
+    /// B10 fix round 2, metered since round 3: every formatting end tag the
+    /// tree builder cannot match runs the adoption agency, which clones
+    /// formatting elements, each clone copying the element's attributes. The
+    /// round-2 clone shapes are declined by the parse-work meter now,
+    /// including the one at round 2's clone cap, and ordinary markup is
+    /// parsed.
     #[test]
-    fn formatting_element_comparisons_are_capped() {
-        for (label, input) in [
-            ("255 <b> x 15 attributes", formatting_run(255, 14)),
-            ("128 <b> x 31 attributes", formatting_run(128, 30)),
-            ("64 <b> x 63 attributes", formatting_run(64, 62)),
-            (
-                "256 tags, 385 attributes",
-                format!("{}{}<b y=1 x=f0>", formatting_run(128, 1), formatting_run(127, 0)),
-            ),
-            ("mixed names", {
-                let mut s = String::new();
-                for (i, name) in ["a", "b", "i", "em", "strong", "nobr", "font", "U"]
-                    .iter()
-                    .cycle()
-                    .take(255)
-                    .enumerate()
-                {
-                    let _ = write!(s, "<{name} c1 c2 c3 c4 c5 c6 x={i:x}>");
-                }
-                s
-            }),
-        ] {
-            let (found, walked, degraded) = detect_counted(&input, InspectionScope::Body);
-            assert!(found.is_none(), "{label}");
-            assert_eq!(walked, (0, 0), "{label}: must be declined before parsing");
-            assert!(degraded, "{label}: the decline degrades the request");
-        }
-        let payload = "<img src=x onerror=alert(document.cookie)>";
-        let mut links = String::new();
-        for i in 0..200 {
-            let _ = write!(links, "<a href=/p/{i} class=l>post {i}</a> ");
-        }
-        for (label, input, fires) in [
-            // Exactly at the cap: 256 x (256 + 2 x 384) = 262 144.
-            (
-                "256 tags, 384 attributes",
-                format!("{}{}", formatting_run(128, 1), formatting_run(128, 0)),
-                false,
-            ),
-            ("256 flat <b>x</b>", "<b>x</b>".repeat(256), false),
-            ("200 links with two attributes", links, false),
-            (
-                "255 <b x=i> then a payload",
-                format!("{}{payload}", formatting_run(255, 0)),
-                true,
-            ),
-            // Attributes of other elements do not count.
-            (
-                "64-attribute <div> tags",
-                format!("{}{}", one_tag_with_attrs("div", 64).repeat(40), formatting_run(200, 0)),
-                false,
-            ),
-        ] {
-            let (found, walked, degraded) = detect_counted(&input, InspectionScope::Body);
-            assert_ne!(walked, (0, 0), "{label}: must be parsed");
-            assert!(!degraded, "{label}");
-            assert_eq!(found.is_some(), fires, "{label}");
-        }
-    }
-
-    /// B10 fix round 2: every formatting end tag the tree builder cannot
-    /// match runs the adoption agency, which clones formatting elements, each
-    /// clone copying the element's attributes. Within the element, end-tag and
-    /// Noah's Ark caps, 32 `<b>` of 63 attributes, 223 `<div>` and 256 `</b>`
-    /// took 10.3 ms in one call, 20.3 ms with the document reparse. So the
-    /// clones have a cap of their own: formatting end tags times one plus the
-    /// most attributes on a formatting start tag.
-    #[test]
-    fn adoption_agency_clones_are_capped() {
+    fn adoption_agency_clones_are_metered() {
         let walk = |n: usize, k: usize, ends: usize| {
             format!(
                 "{}{}{}",
@@ -2370,23 +2262,23 @@ mod tests {
                 format!("<body>{}", walk(33, 62, 256)),
             ),
             ("32 <b> x 63 attributes, 223 <div>, 33 </b>", walk(32, 62, 33)),
-            ("16 <i> x 16 attributes, 239 <div>, 129 </I >", {
-                let run = formatting_run(16, 15).replace("<b", "<i");
-                format!("{run}{}{}", "<div>".repeat(239), "</I >".repeat(129))
-            }),
+            // At round 2's clone cap, which admitted them.
+            ("32 <b> x 63 attributes, 223 <div>, 32 </b>", walk(32, 62, 32)),
+            ("8 <b> x 8 attributes, 247 <div>, 227 </b>", walk(8, 7, 227)),
+            ("128 <b x=i>, 127 <div>, 256 </b>", walk(128, 0, 256)),
         ] {
-            let (found, walked, degraded) = detect_counted(&input, InspectionScope::Body);
-            if found.is_some() || walked != (0, 0) || !degraded {
-                admitted.push(format!("{label}: walked {walked:?}, degraded {degraded}"));
+            let call = call(&input);
+            if call.found.is_some() || !call.degraded || call.parses == 0 || call.spent > METER_BOUND {
+                admitted.push(format!("{label}: {call:?}"));
             }
         }
         assert_eq!(
             admitted,
             Vec::<String>::new(),
-            "must be declined before parsing, degraded"
+            "must be declined by the meter, within its bound, and degraded"
         );
 
-        let payload = "<img src=x onerror=alert(document.cookie)>";
+        let payload = "<img src=x onerror=id()>";
         let mut links = String::new();
         for i in 0..100 {
             let _ = write!(
@@ -2395,26 +2287,798 @@ mod tests {
             );
         }
         for (label, input) in [
-            ("128 <b x=i>, 127 <div>, 256 </b>", walk(128, 0, 256)),
-            ("32 <b> x 63 attributes, 223 <div>, 32 </b>", walk(32, 62, 32)),
-            ("8 <b> x 8 attributes, 247 <div>, 227 </b>", walk(8, 7, 227)),
             ("100 links of 5 attributes, closed", format!("{links}{payload}")),
-            ("256 flat <b>x</b>", "<b>x</b>".repeat(256)),
+            ("255 flat <b>x</b>", format!("{}{payload}", "<b>x</b>".repeat(255))),
             // A non-formatting end tag runs no adoption agency.
-            ("32 <b> x 63 attributes, 223 <div>, 256 </div>", {
+            (
+                "8 <b> x 8 attributes, 246 <div>, 256 </div>",
                 format!(
-                    "{}{}{}",
-                    formatting_run(32, 62),
-                    "<div>".repeat(223),
+                    "{}{}{}{payload}",
+                    formatting_run(8, 7),
+                    "<div>".repeat(246),
                     "</div>".repeat(256)
-                )
-            }),
+                ),
+            ),
         ] {
-            let (found, walked, degraded) = detect_counted(&input, InspectionScope::Body);
-            assert_ne!(walked, (0, 0), "{label}: must be parsed");
-            assert!(!degraded, "{label}");
-            assert_eq!(found.is_some(), input.ends_with(payload), "{label}");
+            let call = call(&input);
+            assert!(call.found.is_some() && !call.degraded, "{label}: {call:?}");
         }
+    }
+
+    // ── B10 fix round 3: the parse-work meter ─────────────────────────────────
+
+    /// An inert handler: fires `xss.event_handler` wherever it is parsed.
+    const PAYLOAD: &str = "<img src=x onerror=id()>";
+
+    /// What one call may spend: the budget, plus the one token that crosses
+    /// it, which cannot be interrupted (design section 3.4; the largest
+    /// overshoot measured was 1 686 units).
+    const METER_BOUND: u64 = XSS_MAX_PARSE_WORK + 4_096;
+
+    /// One detector call on a fresh body-scope request.
+    #[derive(Debug)]
+    struct Call {
+        found: Option<&'static str>,
+        degraded: bool,
+        /// Parse work the call spent, both parses.
+        spent: u64,
+        /// Parses started: 0 when the pre-scan declined the view, 2 when the
+        /// document reparse ran.
+        parses: u64,
+        /// `Lane2DetectorDegrade` events this detector recorded.
+        declines: u64,
+        /// What the call stashed for the token detector.
+        contexts: Vec<String>,
+    }
+
+    fn call(text: &str) -> Call {
+        let req = throwaway_req();
+        let pctx = PreprocessCtx {
+            scope: InspectionScope::Body,
+            req: &req,
+        };
+        let mut st = ContentInspectionState::default();
+        let _ = parse::hooks::take_parses();
+        let _ = work::take_declines();
+        work::set_parse_work(0);
+        let found = XssDomDetector::new()
+            .detect(&view(text), &pctx, &mut st)
+            .map(|f| f.rule_key);
+        Call {
+            found,
+            degraded: st.is_degraded(),
+            spent: work::parse_work(),
+            parses: parse::hooks::take_parses(),
+            declines: work::take_declines(),
+            contexts: st.take_xss_js_contexts(),
+        }
+    }
+
+    /// Declined by the meter in the fragment parse: the view passed the
+    /// pre-scan, the parse ran out, nothing was found or stashed, the request
+    /// is degraded and the decline counted once, and the work stayed within
+    /// the bound.
+    fn assert_declined_by_the_meter(label: &str, input: &str) {
+        assert!(input.len() <= XSS_MAX_INPUT_BYTES, "{label}: within the byte cap");
+        assert!(within_parse_caps(input), "{label}: within the pre-scan caps");
+        let call = call(input);
+        assert!(
+            call.found.is_none()
+                && call.degraded
+                && call.declines == 1
+                && call.parses == 1
+                && call.contexts.is_empty()
+                && call.spent > XSS_MAX_PARSE_WORK
+                && call.spent <= METER_BOUND,
+            "{label}: must be declined by the meter within {METER_BOUND} units, got {call:?}"
+        );
+    }
+
+    /// `<{name} a0 … a{k-1} x={x}>`: `k + 1` attributes, distinct by `x`.
+    fn fmt_tag(name: &str, k: usize, x: usize) -> String {
+        let mut s = format!("<{name}");
+        for a in 0..k {
+            let _ = write!(s, " a{a:x}");
+        }
+        let _ = write!(s, " x={x:x}>");
+        s
+    }
+
+    /// `open`, `f` formatting elements `<{name}>` of `k + 1` attributes, then
+    /// `pop` `rounds` times. Each `pop` closes the element the formatting
+    /// elements were opened in, and the text after it reconstructs every one
+    /// of them, cloning its attributes.
+    fn recon(open: &str, name: &str, f: usize, k: usize, pop: &str, rounds: usize) -> String {
+        let mut s = String::from(open);
+        for i in 0..f {
+            s.push_str(&fmt_tag(name, k, i));
+        }
+        s.push_str(&pop.repeat(rounds));
+        s
+    }
+
+    /// `units` times: a `<{tag}>` of `k + 1` attributes and `d` `<div>`.
+    /// Every `<a>` or `<nobr>` after the first runs the adoption agency.
+    fn misnested(tag: &str, units: usize, k: usize, d: usize) -> String {
+        let mut s = String::new();
+        for i in 0..units {
+            s.push_str(&fmt_tag(tag, k, i));
+            s.push_str(&"<div>".repeat(d));
+        }
+        s
+    }
+
+    /// `<{name}>` with `k` attributes of one or two characters and a
+    /// distinct `x`: many attributes in few bytes.
+    fn short_tag(name: &str, k: usize, x: usize) -> String {
+        const ONE: &str = "abcdefghijklmnopqrstuvwyz0123456789!#$%()*+,-.:;?@[]^_{|}~";
+        let mut s = format!("<{name}");
+        for c in ONE.chars().take(k) {
+            s.push(' ');
+            s.push(c);
+        }
+        for i in ONE.len()..k {
+            let _ = write!(s, " z{i:x}");
+        }
+        let _ = write!(s, " x={x:x}>");
+        s
+    }
+
+    /// B10 review round 2, R2-1: after `<p>`, every `<p>x` closes the
+    /// paragraph and its text reconstructs the 45 open formatting elements,
+    /// cloning each with its 64 attributes. Within every pre-scan cap, it took
+    /// 46 ms in one call at 12cd704. The meter declines it.
+    #[test]
+    fn reconstruction_after_p_is_declined() {
+        let input = format!("{}{PAYLOAD}", recon("<p>", "b", 45, 63, "<p>x", 209));
+        assert_declined_by_the_meter("<p> + 45 <b> x 64 + 209 <p>x", &input);
+    }
+
+    /// R2-1, the `</div>` form: each `</div>x` closes the block the
+    /// formatting elements were opened in.
+    #[test]
+    fn reconstruction_after_div_end_tag_is_declined() {
+        let input = format!("{}{PAYLOAD}", recon(&"<div>".repeat(210), "b", 45, 63, "</div>x", 210));
+        assert_declined_by_the_meter("210 <div> + 45 <b> x 64 + 210 </div>x", &input);
+    }
+
+    /// R2-1 with `<body>`: at 12cd704 the document reparse doubled it to
+    /// about 100 ms. The fragment parse and the reparse share one budget, so
+    /// the fragment parse runs out and the reparse never starts.
+    #[test]
+    fn reconstruction_with_body_is_declined_in_one_budget() {
+        for (label, input) in [
+            (
+                "<body> + <p> + 45 <b> x 64 + 208 <p>x",
+                format!("<body>{}{PAYLOAD}", recon("<p>", "b", 45, 63, "<p>x", 208)),
+            ),
+            (
+                "<body> + 209 <div> + 45 <b> x 64 + 209 </div>x",
+                format!(
+                    "<body>{}{PAYLOAD}",
+                    recon(&"<div>".repeat(209), "b", 45, 63, "</div>x", 209)
+                ),
+            ),
+        ] {
+            assert_declined_by_the_meter(label, &input);
+        }
+    }
+
+    /// The other ways to close the formatting elements' parent and
+    /// reconstruct them, and the other formatting names.
+    #[test]
+    fn reconstruction_family_is_declined() {
+        let mut shapes: Vec<(String, String)> = Vec::new();
+        for (open, pop) in [
+            ("<ul><li>", "<li>x"),
+            ("<dl><dt>", "<dd>x"),
+            ("<p>", "<li>x"),
+            ("<p>", "<table>x"),
+            ("<p>", "<h1>x"),
+            ("<p>", "<button>x"),
+            ("<select><option>", "<option>x"),
+            ("<table><tr><td>", "<p>x"),
+        ] {
+            let rounds = XSS_MAX_ELEMENTS - 1 - 45 - open.matches('<').count();
+            let input = format!("{}{PAYLOAD}", recon(open, "b", 45, 63, pop, rounds));
+            shapes.push((format!("{open} + 45 <b> x 64 + {rounds} {pop}"), input));
+        }
+        for name in ["font", "strike", "code", "nobr"] {
+            let input = format!("{}{PAYLOAD}", recon("<p>", name, 45, 63, "<p>x", 209));
+            shapes.push((format!("<p> + 45 <{name}> x 64 + 209 <p>x"), input));
+        }
+        for (label, input) in &shapes {
+            assert_declined_by_the_meter(label, input);
+        }
+    }
+
+    /// Round-2 review: an `<a>` or `<nobr>` start tag with one of its name
+    /// already open runs the adoption agency, which clones elements without
+    /// any end tag. The clones are charged as they are built: nested `<nobr>`
+    /// is declined; misnested `<a>`, the costliest view the budget admits, is
+    /// parsed within it; with `<body>` its reparse is declined and the
+    /// fragment's findings stand.
+    #[test]
+    fn adoption_agency_start_tags_are_metered() {
+        assert_declined_by_the_meter(
+            "28 x (<nobr> of 64 attributes + 8 <div>)",
+            &format!("{}{PAYLOAD}", misnested("nobr", 28, 63, 8)),
+        );
+        assert_declined_by_the_meter(
+            "<body> + 28 x (<nobr> of 64 attributes + 8 <div>)",
+            &format!("<body>{}{PAYLOAD}", misnested("nobr", 28, 63, 8)),
+        );
+
+        let a = call(&format!("{}{PAYLOAD}", misnested("a", 28, 63, 8)));
+        assert!(
+            a.found == Some("xss.event_handler")
+                && !a.degraded
+                && a.parses == 1
+                && a.spent > XSS_MAX_PARSE_WORK * 9 / 10
+                && a.spent <= XSS_MAX_PARSE_WORK,
+            "28 x (<a> of 64 attributes + 8 <div>): parsed within the budget, got {a:?}"
+        );
+
+        let body = call(&format!("<body>{}{PAYLOAD}", misnested("a", 28, 63, 8)));
+        assert!(
+            body.found == Some("xss.event_handler")
+                && body.degraded
+                && body.parses == 2
+                && body.declines == 1
+                && body.spent > XSS_MAX_PARSE_WORK
+                && body.spent <= METER_BOUND,
+            "<body> + misnested <a>: the fragment is parsed, the reparse declined, got {body:?}"
+        );
+    }
+
+    /// Round-1 review: a formatting start tag is compared with every entry of
+    /// the list of active formatting elements, cloning and sorting both
+    /// attribute lists, before the tree builder builds anything the sink
+    /// could charge. The gate charges those comparisons before they run.
+    /// Ordinary formatting markup stays cheap: three identical entries is all
+    /// the list keeps.
+    #[test]
+    fn noahs_ark_comparisons_are_charged_before_they_run() {
+        let run: String = (0..45).map(|i| short_tag("b", 63, i)).collect();
+        assert_declined_by_the_meter(
+            "<p> + 45 <b> of 63 one- and two-letter attributes",
+            &format!("<p>{run}{PAYLOAD}"),
+        );
+
+        let mut font = String::new();
+        for i in 0..120 {
+            let _ = write!(
+                font,
+                "<font face=\"Arial\" size=\"{}\" color=\"#{:06x}\">line</font> ",
+                1 + i % 3,
+                i * 977
+            );
+        }
+        for (label, input, at_most) in [
+            ("255 <b>x</b>", format!("{}{PAYLOAD}", "<b>x</b>".repeat(255)), 2_000),
+            ("120 <font>, every style distinct", format!("{font}{PAYLOAD}"), 20_000),
+        ] {
+            let call = call(&input);
+            assert!(
+                call.found == Some("xss.event_handler") && !call.degraded && call.spent <= at_most,
+                "{label}: parsed within {at_most} units, got {call:?}"
+            );
+        }
+    }
+
+    /// The gate keeps one pool across the formatting names, not one per name:
+    /// a pool per name lets a view spread a long list of active formatting
+    /// elements over twelve names cheaply, and one `<p>x` then reconstructs
+    /// all of it in a single token, past the bound (30 208 units).
+    #[test]
+    fn formatting_entries_share_one_pool() {
+        const NAMES: [&str; 12] = [
+            "b", "big", "code", "em", "font", "i", "s", "small", "strike", "strong", "tt", "u",
+        ];
+        let mut input = String::from("<p>");
+        for (i, name) in NAMES.iter().cycle().take(103).enumerate() {
+            input.push_str(&short_tag(name, 58, i));
+        }
+        input.push_str("<p>x");
+        assert_declined_by_the_meter("twelve names, 103 tags of 59 attributes + <p>x", &input);
+    }
+
+    /// Reconstruction clones attribute values: one formatting element with a
+    /// 15 KiB value, reconstructed 252 times, copied 3.7 MB. Value bytes are
+    /// charged.
+    #[test]
+    fn reconstructed_attribute_values_are_charged() {
+        let tail = format!("{}{PAYLOAD}", "<p>x".repeat(252));
+        for (open, name) in [
+            ("<a href=\"javascript:", "<a href=\"javascript:…\">"),
+            ("<b onclick=\"", "<b onclick=\"…\">"),
+            ("<b title=\"", "<b title=\"…\">"),
+        ] {
+            let room = XSS_MAX_INPUT_BYTES - tail.len() - open.len() - 5;
+            let input = format!("<p>{open}{}\">{tail}", "a".repeat(room));
+            assert_declined_by_the_meter(&format!("<p>{name} of 15 KiB + 252 <p>x"), &input);
+        }
+    }
+
+    /// `is_event_handler` searches `EVENT_HANDLERS` by bisection, which is
+    /// only right while the list is sorted and has no duplicates.
+    #[test]
+    fn event_handler_list_is_sorted() {
+        for pair in EVENT_HANDLERS.windows(2) {
+            let [a, b] = pair else {
+                panic!("windows(2) yields pairs");
+            };
+            assert!(a < b, "{a:?} must sort before {b:?}, once");
+        }
+        for name in EVENT_HANDLERS {
+            assert!(is_event_handler(name), "{name}");
+        }
+    }
+
+    /// The detector's walk looks up every `on…` attribute of every element,
+    /// so reconstructed formatting elements of 64 `onz…` attributes cost
+    /// the walk as much as the parse. The meter's unit includes the walk.
+    #[test]
+    fn handler_walk_shape_is_declined() {
+        let mut input = String::from("<p>");
+        for i in 0..30 {
+            let mut tag = String::from("<b");
+            for a in 0..63 {
+                let _ = write!(tag, " onz{a:x}");
+            }
+            let _ = write!(tag, " x={i:x}>");
+            input.push_str(&tag);
+        }
+        input.push_str(&"<p>x".repeat(224));
+        input.push_str(PAYLOAD);
+        assert_declined_by_the_meter("<p> + 30 <b> of 64 onz… + 224 <p>x", &input);
+    }
+
+    /// Every NUL in the data state is a tokenizer error and a tree-builder
+    /// error, and neither builds anything. Parse errors are charged.
+    #[test]
+    fn parse_errors_are_charged() {
+        let input = format!("<a>{}", "\0".repeat(XSS_MAX_INPUT_BYTES - 3));
+        assert_declined_by_the_meter("<a> + 16 KiB of NUL", &input);
+    }
+
+    /// Once the meter is spent, the gate forwards nothing more, suspends the
+    /// tokenizer at the next tag, and the driver drops the parse without
+    /// ending it, from every tokenizer state: inside rawtext, RCDATA, script
+    /// data, plaintext, a comment, CDATA, and a tag cut off by the end of the
+    /// input.
+    #[test]
+    fn exhausted_parse_stops_at_the_next_tag_and_never_ends() {
+        const NULS: usize = 100;
+        let nul = "\0".repeat(NULS);
+        let tail = "<i>y</i>".repeat(40);
+        let inputs = [
+            format!("<script>{nul}</script>{tail}"),
+            format!("<textarea>{nul}</textarea>{tail}"),
+            format!("<title>{nul}</title>{tail}"),
+            format!("<style>{nul}</style>{tail}"),
+            format!("<xmp>{nul}</xmp>{tail}"),
+            format!("<plaintext>{nul}{tail}"),
+            format!("<noscript>{nul}</noscript>{tail}"),
+            format!("<iframe>{nul}</iframe>{tail}"),
+            format!("<!--{nul}-->{tail}"),
+            format!("<svg><![CDATA[{nul}]]></svg>{tail}"),
+            format!("{tail}<div class=\"{nul}"),
+            format!("<p><div class=\"{nul}"),
+        ];
+        let _ = parse::hooks::take_tokens_after_exhaustion();
+        let _ = parse::hooks::take_ends();
+        for input in &inputs {
+            for kind in [ParseKind::Fragment, ParseKind::Document] {
+                for budget in 1..=64 {
+                    let meter = ParseMeter::new(budget);
+                    let parsed = parse_bounded(input, kind, &meter);
+                    let (tags, others) = parse::hooks::take_tokens_after_exhaustion();
+                    let ends = parse::hooks::take_ends();
+                    let at = format!("{kind:?} at {budget} units: {input:?}");
+                    assert!(parsed.is_none() && meter.exhausted(), "declined: {at}");
+                    assert_eq!(ends, 0, "never ended: {at}");
+                    assert!(tags <= 1, "{tags} tags after the meter ran out: {at}");
+                    assert!(
+                        others <= 2 * count(NULS) + 8,
+                        "{others} other tokens after the meter ran out: {at}"
+                    );
+                }
+                // Control: the same input, unmetered, is parsed and ended.
+                let meter = ParseMeter::new(u64::MAX);
+                assert!(parse_bounded(input, kind, &meter).is_some(), "{kind:?}: {input:?}");
+                assert_eq!(parse::hooks::take_ends(), 1, "{kind:?}: {input:?}");
+                assert_eq!(parse::hooks::take_tokens_after_exhaustion(), (0, 0));
+            }
+        }
+    }
+
+    /// A seeded xorshift generator, for the differential below.
+    struct Rng(u64);
+
+    impl Rng {
+        const fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            usize::try_from(self.next() % count(n)).expect("below n")
+        }
+
+        fn pick<'a>(&mut self, from: &[&'a str]) -> &'a str {
+            from.get(self.below(from.len())).copied().unwrap_or_default()
+        }
+    }
+
+    /// A random fragment of up to `max` bytes: tree-builder pieces from
+    /// every insertion mode, and formatting tags with up to 3 attributes, or
+    /// up to 63 when `heavy`, some of them `on…` and some with values.
+    fn random_fragment(rng: &mut Rng, max: usize, heavy: bool) -> String {
+        const PIECES: &[&str] = &[
+            "<p>",
+            "x",
+            "<p>x",
+            "</div>x",
+            "<div>",
+            "</div>",
+            "<li>x",
+            "<ul>",
+            "<dd>x",
+            "<dt>",
+            "<table>",
+            "<tr>",
+            "<td>",
+            "</td>",
+            "</table>",
+            "<b>",
+            "</b>",
+            "<i>",
+            "</i>",
+            "<a>",
+            "</a>",
+            "<nobr>",
+            "</nobr>",
+            "<svg>",
+            "<math>",
+            "<mi>",
+            "<foreignObject>",
+            "</svg>",
+            "<template>",
+            "</template>",
+            "<select>",
+            "<option>",
+            "<frameset>",
+            "<body>",
+            "<html>",
+            "<!--c-->",
+            "<![CDATA[x]]>",
+            "<script>x</script>",
+            "<textarea>x</textarea>",
+            "<style>",
+            "</style>",
+            "<button>",
+            "<h1>",
+            "</h1>",
+            "<form>",
+            "</form>",
+            "<object>",
+            "<marquee>",
+            "</p>",
+            "</br>",
+            "<br>",
+            "<img>",
+            "\r\n",
+            "&amp;",
+            "&#0;",
+            "\0",
+            " ",
+            "<plaintext>",
+            "<frame>",
+            "<caption>",
+            "<col>",
+            "<colgroup>",
+            "<tbody>",
+            "<head>",
+            "</head>",
+            "<title>",
+            "<noscript>",
+            "<iframe>",
+            "<applet>",
+            "<input>",
+            "<keygen>",
+            "<hr>",
+            "<pre>\n",
+            "<listing>",
+            "<image>",
+            "<isindex>",
+            "<rb>",
+            "<rt>",
+            "<ruby>",
+            "<math><annotation-xml encoding=text/html>",
+            "<svg><desc>",
+            "<x y=1>",
+            "</x>",
+            "<selectedcontent>",
+            "<search>",
+        ];
+        const FORMATTING: &[&str] = &[
+            "b", "i", "a", "nobr", "font", "u", "s", "em", "strong", "code", "tt", "big", "small", "strike",
+        ];
+        let mut s = String::new();
+        let target = 1 + rng.below(max);
+        while s.len() < target {
+            let r = rng.below(10);
+            if r < 3 || (heavy && r < 6) {
+                let name = rng.pick(FORMATTING);
+                let k = rng.below(if heavy { 64 } else { 4 });
+                let prefix = if rng.below(4) == 0 { "on" } else { "a" };
+                let value = if rng.below(5) == 0 {
+                    "x".repeat(rng.below(200))
+                } else {
+                    String::new()
+                };
+                let _ = write!(s, "<{name}");
+                for a in 0..k {
+                    if value.is_empty() {
+                        let _ = write!(s, " {prefix}{a:x}");
+                    } else {
+                        let _ = write!(s, " {prefix}{a:x}={value}");
+                    }
+                }
+                let _ = write!(s, " x={:x}>", rng.below(1 << 16));
+            } else {
+                s.push_str(rng.pick(PIECES));
+            }
+        }
+        s
+    }
+
+    /// The benign views of the design's corpus (section 4.2), each of which
+    /// the meter must admit with room to spare. `true` marks the synthetic
+    /// one, the largest benign-shaped view found.
+    fn benign_corpus() -> Vec<(&'static str, String, bool)> {
+        let mut v = Vec::new();
+        let mut article = String::new();
+        for i in 0..31 {
+            let _ = write!(
+                article,
+                "<h2 id=\"s{i}\">Section {i}</h2><p>Lorem ipsum <a href=\"/p/{i}\">dolor</a> sit <b>amet</b>, \
+                 consectetur <i>adipiscing</i> elit.</p><ul><li>one</li><li>two</li></ul>"
+            );
+        }
+        v.push(("article, 31 sections", article, false));
+        let mut forum = String::new();
+        for i in 0..40 {
+            let _ = write!(
+                forum,
+                "<blockquote class=\"q\"><p><b>user{i}</b> wrote:</p><p>quoted <i>text</i></p></blockquote>\
+                 <p>reply {i}</p>"
+            );
+        }
+        v.push(("forum, 40 quotes", forum, false));
+        let mut links = String::new();
+        for i in 0..90 {
+            let _ = write!(
+                links,
+                "<a href=\"https://example.invalid/p/{i}\" class=\"lnk\" id=\"l{i}\" title=\"T{i}\" \
+                 rel=\"noopener\" target=\"_blank\" data-x=\"{i}\" aria-label=\"L{i}\" style=\"color:red\" \
+                 tabindex=\"0\">link</a><br>"
+            );
+        }
+        v.push(("90 links of 10 attributes", links, false));
+        let mut links = String::new();
+        for i in 0..200 {
+            let _ = write!(links, "<a href=\"/p/{i}\" title=\"t{i}\">post {i}</a> ");
+        }
+        v.push(("200 links of 2 attributes", links, false));
+        let mut items = String::from("<ul class=\"products\">");
+        for i in 0..60 {
+            let _ = write!(
+                items,
+                "<li><a href=\"https://example.invalid/item/{i}\" class=\"item-link\" data-id=\"{i}\">Item {i}</a> \
+                 <span class=\"price\">$1{i}.99</span> <em>new</em></li>"
+            );
+        }
+        items.push_str("</ul>");
+        v.push(("product list, 60 items", items, false));
+        let mut inline = String::from(
+            "<a href=\"/x\" class=c id=i title=t rel=r target=_blank data-a=1 data-b=2 aria-label=l>l</a>",
+        );
+        for (i, t) in ["b", "i", "em", "strong", "u"].iter().cycle().take(200).enumerate() {
+            let _ = write!(inline, "<{t}>w{i}</{t}> ");
+        }
+        v.push(("200 inline runs + one link of 9 attributes", inline, false));
+        let mut sloppy = String::from("<p><b>Note:</b> <i><b>unclosed");
+        for i in 0..120 {
+            let _ = write!(sloppy, "<p>Paragraph {i} text goes here.");
+        }
+        v.push(("sloppy CMS, 2 unclosed formatting tags + 120 <p>", sloppy, false));
+        let mut email = String::from(
+            "<font face=\"Arial\" size=\"2\" color=\"#333333\"><b class=x><i class=y><u><span style=\"x\">\
+             <strong id=z>",
+        );
+        for i in 0..120 {
+            let _ = write!(email, "<p>Line {i} of the old newsletter");
+        }
+        v.push(("sloppy email, 5 unclosed formatting tags + 120 <p>", email, false));
+        let mut table = String::from(
+            "<table class=\"t\" border=\"1\"><thead><tr><th>A</th><th>B</th><th>C</th></tr></thead><tbody>",
+        );
+        for r in 0..20 {
+            table.push_str("<tr>");
+            for c in 0..4 {
+                let _ = write!(table, "<td class=\"c{c}\">cell {r}.{c} <a href=\"/r/{r}\">l</a></td>");
+            }
+            table.push_str("</tr>");
+        }
+        table.push_str("</tbody></table>");
+        v.push(("table 20 x 4 with links", table, false));
+        let mut document = String::from(
+            "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Newsletter</title>\
+             <style>td{font:12px Arial}</style></head><body style=\"margin:0;padding:0\" bgcolor=\"#ffffff\">\
+             <table width=\"600\" cellpadding=\"0\" cellspacing=\"0\" align=\"center\">",
+        );
+        for r in 0..30 {
+            let _ = write!(
+                document,
+                "<tr><td style=\"padding:8px\"><font face=\"Arial\" size=\"2\">Item {r} \
+                 <a href=\"https://example.invalid/i/{r}\">more</a></font></td></tr>"
+            );
+        }
+        document.push_str("</table></body></html>");
+        v.push(("email document, with the <body> reparse", document, false));
+        let mut svg = String::new();
+        for i in 0..60 {
+            let _ = write!(
+                svg,
+                "<svg viewBox=\"0 0 24 24\" width=\"24\" height=\"24\"><path d=\"M12 2L2 7l10 5 10-5-10-5zm0 \
+                 {i}l-10 5 10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5\"/></svg>"
+            );
+        }
+        v.push(("60 inline SVG icons", svg, false));
+        v.push((
+            "inline data: image",
+            format!(
+                "<p>Pasted image:</p><img alt=\"x\" src=\"data:image/png;base64,{}\">",
+                "QUFB".repeat(3500)
+            ),
+            false,
+        ));
+        let mut styled = String::new();
+        for i in 0..6 {
+            let _ = write!(
+                styled,
+                "<div class=\"w{i}\" style=\"{}\">block</div>",
+                "color:#123456;margin:1px 2px;".repeat(80)
+            );
+        }
+        v.push(("6 <div> with a 2.4 KiB style", styled, false));
+        let mut code = String::from("<pre><code>");
+        for i in 0..250 {
+            let _ = writeln!(code, "<span class=\"tok-k\" data-l=\"{i}\">fn</span> x{i}();");
+        }
+        code.push_str("</code></pre>");
+        v.push(("syntax highlighting, 250 spans", code, false));
+        v.push(("nested lists, 60 deep", "<ul><li>item".repeat(60), false));
+        v.push((
+            "small HTML in JSON",
+            "<p>Hello <b>world</b>, see <a href=\"https://example.invalid/\">my site</a></p>".to_string(),
+            false,
+        ));
+        let mut rich = String::new();
+        for i in 0..85 {
+            let _ = write!(rich, "<b>bold {i}</b> <i>it</i> <code class=\"lang-rs\">x</code> ");
+        }
+        v.push(("rich text, 255 closed <b> / <i> / <code>", rich, false));
+        v.push(("255 nested <div>", "<div>".repeat(255), false));
+        let mut font = String::new();
+        for i in 0..120 {
+            let _ = write!(
+                font,
+                "<font face=\"Arial\" size=\"{}\" color=\"#{:06x}\">line</font> ",
+                1 + i % 3,
+                i * 977
+            );
+        }
+        v.push(("synthetic: 120 <font>, every style distinct", font, true));
+        v
+    }
+
+    /// Ordinary markup is parsed, with room to spare: every view of the
+    /// design's benign corpus, with a handler appended, is detected and not
+    /// degraded, and spends at most a quarter of the budget, the synthetic
+    /// all-distinct `<font>` email at most three quarters. Before fix round 3
+    /// the article and the forum were declined, because their `</p>` counted
+    /// as elements.
+    #[test]
+    fn benign_markup_is_parsed_with_margin() {
+        let mut failures = Vec::new();
+        for (label, markup, synthetic) in benign_corpus() {
+            let input = format!("{markup}{PAYLOAD}");
+            let at_most = if synthetic {
+                XSS_MAX_PARSE_WORK * 3 / 4
+            } else {
+                XSS_MAX_PARSE_WORK / 4
+            };
+            let call = call(&input);
+            if call.found != Some("xss.event_handler") || call.degraded || call.spent > at_most {
+                failures.push(format!("{label} (at most {at_most}): {call:?}"));
+            }
+        }
+        assert_eq!(failures, Vec::<String>::new());
+    }
+
+    /// The bounded parse is scraper's parse: with no limit it builds the
+    /// tree `Html::parse_fragment` and `Html::parse_document` build, for 2 000
+    /// seeded random fragments, the benign corpus and every attack shape in
+    /// this module; with a small limit it builds the same tree or none.
+    #[test]
+    fn bounded_parse_matches_scraper() {
+        let mut corpus: Vec<String> = benign_corpus().into_iter().map(|(_, s, _)| s).collect();
+        corpus.extend([
+            recon("<p>", "b", 45, 63, "<p>x", 210),
+            recon(&"<div>".repeat(211), "b", 45, 63, "</div>x", 211),
+            format!("<body>{}", recon("<p>", "b", 64, 30, "<p>x", 190)),
+            recon("<select><option>", "b", 45, 63, "<option>x", 208),
+            recon("<table><tr><td>", "font", 45, 63, "<p>x", 207),
+            misnested("a", 28, 63, 8),
+            format!("<body>{}", misnested("a", 28, 63, 8)),
+            misnested("nobr", 28, 63, 8),
+            format!("<p>{}", (0..45).map(|i| short_tag("b", 63, i)).collect::<String>()),
+            format!("<a>{}", "\0".repeat(2_000)),
+            format!("<p><a href=\"javascript:{}\">{}", "a".repeat(4_000), "<p>x".repeat(60)),
+            format!("<a {}>", "\"".repeat(4_000)),
+        ]);
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        for i in 0..2_000 {
+            corpus.push(random_fragment(
+                &mut rng,
+                if i % 3 == 0 { 4096 } else { 400 },
+                i % 5 == 0,
+            ));
+        }
+        let mut mismatches = Vec::new();
+        let mut declined = 0u32;
+        for (i, input) in corpus.iter().enumerate() {
+            for kind in [ParseKind::Fragment, ParseKind::Document] {
+                let reference = match kind {
+                    ParseKind::Fragment => Html::parse_fragment(input),
+                    ParseKind::Document => Html::parse_document(input),
+                };
+                let same = |html: &Html| {
+                    html.tree == reference.tree
+                        && html.quirks_mode == reference.quirks_mode
+                        && html.html() == reference.html()
+                };
+                if !parse_bounded(input, kind, &ParseMeter::new(u64::MAX)).is_some_and(|h| same(&h)) {
+                    mismatches.push(format!("#{i} {kind:?} unlimited"));
+                }
+                match parse_bounded(input, kind, &ParseMeter::new(2_000)) {
+                    None => declined += 1,
+                    Some(h) if same(&h) => {}
+                    Some(_) => mismatches.push(format!("#{i} {kind:?} at 2 000 units")),
+                }
+            }
+        }
+        assert_eq!(mismatches, Vec::<String>::new(), "{} inputs", corpus.len());
+        assert!(declined > 0, "the small limit declined some inputs");
+    }
+
+    /// The reparse spends what the fragment parse left. When it runs out, the
+    /// fragment's findings and the contexts it stashed stand, and the request
+    /// is degraded.
+    #[test]
+    fn reparse_decline_keeps_fragment_findings() {
+        let call = call(&format!("{PAYLOAD}<body>{}", misnested("a", 28, 63, 8)));
+        assert_eq!(call.found, Some("xss.event_handler"), "{call:?}");
+        assert!(call.contexts.iter().any(|c| c == "id()"), "{call:?}");
+        assert!(
+            call.degraded && call.parses == 2 && call.declines == 1 && call.spent <= METER_BOUND,
+            "the reparse is declined and the request degraded: {call:?}"
+        );
     }
 
     /// B10 review F3: a view the pre-scan declines has no Lane 2 XSS coverage
@@ -2440,6 +3104,23 @@ mod tests {
             assert!(found.is_none() && walked == (0, 0), "{label}: declined");
             assert!(degraded, "{label}: the decline is visible on the request");
         }
+        // Declined by the parse-work meter (B10 fix round 3): the same
+        // degrade, the same counter, and nothing for the token detector.
+        let req = throwaway_req();
+        let pctx = PreprocessCtx {
+            scope: InspectionScope::Body,
+            req: &req,
+        };
+        let mut st = ContentInspectionState::default();
+        let _ = work::take_declines();
+        let metered = format!("{}{payload}", recon("<p>", "b", 45, 63, "<p>x", 209));
+        assert!(XssDomDetector::new().detect(&view(&metered), &pctx, &mut st).is_none());
+        assert!(st.is_degraded(), "a meter decline is visible on the request");
+        assert_eq!(work::take_declines(), 1, "and counted once as input_cap");
+        assert!(
+            st.take_xss_js_contexts().is_empty(),
+            "nothing reaches the token detector"
+        );
         // Control: the payload alone fires and degrades nothing.
         let (found, _, degraded) = detect_counted(payload, InspectionScope::Body);
         assert_eq!(found.map(|f| f.rule_key), Some("xss.event_handler"));

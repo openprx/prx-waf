@@ -1,0 +1,529 @@
+//! The XSS DOM detector's bounded HTML parse (B10 fix round 3).
+//!
+//! The byte pre-scan in the detector cannot predict what html5ever's tree
+//! builder will do: three review rounds found three tree-builder paths it did
+//! not model (attributes, end tags, reconstruction of active formatting
+//! elements). So the parse meters the work it actually does instead.
+//!
+//! - [`MeteredSink`] wraps scraper's tree sink and charges every tree
+//!   operation to a [`ParseMeter`].
+//! - [`WorkGate`] sits between html5ever's tokenizer and its tree builder. It
+//!   charges the one tree-builder cost the sink cannot see (the "Noah's Ark"
+//!   comparisons of a formatting start tag) before the tree builder runs it,
+//!   and once the meter is spent it stops forwarding tokens and suspends the
+//!   tokenizer at the next tag.
+//! - [`parse_bounded`] drives the two exactly as `Html::parse_fragment` and
+//!   `Html::parse_document` drive html5ever, feeding the whole input at once,
+//!   and drops the partial tree when the meter runs out.
+//!
+//! An admitted parse builds the same tree as scraper's own parse: the wrappers
+//! only delegate and count, and the gate changes nothing until the meter is
+//! spent. The tree-builder facts the Noah's Ark charge rests on are those of
+//! html5ever 0.39, the version scraper uses (see the workspace manifest).
+
+use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+
+use html5ever::tendril::StrTendril;
+use html5ever::tokenizer::{BufferQueue, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts};
+use html5ever::tree_builder::{ElementFlags, NodeOrText, QuirksMode, TreeBuilder, TreeSink, create_element};
+use html5ever::{Attribute, LocalName, ParseOpts, QualName, TokenizerResult, local_name, ns};
+use scraper::{Html, HtmlTreeSink};
+
+/// A node of scraper's tree.
+type NodeId = <HtmlTreeSink as TreeSink>::Handle;
+
+/// Attribute value bytes per unit. Reconstruction and the adoption agency
+/// clone attribute values with the element, so a long value cloned many
+/// times costs in proportion to its length; a whole 16 KiB view of values is
+/// about 1 000 units.
+const VALUE_BYTES_PER_UNIT: u64 = 16;
+
+/// Tree-builder lookups (`elem_name`, `same_node`) per unit. The tree
+/// builder's own loops (scope checks, the open-element and active-formatting
+/// walks) go through these two calls, each a few nanoseconds; charging every
+/// sixteenth keeps their unit at about the cost of the other operations.
+const WALK_STEPS_PER_UNIT: u8 = 16;
+
+/// Noah's Ark compare-units per unit: one compare-unit is one attribute
+/// cloned and sorted, or one entry skipped. Fitted so that a view dominated
+/// by these comparisons costs about the same per unit as the other paths
+/// (about 115 to 120 ns on the measuring host).
+const NOAH_COMPARES_PER_UNIT: u64 = 3;
+
+/// Identical formatting elements the list of active formatting elements
+/// keeps: the Noah's Ark clause removes the earliest of three identical ones
+/// (same name, same attributes in any order) before a fourth is added, and no
+/// other path adds an entry.
+const NOAH_IDENTICAL_KEPT: u8 = 3;
+
+/// The work one detector call may spend parsing, in units of about 100 to
+/// 150 ns, shared by every parse of the call. The meter never shrinks: once
+/// spent, the call's remaining parses are declined.
+pub(super) struct ParseMeter {
+    limit: u64,
+    spent: Cell<u64>,
+    /// Lookups since the last one charged (see [`WALK_STEPS_PER_UNIT`]).
+    walk: Cell<u8>,
+}
+
+impl ParseMeter {
+    pub(super) const fn new(limit: u64) -> Self {
+        Self {
+            limit,
+            spent: Cell::new(0),
+            walk: Cell::new(0),
+        }
+    }
+
+    /// Units charged so far.
+    #[cfg(test)]
+    pub(super) const fn spent(&self) -> u64 {
+        self.spent.get()
+    }
+
+    /// Whether the charges have passed the limit.
+    pub(super) const fn exhausted(&self) -> bool {
+        self.spent.get() > self.limit
+    }
+
+    fn charge(&self, units: u64) {
+        self.spent.set(self.spent.get().saturating_add(units));
+    }
+
+    /// One tree-builder lookup; every [`WALK_STEPS_PER_UNIT`]th is charged.
+    fn walk_step(&self) {
+        let steps = self.walk.get().saturating_add(1);
+        if steps >= WALK_STEPS_PER_UNIT {
+            self.walk.set(0);
+            self.charge(1);
+        } else {
+            self.walk.set(steps);
+        }
+    }
+
+    /// The charge for an attribute list: one per attribute and one per
+    /// [`VALUE_BYTES_PER_UNIT`] value bytes.
+    fn attrs_charge(attrs: &[Attribute]) -> u64 {
+        let bytes = attrs.iter().fold(0u64, |sum, attr| {
+            sum.saturating_add(u64::try_from(attr.value.len()).unwrap_or(u64::MAX))
+        });
+        u64::try_from(attrs.len())
+            .unwrap_or(u64::MAX)
+            .saturating_add(bytes / VALUE_BYTES_PER_UNIT)
+    }
+}
+
+/// scraper's tree sink, charging every tree operation to a [`ParseMeter`].
+///
+/// Every `TreeSink` method delegates to the inner sink, including those with
+/// a default body, so an override in a future scraper is still called.
+struct MeteredSink<'m> {
+    inner: HtmlTreeSink,
+    meter: &'m ParseMeter,
+}
+
+impl TreeSink for MeteredSink<'_> {
+    type Handle = NodeId;
+    type Output = Html;
+    type ElemName<'a>
+        = <HtmlTreeSink as TreeSink>::ElemName<'a>
+    where
+        Self: 'a;
+
+    fn finish(self) -> Html {
+        self.inner.finish()
+    }
+
+    /// Charged, not forwarded: scraper only keeps the messages, and the
+    /// detector never reads them.
+    fn parse_error(&self, _msg: Cow<'static, str>) {
+        self.meter.charge(1);
+    }
+
+    fn get_document(&self) -> NodeId {
+        self.inner.get_document()
+    }
+
+    fn elem_name<'a>(&'a self, target: &'a NodeId) -> Self::ElemName<'a> {
+        self.meter.walk_step();
+        self.inner.elem_name(target)
+    }
+
+    fn create_element(&self, name: QualName, attrs: Vec<Attribute>, flags: ElementFlags) -> NodeId {
+        self.meter.charge(1u64.saturating_add(ParseMeter::attrs_charge(&attrs)));
+        self.inner.create_element(name, attrs, flags)
+    }
+
+    fn create_comment(&self, text: StrTendril) -> NodeId {
+        self.meter.charge(1);
+        self.inner.create_comment(text)
+    }
+
+    fn create_pi(&self, target: StrTendril, data: StrTendril) -> NodeId {
+        self.meter.charge(1);
+        self.inner.create_pi(target, data)
+    }
+
+    fn append(&self, parent: &NodeId, child: NodeOrText<NodeId>) {
+        self.meter.charge(1);
+        self.inner.append(parent, child);
+    }
+
+    fn append_based_on_parent_node(&self, element: &NodeId, prev_element: &NodeId, child: NodeOrText<NodeId>) {
+        self.meter.charge(1);
+        self.inner.append_based_on_parent_node(element, prev_element, child);
+    }
+
+    fn append_doctype_to_document(&self, name: StrTendril, public_id: StrTendril, system_id: StrTendril) {
+        self.meter.charge(1);
+        self.inner.append_doctype_to_document(name, public_id, system_id);
+    }
+
+    fn mark_script_already_started(&self, node: &NodeId) {
+        self.inner.mark_script_already_started(node);
+    }
+
+    fn pop(&self, node: &NodeId) {
+        self.inner.pop(node);
+    }
+
+    fn get_template_contents(&self, target: &NodeId) -> NodeId {
+        self.inner.get_template_contents(target)
+    }
+
+    fn same_node(&self, x: &NodeId, y: &NodeId) -> bool {
+        self.meter.walk_step();
+        self.inner.same_node(x, y)
+    }
+
+    fn set_quirks_mode(&self, mode: QuirksMode) {
+        self.inner.set_quirks_mode(mode);
+    }
+
+    fn append_before_sibling(&self, sibling: &NodeId, new_node: NodeOrText<NodeId>) {
+        self.meter.charge(1);
+        self.inner.append_before_sibling(sibling, new_node);
+    }
+
+    fn add_attrs_if_missing(&self, target: &NodeId, attrs: Vec<Attribute>) {
+        self.meter.charge(1u64.saturating_add(ParseMeter::attrs_charge(&attrs)));
+        self.inner.add_attrs_if_missing(target, attrs);
+    }
+
+    fn associate_with_form(&self, target: &NodeId, form: &NodeId, nodes: (&NodeId, Option<&NodeId>)) {
+        self.inner.associate_with_form(target, form, nodes);
+    }
+
+    fn remove_from_parent(&self, target: &NodeId) {
+        self.meter.charge(1);
+        self.inner.remove_from_parent(target);
+    }
+
+    /// One unit, and one per child moved.
+    fn reparent_children(&self, node: &NodeId, new_parent: &NodeId) {
+        // The borrow ends here: the inner sink borrows the tree mutably.
+        let children = self
+            .inner
+            .0
+            .borrow()
+            .tree
+            .get(*node)
+            .map_or(0, |n| n.children().count());
+        self.meter
+            .charge(1u64.saturating_add(u64::try_from(children).unwrap_or(u64::MAX)));
+        self.inner.reparent_children(node, new_parent);
+    }
+
+    fn is_mathml_annotation_xml_integration_point(&self, handle: &NodeId) -> bool {
+        self.inner.is_mathml_annotation_xml_integration_point(handle)
+    }
+
+    fn set_current_line(&self, line_number: u64) {
+        self.inner.set_current_line(line_number);
+    }
+
+    fn allow_declarative_shadow_roots(&self, intended_parent: &NodeId) -> bool {
+        self.inner.allow_declarative_shadow_roots(intended_parent)
+    }
+
+    fn attach_declarative_shadow(&self, location: &NodeId, template: &NodeId, attrs: &[Attribute]) -> bool {
+        self.inner.attach_declarative_shadow(location, template, attrs)
+    }
+
+    fn maybe_clone_an_option_into_selectedcontent(&self, option: &NodeId) {
+        self.inner.maybe_clone_an_option_into_selectedcontent(option);
+    }
+}
+
+/// The elements the tree builder puts in the list of active formatting
+/// elements through the Noah's Ark clause. `a` is not among them: its start
+/// tag first removes any earlier `a` from the list (`handle_misnested_a_tags`),
+/// so the clause never finds one to compare with.
+const NOAH_NAMES: [LocalName; 13] = [
+    local_name!("b"),
+    local_name!("big"),
+    local_name!("code"),
+    local_name!("em"),
+    local_name!("font"),
+    local_name!("i"),
+    local_name!("nobr"),
+    local_name!("s"),
+    local_name!("small"),
+    local_name!("strike"),
+    local_name!("strong"),
+    local_name!("tt"),
+    local_name!("u"),
+];
+
+/// What the gate knows of the list of active formatting elements: an upper
+/// bound on its entries and their attributes.
+///
+/// One pool across names. Comparisons only run between entries of one name,
+/// but the pool also bounds the list itself, which one reconstructing token
+/// rebuilds whole; per-name pools would let a view spread a long list over
+/// the thirteen names cheaply. The pool never shrinks and ignores markers,
+/// both of which over-count.
+#[derive(Default)]
+struct NoahPool {
+    entries: u64,
+    attrs: u64,
+    /// Compare-units not yet charged (see [`NOAH_COMPARES_PER_UNIT`]).
+    carry: u64,
+    /// How many times each signature, (name, attributes sorted as the
+    /// tree builder sorts them), has been counted into the pool. A map, not
+    /// a hash: a collision would merge two signatures and under-count. At
+    /// most one entry per formatting start tag.
+    counted: BTreeMap<(usize, Vec<Attribute>), u8>,
+}
+
+impl NoahPool {
+    /// The compare-units for a new formatting start tag named `NOAH_NAMES[name]`
+    /// with `attrs`: it is compared with every entry the pool holds, each
+    /// comparison cloning and sorting both attribute lists. The tag then
+    /// joins the pool unless three identical ones already did.
+    fn admit(&mut self, name: usize, attrs: &[Attribute]) -> u64 {
+        let a = u64::try_from(attrs.len()).unwrap_or(u64::MAX);
+        let compares = self
+            .entries
+            .saturating_mul(a.saturating_add(1))
+            .saturating_add(self.attrs)
+            .saturating_add(a);
+        let mut key = attrs.to_vec();
+        key.sort();
+        let count = self.counted.entry((name, key)).or_insert(0);
+        if *count < NOAH_IDENTICAL_KEPT {
+            *count += 1;
+            self.entries = self.entries.saturating_add(1);
+            self.attrs = self.attrs.saturating_add(a);
+        }
+        compares
+    }
+
+    /// Add `compares` to the carry and return the whole units in it.
+    const fn units(&mut self, compares: u64) -> u64 {
+        let carry = self.carry.saturating_add(compares);
+        self.carry = carry % NOAH_COMPARES_PER_UNIT;
+        carry / NOAH_COMPARES_PER_UNIT
+    }
+}
+
+/// The token sink between html5ever's tokenizer and its tree builder.
+struct WorkGate<'m> {
+    tb: TreeBuilder<NodeId, MeteredSink<'m>>,
+    meter: &'m ParseMeter,
+    /// Set while the driver feeds input, cleared before it ends the parse:
+    /// the tokenizer may be suspended only while feeding.
+    feeding: Cell<bool>,
+    noah: RefCell<NoahPool>,
+}
+
+impl WorkGate<'_> {
+    /// What the gate answers a token once the meter is spent: the tree
+    /// builder never sees it. A tag token while feeding suspends the
+    /// tokenizer, so `Tokenizer::feed` returns and the driver stops; the
+    /// tokenizer acts on a suspension for tag tokens only, and must not get
+    /// one while it is ending (`Tokenizer::end` treats it as unreachable).
+    fn refuse(&self, token: &Token) -> TokenSinkResult<NodeId> {
+        #[cfg(test)]
+        hooks::token_after_exhaustion(matches!(token, Token::TagToken(_)));
+        if self.feeding.get() && matches!(token, Token::TagToken(_)) {
+            TokenSinkResult::Script(self.tb.sink.get_document())
+        } else {
+            TokenSinkResult::Continue
+        }
+    }
+
+    /// Charge the Noah's Ark comparisons a formatting start tag will run.
+    fn charge_noah(&self, token: &Token) {
+        let Token::TagToken(tag) = token else {
+            return;
+        };
+        if tag.kind != TagKind::StartTag {
+            return;
+        }
+        let Some(name) = NOAH_NAMES.iter().position(|n| *n == tag.name) else {
+            return;
+        };
+        let units = {
+            let mut pool = self.noah.borrow_mut();
+            let compares = pool.admit(name, &tag.attrs);
+            pool.units(compares)
+        };
+        self.meter.charge(units);
+    }
+}
+
+impl TokenSink for WorkGate<'_> {
+    type Handle = NodeId;
+
+    fn process_token(&self, token: Token, line_number: u64) -> TokenSinkResult<NodeId> {
+        if self.meter.exhausted() {
+            return self.refuse(&token);
+        }
+        // Charged before the tree builder runs the comparisons, so they never
+        // run past the budget.
+        self.charge_noah(&token);
+        if self.meter.exhausted() {
+            return self.refuse(&token);
+        }
+        self.tb.process_token(token, line_number)
+    }
+
+    fn end(&self) {
+        if !self.meter.exhausted() {
+            self.tb.end();
+        }
+    }
+
+    fn adjusted_current_node_present_but_not_in_html_namespace(&self) -> bool {
+        self.tb.adjusted_current_node_present_but_not_in_html_namespace()
+    }
+}
+
+/// Which of scraper's two parses to replicate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ParseKind {
+    /// `Html::parse_fragment`: a fragment in a `<body>` context.
+    Fragment,
+    /// `Html::parse_document`.
+    Document,
+}
+
+/// Parse `input` exactly as `Html::parse_fragment` or `Html::parse_document`
+/// would, charging `meter`, or return `None` once the meter is spent; the
+/// partial tree is dropped.
+///
+/// The driver repeats html5ever's: the same tree builder, tokenizer, options
+/// and initial state, and the whole input fed in one buffer, as
+/// `Parser::one` feeds it. After the meter is spent the tokenizer is never
+/// ended, so no input can reach the tokenizer's end-of-input path in a state
+/// it does not expect.
+pub(super) fn parse_bounded(input: &str, kind: ParseKind, meter: &ParseMeter) -> Option<Html> {
+    #[cfg(test)]
+    hooks::parse_started();
+    let opts = ParseOpts::default();
+    let (tb, tokenizer_opts) = match kind {
+        ParseKind::Document => {
+            let sink = MeteredSink {
+                inner: HtmlTreeSink::new(Html::new_document()),
+                meter,
+            };
+            (TreeBuilder::new(sink, opts.tree_builder), opts.tokenizer)
+        }
+        ParseKind::Fragment => {
+            let sink = MeteredSink {
+                inner: HtmlTreeSink::new(Html::new_fragment()),
+                meter,
+            };
+            let context = create_element(&sink, QualName::new(None, ns!(html), local_name!("body")), Vec::new());
+            let tb = TreeBuilder::new_for_fragment(sink, context, None, opts.tree_builder);
+            let initial_state = tb.tokenizer_state_for_context_elem(false);
+            (
+                tb,
+                TokenizerOpts {
+                    initial_state: Some(initial_state),
+                    ..opts.tokenizer
+                },
+            )
+        }
+    };
+    let tokenizer = Tokenizer::new(
+        WorkGate {
+            tb,
+            meter,
+            feeding: Cell::new(true),
+            noah: RefCell::new(NoahPool::default()),
+        },
+        tokenizer_opts,
+    );
+    let queue = BufferQueue::default();
+    queue.push_back(StrTendril::from_slice(input));
+    loop {
+        if meter.exhausted() {
+            return None;
+        }
+        // `Script` is a real `</script>` or the gate's suspension; either way
+        // the loop checks the meter and feeds again, as html5ever's driver
+        // does.
+        if matches!(tokenizer.feed(&queue), TokenizerResult::Done) {
+            break;
+        }
+    }
+    if meter.exhausted() {
+        return None;
+    }
+    tokenizer.sink.feeding.set(false);
+    #[cfg(test)]
+    hooks::parse_ended();
+    tokenizer.end();
+    if meter.exhausted() {
+        return None;
+    }
+    Some(tokenizer.sink.tb.sink.finish())
+}
+
+/// Test-only counters, per thread: parses started, parses ended (the
+/// tokenizer's end-of-input run), and tokens that reached the gate after the
+/// meter was spent.
+#[cfg(test)]
+pub(super) mod hooks {
+    use std::cell::Cell;
+
+    thread_local! {
+        static PARSES: Cell<u64> = const { Cell::new(0) };
+        static ENDS: Cell<u64> = const { Cell::new(0) };
+        static TAGS_AFTER: Cell<u64> = const { Cell::new(0) };
+        static OTHERS_AFTER: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(super) fn parse_started() {
+        PARSES.with(|c| c.set(c.get() + 1));
+    }
+
+    pub(super) fn parse_ended() {
+        ENDS.with(|c| c.set(c.get() + 1));
+    }
+
+    pub(super) fn token_after_exhaustion(tag: bool) {
+        let counter = if tag { &TAGS_AFTER } else { &OTHERS_AFTER };
+        counter.with(|c| c.set(c.get() + 1));
+    }
+
+    /// Parses started since the last call; resets the count.
+    pub(in super::super) fn take_parses() -> u64 {
+        PARSES.with(|c| c.replace(0))
+    }
+
+    /// Calls of `Tokenizer::end` since the last call; resets the count.
+    pub(in super::super) fn take_ends() -> u64 {
+        ENDS.with(|c| c.replace(0))
+    }
+
+    /// `(tag tokens, other tokens)` that reached the gate after the meter
+    /// was spent, since the last call; resets both.
+    pub(in super::super) fn take_tokens_after_exhaustion() -> (u64, u64) {
+        (TAGS_AFTER.with(|c| c.replace(0)), OTHERS_AFTER.with(|c| c.replace(0)))
+    }
+}

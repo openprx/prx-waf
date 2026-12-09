@@ -42,6 +42,9 @@ sqlparser = { version = "0.62", default-features = false }
 # XSS DOM semantic detector (Lane 2, P-XSS-1). Servo html5ever core via scraper's
 # fragment parser + ego-tree walk. No C toolchain; our code is zero-unsafe.
 scraper = { workspace = true }
+# Drives scraper's tree sink through a metered tokenizer and tree builder
+# (B10 fix round 3); must equal scraper's html5ever (see the workspace entry).
+html5ever = { workspace = true }
 brush-parser = "0.4.0"
 # Lane B structured-body field extraction (Lane 2 preprocess). quick-xml pinned
 # >= 0.41 (RUSTSEC-2026-0194/0195 DoS fixes); all forbid unsafe in their own code.

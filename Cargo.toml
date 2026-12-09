@@ -103,6 +103,14 @@ base64 = "0.23"
 # own code stays zero-unsafe (the transitive tendril/ego-tree unsafe is mature,
 # audited Servo code, accepted per plan §2.4 option A).
 scraper = "0.27"
+# The same html5ever scraper parses with, used directly by the XSS DOM
+# detector's bounded parse (B10 fix round 3): it drives html5ever's tokenizer
+# and tree builder around scraper's tree sink so the parse can be metered and
+# stopped. It must stay the html5ever version scraper depends on: with another
+# one, scraper's `HtmlTreeSink` implements the other version's `TreeSink` and
+# the detector no longer compiles, which forces a review of the tree-builder
+# assumptions in `xss_dom/parse.rs` on every upgrade.
+html5ever = "0.39"
 
 # Phase 4 additions
 argon2 = { version = "0.5", features = ["std"] }
