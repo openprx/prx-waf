@@ -45,11 +45,15 @@
 //! the miss window stays observable without weakening the scored result
 //! ([`super::scoring::score`]).
 
+use std::time::Duration;
+
 use waf_common::content_security_config::SemanticBudgetConfig;
 use waf_common::metrics::{self, BudgetEvent};
 
 use crate::checks::body_processors::StructuredBodyScanner;
 use crate::checks::owasp::CrsHeadMemo;
+
+use super::types::InspectionScope;
 
 /// Immutable work-budget caps for one request (compiled from
 /// [`SemanticBudgetConfig`]).
@@ -65,6 +69,23 @@ pub struct Budget {
     pub max_preprocess_output_bytes_total: usize,
     pub max_field_input_bytes: usize,
     pub max_decode_rounds: u8,
+    /// Header-scope per-field input cap. The effective cap in the header
+    /// scope is the smaller of this and [`Self::max_field_input_bytes`].
+    pub max_header_field_input_bytes: usize,
+    /// Header-scope AST attempts: the header phase may take at most this many
+    /// of [`Self::max_ast_attempts_per_request`].
+    pub max_header_ast_attempts: u32,
+    /// Header-scope HTML parse attempts: the header phase may take at most
+    /// this many of [`Self::max_html_parse_attempts_per_request`].
+    pub max_header_html_parse_attempts: u32,
+    /// Lane 2 time budget per request, summed over its phases and body
+    /// windows (audit V1, CS-01). Checked by the subsystem between views and
+    /// between detectors.
+    pub lane2_deadline: Duration,
+    /// The header phase's slice of [`Self::lane2_deadline`] (B10 review F2).
+    /// The header scope stops at the smaller of the two; the body keeps the
+    /// rest of the request's deadline.
+    pub lane2_header_deadline: Duration,
 }
 
 impl Default for Budget {
@@ -88,6 +109,89 @@ impl Budget {
             max_preprocess_output_bytes_total: cfg.max_preprocess_output_bytes_total,
             max_field_input_bytes: cfg.max_field_input_bytes,
             max_decode_rounds: cfg.max_decode_rounds,
+            max_header_field_input_bytes: cfg.max_header_field_input_bytes,
+            max_header_ast_attempts: cfg.max_header_ast_attempts,
+            max_header_html_parse_attempts: cfg.max_header_html_parse_attempts,
+            lane2_deadline: Duration::from_millis(cfg.lane2_deadline_ms),
+            lane2_header_deadline: Duration::from_millis(cfg.lane2_header_deadline_ms),
+        }
+    }
+
+    /// The header-scope caps set above the request-wide cap they lower, as
+    /// `(header key, its value, request-wide key, its value)`. Such a cap
+    /// changes nothing, because the header scope uses the smaller of the two;
+    /// the subsystem names each one in a `WARN` when it loads the config
+    /// (B10 review F5), rather than clamping it in silence.
+    #[must_use]
+    pub fn ineffective_header_caps(&self) -> Vec<(&'static str, u64, &'static str, u64)> {
+        let caps = [
+            (
+                "max_header_field_input_bytes",
+                self.max_header_field_input_bytes as u64,
+                "max_field_input_bytes",
+                self.max_field_input_bytes as u64,
+            ),
+            (
+                "max_header_ast_attempts",
+                u64::from(self.max_header_ast_attempts),
+                "max_ast_attempts_per_request",
+                u64::from(self.max_ast_attempts_per_request),
+            ),
+            (
+                "max_header_html_parse_attempts",
+                u64::from(self.max_header_html_parse_attempts),
+                "max_html_parse_attempts_per_request",
+                u64::from(self.max_html_parse_attempts_per_request),
+            ),
+        ];
+        caps.into_iter()
+            .filter(|(_, header, _, request)| header > request)
+            .collect()
+    }
+
+    /// The Lane 2 deadline that applies in `scope`: the header slice in the
+    /// header scope (never more than the request's deadline), the request's
+    /// deadline otherwise.
+    const fn lane2_deadline_in(&self, scope: InspectionScope) -> Duration {
+        match scope {
+            InspectionScope::Header if self.lane2_header_deadline.as_nanos() < self.lane2_deadline.as_nanos() => {
+                self.lane2_header_deadline
+            }
+            _ => self.lane2_deadline,
+        }
+    }
+
+    /// The per-field input cap for `scope`: the header scope takes the
+    /// smaller of its own cap and the request-wide one.
+    const fn field_input_cap(&self, scope: InspectionScope) -> usize {
+        match scope {
+            InspectionScope::Header if self.max_header_field_input_bytes < self.max_field_input_bytes => {
+                self.max_header_field_input_bytes
+            }
+            _ => self.max_field_input_bytes,
+        }
+    }
+
+    /// How many AST attempts the request may have used by the end of `scope`.
+    const fn ast_attempt_cap(&self, scope: InspectionScope) -> u32 {
+        match scope {
+            InspectionScope::Header if self.max_header_ast_attempts < self.max_ast_attempts_per_request => {
+                self.max_header_ast_attempts
+            }
+            _ => self.max_ast_attempts_per_request,
+        }
+    }
+
+    /// How many HTML parse attempts the request may have used by the end of
+    /// `scope`.
+    const fn html_parse_attempt_cap(&self, scope: InspectionScope) -> u32 {
+        match scope {
+            InspectionScope::Header
+                if self.max_header_html_parse_attempts < self.max_html_parse_attempts_per_request =>
+            {
+                self.max_header_html_parse_attempts
+            }
+            _ => self.max_html_parse_attempts_per_request,
         }
     }
 }
@@ -108,6 +212,22 @@ pub struct ContentInspectionState {
     html_parse_input_bytes_used: usize,
     preprocess_output_bytes_used: usize,
     degraded: bool,
+    /// The scope of the phase in progress, set by [`Self::begin_scope`]. It
+    /// selects the header-scope caps. A state that never entered a scope
+    /// (the preprocessor's own unit tests) uses the request-wide caps.
+    scope: InspectionScope,
+    /// Lane 2 time already spent on this request by earlier phases and body
+    /// windows, charged by [`Self::charge_lane2_time`].
+    lane2_spent: Duration,
+    /// The part of `lane2_spent` charged in the header scope, which together
+    /// may not pass the header slice (B10 fix round 3).
+    lane2_header_charged: Duration,
+    /// Set once the Lane 2 deadline has expired; every later phase and window
+    /// of the request skips Lane 2.
+    lane2_deadline_expired: bool,
+    /// Set once the header phase's slice of the deadline has expired; the
+    /// rest of the header phase skips Lane 2, the body windows do not.
+    lane2_header_deadline_expired: bool,
     /// Telemetry: number of Lane 2 evaluations performed on this request
     /// (per-phase). Used for the observation/pipeline counters (plan §3.4).
     semantic_evaluations: u32,
@@ -153,6 +273,11 @@ impl ContentInspectionState {
             html_parse_input_bytes_used: 0,
             preprocess_output_bytes_used: 0,
             degraded: false,
+            scope: InspectionScope::Body,
+            lane2_spent: Duration::ZERO,
+            lane2_header_charged: Duration::ZERO,
+            lane2_deadline_expired: false,
+            lane2_header_deadline_expired: false,
             semantic_evaluations: 0,
             xss_js_contexts: Vec::new(),
             structured: StructuredBodyScanner::new(),
@@ -176,6 +301,109 @@ impl ContentInspectionState {
     pub const fn begin_phase(&mut self) {
         self.fields_used = 0;
         self.semantic_evaluations = self.semantic_evaluations.saturating_add(1);
+    }
+
+    /// [`Self::begin_phase`] for a phase of `scope`, whose caps then apply:
+    /// the header scope uses the lower header-scope field and attempt caps
+    /// (audit V1, CS-01), the body scope the request-wide ones.
+    pub const fn begin_scope(&mut self, scope: InspectionScope) {
+        self.begin_phase();
+        self.scope = scope;
+    }
+
+    /// Whether the Lane 2 deadline of the current scope has passed, given
+    /// `running`, the Lane 2 time spent so far in the current phase or window.
+    /// Earlier phases and windows count through [`Self::charge_lane2_time`].
+    /// In the header scope the deadline is the header slice (B10 review F2).
+    #[must_use]
+    pub fn lane2_deadline_reached(&self, running: Duration) -> bool {
+        self.lane2_spent.saturating_add(running) >= self.budget.lane2_deadline_in(self.scope)
+    }
+
+    /// Whether the request-wide Lane 2 deadline has passed, in any scope.
+    /// When the header slice passes and this does not, only the header phase
+    /// stops.
+    #[must_use]
+    pub fn lane2_request_deadline_reached(&self, running: Duration) -> bool {
+        self.lane2_spent.saturating_add(self.chargeable_lane2_time(running)) >= self.budget.lane2_deadline
+    }
+
+    /// Add the Lane 2 time one phase or window spent to the request's total.
+    /// The header scope is charged at most its slice in all (see
+    /// [`Self::chargeable_lane2_time`]).
+    pub const fn charge_lane2_time(&mut self, spent: Duration) {
+        let charged = self.chargeable_lane2_time(spent);
+        self.lane2_spent = self.lane2_spent.saturating_add(charged);
+        if matches!(self.scope, InspectionScope::Header) {
+            self.lane2_header_charged = self.lane2_header_charged.saturating_add(charged);
+        }
+    }
+
+    /// The part of `spent`, Lane 2 time in the current phase, that counts
+    /// against the request's deadline (B10 fix rounds 2 and 3).
+    ///
+    /// In the header scope that is at most what is left of the header slice,
+    /// across every charge of the scope (fix round 3: the cap was per charge
+    /// before, so two header charges could spend twice the slice). The slice
+    /// is checked between calls, so one header call can run past it, even
+    /// past the whole deadline; charging that overshoot to the request would
+    /// leave the body nothing, which is what the slice exists to prevent. With
+    /// the cap, the body windows keep at least `lane2_deadline_ms` minus the
+    /// slice. A detector call that is already running is never cut short; a
+    /// request's Lane 2 time is bounded by the deadline plus one detector call
+    /// per phase (the header phase, and the body window in which the deadline
+    /// passes), about 4.5 ms each at the defaults, so about 5 + 2 x 4.5 = 14 ms
+    /// per request (`docs/dos-budget.md` §2.1).
+    /// Outside the header scope all of it counts.
+    const fn chargeable_lane2_time(&self, spent: Duration) -> Duration {
+        match self.scope {
+            InspectionScope::Header => {
+                let left = self
+                    .budget
+                    .lane2_deadline_in(InspectionScope::Header)
+                    .saturating_sub(self.lane2_header_charged);
+                if spent.as_nanos() > left.as_nanos() {
+                    left
+                } else {
+                    spent
+                }
+            }
+            InspectionScope::Body => spent,
+        }
+    }
+
+    /// Record that the Lane 2 deadline expired: the rest of this request's
+    /// Lane 2 work is skipped, so the request is degraded. Returns `true` the
+    /// first time only, so the caller counts and logs once per request.
+    pub const fn expire_lane2_deadline(&mut self) -> bool {
+        self.degraded = true;
+        let first = !self.lane2_deadline_expired;
+        self.lane2_deadline_expired = true;
+        first
+    }
+
+    /// Whether the Lane 2 deadline expired on this request.
+    #[must_use]
+    pub const fn lane2_deadline_expired(&self) -> bool {
+        self.lane2_deadline_expired
+    }
+
+    /// Record that the header phase's slice of the Lane 2 deadline expired:
+    /// the rest of the header phase's Lane 2 work is skipped, so the request
+    /// is degraded, and the body windows keep the rest of the request's
+    /// deadline. Returns `true` the first time only.
+    pub const fn expire_lane2_header_deadline(&mut self) -> bool {
+        self.degraded = true;
+        let first = !self.lane2_header_deadline_expired;
+        self.lane2_header_deadline_expired = true;
+        first
+    }
+
+    /// Whether the header phase's slice of the Lane 2 deadline expired on
+    /// this request.
+    #[must_use]
+    pub const fn lane2_header_deadline_expired(&self) -> bool {
+        self.lane2_header_deadline_expired
     }
 
     #[must_use]
@@ -293,9 +521,13 @@ impl ContentInspectionState {
     /// rejected without doing the work. Non-cumulative: it bounds one field's
     /// size, not the request total. Marks degraded and returns `false` when the
     /// field exceeds `max_field_input_bytes`.
+    ///
+    /// In the header scope the cap is `max_header_field_input_bytes` when that
+    /// is lower (audit V1, CS-01); a refusal there is counted on the same
+    /// `field_input_bytes` label.
     #[must_use]
     pub fn try_admit_field_input(&mut self, n: usize) -> bool {
-        if n > self.budget.max_field_input_bytes {
+        if n > self.budget.field_input_cap(self.scope) {
             metrics::record_budget_event(BudgetEvent::Lane2FieldInputBytes);
             self.degraded = true;
             return false;
@@ -303,10 +535,11 @@ impl ContentInspectionState {
         true
     }
 
-    /// Try to admit one more AST parse attempt for this request.
+    /// Try to admit one more AST parse attempt for this request. The header
+    /// scope may use at most `max_header_ast_attempts` of them.
     #[must_use]
     pub fn try_take_ast_attempt(&mut self) -> bool {
-        if self.ast_attempts_used >= self.budget.max_ast_attempts_per_request {
+        if self.ast_attempts_used >= self.budget.ast_attempt_cap(self.scope) {
             metrics::record_budget_event(BudgetEvent::Lane2AstAttempts);
             self.degraded = true;
             return false;
@@ -332,10 +565,11 @@ impl ContentInspectionState {
     }
 
     /// Try to admit one more HTML5 fragment-parse attempt for this request
-    /// (XSS DOM detector, P-XSS-1). Mirrors [`Self::try_take_ast_attempt`].
+    /// (XSS DOM detector, P-XSS-1). Mirrors [`Self::try_take_ast_attempt`],
+    /// including the header-scope cap (`max_header_html_parse_attempts`).
     #[must_use]
     pub fn try_take_html_parse_attempt(&mut self) -> bool {
-        if self.html_parse_attempts_used >= self.budget.max_html_parse_attempts_per_request {
+        if self.html_parse_attempts_used >= self.budget.html_parse_attempt_cap(self.scope) {
             metrics::record_budget_event(BudgetEvent::Lane2HtmlParseAttempts);
             self.degraded = true;
             return false;
@@ -393,6 +627,11 @@ mod tests {
             max_preprocess_output_bytes_total: 8,
             max_field_input_bytes: 8,
             max_decode_rounds: 2,
+            max_header_field_input_bytes: 4,
+            max_header_ast_attempts: 1,
+            max_header_html_parse_attempts: 1,
+            lane2_deadline: Duration::from_millis(5),
+            lane2_header_deadline: Duration::from_millis(2),
         }
     }
 
@@ -454,5 +693,199 @@ mod tests {
         assert_eq!(b.max_fields_per_phase, 64);
         assert_eq!(b.max_ast_attempts_per_request, 6);
         assert_eq!(b.max_decode_rounds, 3);
+        assert_eq!(b.max_header_field_input_bytes, 8 * 1024);
+        assert_eq!(b.max_header_ast_attempts, 3);
+        assert_eq!(b.max_header_html_parse_attempts, 3);
+        assert_eq!(b.lane2_deadline, Duration::from_millis(5));
+        assert_eq!(b.lane2_header_deadline, Duration::from_millis(2));
+    }
+
+    /// Audit V1, CS-01: the header scope admits smaller fields than the body,
+    /// and refuses one over its cap exactly like an oversized body field.
+    #[test]
+    fn header_scope_uses_the_lower_field_cap() {
+        let mut st = ContentInspectionState::new(tiny_budget());
+        st.begin_scope(InspectionScope::Header);
+        assert!(st.try_admit_field_input(4));
+        assert!(!st.is_degraded());
+        assert!(!st.try_admit_field_input(5), "over the 4-byte header cap");
+        assert!(st.is_degraded());
+
+        let mut st = ContentInspectionState::new(tiny_budget());
+        st.begin_scope(InspectionScope::Body);
+        assert!(st.try_admit_field_input(8), "the body keeps the request-wide cap");
+        assert!(!st.try_admit_field_input(9));
+
+        // A header cap above the request-wide one cannot raise it.
+        let mut st = ContentInspectionState::new(Budget {
+            max_header_field_input_bytes: 64,
+            ..tiny_budget()
+        });
+        st.begin_scope(InspectionScope::Header);
+        assert!(st.try_admit_field_input(8));
+        assert!(!st.try_admit_field_input(9));
+    }
+
+    /// The header phase may use only its share of the request's AST and HTML
+    /// parse attempts; the body phase keeps the rest.
+    #[test]
+    fn header_scope_takes_only_its_share_of_the_attempts() {
+        let budget = Budget {
+            max_ast_attempts_per_request: 3,
+            max_header_ast_attempts: 1,
+            max_html_parse_attempts_per_request: 3,
+            max_header_html_parse_attempts: 2,
+            ..tiny_budget()
+        };
+        let mut st = ContentInspectionState::new(budget);
+        st.begin_scope(InspectionScope::Header);
+        assert!(st.try_take_ast_attempt());
+        assert!(!st.try_take_ast_attempt(), "the header share of AST attempts is 1");
+        assert!(st.try_take_html_parse_attempt());
+        assert!(st.try_take_html_parse_attempt());
+        assert!(
+            !st.try_take_html_parse_attempt(),
+            "the header share of HTML parses is 2"
+        );
+        assert!(st.is_degraded());
+
+        st.begin_scope(InspectionScope::Body);
+        assert!(st.try_take_ast_attempt());
+        assert!(st.try_take_ast_attempt());
+        assert!(!st.try_take_ast_attempt(), "the request total is 3");
+        assert!(st.try_take_html_parse_attempt());
+        assert!(!st.try_take_html_parse_attempt(), "the request total is 3");
+    }
+
+    /// The Lane 2 deadline is summed over the request's phases, and its
+    /// expiry degrades the request and reports itself once.
+    #[test]
+    fn lane2_deadline_is_per_request_and_expires_once() {
+        let mut st = ContentInspectionState::new(tiny_budget());
+        assert!(!st.lane2_deadline_reached(Duration::from_millis(4)));
+        assert!(st.lane2_deadline_reached(Duration::from_millis(5)));
+        st.charge_lane2_time(Duration::from_millis(3));
+        assert!(!st.lane2_deadline_reached(Duration::from_millis(1)));
+        assert!(st.lane2_deadline_reached(Duration::from_millis(2)));
+        assert!(!st.lane2_deadline_expired());
+        assert!(!st.is_degraded());
+        assert!(st.expire_lane2_deadline(), "the first expiry reports");
+        assert!(!st.expire_lane2_deadline(), "a second one does not");
+        assert!(st.lane2_deadline_expired());
+        assert!(st.is_degraded());
+    }
+
+    /// B10 review F2: the header scope stops at its slice of the deadline,
+    /// and the body scope sees the whole deadline, minus what the header
+    /// phase spent.
+    #[test]
+    fn the_header_scope_stops_at_its_slice_of_the_deadline() {
+        let mut st = ContentInspectionState::new(tiny_budget());
+        st.begin_scope(InspectionScope::Header);
+        assert!(!st.lane2_deadline_reached(Duration::from_millis(1)));
+        assert!(st.lane2_deadline_reached(Duration::from_millis(2)), "the 2 ms slice");
+        assert!(!st.lane2_request_deadline_reached(Duration::from_millis(2)));
+        assert!(st.expire_lane2_header_deadline(), "the first expiry reports");
+        assert!(!st.expire_lane2_header_deadline(), "a second one does not");
+        assert!(st.lane2_header_deadline_expired() && st.is_degraded());
+        assert!(!st.lane2_deadline_expired(), "the request-wide deadline is untouched");
+        st.charge_lane2_time(Duration::from_millis(2));
+
+        st.begin_scope(InspectionScope::Body);
+        assert!(
+            !st.lane2_deadline_reached(Duration::from_millis(2)),
+            "the body has 3 ms left"
+        );
+        assert!(st.lane2_deadline_reached(Duration::from_millis(3)));
+
+        // A slice above the deadline cannot extend the header phase past it.
+        let mut st = ContentInspectionState::new(Budget {
+            lane2_header_deadline: Duration::from_millis(50),
+            ..tiny_budget()
+        });
+        st.begin_scope(InspectionScope::Header);
+        assert!(st.lane2_deadline_reached(Duration::from_millis(5)));
+    }
+
+    /// B10 fix round 2 (review R1-2): the header phase is charged at most its
+    /// slice, however long one call ran, so the body keeps the rest of the
+    /// deadline. The body is charged in full.
+    #[test]
+    fn the_header_phase_is_charged_at_most_its_slice() {
+        let mut st = ContentInspectionState::new(tiny_budget());
+        st.begin_scope(InspectionScope::Header);
+        assert!(
+            !st.lane2_request_deadline_reached(Duration::from_millis(10)),
+            "10 ms in the header phase count as its 2 ms slice"
+        );
+        st.charge_lane2_time(Duration::from_millis(10));
+        st.begin_scope(InspectionScope::Body);
+        assert!(!st.lane2_deadline_reached(Duration::from_millis(2)), "3 ms are left");
+        assert!(st.lane2_deadline_reached(Duration::from_millis(3)));
+        st.charge_lane2_time(Duration::from_millis(10));
+        assert!(st.lane2_deadline_reached(Duration::ZERO), "the body is charged in full");
+
+        // With the slice switched off (equal to the deadline) the header phase
+        // may spend the whole deadline.
+        let mut st = ContentInspectionState::new(Budget {
+            lane2_header_deadline: Duration::from_millis(5),
+            ..tiny_budget()
+        });
+        st.begin_scope(InspectionScope::Header);
+        st.charge_lane2_time(Duration::from_millis(10));
+        st.begin_scope(InspectionScope::Body);
+        assert!(st.lane2_deadline_reached(Duration::ZERO));
+    }
+
+    /// B10 fix round 3 (round-2 review P3): the header slice caps the header
+    /// scope's charges together, not each charge. Two header-scope charges of
+    /// one and a half slices each are charged one slice in all.
+    #[test]
+    fn the_header_phase_is_charged_at_most_its_slice_across_calls() {
+        let mut st = ContentInspectionState::new(tiny_budget());
+        let slice = st.budget().lane2_deadline_in(InspectionScope::Header);
+        assert_eq!(slice, Duration::from_millis(2), "the tiny budget's slice");
+        st.begin_scope(InspectionScope::Header);
+        st.charge_lane2_time(slice * 3 / 2);
+        assert!(
+            !st.lane2_request_deadline_reached(slice * 3 / 2),
+            "the rest of the slice is all a second header call can be charged"
+        );
+        st.charge_lane2_time(slice * 3 / 2);
+        assert_eq!(st.lane2_spent, slice, "two header charges of 1.5 slices are one slice");
+        st.begin_scope(InspectionScope::Body);
+        assert!(!st.lane2_deadline_reached(Duration::from_millis(2)), "3 ms are left");
+        assert!(st.lane2_deadline_reached(Duration::from_millis(3)));
+        st.charge_lane2_time(Duration::from_millis(1));
+        assert_eq!(
+            st.lane2_spent,
+            slice + Duration::from_millis(1),
+            "the body is charged in full"
+        );
+    }
+
+    /// B10 review F5: a header cap above its request-wide cap changes
+    /// nothing, and is reported rather than clamped in silence.
+    #[test]
+    fn header_caps_above_their_request_wide_caps_are_reported() {
+        assert_eq!(Budget::default().ineffective_header_caps(), Vec::new());
+        let budget = Budget {
+            max_header_field_input_bytes: 65_536,
+            max_header_ast_attempts: 99,
+            ..Budget::default()
+        };
+        assert_eq!(
+            budget.ineffective_header_caps(),
+            vec![
+                ("max_header_field_input_bytes", 65_536, "max_field_input_bytes", 16_384),
+                ("max_header_ast_attempts", 99, "max_ast_attempts_per_request", 6),
+            ]
+        );
+        // Equal is not "above": the cap is redundant but says what it means.
+        let equal = Budget {
+            max_header_html_parse_attempts: 6,
+            ..Budget::default()
+        };
+        assert_eq!(equal.ineffective_header_caps(), Vec::new());
     }
 }

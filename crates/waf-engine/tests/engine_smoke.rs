@@ -9,10 +9,12 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 use bytes::Bytes;
 use waf_common::config::load_config;
 use waf_common::{HostConfig, RequestCtx, WafAction};
+use waf_engine::checks::content_security::Lane2Clock;
 use waf_engine::{RuntimeContentSecurityConfig, WafEngine, WafEngineConfig};
 use waf_storage::Database;
 
@@ -49,12 +51,21 @@ fn get_ctx(query: &str) -> RequestCtx {
     }
 }
 
+/// A Lane 2 clock that never moves: the shipped 5 ms Lane 2 deadline
+/// (`lane2_deadline_ms`) can then never decide this test's outcome, however
+/// slow the build or the machine. The deadline has its own tests.
+fn frozen_lane2_clock() -> Lane2Clock {
+    let frozen = Instant::now();
+    Lane2Clock::from_fn(move || frozen)
+}
+
 #[tokio::test]
 async fn default_config_engine_loads_crs_and_blocks_plain_sqli() -> Result<(), Box<dyn std::error::Error>> {
     // CRS and rule files are resolved relative to the working directory.
     std::env::set_current_dir(repo_root())?;
     let cfg = load_config("configs/default.toml")?;
-    let content_security = RuntimeContentSecurityConfig::compile(&cfg.content_security)?;
+    let mut content_security = RuntimeContentSecurityConfig::compile(&cfg.content_security)?;
+    content_security.lane2_clock = frozen_lane2_clock();
     let db = Arc::new(Database::connect_lazy_for_tests()?);
     let engine = WafEngine::new(
         db,

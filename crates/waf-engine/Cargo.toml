@@ -45,6 +45,9 @@ sqlparser = { version = "0.62", default-features = false }
 # XSS DOM semantic detector (Lane 2, P-XSS-1). Servo html5ever core via scraper's
 # fragment parser + ego-tree walk. No C toolchain; our code is zero-unsafe.
 scraper = { workspace = true }
+# Drives scraper's tree sink through a metered tokenizer and tree builder
+# (B10 fix round 3); must equal scraper's html5ever (see the workspace entry).
+html5ever = { workspace = true }
 brush-parser = "0.4.0"
 # Lane B structured-body field extraction (Lane 2 preprocess). quick-xml pinned
 # >= 0.41 (RUSTSEC-2026-0194/0195 DoS fixes); all forbid unsafe in their own code.
@@ -60,6 +63,14 @@ pollster = { workspace = true }
 # and never awaits real I/O, so it cannot park a tokio worker.
 futures-util = { workspace = true }
 
+[features]
+# Exposes `xss_dom::take_parse_work`, the parse-work units of the last XSS DOM
+# detector call on the thread, for the timing harness
+# (`tests/lane2_html_cost_timing.rs`), which reports time per unit. Enabled only
+# on the command line for those runs; it must never appear in a normal-profile
+# feature tree.
+test-support = []
+
 [dev-dependencies]
 # Test-only: the never-connecting `Database` used by the engine smoke tests.
 waf-storage = { path = "../waf-storage", features = ["test-support"] }
@@ -73,6 +84,9 @@ rustls = { workspace = true }
 # binary; asking for it here keeps the tests from passing vacuously if that
 # edge ever disappears.
 serde_json = { workspace = true, features = ["raw_value"] }
+# Test-only: thread CPU time for the ignored HTML cost harness
+# (`tests/lane2_html_cost_timing.rs`), which a loaded host does not inflate.
+nix = { workspace = true, features = ["time"] }
 
 [lints]
 workspace = true

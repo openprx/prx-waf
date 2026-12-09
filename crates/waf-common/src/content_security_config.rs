@@ -195,6 +195,52 @@ pub struct SemanticBudgetConfig {
     /// Bounded recursive-decode rounds for the Lane 2 preprocessor. Default 3,
     /// tighter than the legacy `MAX_DECODE_PASSES = 5` (plan §7.1).
     pub max_decode_rounds: u8,
+    /// Per-field input cap for the **header** scope (path, query, cookie and
+    /// the curated request headers), in bytes. Default 8 KiB, the per-line
+    /// limit common origins enforce (nginx `large_client_header_buffers`,
+    /// Apache `LimitRequestFieldSize`). The header scope uses the smaller of
+    /// this and [`Self::max_field_input_bytes`]; a field over it is refused
+    /// exactly like one over `max_field_input_bytes` (counted, request
+    /// degraded) and still reaches Lane 1 and CRS. Audit V1, CS-01: seven
+    /// 16 KiB header fields are the cheapest way to buy Lane 2 work.
+    pub max_header_field_input_bytes: usize,
+    /// How many of the request's [`Self::max_ast_attempts_per_request`] the
+    /// header phase may use. Default 3, so the header fields can never spend
+    /// the attempts the body needs. The smaller of the two applies.
+    pub max_header_ast_attempts: u32,
+    /// How many of the request's
+    /// [`Self::max_html_parse_attempts_per_request`] the header phase may
+    /// use. Default 3; the smaller of the two applies.
+    pub max_header_html_parse_attempts: u32,
+    /// Lane 2 time budget per request, in milliseconds. Default 5.
+    ///
+    /// Summed over the request's header phase and every body window, and
+    /// measured only while Lane 2 runs, so a slow client never spends it. The
+    /// subsystem checks it between views and between detectors; once it has
+    /// passed, the rest of the request's Lane 2 work is skipped and the
+    /// request is marked degraded. Lane 1 and OWASP CRS run regardless and
+    /// still decide, in `log_only` and in `enforce` mode. A detector already
+    /// running is not interrupted, so one view can overrun it by one
+    /// detector call: about 4.5 ms for the costliest view the XSS detector
+    /// admits or declines (measured up to 4.2 ms), the document reparse and
+    /// the tokenizer work its parse-work meter never charges included: the
+    /// run to the next tag once the budget is spent, tags the parser ignores
+    /// and attribute values under 16 bytes, which add to the charged work
+    /// (`docs/dos-budget.md` §1.3). With the 5 ms default that is about
+    /// 5 + 2 x 4.5 = 14 ms per request, one call over in each phase. Audit V1,
+    /// CS-01: without it one request held a proxy worker thread for 220 ms.
+    pub lane2_deadline_ms: u64,
+    /// The header phase's slice of [`Self::lane2_deadline_ms`], in
+    /// milliseconds. Default 2; must be > 0 and at most `lane2_deadline_ms`.
+    ///
+    /// The header phase stops when the request's Lane 2 time reaches this,
+    /// the request is marked degraded, and the body windows keep the rest of
+    /// `lane2_deadline_ms`. The header phase is charged at most this much,
+    /// even when one call ran past it, so the body keeps at least
+    /// `lane2_deadline_ms` minus this. B10 review F2: without it, expensive header
+    /// fields could spend the whole deadline and leave the body with no
+    /// Lane 2 inspection at all, without touching the body's payload.
+    pub lane2_header_deadline_ms: u64,
 }
 
 impl Default for SemanticBudgetConfig {
@@ -210,6 +256,11 @@ impl Default for SemanticBudgetConfig {
             max_preprocess_output_bytes_total: 512 * 1024,
             max_field_input_bytes: 16 * 1024,
             max_decode_rounds: 3,
+            max_header_field_input_bytes: 8 * 1024,
+            max_header_ast_attempts: 3,
+            max_header_html_parse_attempts: 3,
+            lane2_deadline_ms: 5,
+            lane2_header_deadline_ms: 2,
         }
     }
 }
@@ -396,7 +447,7 @@ impl ContentSecurityConfig {
 
 impl SemanticBudgetConfig {
     fn validate(&self) -> Result<(), String> {
-        let checks: [(&str, u64); 10] = [
+        let checks: [(&str, u64); 15] = [
             ("max_fields_per_phase", u64::from(self.max_fields_per_phase)),
             ("max_views_per_field", u64::from(self.max_views_per_field)),
             (
@@ -419,11 +470,28 @@ impl SemanticBudgetConfig {
             ),
             ("max_field_input_bytes", self.max_field_input_bytes as u64),
             ("max_decode_rounds", u64::from(self.max_decode_rounds)),
+            ("max_header_field_input_bytes", self.max_header_field_input_bytes as u64),
+            ("max_header_ast_attempts", u64::from(self.max_header_ast_attempts)),
+            (
+                "max_header_html_parse_attempts",
+                u64::from(self.max_header_html_parse_attempts),
+            ),
+            ("lane2_deadline_ms", self.lane2_deadline_ms),
+            ("lane2_header_deadline_ms", self.lane2_header_deadline_ms),
         ];
         for (field, value) in checks {
             if value == 0 {
                 return Err(format!("content_security.budget.{field} must be > 0"));
             }
+        }
+        // The header slice is a share of the request's deadline. A larger one
+        // would let the header phase spend all of it again, which is the
+        // starvation the slice exists to stop.
+        if self.lane2_header_deadline_ms > self.lane2_deadline_ms {
+            return Err(format!(
+                "content_security.budget.lane2_header_deadline_ms ({}) must be <= lane2_deadline_ms ({})",
+                self.lane2_header_deadline_ms, self.lane2_deadline_ms
+            ));
         }
         Ok(())
     }
@@ -795,6 +863,101 @@ mod tests {
             bad.validate(),
             Err("content_security.uninspectable_body must be one of block/allow, got 'log'".to_string())
         );
+    }
+
+    /// Audit V1, CS-01: the Lane 2 deadline and the header-scope caps ship
+    /// with their defaults when a config file never names them, and a zero
+    /// is refused like every other budget key.
+    #[test]
+    fn lane2_deadline_and_header_caps_default_and_validate() {
+        let absent: ContentSecurityConfig = toml::from_str("enabled = true").expect("parses");
+        assert_eq!(absent.budget.lane2_deadline_ms, 5);
+        assert_eq!(absent.budget.lane2_header_deadline_ms, 2);
+        assert_eq!(absent.budget.max_header_field_input_bytes, 8 * 1024);
+        assert_eq!(absent.budget.max_header_ast_attempts, 3);
+        assert_eq!(absent.budget.max_header_html_parse_attempts, 3);
+        assert!(absent.validate().is_ok());
+
+        let set: ContentSecurityConfig = toml::from_str(
+            "[budget]\nlane2_deadline_ms = 20\nmax_header_field_input_bytes = 4096\n\
+             max_header_ast_attempts = 1\nmax_header_html_parse_attempts = 2\n",
+        )
+        .expect("parses");
+        assert_eq!(set.budget.lane2_deadline_ms, 20);
+        assert_eq!(set.budget.max_header_field_input_bytes, 4096);
+        assert_eq!(set.budget.max_header_ast_attempts, 1);
+        assert_eq!(set.budget.max_header_html_parse_attempts, 2);
+
+        for (key, zeroed) in [
+            (
+                "lane2_deadline_ms",
+                SemanticBudgetConfig {
+                    lane2_deadline_ms: 0,
+                    ..SemanticBudgetConfig::default()
+                },
+            ),
+            (
+                "lane2_header_deadline_ms",
+                SemanticBudgetConfig {
+                    lane2_header_deadline_ms: 0,
+                    ..SemanticBudgetConfig::default()
+                },
+            ),
+            (
+                "max_header_field_input_bytes",
+                SemanticBudgetConfig {
+                    max_header_field_input_bytes: 0,
+                    ..SemanticBudgetConfig::default()
+                },
+            ),
+            (
+                "max_header_ast_attempts",
+                SemanticBudgetConfig {
+                    max_header_ast_attempts: 0,
+                    ..SemanticBudgetConfig::default()
+                },
+            ),
+            (
+                "max_header_html_parse_attempts",
+                SemanticBudgetConfig {
+                    max_header_html_parse_attempts: 0,
+                    ..SemanticBudgetConfig::default()
+                },
+            ),
+        ] {
+            let cfg = ContentSecurityConfig {
+                budget: zeroed,
+                ..ContentSecurityConfig::default()
+            };
+            assert_eq!(
+                cfg.validate(),
+                Err(format!("content_security.budget.{key} must be > 0"))
+            );
+        }
+    }
+
+    /// B10 review F2: the header phase's slice of the Lane 2 deadline is at
+    /// most the whole deadline; equal is allowed (no separate slice).
+    #[test]
+    fn lane2_header_deadline_is_a_share_of_the_deadline() {
+        let with = |header: u64, total: u64| ContentSecurityConfig {
+            budget: SemanticBudgetConfig {
+                lane2_deadline_ms: total,
+                lane2_header_deadline_ms: header,
+                ..SemanticBudgetConfig::default()
+            },
+            ..ContentSecurityConfig::default()
+        };
+        assert!(with(2, 5).validate().is_ok());
+        assert!(with(5, 5).validate().is_ok());
+        assert_eq!(
+            with(6, 5).validate(),
+            Err("content_security.budget.lane2_header_deadline_ms (6) must be <= lane2_deadline_ms (5)".to_string())
+        );
+        let set: ContentSecurityConfig =
+            toml::from_str("[budget]\nlane2_deadline_ms = 20\nlane2_header_deadline_ms = 8\n").expect("parses");
+        assert_eq!(set.budget.lane2_header_deadline_ms, 8);
+        assert!(set.validate().is_ok());
     }
 
     #[test]
