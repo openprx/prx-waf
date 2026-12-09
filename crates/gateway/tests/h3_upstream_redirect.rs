@@ -89,7 +89,7 @@ fn site(origin_port: u16) -> Arc<HostConfig> {
 
 /// Start the real HTTP/3 listener in front of an origin on `origin_port` and
 /// return its address and certificate.
-async fn start_listener(
+fn start_listener(
     origin_port: u16,
     timeouts: UpstreamTimeouts,
 ) -> Result<(SocketAddr, rustls::pki_types::CertificateDer<'static>), Box<dyn std::error::Error>> {
@@ -122,7 +122,7 @@ async fn start_listener(
 /// Start the real HTTP/3 listener in front of an origin on `origin_port` and
 /// return a connected client.
 async fn start_h3(origin_port: u16, timeouts: UpstreamTimeouts) -> Result<H3Send, Box<dyn std::error::Error>> {
-    let (addr, cert) = start_listener(origin_port, timeouts).await?;
+    let (addr, cert) = start_listener(origin_port, timeouts)?;
     h3_client(addr, cert).await
 }
 
@@ -304,7 +304,7 @@ fn many_small_headers(count: usize) -> Vec<(String, String)> {
 }
 
 /// A QUIC variable-length integer (RFC 9000 section 16), 4-byte form.
-fn varint(value: u32) -> [u8; 4] {
+const fn varint(value: u32) -> [u8; 4] {
     (value | 0x8000_0000).to_be_bytes()
 }
 
@@ -319,14 +319,13 @@ fn raw_head(path: &str, extra: &[(String, String)]) -> Vec<u8> {
     block.extend_from_slice(&[0x5f, 80, u8::try_from(agent.len()).unwrap_or(0)]);
     block.extend_from_slice(agent.as_bytes());
     let mut field = |name_ref: Option<u8>, name: &str, value: &str| {
-        match name_ref {
+        if let Some(index) = name_ref {
             // Literal field line with a static name reference.
-            Some(index) => block.push(0x50 | index),
+            block.push(0x50 | index);
+        } else {
             // Literal field line with a literal name (fewer than 7 bytes).
-            None => {
-                block.push(0x20 | u8::try_from(name.len()).unwrap_or(0));
-                block.extend_from_slice(name.as_bytes());
-            }
+            block.push(0x20 | u8::try_from(name.len()).unwrap_or(0));
+            block.extend_from_slice(name.as_bytes());
         }
         block.push(u8::try_from(value.len()).unwrap_or(0));
         block.extend_from_slice(value.as_bytes());
@@ -375,7 +374,7 @@ async fn raw_exchange(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_request_head_over_the_ceiling_is_refused_before_the_upstream() -> TestResult {
     let (origin, origin_hits) = serve(ok_reply("origin")).await?;
-    let (addr, cert) = start_listener(origin, UpstreamTimeouts::default()).await?;
+    let (addr, cert) = start_listener(origin, UpstreamTimeouts::default())?;
 
     // 1500 fields of 37 bytes is about 55 KiB: under the 64 KiB ceiling.
     let mut send = h3_client(addr, cert.clone()).await?;

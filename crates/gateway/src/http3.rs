@@ -207,6 +207,7 @@ pub fn build_tls_config(cert_pem: &str, key_pem: &str) -> anyhow::Result<rustls:
 /// section 6.5.2 counts the HTTP/2 header list. `main` passes
 /// `[proxy.http2] max_header_list_size_bytes`, so both protocols share one
 /// knob. A larger head is answered 431 before any inspection or upstream call.
+#[allow(clippy::too_many_arguments)]
 pub async fn start_http3_server(
     listen_addr: SocketAddr,
     cert_pem: String,
