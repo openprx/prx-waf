@@ -717,6 +717,15 @@ fn repeat_to(unit: &str, bytes: usize) -> String {
     fill_to(bytes, |out| out.push_str(unit))
 }
 
+/// `head`, then as many whole copies of `unit` as fit in `bytes`.
+fn whole_units(head: &str, unit: &str, bytes: usize) -> String {
+    let mut out = String::from(head);
+    while out.len() + unit.len() <= bytes {
+        out.push_str(unit);
+    }
+    out
+}
+
 fn random_ascii(rng: &mut Rng, alphabet: &[u8], bytes: usize) -> String {
     fill_to(bytes, |out| out.push_str(&ascii_fill(rng, alphabet, 64)))
 }
@@ -724,8 +733,8 @@ fn random_ascii(rng: &mut Rng, alphabet: &[u8], bytes: usize) -> String {
 /// One input of a corpus: its name and text.
 pub type CorpusInput = (String, String);
 
-/// The DFA stability corpus: about eighty inputs of 64 KiB each, from fixed
-/// seeds. `literals` are the token grammars' keywords per detector, in the
+/// The DFA stability corpus: about a hundred and twenty inputs of up to 64 KiB,
+/// from fixed seeds. `literals` are the token grammars' keywords per detector, in the
 /// order SQL injection, XSS, command injection, traversal.
 pub fn dfa_corpus(literals: &[Vec<String>; 4]) -> Vec<CorpusInput> {
     const N: usize = 64 * 1024;
@@ -1039,36 +1048,28 @@ pub fn dfa_corpus(literals: &[Vec<String>; 4]) -> Vec<CorpusInput> {
     add("dollar-paren-spam", repeat_to("$(a b c ", N));
 
     // Unicode blanks around RCE separators: the two inputs of the B53 design's
-    // Addendum 2 (shapes 5 and 6 behind no-break spaces), and the inputs the
-    // B55 review measured above B53's recorded RCE worst case, some with the
-    // `%2541` head that gives a value three decoded copies.
+    // Addendum 2 (shapes 5 and 6 behind no-break spaces), and units of the
+    // B55 review's measurements above B53's recorded RCE worst case.
     add("nbsp-line-spam", repeat_to("1\u{a0}\u{a0};\n ", N));
     add("nbsp-quoted-spam", repeat_to("1\u{a0}\u{a0}\u{a0};'curl' x ", N));
-    for (name, head, unit) in [
-        ("nbsp-sep-spam", "", "1\u{a0};x"),
-        ("nbsp-sep-cmd-spam", "", "1\u{a0};idx"),
-        ("ideo-sep-spam", "", "1\u{3000};"),
-        ("mixed-blank-sep-spam", "", "1\u{a0}\u{2003}\u{3000}\u{b}\u{c};"),
+    for (name, unit) in [
+        ("nbsp-sep-spam", "1\u{a0};x"),
+        ("nbsp-sep-cmd-spam", "1\u{a0};idx"),
+        ("ideo-sep-spam", "1\u{3000};"),
+        ("mixed-blank-sep-spam", "1\u{a0}\u{2003}\u{3000}\u{b}\u{c};"),
         (
             "head64-nbsp-spam",
-            "",
             "=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\u{a0}\u{a0};x",
         ),
-        ("opener-nbsp-spam", "", "=\u{a0}"),
-        ("nbsp-only", "", "\u{a0}"),
-        ("ideo-only", "", "\u{3000}"),
-        ("enspace-only", "", "\u{2002}"),
-        ("nbsp-sep-line-spam", "", "1\u{a0}\u{a0};\u{a0}\u{a0}\n"),
-        ("nbsp-and-and-spam", "", "1\u{a0}\u{a0}\u{a0}\u{a0}&&"),
-        ("positional-nbsp-spam", "", "$1a=1\u{a0}\u{a0};\u{a0}\n "),
-        ("positional-quote-nbsp-spam", "", "$1a'b'c\u{a0};\n"),
-        ("all-args-nbsp-spam", "", "$@a=1\u{a0}\u{a0};\u{a0}\n "),
-        ("positional-ideo-spam", "", "$1a\u{3000}\u{3000}\u{3000};\n"),
-        ("pct3-positional-nbsp-spam", "%2541", "$1a=1\u{a0}\u{a0};\u{a0}\n "),
-        ("pct3-positional-quote-nbsp-spam", "%2541", "$1a'b'c\u{a0};\n"),
-        ("pct3-all-args-quote-nbsp-spam", "%2541", "$@a'b'c\u{a0};\n"),
+        ("opener-nbsp-spam", "=\u{a0}"),
+        ("nbsp-only", "\u{a0}"),
+        ("ideo-only", "\u{3000}"),
+        ("enspace-only", "\u{2002}"),
+        ("nbsp-sep-line-spam", "1\u{a0}\u{a0};\u{a0}\u{a0}\n"),
+        ("nbsp-and-and-spam", "1\u{a0}\u{a0}\u{a0}\u{a0}&&"),
+        ("positional-ideo-spam", "$1a\u{3000}\u{3000}\u{3000};\n"),
     ] {
-        add(name, format!("{head}{}", repeat_to(unit, N - head.len())));
+        add(name, repeat_to(unit, N));
     }
     add("nbsp-run-then-sep", format!("1{};id", "\u{a0}".repeat(N / 2 - 3)));
     add("ideo-run-then-sep", format!("1{};id", "\u{3000}".repeat(N / 3 - 3)));
@@ -1076,6 +1077,41 @@ pub fn dfa_corpus(literals: &[Vec<String>; 4]) -> Vec<CorpusInput> {
         "sep-nbsp-run-then-break",
         format!("1;{}\nid", "\u{a0}".repeat(N / 2 - 6)),
     );
+
+    // The fourteen units of the B55 review's second cost run (P2-4), at 16, 32
+    // and 64 KiB, built as that run built them: the head, then whole units while
+    // they fit. A `%2541` head gives a value three decoded copies in the
+    // detector; here it is part of the text.
+    for (name, head, unit) in [
+        ("dollar1+nbsp", "", "$1a=1\u{a0}\u{a0};\u{a0}\n "),
+        ("dollarat+nbsp", "", "$@a=1\u{a0}\u{a0};\u{a0}\n "),
+        ("dollar1+quote+nbsp", "", "$1a'b'c\u{a0};\n"),
+        ("dollarat+quote+nbsp", "", "$@a'b'c\u{a0};\n"),
+        ("pct3+dollar1+nbsp", "%2541", "$1a=1\u{a0}\u{a0};\u{a0}\n "),
+        ("pct3+dollarat+nbsp", "%2541", "$@a=1\u{a0}\u{a0};\u{a0}\n "),
+        ("pct3+dollar1+quote+nbsp", "%2541", "$1a'b'c\u{a0};\n"),
+        ("pct3+dollarat+quote+nbsp", "%2541", "$@a'b'c\u{a0};\n"),
+        ("pct3+punct-nbsp", "%2541", "=\u{a0}"),
+        ("pct3+dollar1+punct-nbsp", "%2541", "$1a=\u{a0}"),
+        ("pct3+dollarat+punct-nbsp", "%2541", "$@a=\u{a0}"),
+        ("pct3+ideo-only", "%2541", "\u{3000}"),
+        ("pct3+dollar1+ideo", "%2541", "$1a\u{3000}\u{3000}\u{3000};\n"),
+        ("pct3+dollarat+ideo", "%2541", "$@a\u{3000}\u{3000}\u{3000};\n"),
+    ] {
+        for kib in [16, 32, 64] {
+            add(&format!("cost2-{name}-{kib}k"), whole_units(head, unit, kib * 1024));
+        }
+    }
+
+    // The further inputs of the B55 follow-up ruling's cost run: a CR around
+    // separators, positional-parameter and empty-quote runs, and line
+    // continuations.
+    add("pct3+ideo-cr", whole_units("%2541", "1\u{3000}\r;\n", N));
+    add("cr-sep-spam", repeat_to("1\r;\r&\r|", N));
+    add("cr-run-then-sep", format!("1{};id", "\r".repeat(N - 4)));
+    add("dollar1-blank-spam", repeat_to("$1 ", N));
+    add("emptyq-spam", repeat_to("a\"\"''", N));
+    add("bsnl-spam", repeat_to("a\\\n", N));
 
     corpus.extend(fixture_corpus());
     corpus
