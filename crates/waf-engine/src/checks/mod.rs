@@ -36,12 +36,16 @@ pub use sensitive::SensitiveCheck;
 pub use sql_injection::SqlInjectionCheck;
 pub use xss::XssCheck;
 
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use waf_common::metrics::{self, BudgetEvent};
 use waf_common::{DetectionResult, RequestCtx, ResponseCtx};
+
+use self::body_processors::BodyRoute;
+use self::content_security::budget::Lane1Members;
 
 /// Trait implemented by every WAF checker module.
 ///
@@ -351,7 +355,7 @@ impl Lane1BodyBudget {
     /// above the 68 KiB maximum window, a **chunked** body of unknown length
     /// satisfies both terms and is scanned in full. Budgets below the 64 KiB
     /// window size are unaffected by this.
-    fn admits_body(self, ctx: &RequestCtx) -> bool {
+    pub(crate) fn admits_body(self, ctx: &RequestCtx) -> bool {
         if self.max_body_bytes == 0 {
             return true;
         }
@@ -417,7 +421,7 @@ pub fn lane1_body_skips() -> u64 {
 /// `#[cold]`: only reachable when a budget is configured *and* exceeded, so the
 /// common path never touches any of this.
 #[cold]
-fn record_lane1_body_skip(ctx: &RequestCtx, budget: Lane1BodyBudget) {
+pub(crate) fn record_lane1_body_skip(ctx: &RequestCtx, budget: Lane1BodyBudget) {
     // docs/dos-budget.md §2.2 recorded this counter as "log-only, not exported
     // as a metric", which meant the only way to read it was to grep for a WARN
     // that is throttled to one per 30 s. The process counter stays — tests read
@@ -452,6 +456,275 @@ fn record_lane1_body_skip(ctx: &RequestCtx, budget: Lane1BodyBudget) {
     );
 }
 
+/// Which of a request's Lane 1 targets to collect (B53 D3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Lane1Parts {
+    /// Every target: the header scope and the body.
+    All,
+    /// The body copies only, because this request's header-scope targets
+    /// were already scanned clean, or refused, from the same header fields.
+    BodyOnly,
+}
+
+/// A `(location label, value)` pair the Lane 1 detectors scan.
+pub(crate) type Lane1Target = (&'static str, String);
+
+/// One request's Lane 1 targets, collected once and scanned by every detector
+/// (B53 D2), instead of once per detector.
+///
+/// Three lists, scanned in this order, which is the historical
+/// [`request_targets`] order byte for byte:
+///
+/// * `head`: path, query and cookie, each raw, then decoded, then
+///   recursively decoded;
+/// * `body`: the body copies, subject to the Lane 1 body budget;
+/// * `tail`: the curated headers ([`SCANNED_HEADERS`]), raw then decoded.
+///
+/// `head` and `tail` are the header scope: what
+/// `content_security.lane1.max_header_scan_bytes` counts and what a body
+/// window skips once it was scanned clean.
+pub(crate) struct Lane1Targets {
+    head: Vec<Lane1Target>,
+    body: Vec<Lane1Target>,
+    tail: Vec<Lane1Target>,
+    /// The request carries a body and the Lane 1 body budget withheld it.
+    body_withheld: bool,
+}
+
+impl Lane1Targets {
+    /// Collect `parts` of the request's targets. `body_budget` gates only
+    /// the body copies; [`Lane1BodyBudget::UNLIMITED`] reproduces the
+    /// pre-budget target set.
+    ///
+    /// `members` is the body window's JSON or XML members as the engine's
+    /// structured-body feed rendered them (B53 D8);
+    /// [`Lane1Members::NotFed`] renders an admitted body here instead.
+    ///
+    /// Recording an over-budget body is left to the caller, because the
+    /// counter's unit is detector invocations
+    /// ([`record_lane1_body_skip`]).
+    pub(crate) fn collect(
+        ctx: &RequestCtx,
+        body_budget: Lane1BodyBudget,
+        parts: Lane1Parts,
+        members: Lane1Members,
+    ) -> Self {
+        let mut targets = Self {
+            head: Vec::new(),
+            body: Vec::new(),
+            tail: Vec::new(),
+            body_withheld: false,
+        };
+        if parts == Lane1Parts::All {
+            collect_header_scope(ctx, &mut targets.head, &mut targets.tail);
+        }
+        targets.body_withheld = !collect_body(ctx, body_budget, members, &mut targets.body);
+        targets
+    }
+
+    /// Whether the request carries a body the Lane 1 body budget withheld.
+    pub(crate) const fn body_withheld(&self) -> bool {
+        self.body_withheld
+    }
+
+    /// Bytes of the header scope, every decoded copy included: exactly what
+    /// each detector reads from `head` and `tail` (B53 D4).
+    pub(crate) fn header_bytes(&self) -> usize {
+        self.head
+            .iter()
+            .chain(&self.tail)
+            .fold(0_usize, |sum, (_, value)| sum.saturating_add(value.len()))
+    }
+
+    /// The `n` largest header-scope targets as `(label, length)`, largest
+    /// first: what a header scan budget refusal names, without the values.
+    pub(crate) fn largest_header_targets(&self, n: usize) -> Vec<(&'static str, usize)> {
+        let mut sizes: Vec<(&'static str, usize)> = self
+            .head
+            .iter()
+            .chain(&self.tail)
+            .map(|(label, value)| (*label, value.len()))
+            .collect();
+        sizes.sort_by_key(|(_, len)| std::cmp::Reverse(*len));
+        sizes.truncate(n);
+        sizes
+    }
+
+    /// Every target in scan order, each with whether it is in the header
+    /// scope.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (bool, &'static str, &str)> {
+        self.head
+            .iter()
+            .map(|target| (true, target))
+            .chain(self.body.iter().map(|target| (false, target)))
+            .chain(self.tail.iter().map(|target| (true, target)))
+            .map(|(header, (label, value))| (header, *label, value.as_str()))
+    }
+
+    /// Digest of the request's header scope (B53 D3), compared between the
+    /// header phase and each body window.
+    ///
+    /// It hashes the raw fields the `head` and `tail` targets are derived
+    /// from, read from [`header_scope_fields`], the same list the collection
+    /// reads, so a field cannot feed the targets without feeding the digest.
+    /// Every header-scope target, label and decoded copy alike, is a pure
+    /// function of these fields, so equal digests mean equal targets, and a
+    /// body window can compare without decoding the header scope again. It
+    /// guards against an engine step changing those fields between phases;
+    /// it is not an adversarial boundary.
+    pub(crate) fn header_fingerprint(ctx: &RequestCtx) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        for field in header_scope_fields(ctx) {
+            field.value().hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
+    /// The targets as one list, in scan order.
+    pub(crate) fn into_vec(self) -> Vec<Lane1Target> {
+        let mut targets = self.head;
+        targets.extend(self.body);
+        targets.extend(self.tail);
+        targets
+    }
+}
+
+/// Push `value` raw, then decoded and recursively decoded where those
+/// differ, under the three labels given.
+fn push_decoded_three(out: &mut Vec<Lane1Target>, labels: [&'static str; 3], value: &str) {
+    let [raw, decoded_label, recursive_label] = labels;
+    out.push((raw, value.to_owned()));
+    let decoded = url_decode(value);
+    let recursive = url_decode_recursive(value);
+    let recursive_differs = recursive != decoded;
+    if decoded != value {
+        out.push((decoded_label, decoded));
+    }
+    if recursive_differs {
+        out.push((recursive_label, recursive));
+    }
+}
+
+/// One request field of the Lane 1 header scope, with its value when the
+/// request carries one.
+enum HeaderScopeField<'a> {
+    /// Path, query or cookie, scanned raw, decoded and recursively decoded
+    /// under these labels, into `head`.
+    Head([&'static str; 3], Option<&'a str>),
+    /// A curated header ([`SCANNED_HEADERS`]), scanned raw and decoded, into
+    /// `tail`.
+    Tail(&'static str, Option<&'a str>),
+}
+
+impl HeaderScopeField<'_> {
+    const fn value(&self) -> Option<&str> {
+        match self {
+            Self::Head(_, value) | Self::Tail(_, value) => *value,
+        }
+    }
+}
+
+/// The request fields the header scope is derived from, in scan order: path,
+/// query and cookie, then the curated headers. The one list both
+/// [`collect_header_scope`] and [`Lane1Targets::header_fingerprint`] read
+/// (B53 D3), so a field added here feeds both. An empty query contributes no
+/// target.
+fn header_scope_fields(ctx: &RequestCtx) -> impl Iterator<Item = HeaderScopeField<'_>> {
+    [
+        HeaderScopeField::Head(
+            ["path", "path(decoded)", "path(decoded-recursive)"],
+            Some(ctx.path.as_str()),
+        ),
+        HeaderScopeField::Head(
+            ["query", "query(decoded)", "query(decoded-recursive)"],
+            Some(ctx.query.as_str()).filter(|query| !query.is_empty()),
+        ),
+        HeaderScopeField::Head(
+            ["cookie", "cookie(decoded)", "cookie(decoded-recursive)"],
+            ctx.headers.get("cookie").map(String::as_str),
+        ),
+    ]
+    .into_iter()
+    .chain(
+        SCANNED_HEADERS
+            .iter()
+            .map(|name| HeaderScopeField::Tail(name, ctx.headers.get(*name).map(String::as_str))),
+    )
+}
+
+/// The header scope: path, query and cookie, each raw, decoded and
+/// recursively decoded, into `head`; the curated headers, raw and single
+/// decoded (H-5), into `tail`.
+fn collect_header_scope(ctx: &RequestCtx, head: &mut Vec<Lane1Target>, tail: &mut Vec<Lane1Target>) {
+    for field in header_scope_fields(ctx) {
+        match field {
+            HeaderScopeField::Head(labels, Some(value)) => push_decoded_three(head, labels, value),
+            HeaderScopeField::Tail(name, Some(value)) if !value.is_empty() => {
+                tail.push((name, value.to_owned()));
+                let decoded = url_decode(value);
+                if decoded != value {
+                    tail.push((header_decoded_label(name), decoded));
+                }
+            }
+            HeaderScopeField::Head(_, None) | HeaderScopeField::Tail(..) => {}
+        }
+    }
+}
+
+/// The request body preview (best-effort UTF-8) and its derived copies,
+/// subject to the Lane 1 body budget. Returns `false` when the request
+/// carries a body the budget withheld.
+///
+/// The admission test comes first so an over-budget body costs one
+/// comparison instead of a lossy-UTF-8 copy plus up to five decode passes.
+fn collect_body(
+    ctx: &RequestCtx,
+    body_budget: Lane1BodyBudget,
+    members: Lane1Members,
+    body: &mut Vec<Lane1Target>,
+) -> bool {
+    if ctx.body_preview.is_empty() {
+        return true;
+    }
+    if !body_budget.admits_body(ctx) {
+        return false;
+    }
+    let body_str = String::from_utf8_lossy(&ctx.body_preview);
+    push_decoded_three(body, ["body", "body(decoded)", "body(decoded-recursive)"], &body_str);
+    // What a JSON origin reads: every backslash escape decoded once.
+    // Content-type independent and quoting-agnostic, so a sniffed,
+    // single-quoted or broken document is covered too; `None` (one byte
+    // search) for a body without an escape.
+    if let Some(unescaped) = body_processors::json_unescape_once(&body_str) {
+        body.push(("body(json-unescaped)", unescaped));
+    }
+    // A UTF-16 / UTF-32 body is NUL-interleaved as bytes and matches
+    // nothing; an origin that detects the encoding reads this text.
+    if let Some(text) = body_processors::utf16_or_utf32_text(&ctx.body_preview) {
+        if let Some(unescaped) = body_processors::json_unescape_once(&text) {
+            body.push(("body(transcoded-json-unescaped)", unescaped));
+        }
+        body.push(("body(transcoded)", text));
+    }
+    // What an origin's JSON or XML parser hands the application: each member
+    // as a delimited value, the shape a form gives (B53 D8). Last, so every
+    // earlier copy keeps its attribution.
+    let rendered = match members {
+        Lane1Members::Fed(rendered) => rendered,
+        Lane1Members::NotFed => {
+            body_processors::lane1_members_whole(ctx.headers.get("content-type").map(String::as_str), &ctx.body_preview)
+        }
+    };
+    if let Some((route, rendered)) = rendered {
+        match route {
+            BodyRoute::Json { .. } => body.push(("body(json-members)", rendered)),
+            BodyRoute::Xml => body.push(("body(xml-members)", rendered)),
+            BodyRoute::None => {}
+        }
+    }
+    true
+}
+
 /// Collect all strings to inspect from the request context.
 ///
 /// Returns a list of `(location, value)` pairs so error messages can
@@ -462,103 +735,19 @@ fn record_lane1_body_skip(ctx: &RequestCtx, budget: Lane1BodyBudget) {
 /// passes, currently 5) so that
 /// double/triple-encoded evasion attempts are caught alongside the plain
 /// variants.  A curated set of request headers ([`SCANNED_HEADERS`]) is
-/// additionally scanned in raw + single-decoded form.
+/// additionally scanned in raw + single-decoded form. The list is
+/// [`Lane1Targets`] in its scan order.
 ///
-/// `body_budget` gates **only** the three body-derived entries; every other
+/// `body_budget` gates **only** the body-derived entries; every other
 /// surface is collected unconditionally. [`Lane1BodyBudget::UNLIMITED`]
 /// reproduces the pre-budget target set byte for byte; the shipped default
-/// ([`Lane1BodyBudget::DEFAULT`], 64 KiB) drops all three for a larger body.
-pub(crate) fn request_targets(ctx: &RequestCtx, body_budget: Lane1BodyBudget) -> Vec<(&'static str, String)> {
-    let mut targets = Vec::new();
-
-    // Raw, decoded, and recursively-decoded path
-    targets.push(("path", ctx.path.clone()));
-    let path_decoded = url_decode(&ctx.path);
-    let path_recursive = url_decode_recursive(&ctx.path);
-    if path_decoded != ctx.path {
-        targets.push(("path(decoded)", path_decoded.clone()));
+/// ([`Lane1BodyBudget::DEFAULT`], 64 KiB) drops them for a larger body.
+pub(crate) fn request_targets(ctx: &RequestCtx, body_budget: Lane1BodyBudget) -> Vec<Lane1Target> {
+    let targets = Lane1Targets::collect(ctx, body_budget, Lane1Parts::All, Lane1Members::NotFed);
+    if targets.body_withheld() {
+        record_lane1_body_skip(ctx, body_budget);
     }
-    if path_recursive != path_decoded {
-        targets.push(("path(decoded-recursive)", path_recursive));
-    }
-
-    // Raw, decoded, and recursively-decoded query string
-    if !ctx.query.is_empty() {
-        targets.push(("query", ctx.query.clone()));
-        let query_decoded = url_decode(&ctx.query);
-        let query_recursive = url_decode_recursive(&ctx.query);
-        if query_decoded != ctx.query {
-            targets.push(("query(decoded)", query_decoded.clone()));
-        }
-        if query_recursive != query_decoded {
-            targets.push(("query(decoded-recursive)", query_recursive));
-        }
-    }
-
-    // Cookie header
-    if let Some(cookie) = ctx.headers.get("cookie") {
-        targets.push(("cookie", cookie.clone()));
-        let cookie_decoded = url_decode(cookie);
-        let cookie_recursive = url_decode_recursive(cookie);
-        if cookie_decoded != *cookie {
-            targets.push(("cookie(decoded)", cookie_decoded.clone()));
-        }
-        if cookie_recursive != cookie_decoded {
-            targets.push(("cookie(decoded-recursive)", cookie_recursive));
-        }
-    }
-
-    // Request body preview (best-effort UTF-8), subject to the Lane 1 body
-    // budget. The admission test comes first so an over-budget body costs one
-    // comparison instead of a lossy-UTF-8 copy plus up to five decode passes.
-    if !ctx.body_preview.is_empty() {
-        if body_budget.admits_body(ctx) {
-            let body_str = String::from_utf8_lossy(&ctx.body_preview).into_owned();
-            targets.push(("body", body_str.clone()));
-            let body_decoded = url_decode(&body_str);
-            let body_recursive = url_decode_recursive(&body_str);
-            if body_decoded != body_str {
-                targets.push(("body(decoded)", body_decoded.clone()));
-            }
-            if body_recursive != body_decoded {
-                targets.push(("body(decoded-recursive)", body_recursive));
-            }
-            // What a JSON origin reads: every backslash escape decoded once.
-            // Content-type independent and quoting-agnostic, so a sniffed,
-            // single-quoted or broken document is covered too; `None` (one
-            // byte search) for a body without an escape.
-            if let Some(unescaped) = body_processors::json_unescape_once(&body_str) {
-                targets.push(("body(json-unescaped)", unescaped));
-            }
-            // A UTF-16 / UTF-32 body is NUL-interleaved as bytes and matches
-            // nothing; an origin that detects the encoding reads this text.
-            if let Some(text) = body_processors::utf16_or_utf32_text(&ctx.body_preview) {
-                if let Some(unescaped) = body_processors::json_unescape_once(&text) {
-                    targets.push(("body(transcoded-json-unescaped)", unescaped));
-                }
-                targets.push(("body(transcoded)", text));
-            }
-        } else {
-            record_lane1_body_skip(ctx, body_budget);
-        }
-    }
-
-    // Curated request headers (raw + single decode) — H-5.
-    for name in SCANNED_HEADERS {
-        let Some(value) = ctx.headers.get(*name) else {
-            continue;
-        };
-        if value.is_empty() {
-            continue;
-        }
-        targets.push((*name, value.clone()));
-        let decoded = url_decode(value);
-        if decoded != *value {
-            targets.push((header_decoded_label(name), decoded));
-        }
-    }
-
-    targets
+    targets.into_vec()
 }
 
 #[cfg(test)]
@@ -826,5 +1015,107 @@ mod tests {
         // passes, leaving one encoded layer (%3C) un-decoded rather than
         // resolving all the way to `<`.
         assert_eq!(url_decode_recursive("%25252525253C"), "%3C");
+    }
+
+    // ── Header-scope fingerprint (B53 D3) ───────────────────────────────────
+
+    type Mutation = Box<dyn Fn(&mut RequestCtx)>;
+
+    fn header_scope(ctx: &RequestCtx) -> Vec<Lane1Target> {
+        let targets = Lane1Targets::collect(ctx, Lane1BodyBudget::DEFAULT, Lane1Parts::All, Lane1Members::NotFed);
+        targets.head.into_iter().chain(targets.tail).collect()
+    }
+
+    /// A request carrying a value in every field of the header scope, and in
+    /// fields outside it.
+    fn full_ctx() -> RequestCtx {
+        let mut headers: HashMap<String, String> = SCANNED_HEADERS
+            .iter()
+            .map(|name| ((*name).to_string(), format!("{name}-value")))
+            .collect();
+        headers.insert("cookie".into(), "sid=1".into());
+        headers.insert("accept".into(), "text/html".into());
+        headers.insert("authorization".into(), "Bearer abc".into());
+        let mut ctx = ctx_with_headers(headers);
+        ctx.path = "/search".into();
+        ctx.query = "q=shoes".into();
+        ctx.body_preview = Bytes::from_static(b"a=1");
+        ctx.content_length = 3;
+        ctx
+    }
+
+    /// Every field that feeds the header-scope targets feeds the fingerprint:
+    /// changing any one of them, or removing it, changes both. Fields outside
+    /// the scope change neither. The curated headers are read from
+    /// [`SCANNED_HEADERS`] itself, so a header added there is covered here.
+    #[test]
+    fn every_header_scope_field_feeds_the_fingerprint() {
+        let base = full_ctx();
+        let base_fp = Lane1Targets::header_fingerprint(&base);
+        let base_scope = header_scope(&base);
+        assert_eq!(Lane1Targets::header_fingerprint(&full_ctx()), base_fp, "deterministic");
+
+        let mut mutations: Vec<(String, Mutation)> = vec![
+            ("path".into(), Box::new(|c: &mut RequestCtx| c.path.push('x'))),
+            ("query".into(), Box::new(|c: &mut RequestCtx| c.query.push('x'))),
+            ("query removed".into(), Box::new(|c: &mut RequestCtx| c.query.clear())),
+        ];
+        for name in std::iter::once("cookie").chain(SCANNED_HEADERS.iter().copied()) {
+            mutations.push((
+                name.to_string(),
+                Box::new(move |c: &mut RequestCtx| {
+                    if let Some(value) = c.headers.get_mut(name) {
+                        value.push('x');
+                    }
+                }),
+            ));
+            mutations.push((
+                format!("{name} removed"),
+                Box::new(move |c: &mut RequestCtx| {
+                    c.headers.remove(name);
+                }),
+            ));
+        }
+        assert_eq!(mutations.len(), 3 + 2 * (1 + SCANNED_HEADERS.len()));
+        assert_eq!(header_scope_fields(&base).count(), 3 + SCANNED_HEADERS.len());
+        for (label, mutate) in &mutations {
+            let mut ctx = full_ctx();
+            mutate(&mut ctx);
+            assert_ne!(header_scope(&ctx), base_scope, "{label}: the targets change");
+            assert_ne!(
+                Lane1Targets::header_fingerprint(&ctx),
+                base_fp,
+                "{label}: so does the fingerprint"
+            );
+        }
+
+        let outside: [(&str, Mutation); 3] = [
+            (
+                "accept",
+                Box::new(|c: &mut RequestCtx| {
+                    c.headers.insert("accept".into(), "*/*".into());
+                }),
+            ),
+            (
+                "authorization",
+                Box::new(|c: &mut RequestCtx| {
+                    c.headers.remove("authorization");
+                }),
+            ),
+            (
+                "body",
+                Box::new(|c: &mut RequestCtx| c.body_preview = Bytes::from_static(b"a=2")),
+            ),
+        ];
+        for (label, mutate) in outside {
+            let mut ctx = full_ctx();
+            mutate(&mut ctx);
+            assert_eq!(header_scope(&ctx), base_scope, "{label}: outside the scope");
+            assert_eq!(
+                Lane1Targets::header_fingerprint(&ctx),
+                base_fp,
+                "{label}: outside the fingerprint"
+            );
+        }
     }
 }

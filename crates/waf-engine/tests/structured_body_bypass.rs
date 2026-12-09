@@ -89,6 +89,7 @@ fn frozen_lane2_clock() -> Lane2Clock {
 fn build_engine(cfg: &AppConfig) -> Result<WafEngine, Box<dyn std::error::Error>> {
     let mut content_security = RuntimeContentSecurityConfig::compile(&cfg.content_security)?;
     content_security.lane2_clock = frozen_lane2_clock();
+    content_security.lane1_clock = frozen_lane2_clock();
     let db = Arc::new(Database::connect_lazy_for_tests()?);
     let engine = WafEngine::new(
         db,

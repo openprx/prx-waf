@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use waf_common::content_security_config::ContentSecurityConfig;
 
@@ -148,6 +148,11 @@ pub struct RuntimeContentSecurityConfig {
     /// *both* lanes — it is the one place that constructs the four frozen Lane 1
     /// detectors — so this is the config that already reaches them.
     pub lane1_body_budget: Lane1BodyBudget,
+    /// Most bytes the Lane 1 detectors may read from one request's header
+    /// scope, decoded copies included (`[content_security.lane1]
+    /// max_header_scan_bytes`, B53 D4). Over it the request is refused with
+    /// `LANE1-001`. `0` = unlimited.
+    pub lane1_header_scan_budget: usize,
     pub breaker: BreakerConfig,
     pub scoring: RuntimeScoringConfig,
     /// Per-rule amendment to the detectors' compiled-in `default_on` states,
@@ -164,6 +169,11 @@ pub struct RuntimeContentSecurityConfig {
     /// replace it (see [`Lane2Clock::from_fn`]), and nothing else should.
     #[doc(hidden)]
     pub lane2_clock: Lane2Clock,
+    /// The clock the Lane 1 deadline (`budget.lane1_deadline`, B53 D5) is
+    /// measured on. Always the system clock when compiled from a config file;
+    /// tests replace it, and nothing else should.
+    #[doc(hidden)]
+    pub lane1_clock: Lane2Clock,
 }
 
 impl Default for RuntimeContentSecurityConfig {
@@ -182,11 +192,13 @@ impl Default for RuntimeContentSecurityConfig {
             rollout_salt: String::new(),
             budget: Budget::default(),
             lane1_body_budget: Lane1BodyBudget::DEFAULT,
+            lane1_header_scan_budget: waf_common::content_security_config::DEFAULT_LANE1_MAX_HEADER_SCAN_BYTES,
             breaker: BreakerConfig::default(),
             scoring: RuntimeScoringConfig::default(),
             rule_toggles: RuleToggles::default(),
             uninspectable_body: UninspectableBodyPolicy::Block,
             lane2_clock: Lane2Clock::system(),
+            lane1_clock: Lane2Clock::system(),
         }
     }
 }
@@ -228,8 +240,12 @@ impl RuntimeContentSecurityConfig {
             hpp_enabled: cfg.hpp,
             rollout_bps: cfg.rollout_bps,
             rollout_salt: cfg.rollout_salt.clone(),
-            budget: Budget::from_config(&cfg.budget),
+            budget: Budget {
+                lane1_deadline: Duration::from_millis(cfg.lane1.deadline_ms),
+                ..Budget::from_config(&cfg.budget)
+            },
             lane1_body_budget: Lane1BodyBudget::from_bytes(cfg.lane1.max_body_bytes),
+            lane1_header_scan_budget: cfg.lane1.max_header_scan_bytes,
             breaker: BreakerConfig::from_config(&cfg.breaker),
             scoring: RuntimeScoringConfig::compile(cfg)?,
             // Resolved here, against the engine's rule inventory, for the same
@@ -239,6 +255,7 @@ impl RuntimeContentSecurityConfig {
             rule_toggles: RuleToggles::resolve(&cfg.rules_enabled, &cfg.rules_disabled)?,
             uninspectable_body: parse_uninspectable_body(&cfg.uninspectable_body)?,
             lane2_clock: Lane2Clock::system(),
+            lane1_clock: Lane2Clock::system(),
         })
     }
 }
@@ -261,6 +278,25 @@ mod tests {
 
     /// Audit V1, CS-01: the deadline and the header-scope caps compile into
     /// the runtime budget, and the clock is the system's.
+    #[test]
+    fn lane1_header_budget_and_deadline_compile() {
+        let rt = RuntimeContentSecurityConfig::compile(&ContentSecurityConfig::default()).expect("valid");
+        assert_eq!(rt.lane1_header_scan_budget, 262_144);
+        assert_eq!(rt.budget.lane1_deadline, Duration::from_millis(50));
+        assert_eq!(format!("{:?}", rt.lane1_clock), "Lane2Clock(system)");
+        let mut cfg = ContentSecurityConfig::default();
+        cfg.lane1.max_header_scan_bytes = 0;
+        cfg.lane1.deadline_ms = 0;
+        let rt = RuntimeContentSecurityConfig::compile(&cfg).expect("valid");
+        assert_eq!(
+            (rt.lane1_header_scan_budget, rt.budget.lane1_deadline),
+            (0, Duration::ZERO)
+        );
+        let default = RuntimeContentSecurityConfig::default();
+        assert_eq!(default.lane1_header_scan_budget, 262_144);
+        assert_eq!(default.budget.lane1_deadline, Duration::from_millis(50));
+    }
+
     #[test]
     fn lane2_deadline_and_header_caps_compile() {
         let mut cfg = ContentSecurityConfig::default();

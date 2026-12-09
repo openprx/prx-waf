@@ -328,6 +328,41 @@ pub struct StructuredWindow {
     pub xml: Option<XmlBody>,
     /// Everything CRS reads of a `multipart/*` body; `None` for other bodies.
     pub multipart: Option<MultipartWindow>,
+    /// Lane 1's view of this window's members (B53 D8): `name=value`
+    /// entries joined by `&`, the urlencoded-form shape Lane 1 already reads,
+    /// with values decoded once and never percent-encoded, and every member
+    /// rendered (no count cap, no fold). `None` unless it was requested for
+    /// this window (see [`StructuredBodyScanner::request_lane1_members`]) and
+    /// the window brought a member.
+    ///
+    /// - A JSON leaf is named by its own key, at most
+    ///   [`JSON_KEY_NAME_BYTES`]; an array element, a comment, literal
+    ///   extraction text, the zero-byte UTF-8 reading and the text of a key
+    ///   longer than that are anonymous (`=value`).
+    /// - An XML text run between two tags is named by the local name of the
+    ///   tag before it; a whitespace-only run is skipped, and CDATA, comments
+    ///   and processing instructions do not split a run. Each attribute is
+    ///   `local-name=value`. References are decoded as for `XML:/*`.
+    ///
+    /// Every name is read from the window's own bytes just before its value
+    /// (a key, a tag), and an open value or run is flushed at the window end
+    /// with the same 4 KiB overlap as a fragment, so the rendering stays
+    /// within about 1.5 times the window plus that overlap.
+    pub lane1_members: Option<String>,
+}
+
+/// Append one `name=value` entry to a Lane 1 rendering (B53 D8). A member
+/// with neither a name nor a value adds nothing.
+fn push_lane1_entry(out: &mut String, name: &str, value: &str) {
+    if name.is_empty() && value.is_empty() {
+        return;
+    }
+    if !out.is_empty() {
+        out.push('&');
+    }
+    out.push_str(name);
+    out.push('=');
+    out.push_str(value);
 }
 
 /// What `ModSecurity`'s XML body processor exposes to the two `XPath` selectors
@@ -1019,6 +1054,11 @@ pub struct StructuredBodyScanner {
     /// NUL-stripped bytes fed to the mirror: its positions.
     mirrored: u64,
     findings: Findings,
+    /// Render [`StructuredWindow::lane1_members`] for the next window only.
+    lane1_requested: bool,
+    /// The CRS reads this body's members, so a window that folds members is
+    /// counted under `crs_body_processor`. Off when only Lane 1 reads them.
+    crs_reads: bool,
 }
 
 impl StructuredBodyScanner {
@@ -1035,7 +1075,23 @@ impl StructuredBodyScanner {
             mirror: None,
             mirrored: 0,
             findings: Findings::new(),
+            lane1_requested: false,
+            crs_reads: true,
         }
+    }
+
+    /// Render [`StructuredWindow::lane1_members`] for the next window fed
+    /// (B53 D8). Without the request a window's members are exactly what
+    /// they were before Lane 1 read them.
+    pub const fn request_lane1_members(&mut self) {
+        self.lane1_requested = true;
+    }
+
+    /// Whether the CRS reads the members of the windows fed from now on: when
+    /// only Lane 1 does, a window whose members past the caps are folded is
+    /// not counted as a CRS body-processor event.
+    pub const fn set_crs_reads(&mut self, crs_reads: bool) {
+        self.crs_reads = crs_reads;
     }
 
     /// Feed one window, `window[0]` sitting at absolute body `offset`, and
@@ -1053,7 +1109,11 @@ impl StructuredBodyScanner {
     /// whole body or at least 64 KiB.
     pub fn feed(&mut self, content_type: Option<&str>, window: &[u8], offset: u64) -> StructuredWindow {
         if offset == 0 && self.started {
-            *self = Self::new();
+            *self = Self {
+                lane1_requested: self.lane1_requested,
+                crs_reads: self.crs_reads,
+                ..Self::new()
+            };
         }
         let end = offset.saturating_add(len_u64(window));
         let (new, gap) = if offset <= self.consumed {
@@ -1071,6 +1131,7 @@ impl StructuredBodyScanner {
         if self.started {
             self.lex(new, abs, gap, &mut out);
         }
+        self.lane1_requested = false;
         out.route = self.route();
         out
     }
@@ -1112,7 +1173,9 @@ impl StructuredBodyScanner {
             } else {
                 Opening::Json
             };
-            self.mirror = Some(Box::new(JsonScanner::new(mirror)));
+            let mut mirror = JsonScanner::new(mirror);
+            mirror.lane1_names = Lane1Names::Anonymous;
+            self.mirror = Some(Box::new(mirror));
         }
         self.lexer = Lexer::Json(Box::new(JsonScanner::new(opening)));
     }
@@ -1135,7 +1198,13 @@ impl StructuredBodyScanner {
             }
         };
         let mut handoff = None;
-        let mut emitter = Emitter::default();
+        let lane1 = self.lane1_requested;
+        let mut emitter = Emitter {
+            lane1: lane1.then(String::new),
+            count_folds: self.crs_reads,
+            ..Emitter::default()
+        };
+        let mut xml_lane1 = None;
         match &mut self.lexer {
             Lexer::Inactive => {}
             Lexer::Json(json) => {
@@ -1153,7 +1222,9 @@ impl StructuredBodyScanner {
                 out.xml = Some(if text.is_empty() {
                     XmlBody::default()
                 } else {
-                    xml.feed(text, at, &mut self.findings)
+                    let (body, rendered) = xml.feed(text, at, self.crs_reads, lane1, &mut self.findings);
+                    xml_lane1 = rendered;
+                    body
                 });
             }
             Lexer::Multipart(scanner) => {
@@ -1171,7 +1242,9 @@ impl StructuredBodyScanner {
             let mut xml = Box::new(XmlScanner::new());
             let rest = text.get(from..).unwrap_or_default();
             let at = at.saturating_add(len_u64(text.get(..from).unwrap_or_default()));
-            out.xml = Some(xml.feed(rest, at, &mut self.findings));
+            let (body, rendered) = xml.feed(rest, at, self.crs_reads, lane1, &mut self.findings);
+            out.xml = Some(body);
+            xml_lane1 = rendered;
             self.lexer = Lexer::Xml(xml);
         }
         if let Some(mirror) = &mut self.mirror {
@@ -1194,7 +1267,19 @@ impl StructuredBodyScanner {
                 self.mirror = None;
             }
         }
+        let json_lane1 = emitter.lane1.take();
         out.args = emitter.finish();
+        if lane1 {
+            // A sniffed body that turned out to be XML can bring both.
+            let mut rendered = json_lane1.unwrap_or_default();
+            if let Some(xml) = xml_lane1.filter(|xml| !xml.is_empty()) {
+                if !rendered.is_empty() {
+                    rendered.push('&');
+                }
+                rendered.push_str(&xml);
+            }
+            out.lane1_members = (!rendered.is_empty()).then_some(rendered);
+        }
     }
 
     /// The route this body took. A sniffed body is [`BodyRoute::None`] until
@@ -1267,6 +1352,20 @@ impl StructuredBodyScanner {
 /// phase.
 pub fn scan_whole(content_type: Option<&str>, body: &[u8]) -> StructuredWindow {
     StructuredBodyScanner::new().feed(content_type, body, 0)
+}
+
+/// Lane 1's rendering of a whole body held in one buffer (B53 D8), for the
+/// callers that carry no request state: the streaming scanner fed once with
+/// the rendering requested, so it equals the window path's for a body that
+/// fits in one window. `None` for a body that is not read as JSON or XML,
+/// or that brought no member.
+pub fn lane1_members_whole(content_type: Option<&str>, body: &[u8]) -> Option<(BodyRoute, String)> {
+    let mut scanner = StructuredBodyScanner::new();
+    scanner.set_crs_reads(false);
+    scanner.request_lane1_members();
+    let window = scanner.feed(content_type, body, 0);
+    let rendered = window.lane1_members?;
+    matches!(window.route, BodyRoute::Json { .. } | BodyRoute::Xml).then_some((window.route, rendered))
 }
 
 /// `usize` to `u64`, saturating (lossless on every supported target).
@@ -1754,6 +1853,9 @@ struct NamePath {
     key_bytes: usize,
     cache: String,
     dirty: bool,
+    /// Depth of an object whose current key was longer than
+    /// [`JSON_KEY_NAME_BYTES`]: Lane 1 does not name its value (B53 D8).
+    long_at: Option<u16>,
 }
 
 impl NamePath {
@@ -1764,6 +1866,9 @@ impl NamePath {
 
     /// Forget the keys of every object at `depth` or deeper.
     fn truncate_from(&mut self, depth: u16) {
+        if self.long_at.is_some_and(|long| long >= depth) {
+            self.long_at = None;
+        }
         while let Some((d, key)) = self.segs.back() {
             if *d < depth {
                 break;
@@ -1790,6 +1895,26 @@ impl NamePath {
 
     fn is_empty(&self) -> bool {
         self.segs.is_empty()
+    }
+
+    /// The object at `depth` read a key longer than [`JSON_KEY_NAME_BYTES`].
+    const fn mark_long(&mut self, depth: u16) {
+        self.long_at = Some(depth);
+    }
+
+    /// Lane 1's name for a value in the object at `depth`: the key it read
+    /// last. `""` when the innermost container is not an object (an array
+    /// element), and when that key was longer than [`JSON_KEY_NAME_BYTES`]:
+    /// its whole text is an entry of its own just before, so naming the
+    /// value too would render its first bytes twice.
+    fn leaf_key(&self, depth: u16) -> &str {
+        if self.long_at == Some(depth) {
+            return "";
+        }
+        self.segs
+            .back()
+            .filter(|(d, _)| *d == depth)
+            .map_or("", |(_, key)| key.as_str())
     }
 
     fn name(&mut self) -> &str {
@@ -1820,6 +1945,11 @@ struct RawText {
     buf: Vec<u8>,
     /// Bytes arrived since the last emission.
     fresh: bool,
+    /// The text is the rest of the body in literal extraction. Lane 1 reads
+    /// it already, whole, as the `body` and `body(json-unescaped)` targets,
+    /// and its extracted literals are rendered one by one; rendering the
+    /// text as well would cost the window's bytes a second time (B53 D8).
+    extraction: bool,
 }
 
 impl RawText {
@@ -1849,6 +1979,9 @@ impl RawText {
         };
         let text = String::from_utf8_lossy(head);
         let value = json_unescape_once(&text).unwrap_or_else(|| text.into_owned());
+        if !self.extraction {
+            out.lane1_entry("", &value);
+        }
         out.member("", value);
         self.fresh = false;
         if self.buf.len() > FRAGMENT_OVERLAP_BYTES {
@@ -1879,9 +2012,20 @@ struct Emitter {
     folding: bool,
     /// The fold ends with `key=` and the next value belongs to it.
     after_key: bool,
+    /// Lane 1's rendering of the window, when requested (B53 D8).
+    lane1: Option<String>,
+    /// A window that folds is counted (the CRS reads its members).
+    count_folds: bool,
 }
 
 impl Emitter {
+    /// One entry of Lane 1's rendering, when it is requested.
+    fn lane1_entry(&mut self, name: &str, value: &str) {
+        if let Some(out) = &mut self.lane1 {
+            push_lane1_entry(out, name, value);
+        }
+    }
+
     const fn folding(&self) -> bool {
         self.folding
     }
@@ -1927,8 +2071,10 @@ impl Emitter {
 
     fn finish(mut self) -> Vec<(String, String)> {
         if !self.fold.is_empty() {
-            // Existing label, now meaning "folded in a window".
-            metrics::record_budget_event(BudgetEvent::CrsJsonArgsExceeded);
+            if self.count_folds {
+                // Existing label, now meaning "folded in a window".
+                metrics::record_budget_event(BudgetEvent::CrsJsonArgsExceeded);
+            }
             self.args.push((String::new(), self.fold));
         }
         self.args
@@ -1959,6 +2105,17 @@ struct JsonScanner {
     extract_at: u64,
     /// The XSSI prefix `)]}'` was just read: one `,` may follow it.
     after_xssi: bool,
+    /// How this scanner's members are named in Lane 1's rendering.
+    lane1_names: Lane1Names,
+}
+
+/// How a JSON scanner names its members in Lane 1's rendering (B53 D8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lane1Names {
+    /// A leaf by its own key.
+    ByKey,
+    /// Every member anonymous: the zero-byte UTF-8 reading.
+    Anonymous,
 }
 
 impl JsonScanner {
@@ -1978,6 +2135,7 @@ impl JsonScanner {
             raw: RawText::default(),
             extract_at: 0,
             after_xssi: false,
+            lane1_names: Lane1Names::ByKey,
         }
     }
 
@@ -2300,7 +2458,7 @@ impl JsonScanner {
         if !frame.emitted && !self.path.is_empty() {
             // An empty container still names a parameter: `{"$where": {}}`
             // must reach `ARGS_NAMES`.
-            self.member(String::new(), true, out);
+            self.member_of(String::new(), true, false, out);
         } else if frame.emitted
             && let Some(parent) = self.stack.last_mut()
         {
@@ -2404,6 +2562,7 @@ impl JsonScanner {
         if self.mode != JsonMode::Extract {
             self.mode = JsonMode::Extract;
             self.extract_at = pos;
+            self.raw.extraction = true;
         }
     }
 
@@ -2585,6 +2744,7 @@ impl JsonScanner {
 
     /// A key closed: it names everything below it.
     fn key_done(&mut self, out: &mut Emitter) {
+        let long = self.long_key;
         let head = if self.long_key {
             // The tail since the last fragment is still unread; the key is
             // emitted in full as a value under the parent path.
@@ -2599,6 +2759,9 @@ impl JsonScanner {
         let key = truncate_utf8(String::from_utf8_lossy(&head).into_owned(), JSON_KEY_NAME_BYTES);
         out.key(&key);
         self.path.set(self.depth(), key);
+        if long {
+            self.path.mark_long(self.depth());
+        }
         if let Some(frame) = self.stack.last_mut() {
             frame.expect = Expect::ObjColon;
         }
@@ -2639,10 +2802,25 @@ impl JsonScanner {
         }
     }
 
+    /// Emit the open token's text: a value, a literal, or a long key's own
+    /// text.
     fn member(&mut self, value: String, named: bool, out: &mut Emitter) {
+        let key_text = self.leaf == Leaf::Key;
+        self.member_of(value, named, key_text, out);
+    }
+
+    fn member_of(&mut self, value: String, named: bool, key_text: bool, out: &mut Emitter) {
         if let Some(frame) = self.stack.last_mut() {
             frame.emitted = true;
         }
+        // Lane 1 names a leaf by its own key only: an array element, a key's
+        // own text and the anonymous readings are `=value` (B53 D8).
+        let lane1_name = if !named || self.lane1_names == Lane1Names::Anonymous || key_text {
+            ""
+        } else {
+            self.path.leaf_key(self.depth())
+        };
+        out.lane1_entry(lane1_name, &value);
         if !named {
             out.member("", value);
         } else if out.folding() {
@@ -2780,6 +2958,82 @@ struct XmlAcc {
     /// The attribute values that also reach `XML:/*`, joined by
     /// [`FOLD_SEPARATOR`].
     attr_text: String,
+    /// Lane 1's rendering of the window, when requested (B53 D8).
+    lane1: Option<XmlLane1>,
+}
+
+impl XmlAcc {
+    /// A start, empty or end tag named `name` ends the open text run, and
+    /// names the next one.
+    fn lane1_tag(&mut self, name: &[u8]) {
+        if let Some(lane1) = &mut self.lane1 {
+            lane1.end_run(&self.text);
+            lane1.name = truncate_utf8(String::from_utf8_lossy(name).into_owned(), JSON_KEY_NAME_BYTES);
+        }
+    }
+
+    /// An attribute, `local-name=value`.
+    fn lane1_attr(&mut self, name: &[u8], value: &str) {
+        if let Some(lane1) = &mut self.lane1 {
+            let name = truncate_utf8(String::from_utf8_lossy(name).into_owned(), JSON_KEY_NAME_BYTES);
+            push_lane1_entry(&mut lane1.out, &name, value);
+        }
+    }
+}
+
+/// Lane 1's rendering of the XML members while a window is read (B53 D8).
+/// The text of a run is the part of [`XmlAcc::text`] since the last tag, so
+/// building it copies nothing until the run ends.
+#[derive(Debug, Default)]
+struct XmlLane1 {
+    /// `name=value` entries joined by `&`.
+    out: String,
+    /// The local name of the last tag: what the run after it is named.
+    name: String,
+    /// Where in [`XmlAcc::text`] the open run starts.
+    run_start: usize,
+    /// The last [`FRAGMENT_OVERLAP_BYTES`] of a run the previous window left
+    /// open, ahead of this window's part of it.
+    carried: String,
+}
+
+impl XmlLane1 {
+    /// The open run as it stands: the carried tail, then this window's part.
+    fn run<'a>(&self, text: &'a str) -> Option<Cow<'a, str>> {
+        let new = text.get(self.run_start..).filter(|new| !new.is_empty())?;
+        Some(if self.carried.is_empty() {
+            Cow::Borrowed(new)
+        } else {
+            Cow::Owned(format!("{}{new}", self.carried))
+        })
+    }
+
+    /// A tag ended the run: render it unless it is only whitespace.
+    fn end_run(&mut self, text: &str) {
+        if let Some(run) = self.run(text)
+            && !is_xml_whitespace(&run)
+        {
+            push_lane1_entry(&mut self.out, &self.name, &run);
+        }
+        self.carried.clear();
+        self.run_start = text.len();
+    }
+
+    /// The window ended inside a run: render it as a fragment and carry its
+    /// last [`FRAGMENT_OVERLAP_BYTES`] into the next window.
+    fn end_window(&mut self, text: &str) {
+        if let Some(run) = self.run(text) {
+            if !is_xml_whitespace(&run) {
+                push_lane1_entry(&mut self.out, &self.name, &run);
+            }
+            self.carried = text_tail(&run, FRAGMENT_OVERLAP_BYTES);
+        }
+    }
+}
+
+/// Only the four XML whitespace characters (or nothing).
+fn is_xml_whitespace(text: &str) -> bool {
+    text.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
 }
 
 /// Restartable XML lexer. quick-xml carries no lexical state between events,
@@ -2794,6 +3048,10 @@ struct XmlScanner {
     carry: Vec<u8>,
     /// The last [`XML_TEXT_OVERLAP_BYTES`] of text emitted.
     tail: String,
+    /// Lane 1 (B53 D8): the name of the open run, and the tail of it a
+    /// window end left open. Kept only while the rendering is requested.
+    lane1_name: String,
+    lane1_carry: String,
 }
 
 impl XmlScanner {
@@ -2802,11 +3060,33 @@ impl XmlScanner {
             mode: XmlMode::Markup,
             carry: Vec::new(),
             tail: String::new(),
+            lane1_name: String::new(),
+            lane1_carry: String::new(),
         }
     }
 
-    fn feed(&mut self, new: &[u8], abs: u64, f: &mut Findings) -> XmlBody {
+    /// Read one window. `lane1` renders Lane 1's view of it as well;
+    /// `count_folds` counts a window whose attributes are folded.
+    fn feed(
+        &mut self,
+        new: &[u8],
+        abs: u64,
+        count_folds: bool,
+        lane1: bool,
+        f: &mut Findings,
+    ) -> (XmlBody, Option<String>) {
         let mut acc = XmlAcc::default();
+        if lane1 {
+            acc.lane1 = Some(XmlLane1 {
+                name: mem::take(&mut self.lane1_name),
+                carried: mem::take(&mut self.lane1_carry),
+                ..XmlLane1::default()
+            });
+        } else {
+            // A window Lane 1 does not read breaks its view of the run.
+            self.lane1_name.clear();
+            self.lane1_carry.clear();
+        }
         let carried = mem::take(&mut self.carry);
         let base = abs.saturating_sub(len_u64(&carried));
         if carried.is_empty() {
@@ -2816,7 +3096,13 @@ impl XmlScanner {
             joined.extend_from_slice(new);
             self.lex(&joined, base, &mut acc, f);
         }
-        self.finish_window(acc)
+        let rendered = acc.lane1.take().map(|mut lane1| {
+            lane1.end_window(&acc.text);
+            self.lane1_name = lane1.name;
+            self.lane1_carry = lane1.carried;
+            lane1.out
+        });
+        (self.finish_window(acc, count_folds), rendered)
     }
 
     fn desync(&mut self, abs: u64, f: &mut Findings) {
@@ -3001,7 +3287,7 @@ impl XmlScanner {
     /// window's text, then its attribute values (kept out of the tail, so a
     /// text payload cut by the window end still reads contiguously in the
     /// next window), and the attributes with the per-window cap applied.
-    fn finish_window(&mut self, acc: XmlAcc) -> XmlBody {
+    fn finish_window(&mut self, acc: XmlAcc, count_folds: bool) -> XmlBody {
         let mut text = if acc.text.is_empty() {
             String::new()
         } else {
@@ -3020,8 +3306,10 @@ impl XmlScanner {
         if attrs.len() > MAX_XML_ATTRS {
             let rest = attrs.split_off(MAX_XML_ATTRS - 1);
             attrs.push(rest.join(FOLD_SEPARATOR));
-            // Existing label, now meaning "folded in a window".
-            metrics::record_budget_event(BudgetEvent::CrsXmlAttrsExceeded);
+            if count_folds {
+                // Existing label, now meaning "folded in a window".
+                metrics::record_budget_event(BudgetEvent::CrsXmlAttrsExceeded);
+            }
         }
         XmlBody { text, attrs }
     }
@@ -3041,8 +3329,10 @@ fn markup_event(event: &Event<'_>, pos: u64, len: u64, acc: &mut XmlAcc, f: &mut
             if oversized {
                 f.lose(UninspectableReason::XmlMarkupBytes, pos);
             }
+            acc.lane1_tag(element.local_name().as_ref());
             collect_attrs(element, acc, pos, f);
         }
+        Event::End(element) => acc.lane1_tag(element.local_name().as_ref()),
         Event::DocType(doctype) => {
             if oversized {
                 f.lose(UninspectableReason::XmlMarkupBytes, pos);
@@ -3294,6 +3584,7 @@ fn collect_attrs(element: &BytesStart<'_>, acc: &mut XmlAcc, pos: u64, f: &mut F
                 if value.is_empty() {
                     continue;
                 }
+                acc.lane1_attr(attr.key.local_name().as_ref(), &value);
                 if !acc.attr_text.is_empty() {
                     acc.attr_text.push_str(FOLD_SEPARATOR);
                 }
@@ -5206,6 +5497,360 @@ mod tests {
         ];
         for (input, expected) in cases {
             assert_eq!(json_unescape_once(input).as_deref(), *expected, "{input}");
+        }
+    }
+
+    // ── Lane 1's rendering of the members (B53 D8) ──────────────────────────
+
+    /// The rendering of a whole body fed as one window, requested.
+    fn rendered(content_type: Option<&str>, body: &[u8]) -> Option<String> {
+        let mut scanner = StructuredBodyScanner::new();
+        scanner.request_lane1_members();
+        scanner.feed(content_type, body, 0).lane1_members
+    }
+
+    /// The renderings of `body` cut into gateway windows, each requested.
+    fn rendered_windows(content_type: Option<&str>, body: &[u8], step: usize) -> Vec<String> {
+        let mut scanner = StructuredBodyScanner::new();
+        windows(body, step, FRAGMENT_OVERLAP_BYTES)
+            .into_iter()
+            .map(|(offset, window)| {
+                scanner.request_lane1_members();
+                scanner
+                    .feed(content_type, window, offset)
+                    .lane1_members
+                    .unwrap_or_default()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn json_members_render_as_a_form_named_by_their_own_key() {
+        let n = "\\n";
+        let cases: [(String, &str); 8] = [
+            (format!(r#"{{"host":"127.0.0.1{n}id"}}"#), "host=127.0.0.1\nid"),
+            (
+                r#"{"a":"x","b":{"c":1,"d":true},"e":null}"#.to_string(),
+                "a=x&c=1&d=true",
+            ),
+            (r#"{"list":[1,"two",{"k":"v"}]}"#.to_string(), "=1&=two&k=v"),
+            (r#"["id","ls"]"#.to_string(), "=id&=ls"),
+            (r#"{"$where":{},"empty":[]}"#.to_string(), "$where=&empty="),
+            (r#"{"a":1 /* note */}"#.to_string(), "a=1&= note "),
+            (r#"{"q":"1\u0027 OR 1=1"}"#.to_string(), "q=1' OR 1=1"),
+            (r#"{"a":"b&c=d"}"#.to_string(), "a=b&c=d"),
+        ];
+        for (body, expected) in &cases {
+            assert_eq!(rendered(JSON, body.as_bytes()).as_deref(), Some(*expected), "{body}");
+        }
+    }
+
+    #[test]
+    fn a_long_key_is_its_own_anonymous_entry_and_does_not_name_its_value() {
+        let key = "k".repeat(JSON_KEY_NAME_BYTES + 10);
+        let body = format!(r#"{{"{key}":"v"}}"#);
+        assert_eq!(rendered(JSON, body.as_bytes()), Some(format!("={key}&=v")));
+        // A short key after it names its value again.
+        let body = format!(r#"{{"{key}":"v","k":"w"}}"#);
+        assert_eq!(rendered(JSON, body.as_bytes()), Some(format!("={key}&=v&k=w")));
+    }
+
+    #[test]
+    fn json_members_past_the_crs_caps_are_rendered_one_by_one() {
+        let mut body = String::from("{");
+        for i in 0..(MAX_JSON_ARGS + 100) {
+            let _ = write!(body, r#""k{i}":"v{i}","#);
+        }
+        body.push_str(r#""last":"127.0.0.1;id"}"#);
+        let out = rendered(JSON, body.as_bytes()).unwrap_or_default();
+        assert_eq!(out.matches('&').count(), MAX_JSON_ARGS + 100);
+        assert!(
+            out.ends_with("&last=127.0.0.1;id"),
+            "{}",
+            out.get(out.len() - 40..).unwrap()
+        );
+        assert!(!out.contains(FOLD_SEPARATOR), "no fold: entries keep their boundaries");
+    }
+
+    #[test]
+    fn xml_members_render_runs_and_attributes() {
+        let cases: [(&str, &str); 7] = [
+            ("<req><host>127.0.0.1&#59;id</host></req>", "host=127.0.0.1;id"),
+            (r#"<req host="127.0.0.1&#59;id"/>"#, "host=127.0.0.1;id"),
+            (r#"<a x="1">t<b/>u</a>"#, "x=1&a=t&b=u"),
+            ("<a>\n  <b>x</b>\n</a>", "b=x"),
+            ("<a>x<!--c--><![CDATA[y]]><?pi z?>w</a>", "a=xyw"),
+            ("<a>&lt;script&gt;</a>", "a=<script>"),
+            ("<ns:a xmlns:ns=\"urn:x\"><ns:b>v</ns:b></ns:a>", "ns=urn:x&b=v"),
+        ];
+        for (body, expected) in cases {
+            assert_eq!(rendered(XML, body.as_bytes()).as_deref(), Some(expected), "{body}");
+        }
+    }
+
+    #[test]
+    fn only_json_and_xml_bodies_are_rendered() {
+        assert_eq!(rendered(Some("application/x-www-form-urlencoded"), b"a=1&b=2"), None);
+        assert_eq!(rendered(PLAIN, b"just words"), None);
+        assert_eq!(rendered(JSON, b"{}"), None, "no member, no rendering");
+        assert_eq!(rendered(PLAIN, br#"{"a":"sniffed"}"#).as_deref(), Some("a=sniffed"));
+        assert_eq!(
+            lane1_members_whole(None, b"<a>sniffed</a>"),
+            Some((BodyRoute::Xml, "a=sniffed".to_string()))
+        );
+        assert_eq!(
+            lane1_members_whole(Some("application/x-www-form-urlencoded"), b"a=1"),
+            None
+        );
+    }
+
+    #[test]
+    fn utf16_and_utf32_json_render_from_the_transcoded_members() {
+        let body = r#"{"host":"127.0.0.1;id"}"#;
+        let mut le = vec![0xFF, 0xFE];
+        for unit in body.encode_utf16() {
+            le.extend_from_slice(&unit.to_le_bytes());
+        }
+        let out = rendered(JSON, &le).unwrap_or_default();
+        assert!(out.contains("host=127.0.0.1;id"), "{out}");
+    }
+
+    /// The members of one window, without the request, are exactly what they
+    /// were before Lane 1 read them; with it, only the rendering is added.
+    #[test]
+    fn the_rendering_changes_nothing_the_crs_reads() {
+        let bodies: [(Option<&str>, &[u8]); 4] = [
+            (JSON, br#"{"a":"x","b":[1,{"c":"y"}],"d":{}} // tail"#),
+            (JSON, br#"{"a": "x" "b"}"#),
+            (XML, br#"<a x="1">t<b>&#59;</b><![CDATA[c]]></a>"#),
+            (PLAIN, br#"[1,2,{"q":"v"}]"#),
+        ];
+        for (content_type, body) in bodies {
+            let plain = scan_whole(content_type, body);
+            let mut scanner = StructuredBodyScanner::new();
+            scanner.request_lane1_members();
+            let with = scanner.feed(content_type, body, 0);
+            assert_eq!(plain.args, with.args, "{body:?}");
+            assert_eq!(plain.xml, with.xml, "{body:?}");
+            assert_eq!(plain.route, with.route, "{body:?}");
+            assert_eq!(plain.lane1_members, None);
+            assert!(with.lane1_members.is_some(), "{body:?}");
+        }
+    }
+
+    /// The request covers one window: the next one, not requested, renders
+    /// nothing.
+    #[test]
+    fn a_request_covers_one_window() {
+        let body = br#"{"a":"x","b":"y"}"#;
+        let mut scanner = StructuredBodyScanner::new();
+        scanner.request_lane1_members();
+        let (head, tail) = body.split_at(9);
+        assert!(scanner.feed(JSON, head, 0).lane1_members.is_some());
+        assert_eq!(scanner.feed(JSON, tail, 9).lane1_members, None);
+    }
+
+    /// A value or run cut by a window end is rendered in both windows, the
+    /// second repeating the last 4 KiB of the first.
+    #[test]
+    fn a_value_cut_at_a_window_end_appears_in_both_with_the_overlap() {
+        let value = "v".repeat(70 * 1024) + ";id";
+        for (content_type, body, name) in [
+            (JSON, format!(r#"{{"k":"{value}"}}"#), "k="),
+            (XML, format!("<k>{value}</k>"), "k="),
+        ] {
+            let parts = rendered_windows(content_type, body.as_bytes(), 64 * 1024);
+            let [first, second] = parts.as_slice() else {
+                panic!("{content_type:?}: {} windows", parts.len());
+            };
+            assert!(first.starts_with(name) && second.starts_with(name), "{content_type:?}");
+            let overlap = first.get(first.len() - FRAGMENT_OVERLAP_BYTES..).unwrap();
+            assert!(
+                second.get(name.len()..).unwrap().starts_with(overlap),
+                "{content_type:?}: overlap repeated"
+            );
+            assert!(second.ends_with(";id"), "{content_type:?}");
+        }
+    }
+
+    /// The rendering of a window stays within 1.5 times the window plus the
+    /// fragment overlap on the shapes that render the most per byte.
+    #[test]
+    fn the_rendering_is_bounded_by_the_window() {
+        let window = 64 * 1024;
+        let fill = |unit: &str, open: &str, close: &str| {
+            let mut s = String::from(open);
+            while s.len() + unit.len() + close.len() <= window {
+                s.push_str(unit);
+            }
+            s.push_str(close);
+            s
+        };
+        let long_key = format!(r#""{}":1,"#, "k".repeat(300));
+        // With a byte-order mark; without one, the NUL-stripped UTF-8
+        // reading (the mirror) renders its members too.
+        let utf16 = |text: &str, bom: bool| {
+            let mut out = if bom { vec![0xFF, 0xFE] } else { Vec::new() };
+            for unit in text.encode_utf16() {
+                out.extend_from_slice(&unit.to_le_bytes());
+            }
+            out.truncate(window);
+            out
+        };
+        // As deep as the scanner reads, repeated to fill the window.
+        let deep = |open: &str, close: &str| {
+            let one = format!(
+                "{}1{},",
+                open.repeat(JSON_MAX_DEPTH - 2),
+                close.repeat(JSON_MAX_DEPTH - 2)
+            );
+            fill(&one, "[", "1]")
+        };
+        let shapes: Vec<(&str, Option<&str>, Vec<u8>)> = vec![
+            ("[1,1,...]", JSON, fill("1,", "[", "1]").into_bytes()),
+            ("{\"a\":1,...}", JSON, fill("\"a\":1,", "{", "\"a\":1}").into_bytes()),
+            ("deep objects", JSON, deep("{\"a\":", "}").into_bytes()),
+            ("deep arrays", JSON, deep("[", "]").into_bytes()),
+            (
+                "deep objects with empty ones",
+                JSON,
+                deep("{\"a\":{},\"b\":", "}").into_bytes(),
+            ),
+            (
+                "empty containers",
+                JSON,
+                fill("\"a\":{},", "{", "\"a\":[]}").into_bytes(),
+            ),
+            (
+                "keys over 256 bytes",
+                JSON,
+                fill(&long_key, "{", "\"k\":1}").into_bytes(),
+            ),
+            ("comments", JSON, fill("/*x*/", "[", "1]").into_bytes()),
+            (
+                "extraction after an error",
+                JSON,
+                fill("'a' ", "{\"a\" ", "").into_bytes(),
+            ),
+            ("UTF-16 CJK", JSON, utf16(&fill("\u{4e2d}", "[\"", "\"]"), true)),
+            ("UTF-16 [1,1,...]", JSON, utf16(&fill("1,", "[", "1]"), true)),
+            (
+                "UTF-16 [1,1,...] and the mirror",
+                JSON,
+                utf16(&fill("1,", "[", "1]"), false),
+            ),
+            (
+                "UTF-16 {\"a\":1,...} and the mirror",
+                JSON,
+                utf16(&fill("\"a\":1,", "{", "\"a\":1}"), false),
+            ),
+            ("XML runs", XML, fill("<b/>x", "<a>", "</a>").into_bytes()),
+            ("XML attributes", XML, fill(" a=\"1\"", "<a", "/>").into_bytes()),
+        ];
+        for (label, content_type, body) in shapes {
+            let out = rendered(content_type, &body).unwrap_or_default();
+            assert!(!out.is_empty(), "{label}: rendered");
+            assert!(
+                out.len() * 2 <= body.len() * 3 + 2 * FRAGMENT_OVERLAP_BYTES,
+                "{label}: {} bytes rendered from {}",
+                out.len(),
+                body.len()
+            );
+        }
+    }
+
+    /// T-D8.6 on the named cases of the engine tests: one window, requested,
+    /// renders what the stateless rendering does.
+    #[test]
+    fn the_stateless_rendering_equals_the_window_rendering_on_the_named_cases() {
+        let cases: [(Option<&str>, &str); 11] = [
+            (XML, "<?xml version=\"1.0\"?><req><host>127.0.0.1&#59;id</host></req>"),
+            (XML, "<?xml version=\"1.0\"?><req host=\"127.0.0.1&#59;id\"/>"),
+            (Some("text/xml"), "<req><host>127.0.0.1&#x3b;id</host></req>"),
+            (None, "<req><host>127.0.0.1&#59;id</host></req>"),
+            (JSON, r#"{"host":"127.0.0.1\nid"}"#),
+            (PLAIN, r#"{"host":"127.0.0.1\u000aid"}"#),
+            (None, r#"{"host":"127.0.0.1\r\nid"}"#),
+            (JSON, r#"{"cmd":"ls","env":"prod","id":"5"}"#),
+            (JSON, r#"["id","ls","cat","env","ping"]"#),
+            (JSON, r#"{"a" "b"}"#),
+            (
+                Some("application/soap+xml"),
+                "<s:Envelope xmlns:s=\"urn:s\"><s:Body><Item>Apples</Item></s:Body></s:Envelope>",
+            ),
+        ];
+        for (content_type, body) in cases {
+            let mut scanner = StructuredBodyScanner::new();
+            scanner.request_lane1_members();
+            let fed = scanner.feed(content_type, body.as_bytes(), 0);
+            let window = fed.lane1_members.map(|out| (fed.route, out));
+            assert!(window.is_some(), "{body}");
+            assert_eq!(lane1_members_whole(content_type, body.as_bytes()), window, "{body}");
+        }
+    }
+
+    /// T-D8.6: the stateless rendering is the window rendering of a body that
+    /// fits in one window, over random JSON and XML with escapes, surrogate
+    /// pairs, lone surrogates and references.
+    #[test]
+    fn the_stateless_rendering_equals_the_window_rendering() {
+        let mut rng = Rng(0x0B53_D806);
+        let json_atoms = [
+            "\"a\":",
+            "\"host\":",
+            "{",
+            "}",
+            "[",
+            "]",
+            ",",
+            "\"x\"",
+            "1",
+            "true",
+            "null",
+            "\"\\n\"",
+            "\"\\u003b\"",
+            "\"\\uD83D\\uDE00\"",
+            "\"\\uD800\"",
+            "\"\\\\u0041\"",
+            "/*c*/",
+            "'s'",
+            " ",
+        ];
+        let xml_atoms = [
+            "<a>",
+            "</a>",
+            "<b x=\"1\"/>",
+            "t",
+            " ",
+            "&#59;",
+            "&#x3b;",
+            "&lt;",
+            "<![CDATA[c]]>",
+            "<!--k-->",
+            "<c y='&#10;'>",
+            "</c>",
+            "id",
+        ];
+        for round in 0..400 {
+            let (content_type, atoms, open): (Option<&str>, &[&str], &str) = if round % 2 == 0 {
+                (JSON, &json_atoms, "{")
+            } else {
+                (XML, &xml_atoms, "<r>")
+            };
+            let mut body = String::from(open);
+            let mut byte = || usize::from(rng.bytes(1).first().copied().unwrap_or_default());
+            let target = 1 + byte() * 256;
+            while body.len() < target.min(64 * 1024 - 16) {
+                body.push_str(atoms.get(byte() % atoms.len()).unwrap());
+            }
+            let window = {
+                let mut scanner = StructuredBodyScanner::new();
+                scanner.request_lane1_members();
+                let fed = scanner.feed(content_type, body.as_bytes(), 0);
+                fed.lane1_members.map(|out| (fed.route, out))
+            };
+            let whole = lane1_members_whole(content_type, body.as_bytes());
+            assert_eq!(whole, window.filter(|(route, _)| *route != BodyRoute::None), "{body}");
         }
     }
 }

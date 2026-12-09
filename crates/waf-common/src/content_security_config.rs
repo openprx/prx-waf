@@ -274,6 +274,26 @@ impl Default for SemanticBudgetConfig {
 /// to window and has no such cap.
 pub const DEFAULT_LANE1_MAX_BODY_BYTES: usize = 64 * 1024;
 
+/// Shipped default for [`Lane1BudgetConfig::max_header_scan_bytes`]: 256 KiB.
+pub const DEFAULT_LANE1_MAX_HEADER_SCAN_BYTES: usize = 256 * 1024;
+
+/// Shipped default for [`Lane1BudgetConfig::deadline_ms`]: 50 ms.
+pub const DEFAULT_LANE1_DEADLINE_MS: u64 = 50;
+
+/// Smallest non-zero [`Lane1BudgetConfig::max_header_scan_bytes`]: one 16 KiB
+/// header field and its decoded copy must fit, or ordinary requests would be
+/// refused.
+const MIN_LANE1_MAX_HEADER_SCAN_BYTES: usize = 16 * 1024;
+
+/// Smallest non-zero [`Lane1BudgetConfig::deadline_ms`]. Lane 1 refuses when
+/// its deadline passes, so a deadline that a busy host's preemption alone can
+/// exceed would refuse ordinary requests.
+const MIN_LANE1_DEADLINE_MS: u64 = 10;
+
+/// Largest [`Lane1BudgetConfig::deadline_ms`]: ten seconds is no bound on one
+/// request's pattern work, so a larger value is a typo, not a choice.
+const MAX_LANE1_DEADLINE_MS: u64 = 10_000;
+
 /// Lane 1 work budget — the **request-body** admission cap for the four frozen
 /// legacy regex detectors (`SQLi` / XSS / RCE / traversal).
 ///
@@ -306,13 +326,55 @@ pub struct Lane1BudgetConfig {
     /// The default trades a real reduction in detection coverage for a bound on
     /// per-request CPU. See `docs/dos-budget.md` §2.2.
     pub max_body_bytes: usize,
+    /// Most bytes the four Lane 1 detectors may read from the header scope of
+    /// one request: the path, query string, cookie and curated headers,
+    /// counting every decoded copy, because each copy is scanned in full.
+    ///
+    /// A request over it is **refused** with 431 (rule `LANE1-001`), not
+    /// skipped: a skipped Lane 1 is a bypass. In a `log_only` host the refusal
+    /// is logged instead. `0` means unlimited; a non-zero value below 16 KiB
+    /// is rejected. Default [`DEFAULT_LANE1_MAX_HEADER_SCAN_BYTES`].
+    pub max_header_scan_bytes: usize,
+    /// Lane 1 time per request, in milliseconds, summed over the header phase
+    /// and every body window and measured only while Lane 1 runs.
+    ///
+    /// Checked before every scan; when it has passed the request is **refused**
+    /// with 403 (rule `LANE1-002`), and in a `log_only` host it is logged and
+    /// Lane 1 stops for that request. A scan already running is not
+    /// interrupted. A request that has scanned less than 64 KiB of Lane 1
+    /// targets, summed over the detectors, is never refused by it. `0`
+    /// switches it off; a non-zero value below 10 or above 10 000 is
+    /// rejected. Default [`DEFAULT_LANE1_DEADLINE_MS`].
+    pub deadline_ms: u64,
 }
 
 impl Default for Lane1BudgetConfig {
     fn default() -> Self {
         Self {
             max_body_bytes: DEFAULT_LANE1_MAX_BODY_BYTES,
+            max_header_scan_bytes: DEFAULT_LANE1_MAX_HEADER_SCAN_BYTES,
+            deadline_ms: DEFAULT_LANE1_DEADLINE_MS,
         }
+    }
+}
+
+impl Lane1BudgetConfig {
+    fn validate(&self) -> Result<(), String> {
+        if (1..MIN_LANE1_MAX_HEADER_SCAN_BYTES).contains(&self.max_header_scan_bytes) {
+            return Err(format!(
+                "content_security.lane1.max_header_scan_bytes must be 0 (unlimited) or at least \
+                 {MIN_LANE1_MAX_HEADER_SCAN_BYTES}, got {}",
+                self.max_header_scan_bytes
+            ));
+        }
+        if (1..MIN_LANE1_DEADLINE_MS).contains(&self.deadline_ms) || self.deadline_ms > MAX_LANE1_DEADLINE_MS {
+            return Err(format!(
+                "content_security.lane1.deadline_ms must be 0 (off) or {MIN_LANE1_DEADLINE_MS}..={MAX_LANE1_DEADLINE_MS}, \
+                 got {}",
+                self.deadline_ms
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -409,6 +471,7 @@ impl ContentSecurityConfig {
         }
 
         self.budget.validate()?;
+        self.lane1.validate()?;
         self.breaker.validate()?;
 
         for (name, family) in &self.attacks {
@@ -959,6 +1022,51 @@ mod tests {
             toml::from_str("[budget]\nlane2_deadline_ms = 20\nlane2_header_deadline_ms = 8\n").expect("parses");
         assert_eq!(set.budget.lane2_header_deadline_ms, 8);
         assert!(set.validate().is_ok());
+    }
+
+    /// B53 D4/D5: the Lane 1 header scan budget and deadline default to
+    /// 256 KiB and 50 ms, `0` switches each off, and values that would refuse
+    /// ordinary traffic or bound nothing are rejected.
+    #[test]
+    fn lane1_header_budget_and_deadline_default_and_validate() {
+        let absent: ContentSecurityConfig = toml::from_str("enabled = true").expect("parses");
+        assert_eq!(absent.lane1.max_header_scan_bytes, 262_144);
+        assert_eq!(absent.lane1.deadline_ms, 50);
+        assert_eq!(absent.lane1.max_body_bytes, 65_536);
+        assert!(absent.validate().is_ok());
+
+        let set: ContentSecurityConfig =
+            toml::from_str("[lane1]\nmax_header_scan_bytes = 0\ndeadline_ms = 0\n").expect("parses");
+        assert_eq!((set.lane1.max_header_scan_bytes, set.lane1.deadline_ms), (0, 0));
+        assert!(set.validate().is_ok(), "0 switches both off");
+
+        let with = |bytes: usize, ms: u64| ContentSecurityConfig {
+            lane1: Lane1BudgetConfig {
+                max_header_scan_bytes: bytes,
+                deadline_ms: ms,
+                ..Lane1BudgetConfig::default()
+            },
+            ..ContentSecurityConfig::default()
+        };
+        for ok in [with(16_384, 10), with(1 << 20, 10_000), with(262_144, 50)] {
+            assert!(ok.validate().is_ok(), "{:?}", ok.lane1);
+        }
+        assert_eq!(
+            with(16_383, 50).validate(),
+            Err(
+                "content_security.lane1.max_header_scan_bytes must be 0 (unlimited) or at least 16384, got 16383"
+                    .to_string()
+            )
+        );
+        assert!(with(1, 50).validate().is_err());
+        for ms in [1, 9, 10_001] {
+            assert_eq!(
+                with(262_144, ms).validate(),
+                Err(format!(
+                    "content_security.lane1.deadline_ms must be 0 (off) or 10..=10000, got {ms}"
+                )),
+            );
+        }
     }
 
     #[test]

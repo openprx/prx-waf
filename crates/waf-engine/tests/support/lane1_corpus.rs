@@ -629,14 +629,34 @@ impl Parser {
     }
 }
 
+/// The ASCII blanks and line breaks other than the space.
+const ASCII_BLANKS: &[char] = &['\t', '\n', '\r', '\u{b}', '\u{c}'];
+
+/// Every other `White_Space` character, which the regex `\s` and
+/// `char::is_whitespace` both admit, and two format characters that are
+/// neither (ZERO WIDTH SPACE and the byte-order mark), as controls: the blank
+/// classes of the Lane 1 shapes (`[^\S\n]`, `[^\S\r\n]`, `[^\S \t\n]`) are
+/// sampled over all of them (B53a review P3-1).
+const UNICODE_BLANKS: &[char] = &[
+    '\u{85}', '\u{a0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}', '\u{2006}',
+    '\u{2007}', '\u{2008}', '\u{2009}', '\u{200a}', '\u{2028}', '\u{2029}', '\u{202f}', '\u{205f}', '\u{3000}',
+    '\u{200b}', '\u{feff}',
+];
+
 /// The characters a class or `.` is sampled from: printable ASCII, the
-/// blanks and line breaks, and the non-ASCII word and non-word characters.
+/// blanks and line breaks, ASCII and Unicode, and the non-ASCII word and
+/// non-word characters.
 fn sample_char(rng: &mut Rng, accept: impl Fn(char) -> bool) -> Option<char> {
-    const BLANKS: &[char] = &['\t', '\n', '\r', '\u{b}', '\u{c}'];
     for _ in 0..64 {
         let c = match rng.below(10) {
             0..=6 => char::from_u32(u32::try_from(rng.range(0x20, 0x7e)).unwrap_or(0x20)),
-            7 => rng.pick(BLANKS).copied(),
+            7 => {
+                if rng.one_in(2) {
+                    rng.pick(ASCII_BLANKS).copied()
+                } else {
+                    rng.pick(UNICODE_BLANKS).copied()
+                }
+            }
             8 => rng.pick_str(NON_ASCII_WORD).chars().next(),
             _ => rng.pick_str(NON_ASCII_OTHER).chars().next(),
         };

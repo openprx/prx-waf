@@ -95,7 +95,7 @@ pub struct MetricsConfig {
     ///
     /// This is the only number in the file that decides how many time series
     /// this process can produce, so it is worth setting deliberately: at most
-    /// `28 x max_host_labels + 301` series (`docs/metrics.md`). The default of
+    /// `28 x max_host_labels + 303` series (`docs/metrics.md`). The default of
     /// 128 fits every deployment that fits in one node's routing table with
     /// room to spare.
     pub max_host_labels: usize,
@@ -588,13 +588,22 @@ pub enum BudgetEvent {
     /// header phase's Lane 2 work was skipped and the request degraded, and
     /// the body keeps the rest of `lane2_deadline_ms`. **Unit: requests.**
     Lane2HeaderDeadline,
+
+    // ── §2.2 Lane 1 header scan budget and deadline ──────────────────────────
+    /// `[content_security.lane1] max_header_scan_bytes` refused a request: the
+    /// header scope, decoded copies included, was larger than the Lane 1
+    /// detectors may read (431, `LANE1-001`). **Unit: requests.**
+    Lane1HeaderScanBytes,
+    /// `[content_security.lane1] deadline_ms` refused a request: its Lane 1
+    /// time passed the deadline (403, `LANE1-002`). **Unit: requests.**
+    Lane1Deadline,
 }
 
 impl BudgetEvent {
     /// Every variant, in declaration order. The exposition walks this, so a new
     /// variant appears in `/metrics` (at zero) the moment it is added — a
     /// counter an operator has never seen fire still has to be graphable.
-    const ALL: [Self; 68] = [
+    const ALL: [Self; 70] = [
         Self::HeaderValueCountExceeded,
         Self::HeaderFoldBytesExceeded,
         Self::DuplicateHost,
@@ -663,6 +672,8 @@ impl BudgetEvent {
         Self::CrowdSecFallback,
         Self::Lane2Deadline,
         Self::Lane2HeaderDeadline,
+        Self::Lane1HeaderScanBytes,
+        Self::Lane1Deadline,
     ];
 
     const fn index(self) -> usize {
@@ -756,6 +767,8 @@ impl BudgetEvent {
             Self::CrowdSecFallback => ("crowdsec", "decision_cache_blind"),
             Self::Lane2Deadline => ("lane2_budget", "deadline_ms"),
             Self::Lane2HeaderDeadline => ("lane2_budget", "header_deadline_ms"),
+            Self::Lane1HeaderScanBytes => ("lane1_header", "max_header_scan_bytes"),
+            Self::Lane1Deadline => ("lane1", "deadline_ms"),
         }
     }
 }
@@ -2338,15 +2351,15 @@ mod tests {
         assert_eq!(distinct, 19, "16 bounded hosts plus the three fixed slots");
     }
 
-    /// `docs/metrics.md` gives the worst case as `28H + 301` series, `H` being
+    /// `docs/metrics.md` gives the worst case as `28H + 303` series, `H` being
     /// `max_host_labels`: 28 per host label value (4 request actions, 5 status
     /// classes, 19 duration samples) for `H` hosts plus the fixed `__other__`,
-    /// `__unrouted__` and `__invalid__`, and 217 without a host label. Counted
+    /// `__unrouted__` and `__invalid__`, and 219 without a host label. Counted
     /// here on the real exposition, with more hostnames than the bound admits,
     /// so the documented figures and the code cannot drift apart.
     #[test]
     fn the_documented_series_count_is_the_exposition() {
-        for (bound, documented) in [(0, 301), (4, 413), (16, 749), (128, 3_885)] {
+        for (bound, documented) in [(0, 303), (4, 415), (16, 751), (128, 3_887)] {
             let m = Metrics::new(bound);
             for i in 0..bound + 3 {
                 m.state.hosts.resolve(&format!("host-{i}.example"));
@@ -2356,7 +2369,7 @@ mod tests {
                 .lines()
                 .filter(|line| !line.is_empty() && !line.starts_with('#'))
                 .count();
-            assert_eq!(series, 28 * bound + 301, "max_host_labels = {bound}");
+            assert_eq!(series, 28 * bound + 303, "max_host_labels = {bound}");
             assert_eq!(series, documented, "the docs/metrics.md row for {bound}");
         }
     }

@@ -28,11 +28,13 @@ use std::fmt::Write as _;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 use bytes::Bytes;
 use waf_common::config::load_config;
 use waf_common::metrics::{self, MetricsConfig};
 use waf_common::{HostConfig, RequestCtx};
+use waf_engine::checks::content_security::Lane2Clock;
 use waf_engine::engine::BodyWindow;
 use waf_engine::{RuntimeContentSecurityConfig, WafEngine, WafEngineConfig};
 use waf_storage::Database;
@@ -93,10 +95,16 @@ fn shipped_engine() -> Result<WafEngine, Box<dyn std::error::Error>> {
     std::env::set_current_dir(repo_root())?;
     let mut cfg = load_config("configs/default.toml")?;
     cfg.content_security.enabled = false;
+    let mut content_security = RuntimeContentSecurityConfig::compile(&cfg.content_security)?;
+    // Lane 1 on a clock that never moves: its deadline refuses a request whose
+    // Lane 1 time passes `deadline_ms`, and a loaded host must not turn a CRS
+    // timing row into a Lane 1 refusal.
+    let frozen = Instant::now();
+    content_security.lane1_clock = Lane2Clock::from_fn(move || frozen);
     let engine = WafEngine::new(
         Arc::new(Database::connect_lazy_for_tests()?),
         WafEngineConfig {
-            content_security: RuntimeContentSecurityConfig::compile(&cfg.content_security)?,
+            content_security,
             owasp: cfg.owasp.clone(),
             audit_log: cfg.audit_log,
             ..WafEngineConfig::default()

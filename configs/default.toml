@@ -1044,6 +1044,21 @@ lane2_header_deadline_ms = 2
 [content_security.lane1]
 max_body_bytes = 65536                # 64 KiB, same boundary as the CRS body
                                       # processors. 0 = UNLIMITED (see above).
+# Bytes the sqli/xss/rce/traversal patterns read from the path, query, cookie
+# and the curated headers, counting each decoded copy. A request over it is
+# refused with 431 (rule LANE1-001). 0 = unlimited; otherwise at least 16384.
+max_header_scan_bytes = 262144
+# Lane 1 time per request, summed over the header phase and every body window.
+# When it passes, the request is refused with 403 (rule LANE1-002); in log_only
+# hosts it is logged and Lane 1 stops for that request. 0 = off; otherwise
+# 10..=10000. It is wall time. Measured on a moderately loaded host, dense
+# adversarial input reached about 13.5 ms in the header phase plus about 12 ms
+# per 64 KiB body window; under heavy host load some requests passed 50 ms and
+# were refused. If benign traffic is refused, raise it or set it to 0; watch
+# prxwaf_budget_events_total{subsystem="lane1",limit="deadline_ms"}.
+# With max_body_bytes = 0 a large body is refused once it passes the deadline:
+# raise deadline_ms, or set it to 0, to inspect large bodies in full.
+deadline_ms = 50
 
 [content_security.breaker]            # anomaly-rate circuit breaker
 window_secs = 300

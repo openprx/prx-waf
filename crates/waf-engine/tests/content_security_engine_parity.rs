@@ -51,6 +51,7 @@ fn lane2_on_a_frozen_clock(cfg: &ContentSecurityConfig) -> RuntimeContentSecurit
     let mut content_security = RuntimeContentSecurityConfig::compile(cfg).expect("valid semantic config");
     let frozen = Instant::now();
     content_security.lane2_clock = Lane2Clock::from_fn(move || frozen);
+    content_security.lane1_clock = Lane2Clock::from_fn(move || frozen);
     content_security
 }
 

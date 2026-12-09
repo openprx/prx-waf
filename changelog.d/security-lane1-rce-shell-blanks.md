@@ -17,8 +17,8 @@
   carriage return, where a line opens with a separator and a command-like word.
   On input dense in no-break or other Unicode spaces the command-injection
   detector costs about the same as before or less; on other input it costs up
-  to about 2 ms more per 64 KiB of body, most on input dense in shell parameter
-  expansions, empty quote pairs or line continuations.
+  to about 3 ms more per 64 KiB of body, most on input dense in shell parameter
+  expansions, quotes or backslashes.
   Known limits. The signature layer does not tokenise input the way a shell
   does, and some padded or chained forms are still not detected: among them,
   blanks between the value and the separator in front of a command without a

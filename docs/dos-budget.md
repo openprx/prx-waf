@@ -1057,13 +1057,13 @@ same term for bodies) and CRS, neither of which this budget governs.
 
 ### 2.2 The Lane 1 body budget — 64 KiB, on by default
 
-`[content_security.lane1] max_body_bytes` in `configs/default.toml:752`,
-compiled at `crates/waf-engine/src/checks/content_security/config.rs:137` and
+`[content_security.lane1] max_body_bytes` in `configs/default.toml:1045`,
+compiled at `crates/waf-engine/src/checks/content_security/config.rs:247` and
 enforced by `Lane1BodyBudget::admits_body`
-(`crates/waf-engine/src/checks/mod.rs:337-346`), which `request_targets`
-(`crates/waf-engine/src/checks/mod.rs:448`) consults at `:492` before it builds
-the body-derived targets. The serialized default lives in
-`crates/waf-common/src/content_security_config.rs`
+(`crates/waf-engine/src/checks/mod.rs:358-366`), which the Lane 1 target
+collector (`Lane1Targets::collect`, `crates/waf-engine/src/checks/mod.rs:506`)
+consults at `:689` before it builds the body-derived targets. The serialized
+default lives in `crates/waf-common/src/content_security_config.rs`
 (`DEFAULT_LANE1_MAX_BODY_BYTES`), so a config that omits the key and one that
 spells it out behave identically.
 
@@ -1145,8 +1145,8 @@ stopped. The first row is the cost an operator re-accepts by setting
 `max_body_bytes = 0`.
 
 **Why one budget rather than one per detector.** All four detectors read the
-body through the single `request_targets` collector
-(`crates/waf-engine/src/checks/mod.rs:448`), and the measurements show they
+body through the single Lane 1 target collector
+(`crates/waf-engine/src/checks/mod.rs:506`), and the measurements show they
 share no work — the per-detector deltas sum to the aggregate within 1–7%, with
 `sqli` +12,284 µs and `xss` +7,704 µs of Lane 1's 21,469 µs on a 64 KiB upload,
 and `rce` +431 / `traversal` +437 making the four of them **99.6%** of it.
@@ -1232,6 +1232,200 @@ matters to anything reading a verdict:
 The budget's state is announced once at startup either way: `Lane 1 body budget
 ACTIVE` with the byte count, or a WARN naming the DoS surface when it is `0`. So
 "is this on?" is answerable from the log rather than from the config file.
+
+#### Lane 1 pattern engine — linear time, no knob
+
+The four detectors' rules run on the `regex` crate's lazy DFA, whose time is
+linear in the input. Until this release some rules could make a search fall
+back to the crate's slower exact engine on some inputs. Every rule now stays on
+the lazy DFA, with the same matches (checked against the previous rules on
+generated, fixture and corpus inputs by
+`crates/waf-engine/tests/lane1_exact_parity.rs`). A value is still scanned raw
+and in each decoded form that differs from it; the header scan budget below
+counts every such copy.
+
+Measured as the four detectors' thread time on one request with a 64 KiB body,
+over the same 294 crafted and benign inputs with fresh caches: the worst input
+took about 160 ms before and about 9 ms now; typical text takes 1.5–4 ms.
+
+Each rule keeps a lazy DFA cache per worker thread, 2 to 8 MiB at most. A
+search that fills a cache clears it and goes on. The `regex` crate gives a
+search up and reruns it on its exact engine only after a cache has been cleared
+three times over its life and then fills again with fewer than 10 bytes
+searched per cached state since the last clear.
+`crates/waf-engine/tests/lane1_dfa_stability.rs` pins that no rule clears its
+cache three times over its corpus, and the cost harness
+(`crates/waf-engine/tests/lane1_cost_timing.rs`) warms the command-injection
+set's cache well past three clears and then finds no search given up on the
+inputs that fill it fastest. A search that did fall back returns the same
+verdict at a higher cost, about 20–25 ms per 64 KiB for the command-injection
+set; the deadline below bounds that per request.
+
+#### Lane 1 header scan budget — 256 KiB of copies, refuses
+
+`[content_security.lane1] max_header_scan_bytes`, default **262144** (256 KiB),
+`0` = unlimited, otherwise at least 16384. It bounds the header scope the four
+pattern detectors read: the path, the query string, the cookie and the seven
+scanned headers (§1.4), **each decoded copy counted**. A value is scanned raw,
+URL-decoded and recursively decoded when those differ, so `%2541` costs three
+copies; counting them means an encoding trick spends budget rather than buying
+free work. Decoding never lengthens a value, so no copy is longer than its raw
+form.
+
+| Key | Default | Applies to | Exceed behaviour |
+|---|---|---|---|
+| `max_header_scan_bytes` | **262144** (`0` = unlimited) | the header scope of the four Lane 1 detectors, decoded copies included | **reject** — `431`, rule `LANE1-001`, before any of it is scanned |
+
+The total is checked once the targets are collected and before the first scan,
+in whichever phase collects the header scope. The refusal's detail names the
+total, the budget and the three largest targets by label and length, never
+their content. It is counted once per request, and a WARN (at most one line per
+30 s, with a process total, the host and the path) says `Lane 1 header scan
+budget exceeded`.
+
+**Why a total rather than a cap per field.** At the same bound it refuses fewer
+legitimate requests. One 20–30 KiB cookie is real traffic and passes; so does
+a request with seven 16 KiB header fields (the audit-V1 inputs, §2.1). To use the budget an attacker has to spread
+the payload over many fields, and that is exactly what the total counts.
+
+**Why refuse rather than skip.** A skipped Lane 1 is a bypass: an attacker who
+pads the request past the bound would have the four detectors look at nothing.
+So the request is refused, the same way an over-long header line is (§1.1).
+The bound is set far above ordinary traffic so that refusing is rare: the
+largest benign requests in the test suite (a 16 KiB cookie, a 16 KiB `Referer`,
+a 16 KiB dashboard URL, the seven-field V1 inputs) all pass.
+
+#### Lane 1 deadline — 50 ms per request, refuses
+
+`[content_security.lane1] deadline_ms`, default **50**, `0` = off, otherwise
+10 to 10000. It is the time the four detectors may spend on one request,
+summed over the header phase and every body window, read from a monotonic
+clock.
+
+| Key | Default | Applies to | Exceed behaviour |
+|---|---|---|---|
+| `deadline_ms` | **50** (`0` = off) | Lane 1 time per request, all phases | **reject** — `403`, rule `LANE1-002`, before the next scan, once the request has scanned 64 KiB |
+
+The deadline is checked before every (detector, target) scan. When the time
+already spent plus the running phase reaches it, the request is refused with
+`LANE1-002`, counted once, and a WARN (same throttle) says `Lane 1 deadline
+reached`. A scan that finishes past the deadline does not refuse its own phase,
+because that inspection did complete; the next phase or window refuses before
+it scans. The overrun is therefore at most one scan. It mirrors the Lane 2
+deadline (§2.1), but the action is refuse, not skip, for the reason above.
+
+**A request under 64 KiB of scanning is never refused for time.** The
+deadline refuses only a request that has already scanned at least 64 KiB of
+Lane 1 targets, header scope and body, summed over the four detectors: a
+16 KiB query read by all four, for example. Below that the time is still
+charged, but the request is neither refused nor marked. Lane 1 matching takes
+linear time, so there the bytes bound the work: at most about one 64 KiB scan,
+the overrun the deadline allows anyway. This keeps a typical request from
+being refused on an overloaded host, and keeps the first requests a worker
+thread serves, which also build that thread's regex caches, from being
+refused for that. The 64 KiB is fixed, not a configuration key. The patterns
+themselves are compiled when the engine starts and at every configuration
+reload, never on a request; a reload takes effect for the deadline from the
+next phase of a request already in flight.
+
+**A slow request is blocked, not passed.** The deadline refuses with `403`:
+a request that has scanned 64 KiB and whose Lane 1 work takes longer than
+`deadline_ms` (50 ms by default) is blocked, benign or not. A typical request spends well under a millisecond in
+Lane 1; in the cost harness the heaviest crafted header sets the envelope
+admits took up to about 14 ms at a load average of 13 on 12 cores. Monotonic
+time includes preemption, so on an overloaded host a request well within the
+deadline on a quiet host can pass 50 ms and be refused: the same harness at a
+load average of 28 took 30-40 ms on those header sets and saw up to 5 of 15
+runs refused. Refusals are counted under
+`prxwaf_budget_events_total{subsystem="lane1",limit="deadline_ms"}` and
+logged as `Lane 1 deadline reached`. If they hit legitimate traffic, raise
+`[content_security.lane1] deadline_ms`, or set it to `0` to switch the
+deadline off; the header scan budget and the body budget then bound the work
+on their own.
+
+**With `deadline_ms = 0`, only bytes bound the work.** The header phase reads
+at most `max_header_scan_bytes` of copies. A body window is read only if the
+body budget admits it (§2.2): none of a body whose declared length is over
+`max_body_bytes`, and of a chunked body, which declares none, every window no
+larger than the budget, in practice its first and its short last window. Each
+admitted window is read raw, in its decoded forms and, for a JSON or XML body,
+as its members copy. In the cost harness, at a load average of 13 on 12 cores,
+the densest crafted inputs cost Lane 1 at most about 14 ms in a header phase at
+the 256 KiB budget, about 30 ms in a header phase with both limits off (a 64
+KiB query, a 32 KiB cookie and six 32 KiB headers), and about 12 ms per
+admitted 64 KiB body window. Those figures hold while every search stays on the
+lazy DFA; for the rare search that falls back, no time bound applies, only the
+byte bound above.
+
+**With `max_body_bytes = 0`.** An unlimited Lane 1 body is read in full until
+the request's Lane 1 time passes the deadline, and the request is then refused.
+The load logs a WARN for that combination: raise `deadline_ms`, or set it to
+`0`, to inspect large bodies in full.
+
+#### Both refusals
+
+* Both use `phase = owasp` in the security event, as `BODY-200002` does, and
+  neither is reported to the community feed.
+* In a `log_only` host each is logged once, as a `LogOnly` decision with its
+  security event, and the request is marked `degraded`. After a deadline
+  refusal Lane 1 stops for the rest of that request; after a header-scope
+  refusal later body windows scan the body only.
+* Setting both keys to `0` is the runtime rollback. The window rule below stays
+  and does not change decisions.
+* The load logs a WARN when either key is `0`.
+
+#### Body windows do not re-scan header fields found clean
+
+Every 64 KiB body window used to run the four detectors over the path, query,
+cookie and headers again. Now the header phase records, on the request's
+inspection state, that the header scope was scanned clean (or refused), with a
+fingerprint of the path, query, cookie and scanned header fields. A later
+window whose fingerprint matches collects and scans the body only; one whose
+fingerprint differs, or a body inspected without a header phase, scans
+everything as before. Scanning the same strings with the same detectors gives
+the same answer, so decisions are unchanged. A header phase that found an
+attack records nothing, so in a `log_only` host the body phase reports the hit
+again exactly as before.
+
+#### JSON and XML members as delimited values
+
+The four detectors read an urlencoded form as `name=value&name=value`, where
+each value ends at `&` or at the end of the body. They used to read a JSON or
+XML body only as raw text and as a few decoded copies, in which a value still
+ends at a quote or a `<`, so a value that an origin's parser decodes to a
+command or a statement could reach the application in a shape the rules did
+not match. Every admitted body window of a JSON or XML body now gets one more
+target, `body(json-members)` or `body(xml-members)`: the members the
+structured-body scanner (§1.3) decoded in that window, rendered as a form
+without the percent-encoding.
+
+* **Names.** A JSON value is named by its own key, at most 256 bytes; an array
+  element, a comment's text and a literal extracted after a syntax error have
+  an empty name. A key longer than 256 bytes is an entry of its own and its
+  value is not named. An XML text run is named by the local name of the
+  element tag before it, and an attribute value by the attribute's local name.
+  Whitespace-only runs between elements are skipped.
+* **Windows.** A value cut by the end of a window is rendered in both windows,
+  the second repeating its last 4 KiB, as the scanner does for the CRS.
+* **Cost.** The rendering reads only the window's own bytes. It is at most 1.5
+  times the window plus 4 KiB (about 100 KiB for a 64 KiB window), and smaller
+  for ordinary documents because quotes and punctuation are dropped. The rest
+  of a body after a JSON syntax error is not rendered a second time: Lane 1
+  already reads it as `body` and `body(json-unescaped)`, and its literals are
+  rendered.
+* **What does not change.** No key and no refusal is added, and Lane 1's 64 KiB
+  body budget (§2.2) still decides which windows are read: a window it does not
+  admit gets no members copy, exactly as it is not scanned. Multipart part
+  values are not rendered.
+* **Hosts without the CRS.** The scanner now also runs there, for Lane 1 alone,
+  while every window of the request so far was admitted, and is not fed again
+  after the first window that is not. That differs from a CRS host for a
+  chunked body over the budget: it declares no length, so the budget admits its
+  windows one by one by their own size (§2.2), and a short last window after
+  windows that were not admitted is scanned as text but gets no members copy,
+  where a CRS host, which keeps the scanner fed, renders it. The scanner
+  refuses nothing there and counts no structured-body signal; a JSON or XML
+  body it cannot read simply renders nothing.
 
 ### 2.3 The CRS per-window cost — no knob
 
@@ -1890,6 +2084,8 @@ coverage boundary, not a threshold, so there is no moment at which it "binds".
 | `lane2_deadline_ms` | `lane2_budget` | `deadline_ms` |
 | `lane2_header_deadline_ms` | `lane2_budget` | `header_deadline_ms` |
 | `[content_security.lane1] max_body_bytes` | `lane1_body` | `max_body_bytes` |
+| `[content_security.lane1] max_header_scan_bytes` | `lane1_header` | `max_header_scan_bytes` |
+| `[content_security.lane1] deadline_ms` | `lane1` | `deadline_ms` |
 
 The three loop-enforced `lane2_budget` rows count **events**, not requests:
 `tokens_per_view` counts views truncated, so a field whose four views each lose
@@ -1916,6 +2112,11 @@ limit that did not exist.
 Every row above also raises `prxwaf_degraded_requests_total`, which counts
 **requests** while the rows above count **events**. Read the first for "how many
 requests were partly uninspected" and the second for "which bound did it".
+The two Lane 1 refusal rows are the exception: a refusal is a decision, not a
+degrade. Each is counted once per request, and the request is also counted
+under `prxwaf_detections_total{phase="owasp"}` as a block, or as `log_only` in
+a `log_only` host, where a later body window that still runs Lane 2 reports the
+request as degraded.
 
 `lane1_body/max_body_bytes` counts **detector invocations**, not requests: one
 oversized request contributes up to four per body window (four detectors, each

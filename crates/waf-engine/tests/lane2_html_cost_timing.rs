@@ -37,7 +37,7 @@ use nix::time::{ClockId, clock_gettime};
 use waf_common::config::{AppConfig, load_config};
 use waf_common::{HostConfig, RequestCtx};
 use waf_engine::checks::content_security::{
-    ContentInspectionState, ContentSecuritySubsystem, InspectionScope, PreprocessCtx, Provenance,
+    ContentInspectionState, ContentSecuritySubsystem, InspectionScope, Lane2Clock, PreprocessCtx, Provenance,
     RuntimeContentSecurityConfig, SemanticDetector, View, XssDomDetector, XssJsTokenDetector,
 };
 use waf_engine::checks::{Check, DirTraversalCheck, RceCheck, SqlInjectionCheck, XssCheck};
@@ -148,6 +148,15 @@ fn shipped_config() -> Result<AppConfig, Box<dyn std::error::Error>> {
     Ok(load_config("configs/default.toml")?)
 }
 
+/// `cs` with a Lane 1 clock that never moves: the Lane 1 deadline refuses a
+/// request whose Lane 1 time passes `deadline_ms`, and a loaded host must not
+/// turn a Lane 2 timing row into a Lane 1 refusal.
+fn lane1_clock_frozen(mut cs: RuntimeContentSecurityConfig) -> RuntimeContentSecurityConfig {
+    let frozen = Instant::now();
+    cs.lane1_clock = Lane2Clock::from_fn(move || frozen);
+    cs
+}
+
 fn engine_for(cfg: &AppConfig, cs: RuntimeContentSecurityConfig) -> Result<WafEngine, Box<dyn std::error::Error>> {
     let db = Arc::new(Database::connect_lazy_for_tests()?);
     Ok(WafEngine::new(
@@ -165,10 +174,10 @@ fn engine_for(cfg: &AppConfig, cs: RuntimeContentSecurityConfig) -> Result<WafEn
 #[ignore = "timing evidence; run in release with --ignored --nocapture"]
 fn v1_cs01_header_phase_timings() -> TestResult {
     let cfg = shipped_config()?;
-    let cs = RuntimeContentSecurityConfig::compile(&cfg.content_security)?;
+    let cs = lane1_clock_frozen(RuntimeContentSecurityConfig::compile(&cfg.content_security)?);
     let mut lane2_off_src = cfg.content_security.clone();
     lane2_off_src.enabled = false;
-    let cs_off = RuntimeContentSecurityConfig::compile(&lane2_off_src)?;
+    let cs_off = lane1_clock_frozen(RuntimeContentSecurityConfig::compile(&lane2_off_src)?);
 
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let (engine, engine_off) = {

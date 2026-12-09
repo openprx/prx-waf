@@ -45,12 +45,13 @@
 //! the miss window stays observable without weakening the scored result
 //! ([`super::scoring::score`]).
 
+use std::mem;
 use std::time::Duration;
 
-use waf_common::content_security_config::SemanticBudgetConfig;
+use waf_common::content_security_config::{DEFAULT_LANE1_DEADLINE_MS, SemanticBudgetConfig};
 use waf_common::metrics::{self, BudgetEvent};
 
-use crate::checks::body_processors::StructuredBodyScanner;
+use crate::checks::body_processors::{BodyRoute, StructuredBodyScanner};
 use crate::checks::owasp::CrsHeadMemo;
 
 use super::types::InspectionScope;
@@ -86,6 +87,13 @@ pub struct Budget {
     /// The header scope stops at the smaller of the two; the body keeps the
     /// rest of the request's deadline.
     pub lane2_header_deadline: Duration,
+    /// Lane 1 time budget per request, summed over its phases and body
+    /// windows (`[content_security.lane1] deadline_ms`, B53 D5). Checked by
+    /// the subsystem before every Lane 1 scan; when it has passed the request
+    /// is refused. Zero switches it off. Each phase checks the value of the
+    /// configuration it runs on (R.4a INIT-4), not this copy in a request's
+    /// state.
+    pub lane1_deadline: Duration,
 }
 
 impl Default for Budget {
@@ -114,6 +122,9 @@ impl Budget {
             max_header_html_parse_attempts: cfg.max_header_html_parse_attempts,
             lane2_deadline: Duration::from_millis(cfg.lane2_deadline_ms),
             lane2_header_deadline: Duration::from_millis(cfg.lane2_header_deadline_ms),
+            // Not a Lane 2 key: `[content_security.lane1]` sets it when the
+            // runtime config is compiled. The default here is the shipped one.
+            lane1_deadline: Duration::from_millis(DEFAULT_LANE1_DEADLINE_MS),
         }
     }
 
@@ -196,6 +207,71 @@ impl Budget {
     }
 }
 
+/// What the request's header phase left for its body windows to know about
+/// Lane 1 (B53 D3): whether the header-scope targets were scanned, and the
+/// fingerprint of the header scope they were scanned from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Lane1HeaderMark {
+    /// Not scanned on this request, or scanned with a hit (so a `log_only`
+    /// host reports the hit again in the body phase, as it always did).
+    #[default]
+    NotScanned,
+    /// Every header-scope target was scanned and none matched.
+    Clean(u64),
+    /// The header scan budget refused the request; the refusal is not
+    /// repeated for every body window.
+    Refused(u64),
+}
+
+/// One body window's JSON or XML members as Lane 1 reads them (B53 D8).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum Lane1Members {
+    /// No structured-body feed ran for this evaluation (the header phase, or
+    /// a caller that evaluates without the engine): the Lane 1 collection
+    /// renders an admitted body itself.
+    #[default]
+    NotFed,
+    /// The engine fed this window to the structured-body scanner with the
+    /// rendering requested; its route and rendering, when it brought one.
+    Fed(Option<(BodyRoute, String)>),
+}
+
+/// Lane 1 target bytes, header plus body, summed over the detectors, that a
+/// request must have scanned before the Lane 1 deadline may refuse it (B53
+/// R.4a INIT-3).
+///
+/// Lane 1 matching is linear-time, so below this the bytes bound the work:
+/// 64 KiB of detector-bytes is at most one command-injection scan of 64 KiB
+/// on its slowest engine, the one-scan overrun the deadline already allows.
+/// A request this small is therefore never refused for time, whatever the
+/// clock, the regex caches' state, the build or the host load. Not a
+/// configuration key.
+pub(crate) const LANE1_DEADLINE_FLOOR_BYTES: u64 = 64 * 1024;
+
+/// Lane 1's per-request accounting (B53 D3, D5, D8), kept apart from Lane 2's.
+#[derive(Debug, Clone, Default)]
+struct Lane1Work {
+    /// Whether the header-scope targets were scanned clean, or refused, and
+    /// from which header scope.
+    header: Lane1HeaderMark,
+    /// Lane 1 time already spent on this request, charged by
+    /// [`ContentInspectionState::charge_lane1_time`].
+    spent: Duration,
+    /// Set once the Lane 1 deadline has refused the request.
+    deadline_expired: bool,
+    /// Bytes of header-scope and of body targets the Lane 1 detectors
+    /// scanned, summed over the detectors: the deadline's floor
+    /// ([`LANE1_DEADLINE_FLOOR_BYTES`]) and a deterministic work counter for
+    /// tests (B53 T4.1).
+    scanned: (u64, u64),
+    /// The current body window's rendering, set by the engine's feed and
+    /// taken by the Lane 1 collection of that window (B53 D8).
+    members: Lane1Members,
+    /// On a host without the CRS, a body window Lane 1 did not admit stopped
+    /// the structured-body feed for the rest of the request (B53 D8).
+    structured_stopped: bool,
+}
+
 /// Mutable per-request Lane 2 work-accounting state (plan §12.3).
 ///
 /// Counters are cumulative across the header and body phases of one request so
@@ -228,6 +304,8 @@ pub struct ContentInspectionState {
     /// Set once the header phase's slice of the deadline has expired; the
     /// rest of the header phase skips Lane 2, the body windows do not.
     lane2_header_deadline_expired: bool,
+    /// Lane 1's accounting for this request (B53 D3, D5).
+    lane1: Lane1Work,
     /// Telemetry: number of Lane 2 evaluations performed on this request
     /// (per-phase). Used for the observation/pipeline counters (plan §3.4).
     semantic_evaluations: u32,
@@ -278,6 +356,14 @@ impl ContentInspectionState {
             lane2_header_charged: Duration::ZERO,
             lane2_deadline_expired: false,
             lane2_header_deadline_expired: false,
+            lane1: Lane1Work {
+                header: Lane1HeaderMark::NotScanned,
+                spent: Duration::ZERO,
+                deadline_expired: false,
+                scanned: (0, 0),
+                members: Lane1Members::NotFed,
+                structured_stopped: false,
+            },
             semantic_evaluations: 0,
             xss_js_contexts: Vec::new(),
             structured: StructuredBodyScanner::new(),
@@ -405,6 +491,98 @@ impl ContentInspectionState {
     #[must_use]
     pub const fn lane2_header_deadline_expired(&self) -> bool {
         self.lane2_header_deadline_expired
+    }
+
+    /// What the header phase recorded about its Lane 1 scan (B53 D3).
+    pub(crate) const fn lane1_header_mark(&self) -> Lane1HeaderMark {
+        self.lane1.header
+    }
+
+    pub(crate) const fn set_lane1_header_mark(&mut self, mark: Lane1HeaderMark) {
+        self.lane1.header = mark;
+    }
+
+    /// Whether the Lane 1 `deadline` has passed, given `running`, the Lane 1
+    /// time spent so far in the current phase or window (B53 D5). Earlier
+    /// phases count through [`Self::charge_lane1_time`]. Never, with the
+    /// deadline switched off (zero), and never before the request has
+    /// scanned `LANE1_DEADLINE_FLOOR_BYTES` (R.4a INIT-3): below the floor
+    /// the bytes bound the work, and the time is still charged.
+    ///
+    /// The deadline is the caller's, read from the configuration the
+    /// current phase runs on, not from the one the request started on: a
+    /// reload between phases applies to the next phase, and the time and
+    /// bytes charged so far carry across it (R.4a INIT-4).
+    #[must_use]
+    pub fn lane1_deadline_reached(&self, deadline: Duration, running: Duration) -> bool {
+        !deadline.is_zero()
+            && self.lane1.scanned.0.saturating_add(self.lane1.scanned.1) >= LANE1_DEADLINE_FLOOR_BYTES
+            && self.lane1.spent.saturating_add(running) >= deadline
+    }
+
+    /// Add one phase's or window's Lane 1 time to the request's total.
+    pub const fn charge_lane1_time(&mut self, spent: Duration) {
+        self.lane1.spent = self.lane1.spent.saturating_add(spent);
+    }
+
+    /// Record that the Lane 1 deadline refused the request: it is degraded,
+    /// and every later phase and window skips Lane 1 instead of refusing
+    /// again. Returns `true` the first time only, so the refusal is counted
+    /// once per request.
+    pub const fn expire_lane1_deadline(&mut self) -> bool {
+        self.degraded = true;
+        let first = !self.lane1.deadline_expired;
+        self.lane1.deadline_expired = true;
+        first
+    }
+
+    /// Lane 1 time charged to this request so far.
+    #[must_use]
+    pub const fn lane1_spent(&self) -> Duration {
+        self.lane1.spent
+    }
+
+    /// Whether the Lane 1 deadline refused this request.
+    #[must_use]
+    pub const fn lane1_deadline_expired(&self) -> bool {
+        self.lane1.deadline_expired
+    }
+
+    /// Count `header` and `body` target bytes one Lane 1 detector scanned.
+    pub(crate) const fn count_lane1_scanned(&mut self, header: u64, body: u64) {
+        self.lane1.scanned.0 = self.lane1.scanned.0.saturating_add(header);
+        self.lane1.scanned.1 = self.lane1.scanned.1.saturating_add(body);
+    }
+
+    /// Keep this body window's structured members for the Lane 1 collection
+    /// (B53 D8): `rendered` is `None` when the window brought none.
+    pub(crate) fn set_lane1_members(&mut self, route: BodyRoute, rendered: Option<String>) {
+        self.lane1.members = Lane1Members::Fed(rendered.map(|rendered| (route, rendered)));
+    }
+
+    /// Take the current window's structured members, leaving
+    /// [`Lane1Members::NotFed`] for the next evaluation.
+    pub(crate) fn take_lane1_members(&mut self) -> Lane1Members {
+        mem::take(&mut self.lane1.members)
+    }
+
+    /// Whether the structured-body feed stopped for Lane 1 on this request.
+    pub(crate) const fn lane1_structured_stopped(&self) -> bool {
+        self.lane1.structured_stopped
+    }
+
+    /// Stop the structured-body feed for Lane 1 for the rest of the request.
+    pub(crate) const fn stop_lane1_structured(&mut self) {
+        self.lane1.structured_stopped = true;
+    }
+
+    /// **Test only.** Header-scope and body target bytes the Lane 1
+    /// detectors scanned on this request, summed over the detectors (B53
+    /// T4.1). A deterministic work counter: it does not depend on the clock.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn lane1_scanned_bytes(&self) -> (u64, u64) {
+        self.lane1.scanned
     }
 
     #[must_use]
@@ -633,6 +811,7 @@ mod tests {
             max_header_html_parse_attempts: 1,
             lane2_deadline: Duration::from_millis(5),
             lane2_header_deadline: Duration::from_millis(2),
+            lane1_deadline: Duration::from_millis(50),
         }
     }
 
@@ -863,6 +1042,52 @@ mod tests {
             slice + Duration::from_millis(1),
             "the body is charged in full"
         );
+    }
+
+    /// B53 D5: the Lane 1 deadline is per request, switched off by zero,
+    /// never reached below the scanned-bytes floor (R.4a INIT-3), and its
+    /// expiry is reported once and degrades the request.
+    #[test]
+    fn lane1_deadline_is_per_request_and_expires_once() {
+        let deadline = tiny_budget().lane1_deadline;
+        let mut st = ContentInspectionState::new(tiny_budget());
+        st.count_lane1_scanned(LANE1_DEADLINE_FLOOR_BYTES - 1, 0);
+        assert!(
+            !st.lane1_deadline_reached(deadline, Duration::from_secs(3600)),
+            "never below the scanned-bytes floor"
+        );
+        st.count_lane1_scanned(0, 1);
+        assert!(!st.lane1_deadline_reached(deadline, Duration::from_millis(49)));
+        assert!(st.lane1_deadline_reached(deadline, Duration::from_millis(50)));
+        st.charge_lane1_time(Duration::from_millis(30));
+        assert!(!st.lane1_deadline_reached(deadline, Duration::from_millis(19)));
+        assert!(st.lane1_deadline_reached(deadline, Duration::from_millis(20)));
+        assert!(!st.lane1_deadline_expired() && !st.is_degraded());
+        assert!(st.expire_lane1_deadline(), "the first expiry reports");
+        assert!(!st.expire_lane1_deadline(), "a second one does not");
+        assert!(st.lane1_deadline_expired() && st.is_degraded());
+
+        let mut off = ContentInspectionState::new(tiny_budget());
+        off.charge_lane1_time(Duration::from_secs(3600));
+        off.count_lane1_scanned(LANE1_DEADLINE_FLOOR_BYTES, LANE1_DEADLINE_FLOOR_BYTES);
+        assert!(
+            !off.lane1_deadline_reached(Duration::ZERO, Duration::from_secs(3600)),
+            "0 switches it off"
+        );
+    }
+
+    /// B53 D3/T4.1: the header mark and the scanned-bytes counter start
+    /// empty and record what they are given.
+    #[test]
+    fn lane1_header_mark_and_scan_counter() {
+        let mut st = ContentInspectionState::new(tiny_budget());
+        assert_eq!(st.lane1_header_mark(), Lane1HeaderMark::NotScanned);
+        assert_eq!(st.lane1_scanned_bytes(), (0, 0));
+        st.set_lane1_header_mark(Lane1HeaderMark::Clean(7));
+        st.count_lane1_scanned(10, 3);
+        st.count_lane1_scanned(5, 0);
+        assert_eq!(st.lane1_header_mark(), Lane1HeaderMark::Clean(7));
+        assert_eq!(st.lane1_scanned_bytes(), (15, 3));
     }
 
     /// B10 review F5: a header cap above its request-wide cap changes
