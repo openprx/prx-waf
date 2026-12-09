@@ -221,9 +221,10 @@ pub struct SemanticBudgetConfig {
     /// request is marked degraded. Lane 1 and OWASP CRS run regardless and
     /// still decide, in `log_only` and in `enforce` mode. A detector already
     /// running is not interrupted, so one view can overrun it by one
-    /// detector call: measured, about 3.5 ms for the costliest view the XSS
-    /// detector admits or declines, the document reparse included
-    /// (`docs/dos-budget.md` §1.3). Audit V1, CS-01: without it one
+    /// detector call: about 4 ms for the costliest view the XSS detector
+    /// admits or declines (measured up to 3.6 ms), the document reparse and
+    /// the tokenizer's run to the next tag after its parse-work budget is
+    /// spent included (`docs/dos-budget.md` §1.3). Audit V1, CS-01: without it one
     /// request held a proxy worker thread for 220 ms.
     pub lane2_deadline_ms: u64,
     /// The header phase's slice of [`Self::lane2_deadline_ms`], in

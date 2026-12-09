@@ -446,7 +446,7 @@ charges the work the tree builder actually does:
 | Charged | Units |
 |---|---|
 | an element built: a start tag, a clone, the `<p>` a `</p>` builds | 1, plus 1 per attribute and per 16 attribute-value bytes |
-| attributes merged into an element | the same |
+| attributes merged into an element (a repeated `<html>`, or `<body>` in the document reparse) | the same, plus, for each attribute the element does not hold yet, 1 per 16 attributes it holds |
 | a node appended or inserted; a comment, doctype or processing instruction; a node removed | 1 |
 | children moved to a new parent | 1, plus 1 per child |
 | tree-builder lookups (an element's name, node identity) | 1 per 16 |
@@ -465,9 +465,17 @@ tree builder charges it for every formatting start tag before forwarding it,
 from an upper bound on the list: one pool across the formatting names, in which
 a signature (name and attributes) counts at most three times, because the list
 keeps at most three identical entries. That keeps ordinary rich text cheap: 255
-closed `<b>x</b>` cost 1 212 units. `<a>` is not charged there: its start tag
-first removes any open `<a>` from the list, and the adoption agency that does
-so is charged as it builds.
+closed `<b>x</b>` cost 1 212 units. `<a>` is not charged there, and what
+bounds its comparisons is the 256-start-tag cap, not html5ever: an `<a>` start
+tag first runs the adoption agency on any open `<a>`, but when that runs out of
+its eight iterations a clone of the old `<a>` stays in the list, and every
+later `<a>` is compared with it uncharged. 28 groups of an `<a>` of 64
+attributes and 8 `<div>` cost about 2.9 ms at 23 660 units, against about
+1.4 ms at 19 735 units with 7 `<div>` and no residue (B10 review R3-2); the cap
+fits about 28 such groups. Charging every `<a>` would make link-heavy pages
+pay, because the gate cannot see which `</a>` removes an entry; a higher
+start-tag cap would need it (counting `<a>` minus `</a>` in the gate, for
+example).
 
 Before any parse, one linear pre-scan still declines, in microseconds, a view
 with more than 256 start tags (`<` followed by a letter), more than 256 end tags
@@ -519,8 +527,9 @@ parsed a second time as a document, and the JS token detector runs after the
 DOM detector on the same view. The XSS DOM detector and the JS token detector
 on one view, release build, thread CPU time, min / median of 15
 (`xss_detector_cost_by_shape`, load average about 5 on 12 cores; "At 12cd704"
-is the fix-round-3 design's measurement, load 7-12, or for the two pre-scan
-rows this table's earlier figure):
+is the fix-round-3 design's measurement, load 7-12, for the two pre-scan rows
+this table's earlier figure, and for the R3 rows the round-3 review's at
+0663571):
 
 | Shape | At 12cd704 | Now | Decision |
 |---|---|---|---|
@@ -541,19 +550,32 @@ rows this table's earlier figure):
 | `<p>`, 30 `<b>` of 64 `onz…` attributes, 225 `<p>x` | 47.3 ms | 2.32 / 2.35 ms | declined (parse work) |
 | `<a>`, then NUL to 16 KiB | 1.3 ms | 1.14 / 1.14 ms | declined (parse work) |
 | `<body """…` to 16 KiB | 2.1 ms | 2.01 / 2.03 ms | parsed, reparse declined |
+| R3-1: 76 `<html>` of 64 new attribute names, descending (16 312 B) | 18.0 ms | 0.69 / 0.70 ms | declined (parse work) |
+| the same names on `<body>` after `x` (document reparse only) | 9.9 ms | 1.77 / 1.78 ms | parsed, reparse declined |
+| 41 `<html>` of 64 new names, the 8 KiB header form | 5.1 ms | 0.62 / 0.63 ms | declined (parse work) |
+| R3-3: 28 misnested `<a>` run out on a last `x`, then NUL to 16 KiB | 3.5 ms | 3.55 / 3.58 ms | declined (parse work) |
 
-The costliest call found is about **3.3 ms**, the document reparse included:
-`<body>` and 24 `<b>` of 63 attributes, whose fragment parse takes about half
-the budget and whose reparse is declined, measured at 3.24 / 3.25 ms (min /
-median of 15; 3.29 / 3.30 ms in an earlier run of the same search). That is the result of the fix-round-3 design's search
-(3.0-3.2 ms) repeated against the production detector
-(`xss_detector_worst_case_search`): every reconstruction pop with 16-64
-formatting tags of 1-63 attributes, misnested `<a>` and nested `<nobr>`, Noah's
-Ark alone, with an error flood, rebuilt after `</div>` or walked by `</b>`,
-twelve-name pools, each with and without `<body>`, and 2 000 random heavy
-views. The figure this document uses for one detector call is **about 3.5
-ms**; the computed ceiling, the budget at the costliest unit seen (about 148 ns)
-plus the one token that crosses it, is about 3.6-3.9 ms. A request admits at most
+The costliest call found is about **3.6 ms**, the document reparse included:
+28 misnested `<a>` of 64 attributes run out on a last text token, then NUL to
+16 KiB, measured at 3.37 / 3.45 ms in the search and 3.55 / 3.58 ms in the
+per-shape table (min / median of 15, load about 5; the round-3 review measured
+3.46 / 3.56 ms). Once the budget is spent the gate stops the parse only at the
+next tag, so a tail without one is still tokenized to its end, up to about
+1 ms; a NUL flood is the costliest such tail (B10 review R3-3). Without a tail,
+the costliest call is `<body>` and 24 to 32 `<b>` of 63 attributes, whose
+fragment parse takes about half the budget and whose reparse is declined, at
+3.2-3.3 ms. That is the result of the fix-round-3 design's search repeated
+against the production detector (`xss_detector_worst_case_search`, 3 438
+candidates): every reconstruction pop with 16-64 formatting tags of 1-63
+attributes, misnested `<a>` and nested `<nobr>`, Noah's Ark alone, with an
+error flood, rebuilt after `</div>` or walked by `</b>`, twelve-name pools,
+attributes gathered on the root element by repeated `<html>` tags or on the
+body element by repeated `<body>` tags (R3-1; none among the 25 costliest,
+which start at 3.0 ms), the R3-3 tail, each with and without `<body>`, and
+2 000 random heavy views. The figure this document uses for one detector call
+is **about 4 ms**; the computed ceiling, the budget at the costliest unit seen
+(about 148 ns, so about 3.6 ms) plus the tokenizer's run to the next tag after
+it is spent (up to about 1 ms), is about 4.6 ms. A request admits at most
 `max_html_parse_attempts_per_request` parses (6), of which the header phase may
 take `max_header_html_parse_attempts` (3), all inside the Lane 2 deadline
 (§2.1). A declined view, by the pre-scan or by the budget, is counted under
@@ -787,7 +809,7 @@ while Lane 2 runs and summed over the header phase and every body window. It is
 checked before each view and before each detector. A detector call that is
 already running is never cut short; a request's Lane 2 time is bounded by the
 deadline plus one detector call per phase (the header phase, and the body window
-in which the deadline passes), about 3.5 ms each at the defaults: the XSS DOM
+in which the deadline passes), about 4 ms each at the defaults: the XSS DOM
 detector's parse-work budget bounds its costliest call, the document reparse
 included (§1.3). When it
 passes, the request's remaining Lane 2 work is skipped, the request is marked
@@ -812,7 +834,7 @@ past the whole deadline; the header phase is therefore charged at most its
 slice against the request, all its charges together (B10 fix rounds 2 and 3),
 and the body windows keep at least `lane2_deadline_ms` minus the slice, 3 ms by
 default. That leaves the bound above: the deadline plus one detector call per
-phase, at most about 5 + 2 x 3.5 = 12 ms at the defaults. A header-phase expiry
+phase, at most about 5 + 2 x 4 = 13 ms at the defaults. A header-phase expiry
 degrades the request, counts under `limit="header_deadline_ms"` and has its own
 throttled `WARN`; the request-wide expiry is still counted once, under
 `deadline_ms`, if the body then runs out too. Setting the slice equal to

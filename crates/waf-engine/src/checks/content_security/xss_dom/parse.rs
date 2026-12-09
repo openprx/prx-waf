@@ -302,9 +302,15 @@ impl TreeSink for MeteredSink<'_> {
 }
 
 /// The elements the tree builder puts in the list of active formatting
-/// elements through the Noah's Ark clause. `a` is not among them: its start
-/// tag first removes any earlier `a` from the list (`handle_misnested_a_tags`),
-/// so the clause never finds one to compare with.
+/// elements through the Noah's Ark clause, as far as the gate charges them.
+/// `a` is not among them, and its comparisons are uncharged: its start tag
+/// first runs the adoption agency on any open `a`
+/// (`handle_misnested_a_tags`), but when that runs out of its eight
+/// iterations a clone of the old `a` stays in the list and later `a` tags
+/// are compared with it. What bounds that is the 256-start-tag pre-scan cap
+/// (about 28 such groups fit; B10 review R3-2). Charging every `a` would make
+/// link-heavy pages pay, since the gate cannot see which `</a>` removes an
+/// entry; raising the start-tag cap would need `a` counted.
 const NOAH_NAMES: [LocalName; 13] = [
     local_name!("b"),
     local_name!("big"),

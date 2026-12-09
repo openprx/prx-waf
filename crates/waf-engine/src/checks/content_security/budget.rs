@@ -352,7 +352,7 @@ impl ContentInspectionState {
     /// slice. A detector call that is already running is never cut short; a
     /// request's Lane 2 time is bounded by the deadline plus one detector call
     /// per phase (the header phase, and the body window in which the deadline
-    /// passes), about 3.5 ms each at the defaults (`docs/dos-budget.md` §2.1).
+    /// passes), about 4 ms each at the defaults (`docs/dos-budget.md` §2.1).
     /// Outside the header scope all of it counts.
     const fn chargeable_lane2_time(&self, spent: Duration) -> Duration {
         match self.scope {

@@ -12,12 +12,16 @@
   reparse, within any count of tags. The analyser now drives the HTML parser
   itself and charges the work the parser actually does (each element,
   attribute, attribute-value bytes, tree change, parse error and formatting
-  comparison) against one budget per field, shared with the document
-  reparse; a field that spends it is no longer parsed. A linear pre-scan still
+  comparison, and each attribute added to an element already built by the
+  number that element holds) against one budget per field, shared with the
+  document reparse; a field that spends it is no longer parsed. A linear pre-scan still
   declines, before any parse, a field with more than 256 start tags or 256
   end tags, or a tag with more than 64 attributes; `</p>` and `</br>` no
   longer count as tags, which had declined ordinary articles. The costliest
-  field found now takes about 3.3 ms. A declined field is counted as
+  field found now takes about 3.6 ms, stated as about 4 ms, including the
+  parser's run to the next tag after the budget is spent. The engine now
+  depends on `html5ever` 0.39 directly, the version `scraper` already uses.
+  A declined field is counted as
   `prxwaf_budget_events_total{subsystem="lane2_detector",limit="input_cap"}`
   and the request is marked degraded; if only the document reparse runs out,
   what the first parse found still counts. The walk over the parsed tree is linear,
