@@ -165,7 +165,11 @@ parking_lot = "0.12"
 # Only its `Registry`/`Collector`/text-encoder half is used. The counters
 # themselves are the lock-free tables in `waf-common::metrics`, because the
 # library's `Family` takes a read lock and allocates a label set per increment.
-prometheus-client = "0.25"
+#
+# At least 0.25.2: it is the first release that escapes `\`, `"` and newline in
+# label values, and its encoder spells the catch-all bucket `+Inf` only for
+# `f64::INFINITY`, which is the bound `waf-common::metrics` now uses.
+prometheus-client = "0.25.2"
 
 # Signature verification
 ed25519-dalek = { version = "2", default-features = false, features = ["std", "rand_core"] }

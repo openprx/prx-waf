@@ -14,7 +14,14 @@
 //!   [`MetricsConfig::max_host_labels`]. The (bounded+1)-th distinct host and
 //!   every one after it is folded into a single `__other__` series, so the
 //!   series count is a constant of the configuration and not a function of
-//!   traffic.
+//!   traffic;
+//! * a client never chooses a `host` value. The gateway interns the
+//!   configured host a request routed to, and only after it routed; traffic
+//!   that matched no route is counted under the fixed `__unrouted__` value,
+//!   and a configured name that is not hostname, IP-literal and port syntax is
+//!   counted under the fixed `__invalid__` value. Configured hosts are
+//!   interned when they are registered, so they hold their slots from the
+//!   first scrape.
 //!
 //! # Why the storage is hand-rolled atomics
 //!
@@ -29,9 +36,13 @@
 //! through a lock-free open-addressed table ([`HostSlots`]).
 //!
 //! `prometheus_client` is still the exposition layer: [`MetricsState`]
-//! implements its [`Collector`] trait, so the text format, escaping and
-//! `Registry` behaviour come from the library rather than from hand-rolled
-//! string formatting.
+//! implements its [`Collector`] trait, so the text format and `Registry`
+//! behaviour come from the library rather than from hand-rolled string
+//! formatting. Label values are escaped by the library from 0.25.2 on (`\`,
+//! `"` and newline; 0.25.1 wrote them verbatim), but this module does not rely
+//! on it: every label value it exports is either a compile-time constant or a
+//! `host` value [`host_label_is_valid`] accepted, which contains none of the
+//! three.
 //!
 //! # Cost when disabled
 //!
@@ -84,7 +95,7 @@ pub struct MetricsConfig {
     ///
     /// This is the only number in the file that decides how many time series
     /// this process can produce, so it is worth setting deliberately: at most
-    /// `28 x max_host_labels + 236` series (`docs/metrics.md`). The default of
+    /// `28 x max_host_labels + 299` series (`docs/metrics.md`). The default of
     /// 128 fits every deployment that fits in one node's routing table with
     /// room to spare.
     pub max_host_labels: usize,
@@ -119,7 +130,7 @@ impl MetricsConfig {
 
 /// Hard ceiling on `max_host_labels`, whatever the config says.
 ///
-/// At the ceiling this process can emit roughly 110 000 series, which is
+/// At the ceiling this process can emit roughly 115 000 series, which is
 /// already more than a single Prometheus instance wants from one target. The
 /// clamp exists so a typo (`max_host_labels = 1000000`) fails as a capped
 /// setting rather than as an allocation.
@@ -940,14 +951,14 @@ impl AtomicHistogram {
     /// [`Self::observe`] increments exactly one slot, so reading them back
     /// unchanged is the identity, with no arithmetic to get wrong.
     ///
-    /// # The last bound is `f64::MAX`, not `f64::INFINITY`
+    /// # The last bound is `f64::INFINITY`
     ///
-    /// The text encoder emits the literal `+Inf` only for `f64::MAX`
-    /// (`text.rs:429`), which is the sentinel its own `Histogram::new` appends
-    /// (`metrics/histogram.rs:326`). `f64::INFINITY` fails that comparison and
-    /// falls through to the numeric branch, where `dtoa` renders it `inf` — and
-    /// `le="inf"` is not a legal bucket bound in either the Prometheus text
-    /// format or `OpenMetrics`.
+    /// The text encoder of `prometheus_client` 0.25.2 emits the literal `+Inf`
+    /// only for `f64::INFINITY` (`encoding/text.rs:429`). Any other bound goes
+    /// to the numeric branch: `f64::MAX`, which 0.25.1 matched instead, comes
+    /// out as `le="1.7976931348623157e308"`, and a histogram without an
+    /// `le="+Inf"` bucket is not a valid histogram in either the Prometheus
+    /// text format or `OpenMetrics`.
     ///
     /// # Concurrency
     ///
@@ -967,7 +978,7 @@ impl AtomicHistogram {
             .counts
             .get(self.bounds.len())
             .map_or(0, |c| c.load(Ordering::Relaxed));
-        buckets.push((f64::MAX, overflow));
+        buckets.push((f64::INFINITY, overflow));
         let sum = nanos_to_seconds(self.sum_nanos.load(Ordering::Relaxed));
         (sum, self.count.load(Ordering::Relaxed), buckets)
     }
@@ -999,9 +1010,24 @@ impl HostSlot {
     /// so a code path that never calls [`resolve_host`] still produces a valid
     /// (if uninformative) series rather than a wrong one.
     pub const OTHER: Self = Self(usize::MAX);
+    /// Requests that matched no configured host, exported as
+    /// `host="__unrouted__"`. Fixed, so a client that sends hostnames of its
+    /// own choosing can neither name a series nor use up a slot.
+    pub const UNROUTED: Self = Self(usize::MAX - 1);
+    /// Hosts whose name is not hostname, IP-literal and port syntax, exported
+    /// as `host="__invalid__"`. Only [`resolve_host`] returns it.
+    pub const INVALID: Self = Self(usize::MAX - 2);
 
+    /// The slot's index in the per-host tables: an interned host's own cell,
+    /// or one of the fixed slots after the table, in [`FIXED_HOST_LABELS`]
+    /// order.
     const fn index(self, capacity: usize) -> usize {
-        if self.0 == usize::MAX { capacity } else { self.0 }
+        let fixed = usize::MAX - self.0;
+        if fixed < FIXED_HOST_LABELS.len() {
+            capacity + fixed
+        } else {
+            self.0
+        }
     }
 }
 
@@ -1013,6 +1039,58 @@ impl Default for HostSlot {
 
 /// The label value used for every host past `max_host_labels`.
 const OTHER_HOST_LABEL: &str = "__other__";
+
+/// The label values of the fixed slots after the host table, in the order of
+/// their indices: [`HostSlot::OTHER`], [`HostSlot::UNROUTED`],
+/// [`HostSlot::INVALID`]. Always exported, so the series count does not
+/// depend on traffic.
+const FIXED_HOST_LABELS: [&str; 3] = [OTHER_HOST_LABEL, "__unrouted__", "__invalid__"];
+
+/// The longest `host` value interned: a 253-byte DNS name plus `:` and a
+/// five-digit port.
+const MAX_HOST_LABEL_BYTES: usize = 259;
+
+/// Whether `host` may be exported as a `host` label value.
+///
+/// Accepted: a DNS-style name (ASCII letters, digits, `-`, `_` and `.`), an
+/// IPv4 address, or an IPv6 literal, bracketed or bare, optionally followed by
+/// `:` and a port of one to five digits.
+///
+/// None of these can contain `"`, `\`, a newline or any other character a
+/// label value would need escaped, so an accepted value is safe whatever the
+/// encoder does. A leading `__` is refused too: that prefix belongs to the
+/// fixed slots, and a configured host must not be able to pose as one.
+#[must_use]
+pub fn host_label_is_valid(host: &str) -> bool {
+    fn port(digits: &str) -> bool {
+        (1..=5).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
+    }
+    fn ip6(addr: &str) -> bool {
+        !addr.is_empty() && addr.bytes().all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+    }
+    fn name(host: &str) -> bool {
+        !host.is_empty()
+            && !host.starts_with("__")
+            && host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    }
+    if host.is_empty() || host.len() > MAX_HOST_LABEL_BYTES {
+        return false;
+    }
+    if let Some(rest) = host.strip_prefix('[') {
+        return rest
+            .split_once(']')
+            .is_some_and(|(addr, tail)| ip6(addr) && (tail.is_empty() || tail.strip_prefix(':').is_some_and(port)));
+    }
+    match host.matches(':').count() {
+        0 => name(host),
+        1 => host
+            .split_once(':')
+            .is_some_and(|(host, digits)| name(host) && port(digits)),
+        _ => ip6(host),
+    }
+}
 
 /// Lock-free, bounded, append-only host interner.
 ///
@@ -1092,8 +1170,13 @@ impl HostSlots {
     }
 
     /// Resolve `host` to its slot, claiming a free one if there is room.
-    /// Returns [`HostSlot::OTHER`] once `max` distinct hosts have been seen.
+    /// Returns [`HostSlot::INVALID`] for a name [`host_label_is_valid`]
+    /// refuses, and [`HostSlot::OTHER`] once `max` distinct hosts have been
+    /// seen.
     fn resolve(&self, host: &str) -> HostSlot {
+        if !host_label_is_valid(host) {
+            return HostSlot::INVALID;
+        }
         let capacity = self.capacity();
         if self.max == 0 || capacity == 0 {
             return HostSlot::OTHER;
@@ -1139,17 +1222,21 @@ impl HostSlots {
 
     /// The label value for a slot index, for exposition.
     fn label(&self, idx: usize) -> &str {
+        if let Some(fixed) = idx.checked_sub(self.capacity()) {
+            return FIXED_HOST_LABELS.get(fixed).copied().unwrap_or(OTHER_HOST_LABEL);
+        }
         self.cells
             .get(idx)
             .and_then(|cell| cell.get())
             .map_or(OTHER_HOST_LABEL, |name| name.as_ref())
     }
 
-    /// Slot indices that have been claimed, plus the trailing `__other__` slot.
+    /// Slot indices that have been claimed, plus the fixed slots after the
+    /// table.
     fn occupied(&self) -> impl Iterator<Item = usize> + '_ {
         (0..self.capacity())
             .filter(|idx| self.cells.get(*idx).is_some_and(|c| c.get().is_some()))
-            .chain(std::iter::once(self.capacity()))
+            .chain(self.capacity()..self.capacity() + FIXED_HOST_LABELS.len())
     }
 }
 
@@ -1193,8 +1280,9 @@ pub struct MetricsState {
 impl MetricsState {
     fn new(max_hosts: usize) -> Self {
         let hosts = HostSlots::new(max_hosts);
-        // `+ 1` for the `__other__` slot, which lives past the table.
-        let host_slots = hosts.capacity() + 1;
+        // The fixed slots (`__other__`, `__unrouted__`, `__invalid__`) live
+        // past the table.
+        let host_slots = hosts.capacity() + FIXED_HOST_LABELS.len();
         Self {
             requests: (0..host_slots * RequestAction::ALL.len())
                 .map(|_| AtomicU64::new(0))
@@ -1512,10 +1600,14 @@ pub fn host_label_bound() -> usize {
 // Recording API — the only way to write a metric
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Intern a host name into its label slot, once per request.
+/// Intern a configured host name into its label slot: once when the host is
+/// registered, and once per request that routed to it.
 ///
-/// Hosts past `max_host_labels` collapse to [`HostSlot::OTHER`], which is
-/// exported as `host="__other__"`.
+/// Only ever called with the configured name, never with what a client sent:
+/// a request that matched no route is counted under [`HostSlot::UNROUTED`].
+/// A name [`host_label_is_valid`] refuses is exported as `host="__invalid__"`
+/// ([`HostSlot::INVALID`]), and hosts past `max_host_labels` collapse to
+/// [`HostSlot::OTHER`], which is exported as `host="__other__"`.
 #[inline]
 #[must_use]
 pub fn resolve_host(host: &str) -> HostSlot {
@@ -1738,8 +1830,8 @@ mod tests {
         assert_eq!(buckets.last().map(|b| b.1), Some(1));
 
         // The overflow bound must be the sentinel the encoder tests for.
-        assert_eq!(buckets.last().map(|b| b.0), Some(f64::MAX));
-        assert!(buckets.iter().all(|b| b.0.is_finite()));
+        assert_eq!(buckets.last().map(|b| b.0), Some(f64::INFINITY));
+        assert!(buckets.iter().rev().skip(1).all(|b| b.0.is_finite()));
     }
 
     #[test]
@@ -1896,8 +1988,10 @@ mod tests {
         assert!(text.contains(r#"queue="security_event""#), "{text}");
         assert!(text.contains("prxwaf_db_pool"), "{text}");
         assert!(text.contains(r#"state="idle""#), "{text}");
-        // No host has been resolved, so only the `__other__` series exists.
-        assert!(text.contains(r#"host="__other__""#), "{text}");
+        // No host has been resolved, so only the fixed slots exist.
+        for fixed in FIXED_HOST_LABELS {
+            assert!(text.contains(&format!(r#"host="{fixed}""#)), "{text}");
+        }
     }
 
     #[test]
@@ -2152,10 +2246,9 @@ mod tests {
         );
     }
 
-    /// `le="inf"` is what `dtoa` prints for `f64::INFINITY`, and it is not a
-    /// legal `le` value — Prometheus and `OpenMetrics` both require the literal
-    /// `+Inf`. The encoder only emits that spelling for `f64::MAX`, which is
-    /// the sentinel its own `Histogram` uses.
+    /// Prometheus and `OpenMetrics` both require the catch-all bucket to be
+    /// spelled `le="+Inf"`. The 0.25.2 encoder emits that spelling only for
+    /// `f64::INFINITY`; any other bound is printed as a number.
     #[test]
     fn the_catch_all_bucket_is_spelled_plus_inf() {
         let m = Metrics::new(8);
@@ -2217,18 +2310,18 @@ mod tests {
             MetricsState::bump(&s.requests, idx);
         }
         let distinct = s.hosts.occupied().count();
-        assert_eq!(distinct, 17, "16 bounded hosts plus __other__");
+        assert_eq!(distinct, 19, "16 bounded hosts plus the three fixed slots");
     }
 
-    /// `docs/metrics.md` gives the worst case as `28H + 243` series, `H` being
+    /// `docs/metrics.md` gives the worst case as `28H + 299` series, `H` being
     /// `max_host_labels`: 28 per host label value (4 request actions, 5 status
-    /// classes, 19 duration samples) for `H` hosts plus `__other__`, and 215
-    /// without a host label. Counted here on the real exposition, with more
+    /// classes, 19 duration samples) for `H` hosts plus the fixed `__other__`,
+    /// `__unrouted__` and `__invalid__`, and 215 without a host label. Counted here on the real exposition, with more
     /// hostnames than the bound admits, so the documented figures and the code
     /// cannot drift apart.
     #[test]
     fn the_documented_series_count_is_the_exposition() {
-        for (bound, documented) in [(0, 243), (4, 355), (16, 691), (128, 3_827)] {
+        for (bound, documented) in [(0, 299), (4, 411), (16, 747), (128, 3_883)] {
             let m = Metrics::new(bound);
             for i in 0..bound + 3 {
                 m.state.hosts.resolve(&format!("host-{i}.example"));
@@ -2238,8 +2331,122 @@ mod tests {
                 .lines()
                 .filter(|line| !line.is_empty() && !line.starts_with('#'))
                 .count();
-            assert_eq!(series, 28 * bound + 243, "max_host_labels = {bound}");
+            assert_eq!(series, 28 * bound + 299, "max_host_labels = {bound}");
             assert_eq!(series, documented, "the docs/metrics.md row for {bound}");
+        }
+    }
+
+    /// A `host` value is hostname, IP-literal and port syntax, and nothing a
+    /// label value would need escaped gets through.
+    #[test]
+    fn host_label_syntax_is_hostname_ip_literal_and_port() {
+        let long = format!("{}.example", "a".repeat(260));
+        for valid in [
+            "example.com",
+            "a-b_c.example.invalid",
+            "localhost",
+            "192.0.2.1",
+            "192.0.2.1:8080",
+            "example.com:65535",
+            "[2001:db8::1]",
+            "[2001:db8::1]:443",
+            "[::ffff:192.0.2.1]",
+            "2001:db8::1",
+        ] {
+            assert!(host_label_is_valid(valid), "{valid:?} must be accepted");
+        }
+        for invalid in [
+            "",
+            "a\",action=\"allow",
+            "ab\\",
+            "a\nb",
+            "a b",
+            "a/b",
+            "caf\u{e9}.example",
+            "__other__",
+            "__unrouted__",
+            "__invalid__",
+            "__anything",
+            "a:",
+            "a:123456",
+            "a:b",
+            "[2001:db8::1",
+            "[2001:db8::1]x",
+            "[2001:db8::1]:",
+            "[]",
+            "[g::1]",
+            long.as_str(),
+        ] {
+            assert!(!host_label_is_valid(invalid), "{invalid:?} must be refused");
+        }
+    }
+
+    /// A refused name lands in the fixed `__invalid__` slot and takes no slot
+    /// from a valid host, however many of them arrive.
+    #[test]
+    fn a_refused_name_is_counted_under_invalid_and_takes_no_slot() {
+        let slots = HostSlots::new(2);
+        for i in 0..100 {
+            assert_eq!(slots.resolve(&format!("junk-{i}\"")), HostSlot::INVALID);
+        }
+        assert_eq!(slots.used.load(Ordering::Relaxed), 0);
+        assert!(!slots.folded.load(Ordering::Relaxed), "a refused name is not a fold");
+        let a = slots.resolve("a.example");
+        let b = slots.resolve("b.example");
+        assert!(![a, b].contains(&HostSlot::OTHER) && a != b);
+        assert_eq!(slots.label(HostSlot::INVALID.index(slots.capacity())), "__invalid__");
+        assert_eq!(slots.label(HostSlot::UNROUTED.index(slots.capacity())), "__unrouted__");
+        assert_eq!(slots.label(HostSlot::OTHER.index(slots.capacity())), "__other__");
+    }
+
+    /// The fixed slots are counted apart from each other and from the hosts,
+    /// on every RED series.
+    #[test]
+    fn the_fixed_slots_are_counted_apart() {
+        let m = Metrics::new(4);
+        let site = m.state.hosts.resolve("site.example");
+        for (slot, times) in [
+            (site, 1),
+            (HostSlot::OTHER, 2),
+            (HostSlot::UNROUTED, 3),
+            (HostSlot::INVALID, 4),
+        ] {
+            for _ in 0..times {
+                let idx = m.state.host_index(slot) * RequestAction::ALL.len() + RequestAction::Block.index();
+                MetricsState::bump(&m.state.requests, idx);
+                let idx = m.state.host_index(slot) * StatusClass::ALL.len() + StatusClass::of(404).index();
+                MetricsState::bump(&m.state.responses, idx);
+                if let Some(h) = m.state.request_duration.get(m.state.host_index(slot)) {
+                    h.observe(1_000);
+                }
+            }
+        }
+        let text = m.encode().expect("encode");
+        for (host, times) in [
+            ("site.example", 1),
+            ("__other__", 2),
+            ("__unrouted__", 3),
+            ("__invalid__", 4),
+        ] {
+            for (line, value) in [
+                (
+                    format!(r#"prxwaf_requests_total{{host="{host}",action="block"}}"#),
+                    times,
+                ),
+                (
+                    format!(r#"prxwaf_responses_total{{host="{host}",status="4xx"}}"#),
+                    times,
+                ),
+                (
+                    format!(r#"prxwaf_request_duration_seconds_count{{host="{host}"}}"#),
+                    times,
+                ),
+            ] {
+                assert!(
+                    text.contains(&format!("{line} {value}\n")),
+                    "{line} {value} in:\n{text}"
+                );
+            }
         }
     }
 
