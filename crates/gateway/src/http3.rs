@@ -52,6 +52,21 @@ use crate::upstream_timeout::{UpstreamTimeouts, headers_are_streaming};
 /// behave identically out of the box.
 const MAX_H3_REQUEST_BODY: usize = 10 * 1024 * 1024;
 
+/// Longest h3 error text an HTTP/3 log line carries; longer text is cut on a
+/// character boundary and marked. The texts h3 builds itself are short; the
+/// cap bounds what a peer can put in the rest, such as the reason of a
+/// transport-level close, and the stream-error reason that quotes a client's
+/// field bytes is not logged at all ([`h3_resolve_error_text`]).
+const MAX_H3_ERROR_LOG_TEXT: usize = 256;
+
+// The listener needs the patched h3 0.0.8 in `vendor/h3` (see its README), which
+// refuses a frame it must hold whole from the frame's declared length and
+// discards frames of unknown type as they arrive. The constant exists only in
+// that copy: a dependency change that drops the `[patch.crates-io]` entry, or
+// moves h3-quinn to another h3, fails the build here instead of silently
+// losing the bound.
+const _: u32 = h3::VENDOR_FRAME_BOUND;
+
 // ─── Alt-Svc header value ─────────────────────────────────────────────────────
 
 /// Returns the `Alt-Svc` header value advertising HTTP/3 on the given port.
@@ -207,6 +222,16 @@ pub fn build_tls_config(cert_pem: &str, key_pem: &str) -> anyhow::Result<rustls:
 /// section 6.5.2 counts the HTTP/2 header list. `main` passes
 /// `[proxy.http2] max_header_list_size_bytes`, so both protocols share one
 /// knob. A larger head is answered 431 before any inspection or upstream call.
+///
+/// The same value also bounds the declared length of every HTTP/3 frame h3 must
+/// hold whole to parse it: a request's HEADERS and trailing HEADERS, and the
+/// frames of the control stream. A frame whose encoded length is over the limit
+/// plus 2 bytes (the QPACK prefix) is refused from its frame header, before its
+/// payload is received; a request head refused this way is answered the same
+/// 431. Frames of unknown type are discarded as they arrive, without being held.
+/// DATA is streamed and bounded by [`MAX_H3_REQUEST_BODY`]. The number of
+/// streams per connection and the QUIC flow-control windows are still quinn's
+/// defaults.
 #[allow(clippy::too_many_arguments)]
 pub async fn start_http3_server(
     listen_addr: SocketAddr,
@@ -256,10 +281,10 @@ pub async fn start_http3_server(
                     )
                     .await
                     {
-                        warn!("HTTP/3 connection error: {e}");
+                        warn!("HTTP/3 connection error: {}", peer_error_text(&e));
                     }
                 }
-                Err(e) => warn!("QUIC accept error: {e}"),
+                Err(e) => warn!("QUIC accept error: {}", peer_error_text(&e)),
             }
         });
     }
@@ -279,6 +304,8 @@ async fn handle_quic_connection(
 ) -> anyhow::Result<()> {
     let peer = conn.remote_address();
     debug!(%peer, "HTTP/3 connection accepted");
+    // The bare canonical address every other HTTP/3 refusal logs as `ip=`.
+    let client_ip = waf_common::net::canonicalize_client_ip(peer.ip());
 
     let h3_conn = h3_quinn::Connection::new(conn);
     let mut server_conn: h3::server::Connection<_, bytes::Bytes> = h3::server::builder()
@@ -303,22 +330,70 @@ async fn handle_quic_connection(
                             if let Err(e) =
                                 handle_h3_request(req, stream, &clients, &eng, &rtr, remote, smuggling_detection).await
                             {
-                                warn!("HTTP/3 request error: {e}");
+                                warn!("HTTP/3 request error: {}", peer_error_text(&e));
                             }
                         }
-                        Err(e) => warn!("H3 request resolve error: ip={remote} {e}"),
+                        Err(e) => warn!(
+                            "H3 request resolve error: {}: ip={}",
+                            h3_resolve_error_text(&e),
+                            client_ip
+                        ),
                     }
                 });
             }
             Ok(None) => break,
             Err(e) => {
-                warn!("HTTP/3 accept error: {e}");
+                warn!("HTTP/3 accept error: {}: ip={}", peer_error_text(&e), client_ip);
                 break;
             }
         }
     }
 
     Ok(())
+}
+
+/// The text of a request resolve error for the log.
+///
+/// A stream error is logged by its code alone: for a malformed request h3's
+/// reason quotes the offending field's name and value bytes, which are the
+/// client's and can be anything it sent. The other errors print sizes, codes or
+/// h3's own messages, through [`capped_log_text`] as a backstop.
+fn h3_resolve_error_text(e: &h3::error::StreamError) -> String {
+    match e {
+        h3::error::StreamError::StreamError { code, .. } => format!("stream error {code:?}"),
+        other => peer_error_text(other),
+    }
+}
+
+/// An error's text for one log line, through [`capped_log_text`] at
+/// [`MAX_H3_ERROR_LOG_TEXT`]. Every error from quinn, h3 or h3-quinn that the
+/// listener logs goes through here: quinn's `Display` for a closed connection
+/// writes the peer's `CONNECTION_CLOSE` reason verbatim, and h3 and anyhow pass
+/// that text on, so it can carry any bytes the peer chose.
+fn peer_error_text(e: &dyn std::fmt::Display) -> String {
+    capped_log_text(&e.to_string(), MAX_H3_ERROR_LOG_TEXT)
+}
+
+/// `text` for one log line: control characters escaped, so a peer's text
+/// cannot start a line of its own, then cut to at most `max` bytes on a
+/// character boundary, with a marker when anything was cut.
+fn capped_log_text(text: &str, max: usize) -> String {
+    let mut out = String::with_capacity(text.len().min(max));
+    for c in text.chars() {
+        if out.len() > max {
+            break;
+        }
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    if out.len() > max {
+        out.truncate(out.floor_char_boundary(max));
+        out.push_str("…(truncated)");
+    }
+    out
 }
 
 // ─── RED accounting ───────────────────────────────────────────────────────────
@@ -1488,5 +1563,61 @@ mod tests {
         // content-length / host are handled explicitly, not via this filter.
         assert!(!is_hop_by_hop("content-length"));
         assert!(!is_hop_by_hop("host"));
+    }
+
+    #[test]
+    fn a_log_text_within_the_cap_is_kept_whole() {
+        assert_eq!(capped_log_text("short", 256), "short");
+        let exact = "a".repeat(256);
+        assert_eq!(capped_log_text(&exact, 256), exact);
+    }
+
+    #[test]
+    fn a_long_log_text_is_cut_on_a_char_boundary_and_marked() {
+        let cut = capped_log_text(&"x".repeat(1000), 256);
+        assert_eq!(cut, format!("{}…(truncated)", "x".repeat(256)));
+        // A three-byte character straddles byte 256: the cut falls before it.
+        let text = format!("{}€tail", "y".repeat(255));
+        let cut = capped_log_text(&text, 256);
+        assert_eq!(cut, format!("{}…(truncated)", "y".repeat(255)));
+    }
+
+    #[test]
+    fn a_peer_text_cannot_start_a_log_line_of_its_own() {
+        let text = "closed by peer: bye\nWARN forged line\r\u{1b}[31m\u{0}";
+        let logged = capped_log_text(text, 256);
+        assert!(!logged.contains(['\n', '\r', '\u{1b}', '\u{0}']), "{logged:?}");
+        assert_eq!(logged, "closed by peer: bye\\nWARN forged line\\r\\u{1b}[31m\\u{0}");
+        // Escaping counts against the cap.
+        let cut = capped_log_text(&"\n".repeat(300), 256);
+        assert!(cut.len() <= 256 + "…(truncated)".len(), "{}", cut.len());
+        assert!(cut.ends_with("…(truncated)"));
+    }
+
+    #[test]
+    fn a_peer_close_reason_in_an_error_cannot_start_a_log_line() {
+        let closed = |reason: Vec<u8>| {
+            quinn::ConnectionError::ConnectionClosed(quinn::ConnectionClose {
+                error_code: quinn::TransportErrorCode::PROTOCOL_VIOLATION,
+                frame_type: None,
+                reason: Bytes::from(reason),
+            })
+        };
+        let e = closed(b"bye\nWARN forged line\r".to_vec());
+        // quinn writes the peer's reason into the error's text as it came.
+        assert!(e.to_string().contains("bye\nWARN"), "{e}");
+        let logged = peer_error_text(&e);
+        assert!(!logged.contains(['\n', '\r']), "{logged:?}");
+        assert!(logged.ends_with("bye\\nWARN forged line\\r"), "{logged:?}");
+        // The request and connection lines get it wrapped in anyhow.
+        assert_eq!(peer_error_text(&anyhow::Error::new(e)), logged);
+        // A reason as long as a datagram allows is cut to the cap.
+        let long = peer_error_text(&closed(vec![b'z'; 1200]));
+        assert!(
+            long.len() <= MAX_H3_ERROR_LOG_TEXT + "…(truncated)".len(),
+            "{}",
+            long.len()
+        );
+        assert!(long.ends_with("…(truncated)"));
     }
 }

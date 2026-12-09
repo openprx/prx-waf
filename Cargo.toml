@@ -8,9 +8,10 @@ members = [
     "crates/waf-common",
     "crates/waf-cluster",
 ]
-# The patched string_cache below is third-party code: kept out of the
-# workspace so that fmt, clippy and `test --workspace` do not cover it.
-exclude = ["vendor/string_cache"]
+# The patched crates under vendor/ (`[patch.crates-io]` below) are third-party
+# code: kept out of the workspace so that fmt, clippy and `test --workspace`
+# do not cover them.
+exclude = ["vendor/h3", "vendor/string_cache"]
 resolver = "2"
 
 [workspace.package]
@@ -161,6 +162,10 @@ wasmtime = { version = "48.0.11", default-features = false, features = ["craneli
 moka = { version = "0.12", features = ["future"] }
 quinn = { version = "0.11", features = ["rustls"] }
 rustls = { version = ">=0.23.47, <0.23.48", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+# h3 resolves to the patched copy in `vendor/h3` (`[patch.crates-io]` below),
+# and h3-quinn uses the same h3. Moving either to a release the patch does not
+# fit fails the gateway build on `h3::VENDOR_FRAME_BOUND`, on purpose: port the
+# patch or drop it (see `vendor/h3/README.md`) before bumping.
 h3 = "0.0.8"
 h3-quinn = "0.0.10"
 rustls-pki-types = { version = "1", features = ["std"] }
@@ -270,6 +275,10 @@ cast_lossless = "warn"
 too_many_lines = "allow"
 
 [patch.crates-io]
+# h3 0.0.8, patched to bound the HTTP/3 frames it holds (B07b design, section
+# 5.2; every change is listed in `vendor/h3/README.md`). `fuzz/Cargo.toml`
+# repeats it.
+h3 = { path = "vendor/h3" }
 # Keyed bucket index and creation count for the parser's shared name table
 # (B10b design, section 4.1 and Addendum 1). `fuzz/Cargo.toml` repeats it.
 string_cache = { path = "vendor/string_cache" }
