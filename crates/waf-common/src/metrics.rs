@@ -467,13 +467,17 @@ pub enum BudgetEvent {
     Lane2PreprocessOutputBytes,
     /// A Lane 2 detector declined a view because it exceeded that detector's
     /// own input cap: the SQL AST's 256 bytes / 12 nesting levels, the shell
-    /// AST's 2 KiB / 20 levels, or the XSS DOM parser's 16 KiB.
+    /// AST's 2 KiB / 20 levels, or the XSS DOM detector's 16 KiB byte cap,
+    /// its pre-scan caps (256 start tags, 256 end tags, 64 attributes on one
+    /// tag) and its parse-work budget (`XSS_MAX_PARSE_WORK`, one count per
+    /// parse that runs out, the document reparse included).
     ///
-    /// Deliberately **not** a `degraded` signal. These caps are per-view and the
-    /// lane still scores the view from its other detectors, so the request is
-    /// not blind — but the view was not seen by *that* detector, which is a
-    /// documented exceed behaviour (`docs/dos-budget.md` §1.3) that previously
-    /// had no signal of any kind.
+    /// The SQL and shell declines do not degrade the request: those caps are
+    /// per view and the lane still scores the view from its other detectors.
+    /// The XSS DOM detector's do (B10 review F3): the JS token detector only
+    /// classifies the contexts it extracts, so a view it declines has no
+    /// Lane 2 XSS coverage at all. Either way the view was not seen by *that*
+    /// detector, a documented exceed behaviour (`docs/dos-budget.md` §1.3).
     Lane2DetectorDegrade,
     /// A third-party Lane 2 parser panicked on a request-controlled string and
     /// the unwind was contained at the detector boundary: that view produced no

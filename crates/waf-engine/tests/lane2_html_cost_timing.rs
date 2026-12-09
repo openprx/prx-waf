@@ -672,8 +672,9 @@ fn xss_detector_cost_by_shape() -> TestResult {
                 "</b>".repeat(256)
             ),
         ),
-        // The adoption agency at the clone-work cap, alone and combined with
-        // the formatting-work cap and the end-tag cap.
+        // Fix round 2's adoption agency at its clone-work cap, alone and
+        // combined with round 1's formatting-work cap and the end-tag cap
+        // (both caps replaced by the parse-work budget in round 3).
         (
             "8 <b> x 8 attrs + 247 <div> + 227 </b>".into(),
             format!("{}{}{}", noahs_ark(8, 7)?, "<div>".repeat(247), "</b>".repeat(227)),
@@ -723,7 +724,8 @@ fn xss_detector_cost_by_shape() -> TestResult {
             ),
         ),
     ];
-    // Over the formatting-work cap, then the costliest shapes within it:
+    // Over round 1's formatting-work cap, then the costliest shapes within it
+    // (the cap is replaced by the parse-work budget since round 3):
     // F x (F + 2A) <= 262 144 with F tags of k + 1 attributes each.
     for (n, k) in [
         (255, 4),

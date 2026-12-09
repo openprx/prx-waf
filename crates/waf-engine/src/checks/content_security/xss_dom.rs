@@ -91,8 +91,8 @@ const XSS_MAX_INPUT_BYTES: usize = 16 * 1024;
 /// bytes: one unit per element, per attribute, per 16 attribute-value bytes,
 /// per tree mutation and per child moved, one per 16 tree-builder lookups,
 /// one per parse error, and the Noah's Ark comparisons of every formatting
-/// start tag, charged before they run (`xss_dom/parse.rs`). A unit is about
-/// 100 to 150 ns of parse, walk and token detection. A parse that runs out is
+/// start tag, charged before they run (`xss_dom/parse.rs`). A unit costs 30
+/// to about 150 ns of parse, walk and token detection. A parse that runs out is
 /// stopped at the next tag and its tree dropped; the view is declined like an
 /// oversized one (no signal, counted as `lane2_detector/input_cap`, request
 /// degraded). If only the reparse runs out, the fragment's findings stand and
@@ -102,8 +102,8 @@ const XSS_MAX_INPUT_BYTES: usize = 16 * 1024;
 /// units, 90 links of ten attributes about 1 800, 255 nested `<div>` about
 /// 4 600, and 120 `<font>` tags with all-distinct styles, the largest benign
 /// shape found, about 17 700. The costliest call measured, the document reparse
-/// included, took 3.0 to 3.2 ms in a release build on a loaded host
-/// (`docs/dos-budget.md` §1.3).
+/// included, took up to 3.3 ms in a release build on a loaded host; the
+/// documents state about 3.5 ms (`docs/dos-budget.md` §1.3).
 const XSS_MAX_PARSE_WORK: u64 = 24_576;
 
 /// Most start tags one view may hand the HTML parser (audit V1, CS-01).

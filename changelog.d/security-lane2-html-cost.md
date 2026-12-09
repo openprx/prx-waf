@@ -6,13 +6,21 @@
   150 ms, and about 230 ms when the markup ended in `<template>`. The lane is on
   by default and parses in `log_only` mode too, so any client able to send a
   request could stall the proxy with a few of them in flight; one tag carrying
-  thousands of attributes did the same in a single field. A linear pre-scan
-  now declines, before it is parsed, any field that would build more than 256
-  elements or close more than 256 end tags, give one tag more than 64
-  attributes, or make the parser compare or copy formatting tags such as `<b>`
-  and `<a>` and their attributes beyond a fixed budget. Such a field is counted as
+  thousands of attributes did the same in a single field, and markup that
+  made the parser rebuild dozens of formatting tags of 64 attributes in front
+  of every paragraph held it for about 50 ms, 100 ms with the document
+  reparse, within any count of tags. The analyser now drives the HTML parser
+  itself and charges the work the parser actually does (each element,
+  attribute, attribute-value bytes, tree change, parse error and formatting
+  comparison) against one budget per field, shared with the document
+  reparse; a field that spends it is no longer parsed. A linear pre-scan still
+  declines, before any parse, a field with more than 256 start tags or 256
+  end tags, or a tag with more than 64 attributes; `</p>` and `</br>` no
+  longer count as tags, which had declined ordinary articles. The costliest
+  field found now takes about 3.3 ms. A declined field is counted as
   `prxwaf_budget_events_total{subsystem="lane2_detector",limit="input_cap"}`
-  and the request is marked degraded. The walk over the parsed tree is linear,
+  and the request is marked degraded; if only the document reparse runs out,
+  what the first parse found still counts. The walk over the parsed tree is linear,
   and the lane's work per request is capped by a new
   `[content_security.budget] lane2_deadline_ms` (default 5), checked between
   views and detectors, of which the header phase may spend

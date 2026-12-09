@@ -214,8 +214,9 @@ async fn v1_inputs_complete_with_a_degrade_reason() -> TestResult {
     // pre-scan declines every view of them before it is parsed, so the
     // phase's three HTML parses are never used up. The request is degraded,
     // because a declined view has no Lane 2 XSS coverage (B10 review F3).
-    // Without the pre-scan the first three views are parsed at about 8 ms
-    // each and the rest are refused for want of parses.
+    // Before any cap the first three views were parsed at about 8 ms each
+    // and the rest refused for want of parses; without the pre-scan the
+    // parse-work budget would now stop each of the first three.
     let (action, degraded, moved) = header_phase(&engine, request(&fill("<div>", "<template>", 7 * 1024))).await?;
     assert!(matches!(action, WafAction::Allow), "7 KiB nested: {action:?}");
     assert_eq!(moved.fields_refused, 0, "7 KiB nested: every field admitted");
