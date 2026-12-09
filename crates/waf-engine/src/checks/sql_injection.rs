@@ -3,7 +3,7 @@ use std::sync::LazyLock;
 use regex::RegexSet;
 use waf_common::{DetectionResult, Phase, RequestCtx};
 
-use super::lane1_match::{self, DFA_2_MIB, Lane1Regex};
+use super::lane1_match::{self, DFA_2_MIB, Lane1Regex, SQLI_002_GAPS, Sqli002Gaps};
 use super::{Check, Lane1BodyBudget, Lane1Detector};
 
 /// Pattern descriptions aligned by index with `SQLI_SET` patterns.
@@ -47,6 +47,10 @@ const SQLI_SET_REGEX: Lane1Regex = Lane1Regex {
 /// The rule (SQLI-001 is 0) each [`SQLI_SET`] pattern reports, by set index.
 const SQLI_RULE_OF_SET: [usize; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
 
+/// SQLI-002's rule index, reported by its set member and by
+/// [`SQLI_002_GAPS`], its two comment-split alternatives.
+const SQLI_002_RULE: usize = 1;
+
 const SQLI_PATTERNS: &[&str] = &[
     // ── SQLI-001 — UNION … SELECT ────────────────────────────────────────
     // Between the two keywords: whitespace, inline comments, an opening
@@ -75,12 +79,13 @@ const SQLI_PATTERNS: &[&str] = &[
     // split a keyword (`/*!50000union*/select`). The `'#` form additionally
     // requires the value to end there, because `'#…'` is also how every
     // jQuery/CSS id selector is written (`$('#app')`).
-    concat!(
-        r"(?i)(?:'\s{0,4}--",
-        r#"|'\s{0,4}#[ \t]{0,4}(?:$|[&"'\]}])"#,
-        r"|/\*[\s\S]{0,64}?\*/\s*(?:select|union|drop|insert|update|delete|exec|xp_)",
-        r"|(?:select|union|drop|insert|update|delete)\s*/\*[\s\S]{0,64}?\*/)",
-    ),
+    //
+    // The two inline-comment alternatives,
+    // `/\*[\s\S]{0,64}?\*/\s*(?:select|union|drop|insert|update|delete|exec|xp_)`
+    // and `(?:select|union|drop|insert|update|delete)\s*/\*[\s\S]{0,64}?\*/`,
+    // are matched in code by [`SQLI_002_GAPS`]: their bounded gap multiplies
+    // the states of the set's lazy DFA.
+    r#"(?i)(?:'\s{0,4}--|'\s{0,4}#[ \t]{0,4}(?:$|[&"'\]}]))"#,
     // ── SQLI-003 — stacked query ─────────────────────────────────────────
     // The quoted form (`'; DROP …`) plus the unquoted structural forms: a
     // numeric injection point (`?id=1; DROP TABLE users--`) never carries a
@@ -194,7 +199,7 @@ impl SqlInjectionCheck {
     /// the patterns as they were before the linear-time rewrite.
     #[doc(hidden)]
     pub fn matched_rules(&self, value: &str) -> Vec<usize> {
-        let Some(set) = SQLI_SET.as_ref() else {
+        let (Some(set), Some(gaps)) = (SQLI_SET.as_ref(), SQLI_002_GAPS.as_ref()) else {
             return Vec::new();
         };
         let mut rules: Vec<usize> = set
@@ -202,14 +207,20 @@ impl SqlInjectionCheck {
             .iter()
             .filter_map(|i| SQLI_RULE_OF_SET.get(i).copied())
             .collect();
+        if gaps.is_match(value) {
+            rules.push(SQLI_002_RULE);
+        }
         rules.sort_unstable();
+        rules.dedup();
         rules
     }
 
     /// Every regex this detector runs, as the DFA stability test rebuilds them.
     #[doc(hidden)]
     pub fn lane1_regexes() -> Vec<Lane1Regex> {
-        vec![SQLI_SET_REGEX]
+        let mut regexes = vec![SQLI_SET_REGEX];
+        regexes.extend(Sqli002Gaps::REGEXES);
+        regexes
     }
 }
 
@@ -231,7 +242,7 @@ impl Lane1Detector for SqlInjectionCheck {
 
     fn fail_closed(&self) -> Option<DetectionResult> {
         // Fail-closed: the pattern set failed to compile at startup.
-        SQLI_SET.is_none().then(|| DetectionResult {
+        (SQLI_SET.is_none() || SQLI_002_GAPS.is_none()).then(|| DetectionResult {
             rule_id: Some("SQLI-000".to_string()),
             rule_name: "SQL Injection".to_string(),
             phase: Phase::SqlInjection,
@@ -240,12 +251,19 @@ impl Lane1Detector for SqlInjectionCheck {
     }
 
     fn scan_target(&self, location: &str, value: &str) -> Option<DetectionResult> {
-        let set = SQLI_SET.as_ref()?;
-        let rule = set
+        let (set, gaps) = (SQLI_SET.as_ref()?, SQLI_002_GAPS.as_ref()?);
+        let first = set
             .matches(value)
             .iter()
             .next()
-            .and_then(|i| SQLI_RULE_OF_SET.get(i).copied())?;
+            .and_then(|i| SQLI_RULE_OF_SET.get(i).copied());
+        // The comment-split matcher runs only when no lower rule has matched,
+        // so the lowest rule still wins.
+        let rule = match first {
+            Some(rule) if rule <= SQLI_002_RULE => rule,
+            _ if gaps.is_match(value) => SQLI_002_RULE,
+            _ => first?,
+        };
         Some(detection(rule, location))
     }
 }
@@ -551,5 +569,18 @@ mod tests {
                 "prose must not fire: {body}"
             );
         }
+    }
+
+    /// The comment-split matcher runs outside the set, yet reports SQLI-002
+    /// ahead of every higher rule and behind SQLI-001, as the set did.
+    #[test]
+    fn comment_split_keeps_its_place_in_the_rule_order() {
+        let check = SqlInjectionCheck::new();
+        let rule = |value: &str| check.scan_target("body", value).and_then(|d| d.rule_id);
+        assert_eq!(rule("/**/select 1 and sleep(5)").as_deref(), Some("SQLI-002"));
+        assert_eq!(rule("x union/**/select y").as_deref(), Some("SQLI-001"));
+        assert_eq!(rule("1 and sleep(5)").as_deref(), Some("SQLI-004"));
+        assert_eq!(check.matched_rules("x union/**/select y"), [0, 1]);
+        assert_eq!(check.matched_rules("/**/select 1 and sleep(5)"), [1, 3]);
     }
 }

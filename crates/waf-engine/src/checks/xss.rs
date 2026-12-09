@@ -3,7 +3,7 @@ use std::sync::LazyLock;
 use regex::{Regex, RegexSet};
 use waf_common::{DetectionResult, Phase, RequestCtx};
 
-use super::lane1_match::{self, DFA_2_MIB, Lane1Regex};
+use super::lane1_match::{self, DFA_2_MIB, Lane1Regex, XSS_016_GAP, Xss016Gap};
 use super::{Check, Lane1BodyBudget, Lane1Detector};
 
 static XSS_DESCS: &[&str] = &[
@@ -43,7 +43,10 @@ const XSS_SET_REGEX: Lane1Regex = Lane1Regex {
 };
 
 /// The rule (XSS-001 is 0) each [`XSS_SET`] pattern reports, by set index.
-const XSS_RULE_OF_SET: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+const XSS_RULE_OF_SET: [usize; 15] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
+
+/// XSS-016's rule index; it is matched by [`XSS_016_GAP`], not by [`XSS_SET`].
+const XSS_016_RULE: usize = 15;
 
 /// XSS-017's rule index; it is not a member of [`XSS_SET`].
 const XSS_017_RULE: usize = 16;
@@ -116,10 +119,9 @@ const XSS_PATTERNS: &[&str] = &[
     // (also covered by XSS-002/XSS-012), an `xlink:href`, or one of the SVG
     // elements that can execute (`use`, `animate`, `set`, `foreignObject`,
     // MathML `maction`).
-    concat!(
-        r"(?i)<\s*(?:svg|math)\b[\s\S]{0,300}?",
-        r"(?:<\s*script|\bon\w{2,20}\s*=|xlink:href|<\s*(?:use|animate|set|foreignobject|maction)\b)",
-    ),
+    //
+    // It is matched in code by [`XSS_016_GAP`], not here: its 300-char gap
+    // multiplies the states of the set's lazy DFA.
 ];
 
 // ── XSS-017 — any `on*=` handler inside a markup tag ─────────────────
@@ -204,7 +206,8 @@ impl XssCheck {
     /// patterns as they were before the linear-time rewrite.
     #[doc(hidden)]
     pub fn matched_rules(&self, value: &str) -> Vec<usize> {
-        let (Some(set), Some(handler)) = (XSS_SET.as_ref(), XSS_017_RE.as_ref()) else {
+        let (Some(set), Some(svg), Some(handler)) = (XSS_SET.as_ref(), XSS_016_GAP.as_ref(), XSS_017_RE.as_ref())
+        else {
             return Vec::new();
         };
         let mut rules: Vec<usize> = set
@@ -212,6 +215,9 @@ impl XssCheck {
             .iter()
             .filter_map(|i| XSS_RULE_OF_SET.get(i).copied())
             .collect();
+        if svg.is_match(value) {
+            rules.push(XSS_016_RULE);
+        }
         if handler.is_match(value) {
             rules.push(XSS_017_RULE);
         }
@@ -222,7 +228,9 @@ impl XssCheck {
     /// Every regex this detector runs, as the DFA stability test rebuilds them.
     #[doc(hidden)]
     pub fn lane1_regexes() -> Vec<Lane1Regex> {
-        vec![XSS_SET_REGEX, XSS_017_REGEX]
+        let mut regexes = vec![XSS_SET_REGEX, XSS_017_REGEX];
+        regexes.extend(Xss016Gap::REGEXES);
+        regexes
     }
 }
 
@@ -244,7 +252,7 @@ impl Lane1Detector for XssCheck {
 
     fn fail_closed(&self) -> Option<DetectionResult> {
         // Fail-closed: the pattern set failed to compile at startup.
-        (XSS_SET.is_none() || XSS_017_RE.is_none()).then(|| DetectionResult {
+        (XSS_SET.is_none() || XSS_016_GAP.is_none() || XSS_017_RE.is_none()).then(|| DetectionResult {
             rule_id: Some("XSS-000".to_string()),
             rule_name: "XSS".to_string(),
             phase: Phase::Xss,
@@ -253,7 +261,8 @@ impl Lane1Detector for XssCheck {
     }
 
     fn scan_target(&self, location: &str, value: &str) -> Option<DetectionResult> {
-        let (Some(set), Some(handler)) = (XSS_SET.as_ref(), XSS_017_RE.as_ref()) else {
+        let (Some(set), Some(svg), Some(handler)) = (XSS_SET.as_ref(), XSS_016_GAP.as_ref(), XSS_017_RE.as_ref())
+        else {
             return None;
         };
         if let Some(rule) = set
@@ -263,6 +272,11 @@ impl Lane1Detector for XssCheck {
             .and_then(|i| XSS_RULE_OF_SET.get(i).copied())
         {
             return Some(detection(rule, location));
+        }
+        // XSS-016 was the set's last member, so it runs when the set found
+        // nothing.
+        if svg.is_match(value) {
+            return Some(detection(XSS_016_RULE, location));
         }
         // XSS-017 runs after the set, on a value that holds both characters
         // it needs, so the rule reported is the one it was as the set's last
@@ -464,5 +478,18 @@ mod tests {
                 "benign text must not fire: {body}"
             );
         }
+    }
+
+    /// XSS-016 runs outside the set, yet reports after every set rule and
+    /// before XSS-017, as it did as the set's last member.
+    #[test]
+    fn svg_vector_keeps_its_place_in_the_rule_order() {
+        let check = XssCheck::new();
+        let rule = |value: &str| check.scan_target("body", value).and_then(|d| d.rule_id);
+        assert_eq!(rule("<svg><use href=#x>").as_deref(), Some("XSS-016"));
+        assert_eq!(rule("<svg><script>").as_deref(), Some("XSS-001"));
+        assert_eq!(rule("<math><maction ontoggle=x>").as_deref(), Some("XSS-016"));
+        assert_eq!(rule("<p ontoggle=x>").as_deref(), Some("XSS-017"));
+        assert_eq!(check.matched_rules("<math><maction ontoggle=x>"), [15, 16]);
     }
 }

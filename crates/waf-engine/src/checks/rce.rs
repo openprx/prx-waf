@@ -266,7 +266,11 @@ const RCE_SET_REGEX: Lane1Regex = Lane1Regex {
 };
 
 /// The rule (RCE-001 is 0) each [`RCE_SET`] pattern reports, by set index.
-const RCE_RULE_OF_SET: [usize; 21] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20];
+/// RCE-002 (rule 1) is matched by [`lane1_match::rce_002`] instead.
+const RCE_RULE_OF_SET: [usize; 20] = [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20];
+
+/// RCE-002's rule index.
+const RCE_002_RULE: usize = 1;
 
 /// RCE-001's rule index, also reported by its standalone shapes.
 const RCE_001_RULE: usize = 0;
@@ -279,7 +283,10 @@ const RCE_PATTERNS: &[&str] = &[
     // (`total is $ (USD) 42`). Requiring the tight `$(` and rejecting a
     // following `.`/`(` also clears the single most common benign hit:
     // jQuery (`$(document).ready(…)`, `$('#a').val(1)`).
-    r"\$\([^)]{1,200}\)(?:$|[^.(])",
+    //
+    // The pattern, `\$\([^)]{1,200}\)(?:$|[^.(])`, is matched in code by
+    // `lane1_match::rce_002`: its bounded gap multiplies the states of the
+    // set's lazy DFA.
     // ── RCE-003 — backtick command substitution ──────────────────────────
     // `` `[^`]{1,200}` `` matched every markdown inline code span, i.e. a
     // 403 on any doc/comment/issue body. Same value-boundary prefix as
@@ -737,6 +744,9 @@ impl RceCheck {
             .iter()
             .filter_map(|i| RCE_RULE_OF_SET.get(i).copied())
             .collect();
+        if lane1_match::rce_002(value) {
+            rules.push(RCE_002_RULE);
+        }
         if rce_001.pipe.is_match(value)
             || rce_001.line.is_match(value)
             || rce_001.quoted.is_match(value)
@@ -794,12 +804,19 @@ impl Lane1Detector for RceCheck {
         let (Some(set), Some(rce_001)) = (RCE_SET.as_ref(), RCE_001_MATCHERS.as_ref()) else {
             return None;
         };
-        if let Some(rule) = set
+        let first = set
             .matches(value)
             .iter()
             .next()
-            .and_then(|i| RCE_RULE_OF_SET.get(i).copied())
-        {
+            .and_then(|i| RCE_RULE_OF_SET.get(i).copied());
+        // RCE-002 runs only when RCE-001 has not matched in the set, so the
+        // lowest rule of the old set still wins.
+        let rule = match first {
+            Some(RCE_001_RULE) => Some(RCE_001_RULE),
+            _ if lane1_match::rce_002(value) => Some(RCE_002_RULE),
+            _ => first,
+        };
+        if let Some(rule) = rule {
             return Some(detection(rule, location, ""));
         }
         if rce_001.scoped_shapes_match(value) {
@@ -1721,5 +1738,19 @@ mod tests {
         ] {
             assert!(rule_of("", body).is_none(), "text must not fire: {body:?}");
         }
+    }
+
+    /// RCE-002 runs outside the set, yet reports ahead of every higher rule
+    /// and behind RCE-001, as it did in the set.
+    #[test]
+    fn command_substitution_keeps_its_place_in_the_rule_order() {
+        let check = RceCheck::new();
+        let rule = |value: &str| check.scan_target("body", value).and_then(|d| d.rule_id);
+        assert_eq!(rule("$(id)").as_deref(), Some("RCE-002"));
+        assert_eq!(rule("x=$(cat /etc/passwd)").as_deref(), Some("RCE-002"));
+        assert_eq!(rule("1;id $(x)").as_deref(), Some("RCE-001"));
+        assert_eq!(rule("x=/etc/passwd").as_deref(), Some("RCE-004"));
+        assert_eq!(check.matched_rules("1;id $(x)"), [0, 1]);
+        assert_eq!(check.matched_rules("x=$(cat /etc/passwd)"), [1, 3]);
     }
 }
