@@ -88,9 +88,10 @@
 //!
 //! # Bounds
 //!
-//! Between windows the scanner keeps the delimiter, its search table and how
-//! much of it the bytes read so far end in, the line-break style, the head of
-//! a line that may still be a delimiter line, an open header block
+//! Between windows the scanner keeps the delimiter, its search table and
+//! substring searcher, how much of it the bytes read so far end in, the
+//! line-break style, the head of a line that may still be a delimiter line,
+//! an open header block
 //! (at most [`MAX_PART_HEADER_BYTES`]), the open field's name and the 4 KiB
 //! fragment overlap: under 5 KiB in the steady state and about 12.5 KiB at
 //! most.
@@ -98,6 +99,7 @@
 
 use std::mem;
 
+use memchr::memmem;
 use waf_common::MAX_FORM_ARGS;
 use waf_common::metrics::{self, BudgetEvent};
 
@@ -406,6 +408,9 @@ pub struct MultipartScanner {
     /// The search table of `delimiter`: for each prefix, the length of its
     /// longest proper prefix that is also its suffix.
     fallback: Vec<usize>,
+    /// The substring searcher of `delimiter`, for the bytes no partial
+    /// occurrence carried from before them reaches into.
+    finder: memmem::Finder<'static>,
     /// How much of the delimiter ends the body bytes read so far outside
     /// delimiter lines, in every phase, so an occurrence a window edge cuts
     /// is still found. An LF is never part of the delimiter, so it is 0 at
@@ -465,9 +470,11 @@ impl MultipartScanner {
         delimiter.extend_from_slice(b"--");
         delimiter.extend_from_slice(boundary.as_bytes());
         let fallback = fallback(&delimiter);
+        let finder = memmem::Finder::new(&delimiter).into_owned();
         Self {
             delimiter,
             fallback,
+            finder,
             text_match: 0,
             phase: if usable { Phase::Preamble } else { Phase::Raw },
             head: Head::Prefix(0),
@@ -740,23 +747,40 @@ impl MultipartScanner {
     }
 
     /// Carry the delimiter search through `bytes`: the length of the head of
-    /// `bytes` that completes an occurrence, if one does.
+    /// `bytes` that completes an occurrence, if one does. Inlined into its
+    /// caller, as the per-line cost of a line-heavy body depends on it.
+    #[inline]
     fn find_delimiter(&mut self, bytes: &[u8]) -> Option<usize> {
-        for (i, &b) in bytes.iter().enumerate() {
-            let mut k = self.text_match;
-            while k > 0 && self.delimiter.get(k) != Some(&b) {
-                k = self.fallback.get(k.saturating_sub(1)).copied().unwrap_or(0);
+        // Bytes no longer than the delimiter, such as a line of a line-heavy
+        // body, are stepped through one at a time: cheaper than the substring
+        // searcher, and kept in this shape, which measured fastest there.
+        if bytes.len() <= self.delimiter.len() {
+            for (i, &b) in bytes.iter().enumerate() {
+                let mut k = self.text_match;
+                while k > 0 && self.delimiter.get(k) != Some(&b) {
+                    k = self.fallback.get(k.saturating_sub(1)).copied().unwrap_or(0);
+                }
+                if self.delimiter.get(k) == Some(&b) {
+                    k = k.saturating_add(1);
+                }
+                if k >= self.delimiter.len() {
+                    self.text_match = 0;
+                    return Some(i.saturating_add(1));
+                }
+                self.text_match = k;
             }
-            if self.delimiter.get(k) == Some(&b) {
-                k = k.saturating_add(1);
-            }
-            if k >= self.delimiter.len() {
-                self.text_match = 0;
-                return Some(i.saturating_add(1));
-            }
-            self.text_match = k;
+            return None;
         }
-        None
+        match search(&self.delimiter, &self.fallback, &self.finder, self.text_match, bytes) {
+            Ok(end) => {
+                self.text_match = 0;
+                Some(end)
+            }
+            Err(open) => {
+                self.text_match = open;
+                None
+            }
+        }
     }
 
     /// Field bytes up to and including a line's LF (whose line break is
@@ -1024,6 +1048,7 @@ impl MultipartScanner {
         [
             self.delimiter.len(),
             self.fallback.len().saturating_mul(size_of::<usize>()),
+            self.finder.needle().len(),
             self.line.len(),
             self.held.len(),
             self.header.buf.len(),
@@ -1055,6 +1080,70 @@ fn fallback(needle: &[u8]) -> Vec<usize> {
         }
     }
     table
+}
+
+/// Resume the search of `needle` (whose search table is `fallback` and
+/// substring searcher `finder`) through `hay`, after bytes that end in the
+/// first `open` bytes of `needle`: `Ok` with the length of the head of `hay`
+/// that completes the first occurrence, else `Err` with how much of `needle`
+/// `hay` leaves open.
+///
+/// The result is the search table's, stepped one byte at a time, but only
+/// the bytes an occurrence open before `hay` may still complete, and the
+/// last `needle.len() - 1`, are stepped: an occurrence that starts in `hay`
+/// is the substring searcher's to find, and what is left open at the end
+/// lies in those last bytes.
+#[inline(never)]
+fn search(
+    needle: &[u8],
+    fallback: &[usize],
+    finder: &memmem::Finder<'_>,
+    open: usize,
+    hay: &[u8],
+) -> Result<usize, usize> {
+    // While `open` exceeds the bytes stepped, the longest open occurrence
+    // started before `hay`; from then on, every open one starts in `hay`, at
+    // `at - open` or later.
+    let mut open = open;
+    let mut at = 0usize;
+    while open > at {
+        let Some(&b) = hay.get(at) else {
+            return Err(open);
+        };
+        open = advance(needle, fallback, open, b);
+        at = at.saturating_add(1);
+        if open >= needle.len() {
+            return Ok(at);
+        }
+    }
+    let from = at.saturating_sub(open);
+    let rest = hay.get(from..).unwrap_or_default();
+    if let Some(start) = finder.find(rest) {
+        return Ok(from.saturating_add(start).saturating_add(needle.len()));
+    }
+    // No occurrence: what is left open is a suffix of `hay` shorter than
+    // `needle`, and starts at `from` or later. Stepped from nothing open, a
+    // byte that cannot start `needle` leaves nothing open.
+    let tail = hay.len().saturating_sub(needle.len().saturating_sub(1)).max(from);
+    let tail = hay.get(tail..).unwrap_or_default();
+    let Some(first) = needle.first().and_then(|&b| memchr::memchr(b, tail)) else {
+        return Err(0);
+    };
+    let tail = tail.get(first..).unwrap_or_default();
+    Err(tail.iter().fold(0, |open, &b| advance(needle, fallback, open, b)))
+}
+
+/// One step of the search table: how much of `needle` is open after `b`,
+/// when `open` bytes of it were before.
+fn advance(needle: &[u8], fallback: &[usize], open: usize, b: u8) -> usize {
+    let mut k = open;
+    while k > 0 && needle.get(k) != Some(&b) {
+        k = fallback.get(k.saturating_sub(1)).copied().unwrap_or(0);
+    }
+    if needle.get(k) == Some(&b) {
+        k = k.saturating_add(1);
+    }
+    k
 }
 
 /// `usize` to `u64`, saturating (lossless on every supported target).
@@ -2454,5 +2543,197 @@ mod tests {
                 let _ = scan(B, &body, step, 4);
             }
         }
+    }
+
+    // ── The delimiter search: substring searcher against the search table ──
+
+    /// Where an occurrence ends, or how much of the delimiter is left open.
+    type Found = Result<usize, usize>;
+
+    /// The search table stepped one byte at a time, as the delimiter search
+    /// ran before it had a substring searcher: the reference for the
+    /// scanner's delimiter search and for `search`.
+    fn search_byte_by_byte(needle: &[u8], open: usize, hay: &[u8]) -> Found {
+        let table = fallback(needle);
+        let mut k = open;
+        for (i, &b) in hay.iter().enumerate() {
+            while k > 0 && needle.get(k) != Some(&b) {
+                k = table.get(k.saturating_sub(1)).copied().unwrap_or(0);
+            }
+            if needle.get(k) == Some(&b) {
+                k = k.saturating_add(1);
+            }
+            if k >= needle.len() {
+                return Ok(i.saturating_add(1));
+            }
+        }
+        Err(k)
+    }
+
+    /// `hay` cut at `cuts` and searched piece by piece from nothing open, the
+    /// way the scanner carries the search across windows: where each
+    /// occurrence ends, and what each piece leaves open. The search starts
+    /// over after an occurrence, to reach more states than the scanner,
+    /// which stops at the first.
+    fn in_pieces(search: &mut dyn FnMut(usize, &[u8]) -> Found, hay: &[u8], cuts: &[usize]) -> Vec<Found> {
+        let mut found = Vec::new();
+        let mut open = 0;
+        let mut at = 0;
+        for &end in cuts.iter().chain(std::iter::once(&hay.len())) {
+            loop {
+                match search(open, hay.get(at..end).unwrap()) {
+                    Ok(n) => {
+                        at += n;
+                        found.push(Ok(at));
+                        open = 0;
+                    }
+                    Err(k) => {
+                        found.push(Err(k));
+                        open = k;
+                        at = end;
+                        break;
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// Random bytes drawn from `alphabet`.
+    fn draw(seed: &mut u64, alphabet: &[u8], len: usize) -> Vec<u8> {
+        (0..len)
+            .map(|_| {
+                *seed ^= *seed << 13;
+                *seed ^= *seed >> 7;
+                *seed ^= *seed << 17;
+                *alphabet
+                    .get(usize::try_from(*seed % alphabet.len() as u64).unwrap())
+                    .unwrap()
+            })
+            .collect()
+    }
+
+    /// The inputs a delimiter search meets at its worst: random bytes over
+    /// the delimiter's own bytes and the line breaks, random bytes of any
+    /// value, long runs of `-`, near misses of the delimiter (each prefix,
+    /// repeated and overlapping, each byte changed), and CR-heavy data.
+    fn search_inputs(needle: &[u8], seed: &mut u64) -> Vec<Vec<u8>> {
+        let mut near: Vec<u8> = needle.to_vec();
+        near.extend_from_slice(b"\r\nx");
+        let cr_heavy = [b'\r', b'\r', b'\r', b'\n', b'-', *needle.last().unwrap()];
+        let mut inputs = Vec::new();
+        for len in 0..120 {
+            inputs.push(draw(seed, &near, len));
+        }
+        let any: Vec<u8> = (0..=255).collect();
+        for len in (0..300).step_by(15) {
+            inputs.push(draw(seed, &any, len));
+        }
+        for len in 0..60 {
+            inputs.push(draw(seed, &cr_heavy, len));
+        }
+        for run in [0, 1, 2, 3, needle.len() - 1, needle.len(), 2 * needle.len() + 3, 200] {
+            let dashes = vec![b'-'; run];
+            inputs.push(dashes.clone());
+            inputs.push([dashes.as_slice(), needle, dashes.as_slice()].concat());
+            inputs.push([dashes.as_slice(), b"\r\n", needle].concat());
+        }
+        for m in 0..needle.len() {
+            let prefix = needle.get(..m).unwrap();
+            inputs.push([prefix, prefix, prefix].concat());
+            inputs.push([prefix, b"\r\n", prefix, b"\r", prefix].concat());
+            inputs.push([prefix, needle].concat());
+            inputs.push([b"x", prefix, needle, prefix].concat());
+            let mut changed = needle.to_vec();
+            let byte = changed.get_mut(m).unwrap();
+            *byte = if *byte == b'x' { b'y' } else { b'x' };
+            inputs.push([changed.as_slice(), needle].concat());
+            inputs.push([changed.as_slice(), changed.as_slice(), b"\n"].concat());
+        }
+        inputs
+    }
+
+    /// The substring searcher changes nothing: from every open state, and cut
+    /// at every byte, the scanner's delimiter search, and `search` on its
+    /// own, give what the search table stepped byte by byte gives, for
+    /// delimiters built to overlap themselves and real ones.
+    #[test]
+    fn the_delimiter_search_matches_the_byte_by_byte_search() {
+        let mut seed = 0xB49A_u64;
+        let a70 = "a".repeat(70);
+        let d70 = "-".repeat(70);
+        let xd35 = "x-".repeat(35);
+        let boundaries = [
+            "b",
+            "-",
+            "--",
+            "a-",
+            "-a",
+            "ab",
+            "aab",
+            "aba",
+            "REAL",
+            "-R-",
+            "aaaaaaaaaaaaaaaaaaab",
+            "----WebKitFormBoundary7MA4YWxkTrZu0gW",
+            a70.as_str(),
+            d70.as_str(),
+            xd35.as_str(),
+        ];
+        let mut checked = 0usize;
+        for boundary in boundaries {
+            let mut scanner = MultipartScanner::new(boundary);
+            let needle = scanner.delimiter.clone();
+            assert_eq!(needle, [b"--".as_slice(), boundary.as_bytes()].concat());
+            let table = fallback(&needle);
+            let finder = memmem::Finder::new(&needle).into_owned();
+            let mut fast = |open: usize, hay: &[u8]| {
+                scanner.text_match = open;
+                match scanner.find_delimiter(hay) {
+                    Some(end) => {
+                        assert_eq!(scanner.text_match, 0);
+                        Ok(end)
+                    }
+                    None => Err(scanner.text_match),
+                }
+            };
+            let mut reference = |open: usize, hay: &[u8]| search_byte_by_byte(&needle, open, hay);
+            for hay in search_inputs(&needle, &mut seed) {
+                for open in 0..needle.len() {
+                    let want = reference(open, &hay);
+                    let ctx = format!(
+                        "boundary {boundary:?}, open {open}, hay {:?}",
+                        String::from_utf8_lossy(&hay)
+                    );
+                    assert_eq!(fast(open, &hay), want, "{ctx}");
+                    assert_eq!(search(&needle, &table, &finder, open, &hay), want, "{ctx}");
+                }
+                for cut in 0..=hay.len() {
+                    assert_eq!(
+                        in_pieces(&mut fast, &hay, &[cut]),
+                        in_pieces(&mut reference, &hay, &[cut]),
+                        "boundary {boundary:?}, cut {cut}, hay {:?}",
+                        String::from_utf8_lossy(&hay)
+                    );
+                }
+                let mut cuts: Vec<usize> = draw(&mut seed, &[1, 2, 3, 5, 8], 8)
+                    .iter()
+                    .scan(0usize, |at, &d| {
+                        *at += usize::from(d);
+                        Some(*at)
+                    })
+                    .filter(|&c| c <= hay.len())
+                    .collect();
+                cuts.dedup();
+                assert_eq!(
+                    in_pieces(&mut fast, &hay, &cuts),
+                    in_pieces(&mut reference, &hay, &cuts),
+                    "boundary {boundary:?}, cuts {cuts:?}, hay {:?}",
+                    String::from_utf8_lossy(&hay)
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 5_000, "{checked}");
     }
 }
