@@ -357,6 +357,9 @@ Measured overhead is in [`tests/perf/RESULTS.md`](../tests/perf/RESULTS.md) unde
 the `*-nometrics` postures, which are byte-identical configurations with
 recording off.
 
+Requests refused at the transport because the whole head is over the limit
+(HTTP/1.1, HTTP/2 and HTTP/3 alike) are not counted in these metrics.
+
 ---
 
 ## Exposure

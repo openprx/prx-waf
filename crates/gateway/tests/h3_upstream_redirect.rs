@@ -298,7 +298,7 @@ async fn a_backslash_in_the_path_is_refused_before_the_upstream() -> TestResult 
 
 /// `count` distinct small header names, so neither per-name cap (64 lines, 32
 /// KiB folded) can trigger before the whole-head ceiling does. Each field is 4
-/// + 1 + 32 = 37 bytes by the RFC 9114 section 4.2.2 count.
+/// + 1 + 32 = 37 bytes by the RFC 9114 section 4.2.2 count (38 from `h1000` on).
 fn many_small_headers(count: usize) -> Vec<(String, String)> {
     (0..count).map(|i| (format!("h{i:03}"), "v".to_owned())).collect()
 }
@@ -394,7 +394,7 @@ async fn a_request_head_over_the_ceiling_is_refused_before_the_upstream() -> Tes
     );
     assert_eq!(origin_hits.load(Ordering::SeqCst), 2);
 
-    // 2000 fields is about 72 KiB: over it. The listener answers 431.
+    // 2000 fields is about 73 KiB: over it. The listener answers 431.
     let over = many_small_headers(2000);
     let answer = raw_exchange(addr, cert, &raw_head("/over", &over)).await?;
     // A HEADERS frame whose `:status` value is the Huffman-coded string "431".

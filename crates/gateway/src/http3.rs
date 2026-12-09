@@ -306,7 +306,7 @@ async fn handle_quic_connection(
                                 warn!("HTTP/3 request error: {e}");
                             }
                         }
-                        Err(e) => warn!("H3 request resolve error: {e}"),
+                        Err(e) => warn!("H3 request resolve error: ip={remote} {e}"),
                     }
                 });
             }
