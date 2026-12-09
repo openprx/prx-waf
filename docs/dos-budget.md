@@ -1001,13 +1001,13 @@ same term for bodies) and CRS, neither of which this budget governs.
 
 ### 2.2 The Lane 1 body budget — 64 KiB, on by default
 
-`[content_security.lane1] max_body_bytes` in `configs/default.toml:752`,
-compiled at `crates/waf-engine/src/checks/content_security/config.rs:137` and
+`[content_security.lane1] max_body_bytes` in `configs/default.toml:1045`,
+compiled at `crates/waf-engine/src/checks/content_security/config.rs:247` and
 enforced by `Lane1BodyBudget::admits_body`
-(`crates/waf-engine/src/checks/mod.rs:337-346`), which `request_targets`
-(`crates/waf-engine/src/checks/mod.rs:448`) consults at `:492` before it builds
-the body-derived targets. The serialized default lives in
-`crates/waf-common/src/content_security_config.rs`
+(`crates/waf-engine/src/checks/mod.rs:358-366`), which the Lane 1 target
+collector (`Lane1Targets::collect`, `crates/waf-engine/src/checks/mod.rs:506`)
+consults at `:689` before it builds the body-derived targets. The serialized
+default lives in `crates/waf-common/src/content_security_config.rs`
 (`DEFAULT_LANE1_MAX_BODY_BYTES`), so a config that omits the key and one that
 spells it out behave identically.
 
@@ -1089,8 +1089,8 @@ stopped. The first row is the cost an operator re-accepts by setting
 `max_body_bytes = 0`.
 
 **Why one budget rather than one per detector.** All four detectors read the
-body through the single `request_targets` collector
-(`crates/waf-engine/src/checks/mod.rs:448`), and the measurements show they
+body through the single Lane 1 target collector
+(`crates/waf-engine/src/checks/mod.rs:506`), and the measurements show they
 share no work — the per-detector deltas sum to the aggregate within 1–7%, with
 `sqli` +12,284 µs and `xss` +7,704 µs of Lane 1's 21,469 µs on a 64 KiB upload,
 and `rce` +431 / `traversal` +437 making the four of them **99.6%** of it.
@@ -1177,6 +1177,34 @@ The budget's state is announced once at startup either way: `Lane 1 body budget
 ACTIVE` with the byte count, or a WARN naming the DoS surface when it is `0`. So
 "is this on?" is answerable from the log rather than from the config file.
 
+#### Lane 1 pattern engine — linear time, no knob
+
+The four detectors' rules run on the `regex` crate's lazy DFA, whose time is
+linear in the input. Until this release some rules could make a search fall
+back to the crate's slower exact engine on some inputs. Every rule now stays on
+the lazy DFA, with the same matches (checked against the previous rules on
+generated, fixture and corpus inputs by
+`crates/waf-engine/tests/lane1_exact_parity.rs`). A value is still scanned raw
+and in each decoded form that differs from it; the header scan budget below
+counts every such copy.
+
+Measured as the four detectors' thread time on one request with a 64 KiB body,
+over the same 294 crafted and benign inputs with fresh caches: the worst input
+took about 160 ms before and about 9 ms now; typical text takes 1.5–4 ms.
+
+Each rule keeps a lazy DFA cache per worker thread, 2 to 8 MiB at most. A
+search that fills a cache clears it and goes on. The `regex` crate gives a
+search up and reruns it on its exact engine only after a cache has been cleared
+three times over its life and then fills again with fewer than 10 bytes
+searched per cached state since the last clear.
+`crates/waf-engine/tests/lane1_dfa_stability.rs` pins that no rule clears its
+cache three times over its corpus, and the cost harness
+(`crates/waf-engine/tests/lane1_cost_timing.rs`) warms the command-injection
+set's cache well past three clears and then finds no search given up on the
+inputs that fill it fastest. A search that did fall back returns the same
+verdict at a higher cost, about 20–25 ms per 64 KiB for the command-injection
+set; the deadline below bounds that per request.
+
 #### Lane 1 header scan budget — 256 KiB of copies, refuses
 
 `[content_security.lane1] max_header_scan_bytes`, default **262144** (256 KiB),
@@ -1230,10 +1258,20 @@ because that inspection did complete; the next phase or window refuses before
 it scans. The overrun is therefore at most one scan. It mirrors the Lane 2
 deadline (§2.1), but the action is refuse, not skip, for the reason above.
 
-Monotonic time includes preemption, so on a badly overloaded host a benign
-request could be refused. A typical request spends well under a millisecond in
-Lane 1 against 50 ms; the counter makes any such refusal visible, and the
-remedy is to raise the key or set it to `0`.
+**A slow request is blocked, not passed.** The deadline refuses with `403`:
+a request whose Lane 1 work takes longer than `deadline_ms` (50 ms by default)
+is blocked, benign or not. A typical request spends well under a millisecond in
+Lane 1; in the cost harness the heaviest crafted header sets the envelope
+admits took up to about 14 ms at a load average of 13 on 12 cores. Monotonic
+time includes preemption, so on an overloaded host a request well within the
+deadline on a quiet host can pass 50 ms and be refused: the same harness at a
+load average of 28 took 30-40 ms on those header sets and saw up to 5 of 15
+runs refused. Refusals are counted under
+`prxwaf_budget_events_total{subsystem="lane1",limit="deadline_ms"}` and
+logged as `Lane 1 deadline reached`. If they hit legitimate traffic, raise
+`[content_security.lane1] deadline_ms`, or set it to `0` to switch the
+deadline off; the header scan budget and the body budget then bound the work
+on their own.
 
 **With `max_body_bytes = 0`.** An unlimited Lane 1 body is read in full until
 the request's Lane 1 time passes the deadline, and the request is then refused.
