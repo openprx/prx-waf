@@ -1177,6 +1177,94 @@ The budget's state is announced once at startup either way: `Lane 1 body budget
 ACTIVE` with the byte count, or a WARN naming the DoS surface when it is `0`. So
 "is this on?" is answerable from the log rather than from the config file.
 
+#### Lane 1 header scan budget — 256 KiB of copies, refuses
+
+`[content_security.lane1] max_header_scan_bytes`, default **262144** (256 KiB),
+`0` = unlimited, otherwise at least 16384. It bounds the header scope the four
+pattern detectors read: the path, the query string, the cookie and the seven
+scanned headers (§1.4), **each decoded copy counted**. A value is scanned raw,
+URL-decoded and recursively decoded when those differ, so `%2541` costs three
+copies; counting them means an encoding trick spends budget rather than buying
+free work. Decoding never lengthens a value, so no copy is longer than its raw
+form.
+
+| Key | Default | Applies to | Exceed behaviour |
+|---|---|---|---|
+| `max_header_scan_bytes` | **262144** (`0` = unlimited) | the header scope of the four Lane 1 detectors, decoded copies included | **reject** — `431`, rule `LANE1-001`, before any of it is scanned |
+
+The total is checked once the targets are collected and before the first scan,
+in whichever phase collects the header scope. The refusal's detail names the
+total, the budget and the three largest targets by label and length, never
+their content. It is counted once per request, and a WARN (at most one line per
+30 s, with a process total, the host and the path) says `Lane 1 header scan
+budget exceeded`.
+
+**Why a total rather than a cap per field.** At the same bound it refuses fewer
+legitimate requests. One 20–30 KiB cookie is real traffic and passes; so does
+a request with seven 16 KiB header fields (the audit-V1 inputs, §2.1). To use the budget an attacker has to spread
+the payload over many fields, and that is exactly what the total counts.
+
+**Why refuse rather than skip.** A skipped Lane 1 is a bypass: an attacker who
+pads the request past the bound would have the four detectors look at nothing.
+So the request is refused, the same way an over-long header line is (§1.1).
+The bound is set far above ordinary traffic so that refusing is rare: the
+largest benign requests in the test suite (a 16 KiB cookie, a 16 KiB `Referer`,
+a 16 KiB dashboard URL, the seven-field V1 inputs) all pass.
+
+#### Lane 1 deadline — 50 ms per request, refuses
+
+`[content_security.lane1] deadline_ms`, default **50**, `0` = off, otherwise
+10 to 10000. It is the time the four detectors may spend on one request,
+summed over the header phase and every body window, read from a monotonic
+clock.
+
+| Key | Default | Applies to | Exceed behaviour |
+|---|---|---|---|
+| `deadline_ms` | **50** (`0` = off) | Lane 1 time per request, all phases | **reject** — `403`, rule `LANE1-002`, before the next scan |
+
+The deadline is checked before every (detector, target) scan. When the time
+already spent plus the running phase reaches it, the request is refused with
+`LANE1-002`, counted once, and a WARN (same throttle) says `Lane 1 deadline
+reached`. A scan that finishes past the deadline does not refuse its own phase,
+because that inspection did complete; the next phase or window refuses before
+it scans. The overrun is therefore at most one scan. It mirrors the Lane 2
+deadline (§2.1), but the action is refuse, not skip, for the reason above.
+
+Monotonic time includes preemption, so on a badly overloaded host a benign
+request could be refused. A typical request spends well under a millisecond in
+Lane 1 against 50 ms; the counter makes any such refusal visible, and the
+remedy is to raise the key or set it to `0`.
+
+**With `max_body_bytes = 0`.** An unlimited Lane 1 body is read in full until
+the request's Lane 1 time passes the deadline, and the request is then refused.
+The load logs a WARN for that combination: raise `deadline_ms`, or set it to
+`0`, to inspect large bodies in full.
+
+#### Both refusals
+
+* Both use `phase = owasp` in the security event, as `BODY-200002` does, and
+  neither is reported to the community feed.
+* In a `log_only` host each is logged once, as a `LogOnly` decision with its
+  security event, and the request is marked `degraded`. After a deadline
+  refusal Lane 1 stops for the rest of that request; after a header-scope
+  refusal later body windows scan the body only.
+* Setting both keys to `0` is the runtime rollback. The window rule below stays
+  and does not change decisions.
+* The load logs a WARN when either key is `0`.
+
+#### Body windows do not re-scan header fields found clean
+
+Every 64 KiB body window used to run the four detectors over the path, query,
+cookie and headers again. Now the header phase records, on the request's
+inspection state, that the header scope was scanned clean (or refused), with a
+fingerprint of the path, query, cookie and scanned header fields. A later
+window whose fingerprint matches collects and scans the body only; one whose
+fingerprint differs, or a body inspected without a header phase, scans
+everything as before. Scanning the same strings with the same detectors gives
+the same answer, so decisions are unchanged. A header phase that found an
+attack records nothing, so in a `log_only` host the body phase reports the hit
+again exactly as before.
+
 ### 2.3 The CRS per-window cost — no knob
 
 The CRS runs once in the header phase and once per body window (§1.2), and each
@@ -1832,6 +1920,8 @@ coverage boundary, not a threshold, so there is no moment at which it "binds".
 | `lane2_deadline_ms` | `lane2_budget` | `deadline_ms` |
 | `lane2_header_deadline_ms` | `lane2_budget` | `header_deadline_ms` |
 | `[content_security.lane1] max_body_bytes` | `lane1_body` | `max_body_bytes` |
+| `[content_security.lane1] max_header_scan_bytes` | `lane1_header` | `max_header_scan_bytes` |
+| `[content_security.lane1] deadline_ms` | `lane1` | `deadline_ms` |
 
 The three loop-enforced `lane2_budget` rows count **events**, not requests:
 `tokens_per_view` counts views truncated, so a field whose four views each lose
@@ -1858,6 +1948,11 @@ limit that did not exist.
 Every row above also raises `prxwaf_degraded_requests_total`, which counts
 **requests** while the rows above count **events**. Read the first for "how many
 requests were partly uninspected" and the second for "which bound did it".
+The two Lane 1 refusal rows are the exception: a refusal is a decision, not a
+degrade. Each is counted once per request, and the request is also counted
+under `prxwaf_detections_total{phase="owasp"}` as a block, or as `log_only` in
+a `log_only` host, where a later body window that still runs Lane 2 reports the
+request as degraded.
 
 `lane1_body/max_body_bytes` counts **detector invocations**, not requests: one
 oversized request contributes up to four per body window (four detectors, each
