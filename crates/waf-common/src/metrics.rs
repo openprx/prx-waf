@@ -95,7 +95,7 @@ pub struct MetricsConfig {
     ///
     /// This is the only number in the file that decides how many time series
     /// this process can produce, so it is worth setting deliberately: at most
-    /// `28 x max_host_labels + 299` series (`docs/metrics.md`). The default of
+    /// `28 x max_host_labels + 301` series (`docs/metrics.md`). The default of
     /// 128 fits every deployment that fits in one node's routing table with
     /// room to spare.
     pub max_host_labels: usize,
@@ -478,13 +478,17 @@ pub enum BudgetEvent {
     Lane2PreprocessOutputBytes,
     /// A Lane 2 detector declined a view because it exceeded that detector's
     /// own input cap: the SQL AST's 256 bytes / 12 nesting levels, the shell
-    /// AST's 2 KiB / 20 levels, or the XSS DOM parser's 16 KiB.
+    /// AST's 2 KiB / 20 levels, or the XSS DOM detector's 16 KiB byte cap,
+    /// its pre-scan caps (256 start tags, 256 end tags, 64 attributes on one
+    /// tag) and its parse-work budget (`XSS_MAX_PARSE_WORK`, one count per
+    /// parse that runs out, the document reparse included).
     ///
-    /// Deliberately **not** a `degraded` signal. These caps are per-view and the
-    /// lane still scores the view from its other detectors, so the request is
-    /// not blind — but the view was not seen by *that* detector, which is a
-    /// documented exceed behaviour (`docs/dos-budget.md` §1.3) that previously
-    /// had no signal of any kind.
+    /// The SQL and shell declines do not degrade the request: those caps are
+    /// per view and the lane still scores the view from its other detectors.
+    /// The XSS DOM detector's do (B10 review F3): the JS token detector only
+    /// classifies the contexts it extracts, so a view it declines has no
+    /// Lane 2 XSS coverage at all. Either way the view was not seen by *that*
+    /// detector, a documented exceed behaviour (`docs/dos-budget.md` §1.3).
     Lane2DetectorDegrade,
     /// A third-party Lane 2 parser panicked on a request-controlled string and
     /// the unwind was contained at the detector boundary: that view produced no
@@ -571,13 +575,26 @@ pub enum BudgetEvent {
     /// The `CrowdSec` bouncer had no decision cache and could not reach LAPI, so
     /// `crowdsec.fallback_action` was applied.
     CrowdSecFallback,
+
+    // ── §2.1 Lane 2 deadline ─────────────────────────────────────────────────
+    // Appended rather than placed beside the other `lane2_budget` rows, so the
+    // variants other batches add stay where they are.
+    /// `lane2_deadline_ms` passed: the rest of the request's Lane 2 work was
+    /// skipped and the request degraded. **Unit: requests.** In `enforce`
+    /// mode an expiry is a request Lane 2 could not block, which is the
+    /// number to alert on.
+    Lane2Deadline,
+    /// `lane2_header_deadline_ms` passed in the header phase: the rest of the
+    /// header phase's Lane 2 work was skipped and the request degraded, and
+    /// the body keeps the rest of `lane2_deadline_ms`. **Unit: requests.**
+    Lane2HeaderDeadline,
 }
 
 impl BudgetEvent {
     /// Every variant, in declaration order. The exposition walks this, so a new
     /// variant appears in `/metrics` (at zero) the moment it is added — a
     /// counter an operator has never seen fire still has to be graphable.
-    const ALL: [Self; 66] = [
+    const ALL: [Self; 68] = [
         Self::HeaderValueCountExceeded,
         Self::HeaderFoldBytesExceeded,
         Self::DuplicateHost,
@@ -644,6 +661,8 @@ impl BudgetEvent {
         Self::UpstreamWriteTimeout,
         Self::AppSecUnavailable,
         Self::CrowdSecFallback,
+        Self::Lane2Deadline,
+        Self::Lane2HeaderDeadline,
     ];
 
     const fn index(self) -> usize {
@@ -735,6 +754,8 @@ impl BudgetEvent {
             Self::UpstreamWriteTimeout => ("upstream_timeout", "write"),
             Self::AppSecUnavailable => ("crowdsec", "appsec_timeout"),
             Self::CrowdSecFallback => ("crowdsec", "decision_cache_blind"),
+            Self::Lane2Deadline => ("lane2_budget", "deadline_ms"),
+            Self::Lane2HeaderDeadline => ("lane2_budget", "header_deadline_ms"),
         }
     }
 }
@@ -2313,15 +2334,15 @@ mod tests {
         assert_eq!(distinct, 19, "16 bounded hosts plus the three fixed slots");
     }
 
-    /// `docs/metrics.md` gives the worst case as `28H + 299` series, `H` being
+    /// `docs/metrics.md` gives the worst case as `28H + 301` series, `H` being
     /// `max_host_labels`: 28 per host label value (4 request actions, 5 status
     /// classes, 19 duration samples) for `H` hosts plus the fixed `__other__`,
-    /// `__unrouted__` and `__invalid__`, and 215 without a host label. Counted here on the real exposition, with more
-    /// hostnames than the bound admits, so the documented figures and the code
-    /// cannot drift apart.
+    /// `__unrouted__` and `__invalid__`, and 217 without a host label. Counted
+    /// here on the real exposition, with more hostnames than the bound admits,
+    /// so the documented figures and the code cannot drift apart.
     #[test]
     fn the_documented_series_count_is_the_exposition() {
-        for (bound, documented) in [(0, 299), (4, 411), (16, 747), (128, 3_883)] {
+        for (bound, documented) in [(0, 301), (4, 413), (16, 749), (128, 3_885)] {
             let m = Metrics::new(bound);
             for i in 0..bound + 3 {
                 m.state.hosts.resolve(&format!("host-{i}.example"));
@@ -2331,7 +2352,7 @@ mod tests {
                 .lines()
                 .filter(|line| !line.is_empty() && !line.starts_with('#'))
                 .count();
-            assert_eq!(series, 28 * bound + 299, "max_host_labels = {bound}");
+            assert_eq!(series, 28 * bound + 301, "max_host_labels = {bound}");
             assert_eq!(series, documented, "the docs/metrics.md row for {bound}");
         }
     }

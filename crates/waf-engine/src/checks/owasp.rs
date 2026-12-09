@@ -21,13 +21,16 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
 use std::fmt::{self, Write as _};
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::mem;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use arc_swap::ArcSwapOption;
@@ -674,6 +677,32 @@ impl Surfaces {
     /// Every `ARGS` name bit, i.e. what `ARGS_NAMES` covers.
     const ARGS_NAMES: u32 = Self::ARGS_GET_NAMES | Self::ARGS_POST_NAMES;
 
+    /// The surfaces read from the request head: the request line, the query
+    /// string and its members, and the header fields, cookies included. Their
+    /// values are a function of the head alone, which is what lets
+    /// [`RuleSplit`] evaluate them once per request.
+    const HEAD_SIDE: u32 = Self::PATH
+        | Self::PATH_RAW
+        | Self::QUERY
+        | Self::ARGS_GET
+        | Self::ARGS_GET_NAMES
+        | Self::COOKIES
+        | Self::COOKIE_NAMES
+        | Self::HEADER_VALUES
+        | Self::USER_AGENT
+        | Self::REFERER;
+    /// The surfaces read from the request body: the body text and everything
+    /// a body processor derives from it, which differ from one body window to
+    /// the next.
+    const BODY_SIDE: u32 = Self::BODY
+        | Self::ARGS_POST
+        | Self::ARGS_POST_NAMES
+        | Self::FILES
+        | Self::FILES_NAMES
+        | Self::MULTIPART_PART_HEADERS
+        | Self::XML_TEXT
+        | Self::XML_ATTRS;
+
     /// Canonical order — also the order surface names appear in a field name.
     ///
     /// A name may stand for more than one bit (`args` is `ARGS_GET |
@@ -712,8 +741,32 @@ impl Surfaces {
     /// against every upload's file name for free.
     const ALL: Self = Self(Self::PATH | Self::QUERY | Self::BODY | Self::COOKIES | Self::HEADER_VALUES);
 
+    /// Every bit [`Self::NAMED`] can spell, i.e. every surface a rule file can
+    /// name.
+    const NAMED_BITS: u32 = {
+        let mut bits = 0;
+        let mut rest: &[(&str, u32)] = &Self::NAMED;
+        while let [(_, mask), tail @ ..] = rest {
+            bits |= *mask;
+            rest = tail;
+        }
+        bits
+    };
+
     const fn has(self, bit: u32) -> bool {
         self.0 & bit != 0
+    }
+
+    /// These surfaces, less those outside `sides`.
+    const fn within(self, sides: Sides) -> Self {
+        let mut bits = 0;
+        if sides.has(Sides::HEAD) {
+            bits |= Self::HEAD_SIDE;
+        }
+        if sides.has(Sides::BODY) {
+            bits |= Self::BODY_SIDE;
+        }
+        Self(self.0 & bits)
     }
 
     /// Parse a `+`-joined surface list (`"args+cookies"`).
@@ -732,6 +785,62 @@ impl Surfaces {
         }
         (bits != 0).then_some(Self(bits))
     }
+}
+
+// Every surface a rule can name is on exactly one side of the request. A new
+// surface bit fails to compile here until it is given a side, so the head memo
+// can never skip a body-dependent value by omission.
+const _: () = assert!(
+    Surfaces::HEAD_SIDE & Surfaces::BODY_SIDE == 0 && Surfaces::HEAD_SIDE | Surfaces::BODY_SIDE == Surfaces::NAMED_BITS,
+    "every request surface must be on exactly one side: Surfaces::HEAD_SIDE or Surfaces::BODY_SIDE"
+);
+
+/// The parts of a request a field reads its values from.
+///
+/// [`RuleSplit`] rests on this: a rule's values from the head
+/// ([`Self::HEAD`]) are the same in every evaluation of one request, those
+/// from the body ([`Self::BODY`]) change with each body window, and the
+/// response surfaces ([`Self::RESPONSE`]) exist only in the response phase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Sides(u8);
+
+impl Sides {
+    const HEAD: Self = Self(1);
+    const BODY: Self = Self(1 << 1);
+    const RESPONSE: Self = Self(1 << 2);
+    /// Every part: an evaluation that is not split.
+    const ALL: Self = Self(Self::HEAD.0 | Self::BODY.0 | Self::RESPONSE.0);
+
+    const fn has(self, other: Self) -> bool {
+        self.0 & other.0 != 0
+    }
+
+    const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// The parts the surfaces in `s` come from.
+    const fn of(s: Surfaces) -> Self {
+        let mut sides = 0;
+        if s.0 & Surfaces::HEAD_SIDE != 0 {
+            sides |= Self::HEAD.0;
+        }
+        if s.0 & Surfaces::BODY_SIDE != 0 {
+            sides |= Self::BODY.0;
+        }
+        Self(sides)
+    }
+}
+
+/// Test one value read from the request head.
+///
+/// Every head-side value test goes through here, so the unit tests can count
+/// them: the head memo exists to make that count once per request rather than
+/// once per body window.
+fn test_head_value<F: FnMut(&str) -> bool + ?Sized>(f: &mut F, value: &str) -> bool {
+    #[cfg(test)]
+    tests::HEAD_VALUE_TESTS.with(|count| count.set(count.get().saturating_add(1)));
+    f(value)
 }
 
 /// The request headers a rule names one at a time (`REQUEST_HEADERS:<name>`),
@@ -1024,7 +1133,7 @@ impl Field {
         let header = |name: &str| ctx.headers.get(name).map(|v| Cow::Borrowed(v.as_str()));
         match self {
             // A lone named header is the one `Named` shape that is scalar; the
-            // rest are answered by `collect_values` / `any_value`.
+            // rest are answered by `collect_values` / `any_value_masked`.
             Self::Named(named) if self.is_scalar() => named.names.first().and_then(|n| header(n)),
             Self::Method => Some(Cow::Borrowed(ctx.method.as_str())),
             Self::Path => Some(Cow::Borrowed(view.path.as_ref())),
@@ -1060,32 +1169,72 @@ impl Field {
     /// Every value this field expands to, materialised.
     ///
     /// Only chained rules need this: a single-condition rule is answered by
-    /// [`Self::any_value`], which short-circuits and allocates nothing.  A
+    /// [`Self::any_value_masked`], which short-circuits and allocates nothing.  A
     /// chain has to know *which* values matched so that a later
     /// `matched_value` (`ModSecurity` `MATCHED_VARS`) condition can be applied
     /// to them, so the whole expansion is collected — but only after the head
     /// condition has already matched, so this never runs on ordinary traffic.
     fn collect_values<'v>(&self, view: &'v RequestView<'_>) -> Vec<Cow<'v, str>> {
+        self.collect_values_masked(view, Sides::ALL)
+    }
+
+    /// [`Self::collect_values`] restricted to the values from `sides`, in the
+    /// same order.
+    fn collect_values_masked<'v>(&self, view: &'v RequestView<'_>, sides: Sides) -> Vec<Cow<'v, str>> {
         let ctx = view.ctx;
         match self {
-            Self::Multi(s) => Self::collect_surfaces(*s, view),
+            Self::Multi(s) => Self::collect_surfaces(s.within(sides), view),
             Self::Named(named) => {
-                let mut out = Self::collect_surfaces(named.surfaces, view);
-                out.extend(
-                    named
-                        .names
-                        .iter()
-                        .filter_map(|name| ctx.headers.get(&**name).map(|v| Cow::Borrowed(v.as_str()))),
-                );
+                let mut out = Self::collect_surfaces(named.surfaces.within(sides), view);
+                if sides.has(Sides::HEAD) {
+                    out.extend(
+                        named
+                            .names
+                            .iter()
+                            .filter_map(|name| ctx.headers.get(&**name).map(|v| Cow::Borrowed(v.as_str()))),
+                    );
+                }
                 out
             }
-            Self::Headers => ctx
+            Self::Headers if sides.has(Sides::HEAD) => ctx
                 .headers
                 .iter()
                 .flat_map(|(name, value)| [Cow::Borrowed(name.as_str()), Cow::Borrowed(value.as_str())])
                 .collect(),
-            Self::Cookies => cookie_values(ctx).map(Cow::Borrowed).collect(),
-            _ => self.scalar(view).into_iter().collect(),
+            Self::Cookies if sides.has(Sides::HEAD) => cookie_values(ctx).map(Cow::Borrowed).collect(),
+            Self::Headers | Self::Cookies => Vec::new(),
+            _ if sides.has(self.side_mask()) => self.scalar(view).into_iter().collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The parts of the request this field reads.
+    ///
+    /// No wildcard arm, so a new variant fails to compile until it is given a
+    /// side. A response field is never split: it belongs to the response
+    /// pipeline, and a rule that read one in the request pipeline would be
+    /// evaluated in full (see [`RuleSplit`]).
+    const fn side_mask(&self) -> Sides {
+        match self {
+            Self::Multi(s) => Sides::of(*s),
+            Self::Named(named) => Sides::of(named.surfaces).union(Sides::HEAD),
+            Self::Body => Sides::BODY,
+            Self::Method
+            | Self::Path
+            | Self::PathRaw
+            | Self::Query
+            | Self::ContentLength
+            | Self::ContentType
+            | Self::UserAgent
+            | Self::PathLength
+            | Self::QueryArgCount
+            | Self::Headers
+            | Self::Cookies
+            | Self::HeaderReferer
+            | Self::HeaderHost
+            | Self::HeaderRange
+            | Self::HeaderCount(_) => Sides::HEAD,
+            Self::ResponseBody | Self::ResponseStatus => Sides::RESPONSE,
         }
     }
 
@@ -1159,59 +1308,74 @@ impl Field {
         out
     }
 
-    /// Apply `f` to every value this field expands to, short-circuiting on the
-    /// first `true`.
+    /// Apply `f` to every value this field expands to from `sides`,
+    /// short-circuiting on the first `true`. [`Sides::ALL`] is every value.
     ///
     /// Values arrive as the request parser produced them; the caller applies
-    /// the rule's own `t:` chain on top.
-    fn any_value(&self, view: &RequestView<'_>, mut f: impl FnMut(&str) -> bool) -> bool {
+    /// the rule's own `t:` chain on top. Masking only leaves values out: the
+    /// values from one side are tried in the same order whatever the mask.
+    fn any_value_masked(&self, view: &RequestView<'_>, sides: Sides, mut f: impl FnMut(&str) -> bool) -> bool {
         let ctx = view.ctx;
         match self {
-            Self::Multi(s) => Self::any_surface(*s, view, &mut f),
+            Self::Multi(s) => Self::any_surface(s.within(sides), view, &mut f),
             // Named headers are tried after the surfaces so a rule that lists
             // both keeps reading them in the order upstream writes them, and
             // the header map is only probed when no surface answered.
             Self::Named(named) => {
-                Self::any_surface(named.surfaces, view, &mut f)
-                    || named
-                        .names
-                        .iter()
-                        .any(|name| ctx.headers.get(&**name).is_some_and(|v| f(v)))
+                Self::any_surface(named.surfaces.within(sides), view, &mut f)
+                    || (sides.has(Sides::HEAD)
+                        && named
+                            .names
+                            .iter()
+                            .any(|name| ctx.headers.get(&**name).is_some_and(|v| test_head_value(&mut f, v))))
             }
-            Self::Headers => ctx.headers.iter().any(|(name, value)| f(name) || f(value)),
-            Self::Cookies => cookie_values(ctx).any(&mut f),
-            _ => match self.scalar(view) {
-                Some(Cow::Borrowed(value)) => f(value),
-                // Computed for this call and freed after it (`Content-Length`
-                // and the counts are rendered on demand): its address is not
-                // the value's for the rest of the request.
-                Some(Cow::Owned(value)) => view.unmemoised(|| f(&value)),
-                None => false,
-            },
+            Self::Headers => {
+                sides.has(Sides::HEAD)
+                    && ctx
+                        .headers
+                        .iter()
+                        .any(|(name, value)| test_head_value(&mut f, name) || test_head_value(&mut f, value))
+            }
+            Self::Cookies => sides.has(Sides::HEAD) && cookie_values(ctx).any(|v| test_head_value(&mut f, v)),
+            _ if !sides.has(self.side_mask()) => false,
+            _ => {
+                let head = self.side_mask() == Sides::HEAD;
+                let mut test = |value: &str| if head { test_head_value(&mut f, value) } else { f(value) };
+                match self.scalar(view) {
+                    Some(Cow::Borrowed(value)) => test(value),
+                    // Computed for this call and freed after it
+                    // (`Content-Length` and the counts are rendered on
+                    // demand): its address is not the value's for the rest of
+                    // the request.
+                    Some(Cow::Owned(value)) => view.unmemoised(|| test(&value)),
+                    None => false,
+                }
+            }
         }
     }
 
-    /// [`Self::any_value`] restricted to the surface bitset — the shared half
+    /// [`Self::any_value_masked`] restricted to the surface bitset — the shared half
     /// of [`Self::Multi`] and [`Self::Named`].
     fn any_surface(s: Surfaces, view: &RequestView<'_>, f: &mut impl FnMut(&str) -> bool) -> bool {
         let ctx = view.ctx;
-        let header = |name: &str, f: &mut dyn FnMut(&str) -> bool| ctx.headers.get(name).is_some_and(|v| f(v));
-        (s.has(Surfaces::PATH) && f(&view.path))
-            || (s.has(Surfaces::PATH_RAW) && f(&ctx.path))
-            || (s.has(Surfaces::QUERY) && f(&view.query))
+        let header =
+            |name: &str, f: &mut dyn FnMut(&str) -> bool| ctx.headers.get(name).is_some_and(|v| test_head_value(f, v));
+        (s.has(Surfaces::PATH) && test_head_value(f, &view.path))
+            || (s.has(Surfaces::PATH_RAW) && test_head_value(f, &ctx.path))
+            || (s.has(Surfaces::QUERY) && test_head_value(f, &view.query))
             || (view.body_surface_applies(s) && f(&view.body))
             || (s.has(Surfaces::XML_TEXT) && !view.xml().text.is_empty() && f(&view.xml().text))
             || (s.has(Surfaces::XML_ATTRS) && view.xml().attrs.iter().any(|v| f(v)))
-            || (s.has(Surfaces::ARGS_GET) && view.args_get().iter().any(|a| f(&a.value)))
-            || (s.has(Surfaces::ARGS_GET_NAMES) && view.args_get().iter().any(|a| f(&a.name)))
+            || (s.has(Surfaces::ARGS_GET) && view.args_get().iter().any(|a| test_head_value(f, &a.value)))
+            || (s.has(Surfaces::ARGS_GET_NAMES) && view.args_get().iter().any(|a| test_head_value(f, &a.name)))
             || (s.has(Surfaces::ARGS_POST) && view.args_post().iter().any(|a| f(&a.value)))
             || (s.has(Surfaces::ARGS_POST_NAMES) && view.args_post().iter().any(|a| f(&a.name)))
             || (s.has(Surfaces::FILES) && view.multipart_files().iter().any(|v| f(v)))
             || (s.has(Surfaces::FILES_NAMES) && view.multipart_files_names().iter().any(|v| f(v)))
             || (s.has(Surfaces::MULTIPART_PART_HEADERS) && view.multipart_part_headers().iter().any(|v| f(v)))
-            || (s.has(Surfaces::COOKIES) && cookie_values(ctx).any(&mut *f))
-            || (s.has(Surfaces::COOKIE_NAMES) && cookie_names(ctx).any(&mut *f))
-            || (s.has(Surfaces::HEADER_VALUES) && ctx.headers.values().any(|v| f(v)))
+            || (s.has(Surfaces::COOKIES) && cookie_values(ctx).any(|v| test_head_value(f, v)))
+            || (s.has(Surfaces::COOKIE_NAMES) && cookie_names(ctx).any(|v| test_head_value(f, v)))
+            || (s.has(Surfaces::HEADER_VALUES) && ctx.headers.values().any(|v| test_head_value(f, v)))
             || (s.has(Surfaces::USER_AGENT) && header("user-agent", &mut *f))
             || (s.has(Surfaces::REFERER) && header("referer", &mut *f))
     }
@@ -2966,14 +3130,16 @@ impl Condition {
     /// the [`RequestView`], the transformation chain borrows when it changes
     /// nothing, and an ordinary request is answered by the first surface that
     /// fails without recording anything about the match.
-    fn matches_any(&self, view: &RequestView<'_>) -> bool {
+    ///
+    /// Reads the values from `sides` only ([`CompiledRule::matches_part`]).
+    fn matches_any(&self, view: &RequestView<'_>, sides: Sides) -> bool {
         let CondField::Request(field) = &self.field else {
             // A bare `matched_value` / `tx:N` head has nothing to read; the
             // loader rejects it, so this is unreachable in a loaded rule set.
             return false;
         };
         let empty = ChainState::default();
-        field.any_value(view, |value| {
+        field.any_value_masked(view, sides, |value| {
             if self.multi_match {
                 // The untransformed value first: it is the form a plaintext
                 // payload matches in, and testing it needs no transformation.
@@ -2994,14 +3160,14 @@ impl Condition {
     /// a time so each hit can drive the chain on its own — see
     /// [`CompiledRule::matches`]. Under [`Self::multi_match`] each form that
     /// satisfies the condition is a hit of its own, carrying the text the
-    /// operator matched.
-    fn hits<'v>(&self, view: &'v RequestView<'_>) -> Vec<Cow<'v, str>> {
+    /// operator matched. Reads the values from `sides` only.
+    fn hits<'v>(&self, view: &'v RequestView<'_>, sides: Sides) -> Vec<Cow<'v, str>> {
         let CondField::Request(field) = &self.field else {
             return Vec::new();
         };
         let empty = ChainState::default();
         let mut hits: Vec<Cow<'v, str>> = Vec::new();
-        for value in field.collect_values(view) {
+        for value in field.collect_values_masked(view, sides) {
             for subject in self.subjects(value) {
                 if self.accepts(&subject, view.ctx, &empty) {
                     hits.push(subject);
@@ -3532,6 +3698,121 @@ struct CompiledRule {
     severity: Severity,
     /// Whether a match scores, denies outright, or is recorded only.
     action: RuleAction,
+    /// How the rule's match splits between the request head and the body,
+    /// decided once at load time by [`RuleSplit::of`].
+    split: RuleSplit,
+}
+
+/// How one rule's match splits between the request head and the body window.
+///
+/// A rule matches when some value of its head condition satisfies the head
+/// and carries the chain. Every such value comes from the head or from the
+/// body, so the match is "some head value does" or "some body value does".
+/// When no chain link reads the body, whether a head value carries the chain
+/// depends on that value and the head alone, so the first half is the same in
+/// every evaluation of one request: [`CrsHeadMemo`] keeps it as one bit, and a
+/// later body window evaluates only the second half.
+///
+/// The rule's contribution to the score is untouched: the memo keeps whether
+/// the rule matched, never a score, and every evaluation still adds the full
+/// contribution of every matching rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RuleSplit {
+    /// `matches = head part || body part`; `head_only` when the head
+    /// condition reads no body-side value, so the body part is never true.
+    Split { head_only: bool },
+    /// A chain link reads the body or a response surface, or the head
+    /// condition reads a response surface: evaluated in full every time.
+    Opaque,
+}
+
+impl RuleSplit {
+    /// Classify a rule from its conditions.
+    fn of(head: &Condition, chain: &[Condition]) -> Self {
+        let CondField::Request(field) = &head.field else {
+            return Self::Opaque;
+        };
+        let head_sides = field.side_mask();
+        if head_sides.has(Sides::RESPONSE) {
+            return Self::Opaque;
+        }
+        // A link reading `matched_value` or `tx:N` reads what the head value
+        // produced; a link reading the request must read the head alone.
+        let links_read_head_only = chain.iter().all(|link| match &link.field {
+            CondField::Request(field) => field.side_mask() == Sides::HEAD,
+            CondField::MatchedValue | CondField::Capture(_) => true,
+        });
+        if !links_read_head_only {
+            return Self::Opaque;
+        }
+        Self::Split {
+            head_only: !head_sides.has(Sides::BODY),
+        }
+    }
+}
+
+/// The head part of each request rule's match ([`RuleSplit`]) for one
+/// request, kept across that request's evaluations: the header phase and
+/// every body window.
+///
+/// Guarded by a fingerprint of everything a head part can read, plus the
+/// request id and the generation of the rule list. An evaluation whose
+/// fingerprint differs clears the memo first, so a state reused for another
+/// request, a head an engine step changed, or a replaced rule list never
+/// reads a bit computed for something else.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CrsHeadMemo {
+    /// Fingerprint the bits below belong to; `None` before first use.
+    key: Option<u64>,
+    /// One bit per request rule: whether its head part is known.
+    known: Vec<u64>,
+    /// One bit per request rule: its head part, valid where `known` is set.
+    head: Vec<u64>,
+}
+
+impl CrsHeadMemo {
+    /// A memo that knows nothing yet.
+    pub(crate) const fn new() -> Self {
+        Self {
+            key: None,
+            known: Vec::new(),
+            head: Vec::new(),
+        }
+    }
+
+    /// Make this the memo of `key` over `rules` request rules, clearing it
+    /// when it belonged to anything else.
+    fn bind(&mut self, key: u64, rules: usize) {
+        let words = rules.div_ceil(64);
+        if self.key == Some(key) && self.known.len() == words {
+            return;
+        }
+        self.key = Some(key);
+        self.known.clear();
+        self.known.resize(words, 0);
+        self.head.clear();
+        self.head.resize(words, 0);
+    }
+
+    /// The head part of rule `position`, when it is known.
+    fn get(&self, position: usize) -> Option<bool> {
+        let (word, bit) = (position / 64, 1u64 << (position % 64));
+        let known = self.known.get(word).is_some_and(|w| w & bit != 0);
+        known.then(|| self.head.get(word).is_some_and(|w| w & bit != 0))
+    }
+
+    /// Record the head part of rule `position`.
+    fn set(&mut self, position: usize, matched: bool) {
+        let (word, bit) = (position / 64, 1u64 << (position % 64));
+        if let (Some(known), Some(head)) = (self.known.get_mut(word), self.head.get_mut(word)) {
+            *known |= bit;
+            if matched {
+                *head |= bit;
+            } else {
+                *head &= !bit;
+            }
+        }
+    }
 }
 
 impl CompiledRule {
@@ -3565,21 +3846,46 @@ impl CompiledRule {
     /// For a single-valued head this is one iteration, i.e. exactly the old
     /// behaviour.
     fn matches(&self, view: &RequestView<'_>) -> bool {
+        self.matches_part(view, Sides::ALL)
+    }
+
+    /// [`Self::matches`] over the head condition's values from `sides` only.
+    ///
+    /// For a [`RuleSplit::Split`] rule, `matches` equals the head part
+    /// ([`Sides::HEAD`]) or the body part ([`Sides::BODY`]).
+    fn matches_part(&self, view: &RequestView<'_>, sides: Sides) -> bool {
         // The cheap short-circuiting test runs first for every rule, chained or
         // not, so ordinary traffic pays exactly what it paid before chains
         // existed.  Only a request that already satisfies the head is walked a
         // second time to record which values matched.
-        if !self.head.matches_any(view) {
+        if !self.head.matches_any(view, sides) {
             return false;
         }
         if self.chain.is_empty() {
             return true;
         }
-        self.head.hits(view).into_iter().any(|hit| {
+        self.head.hits(view, sides).into_iter().any(|hit| {
             let mut state = ChainState::default();
             self.head.bind(hit, &mut state);
             self.chain.iter().all(|link| link.advance(view, &mut state))
         })
+    }
+
+    /// [`Self::matches`], with the head part of a split rule taken from
+    /// `memo` when this request already computed it, and stored there when it
+    /// did not. `position` is the rule's place in the request rule list.
+    ///
+    /// The result is the same as [`Self::matches`] in every case.
+    fn matches_memo(&self, position: usize, view: &RequestView<'_>, memo: Option<&mut CrsHeadMemo>) -> bool {
+        let (Some(memo), RuleSplit::Split { head_only }) = (memo, self.split) else {
+            return self.matches(view);
+        };
+        let head = memo.get(position).unwrap_or_else(|| {
+            let head = self.matches_part(view, Sides::HEAD);
+            memo.set(position, head);
+            head
+        });
+        head || (!head_only && self.matches_part(view, Sides::BODY))
     }
 }
 
@@ -3741,6 +4047,7 @@ impl Loader {
             .crs_id
             .or_else(|| rule.id.strip_prefix("CRS-").and_then(|n| n.parse::<u32>().ok()));
 
+        let split = RuleSplit::of(&head, &chain);
         Ok(CompiledRule {
             id: rule.id,
             crs_id,
@@ -3750,6 +4057,7 @@ impl Loader {
             chain,
             severity,
             action,
+            split,
         })
     }
 
@@ -3953,6 +4261,8 @@ impl Loader {
             summary: self.summary,
             scoring: AnomalyScoring::default(),
             audit: None,
+            generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
+            head_hasher: RandomState::new(),
         }
     }
 }
@@ -4103,7 +4413,15 @@ pub struct OWASPCheck {
     /// means nothing is recorded and the check behaves exactly as it did before
     /// the log existed. See [`crate::audit_log`].
     audit: Option<Arc<AuditLogSink>>,
+    /// Which compiled rule list this is, process-wide ([`NEXT_GENERATION`]),
+    /// so a [`CrsHeadMemo`] filled by one rule list is never read for another.
+    generation: u64,
+    /// Keys [`Self::head_fingerprint`]: random per check, fixed for its life.
+    head_hasher: RandomState,
 }
+
+/// The generation the next [`OWASPCheck`] gets.
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 impl OWASPCheck {
     /// Create by loading rules from `rules/owasp-crs/` relative to the
@@ -4538,8 +4856,14 @@ impl OWASPCheck {
     ///
     /// A `deny` rule *does* short-circuit, because there the verdict is settled
     /// and no further rule can add to it.
-    fn evaluate<'r>(&'r self, view: &RequestView<'_>, paranoia: u8, states: Option<&[RuleState]>) -> Evaluation<'r> {
-        self.evaluate_rules(&self.rules, view, paranoia, states)
+    fn evaluate<'r>(
+        &'r self,
+        view: &RequestView<'_>,
+        paranoia: u8,
+        states: Option<&[RuleState]>,
+        memo: Option<&mut CrsHeadMemo>,
+    ) -> Evaluation<'r> {
+        self.evaluate_rules(&self.rules, view, paranoia, states, memo)
     }
 
     /// [`Self::evaluate`] over an explicit rule list, so the request and
@@ -4549,12 +4873,17 @@ impl OWASPCheck {
     /// indexed by the rule's position in `rules`. `None` — no override anywhere —
     /// is the shipped state and reduces the whole layer to one null check per
     /// rule against a value already in a register.
+    ///
+    /// `memo` is the request's [`CrsHeadMemo`] when `rules` is the request
+    /// rule list and the caller keeps one across the request's evaluations;
+    /// `None` evaluates every rule in full.
     fn evaluate_rules<'r>(
         &self,
         rules: &'r [CompiledRule],
         view: &RequestView<'_>,
         paranoia: u8,
         states: Option<&[RuleState]>,
+        mut memo: Option<&mut CrsHeadMemo>,
     ) -> Evaluation<'r> {
         let mut score: u32 = 0;
         let mut contributions = Vec::new();
@@ -4563,7 +4892,10 @@ impl OWASPCheck {
             let state = states.and_then(|s| s.get(position)).copied().unwrap_or_default();
             // Checked before `matches`: a disabled rule must cost a comparison,
             // not a regex.
-            if state == RuleState::Disabled || rule.paranoia > paranoia || !rule.matches(view) {
+            if state == RuleState::Disabled
+                || rule.paranoia > paranoia
+                || !rule.matches_memo(position, view, memo.as_deref_mut())
+            {
                 continue;
             }
             // An override to log-only outranks the declared action, `deny`
@@ -4626,12 +4958,14 @@ impl OWASPCheck {
     /// Shared by both phases' `anomaly_scoring = false` escape hatch. Records
     /// the audit block itself — including the record-only matches walked past on
     /// the way — so the caller only has to render a verdict.
+    #[allow(clippy::too_many_arguments)]
     fn first_match<'r>(
         &self,
         rules: &'r [CompiledRule],
         view: &RequestView<'_>,
         paranoia: u8,
         states: Option<&[RuleState]>,
+        mut memo: Option<&mut CrsHeadMemo>,
         ctx: &RequestCtx,
         phase: ScorePhase,
     ) -> Option<&'r CompiledRule> {
@@ -4639,7 +4973,10 @@ impl OWASPCheck {
         let mut hit = None;
         for (position, rule) in rules.iter().enumerate() {
             let state = states.and_then(|s| s.get(position)).copied().unwrap_or_default();
-            if state == RuleState::Disabled || rule.paranoia > paranoia || !rule.matches(view) {
+            if state == RuleState::Disabled
+                || rule.paranoia > paranoia
+                || !rule.matches_memo(position, view, memo.as_deref_mut())
+            {
                 continue;
             }
             // Record-only means record-only in this mode too: without the
@@ -4788,7 +5125,7 @@ impl OWASPCheck {
     /// score. Carrying a running total between the two would double-count every
     /// header-surface rule.
     pub fn check(&self, ctx: &RequestCtx) -> Option<DetectionResult> {
-        self.check_with_body(ctx, None, None)
+        self.check_with_body(ctx, None, None, None)
     }
 
     /// Whether a result of [`Self::check_with_body`] belongs in the community
@@ -4804,14 +5141,50 @@ impl OWASPCheck {
         result.rule_id.as_deref() != Some(MULTIPART_STRICT_RULE_ID)
     }
 
+    /// The [`CrsHeadMemo`] key of `ctx` for this rule list.
+    ///
+    /// Covers everything a rule's head part can read — the method, the raw
+    /// path and query, `content_length` and every header name and value, in
+    /// sorted order so the map's iteration order does not matter — plus the
+    /// request id, so a memo never carries over from one request to another
+    /// even when two heads are identical, and [`Self::generation`].
+    ///
+    /// It guards against engine steps that change the head between phases;
+    /// it is not an adversarial boundary, since a client cannot change the
+    /// head between body windows.
+    fn head_fingerprint(&self, ctx: &RequestCtx) -> u64 {
+        let mut hasher = self.head_hasher.build_hasher();
+        self.generation.hash(&mut hasher);
+        ctx.req_id.hash(&mut hasher);
+        ctx.method.hash(&mut hasher);
+        ctx.path.hash(&mut hasher);
+        ctx.query.hash(&mut hasher);
+        ctx.content_length.hash(&mut hasher);
+        let mut headers: Vec<(&String, &String)> = ctx.headers.iter().collect();
+        headers.sort_unstable();
+        headers.len().hash(&mut hasher);
+        for (name, value) in headers {
+            name.hash(&mut hasher);
+            value.hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
     /// [`Self::check`] for one body window, with the structured-body scanner's
     /// members for that window (`None` parses the preview on its own) and the
     /// window's place in the body (`None`: the preview starts the body).
+    ///
+    /// `memo` is the request's [`CrsHeadMemo`], kept by the caller from the
+    /// header phase through the last body window. With it, the head part of
+    /// each rule ([`RuleSplit`]) is evaluated once per request instead of once
+    /// per evaluation; the verdict, the score and the audit record are the
+    /// same either way. `None` evaluates every rule in full.
     pub(crate) fn check_with_body(
         &self,
         ctx: &RequestCtx,
         body: Option<body_processors::StructuredWindow>,
         window: Option<BodyWindow>,
+        mut memo: Option<&mut CrsHeadMemo>,
     ) -> Option<DetectionResult> {
         if !ctx.host_config.defense_config.owasp_set {
             return None;
@@ -4848,9 +5221,13 @@ impl OWASPCheck {
             .as_ref()
             .map(|snapshot| snapshot.for_host(&ctx.host_config.code).request.as_ref());
 
+        if let Some(memo) = memo.as_deref_mut() {
+            memo.bind(self.head_fingerprint(ctx), self.rules.len());
+        }
+
         if !self.scoring.enabled {
             // Escape hatch: pre-scoring behaviour, first match wins.
-            let rule = self.first_match(&self.rules, &view, paranoia, states, ctx, ScorePhase::Inbound)?;
+            let rule = self.first_match(&self.rules, &view, paranoia, states, memo, ctx, ScorePhase::Inbound)?;
             return Some(DetectionResult {
                 rule_id: Some(rule.id.clone()),
                 rule_name: rule.name.clone(),
@@ -4859,7 +5236,7 @@ impl OWASPCheck {
             });
         }
 
-        let (score, contributions) = match self.evaluate(&view, paranoia, states) {
+        let (score, contributions) = match self.evaluate(&view, paranoia, states, memo) {
             Evaluation::Denied { rule, contributions } => {
                 self.record_audit(
                     ctx,
@@ -4996,6 +5373,7 @@ impl ResponseCheck for OWASPCheck {
                 &view,
                 paranoia,
                 states,
+                None,
                 request,
                 ScorePhase::Outbound,
             )?;
@@ -5007,7 +5385,7 @@ impl ResponseCheck for OWASPCheck {
             });
         }
 
-        let (score, contributions) = match self.evaluate_rules(&self.response_rules, &view, paranoia, states) {
+        let (score, contributions) = match self.evaluate_rules(&self.response_rules, &view, paranoia, states, None) {
             Evaluation::Denied { rule, contributions } => {
                 self.record_audit(
                     request,
@@ -9499,7 +9877,7 @@ rules:
         // and the fallback alone has to catch the payload.
         let mut window = multipart_ctx("nothing-matches-this", payload, 1);
         window.content_length = 1 << 20;
-        let verdict = checker.check_with_body(&window, None, Some(BodyWindow { offset: 61_440 }));
+        let verdict = checker.check_with_body(&window, None, Some(BodyWindow { offset: 61_440 }), None);
         assert_eq!(
             verdict.as_ref().and_then(|d| d.rule_id.as_deref()),
             Some("CRS-944100"),
@@ -9693,7 +10071,7 @@ rules:
         let view = RequestView::new(&ctx);
         for field in [Field::ContentLength, Field::PathLength, Field::QueryArgCount] {
             let mut seen = Vec::new();
-            field.any_value(&view, |value| {
+            field.any_value_masked(&view, Sides::ALL, |value| {
                 seen.push(value.to_owned());
                 let _ = view.transformed(&chain, value);
                 false
@@ -9702,7 +10080,7 @@ rules:
         }
         assert!(view.memo.borrow().is_empty(), "no owned scalar reached the memo");
         // A value the view owns still does.
-        let _ = Field::Path.any_value(&view, |value| view.transformed(&chain, value).is_some());
+        let _ = Field::Path.any_value_masked(&view, Sides::ALL, |value| view.transformed(&chain, value).is_some());
         assert_eq!(view.memo.borrow().len(), 1);
     }
 
@@ -9742,7 +10120,7 @@ rules:
         let field = Field::Multi(Surfaces(Surfaces::FILES));
         for _ in 0..3 {
             let mut seen = Vec::new();
-            field.any_value(&view, |value| {
+            field.any_value_masked(&view, Sides::ALL, |value| {
                 seen.push(
                     view.transformed(&chain, value)
                         .map_or_else(|| value.to_owned(), |t| t.to_string()),
@@ -10831,5 +11209,897 @@ rules:
         ctx.body_truncated = true;
         let hit = ResponseCheck::check(&checker, &ctx).expect("the finding is inside the inspected prefix");
         assert!(hit.detail.contains("body truncated"), "{}", hit.detail);
+    }
+
+    // ── B54: the CRS head memo ─────────────────────────────────────────────────
+
+    thread_local! {
+        /// Head-side value tests made on this thread ([`super::test_head_value`]).
+        pub(super) static HEAD_VALUE_TESTS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// Head-side value tests made on this thread so far.
+    fn head_value_tests() -> u64 {
+        HEAD_VALUE_TESTS.with(Cell::get)
+    }
+
+    /// The `tests/lane2/` corpus: committed request fixtures, attacks and
+    /// benign traffic.
+    const LANE2_CORPUS: [&str; 4] = [
+        include_str!("../../../../tests/lane2/corpus/attack-core.jsonl"),
+        include_str!("../../../../tests/lane2/corpus/attack-t2.jsonl"),
+        include_str!("../../../../tests/lane2/corpus/benign-app.jsonl"),
+        include_str!("../../../../tests/lane2/corpus/benign-content.jsonl"),
+    ];
+
+    /// One corpus row.
+    struct CorpusRow {
+        id: String,
+        attack: bool,
+        method: String,
+        path: String,
+        query: String,
+        headers: HashMap<String, String>,
+        content_type: Option<String>,
+        body: Option<String>,
+    }
+
+    impl CorpusRow {
+        /// The text the row carries its payload in: the body, else the decoded
+        /// query, else the decoded path.
+        fn payload(&self) -> String {
+            if let Some(body) = &self.body {
+                return body.clone();
+            }
+            let raw = if self.query.is_empty() { &self.path } else { &self.query };
+            percent_decode(raw, Plus::IsSpace).into_owned()
+        }
+    }
+
+    fn lane2_rows() -> Vec<CorpusRow> {
+        LANE2_CORPUS
+            .iter()
+            .flat_map(|text| text.lines())
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| {
+                let row: serde_json::Value = serde_json::from_str(line).expect("a corpus row is JSON");
+                let text = |key: &str| row.get(key).and_then(serde_json::Value::as_str).map(str::to_owned);
+                let headers = row
+                    .get("headers")
+                    .and_then(serde_json::Value::as_object)
+                    .map(|map| {
+                        map.iter()
+                            .filter_map(|(name, value)| {
+                                value.as_str().map(|v| (name.to_ascii_lowercase(), v.to_owned()))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                CorpusRow {
+                    id: text("id").unwrap_or_default(),
+                    attack: text("label").as_deref() == Some("attack"),
+                    method: text("method").unwrap_or_else(|| "GET".to_owned()),
+                    path: text("path").unwrap_or_else(|| "/".to_owned()),
+                    query: text("query").unwrap_or_default(),
+                    headers,
+                    content_type: text("content_type"),
+                    body: text("body"),
+                }
+            })
+            .collect()
+    }
+
+    /// Benign prose, the body of a corpus row that carries none, so its head
+    /// meets several body windows.
+    const FILLER_BODY: &str = "Minutes of the planning meeting. The team reviewed the quarterly \
+        roadmap, agreed the release checklist and assigned the follow-up items. The next review \
+        is scheduled once the beta feedback has been collected and summarised for everyone. ";
+
+    fn with_paranoia(ctx: &mut RequestCtx, paranoia: u8) {
+        let mut host = HostConfig::clone(&ctx.host_config);
+        host.defense_config.owasp_paranoia = paranoia;
+        ctx.host_config = Arc::new(host);
+    }
+
+    fn set_body(ctx: &mut RequestCtx, content_type: Option<&str>, body: &str) {
+        if let Some(content_type) = content_type {
+            ctx.headers.insert("content-type".to_owned(), content_type.to_owned());
+        }
+        ctx.headers.insert("content-length".to_owned(), body.len().to_string());
+        ctx.content_length = body.len() as u64;
+        ctx.body_preview = Bytes::copy_from_slice(body.as_bytes());
+    }
+
+    /// The request a corpus row describes, its body being the filler, three
+    /// times over, when it has none.
+    fn row_ctx(row: &CorpusRow, paranoia: u8) -> RequestCtx {
+        let mut ctx = make_ctx(&row.method, &row.path, 0);
+        ctx.req_id.clone_from(&row.id);
+        ctx.query.clone_from(&row.query);
+        ctx.headers.clone_from(&row.headers);
+        ctx.headers
+            .entry("host".to_owned())
+            .or_insert_with(|| "example.com".to_owned());
+        match &row.body {
+            Some(body) => set_body(&mut ctx, row.content_type.as_deref(), body),
+            None => set_body(&mut ctx, Some("text/plain"), &FILLER_BODY.repeat(3)),
+        }
+        with_paranoia(&mut ctx, paranoia);
+        ctx
+    }
+
+    fn pct(text: &str) -> String {
+        text.bytes().fold(String::new(), |mut out, b| {
+            if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'~') {
+                out.push(char::from(b));
+            } else {
+                let _ = write!(out, "%{b:02X}");
+            }
+            out
+        })
+    }
+
+    /// `payload` as a body of one of the five kinds the body processors tell
+    /// apart: its content type and its text.
+    fn body_of(kind: usize, payload: &str) -> (&'static str, String) {
+        let json = serde_json::to_string(payload).expect("a string serialises");
+        let escaped = payload
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;");
+        match kind % 5 {
+            0 => (
+                "application/json",
+                format!("{{\"note\":{json},\"items\":[{{\"name\":\"a\",\"note\":{json}}}]}}"),
+            ),
+            1 => (
+                "application/xml",
+                format!("<?xml version=\"1.0\"?><doc><note lang=\"{escaped}\">{escaped}</note></doc>"),
+            ),
+            2 => (
+                "application/x-www-form-urlencoded",
+                format!("note={}&page=2", pct(payload)),
+            ),
+            3 => (
+                "multipart/form-data; boundary=b54-boundary",
+                format!(
+                    "--b54-boundary\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\n{payload}\r\n\
+                     --b54-boundary\r\nContent-Disposition: form-data; name=\"upload\"; filename=\"{}\"\r\n\
+                     Content-Type: text/plain\r\n\r\nplain file text\r\n--b54-boundary--\r\n",
+                    payload.replace(['"', '\r', '\n'], "_")
+                ),
+            ),
+            _ => ("text/plain", payload.to_owned()),
+        }
+    }
+
+    /// `head` in every head surface the CRS reads — a query argument, a
+    /// cookie, a non-curated header, `Referer` and `User-Agent` — with
+    /// `body` as a body of `kind`.
+    fn spread_ctx(id: &str, head: &str, kind: usize, body: &str, paranoia: u8) -> RequestCtx {
+        let mut ctx = make_ctx("POST", "/api/notes", 0);
+        ctx.req_id = id.to_owned();
+        ctx.query = format!("q={}&page=1", pct(head));
+        let line = head.replace(['\r', '\n'], " ");
+        for (name, value) in [
+            ("host", "example.com".to_owned()),
+            ("cookie", format!("session=abc123; note={}", line.replace(';', ","))),
+            ("x-note", line.clone()),
+            ("referer", format!("https://example.com/search?q={}", pct(head))),
+            ("user-agent", format!("Mozilla/5.0 {line}")),
+        ] {
+            ctx.headers.insert(name.to_owned(), value);
+        }
+        let (content_type, text) = body_of(kind, body);
+        set_body(&mut ctx, Some(content_type), &text);
+        with_paranoia(&mut ctx, paranoia);
+        ctx
+    }
+
+    /// Words for generated prose, ASCII and not.
+    const PROSE_WORDS: [&str; 16] = [
+        "the",
+        "quarterly",
+        "report",
+        "Grüße",
+        "München",
+        "café",
+        "日本語",
+        "テキスト",
+        "Привет",
+        "κόσμε",
+        "señor",
+        "über",
+        "straße",
+        "résumé",
+        "team",
+        "review",
+    ];
+
+    /// `len` bytes of prose, Unicode words included when `unicode`.
+    fn prose(seed: &mut u64, len: usize, unicode: bool) -> String {
+        let mut out = String::with_capacity(len + 16);
+        while out.len() < len {
+            *seed ^= *seed << 13;
+            *seed ^= *seed >> 7;
+            *seed ^= *seed << 17;
+            let pick = usize::try_from(*seed % 16).unwrap_or(0);
+            let word = PROSE_WORDS.get(pick).copied().unwrap_or("the");
+            out.push_str(if unicode || word.is_ascii() { word } else { "team" });
+            out.push(' ');
+        }
+        out
+    }
+
+    /// A request with a large head of prose — query, cookie, `User-Agent`,
+    /// `Referer` and six other headers — and a prose body of `kind`.
+    fn prose_ctx(seed: &mut u64, kind: usize, unicode: bool, paranoia: u8) -> RequestCtx {
+        let mut ctx = spread_ctx("prose", "", kind, &prose(seed, 600, unicode), paranoia);
+        ctx.query = format!("q={}", pct(&prose(seed, 2048, unicode)));
+        ctx.headers.insert(
+            "cookie".to_owned(),
+            format!("a={}", prose(seed, 2048, unicode).replace(';', ",")),
+        );
+        ctx.headers.insert("user-agent".to_owned(), prose(seed, 1024, unicode));
+        ctx.headers.insert("referer".to_owned(), prose(seed, 1024, unicode));
+        for index in 0..6 {
+            ctx.headers.insert(format!("x-pad-{index}"), prose(seed, 1024, unicode));
+        }
+        ctx
+    }
+
+    /// The test corpus of T1: every `tests/lane2/` row as it is; every attack
+    /// payload spread over the head surfaces with the next attack payload as
+    /// a body of each kind in turn; and large prose heads over each body kind.
+    fn split_corpus(paranoia: u8) -> Vec<RequestCtx> {
+        let rows = lane2_rows();
+        let mut requests: Vec<RequestCtx> = rows.iter().map(|row| row_ctx(row, paranoia)).collect();
+        let attacks: Vec<&CorpusRow> = rows.iter().filter(|row| row.attack).collect();
+        for (index, row) in attacks.iter().enumerate() {
+            let next = attacks
+                .get((index + 1) % attacks.len())
+                .map_or_else(String::new, |r| r.payload());
+            requests.push(spread_ctx(&row.id, &row.payload(), index, &next, paranoia));
+        }
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        for kind in 0..5 {
+            for unicode in [false, true] {
+                requests.push(prose_ctx(&mut seed, kind, unicode, paranoia));
+            }
+        }
+        requests
+    }
+
+    /// T1: for every split rule, at paranoia level 4, over the corpus, the
+    /// rule matches exactly when its head part or its body part does, and the
+    /// body part of a head-only rule never does. Checked on the view of a whole
+    /// body and on the body-phase view the structured-body scanner feeds.
+    #[test]
+    fn a_split_rule_matches_exactly_when_its_head_part_or_its_body_part_does() {
+        let check = OWASPCheck::from_directory(&crs_dir());
+        assert!(check.rules.len() > 200, "the shipped rule set must load");
+        let (mut head_hits, mut body_hits, mut chained_hits, mut both) = (0usize, 0usize, 0usize, 0usize);
+        let mut failures = Vec::new();
+        for ctx in split_corpus(4) {
+            let content_type = ctx.headers.get("content-type").map(String::as_str);
+            let members = body_processors::StructuredBodyScanner::new().feed(content_type, &ctx.body_preview, 0);
+            let views = [
+                ("whole", RequestView::new(&ctx)),
+                (
+                    "window",
+                    RequestView::with_window(&ctx, Some(members), Some(BodyWindow { offset: 0 })),
+                ),
+            ];
+            for (label, view) in &views {
+                for rule in &check.rules {
+                    let RuleSplit::Split { head_only } = rule.split else {
+                        failures.push(format!("{} is not split", rule.id));
+                        continue;
+                    };
+                    let whole = rule.matches(view);
+                    let head = rule.matches_part(view, Sides::HEAD);
+                    let body = rule.matches_part(view, Sides::BODY);
+                    if whole != (head || body) || (head_only && body) {
+                        failures.push(format!(
+                            "{} on {} ({label}): matches={whole} head={head} body={body} head_only={head_only}",
+                            rule.id, ctx.req_id
+                        ));
+                    }
+                    head_hits += usize::from(head);
+                    body_hits += usize::from(body);
+                    both += usize::from(head && body);
+                    chained_hits += usize::from(whole && !rule.chain.is_empty());
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+        assert!(
+            head_hits > 100 && body_hits > 100 && both > 0 && chained_hits > 0,
+            "the corpus must exercise both parts and the chains: head {head_hits}, body {body_hits}, \
+             both {both}, chained {chained_hits}"
+        );
+    }
+
+    /// Every shipped request rule splits; a rule whose chain link reads the
+    /// body, or a response surface, does not.
+    #[test]
+    fn every_shipped_request_rule_splits_and_a_body_reading_link_does_not() {
+        let check = OWASPCheck::from_directory(&crs_dir());
+        let opaque: Vec<&str> = check
+            .rules
+            .iter()
+            .filter(|rule| rule.split == RuleSplit::Opaque)
+            .map(|rule| rule.id.as_str())
+            .collect();
+        assert!(opaque.is_empty(), "shipped rules evaluated in full: {opaque:?}");
+        let head_only = check
+            .rules
+            .iter()
+            .filter(|rule| rule.split == RuleSplit::Split { head_only: true })
+            .count();
+        assert!(
+            head_only > 0 && head_only < check.rules.len(),
+            "{head_only} head-only rules"
+        );
+        let chained = check.rules.iter().filter(|rule| !rule.chain.is_empty()).count();
+        assert!(chained > 10, "the shipped chains are classified too: {chained}");
+
+        let rule = |id: &str, field: &str, chain: &str| {
+            format!(
+                "  - id: {id}\n    name: t\n    category: test\n    severity: critical\n    paranoia: 1\n    \
+                 field: {field}\n    operator: contains\n    value: mark\n{chain}    action: block\n"
+            )
+        };
+        let link = |field: &str| {
+            format!("    chain:\n      - field: {field}\n        operator: contains\n        value: mark\n")
+        };
+        let yaml = [
+            "version: \"1.0\"\nrules:\n".to_owned(),
+            rule("TEST-LINK-BODY", "method", &link("body")),
+            rule("TEST-LINK-ARGS", "method", &link("args")),
+            rule("TEST-LINK-XML", "query", &link("xml_text")),
+            rule("TEST-LINK-HEADER", "args", &link("header:x-a")),
+            rule("TEST-LINK-MATCHED", "args", &link("matched_value")),
+            rule("TEST-BODY", "body", ""),
+            rule("TEST-QUERY", "query", ""),
+            rule("TEST-NAMED", "files+header:x-filename", ""),
+            rule("TEST-RESPONSE", "response_body", ""),
+        ]
+        .concat();
+        let check = OWASPCheck::from_yaml(&yaml);
+        let split_of = |id: &str| {
+            check
+                .rules
+                .iter()
+                .chain(&check.response_rules)
+                .find(|rule| rule.id == id)
+                .map(|rule| rule.split)
+        };
+        let split = |head_only| Some(RuleSplit::Split { head_only });
+        assert_eq!(split_of("TEST-LINK-BODY"), Some(RuleSplit::Opaque));
+        assert_eq!(split_of("TEST-LINK-ARGS"), Some(RuleSplit::Opaque));
+        assert_eq!(split_of("TEST-LINK-XML"), Some(RuleSplit::Opaque));
+        assert_eq!(split_of("TEST-LINK-HEADER"), split(false));
+        assert_eq!(split_of("TEST-LINK-MATCHED"), split(false));
+        assert_eq!(split_of("TEST-BODY"), split(false));
+        assert_eq!(split_of("TEST-QUERY"), split(true));
+        assert_eq!(split_of("TEST-NAMED"), split(false));
+        assert_eq!(split_of("TEST-RESPONSE"), Some(RuleSplit::Opaque));
+    }
+
+    /// Every surface a rule can name is on one side, as the compile-time
+    /// assertion requires; this pins which.
+    #[test]
+    fn every_named_surface_is_on_the_side_it_is_read_from() {
+        let head = [
+            "path",
+            "path_raw",
+            "query",
+            "args_get",
+            "args_get_names",
+            "cookies",
+            "cookies_names",
+            "headers",
+            "user_agent",
+            "referer",
+        ];
+        let body = [
+            "args_post",
+            "args_post_names",
+            "body",
+            "xml_text",
+            "xml_attrs",
+            "files",
+            "files_names",
+            "multipart_part_headers",
+        ];
+        for (name, bits) in Surfaces::NAMED {
+            let expected = if head.contains(&name) {
+                Sides::HEAD
+            } else if body.contains(&name) {
+                Sides::BODY
+            } else {
+                // `args` and `args_names`: one bit on each side.
+                Sides::HEAD.union(Sides::BODY)
+            };
+            assert_eq!(Sides::of(Surfaces(bits)), expected, "{name}");
+        }
+        assert_eq!(Surfaces::HEAD_SIDE & Surfaces::BODY_SIDE, 0);
+        assert_eq!(Surfaces::HEAD_SIDE | Surfaces::BODY_SIDE, Surfaces::NAMED_BITS);
+    }
+
+    /// A body split into windows: the first `FIRST_WINDOW` bytes, then
+    /// `WINDOW` bytes at a time.
+    const FIRST_WINDOW: usize = 256;
+    const WINDOW: usize = 64;
+
+    fn windows(body: &[u8]) -> Vec<(u64, Bytes)> {
+        let mut out = Vec::new();
+        let mut start = 0usize;
+        while start < body.len() {
+            let len = if start == 0 { FIRST_WINDOW } else { WINDOW };
+            let end = body.len().min(start + len);
+            out.push((
+                start as u64,
+                Bytes::copy_from_slice(body.get(start..end).unwrap_or_default()),
+            ));
+            start = end;
+        }
+        out
+    }
+
+    /// What one evaluation decided, compared field by field.
+    type Verdict = Option<(Option<String>, String, String)>;
+
+    /// One request as the engine evaluates it: the header phase without the
+    /// body, then each window of the body through one structured-body scanner.
+    /// With `shared`, every evaluation uses one head memo; without it, every
+    /// rule is evaluated in full each time.
+    fn evaluate_request(check: &OWASPCheck, ctx: &RequestCtx, shared: bool) -> Vec<Verdict> {
+        let verdict = |result: Option<DetectionResult>| result.map(|r| (r.rule_id, r.rule_name, r.detail));
+        let mut memo = CrsHeadMemo::new();
+        let mut scanner = body_processors::StructuredBodyScanner::new();
+        let content_type = ctx.headers.get("content-type").map(String::as_str);
+        let mut head = ctx.clone();
+        head.body_preview = Bytes::new();
+        let mut out = vec![verdict(check.check_with_body(
+            &head,
+            None,
+            None,
+            shared.then_some(&mut memo),
+        ))];
+        for (offset, bytes) in windows(&ctx.body_preview) {
+            let mut window = ctx.clone();
+            window.body_preview = bytes;
+            let members = scanner.feed(content_type, &window.body_preview, offset);
+            out.push(verdict(check.check_with_body(
+                &window,
+                Some(members),
+                Some(BodyWindow { offset }),
+                shared.then_some(&mut memo),
+            )));
+        }
+        out
+    }
+
+    /// The audit lines without their timestamps.
+    fn audit_lines(text: &str) -> Vec<String> {
+        text.lines()
+            .map(|line| line.split_once("] ").map_or(line, |(_, rest)| rest).to_owned())
+            .collect()
+    }
+
+    fn with_audit(check: OWASPCheck) -> (OWASPCheck, crate::audit_log::AuditLogWorker) {
+        let sink = Arc::new(AuditLogSink::new(&waf_common::AuditLogConfig {
+            enabled: true,
+            ..waf_common::AuditLogConfig::default()
+        }));
+        let worker = sink.take_worker().expect("worker taken once");
+        (check.with_audit_log(Some(sink)), worker)
+    }
+
+    /// Evaluate `ctx` with the memo and in full, and return the failures:
+    /// verdicts or audit records that differ. `blocks` counts the evaluations
+    /// that returned a result.
+    fn memo_parity(
+        check: &OWASPCheck,
+        worker: &mut crate::audit_log::AuditLogWorker,
+        ctx: &RequestCtx,
+        blocks: &mut usize,
+    ) -> Option<String> {
+        let memoised = evaluate_request(check, ctx, true);
+        let memoised_log = audit_lines(&worker.drain_to_string());
+        let reference = evaluate_request(check, ctx, false);
+        let reference_log = audit_lines(&worker.drain_to_string());
+        *blocks += reference.iter().filter(|v| v.is_some()).count();
+        if memoised != reference {
+            return Some(format!(
+                "{}: verdicts differ\n  memo {memoised:?}\n  full {reference:?}",
+                ctx.req_id
+            ));
+        }
+        (memoised_log != reference_log).then(|| {
+            format!(
+                "{}: audit records differ\n  memo {memoised_log:#?}\n  full {reference_log:#?}",
+                ctx.req_id
+            )
+        })
+    }
+
+    /// T2 at the check: 50 attack and 50 benign `tests/lane2/` requests, each
+    /// a header phase and its body windows, give the same verdict and the same
+    /// audit record in every evaluation with the head memo as evaluated in
+    /// full — at paranoia levels 1 and 4, and with anomaly scoring off.
+    #[test]
+    fn the_head_memo_changes_no_verdict_and_no_audit_record_over_the_corpus() {
+        let rows = lane2_rows();
+        let attacks = rows.iter().filter(|row| row.attack).take(50);
+        let benign = rows.iter().filter(|row| !row.attack).take(50);
+        let picked: Vec<&CorpusRow> = attacks.chain(benign).collect();
+        assert_eq!(picked.len(), 100);
+        let scoring_off = OwaspConfig {
+            anomaly_scoring: false,
+            ..OwaspConfig::default()
+        };
+        let mut failures = Vec::new();
+        let mut blocks = 0usize;
+        for (config, paranoia) in [
+            (OwaspConfig::default(), 1),
+            (OwaspConfig::default(), 4),
+            (scoring_off, 1),
+        ] {
+            let (check, mut worker) = with_audit(OWASPCheck::from_directory(&crs_dir()).with_config(&config));
+            for row in &picked {
+                let ctx = row_ctx(row, paranoia);
+                failures.extend(memo_parity(&check, &mut worker, &ctx, &mut blocks));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+        assert!(blocks > 50, "the corpus must reach verdicts: {blocks}");
+    }
+
+    /// Rules built for the scoring cases of T2.
+    fn scoring_rules() -> String {
+        let rule = |id: &str, severity: &str, field: &str, mark: &str, action: &str| {
+            format!(
+                "  - id: {id}\n    name: {id}\n    category: test\n    severity: {severity}\n    \
+                 paranoia: 1\n    field: {field}\n    operator: contains\n    value: {mark}\n    \
+                 action: {action}\n"
+            )
+        };
+        [
+            "version: \"1.0\"\nrules:\n".to_owned(),
+            rule("TEST-HEAD-LOG", "warning", "header_referer", "memo-head-mark", "log"),
+            rule("TEST-HEAD-WARN", "warning", "header_referer", "memo-head-mark", "block"),
+            rule("TEST-BODY-WARN", "warning", "body", "memo-body-mark", "block"),
+            rule(
+                "TEST-HEAD-CRIT",
+                "critical",
+                "user_agent",
+                "memo-critical-mark",
+                "block",
+            ),
+            rule("TEST-DENY", "critical", "args", "memo-deny-mark", "deny"),
+        ]
+        .concat()
+    }
+
+    /// A request whose head and body carry the scoring marks named.
+    fn memo_scoring_ctx(
+        id: &str,
+        referer: &str,
+        user_agent: &str,
+        query: &str,
+        body: &str,
+        log_only: bool,
+    ) -> RequestCtx {
+        let mut ctx = make_ctx("POST", "/api/notes", 0);
+        ctx.req_id = id.to_owned();
+        ctx.query = query.to_owned();
+        ctx.headers.insert("host".to_owned(), "example.com".to_owned());
+        ctx.headers.insert("referer".to_owned(), referer.to_owned());
+        ctx.headers.insert("user-agent".to_owned(), user_agent.to_owned());
+        set_body(&mut ctx, Some("text/plain"), body);
+        let mut host = HostConfig::clone(&ctx.host_config);
+        host.log_only_mode = log_only;
+        ctx.host_config = Arc::new(host);
+        ctx
+    }
+
+    /// T2's scoring cases: a header warning and a body warning that reach the
+    /// threshold only together, in a window after the first; a header-only
+    /// critical on a `log_only` host, reported in every window as before; a
+    /// `deny` rule; and anomaly scoring off. Each gives the same verdict and
+    /// audit record with the memo as without it.
+    #[test]
+    fn the_head_memo_keeps_every_scoring_case_as_it_was() {
+        let filler = FILLER_BODY.repeat(3);
+        // The body mark opens the fourth window, after the header phase and
+        // three windows without it.
+        let mut late_body: String = FILLER_BODY.chars().cycle().take(FIRST_WINDOW + 2 * WINDOW).collect();
+        late_body.push_str("memo-body-mark and the rest of the note.");
+        let cases = [
+            memo_scoring_ctx(
+                "together",
+                "https://example.com/memo-head-mark",
+                "Mozilla/5.0",
+                "",
+                &late_body,
+                false,
+            ),
+            memo_scoring_ctx(
+                "critical",
+                "https://example.com/",
+                "memo-critical-mark",
+                "",
+                &filler,
+                true,
+            ),
+            memo_scoring_ctx(
+                "deny",
+                "https://example.com/memo-head-mark",
+                "Mozilla/5.0",
+                "a=memo-deny-mark",
+                &filler,
+                false,
+            ),
+        ];
+        let scoring_off = OwaspConfig {
+            anomaly_scoring: false,
+            ..OwaspConfig::default()
+        };
+        for config in [OwaspConfig::default(), scoring_off] {
+            let (check, mut worker) = with_audit(OWASPCheck::from_yaml(&scoring_rules()).with_config(&config));
+            assert_eq!(check.rule_count(), 5);
+            for ctx in &cases {
+                let mut blocks = 0;
+                assert_eq!(memo_parity(&check, &mut worker, ctx, &mut blocks), None);
+            }
+            // The cases decide what they were built to decide.
+            let rule_ids = |ctx: &RequestCtx| -> Vec<Option<String>> {
+                evaluate_request(&check, ctx, true)
+                    .into_iter()
+                    .map(|verdict| verdict.and_then(|(id, _, _)| id))
+                    .collect()
+            };
+            let [together, critical, deny] = &cases;
+            let every = |ctx: &RequestCtx, id: &str| {
+                let ids = rule_ids(ctx);
+                assert!(ids.len() > 5, "a header phase and several windows: {ids:?}");
+                assert!(
+                    ids.iter().all(|got| got.as_deref() == Some(id)),
+                    "{id} in every evaluation: {ids:?}"
+                );
+            };
+            every(critical, "TEST-HEAD-CRIT");
+            if config.anomaly_scoring {
+                let blocked: Vec<bool> = rule_ids(together).iter().map(Option::is_some).collect();
+                assert_eq!(
+                    blocked,
+                    [false, false, false, false, true],
+                    "only the window with the body mark"
+                );
+                every(deny, "TEST-DENY");
+            }
+            let _ = worker.drain_to_string();
+        }
+    }
+
+    /// A browser request with a text body of ten windows.
+    fn ten_window_ctx(req_id: &str) -> RequestCtx {
+        let mut ctx = make_ctx("POST", "/api/notes", 0);
+        ctx.req_id = req_id.to_owned();
+        ctx.query = "page=2&sort=recent".to_owned();
+        for (name, value) in [
+            ("host", "example.com"),
+            (
+                "user-agent",
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
+            ),
+            ("accept", "text/html,application/xhtml+xml"),
+            ("accept-language", "en-US,en;q=0.9"),
+            ("referer", "https://example.com/notes"),
+            ("cookie", "session=abc123; theme=dark"),
+        ] {
+            ctx.headers.insert(name.to_owned(), value.to_owned());
+        }
+        let body: String = FILLER_BODY.chars().cycle().take(FIRST_WINDOW + 9 * WINDOW).collect();
+        set_body(&mut ctx, Some("text/plain"), &body);
+        ctx
+    }
+
+    /// Head-side value tests made by one request's evaluations; `memo` is
+    /// shared by all of them, as the engine shares it.
+    fn head_tests_of(check: &OWASPCheck, ctx: &RequestCtx, memo: &mut CrsHeadMemo) -> (u64, Vec<Verdict>) {
+        let before = head_value_tests();
+        let verdict = |result: Option<DetectionResult>| result.map(|r| (r.rule_id, r.rule_name, r.detail));
+        let mut scanner = body_processors::StructuredBodyScanner::new();
+        let content_type = ctx.headers.get("content-type").map(String::as_str);
+        let mut head = ctx.clone();
+        head.body_preview = Bytes::new();
+        let mut out = vec![verdict(check.check_with_body(&head, None, None, Some(&mut *memo)))];
+        for (offset, bytes) in windows(&ctx.body_preview) {
+            let mut window = ctx.clone();
+            window.body_preview = bytes;
+            let members = scanner.feed(content_type, &window.body_preview, offset);
+            out.push(verdict(check.check_with_body(
+                &window,
+                Some(members),
+                Some(BodyWindow { offset }),
+                Some(&mut *memo),
+            )));
+        }
+        (head_value_tests() - before, out)
+    }
+
+    /// T3: a header phase and ten body windows test the head values once, in
+    /// the header phase; every later window reuses each rule's head part.
+    #[test]
+    fn a_header_phase_and_ten_windows_test_the_head_values_once() {
+        let check = OWASPCheck::from_directory(&crs_dir()).with_config(&OwaspConfig::default());
+        let ctx = ten_window_ctx("ten-windows");
+        assert_eq!(windows(&ctx.body_preview).len(), 10);
+        let mut head = ctx.clone();
+        head.body_preview = Bytes::new();
+        let before = head_value_tests();
+        assert!(check.check_with_body(&head, None, None, None).is_none());
+        let once = head_value_tests() - before;
+        assert!(once > 100, "one evaluation tests the head values: {once}");
+
+        let (tests, verdicts) = head_tests_of(&check, &ctx, &mut CrsHeadMemo::new());
+        assert!(verdicts.iter().all(Option::is_none), "{verdicts:?}");
+        assert_eq!(
+            tests, once,
+            "a header phase and 10 windows made {tests} head-value tests; one evaluation makes {once}"
+        );
+    }
+
+    /// T4: a head that changes between windows clears the memo, and the next
+    /// window evaluates the new head, exactly as a full evaluation does.
+    #[test]
+    fn a_head_changed_between_windows_is_evaluated_afresh() {
+        let check = OWASPCheck::from_directory(&crs_dir()).with_config(&OwaspConfig::default());
+        let attack = lane2_rows()
+            .into_iter()
+            .find(|row| row.id == "sqli-001")
+            .expect("the corpus has sqli-001");
+        let ctx = ten_window_ctx("changed-head");
+        let mut memo = CrsHeadMemo::new();
+        let (_, verdicts) = head_tests_of(&check, &ctx, &mut memo);
+        assert!(verdicts.iter().all(Option::is_none), "{verdicts:?}");
+
+        let mut changed = ctx.clone();
+        changed.query.clone_from(&attack.query);
+        changed.body_preview = Bytes::copy_from_slice(FILLER_BODY.as_bytes());
+        let mut scanner = body_processors::StructuredBodyScanner::new();
+        let members = scanner.feed(Some("text/plain"), &changed.body_preview, 0);
+        let before = head_value_tests();
+        let memoised = check.check_with_body(&changed, Some(members), Some(BodyWindow { offset: 0 }), Some(&mut memo));
+        assert!(head_value_tests() > before, "the new head is evaluated");
+        let members = body_processors::StructuredBodyScanner::new().feed(Some("text/plain"), &changed.body_preview, 0);
+        let reference = check.check_with_body(&changed, Some(members), Some(BodyWindow { offset: 0 }), None);
+        assert!(reference.is_some(), "the changed head blocks");
+        assert_eq!(memoised.map(|r| r.detail), reference.map(|r| r.detail));
+    }
+
+    /// One rule on `args`, so an override and the counter concern it alone.
+    const ONE_ARGS_RULE: &str = "version: \"1.0\"\nrules:\n  - id: TEST-ARGS\n    name: t\n    \
+        category: test\n    severity: critical\n    paranoia: 1\n    field: args\n    operator: contains\n    \
+        value: memo-probe-mark\n    action: block\n";
+
+    fn one_window(ctx: &RequestCtx, check: &OWASPCheck, memo: &mut CrsHeadMemo, offset: u64) -> Option<String> {
+        let mut window = ctx.clone();
+        window.body_preview = Bytes::copy_from_slice(FILLER_BODY.as_bytes());
+        let members = body_processors::StructuredBodyScanner::new().feed(Some("text/plain"), &window.body_preview, 0);
+        check
+            .check_with_body(&window, Some(members), Some(BodyWindow { offset }), Some(memo))
+            .and_then(|r| r.rule_id)
+    }
+
+    /// T4: an override that disables a rule between windows takes effect in
+    /// the next window, and one that enables it again restores it; a rule
+    /// first enabled after the header phase has its head part computed then.
+    #[test]
+    fn an_override_between_windows_takes_effect_in_the_next_window() {
+        let check = OWASPCheck::from_yaml(ONE_ARGS_RULE).with_config(&OwaspConfig::default());
+        let mut ctx = ten_window_ctx("override");
+        ctx.query = "q=memo-probe-mark".to_owned();
+        let mut head = ctx.clone();
+        head.body_preview = Bytes::new();
+        let disable = [override_spec("TEST-ARGS", None, RuleState::Disabled)];
+        let expected = Some("TEST-ARGS".to_owned());
+
+        let mut memo = CrsHeadMemo::new();
+        let verdict = check.check_with_body(&head, None, None, Some(&mut memo));
+        assert_eq!(verdict.and_then(|r| r.rule_id), expected);
+        let _ = check.load_overrides(&disable);
+        assert_eq!(
+            one_window(&ctx, &check, &mut memo, 256),
+            None,
+            "disabled in the next window"
+        );
+        let _ = check.load_overrides(&[]);
+        let before = head_value_tests();
+        assert_eq!(one_window(&ctx, &check, &mut memo, 320), expected, "enabled again");
+        assert_eq!(head_value_tests(), before, "its head part was already known");
+
+        // Disabled from the start: the header phase does not compute it, the
+        // first window after enabling does, and later windows reuse it.
+        let mut memo = CrsHeadMemo::new();
+        let _ = check.load_overrides(&disable);
+        let before = head_value_tests();
+        assert!(check.check_with_body(&head, None, None, Some(&mut memo)).is_none());
+        assert_eq!(head_value_tests(), before, "a disabled rule tests nothing");
+        let _ = check.load_overrides(&[]);
+        assert_eq!(one_window(&ctx, &check, &mut memo, 256), expected);
+        let computed = head_value_tests();
+        assert!(computed > before, "computed when first needed");
+        assert_eq!(one_window(&ctx, &check, &mut memo, 320), expected);
+        assert_eq!(head_value_tests(), computed, "and reused after");
+    }
+
+    /// A memo kept across two requests with identical heads is cleared for
+    /// the second, because the request id is part of its key; and a memo
+    /// filled by one rule list is cleared for another.
+    #[test]
+    fn a_memo_never_carries_over_to_another_request_or_rule_list() {
+        let check = OWASPCheck::from_directory(&crs_dir()).with_config(&OwaspConfig::default());
+        let first = ten_window_ctx("request-a");
+        let mut memo = CrsHeadMemo::new();
+        let (once, _) = head_tests_of(&check, &first, &mut memo);
+        assert!(once > 0);
+        let key = memo.key;
+
+        let mut second = first.clone();
+        second.req_id = "request-b".to_owned();
+        let (again, _) = head_tests_of(&check, &second, &mut memo);
+        assert_eq!(again, once, "the second request recomputes every head part");
+        assert_ne!(memo.key, key, "under its own key");
+
+        let other = OWASPCheck::from_directory(&crs_dir()).with_config(&OwaspConfig::default());
+        assert_ne!(other.generation, check.generation);
+        let (other_tests, _) = head_tests_of(&other, &second, &mut memo);
+        assert_eq!(other_tests, once, "another rule list recomputes too");
+    }
+
+    /// The engine keeps one head memo per request in its inspection state: a
+    /// header phase and ten body windows through the engine test the head
+    /// values as often as one evaluation does. The engine here loads the
+    /// embedded rule set (the shipped one is resolved from the working
+    /// directory), which is enough to see the memo shared.
+    #[tokio::test]
+    async fn the_engine_shares_one_head_memo_across_a_request() {
+        let db = waf_storage::Database::connect_lazy_for_tests().expect("a lazy database");
+        let engine = crate::engine::WafEngine::new(Arc::new(db), crate::engine::WafEngineConfig::default());
+        let check = engine.owasp_check();
+        assert!(check.rule_count() > 0);
+        let ctx = ten_window_ctx("engine-memo");
+        let mut request = ctx.clone();
+        request.body_preview = Bytes::new();
+        let mut host = HostConfig::clone(&request.host_config);
+        host.guard_status = true;
+        request.host_config = Arc::new(host);
+
+        let before = head_value_tests();
+        assert!(check.check_with_body(&request, None, None, None).is_none());
+        let once = head_value_tests() - before;
+        assert!(once > 0, "one evaluation tests head values");
+
+        let before = head_value_tests();
+        let mut state = engine.new_content_inspection_state();
+        assert!(engine.inspect_with_state(&mut request, &mut state).await.is_allowed());
+        for (offset, bytes) in windows(&ctx.body_preview) {
+            request.body_preview = bytes;
+            let decision = engine
+                .inspect_body_window(&mut request, &mut state, BodyWindow { offset })
+                .await;
+            assert!(decision.is_allowed(), "{decision:?}");
+        }
+        assert_eq!(
+            head_value_tests() - before,
+            once,
+            "the engine reused the memo in every window"
+        );
     }
 }

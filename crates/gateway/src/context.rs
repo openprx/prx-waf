@@ -71,6 +71,11 @@ pub const MAX_HEADER_VALUES_PER_NAME: usize = 64;
 /// 32 KiB is far above what any real client sends for a single header (common
 /// origin limits sit at 8–16 KiB for *all* headers combined) and well above the
 /// largest realistic `Cookie` jar, so this only trips on abuse.
+///
+/// It bounds the value the detectors read, so it is counted **after**
+/// decoding, and it applies to a name's first line as much as to the lines
+/// folded onto it. Decoding as Latin-1 widens every byte 0x80-0xFF to two
+/// UTF-8 bytes, so a single line of 20 KiB of such bytes folds to 40 KiB.
 pub const MAX_FOLDED_HEADER_BYTES: usize = 32 * 1024;
 
 /// Outcome of folding a parsed [`HeaderMap`] into the flat map consumed by the
@@ -151,6 +156,13 @@ pub fn fold_request_headers(headers: &HeaderMap) -> FoldedHeaders {
             continue;
         }
 
+        // The first line of a name is bounded too, after its Latin-1 widening.
+        if v.len() > MAX_FOLDED_HEADER_BYTES {
+            if overflow.is_none() {
+                overflow = Some(name.to_string());
+            }
+            continue;
+        }
         folded.insert(name.to_string(), (1, v.into_owned()));
     }
 
@@ -865,6 +877,57 @@ mod tests {
         }
         let folded = fold_request_headers(&map);
         assert_eq!(folded.overflow.as_deref(), Some("x-junk"));
+    }
+
+    /// B06 review F9: the fold bound applies to a header's first line too,
+    /// counted after the Latin-1 widening. A single 60 KiB line of `0xff`
+    /// would fold to 120 KiB for the detectors; it is refused instead, as is
+    /// a 20 KiB one that widens past the bound. Every value that is kept stays
+    /// within the bound.
+    #[test]
+    fn a_single_oversized_or_widened_first_line_is_refused() {
+        let line = |len: usize| HeaderValue::from_bytes(&vec![0xff; len]).expect("obs-text value");
+
+        let mut map = HeaderMap::new();
+        map.append("x-junk", line(60 * 1024));
+        map.append("user-agent", HeaderValue::from_static("Mozilla/5.0"));
+        let folded = fold_request_headers(&map);
+        assert_eq!(folded.overflow.as_deref(), Some("x-junk"));
+        assert!(!folded.headers.contains_key("x-junk"));
+
+        // Within the bound in bytes, over it once each byte takes two.
+        let widened = 20 * 1024;
+        assert!(widened <= MAX_FOLDED_HEADER_BYTES && 2 * widened > MAX_FOLDED_HEADER_BYTES);
+        let mut map = HeaderMap::new();
+        map.append("cookie", line(widened));
+        let folded = fold_request_headers(&map);
+        assert_eq!(folded.overflow.as_deref(), Some("cookie"));
+
+        // Controls: the same length in ASCII, and a short non-UTF-8 line,
+        // are folded as before.
+        let mut map = HeaderMap::new();
+        map.append(
+            "cookie",
+            HeaderValue::from_str(&"a".repeat(widened)).expect("ascii value"),
+        );
+        map.append("x-short", line(16));
+        let folded = fold_request_headers(&map);
+        assert!(folded.overflow.is_none());
+        assert_eq!(folded.headers.get("cookie").map(String::len), Some(widened));
+        assert_eq!(folded.headers.get("x-short").map(String::len), Some(32));
+        for value in folded.headers.values() {
+            assert!(value.len() <= MAX_FOLDED_HEADER_BYTES);
+        }
+
+        // Exactly at the bound after widening is still accepted.
+        let mut map = HeaderMap::new();
+        map.append("x-edge", line(MAX_FOLDED_HEADER_BYTES / 2));
+        let folded = fold_request_headers(&map);
+        assert!(folded.overflow.is_none());
+        assert_eq!(
+            folded.headers.get("x-edge").map(String::len),
+            Some(MAX_FOLDED_HEADER_BYTES)
+        );
     }
 
     #[test]

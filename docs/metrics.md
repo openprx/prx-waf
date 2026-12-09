@@ -110,29 +110,29 @@ what is inside the fold; naming it is what the bound exists to prevent.
 | `prxwaf_detections_total` | 26 phases × 3 actions | 1 | 78 |
 | `prxwaf_degraded_requests_total` | — | 1 | 1 |
 | `prxwaf_inspection_duration_seconds` | 3 lanes | 21 (18 buckets + `+Inf` + sum + count) | 63 |
-| `prxwaf_budget_events_total` | 66 `(subsystem, limit)` pairs | 1 | 66 |
+| `prxwaf_budget_events_total` | 68 `(subsystem, limit)` pairs | 1 | 68 |
 | `prxwaf_queue_depth` | 5 queues | 1 | 5 |
 | `prxwaf_db_pool` | 2 states | 1 | 2 |
 
-Total = **`28H + 299`**, where `H` = `max_host_labels`: 28 series for each of
+Total = **`28H + 301`**, where `H` = `max_host_labels`: 28 series for each of
 the `H` host slots and for each of the three fixed values `__other__`,
-`__unrouted__` and `__invalid__`, plus 215 without a host label.
+`__unrouted__` and `__invalid__`, plus 217 without a host label.
 
 | `max_host_labels` | Series |
 |--:|--:|
-| 0 (fold everything) | 299 |
-| 4 | 411 |
-| 16 | 747 |
-| **128 (default)** | **3 883** |
-| 4096 (the clamp) | 114 987 |
+| 0 (fold everything) | 301 |
+| 4 | 413 |
+| 16 | 749 |
+| **128 (default)** | **3 885** |
+| 4096 (the clamp) | 114 989 |
 
 The rows up to 128 are measured, not only calculated: the `waf-common` unit
 test `the_documented_series_count_is_the_exposition` builds the registry in
 process with each bound, resolves three more hostnames than the bound admits,
-and counts the sample lines of the exposition — **exactly 299, 411, 747 and
-3 883 series**, the host label values plus the three fixed values, with the
-extra hostnames folded into `__other__`. A family, label value or bucket added without
-updating the formula there fails that test.
+and counts the sample lines of the exposition — **exactly 301, 413, 749 and
+3 885 series**, the host label values plus the three fixed values, with the
+extra hostnames folded into `__other__`. A family, label value or bucket added
+without updating the formula there fails that test.
 
 A **100-host deployment at the default** produces about **3 100 series** — the
 order of magnitude of a single small exporter, and roughly what one `node_exporter`
@@ -254,18 +254,19 @@ prxwaf_budget_events_total{subsystem, limit}
 ```
 
 `degraded` means part of a request was never inspected. `budget_events` says
-which bound was responsible. One family with 66 `(subsystem, limit)` pairs
-rather than 66 metric names, because the question is always the same shape.
+which bound was responsible. One family with 68 `(subsystem, limit)` pairs
+rather than 68 metric names, because the question is always the same shape.
 
 The full mapping — every bounded resource, its exceed behaviour and its counter
 — is in [`docs/dos-budget.md`](dos-budget.md), §8.
 
-Three that are worth alerting on from day one:
+Four that are worth alerting on from day one:
 
 | Series | Why |
 |---|---|
 | `{subsystem="lane1_body", limit="max_body_bytes"}` | bodies over 64 KiB are not scanned by `sqli`/`xss`/`rce`/`dir_traversal` **at all**. A steady rate means an application whose real traffic exceeds the budget |
 | `{subsystem="structured_body"}` | a JSON or XML body routed by its `Content-Type` could not be fully inspected: refused with `403` `BODY-200002` (`limit` names the reason), or forwarded under `uninspectable_body = "allow"` (`opt_out_allow`). A steady rate of a reason means clients whose bodies the scanner cannot read, or someone probing it |
+| `{subsystem="lane2_budget", limit="deadline_ms"}` | requests whose Lane 2 deadline expired before the lane finished. Lane 1 and CRS still decided them, but in `enforce` mode each one is a request Lane 2 could not block. `limit="header_deadline_ms"` is the header phase running out of its slice, which leaves the body its share |
 | `{subsystem="queue", limit="attack_log"}` and `{limit="security_event"}` | the WAF blocked a request and could not write the row proving it. Detection is unaffected; your evidence of it is not — this is the one drop an attacker benefits from |
 | `{subsystem="queue", ...}` (the rest) | audit records, Lane 2 observations or notifications are being dropped |
 | `{subsystem="request_headers", limit="non_utf8_value"}` | request header lines whose value is not valid UTF-8. They are inspected (decoded byte for byte as Latin-1), not dropped, so this is not coverage loss. Almost every client sends ASCII, so a burst from one client is worth a look; a low background rate is legacy clients sending Latin-1. `{subsystem="response_headers", limit="non_utf8_value"}` is the same count for inspected responses |

@@ -102,7 +102,24 @@ base64 = "0.23"
 # (P-XSS-1). WHATWG-compliant fragment parsing + tree walk; no C toolchain. Our
 # own code stays zero-unsafe (the transitive tendril/ego-tree unsafe is mature,
 # audited Servo code, accepted per plan §2.4 option A).
-scraper = "0.27"
+#
+# scraper and html5ever are pinned exactly: the XSS DOM detector's parse meter
+# (`xss_dom/parse.rs`) charges the work these exact sources do, and its cost
+# model was audited against scraper 0.27.0 and html5ever 0.39.0 (design
+# `2026-12-09-B10-lane2-parser-work-bound.md`, Addendum 1). A patch release can
+# change that work without a compile error, for example a scraper that
+# implements `maybe_clone_an_option_into_selectedcontent`. Any version bump must
+# re-run that audit and `xss_detector_worst_case_search` before it merges.
+scraper = "=0.27.0"
+# The same html5ever scraper parses with, used directly by the XSS DOM
+# detector's bounded parse (B10 fix round 3): it drives html5ever's tokenizer
+# and tree builder around scraper's tree sink so the parse can be metered and
+# stopped. It must stay the html5ever version scraper depends on: with another
+# one, scraper's `HtmlTreeSink` implements the other version's `TreeSink` and
+# the detector no longer compiles, which forces a review of the tree-builder
+# assumptions in `xss_dom/parse.rs` on every upgrade. Pinned exactly with
+# scraper, above.
+html5ever = "=0.39.0"
 
 # Phase 4 additions
 argon2 = { version = "0.5", features = ["std"] }

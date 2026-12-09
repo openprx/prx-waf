@@ -20,11 +20,12 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 use bytes::Bytes;
 use waf_common::content_security_config::ContentSecurityConfig;
 use waf_common::{HostConfig, RequestCtx};
-use waf_engine::checks::content_security::{EnforcementMode, RuntimeContentSecurityConfig};
+use waf_engine::checks::content_security::{EnforcementMode, Lane2Clock, RuntimeContentSecurityConfig};
 
 /// Hard cap on the number of input bytes any target hands to the engine.
 ///
@@ -164,6 +165,11 @@ pub fn pick(table: &[&'static str], selector: u8) -> &'static str {
 /// (the shipped enforcement mode too) keeps the lane side-effect free while
 /// still running preprocess → every detector → scoring.
 ///
+/// The Lane 2 clock is frozen. On the system clock the deadline would cut the
+/// lane short whenever the fuzzing machine is slow or busy, so the code a run
+/// reaches, and whether a crash reproduces, would depend on the machine
+/// instead of on the input (B10 review F6). The deadline has its own tests.
+///
 /// Falls back to the compiled default if a future validation rule rejects the
 /// programmatic config, so the harness itself can never panic here.
 #[must_use]
@@ -180,6 +186,8 @@ pub fn lane2_enabled_config() -> RuntimeContentSecurityConfig {
     // silently degenerating into a no-op.
     runtime.enabled = true;
     runtime.enforcement_mode = EnforcementMode::LogOnly;
+    let frozen = Instant::now();
+    runtime.lane2_clock = Lane2Clock::from_fn(move || frozen);
     runtime
 }
 

@@ -27,8 +27,8 @@ use bytes::Bytes;
 use waf_common::content_security_config::ContentSecurityConfig;
 use waf_common::{HostConfig, RequestCtx};
 use waf_engine::checks::content_security::{
-    Budget, ContentInspectionState, ContentSecuritySubsystem, EnforcementMode, InspectionScope, PreprocessCtx,
-    Provenance, RceAstDetector, RuntimeContentSecurityConfig, SemanticDetector, View,
+    Budget, ContentInspectionState, ContentSecuritySubsystem, EnforcementMode, InspectionScope, Lane2Clock,
+    PreprocessCtx, Provenance, RceAstDetector, RuntimeContentSecurityConfig, SemanticDetector, View,
 };
 
 /// Live-heap ceiling for the whole test binary. Far above what the engine needs
@@ -159,6 +159,11 @@ fn lane2_subsystem() -> ContentSecuritySubsystem {
     let mut runtime = RuntimeContentSecurityConfig::compile(&cfg).expect("lane 2 config compiles");
     runtime.enabled = true;
     runtime.enforcement_mode = EnforcementMode::LogOnly;
+    // A clock that never moves: on the real clock the 5 ms Lane 2 deadline
+    // could stop the lane before the shell detector is reached, and the
+    // measurement below would pass without exercising the parser at all.
+    let frozen = Instant::now();
+    runtime.lane2_clock = Lane2Clock::from_fn(move || frozen);
     ContentSecuritySubsystem::with_config(runtime)
 }
 

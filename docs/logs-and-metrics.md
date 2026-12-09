@@ -177,6 +177,7 @@ Text below is **as it was before this pass**; §7.2 says what it is now.
 | `queue` / `notifications` | `"Notification queue full — events dropped (back-pressure); delivery is degraded"` | metric `waf-common/src/notify.rs:185`, log `waf-api/src/notify_runtime.rs:259-265` (reads `NotificationBus::take_dropped`) | **NO** — "Notification", not `notifications` |
 | `queue` / `community_reporter` | `"Community signal channel full — dropped signals (back-pressure)"` | metric `community/reporter.rs:161`, log `:238-246` | **NO** — nothing in the line resembles `community_reporter` |
 | `queue` / `cluster_peer` | — none | metric `waf-cluster/src/node.rs:324` | **NO** — counter only; the only queue with no periodic WARN at all |
+| `lane2_budget` / `deadline_ms`, `header_deadline_ms` | WARN at most every 30 s each, with a running `expired_requests` count and the host and path of the latest, naming `content_security.budget.lane2_deadline_ms` or `lane2_header_deadline_ms` | metric and log in `lane2_deadline_passed` (`checks/content_security/mod.rs`) | **YES** — the line names the key the counter is about |
 | `structured_body` / `opt_out_allow` | WARN at most every 30 s with a running `forwarded_bodies` count and the latest example, naming `content_security.uninspectable_body = "allow"` | metric `engine.rs:1594`, log in `record_opt_out_allow` (`engine.rs:1593`) | **YES** — the line names the key the counter is about |
 
 **The finding.** `docs/metrics.md` tells operators to alert on

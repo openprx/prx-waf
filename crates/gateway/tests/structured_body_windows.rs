@@ -19,6 +19,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -32,6 +33,7 @@ use pingora_proxy::{ProxyHttp, Session};
 use tokio::io::{AsyncWriteExt, DuplexStream};
 use waf_common::config::load_config;
 use waf_common::{HostConfig, RequestCtx, WafAction, WafDecision};
+use waf_engine::checks::content_security::Lane2Clock;
 use waf_engine::{RuntimeContentSecurityConfig, WafEngine, WafEngineConfig};
 use waf_storage::Database;
 
@@ -48,11 +50,20 @@ const BS: char = '\x5c';
 /// a typical read, a small one, and one that never divides a window evenly.
 const CHUNKS: [usize; 4] = [64 * 1024 - 1, 16 * 1024, 1024, 7919];
 
+/// A Lane 2 clock that never moves: the shipped 5 ms Lane 2 deadline
+/// (`lane2_deadline_ms`) can then never decide this test's outcome, however
+/// slow the build or the machine. The deadline has its own tests.
+fn frozen_lane2_clock() -> Lane2Clock {
+    let frozen = Instant::now();
+    Lane2Clock::from_fn(move || frozen)
+}
+
 fn shipped_engine() -> Result<WafEngine, Box<dyn std::error::Error>> {
     // CRS and rule files are resolved relative to the working directory.
     std::env::set_current_dir(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."))?;
     let cfg = load_config("configs/default.toml")?;
-    let content_security = RuntimeContentSecurityConfig::compile(&cfg.content_security)?;
+    let mut content_security = RuntimeContentSecurityConfig::compile(&cfg.content_security)?;
+    content_security.lane2_clock = frozen_lane2_clock();
     let db = Arc::new(Database::connect_lazy_for_tests()?);
     let engine = WafEngine::new(
         db,

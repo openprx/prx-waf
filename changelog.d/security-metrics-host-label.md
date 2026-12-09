@@ -13,6 +13,6 @@
   startup. prometheus-client is updated to 0.25.2, which escapes label
   values, and the histogram catch-all bucket keeps its `le="+Inf"` spelling.
   The two fixed values add 56 series: the worst case is now
-  `28 × max_host_labels + 299` (3 883 at the default). Per-hostname counts of
+  `28 × max_host_labels + 301` (3 885 at the default). Per-hostname counts of
   unrouted requests are no longer in the metrics; the log still names the
   host. No configuration change is needed.

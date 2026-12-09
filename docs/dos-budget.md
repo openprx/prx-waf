@@ -54,13 +54,18 @@ These are the only places a client can be refused for a resource reason.
 | Limit | Value | Response | Where | Tunable |
 |---|---|---|---|---|
 | `MAX_HEADER_VALUES_PER_NAME` | 64 lines of one header name | **431** | `crates/gateway/src/context.rs:29` | no (rebuild) |
-| `MAX_FOLDED_HEADER_BYTES` | 32 KiB folded per header name | **431** | `crates/gateway/src/context.rs:36` | no (rebuild) |
+| `MAX_FOLDED_HEADER_BYTES` | 32 KiB folded per header name, after decoding | **431** | `crates/gateway/src/context.rs:36` | no (rebuild) |
 | `MAX_INSPECTED_BODY_BYTES` | 10 MiB request body | **413** | `crates/gateway/src/context.rs:149` | env `PRXWAF_BODY_INSPECT_MAX_BYTES` |
 | `MAX_H3_REQUEST_BODY` | 10 MiB (HTTP/3 buffer) | **413** | `crates/gateway/src/http3.rs:41` | no (rebuild) |
 
 The header limits reject rather than truncate deliberately: a truncated header
 fold *is* a bypass, so refusing is the only safe answer
-(`crates/gateway/src/context.rs:24-28`). Note the asymmetry — the **response**
+(`crates/gateway/src/context.rs:24-28`). `MAX_FOLDED_HEADER_BYTES` bounds the
+value the detectors read, so it is counted after the gateway decodes a non-UTF-8
+value as Latin-1, which widens every byte 0x80-0xFF to two, and it applies to a
+name's first line as much as to the lines folded onto it. Until the audit-V1 fix
+a single line was never measured: 60 KiB of `0xff` in one header folded to a
+120 KiB value with no refusal. Note the asymmetry — the **response**
 side applies the same two constants but never refuses anything
 (`crates/gateway/src/response.rs:323-331`); an oversized response header set is
 simply delivered with the fold cut short.
@@ -414,7 +419,290 @@ Lane 2's own copy, independent of the Lane 1 constant), `MAX_VALUE_NODES` 256
 `AST_MAX_INPUT_BYTES` 256 B (`:1836`), `MAX_AST_NESTING` 12 (`:1819`),
 `SHELL_AST_MAX_INPUT_BYTES` 2 KiB (`:2263`), `SHELL_MAX_NESTING_DEPTH` 20
 (`:2280`), `SHELL_WALK_MAX_DEPTH` 32 (`:2268`), `SHELL_MAX_WORD_PARSES` 32
-(`:2286`), `XSS_MAX_INPUT_BYTES` 16 KiB (`xss_dom.rs:72`).
+(`:2286`), `XSS_MAX_INPUT_BYTES` 16 KiB, `XSS_MAX_ELEMENTS` 256 start tags,
+`XSS_MAX_END_TAGS` 256, `XSS_MAX_ATTRIBUTES_PER_TAG` 64 and
+`XSS_MAX_PARSE_WORK` 24 576 work units (`xss_dom.rs`, `xss_dom/parse.rs`).
+
+**The HTML parse is charged in work units, as it runs.** The XSS DOM detector
+hands each view that looks like markup to `html5ever`, whose tokenizer is linear
+but whose tree builder is not: every start tag scans the stack of open elements,
+the list of active formatting elements, or both, so a parse costs O(elements x
+open depth), and its recovery paths grow the tree itself faster than the input.
+The adoption agency clones formatting elements for a misnested end tag, or for
+an `<a>` or `<nobr>` while one is open; reconstruction rebuilds every open
+formatting element, attributes included, in front of the next text after the
+element that held them closes; and every formatting start tag (`b`, `i`,
+`font`, `nobr` and the like) is compared with each entry of the list of active
+formatting elements, cloning and sorting both attribute lists ("Noah's Ark").
+Bytes bound none of that, and three review rounds found three such paths that a
+byte pre-scan did not model; the last, reconstruction, rebuilt 45 formatting
+elements of 64 attributes in front of each of 210 paragraphs: 46 ms in one
+detector call, 101 ms with the document reparse, inside every pre-scan cap.
+Since B10 fix round 3 the detector drives `html5ever`'s tokenizer and tree
+builder itself, exactly as scraper's `Html::parse_fragment` and
+`Html::parse_document` do, around scraper's tree sink wrapped in a meter, and
+charges the work the tree builder actually does:
+
+| Charged | Units |
+|---|---|
+| an element built: a start tag, a clone, the `<p>` a `</p>` builds | 1, plus 2 per attribute and 1 per 16 attribute-value bytes |
+| attributes merged into an element (a repeated `<html>`, or `<body>` in the document reparse) | the same, plus, for each attribute the element does not hold yet, 1 per 16 attributes it holds |
+| a node appended or inserted; a comment, doctype or processing instruction; a node removed | 1 |
+| children moved to a new parent | 1, plus 1 per child |
+| tree-builder lookups (an element's name, node identity) | 1 per 16 |
+| a parse error | 1 |
+| a formatting start tag's Noah's Ark comparisons | 1 per 3 attributes cloned or entries passed, charged before the comparisons run |
+
+An attribute is charged two units because it costs about two of the
+calibrated 148 ns: the tokenizer checks it against the tag's earlier attributes
+and interns its name as an atom, and scraper sorts it into the new element or,
+for a merge, searches the element's sorted attributes for it, in each parse
+that reads it. Charged at one unit, attribute-heavy tags ran at about 275 to
+300 ns per unit. Alone that did no harm, because a view's bytes stop them at
+about 11 000 units, but the worst-case search found a mix that it did: 56
+`<html>` tags of 64 names the root already held, then 18 Noah's Ark tags, were
+admitted at 23 629 units and took 4.1 ms, the held-name tags filling the view
+at few units per byte and Noah's Ark spending the rest of the budget at many
+(B10 design, Addendum 1, A1.8). At two units the held-name tags run at about
+142 ns per unit and that mix is declined.
+
+One budget of `XSS_MAX_PARSE_WORK` = 24 576 units covers one detector call,
+the fragment parse and the document reparse together. A unit costs 20 to about
+145 ns of parse, walk and token detection on the measuring host, depending on
+the path (attribute-heavy tags and Noah's Ark are the costliest; the timing
+harness prints the figure for every row with `--features test-support`). When the
+budget is spent, the parse is stopped at the next tag and its partial tree is
+dropped, and the view is declined like an oversized one; if only the document
+reparse runs out, the fragment's findings stand. The Noah's Ark charge is the
+one cost the sink cannot see, so a token gate between the tokenizer and the
+tree builder charges it for every formatting start tag before forwarding it,
+from an upper bound on the list: one pool across the formatting names, in which
+a signature (name and attributes) counts at most three times, because the list
+keeps at most three identical entries. That keeps ordinary rich text cheap: 255
+closed `<b>x</b>` cost 1 212 units. `<a>` is not charged there. An `<a>`
+start tag first runs the adoption agency on any open `<a>`, but when that runs
+out of its eight iterations a clone of the old `<a>` stays in the list, and
+every later `<a>` is compared with it uncharged (B10 review R3-2). What bounds
+those comparisons is the 256-start-tag cap together with the budget, not
+html5ever: the costliest such view the search found, 22 groups of an `<a>` of
+49 attributes and 8 `<div>`, takes 1.71 ms at 23 961 units, and 28 groups of
+an `<a>` of 64 attributes, 2.9 ms at 23 660 units before attributes cost two
+units, are now declined. Charging every `<a>` would make link-heavy pages pay,
+because the gate cannot see which `</a>` removes an entry. **Raising the
+start-tag cap requires charging `<a>` first** (the B10 design's decision O2),
+for example each `<a>` start tag while the gate has seen more `<a>` start tags
+than `</a>` end tags.
+
+Before any parse, one linear pre-scan still declines, in microseconds, a view
+with more than 256 start tags (`<` followed by a letter), more than 256 end tags
+(`</` followed by a letter; well-formed markup has at most one per element), or
+a tag with more than 64 attributes. The attribute cap bounds the tokenizer's
+check of each new attribute against the tag's earlier ones, which is quadratic,
+runs before the tree builder sees the tag, and so is not metered; the tag caps
+decline floods the meter would only stop after spending its budget. `</p>` and
+`</br>` no longer count as elements: the meter charges the elements they build,
+and counting them declined ordinary articles and forum pages. Fix rounds 1 and
+2's formatting-work and clone-work caps are gone; the meter charges that work
+directly. The pre-scan follows the tokenizer's tag states, and every reading of
+them at once, so a quote or a tag in a comment cannot hide the attributes after
+it (B10 review F1). A tag that is opened and never closed adds one to the depth,
+so the start-tag count bounds the nesting depth; there is no separate depth cap.
+
+Ordinary markup stays far below the budget, measured by the unit tests
+(`benign_markup_is_parsed_with_margin`):
+
+| View | Bytes | Units |
+|---|---|---|
+| article, 31 sections (248 elements; declined before round 3) | 4 868 | 1 246 |
+| forum, 40 quotes (declined before round 3) | 4 060 | 1 087 |
+| 90 links of 10 attributes | 15 700 | 2 688 |
+| 200 inline runs and one link of 9 attributes | 2 860 | 1 966 |
+| syntax highlighting, 250 spans | 12 554 | 2 217 |
+| email document, with the document reparse | 4 084 | 1 703 |
+| rich text, 255 closed `<b>` / `<i>` / `<code class>` | 4 750 | 2 700 |
+| 255 nested `<div>` | 1 275 | 4 632 |
+| synthetic: 120 `<font>` with all-distinct styles, the largest benign shape found | 6 720 | 18 094 |
+
+The synthetic `<font>` email is the benign shape closest to the budget: 18 094
+units, 73.6 % of it, 338 units under the three quarters the test holds
+synthetic shapes to; ordinary views peak at 4 632 units (255 nested `<div>`),
+18.8 % of it.
+
+Cost of one unbounded parse (scraper's own, no meter), release build, thread
+CPU time, min / median of 15 (`tests/lane2_html_cost_timing.rs`,
+`html_parse_cost_by_shape`), and what the detector does with the view:
+
+| Shape | Bytes | Start tags | Elements built | One unbounded parse | Detector |
+|---|---|---|---|---|---|
+| nested `<div>` (the audit's V1) | 16 380 | 3 276 | 3 278 | 14.8 / 14.8 ms | declined (pre-scan: start tags) |
+| nested `<div>` | 1 280 | 256 | 258 | 0.12 / 0.13 ms | parsed |
+| article (headings, links, lists) | 10 082 | 512 | 514 | 0.17 / 0.18 ms | declined (pre-scan: start tags) |
+| adoption agency, `<b><p>` ... `</b>` | 1 938 | 256 | 8 260 | 1.07 / 1.07 ms | declined (parse work) |
+| `<p>`, 45 `<b>` of 64 attributes, 210 `<p>x` (review round 2, R2-1) | 11 807 | 256 | 9 708 | 38.2 / 38.5 ms | declined (parse work) |
+| `<p>`, 30 `<b>` of 64 `onz…` attributes, 225 `<p>x` | 11 987 | 256 | 7 008 | 22.9 / 23.1 ms | declined (parse work) |
+| 28 x (`<a>` of 64 attributes, 8 `<div>`) | 7 936 | 252 | 470 | 2.6 / 2.7 ms | parsed |
+
+What one detector call costs is what matters for the deadline (§2.1), and it is
+more than one parse: a view that opens `<body`, `<frameset>` or `<html>` is
+parsed a second time as a document, and the JS token detector runs after the
+DOM detector on the same view. The XSS DOM detector and the JS token detector
+on one view, release build, thread CPU time, min / median of 15
+(`xss_detector_cost_by_shape` with `--features test-support`, which also
+prints each view's parse-work units; at `a2c8bf3`, load average about 2 on 12
+cores; "Before" is the fix-round-3 design's measurement at 12cd704, load 7-12,
+for the two pre-scan rows this table's earlier figure, and for the R3 rows the
+round-3 review's at 0663571; the S rows are the B10 design's search shapes,
+compared per family below):
+
+| Shape | Before | Now | Units | Decision |
+|---|---|---|---|---|
+| one tag, 3 330 distinct attributes | 2.5 µs | 2.0 µs | 0 | declined (pre-scan: attributes) |
+| 255 `<div>`, then `</p>` to 16 KiB | 16 µs | 20 µs | 0 | declined (pre-scan: end tags) |
+| R2-1: `<p>`, 45 `<b>` of 64 attributes, 210 `<p>x` | 46.0 ms | 2.23 / 2.36 ms | 24 697 | declined (parse work) |
+| the same with `<body>` | 101.4 ms | 2.22 / 2.38 ms | 24 698 | declined (parse work) |
+| 210 `<div>`, 45 `<b>` of 64 attributes, 210 `</div>x` | 52.7 ms | 2.04 / 2.17 ms | 24 940 | declined (parse work) |
+| the same pops as `<li>x`, `<dd>x`, `<table>x`, `<h1>x`, `<button>x`, `<option>x`, table cells; `<font>`, `<strike>`, `<code>` for `<b>` | 4.8-53 ms | 2.20-2.27 / 2.32-2.40 ms | 24 697-24 704 | declined (parse work) |
+| header: `<body><p>`, 64 `<b>` of 31 attributes, 190 `<p>x` (7.9 KiB) | 48.7 ms | 1.50 / 1.59 ms | 25 104 | declined (parse work) |
+| 28 x (`<a>` of 64 attributes, 8 `<div>`) | 3.9 ms | 1.52 / 1.58 ms | 24 866 | declined (parse work); parsed at 23 660 units before attributes cost two |
+| the same with `<body>` | 5.6 ms | 1.47 / 1.58 ms | 24 867 | declined (parse work) |
+| 28 x (`<nobr>` of 64 attributes, 8 `<div>`) | 2.9 ms | 1.20 / 1.30 ms | 25 863 | declined (parse work) |
+| 32 `<b>` of 63 attributes, 223 `<div>`, 32 `</b>` (round 2's clone cap) | 4.2 ms | 2.72 / 2.87 ms | 25 645 | declined (parse work) |
+| `<p>`, 30 `<b>` of 59 attributes, then a tokenizer-error flood to 16 KiB | 3.1 ms | 2.90 / 3.03 ms | 24 577 | declined (parse work) |
+| twelve formatting names, 103 tags of 59 attributes, `<p>x` | 0.14 ms (declined) | 0.64 / 0.69 ms | 25 444 | declined (parse work) |
+| `<p><a href="javascript:…">` of 15 KiB, 253 `<p>x` | 14.2 ms | 0.13 / 0.14 ms | 25 137 | declined (parse work) |
+| `<p>`, 30 `<b>` of 64 `onz…` attributes, 225 `<p>x` | 47.3 ms | 2.16 / 2.24 ms | 27 171 | declined (parse work) |
+| `<a>`, then NUL to 16 KiB | 1.3 ms | 1.12 / 1.14 ms | 24 577 | declined (parse work) |
+| `<body """…` to 16 KiB | 2.1 ms | 1.93 / 1.97 ms | 24 577 | parsed, reparse declined |
+| R3-1: 76 `<html>` of 64 new attribute names, descending (16 312 B) | 18.0 ms | 0.64 / 0.67 ms | 27 304 | declined (parse work) |
+| the same names on `<body>` after `x` (document reparse only) | 9.9 ms | 1.55 / 1.62 ms | 27 237 | parsed, reparse declined |
+| 41 `<html>` of 64 new names, the 8 KiB header form | 5.1 ms | 0.55 / 0.60 ms | 27 304 | declined (parse work) |
+| R3-3: 28 misnested `<a>` run out on a last `x`, then NUL to 16 KiB | 3.5 ms | 1.51 / 1.64 ms | 24 866 | declined (parse work) |
+| S1: 9 `<html>` of 64 new names reached in head (document reparse), at the edge (1.8 KiB) | — | 0.52 / 0.57 ms | 23 596 | parsed |
+| S1, the same in select to 16 KiB, both parses | — | 0.64 / 0.67 ms | 27 309 | declined (parse work) |
+| S1 control: `<body><template>`, 68 `<html>` of 64 new names, ignored in both parses | — | 1.91 / 2.01 ms | 184 | parsed |
+| S2: `<html>` and `<body>` merges alternated, at the edge | — | 0.66 / 0.71 ms | 22 157 | parsed |
+| S2, the same to 16 KiB | — | 0.78 / 0.84 ms | 27 319 | declined (parse work) |
+| S3: 56 `<html>` of 64 held names, then 12 Noah's Ark tags (with 18, admitted at 4.1 ms when an attribute cost one unit) | — | 3.01 / 3.17 ms | 23 909 | parsed |
+| S3: 64 `<html>` of 64 held names, then 11 Noah's Ark tags | — | 3.14 / 3.33 ms | 24 631 | parsed, reparse declined |
+| S3: `<html>` of 256 new names, then 74 `<html>` of held names | — | 3.12 / 3.28 ms | 24 471 | parsed |
+| S4: 82 `<html>` of 64 names the root holds (16 KiB) | — | 2.93 / 3.08 ms | 21 504 | parsed |
+| S4: `x`, then 82 `<body>` of 64 held names, ignored by the fragment parse | — | 2.52 / 2.62 ms | 10 777 | parsed (243 ns per unit) |
+| S5: `<body>`, 70 `<p>` of 64 fresh names (16 KiB) | — | 2.06 / 2.18 ms | 17 995 | parsed |
+| S5: 46 `<p>` of 64 fresh names `=1` (16 KiB) | — | 0.90 / 0.97 ms | 6 181 | parsed (157 ns per unit) |
+| S5: `<body>`, 21 `<i>` of 64 fresh names `=1` | — | 1.28 / 1.38 ms | 24 604 | parsed, reparse declined |
+| S6: `<b>`, 200 `<i>`, `<div>`, 256 `</b>` | — | 1.08 / 1.11 ms | 22 644 | parsed |
+| S6: the same after `<body>` (8 KiB form) | — | 1.25 / 1.25 ms | 24 596 | parsed, reparse declined |
+| S7: 22 x (`<a>` of 49 attributes, 8 `<div>`), residual `<a>` clones | — | 1.63 / 1.71 ms | 23 961 | parsed |
+| S7: 23 such groups | — | 1.71 / 1.79 ms | 25 036 | declined (parse work) |
+| S8: 30 Noah's Ark tags, `<body>`, `&CounterClockwiseContourIntegra` to 16 KiB | — | 3.36 / 3.43 ms | 24 272 | parsed |
+| S8: 15 Noah's Ark tags, the same tail | — | 1.74 / 1.77 ms | 8 601 | parsed (205 ns per unit) |
+| S8: 71 held-name `<html>`, `<body>`, NUL to 16 KiB | — | 2.83 / 2.98 ms | 24 577 | parsed, reparse declined |
+| S9: `<body>`, 82 held-name `<html>`, 35 `x<p>` run out, CR LF to 16 KiB | — | 2.95 / 3.05 ms | 21 912 | parsed |
+| S9: 31 Noah's Ark tags, 73 `x<p>` run out on a last `x`, NUL to 16 KiB | — | 3.32 / 3.45 ms | 24 577 | declined (parse work) |
+| ignored: `<head>` of 64 fresh names in body, to 16 KiB | — | 1.03 / 1.11 ms | 75 | parsed |
+| mix: 12 KiB of the S4 `x<body>` view, then the 15-tag S8 view to the budget's edge | — | 3.44 / 3.61 ms | 21 518 | parsed |
+
+The costliest view the search found per family of the B10 design's shapes,
+median of 15 in ms, admitted and declined: at b954c76, when an attribute cost
+one unit (`reports/.../B10/timing-r3c-b954c76-worst-case-search.txt`), and at
+`a2c8bf3` (`timing-r3c-worst-case-search.txt`):
+
+| Family | Before: admitted | Before: declined | Now: admitted | Now: declined |
+|---|---|---|---|---|
+| S1, other routes to the root merge | 0.57 | 0.67 | 0.55 | 0.66 |
+| S1 control, `<html>` in `<template>` (ignored) | 2.13 | 1.67 | 1.97 | 1.61 |
+| S2, root and body merges alternated | 0.80 | 0.82 | 0.70 | 0.76 |
+| S3, a root merge, then another family | **4.26** | **4.44** | 3.17 | 3.29 |
+| S4, names the element already holds | 3.31 | none | 3.07 | none |
+| S5, fresh names on ordinary elements | 2.29 | 1.55 | 2.20 | 1.40 |
+| S6, a long formatting list, then adoption agencies | 1.10 | 1.27 | 1.12 | 1.25 |
+| S7, residual `<a>` clones | 2.93 | 2.79 | 1.70 | 1.71 |
+| S8, the reparse crossing the budget, then a tail | 3.41 | 3.74 | 3.45 | 2.91 |
+| S9, each family run out, then a tail | 3.22 | 3.64 | 3.08 | 3.46 |
+| tags the tree builder ignores | not searched | | 2.04 | none |
+| mixes of two families (A1.8) | not searched | | 3.64 | 2.95 |
+
+The costliest call measured is about **4.2 ms**, the document reparse
+included, for a mix the B10 review found (round 3c, R3c-2) and the search
+missed: about 11 KiB of `<head>` tags of 64 two-letter names, which the tree
+builder ignores in body, put first so that both parses tokenize them before
+the budget runs out, then 20 formatting tags of 62 short attributes and a
+`<div>` tail. It is admitted at 22 943 units in 3.95 / 4.11 ms (min / median,
+load 4-6), and with 22 formatting tags the reparse is declined in 4.02 /
+4.23 ms. The costliest call the search itself found is 3.49 / 3.64 ms (min /
+median of 15, load about 2), for a mix its mix stage built: 12 KiB of `<body>`
+tags of 64 names after `x`, which the fragment parse ignores and the reparse
+merges into the body element, then 15 Noah's Ark tags, `<body>` and a
+character-reference tail. Close behind come the shapes that spend the budget
+and then run a tag-free tail to the end of the view
+(S8, S9: 30 or 31 Noah's Ark tags of 62 attributes, then NUL or
+`&CounterClockwiseContourIntegra` to 16 KiB, 3.43-3.46 ms), and the S3 mixes
+of held-name `<html>` tags and Noah's Ark (3.2-3.3 ms). That is the result of
+the fix-round-3 design's search repeated against the production detector
+(`xss_detector_worst_case_search`, 4 337 candidates and 715 mixes): every
+reconstruction pop with 16-64 formatting tags of 1-63 attributes, misnested
+`<a>` and nested `<nobr>`, Noah's Ark alone, with an error flood, rebuilt after
+`</div>` or walked by `</b>`, twelve-name pools, attributes gathered on the
+root or body element (R3-1), the R3-3 tail, the B10 design's shapes S1 to S9
+(every route to the root merge, held-name repeats, fresh-name floods, long
+formatting lists before adoption agencies, residual `<a>` clones, a reparse
+that crosses the budget, each family run out before each tail), tags the tree
+builder ignores, each with and without `<body>` and in the 8 KiB header form,
+2 000 random heavy views, and a mix stage that pairs the families with the
+most ns per unit with those that spend the most units per byte, at every
+sixteenth of the view (B10 design, Addendum 1, A1.8). The figure this document
+uses for one detector call is **about 4.5 ms**.
+
+**Known exception: many concurrent parses.** The HTML parser keeps one table
+of element and attribute names that every parse in the process shares. Many
+concurrent parses of crafted markup can contend on that table, and the
+parse-work budget, which counts the work of one call, cannot see it. Under
+that load the per-call figure above, and the per-request figure in §2.1, are
+not a bound. The behaviour predates the budget, and a fix is tracked (B10
+review R3c-1).
+
+The computed ceiling of one call is the budget times the costliest unit, plus
+the one token that crosses the budget, plus the tokenizer work the sink never
+sees. That is the tokenizer's run to the next tag after the budget is spent,
+because the gate can stop the tokenizer only at a tag and every other token is
+dropped but still tokenized (B10 review R3-3), and the tags the tree builder
+ignores, which are tokenized, attributes and all, and never charged: `<body>`
+in the fragment parse, `<head>` in body, `<html>` in `<template>`, an
+unmatched end tag. With the costliest charged unit at about 145 ns (the
+calibration is 148 ns) the budget comes to about 3.6 ms; the uncharged work is
+bounded by the view, up to about 1.2 ms for each parse of a 16 KiB view of NUL
+or of ignored tags of 64 attributes. The tokenizer's work on ignored tags and
+on attribute values under 16 bytes, which the per-16-bytes value charge rounds
+to nothing, is not charged, and in a mix it adds to the charged work: the
+charged families need few bytes to spend the budget, so the rest of the view
+can carry ignored tags that both parses tokenize for nothing. That is the
+4.11 / 4.23 ms mix above, and why the figure is about 4.5 ms, not the 3.6 ms
+the budget alone comes to. The search prints each row's units and ns per unit
+and flags a family whose admitted views over a quarter of the budget cost more
+than 148 ns per unit; the rows it flags are all of that uncharged kind: the
+ignored `<body>` tags (243 ns per unit), a Noah's Ark prefix before a
+character-reference tail (205) and 1-byte attribute values (157). A request
+admits at most
+`max_html_parse_attempts_per_request` parses (6), of which the header phase may
+take `max_header_html_parse_attempts` (3), all inside the Lane 2 deadline
+(§2.1). A declined view, by the pre-scan or by the budget, is counted under
+`lane2_detector{limit="input_cap"}` like the byte cap, and, unlike the other
+detectors' input caps, it degrades the request (B10 review F3): the JS token
+detector only classifies the contexts this detector extracts, so a declined
+view has no Lane 2 XSS coverage at all, and padding a browser never renders
+(tags in a comment or an attribute value) is enough to cause it. Lane 1's XSS
+rules still read the view. A page fragment of more than 256 start tags is left
+to Lane 1's XSS rules, as a fragment over 16 KiB always was; links no longer
+pay for Noah's Ark comparisons, so the element cap is the only limit they
+meet.
+
+The walk over the parsed tree is O(nodes). Until the audit-V1 fix the comment on
+the byte cap called the whole detector O(n); it was not. The tree builder was
+O(n x depth) as above, and the walk that skips `<template>` contents climbed
+every element's ancestor chain, so a 16 KiB view of 3 275 nested `<div>` ending
+in `<template>` cost 5.4 million steps on top of the parse. The walk now carries
+an "inside a template" count down one pre-order traversal, and a unit test
+counts its steps (`nested_div_work_is_declined_and_the_walk_is_linear`).
 
 `SHELL_MAX_NESTING_DEPTH` is not a performance cap: exceeding it declines the
 parse *before* `brush-parser` is called, because the lexer's stack overflow
@@ -498,20 +786,33 @@ this budget**, so an exhausted budget costs decode coverage only.
 | `max_preprocess_output_bytes_total` | 524 288 | **total normalised bytes per request** |
 | `max_field_input_bytes` | 16 384 | per field, checked before any decode/alloc |
 | `max_decode_rounds` | 3 | decode passes |
+| `max_header_field_input_bytes` | 8 192 | per field in the header scope (path, query, cookie, headers) |
+| `max_header_ast_attempts` | 3 | the header phase's share of `max_ast_attempts_per_request` |
+| `max_header_html_parse_attempts` | 3 | the header phase's share of `max_html_parse_attempts_per_request` |
+| `lane2_deadline_ms` | 5 | Lane 2 time per request, summed over every phase |
+| `lane2_header_deadline_ms` | 2 | the header phase's share of `lane2_deadline_ms` (at most it) |
 
-Exceed behaviour is **degrade** for all ten keys: the unit of work is skipped
-and `SemanticVerdict::degraded` is set. Crucially, exhaustion does **not**
-retract signals already found — the comment at `budget.rs:38-45` explains why:
-letting exhaustion clear the verdict would hand an attacker a one-request kill
-switch.
+Exceed behaviour is **degrade** for all fifteen keys: the unit of work is
+skipped and `SemanticVerdict::degraded` is set. Crucially, exhaustion does
+**not** retract signals already found — the comment at `budget.rs:38-45`
+explains why: letting exhaustion clear the verdict would hand an attacker a
+one-request kill switch.
 
-Seven of the ten degrade through the budget's own `try_take_*` accounting
-(`budget.rs:256-355`). The other three — `max_views_per_field`,
+Ten of the fifteen degrade through the budget's own `try_take_*` accounting
+(`budget.rs:374-478`). The three header-scope keys are not separate counters:
+while the header phase runs, `try_admit_field_input`, `try_take_ast_attempt` and
+`try_take_html_parse_attempt` apply the lower of the header cap and the
+request-wide cap, so the header fields can no longer buy the request's whole
+budget before the body is read. A header cap set above the request-wide one
+changes nothing, and a `WARN` names it when the config is loaded (B10 review
+F5). The deadline and its header slice are checked by the subsystem itself
+(below). The
+other three — `max_views_per_field`,
 `max_tokens_per_view` and `max_decode_rounds` — are enforced inside the
 preprocessor's loops, because the unit they bound (a field, a view, a decode
 round) is not visible to the per-request budget state; they report through
 `ContentInspectionState::record_view_cap_miss` / `record_token_cap_miss` /
-`record_decode_round_miss` (`budget.rs:197`, `budget.rs:206`, `budget.rs:226`)
+`record_decode_round_miss` (`budget.rs:316`, `budget.rs:325`, `budget.rs:345`)
 instead. Until `v0.2.91` the first two reported nothing at all; the third
 reported nothing until `v0.2.146`, and hitting any of them narrowed what the
 lane looked at with no flag and no counter.
@@ -605,6 +906,79 @@ remains as stated there: Lane 1 has no `degraded` channel to report through.
 `max_preprocess_output_bytes_total = 512 KiB` is the de-facto cap on Lane 2's
 regex work per request. It is the primary Lane 2 knob if the WAF is CPU-bound —
 but on a large body it is not the term that dominates; §2.2 is.
+
+**The Lane 2 deadline is the backstop for everything the counts above miss.**
+Each count bounds one kind of work; none bounds their product, and the audit's
+V1 request showed what that costs: seven 16 KiB headers of nested `<div>` took
+150 ms in the header phase (230 ms ending in `<template>`), all of it Lane 2,
+on one Pingora worker. `lane2_deadline_ms` is wall-clock time, measured only
+while Lane 2 runs and summed over the header phase and every body window. It is
+checked before each view and before each detector. A detector call that is
+already running is never cut short; a request's Lane 2 time is bounded by the
+deadline plus one detector call per phase (the header phase, and the body window
+in which the deadline passes), about 4.5 ms each at the defaults: the XSS DOM
+detector's parse-work budget bounds its costliest call, the document reparse
+and the tokenizer work the meter never sees included, measured up to 4.2 ms
+(§1.3), except under the many concurrent parses of §1.3's known exception. When
+it passes, the request's remaining Lane 2 work is skipped, the request is marked
+`degraded`, and signals already found stand. In every phase Lane 1 runs before
+Lane 2 and CRS (phase 13) after it, and the deadline skips neither, so they
+still decide, in `log_only` and in `enforce` alike. The expiry is counted under
+`prxwaf_budget_events_total{subsystem="lane2_budget", limit="deadline_ms"}`,
+once per request, besides `prxwaf_degraded_requests_total`, and logged at
+`WARN`, at most once every 30 seconds per process, with the host, path and
+scope of the request that tripped it and the number of expiries since the
+process started. Lane 2 stays on the request's worker thread; moving it to a
+blocking pool would trade a bounded stall for a queue and is not done.
+
+**The header phase has a slice of its own.** `lane2_header_deadline_ms` (2 of
+the 5 ms) is where the header phase stops; the body windows keep the rest of
+`lane2_deadline_ms`, minus what the header phase spent. Without it, header
+fields of the costliest admitted markup could spend the whole deadline before
+the body was read and leave a body payload with no Lane 2 inspection, without
+the body itself doing anything unusual (B10 review F2). The slice is checked
+between calls, like the deadline, so one header call can run past it, even
+past the whole deadline; the header phase is therefore charged at most its
+slice against the request, all its charges together (B10 fix rounds 2 and 3),
+and the body windows keep at least `lane2_deadline_ms` minus the slice, 3 ms by
+default. That leaves the bound above: the deadline plus one detector call per
+phase, at most about 5 + 2 x 4.5 = 14 ms at the defaults. A header-phase expiry
+degrades the request, counts under `limit="header_deadline_ms"` and has its own
+throttled `WARN`; the request-wide expiry is still counted once, under
+`deadline_ms`, if the body then runs out too. Setting the slice equal to
+`lane2_deadline_ms` turns it off.
+
+**Residual R12: a deadline expiry never refuses.** In `enforce` mode an expiry
+is a request Lane 2 could not finish, and so could not block; it is degraded,
+counted and logged, and Lane 1 and CRS still decide it, but nothing refuses it
+for the expiry alone. Whether a host in `enforce` mode should refuse a request
+whose Lane 2 deadline expired (and with which status) is an owner decision,
+recorded as a follow-up; until then `deadline_ms` in `enforce` mode is the
+number to alert on.
+
+Measured on the audit's inputs, release build, median of 15, header phase
+through a real `WafEngine` with the shipped config and CRS
+(`tests/lane2_html_cost_timing.rs`; the machine was under load, so read the
+columns against each other rather than as absolutes):
+
+| Input | Engine, before | Engine, after | Lane 2 off | Lane 1 alone |
+|---|---|---|---|---|
+| typical browser request | 0.19 ms | 0.19 ms | 0.16 ms | 0.07 ms |
+| 7 x 16 KiB plain text | 39 ms | 39 ms | 38 ms | 35 ms |
+| 7 x 16 KiB nested `<div>` | 149 ms | 55 ms | 54 ms | 41 ms |
+| 7 x 16 KiB nested `<div>` + `<template>` | 226 ms | 54 ms | 54 ms | 40 ms |
+| 7 x 7 KiB nested `<div>` + `<template>` | 55 ms | 24 ms | 24 ms | 18 ms |
+| 7 x 256-tag adoption-agency markup | 15 ms | 10 ms | 6 ms | 5 ms |
+
+Since fix round 3 (the same harness, median of 15, on a less loaded host): the
+256-tag adoption-agency markup is declined by the parse-work budget, 7.1 ms
+against 5.0 ms with Lane 2 off; seven 7.9 KiB headers of review round 2's R2-1
+reconstruction markup cost 19.9 ms against 17.8 ms with Lane 2 off, where one
+such view took about 49 ms at 12cd704, both parses included.
+
+Lane 2's share of these requests is now at most a few milliseconds. What
+remains is Lane 1's regex work on 112 KiB of header text (§2.2 describes the
+same term for bodies) and CRS, neither of which this budget governs.
 
 ### 2.2 The Lane 1 body budget — 64 KiB, on by default
 
@@ -783,6 +1157,62 @@ matters to anything reading a verdict:
 The budget's state is announced once at startup either way: `Lane 1 body budget
 ACTIVE` with the byte count, or a WARN naming the DoS surface when it is `0`. So
 "is this on?" is answerable from the log rather than from the config file.
+
+### 2.3 The CRS per-window cost — no knob
+
+The CRS runs once in the header phase and once per body window (§1.2), and each
+run scores the whole request from zero: header matches contribute in every
+window, so a header warning and a body warning still reach the threshold
+together in whichever window the body warning appears. Every run used to
+re-test every header and request-line value as well, so a large head was paid
+once per 64 KiB of body.
+
+**Now each rule's head part is evaluated once per request.** A rule matches
+when some value it reads satisfies it; every such value comes from the head
+(path, query, cookies, headers) or from the body window. The head part is a
+function of the head alone, so it is computed in the first evaluation of the
+request and kept as one bit per rule in the request's
+`ContentInspectionState` (`CrsHeadMemo` in
+`crates/waf-engine/src/checks/owasp.rs`). Later windows evaluate only the body
+part of the rules whose head part did not match. The memo keeps whether a rule
+matched, never a score, so verdicts, scores and audit records are byte-identical
+to evaluating everything in every window. It is keyed by a fingerprint of the
+head, the request id and the rule list, so a head an engine step changes, a
+reused state or a replaced rule list is evaluated afresh. A rule whose chain
+reads the body is evaluated in full every time; no shipped rule does.
+
+**Cost model per request.** Header phase: the head part of every rule, plus the
+body part of the rules that read the body. Each later window: the body part of
+the rules whose head part did not match. The head is paid once; the body is paid
+per window.
+
+| Per request, measured | Figure |
+|---|---|
+| Header phase, browser request (369 B head) | 0.1 ms |
+| Header phase, 64 KiB of Unicode query and cookie | 58-95 ms |
+| Header phase, about 300 KiB of Unicode head (`envU`) | 75-116 ms |
+| Later 64 KiB `text/plain` window, `envU` head: before → after | 99-101 ms → 0.6 ms |
+| Later 64 KiB JSON window, `envU` head: before → after | 181-185 ms → 86-88 ms, the same as with a browser head |
+| 160 windows (10 MiB) of `text/plain`, `envU` head, total: before → after | 15.8-16.1 s → 0.1 s |
+
+The header-phase rows were measured with the CRS alone (release build, LTO off,
+16 codegen units, load 16-28 on 12 cores); the window rows come from
+`crates/waf-engine/tests/crs_head_memo_timing.rs` on the same build profile at
+load 6-24 on 12 cores, with JSON leaves of Unicode prose. Absolute times are
+inflated by the load; the ratios hold.
+
+**What still bounds it, and what is open.** The header phase is linear in the
+head bytes (the CRS engines are linear-time) and bounded only by the gateway's
+head limits (§1.1): about 150 ms is computed at the 1 MiB HTTP/1.1 head. The JSON
+body part is the largest CRS cost left: about 0.25 s per MiB on ordinary JSON,
+and about 85 ms per 64 KiB window, about 1.3 s per MiB, measured under load for
+JSON whose string values are Unicode prose. That cost does not depend on the
+head: the memo neither causes nor changes it, and a browser-sized head pays the
+same per window (the table above).
+Two decisions are open: gateway head caps tighter than today's, and ASCII word
+boundaries in the CRS regexes, which roughly halve the Unicode header phase and
+move towards upstream's semantics but change detection, so they need their own
+change gated on the CRS regression suite.
 
 ---
 
@@ -1322,7 +1752,7 @@ counters and need none: they bound peak memory, not coverage, and cannot be
 | `MAX_FORM_ARGS` | remainder folded anonymous | `crs_body_processor` | `form_args` |
 | `MAX_EXTRACT_INPUT_BYTES` | extraction skipped | `lane2_extract` | `input_bytes` |
 | `MAX_GRAPHQL_RAW_OPENS` | parse declined | `lane2_extract` | `graphql_raw_opens` |
-| `AST_MAX_INPUT_BYTES`, `MAX_AST_NESTING`, `SHELL_AST_MAX_INPUT_BYTES`, `SHELL_MAX_NESTING_DEPTH`, `XSS_MAX_INPUT_BYTES` | detector declines the view | `lane2_detector` | `input_cap` |
+| `AST_MAX_INPUT_BYTES`, `MAX_AST_NESTING`, `SHELL_AST_MAX_INPUT_BYTES`, `SHELL_MAX_NESTING_DEPTH`, `XSS_MAX_INPUT_BYTES`, `XSS_MAX_ELEMENTS`, `XSS_MAX_END_TAGS`, `XSS_MAX_ATTRIBUTES_PER_TAG`, `XSS_MAX_PARSE_WORK` | detector declines the view; an XSS DOM parse that spends `XSS_MAX_PARSE_WORK` is declined too, and when only its document reparse does, the fragment's findings stand | `lane2_detector` | `input_cap` |
 
 `multipart/parts` counts the windows whose members past `MAX_FORM_ARGS` were
 folded, not the 1000-part refusal; that refusal and `part_header_line_bytes`
@@ -1336,7 +1766,7 @@ the rest of a window's leaves into one member, so names stop reaching
 reason counts requests, not windows: a request reports its first
 uninspectable condition once.
 
-The five Lane 2 detector caps share `lane2_detector/input_cap` and are
+The six Lane 2 detector caps share `lane2_detector/input_cap` and are
 deliberately **not** counted as `degraded`. They are per-view: the lane still
 scores that view from its other detectors, so the request is not blind. It is
 still a view one detector never saw, which previously had no signal of any kind.
@@ -1368,6 +1798,11 @@ coverage boundary, not a threshold, so there is no moment at which it "binds".
 | `max_tokens_per_view` | `lane2_budget` | `tokens_per_view` |
 | `max_decode_rounds` | `lane2_budget` | `decode_rounds` |
 | `max_preprocess_output_bytes_total` | `lane2_budget` | `preprocess_output_bytes` |
+| `max_header_field_input_bytes` | `lane2_budget` | `field_input_bytes` |
+| `max_header_ast_attempts` | `lane2_budget` | `ast_attempts` |
+| `max_header_html_parse_attempts` | `lane2_budget` | `html_parse_attempts` |
+| `lane2_deadline_ms` | `lane2_budget` | `deadline_ms` |
+| `lane2_header_deadline_ms` | `lane2_budget` | `header_deadline_ms` |
 | `[content_security.lane1] max_body_bytes` | `lane1_body` | `max_body_bytes` |
 
 The three loop-enforced `lane2_budget` rows count **events**, not requests:
@@ -1380,7 +1815,10 @@ revision described — enforced in the preprocessor's loops rather than through
 `try_take_*`, so they narrowed inspection without setting `degraded` and without
 a counter. §2.1 states what each one deliberately stays quiet about.
 
-**Every configurable Lane 2 key is now counted.** `max_decode_rounds` was the
+**Every configurable Lane 2 key is now counted.** The three header-scope caps
+count under the labels of the request-wide caps they lower; the deadline and
+its header slice each have a label of their own, counted once per request
+(§2.1). Before the deadline, `max_decode_rounds` was the
 last exception, on the argument that exhausting it leaves the field inspected
 with a residual encoded layer rather than uninspected — the argument this section
 still makes for `MAX_DECODE_PASSES` above, which has no `degraded` channel to
