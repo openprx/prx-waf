@@ -553,8 +553,10 @@ async fn a_zero_deadline_never_refuses() -> TestResult {
 
 /// A scan already running is not cut short, and finishing past the deadline
 /// does not refuse its own phase: inspection completed. The next window
-/// refuses before it scans. The clock reads 0 until the phase's last read,
-/// which is 60 ms on. The request is past the scanned-bytes floor.
+/// refuses before it scans. The wall clock reads 0 until the phase's last
+/// read, which is 60 ms on, and so does the CPU clock, which the phase reads
+/// at its start and its end (B53c). The request is past the scanned-bytes
+/// floor.
 #[tokio::test]
 async fn a_phase_that_finishes_past_the_deadline_is_not_refused() -> TestResult {
     let _serial = SERIAL.lock().await;
@@ -588,7 +590,17 @@ async fn a_phase_that_finishes_past_the_deadline_is_not_refused() -> TestResult 
             }
         })
     };
-    let engine = engine_with(|_| {}, scripted)?;
+    let cpu = {
+        let reads = AtomicU32::new(0);
+        Lane1CpuClock::from_fn(move || {
+            if reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                Duration::ZERO
+            } else {
+                Duration::from_millis(60)
+            }
+        })
+    };
+    let engine = engine_on(|_| {}, scripted, cpu)?;
     let mut ctx = request(host(false), "/api/search", &over_floor_query(), &[], b"");
     let mut state = engine.new_content_inspection_state();
     let before = counters()?;
@@ -633,7 +645,9 @@ async fn header_phase(engine: &WafEngine, query: &str) -> (WafDecision, u64, Con
 #[tokio::test]
 async fn the_deadline_refuses_only_past_the_scanned_bytes_floor() -> TestResult {
     let _serial = SERIAL.lock().await;
-    let engine = engine_with(|_| {}, jumping_clock())?;
+    // The CPU clock jumps with the wall clock, so the deadline is passed on
+    // both and only the floor decides (B53c).
+    let engine = engine_on(|_| {}, jumping_clock(), stepping_cpu(Duration::from_millis(60)))?;
     let before = counters()?;
     let (small, small_scanned, small_state) = header_phase(&engine, &query_for_total("/api/search", 1024)).await;
     let small_counted = delta(counters()?, before);
@@ -702,6 +716,142 @@ async fn a_request_that_waited_for_a_core_is_not_refused() -> TestResult {
         state.lane1_spent()
     );
     assert_eq!(delta(counters()?, before), [0; 4]);
+    Ok(())
+}
+
+/// B53c T5.2, the T4.3 refusal on both clocks: every read of the wall clock
+/// and of the CPU clock is 60 ms on. The request is refused with 403
+/// `LANE1-002`, counted once, and its later window runs no Lane 1.
+#[tokio::test]
+async fn cpu_time_past_the_deadline_refuses_once() -> TestResult {
+    let _serial = SERIAL.lock().await;
+    let engine = engine_on(
+        |_| {},
+        stepping_clock(Duration::from_millis(60)),
+        stepping_cpu(Duration::from_millis(60)),
+    )?;
+    let mut ctx = request(host(false), "/api/search", &over_floor_query(), &[], b"");
+    let mut state = engine.new_content_inspection_state();
+    let before = counters()?;
+    let (header, after_header, window, after_window) = header_then_body(&engine, &mut ctx, &mut state, JSON_BODY).await;
+    assert_eq!(status(&header), Some(403), "{header:?}");
+    assert_eq!(rule_id(&header), Some("LANE1-002"));
+    assert!(state.lane1_deadline_expired() && state.is_degraded());
+    assert!(
+        state.lane1_spent() >= Duration::from_millis(50),
+        "{:?}",
+        state.lane1_spent()
+    );
+    assert!(!matches!(window.action, WafAction::Block { .. }), "{window:?}");
+    assert_eq!(after_window, after_header, "the later window runs no Lane 1");
+    assert_eq!(delta(counters()?, before), [0, 1, 1, 0], "once per request");
+    Ok(())
+}
+
+/// B53c T5.3: with the CPU clock in wall mode, as on a host whose thread CPU
+/// clock cannot be read, the deadline charges wall time: 60 ms per read is
+/// refused with 403 `LANE1-002`, as before B53c.
+#[tokio::test]
+async fn a_wall_mode_cpu_clock_refuses_on_wall_time() -> TestResult {
+    let _serial = SERIAL.lock().await;
+    let engine = engine_on(|_| {}, stepping_clock(Duration::from_millis(60)), Lane1CpuClock::wall())?;
+    let mut ctx = request(host(false), "/api/search", &over_floor_query(), &[], b"");
+    let mut state = engine.new_content_inspection_state();
+    let before = counters()?;
+    let decision = engine.inspect_with_state(&mut ctx, &mut state).await;
+    assert_eq!(status(&decision), Some(403), "{decision:?}");
+    assert_eq!(rule_id(&decision), Some("LANE1-002"));
+    assert!(
+        state.lane1_spent() >= Duration::from_millis(50),
+        "{:?}",
+        state.lane1_spent()
+    );
+    assert_eq!(delta(counters()?, before), [0, 1, 1, 0]);
+    Ok(())
+}
+
+thread_local! {
+    /// This thread's injected CPU time and how many times it was read.
+    static THREAD_CPU: std::cell::Cell<(Duration, u32)> = const { std::cell::Cell::new((Duration::ZERO, 0)) };
+}
+
+/// One step of [`THREAD_CPU`] per read.
+const CPU_STEP: Duration = Duration::from_micros(100);
+
+/// Run `phase` on a new thread whose CPU clock starts at `base`; its result
+/// and the CPU reads it took.
+fn on_thread<T: Send>(base: Duration, phase: impl FnOnce() -> T + Send) -> Result<(T, u32), AnyError> {
+    std::thread::scope(|scope| {
+        scope
+            .spawn(move || {
+                THREAD_CPU.with(|cpu| cpu.set((base, 0)));
+                let out = phase();
+                (out, THREAD_CPU.with(|cpu| cpu.get().1))
+            })
+            .join()
+            .map_err(|_| AnyError::from("the phase thread panicked"))
+    })
+}
+
+fn block_on<F: std::future::Future>(future: F) -> Result<F::Output, String> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    Ok(rt.block_on(future))
+}
+
+/// B53c T5.6: the header phase and the body window run on two threads, as
+/// they may on two tokio workers. Each thread's CPU clock reads that thread's
+/// time, 10 s apart. Each phase is charged only the reads it took on its own
+/// thread; a start carried from one thread to the other would charge about
+/// 10 s and refuse the window.
+#[tokio::test]
+async fn phases_on_two_threads_are_each_charged_their_own_time() -> TestResult {
+    let _serial = SERIAL.lock().await;
+    let cpu = Lane1CpuClock::from_fn(|| {
+        THREAD_CPU.with(|cpu| {
+            let (now, reads) = cpu.get();
+            let now = now + CPU_STEP;
+            cpu.set((now, reads + 1));
+            now
+        })
+    });
+    // Every check is past the deadline on wall time, so every check reads
+    // the CPU clock and only CPU time decides.
+    let engine = engine_on(|_| {}, stepping_clock(Duration::from_secs(1)), cpu)?;
+    // Past the scanned-bytes floor, where the deadline is checked on the CPU
+    // clock; below it only the start and end of a phase read it.
+    let mut ctx = request(host(false), "/api/search", &over_floor_query(), &[], b"");
+    let mut state = engine.new_content_inspection_state();
+
+    let (header, header_reads) = on_thread(Duration::ZERO, || {
+        block_on(engine.inspect_with_state(&mut ctx, &mut state))
+    })?;
+    let header = header?;
+    assert!(matches!(header.action, WafAction::Allow), "{header:?}");
+    assert!(header_reads > 2, "a CPU read per check");
+    let after_header = state.lane1_spent();
+    assert_eq!(
+        after_header,
+        CPU_STEP * (header_reads - 1),
+        "the header phase's own reads"
+    );
+
+    ctx.body_preview = Bytes::from_static(JSON_BODY);
+    ctx.content_length = u(JSON_BODY.len());
+    let (window, window_reads) = on_thread(Duration::from_secs(10), || {
+        block_on(engine.inspect_body_window(&mut ctx, &mut state, BodyWindow { offset: 0 }))
+    })?;
+    let window = window?;
+    assert!(matches!(window.action, WafAction::Allow), "{window:?}");
+    assert!(window_reads > 2, "a CPU read per check");
+    assert_eq!(
+        state.lane1_spent().saturating_sub(after_header),
+        CPU_STEP * (window_reads - 1),
+        "the window's own reads"
+    );
+    assert!(!state.lane1_deadline_expired());
     Ok(())
 }
 

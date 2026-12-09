@@ -152,15 +152,18 @@ impl Lane1CpuClock {
     /// fails.
     #[must_use]
     pub fn thread() -> Self {
-        Self(if thread_cpu_time().is_some() {
-            CpuSource::Thread
+        if thread_cpu_time().is_some() {
+            Self(CpuSource::Thread)
         } else {
-            CpuSource::Wall
-        })
+            Self::wall()
+        }
     }
 
     /// Wall mode: there is no CPU reading, so the deadline charges wall time,
-    /// which refuses earlier, never later.
+    /// which refuses earlier, never later. What [`Self::thread`] falls back
+    /// to; public, and hidden from the documentation, for the tests in
+    /// `tests/`.
+    #[doc(hidden)]
     #[must_use]
     pub const fn wall() -> Self {
         Self(CpuSource::Wall)
@@ -176,6 +179,12 @@ impl Lane1CpuClock {
     #[must_use]
     pub fn from_fn(now: impl Fn() -> Duration + Send + Sync + 'static) -> Self {
         Self(CpuSource::Injected(Arc::new(move || Some(now()))))
+    }
+
+    /// A clock whose reads may fail (`None`), for the fallback tests.
+    #[cfg(test)]
+    pub(crate) fn from_fallible_fn(now: impl Fn() -> Option<Duration> + Send + Sync + 'static) -> Self {
+        Self(CpuSource::Injected(Arc::new(now)))
     }
 
     /// Whether the clock is in wall mode: the deadline charges wall time.
@@ -215,6 +224,52 @@ impl fmt::Debug for Lane1CpuClock {
 /// The calling thread's CPU time, `None` when the clock cannot be read.
 fn thread_cpu_time() -> Option<Duration> {
     clock_gettime(ClockId::CLOCK_THREAD_CPUTIME_ID).ok().map(Duration::from)
+}
+
+/// One Lane 1 segment's clocks (B53c D5.1): the header phase or one body
+/// window, timed from its start to now.
+///
+/// A segment is one synchronous `run_lane1` call: with no `.await` in it,
+/// tokio cannot move it to another worker thread, and when the OS moves the
+/// thread to another core its CPU clock moves with it. The segments of one
+/// request may run on different threads, so a start reading belongs to its
+/// segment alone and is never carried to the next.
+pub(super) struct Lane1Segment<'a> {
+    wall: &'a Lane2Clock,
+    cpu: &'a Lane1CpuClock,
+    wall_started: Instant,
+    cpu_started: Option<Duration>,
+}
+
+impl<'a> Lane1Segment<'a> {
+    /// Start a segment: one read of each clock.
+    pub(super) fn start(wall: &'a Lane2Clock, cpu: &'a Lane1CpuClock) -> Self {
+        Self {
+            wall,
+            cpu,
+            wall_started: wall.now(),
+            cpu_started: cpu.now(),
+        }
+    }
+
+    /// Wall time since the start. A thread's CPU time over an interval never
+    /// exceeds the interval's wall time, so a segment within the deadline on
+    /// this is within it on CPU time, and the CPU clock need not be read.
+    pub(super) fn wall_elapsed(&self) -> Duration {
+        self.wall.now().saturating_duration_since(self.wall_started)
+    }
+
+    /// The time the segment is charged so far: the thread's CPU time since
+    /// the start, never more than the wall time since the start. Wall time
+    /// when a CPU read fails, reads below its start, or the clock is in wall
+    /// mode, which charges more, so refuses earlier, never later.
+    pub(super) fn elapsed(&self) -> Duration {
+        let wall = self.wall_elapsed();
+        match (self.cpu_started, self.cpu.now()) {
+            (Some(started), Some(now)) if now >= started => now.saturating_sub(started).min(wall),
+            _ => wall,
+        }
+    }
 }
 
 /// Compiled, immutable Lane 2 configuration held by the subsystem.
