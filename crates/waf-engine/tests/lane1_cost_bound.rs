@@ -178,10 +178,20 @@ async fn header_then_body(
 ) -> (WafDecision, (u64, u64), WafDecision, (u64, u64)) {
     let header = engine.inspect_with_state(ctx, state).await;
     let after_header = state.lane1_scanned_bytes();
+    let window = body_window(engine, ctx, state, body).await;
+    (header, after_header, window, state.lane1_scanned_bytes())
+}
+
+/// Run one body window carrying `body` on `state`.
+async fn body_window(
+    engine: &WafEngine,
+    ctx: &mut RequestCtx,
+    state: &mut ContentInspectionState,
+    body: &[u8],
+) -> WafDecision {
     ctx.body_preview = Bytes::copy_from_slice(body);
     ctx.content_length = u64::try_from(body.len()).unwrap_or(u64::MAX);
-    let window = engine.inspect_body_window(ctx, state, BodyWindow { offset: 0 }).await;
-    (header, after_header, window, state.lane1_scanned_bytes())
+    engine.inspect_body_window(ctx, state, BodyWindow { offset: 0 }).await
 }
 
 const JSON_BODY: &[u8] = br#"{"query":"running shoes","filters":{"size":42,"colour":"blue"},"page":2}"#;
@@ -194,6 +204,17 @@ const JSON_BODY_SCANNED: usize = JSON_BODY.len() + JSON_MEMBERS.len();
 
 fn u(n: usize) -> u64 {
     u64::try_from(n).unwrap_or(u64::MAX)
+}
+
+/// Lane 1 target bytes, summed over the detectors, a request must have
+/// scanned before the deadline may refuse it (B53 R.4a INIT-3).
+const DEADLINE_FLOOR: u64 = 64 * 1024;
+
+/// A query whose header scope is 32 KiB: the four detectors scan 128 KiB of
+/// it, past [`DEADLINE_FLOOR`], so the deadline tests are not passed by the
+/// floor.
+fn over_floor_query() -> String {
+    query_for_total("/api/search", 32 * 1024)
 }
 
 // ─── T4.1 window deduplication ───────────────────────────────────────────────
@@ -420,30 +441,43 @@ async fn a_log_only_host_logs_the_header_scan_refusal_once() -> TestResult {
 
 // ─── T4.3 deadline ───────────────────────────────────────────────────────────
 
-/// A request whose Lane 1 time has reached the deadline is refused with 403
-/// `LANE1-002` before the first scan, counted once; a later window of it
-/// runs no Lane 1 and counts nothing.
+/// A request past the scanned-bytes floor whose Lane 1 time has reached the
+/// deadline is refused with 403 `LANE1-002` before its next scan, counted
+/// once; a later window of it runs no Lane 1 and counts nothing.
 #[tokio::test]
 async fn the_deadline_refuses_before_the_next_scan() -> TestResult {
     let _serial = SERIAL.lock().await;
     let engine = shipped_engine()?;
-    let mut ctx = request(host(false), "/api/search", "q=shoes", &[], b"");
+    let mut ctx = request(host(false), "/api/search", &over_floor_query(), &[], b"");
     let mut state = engine.new_content_inspection_state();
+    let header = engine.inspect_with_state(&mut ctx, &mut state).await;
+    assert!(matches!(header.action, WafAction::Allow), "{header:?}");
+    let after_header = state.lane1_scanned_bytes();
+    assert!(after_header.0 >= DEADLINE_FLOOR, "past the floor: {after_header:?}");
     state.charge_lane1_time(Duration::from_millis(50));
     let before = counters()?;
-    let (header, after_header, _, after_window) = header_then_body(&engine, &mut ctx, &mut state, JSON_BODY).await;
-    assert_eq!(status(&header), Some(403), "{header:?}");
-    let result = header.result.as_ref().ok_or("a refusal carries its result")?;
+    let window = body_window(&engine, &mut ctx, &mut state, JSON_BODY).await;
+    assert_eq!(status(&window), Some(403), "{window:?}");
+    let result = window.result.as_ref().ok_or("a refusal carries its result")?;
     assert_eq!(result.rule_id.as_deref(), Some("LANE1-002"));
     assert_eq!(result.rule_name, "Lane 1 inspection limit: time exceeded");
     assert_eq!(result.phase, Phase::Owasp);
     assert_eq!(
         result.detail,
-        "content_security.lane1.deadline_ms: 50 ms of Lane 1 time reached the 50 ms deadline in the header phase"
+        "content_security.lane1.deadline_ms: 50 ms of Lane 1 time reached the 50 ms deadline in the body phase"
     );
-    assert_eq!(after_header, (0, 0), "refused before the first scan");
+    assert_eq!(
+        state.lane1_scanned_bytes(),
+        after_header,
+        "refused before the first scan"
+    );
     assert!(state.lane1_deadline_expired() && state.is_degraded());
-    assert_eq!(after_window, (0, 0), "the later window runs no Lane 1");
+    let _ = body_window(&engine, &mut ctx, &mut state, JSON_BODY).await;
+    assert_eq!(
+        state.lane1_scanned_bytes(),
+        after_header,
+        "the later window runs no Lane 1"
+    );
     assert_eq!(delta(counters()?, before), [0, 1, 1, 0], "once per request");
     Ok(())
 }
@@ -454,15 +488,19 @@ async fn the_deadline_refuses_before_the_next_scan() -> TestResult {
 async fn a_log_only_host_logs_the_deadline_and_stops_lane1() -> TestResult {
     let _serial = SERIAL.lock().await;
     let engine = shipped_engine()?;
-    let mut ctx = request(host(true), "/api/search", "q=shoes", &[], b"");
+    let mut ctx = request(host(true), "/api/search", &over_floor_query(), &[], b"");
     let mut state = engine.new_content_inspection_state();
+    let header = engine.inspect_with_state(&mut ctx, &mut state).await;
+    assert!(matches!(header.action, WafAction::Allow), "{header:?}");
+    let after_header = state.lane1_scanned_bytes();
     state.charge_lane1_time(Duration::from_millis(50));
     let before = counters()?;
-    let (header, _, window, after_window) = header_then_body(&engine, &mut ctx, &mut state, JSON_BODY).await;
-    assert!(matches!(header.action, WafAction::LogOnly), "{header:?}");
-    assert_eq!(rule_id(&header), Some("LANE1-002"));
+    let logged = body_window(&engine, &mut ctx, &mut state, JSON_BODY).await;
+    assert!(matches!(logged.action, WafAction::LogOnly), "{logged:?}");
+    assert_eq!(rule_id(&logged), Some("LANE1-002"));
+    let window = body_window(&engine, &mut ctx, &mut state, JSON_BODY).await;
     assert!(matches!(window.action, WafAction::Allow), "{window:?}");
-    assert_eq!(after_window, (0, 0), "no Lane 1 in the window");
+    assert_eq!(state.lane1_scanned_bytes(), after_header, "no Lane 1 in either window");
     assert!(state.is_degraded());
     assert_eq!(delta(counters()?, before), [0, 1, 0, 1]);
     Ok(())
@@ -473,12 +511,13 @@ async fn a_log_only_host_logs_the_deadline_and_stops_lane1() -> TestResult {
 async fn a_zero_deadline_never_refuses() -> TestResult {
     let _serial = SERIAL.lock().await;
     let engine = engine_with(|cs| cs.lane1.deadline_ms = 0, frozen_clock())?;
-    let mut ctx = request(host(false), "/api/search", "q=shoes", &[], b"");
+    let mut ctx = request(host(false), "/api/search", &over_floor_query(), &[], b"");
     let mut state = engine.new_content_inspection_state();
     state.charge_lane1_time(Duration::from_secs(3600));
     let before = counters()?;
-    let (header, _, window, after_window) = header_then_body(&engine, &mut ctx, &mut state, JSON_BODY).await;
+    let (header, after_header, window, after_window) = header_then_body(&engine, &mut ctx, &mut state, JSON_BODY).await;
     assert!(matches!(header.action, WafAction::Allow), "{header:?}");
+    assert!(after_header.0 >= DEADLINE_FLOOR, "past the floor: {after_header:?}");
     assert!(matches!(window.action, WafAction::Allow), "{window:?}");
     assert_eq!(after_window.1, u(4 * JSON_BODY_SCANNED), "scanned");
     assert_eq!(delta(counters()?, before), [0; 4]);
@@ -488,7 +527,7 @@ async fn a_zero_deadline_never_refuses() -> TestResult {
 /// A scan already running is not cut short, and finishing past the deadline
 /// does not refuse its own phase: inspection completed. The next window
 /// refuses before it scans. The clock reads 0 until the phase's last read,
-/// which is 60 ms on.
+/// which is 60 ms on. The request is past the scanned-bytes floor.
 #[tokio::test]
 async fn a_phase_that_finishes_past_the_deadline_is_not_refused() -> TestResult {
     let _serial = SERIAL.lock().await;
@@ -503,7 +542,7 @@ async fn a_phase_that_finishes_past_the_deadline_is_not_refused() -> TestResult 
         })
     };
     let engine = engine_with(|_| {}, counting)?;
-    let mut ctx = request(host(false), "/api/search", "q=shoes", &[], b"");
+    let mut ctx = request(host(false), "/api/search", &over_floor_query(), &[], b"");
     let mut state = engine.new_content_inspection_state();
     let _ = engine.inspect_with_state(&mut ctx, &mut state).await;
     let phase_reads = reads.load(Ordering::SeqCst);
@@ -523,17 +562,84 @@ async fn a_phase_that_finishes_past_the_deadline_is_not_refused() -> TestResult 
         })
     };
     let engine = engine_with(|_| {}, scripted)?;
-    let mut ctx = request(host(false), "/api/search", "q=shoes", &[], b"");
+    let mut ctx = request(host(false), "/api/search", &over_floor_query(), &[], b"");
     let mut state = engine.new_content_inspection_state();
     let before = counters()?;
     let (header, after_header, window, after_window) = header_then_body(&engine, &mut ctx, &mut state, JSON_BODY).await;
     assert!(matches!(header.action, WafAction::Allow), "{header:?}");
-    assert!(after_header.0 > 0, "scanned in full");
+    assert_eq!(after_header.0, 4 * u(32 * 1024), "scanned in full, past the floor");
     assert_eq!(state.lane1_spent(), Duration::from_millis(60));
     assert_eq!(status(&window), Some(403), "{window:?}");
     assert_eq!(rule_id(&window), Some("LANE1-002"));
     assert_eq!(after_window, after_header, "the window refuses before it scans");
     assert_eq!(delta(counters()?, before), [0, 1, 1, 0]);
+    Ok(())
+}
+
+// ─── T5.7 scanned-bytes floor (R.4a INIT-3) ──────────────────────────────────
+
+/// A clock that advances 60 ms on every read, past the 50 ms deadline at the
+/// first check of every phase.
+fn jumping_clock() -> Lane2Clock {
+    let reads = Arc::new(AtomicU64::new(0));
+    let base = Instant::now();
+    Lane2Clock::from_fn(move || {
+        base + Duration::from_millis(60)
+            .saturating_mul(u32::try_from(reads.fetch_add(1, Ordering::SeqCst)).unwrap_or(u32::MAX))
+    })
+}
+
+/// One header phase on a fresh state: its decision, the Lane 1 bytes it
+/// scanned (header plus body), and the state.
+async fn header_phase(engine: &WafEngine, query: &str) -> (WafDecision, u64, ContentInspectionState) {
+    let mut ctx = request(host(false), "/api/search", query, &[], b"");
+    let mut state = engine.new_content_inspection_state();
+    let decision = engine.inspect_with_state(&mut ctx, &mut state).await;
+    let (header, body) = state.lane1_scanned_bytes();
+    (decision, header + body, state)
+}
+
+/// T5.7: on a clock that jumps 60 ms per read, so that every check finds
+/// the 50 ms deadline passed, a request whose targets total about 1 KiB is
+/// allowed and its time still charged; a request over 64 KiB of
+/// detector-bytes is refused with `LANE1-002` once it has scanned them.
+#[tokio::test]
+async fn the_deadline_refuses_only_past_the_scanned_bytes_floor() -> TestResult {
+    let _serial = SERIAL.lock().await;
+    let engine = engine_with(|_| {}, jumping_clock())?;
+    let before = counters()?;
+    let (small, small_scanned, small_state) = header_phase(&engine, &query_for_total("/api/search", 1024)).await;
+    let small_counted = delta(counters()?, before);
+    let before = counters()?;
+    let (large, large_scanned, large_state) = header_phase(&engine, &over_floor_query()).await;
+    let large_counted = delta(counters()?, before);
+    let outcome = format!(
+        "about 1 KiB: {:?} after {small_scanned} B; over the floor: {:?} after {large_scanned} B",
+        rule_id(&small),
+        rule_id(&large)
+    );
+
+    assert!(matches!(small.action, WafAction::Allow), "{outcome}");
+    assert!(small_scanned > 1024 && small_scanned < DEADLINE_FLOOR, "{outcome}");
+    assert!(
+        small_state.lane1_spent() >= Duration::from_millis(60),
+        "its time is still charged"
+    );
+    assert!(!small_state.lane1_deadline_expired() && !small_state.is_degraded());
+    assert_eq!(small_counted, [0; 4]);
+
+    assert_eq!(status(&large), Some(403), "{outcome}");
+    assert_eq!(rule_id(&large), Some("LANE1-002"), "{outcome}");
+    assert!(
+        large_scanned >= DEADLINE_FLOOR,
+        "refused only past the floor: {outcome}"
+    );
+    assert!(
+        large_scanned < DEADLINE_FLOOR + 32 * 1024,
+        "and before the next scan: {outcome}"
+    );
+    assert!(large_state.lane1_deadline_expired() && large_state.is_degraded());
+    assert_eq!(large_counted, [0, 1, 1, 0], "once");
     Ok(())
 }
 

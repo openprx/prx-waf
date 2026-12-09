@@ -721,7 +721,9 @@ impl ContentSecuritySubsystem {
     ///    it is over `max_header_scan_bytes` (D4).
     /// 6. For each detector in order, then each target in order: with
     ///    `state`, refuse with `LANE1-002` if the request's Lane 1 time has
-    ///    reached `deadline_ms` (D5); scan; return the first hit.
+    ///    reached `deadline_ms` (D5) and it has scanned at least 64 KiB of
+    ///    targets, summed over the detectors (R.4a INIT-3); scan; return the
+    ///    first hit.
     /// 7. Charge the time to the request and, when the header scope was
     ///    scanned with no hit, mark it clean for the body windows.
     ///
@@ -828,8 +830,10 @@ impl ContentSecuritySubsystem {
 
     /// The `LANE1-002` refusal when the request's Lane 1 time, `running` in
     /// the current phase on top of what earlier phases charged, has reached
-    /// the deadline (B53 D5). The running time is charged, the request
-    /// degraded, and the refusal counted and logged the first time only.
+    /// the deadline (B53 D5), and the request has scanned the floor of
+    /// [`budget::LANE1_DEADLINE_FLOOR_BYTES`] (R.4a INIT-3). The running
+    /// time is charged, the request degraded, and the refusal counted and
+    /// logged the first time only.
     fn lane1_deadline_refusal(
         &self,
         ctx: &RequestCtx,
@@ -3630,6 +3634,7 @@ mod tests {
 
         let mut st = sub_state(&sub);
         st.charge_lane1_time(sub.config().budget.lane1_deadline);
+        st.count_lane1_scanned(budget::LANE1_DEADLINE_FLOOR_BYTES, 0);
         let failed = sub.evaluate_scoped(&ctx(), InspectionScope::Header, &mut st);
         assert_eq!(lane1_rule(&failed), Some("XXX-000"), "past the deadline: {failed:?}");
         assert!(!st.lane1_deadline_expired());

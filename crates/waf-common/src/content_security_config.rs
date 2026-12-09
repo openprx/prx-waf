@@ -340,8 +340,10 @@ pub struct Lane1BudgetConfig {
     /// Checked before every scan; when it has passed the request is **refused**
     /// with 403 (rule `LANE1-002`), and in a `log_only` host it is logged and
     /// Lane 1 stops for that request. A scan already running is not
-    /// interrupted. `0` switches it off; a non-zero value below 10 or above
-    /// 10 000 is rejected. Default [`DEFAULT_LANE1_DEADLINE_MS`].
+    /// interrupted. A request that has scanned less than 64 KiB of Lane 1
+    /// targets, summed over the detectors, is never refused by it. `0`
+    /// switches it off; a non-zero value below 10 or above 10 000 is
+    /// rejected. Default [`DEFAULT_LANE1_DEADLINE_MS`].
     pub deadline_ms: u64,
 }
 

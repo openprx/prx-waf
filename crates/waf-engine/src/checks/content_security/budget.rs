@@ -234,6 +234,18 @@ pub(crate) enum Lane1Members {
     Fed(Option<(BodyRoute, String)>),
 }
 
+/// Lane 1 target bytes, header plus body, summed over the detectors, that a
+/// request must have scanned before the Lane 1 deadline may refuse it (B53
+/// R.4a INIT-3).
+///
+/// Lane 1 matching is linear-time, so below this the bytes bound the work:
+/// 64 KiB of detector-bytes is at most one command-injection scan of 64 KiB
+/// on its slowest engine, the one-scan overrun the deadline already allows.
+/// A request this small is therefore never refused for time, whatever the
+/// clock, the regex caches' state, the build or the host load. Not a
+/// configuration key.
+pub(crate) const LANE1_DEADLINE_FLOOR_BYTES: u64 = 64 * 1024;
+
 /// Lane 1's per-request accounting (B53 D3, D5, D8), kept apart from Lane 2's.
 #[derive(Debug, Clone, Default)]
 struct Lane1Work {
@@ -246,7 +258,8 @@ struct Lane1Work {
     /// Set once the Lane 1 deadline has refused the request.
     deadline_expired: bool,
     /// Bytes of header-scope and of body targets the Lane 1 detectors
-    /// scanned, summed over the detectors: a deterministic work counter for
+    /// scanned, summed over the detectors: the deadline's floor
+    /// ([`LANE1_DEADLINE_FLOOR_BYTES`]) and a deterministic work counter for
     /// tests (B53 T4.1).
     scanned: (u64, u64),
     /// The current body window's rendering, set by the engine's feed and
@@ -489,10 +502,14 @@ impl ContentInspectionState {
     /// Whether the Lane 1 deadline has passed, given `running`, the Lane 1
     /// time spent so far in the current phase or window (B53 D5). Earlier
     /// phases count through [`Self::charge_lane1_time`]. Never, with the
-    /// deadline switched off (zero).
+    /// deadline switched off (zero), and never before the request has
+    /// scanned `LANE1_DEADLINE_FLOOR_BYTES` (R.4a INIT-3): below the floor
+    /// the bytes bound the work, and the time is still charged.
     #[must_use]
     pub fn lane1_deadline_reached(&self, running: Duration) -> bool {
-        !self.budget.lane1_deadline.is_zero() && self.lane1.spent.saturating_add(running) >= self.budget.lane1_deadline
+        !self.budget.lane1_deadline.is_zero()
+            && self.lane1.scanned.0.saturating_add(self.lane1.scanned.1) >= LANE1_DEADLINE_FLOOR_BYTES
+            && self.lane1.spent.saturating_add(running) >= self.budget.lane1_deadline
     }
 
     /// Add one phase's or window's Lane 1 time to the request's total.
@@ -1019,11 +1036,18 @@ mod tests {
         );
     }
 
-    /// B53 D5: the Lane 1 deadline is per request, switched off by zero, and
-    /// its expiry is reported once and degrades the request.
+    /// B53 D5: the Lane 1 deadline is per request, switched off by zero,
+    /// never reached below the scanned-bytes floor (R.4a INIT-3), and its
+    /// expiry is reported once and degrades the request.
     #[test]
     fn lane1_deadline_is_per_request_and_expires_once() {
         let mut st = ContentInspectionState::new(tiny_budget());
+        st.count_lane1_scanned(LANE1_DEADLINE_FLOOR_BYTES - 1, 0);
+        assert!(
+            !st.lane1_deadline_reached(Duration::from_secs(3600)),
+            "never below the scanned-bytes floor"
+        );
+        st.count_lane1_scanned(0, 1);
         assert!(!st.lane1_deadline_reached(Duration::from_millis(49)));
         assert!(st.lane1_deadline_reached(Duration::from_millis(50)));
         st.charge_lane1_time(Duration::from_millis(30));
@@ -1039,6 +1063,7 @@ mod tests {
             ..tiny_budget()
         });
         off.charge_lane1_time(Duration::from_secs(3600));
+        off.count_lane1_scanned(LANE1_DEADLINE_FLOOR_BYTES, LANE1_DEADLINE_FLOOR_BYTES);
         assert!(
             !off.lane1_deadline_reached(Duration::from_secs(3600)),
             "0 switches it off"
