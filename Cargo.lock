@@ -5744,6 +5744,7 @@ dependencies = [
  "ipnet",
  "libinjectionrs",
  "multer",
+ "nix",
  "notify",
  "parking_lot",
  "pollster",

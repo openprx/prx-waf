@@ -13,7 +13,10 @@
 //!
 //! The inputs are the audit's (`verify/poc-v1/v1_cs01.rs`): seven request
 //! headers of 16 KiB each, holding plain text, nested `<div>`, or nested `<div>`
-//! ending in `<template>`.
+//! ending in `<template>`. The per-shape tables add the review rounds' shapes
+//! and those of the parse-work design (B10 fix round 3, section 4.3), timed in
+//! thread CPU time, so a loaded host inflates them less, and reported as the
+//! minimum and median of 15 runs with the load average.
 
 #![allow(clippy::print_stdout)]
 
@@ -24,6 +27,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use nix::time::{ClockId, clock_gettime};
 use waf_common::config::{AppConfig, load_config};
 use waf_common::{HostConfig, RequestCtx};
 use waf_engine::checks::content_security::{
@@ -110,6 +114,28 @@ fn median(mut v: Vec<Duration>) -> Duration {
     v.get(v.len() / 2).copied().unwrap_or_default()
 }
 
+/// The minimum and the median.
+fn min_median(mut v: Vec<Duration>) -> (Duration, Duration) {
+    v.sort();
+    (
+        v.first().copied().unwrap_or_default(),
+        v.get(v.len() / 2).copied().unwrap_or_default(),
+    )
+}
+
+/// CPU time the calling thread has used.
+fn thread_cpu() -> Result<Duration, nix::Error> {
+    Ok(Duration::from(clock_gettime(ClockId::CLOCK_THREAD_CPUTIME_ID)?))
+}
+
+/// The host's load, as `uptime` prints it.
+fn load_average() -> String {
+    std::process::Command::new("uptime").output().map_or_else(
+        |e| format!("uptime: {e}"),
+        |o| String::from_utf8_lossy(&o.stdout).trim().to_string(),
+    )
+}
+
 fn shipped_config() -> Result<AppConfig, Box<dyn std::error::Error>> {
     // CRS and rule files are resolved relative to the working directory.
     std::env::set_current_dir(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."))?;
@@ -152,7 +178,7 @@ fn v1_cs01_header_phase_timings() -> TestResult {
         ..HostConfig::default()
     });
 
-    let inputs: [(&str, Vec<(String, String)>); 6] = [
+    let inputs: [(&str, Vec<(String, String)>); 7] = [
         ("typical browser request       ", typical()),
         (
             "7 x 16 KiB plain text         ",
@@ -172,9 +198,15 @@ fn v1_cs01_header_phase_timings() -> TestResult {
             "7 x 7 KiB nested <div>+<tmpl> ",
             header_set(&fill("<div>", "<template>", 7 * 1024)),
         ),
-        // The costliest markup the pre-scan admits: 256 start tags that the
-        // adoption agency algorithm grows to 8,260 elements per parse.
+        // 256 start tags that the adoption agency grows to 8,260 elements per
+        // parse: admitted by the pre-scan, declined by the parse-work meter
+        // since fix round 3.
         ("7 x adoption agency, 256 tags ", header_set(&adoption(128)?)),
+        // Review round 2, R2-1, in 7.9 KiB fields: declined by the meter.
+        (
+            "7 x R2-1 <body><p> 64 <b> x 31",
+            header_set(&recon("<body><p>", "b", 64, 30, "<p>x", 190)),
+        ),
     ];
 
     let sub = ContentSecuritySubsystem::with_config(cs);
@@ -284,15 +316,22 @@ fn html_parse_cost_by_shape() -> TestResult {
         ("adoption agency, 1024 tags".into(), adoption(512)?),
         ("formatting reconstruction, 255 tags".into(), reconstruction(127)?),
         ("formatting reconstruction, 1025 tags".into(), reconstruction(512)?),
-    ];
-    println!("one Html::parse_fragment, median of {RUNS} runs; start tags = what the pre-scan counts");
+    ]
+    .into_iter()
+    .chain(round3_shapes())
+    .collect();
+    println!(
+        "one unbounded Html::parse_fragment (scraper, no meter), thread CPU time, min / median of {RUNS} runs; \
+         start tags = what the pre-scan counts; load: {}",
+        load_average()
+    );
     for (label, input) in &shapes {
         let mut t = Vec::new();
         for _ in 0..RUNS {
-            let started = Instant::now();
+            let started = thread_cpu()?;
             let html = scraper::Html::parse_fragment(input);
             let nodes = html.tree.nodes().count();
-            t.push(started.elapsed());
+            t.push(thread_cpu()?.saturating_sub(started));
             std::hint::black_box(nodes);
         }
         let elements = scraper::Html::parse_fragment(input)
@@ -305,21 +344,78 @@ fn html_parse_cost_by_shape() -> TestResult {
             .windows(2)
             .filter(|w| matches!(w, [b'<', next] if next.is_ascii_alphabetic()))
             .count();
+        let (min, med) = min_median(t);
         println!(
-            "  {label:<40}: {:>12?} ({} bytes, {start_tags} start tags, {elements} elements)",
-            median(t),
+            "  {label:<64}: {min:>10.3?} / {med:>10.3?} ({} bytes, {start_tags} start tags, {elements} elements)",
             input.len()
         );
     }
     Ok(())
 }
 
+/// What the XSS DOM detector did with a view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Decision {
+    /// Declined before any parse, by the named pre-scan cap.
+    PreScan(&'static str),
+    /// The fragment parse ran out of parse work.
+    ParseWork,
+    /// Parsed; the document reparse, if any, too.
+    Parsed,
+    /// The fragment was parsed and the document reparse ran out.
+    ReparseDeclined,
+}
+
+impl std::fmt::Display for Decision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PreScan(cap) => write!(f, "declined (pre-scan: {cap})"),
+            Self::ParseWork => f.write_str("declined (parse work)"),
+            Self::Parsed => f.write_str("parsed"),
+            Self::ReparseDeclined => f.write_str("parsed, reparse declined"),
+        }
+    }
+}
+
+/// HTML parses a request state can still start.
+fn parses_left(st: &mut ContentInspectionState) -> u32 {
+    let mut left = 0;
+    while st.try_take_html_parse_attempt() {
+        left += 1;
+    }
+    left
+}
+
+/// Which pre-scan cap a declined view is over: its bytes, its start or end
+/// tags as the pre-scan counts them, or else the attributes of one tag.
+fn pre_scan_cap(text: &str) -> &'static str {
+    let bytes = text.as_bytes();
+    let start_tags = bytes
+        .windows(2)
+        .filter(|w| matches!(w, [b'<', c] if c.is_ascii_alphabetic()))
+        .count();
+    let end_tags = bytes
+        .windows(3)
+        .filter(|w| matches!(w, [b'<', b'/', c] if c.is_ascii_alphabetic()))
+        .count();
+    if text.len() > 16 * 1024 {
+        "bytes"
+    } else if start_tags > 256 {
+        "start tags"
+    } else if end_tags > 256 {
+        "end tags"
+    } else {
+        "attributes"
+    }
+}
+
 /// One call of the XSS DOM detector and the JS token detector after it, as
 /// they are registered, on one body view: the most one view can spend between
-/// two Lane 2 deadline checks. Returns the time and whether the DOM detector
-/// admitted the view (a declined view degrades the request; nothing else does
-/// on a fresh request state).
-fn detector_pair(text: &str) -> (Duration, bool) {
+/// two Lane 2 deadline checks. Returns the thread CPU time and what the DOM
+/// detector did with the view, read back from the request state: a decline
+/// degrades the request (nothing else does on a fresh state), and the parses
+/// it started say which parse ran out.
+fn detector_pair(text: &str) -> Result<(Duration, Decision), nix::Error> {
     let req = request(0, &[], &Arc::new(HostConfig::default()));
     let ctx = PreprocessCtx {
         scope: InspectionScope::Body,
@@ -334,12 +430,34 @@ fn detector_pair(text: &str) -> (Duration, bool) {
     };
     let (dom, js) = (XssDomDetector::new(), XssJsTokenDetector::new());
     let mut st = ContentInspectionState::default();
-    let started = Instant::now();
+    let parses = parses_left(&mut ContentInspectionState::default());
+    let started = thread_cpu()?;
     let a = dom.detect(&view, &ctx, &mut st);
     let b = js.detect(&view, &ctx, &mut st);
-    let took = started.elapsed();
+    let took = thread_cpu()?.saturating_sub(started);
     std::hint::black_box((a, b));
-    (took, !st.is_degraded())
+    let degraded = st.is_degraded();
+    let decision = match (degraded, parses - parses_left(&mut st)) {
+        (false, _) => Decision::Parsed,
+        (true, 0) => Decision::PreScan(pre_scan_cap(text)),
+        (true, 1) => Decision::ParseWork,
+        (true, _) => Decision::ReparseDeclined,
+    };
+    Ok((took, decision))
+}
+
+/// Run [`detector_pair`] `runs` times: the minimum, the median, and the
+/// decision.
+fn time_pair(text: &str, runs: usize) -> Result<(Duration, Duration, Decision), nix::Error> {
+    let mut t = Vec::with_capacity(runs);
+    let mut decision = Decision::Parsed;
+    for _ in 0..runs {
+        let (took, d) = detector_pair(text)?;
+        t.push(took);
+        decision = d;
+    }
+    let (min, med) = min_median(t);
+    Ok((min, med, decision))
 }
 
 /// `s`, then `unit` repeated while the result stays within `cap` bytes.
@@ -625,27 +743,24 @@ fn xss_detector_cost_by_shape() -> TestResult {
             shapes.push((format!("Noah's Ark, {n} <b> x {k} shared attrs"), markup));
         }
     }
-    println!("XSS DOM + JS token detector, one body view, median of {RUNS} runs");
+    shapes.extend(round3_shapes());
+    println!(
+        "XSS DOM + JS token detector, one body view, thread CPU time, min / median of {RUNS} runs; load: {}",
+        load_average()
+    );
     for (label, input) in &shapes {
-        let mut t = Vec::new();
-        let mut admitted = false;
-        for _ in 0..RUNS {
-            let (took, ok) = detector_pair(input);
-            t.push(took);
-            admitted = ok;
-        }
+        let (min, med, decision) = time_pair(input, RUNS)?;
         let start_tags = input
             .as_bytes()
             .windows(2)
             .filter(|w| matches!(w, [b'<', next] if next.is_ascii_alphabetic()))
             .count();
         println!(
-            "  {label:<44}: {:>12?} ({} bytes, {start_tags} start tags, {})",
-            median(t),
+            "  {label:<64}: {min:>10.3?} / {med:>10.3?} ({} bytes, {start_tags} start tags, {decision})",
             input.len(),
-            if admitted { "admitted" } else { "declined" }
         );
     }
+    println!("load after: {}", load_average());
     Ok(())
 }
 
@@ -692,4 +807,400 @@ fn reconstruction(formatting: usize) -> Result<String, std::fmt::Error> {
     s.push_str("</div>");
     s.push_str(&"x<div></div>".repeat(formatting));
     Ok(s)
+}
+
+/// `<{name} a0 … a{k-1} x={x}>`: `k + 1` attributes, distinct by `x`.
+fn fmt_tag(name: &str, k: usize, x: usize) -> String {
+    let mut s = format!("<{name}");
+    for a in 0..k {
+        let _ = write!(s, " a{a:x}");
+    }
+    let _ = write!(s, " x={x:x}>");
+    s
+}
+
+/// `open`, `f` formatting elements `<{name}>` of `k + 1` attributes, then
+/// `pop` `rounds` times; the text after each `pop` reconstructs them all
+/// (review round 2, R2-1).
+fn recon(open: &str, name: &str, f: usize, k: usize, pop: &str, rounds: usize) -> String {
+    let mut s = String::from(open);
+    for i in 0..f {
+        s.push_str(&fmt_tag(name, k, i));
+    }
+    s.push_str(&pop.repeat(rounds));
+    s
+}
+
+/// `prefix`, then `units` times a `<{tag}>` of `k + 1` attributes and `d`
+/// `<div>`: every `<a>` or `<nobr>` after the first runs the adoption agency.
+fn misnested(prefix: &str, tag: &str, units: usize, k: usize, d: usize) -> String {
+    let mut s = String::from(prefix);
+    for i in 0..units {
+        s.push_str(&fmt_tag(tag, k, i));
+        s.push_str(&"<div>".repeat(d));
+    }
+    s
+}
+
+/// `<{name}>` with `k` attributes of one or two characters and a distinct
+/// `x`: many attributes in few bytes.
+fn short_tag(name: &str, k: usize, x: usize) -> String {
+    const ONE: &str = "abcdefghijklmnopqrstuvwyz0123456789!#$%()*+,-.:;?@[]^_{|}~";
+    let mut s = format!("<{name}");
+    for c in ONE.chars().take(k) {
+        s.push(' ');
+        s.push(c);
+    }
+    for i in ONE.len()..k {
+        let _ = write!(s, " z{i:x}");
+    }
+    let _ = write!(s, " x={x:x}>");
+    s
+}
+
+/// `s`, then one `<x """…>` tag that fills the view to 16 KiB: a tokenizer
+/// error per byte, in a single tag the parse cannot be stopped inside.
+fn error_flood_after(s: &str) -> String {
+    let room = (16 * 1024usize).saturating_sub(s.len() + 5);
+    format!("{s}<x {}>", "\"".repeat(room))
+}
+
+/// The round-2 review's adoption-agency intermediates: `n_fe` formatting
+/// elements, `units` groups of three formatting elements of `k + 1`
+/// attributes and a `<div>`, then `e` end tags of the first ones.
+fn aa_intermediates(prefix: &str, n_fe: usize, units: usize, k: usize, e: usize) -> String {
+    const NAMES: [&str; 11] = [
+        "b", "em", "strong", "tt", "big", "small", "code", "font", "strike", "nobr", "a",
+    ];
+    let mut s = String::from(prefix);
+    let mut names = Vec::new();
+    for (j, name) in NAMES.iter().cycle().take(n_fe).enumerate() {
+        s.push_str(&fmt_tag(name, 0, j));
+        names.push(*name);
+    }
+    let mut x = 1000;
+    for _ in 0..units {
+        for n in ["i", "u", "s"] {
+            s.push_str(&fmt_tag(n, k, x));
+            x += 1;
+        }
+        s.push_str("<div>");
+    }
+    let per_name = units.div_ceil(8).max(1);
+    let ends: Vec<String> = names
+        .iter()
+        .rev()
+        .flat_map(|n| std::iter::repeat_n(format!("</{n}>"), per_name))
+        .cycle()
+        .take(e)
+        .collect();
+    s.push_str(&ends.concat());
+    s
+}
+
+/// The shapes of the parse-work design (B10 fix round 3, section 4.3) and
+/// the top results of its search for the costliest call: what the meter
+/// declines, and the costliest views it admits.
+fn round3_shapes() -> Vec<(String, String)> {
+    const KIB16: usize = 16 * 1024;
+    let mut v: Vec<(String, String)> = Vec::new();
+    for (b, base) in [("", 1usize), ("<body>", 2)] {
+        let label = if b.is_empty() { "" } else { "<body> + " };
+        v.push((
+            format!("R2-1 {label}<p> + 45 <b> x 64 + <p>x"),
+            format!("{b}{}", recon("<p>", "b", 45, 63, "<p>x", 256 - base - 45)),
+        ));
+        let divs = 256 - base - 45;
+        v.push((
+            format!("R2-1 {label}{divs} <div> + 45 <b> x 64 + </div>x"),
+            format!("{b}{}", recon(&"<div>".repeat(divs), "b", 45, 63, "</div>x", divs)),
+        ));
+        for (open, pop) in [
+            ("<ul><li>", "<li>x"),
+            ("<dl><dt>", "<dd>x"),
+            ("<p>", "<li>x"),
+            ("<p>", "<table>x"),
+            ("<p>", "<h1>x"),
+            ("<p>", "<button>x"),
+            ("<select><option>", "<option>x"),
+            ("<table><tr><td>", "<p>x"),
+        ] {
+            let rounds = 256 - base - 45 - open.matches('<').count();
+            v.push((
+                format!("{label}{open} + 45 <b> x 64 + {rounds} {pop}"),
+                format!("{b}{}", recon(open, "b", 45, 63, pop, rounds)),
+            ));
+        }
+        for name in ["font", "strike", "code", "nobr", "a"] {
+            v.push((
+                format!("{label}<p> + 45 <{name}> x 64 + <p>x"),
+                format!("{b}{}", recon("<p>", name, 45, 63, "<p>x", 256 - base - 45)),
+            ));
+        }
+        v.push((
+            format!("{label}misnested <a>: 28 x (<a> x 64 + 8 <div>)"),
+            misnested(b, "a", 28, 63, 8),
+        ));
+        v.push((
+            format!("{label}nested <nobr>: 28 x (<nobr> x 64 + 8 <div>)"),
+            misnested(b, "nobr", 28, 63, 8),
+        ));
+        v.push((
+            format!("{label}adoption agency intermediates 11/40/7/256"),
+            aa_intermediates(b, 11, 40, 7, 256),
+        ));
+        v.push((
+            format!("{label}adoption agency intermediates 11/16/31/64"),
+            aa_intermediates(b, 11, 16, 31, 64),
+        ));
+        v.push((
+            format!("{label}round-1 Noah's Ark 64 x 30"),
+            format!("{b}{}", noahs_ark_s(64, 30)),
+        ));
+        let spread = spread_pool(103);
+        v.push((
+            format!("{label}twelve names, 103 x 59 + <p>x"),
+            format!("{b}<p>{spread}<p>x"),
+        ));
+        let tail = "<p>x".repeat(254 - base);
+        let room = KIB16 - b.len() - tail.len() - 40;
+        v.push((
+            format!("{label}value bytes: <a href=\"javascript:\" 15 KiB + <p>x"),
+            format!("{b}<p><a href=\"javascript:{}\">{tail}", "a".repeat(room)),
+        ));
+        let mut walk = format!("{b}<p>");
+        for i in 0..30 {
+            walk.push_str("<b");
+            for a in 0..63 {
+                let _ = write!(walk, " onz{a:x}");
+            }
+            let _ = write!(walk, " x={i:x}>");
+        }
+        walk.push_str(&"<p>x".repeat(256 - base - 30));
+        v.push((format!("{label}handler walk: <p> + 30 <b> of 64 onz… + <p>x"), walk));
+    }
+    v.push((
+        "header: <body><p> + 64 <b> x 31 + 190 <p>x (7.9 KiB)".into(),
+        recon("<body><p>", "b", 64, 30, "<p>x", 190),
+    ));
+    v.push((
+        "header: <body><p> + 28 <b> x 64 + 225 <p>x (8 KiB)".into(),
+        recon("<body><p>", "b", 28, 63, "<p>x", 225),
+    ));
+    v.push((
+        "32 <b> x 63, 223 <div>, 32 </b> (12cd704 clone cap)".into(),
+        format!(
+            "{}{}{}",
+            (0..32).map(|i| fmt_tag("b", 62, i)).collect::<String>(),
+            "<div>".repeat(223),
+            "</b>".repeat(32)
+        ),
+    ));
+    for (f, body) in [(30usize, ""), (45, "<body>")] {
+        let run: String = (0..f).map(|i| short_tag("b", 58, i)).collect();
+        v.push((
+            format!("{body}Noah's Ark {f} x 59 + error flood"),
+            error_flood_after(&format!("{body}<p>{run}")),
+        ));
+    }
+    v.push((
+        "depth: 85 <div> + <p> + 85 <b x=i> + 85 <p>x".into(),
+        format!(
+            "{}<p>{}{}",
+            "<div>".repeat(85),
+            (0..85).fold(String::new(), |mut s, i| {
+                let _ = write!(s, "<b x={i}>");
+                s
+            }),
+            "<p>x".repeat(85)
+        ),
+    ));
+    v.push((
+        "error flood: <a \"\"\"… 16 KiB".into(),
+        format!("<a {}>", "\"".repeat(KIB16 - 4)),
+    ));
+    v.push((
+        "error flood: <body \"\"\"… 16 KiB".into(),
+        format!("<body {}>", "\"".repeat(KIB16 - 7)),
+    ));
+    v.push(("error flood: &#0; 16 KiB".into(), fill_to("<p>".into(), "&#0;", KIB16)));
+    v.push(("error flood: </ > 16 KiB".into(), fill_to("<p>".into(), "</ >", KIB16)));
+    v.push((
+        "error flood: <!----> 16 KiB".into(),
+        fill_to("<p>".into(), "<!---->", KIB16),
+    ));
+    v.push(("<a> + NUL flood".into(), format!("<a>{}", "\0".repeat(KIB16 - 3))));
+    // The design's search (section 4.5): its top results.
+    v.push((
+        "beat: <body> + <p> + 32 <b> x 64 + 221 <p>x".into(),
+        recon("<body><p>", "b", 32, 63, "<p>x", 221),
+    ));
+    v.push((
+        "beat: <body> + 64 misnested <a> x 64 + 2 <div>".into(),
+        misnested("<body>", "a", 64, 63, 2),
+    ));
+    v
+}
+
+/// `n` formatting tags of 59 short attributes, spread over the twelve
+/// formatting names other than `a` and `nobr`.
+fn spread_pool(n: usize) -> String {
+    const NAMES: [&str; 12] = [
+        "b", "big", "code", "em", "font", "i", "s", "small", "strike", "strong", "tt", "u",
+    ];
+    NAMES
+        .iter()
+        .cycle()
+        .take(n)
+        .enumerate()
+        .map(|(i, name)| short_tag(name, 58, i))
+        .collect()
+}
+
+/// `n` formatting elements of one name, each with `k` shared attributes and a
+/// distinct `x`.
+fn noahs_ark_s(n: usize, k: usize) -> String {
+    (0..n).map(|i| fmt_tag("b", k, i)).collect()
+}
+
+/// A seeded xorshift generator, for the search below.
+struct Rng(u64);
+
+impl Rng {
+    const fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        usize::try_from(self.next() % u64::try_from(n).unwrap_or(u64::MAX)).unwrap_or(0)
+    }
+}
+
+/// A random view of up to 16 KiB built from the families the meter has to
+/// stop: formatting runs of up to 63 attributes over all formatting names,
+/// pops that reconstruct them, misnested `<a>` / `<nobr>`, `<div>` and end
+/// tags, values, and tokenizer errors.
+fn random_heavy(rng: &mut Rng) -> String {
+    const NAMES: [&str; 14] = [
+        "b", "i", "a", "nobr", "font", "u", "s", "em", "strong", "code", "tt", "big", "small", "strike",
+    ];
+    const PIECES: [&str; 16] = [
+        "<p>x",
+        "</div>x",
+        "<div>",
+        "<li>x",
+        "<h1>x",
+        "<table>x",
+        "<option>x",
+        "</b>",
+        "</a>",
+        "</nobr>",
+        "x",
+        "<p>",
+        "<ul><li>",
+        "<body>",
+        "\0",
+        "&#0;",
+    ];
+    let mut s = String::new();
+    let target = 2_000 + rng.below(16 * 1024 - 2_000);
+    while s.len() < target {
+        if rng.below(3) == 0 {
+            let name = NAMES.get(rng.below(NAMES.len())).copied().unwrap_or("b");
+            let k = rng.below(64);
+            s.push_str(&fmt_tag(name, k, rng.below(1 << 16)));
+        } else {
+            s.push_str(PIECES.get(rng.below(PIECES.len())).copied().unwrap_or("x"));
+        }
+    }
+    s
+}
+
+/// The search for a call the parse-work budget does not bound (B10 fix
+/// round 3, design section 4.5), repeated on the production detector pair:
+/// every reconstruction pop with 16-64 formatting tags of 1-63 attributes,
+/// misnested `<a>` and nested `<nobr>`, Noah's Ark with an error flood,
+/// twelve-name pools, a reparse of each, and 2 000 random heavy views. Stage
+/// one times every candidate three times; stage two times the slowest 25
+/// fifteen times. It prints the slowest and what the detector did with each.
+#[test]
+#[ignore = "timing evidence; run in release with --ignored --nocapture"]
+fn xss_detector_worst_case_search() -> TestResult {
+    const KIB16: usize = 16 * 1024;
+    let mut candidates: Vec<(String, String)> = Vec::new();
+    for b in ["", "<body>"] {
+        let base = 1 + usize::from(!b.is_empty());
+        for (open, pop) in [
+            ("<p>", "<p>x"),
+            ("<p>", "<h1>x"),
+            ("<ul><li>", "<li>x"),
+            ("<table><tr><td>", "<p>x"),
+            ("<select><option>", "<option>x"),
+        ] {
+            for f in [16usize, 24, 32, 40, 45, 56, 64] {
+                for k in [0usize, 15, 31, 47, 63] {
+                    let rounds = 256 - base - f - open.matches('<').count();
+                    let input = format!("{b}{}", recon(open, "b", f, k, pop, rounds));
+                    if input.len() <= KIB16 {
+                        candidates.push((format!("recon {b}{open}{pop} f={f} k={k} r={rounds}"), input));
+                    }
+                }
+            }
+        }
+        let misnested_params = ["a", "nobr"].into_iter().flat_map(|tag| {
+            [8usize, 16, 28, 40, 64].into_iter().flat_map(move |units| {
+                [15usize, 31, 47, 63]
+                    .into_iter()
+                    .flat_map(move |k| [1usize, 2, 4, 8].into_iter().map(move |d| (tag, units, k, d)))
+            })
+        });
+        for (tag, units, k, d) in misnested_params {
+            let input = misnested(b, tag, units, k, d);
+            if units * (d + 1) + base <= 256 && input.len() <= KIB16 {
+                candidates.push((format!("misnested {b}<{tag}> u={units} k={k} d={d}"), input));
+            }
+        }
+        for f in [20usize, 26, 30, 36, 40, 45, 50, 64] {
+            let run: String = (0..f).map(|i| short_tag("b", 58, i)).collect();
+            candidates.push((
+                format!("noah {b}{f} x 59 + error flood"),
+                error_flood_after(&format!("{b}<p>{run}")),
+            ));
+        }
+        for e in [36usize, 60, 84, 103, 120] {
+            let run = spread_pool(e);
+            for rounds in [1usize, 3, 40] {
+                let input = format!("{b}<p>{run}{}", "<p>x".repeat(rounds));
+                if input.len() <= KIB16 {
+                    candidates.push((format!("spread {b}12 names {e} x 59 + {rounds} <p>x"), input));
+                }
+            }
+        }
+    }
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    for i in 0..2_000 {
+        candidates.push((format!("random heavy #{i}"), random_heavy(&mut rng)));
+    }
+    println!("{} candidates; load: {}", candidates.len(), load_average());
+    let mut stage1 = Vec::with_capacity(candidates.len());
+    for (label, input) in &candidates {
+        let (_, med, decision) = time_pair(input, 3)?;
+        stage1.push((med, label, input, decision));
+    }
+    stage1.sort_by_key(|c| std::cmp::Reverse(c.0));
+    println!("stage 2: the slowest 25, min / median of {RUNS} runs");
+    let mut stage2 = Vec::new();
+    for (_, label, input, _) in stage1.iter().take(25) {
+        let (min, med, decision) = time_pair(input, RUNS)?;
+        stage2.push((med, min, label, input.len(), decision));
+    }
+    stage2.sort_by_key(|c| std::cmp::Reverse(c.0));
+    for (med, min, label, bytes, decision) in &stage2 {
+        println!("  {min:>10.3?} / {med:>10.3?}  {label} ({bytes} bytes, {decision})");
+    }
+    println!("load after: {}", load_average());
+    Ok(())
 }
