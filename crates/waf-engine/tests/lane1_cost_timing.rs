@@ -199,8 +199,18 @@ fn header_scope_bytes(probe: &ContentSecuritySubsystem, ctx: &RequestCtx) -> Opt
     }
 }
 
+/// `user-agent` keeps the browser value in front, so the bot check lets the
+/// request through to Lane 1, and carries the unit after it.
+fn user_agent(unit: &str, len: usize) -> (String, String) {
+    let fill = repeat_to(unit, len.saturating_sub(BROWSER_UA.len() + 1));
+    ("user-agent".to_string(), format!("{BROWSER_UA} {fill}"))
+}
+
 fn envelope_headers(unit: &str, len: usize) -> Vec<(String, String)> {
-    let mut headers = vec![("cookie".to_string(), format!("c={}", repeat_to(unit, 16 * KIB - 2)))];
+    let mut headers = vec![
+        ("cookie".to_string(), format!("c={}", repeat_to(unit, 16 * KIB - 2))),
+        user_agent(unit, len),
+    ];
     for name in FILLED_HEADERS {
         headers.push((name.to_string(), repeat_to(unit, len)));
     }
@@ -227,7 +237,10 @@ fn at_envelope(probe: &ContentSecuritySubsystem, unit: &str, budget: usize) -> (
 
 fn uncapped(unit: &str) -> (String, Vec<(String, String)>) {
     let query = format!("q={}", repeat_to(unit, 64 * KIB - 2));
-    let mut headers = vec![("cookie".to_string(), format!("c={}", repeat_to(unit, 32 * KIB - 2)))];
+    let mut headers = vec![
+        ("cookie".to_string(), format!("c={}", repeat_to(unit, 32 * KIB - 2))),
+        user_agent(unit, 32 * KIB),
+    ];
     for name in FILLED_HEADERS {
         headers.push((name.to_string(), repeat_to(unit, 32 * KIB)));
     }
@@ -303,15 +316,25 @@ impl Bench<'_> {
         let mut t = Vec::new();
         let mut last = String::new();
         for _ in 0..RUNS {
-            let ctx = request(self.next_seed(), query, headers, body);
+            // The header phase sees no body, as in the gateway.
+            let seed = self.next_seed();
             let mut st = ContentInspectionState::new(self.lane1.config().budget);
             if after_header {
-                let _ = self.lane1.evaluate_scoped(&ctx, InspectionScope::Header, &mut st);
+                let head = request(seed, query, headers, b"");
+                let _ = self.lane1.evaluate_scoped(&head, InspectionScope::Header, &mut st);
             }
+            let ctx = request(seed, query, headers, body);
+            let before = st.lane1_scanned_bytes();
             let started = Instant::now();
             let v = self.lane1.evaluate_scoped(&ctx, InspectionScope::Body, &mut st);
             t.push(started.elapsed());
-            last = format!("{} scanned={:?}", verdict_name(&v), st.lane1_scanned_bytes());
+            let after = st.lane1_scanned_bytes();
+            last = format!(
+                "{}, window scanned header {} B, body {} B",
+                verdict_name(&v),
+                after.0 - before.0,
+                after.1 - before.1
+            );
         }
         (median(t), last)
     }
@@ -321,9 +344,13 @@ impl Bench<'_> {
         let mut t = Vec::new();
         let mut last = String::new();
         for _ in 0..RUNS {
-            let mut ctx = request(self.next_seed(), query, headers, body);
+            // The header phase sees no body, as in the gateway.
+            let mut ctx = request(self.next_seed(), query, headers, b"");
             let mut st = self.engine.new_content_inspection_state();
             let _ = self.rt.block_on(self.engine.inspect_with_state(&mut ctx, &mut st));
+            ctx.body_preview = Bytes::copy_from_slice(body);
+            ctx.content_length = u64::try_from(body.len()).unwrap_or(u64::MAX);
+            ctx.method = "POST".into();
             let started = Instant::now();
             let d = self.rt.block_on(
                 self.engine
