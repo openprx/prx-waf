@@ -1,0 +1,8 @@
+--REAL
+Content-Disposition: form-data; name="title"
+
+hello--REAL
+Content-Disposition: form-data; name="f"; filename="shell.php"
+
+xyz
+--REAL--

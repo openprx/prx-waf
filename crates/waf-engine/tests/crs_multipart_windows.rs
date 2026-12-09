@@ -2,7 +2,8 @@
 //!
 //! Every case runs a real `WafEngine` built from the shipped
 //! `configs/default.toml` with the OWASP CRS loaded, a benign browser
-//! `User-Agent`, and the request driven the way the gateway drives it: the
+//! `User-Agent`, the prx-waf-native Lane 1 detectors off for the host (see
+//! [`host`]), and the request driven the way the gateway drives it: the
 //! header phase with no body, then the body in windows of at least 64 KiB that
 //! replay the last 4 KiB of the previous one, each in its own `RequestCtx`
 //! carrying the declared `Content-Length` and its true offset, one
@@ -96,14 +97,29 @@ fn shipped_engine() -> Result<WafEngine, Box<dyn std::error::Error>> {
     Ok(engine)
 }
 
+/// The shipped host with the prx-waf-native Lane 1 detectors off, as
+/// `tests/ftw/run.sh` configures its hosts: these cases pin the strict
+/// multipart refusal and the CRS verdict, which a Lane 1 rule reading the
+/// same payload first would otherwise decide. `crs_multipart_bypass.rs`
+/// keeps one case with Lane 1 on.
 fn host(log_only: bool) -> Arc<HostConfig> {
-    Arc::new(HostConfig {
+    let mut host = HostConfig {
         code: "h1".into(),
         host: "example.com".into(),
         guard_status: true,
         log_only_mode: log_only,
         ..HostConfig::default()
-    })
+    };
+    let defense = &mut host.defense_config;
+    defense.bot = false;
+    defense.sqli = false;
+    defense.xss = false;
+    defense.scan = false;
+    defense.rce = false;
+    defense.sensitive = false;
+    defense.dir_traversal = false;
+    defense.owasp_set = true;
+    Arc::new(host)
 }
 
 /// A distinct documentation-range client per request, so the shipped CC
@@ -451,10 +467,11 @@ async fn m4_xss_and_command_injection_in_a_continued_field_are_inspected() -> Te
 
 /// M5: inside the value of field `q`, a forged delimiter line and file-part
 /// header placed so the second window starts exactly at `--<boundary>`. The
-/// bytes before it on the same line make it field data: the origin sees one
-/// field holding the injection, and so must CRS.
+/// bytes before it on the same line make it no delimiter line, so no part
+/// opens there; and since Django splits a part at the delimiter anywhere,
+/// the delimiter in the middle of the line is refused (R6-1).
 #[tokio::test]
-async fn m5_a_forged_delimiter_at_a_window_start_is_field_data() -> TestResult {
+async fn m5_a_forged_delimiter_at_a_window_start_is_refused() -> TestResult {
     let engine = shipped_engine()?;
     let mut ips = Clients(500);
     let mut wrong = Vec::new();
@@ -481,7 +498,7 @@ async fn m5_a_forged_delimiter_at_a_window_start_is_field_data() -> TestResult {
             "the injection is past the first window"
         );
         let verdict = drive(&engine, &mut ips, body.as_bytes(), read).await;
-        if !verdict.blocked_by_crs() {
+        if !verdict.strict("embedded_delimiter") {
             wrong.push(format!("{}: {verdict:?}", scheme_label(read)));
         }
     }
@@ -803,13 +820,13 @@ async fn m15_a_line_that_only_starts_with_the_delimiter_is_refused() -> TestResu
 }
 
 /// M18 (review probe E1): a part header line that ends in LF, then an empty
-/// line that ends in CRLF. PHP, and this scanner, end the header block
-/// there, so the field after it is `bio` and its value is inspected; a
-/// parser that looks only for CRLF CRLF or LF LF finds no header terminator
-/// and drops the part. The payload is one only CRS reads (Lane 1 lets it
-/// pass), in the first window and past it.
+/// line that ends in CRLF, in a CRLF body. PHP ends the header block there,
+/// and the field after it is `bio`; a parser that needs CRLF throughout reads
+/// the line on past the bare LF. A header line in the body's other line-break
+/// style is refused (R6-1), in the first window and past it, so the payload
+/// is never left to one reading.
 #[tokio::test]
-async fn m18_a_header_block_ended_by_lf_then_crlf_is_read() -> TestResult {
+async fn m18_a_header_block_ended_by_lf_then_crlf_is_refused() -> TestResult {
     let engine = shipped_engine()?;
     let mut ips = Clients(1480);
     let mut wrong = Vec::new();
@@ -823,7 +840,7 @@ async fn m18_a_header_block_ended_by_lf_then_crlf_is_read() -> TestResult {
         body.push_str(&close());
         for read in schemes() {
             let verdict = drive(&engine, &mut ips, body.as_bytes(), read).await;
-            if !verdict.blocked_by_crs() {
+            if !verdict.strict("invalid_part_header") {
                 wrong.push(format!("pad {pad}, {}: {verdict:?}", scheme_label(read)));
             }
         }
@@ -1180,10 +1197,11 @@ async fn control_a_66_kb_envelope_with_the_payload_last_blocks() -> TestResult {
 // ── 7.2 benign traffic ───────────────────────────────────────────────────────
 
 /// A 10 MiB binary upload whose content holds lines that look like the
-/// delimiter but are not one: they start with part of it, or hold it later
-/// on the line. The whole body stays at 10 MiB, the ceiling CRS-920160
+/// delimiter but are not one: they start with part of it, or hold part of it
+/// later on the line. The whole body stays at 10 MiB, the ceiling CRS-920160
 /// enforces on the declared length. RFC 2046 lets no part hold a line that
-/// starts with the whole delimiter, and one that does is refused (M15).
+/// starts with the whole delimiter, and one that does is refused (M15); the
+/// whole delimiter anywhere else in a part is refused too (R6-1).
 #[tokio::test]
 async fn benign_a_ten_mib_binary_upload_passes() -> TestResult {
     let engine = shipped_engine()?;
@@ -1192,9 +1210,9 @@ async fn benign_a_ten_mib_binary_upload_passes() -> TestResult {
     let part_of = BOUNDARY.get(..BOUNDARY.len() - 1).unwrap_or_default();
     for (i, decoy) in [
         format!("\r\n--{part_of}X\r\n"),
-        format!("\r\n --{BOUNDARY}\r\n"),
-        format!("\r\nx--{BOUNDARY}--\r\n"),
-        format!("\n\t--{BOUNDARY}{}z\n", " ".repeat(64)),
+        format!("\r\n --{part_of}\r\n"),
+        format!("\r\nx-{BOUNDARY}--\r\n"),
+        format!("\n\t--{part_of}{}z\n", " ".repeat(64)),
         format!("\r\n--{part_of}\u{1}\u{2}\n"),
     ]
     .iter()

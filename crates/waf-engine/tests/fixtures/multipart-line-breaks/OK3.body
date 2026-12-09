@@ -1,0 +1,11 @@
+--REAL
+Content-Disposition: form-data; name="note"
+
+line one
+line two
+--REAL
+Content-Disposition: form-data; name="f"; filename="a.txt"
+
+row one
+row two
+--REAL--

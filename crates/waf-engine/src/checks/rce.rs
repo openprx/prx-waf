@@ -165,13 +165,16 @@ const RCE_001_LINE: &str = concat!(
 /// value or another separator. A `"` counts as the end of the value: it closes
 /// the JSON string the value sits in (`{"host":"1;'whoami'"}`).
 ///
-/// Up to three blanks may sit in front of the separator, as RCE-001 branch (d)
-/// allows for the unquoted twin (`127.0.0.1 ;curl …`). A double quote may carry
-/// the backslash JSON escapes it with (`{"host":"1;\"curl\" …"}`), because
-/// Lane 1 reads a JSON body undecoded; the `\` of a closing `\"` also ends an
-/// argument-less `whoami` or `uname`.
+/// Any run of blanks other than a line break may sit in front of the separator
+/// (`127.0.0.1    ;'curl' …`), as RCE-018/019 allow for the unquoted twin; a
+/// vertical tab, form feed or no-break space counts as a blank there, because
+/// the value-like head stops at it while a shell reads it as part of the word
+/// in front of the separator. A double quote may carry the backslash JSON
+/// escapes it with (`{"host":"1;\"curl\" …"}`), because Lane 1 reads a JSON
+/// body undecoded; the `\` of a closing `\"` also ends an argument-less
+/// `whoami` or `uname`.
 const RCE_001_QUOTED: &str = concat!(
-    r#"(?:^[^\s|;&`]{0,64}|[=?:,"'\[{(][^\s|;&`]{0,64})[ \t]{0,3}"#,
+    r#"(?:^[^\s|;&`]{0,64}|[=?:,"'\[{(][^\s|;&`]{0,64})[^\S\r\n]*"#,
     r"(?:[;&`\r\n]{1,2}|\|\|?)[ \t]{0,4}",
     r#"(?:(?:'(?:whoami|uname)'|\\?"(?:whoami|uname)\\?")[ \t]{0,4}(?:$|[;|&`\r\n"\\])"#,
     r"|(?:'(?:whoami|uname|curl|wget|nc|ncat|netcat|nmap|bash|zsh|sh|python[23]?|perl|ruby|php|cat|rm|chmod|base64|mkfifo)'",
@@ -984,6 +987,14 @@ mod tests {
             ("", r#"{"host":"192.0.2.1;\"curl\" http://example.invalid/x"}"#),
             ("", r#"{"host":"192.0.2.1;\"whoami\""}"#),
             ("", r#"{"host":"192.0.2.1 ;\"uname\" -a"}"#),
+            // Any run of blanks other than a line break in front of the
+            // separator: four or more blanks, a tab run, VT, FF, NBSP.
+            ("", "192.0.2.1    ;'curl' http://example.invalid/x"),
+            ("", "192.0.2.1\t\t\t\t\t&&'whoami'"),
+            ("", "192.0.2.1\x0b;'curl' http://example.invalid/x"),
+            ("", "192.0.2.1\x0c ;\"uname\" -a"),
+            ("", "192.0.2.1\u{a0};'whoami'"),
+            ("", r#"{"host":"192.0.2.1    ;\"curl\" http://example.invalid/x"}"#),
         ] {
             assert_eq!(
                 rule_of(query, body).as_deref(),
@@ -1007,6 +1018,11 @@ mod tests {
             "Item 3 ;'curl' is great",
             r#"{"note":"a ;\"curl\" is a tool"}"#,
             r#"{"csv":"\"tool\";\"curl\"\n"}"#,
+            // The same behind a padded separator.
+            "x    ;'whoami' is a command",
+            "Item 3      ;'curl' is great",
+            "name    ;\"id\"    ;\"cat\" food",
+            "\"tool\"\t\t;\"curl\"",
         ] {
             assert!(rule_of("", body).is_none(), "quoted word must not fire: {body:?}");
         }

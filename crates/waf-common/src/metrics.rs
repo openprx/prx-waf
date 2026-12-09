@@ -2220,9 +2220,9 @@ mod tests {
         assert_eq!(distinct, 17, "16 bounded hosts plus __other__");
     }
 
-    /// `docs/metrics.md` gives the worst case as `28H + 236` series, `H` being
+    /// `docs/metrics.md` gives the worst case as `28H + 243` series, `H` being
     /// `max_host_labels`: 28 per host label value (4 request actions, 5 status
-    /// classes, 19 duration samples) for `H` hosts plus `__other__`, and 208
+    /// classes, 19 duration samples) for `H` hosts plus `__other__`, and 215
     /// without a host label. Counted here on the real exposition, with more
     /// hostnames than the bound admits, so the documented figures and the code
     /// cannot drift apart.

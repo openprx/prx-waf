@@ -1,0 +1,10 @@
+--REAL
+Content-Disposition: form-data; name="title"
+
+hello
+--REAL
+Content-Disposition: form-data; name="avatar"; filename=""
+Content-Type: application/octet-stream
+
+
+--REAL--

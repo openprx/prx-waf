@@ -307,9 +307,11 @@ detectors, so SQL injection inside a message is not seen by the CRS rules that
 read `ARGS`, as in v0.3.0 for every `+json` type. When the first message's
 length bytes, NULs removed, are whitespace, `{`, `[`, `"` or `'` (for example
 lengths 9, 10, 13, 30, 32, 34, 39, 91 and 123), the body's UTF-8 reading opens
-and the messages are read as JSON members (R9). Such a benign stream can then
-score at paranoia level 2. A reader that understands the envelope is a
-follow-up.
+and the messages are read as JSON members (R9). Such a benign stream passes at
+paranoia level 1 and is likely to be refused at paranoia level 2 (in our
+probes, 50 of 52 opened streams over four message shapes; the same messages
+sent as one JSON array were refused at paranoia level 2 in three of the four).
+A reader that understands the envelope is a follow-up.
 
 **Note: JSON behind a leading comment under an XML type.** A body under an XML
 type is read as JSON only when its first significant byte is `{` or `[`. One

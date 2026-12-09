@@ -1,0 +1,2 @@
+# Multipart bodies whose CR and LF bytes are the test: never convert them.
+* -text
