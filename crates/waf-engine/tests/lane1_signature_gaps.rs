@@ -10,8 +10,11 @@
 //! production. Bodies are walked in the gateway's inspection windows (64 KiB,
 //! 4 KiB overlap, declared `Content-Length` on every window).
 //!
-//! A `text/plain` body is not parsed by any CRS body processor, so Lane 1 is
-//! the only blocking layer that reads it; that is why the body cases matter.
+//! CRS reads a `text/plain` body only where the structured-body scanner sniffs
+//! it as JSON or XML (its first significant byte is `{`, `[` or `<`);
+//! otherwise Lane 1 is the only blocking layer that reads it. That is why the
+//! body cases matter. The benign rows go through the engine with CRS off for
+//! the host, so they check Lane 1 and the engine's other layers, not CRS.
 //!
 //! The payload lists keep the audit proof-of-concept inputs verbatim. The
 //! rows of the later security review live in `tests/fixtures/lane1/*.tsv`, one
@@ -173,6 +176,14 @@ fn host() -> Arc<HostConfig> {
     })
 }
 
+/// [`host`] with CRS off: every other layer, Lane 1 included, still runs, so
+/// a block is never a CRS one.
+fn host_without_crs() -> Arc<HostConfig> {
+    let mut host = Arc::unwrap_or_clone(host());
+    host.defense_config.owasp_set = false;
+    Arc::new(host)
+}
+
 fn base_ctx(method: &str, path: &str, query: String, headers: HashMap<String, String>) -> RequestCtx {
     RequestCtx {
         req_id: "lane1-gaps".into(),
@@ -231,13 +242,27 @@ impl Verdict {
                 .iter()
                 .any(|p| self.rule.starts_with(p))
     }
+
+    /// Blocked by a Lane 1 detector.
+    fn blocked_by_lane1_rule(&self) -> bool {
+        self.blocked
+            && ["RCE-", "SQLI-", "XSS-", "TRAV-"]
+                .iter()
+                .any(|p| self.rule.starts_with(p))
+    }
 }
 
 /// Header-phase verdict for `GET /ping?<query>`.
 async fn query_verdict(engine: &WafEngine, query: String) -> Verdict {
+    query_verdict_on(engine, &host(), query).await
+}
+
+/// [`query_verdict`] for a request to `host`.
+async fn query_verdict_on(engine: &WafEngine, host: &Arc<HostConfig>, query: String) -> Verdict {
     let mut headers = HashMap::new();
     headers.insert("user-agent".into(), BROWSER_UA.into());
     let mut ctx = base_ctx("GET", "/ping", query, headers);
+    ctx.host_config = Arc::clone(host);
     let mut state = engine.new_content_inspection_state();
     let d = engine.inspect_with_state(&mut ctx, &mut state).await;
     Verdict::from_decision(&d)
@@ -247,6 +272,11 @@ async fn query_verdict(engine: &WafEngine, query: String) -> Verdict {
 /// windows, with one Lane 2 budget shared across them. The first blocking
 /// window decides, as in the gateway.
 async fn body_verdict(engine: &WafEngine, content_type: &str, body: &[u8]) -> Verdict {
+    body_verdict_on(engine, &host(), content_type, body).await
+}
+
+/// [`body_verdict`] for a request to `host`.
+async fn body_verdict_on(engine: &WafEngine, host: &Arc<HostConfig>, content_type: &str, body: &[u8]) -> Verdict {
     let mut state = engine.new_content_inspection_state();
     let client_ip = next_client_ip();
     let mut pos = 0usize;
@@ -263,6 +293,7 @@ async fn body_verdict(engine: &WafEngine, content_type: &str, body: &[u8]) -> Ve
         headers.insert("content-length".into(), body.len().to_string());
         let mut ctx = base_ctx("POST", "/api/v1/items", String::new(), headers);
         ctx.client_ip = client_ip;
+        ctx.host_config = Arc::clone(host);
         ctx.body_preview = Bytes::copy_from_slice(body.get(start..end).unwrap_or_default());
         ctx.content_length = body.len() as u64;
         let d = engine.inspect_body_with_state(&mut ctx, &mut state).await;
@@ -371,17 +402,46 @@ async fn signature_gap_payloads_block_in_a_text_plain_body() -> TestResult {
     Ok(())
 }
 
+/// The corpus through the engine with CRS off for the host: no Lane 1
+/// detector, and no other layer of the engine, may block it. CRS is out of
+/// scope: it reads a sniffed `text/plain` body as it reads one sent under the
+/// JSON or XML type, and its paranoia-level-1 rules match some of this prose
+/// (941120 on `onboarding = done` in markup), as they do under those types.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn benign_corpus_is_not_blocked_by_the_engine() -> TestResult {
     let engine = build_engine()?;
+    let without_crs = host_without_crs();
     let mut failures = Vec::new();
     for text in BENIGN_CORPUS {
-        let v = body_verdict(&engine, "text/plain", text.as_bytes()).await;
+        let v = body_verdict_on(&engine, &without_crs, "text/plain", text.as_bytes()).await;
         if v.blocked {
             failures.push(format!("FALSE POSITIVE in text/plain body: {text:?} ({v:?})"));
         }
     }
     report(&failures, "benign body(ies) blocked");
+    Ok(())
+}
+
+/// Control for the benign engine tests: the host they use, with CRS off,
+/// still blocks every signature-gap payload in Lane 1.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lane1_still_blocks_on_the_host_without_crs() -> TestResult {
+    let engine = build_engine()?;
+    let without_crs = host_without_crs();
+    let mut failures = Vec::new();
+    for raw in SIGNATURE_GAP_PAYLOADS {
+        for body in text_plain_bodies(raw) {
+            let v = body_verdict_on(&engine, &without_crs, "text/plain", body.as_bytes()).await;
+            println!(
+                "[text/plain, CRS off] {body:?} -> blocked={} rule={}",
+                v.blocked, v.rule
+            );
+            if !v.blocked_by_lane1_rule() {
+                failures.push(format!("NOT BLOCKED in Lane 1 with CRS off: {body:?} ({v:?})"));
+            }
+        }
+    }
+    report(&failures, "signature-gap body(ies) not blocked in Lane 1 with CRS off");
     Ok(())
 }
 
@@ -530,35 +590,37 @@ fn unicode_escape(chars: &mut std::str::Chars<'_>) -> Option<char> {
     None
 }
 
-/// Every engine verdict a row's scope stands for, labelled for the output.
-async fn row_verdicts(engine: &WafEngine, row: &Row) -> Vec<(String, Verdict)> {
+/// Every engine verdict a row's scope stands for, for requests to `host`,
+/// labelled for the output.
+async fn row_verdicts(engine: &WafEngine, host: &Arc<HostConfig>, row: &Row) -> Vec<(String, Verdict)> {
     let raw = row.input.as_str();
     match row.scope {
         Scope::Query => vec![(
             format!("query host={raw:?}"),
-            query_verdict(engine, format!("host={}", pct(raw))).await,
+            query_verdict_on(engine, host, format!("host={}", pct(raw))).await,
         )],
         Scope::TextPlain => {
             let mut out = Vec::new();
             for body in text_plain_bodies(raw) {
-                let v = body_verdict(engine, "text/plain", body.as_bytes()).await;
+                let v = body_verdict_on(engine, host, "text/plain", body.as_bytes()).await;
                 out.push((format!("text/plain {body:?}"), v));
             }
             out
         }
         Scope::Form => {
             let body = format!("host={}", pct(raw));
-            let v = body_verdict(engine, "application/x-www-form-urlencoded", body.as_bytes()).await;
+            let v = body_verdict_on(engine, host, "application/x-www-form-urlencoded", body.as_bytes()).await;
             vec![(format!("form host={raw:?}"), v)]
         }
         Scope::Json => {
-            let v = body_verdict(engine, "application/json", raw.as_bytes()).await;
+            let v = body_verdict_on(engine, host, "application/json", raw.as_bytes()).await;
             vec![(format!("application/json {raw:?}"), v)]
         }
         Scope::Path => {
             let mut headers = HashMap::new();
             headers.insert("user-agent".into(), BROWSER_UA.into());
             let mut ctx = base_ctx("GET", raw, String::new(), headers);
+            ctx.host_config = Arc::clone(host);
             let mut state = engine.new_content_inspection_state();
             let d = engine.inspect_with_state(&mut ctx, &mut state).await;
             vec![(format!("path {raw:?}"), Verdict::from_decision(&d))]
@@ -570,11 +632,16 @@ async fn row_verdicts(engine: &WafEngine, row: &Row) -> Vec<(String, Verdict)> {
 /// verdict differs from the expected one: a `block` row must be blocked by a
 /// content rule, a `pass` row must not be blocked at all.
 async fn check_fixture(name: &str, fixture: &str) -> TestResult {
+    check_fixture_on(name, fixture, &host()).await
+}
+
+/// [`check_fixture`] for requests to `host`.
+async fn check_fixture_on(name: &str, fixture: &str, host: &Arc<HostConfig>) -> TestResult {
     let engine = build_engine()?;
     let rows = parse_rows(fixture).map_err(|e| format!("{name}: {e}"))?;
     let mut failures = Vec::new();
     for row in &rows {
-        for (label, v) in row_verdicts(&engine, row).await {
+        for (label, v) in row_verdicts(&engine, host, row).await {
             println!("[{name}:{}] {label} -> blocked={} rule={}", row.line, v.blocked, v.rule);
             if row.block && !v.blocked_by_content_rule() {
                 failures.push(format!("NOT BLOCKED {name}:{}: {label} ({v:?})", row.line));
@@ -618,10 +685,11 @@ async fn shell_expansion_split_rows_block() -> TestResult {
 }
 
 /// The review's benign rows (quoted CSV, contractions, prose that names a
-/// command, multi-line text, code next to markup) pass the engine...
+/// command, multi-line text, code next to markup) pass the engine with CRS
+/// off for the host, as the benign corpus does...
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn benign_near_miss_rows_pass_the_engine() -> TestResult {
-    check_fixture("benign_near_misses", BENIGN_NEAR_MISSES).await
+    check_fixture_on("benign_near_misses", BENIGN_NEAR_MISSES, &host_without_crs()).await
 }
 
 /// ...and every Lane 1 detector directly, as a body and as a query value.

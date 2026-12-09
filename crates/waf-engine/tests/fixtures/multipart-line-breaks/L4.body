@@ -1,0 +1,10 @@
+--REAL
+Content-Disposition: form-data; name="title"
+
+hello
+--REAL
+Content-Disposition: form-data; name="bio"; filename="a.txt"
+Content-Type: text/plain
+
+<details open ontoggle=alert(1)>
+--REAL--

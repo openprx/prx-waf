@@ -83,10 +83,10 @@ pub struct MetricsConfig {
     /// are folded into `__other__`.
     ///
     /// This is the only number in the file that decides how many time series
-    /// this process can produce, so it is worth setting deliberately: total
-    /// series is roughly `(max_host_labels + 1) x 26` plus a fixed ~200. The
-    /// default of 128 fits every deployment that fits in one node's routing
-    /// table with room to spare.
+    /// this process can produce, so it is worth setting deliberately: at most
+    /// `28 x max_host_labels + 236` series (`docs/metrics.md`). The default of
+    /// 128 fits every deployment that fits in one node's routing table with
+    /// room to spare.
     pub max_host_labels: usize,
 }
 
@@ -376,25 +376,52 @@ pub enum BudgetEvent {
     MultipartPartHeaderLinesExceeded,
 
     // ── §1.3 CRS body processors ─────────────────────────────────────────────
-    /// Body over 64 KiB: the JSON processor is skipped, so no `ARGS_POST`.
-    CrsJsonBodyTooLarge,
-    /// Body over 64 KiB: the XML processor is skipped, so no `XML:` targets.
-    CrsXmlBodyTooLarge,
-    /// JSON nested past 64 bracket levels — parse declined outright.
-    CrsJsonInputTooDeep,
-    /// A JSON subtree past 32 levels is not descended.
-    CrsJsonDepthExceeded,
-    /// The JSON walk stopped at 512 members or 16 384 node visits.
+    /// A body window held more than 512 named JSON members (or 64 KiB of
+    /// names): the rest of that window is folded into one anonymous member.
+    /// Values still reach `ARGS`, names no longer reach `ARGS_NAMES`.
+    /// **Unit: windows.**
     CrsJsonArgsExceeded,
-    /// The XML reader stopped at 20 000 events.
-    CrsXmlEventsExceeded,
-    /// XML text accumulation truncated at 64 KiB.
-    CrsXmlTextTruncated,
-    /// Attributes past the 512th on one element are dropped.
+    /// A body window held more than 512 XML attribute values: the rest of
+    /// that window is folded into one member. **Unit: windows.**
     CrsXmlAttrsExceeded,
     /// urlencoded parameters past the 256th are folded into one anonymous
     /// member: values still reach `ARGS`, names no longer reach `ARGS_NAMES`.
     FormArgsFolded,
+
+    // ── §1.3 structured-body scanner ─────────────────────────────────────────
+    // The first uninspectable condition of a JSON or XML body routed by its
+    // `Content-Type`, counted once per request whatever
+    // `content_security.uninspectable_body` then decides (`403` rule
+    // `BODY-200002` under `block`, forwarded under `allow`).
+    /// A byte the lenient JSON dialect cannot place inside the first value.
+    StructuredJsonSyntax,
+    /// JSON nested deeper than 512 containers.
+    StructuredJsonDepth,
+    /// A `charset` parameter off the route's allowlist, given twice, or naming
+    /// UTF-16 / UTF-32 for a body whose bytes are not.
+    StructuredCharset,
+    /// An XML error other than a construct cut by a window end.
+    StructuredXmlSyntax,
+    /// One XML start tag, PI, declaration or DOCTYPE over 64 KiB.
+    StructuredXmlMarkupBytes,
+    /// A UTF-32 or EBCDIC XML body, or an XML declaration whose `encoding` is
+    /// off the allowlist or disagrees with the bytes.
+    StructuredXmlEncoding,
+    /// An XML DOCTYPE that declares an entity or names an external subset.
+    StructuredXmlEntity,
+    /// The caller skipped body bytes between two inspection windows.
+    StructuredWindowDesync,
+    /// An uninspectable routed body forwarded because
+    /// `uninspectable_body = "allow"`.
+    StructuredOptOutAllow,
+    /// A body read as JSON by sniffing (no or an unclaimed `Content-Type`)
+    /// hit an error or the depth cap and fell back to literal extraction.
+    /// Not refused.
+    StructuredSniffedFallback,
+    /// A routed JSON body used a deviation from RFC 8259 that the lenient
+    /// dialect reads (comments, single quotes, `NaN`, …). Not refused; a
+    /// burst from one client is differential probing. **Unit: requests.**
+    StructuredJsonTolerated,
 
     // ── §2.1 Lane 2 work budget ──────────────────────────────────────────────
     /// `max_fields_per_phase`.
@@ -539,7 +566,7 @@ impl BudgetEvent {
     /// Every variant, in declaration order. The exposition walks this, so a new
     /// variant appears in `/metrics` (at zero) the moment it is added — a
     /// counter an operator has never seen fire still has to be graphable.
-    const ALL: [Self; 61] = [
+    const ALL: [Self; 66] = [
         Self::HeaderValueCountExceeded,
         Self::HeaderFoldBytesExceeded,
         Self::DuplicateHost,
@@ -555,15 +582,20 @@ impl BudgetEvent {
         Self::MultipartPartsExceeded,
         Self::MultipartPartHeaderBytesExceeded,
         Self::MultipartPartHeaderLinesExceeded,
-        Self::CrsJsonBodyTooLarge,
-        Self::CrsXmlBodyTooLarge,
-        Self::CrsJsonInputTooDeep,
-        Self::CrsJsonDepthExceeded,
         Self::CrsJsonArgsExceeded,
-        Self::CrsXmlEventsExceeded,
-        Self::CrsXmlTextTruncated,
         Self::CrsXmlAttrsExceeded,
         Self::FormArgsFolded,
+        Self::StructuredJsonSyntax,
+        Self::StructuredJsonDepth,
+        Self::StructuredCharset,
+        Self::StructuredXmlSyntax,
+        Self::StructuredXmlMarkupBytes,
+        Self::StructuredXmlEncoding,
+        Self::StructuredXmlEntity,
+        Self::StructuredWindowDesync,
+        Self::StructuredOptOutAllow,
+        Self::StructuredSniffedFallback,
+        Self::StructuredJsonTolerated,
         Self::Lane2FieldsPerPhase,
         Self::Lane2FieldInputBytes,
         Self::Lane2AstAttempts,
@@ -641,15 +673,20 @@ impl BudgetEvent {
             Self::MultipartPartsExceeded => ("multipart", "parts"),
             Self::MultipartPartHeaderBytesExceeded => ("multipart", "part_header_bytes"),
             Self::MultipartPartHeaderLinesExceeded => ("multipart", "part_header_lines"),
-            Self::CrsJsonBodyTooLarge => ("crs_body_processor", "json_body_bytes"),
-            Self::CrsXmlBodyTooLarge => ("crs_body_processor", "xml_body_bytes"),
-            Self::CrsJsonInputTooDeep => ("crs_body_processor", "json_parse_input_depth"),
-            Self::CrsJsonDepthExceeded => ("crs_body_processor", "json_depth"),
             Self::CrsJsonArgsExceeded => ("crs_body_processor", "json_args"),
-            Self::CrsXmlEventsExceeded => ("crs_body_processor", "xml_events"),
-            Self::CrsXmlTextTruncated => ("crs_body_processor", "xml_text_bytes"),
             Self::CrsXmlAttrsExceeded => ("crs_body_processor", "xml_attrs"),
             Self::FormArgsFolded => ("crs_body_processor", "form_args"),
+            Self::StructuredJsonSyntax => ("structured_body", "json_syntax"),
+            Self::StructuredJsonDepth => ("structured_body", "json_depth"),
+            Self::StructuredCharset => ("structured_body", "charset"),
+            Self::StructuredXmlSyntax => ("structured_body", "xml_syntax"),
+            Self::StructuredXmlMarkupBytes => ("structured_body", "xml_markup_bytes"),
+            Self::StructuredXmlEncoding => ("structured_body", "xml_encoding"),
+            Self::StructuredXmlEntity => ("structured_body", "xml_entity"),
+            Self::StructuredWindowDesync => ("structured_body", "window_desync"),
+            Self::StructuredOptOutAllow => ("structured_body", "opt_out_allow"),
+            Self::StructuredSniffedFallback => ("structured_body", "sniffed_fallback"),
+            Self::StructuredJsonTolerated => ("structured_body", "json_tolerated"),
             Self::Lane2FieldsPerPhase => ("lane2_budget", "fields_per_phase"),
             Self::Lane2FieldInputBytes => ("lane2_budget", "field_input_bytes"),
             Self::Lane2AstAttempts => ("lane2_budget", "ast_attempts"),
@@ -1715,6 +1752,41 @@ mod tests {
         }
     }
 
+    /// The structured-body family is exactly the reasons the scanner can
+    /// report, and the CRS processor limits the scanner removed stay removed.
+    #[test]
+    fn structured_body_labels_are_the_scanner_reasons() {
+        let structured: Vec<&str> = BudgetEvent::ALL
+            .iter()
+            .map(|e| e.labels())
+            .filter(|(subsystem, _)| *subsystem == "structured_body")
+            .map(|(_, limit)| limit)
+            .collect();
+        assert_eq!(
+            structured,
+            [
+                "json_syntax",
+                "json_depth",
+                "charset",
+                "xml_syntax",
+                "xml_markup_bytes",
+                "xml_encoding",
+                "xml_entity",
+                "window_desync",
+                "opt_out_allow",
+                "sniffed_fallback",
+                "json_tolerated",
+            ]
+        );
+        let crs: Vec<&str> = BudgetEvent::ALL
+            .iter()
+            .map(|e| e.labels())
+            .filter(|(subsystem, _)| *subsystem == "crs_body_processor")
+            .map(|(_, limit)| limit)
+            .collect();
+        assert_eq!(crs, ["json_args", "xml_attrs", "form_args"]);
+    }
+
     #[test]
     fn budget_event_list_is_complete_and_indexes_uniquely() {
         for (i, event) in BudgetEvent::ALL.iter().enumerate() {
@@ -1809,6 +1881,11 @@ mod tests {
             "{text}"
         );
         assert!(text.contains(r#"subsystem="queue",limit="cluster_peer""#), "{text}");
+        assert!(
+            text.contains(r#"subsystem="structured_body",limit="json_syntax""#),
+            "{text}"
+        );
+        assert!(!text.contains(r#"limit="json_body_bytes""#), "{text}");
         assert!(text.contains("prxwaf_detections_total"), "{text}");
         assert!(text.contains(r#"phase="sql_injection",action="block""#), "{text}");
         assert!(text.contains("prxwaf_inspection_duration_seconds_bucket"), "{text}");
@@ -2141,6 +2218,29 @@ mod tests {
         }
         let distinct = s.hosts.occupied().count();
         assert_eq!(distinct, 17, "16 bounded hosts plus __other__");
+    }
+
+    /// `docs/metrics.md` gives the worst case as `28H + 243` series, `H` being
+    /// `max_host_labels`: 28 per host label value (4 request actions, 5 status
+    /// classes, 19 duration samples) for `H` hosts plus `__other__`, and 215
+    /// without a host label. Counted here on the real exposition, with more
+    /// hostnames than the bound admits, so the documented figures and the code
+    /// cannot drift apart.
+    #[test]
+    fn the_documented_series_count_is_the_exposition() {
+        for (bound, documented) in [(0, 243), (4, 355), (16, 691), (128, 3_827)] {
+            let m = Metrics::new(bound);
+            for i in 0..bound + 3 {
+                m.state.hosts.resolve(&format!("host-{i}.example"));
+            }
+            let text = m.encode().expect("encode");
+            let series = text
+                .lines()
+                .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                .count();
+            assert_eq!(series, 28 * bound + 243, "max_host_labels = {bound}");
+            assert_eq!(series, documented, "the docs/metrics.md row for {bound}");
+        }
     }
 
     #[test]

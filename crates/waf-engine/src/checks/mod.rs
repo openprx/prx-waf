@@ -237,8 +237,8 @@ fn header_decoded_label(name: &str) -> &'static str {
 /// # Why Lane 1 needs one
 ///
 /// Lane 2 bounds its own work with `[content_security.budget]` and the CRS body
-/// processors decline anything over their hardcoded 64 KiB
-/// (`body_processors::MAX_BODY_BYTES`). Lane 1 had no equivalent, so its cost
+/// scanner is linear per window with constant state carried between windows.
+/// Lane 1 had no equivalent, so its cost
 /// tracked body size all the way to the 10 MiB inspection ceiling: measured at
 /// **+21.5 ms of CPU on a 64 KiB upload and +102 ms on a 1 MiB body**, against
 /// Lane 2's +74 µs and +20 µs on the same requests (`tests/perf/RESULTS.md`).
@@ -265,15 +265,15 @@ fn header_decoded_label(name: &str) -> &'static str {
 /// so "scan the first N bytes of each window" would still cost N × window-count
 /// on a large body — the exact term the budget exists to remove. Bounding the
 /// *request* instead of the window needs cumulative cross-window state, which
-/// the frozen `Check::check(&RequestCtx)` signature cannot carry. Second, skip
-/// is what this codebase already does at the same boundary
-/// (`body_processors.rs:130`, `:226`), so an operator learns one rule rather
-/// than two.
+/// the frozen `Check::check(&RequestCtx)` signature cannot carry. Second, a
+/// body over budget is not left uninspected: the CRS structured-body scanner
+/// reads JSON and XML bodies of any size window by window, and the CRS raw-body
+/// rules read every window.
 ///
 /// # Default
 ///
-/// [`Self::DEFAULT`] — 64 KiB, the same boundary the CRS body processors already
-/// draw. An unbounded Lane 1 is not a tuning preference an operator can be left
+/// [`Self::DEFAULT`] — 64 KiB, one gateway inspection window. An unbounded
+/// Lane 1 is not a tuning preference an operator can be left
 /// to discover: it is a denial of service reachable by posting a large body, no
 /// detector evasion required. [`Self::UNLIMITED`] stays available for an operator
 /// who deliberately chooses the coverage over the bound.
@@ -295,9 +295,7 @@ impl Lane1BodyBudget {
     /// `max_body_bytes = 0` still selects.
     pub const UNLIMITED: Self = Self { max_body_bytes: 0 };
 
-    /// The shipped default: 64 KiB, aligned with the CRS body processors'
-    /// `MAX_BODY_BYTES` so both detection chains stop reading a body at the same
-    /// size.
+    /// The shipped default: 64 KiB, one gateway inspection window.
     pub const DEFAULT: Self = Self {
         max_body_bytes: waf_common::content_security_config::DEFAULT_LANE1_MAX_BODY_BYTES,
     };
@@ -508,6 +506,21 @@ pub(crate) fn request_targets(ctx: &RequestCtx, body_budget: Lane1BodyBudget) ->
             if body_recursive != body_decoded {
                 targets.push(("body(decoded-recursive)", body_recursive));
             }
+            // What a JSON origin reads: every backslash escape decoded once.
+            // Content-type independent and quoting-agnostic, so a sniffed,
+            // single-quoted or broken document is covered too; `None` (one
+            // byte search) for a body without an escape.
+            if let Some(unescaped) = body_processors::json_unescape_once(&body_str) {
+                targets.push(("body(json-unescaped)", unescaped));
+            }
+            // A UTF-16 / UTF-32 body is NUL-interleaved as bytes and matches
+            // nothing; an origin that detects the encoding reads this text.
+            if let Some(text) = body_processors::utf16_or_utf32_text(&ctx.body_preview) {
+                if let Some(unescaped) = body_processors::json_unescape_once(&text) {
+                    targets.push(("body(transcoded-json-unescaped)", unescaped));
+                }
+                targets.push(("body(transcoded)", text));
+            }
         } else {
             record_lane1_body_skip(ctx, body_budget);
         }
@@ -577,9 +590,8 @@ mod tests {
         body
     }
 
-    /// The shipped default is 64 KiB — the same boundary the CRS body processors
-    /// draw (`body_processors::MAX_BODY_BYTES`), so both detection chains stop
-    /// reading a body at the same size. Pinned because the number is quoted in
+    /// The shipped default is 64 KiB — one gateway inspection window. Pinned
+    /// because the number is quoted in
     /// `configs/default.toml`, `docs/dos-budget.md` §2.2 and
     /// `tests/perf/RESULTS.md`, and a silent change would make all three wrong.
     #[test]
@@ -694,6 +706,39 @@ mod tests {
             "the skip counter must advance (before={before}, after={})",
             lane1_body_skips()
         );
+    }
+
+    /// A JSON escape hides a payload from the raw and URL-decoded body
+    /// targets; the unescaped target shows Lane 1 what a JSON origin reads,
+    /// whatever the content type and quoting.
+    #[test]
+    fn request_targets_add_the_json_unescaped_body() {
+        let body = br#"{'q': "1\u0027 UNION SELECT password FROM users-- -"}"#.to_vec();
+        let ctx = ctx_with_body(body, None);
+        let targets = request_targets(&ctx, Lane1BodyBudget::DEFAULT);
+        let unescaped = targets
+            .iter()
+            .find(|(loc, _)| *loc == "body(json-unescaped)")
+            .map(|(_, value)| value.as_str());
+        assert_eq!(unescaped, Some("{'q': \"1' UNION SELECT password FROM users-- -\"}"));
+    }
+
+    /// No escape, no extra target: a plain body costs Lane 1 nothing more.
+    #[test]
+    fn request_targets_skip_the_json_unescaped_body_without_escapes() {
+        let ctx = ctx_with_body(br#"{"q": "plain"}"#.to_vec(), None);
+        let targets = request_targets(&ctx, Lane1BodyBudget::DEFAULT);
+        assert!(!targets.iter().any(|(loc, _)| *loc == "body(json-unescaped)"));
+    }
+
+    /// The new target sits inside the budget: an over-budget body gets none.
+    #[test]
+    fn request_targets_keep_the_json_unescaped_body_inside_the_budget() {
+        let mut body = br#"{"q": "\u0027"}"#.to_vec();
+        body.extend(std::iter::repeat_n(b' ', 4096));
+        let ctx = ctx_with_body(body, None);
+        let targets = request_targets(&ctx, Lane1BodyBudget::from_bytes(1024));
+        assert!(!targets.iter().any(|(loc, _)| loc.starts_with("body")));
     }
 
     #[test]

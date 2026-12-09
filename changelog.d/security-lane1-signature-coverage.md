@@ -3,9 +3,10 @@
   in request bodies the OWASP CRS rules do not parse.** The command-injection
   detector missed some separators, and shell quoting and empty expansions a
   shell ignores. The SQL injection, XSS and traversal detectors missed a few
-  standard variants of shapes they already covered. A `text/plain` body is
-  inspected only by these detectors, so a payload in such a body reached the
-  origin even when CRS would have blocked the same payload in a query string.
+  standard variants of shapes they already covered. A `text/plain` body that
+  does not start like JSON or XML is inspected only by these detectors, so a
+  payload in such a body reached the origin even when CRS would have blocked
+  the same payload in a query string.
   Each new shape is scoped to the structure of an injected value: field
   lists, multi-line prose, quoted CSV, JSON and markup without event handlers
   still pass.

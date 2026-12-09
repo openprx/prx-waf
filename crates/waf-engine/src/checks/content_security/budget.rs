@@ -48,6 +48,8 @@
 use waf_common::content_security_config::SemanticBudgetConfig;
 use waf_common::metrics::{self, BudgetEvent};
 
+use crate::checks::body_processors::StructuredBodyScanner;
+
 /// Immutable work-budget caps for one request (compiled from
 /// [`SemanticBudgetConfig`]).
 #[derive(Debug, Clone, Copy)]
@@ -122,6 +124,11 @@ pub struct ContentInspectionState {
     /// overwrites this on every view it inspects (with the extracted values, or an
     /// empty vec), so a previous view's contexts can never leak forward.
     xss_js_contexts: Vec<String>,
+    /// The CRS structured-body scanner (JSON / XML). It lives here because
+    /// this is the one per-request object that survives from one gateway body
+    /// window to the next; it shares nothing with the Lane 2 counters above
+    /// and never sets `degraded`.
+    structured: StructuredBodyScanner,
 }
 
 impl Default for ContentInspectionState {
@@ -144,7 +151,13 @@ impl ContentInspectionState {
             degraded: false,
             semantic_evaluations: 0,
             xss_js_contexts: Vec::new(),
+            structured: StructuredBodyScanner::new(),
         }
+    }
+
+    /// The request's structured-body scanner, fed once per body window.
+    pub(crate) const fn structured_mut(&mut self) -> &mut StructuredBodyScanner {
+        &mut self.structured
     }
 
     /// Reset the per-phase field counter at the start of a phase. Per-request

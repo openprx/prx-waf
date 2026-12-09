@@ -496,6 +496,12 @@ pub(crate) const fn request_action_of(action: &WafAction) -> Option<RequestActio
     }
 }
 
+/// Whether Pingora will retry after `e`. Read off the field rather than with
+/// `Error::retry`, which panics on a retry type still left undecided.
+fn will_retry(e: &pingora_core::Error) -> bool {
+    e.retry == pingora_core::RetryType::Decided(true)
+}
+
 /// How many lines the raw request carries for `name`.
 ///
 /// Only called on the refusal path, to tell the two `431` causes apart for the
@@ -993,25 +999,24 @@ impl ProxyHttp for WafProxy {
             );
         }
 
-        let Some(window) = step.inspect else {
+        let Some(window) = step.window() else {
             *body = release_body(step.forward, end_of_stream);
             return Ok(());
         };
 
-        // Build a RequestCtx clone with body_preview populated
+        // A RequestCtx clone whose body is this window.
         let Some(mut request_ctx) = ctx.request_ctx.clone() else {
             *body = release_body(step.forward, end_of_stream);
             return Ok(());
         };
 
-        request_ctx.body_preview = window;
-
         // Run body-phase WAF inspection (content detectors only — CC / IP / URL
         // / geo / bouncer / community already ran once in the header phase).
-        // Shares the header phase's Lane 2 budget (plan §12.3).
-        let decision = self
-            .engine
-            .inspect_body_with_state(&mut request_ctx, &mut ctx.content_inspection)
+        // Shares the header phase's Lane 2 budget (plan §12.3). The window
+        // carries its offset, which lets the structured-body scanner skip the
+        // replayed overlap and carry one JSON/XML parse across the whole body.
+        let decision = window
+            .inspect(&self.engine, &mut request_ctx, &mut ctx.content_inspection)
             .await;
 
         if let Some(action) = request_action_of(&decision.action) {
@@ -1236,6 +1241,48 @@ impl ProxyHttp for WafProxy {
         }
 
         Ok(None)
+    }
+
+    /// Pingora's default retry policy, unchanged: an error after the upstream
+    /// connection was made is retried only for an idempotent request whose
+    /// body retry buffer is complete, and a `ReusedOnly` error only on a
+    /// reused connection. When the request will be retried, body inspection
+    /// starts over, because the retry replays the body from byte 0
+    /// ([`GatewayCtx::restart_body_inspection`] says why that is safe).
+    fn error_while_proxy(
+        &self,
+        peer: &HttpPeer,
+        session: &mut Session,
+        e: Box<pingora_core::Error>,
+        ctx: &mut GatewayCtx,
+        client_reused: bool,
+    ) -> Box<pingora_core::Error> {
+        let mut e = e.more_context(format!("Peer: {peer}"));
+        if !session.req_header().method.is_idempotent() || session.as_ref().retry_buffer_truncated() {
+            e.set_retry(false);
+        } else {
+            e.retry.decide_reuse(client_reused);
+        }
+        if will_retry(&e) {
+            ctx.restart_body_inspection();
+        }
+        e
+    }
+
+    /// Pingora's default, which leaves the retry decision to the connector,
+    /// plus the same restart as [`Self::error_while_proxy`]: the next attempt
+    /// replays the retry buffer from byte 0 as well.
+    fn fail_to_connect(
+        &self,
+        _session: &mut Session,
+        _peer: &HttpPeer,
+        ctx: &mut GatewayCtx,
+        e: Box<pingora_core::Error>,
+    ) -> Box<pingora_core::Error> {
+        if will_retry(&e) {
+            ctx.restart_body_inspection();
+        }
+        e
     }
 
     async fn logging(&self, session: &mut Session, error: Option<&pingora_core::Error>, ctx: &mut GatewayCtx) {

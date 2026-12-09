@@ -8,8 +8,14 @@
 //! so each case runs on a thread with exactly that stack: on a vulnerable
 //! `serde_json` the test process aborts, on a fixed one the parse returns an
 //! error and the caller sees an empty result.
+//!
+//! That parse is Lane 2's. The CRS JSON arguments now come from the
+//! structured-body scanner, which does not use `serde_json` and keeps its
+//! nesting on an explicit stack; the same payload is driven through it as
+//! `WafEngine` feeds it, one 64 KiB body window at offset 0, to show that it
+//! neither overflows the worker stack nor drops the body.
 
-use crate::checks::body_processors::json_args;
+use crate::checks::body_processors::{BodyRoute, StructuredBodyScanner, StructuredWindow, Uninspectable};
 use crate::checks::content_security::struct_extract::extract_body_fields;
 
 const WORKER_STACK: usize = 2 * 1024 * 1024;
@@ -27,6 +33,15 @@ fn raw_value_payload(layers: usize, per: usize) -> Vec<u8> {
     nested.into_bytes()
 }
 
+/// What CRS gets from a JSON body: the structured-body scanner fed the body as
+/// the engine's first body window, and the fail-closed condition the engine
+/// would act on, if any.
+fn crs_json_members(body: &[u8]) -> (StructuredWindow, Option<Uninspectable>) {
+    let mut scanner = StructuredBodyScanner::new();
+    let members = scanner.feed(Some("application/json"), body, 0);
+    (members, scanner.take_unreported())
+}
+
 fn on_worker_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     let handle = std::thread::Builder::new()
         .stack_size(WORKER_STACK)
@@ -38,7 +53,8 @@ fn on_worker_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) ->
 #[test]
 fn payload_passes_the_size_cap() {
     // Guards the test itself: if the builder drifts past the 64 KiB cap the
-    // other tests would pass for the wrong reason.
+    // other tests would pass for the wrong reason. 64 KiB is also the
+    // gateway's body window, so the CRS scanner gets the payload in one feed.
     for layers in [61, 68] {
         let body = raw_value_payload(layers, 126);
         assert!(body.len() <= 64 * 1024, "{layers} layers is {} bytes", body.len());
@@ -49,8 +65,20 @@ fn payload_passes_the_size_cap() {
 fn crs_json_processor_survives_nested_raw_value() {
     for layers in [61, 68] {
         let body = raw_value_payload(layers, 126);
-        let args = on_worker_stack(move || json_args(&body));
-        assert!(args.is_empty(), "an unparsable body yields no arguments");
+        let (members, lost) = on_worker_stack(move || crs_json_members(&body));
+        // The scanner reads the payload as what it is, an object with one
+        // string member whose escapes it decodes once: the brackets stay text,
+        // so the body is neither refused nor degraded, and CRS inspects the
+        // member where the old `serde_json` parse failed and left CRS nothing.
+        assert_eq!(members.route, BodyRoute::Json { sniffed: false });
+        assert_eq!(lost, None, "{layers} layers: no fail-closed condition");
+        let inner = String::from_utf8(raw_value_payload(layers - 1, 126)).unwrap_or_default();
+        let value = format!("{}{inner}{}", "[".repeat(126), "]".repeat(126));
+        assert_eq!(
+            members.args,
+            vec![("$serde_json::private::RawValue".to_string(), value)],
+            "{layers} layers: the one member, decoded once"
+        );
     }
 }
 
@@ -66,13 +94,16 @@ fn lane2_json_extraction_survives_nested_raw_value() {
 /// Positive control: ordinary nested JSON of the same content type is parsed by
 /// both paths, so the tests above reach the real parsers. `RawValue` is named
 /// here on purpose: it only compiles with `serde_json/raw_value`, which is the
-/// feature that makes the nested payload dangerous, so dropping the feature
-/// breaks the build instead of silently turning the tests vacuous.
+/// feature that makes the nested payload dangerous to Lane 2's parse, so
+/// dropping the feature breaks the build instead of silently turning the
+/// Lane 2 test vacuous.
 #[test]
 fn shallow_json_reaches_both_parsers_with_raw_value_enabled() {
     assert!(serde_json::value::RawValue::from_string("1".to_string()).is_ok());
     let body = br#"{"a":{"b":"x"}}"#;
-    assert_eq!(json_args(body), vec![("a.b".to_string(), "x".to_string())]);
+    let (members, lost) = crs_json_members(body);
+    assert_eq!(members.args, vec![("a.b".to_string(), "x".to_string())]);
+    assert_eq!(lost, None);
     assert!(
         !extract_body_fields(body, Some("application/json"), 64).is_empty(),
         "Lane 2 must see the body"

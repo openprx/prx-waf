@@ -20,10 +20,11 @@
 //! rule set.
 
 use std::borrow::Cow;
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
 use std::fmt::{self, Write as _};
+use std::mem;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -37,9 +38,10 @@ use tracing::{debug, error, info, warn};
 use waf_common::{DetectionResult, OwaspConfig, Phase, RequestCtx, ResponseCtx, is_form_urlencoded, split_form_args};
 
 use super::body_processors;
-use super::multipart::{self, Multipart};
+use super::multipart::{self, Boundary, MultipartWindow, StrictError};
 use super::{Check, ResponseCheck};
 use crate::audit_log::{AuditLogSink, RuleHit, ScorePhase, ScoreVerdict};
+use crate::engine::BodyWindow;
 
 /// How many contributing rules are named in the `detail` of a score-triggered
 /// block before the list is elided.
@@ -1122,13 +1124,13 @@ impl Field {
             out.extend(view.args_post().iter().map(|arg| Cow::Borrowed(arg.name.as_str())));
         }
         if s.has(Surfaces::FILES) {
-            out.extend(view.multipart_files());
+            out.extend(view.multipart_files().iter().map(|v| Cow::Borrowed(v.as_str())));
         }
         if s.has(Surfaces::FILES_NAMES) {
-            out.extend(view.multipart_files_names());
+            out.extend(view.multipart_files_names().iter().map(|v| Cow::Borrowed(v.as_str())));
         }
         if s.has(Surfaces::MULTIPART_PART_HEADERS) {
-            out.extend(view.multipart_part_headers());
+            out.extend(view.multipart_part_headers().iter().map(|v| Cow::Borrowed(v.as_str())));
         }
         if s.has(Surfaces::COOKIES) {
             out.extend(cookie_values(ctx).map(Cow::Borrowed));
@@ -1169,7 +1171,14 @@ impl Field {
             }
             Self::Headers => ctx.headers.iter().any(|(name, value)| f(name) || f(value)),
             Self::Cookies => cookie_values(ctx).any(&mut f),
-            _ => self.scalar(view).as_deref().is_some_and(f),
+            _ => match self.scalar(view) {
+                Some(Cow::Borrowed(value)) => f(value),
+                // Computed for this call and freed after it (`Content-Length`
+                // and the counts are rendered on demand): its address is not
+                // the value's for the rest of the request.
+                Some(Cow::Owned(value)) => view.unmemoised(|| f(&value)),
+                None => false,
+            },
         }
     }
 
@@ -1188,9 +1197,9 @@ impl Field {
             || (s.has(Surfaces::ARGS_GET_NAMES) && view.args_get().iter().any(|a| f(&a.name)))
             || (s.has(Surfaces::ARGS_POST) && view.args_post().iter().any(|a| f(&a.value)))
             || (s.has(Surfaces::ARGS_POST_NAMES) && view.args_post().iter().any(|a| f(&a.name)))
-            || (s.has(Surfaces::FILES) && view.multipart_files().any(|v| f(&v)))
-            || (s.has(Surfaces::FILES_NAMES) && view.multipart_files_names().any(|v| f(&v)))
-            || (s.has(Surfaces::MULTIPART_PART_HEADERS) && view.multipart_part_headers().any(|v| f(&v)))
+            || (s.has(Surfaces::FILES) && view.multipart_files().iter().any(|v| f(v)))
+            || (s.has(Surfaces::FILES_NAMES) && view.multipart_files_names().iter().any(|v| f(v)))
+            || (s.has(Surfaces::MULTIPART_PART_HEADERS) && view.multipart_part_headers().iter().any(|v| f(v)))
             || (s.has(Surfaces::COOKIES) && cookie_values(ctx).any(&mut *f))
             || (s.has(Surfaces::COOKIE_NAMES) && cookie_names(ctx).any(&mut *f))
             || (s.has(Surfaces::HEADER_VALUES) && ctx.headers.values().any(|v| f(v)))
@@ -1316,9 +1325,10 @@ struct RequestView<'a> {
     /// instead.
     query: Cow<'a, str>,
     /// `REQUEST_BODY`: the body preview as lossy UTF-8, then percent- and
-    /// `+`-decoded.  A multipart envelope is reduced first to the parts that
-    /// are *parameters* — see [`multipart::Multipart::payload_surface`], which
-    /// is where the file parts' contents are dropped and why.
+    /// `+`-decoded.  A multipart envelope is reduced first to its text and the
+    /// parts that are *parameters*, file contents left out (see
+    /// [`multipart`] for why); one that has yielded no part yet is decoded as
+    /// a body no processor parsed.
     /// Per-parameter `ARGS_POST` members come from [`Self::args_post`].
     body: Cow<'a, str>,
     /// `true` when the request body is `application/x-www-form-urlencoded`, so
@@ -1341,60 +1351,113 @@ struct RequestView<'a> {
     /// would have selected: the urlencoded split, the non-file parts of a
     /// multipart envelope, or the flattened leaves of a JSON document.  Empty
     /// for a body none of them claims, which upstream leaves to `REQUEST_BODY`.
+    /// A multipart envelope's members are moved in when the view is built.
     args_post: OnceCell<Vec<Arg>>,
-    /// The parsed `multipart/form-data` envelope, backing `FILES` /
-    /// `FILES_NAMES` / `MULTIPART_PART_HEADERS`.
+    /// The `multipart/form-data` envelope of this buffer, backing `FILES` /
+    /// `FILES_NAMES` / `MULTIPART_PART_HEADERS`; its `REQUEST_BODY` text and
+    /// `ARGS_POST` members are moved out into [`Self::body`] and
+    /// [`Self::args_post`].
     ///
-    /// `None` when the request is not multipart at all.  Parsed eagerly rather
-    /// than on demand because [`Self::body`] is derived from it: a multipart
-    /// envelope's `REQUEST_BODY` is its parts' payloads, so the parse happens
-    /// once per request either way.
-    multipart: Option<Multipart<'a>>,
+    /// `None` when the request is not multipart at all, and when its
+    /// `Content-Type` does not pin the boundary down (see
+    /// [`Self::multipart_error`]). In the body phase it is the multipart
+    /// scanner's output for this window; elsewhere the buffer is read whole.
+    ///
+    /// Owned by the view rather than re-derived for every rule because of
+    /// [`Self::memo`]: a lossy decode of a name that is not UTF-8 allocates,
+    /// and a value dropped after one rule could hand its address to the next
+    /// value decoded, which would then inherit the first one's memo entry.
+    /// Each value keeps one address for the view's life.
+    multipart: Option<MultipartWindow>,
+    /// Why this request's multipart body fails strict validation, if it does,
+    /// and the body byte that decided it when the body did; see
+    /// [`multipart_envelope`]. The request phase refuses it before any rule
+    /// runs.
+    multipart_error: Option<(StrictError, Option<u64>)>,
     /// `(chain id, value address, value length)` → what that chain made of that
     /// value, for the current request.
     ///
     /// Two hundred-odd rules read the same handful of surfaces through 39
     /// distinct chains, so without this the same `t:lowercase` of the same 2 KB
-    /// query runs 35 times.  Keying on the address is sound because the only
-    /// values memoised are the ones that live for the whole request — the
-    /// surfaces owned by this view and the header/cookie text owned by the
-    /// context.  Chain links transform short-lived temporaries and take the
-    /// uncached path.
+    /// query runs 35 times.  Keying on the address is sound only for values
+    /// that live for the whole request — the surfaces owned by this view
+    /// (including the materialised multipart collections) and the
+    /// header/cookie text owned by the context — because two such values alive
+    /// at once cannot share an address. A temporary can: once it is freed the
+    /// allocator may hand its address to the next one of the same size. Owned
+    /// scalar values are therefore tested under [`Self::unmemoised`], and chain
+    /// links transform short-lived temporaries and take the uncached path.
     memo: RefCell<TransformMemo>,
+    /// Set while a value that is borrowed from neither the request nor this
+    /// view is being tested; [`Self::transformed`] then bypasses the memo.
+    memo_bypass: Cell<bool>,
+    /// The structured-body scanner's output for this body window, when the
+    /// engine's body phase supplied one. `None` everywhere else (header
+    /// phase, response phase, direct callers), which parse the preview once.
+    structured: Option<WindowMembers>,
+}
+
+/// One body window's structured members, moved into [`RequestView::args_post`]
+/// and [`RequestView::xml`] on first use instead of being copied.
+struct WindowMembers {
+    args: Cell<Vec<(String, String)>>,
+    xml: Cell<Option<body_processors::XmlBody>>,
 }
 
 impl<'a> RequestView<'a> {
     fn new(ctx: &'a RequestCtx) -> Self {
+        Self::in_body(ctx, None)
+    }
+
+    /// The view of a request whose body buffer is `window` of the request
+    /// body; `None` is a buffer that is not a window and starts the body.
+    fn in_body(ctx: &'a RequestCtx, window: Option<BodyWindow>) -> Self {
+        Self::with_window(ctx, None, window)
+    }
+
+    /// The body-phase view of one window: `ARGS_POST`, `XML:` and the
+    /// multipart surfaces come from the streaming scanners, which carry state
+    /// across windows, rather than from a parse of this window alone (`None`
+    /// parses the buffer on its own). `at` places the window in the body.
+    fn with_window(
+        ctx: &'a RequestCtx,
+        window: Option<body_processors::StructuredWindow>,
+        at: Option<BodyWindow>,
+    ) -> Self {
         let content_type = ctx.headers.get("content-type").map(String::as_str);
-        let multipart = content_type
-            .and_then(multipart_boundary)
-            .map(|boundary| multipart::parse(&ctx.body_preview, boundary));
+        let (scanned, structured) = window.map_or((None, None), |window| {
+            let members = WindowMembers {
+                args: Cell::new(window.args),
+                xml: Cell::new(window.xml),
+            };
+            (window.multipart, Some(members))
+        });
+        let (mut multipart, multipart_error) = multipart_envelope(ctx, content_type, scanned, at);
         // A multipart envelope is not `ARGS`, and a file part inside one is not
-        // `ARGS` even by approximation; see `Multipart::payload_surface`.
+        // `ARGS` even by approximation; see [`multipart`].
         //
-        // The one case that must *not* take that path is an envelope nothing
-        // could be parsed out of — a `multipart/form-data` content type over a
-        // body that carries no such boundary. Reducing that to its (zero) part
-        // payloads would hide every byte of it from every `REQUEST_BODY` rule,
-        // which is a bypass and not a parse result, so it falls through to the
-        // ordinary whole-body path.
-        if let Some(envelope) = &multipart
-            && envelope.malformed()
-        {
-            // Not a rule hit and not an error: an envelope truncated by the
-            // inspection window is malformed by this definition too. It is
-            // recorded because "the parts a rule saw are not the parts the
-            // origin will see" is the one thing an operator chasing either a
-            // bypass or a false positive on an upload needs to know first.
-            debug!(
-                req_id = %ctx.req_id,
-                parts = envelope.part_count(),
-                "malformed multipart/form-data envelope"
-            );
-        }
-        let body = match &multipart {
-            Some(envelope) if !envelope.yielded_nothing() => Cow::Owned(envelope.payload_surface()),
-            _ => match String::from_utf8_lossy(&ctx.body_preview) {
+        // An envelope that has yielded no part is the case that must *not* be
+        // reduced to its parts: its bytes are preamble, the scanner's text of
+        // them is the whole buffer, and it is decoded as a body no processor
+        // parsed. Hiding it would be a bypass, not a parse result.
+        let args_post = OnceCell::new();
+        let body = match &mut multipart {
+            Some(envelope) => {
+                let members = mem::take(&mut envelope.args);
+                let _ = args_post.set(members.into_iter().map(|(name, value)| Arg { name, value }).collect());
+                let text = mem::take(&mut envelope.body);
+                if envelope.partless {
+                    // Not a rule hit and not an error: it is recorded because
+                    // "the parts a rule saw are not the parts the origin will
+                    // see" is the one thing an operator chasing either a
+                    // bypass or a false positive on an upload needs first.
+                    debug!(req_id = %ctx.req_id, "multipart/form-data body has yielded no part");
+                    Cow::Owned(percent_decoded(&text, Plus::IsSpace).unwrap_or(text))
+                } else {
+                    Cow::Owned(text)
+                }
+            }
+            None => match String::from_utf8_lossy(&ctx.body_preview) {
                 Cow::Borrowed(text) => percent_decode(text, Plus::IsSpace),
                 Cow::Owned(text) => Cow::Owned(percent_decoded(&text, Plus::IsSpace).unwrap_or(text)),
             },
@@ -1408,9 +1471,12 @@ impl<'a> RequestView<'a> {
             body_is_form: is_form_urlencoded(content_type),
             xml: OnceCell::new(),
             args_get: OnceCell::new(),
-            args_post: OnceCell::new(),
+            args_post,
             multipart,
+            multipart_error,
             memo: RefCell::new(TransformMemo::new()),
+            memo_bypass: Cell::new(false),
+            structured,
         }
     }
 
@@ -1418,28 +1484,35 @@ impl<'a> RequestView<'a> {
     /// only for a `Content-Type` upstream would have routed to it.
     fn xml(&self) -> &body_processors::XmlBody {
         self.xml.get_or_init(|| {
-            let content_type = self.ctx.headers.get("content-type").map(String::as_str);
-            if body_processors::is_xml_content_type(content_type) {
-                body_processors::parse_xml(&self.ctx.body_preview)
-            } else {
-                body_processors::XmlBody::default()
+            if let Some(window) = &self.structured {
+                return window.xml.take().unwrap_or_default();
             }
+            let content_type = self.ctx.headers.get("content-type").map(String::as_str);
+            body_processors::scan_whole(content_type, &self.ctx.body_preview)
+                .xml
+                .unwrap_or_default()
         })
     }
 
     /// `FILES`: the file name of every `multipart/form-data` file part.
-    fn multipart_files(&self) -> impl Iterator<Item = Cow<'a, str>> {
-        self.multipart.iter().flat_map(Multipart::files)
+    fn multipart_files(&self) -> &[String] {
+        self.multipart
+            .as_ref()
+            .map_or(&[], |envelope| envelope.files.as_slice())
     }
 
     /// `FILES_NAMES`: the form field name of every file part.
-    fn multipart_files_names(&self) -> impl Iterator<Item = Cow<'a, str>> {
-        self.multipart.iter().flat_map(Multipart::files_names)
+    fn multipart_files_names(&self) -> &[String] {
+        self.multipart
+            .as_ref()
+            .map_or(&[], |envelope| envelope.files_names.as_slice())
     }
 
     /// `MULTIPART_PART_HEADERS`: every part's header lines, one value per line.
-    fn multipart_part_headers(&self) -> impl Iterator<Item = Cow<'a, str>> {
-        self.multipart.iter().flat_map(Multipart::part_headers)
+    fn multipart_part_headers(&self) -> &[String] {
+        self.multipart
+            .as_ref()
+            .map_or(&[], |envelope| envelope.part_headers.as_slice())
     }
 
     /// The same view, plus the response surfaces of `response`.
@@ -1466,37 +1539,38 @@ impl<'a> RequestView<'a> {
     /// have selected produces them.
     ///
     /// Three processors populate this collection upstream and all three do so
-    /// here — see [`body_processors`] for the selection table. The dispatch
-    /// order is the order `ModSecurity` resolves it in: a `multipart/form-data`
-    /// content type is never also a urlencoded one, and rule 200001's JSON
-    /// processor only ever sees what neither of the built-in two claimed.
+    /// here — see [`body_processors`] for the selection table. A
+    /// `multipart/form-data` body is never also anything else. The JSON
+    /// processor reads what its `Content-Type` routes to it and, wider than
+    /// upstream, any unclaimed or urlencoded body whose first byte opens a JSON
+    /// document, because origins that decode JSON whatever the header says
+    /// exist; an urlencoded body of that shape gets both processors.
     ///
     /// A body no processor claims contributes nothing here, which is exactly
     /// when upstream's CRS-901340 forces `REQUEST_BODY` instead — the surface
     /// [`Self::body`] carries.
     fn args_post(&self) -> &[Arg] {
         self.args_post.get_or_init(|| {
-            if let Some(envelope) = &self.multipart {
-                return envelope
-                    .form_args()
-                    .map(|(name, value)| Arg {
-                        name: name.into_owned(),
-                        value: value.into_owned(),
-                    })
-                    .collect();
-            }
-            if self.body_is_form {
-                return decode_args(&String::from_utf8_lossy(&self.ctx.body_preview));
-            }
-            let content_type = self.ctx.headers.get("content-type").map(String::as_str);
-            if body_processors::is_json_content_type(content_type) {
-                return body_processors::json_args(&self.ctx.body_preview)
-                    .into_iter()
-                    .map(|(name, value)| Arg { name, value })
-                    .collect();
-            }
-            Vec::new()
+            let mut args = if self.body_is_form {
+                decode_args(&String::from_utf8_lossy(&self.ctx.body_preview))
+            } else {
+                Vec::new()
+            };
+            // A JSON body, routed by its type or sniffed by its first byte. An
+            // urlencoded body that is really JSON gets both processors.
+            args.extend(self.json_members().into_iter().map(|(name, value)| Arg { name, value }));
+            args
         })
+    }
+
+    /// The JSON scanner's members: this window's in the body phase, otherwise
+    /// those of the scanner fed the whole preview at once.
+    fn json_members(&self) -> Vec<(String, String)> {
+        if let Some(window) = &self.structured {
+            return window.args.take();
+        }
+        let content_type = self.ctx.headers.get("content-type").map(String::as_str);
+        body_processors::scan_whole(content_type, &self.ctx.body_preview).args
     }
 
     /// Whether the whole-`body` surface contributes a value for the field
@@ -1528,11 +1602,15 @@ impl<'a> RequestView<'a> {
     /// identity chain and for the many chains that are no-ops on ordinary
     /// traffic — the caller then matches against `value` itself and nothing is
     /// allocated at all.
+    ///
+    /// The memo is keyed on the value's address, so it is consulted only for
+    /// values that keep that address for the whole request; a temporary is
+    /// tested under [`Self::unmemoised`] and always transformed afresh.
     fn transformed(&self, chain: &TransformChain, value: &str) -> Option<Rc<str>> {
         if chain.is_identity() {
             return None;
         }
-        if chain.id == TransformChain::UNINTERNED {
+        if chain.id == TransformChain::UNINTERNED || self.memo_bypass.get() {
             return chain.apply(value).map(Rc::from);
         }
         let key = (chain.id, value.as_ptr() as usize, value.len());
@@ -1543,22 +1621,104 @@ impl<'a> RequestView<'a> {
         self.memo.borrow_mut().insert(key, produced.clone());
         produced
     }
+
+    /// Run `test` on a value that is borrowed from neither the request nor this
+    /// view, with the memo out of reach.
+    ///
+    /// Such a value is freed when the caller is done with it, and its address
+    /// can come back for the next temporary of the same size: keyed on that
+    /// address, the next value would read this one's memo entry.
+    fn unmemoised<R>(&self, test: impl FnOnce() -> R) -> R {
+        let outer = self.memo_bypass.replace(true);
+        let result = test();
+        self.memo_bypass.set(outer);
+        result
+    }
 }
 
-/// The `boundary=` parameter of a `multipart/*` content type.
-fn multipart_boundary(content_type: &str) -> Option<&str> {
-    let lower = content_type.to_ascii_lowercase();
-    if !lower.trim_start().starts_with("multipart/") {
-        return None;
+/// Rule id of the strict multipart refusal. It echoes `ModSecurity` rule
+/// 200003 (`MULTIPART_STRICT_ERROR`), whose role it takes, next to the
+/// structured-body refusal `BODY-200002`.
+const MULTIPART_STRICT_RULE_ID: &str = "BODY-200003";
+
+/// The request's `multipart/*` envelope, read with the boundary its
+/// `Content-Type` declares, and the strict-validation error it fails, if any,
+/// with the body byte that decided it.
+///
+/// `scanned` is the body-phase scanner's output for this window, which
+/// carried the parse across the windows before it; without it the buffer is
+/// read whole, as the body from its first byte.
+///
+/// Only a buffer that carries body bytes can fail: `ModSecurity`'s multipart
+/// processor never runs without a body, and the header phase, which has none,
+/// must not refuse what the body phase has not seen. A header-level error
+/// fails any window that shows body bytes (see [`OWASPCheck::check_with_body`]
+/// for `log_only_mode`). A body-level error (see
+/// [`multipart::MultipartScanner`]) is reported once, by the window that
+/// found it, and the scanner reads the rest of the body raw.
+///
+/// [`StrictError::NoParts`] has one more source: a buffer that starts the
+/// body and ends before any part opened. `window` is `None` (not a window, so
+/// the body from its first byte) or sits at offset 0, whatever the declared
+/// length, chunked included. A later window legitimately holds no delimiter
+/// line — the middle of a large upload — so it is never refused for that.
+/// The gateway's first window is the whole body or a full window (64 KiB as
+/// shipped), and a conforming client's first delimiter line opens the body.
+/// An operator who sets `PRXWAF_BODY_INSPECT_MAX_BYTES` below that, with
+/// `PRXWAF_BODY_INSPECT_OVERFLOW=log`, shortens the first window: a benign
+/// upload whose first part header block does not complete within it is
+/// refused for this too. A retried request is inspected again from offset 0,
+/// which restarts the scanner, so the retry is decided afresh.
+fn multipart_envelope(
+    ctx: &RequestCtx,
+    content_type: Option<&str>,
+    scanned: Option<MultipartWindow>,
+    window: Option<BodyWindow>,
+) -> (Option<MultipartWindow>, Option<(StrictError, Option<u64>)>) {
+    let has_body = !ctx.body_preview.is_empty();
+    match content_type.map_or(Boundary::NotMultipart, multipart::boundary) {
+        Boundary::NotMultipart => (None, None),
+        Boundary::Strict(error) => (None, has_body.then_some((error, None))),
+        Boundary::Declared(boundary) => {
+            let starts_body = window.is_none_or(|window| window.offset == 0);
+            let envelope = scanned.unwrap_or_else(|| {
+                let mut envelope = multipart::parse(&ctx.body_preview, boundary);
+                // Read on its own, a later window is a slice: its first byte
+                // is not the body's, and neither is its first 64 KiB.
+                if !starts_body && matches!(envelope.strict, Some((StrictError::NoParts, _))) {
+                    envelope.strict = None;
+                }
+                envelope
+            });
+            let error = envelope.strict.map(|(error, at)| (error, Some(at))).or_else(|| {
+                let end = u64::try_from(ctx.body_preview.len()).unwrap_or(u64::MAX);
+                (has_body && starts_body && envelope.partless).then_some((StrictError::NoParts, Some(end)))
+            });
+            (Some(envelope), error)
+        }
     }
-    let at = lower.find("boundary=")?;
-    let rest = content_type.get(at.saturating_add("boundary=".len())..)?;
-    let value = rest.split(';').next().unwrap_or(rest).trim();
-    let value = value
-        .strip_prefix('"')
-        .and_then(|inner| inner.strip_suffix('"'))
-        .unwrap_or(value);
-    (!value.is_empty()).then_some(value)
+}
+
+/// The security-event record of a strict multipart refusal; `at` is the body
+/// byte that decided it, when the body did.
+fn multipart_strict_detection(ctx: &RequestCtx, (error, at): (StrictError, Option<u64>)) -> DetectionResult {
+    debug!(
+        req_id = %ctx.req_id,
+        reason = error.label(),
+        offset = at,
+        "multipart request body failed strict validation"
+    );
+    let at = at.map_or_else(String::new, |at| format!(" at byte {at}"));
+    DetectionResult {
+        rule_id: Some(MULTIPART_STRICT_RULE_ID.to_owned()),
+        rule_name: "Multipart request body failed strict validation".to_owned(),
+        phase: Phase::Owasp,
+        detail: format!(
+            "multipart request body failed strict validation ({}){at}: the parts inspected \
+             would not be the parts the origin parses",
+            error.label()
+        ),
+    }
 }
 
 /// Whether `+` decodes to a space on the surface being decoded.
@@ -4491,6 +4651,31 @@ impl OWASPCheck {
     /// score. Carrying a running total between the two would double-count every
     /// header-surface rule.
     pub fn check(&self, ctx: &RequestCtx) -> Option<DetectionResult> {
+        self.check_with_body(ctx, None, None)
+    }
+
+    /// Whether a result of [`Self::check_with_body`] belongs in the community
+    /// feed.
+    ///
+    /// A strict multipart refusal does not, as the structured-body refusal
+    /// `BODY-200002` does not: it says the envelope is ambiguous, not that it
+    /// carries an attack, and a client bug (a hand-set multipart
+    /// `Content-Type` without its boundary) produces one as readily as an
+    /// evasion does. Reported, it would put the addresses of broken clients in
+    /// a shared blocklist.
+    pub(crate) fn reports_to_community(result: &DetectionResult) -> bool {
+        result.rule_id.as_deref() != Some(MULTIPART_STRICT_RULE_ID)
+    }
+
+    /// [`Self::check`] for one body window, with the structured-body scanner's
+    /// members for that window (`None` parses the preview on its own) and the
+    /// window's place in the body (`None`: the preview starts the body).
+    pub(crate) fn check_with_body(
+        &self,
+        ctx: &RequestCtx,
+        body: Option<body_processors::StructuredWindow>,
+        window: Option<BodyWindow>,
+    ) -> Option<DetectionResult> {
         if !ctx.host_config.defense_config.owasp_set {
             return None;
         }
@@ -4500,7 +4685,24 @@ impl OWASPCheck {
 
         // Normalise each request surface once, not once per rule: every rule
         // that reads the query reads the same decoded query.
-        let view = RequestView::new(ctx);
+        let view = RequestView::with_window(ctx, body, window);
+
+        // A multipart body that fails strict validation is refused before any
+        // rule reads it, as `ModSecurity`'s rule 200003 is evaluated at the
+        // start of the body phase: which envelope the rules would read is the
+        // very thing in doubt.
+        //
+        // Under `log_only_mode` the request goes on whatever this returns, so
+        // each error is logged once per request and the rules read every
+        // window after it: the scanner hands a body-level error over once,
+        // and a header-level one, which every window shows, is logged by the
+        // buffer that starts the body. Blocking, every window refuses it.
+        let starts_body = window.is_none_or(|window| window.offset == 0);
+        if let Some(error) = view.multipart_error
+            && (starts_body || error.1.is_some() || !ctx.host_config.log_only_mode)
+        {
+            return Some(multipart_strict_detection(ctx, error));
+        }
 
         // One wait-free load. `None` — no operator override anywhere, the
         // shipped state — leaves the loops below byte-for-byte what they were.
@@ -7414,8 +7616,18 @@ rules:
     fn a_negated_head_reads_nothing_when_the_header_is_absent() {
         let checker = crs_checker();
         let hit = |headers: &[(&str, &str)]| {
+            // A body each media type can carry. The multipart one is a real
+            // envelope: `a=1` under a multipart type holds no part, which is a
+            // strict multipart error refused before CRS-920470 is reached.
+            let multipart = headers.iter().any(|(_, value)| value.starts_with("multipart/"));
+            let body = if multipart {
+                "------WebKitFormBoundaryB1oJ2Kd9x\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n\
+                 ------WebKitFormBoundaryB1oJ2Kd9x--\r\n"
+            } else {
+                "a=1"
+            };
             checker
-                .check(&probe("POST", "/upload", "", headers, "a=1", 1))
+                .check(&probe("POST", "/upload", "", headers, body, 1))
                 .map(|d| d.detail)
         };
 
@@ -8788,9 +9000,281 @@ rules:
             "an envelope that yielded no parts yields no parameters either"
         );
         assert!(
-            checker.check(&ctx).is_some(),
-            "a body must not become invisible by declaring a boundary"
+            fires(&checker, "CRS-944100", &ctx),
+            "the fallback body is read by the `REQUEST_BODY` rules"
         );
+        // Starting the body, it is refused outright: a non-empty body that
+        // yields no part is a strict multipart error.
+        let verdict = checker.check(&ctx);
+        assert_eq!(
+            verdict.as_ref().and_then(|d| d.rule_id.as_deref()),
+            Some(MULTIPART_STRICT_RULE_ID),
+            "{verdict:?}"
+        );
+        // A later window of a larger body is an unparsed slice, not an error,
+        // and the fallback alone has to catch the payload.
+        let mut window = multipart_ctx("nothing-matches-this", payload, 1);
+        window.content_length = 1 << 20;
+        let verdict = checker.check_with_body(&window, None, Some(BodyWindow { offset: 61_440 }));
+        assert_eq!(
+            verdict.as_ref().and_then(|d| d.rule_id.as_deref()),
+            Some("CRS-944100"),
+            "a body must not become invisible by declaring a boundary: {verdict:?}"
+        );
+    }
+
+    /// Strict multipart errors are decided per buffer: only one that carries
+    /// body bytes can fail, and "no part" only for a buffer that starts the
+    /// body, whatever length the request declared, because a later gateway
+    /// window of a large upload holds no delimiter at all.
+    #[test]
+    fn strict_multipart_errors_need_a_body_and_no_parts_needs_the_body_start() {
+        const LATER: Option<u64> = Some(61_440);
+        let strict = |content_type: &str, body: &str, content_length: u64, offset: Option<u64>| {
+            let mut ctx = make_ctx_with_body(body, 1);
+            ctx.content_length = content_length;
+            ctx.headers.insert("content-type".to_owned(), content_type.to_owned());
+            RequestView::in_body(&ctx, offset.map(|offset| BodyWindow { offset }))
+                .multipart_error
+                .map(|(error, _)| error)
+        };
+        let honest = "--b\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nx\r\n--b--\r\n";
+        let whole = u64::try_from(honest.len()).unwrap_or(u64::MAX);
+        let after_close = format!("{honest}--b\r\nContent-Disposition: form-data; name=\"g\"\r\n\r\ny\r\n");
+
+        // The header phase has no body and refuses nothing.
+        assert_eq!(strict("multipart/form-data", "", 100, None), None);
+        assert_eq!(
+            strict("multipart/form-data; boundary=a; boundary=b", "", 100, None),
+            None
+        );
+        // A header-level error fails any buffer with bytes in it.
+        for offset in [None, Some(0), LATER] {
+            assert_eq!(
+                strict("multipart/form-data", honest, whole, offset),
+                Some(StrictError::MissingBoundary)
+            );
+            assert_eq!(
+                strict("multipart/form-data; boundary=a; boundary=b", honest, 1 << 20, offset),
+                Some(StrictError::DuplicateBoundary)
+            );
+            assert_eq!(
+                strict(
+                    "multipart/form-data; charset=\"boundary=zz\"; boundary=b",
+                    honest,
+                    0,
+                    offset
+                ),
+                Some(StrictError::AmbiguousBoundary)
+            );
+            assert_eq!(
+                strict("multipart/form-data; boundary=\"a;b\"", honest, whole, offset),
+                Some(StrictError::InvalidBoundary)
+            );
+            // So does a delimiter line after the close, in any window.
+            assert_eq!(
+                strict("multipart/form-data; boundary=b", &after_close, 1 << 20, offset),
+                Some(StrictError::DelimiterAfterClose)
+            );
+        }
+        // No part: for a buffer that starts the body, be it the whole body,
+        // the first window of a larger one, or a chunked body of unknown
+        // length; never for a later window.
+        for content_length in [11, 1 << 20, 0] {
+            for offset in [None, Some(0)] {
+                assert_eq!(
+                    strict("multipart/form-data; boundary=b", "hello world", content_length, offset),
+                    Some(StrictError::NoParts),
+                    "{content_length} @ {offset:?}"
+                );
+            }
+            assert_eq!(
+                strict("multipart/form-data; boundary=b", "hello world", content_length, LATER),
+                None
+            );
+        }
+        // Neither a well-formed envelope nor an empty form is an error.
+        for offset in [None, Some(0), LATER] {
+            assert_eq!(strict("multipart/form-data; boundary=b", honest, whole, offset), None);
+            assert_eq!(strict("multipart/form-data; boundary=b", "--b--\r\n", 7, offset), None);
+            assert_eq!(strict("application/json", "hello world", 11, offset), None);
+        }
+    }
+
+    /// A strict multipart refusal stays out of the community feed; every other
+    /// CRS verdict goes in, as before.
+    #[test]
+    fn only_a_strict_multipart_refusal_stays_out_of_the_community_feed() {
+        let checker = OWASPCheck::from_directory(&crs_dir());
+        let mut strict = make_ctx_with_body("hello world", 1);
+        strict
+            .headers
+            .insert("content-type".to_owned(), "multipart/form-data; boundary=b".to_owned());
+        let refusal = checker
+            .check(&strict)
+            .unwrap_or_else(|| panic!("no-part body must be refused"));
+        assert_eq!(refusal.rule_id.as_deref(), Some(MULTIPART_STRICT_RULE_ID));
+        assert!(!OWASPCheck::reports_to_community(&refusal));
+
+        let attack = multipart_ctx(
+            "b",
+            "--b\r\nContent-Disposition: form-data; name=\"bio\"\r\n\r\n<details open ontoggle=alert(1)>\r\n--b--\r\n",
+            1,
+        );
+        let verdict = checker
+            .check(&attack)
+            .unwrap_or_else(|| panic!("the XSS must be caught"));
+        assert_ne!(verdict.rule_id.as_deref(), Some(MULTIPART_STRICT_RULE_ID));
+        assert!(OWASPCheck::reports_to_community(&verdict));
+    }
+
+    /// A strict error is refused before any rule reads the body, with its own
+    /// rule id and the reason in the detail; a host without CRS is untouched.
+    #[test]
+    fn a_strict_multipart_error_blocks_before_the_rules() {
+        let checker = OWASPCheck::from_directory(&crs_dir());
+        let body = "--b\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nhello\r\n--b--\r\n";
+        let mut ctx = make_ctx_with_body(body, 1);
+        ctx.headers.insert(
+            "content-type".to_owned(),
+            "multipart/form-data; boundary=zz; boundary=b".to_owned(),
+        );
+        let verdict = checker.check(&ctx);
+        let result = verdict.as_ref();
+        assert_eq!(
+            result.and_then(|d| d.rule_id.as_deref()),
+            Some(MULTIPART_STRICT_RULE_ID)
+        );
+        assert!(
+            result.is_some_and(|d| d.phase == Phase::Owasp && d.detail.contains("(duplicate_boundary)")),
+            "{verdict:?}"
+        );
+
+        let mut off = ctx.clone();
+        off.host_config = Arc::new(HostConfig {
+            defense_config: DefenseConfig {
+                owasp_set: false,
+                ..DefenseConfig::default()
+            },
+            ..HostConfig::default()
+        });
+        assert!(checker.check(&off).is_none(), "CRS off means no CRS verdict");
+    }
+
+    /// A chain the memo can see: interned, and one that changes its input.
+    fn interned_lowercase() -> TransformChain {
+        let mut loader = Loader::new(None);
+        loader
+            .transform_chain("test", &["lowercase".to_owned()])
+            .unwrap_or_else(|e| panic!("BUG: lowercase is a known transform: {e:?}"))
+    }
+
+    /// Two same-length values that are not borrowed from the request or the
+    /// view never share a memo entry — proven without relying on what the
+    /// allocator does, by reusing *one* buffer, so the address and the length
+    /// are the same by construction and only the text differs.
+    #[test]
+    fn owned_values_never_share_a_memo_entry() {
+        let ctx = make_ctx_with_body("", 1);
+        let view = RequestView::new(&ctx);
+        let chain = interned_lowercase();
+        assert_ne!(chain.id, TransformChain::UNINTERNED, "the memo must be in play");
+
+        let mut value = String::from("s.php");
+        let address = value.as_ptr();
+        let first = view.unmemoised(|| view.transformed(&chain, &value));
+        assert_eq!(first, None, "already lower-case");
+        value.make_ascii_uppercase();
+        assert_eq!((value.as_ptr(), value.len()), (address, 5), "same address, same length");
+        let second = view.unmemoised(|| view.transformed(&chain, &value));
+        assert_eq!(
+            second.as_deref(),
+            Some("s.php"),
+            "the second text, not the first one's answer"
+        );
+        assert!(view.memo.borrow().is_empty(), "an owned value never enters the memo");
+
+        // The control: the same two calls through the memo do collide, which
+        // is exactly why owned values must stay out of it.
+        let mut value = String::from("s.php");
+        let _ = view.transformed(&chain, &value);
+        value.make_ascii_uppercase();
+        assert_eq!(view.transformed(&chain, &value), None, "a stale memo entry");
+
+        // The owned scalar fields are tested under the bypass.
+        let mut ctx = make_ctx_with_body("", 1);
+        ctx.path = "/Upload/X.PHP".to_owned();
+        ctx.query = "a=1&b=2".to_owned();
+        ctx.content_length = 12_345;
+        let view = RequestView::new(&ctx);
+        for field in [Field::ContentLength, Field::PathLength, Field::QueryArgCount] {
+            let mut seen = Vec::new();
+            field.any_value(&view, |value| {
+                seen.push(value.to_owned());
+                let _ = view.transformed(&chain, value);
+                false
+            });
+            assert_eq!(seen.len(), 1, "{field:?}");
+        }
+        assert!(view.memo.borrow().is_empty(), "no owned scalar reached the memo");
+        // A value the view owns still does.
+        let _ = Field::Path.any_value(&view, |value| view.transformed(&chain, value).is_some());
+        assert_eq!(view.memo.borrow().len(), 1);
+    }
+
+    /// The ENG-04 envelope: two file names that decode lossily to the same
+    /// length. Materialised in the view, both are alive at once, so they have
+    /// distinct addresses and distinct memo entries whatever the allocator
+    /// does, and each keeps its own transformed text.
+    #[test]
+    fn materialised_file_names_keep_their_own_memo_entries() {
+        let mut body =
+            b"--B0undary\r\nContent-Disposition: form-data; name=\"avatar\"; filename=\"A\xff.TXT\"\r\n\r\nhello\r\n"
+                .to_vec();
+        body.extend_from_slice(
+            b"--B0undary\r\nContent-Disposition: form-data; name=\"doc\"; filename=\"s\xff.php\"\r\n\r\nx\r\n--B0undary--\r\n",
+        );
+        let mut ctx = make_ctx_with_body("", 1);
+        ctx.body_preview = Bytes::from(body);
+        ctx.content_length = u64::try_from(ctx.body_preview.len()).unwrap_or(u64::MAX);
+        ctx.headers.insert(
+            "content-type".to_owned(),
+            "multipart/form-data; boundary=B0undary".to_owned(),
+        );
+        let view = RequestView::new(&ctx);
+        let chain = interned_lowercase();
+
+        let files = view.multipart_files();
+        let [decoy, real] = files else {
+            panic!("two file parts, got {files:?}");
+        };
+        assert!(
+            decoy.contains('\u{fffd}') && real.contains('\u{fffd}'),
+            "lossy names: {decoy:?} {real:?}"
+        );
+        assert_eq!(decoy.len(), real.len(), "the same lossy length");
+        assert_ne!(decoy.as_ptr(), real.as_ptr(), "two live values, two addresses");
+
+        let field = Field::Multi(Surfaces(Surfaces::FILES));
+        for _ in 0..3 {
+            let mut seen = Vec::new();
+            field.any_value(&view, |value| {
+                seen.push(
+                    view.transformed(&chain, value)
+                        .map_or_else(|| value.to_owned(), |t| t.to_string()),
+                );
+                false
+            });
+            assert_eq!(seen, ["a\u{fffd}.txt", "s\u{fffd}.php"]);
+        }
+        assert_eq!(view.memo.borrow().len(), 2, "one entry per name, reused across reads");
+        assert!(
+            std::ptr::eq(view.multipart_files(), files),
+            "the collection is materialised once per view"
+        );
+
+        let checker = OWASPCheck::from_directory(&crs_dir());
+        assert!(fires(&checker, "CRS-933110", &ctx), "the real name is the one tested");
     }
 
     /// `FILES` is a surface a rule has to ask for by name — it is not part of
