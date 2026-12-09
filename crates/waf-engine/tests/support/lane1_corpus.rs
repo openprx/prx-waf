@@ -5,13 +5,15 @@
 //! payload is written out here: the generators assemble the patterns' own
 //! keywords and literals (read from the pattern strings), punctuation,
 //! non-ASCII letters and inert values (`id`, `whoami`, addresses in
-//! 192.0.2.0/24, `example.invalid`), and the committed rows of
-//! `tests/fixtures/lane1/` are read with `include_str!`.
+//! 192.0.2.0/24, `example.invalid`, event-handler attributes whose value is
+//! `id()`), and the committed rows of `tests/fixtures/lane1/` are read with
+//! `include_str!`.
 
 // Each test crate that includes this module uses only part of it.
 #![allow(dead_code)]
 
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 
 /// Deterministic `SplitMix64`; enough randomness for input generation, and the
 /// same sequence on every platform and toolchain.
@@ -1113,8 +1115,399 @@ pub fn dfa_corpus(literals: &[Vec<String>; 4]) -> Vec<CorpusInput> {
     add("emptyq-spam", repeat_to("a\"\"''", N));
     add("bsnl-spam", repeat_to("a\\\n", N));
 
+    for (name, text) in padded_branch_inputs(N) {
+        add(&name, text);
+    }
+    corpus.extend(html_probe_inputs());
     corpus.extend(fixture_corpus());
     corpus
+}
+
+/// Inputs that attack RCE-001 shape 7's branch (g), matched from its
+/// separators, at `bytes` bytes each: a separator every few bytes behind a
+/// Unicode blank, head scans that fail at the longest head, long blank runs
+/// whose required blank is at the far end, and runs of ` ;`.
+pub fn padded_branch_inputs(bytes: usize) -> Vec<CorpusInput> {
+    let path_head = format!("={}.b{}", "a".repeat(65), "a".repeat(64));
+    let digit_head = format!("{}1", "a".repeat(64));
+    let far = format!("=1\u{a0}{};x", " ".repeat(1000));
+    let mut inputs: Vec<CorpusInput> = [
+        ("g-nbsp-sep-head", repeat_to("=1\u{a0};x", bytes)),
+        ("g-nbsp-sep-cmd", repeat_to("a\u{a0};id ", bytes)),
+        ("g-nbsp-sep-near-cmd", repeat_to("=1\u{a0};idx", bytes)),
+        ("g-blank-pairs", repeat_to("\u{a0};", bytes)),
+        ("g-cr-sep-cmd", repeat_to("a\r|id ", bytes)),
+        ("g-path-head-max", repeat_to(&format!("{path_head}\u{a0};id "), bytes)),
+        (
+            "g-digit-head-max",
+            repeat_to(&format!("{digit_head}\u{3000}&&id "), bytes),
+        ),
+        ("g-far-blank-runs", repeat_to(&far, bytes)),
+        ("g-space-sep-pairs", repeat_to(" ;", bytes)),
+        (
+            "g-space-sep-pairs-gated",
+            format!("\u{a0}{}", repeat_to(" ;", bytes - 2)),
+        ),
+    ]
+    .into_iter()
+    .map(|(name, text)| (name.to_string(), text))
+    .collect();
+    let run = bytes.saturating_sub(8);
+    inputs.push((
+        "g-far-blank-run-long".to_string(),
+        format!("=1\u{a0}{};id", " ".repeat(run)),
+    ));
+    inputs
+}
+
+// ─── The B10 review's HTML probes ───────────────────────────────────────────
+//
+// The round-3 reviews of the B10 HTML cost work (`review-probe-r3-xss_dom.rs`,
+// `review-probe-r3c-xss_dom.rs`) built attribute-heavy HTML to exhaust the
+// Lane 2 parser; Lane 1 reads the same bodies first. The builders below are
+// theirs, with real event-handler names and the inert value `id()`, and round
+// counts that fill the 16 KiB Lane 2 input cap instead of its meter.
+
+/// Lane 2's HTML input cap, which the probes fill.
+const HTML_CAP: usize = 16 * 1024;
+
+/// Sixty-four event-handler attribute names.
+const EVENT_HANDLERS: [&str; 64] = [
+    "onabort",
+    "onafterprint",
+    "onanimationend",
+    "onanimationiteration",
+    "onanimationstart",
+    "onauxclick",
+    "onbeforeinput",
+    "onbeforeprint",
+    "onbeforeunload",
+    "onblur",
+    "oncancel",
+    "oncanplay",
+    "oncanplaythrough",
+    "onchange",
+    "onclick",
+    "onclose",
+    "oncontextmenu",
+    "oncopy",
+    "oncuechange",
+    "oncut",
+    "ondblclick",
+    "ondrag",
+    "ondragend",
+    "ondragenter",
+    "ondragleave",
+    "ondragover",
+    "ondragstart",
+    "ondrop",
+    "ondurationchange",
+    "onemptied",
+    "onended",
+    "onerror",
+    "onfocus",
+    "onfocusin",
+    "onfocusout",
+    "onformdata",
+    "onhashchange",
+    "oninput",
+    "oninvalid",
+    "onkeydown",
+    "onkeypress",
+    "onkeyup",
+    "onload",
+    "onloadeddata",
+    "onloadedmetadata",
+    "onloadstart",
+    "onmessage",
+    "onmousedown",
+    "onmouseenter",
+    "onmouseleave",
+    "onmousemove",
+    "onmouseout",
+    "onmouseover",
+    "onmouseup",
+    "onoffline",
+    "ononline",
+    "onpagehide",
+    "onpageshow",
+    "onpaste",
+    "onpause",
+    "onplay",
+    "onplaying",
+    "onpopstate",
+    "onprogress",
+];
+
+/// `prefix`, then `unit` while the text stays within `cap` bytes.
+fn html_fill(prefix: &str, unit: &str, cap: usize) -> String {
+    whole_units(prefix, unit, cap)
+}
+
+/// `<name` with attributes `a0`..`a{k-1}` (hex), then `tail`, then `>`.
+fn numbered_attrs(name: &str, k: usize, tail: &str) -> String {
+    let mut s = format!("<{name}");
+    for a in 0..k {
+        write!(s, " a{a:x}").unwrap_or_default();
+    }
+    s.push_str(tail);
+    s.push('>');
+    s
+}
+
+/// ` h=value` for the first `k` event handlers.
+fn handlers(k: usize, value: &str) -> String {
+    EVENT_HANDLERS.iter().take(k).fold(String::new(), |mut s, h| {
+        write!(s, " {h}={value}").unwrap_or_default();
+        s
+    })
+}
+
+/// `<p>` and `n` `<name>` of `k` event handlers, then `<p>x` rounds to `cap`.
+fn handler_recon(body: bool, name: &str, n: usize, k: usize, value: &str, cap: usize) -> String {
+    let mut prefix = String::from(if body { "<body><p>" } else { "<p>" });
+    for _ in 0..n {
+        write!(prefix, "<{name}{}>", handlers(k, value)).unwrap_or_default();
+    }
+    html_fill(&prefix, "<p>x", cap)
+}
+
+/// The first `count` two- and three-char attribute names over the review's
+/// alphabet, in descending byte order.
+fn descending_names(count: usize) -> Vec<String> {
+    let alphabet: Vec<char> = "abcdefghijklmnopqrstuvwxyz0123456789-_.:@!#$%^*()+[]{}|~;,?`"
+        .chars()
+        .collect();
+    let mut names: Vec<String> = Vec::with_capacity(count);
+    'outer: for &a in &alphabet {
+        for &b in &alphabet {
+            if names.len() >= count {
+                break 'outer;
+            }
+            names.push(format!("{a}{b}"));
+        }
+    }
+    'outer3: for &a in &alphabet {
+        for &b in &alphabet {
+            for &c in &alphabet {
+                if names.len() >= count {
+                    break 'outer3;
+                }
+                names.push(format!("{a}{b}{c}"));
+            }
+        }
+    }
+    names.sort();
+    names.reverse();
+    names
+}
+
+/// `prefix`, then `<host` and 64 names and `>` per chunk of `names`.
+fn host_attrs(host: &str, prefix: &str, names: &[String]) -> String {
+    let mut s = String::from(prefix);
+    for chunk in names.chunks(64) {
+        s.push('<');
+        s.push_str(host);
+        for n in chunk {
+            s.push(' ');
+            s.push_str(n);
+        }
+        s.push('>');
+    }
+    s
+}
+
+/// The `<host>` accumulation of the most chunks of 64 new names that fit in
+/// `cap` bytes, descending or ascending.
+fn accumulation(host: &str, prefix: &str, cap: usize, descending: bool) -> String {
+    // Names are two chars for the first 61 * 61, three after.
+    let len = |count: usize| {
+        let two = count.min(61 * 61);
+        prefix.len() + count.div_ceil(64) * (host.len() + 2) + count + 2 * two + 3 * (count - two)
+    };
+    let mut count = 64;
+    while len(count + 64) <= cap {
+        count += 64;
+    }
+    let mut names = descending_names(count);
+    if !descending {
+        names.reverse();
+    }
+    host_attrs(host, prefix, &names)
+}
+
+/// `n` as `len` base-36 digits.
+fn base36(mut n: u64, len: usize) -> String {
+    let digits = b"abcdefghijklmnopqrstuvwxyz0123456789";
+    let mut out = vec![b'a'; len];
+    for slot in out.iter_mut().rev() {
+        *slot = usize::try_from(n % 36)
+            .ok()
+            .and_then(|d| digits.get(d))
+            .copied()
+            .unwrap_or(b'a');
+        n /= 36;
+    }
+    String::from_utf8(out).unwrap_or_default()
+}
+
+/// `count` distinct eight-letter names.
+fn spread(count: usize, salt: u64) -> Vec<String> {
+    (0..count as u64)
+        .map(|i| base36(salt * 1_000_003 + i * 7_919, 8))
+        .collect()
+}
+
+/// `prefix`, then `<tag` and `per_tag` names and `>` per chunk, as many
+/// eight-letter names as fit in `cap`.
+fn spread_tags(tag: &str, prefix: &str, cap: usize, salt: u64) -> String {
+    let per_tag = tag.len() + 2 + 64 * 9;
+    let count = (cap - prefix.len()) / per_tag * 64;
+    host_attrs(tag, prefix, &spread(count, salt))
+}
+
+/// `<head` and 64 base-36 names of `len` chars per tag, to `cap` bytes.
+fn head_filler(len: usize, cap: usize) -> String {
+    let mut s = String::new();
+    let mut i = 0_u64;
+    loop {
+        let mut tag = String::from("<head");
+        for a in 0..64 {
+            tag.push(' ');
+            tag.push_str(&base36(i * 64 + a, len));
+        }
+        tag.push('>');
+        if s.len() + tag.len() > cap {
+            return s;
+        }
+        s.push_str(&tag);
+        i += 1;
+    }
+}
+
+/// `n` groups of `<a>` of `k + 1` attributes and `d` `<div>`.
+fn misnested_a(n: usize, k: usize, d: usize) -> String {
+    let mut s = String::new();
+    for i in 0..n {
+        s.push_str(&numbered_attrs("a", k, &format!(" x={i:x}")));
+        s.push_str(&"<div>".repeat(d));
+    }
+    s
+}
+
+/// The B10 review's HTML probe shapes as request bodies: at the 16 KiB Lane 2
+/// cap, and the attribute-heavy ones also at 64 KiB, Lane 1's default body
+/// budget.
+pub fn html_probe_inputs() -> Vec<CorpusInput> {
+    let mut inputs: Vec<CorpusInput> = Vec::new();
+    let mut add = |name: &str, text: String| inputs.push((format!("html-{name}"), text));
+    for (cap, size) in [(HTML_CAP, "16k"), (64 * 1024, "64k")] {
+        add(
+            &format!("handlers-3x64-{size}"),
+            handler_recon(false, "b", 3, 64, "id()", cap),
+        );
+        add(
+            &format!("accumulation-desc-{size}"),
+            accumulation("html", "", cap, true),
+        );
+        add(&format!("spread-span-{size}"), spread_tags("span", "", cap, 2));
+        add(&format!("head2-filler-{size}"), head_filler(2, cap));
+    }
+    add("handlers-body-3x64", handler_recon(true, "b", 3, 64, "id()", HTML_CAP));
+    add("handlers-3x32", handler_recon(false, "b", 3, 32, "id()", HTML_CAP));
+    add("handlers-1x64", handler_recon(false, "b", 1, 64, "id()", HTML_CAP));
+    add(
+        "handlers-3x64-long-value",
+        handler_recon(false, "b", 3, 64, "abcdefghijklmnopqrstuvwxyzabcdef", HTML_CAP),
+    );
+    add(
+        "handlers-3x16-240",
+        handler_recon(false, "b", 3, 16, &"a".repeat(240), HTML_CAP),
+    );
+    let mut coder = String::from("<body><div>");
+    for i in 0..24 {
+        coder.push_str(&numbered_attrs("b", 62, &format!(" x={i:x}")));
+    }
+    coder.push_str("</div>");
+    add("reconstruction-24x63", html_fill(&coder, "x<div></div>", HTML_CAP));
+    for len in [16, 64, 400] {
+        let mut prefix = String::from("<p>");
+        for i in 0..3 {
+            write!(prefix, "<a href=\"javascript:{}{i}\"><b x=1>", "a".repeat(len)).unwrap_or_default();
+        }
+        add(&format!("javascript-url-{len}"), html_fill(&prefix, "<p>x", HTML_CAP));
+    }
+    add("accumulation-asc-16k", accumulation("html", "", HTML_CAP, false));
+    add("accumulation-body-16k", accumulation("body", "x", HTML_CAP, true));
+    add(
+        "accumulation-after-text-16k",
+        accumulation("html", "<p>x", HTML_CAP, true),
+    );
+    add("accumulation-desc-8k", accumulation("html", "", 8 * 1024, true));
+    add("spread-html-16k", spread_tags("html", "", HTML_CAP, 3));
+    add(
+        "spread-span-after-body-16k",
+        spread_tags("span", "<body>x", HTML_CAP, 4),
+    );
+    add("head8-filler-16k", head_filler(8, HTML_CAP));
+    let exhausting = format!("<p>{}{}", numbered_attrs("b", 64, "").repeat(3), "<p>x".repeat(100));
+    for (name, unit) in [
+        ("nul", "\u{0}"),
+        ("cref0", "&#0;"),
+        ("cref-open", "&CounterClockwiseContourIntegra"),
+        ("cref-closed", "&CounterClockwiseContourIntegral;"),
+        ("comment", "<!---->"),
+        ("bang-comment", "<!-- --!>"),
+        ("empty-end-tag", "</ >"),
+        ("crlf", "\r\n"),
+        ("text", "x"),
+        ("e-acute", "\u{e9}"),
+    ] {
+        add(&format!("flood-{name}"), html_fill(&exhausting, unit, HTML_CAP));
+    }
+    add("misnested-a-28x64x8", misnested_a(28, 63, 8));
+    let mut cref_value = misnested_a(28, 63, 8);
+    cref_value.push_str("<i v=\"");
+    let mut mixed = html_fill(&cref_value, "&CounterClockwiseContourIntegra", HTML_CAP - 2);
+    mixed.push_str("\">");
+    add("misnested-a-cref-value", mixed);
+    let b3 = |name: &str| -> String { (0..3).map(|i| numbered_attrs(name, 63, &format!(" x={i:x}"))).collect() };
+    for (name, prefix, unit) in [
+        ("table-tr", format!("<table>{}", b3("b")), "<tr>x".to_string()),
+        ("table-td", format!("<table><tr><td>{}", b3("b")), "<td>x".to_string()),
+        ("select-option", format!("<select>{}", b3("b")), "<option>x".to_string()),
+        (
+            "selectedcontent",
+            "<select><button><selectedcontent></selectedcontent></button>".to_string(),
+            "<option selected><b a b c d>y</b>".to_string(),
+        ),
+        ("template", format!("<template><p>{}", b3("b")), "<p>x".to_string()),
+        ("svg-g", "<svg>".to_string(), numbered_attrs("g", 63, " x=1")),
+        (
+            "annotation-xml",
+            format!("<math><annotation-xml encoding=text/html><p>{}", b3("b")),
+            "<p>x".to_string(),
+        ),
+        ("span-255", "<span>".repeat(255), "</x>".to_string()),
+        ("ul-li", format!("<ul><li>{}", b3("b")), "<li>x".to_string()),
+    ] {
+        add(&format!("mode-{name}"), html_fill(&prefix, &unit, HTML_CAP));
+    }
+    let (header, body) = html_probe_f();
+    add("probe-f-header", header);
+    add("probe-f-body", body);
+    inputs
+}
+
+/// The B10 review's probe F: an 8,000-byte `<html>` accumulation for a header
+/// field, and a JSON body whose `bio` leaf is a 15,800-byte accumulation and
+/// whose `q` leaf is an event-handler payload with the inert value `id()`.
+pub fn html_probe_f() -> (String, String) {
+    let header = accumulation("html", "", 8_000, true);
+    let leaf = accumulation("html", "", 15_800, true);
+    let escaped = leaf.replace('\\', "\\\\").replace('"', "\\\"");
+    let body = format!(r#"{{"bio":"{escaped}","q":"<img src=x onerror=id()>"}}"#);
+    (header, body)
 }
 
 /// Every committed fixture row, repeated to 64 KiB per file, so the B09 rows
