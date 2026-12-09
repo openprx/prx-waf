@@ -18,6 +18,608 @@ a merge conflict that was committed to `main` with its markers intact. See
 
 ---
 
+## [0.3.1] — 2026-12-09
+
+This is a security release. It fixes nine vulnerabilities, each published as a GitHub Security Advisory: in the inspection of JSON, XML and multipart request bodies, in the built-in detectors and the converted OWASP CRS rules, in the inspection engine's CPU cost, in the response cache, in the HTTP/3 front end, in the metrics exposition, in cluster mode, and in the shipped Docker Compose files. Every deployment of 0.3.0 or earlier should upgrade. Some requests that used to be forwarded are now refused, the response cache is now off unless it is enabled for listed sites, a cluster must be restarted as a whole, and compose deployments need new settings: read "Before you upgrade" in the Security section first.
+
+### Security
+
+In this section, in short:
+
+- **Critical: the shipped Docker Compose files exposed the database and shared
+  key material
+  ([GHSA-pm33-pg4m-jx4j](https://github.com/openprx/prx-waf/security/advisories/GHSA-pm33-pg4m-jx4j)).**
+  They published PostgreSQL to the network with a known superuser password,
+  and the cluster file gave every node the cluster CA key and every other
+  node's key. The files are fixed; existing deployments must also migrate and
+  rotate their secrets (see "Before you upgrade").
+- **High: a compromised cluster member could take over the cluster
+  ([GHSA-5mcq-3hc3-p674](https://github.com/openprx/prx-waf/security/advisories/GHSA-5mcq-3hc3-p674)).**
+  It could depose the Main and push its own rules to every node. A node now
+  follows a Main only on a verifiable proof bound to the current run of the
+  cluster.
+- **High: JSON and XML request bodies could bypass CRS and built-in detector
+  inspection
+  ([GHSA-4rph-4m4c-76w9](https://github.com/openprx/prx-waf/security/advisories/GHSA-4rph-4m4c-76w9)).**
+  Bodies larger than one inspection window, and bodies read differently by
+  the origin's parser, escaped part of the inspection. A JSON or XML body that
+  cannot be fully inspected is now refused (`403`, rule `BODY-200002`).
+- **High: multipart bodies could bypass CRS upload and form inspection
+  ([GHSA-q2j8-mjr7-m7fm](https://github.com/openprx/prx-waf/security/advisories/GHSA-q2j8-mjr7-m7fm)).**
+  `filename*` and parameter-precedence differences, boundary handling and
+  bodies larger than one inspection window let file names and fields escape
+  the rules. Reported by [0xkalawy](https://github.com/0xkalawy). A multipart
+  body that fails strict validation is now refused (`403`, rule
+  `BODY-200003`).
+- **High: common encodings and non-UTF-8 header bytes could evade the
+  built-in detectors and the converted CRS rules
+  ([GHSA-m23v-3hrx-wjfr](https://github.com/openprx/prx-waf/security/advisories/GHSA-m23v-3hrx-wjfr)).**
+  Every header line is now inspected, and the command-injection, SQL
+  injection, XSS, path-traversal and Node.js-injection signatures catch the
+  evasions found.
+- **High: crafted requests could exhaust the proxy's CPU, and with HTTP/3
+  enabled its memory
+  ([GHSA-m5x2-jcm9-8g9f](https://github.com/openprx/prx-waf/security/advisories/GHSA-m5x2-jcm9-8g9f)).**
+  The pattern detectors, the HTML analyser, the CRS evaluation and the HTTP/3
+  listener now bound their work. The pattern detectors refuse a request they
+  cannot finish within their new limits rather than let it through
+  uninspected; the HTML analyser stops at its budget while the pattern rules
+  and CRS still decide the request.
+- **High: the response cache could store and serve private, partial or
+  poisoned responses
+  ([GHSA-vcww-2xgg-wp4g](https://github.com/openprx/prx-waf/security/advisories/GHSA-vcww-2xgg-wp4g)).**
+  It was on for every site. It is now off unless it is enabled for listed
+  sites, and it stores only responses that opt in to shared caching.
+- **Medium: with HTTP/3 enabled, the HTTP/3 front end followed upstream
+  redirects and rewrote backslashes after inspection
+  ([GHSA-295w-pvvp-hxwr](https://github.com/openprx/prx-waf/security/advisories/GHSA-295w-pvvp-hxwr)).**
+  An origin with an open redirect let any client read internal services,
+  cloud metadata endpoints included, and `\` in the path passed URL deny
+  rules. Redirects are now relayed to the client, and a backslash in the path
+  is refused with `400`.
+- **Medium: a client-supplied `Host` could corrupt the `/metrics` exposition
+  ([GHSA-hpcq-7m7v-mxr4](https://github.com/openprx/prx-waf/security/advisories/GHSA-hpcq-7m7v-mxr4)).**
+  One request could make every later scrape unparseable. The `host` label is
+  now the configured host a request routed to.
+
+The multipart report was made privately by 0xkalawy through GitHub Security
+Advisories. The other issues were found by the project's own security audit.
+
+Before you upgrade:
+
+- **Cluster mode.** Stop the whole cluster and start every node on 0.3.1, the
+  configured Main first; a cluster with nodes on both versions keeps following
+  its Main but cannot fail over. Cluster clocks must agree within 5 minutes
+  (NTP). Configure exactly one node with `role = "main"`, holding the cluster
+  CA key, as the shipped configs do. Nodes refuse to start when their key
+  files are readable by group or others, and `MASTER_KEY` rejects placeholder
+  values.
+- **Docker Compose.** Before starting the new files, set `POSTGRES_PASSWORD`
+  and `PRXWAF_DB_PASSWORD` in `.env`, rotate the superuser password and create
+  the `prx_waf_app` role as `.env.example` describes: existing Postgres
+  volumes are not changed by the new variables. If the old files ever ran on a
+  network-reachable host, rotate the database passwords, `JWT_SECRET` and
+  `MASTER_KEY`. Cluster deployments move to one certificate volume per node;
+  the old shared volume is removed by name, never with `down -v`.
+- **Response cache.** Nothing is cached after the upgrade unless
+  `[cache] enabled = true` and the site is listed in `[cache] hosts`, and the
+  origin sends `Cache-Control: public` or `s-maxage` for responses that may be
+  shared.
+- **New refusals.** `403` `BODY-200002` (a JSON or XML body that cannot be
+  fully inspected; opt out with `[content_security] uninspectable_body =
+  "allow"`), `403` `BODY-200003` (a multipart body that fails strict
+  validation), `431` `LANE1-001` and `403` `LANE1-002` (the pattern
+  detectors' scan size and CPU-time limits,
+  `[content_security.lane1] max_header_scan_bytes` and `deadline_ms`). Hosts
+  in log-only mode log these instead of refusing. Independently of log-only
+  mode: `431` for a single header line over 32 KiB, and with HTTP/3 enabled,
+  `431` for a request head over `[proxy.http2] max_header_list_size_bytes`
+  and `400` for a backslash in the request path.
+- **Possible new matches on benign traffic.** CRS now sees large JSON and XML
+  bodies and JSON or XML sent as `text/plain`, and some CRS rules now match
+  intermediate decoded forms as upstream does (for example rule 934100 on
+  Node.js stack traces). Use the existing rule overrides or a path-scoped
+  exclusion where needed.
+- **Metrics.** Requests that match no configured host are counted under
+  `host="__unrouted__"`; dashboards keyed on raw client `Host` values must be
+  updated.
+
+In detail:
+
+- **Cluster election, join and rule sync are hardened against a misbehaving
+  member.** A node now follows a Main only on a verifiable proof, and the
+  election, join and heartbeat paths no longer take a member's word for which
+  node leads the cluster. Votes and Main proofs are bound to a cluster epoch
+  that the configured Main opens with the cluster CA key at every start, so
+  election certificates from an earlier run of the cluster, or from an earlier
+  version, are not accepted; no CA rotation is needed for that. Restarting the
+  configured Main makes it the Main again, provided its clock was never more
+  than 5 minutes ahead: cluster clocks must agree within 5 minutes (NTP), and a
+  node refuses an epoch dated further ahead of its own clock. Configure exactly
+  one node with `role = "main"`. This protection needs a configured Main that
+  holds the cluster CA key, as in the shipped configs; clusters where every
+  node is `auto` get it with persisted cluster state in a later release. Rotate
+  the cluster CA only if a member may have been compromised before the upgrade
+  and the CA key may have reached it (`cluster.replicate_ca_key`, or a CA key
+  file readable by others). Synced allow rules broad enough on their own to
+  exempt every client from inspection are dropped and counted (override:
+  `cluster.accept_broad_synced_allow`). Cluster nodes refuse to start when
+  their key files are readable by group or others, and `MASTER_KEY` rejects
+  placeholder values. New settings: `cluster.main_eligible`, pinned seeds
+  (`node_id@host:port`); the shipped three-node configs are now a pinned full
+  mesh. The cluster protocol moves to `prx-cluster/2` (version 1 peers are
+  still accepted). Upgrade by stopping the whole cluster and starting every
+  node on the new version, the configured Main first: a cluster with nodes on
+  both versions keeps following its Main but cannot fail over until every node
+  runs the new version.
+
+- **The shipped compose files no longer expose the database or ship known
+  credentials, and cluster nodes no longer share key material.** The Postgres
+  port is no longer published by `docker-compose.yml` or
+  `docker-compose.firedrill.yml` (the WAF reaches the database over the compose
+  network); `docker-compose.test.yml` is a new, standalone, loopback-only test
+  database for the live-Postgres tests. Every compose file now requires
+  `POSTGRES_PASSWORD` and `PRXWAF_DB_PASSWORD` from `.env`, and the WAF connects
+  as a new unprivileged role, `prx_waf_app`, instead of the database superuser.
+  The fire-drill profile reads `JWT_SECRET`, `MASTER_KEY` and `ADMIN_PASSWORD`
+  from the environment, publishes its admin port on `127.0.0.1` only, and the
+  old built-in fire-drill secret is rejected at startup along with any
+  `JWT_SECRET` containing `not-for-prod` or `change-me`. In the cluster compose
+  file each node now has its own certificate volume holding only the CA
+  certificate and that node's own key pair (the CA key only on node-a), all
+  mode 0600; admin ports are bound to `127.0.0.1`, each worker has its own join
+  token (`PRXWAF_CLUSTER_JOIN_TOKEN_B`, `_C`), and the cluster nodes' admin API
+  rate limit is back to the default of 100 requests per second. All services
+  drop every Linux capability except `NET_BIND_SERVICE` (the WAF no longer
+  holds `NET_ADMIN`) and set `no-new-privileges`. `prx-waf cluster cert-init`
+  now writes its files with mode 0600 and refuses to overwrite an existing CA
+  unless `--force` is given. **Upgrading:** existing Postgres volumes are not
+  changed by the new variables, because Postgres applies the password and runs
+  the init script only on an empty data directory. Before starting the new
+  files, set `POSTGRES_PASSWORD` and `PRXWAF_DB_PASSWORD` in `.env`, rotate the
+  superuser password, create `prx_waf_app` and hand it the database objects as
+  described in `.env.example`. Clients that used the published port (`psql`,
+  tests) must use `docker compose exec postgres psql` or
+  `docker-compose.test.yml`. Operators who ever ran these files on a
+  network-reachable host should rotate the database passwords, `JWT_SECRET` and
+  `MASTER_KEY`, and rebuild any fire-drill instance. Cluster volumes created
+  by the old layout hold the CA key and every node key in one shared volume:
+  run `cluster-init` (it mints a new CA into the new private scratch volume),
+  start the cluster, then remove the old `<project>_cluster_certs` volume by
+  name. Do not use `down -v` for this: it also deletes the database volume.
+
+- **The OWASP CRS now evaluates header and request-line variables once per
+  request instead of once per body window.** The CRS runs in the header phase
+  and again for every 64 KiB window of the request body, and every run
+  re-tested the whole request head. A request with a large head and a long
+  body therefore cost the head's CRS time once per window, so a single client
+  could tie up a CPU core for seconds per request at a low request rate. Each
+  rule's result over the head is now computed once per request and reused by
+  every later window, which evaluates only the body. Verdicts, anomaly scores
+  and audit records are unchanged: every window still scores the whole
+  request. Measured with a head of about 300 KiB, a later `text/plain` window
+  drops from about 100 ms of CRS time to under 1 ms, and a 10 MiB body from
+  about 16 s to about 0.1 s; JSON windows now cost the same as with an
+  ordinary head. No configuration change is needed.
+
+- **The OWASP CRS rules that upstream marks `multiMatch` now test every form
+  their transformation chain produces, as upstream does.** These rules ran
+  their pattern only against the fully transformed value. Where a decoding or
+  normalising step sits in the middle or at the end of a rule's chain, that
+  final form can differ from every form the pattern was written for, so the
+  rule could miss what it exists to catch: plaintext Node.js injection and
+  denial-of-service payloads passed the default configuration at paranoia
+  level 1, and a path traversal spelling that the chain's last step rewrites
+  passed the traversal rule. The eight converted rules concerned (930110,
+  934100, 934101, 934130, 934160, 942100, 942131 and 942500) now test the
+  untransformed value and its form after every transformation step that
+  changed it; a step that changes nothing adds no test. Among other things,
+  930110 now detects path traversal written with Windows-style backslash
+  separators. The converter carries the property as `multi_match`, and a test
+  checks it against the upstream record. As in upstream CRS, the flagged
+  rules now also match intermediate forms, so some benign text can match at
+  the default settings: 934100 matches Node.js stack traces
+  (`process.processTicksAndRejections`) and JavaScript-like text such as
+  `require.main` or `console.log(`. Endpoints that receive such text, error
+  reporting and logging for example, may need a per-endpoint or path-scoped
+  rule exclusion. The paranoia level 2 rule 942131 drives its chain with
+  every matching form, where upstream checks only the last match, so it can
+  detect a few requests that upstream does not. A value is tested at most
+  once more per transformation step; on benign JSON and form bodies and on
+  large header sets this adds about 1-15% to the CRS evaluation time at
+  paranoia level 1, and up to about 20% at level 2. A crafted, heavily
+  encoded value can raise the CRS time of its request to about 1.5-2.3x,
+  about 10-20 ms per 60 KiB body window, within the existing worst cases.
+
+- **CRS multipart and upload inspection hardening.** CRS reads the multipart
+  boundary as the `Content-Type` parameter named `boundary`, with the RFC 9110
+  parameter grammar, and inspects upload names more robustly. **Behaviour
+  change:** a multipart request body that fails strict validation is now
+  answered with `403`, rule `BODY-200003`, as ModSecurity's rule 200003
+  (`MULTIPART_STRICT_ERROR`) does: no `boundary` parameter, more than one, a
+  boundary that is empty, longer than the 70 characters RFC 2046 allows,
+  unterminated, ambiguous, or holding a `;` or `,` even when quoted, a body
+  whose first inspection window holds no part (whatever length the request
+  declares, chunked included), a delimiter line after the closing delimiter, a
+  line that starts with the delimiter but is neither a delimiter nor the close
+  (spaces or tabs after the boundary included, as ModSecurity refuses them), a
+  delimiter line, closing delimiter line or part header line that follows or
+  ends in a line break (CRLF or a bare LF) other than the first delimiter
+  line's (part content, the preamble and the epilogue may hold either), the
+  delimiter inside a part rather than at the start of a line, a part header
+  block cut short by a delimiter line, a part header continued on the next
+  line or holding a NUL or a bare CR, more than one `Content-Disposition` in a
+  part, or a `Content-Disposition` that common origin parsers would read
+  differently (a repeated `name` or `filename`, `name*`, a `filename*` other
+  than one non-empty `filename*=UTF-8''<percent-encoded>` beside a `filename`,
+  a `name=`, `filename=` or `filename*=` elsewhere in the header value, such
+  as in another parameter's name or value, a quoted `filename` followed by
+  another quoted value without the usual separator (`;` and a space), single
+  quotes, backslash escapes, or anything outside the token and quoted-string
+  grammar; other parameters, such as RFC 2183's `size`, stay accepted). The
+  boundary parameter must follow `boundary=` directly, and an unquoted
+  boundary must be a token. An unquoted `name` or `filename` token is now read
+  as an upload name, and the `filename*` that .NET's `HttpClient` sends beside
+  every `filename` is read too: CRS inspects both names. The content of a part
+  with an empty file name, which some origin parsers read as a form field, is
+  now inspected as one; a browser sends an untouched file input with no
+  content. File names holding an escaped quote or backslash (`\"`, `\\`), as
+  Go and some older curl and urllib3 versions write them, are now refused as
+  `BODY-200003`; the shipped CRS-920120 already blocked them, so only a host
+  that excludes that rule sees the change. A host in `log_only_mode` logs it
+  instead; a host with CRS off is not affected. `BODY-200003` is not reported
+  to the community feed.
+
+- **Every request header line is inspected, the response cache is off by
+  default and opt-in per site, and the WAF's own refusals can no longer be
+  cached or sniffed.** A header value that was not valid UTF-8 was left out of
+  the view the detectors read while the origin still received it; every line
+  of every header, repeated or not, now enters that view, with its valid UTF-8
+  runs decoded as UTF-8 and only the bytes that break the encoding decoded one
+  for one as Latin-1, and each such line is counted as
+  `prxwaf_budget_events_total{subsystem="request_headers",limit="non_utf8_value"}`
+  (`response_headers` for inspected responses). The client address taken from
+  `X-Forwarded-For` stops at a right-most hop that is not UTF-8 and falls back
+  to the peer. The response cache was on for every site and could store
+  responses that were partial, user-specific, varied on headers outside its
+  key, or encoded in a coding other clients sharing the entry could not
+  decode. It is now off unless `[cache] enabled = true` and `[cache] hosts`
+  lists the site (the `host` of a configured site, case-insensitive);
+  `enabled = true` alone caches nothing, and `configs/default.toml` ships with
+  `enabled = false`. For a listed site only `GET`/`HEAD` requests without a
+  body, `Authorization`, `Proxy-Authorization`, `Cookie`, `Upgrade`, `Range`,
+  `If-Range` or conditional headers use the cache, and only when their `Host`
+  is exactly the site's canonical spelling (any other spelling, another port
+  or an explicit default port included, bypasses the cache), their path and
+  query are valid UTF-8, and their `Accept-Encoding` still accepts an
+  unencoded body.
+  `Accept-Encoding` is read as whole tokens with their weights (`q=0` refuses
+  a coding, `*` accepts every coding not listed, `x-gzip` is `gzip`) to pick
+  the request's `br`, `gzip`, `deflate` or `identity` bucket, and a response
+  is stored only if its `Content-Encoding` is absent, `identity` or that
+  bucket's coding. Only `200` responses without `Set-Cookie`, with no `Vary`
+  other than `Accept-Encoding`, whose `Cache-Control` explicitly opts in to
+  shared caching (`public` or `s-maxage`, and none of `no-store`, `no-cache`,
+  `private`) are stored; a bare `max-age` does not qualify. The lifetime is
+  `s-maxage`, else `max-age`, capped at `max_ttl_secs`; a bare `public` is
+  held for `default_ttl_secs`, also capped. A response without
+  `Cache-Control` (an `Expires` header alone does not count), with a zero
+  lifetime or one that is not plain digits, with
+  `must-revalidate`/`proxy-revalidate` and no lifetime, or with an
+  unterminated quoted string in `Cache-Control` is not stored, a comma inside
+  a quoted string no longer splits directives, and each entry now expires
+  after its own lifetime rather than after `max_ttl_secs`. A
+  `default_ttl_secs` or `max_ttl_secs` above one year is now a configuration
+  error instead of a startup abort. Over HTTP/1.1 and HTTP/2, block pages and
+  the WAF's plain-text refusals carry `Content-Type`,
+  `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`, and the
+  WAF's own `302` redirects carry the last two. **Operator action:** a
+  deployment that relied on the old cache-every-site default caches nothing
+  after upgrading; to keep caching, set `[cache] enabled = true`, list the
+  sites in `[cache] hosts`, and make sure their origins send
+  `Cache-Control: public` or `s-maxage` for the responses that may be shared.
+  Startup logs a warning when `enabled = true` lists no site.
+
+- **HTTP/3 frames are now bounded by the request head limit.** Only deployments
+  that run the HTTP/3 listener were affected: it is off in the shipped
+  configuration and starts when `[http3] enabled = true` is set or when both
+  `[http3] cert_pem` and `key_pem` are configured. The HTTP/3
+  listener received a request's header and trailer frames, control-stream
+  frames, and frames of unknown type in full before any size check, so a client
+  could make the WAF hold and process oversized frames. Frames the listener must
+  hold whole to parse are now refused from their declared length when it
+  exceeds `[proxy.http2] max_header_list_size_bytes` (default 64 KiB) plus
+  2 bytes, the same setting that limits the request head; an over-limit request
+  head is still answered 431, before inspection and before any upstream request.
+  Frames of unknown type are discarded as they arrive, and whatever the size of
+  its frames, a stream now holds at most one incomplete frame within that limit
+  plus the data just received. The warning logged for a malformed HTTP/3
+  request no longer quotes the client's header bytes, and HTTP/3 refusals are
+  logged with the bare client address and with any peer-supplied text capped
+  and escaped. No configuration change is needed. The listener uses a patched
+  copy of the `h3` 0.0.8 crate until an upstream release carries an equivalent
+  fix.
+
+- **HTTP/3 request heads are now limited.** Only deployments that run the
+  HTTP/3 listener were affected: it is off in the shipped configuration and
+  starts when `[http3] enabled = true` is set or when both `[http3] cert_pem`
+  and `key_pem` are configured. The HTTP/3 listener
+  applied no limit to the decoded request head, which HTTP/1.1 and HTTP/2 do.
+  HTTP/3 now applies the same setting as HTTP/2,
+  `[proxy.http2] max_header_list_size_bytes` (default 64 KiB), to the decoded
+  request head, and refuses an over-limit head with 431 before inspection and
+  before any upstream request. No configuration change is needed; raise the
+  setting if clients legitimately send larger heads.
+
+- **The HTTP/3 front end no longer follows upstream redirects or honours proxy
+  environment variables, and refuses a backslash in the request path.** Only
+  deployments that run the HTTP/3 listener were affected: it is off in the
+  shipped configuration and starts when `[http3] enabled = true` is set or
+  when both `[http3] cert_pem` and `key_pem` are configured.
+  When an origin answered with a redirect, the HTTP/3 forwarder followed it
+  itself, sending the client's custom request headers to the new target and
+  returning that target's response to the client, so an origin with an open
+  redirect let any client read internal services reachable from the WAF host,
+  including cloud metadata endpoints that require a header such as
+  `Metadata-Flavor: Google`. It also sent origin traffic through `HTTP_PROXY`
+  or `ALL_PROXY` when set, unlike HTTP/1.1 and HTTP/2. Redirects are now relayed
+  to the client unchanged and proxy variables are ignored. Separately, the
+  forwarder re-parsed the request target after inspection and turned `\` into
+  `/`, so `/\admin` passed a `/admin` URL deny rule and reached the origin as
+  `//admin`; a request whose `:path` contains a backslash in its path is now
+  answered 400 before routing and counted as a blocked request under
+  `host="__other__"`. A backslash in the query string is still forwarded. No
+  configuration change is needed.
+
+- **A crafted request can no longer hold a proxy worker for most of a second
+  in the pattern detectors, or repeat that for every part of a large upload.**
+  The SQL injection, XSS, command injection and path traversal pattern rules
+  could fall back to a slow matching mode on some inputs, scanned every value
+  up to three times, and scanned the request's headers again for every 64 KiB
+  of the body. The rules now always run on the linear-time matcher, with
+  detection results unchanged (verified against the previous rules), and a
+  request's headers are not re-scanned for each body window once they were
+  found clean. Two new limits bound the remaining work and refuse rather than
+  skip, so that no request is let through uninspected:
+  `[content_security.lane1] max_header_scan_bytes` (default 262144: the bytes
+  these rules read from the path, query, cookie and the inspected headers,
+  counting decoded forms; a larger request is refused with 431, rule
+  `LANE1-001`, counted as
+  `prxwaf_budget_events_total{subsystem="lane1_header",limit="max_header_scan_bytes"}`)
+  and `[content_security.lane1] deadline_ms` (default 50: the rules' CPU time
+  per request; when it passes the request is refused with 403, rule `LANE1-002`,
+  counted as `{subsystem="lane1",limit="deadline_ms"}`). In `log_only` hosts
+  both are logged instead of refused. Setting either key to 0 switches it off.
+  The deadline is the CPU time of the thread running these rules; time it
+  waits for a core or is throttled by a CPU quota does not count, and a
+  request that has scanned less than 64 KiB is never refused by it. If
+  `{subsystem="lane1",limit="deadline_ms"}` counts legitimate traffic, raise
+  `deadline_ms` or set it to 0.
+
+- **The built-in command-injection detector now accepts the blanks, line breaks
+  and empty expansions a shell accepts around a command separator.** A command
+  injected behind a value could reach the origin in a `text/plain` body, and in
+  most cases in a query string, when the separator was padded with a long run of
+  spaces or tabs, with a no-break or other Unicode space, a vertical tab, a form
+  feed or a carriage return in front of it, or with a line break after it, or
+  when the command name was prefixed or split by shell constructs that expand to
+  nothing (unset positional or special parameters, plain or braced, and empty
+  quote pairs) or by a backslash line continuation. These forms are now
+  detected. French typography, space-padded CSV, CRLF text and the other benign
+  samples in the test fixtures still pass. Some benign text is known to match: a
+  `;`-separated row padded with a no-break, narrow no-break or ideographic space
+  in which a cell named like a shell command follows directly; a value that
+  starts with a number, version or path followed by such a space, a separator
+  and a command name; a short value line ending in a separator followed by a
+  line that holds only a command name; and text whose lines end in a bare
+  carriage return, where a line opens with a separator and a command-like word.
+  On input dense in no-break or other Unicode spaces the command-injection
+  detector costs about the same as before or less; on other input it costs up
+  to about 3 ms more per 64 KiB of body, most on input dense in shell parameter
+  expansions, quotes or backslashes.
+  Known limits. The signature layer does not tokenise input the way a shell
+  does, so some padded or chained command-injection forms can still go
+  undetected; work on them continues. Do not rely on signatures alone: keep
+  request data away from shells in the protected application.
+
+- **The built-in command-injection, SQL-injection, XSS and path-traversal
+  detectors now catch several common evasions of their signatures, including
+  in request bodies the OWASP CRS rules do not parse.** The command-injection
+  detector missed some separators, and shell quoting and empty expansions a
+  shell ignores. The SQL injection, XSS and traversal detectors missed a few
+  standard variants of shapes they already covered. A `text/plain` body that
+  does not start like JSON or XML is inspected only by these detectors, so a
+  payload in such a body reached the origin even when CRS would have blocked
+  the same payload in a query string.
+  Each new shape is scoped to the structure of an injected value: field
+  lists, multi-line prose, quoted CSV, JSON and markup without event handlers
+  still pass.
+  The converted OWASP CRS rules were checked against the signed upstream
+  v4.25.0 release and keep every transformation upstream applies. The
+  per-rule record is now committed as `rules/owasp-crs/upstream-transforms.tsv`
+  and enforced by a test. The added checks cost up to 16% more CPU in the
+  SQL-injection detector and about 5% more in the XSS detector on large
+  bodies. The command-injection detector as a whole costs about 2.7 times as
+  much on benign JSON bodies (still under 1 ms per 64 KiB) and 30–90% more on
+  adversarial input; only its main pattern set is unchanged. The traversal
+  detector is unchanged. No configuration change is needed.
+
+- **The SQL injection, XSS, command injection and path traversal pattern rules
+  now also read each member of a JSON or XML body as a delimited value.** They
+  read an urlencoded form value by value, but read a JSON or XML body only as
+  text, in which a decoded value still ends at a quote or a tag, so an escape
+  or a character reference could carry a value past rules that match it in a
+  form. Each JSON or XML body of up to 64 KiB is now also read as its decoded
+  members, one delimited value each, reported as `body(json-members)` or
+  `body(xml-members)`. There is no new setting and no new refusal. Hosts
+  without the OWASP CRS get the same members, but
+  `[content_security] uninspectable_body` does not apply there: a JSON or XML
+  body a CRS host refuses as uninspectable is forwarded, and the rules read
+  what the scanner could render of it.
+
+- **A crafted request can no longer hold a proxy worker for hundreds of
+  milliseconds in the HTML analyser.** The content-security lane parses every
+  field that looks like markup into an HTML tree, and the tree builder's cost
+  grows with how deeply the markup nests, not just with its length: a request
+  with seven headers of nested `<div>` tags held a worker thread for about
+  150 ms, and about 230 ms when the markup ended in `<template>`. The lane is on
+  by default and parses in `log_only` mode too, so any client able to send a
+  request could stall the proxy with a few of them in flight; one tag carrying
+  thousands of attributes did the same in a single field, and markup that
+  made the parser rebuild dozens of formatting tags of 64 attributes in front
+  of every paragraph held it for about 50 ms, 100 ms with the document
+  reparse, within any count of tags. The analyser now drives the HTML parser
+  itself and charges the work the parser actually does (each element, each
+  attribute twice, attribute-value bytes, tree change, parse error and
+  formatting comparison, and each attribute added to an element already built
+  by the number that element holds) against one budget per field, shared with the
+  document reparse; a field that spends it is no longer parsed. A linear pre-scan still
+  declines, before any parse, a field with more than 256 start tags or 256
+  end tags, or a tag with more than 64 attributes; `</p>` and `</br>` no
+  longer count as tags, which had declined ordinary articles. The costliest
+  field found now takes about 3.3 ms, stated as about 4 ms, including the
+  parser work the budget does not charge: its run to the next tag after the
+  budget is spent. The engine now
+  depends on the HTML parser directly, at the version `scraper` already uses;
+  both are pinned exactly, and no crate is added to `Cargo.lock`.
+  A declined field is counted as
+  `prxwaf_budget_events_total{subsystem="lane2_detector",limit="input_cap"}`
+  and the request is marked degraded; if only the document reparse runs out,
+  what the first parse found still counts. The walk over the parsed tree is linear,
+  and the lane's work per request is capped by a new
+  `[content_security.budget] lane2_deadline_ms` (default 5), checked between
+  views and detectors, of which the header phase may spend
+  `lane2_header_deadline_ms` (default 2) so that header fields cannot leave a
+  body with no inspection. When either passes, the rest of the lane's work for
+  that phase or request is skipped, the request is marked degraded, and it is
+  counted as `limit="header_deadline_ms"` or `limit="deadline_ms"` under
+  `subsystem="lane2_budget"`; the pattern rules and the OWASP CRS still
+  inspect and decide the request in `log_only` and in `enforce` mode. Header
+  fields now have their own, lower
+  caps: `max_header_field_input_bytes` (default 8192; a longer header field is
+  left to the pattern rules and the CRS, counted as `field_input_bytes` and
+  marked degraded), `max_header_ast_attempts` (default 3) and
+  `max_header_html_parse_attempts` (default 3); one set above its
+  request-wide cap has no effect and is named in a warning when the
+  configuration is loaded. Separately, the gateway's
+  32 KiB limit on one header's folded value now also applies to a header sent
+  on a single line, measured after a non-UTF-8 value is widened for
+  inspection, and such a request is refused with 431 like an oversized folded
+  header.
+
+- **Crafted markup can no longer slow the HTML analyser when many requests
+  are inspected at the same time.** The content-security lane's HTML parser
+  keeps the uncommon element and attribute names it reads in one table that
+  every parse in the process shares, and markup could make concurrent
+  inspections wait on that table far longer than the per-field parse budget
+  allows for. The table is now hardened, and one inspected field may cause at
+  most 2 560 updates to it, at most 1 024 on any one name, counted as they
+  happen over the first parse and the document reparse together. A field past
+  either limit is no longer parsed, is counted as
+  `prxwaf_budget_events_total{subsystem="lane2_detector",limit="input_cap"}`,
+  and marks the request degraded, as for the other parse limits; if only the
+  document reparse passes it, what the first parse found still counts, and
+  the pattern rules and the OWASP CRS still inspect and decide the request.
+  Ordinary pages stay well inside the limits; the busiest benign page
+  measured, a large product grid of uncommon attribute names sent as a whole
+  document, uses a little over half of them. With many fields inspected at
+  once, each may take slightly longer, about 0.17 ms per concurrent
+  inspection. Attributes on tags the parser ignores are now charged to the
+  per-field parse budget as well, which brings the costliest field found to
+  about 3.3 ms, stated as about 4 ms. The engine now builds a patched copy of the affected third-party table, kept under `vendor/`.
+
+- **A client can no longer choose the `host` label of the `/metrics`
+  exposition.** The gateway labelled its request metrics with the `Host`
+  header or HTTP/3 `:authority` exactly as the client sent it, before routing
+  and for unrouted requests too, and the metrics library wrote label values
+  unescaped. One unauthenticated request with a crafted `Host` could make
+  every later scrape unparseable until a restart, leaving monitoring and
+  alerting blind, and junk hostnames could use up the bounded host slots the
+  configured sites need. The `host` label is now the configured host a
+  request routed to, interned only after routing; requests that match no
+  configured host are counted under the fixed `host="__unrouted__"` value; a
+  configured name outside hostname, IP-literal and port syntax is counted
+  under `host="__invalid__"`; and configured hosts hold their slots from
+  startup. prometheus-client is updated to 0.25.2, which escapes label
+  values, and the histogram catch-all bucket keeps its `le="+Inf"` spelling.
+  The two fixed values add 56 series: the worst case is now
+  `28 × max_host_labels + 303` (3 887 at the default). Per-hostname counts of
+  unrouted requests are no longer in the metrics; the log still names the
+  host. No configuration change is needed.
+
+- **Multipart bodies larger than one inspection window.** CRS now reads a
+  `multipart/form-data` body in one pass across all of its inspection windows,
+  so every field, file name and part header is inspected wherever a window
+  edge falls, and the text before the first and after the last delimiter is
+  inspected as request-body text. **Behaviour change:** `BODY-200003` also
+  refuses a multipart body with more than 1000 parts, a part header block over
+  8 KiB or 32 lines, a part header line over 4 KiB, a NUL in a part header
+  block, the boundary anywhere before the first or after the last delimiter
+  other than at a line start, or a body whose windows arrive with a gap
+  between them. A host in `log_only_mode` logs a strict refusal once per
+  request and goes on inspecting the rest of the body.
+
+- **CRS now inspects JSON and XML request bodies of any size, and refuses a
+  structured body it cannot inspect.** Depending on its size, encoding,
+  dialect and `Content-Type`, a structured request body could escape part of
+  the CRS inspection of its parsed members. A streaming scanner now carries
+  the JSON and XML parse from one inspection window to the next, so members
+  reach CRS up to the body ceiling. It reads the lenient JSON that origins
+  accept (BOM, comments, `NaN`, lone surrogates, trailing data, JSON5
+  escapes) and inspects comment text too; it transcodes UTF-16 and UTF-32
+  bodies, and also inspects the UTF-8 reading of a body whose encoding only
+  its zero bytes suggest, when that reading starts like JSON; it routes
+  `application/*+json` (except envelope streams of the streaming RPC types
+  `application/connect+json`, `application/grpc+json` and
+  `application/grpc-web+json`, which are read as text) and
+  `text/json` as JSON; and it reads
+  a body with no or an unclaimed `Content-Type` (`text/plain`,
+  `application/octet-stream`) as JSON or XML when it starts like one, and a
+  JSON body sent with an XML type as JSON. Where the JSON cannot be parsed, CRS
+  reads the rest of the body as text, and XML markup that cannot be parsed is
+  read as text too. XML attribute values, namespace declarations and DTD
+  attribute defaults are now inspected by the same rules as element text,
+  which upstream CRS does not do. The
+  native detectors also read every body with its JSON escapes decoded, and a
+  UTF-16 or UTF-32 body transcoded. **Behaviour changes:** a JSON or XML body
+  routed by its `Content-Type` that cannot be fully inspected (a syntax error
+  inside the document, nesting deeper than 512, a `charset` other than UTF-8,
+  US-ASCII or UTF-16/32 (for XML, ISO-8859-1 instead of UTF-32), a UTF-16 or
+  UTF-32 JSON body with neither a byte-order mark nor a matching `charset`, an
+  XML encoding outside the same list, an XML construct over 64 KiB, a DOCTYPE
+  that declares an entity or an attribute list) is now answered with `403`,
+  rule `BODY-200002`, where it
+  used to reach the origin; a host in `log_only_mode` logs it instead, and the
+  new key `[content_security] uninspectable_body = "allow"` (default
+  `"block"`) forwards such bodies, counted and logged. Large JSON and XML
+  bodies, JSON or XML sent as `text/plain` or without a type, and XML
+  attribute values are now seen by CRS, which can surface CRS false positives
+  that only small bodies used to show; the existing rule overrides and the
+  per-host CRS switch apply. At paranoia level 2 or higher, very large JSON
+  arrays (more than 512 leaves per 64 KiB window) are inspected as one
+  combined value and can trigger paranoia 2 rules on benign data; keep such
+  endpoints at paranoia 1 or add a path-scoped exclusion. **Metrics:** the
+  `crs_body_processor` series `json_body_bytes`, `xml_body_bytes`,
+  `json_parse_input_depth`, `json_depth`, `xml_events` and `xml_text_bytes` are
+  removed; `json_args` and `xml_attrs` now count windows whose members were
+  folded; the new `structured_body` series are `json_syntax`, `json_depth`,
+  `charset`, `xml_syntax`, `xml_markup_bytes`, `xml_encoding`, `xml_entity`,
+  `window_desync`, `opt_out_allow`, `sniffed_fallback` and `json_tolerated`.
+
+### Changed
+
+- **The copyright holder is now Sylvode LLC (https://sylvode.org).** `LICENSE-MIT` and the README name Sylvode LLC as the copyright holder. The licence terms (MIT OR Apache-2.0) are unchanged.
+
+- **Security reports can now be sent to soc@sylvode.org.** `SECURITY.md`, `CONTRIBUTING.md` and the README name it as the second private channel for vulnerability reports, after GitHub Security Advisories; the supported-versions table now lists 0.3.x as the current series.
+
+### Fixed
+
+- **The cluster end-to-end script now starts workers with join tokens minted on the main.** Workers cannot join from `docker compose up -d` alone since join tokens became mandatory for the handshake, so `tests/e2e-cluster.sh` started a cluster that never formed. It now starts node-a, mints one token per worker through `POST /api/cluster/token`, starts the workers with them, asserts the joins from node-a's log and fails with a clear message if they are not accepted within a bounded wait (`E2E_CORRUPT_TOKEN=1` is a negative self-check that must fail). The script and `docs/cluster-guide.md` send the admin password and token to curl on stdin, not on its command line; the guide documents the flow, warns that the script ends with `down -v`, and the `\password` lines in `.env.example` no longer carry trailing comments that psql warns about.
+
+- **Dependencies: serde, serde_core and serde_derive moved from the yanked 1.0.229 to 1.0.230.** `cargo deny check` rejected the yanked release, which failed the scheduled security audit; only `Cargo.lock` changes.
+
+---
+
 ## [0.3.0] — 2026-12-08
 
 This release carries everything since 0.2.119: the Pingora 0.9 upgrade, dependency security updates, the wasmtime 48 upgrade, a fix for a parser resource-exhaustion denial of service, and the other changes listed below. Upgrading is recommended. Read the Breaking Changes section first: it lists what to do before or while upgrading.

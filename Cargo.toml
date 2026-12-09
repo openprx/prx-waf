@@ -15,7 +15,7 @@ exclude = ["vendor/h3", "vendor/string_cache"]
 resolver = "2"
 
 [workspace.package]
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 # Not a policy number, a measurement. The dependency graph refuses anything
 # older: wasmtime 48 and cranelift 0.135 declare rustc 1.95.0 (sqlx 0.9 declares

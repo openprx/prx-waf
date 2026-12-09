@@ -1,1 +1,0 @@
-- **Dependencies: serde, serde_core and serde_derive moved from the yanked 1.0.229 to 1.0.230.** `cargo deny check` rejected the yanked release, which failed the scheduled security audit; only `Cargo.lock` changes.
