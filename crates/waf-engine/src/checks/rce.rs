@@ -1,3 +1,4 @@
+use std::ops::Range;
 use std::sync::LazyLock;
 
 use regex::{Regex, RegexSet};
@@ -76,20 +77,20 @@ static RCE_DESCS: &[&str] = &[
 // command and its argument, so those runs are unbounded here and in every
 // shape below (`127.0.0.1;      id`). The space or tab between the value head
 // and the separator stays refused in branches (a)-(c): that is what keeps
-// `name | id` clean. A no-break space, vertical tab or other blank that is not
-// a space, tab or line break is different: prose does not put one there,
+// `name | id` clean. A no-break space, vertical tab, CR or other blank that is
+// not a space, tab or line feed is different: prose does not put one there,
 // while the value-like head stops at it and a shell reads it as part of the
-// word in front of the separator. Branch (e) takes it, for a non-pipe
-// separator with the command directly behind it (`127.0.0.1\u{a0};id`), so
-// French typography (`Bonjour\u{a0}; cat est un chat`) stays clean.
+// word in front of the separator. Branch (d) admits it in its run in front of
+// the separator; the bare forms are shape 7 below.
 //
-// Three further shapes are recognised, each scoped so the prose and field-list
+// Four further shapes are recognised, each scoped so the prose and field-list
 // cases above stay clean. They are separate patterns ([`RCE_001_PIPE`],
-// [`RCE_001_LINE`], [`RCE_001_QUOTED`]) reported as RCE-001, not alternatives
-// of this one: added to [`RCE_SET`] they multiply the states its lazy DFA has
-// to build, and on a 64 KiB body the set falls off the DFA and runs some 90
-// times slower. On their own each costs about as much as one more pass of the
-// set, and each runs only on a value that holds the characters it needs.
+// [`RCE_001_LINE`], [`RCE_001_QUOTED`], [`RCE_001_PAD`]) reported as RCE-001,
+// not alternatives of this one: added to [`RCE_SET`] they multiply the states
+// its lazy DFA has to build, and on a 64 KiB body the set falls off the DFA
+// and runs some 90 times slower. On their own each costs about as much as one
+// more pass of the set, and each runs only on a value that holds the
+// characters it needs.
 //
 //  4. **A lone `|` in front of an ambiguous name** (`127.0.0.1|id`). Branch (b)
 //     refuses a single pipe because `?sort=name|id` is a field list, and that
@@ -114,7 +115,9 @@ static RCE_DESCS: &[&str] = &[
 //     head stops at it, and a shell does not run it as part of the command
 //     word. A separator may also end the line (`127.0.0.1;\nid`,
 //     `127.0.0.1 &&\n  id`), since the shell then reads the command on the
-//     next line; the head stays value-like, so a multi-line `;` list
+//     next line, and the run in front of that separator may hold a CR
+//     (`127.0.0.1\r;\nid`); a CR with no separator behind it is the break
+//     itself. The head stays value-like, so a multi-line `;` list
 //     (`pets=dog;\ncat;\nfish`) stays clean.
 //  6. **A command word wrapped whole in quotes right behind a separator**
 //     (`127.0.0.1;'curl' http://…`). The shell strips the quotes, but the
@@ -124,11 +127,23 @@ static RCE_DESCS: &[&str] = &[
 //     `/`, `.`, `:` or digit. `whoami` and `uname` need no argument, but then
 //     must end the value (or the JSON string holding it) or be followed by
 //     another separator, so `x;'whoami' is a command` stays clean.
+//  7. **A blank other than a space, tab or line feed in front of the
+//     separator, with the command bare behind it**, in three branches:
+//       * (e) behind any head, a run of Unicode blanks, VT or FF, then a
+//         non-pipe separator with the command directly behind it
+//         (`127.0.0.1\u{a0};id`), so French typography
+//         (`Bonjour\u{a0}; cat est un chat`) stays clean;
+//       * (f) behind any head, a run holding a CR, then any separator, with
+//         blanks allowed after it (`127.0.0.1\r; id`). Prose and CSV put the
+//         CR in front of an LF, which this run does not take;
+//       * (g) behind the value-like head of shape 4, a run holding any blank
+//         but a space, tab or line feed, then any separator, with blanks
+//         allowed after it (`127.0.0.1\u{a0}; id`, `127.0.0.1\u{a0}|id`).
 //
-// [`RceCheck::check`] also runs all four over a copy of each value with the
-// shell's word-splitting quotes and empty expansions removed (see
-// [`without_shell_quoting`]), so `w'h'oami`, `c"u"rl` and `who$()ami` read as
-// the commands a shell would run.
+// [`RceCheck::check`] also runs all five over a copy of each value with the
+// shell's word-splitting quotes, empty expansions and line continuations
+// removed (see [`without_shell_quoting`]), so `w'h'oami`, `c"u"rl`,
+// `who$()ami` and `;$1 id` read as the commands a shell would run.
 const RCE_001: &str = concat!(
     // (1) value-boundary prefix
     r#"(?:^[^\s|;&`]{1,64}|[=?:,"'\[{(][^\s|;&`]{0,64})"#,
@@ -148,19 +163,11 @@ const RCE_001: &str = concat!(
     r"(?:cat|ls|dir|sh|fish|nc|python[23]?|perl|ruby|php|exec|system|id|rm|echo|base64)",
     r#"[ \t]+[^\s;|&"'\]}]"#,
     r"|",
-    // (d) blanks tolerated before the separator, but only for a
-    //     destructive/exfil command with a flag or path argument
-    r"[^\S\r\n]*[|;&`]{1,2}[ \t]*",
+    // (d) blanks other than a line feed tolerated before the separator, but
+    //     only for a destructive/exfil command with a flag or path argument
+    r"[^\S\n]*[|;&`]{1,2}[ \t]*",
     r"(?:rm|chmod|chown|mkfifo|dd|shred|nc|ncat|netcat|wget|curl|base64|bash|sh|zsh|python[23]?|perl|ruby|php|cat)",
     r"[ \t]+(?:[^\s;|&]{1,40}[ \t]+){0,1}(?:[-+]{1,2}[a-z0-9]|[^\s;|&]{0,40}/)",
-    r"|",
-    // (e) a blank other than a space, tab or line break (a no-break space,
-    //     vertical tab, form feed, ideographic space, …) between the value and
-    //     a non-pipe separator, with the command directly behind it
-    r"[^\S \t\r\n]+(?:[;&`]{1,2}|\|\|)",
-    r"(?:whoami|uname|passthru|popen|mkfifo|chmod|nmap|ncat|wget|curl|bash|zsh",
-    r"|cat|ls|dir|sh|fish|nc|python[23]?|perl|ruby|php|exec|system|id|rm|echo|base64)",
-    r"(?:$|[^\w=.|-])",
     r")",
 );
 
@@ -175,9 +182,11 @@ const RCE_001_PIPE: &str = concat!(
 
 /// RCE-001 shape 5: a line break as the separator, behind a value-like head or
 /// opening the value, optionally with a separator and blanks in front of it.
+/// The run in front of such a separator may hold a CR; with no separator, a CR
+/// is the break.
 const RCE_001_LINE: &str = concat!(
     r#"(?:(?:^|[=?:,"'\[{(])(?:[^\s|;&`]{0,63}[0-9]|[^\s|;&`]{0,64}[./][A-Za-z0-9_-][^\s|;&`]{0,64})|^|=)"#,
-    r"[^\S\r\n]*(?:(?:[;&`]{1,2}|\|\|?)[^\S\r\n]*)?[\r\n][\r\n \t\x0b\x0c]*",
+    r"(?:[^\S\n]*(?:[;&`]{1,2}|\|\|?)[^\S\r\n]*|[^\S\r\n]*)[\r\n][\r\n \t\x0b\x0c]*",
     r"(?:(?:whoami|uname|passthru|popen|mkfifo|chmod|nmap|ncat|wget|curl|bash|zsh)(?:$|[\s;|&`])",
     r"|(?:cat|ls|dir|sh|fish|nc|netcat|python[23]?|perl|ruby|php|exec|system|id|rm|echo|base64|chown|dd|shred)",
     r"(?:[ \t]*(?:$|[\r\n;|&`])|[ \t]+(?:[-+]{1,2}[A-Za-z0-9]|[^\s;|&`]{0,40}/|[0-9])))",
@@ -188,21 +197,47 @@ const RCE_001_LINE: &str = concat!(
 /// value or another separator. A `"` counts as the end of the value: it closes
 /// the JSON string the value sits in (`{"host":"1;'whoami'"}`).
 ///
-/// Any run of blanks other than a line break may sit in front of the separator
+/// Any run of blanks other than a line feed may sit in front of the separator
 /// (`127.0.0.1    ;'curl' …`), as RCE-018/019 allow for the unquoted twin; a
-/// vertical tab, form feed or no-break space counts as a blank there, because
-/// the value-like head stops at it while a shell reads it as part of the word
-/// in front of the separator. A double quote may carry the backslash JSON
-/// escapes it with (`{"host":"1;\"curl\" …"}`), because Lane 1 reads a JSON
-/// body undecoded; the `\` of a closing `\"` also ends an argument-less
+/// vertical tab, form feed, CR or no-break space counts as a blank there,
+/// because the value-like head stops at it while a shell reads it as part of
+/// the word in front of the separator. A double quote may carry the backslash
+/// JSON escapes it with (`{"host":"1;\"curl\" …"}`), because Lane 1 reads a
+/// JSON body undecoded; the `\` of a closing `\"` also ends an argument-less
 /// `whoami` or `uname`.
 const RCE_001_QUOTED: &str = concat!(
-    r#"(?:^[^\s|;&`]{0,64}|[=?:,"'\[{(][^\s|;&`]{0,64})[^\S\r\n]*"#,
+    r#"(?:^[^\s|;&`]{0,64}|[=?:,"'\[{(][^\s|;&`]{0,64})[^\S\n]*"#,
     r"(?:[;&`\r\n]{1,2}|\|\|?)[ \t]*",
     r#"(?:(?:'(?:whoami|uname)'|\\?"(?:whoami|uname)\\?")[ \t]*(?:$|[;|&`\r\n"\\])"#,
     r"|(?:'(?:whoami|uname|curl|wget|nc|ncat|netcat|nmap|bash|zsh|sh|python[23]?|perl|ruby|php|cat|rm|chmod|base64|mkfifo)'",
     r#"|\\?"(?:whoami|uname|curl|wget|nc|ncat|netcat|nmap|bash|zsh|sh|python[23]?|perl|ruby|php|cat|rm|chmod|base64|mkfifo)\\?")"#,
     r#"[ \t]+(?:[-+]{1,2}[a-z0-9]|[^\s;,'"|&]{0,40}[/.:0-9]))"#,
+);
+
+/// RCE-001 shape 7: a blank other than a space, tab or line feed in front of
+/// the separator, with the command bare behind it; see branches (e)-(g) in the
+/// shape list above. Every branch needs a CR, VT, FF or non-ASCII blank and a
+/// separator, which is what [`Rce001::may_hold_a_padded_separator`] checks.
+const RCE_001_PAD: &str = concat!(
+    r#"(?:^[^\s|;&`]{1,64}|[=?:,"'\[{(][^\s|;&`]{0,64})"#,
+    r"(?:",
+    // (e) a run of Unicode blanks, VT or FF, then a non-pipe separator
+    r"[^\S \t\r\n]+(?:[;&`]{1,2}|\|\|)",
+    r"|",
+    // (f) a run holding a CR, then any separator and blanks
+    r"[^\S\n]*\r[^\S\n]*(?:[;&`]{1,2}|\|\|?)[ \t]*",
+    r")",
+    r"(?:whoami|uname|passthru|popen|mkfifo|chmod|nmap|ncat|wget|curl|bash|zsh",
+    r"|cat|ls|dir|sh|fish|nc|python[23]?|perl|ruby|php|exec|system|id|rm|echo|base64)",
+    r"(?:$|[^\w=.|-])",
+    r"|",
+    // (g) a value-like head, a run holding a blank other than a space, tab or
+    //     line feed, then any separator and blanks
+    r#"(?:^|[=?:,"'\[{(])(?:[^\s|;&`]{0,63}[0-9]|[^\s|;&`]{0,64}[./][A-Za-z0-9_-][^\s|;&`]{0,64})"#,
+    r"[^\S\n]*[^\S \t\n][^\S\n]*(?:[;&`]{1,2}|\|\|?)[ \t]*",
+    r"(?:whoami|uname|passthru|popen|mkfifo|chmod|nmap|ncat|wget|curl|bash|zsh",
+    r"|cat|ls|dir|sh|fish|nc|python[23]?|perl|ruby|php|exec|system|id|rm|echo|base64)",
+    r"(?:$|[^\w=.|-])",
 );
 
 /// Fail-closed compile result (Low-1): see the equivalent comment in
@@ -243,9 +278,10 @@ static RCE_SET: LazyLock<Option<RegexSet>> = LazyLock::new(|| {
         // separates an injected `?x=1 && ls` from a pasted transcript
         // (`cd /tmp && ls`) or prose. Because the prefix already does the
         // filtering, a *bare* command with blanks around `&&` is safe to keep
-        // here — that is the one shape RCE-001 branch (a)/(b) cannot see.
+        // here — that is the one shape RCE-001 branch (a)/(b) cannot see. The
+        // run in front of `&&` is any blank but a line feed, a CR included.
         concat!(
-            r#"(?:^[^\s|;&`]{1,64}|[=?:,"'\[{(][^\s|;&`]{0,64})[^\S\r\n]*"#,
+            r#"(?:^[^\s|;&`]{1,64}|[=?:,"'\[{(][^\s|;&`]{0,64})[^\S\n]*"#,
             r"&&[ \t]*(?:cat|ls|wget|curl|bash|sh|nc|nmap|python|perl|ruby|rm|chmod|echo|base64|mkfifo)\b",
         ),
         // PHP opening tag
@@ -306,25 +342,35 @@ static RCE_SET: LazyLock<Option<RegexSet>> = LazyLock::new(|| {
     }
 });
 
-/// RCE-001's four patterns as standalone matchers: the three scoped shapes for
-/// every value, and all four for the copy of a value with its word-splitting
-/// quotes and empty expansions removed.
+/// RCE-001's five patterns as standalone matchers: the four scoped shapes for
+/// every value, and all five for the copy of a value with its word-splitting
+/// quotes, empty expansions and line continuations removed.
 struct Rce001 {
     base: Regex,
     pipe: Regex,
     line: Regex,
     quoted: Regex,
+    pad: Regex,
 }
 
 impl Rce001 {
-    /// Shapes 4, 5 and 6, each only on a value that holds its separator (and,
-    /// for shape 6, a quote).
+    /// Shapes 4, 5, 6 and 7, each only on a value that holds its separator
+    /// (and, for shape 6, a quote; for shape 7, the blank it needs).
     fn scoped_shapes_match(&self, value: &str) -> bool {
         (value.contains('|') && self.pipe.is_match(value))
             || (value.contains(['\r', '\n']) && self.line.is_match(value))
             || (value.contains(['\'', '"'])
                 && value.contains([';', '&', '|', '`', '\r', '\n'])
                 && self.quoted.is_match(value))
+            || (Self::may_hold_a_padded_separator(value) && self.pad.is_match(value))
+    }
+
+    /// Whether `value` can match shape 7 at all: every branch needs a blank in
+    /// `[^\S \t\n]`, which is a CR, VT or FF or a character that starts with a
+    /// byte of at least 0x80, and one of the separators `;`, `&`, `|` and a
+    /// backtick.
+    fn may_hold_a_padded_separator(value: &str) -> bool {
+        value.bytes().any(|b| matches!(b, b'\r' | 0x0b | 0x0c) || b >= 0x80) && value.contains([';', '&', '|', '`'])
     }
 
     /// Every RCE-001 shape.
@@ -342,6 +388,7 @@ static RCE_001_MATCHERS: LazyLock<Option<Rce001>> = LazyLock::new(|| {
             pipe: Regex::new(RCE_001_PIPE)?,
             line: Regex::new(RCE_001_LINE)?,
             quoted: Regex::new(RCE_001_QUOTED)?,
+            pad: Regex::new(RCE_001_PAD)?,
         })
     });
     match compiled {
@@ -356,13 +403,13 @@ static RCE_001_MATCHERS: LazyLock<Option<Rce001>> = LazyLock::new(|| {
     }
 });
 
-/// `value` with the empty shell expansions and the shell quoting that splits a
-/// word removed, or `None` when nothing was removed, so the common case
-/// allocates nothing.
+/// `value` with the empty shell expansions, the line continuations and the
+/// shell quoting that splits a word removed, or `None` when nothing was
+/// removed, so the common case allocates nothing.
 ///
 /// Empty expansions go first (see [`without_empty_expansions`]), so the
-/// quoting they leave behind (`wh$'o'ami` becomes `wh'o'ami`) is removed as
-/// below.
+/// quoting they leave behind (`wh$'o'ami` becomes `wh'o'ami`, `;"$1"id`
+/// becomes `;""id`) is removed as below.
 fn without_shell_quoting(value: &str) -> Option<String> {
     let expanded = without_empty_expansions(value);
     let text = expanded.as_deref().unwrap_or(value);
@@ -373,17 +420,19 @@ fn without_shell_quoting(value: &str) -> Option<String> {
 /// the `$` of an ANSI-C quote dropped so `$'…'` reads as a plain `'…'`; `None`
 /// when there is neither.
 ///
-/// Outside a function `$@` and `$*` are empty, and so are `$()` and `${}`, so a
-/// shell joins `w$@hoami` and `who$()ami` back into `whoami`. An empty pair of
-/// backticks expands to nothing as well, but a backtick is also RCE-001's
-/// separator and a run of three opens a Markdown code fence, so a pair is
-/// dropped only between two word characters (`w``hoami`). The positional
-/// parameters `$1` to `$9` are empty in `sh -c '…'` run with no arguments, so
-/// they are dropped wherever a word character or another `$` follows them,
-/// whatever precedes: inside a word (`w$1hoami`), at its start (`;$1whoami`)
-/// and in a run (`w$1$2hoami`, `w$@$1hoami`). A `$1` followed by anything
-/// else is a price or a placeholder (`cost=$1;id=7`) and stays. `$0` is never
-/// dropped: it expands to the shell's name.
+/// Outside a function `$@`, `$*` and `$!` (no background job has run) are
+/// empty, and so are `$()` and `${}`, so a shell joins `w$@hoami` and
+/// `who$()ami` back into `whoami`. An empty pair of backticks expands to
+/// nothing as well, but a backtick is also RCE-001's separator and a run of
+/// three opens a Markdown code fence, so a pair is dropped only between two
+/// word characters (`w``hoami`). The positional parameters `$1` to `$9` are
+/// empty in `sh -c '…'` run with no arguments, so they are dropped wherever
+/// they stand: inside a word (`w$1hoami`), at its start (`;$1whoami`), in a
+/// run (`w$1$2hoami`), as a word of their own (`;$1 id`), and in front of a
+/// separator, a quote or the end of the value (`;$1;id`, `;"$1"id`). A `$1`
+/// followed by `.` or `,` is a price (`$1.50`, `$1,000`) and stays. `$0` is
+/// never dropped: it expands to the shell's name. The braced forms `${1}` to
+/// `${999999}` (no leading zero), `${@}`, `${*}` and `${!}` are dropped whole.
 fn without_empty_expansions(value: &str) -> Option<String> {
     if !value.contains(['$', '`']) {
         return None;
@@ -396,11 +445,12 @@ fn without_empty_expansions(value: &str) -> Option<String> {
     let mut at = 0;
     while let Some(&b) = bytes.get(at) {
         let len = match (b, bytes.get(at + 1), bytes.get(at + 2)) {
-            (b'$', Some(b'@' | b'*'), _) => 2,
+            (b'$', Some(b'@' | b'*' | b'!'), _) => 2,
             (b'$', Some(b'('), Some(b')')) | (b'$', Some(b'{'), Some(b'}')) => 3,
+            (b'$', Some(b'{'), Some(_)) => empty_braced_parameter(bytes.get(at..).unwrap_or_default()),
             (b'$', Some(b'\''), _) => 1,
-            // `$1`-`$9` in front of a word character or another `$`.
-            (b'$', Some(b'1'..=b'9'), next) if next.copied().is_some_and(|n| is_shell_word(n) || n == b'$') => 2,
+            // `$1`-`$9`, unless a `.` or `,` makes it a price.
+            (b'$', Some(b'1'..=b'9'), next) if !matches!(next, Some(b'.' | b',')) => 2,
             // An empty backtick pair, only between word characters.
             (b'`', Some(b'`'), _) if word_at(at.checked_sub(1)) && word_at(Some(at + 2)) => 2,
             _ => 0,
@@ -409,6 +459,20 @@ fn without_empty_expansions(value: &str) -> Option<String> {
         at += len.max(1);
     }
     (!drop.is_empty()).then(|| without_offsets(value, &drop))
+}
+
+/// The length of the empty braced parameter that `text` starts with, or 0:
+/// `${N}` with N one to six digits and no leading zero, `${@}`, `${*}` or
+/// `${!}`.
+fn empty_braced_parameter(text: &[u8]) -> usize {
+    match text {
+        [b'$', b'{', b'@' | b'*' | b'!', b'}', ..] => 4,
+        [b'$', b'{', b'1'..=b'9', rest @ ..] => {
+            let digits = rest.iter().take(5).take_while(|b| b.is_ascii_digit()).count();
+            if rest.get(digits) == Some(&b'}') { digits + 4 } else { 0 }
+        }
+        _ => 0,
+    }
 }
 
 /// `value` without the bytes at `drop` (ascending offsets of ASCII bytes, so
@@ -421,11 +485,19 @@ fn without_offsets(value: &str, drop: &[usize]) -> String {
         .collect()
 }
 
-/// `value` with the shell quoting that splits a word removed, or `None` when
-/// nothing was removed.
+/// `value` with the line continuations, the empty quote pairs next to a word
+/// and the shell quoting that splits a word removed, or `None` when nothing
+/// was removed.
 ///
-/// A shell joins `w'h'oami`, `c"u"rl`, `n\c` and `who^ami` (the last under
-/// `cmd.exe`) back into `whoami`, `curl`, `nc` and `whoami`; this is the
+/// A shell joins `w\<LF>hoami` and `w""hoami` into `whoami`, so a backslash
+/// followed by a line feed is dropped together with it, and so is an empty
+/// pair `""` or `''` with a word byte directly in front of it or behind it.
+/// A pair with no word byte next to it (`Use "" for empty`, `"",""`) stays.
+/// These joins are found in the same scan as the words below and apply first:
+/// a word goes on across a join (`w'h""o'ami` is one word).
+///
+/// A shell also joins `w'h'oami`, `c"u"rl`, `n\c` and `who^ami` (the last
+/// under `cmd.exe`) back into `whoami`, `curl`, `nc` and `whoami`; this is the
 /// quote-removal half of the `ModSecurity` `t:cmdLine` transformation. It is
 /// applied the way a shell applies it, one word at a time (a run of letters,
 /// digits, `_` and quoting characters), and only where it changes a word:
@@ -446,19 +518,81 @@ fn without_split_quotes(value: &str) -> Option<String> {
     if !bytes.iter().copied().any(is_shell_quoting) {
         return None;
     }
+    let word_at = |k: Option<usize>| k.and_then(|k| bytes.get(k)).copied().is_some_and(is_shell_word);
 
-    // Byte offsets to drop, ascending. Every one is an ASCII byte, so it is
-    // also the offset of a whole `char`.
+    // Byte offsets to drop. Every one is an ASCII byte, so it is also the
+    // offset of a whole `char`.
     let mut drop = Vec::new();
-    let mut offset = 0;
-    for word in bytes.split(|&b| !(is_shell_word(b) || is_shell_quoting(b))) {
-        if word.iter().copied().any(is_shell_quoting) {
-            split_quoting(word, offset, &mut drop);
+    let mut word = ShellWord::default();
+    let mut at = 0;
+    while let Some(&b) = bytes.get(at) {
+        let joined = match (b, bytes.get(at + 1)) {
+            (b'\\', Some(b'\n')) => 2,
+            (b'"', Some(b'"')) | (b'\'', Some(b'\'')) if word_at(at.checked_sub(1)) || word_at(Some(at + 2)) => 2,
+            _ => 0,
+        };
+        if joined > 0 {
+            word.cut(at);
+            drop.extend(at..at + joined);
+            at += joined;
+            continue;
         }
-        // `split` consumes exactly one separator byte after each word.
-        offset += word.len() + 1;
+        if is_shell_word(b) || is_shell_quoting(b) {
+            word.extend(at, is_shell_quoting(b));
+        } else {
+            word.end(bytes, at, &mut drop);
+        }
+        at += 1;
     }
+    word.end(bytes, bytes.len(), &mut drop);
+    drop.sort_unstable();
     (!drop.is_empty()).then(|| without_offsets(value, &drop))
+}
+
+/// The shell word [`without_split_quotes`] is reading: the byte ranges it is
+/// made of (more than one when a join inside it was dropped), and whether it
+/// holds a quoting byte. Only such a word is looked at again, in buffers that
+/// are kept from word to word so that a value with many quoted words (a JSON
+/// body) costs no allocation per word.
+#[derive(Default)]
+struct ShellWord {
+    pieces: Vec<Range<usize>>,
+    start: Option<usize>,
+    quoted: bool,
+    chars: Vec<(usize, u8)>,
+    enclosed: Vec<bool>,
+}
+
+impl ShellWord {
+    /// The word byte or quoting byte at `at` belongs to the word.
+    fn extend(&mut self, at: usize, quoting: bool) {
+        self.start.get_or_insert(at);
+        self.quoted |= quoting;
+    }
+
+    /// A join starts at `at`: the current piece ends, the word goes on.
+    fn cut(&mut self, at: usize) {
+        if let Some(start) = self.start.take() {
+            self.pieces.push(start..at);
+        }
+    }
+
+    /// A separator at `at` ends the word: push the offsets of its quoting
+    /// bytes that split it, and start the next word.
+    fn end(&mut self, bytes: &[u8], at: usize, drop: &mut Vec<usize>) {
+        self.cut(at);
+        if self.quoted {
+            self.chars.clear();
+            self.chars.extend(
+                self.pieces
+                    .iter()
+                    .flat_map(|piece| piece.clone().filter_map(|k| bytes.get(k).map(|&b| (k, b)))),
+            );
+            split_quoting(&self.chars, &mut self.enclosed, drop);
+        }
+        self.pieces.clear();
+        self.quoted = false;
+    }
 }
 
 const fn is_shell_quoting(b: u8) -> bool {
@@ -469,15 +603,17 @@ const fn is_shell_word(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-/// Push the offsets (relative to `base`) of the quoting bytes in one shell
-/// `word` that split it; see [`without_shell_quoting`].
-fn split_quoting(word: &[u8], base: usize, drop: &mut Vec<usize>) {
+/// Push the offsets of the quoting bytes in one shell `word` (each byte with
+/// its offset) that split it; see [`without_split_quotes`]. `enclosed` is
+/// scratch space.
+fn split_quoting(word: &[(usize, u8)], enclosed: &mut Vec<bool>, drop: &mut Vec<usize>) {
     // A quoting byte is enclosed when its run of quoting bytes has a word
     // byte on both sides. `word` holds only word and quoting bytes, so a run
     // that neither starts the word nor reaches its end is enclosed.
-    let mut enclosed = vec![false; word.len()];
+    enclosed.clear();
+    enclosed.resize(word.len(), false);
     let mut run_start = None;
-    for (k, &b) in word.iter().enumerate() {
+    for (k, &(_, b)) in word.iter().enumerate() {
         if is_shell_quoting(b) {
             run_start.get_or_insert(k);
         } else if let Some(start) = run_start.take()
@@ -491,13 +627,13 @@ fn split_quoting(word: &[u8], base: usize, drop: &mut Vec<usize>) {
     // A quote character splits the word when one of them is enclosed and
     // they pair up, as the shell requires of a quote.
     let splits = |quote: u8| {
-        let mut quotes = word.iter().zip(&enclosed).filter(|(b, _)| **b == quote);
+        let mut quotes = word.iter().zip(enclosed.iter()).filter(|((_, b), _)| *b == quote);
         let count = quotes.clone().count();
         count % 2 == 0 && quotes.any(|(_, inside)| *inside)
     };
     let (single, double) = (splits(b'\''), splits(b'"'));
 
-    for (k, (&b, &inside)) in word.iter().zip(&enclosed).enumerate() {
+    for (&(at, b), &inside) in word.iter().zip(enclosed.iter()) {
         let removable = match b {
             b'\'' => single,
             b'"' => double,
@@ -505,7 +641,7 @@ fn split_quoting(word: &[u8], base: usize, drop: &mut Vec<usize>) {
             _ => false,
         };
         if removable {
-            drop.push(base + k);
+            drop.push(at);
         }
     }
 }
@@ -1209,27 +1345,31 @@ mod tests {
             (";w$@$1hoami", ";whoami"),
             ("$1abc", "abc"),
             // `$10` is `$1` followed by `0` to a shell.
-            ("Price: $5; total $10", "Price: $5; total 0"),
+            ("Price: $5; total $10", "Price: ; total 0"),
             ("é$@ü", "éü"),
+            // `$1`-`$9` is dropped wherever it is not followed by `.` or `,`:
+            // as its own word, before a separator or a quote, at the end.
+            ("cost=$1;id=7", "cost=;id=7"),
+            ("Price: $5; total", "Price: ; total"),
+            ("abc$1", "abc"),
+            ("Use $1 and $2 here", "Use  and  here"),
+            ("cost: $5", "cost: "),
         ] {
             assert_eq!(without_shell_quoting(value).as_deref(), Some(expected), "{value:?}");
         }
         // Nothing to remove: no expansion, a non-empty one, or a backtick pair
         // that does not sit between two word characters (a code fence).
         for value in [
-            "cost: $5",
             "$HOME/x",
             "$(id)",
             "a ``b`` c",
             r#"{"md":"```sh\nls -la\n```"}"#,
-            // `$0` is the shell's name; a positional parameter next to a
-            // non-word character is a price or a placeholder.
+            // `$0` is the shell's name; a positional parameter followed by
+            // `.` or `,` is a price.
             ";w$0hoami",
-            "cost=$1;id=7",
-            "Price: $5; total",
-            "abc$1",
-            "Use $1 and $2 here",
             ";$0whoami",
+            "$1.50 each",
+            "$1,000",
         ] {
             assert_eq!(without_empty_expansions(value).as_deref(), None, "{value:?}");
         }
@@ -1237,5 +1377,264 @@ mod tests {
             rule_of("", r#"{"md":"```bash\nls -la\n```"}"#).is_none(),
             "a Markdown code fence must not fire"
         );
+    }
+
+    /// `$!`, `${N}` and its special forms, `$1`-`$9` as a word of their own,
+    /// line continuations and empty quote pairs next to a word all expand to
+    /// nothing in `sh -c '…'`.
+    #[test]
+    fn shell_empty_forms_are_removed() {
+        for (value, expected) in [
+            (";w$!hoami", ";whoami"),
+            (";$!id", ";id"),
+            (";${1}whoami", ";whoami"),
+            (";w${10}hoami", ";whoami"),
+            (";w${123456}hoami", ";whoami"),
+            (";w${@}hoami", ";whoami"),
+            (";w${*}hoami", ";whoami"),
+            (";w${!}hoami", ";whoami"),
+            (";$1 id", "; id"),
+            (";$1;id", ";;id"),
+            (";$9\tid", ";\tid"),
+            (";$1", ";"),
+            // The quote pair the expansion leaves behind goes too.
+            (";\"$1\"id", ";id"),
+            (";\"$@\"whoami", ";whoami"),
+            (";\"\"id", ";id"),
+            (";''id", ";id"),
+            ("a\"\"b", "ab"),
+            ("w'h'o\"\"ami", "whoami"),
+            // A backslash-newline joins the lines.
+            (";\\\nid", ";id"),
+            ("\\\n;id", ";id"),
+            (";w\\\nhoami", ";whoami"),
+            (";i\\\nd -a", ";id -a"),
+            ("é;w\\\nh''oami ü", "é;whoami ü"),
+        ] {
+            assert_eq!(without_shell_quoting(value).as_deref(), Some(expected), "{value:?}");
+        }
+        for value in [
+            // `${N}` with a leading zero, more than six digits, or a special
+            // parameter followed by digits is not an empty expansion here.
+            ";w${0}hoami",
+            ";w${01}hoami",
+            ";w${1234567}hoami",
+            ";w${@1}hoami",
+            ";w${x}hoami",
+            // An empty pair with no word byte next to it.
+            "Use \"\" for empty",
+            "\"\",\"\"",
+            "x = '' ;",
+            // A backslash not followed by a line feed.
+            "C:\\dir\r\nnext",
+        ] {
+            assert_eq!(without_shell_quoting(value).as_deref(), None, "{value:?}");
+        }
+    }
+
+    /// The joins and the quote removal of [`without_split_quotes`] run in one
+    /// scan; the result is the same as running the joins over the whole value
+    /// first and the quote removal over what they leave.
+    #[test]
+    fn one_scan_equals_joins_then_quote_removal() {
+        /// The joins alone: backslash-newline, and an empty pair next to a
+        /// word byte (in the text before any join).
+        fn joined(value: &str) -> String {
+            let bytes = value.as_bytes();
+            let word_at = |k: Option<usize>| k.and_then(|k| bytes.get(k)).copied().is_some_and(is_shell_word);
+            let mut drop = Vec::new();
+            let mut at = 0;
+            while let Some(&b) = bytes.get(at) {
+                let len = match (b, bytes.get(at + 1)) {
+                    (b'\\', Some(b'\n')) => 2,
+                    (b'"', Some(b'"')) | (b'\'', Some(b'\''))
+                        if word_at(at.checked_sub(1)) || word_at(Some(at + 2)) =>
+                    {
+                        2
+                    }
+                    _ => 0,
+                };
+                drop.extend(at..at + len);
+                at += len.max(1);
+            }
+            without_offsets(value, &drop)
+        }
+        /// Quote removal alone, a word at a time, as before the joins.
+        fn unquoted(value: &str) -> String {
+            let bytes = value.as_bytes();
+            let mut drop = Vec::new();
+            let mut offset = 0;
+            for word in bytes.split(|&b| !(is_shell_word(b) || is_shell_quoting(b))) {
+                let word: Vec<(usize, u8)> = word.iter().enumerate().map(|(k, &b)| (offset + k, b)).collect();
+                split_quoting(&word, &mut Vec::new(), &mut drop);
+                offset += word.len() + 1;
+            }
+            without_offsets(value, &drop)
+        }
+
+        let alphabet = ["w", "h", "o", "1", "_", "\\", "\n", "\"", "'", "^", ";", " ", "é"];
+        let mut seed = 0x0B55_B000_u64;
+        let mut next = move |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            usize::try_from(seed % 1024).unwrap() % below
+        };
+        for _ in 0..50_000 {
+            let len = next(13);
+            let value: String = (0..len)
+                .filter_map(|_| alphabet.get(next(alphabet.len())).copied())
+                .collect();
+            let reference = unquoted(&joined(&value));
+            let fused = without_split_quotes(&value).unwrap_or_else(|| value.clone());
+            assert_eq!(fused, reference, "{value:?}");
+        }
+    }
+
+    /// Shape 7's gate admits every value the pattern can match: each member of
+    /// `[^\S \t\n]` is a CR, VT or FF or a non-ASCII character.
+    #[test]
+    fn padded_separator_gate_admits_every_blank_of_shape_7() {
+        let blank = Regex::new(r"\A[^\S \t\n]\z").unwrap();
+        for b in 0..0x80_u8 {
+            let c = char::from(b);
+            if blank.is_match(c.encode_utf8(&mut [0; 4])) {
+                assert!(matches!(b, b'\r' | 0x0b | 0x0c), "ASCII blank {b:#04x}");
+            }
+        }
+        for value in ["1\r;id", "1\x0b;id", "1\x0c|id", "1\u{a0}&&id", "1\u{3000}`id`"] {
+            assert!(Rce001::may_hold_a_padded_separator(value), "{value:?}");
+        }
+        // No separator, or no such blank.
+        for value in ["1\r\nid", "1\u{a0}id", "1 ;id", "1\t&&id", "1\n|id"] {
+            assert!(!Rce001::may_hold_a_padded_separator(value), "{value:?}");
+        }
+    }
+
+    /// A bare CR in front of the separator: a shell reads it as part of the
+    /// word before the separator, then runs the command.
+    #[test]
+    fn cr_before_the_separator_is_detected() {
+        for body in [
+            "192.0.2.1\r;id",
+            "192.0.2.1\r&&id",
+            "192.0.2.1\r||id",
+            "192.0.2.1\r`id`",
+            "192.0.2.1\r|id",
+            "192.0.2.1\r; id",
+            "192.0.2.1\r;id -a",
+            "192.0.2.1\r;cat -n x",
+            "192.0.2.1\r\r;cat -n x",
+            "192.0.2.1\r;chmod -x x",
+            "192.0.2.1\r&& uname -a",
+            "192.0.2.1\r&&'whoami'",
+            "192.0.2.1\r;whoami",
+            "example.invalid\r;id",
+            "host\r;id",
+            "host\r; id",
+            "192.0.2.1\r;\nid",
+            "192.0.2.1\r&\nid",
+            "192.0.2.1\r \t;id",
+            "192.0.2.1 \r;id",
+            "x=1\r;id",
+            "{\"h\":\"192.0.2.1\r;id\"}",
+        ] {
+            assert_eq!(rule_of("", body).as_deref(), Some("RCE-001"), "{body:?}");
+        }
+        // RCE-007 lists `echo` and takes the CR in front of `&&` itself.
+        assert_eq!(rule_of("", "192.0.2.1\r&& echo x").as_deref(), Some("RCE-007"));
+    }
+
+    /// A Unicode blank, VT or FF in front of the separator behind a value-like
+    /// head, then blanks after the separator or a pipe.
+    #[test]
+    fn unicode_blank_before_the_separator_behind_a_value_is_detected() {
+        for body in [
+            "192.0.2.1\u{a0}; id",
+            "192.0.2.1\u{a0};\tid",
+            "192.0.2.1\u{a0}&& id",
+            "192.0.2.1\x0b; id",
+            "192.0.2.1\x0c| id",
+            "192.0.2.1\u{3000}&& id",
+            "192.0.2.1\u{202f};  id",
+            "192.0.2.1\u{a0}|id",
+            "192.0.2.1\u{a0}| id",
+            "192.0.2.1\u{a0}|whoami",
+            "192.0.2.1\t\u{a0};id",
+            "192.0.2.1\u{a0}\t;id",
+            "192.0.2.1\u{a0} ;id",
+            "192.0.2.1 \u{a0};id",
+            "example.invalid\u{a0}; id",
+            "x=192.0.2.1\u{a0}; id -a",
+            "/srv/app\u{a0}; uname -a",
+        ] {
+            assert_eq!(rule_of("", body).as_deref(), Some("RCE-001"), "{body:?}");
+        }
+    }
+
+    /// The shell-empty forms and line continuations, through the copy.
+    #[test]
+    fn shell_empty_forms_and_continuations_are_detected() {
+        for body in [
+            "192.0.2.1;$1 id",
+            "192.0.2.1;$1   id",
+            "192.0.2.1;$9\tid",
+            "192.0.2.1;$1 whoami",
+            "192.0.2.1;$1;id",
+            "192.0.2.1&&$1 id",
+            "192.0.2.1;w$!hoami",
+            "192.0.2.1;$!id",
+            "192.0.2.1;\"$1\"id",
+            "192.0.2.1;\"$1\"whoami",
+            "192.0.2.1;\"$@\"id",
+            "192.0.2.1;\"\"id",
+            "192.0.2.1;''id",
+            "192.0.2.1;\"\"whoami",
+            "192.0.2.1;${1}whoami",
+            "192.0.2.1;w${1}hoami",
+            "192.0.2.1;w${10}hoami",
+            "192.0.2.1;\\\nid",
+            "192.0.2.1\\\n;id",
+            "192.0.2.1;w\\\nhoami",
+            "192.0.2.1;i\\\nd -a",
+        ] {
+            assert_eq!(rule_of("", body).as_deref(), Some("RCE-001"), "{body:?}");
+        }
+    }
+
+    /// CRLF text, French typography with a word head, and text that holds the
+    /// shell-empty forms without an injection.
+    #[test]
+    fn crlf_text_and_shell_empty_lookalikes_stay_clean() {
+        for body in [
+            "Hello world;\r\nid card attached\r\n",
+            "Line one\r\n; id est\r\n",
+            "a;b\r\n;id\r\n",
+            "total=42\r\n;id\r\n",
+            "x=1\r\n&& echo\r\n",
+            "v1.2\r\n\r\n; cat\r\n",
+            "Total: 5;\r\nid: 7\r\n",
+            "\"x\";\"id\"\r\n\"1\";\"cat\"\r\n",
+            "item 1 | id\r\nitem 2 | ls\r\n",
+            "1|2\r\n|id|\r\n",
+            "--b\r\nContent-Disposition: form-data; name=\"id\"\r\n\r\nid\r\n--b--\r\n",
+            "Bonjour\u{a0}; cat est un chat",
+            "Price $5 each",
+            "cost $1; id=7",
+            "Pay $1 id card",
+            "$1,000;id=4",
+            r#"{"q":"$1 cat"}"#,
+            "$1 ls",
+            "x=\"\"; id=1",
+            "./configure \\\n  --prefix=/usr \\\n  && make\n",
+            "docker run \\\n  --rm \\\n  example/x:1 id\n",
+            "a\\\n;b",
+            "die \"open: $!\";",
+            "val=$!;id=9",
+            "echo \"$1\" | cut -d, -f1",
+            "sed -e \"s/a/$1/\" ; id=3",
+        ] {
+            assert!(rule_of("", body).is_none(), "text must not fire: {body:?}");
+        }
     }
 }
