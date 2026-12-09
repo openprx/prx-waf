@@ -3087,6 +3087,94 @@ mod tests {
         assert!(declined > 0, "the small limit declined some inputs");
     }
 
+    /// `count` distinct attribute names in descending byte order: the two- and
+    /// three-character strings over an alphabet the tokenizer reads as names.
+    fn descending_names(count: usize) -> Vec<String> {
+        let alphabet: Vec<char> = "abcdefghijklmnopqrstuvwxyz0123456789-_.:@!#$%^*()+[]{}|~;,?`"
+            .chars()
+            .collect();
+        let mut names: Vec<String> = Vec::new();
+        for a in &alphabet {
+            for b in &alphabet {
+                names.push(format!("{a}{b}"));
+            }
+        }
+        'three: for a in &alphabet {
+            for b in &alphabet {
+                for c in &alphabet {
+                    if names.len() >= count {
+                        break 'three;
+                    }
+                    names.push(format!("{a}{b}{c}"));
+                }
+            }
+        }
+        names.truncate(count);
+        names.sort();
+        names.reverse();
+        names
+    }
+
+    /// `prefix`, then `<{host}` with 64 of `names` per tag. The tree builder
+    /// adds every tag's names to the one `html` element (in the document
+    /// reparse, `body` to the body element), and scraper inserts each into
+    /// the element's sorted attributes: for descending names, at the front.
+    fn host_attrs(host: &str, prefix: &str, names: &[String]) -> String {
+        let mut s = String::from(prefix);
+        for tag in names.chunks(64) {
+            let _ = write!(s, "<{host}");
+            for name in tag {
+                let _ = write!(s, " {name}");
+            }
+            s.push('>');
+        }
+        s
+    }
+
+    /// B10 review R3-1: the attributes repeated `<html>` tags add to the root
+    /// element are charged by the attributes it already holds. At 0663571 they
+    /// were charged flat: 76 `<html>` tags of 64 new names were admitted at
+    /// 10 059 units and took about 18 ms.
+    #[test]
+    fn attributes_added_to_the_root_are_charged_by_what_it_holds() {
+        let names = descending_names(76 * 64);
+        let html = host_attrs("html", "", &names);
+        assert_eq!(html.len(), 16_312, "the review's input");
+        assert_declined_by_the_meter("<html> x 76 of 64 new names, descending", &html);
+        assert_declined_by_the_meter("the same after <p>x", &host_attrs("html", "<p>x", &names));
+        assert_declined_by_the_meter(
+            "<html> x 41, the 8 KiB header form",
+            &host_attrs("html", "", &descending_names(41 * 64)),
+        );
+        let ascending: Vec<String> = names.iter().rev().cloned().collect();
+        assert_declined_by_the_meter(
+            "the same names ascending: charged by count, not position",
+            &host_attrs("html", "", &ascending),
+        );
+    }
+
+    /// B10 review R3-1, in the document reparse: a body context ignores
+    /// `<body>` in the fragment parse, and the reparse adds every tag's names
+    /// to the body element. At 0663571 the 76-tag form was admitted at 5 125
+    /// units and took about 10 ms in the reparse alone. A page's own few
+    /// attributes stay cheap.
+    #[test]
+    fn attributes_added_to_the_body_in_the_reparse_are_charged_by_what_it_holds() {
+        let names = descending_names(76 * 64);
+        let body = call(&host_attrs("body", "x", &names));
+        assert!(
+            body.degraded
+                && body.parses == 2
+                && body.declines == 1
+                && body.spent > XSS_MAX_PARSE_WORK
+                && body.spent <= METER_BOUND,
+            "<body> x 76: the reparse is declined within the bound: {body:?}"
+        );
+        // An element that holds a few attributes and gains a few stays cheap.
+        let page = call("<html lang=en><body class=a><html lang=de dir=ltr><body class=b id=main><p>x");
+        assert!(!page.degraded && page.declines == 0 && page.spent < 64, "{page:?}");
+    }
+
     /// The reparse spends what the fragment parse left. When it runs out, the
     /// fragment's findings and the contexts it stashed stand, and the request
     /// is degraded.

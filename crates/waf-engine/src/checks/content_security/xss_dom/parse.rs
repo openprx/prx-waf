@@ -46,6 +46,12 @@ const VALUE_BYTES_PER_UNIT: u64 = 16;
 /// sixteenth keeps their unit at about the cost of the other operations.
 const WALK_STEPS_PER_UNIT: u8 = 16;
 
+/// Attributes an element already holds per unit, charged for each attribute
+/// `add_attrs_if_missing` adds to it (B10 review R3-1). scraper keeps an
+/// element's attributes in a sorted `Vec` and inserts each one it adds, moving
+/// every attribute after it; the same per-16 unit as the lookups.
+const HELD_ATTRS_PER_UNIT: usize = 16;
+
 /// Noah's Ark compare-units per unit: one compare-unit is one attribute
 /// cloned and sorted, or one entry skipped. Fitted so that a view dominated
 /// by these comparisons costs about the same per unit as the other paths
@@ -112,6 +118,25 @@ impl ParseMeter {
         u64::try_from(attrs.len())
             .unwrap_or(u64::MAX)
             .saturating_add(bytes / VALUE_BYTES_PER_UNIT)
+    }
+
+    /// The charge for adding `attrs` to an element that holds `held`, on top
+    /// of [`Self::attrs_charge`]: for each attribute the element does not hold
+    /// yet, one unit per [`HELD_ATTRS_PER_UNIT`] attributes it holds at that
+    /// moment, rounded up, the count growing with each one added. `held` is
+    /// sorted by name, and found the way scraper finds it, so an attribute
+    /// already held costs one binary search, which `attrs_charge` covers.
+    fn held_attrs_charge<V>(held: &[(QualName, V)], attrs: &[Attribute]) -> u64 {
+        let mut count = held.len();
+        let mut units = 0u64;
+        for attr in attrs {
+            if held.binary_search_by(|(name, _)| name.cmp(&attr.name)).is_err() {
+                let moved = u64::try_from(count.div_ceil(HELD_ATTRS_PER_UNIT)).unwrap_or(u64::MAX);
+                units = units.saturating_add(moved);
+                count = count.saturating_add(1);
+            }
+        }
+        units
     }
 }
 
@@ -207,8 +232,27 @@ impl TreeSink for MeteredSink<'_> {
         self.inner.append_before_sibling(sibling, new_node);
     }
 
+    /// One unit, the attributes and their value bytes, and for each one the
+    /// element does not hold yet, the attributes it holds
+    /// ([`ParseMeter::held_attrs_charge`]). Repeated `<html>` tags add their
+    /// attributes to the root element this way, and repeated `<body>` tags to
+    /// the body element in the document reparse; charged flat, 76 `<html>`
+    /// tags of 64 new names cost about 18 ms at 41 % of the budget (B10
+    /// review R3-1).
     fn add_attrs_if_missing(&self, target: &NodeId, attrs: Vec<Attribute>) {
-        self.meter.charge(1u64.saturating_add(ParseMeter::attrs_charge(&attrs)));
+        // The borrow ends here: the inner sink borrows the tree mutably.
+        let held = self
+            .inner
+            .0
+            .borrow()
+            .tree
+            .get(*target)
+            .and_then(|node| node.value().as_element())
+            .map_or(0, |element| ParseMeter::held_attrs_charge(&element.attrs, &attrs));
+        self.meter.charge(
+            1u64.saturating_add(ParseMeter::attrs_charge(&attrs))
+                .saturating_add(held),
+        );
         self.inner.add_attrs_if_missing(target, attrs);
     }
 
