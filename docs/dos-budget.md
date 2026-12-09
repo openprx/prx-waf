@@ -830,7 +830,11 @@ inflated by the load; the ratios hold.
 **What still bounds it, and what is open.** The header phase is linear in the
 head bytes (the CRS engines are linear-time) and bounded only by the gateway's
 head limits (§1.1): about 150 ms is computed at the 1 MiB HTTP/1.1 head. The JSON
-body part, about 0.25 s per MiB on ordinary JSON, is the largest CRS cost left.
+body part is the largest CRS cost left: about 0.25 s per MiB on ordinary JSON,
+and about 85 ms per 64 KiB window, about 1.3 s per MiB, measured under load for
+JSON whose string values are Unicode prose. That cost does not depend on the
+head: the memo neither causes nor changes it, and a browser-sized head pays the
+same per window (the table above).
 Two decisions are open: gateway head caps tighter than today's, and ASCII word
 boundaries in the CRS regexes, which roughly halve the Unicode header phase and
 move towards upstream's semantics but change detection, so they need their own
