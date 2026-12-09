@@ -770,7 +770,7 @@ impl ProxyHttp for WafProxy {
         // routed to. Everything downstream indexes with the integer, so this is
         // the only hash+probe on the request path, and the configured hosts
         // were already interned when they were registered.
-        ctx.metric_host = metrics::resolve_host(&host_config.host);
+        ctx.metric_host = metrics::resolve_host(&host_config);
 
         // Site administratively closed → 503 (previously an opaque proxy error).
         if !host_config.start_status {

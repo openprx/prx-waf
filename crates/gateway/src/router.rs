@@ -26,7 +26,7 @@ impl HostRouter {
     /// its slot, and its series, from the first scrape, before its first
     /// request. A no-op while metrics are off.
     pub fn register(&self, config: &Arc<HostConfig>) {
-        let _slot = waf_common::metrics::resolve_host(&config.host);
+        let _slot = waf_common::metrics::resolve_host(config);
 
         // Register by "host:port"
         let key = format!("{}:{}", config.host, config.port);

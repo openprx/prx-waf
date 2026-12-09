@@ -80,7 +80,7 @@ request routed to, interned only after routing succeeded, never the `Host` or
 |---|---|
 | a configured host | requests that routed to it, whatever spelling of it the client sent (`site.example` and `site.example:80` are one series) |
 | `__unrouted__` | requests whose `Host` / `:authority` matched no configured host (the 404s); the log line names the host |
-| `__other__` | configured hosts past `max_host_labels`, and requests refused before an authority was settled on (a duplicate `Host`, an over-long header fold, a contradicting `:authority`) |
+| `__other__` | configured hosts past `max_host_labels`, and requests refused before an authority was settled on (a duplicate `Host`, an over-long header fold, a contradicting `:authority`), the refusal of an unsupported request target, and the `/health` and ACME challenge answers, which never reach routing |
 | `__invalid__` | configured hosts whose name is not hostname, IP-literal and port syntax (ASCII letters, digits, `-`, `_`, `.`; an IPv4 address; an IPv6 literal; an optional `:port`), or that start with `__` |
 
 So no label value can contain `"`, `\` or a newline, whatever a client sends,
@@ -99,6 +99,18 @@ one WARN naming the bound and the settings that move it, emitted from the scrape
 handler rather than from the request path. Without it, a node fronting more
 sites than the bound reads `__other__` as a small tail forever. It never names
 what is inside the fold; naming it is what the bound exists to prevent.
+
+Two known properties of the bound, both by design for now:
+
+- **Host slots are never released.** The table is append-only. If an admin
+  creates and deletes more than `max_host_labels` distinct site names over the
+  life of the process, later new sites fold into `__other__` until a restart.
+  At startup, hosts loaded from the database register before hosts from the
+  config file, so when the two together exceed the bound it is the config-file
+  hosts that fold.
+- **One series per hostname, across ports.** A site served on several ports
+  under one hostname shares one `host` series; the port is not part of the
+  label.
 
 ### Worst case, exactly
 
@@ -360,7 +372,10 @@ powerful credential in the wrong place.
 **The bind address is the access control.** What a reader gets is per-host
 request volume, block rate and detection counts by phase: a map of the sites
 this WAF fronts, how busy each is, and which attacks against them are currently
-landing. That is reconnaissance. Widen `listen_addr` only behind a firewall you
+landing. That is reconnaissance. The full configured site list is visible from the very
+first scrape, before any request arrives, because configured hosts are
+registered with their series at zero; under the documented loopback-only
+exposure that is expected. Widen `listen_addr` only behind a firewall you
 control — startup warns when you do, and names what leaks.
 
 In Docker, the bind and the port publish are separate decisions. A loopback bind

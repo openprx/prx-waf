@@ -621,7 +621,7 @@ where
     // Intern the host label once, from the configured host this request routed
     // to, exactly as the HTTP/1.1 path does. HTTP/3 shares the one bounded
     // table, so `max_host_labels` governs both protocols.
-    outcome.host = metrics::resolve_host(&host_config.host);
+    outcome.host = metrics::resolve_host(&host_config);
 
     // ── HTTP request-smuggling structural detection (shadow / log-only) ──────
     // The CL/TE desync primitives are HTTP/1.1-specific: HTTP/3 carries body
@@ -1288,7 +1288,11 @@ mod tests {
             "no other gateway test may initialise the global registry"
         );
 
-        let host = waf_common::metrics::resolve_host("h3.test");
+        let site = HostConfig {
+            host: "h3.test".to_owned(),
+            ..HostConfig::default()
+        };
+        let host = waf_common::metrics::resolve_host(&site);
         // The refusals that happen before an authority is settled on keep the
         // default slot, which is the `__other__` fold.
         let unsettled = HostSlot::default();
@@ -1422,7 +1426,7 @@ mod tests {
 
         // The host label came from the shared bounded table, not a second one,
         // so `max_host_labels` governs HTTP/3 as well.
-        assert_eq!(waf_common::metrics::resolve_host("h3.test"), host);
+        assert_eq!(waf_common::metrics::resolve_host(&site), host);
     }
 
     /// The default an unfinished outcome carries is the HTTP/1.1 default:

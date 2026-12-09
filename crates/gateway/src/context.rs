@@ -662,8 +662,10 @@ pub struct GatewayCtx {
     /// recording that is not a bare atomic (it hashes and probes an
     /// open-addressed table), and because a request must report the same host
     /// slot in every phase even if the routing table changes underneath it.
-    /// Defaults to the `__other__` fold, which is what an unrouted request —
-    /// one answered 404 before a host was ever resolved — correctly reports as.
+    /// Defaults to the `__other__` fold, which is what a request refused before
+    /// an authority was settled on (a duplicate `Host`, an over-long header
+    /// fold, a contradicting `:authority`) correctly reports as. A request whose
+    /// host matched no configured site is set to `__unrouted__` instead.
     pub metric_host: HostSlot,
     /// When this request entered the WAF. `None` when metrics are disabled, so
     /// the clock is never read on a build nobody is scraping.
