@@ -37,6 +37,7 @@ rules:
       - urlDecodeUni
       - removeNulls
       - cmdLine
+    multi_match: true
     action: block
     tags:
       - owasp-crs

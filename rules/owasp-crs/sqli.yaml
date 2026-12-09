@@ -21,6 +21,7 @@ rules:
       - utf8toUnicode
       - urlDecodeUni
       - removeNulls
+    multi_match: true
     action: block
     tags:
       - owasp-crs
@@ -293,6 +294,7 @@ rules:
     value: (?i)/\*[\s\x0b]*?[!\+](?:[\s\x0b\(\)\-0-9=A-Z_a-z]+)?\*/
     transform:
       - urlDecodeUni
+    multi_match: true
     action: block
     tags:
       - owasp-crs
@@ -404,6 +406,7 @@ rules:
     transform:
       - urlDecodeUni
       - replaceComments
+    multi_match: true
     capture: true
     chain:
       - field: tx:1

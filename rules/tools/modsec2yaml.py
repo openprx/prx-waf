@@ -5,6 +5,7 @@ modsec2yaml.py - Convert ModSecurity SecRule .conf files to prx-waf YAML format.
 Usage:
     python3 tools/modsec2yaml.py /tmp/owasp-crs/rules/ rules/owasp-crs/
     python3 tools/modsec2yaml.py /tmp/owasp-crs/rules/REQUEST-942-APPLICATION-ATTACK-SQLI.conf rules/owasp-crs/sqli.yaml
+    python3 tools/modsec2yaml.py --record-transforms /tmp/owasp-crs/rules/ rules/owasp-crs/upstream-transforms.tsv
 """
 
 import re
@@ -140,6 +141,33 @@ ENGINE_FIELDS = {
 }
 
 UNMAPPED_PREFIX = "unmapped_"
+
+# `t:` transformation names the engine implements, lower-cased.  Mirrors
+# `Transform::parse` in crates/waf-engine/src/checks/owasp.rs — keep the two in
+# step.  A rule carrying any other name is refused by the engine at load time;
+# the converter still emits the transformation verbatim (dropping it would make
+# the rule match a value upstream never matches) and warns about it here, so
+# the gap is visible at conversion time and not only in the startup WARN.
+ENGINE_TRANSFORMS = {
+    "lowercase",
+    "urldecodeuni",
+    "urldecode",
+    "htmlentitydecode",
+    "jsdecode",
+    "cssdecode",
+    "escapeseqdecode",
+    "utf8tounicode",
+    "removenulls",
+    "removewhitespace",
+    "compresswhitespace",
+    "replacecomments",
+    "removecommentschar",
+    "normalizepath",
+    "normalizepathwin",
+    "cmdline",
+    "base64decode",
+    "length",
+}
 
 # Request surfaces an engine field reads.  Mirrors `Surfaces` in
 # crates/waf-engine/src/checks/owasp.rs; the order below is the canonical order
@@ -1203,6 +1231,11 @@ def build_chain(head_field: str, head_operator: str, head_value: str, head_opts:
         transforms = child["opts"].get("_transforms") or []
         if transforms:
             condition["transform"] = list(transforms)
+        # `multiMatch` is a property of the `SecRule` line that declares it,
+        # like its `t:` list; no shipped chain link declares one, but a link
+        # that did would be evaluated the same way as a head.
+        if "multimatch" in child["opts"]:
+            condition["multi_match"] = True
         if negate:
             condition["negate"] = True
         conditions.append(condition)
@@ -1348,6 +1381,11 @@ def extract_rule(variables: str, operator_str: str, opts: dict,
         # declares no transformation, which in `ModSecurity` means the value is
         # matched exactly as the parser produced it.
         "transform": list(opts.get("_transforms") or []) or None,
+        # `multiMatch`: test the operator against the value before the `t:`
+        # chain and again after every step that changed it, not only against
+        # the final value.  Omitted when absent, so every other rule file stays
+        # byte-identical.
+        "multi_match": True if "multimatch" in opts else None,
         # `!@op`: the condition holds for a value the matcher rejects.  Omitted
         # entirely when the head is positive, so every pre-negation rule file
         # stays byte-identical.
@@ -1438,9 +1476,27 @@ def parse_conf_file(path: str, default_category: str) -> list[dict]:
             continue
         seen_ids.add(rule["crs_id"])
 
+        _warn_transform_gaps(os.path.basename(path), rule)
         rules.append({k: v for k, v in rule.items() if v is not None})
 
     return rules
+
+
+def _warn_transform_gaps(source: str, rule: dict) -> None:
+    """Name every transformation of `rule` the engine cannot honour.
+
+    A `t:` name outside `ENGINE_TRANSFORMS` is kept in the YAML and makes the
+    engine refuse the rule at load time; it must not disappear silently.
+    `multiMatch` is carried as `multi_match` and needs no warning.
+    """
+    conditions = [("rule", rule.get("transform") or [])]
+    for position, link in enumerate(rule.get("chain") or [], start=1):
+        conditions.append((f"chain link {position}", link.get("transform") or []))
+    for where, transforms in conditions:
+        for name in transforms:
+            if name.lower() not in ENGINE_TRANSFORMS:
+                print(f"  [warn] {source} rule {rule['crs_id']}: {where} transformation "
+                      f"t:{name} is not implemented by the engine; the rule will be refused")
 
 
 # ── YAML writer ───────────────────────────────────────────────────────────────
@@ -1552,9 +1608,152 @@ def convert_directory(rules_dir: str, out_dir: str,
     return results
 
 
+# ── Upstream transformation record ────────────────────────────────────────────
+#
+# `rules/owasp-crs/upstream-transforms.tsv` records, for every upstream SecRule
+# that carries an id, the ordered `t:` list of the rule and of each chain link
+# as ModSecurity applies it (`t:none` clears what came before), and whether the
+# rule asks for `multiMatch`.  crates/waf-engine/tests/crs_transform_parity.rs
+# checks every converted rule against it, so a converter change that drops,
+# reorders or invents a transformation fails the test suite instead of quietly
+# changing what a pattern is matched against.
+#
+# The extraction below deliberately shares no code with `parse_options` or
+# `join_continuation_lines`: a record produced by the code it is meant to check
+# would agree with any bug in that code.
+
+def _record_logical_lines(text: str) -> list[str]:
+    lines, pending = [], ""
+    for physical in text.split("\n"):
+        stripped = physical.rstrip("\r").rstrip()
+        if stripped.endswith("\\"):
+            pending += stripped[:-1] + " "
+            continue
+        lines.append(pending + stripped)
+        pending = ""
+    if pending:
+        lines.append(pending)
+    return lines
+
+
+def _record_tokens(line: str) -> list[str]:
+    """Split a directive into whitespace-separated tokens; `"…"` is one token."""
+    tokens, i, n = [], 0, len(line)
+    while i < n:
+        if line[i].isspace():
+            i += 1
+            continue
+        if line[i] == '"':
+            j, buf = i + 1, []
+            while j < n and line[j] != '"':
+                if line[j] == "\\" and j + 1 < n:
+                    buf.append(line[j:j + 2])
+                    j += 2
+                    continue
+                buf.append(line[j])
+                j += 1
+            tokens.append("".join(buf))
+            i = j + 1
+        else:
+            j = i
+            while j < n and not line[j].isspace():
+                j += 1
+            tokens.append(line[i:j])
+            i = j
+    return tokens
+
+
+def _record_actions(actions: str) -> list[str]:
+    """Split an action list on commas outside single-quoted values."""
+    parts, buf, quoted, escaped = [], [], False, False
+    for ch in actions:
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            continue
+        if ch == "\\":
+            buf.append(ch)
+            escaped = True
+            continue
+        if ch == "'":
+            quoted = not quoted
+        if ch == "," and not quoted:
+            parts.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
+    parts.append("".join(buf).strip())
+    return [p for p in parts if p]
+
+
+def record_upstream_transforms(rules_dir: str, out_path: str) -> int:
+    """Write the transformation record for every `*.conf` under `rules_dir`."""
+    import hashlib
+
+    conf_files = sorted(glob.glob(os.path.join(rules_dir, "*.conf")))
+    rows = []
+    hashes = []
+    for conf in conf_files:
+        with open(conf, "rb") as f:
+            raw = f.read()
+        hashes.append((hashlib.sha256(raw).hexdigest(), os.path.basename(conf)))
+        current_id, link, in_chain = None, 0, False
+        for line in _record_logical_lines(raw.decode("utf-8", errors="replace")):
+            tokens = _record_tokens(line.strip())
+            if not tokens or tokens[0] not in ("SecRule", "SecAction"):
+                continue
+            actions = tokens[3] if tokens[0] == "SecRule" and len(tokens) > 3 else (
+                tokens[1] if tokens[0] == "SecAction" and len(tokens) > 1 else "")
+            transforms, rule_id, chained, multi = [], None, False, False
+            for action in _record_actions(actions):
+                name, _, value = action.partition(":")
+                name = name.strip().lower()
+                value = value.strip().strip("'")
+                if name == "t":
+                    if value.lower() == "none":
+                        transforms = []
+                    else:
+                        transforms.append(value)
+                elif name == "id":
+                    rule_id = int(value)
+                elif name == "chain":
+                    chained = True
+                elif name == "multimatch":
+                    multi = True
+            if in_chain and current_id is not None:
+                link += 1
+                rows.append((current_id, link, transforms, multi))
+            elif rule_id is not None:
+                current_id, link = rule_id, 0
+                rows.append((current_id, link, transforms, multi))
+            in_chain = chained
+
+    os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+    with open(out_path, "w", encoding="utf-8") as f:
+        f.write("# OWASP CRS transformation record: the ordered t: list of every upstream rule\n")
+        f.write("# (link 0) and of each of its chain links (link 1..), `t:none` applied.\n")
+        f.write("# Generated by: python3 rules/tools/modsec2yaml.py --record-transforms <crs>/rules "
+                "rules/owasp-crs/upstream-transforms.tsv\n")
+        f.write("# Checked by: crates/waf-engine/tests/crs_transform_parity.rs. Do not edit by hand.\n")
+        f.write("# Columns: crs_id, link, transformations (comma-separated, '-' for none), "
+                "multiMatch ('multiMatch' or '-').\n")
+        for digest, name in hashes:
+            f.write(f"# sha256 {digest}  rules/{name}\n")
+        for rule_id, link, transforms, multi in rows:
+            f.write(f"{rule_id}\t{link}\t{','.join(transforms) or '-'}\t"
+                    f"{'multiMatch' if multi else '-'}\n")
+    return len(rows)
+
+
 def main():
+    if len(sys.argv) == 4 and sys.argv[1] == "--record-transforms":
+        count = record_upstream_transforms(sys.argv[2], sys.argv[3])
+        print(f"Done. {count} rule/link transformation lists written to {sys.argv[3]}")
+        return
+
     if len(sys.argv) < 3:
         print(f"Usage: {sys.argv[0]} <input_conf_or_dir> <output_yaml_or_dir>")
+        print(f"       {sys.argv[0]} --record-transforms <upstream_rules_dir> <output_tsv>")
         sys.exit(1)
 
     inp = sys.argv[1]

@@ -21,12 +21,16 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
 use std::fmt::{self, Write as _};
+use std::hash::{BuildHasher, Hash, Hasher};
+use std::mem;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use arc_swap::ArcSwapOption;
@@ -37,9 +41,10 @@ use tracing::{debug, error, info, warn};
 use waf_common::{DetectionResult, OwaspConfig, Phase, RequestCtx, ResponseCtx, is_form_urlencoded, split_form_args};
 
 use super::body_processors;
-use super::multipart::{self, Multipart};
+use super::multipart::{self, Boundary, MultipartWindow, StrictError};
 use super::{Check, ResponseCheck};
 use crate::audit_log::{AuditLogSink, RuleHit, ScorePhase, ScoreVerdict};
+use crate::engine::BodyWindow;
 
 /// How many contributing rules are named in the `detail` of a score-triggered
 /// block before the list is elided.
@@ -160,6 +165,11 @@ struct YamlRule {
     /// (or with only `t:none`) means upstream.
     #[serde(default)]
     transform: Vec<String>,
+    /// `multiMatch` in `ModSecurity`: test the operator against the value
+    /// before the `t:` chain and again after every step that changed it, not
+    /// only against the fully transformed value. See [`Condition::multi_match`].
+    #[serde(default)]
+    multi_match: bool,
     /// `!@op` in `ModSecurity`: the condition holds for a value the matcher
     /// does *not* accept.
     #[serde(default)]
@@ -190,6 +200,10 @@ struct YamlCondition {
     /// own list.
     #[serde(default)]
     transform: Vec<String>,
+    /// This link's own `multiMatch`; like its `t:` chain, it belongs to the
+    /// `SecRule` line that declares it.
+    #[serde(default)]
+    multi_match: bool,
     #[serde(default)]
     negate: bool,
     #[serde(default)]
@@ -663,6 +677,32 @@ impl Surfaces {
     /// Every `ARGS` name bit, i.e. what `ARGS_NAMES` covers.
     const ARGS_NAMES: u32 = Self::ARGS_GET_NAMES | Self::ARGS_POST_NAMES;
 
+    /// The surfaces read from the request head: the request line, the query
+    /// string and its members, and the header fields, cookies included. Their
+    /// values are a function of the head alone, which is what lets
+    /// [`RuleSplit`] evaluate them once per request.
+    const HEAD_SIDE: u32 = Self::PATH
+        | Self::PATH_RAW
+        | Self::QUERY
+        | Self::ARGS_GET
+        | Self::ARGS_GET_NAMES
+        | Self::COOKIES
+        | Self::COOKIE_NAMES
+        | Self::HEADER_VALUES
+        | Self::USER_AGENT
+        | Self::REFERER;
+    /// The surfaces read from the request body: the body text and everything
+    /// a body processor derives from it, which differ from one body window to
+    /// the next.
+    const BODY_SIDE: u32 = Self::BODY
+        | Self::ARGS_POST
+        | Self::ARGS_POST_NAMES
+        | Self::FILES
+        | Self::FILES_NAMES
+        | Self::MULTIPART_PART_HEADERS
+        | Self::XML_TEXT
+        | Self::XML_ATTRS;
+
     /// Canonical order — also the order surface names appear in a field name.
     ///
     /// A name may stand for more than one bit (`args` is `ARGS_GET |
@@ -701,8 +741,32 @@ impl Surfaces {
     /// against every upload's file name for free.
     const ALL: Self = Self(Self::PATH | Self::QUERY | Self::BODY | Self::COOKIES | Self::HEADER_VALUES);
 
+    /// Every bit [`Self::NAMED`] can spell, i.e. every surface a rule file can
+    /// name.
+    const NAMED_BITS: u32 = {
+        let mut bits = 0;
+        let mut rest: &[(&str, u32)] = &Self::NAMED;
+        while let [(_, mask), tail @ ..] = rest {
+            bits |= *mask;
+            rest = tail;
+        }
+        bits
+    };
+
     const fn has(self, bit: u32) -> bool {
         self.0 & bit != 0
+    }
+
+    /// These surfaces, less those outside `sides`.
+    const fn within(self, sides: Sides) -> Self {
+        let mut bits = 0;
+        if sides.has(Sides::HEAD) {
+            bits |= Self::HEAD_SIDE;
+        }
+        if sides.has(Sides::BODY) {
+            bits |= Self::BODY_SIDE;
+        }
+        Self(self.0 & bits)
     }
 
     /// Parse a `+`-joined surface list (`"args+cookies"`).
@@ -721,6 +785,62 @@ impl Surfaces {
         }
         (bits != 0).then_some(Self(bits))
     }
+}
+
+// Every surface a rule can name is on exactly one side of the request. A new
+// surface bit fails to compile here until it is given a side, so the head memo
+// can never skip a body-dependent value by omission.
+const _: () = assert!(
+    Surfaces::HEAD_SIDE & Surfaces::BODY_SIDE == 0 && Surfaces::HEAD_SIDE | Surfaces::BODY_SIDE == Surfaces::NAMED_BITS,
+    "every request surface must be on exactly one side: Surfaces::HEAD_SIDE or Surfaces::BODY_SIDE"
+);
+
+/// The parts of a request a field reads its values from.
+///
+/// [`RuleSplit`] rests on this: a rule's values from the head
+/// ([`Self::HEAD`]) are the same in every evaluation of one request, those
+/// from the body ([`Self::BODY`]) change with each body window, and the
+/// response surfaces ([`Self::RESPONSE`]) exist only in the response phase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Sides(u8);
+
+impl Sides {
+    const HEAD: Self = Self(1);
+    const BODY: Self = Self(1 << 1);
+    const RESPONSE: Self = Self(1 << 2);
+    /// Every part: an evaluation that is not split.
+    const ALL: Self = Self(Self::HEAD.0 | Self::BODY.0 | Self::RESPONSE.0);
+
+    const fn has(self, other: Self) -> bool {
+        self.0 & other.0 != 0
+    }
+
+    const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// The parts the surfaces in `s` come from.
+    const fn of(s: Surfaces) -> Self {
+        let mut sides = 0;
+        if s.0 & Surfaces::HEAD_SIDE != 0 {
+            sides |= Self::HEAD.0;
+        }
+        if s.0 & Surfaces::BODY_SIDE != 0 {
+            sides |= Self::BODY.0;
+        }
+        Self(sides)
+    }
+}
+
+/// Test one value read from the request head.
+///
+/// Every head-side value test goes through here, so the unit tests can count
+/// them: the head memo exists to make that count once per request rather than
+/// once per body window.
+fn test_head_value<F: FnMut(&str) -> bool + ?Sized>(f: &mut F, value: &str) -> bool {
+    #[cfg(test)]
+    tests::HEAD_VALUE_TESTS.with(|count| count.set(count.get().saturating_add(1)));
+    f(value)
 }
 
 /// The request headers a rule names one at a time (`REQUEST_HEADERS:<name>`),
@@ -1013,7 +1133,7 @@ impl Field {
         let header = |name: &str| ctx.headers.get(name).map(|v| Cow::Borrowed(v.as_str()));
         match self {
             // A lone named header is the one `Named` shape that is scalar; the
-            // rest are answered by `collect_values` / `any_value`.
+            // rest are answered by `collect_values` / `any_value_masked`.
             Self::Named(named) if self.is_scalar() => named.names.first().and_then(|n| header(n)),
             Self::Method => Some(Cow::Borrowed(ctx.method.as_str())),
             Self::Path => Some(Cow::Borrowed(view.path.as_ref())),
@@ -1049,32 +1169,72 @@ impl Field {
     /// Every value this field expands to, materialised.
     ///
     /// Only chained rules need this: a single-condition rule is answered by
-    /// [`Self::any_value`], which short-circuits and allocates nothing.  A
+    /// [`Self::any_value_masked`], which short-circuits and allocates nothing.  A
     /// chain has to know *which* values matched so that a later
     /// `matched_value` (`ModSecurity` `MATCHED_VARS`) condition can be applied
     /// to them, so the whole expansion is collected — but only after the head
     /// condition has already matched, so this never runs on ordinary traffic.
     fn collect_values<'v>(&self, view: &'v RequestView<'_>) -> Vec<Cow<'v, str>> {
+        self.collect_values_masked(view, Sides::ALL)
+    }
+
+    /// [`Self::collect_values`] restricted to the values from `sides`, in the
+    /// same order.
+    fn collect_values_masked<'v>(&self, view: &'v RequestView<'_>, sides: Sides) -> Vec<Cow<'v, str>> {
         let ctx = view.ctx;
         match self {
-            Self::Multi(s) => Self::collect_surfaces(*s, view),
+            Self::Multi(s) => Self::collect_surfaces(s.within(sides), view),
             Self::Named(named) => {
-                let mut out = Self::collect_surfaces(named.surfaces, view);
-                out.extend(
-                    named
-                        .names
-                        .iter()
-                        .filter_map(|name| ctx.headers.get(&**name).map(|v| Cow::Borrowed(v.as_str()))),
-                );
+                let mut out = Self::collect_surfaces(named.surfaces.within(sides), view);
+                if sides.has(Sides::HEAD) {
+                    out.extend(
+                        named
+                            .names
+                            .iter()
+                            .filter_map(|name| ctx.headers.get(&**name).map(|v| Cow::Borrowed(v.as_str()))),
+                    );
+                }
                 out
             }
-            Self::Headers => ctx
+            Self::Headers if sides.has(Sides::HEAD) => ctx
                 .headers
                 .iter()
                 .flat_map(|(name, value)| [Cow::Borrowed(name.as_str()), Cow::Borrowed(value.as_str())])
                 .collect(),
-            Self::Cookies => cookie_values(ctx).map(Cow::Borrowed).collect(),
-            _ => self.scalar(view).into_iter().collect(),
+            Self::Cookies if sides.has(Sides::HEAD) => cookie_values(ctx).map(Cow::Borrowed).collect(),
+            Self::Headers | Self::Cookies => Vec::new(),
+            _ if sides.has(self.side_mask()) => self.scalar(view).into_iter().collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The parts of the request this field reads.
+    ///
+    /// No wildcard arm, so a new variant fails to compile until it is given a
+    /// side. A response field is never split: it belongs to the response
+    /// pipeline, and a rule that read one in the request pipeline would be
+    /// evaluated in full (see [`RuleSplit`]).
+    const fn side_mask(&self) -> Sides {
+        match self {
+            Self::Multi(s) => Sides::of(*s),
+            Self::Named(named) => Sides::of(named.surfaces).union(Sides::HEAD),
+            Self::Body => Sides::BODY,
+            Self::Method
+            | Self::Path
+            | Self::PathRaw
+            | Self::Query
+            | Self::ContentLength
+            | Self::ContentType
+            | Self::UserAgent
+            | Self::PathLength
+            | Self::QueryArgCount
+            | Self::Headers
+            | Self::Cookies
+            | Self::HeaderReferer
+            | Self::HeaderHost
+            | Self::HeaderRange
+            | Self::HeaderCount(_) => Sides::HEAD,
+            Self::ResponseBody | Self::ResponseStatus => Sides::RESPONSE,
         }
     }
 
@@ -1122,13 +1282,13 @@ impl Field {
             out.extend(view.args_post().iter().map(|arg| Cow::Borrowed(arg.name.as_str())));
         }
         if s.has(Surfaces::FILES) {
-            out.extend(view.multipart_files());
+            out.extend(view.multipart_files().iter().map(|v| Cow::Borrowed(v.as_str())));
         }
         if s.has(Surfaces::FILES_NAMES) {
-            out.extend(view.multipart_files_names());
+            out.extend(view.multipart_files_names().iter().map(|v| Cow::Borrowed(v.as_str())));
         }
         if s.has(Surfaces::MULTIPART_PART_HEADERS) {
-            out.extend(view.multipart_part_headers());
+            out.extend(view.multipart_part_headers().iter().map(|v| Cow::Borrowed(v.as_str())));
         }
         if s.has(Surfaces::COOKIES) {
             out.extend(cookie_values(ctx).map(Cow::Borrowed));
@@ -1148,52 +1308,74 @@ impl Field {
         out
     }
 
-    /// Apply `f` to every value this field expands to, short-circuiting on the
-    /// first `true`.
+    /// Apply `f` to every value this field expands to from `sides`,
+    /// short-circuiting on the first `true`. [`Sides::ALL`] is every value.
     ///
     /// Values arrive as the request parser produced them; the caller applies
-    /// the rule's own `t:` chain on top.
-    fn any_value(&self, view: &RequestView<'_>, mut f: impl FnMut(&str) -> bool) -> bool {
+    /// the rule's own `t:` chain on top. Masking only leaves values out: the
+    /// values from one side are tried in the same order whatever the mask.
+    fn any_value_masked(&self, view: &RequestView<'_>, sides: Sides, mut f: impl FnMut(&str) -> bool) -> bool {
         let ctx = view.ctx;
         match self {
-            Self::Multi(s) => Self::any_surface(*s, view, &mut f),
+            Self::Multi(s) => Self::any_surface(s.within(sides), view, &mut f),
             // Named headers are tried after the surfaces so a rule that lists
             // both keeps reading them in the order upstream writes them, and
             // the header map is only probed when no surface answered.
             Self::Named(named) => {
-                Self::any_surface(named.surfaces, view, &mut f)
-                    || named
-                        .names
-                        .iter()
-                        .any(|name| ctx.headers.get(&**name).is_some_and(|v| f(v)))
+                Self::any_surface(named.surfaces.within(sides), view, &mut f)
+                    || (sides.has(Sides::HEAD)
+                        && named
+                            .names
+                            .iter()
+                            .any(|name| ctx.headers.get(&**name).is_some_and(|v| test_head_value(&mut f, v))))
             }
-            Self::Headers => ctx.headers.iter().any(|(name, value)| f(name) || f(value)),
-            Self::Cookies => cookie_values(ctx).any(&mut f),
-            _ => self.scalar(view).as_deref().is_some_and(f),
+            Self::Headers => {
+                sides.has(Sides::HEAD)
+                    && ctx
+                        .headers
+                        .iter()
+                        .any(|(name, value)| test_head_value(&mut f, name) || test_head_value(&mut f, value))
+            }
+            Self::Cookies => sides.has(Sides::HEAD) && cookie_values(ctx).any(|v| test_head_value(&mut f, v)),
+            _ if !sides.has(self.side_mask()) => false,
+            _ => {
+                let head = self.side_mask() == Sides::HEAD;
+                let mut test = |value: &str| if head { test_head_value(&mut f, value) } else { f(value) };
+                match self.scalar(view) {
+                    Some(Cow::Borrowed(value)) => test(value),
+                    // Computed for this call and freed after it
+                    // (`Content-Length` and the counts are rendered on
+                    // demand): its address is not the value's for the rest of
+                    // the request.
+                    Some(Cow::Owned(value)) => view.unmemoised(|| test(&value)),
+                    None => false,
+                }
+            }
         }
     }
 
-    /// [`Self::any_value`] restricted to the surface bitset — the shared half
+    /// [`Self::any_value_masked`] restricted to the surface bitset — the shared half
     /// of [`Self::Multi`] and [`Self::Named`].
     fn any_surface(s: Surfaces, view: &RequestView<'_>, f: &mut impl FnMut(&str) -> bool) -> bool {
         let ctx = view.ctx;
-        let header = |name: &str, f: &mut dyn FnMut(&str) -> bool| ctx.headers.get(name).is_some_and(|v| f(v));
-        (s.has(Surfaces::PATH) && f(&view.path))
-            || (s.has(Surfaces::PATH_RAW) && f(&ctx.path))
-            || (s.has(Surfaces::QUERY) && f(&view.query))
+        let header =
+            |name: &str, f: &mut dyn FnMut(&str) -> bool| ctx.headers.get(name).is_some_and(|v| test_head_value(f, v));
+        (s.has(Surfaces::PATH) && test_head_value(f, &view.path))
+            || (s.has(Surfaces::PATH_RAW) && test_head_value(f, &ctx.path))
+            || (s.has(Surfaces::QUERY) && test_head_value(f, &view.query))
             || (view.body_surface_applies(s) && f(&view.body))
             || (s.has(Surfaces::XML_TEXT) && !view.xml().text.is_empty() && f(&view.xml().text))
             || (s.has(Surfaces::XML_ATTRS) && view.xml().attrs.iter().any(|v| f(v)))
-            || (s.has(Surfaces::ARGS_GET) && view.args_get().iter().any(|a| f(&a.value)))
-            || (s.has(Surfaces::ARGS_GET_NAMES) && view.args_get().iter().any(|a| f(&a.name)))
+            || (s.has(Surfaces::ARGS_GET) && view.args_get().iter().any(|a| test_head_value(f, &a.value)))
+            || (s.has(Surfaces::ARGS_GET_NAMES) && view.args_get().iter().any(|a| test_head_value(f, &a.name)))
             || (s.has(Surfaces::ARGS_POST) && view.args_post().iter().any(|a| f(&a.value)))
             || (s.has(Surfaces::ARGS_POST_NAMES) && view.args_post().iter().any(|a| f(&a.name)))
-            || (s.has(Surfaces::FILES) && view.multipart_files().any(|v| f(&v)))
-            || (s.has(Surfaces::FILES_NAMES) && view.multipart_files_names().any(|v| f(&v)))
-            || (s.has(Surfaces::MULTIPART_PART_HEADERS) && view.multipart_part_headers().any(|v| f(&v)))
-            || (s.has(Surfaces::COOKIES) && cookie_values(ctx).any(&mut *f))
-            || (s.has(Surfaces::COOKIE_NAMES) && cookie_names(ctx).any(&mut *f))
-            || (s.has(Surfaces::HEADER_VALUES) && ctx.headers.values().any(|v| f(v)))
+            || (s.has(Surfaces::FILES) && view.multipart_files().iter().any(|v| f(v)))
+            || (s.has(Surfaces::FILES_NAMES) && view.multipart_files_names().iter().any(|v| f(v)))
+            || (s.has(Surfaces::MULTIPART_PART_HEADERS) && view.multipart_part_headers().iter().any(|v| f(v)))
+            || (s.has(Surfaces::COOKIES) && cookie_values(ctx).any(|v| test_head_value(f, v)))
+            || (s.has(Surfaces::COOKIE_NAMES) && cookie_names(ctx).any(|v| test_head_value(f, v)))
+            || (s.has(Surfaces::HEADER_VALUES) && ctx.headers.values().any(|v| test_head_value(f, v)))
             || (s.has(Surfaces::USER_AGENT) && header("user-agent", &mut *f))
             || (s.has(Surfaces::REFERER) && header("referer", &mut *f))
     }
@@ -1263,6 +1445,10 @@ fn decode_args(surface: &str) -> Vec<Arg> {
 /// value, or `None` when the chain left it alone.
 type TransformMemo = HashMap<(u32, usize, usize), Option<Rc<str>>>;
 
+/// Same key → every form that chain gave that value on the way
+/// ([`TransformChain::stages`]), or `None` when no step changed it.
+type StagesMemo = HashMap<(u32, usize, usize), Option<Rc<[String]>>>;
+
 /// The response surfaces, attached to a [`RequestView`] for the response phase.
 ///
 /// Kept as an `Option` on the view rather than as a second view type because a
@@ -1316,9 +1502,10 @@ struct RequestView<'a> {
     /// instead.
     query: Cow<'a, str>,
     /// `REQUEST_BODY`: the body preview as lossy UTF-8, then percent- and
-    /// `+`-decoded.  A multipart envelope is reduced first to the parts that
-    /// are *parameters* — see [`multipart::Multipart::payload_surface`], which
-    /// is where the file parts' contents are dropped and why.
+    /// `+`-decoded.  A multipart envelope is reduced first to its text and the
+    /// parts that are *parameters*, file contents left out (see
+    /// [`multipart`] for why); one that has yielded no part yet is decoded as
+    /// a body no processor parsed.
     /// Per-parameter `ARGS_POST` members come from [`Self::args_post`].
     body: Cow<'a, str>,
     /// `true` when the request body is `application/x-www-form-urlencoded`, so
@@ -1341,26 +1528,52 @@ struct RequestView<'a> {
     /// would have selected: the urlencoded split, the non-file parts of a
     /// multipart envelope, or the flattened leaves of a JSON document.  Empty
     /// for a body none of them claims, which upstream leaves to `REQUEST_BODY`.
+    /// A multipart envelope's members are moved in when the view is built.
     args_post: OnceCell<Vec<Arg>>,
-    /// The parsed `multipart/form-data` envelope, backing `FILES` /
-    /// `FILES_NAMES` / `MULTIPART_PART_HEADERS`.
+    /// The `multipart/form-data` envelope of this buffer, backing `FILES` /
+    /// `FILES_NAMES` / `MULTIPART_PART_HEADERS`; its `REQUEST_BODY` text and
+    /// `ARGS_POST` members are moved out into [`Self::body`] and
+    /// [`Self::args_post`].
     ///
-    /// `None` when the request is not multipart at all.  Parsed eagerly rather
-    /// than on demand because [`Self::body`] is derived from it: a multipart
-    /// envelope's `REQUEST_BODY` is its parts' payloads, so the parse happens
-    /// once per request either way.
-    multipart: Option<Multipart<'a>>,
+    /// `None` when the request is not multipart at all, and when its
+    /// `Content-Type` does not pin the boundary down (see
+    /// [`Self::multipart_error`]). In the body phase it is the multipart
+    /// scanner's output for this window; elsewhere the buffer is read whole.
+    ///
+    /// Owned by the view rather than re-derived for every rule because of
+    /// [`Self::memo`]: a lossy decode of a name that is not UTF-8 allocates,
+    /// and a value dropped after one rule could hand its address to the next
+    /// value decoded, which would then inherit the first one's memo entry.
+    /// Each value keeps one address for the view's life.
+    multipart: Option<MultipartWindow>,
+    /// Why this request's multipart body fails strict validation, if it does,
+    /// and the body byte that decided it when the body did; see
+    /// [`multipart_envelope`]. The request phase refuses it before any rule
+    /// runs.
+    multipart_error: Option<(StrictError, Option<u64>)>,
     /// `(chain id, value address, value length)` → what that chain made of that
     /// value, for the current request.
     ///
     /// Two hundred-odd rules read the same handful of surfaces through 39
     /// distinct chains, so without this the same `t:lowercase` of the same 2 KB
-    /// query runs 35 times.  Keying on the address is sound because the only
-    /// values memoised are the ones that live for the whole request — the
-    /// surfaces owned by this view and the header/cookie text owned by the
-    /// context.  Chain links transform short-lived temporaries and take the
-    /// uncached path.
+    /// query runs 35 times.  Keying on the address is sound only for values
+    /// that live for the whole request — the surfaces owned by this view
+    /// (including the materialised multipart collections) and the
+    /// header/cookie text owned by the context — because two such values alive
+    /// at once cannot share an address. A temporary can: once it is freed the
+    /// allocator may hand its address to the next one of the same size. Owned
+    /// scalar values are therefore tested under [`Self::unmemoised`], and chain
+    /// links transform short-lived temporaries and take the uncached path.
     memo: RefCell<TransformMemo>,
+    /// [`Self::memo`] for the `multiMatch` conditions, which test every form a
+    /// chain passes through rather than the last one; same key, same
+    /// soundness argument. Kept apart so a rule without `multiMatch` reads and
+    /// stores exactly what it did before.
+    stages_memo: RefCell<StagesMemo>,
+    /// Set while a value that is borrowed from neither the request nor this
+    /// view is being tested; [`Self::transformed`] and [`Self::stages`] then
+    /// bypass their memos.
+    memo_bypass: Cell<bool>,
     /// The structured-body scanner's output for this body window, when the
     /// engine's body phase supplied one. `None` everywhere else (header
     /// phase, response phase, direct callers), which parse the preview once.
@@ -1376,36 +1589,58 @@ struct WindowMembers {
 
 impl<'a> RequestView<'a> {
     fn new(ctx: &'a RequestCtx) -> Self {
+        Self::in_body(ctx, None)
+    }
+
+    /// The view of a request whose body buffer is `window` of the request
+    /// body; `None` is a buffer that is not a window and starts the body.
+    fn in_body(ctx: &'a RequestCtx, window: Option<BodyWindow>) -> Self {
+        Self::with_window(ctx, None, window)
+    }
+
+    /// The body-phase view of one window: `ARGS_POST`, `XML:` and the
+    /// multipart surfaces come from the streaming scanners, which carry state
+    /// across windows, rather than from a parse of this window alone (`None`
+    /// parses the buffer on its own). `at` places the window in the body.
+    fn with_window(
+        ctx: &'a RequestCtx,
+        window: Option<body_processors::StructuredWindow>,
+        at: Option<BodyWindow>,
+    ) -> Self {
         let content_type = ctx.headers.get("content-type").map(String::as_str);
-        let multipart = content_type
-            .and_then(multipart_boundary)
-            .map(|boundary| multipart::parse(&ctx.body_preview, boundary));
+        let (scanned, structured) = window.map_or((None, None), |window| {
+            let members = WindowMembers {
+                args: Cell::new(window.args),
+                xml: Cell::new(window.xml),
+            };
+            (window.multipart, Some(members))
+        });
+        let (mut multipart, multipart_error) = multipart_envelope(ctx, content_type, scanned, at);
         // A multipart envelope is not `ARGS`, and a file part inside one is not
-        // `ARGS` even by approximation; see `Multipart::payload_surface`.
+        // `ARGS` even by approximation; see [`multipart`].
         //
-        // The one case that must *not* take that path is an envelope nothing
-        // could be parsed out of — a `multipart/form-data` content type over a
-        // body that carries no such boundary. Reducing that to its (zero) part
-        // payloads would hide every byte of it from every `REQUEST_BODY` rule,
-        // which is a bypass and not a parse result, so it falls through to the
-        // ordinary whole-body path.
-        if let Some(envelope) = &multipart
-            && envelope.malformed()
-        {
-            // Not a rule hit and not an error: an envelope truncated by the
-            // inspection window is malformed by this definition too. It is
-            // recorded because "the parts a rule saw are not the parts the
-            // origin will see" is the one thing an operator chasing either a
-            // bypass or a false positive on an upload needs to know first.
-            debug!(
-                req_id = %ctx.req_id,
-                parts = envelope.part_count(),
-                "malformed multipart/form-data envelope"
-            );
-        }
-        let body = match &multipart {
-            Some(envelope) if !envelope.yielded_nothing() => Cow::Owned(envelope.payload_surface()),
-            _ => match String::from_utf8_lossy(&ctx.body_preview) {
+        // An envelope that has yielded no part is the case that must *not* be
+        // reduced to its parts: its bytes are preamble, the scanner's text of
+        // them is the whole buffer, and it is decoded as a body no processor
+        // parsed. Hiding it would be a bypass, not a parse result.
+        let args_post = OnceCell::new();
+        let body = match &mut multipart {
+            Some(envelope) => {
+                let members = mem::take(&mut envelope.args);
+                let _ = args_post.set(members.into_iter().map(|(name, value)| Arg { name, value }).collect());
+                let text = mem::take(&mut envelope.body);
+                if envelope.partless {
+                    // Not a rule hit and not an error: it is recorded because
+                    // "the parts a rule saw are not the parts the origin will
+                    // see" is the one thing an operator chasing either a
+                    // bypass or a false positive on an upload needs first.
+                    debug!(req_id = %ctx.req_id, "multipart/form-data body has yielded no part");
+                    Cow::Owned(percent_decoded(&text, Plus::IsSpace).unwrap_or(text))
+                } else {
+                    Cow::Owned(text)
+                }
+            }
+            None => match String::from_utf8_lossy(&ctx.body_preview) {
                 Cow::Borrowed(text) => percent_decode(text, Plus::IsSpace),
                 Cow::Owned(text) => Cow::Owned(percent_decoded(&text, Plus::IsSpace).unwrap_or(text)),
             },
@@ -1419,23 +1654,14 @@ impl<'a> RequestView<'a> {
             body_is_form: is_form_urlencoded(content_type),
             xml: OnceCell::new(),
             args_get: OnceCell::new(),
-            args_post: OnceCell::new(),
+            args_post,
             multipart,
+            multipart_error,
             memo: RefCell::new(TransformMemo::new()),
-            structured: None,
+            stages_memo: RefCell::new(StagesMemo::new()),
+            memo_bypass: Cell::new(false),
+            structured,
         }
-    }
-
-    /// The body-phase view of one window: `ARGS_POST` and `XML:` come from the
-    /// streaming scanner, which carries state across windows, rather than from
-    /// a parse of this window alone.
-    fn with_window(ctx: &'a RequestCtx, window: Option<body_processors::StructuredWindow>) -> Self {
-        let mut view = Self::new(ctx);
-        view.structured = window.map(|window| WindowMembers {
-            args: Cell::new(window.args),
-            xml: Cell::new(window.xml),
-        });
-        view
     }
 
     /// The XML body processor's output, parsed at most once per request and
@@ -1453,18 +1679,24 @@ impl<'a> RequestView<'a> {
     }
 
     /// `FILES`: the file name of every `multipart/form-data` file part.
-    fn multipart_files(&self) -> impl Iterator<Item = Cow<'a, str>> {
-        self.multipart.iter().flat_map(Multipart::files)
+    fn multipart_files(&self) -> &[String] {
+        self.multipart
+            .as_ref()
+            .map_or(&[], |envelope| envelope.files.as_slice())
     }
 
     /// `FILES_NAMES`: the form field name of every file part.
-    fn multipart_files_names(&self) -> impl Iterator<Item = Cow<'a, str>> {
-        self.multipart.iter().flat_map(Multipart::files_names)
+    fn multipart_files_names(&self) -> &[String] {
+        self.multipart
+            .as_ref()
+            .map_or(&[], |envelope| envelope.files_names.as_slice())
     }
 
     /// `MULTIPART_PART_HEADERS`: every part's header lines, one value per line.
-    fn multipart_part_headers(&self) -> impl Iterator<Item = Cow<'a, str>> {
-        self.multipart.iter().flat_map(Multipart::part_headers)
+    fn multipart_part_headers(&self) -> &[String] {
+        self.multipart
+            .as_ref()
+            .map_or(&[], |envelope| envelope.part_headers.as_slice())
     }
 
     /// The same view, plus the response surfaces of `response`.
@@ -1503,15 +1735,6 @@ impl<'a> RequestView<'a> {
     /// [`Self::body`] carries.
     fn args_post(&self) -> &[Arg] {
         self.args_post.get_or_init(|| {
-            if let Some(envelope) = &self.multipart {
-                return envelope
-                    .form_args()
-                    .map(|(name, value)| Arg {
-                        name: name.into_owned(),
-                        value: value.into_owned(),
-                    })
-                    .collect();
-            }
             let mut args = if self.body_is_form {
                 decode_args(&String::from_utf8_lossy(&self.ctx.body_preview))
             } else {
@@ -1563,11 +1786,15 @@ impl<'a> RequestView<'a> {
     /// identity chain and for the many chains that are no-ops on ordinary
     /// traffic — the caller then matches against `value` itself and nothing is
     /// allocated at all.
+    ///
+    /// The memo is keyed on the value's address, so it is consulted only for
+    /// values that keep that address for the whole request; a temporary is
+    /// tested under [`Self::unmemoised`] and always transformed afresh.
     fn transformed(&self, chain: &TransformChain, value: &str) -> Option<Rc<str>> {
         if chain.is_identity() {
             return None;
         }
-        if chain.id == TransformChain::UNINTERNED {
+        if chain.id == TransformChain::UNINTERNED || self.memo_bypass.get() {
             return chain.apply(value).map(Rc::from);
         }
         let key = (chain.id, value.as_ptr() as usize, value.len());
@@ -1578,22 +1805,130 @@ impl<'a> RequestView<'a> {
         self.memo.borrow_mut().insert(key, produced.clone());
         produced
     }
+
+    /// Every form `chain` gives `value` on the way ([`TransformChain::stages`]),
+    /// reusing this request's earlier answer for the same chain and value.
+    /// `None` when no step changed it, which is the answer for an identity
+    /// chain and costs no allocation.
+    ///
+    /// Memoised under the same rules as [`Self::transformed`].
+    fn stages(&self, chain: &TransformChain, value: &str) -> Option<Rc<[String]>> {
+        if chain.is_identity() {
+            return None;
+        }
+        let compute = || {
+            let stages = chain.stages(value);
+            (!stages.is_empty()).then(|| Rc::from(stages))
+        };
+        if chain.id == TransformChain::UNINTERNED || self.memo_bypass.get() {
+            return compute();
+        }
+        let key = (chain.id, value.as_ptr() as usize, value.len());
+        if let Some(hit) = self.stages_memo.borrow().get(&key) {
+            return hit.clone();
+        }
+        let produced = compute();
+        self.stages_memo.borrow_mut().insert(key, produced.clone());
+        produced
+    }
+
+    /// Run `test` on a value that is borrowed from neither the request nor this
+    /// view, with the memo out of reach.
+    ///
+    /// Such a value is freed when the caller is done with it, and its address
+    /// can come back for the next temporary of the same size: keyed on that
+    /// address, the next value would read this one's memo entry.
+    fn unmemoised<R>(&self, test: impl FnOnce() -> R) -> R {
+        let outer = self.memo_bypass.replace(true);
+        let result = test();
+        self.memo_bypass.set(outer);
+        result
+    }
 }
 
-/// The `boundary=` parameter of a `multipart/*` content type.
-fn multipart_boundary(content_type: &str) -> Option<&str> {
-    let lower = content_type.to_ascii_lowercase();
-    if !lower.trim_start().starts_with("multipart/") {
-        return None;
+/// Rule id of the strict multipart refusal. It echoes `ModSecurity` rule
+/// 200003 (`MULTIPART_STRICT_ERROR`), whose role it takes, next to the
+/// structured-body refusal `BODY-200002`.
+const MULTIPART_STRICT_RULE_ID: &str = "BODY-200003";
+
+/// The request's `multipart/*` envelope, read with the boundary its
+/// `Content-Type` declares, and the strict-validation error it fails, if any,
+/// with the body byte that decided it.
+///
+/// `scanned` is the body-phase scanner's output for this window, which
+/// carried the parse across the windows before it; without it the buffer is
+/// read whole, as the body from its first byte.
+///
+/// Only a buffer that carries body bytes can fail: `ModSecurity`'s multipart
+/// processor never runs without a body, and the header phase, which has none,
+/// must not refuse what the body phase has not seen. A header-level error
+/// fails any window that shows body bytes (see [`OWASPCheck::check_with_body`]
+/// for `log_only_mode`). A body-level error (see
+/// [`multipart::MultipartScanner`]) is reported once, by the window that
+/// found it, and the scanner reads the rest of the body raw.
+///
+/// [`StrictError::NoParts`] has one more source: a buffer that starts the
+/// body and ends before any part opened. `window` is `None` (not a window, so
+/// the body from its first byte) or sits at offset 0, whatever the declared
+/// length, chunked included. A later window legitimately holds no delimiter
+/// line — the middle of a large upload — so it is never refused for that.
+/// The gateway's first window is the whole body or a full window (64 KiB as
+/// shipped), and a conforming client's first delimiter line opens the body.
+/// An operator who sets `PRXWAF_BODY_INSPECT_MAX_BYTES` below that, with
+/// `PRXWAF_BODY_INSPECT_OVERFLOW=log`, shortens the first window: a benign
+/// upload whose first part header block does not complete within it is
+/// refused for this too. A retried request is inspected again from offset 0,
+/// which restarts the scanner, so the retry is decided afresh.
+fn multipart_envelope(
+    ctx: &RequestCtx,
+    content_type: Option<&str>,
+    scanned: Option<MultipartWindow>,
+    window: Option<BodyWindow>,
+) -> (Option<MultipartWindow>, Option<(StrictError, Option<u64>)>) {
+    let has_body = !ctx.body_preview.is_empty();
+    match content_type.map_or(Boundary::NotMultipart, multipart::boundary) {
+        Boundary::NotMultipart => (None, None),
+        Boundary::Strict(error) => (None, has_body.then_some((error, None))),
+        Boundary::Declared(boundary) => {
+            let starts_body = window.is_none_or(|window| window.offset == 0);
+            let envelope = scanned.unwrap_or_else(|| {
+                let mut envelope = multipart::parse(&ctx.body_preview, boundary);
+                // Read on its own, a later window is a slice: its first byte
+                // is not the body's, and neither is its first 64 KiB.
+                if !starts_body && matches!(envelope.strict, Some((StrictError::NoParts, _))) {
+                    envelope.strict = None;
+                }
+                envelope
+            });
+            let error = envelope.strict.map(|(error, at)| (error, Some(at))).or_else(|| {
+                let end = u64::try_from(ctx.body_preview.len()).unwrap_or(u64::MAX);
+                (has_body && starts_body && envelope.partless).then_some((StrictError::NoParts, Some(end)))
+            });
+            (Some(envelope), error)
+        }
     }
-    let at = lower.find("boundary=")?;
-    let rest = content_type.get(at.saturating_add("boundary=".len())..)?;
-    let value = rest.split(';').next().unwrap_or(rest).trim();
-    let value = value
-        .strip_prefix('"')
-        .and_then(|inner| inner.strip_suffix('"'))
-        .unwrap_or(value);
-    (!value.is_empty()).then_some(value)
+}
+
+/// The security-event record of a strict multipart refusal; `at` is the body
+/// byte that decided it, when the body did.
+fn multipart_strict_detection(ctx: &RequestCtx, (error, at): (StrictError, Option<u64>)) -> DetectionResult {
+    debug!(
+        req_id = %ctx.req_id,
+        reason = error.label(),
+        offset = at,
+        "multipart request body failed strict validation"
+    );
+    let at = at.map_or_else(String::new, |at| format!(" at byte {at}"));
+    DetectionResult {
+        rule_id: Some(MULTIPART_STRICT_RULE_ID.to_owned()),
+        rule_name: "Multipart request body failed strict validation".to_owned(),
+        phase: Phase::Owasp,
+        detail: format!(
+            "multipart request body failed strict validation ({}){at}: the parts inspected \
+             would not be the parts the origin parses",
+            error.label()
+        ),
+    }
 }
 
 /// Whether `+` decodes to a space on the surface being decoded.
@@ -2480,6 +2815,42 @@ impl TransformChain {
         let text = String::from_utf8_lossy(&bytes).into_owned();
         (text != value).then_some(text)
     }
+
+    /// The value after every step that changed it, in chain order: what a
+    /// `multiMatch` condition tests besides the value itself.
+    ///
+    /// `ModSecurity` runs the operator on the untransformed value and then
+    /// again after each transformation that reports a change; a step that
+    /// leaves the value alone does not trigger a test. A step that rewrites
+    /// the bytes into the same text as the form before it (a no-op decode, or
+    /// two invalid sequences that both read as U+FFFD) is not a change the
+    /// operator could tell apart, so it is not listed either. The list
+    /// therefore has at most one entry per step, and a chain of N steps costs
+    /// at most N + 1 operator runs per value. The final form [`Self::apply`]
+    /// computes is always among them: it is the last entry, or the value
+    /// itself when the list is empty.
+    ///
+    /// Each form is converted to text the way [`Self::apply`] converts the
+    /// final one; the next step still reads the bytes, so the chain itself is
+    /// unchanged by being observed.
+    fn stages(&self, value: &str) -> Vec<String> {
+        let mut stages: Vec<String> = Vec::new();
+        let mut current: Option<Vec<u8>> = None;
+        for step in &self.steps {
+            let next = current
+                .as_ref()
+                .map_or_else(|| step.apply(value.as_bytes()), |buffer| step.apply(buffer));
+            let Some(next) = next else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(&next);
+            if text != stages.last().map_or(value, String::as_str) {
+                stages.push(text.into_owned());
+            }
+            current = Some(next);
+        }
+        stages
+    }
 }
 
 // ── Operands ──────────────────────────────────────────────────────────────────
@@ -2701,6 +3072,22 @@ struct Condition {
     /// `ModSecurity` `t:` chain for this condition, applied to every value
     /// before the matcher sees it.
     transform: TransformChain,
+    /// `ModSecurity` `multiMatch`: test the matcher against the value itself
+    /// and against its form after every [`Self::transform`] step that changed
+    /// it ([`TransformChain::stages`]), instead of against the final form
+    /// only. The condition holds for a value when any of those forms satisfies
+    /// it.
+    ///
+    /// This is not a widening of the rule: it is how the rule was written.
+    /// CRS-934100 decodes base64 in the middle of its chain, so the final form
+    /// of a plaintext payload is base64 noise and only the untransformed form
+    /// can carry the pattern; CRS-930110 ends in `t:cmdLine`, which turns the
+    /// `;` of `..;` into a space.
+    ///
+    /// A form that satisfies the condition is what [`Self::hits`] and
+    /// [`Self::advance`] record, as `ModSecurity` records the value as it stood
+    /// when the operator matched in `MATCHED_VAR` and takes `TX:N` from it.
+    multi_match: bool,
     /// `!@op`: the condition holds for values the matcher rejects.
     negate: bool,
     /// Bind this condition's regex groups to `tx:0..` for later conditions.
@@ -2708,27 +3095,62 @@ struct Condition {
 }
 
 impl Condition {
+    /// Whether one form of a value satisfies this condition: the matcher's
+    /// verdict, inverted under `!@op`. A comparison that cannot be made at all
+    /// satisfies neither polarity.
+    fn accepts(&self, subject: &str, ctx: &RequestCtx, state: &ChainState<'_>) -> bool {
+        match self.matcher.test(subject, ctx, state) {
+            Outcome::Match => !self.negate,
+            Outcome::NoMatch => self.negate,
+            Outcome::Unresolvable => false,
+        }
+    }
+
+    /// The forms of `value` this condition tests, in the order it tests them:
+    /// the fully transformed value, or under [`Self::multi_match`] the value
+    /// itself followed by its form after every step that changed it.
+    ///
+    /// Materialised for the chain paths ([`Self::hits`], [`Self::advance`]),
+    /// which keep the forms that matched; [`Self::matches_any`] tests them in
+    /// place.
+    fn subjects<'v>(&self, value: Cow<'v, str>) -> Vec<Cow<'v, str>> {
+        if !self.multi_match {
+            return vec![self.transform.apply(&value).map_or(value, Cow::Owned)];
+        }
+        let stages = self.transform.stages(&value);
+        let mut subjects = Vec::with_capacity(stages.len() + 1);
+        subjects.push(value);
+        subjects.extend(stages.into_iter().map(Cow::Owned));
+        subjects
+    }
+
     /// Short-circuiting test used for the head of every rule.
     ///
     /// Allocation-free on the hot path: the surfaces are already normalised in
     /// the [`RequestView`], the transformation chain borrows when it changes
     /// nothing, and an ordinary request is answered by the first surface that
     /// fails without recording anything about the match.
-    fn matches_any(&self, view: &RequestView<'_>) -> bool {
+    ///
+    /// Reads the values from `sides` only ([`CompiledRule::matches_part`]).
+    fn matches_any(&self, view: &RequestView<'_>, sides: Sides) -> bool {
         let CondField::Request(field) = &self.field else {
             // A bare `matched_value` / `tx:N` head has nothing to read; the
             // loader rejects it, so this is unreachable in a loaded rule set.
             return false;
         };
         let empty = ChainState::default();
-        field.any_value(view, |value| {
+        field.any_value_masked(view, sides, |value| {
+            if self.multi_match {
+                // The untransformed value first: it is the form a plaintext
+                // payload matches in, and testing it needs no transformation.
+                return self.accepts(value, view.ctx, &empty)
+                    || view
+                        .stages(&self.transform, value)
+                        .is_some_and(|stages| stages.iter().any(|stage| self.accepts(stage, view.ctx, &empty)));
+            }
             let transformed = view.transformed(&self.transform, value);
             let subject = transformed.as_deref().unwrap_or(value);
-            match self.matcher.test(subject, view.ctx, &empty) {
-                Outcome::Match => !self.negate,
-                Outcome::NoMatch => self.negate,
-                Outcome::Unresolvable => false,
-            }
+            self.accepts(subject, view.ctx, &empty)
         })
     }
 
@@ -2736,18 +3158,20 @@ impl Condition {
     ///
     /// Used for the head of a chained rule, which is re-evaluated one value at
     /// a time so each hit can drive the chain on its own — see
-    /// [`CompiledRule::matches`].
-    fn hits<'v>(&self, view: &'v RequestView<'_>) -> Vec<Cow<'v, str>> {
+    /// [`CompiledRule::matches`]. Under [`Self::multi_match`] each form that
+    /// satisfies the condition is a hit of its own, carrying the text the
+    /// operator matched. Reads the values from `sides` only.
+    fn hits<'v>(&self, view: &'v RequestView<'_>, sides: Sides) -> Vec<Cow<'v, str>> {
         let CondField::Request(field) = &self.field else {
             return Vec::new();
         };
         let empty = ChainState::default();
         let mut hits: Vec<Cow<'v, str>> = Vec::new();
-        for value in field.collect_values(view) {
-            let subject: Cow<'v, str> = self.transform.apply(&value).map_or(value, Cow::Owned);
-            match (self.matcher.test(&subject, view.ctx, &empty), self.negate) {
-                (Outcome::Match, false) | (Outcome::NoMatch, true) => hits.push(subject),
-                _ => {}
+        for value in field.collect_values_masked(view, sides) {
+            for subject in self.subjects(value) {
+                if self.accepts(&subject, view.ctx, &empty) {
+                    hits.push(subject);
+                }
             }
         }
         hits
@@ -2780,7 +3204,7 @@ impl Condition {
     /// what `ModSecurity` puts in `MATCHED_VARS` and `TX:N`: a later link must
     /// see what its predecessor actually matched.
     fn advance<'v>(&self, view: &'v RequestView<'_>, state: &mut ChainState<'v>) -> bool {
-        let subjects: Vec<Cow<'v, str>> = match &self.field {
+        let values: Vec<Cow<'v, str>> = match &self.field {
             CondField::Request(field) => field.collect_values(view),
             CondField::MatchedValue => std::mem::take(&mut state.matched),
             CondField::Capture(n) => state
@@ -2793,13 +3217,13 @@ impl Condition {
         };
 
         let mut hits: Vec<Cow<'v, str>> = Vec::new();
-        for value in subjects {
-            // `apply` yields an owned `String` or nothing, so the untransformed
-            // subject can be moved into `hits` without keeping a borrow alive.
-            let subject: Cow<'v, str> = self.transform.apply(&value).map_or(value, Cow::Owned);
-            match (self.matcher.test(&subject, view.ctx, state), self.negate) {
-                (Outcome::Match, false) | (Outcome::NoMatch, true) => hits.push(subject),
-                _ => {}
+        for value in values {
+            // The forms are owned or moved, so a matching one can go into
+            // `hits` without keeping a borrow of `value` alive.
+            for subject in self.subjects(value) {
+                if self.accepts(&subject, view.ctx, state) {
+                    hits.push(subject);
+                }
             }
         }
         let Some(first) = hits.first() else {
@@ -3274,6 +3698,121 @@ struct CompiledRule {
     severity: Severity,
     /// Whether a match scores, denies outright, or is recorded only.
     action: RuleAction,
+    /// How the rule's match splits between the request head and the body,
+    /// decided once at load time by [`RuleSplit::of`].
+    split: RuleSplit,
+}
+
+/// How one rule's match splits between the request head and the body window.
+///
+/// A rule matches when some value of its head condition satisfies the head
+/// and carries the chain. Every such value comes from the head or from the
+/// body, so the match is "some head value does" or "some body value does".
+/// When no chain link reads the body, whether a head value carries the chain
+/// depends on that value and the head alone, so the first half is the same in
+/// every evaluation of one request: [`CrsHeadMemo`] keeps it as one bit, and a
+/// later body window evaluates only the second half.
+///
+/// The rule's contribution to the score is untouched: the memo keeps whether
+/// the rule matched, never a score, and every evaluation still adds the full
+/// contribution of every matching rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RuleSplit {
+    /// `matches = head part || body part`; `head_only` when the head
+    /// condition reads no body-side value, so the body part is never true.
+    Split { head_only: bool },
+    /// A chain link reads the body or a response surface, or the head
+    /// condition reads a response surface: evaluated in full every time.
+    Opaque,
+}
+
+impl RuleSplit {
+    /// Classify a rule from its conditions.
+    fn of(head: &Condition, chain: &[Condition]) -> Self {
+        let CondField::Request(field) = &head.field else {
+            return Self::Opaque;
+        };
+        let head_sides = field.side_mask();
+        if head_sides.has(Sides::RESPONSE) {
+            return Self::Opaque;
+        }
+        // A link reading `matched_value` or `tx:N` reads what the head value
+        // produced; a link reading the request must read the head alone.
+        let links_read_head_only = chain.iter().all(|link| match &link.field {
+            CondField::Request(field) => field.side_mask() == Sides::HEAD,
+            CondField::MatchedValue | CondField::Capture(_) => true,
+        });
+        if !links_read_head_only {
+            return Self::Opaque;
+        }
+        Self::Split {
+            head_only: !head_sides.has(Sides::BODY),
+        }
+    }
+}
+
+/// The head part of each request rule's match ([`RuleSplit`]) for one
+/// request, kept across that request's evaluations: the header phase and
+/// every body window.
+///
+/// Guarded by a fingerprint of everything a head part can read, plus the
+/// request id and the generation of the rule list. An evaluation whose
+/// fingerprint differs clears the memo first, so a state reused for another
+/// request, a head an engine step changed, or a replaced rule list never
+/// reads a bit computed for something else.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CrsHeadMemo {
+    /// Fingerprint the bits below belong to; `None` before first use.
+    key: Option<u64>,
+    /// One bit per request rule: whether its head part is known.
+    known: Vec<u64>,
+    /// One bit per request rule: its head part, valid where `known` is set.
+    head: Vec<u64>,
+}
+
+impl CrsHeadMemo {
+    /// A memo that knows nothing yet.
+    pub(crate) const fn new() -> Self {
+        Self {
+            key: None,
+            known: Vec::new(),
+            head: Vec::new(),
+        }
+    }
+
+    /// Make this the memo of `key` over `rules` request rules, clearing it
+    /// when it belonged to anything else.
+    fn bind(&mut self, key: u64, rules: usize) {
+        let words = rules.div_ceil(64);
+        if self.key == Some(key) && self.known.len() == words {
+            return;
+        }
+        self.key = Some(key);
+        self.known.clear();
+        self.known.resize(words, 0);
+        self.head.clear();
+        self.head.resize(words, 0);
+    }
+
+    /// The head part of rule `position`, when it is known.
+    fn get(&self, position: usize) -> Option<bool> {
+        let (word, bit) = (position / 64, 1u64 << (position % 64));
+        let known = self.known.get(word).is_some_and(|w| w & bit != 0);
+        known.then(|| self.head.get(word).is_some_and(|w| w & bit != 0))
+    }
+
+    /// Record the head part of rule `position`.
+    fn set(&mut self, position: usize, matched: bool) {
+        let (word, bit) = (position / 64, 1u64 << (position % 64));
+        if let (Some(known), Some(head)) = (self.known.get_mut(word), self.head.get_mut(word)) {
+            *known |= bit;
+            if matched {
+                *head |= bit;
+            } else {
+                *head &= !bit;
+            }
+        }
+    }
 }
 
 impl CompiledRule {
@@ -3307,21 +3846,46 @@ impl CompiledRule {
     /// For a single-valued head this is one iteration, i.e. exactly the old
     /// behaviour.
     fn matches(&self, view: &RequestView<'_>) -> bool {
+        self.matches_part(view, Sides::ALL)
+    }
+
+    /// [`Self::matches`] over the head condition's values from `sides` only.
+    ///
+    /// For a [`RuleSplit::Split`] rule, `matches` equals the head part
+    /// ([`Sides::HEAD`]) or the body part ([`Sides::BODY`]).
+    fn matches_part(&self, view: &RequestView<'_>, sides: Sides) -> bool {
         // The cheap short-circuiting test runs first for every rule, chained or
         // not, so ordinary traffic pays exactly what it paid before chains
         // existed.  Only a request that already satisfies the head is walked a
         // second time to record which values matched.
-        if !self.head.matches_any(view) {
+        if !self.head.matches_any(view, sides) {
             return false;
         }
         if self.chain.is_empty() {
             return true;
         }
-        self.head.hits(view).into_iter().any(|hit| {
+        self.head.hits(view, sides).into_iter().any(|hit| {
             let mut state = ChainState::default();
             self.head.bind(hit, &mut state);
             self.chain.iter().all(|link| link.advance(view, &mut state))
         })
+    }
+
+    /// [`Self::matches`], with the head part of a split rule taken from
+    /// `memo` when this request already computed it, and stored there when it
+    /// did not. `position` is the rule's place in the request rule list.
+    ///
+    /// The result is the same as [`Self::matches`] in every case.
+    fn matches_memo(&self, position: usize, view: &RequestView<'_>, memo: Option<&mut CrsHeadMemo>) -> bool {
+        let (Some(memo), RuleSplit::Split { head_only }) = (memo, self.split) else {
+            return self.matches(view);
+        };
+        let head = memo.get(position).unwrap_or_else(|| {
+            let head = self.matches_part(view, Sides::HEAD);
+            memo.set(position, head);
+            head
+        });
+        head || (!head_only && self.matches_part(view, Sides::BODY))
     }
 }
 
@@ -3431,6 +3995,7 @@ impl Loader {
             &rule.operator,
             &rule.value,
             &rule.transform,
+            rule.multi_match,
             rule.negate,
             rule.capture,
             &mut bound_captures,
@@ -3446,6 +4011,7 @@ impl Loader {
                     &link.operator,
                     &link.value,
                     &link.transform,
+                    link.multi_match,
                     link.negate,
                     link.capture,
                     &mut bound_captures,
@@ -3481,6 +4047,7 @@ impl Loader {
             .crs_id
             .or_else(|| rule.id.strip_prefix("CRS-").and_then(|n| n.parse::<u32>().ok()));
 
+        let split = RuleSplit::of(&head, &chain);
         Ok(CompiledRule {
             id: rule.id,
             crs_id,
@@ -3490,6 +4057,7 @@ impl Loader {
             chain,
             severity,
             action,
+            split,
         })
     }
 
@@ -3506,6 +4074,7 @@ impl Loader {
         operator: &str,
         value: &YamlValue,
         transform: &[String],
+        multi_match: bool,
         negate: bool,
         capture: bool,
         bound_captures: &mut usize,
@@ -3627,6 +4196,7 @@ impl Loader {
             field,
             matcher,
             transform,
+            multi_match,
             negate,
             capture,
         })
@@ -3691,6 +4261,8 @@ impl Loader {
             summary: self.summary,
             scoring: AnomalyScoring::default(),
             audit: None,
+            generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
+            head_hasher: RandomState::new(),
         }
     }
 }
@@ -3841,7 +4413,15 @@ pub struct OWASPCheck {
     /// means nothing is recorded and the check behaves exactly as it did before
     /// the log existed. See [`crate::audit_log`].
     audit: Option<Arc<AuditLogSink>>,
+    /// Which compiled rule list this is, process-wide ([`NEXT_GENERATION`]),
+    /// so a [`CrsHeadMemo`] filled by one rule list is never read for another.
+    generation: u64,
+    /// Keys [`Self::head_fingerprint`]: random per check, fixed for its life.
+    head_hasher: RandomState,
 }
+
+/// The generation the next [`OWASPCheck`] gets.
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 impl OWASPCheck {
     /// Create by loading rules from `rules/owasp-crs/` relative to the
@@ -4276,8 +4856,14 @@ impl OWASPCheck {
     ///
     /// A `deny` rule *does* short-circuit, because there the verdict is settled
     /// and no further rule can add to it.
-    fn evaluate<'r>(&'r self, view: &RequestView<'_>, paranoia: u8, states: Option<&[RuleState]>) -> Evaluation<'r> {
-        self.evaluate_rules(&self.rules, view, paranoia, states)
+    fn evaluate<'r>(
+        &'r self,
+        view: &RequestView<'_>,
+        paranoia: u8,
+        states: Option<&[RuleState]>,
+        memo: Option<&mut CrsHeadMemo>,
+    ) -> Evaluation<'r> {
+        self.evaluate_rules(&self.rules, view, paranoia, states, memo)
     }
 
     /// [`Self::evaluate`] over an explicit rule list, so the request and
@@ -4287,12 +4873,17 @@ impl OWASPCheck {
     /// indexed by the rule's position in `rules`. `None` — no override anywhere —
     /// is the shipped state and reduces the whole layer to one null check per
     /// rule against a value already in a register.
+    ///
+    /// `memo` is the request's [`CrsHeadMemo`] when `rules` is the request
+    /// rule list and the caller keeps one across the request's evaluations;
+    /// `None` evaluates every rule in full.
     fn evaluate_rules<'r>(
         &self,
         rules: &'r [CompiledRule],
         view: &RequestView<'_>,
         paranoia: u8,
         states: Option<&[RuleState]>,
+        mut memo: Option<&mut CrsHeadMemo>,
     ) -> Evaluation<'r> {
         let mut score: u32 = 0;
         let mut contributions = Vec::new();
@@ -4301,7 +4892,10 @@ impl OWASPCheck {
             let state = states.and_then(|s| s.get(position)).copied().unwrap_or_default();
             // Checked before `matches`: a disabled rule must cost a comparison,
             // not a regex.
-            if state == RuleState::Disabled || rule.paranoia > paranoia || !rule.matches(view) {
+            if state == RuleState::Disabled
+                || rule.paranoia > paranoia
+                || !rule.matches_memo(position, view, memo.as_deref_mut())
+            {
                 continue;
             }
             // An override to log-only outranks the declared action, `deny`
@@ -4364,12 +4958,14 @@ impl OWASPCheck {
     /// Shared by both phases' `anomaly_scoring = false` escape hatch. Records
     /// the audit block itself — including the record-only matches walked past on
     /// the way — so the caller only has to render a verdict.
+    #[allow(clippy::too_many_arguments)]
     fn first_match<'r>(
         &self,
         rules: &'r [CompiledRule],
         view: &RequestView<'_>,
         paranoia: u8,
         states: Option<&[RuleState]>,
+        mut memo: Option<&mut CrsHeadMemo>,
         ctx: &RequestCtx,
         phase: ScorePhase,
     ) -> Option<&'r CompiledRule> {
@@ -4377,7 +4973,10 @@ impl OWASPCheck {
         let mut hit = None;
         for (position, rule) in rules.iter().enumerate() {
             let state = states.and_then(|s| s.get(position)).copied().unwrap_or_default();
-            if state == RuleState::Disabled || rule.paranoia > paranoia || !rule.matches(view) {
+            if state == RuleState::Disabled
+                || rule.paranoia > paranoia
+                || !rule.matches_memo(position, view, memo.as_deref_mut())
+            {
                 continue;
             }
             // Record-only means record-only in this mode too: without the
@@ -4526,15 +5125,66 @@ impl OWASPCheck {
     /// score. Carrying a running total between the two would double-count every
     /// header-surface rule.
     pub fn check(&self, ctx: &RequestCtx) -> Option<DetectionResult> {
-        self.check_with_body(ctx, None)
+        self.check_with_body(ctx, None, None, None)
+    }
+
+    /// Whether a result of [`Self::check_with_body`] belongs in the community
+    /// feed.
+    ///
+    /// A strict multipart refusal does not, as the structured-body refusal
+    /// `BODY-200002` does not: it says the envelope is ambiguous, not that it
+    /// carries an attack, and a client bug (a hand-set multipart
+    /// `Content-Type` without its boundary) produces one as readily as an
+    /// evasion does. Reported, it would put the addresses of broken clients in
+    /// a shared blocklist.
+    pub(crate) fn reports_to_community(result: &DetectionResult) -> bool {
+        result.rule_id.as_deref() != Some(MULTIPART_STRICT_RULE_ID)
+    }
+
+    /// The [`CrsHeadMemo`] key of `ctx` for this rule list.
+    ///
+    /// Covers everything a rule's head part can read — the method, the raw
+    /// path and query, `content_length` and every header name and value, in
+    /// sorted order so the map's iteration order does not matter — plus the
+    /// request id, so a memo never carries over from one request to another
+    /// even when two heads are identical, and [`Self::generation`].
+    ///
+    /// It guards against engine steps that change the head between phases;
+    /// it is not an adversarial boundary, since a client cannot change the
+    /// head between body windows.
+    fn head_fingerprint(&self, ctx: &RequestCtx) -> u64 {
+        let mut hasher = self.head_hasher.build_hasher();
+        self.generation.hash(&mut hasher);
+        ctx.req_id.hash(&mut hasher);
+        ctx.method.hash(&mut hasher);
+        ctx.path.hash(&mut hasher);
+        ctx.query.hash(&mut hasher);
+        ctx.content_length.hash(&mut hasher);
+        let mut headers: Vec<(&String, &String)> = ctx.headers.iter().collect();
+        headers.sort_unstable();
+        headers.len().hash(&mut hasher);
+        for (name, value) in headers {
+            name.hash(&mut hasher);
+            value.hash(&mut hasher);
+        }
+        hasher.finish()
     }
 
     /// [`Self::check`] for one body window, with the structured-body scanner's
-    /// members for that window (`None` parses the preview on its own).
+    /// members for that window (`None` parses the preview on its own) and the
+    /// window's place in the body (`None`: the preview starts the body).
+    ///
+    /// `memo` is the request's [`CrsHeadMemo`], kept by the caller from the
+    /// header phase through the last body window. With it, the head part of
+    /// each rule ([`RuleSplit`]) is evaluated once per request instead of once
+    /// per evaluation; the verdict, the score and the audit record are the
+    /// same either way. `None` evaluates every rule in full.
     pub(crate) fn check_with_body(
         &self,
         ctx: &RequestCtx,
         body: Option<body_processors::StructuredWindow>,
+        window: Option<BodyWindow>,
+        mut memo: Option<&mut CrsHeadMemo>,
     ) -> Option<DetectionResult> {
         if !ctx.host_config.defense_config.owasp_set {
             return None;
@@ -4545,7 +5195,24 @@ impl OWASPCheck {
 
         // Normalise each request surface once, not once per rule: every rule
         // that reads the query reads the same decoded query.
-        let view = RequestView::with_window(ctx, body);
+        let view = RequestView::with_window(ctx, body, window);
+
+        // A multipart body that fails strict validation is refused before any
+        // rule reads it, as `ModSecurity`'s rule 200003 is evaluated at the
+        // start of the body phase: which envelope the rules would read is the
+        // very thing in doubt.
+        //
+        // Under `log_only_mode` the request goes on whatever this returns, so
+        // each error is logged once per request and the rules read every
+        // window after it: the scanner hands a body-level error over once,
+        // and a header-level one, which every window shows, is logged by the
+        // buffer that starts the body. Blocking, every window refuses it.
+        let starts_body = window.is_none_or(|window| window.offset == 0);
+        if let Some(error) = view.multipart_error
+            && (starts_body || error.1.is_some() || !ctx.host_config.log_only_mode)
+        {
+            return Some(multipart_strict_detection(ctx, error));
+        }
 
         // One wait-free load. `None` — no operator override anywhere, the
         // shipped state — leaves the loops below byte-for-byte what they were.
@@ -4554,9 +5221,13 @@ impl OWASPCheck {
             .as_ref()
             .map(|snapshot| snapshot.for_host(&ctx.host_config.code).request.as_ref());
 
+        if let Some(memo) = memo.as_deref_mut() {
+            memo.bind(self.head_fingerprint(ctx), self.rules.len());
+        }
+
         if !self.scoring.enabled {
             // Escape hatch: pre-scoring behaviour, first match wins.
-            let rule = self.first_match(&self.rules, &view, paranoia, states, ctx, ScorePhase::Inbound)?;
+            let rule = self.first_match(&self.rules, &view, paranoia, states, memo, ctx, ScorePhase::Inbound)?;
             return Some(DetectionResult {
                 rule_id: Some(rule.id.clone()),
                 rule_name: rule.name.clone(),
@@ -4565,7 +5236,7 @@ impl OWASPCheck {
             });
         }
 
-        let (score, contributions) = match self.evaluate(&view, paranoia, states) {
+        let (score, contributions) = match self.evaluate(&view, paranoia, states, memo) {
             Evaluation::Denied { rule, contributions } => {
                 self.record_audit(
                     ctx,
@@ -4702,6 +5373,7 @@ impl ResponseCheck for OWASPCheck {
                 &view,
                 paranoia,
                 states,
+                None,
                 request,
                 ScorePhase::Outbound,
             )?;
@@ -4713,7 +5385,7 @@ impl ResponseCheck for OWASPCheck {
             });
         }
 
-        let (score, contributions) = match self.evaluate_rules(&self.response_rules, &view, paranoia, states) {
+        let (score, contributions) = match self.evaluate_rules(&self.response_rules, &view, paranoia, states, None) {
             Evaluation::Denied { rule, contributions } => {
                 self.record_audit(
                     request,
@@ -7459,8 +8131,18 @@ rules:
     fn a_negated_head_reads_nothing_when_the_header_is_absent() {
         let checker = crs_checker();
         let hit = |headers: &[(&str, &str)]| {
+            // A body each media type can carry. The multipart one is a real
+            // envelope: `a=1` under a multipart type holds no part, which is a
+            // strict multipart error refused before CRS-920470 is reached.
+            let multipart = headers.iter().any(|(_, value)| value.starts_with("multipart/"));
+            let body = if multipart {
+                "------WebKitFormBoundaryB1oJ2Kd9x\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n\
+                 ------WebKitFormBoundaryB1oJ2Kd9x--\r\n"
+            } else {
+                "a=1"
+            };
             checker
-                .check(&probe("POST", "/upload", "", headers, "a=1", 1))
+                .check(&probe("POST", "/upload", "", headers, body, 1))
                 .map(|d| d.detail)
         };
 
@@ -8533,6 +9215,353 @@ rules:
         }
     }
 
+    /// A one-rule set reading the `Referer` header (which the parser does not
+    /// decode) through `transform`, with `multi_match` as given and `extra`
+    /// appended to the rule (a chain, a capture).
+    fn multi_match_rule(id: &str, multi_match: bool, pattern: &str, transform: &[&str], extra: &str) -> String {
+        let steps = transform.iter().fold(String::new(), |mut out, t| {
+            let _ = writeln!(out, "      - {t}");
+            out
+        });
+        format!(
+            "version: \"1.0\"\nrules:\n  - id: {id}\n    name: t\n    category: test\n    \
+             severity: critical\n    paranoia: 1\n    field: header_referer\n    operator: regex\n    \
+             value: '{pattern}'\n    transform:\n{steps}    multi_match: {multi_match}\n{extra}    \
+             action: block\n"
+        )
+    }
+
+    /// `multiMatch` tests the untransformed value and each changed form, so a
+    /// value whose final form is noise still meets a pattern written for its
+    /// plain form. Without it only the final form is tested.
+    #[test]
+    fn multi_match_tests_every_form_the_chain_passes_through() {
+        // `abc` is base64 alphabet: `t:base64Decode` turns it into two bytes of
+        // noise. `YWJj` is the base64 of `abc`.
+        let single = OWASPCheck::from_yaml(&multi_match_rule("TEST-SINGLE", false, "^abc$", &["base64Decode"], ""));
+        let multi = OWASPCheck::from_yaml(&multi_match_rule("TEST-MULTI", true, "^abc$", &["base64Decode"], ""));
+        assert_eq!((single.rule_count(), multi.rule_count()), (1, 1));
+
+        let plain = make_ctx_with_header("referer", "abc");
+        assert!(!fires(&single, "TEST-SINGLE", &plain), "the final form is noise");
+        assert!(fires(&multi, "TEST-MULTI", &plain), "the untransformed form matches");
+
+        // The final form keeps matching in both modes.
+        let encoded = make_ctx_with_header("referer", "YWJj");
+        assert!(fires(&single, "TEST-SINGLE", &encoded));
+        assert!(fires(&multi, "TEST-MULTI", &encoded));
+
+        // An intermediate form, neither first nor last: `ABC` → lowercase
+        // `abc` → base64 noise.
+        let steps = ["lowercase", "base64Decode"];
+        let single = OWASPCheck::from_yaml(&multi_match_rule("TEST-SINGLE", false, "^abc$", &steps, ""));
+        let multi = OWASPCheck::from_yaml(&multi_match_rule("TEST-MULTI", true, "^abc$", &steps, ""));
+        let upper = make_ctx_with_header("referer", "ABC");
+        assert!(!fires(&single, "TEST-SINGLE", &upper));
+        assert!(fires(&multi, "TEST-MULTI", &upper), "the lower-cased form matches");
+
+        // And nothing matches that no form matches.
+        assert!(!fires(&multi, "TEST-MULTI", &make_ctx_with_header("referer", "xyz")));
+    }
+
+    /// A step that leaves the value alone is not a form of its own, so a chain
+    /// of N steps is tested at most N + 1 times per value; and the final form
+    /// the single-match path tests is always among the forms tested.
+    #[test]
+    fn multi_match_tests_only_the_forms_a_step_changed() {
+        let chain = |names: &[&str]| {
+            let names: Vec<String> = names.iter().map(|n| (*n).to_owned()).collect();
+            TransformChain::compile("test", &names).unwrap_or_else(|e| panic!("{names:?}: {e}"))
+        };
+        let crs_934100 = chain(&[
+            "urlDecodeUni",
+            "jsDecode",
+            "removeWhitespace",
+            "base64Decode",
+            "urlDecodeUni",
+            "jsDecode",
+            "removeWhitespace",
+        ]);
+        // Nothing to decode, no whitespace: of the steps up to and including
+        // `t:base64Decode`, only that one changes it. (What the later steps
+        // make of the decoded noise depends on the noise.)
+        let up_to_base64 = chain(&["urlDecodeUni", "jsDecode", "removeWhitespace", "base64Decode"]);
+        assert_eq!(up_to_base64.stages("plainword").len(), 1);
+        assert!(crs_934100.stages("plainword").len() <= 4);
+        // `t:base64Decode` keeps only the leading base64 run, so a value that
+        // starts outside the alphabet decodes to nothing: a change, tested as
+        // the empty form.
+        assert_eq!(up_to_base64.stages("..._"), vec![String::new()]);
+        // A value no step changes is tested once, as before `multiMatch`.
+        let crs_942500 = chain(&["urlDecodeUni"]);
+        assert_eq!(crs_942500.stages("plain text"), Vec::<String>::new());
+        assert!(crs_942500.apply("plain text").is_none());
+
+        let lower_decode = chain(&["lowercase", "urlDecodeUni", "removeNulls"]);
+        assert_eq!(
+            lower_decode.stages("ABC%41"),
+            vec!["abc%41".to_owned(), "abcA".to_owned()],
+            "one form per changing step, in chain order; removeNulls changed nothing"
+        );
+        // A step that rewrites the bytes into the text it read is no change.
+        assert_eq!(chain(&["urlDecodeUni"]).stages("100%zz"), Vec::<String>::new());
+
+        let inputs = [
+            "plainword",
+            "a b\tc",
+            "%41%42",
+            "this.constructor('x')",
+            "\\x61\\u0062",
+            "W\u{0}HO AM I",
+            "",
+            "中文 %e4%b8%ad",
+        ];
+        for steps in [
+            &[
+                "urlDecodeUni",
+                "jsDecode",
+                "base64Decode",
+                "urlDecodeUni",
+                "jsDecode",
+                "replaceComments",
+            ][..],
+            &["utf8toUnicode", "urlDecodeUni", "removeNulls", "cmdLine"][..],
+            &["urlDecodeUni", "replaceComments"][..],
+            &["lowercase", "lowercase", "lowercase"][..],
+        ] {
+            let chain = chain(steps);
+            for input in inputs {
+                let stages = chain.stages(input);
+                assert!(stages.len() <= steps.len(), "{steps:?} on {input:?}: {stages:?}");
+                let last = stages.last().map_or(input, String::as_str);
+                assert_eq!(
+                    chain.apply(input).as_deref().unwrap_or(input),
+                    last,
+                    "{steps:?} on {input:?}: the final form must be the last one tested"
+                );
+                assert!(
+                    stages.windows(2).all(|pair| pair.first() != pair.get(1))
+                        && stages.first().map(String::as_str) != Some(input),
+                    "{steps:?} on {input:?}: a form must differ from the one before it: {stages:?}"
+                );
+            }
+        }
+        // `lowercase` thrice changes the value once.
+        assert_eq!(chain(&["lowercase", "lowercase", "lowercase"]).stages("AB").len(), 1);
+    }
+
+    /// The text a chained `multiMatch` head hands its chain is the form the
+    /// operator matched, as `ModSecurity` records it in `MATCHED_VAR` and takes
+    /// `TX:N` from it: neither the bytes off the wire nor the final form when
+    /// an earlier form was the one that matched.
+    #[test]
+    fn a_multi_match_hit_carries_the_form_that_matched() {
+        let matched = |want: &str| {
+            format!("    chain:\n      - field: matched_value\n        operator: equals\n        value: {want}\n")
+        };
+        // The untransformed form matched; the chain sees `abc`, not the noise.
+        let plain = OWASPCheck::from_yaml(&multi_match_rule(
+            "TEST-HIT",
+            true,
+            "^abc$",
+            &["base64Decode"],
+            &matched("abc"),
+        ));
+        assert_eq!(plain.rule_count(), 1);
+        assert!(fires(&plain, "TEST-HIT", &make_ctx_with_header("referer", "abc")));
+        assert!(fires(&plain, "TEST-HIT", &make_ctx_with_header("referer", "YWJj")));
+        // The raw `YWJj` never matched, so it is not what the chain sees.
+        let raw = OWASPCheck::from_yaml(&multi_match_rule(
+            "TEST-HIT",
+            true,
+            "^abc$",
+            &["base64Decode"],
+            &matched("YWJj"),
+        ));
+        assert!(!fires(&raw, "TEST-HIT", &make_ctx_with_header("referer", "YWJj")));
+
+        // Captures come from the form that matched: `A-B` lower-cased.
+        let capture = OWASPCheck::from_yaml(&multi_match_rule(
+            "TEST-CAPTURE",
+            true,
+            "^([a-z])-([a-z])$",
+            &["lowercase", "base64Decode"],
+            "    capture: true\n    chain:\n      - field: tx:1\n        operator: equals\n        value: a\n",
+        ));
+        assert_eq!(capture.rule_count(), 1);
+        assert!(fires(&capture, "TEST-CAPTURE", &make_ctx_with_header("referer", "A-B")));
+        assert!(!fires(
+            &capture,
+            "TEST-CAPTURE",
+            &make_ctx_with_header("referer", "B-A")
+        ));
+    }
+
+    /// `multi_match` on a chain link applies to that link, as `multiMatch` on
+    /// a chained `SecRule` line does.
+    #[test]
+    fn multi_match_on_a_chain_link_applies_to_the_link() {
+        let rule = |multi_match: bool| {
+            format!(
+                "version: \"1.0\"\nrules:\n  - id: TEST-LINK\n    name: t\n    category: test\n    \
+                 severity: critical\n    paranoia: 1\n    field: method\n    operator: equals\n    \
+                 value: GET\n    chain:\n      - field: header_referer\n        operator: regex\n        \
+                 value: '^abc$'\n        transform:\n          - base64Decode\n        \
+                 multi_match: {multi_match}\n    action: block\n"
+            )
+        };
+        let ctx = make_ctx_with_header("referer", "abc");
+        let single = OWASPCheck::from_yaml(&rule(false));
+        let multi = OWASPCheck::from_yaml(&rule(true));
+        assert_eq!((single.rule_count(), multi.rule_count()), (1, 1));
+        assert!(!fires(&single, "TEST-LINK", &ctx));
+        assert!(fires(&multi, "TEST-LINK", &ctx));
+    }
+
+    /// A `multiMatch` rule and a single-match rule sharing one interned chain
+    /// read separate memos within one request, so neither changes what the
+    /// other tests.
+    #[test]
+    fn multi_match_and_single_match_rules_share_a_chain_without_sharing_answers() {
+        let yaml = format!(
+            "{}{}",
+            multi_match_rule("TEST-MULTI", true, "^abc$", &["base64Decode"], ""),
+            multi_match_rule("TEST-SINGLE", false, "^abc$", &["base64Decode"], "")
+                .trim_start_matches("version: \"1.0\"\nrules:\n")
+        );
+        let checker = OWASPCheck::from_yaml(&yaml);
+        assert_eq!(checker.rule_count(), 2);
+        let ids = |ctx: &RequestCtx| {
+            let view = RequestView::new(ctx);
+            checker
+                .rules
+                .iter()
+                .filter(|r| r.matches(&view))
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&make_ctx_with_header("referer", "abc")), vec!["TEST-MULTI"]);
+        assert_eq!(
+            ids(&make_ctx_with_header("referer", "YWJj")),
+            vec!["TEST-MULTI", "TEST-SINGLE"]
+        );
+    }
+
+    /// The forms of one value are remembered per chain: two `multiMatch` rules
+    /// with different chains on the same value in one request each test their
+    /// own chain's forms, whichever runs first.
+    #[test]
+    fn multi_match_rules_with_different_chains_keep_their_own_forms() {
+        let yaml = format!(
+            "{}{}",
+            multi_match_rule("TEST-LOWER", true, "^ywjj$", &["lowercase"], ""),
+            multi_match_rule("TEST-BASE64", true, "^abc$", &["base64Decode"], "")
+                .trim_start_matches("version: \"1.0\"\nrules:\n")
+        );
+        let checker = OWASPCheck::from_yaml(&yaml);
+        assert_eq!(checker.rule_count(), 2);
+        // `YWJj` lower-cases to `ywjj` and base64-decodes to `abc`: each rule
+        // matches only through its own chain's form.
+        let ctx = make_ctx_with_header("referer", "YWJj");
+        for order in [[0, 1], [1, 0]] {
+            let view = RequestView::new(&ctx);
+            let fired: Vec<&str> = order
+                .iter()
+                .filter_map(|&i| checker.rules.get(i))
+                .filter(|r| r.matches(&view))
+                .map(|r| r.id.as_str())
+                .collect();
+            assert_eq!(fired.len(), 2, "order {order:?}: only {fired:?} fired");
+        }
+    }
+
+    /// A negated operator under `multiMatch` holds when some form fails the
+    /// pattern, as upstream negates each operator call (`ModSecurity` v2
+    /// `execute_operator` applies `op_negated` per form; libmodsecurity v3
+    /// runs the operator once per form). So `!@rx` with `multiMatch` fires
+    /// unless every form matches, where the single-match path asks only
+    /// whether the final form fails.
+    #[test]
+    fn a_negated_multi_match_operator_holds_when_any_form_fails_it() {
+        let negated = |multi_match: bool, pattern: &str, transform: &[&str], extra: &str| {
+            let yaml = multi_match_rule("TEST-NEG", multi_match, pattern, transform, extra)
+                .replace("    action: block", "    negate: true\n    action: block");
+            let checker = OWASPCheck::from_yaml(&yaml);
+            assert_eq!(checker.rule_count(), 1);
+            checker
+        };
+
+        // `YWJj` fails `^abc$`; its decoded form `abc` passes it. One failing
+        // form is enough under `multiMatch`; the single-match path sees only
+        // `abc`.
+        let encoded = make_ctx_with_header("referer", "YWJj");
+        let multi = negated(true, "^abc$", &["base64Decode"], "");
+        let single = negated(false, "^abc$", &["base64Decode"], "");
+        assert!(
+            fires(&multi, "TEST-NEG", &encoded),
+            "the untransformed form fails the pattern"
+        );
+        assert!(!fires(&single, "TEST-NEG", &encoded), "the final form passes it");
+
+        // Every form passes: neither fires. No form passes: both fire.
+        let multi = negated(true, "(?i)^abc$", &["lowercase"], "");
+        let single = negated(false, "(?i)^abc$", &["lowercase"], "");
+        let upper = make_ctx_with_header("referer", "ABC");
+        assert!(!fires(&multi, "TEST-NEG", &upper), "`ABC` and `abc` both pass");
+        assert!(!fires(&single, "TEST-NEG", &upper));
+        let other = make_ctx_with_header("referer", "ABD");
+        assert!(fires(&multi, "TEST-NEG", &other));
+        assert!(fires(&single, "TEST-NEG", &other));
+
+        // A chained rule: the hit is the form for which the negated operator
+        // held, which is the text upstream records as `MATCHED_VAR`.
+        let matched = |want: &str| {
+            format!("    chain:\n      - field: matched_value\n        operator: equals\n        value: {want}\n")
+        };
+        let raw = negated(true, "^abc$", &["base64Decode"], &matched("YWJj"));
+        let decoded = negated(true, "^abc$", &["base64Decode"], &matched("abc"));
+        assert!(fires(&raw, "TEST-NEG", &encoded));
+        assert!(
+            !fires(&decoded, "TEST-NEG", &encoded),
+            "`abc` passed the pattern, so it is no hit"
+        );
+    }
+
+    /// The shipped rule set: exactly the eight rules upstream marks
+    /// `multiMatch` are loaded with it, on their head.
+    #[test]
+    fn shipped_multi_match_rules_are_loaded_with_the_flag() {
+        let checker = OWASPCheck::from_directory(&crs_dir());
+        let mut flagged: Vec<&str> = checker
+            .rules
+            .iter()
+            .filter(|r| r.head.multi_match)
+            .map(|r| r.id.as_str())
+            .collect();
+        flagged.sort_unstable();
+        assert_eq!(
+            flagged,
+            vec![
+                "CRS-930110",
+                "CRS-934100",
+                "CRS-934101",
+                "CRS-934130",
+                "CRS-934160",
+                "CRS-942100",
+                "CRS-942131",
+                "CRS-942500"
+            ]
+        );
+        assert!(
+            checker
+                .rules
+                .iter()
+                .chain(&checker.response_rules)
+                .all(|r| r.chain.iter().all(|link| !link.multi_match)),
+            "no shipped chain link declares multiMatch"
+        );
+    }
+
     /// A `multipart/form-data` envelope is not `ARGS`.
     ///
     /// Upstream parses it into `ARGS_POST` / `FILES`; the per-part
@@ -8833,9 +9862,281 @@ rules:
             "an envelope that yielded no parts yields no parameters either"
         );
         assert!(
-            checker.check(&ctx).is_some(),
-            "a body must not become invisible by declaring a boundary"
+            fires(&checker, "CRS-944100", &ctx),
+            "the fallback body is read by the `REQUEST_BODY` rules"
         );
+        // Starting the body, it is refused outright: a non-empty body that
+        // yields no part is a strict multipart error.
+        let verdict = checker.check(&ctx);
+        assert_eq!(
+            verdict.as_ref().and_then(|d| d.rule_id.as_deref()),
+            Some(MULTIPART_STRICT_RULE_ID),
+            "{verdict:?}"
+        );
+        // A later window of a larger body is an unparsed slice, not an error,
+        // and the fallback alone has to catch the payload.
+        let mut window = multipart_ctx("nothing-matches-this", payload, 1);
+        window.content_length = 1 << 20;
+        let verdict = checker.check_with_body(&window, None, Some(BodyWindow { offset: 61_440 }), None);
+        assert_eq!(
+            verdict.as_ref().and_then(|d| d.rule_id.as_deref()),
+            Some("CRS-944100"),
+            "a body must not become invisible by declaring a boundary: {verdict:?}"
+        );
+    }
+
+    /// Strict multipart errors are decided per buffer: only one that carries
+    /// body bytes can fail, and "no part" only for a buffer that starts the
+    /// body, whatever length the request declared, because a later gateway
+    /// window of a large upload holds no delimiter at all.
+    #[test]
+    fn strict_multipart_errors_need_a_body_and_no_parts_needs_the_body_start() {
+        const LATER: Option<u64> = Some(61_440);
+        let strict = |content_type: &str, body: &str, content_length: u64, offset: Option<u64>| {
+            let mut ctx = make_ctx_with_body(body, 1);
+            ctx.content_length = content_length;
+            ctx.headers.insert("content-type".to_owned(), content_type.to_owned());
+            RequestView::in_body(&ctx, offset.map(|offset| BodyWindow { offset }))
+                .multipart_error
+                .map(|(error, _)| error)
+        };
+        let honest = "--b\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nx\r\n--b--\r\n";
+        let whole = u64::try_from(honest.len()).unwrap_or(u64::MAX);
+        let after_close = format!("{honest}--b\r\nContent-Disposition: form-data; name=\"g\"\r\n\r\ny\r\n");
+
+        // The header phase has no body and refuses nothing.
+        assert_eq!(strict("multipart/form-data", "", 100, None), None);
+        assert_eq!(
+            strict("multipart/form-data; boundary=a; boundary=b", "", 100, None),
+            None
+        );
+        // A header-level error fails any buffer with bytes in it.
+        for offset in [None, Some(0), LATER] {
+            assert_eq!(
+                strict("multipart/form-data", honest, whole, offset),
+                Some(StrictError::MissingBoundary)
+            );
+            assert_eq!(
+                strict("multipart/form-data; boundary=a; boundary=b", honest, 1 << 20, offset),
+                Some(StrictError::DuplicateBoundary)
+            );
+            assert_eq!(
+                strict(
+                    "multipart/form-data; charset=\"boundary=zz\"; boundary=b",
+                    honest,
+                    0,
+                    offset
+                ),
+                Some(StrictError::AmbiguousBoundary)
+            );
+            assert_eq!(
+                strict("multipart/form-data; boundary=\"a;b\"", honest, whole, offset),
+                Some(StrictError::InvalidBoundary)
+            );
+            // So does a delimiter line after the close, in any window.
+            assert_eq!(
+                strict("multipart/form-data; boundary=b", &after_close, 1 << 20, offset),
+                Some(StrictError::DelimiterAfterClose)
+            );
+        }
+        // No part: for a buffer that starts the body, be it the whole body,
+        // the first window of a larger one, or a chunked body of unknown
+        // length; never for a later window.
+        for content_length in [11, 1 << 20, 0] {
+            for offset in [None, Some(0)] {
+                assert_eq!(
+                    strict("multipart/form-data; boundary=b", "hello world", content_length, offset),
+                    Some(StrictError::NoParts),
+                    "{content_length} @ {offset:?}"
+                );
+            }
+            assert_eq!(
+                strict("multipart/form-data; boundary=b", "hello world", content_length, LATER),
+                None
+            );
+        }
+        // Neither a well-formed envelope nor an empty form is an error.
+        for offset in [None, Some(0), LATER] {
+            assert_eq!(strict("multipart/form-data; boundary=b", honest, whole, offset), None);
+            assert_eq!(strict("multipart/form-data; boundary=b", "--b--\r\n", 7, offset), None);
+            assert_eq!(strict("application/json", "hello world", 11, offset), None);
+        }
+    }
+
+    /// A strict multipart refusal stays out of the community feed; every other
+    /// CRS verdict goes in, as before.
+    #[test]
+    fn only_a_strict_multipart_refusal_stays_out_of_the_community_feed() {
+        let checker = OWASPCheck::from_directory(&crs_dir());
+        let mut strict = make_ctx_with_body("hello world", 1);
+        strict
+            .headers
+            .insert("content-type".to_owned(), "multipart/form-data; boundary=b".to_owned());
+        let refusal = checker
+            .check(&strict)
+            .unwrap_or_else(|| panic!("no-part body must be refused"));
+        assert_eq!(refusal.rule_id.as_deref(), Some(MULTIPART_STRICT_RULE_ID));
+        assert!(!OWASPCheck::reports_to_community(&refusal));
+
+        let attack = multipart_ctx(
+            "b",
+            "--b\r\nContent-Disposition: form-data; name=\"bio\"\r\n\r\n<details open ontoggle=alert(1)>\r\n--b--\r\n",
+            1,
+        );
+        let verdict = checker
+            .check(&attack)
+            .unwrap_or_else(|| panic!("the XSS must be caught"));
+        assert_ne!(verdict.rule_id.as_deref(), Some(MULTIPART_STRICT_RULE_ID));
+        assert!(OWASPCheck::reports_to_community(&verdict));
+    }
+
+    /// A strict error is refused before any rule reads the body, with its own
+    /// rule id and the reason in the detail; a host without CRS is untouched.
+    #[test]
+    fn a_strict_multipart_error_blocks_before_the_rules() {
+        let checker = OWASPCheck::from_directory(&crs_dir());
+        let body = "--b\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nhello\r\n--b--\r\n";
+        let mut ctx = make_ctx_with_body(body, 1);
+        ctx.headers.insert(
+            "content-type".to_owned(),
+            "multipart/form-data; boundary=zz; boundary=b".to_owned(),
+        );
+        let verdict = checker.check(&ctx);
+        let result = verdict.as_ref();
+        assert_eq!(
+            result.and_then(|d| d.rule_id.as_deref()),
+            Some(MULTIPART_STRICT_RULE_ID)
+        );
+        assert!(
+            result.is_some_and(|d| d.phase == Phase::Owasp && d.detail.contains("(duplicate_boundary)")),
+            "{verdict:?}"
+        );
+
+        let mut off = ctx.clone();
+        off.host_config = Arc::new(HostConfig {
+            defense_config: DefenseConfig {
+                owasp_set: false,
+                ..DefenseConfig::default()
+            },
+            ..HostConfig::default()
+        });
+        assert!(checker.check(&off).is_none(), "CRS off means no CRS verdict");
+    }
+
+    /// A chain the memo can see: interned, and one that changes its input.
+    fn interned_lowercase() -> TransformChain {
+        let mut loader = Loader::new(None);
+        loader
+            .transform_chain("test", &["lowercase".to_owned()])
+            .unwrap_or_else(|e| panic!("BUG: lowercase is a known transform: {e:?}"))
+    }
+
+    /// Two same-length values that are not borrowed from the request or the
+    /// view never share a memo entry — proven without relying on what the
+    /// allocator does, by reusing *one* buffer, so the address and the length
+    /// are the same by construction and only the text differs.
+    #[test]
+    fn owned_values_never_share_a_memo_entry() {
+        let ctx = make_ctx_with_body("", 1);
+        let view = RequestView::new(&ctx);
+        let chain = interned_lowercase();
+        assert_ne!(chain.id, TransformChain::UNINTERNED, "the memo must be in play");
+
+        let mut value = String::from("s.php");
+        let address = value.as_ptr();
+        let first = view.unmemoised(|| view.transformed(&chain, &value));
+        assert_eq!(first, None, "already lower-case");
+        value.make_ascii_uppercase();
+        assert_eq!((value.as_ptr(), value.len()), (address, 5), "same address, same length");
+        let second = view.unmemoised(|| view.transformed(&chain, &value));
+        assert_eq!(
+            second.as_deref(),
+            Some("s.php"),
+            "the second text, not the first one's answer"
+        );
+        assert!(view.memo.borrow().is_empty(), "an owned value never enters the memo");
+
+        // The control: the same two calls through the memo do collide, which
+        // is exactly why owned values must stay out of it.
+        let mut value = String::from("s.php");
+        let _ = view.transformed(&chain, &value);
+        value.make_ascii_uppercase();
+        assert_eq!(view.transformed(&chain, &value), None, "a stale memo entry");
+
+        // The owned scalar fields are tested under the bypass.
+        let mut ctx = make_ctx_with_body("", 1);
+        ctx.path = "/Upload/X.PHP".to_owned();
+        ctx.query = "a=1&b=2".to_owned();
+        ctx.content_length = 12_345;
+        let view = RequestView::new(&ctx);
+        for field in [Field::ContentLength, Field::PathLength, Field::QueryArgCount] {
+            let mut seen = Vec::new();
+            field.any_value_masked(&view, Sides::ALL, |value| {
+                seen.push(value.to_owned());
+                let _ = view.transformed(&chain, value);
+                false
+            });
+            assert_eq!(seen.len(), 1, "{field:?}");
+        }
+        assert!(view.memo.borrow().is_empty(), "no owned scalar reached the memo");
+        // A value the view owns still does.
+        let _ = Field::Path.any_value_masked(&view, Sides::ALL, |value| view.transformed(&chain, value).is_some());
+        assert_eq!(view.memo.borrow().len(), 1);
+    }
+
+    /// The ENG-04 envelope: two file names that decode lossily to the same
+    /// length. Materialised in the view, both are alive at once, so they have
+    /// distinct addresses and distinct memo entries whatever the allocator
+    /// does, and each keeps its own transformed text.
+    #[test]
+    fn materialised_file_names_keep_their_own_memo_entries() {
+        let mut body =
+            b"--B0undary\r\nContent-Disposition: form-data; name=\"avatar\"; filename=\"A\xff.TXT\"\r\n\r\nhello\r\n"
+                .to_vec();
+        body.extend_from_slice(
+            b"--B0undary\r\nContent-Disposition: form-data; name=\"doc\"; filename=\"s\xff.php\"\r\n\r\nx\r\n--B0undary--\r\n",
+        );
+        let mut ctx = make_ctx_with_body("", 1);
+        ctx.body_preview = Bytes::from(body);
+        ctx.content_length = u64::try_from(ctx.body_preview.len()).unwrap_or(u64::MAX);
+        ctx.headers.insert(
+            "content-type".to_owned(),
+            "multipart/form-data; boundary=B0undary".to_owned(),
+        );
+        let view = RequestView::new(&ctx);
+        let chain = interned_lowercase();
+
+        let files = view.multipart_files();
+        let [decoy, real] = files else {
+            panic!("two file parts, got {files:?}");
+        };
+        assert!(
+            decoy.contains('\u{fffd}') && real.contains('\u{fffd}'),
+            "lossy names: {decoy:?} {real:?}"
+        );
+        assert_eq!(decoy.len(), real.len(), "the same lossy length");
+        assert_ne!(decoy.as_ptr(), real.as_ptr(), "two live values, two addresses");
+
+        let field = Field::Multi(Surfaces(Surfaces::FILES));
+        for _ in 0..3 {
+            let mut seen = Vec::new();
+            field.any_value_masked(&view, Sides::ALL, |value| {
+                seen.push(
+                    view.transformed(&chain, value)
+                        .map_or_else(|| value.to_owned(), |t| t.to_string()),
+                );
+                false
+            });
+            assert_eq!(seen, ["a\u{fffd}.txt", "s\u{fffd}.php"]);
+        }
+        assert_eq!(view.memo.borrow().len(), 2, "one entry per name, reused across reads");
+        assert!(
+            std::ptr::eq(view.multipart_files(), files),
+            "the collection is materialised once per view"
+        );
+
+        let checker = OWASPCheck::from_directory(&crs_dir());
+        assert!(fires(&checker, "CRS-933110", &ctx), "the real name is the one tested");
     }
 
     /// `FILES` is a surface a rule has to ask for by name — it is not part of
@@ -9908,5 +11209,897 @@ rules:
         ctx.body_truncated = true;
         let hit = ResponseCheck::check(&checker, &ctx).expect("the finding is inside the inspected prefix");
         assert!(hit.detail.contains("body truncated"), "{}", hit.detail);
+    }
+
+    // ── B54: the CRS head memo ─────────────────────────────────────────────────
+
+    thread_local! {
+        /// Head-side value tests made on this thread ([`super::test_head_value`]).
+        pub(super) static HEAD_VALUE_TESTS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// Head-side value tests made on this thread so far.
+    fn head_value_tests() -> u64 {
+        HEAD_VALUE_TESTS.with(Cell::get)
+    }
+
+    /// The `tests/lane2/` corpus: committed request fixtures, attacks and
+    /// benign traffic.
+    const LANE2_CORPUS: [&str; 4] = [
+        include_str!("../../../../tests/lane2/corpus/attack-core.jsonl"),
+        include_str!("../../../../tests/lane2/corpus/attack-t2.jsonl"),
+        include_str!("../../../../tests/lane2/corpus/benign-app.jsonl"),
+        include_str!("../../../../tests/lane2/corpus/benign-content.jsonl"),
+    ];
+
+    /// One corpus row.
+    struct CorpusRow {
+        id: String,
+        attack: bool,
+        method: String,
+        path: String,
+        query: String,
+        headers: HashMap<String, String>,
+        content_type: Option<String>,
+        body: Option<String>,
+    }
+
+    impl CorpusRow {
+        /// The text the row carries its payload in: the body, else the decoded
+        /// query, else the decoded path.
+        fn payload(&self) -> String {
+            if let Some(body) = &self.body {
+                return body.clone();
+            }
+            let raw = if self.query.is_empty() { &self.path } else { &self.query };
+            percent_decode(raw, Plus::IsSpace).into_owned()
+        }
+    }
+
+    fn lane2_rows() -> Vec<CorpusRow> {
+        LANE2_CORPUS
+            .iter()
+            .flat_map(|text| text.lines())
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| {
+                let row: serde_json::Value = serde_json::from_str(line).expect("a corpus row is JSON");
+                let text = |key: &str| row.get(key).and_then(serde_json::Value::as_str).map(str::to_owned);
+                let headers = row
+                    .get("headers")
+                    .and_then(serde_json::Value::as_object)
+                    .map(|map| {
+                        map.iter()
+                            .filter_map(|(name, value)| {
+                                value.as_str().map(|v| (name.to_ascii_lowercase(), v.to_owned()))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                CorpusRow {
+                    id: text("id").unwrap_or_default(),
+                    attack: text("label").as_deref() == Some("attack"),
+                    method: text("method").unwrap_or_else(|| "GET".to_owned()),
+                    path: text("path").unwrap_or_else(|| "/".to_owned()),
+                    query: text("query").unwrap_or_default(),
+                    headers,
+                    content_type: text("content_type"),
+                    body: text("body"),
+                }
+            })
+            .collect()
+    }
+
+    /// Benign prose, the body of a corpus row that carries none, so its head
+    /// meets several body windows.
+    const FILLER_BODY: &str = "Minutes of the planning meeting. The team reviewed the quarterly \
+        roadmap, agreed the release checklist and assigned the follow-up items. The next review \
+        is scheduled once the beta feedback has been collected and summarised for everyone. ";
+
+    fn with_paranoia(ctx: &mut RequestCtx, paranoia: u8) {
+        let mut host = HostConfig::clone(&ctx.host_config);
+        host.defense_config.owasp_paranoia = paranoia;
+        ctx.host_config = Arc::new(host);
+    }
+
+    fn set_body(ctx: &mut RequestCtx, content_type: Option<&str>, body: &str) {
+        if let Some(content_type) = content_type {
+            ctx.headers.insert("content-type".to_owned(), content_type.to_owned());
+        }
+        ctx.headers.insert("content-length".to_owned(), body.len().to_string());
+        ctx.content_length = body.len() as u64;
+        ctx.body_preview = Bytes::copy_from_slice(body.as_bytes());
+    }
+
+    /// The request a corpus row describes, its body being the filler, three
+    /// times over, when it has none.
+    fn row_ctx(row: &CorpusRow, paranoia: u8) -> RequestCtx {
+        let mut ctx = make_ctx(&row.method, &row.path, 0);
+        ctx.req_id.clone_from(&row.id);
+        ctx.query.clone_from(&row.query);
+        ctx.headers.clone_from(&row.headers);
+        ctx.headers
+            .entry("host".to_owned())
+            .or_insert_with(|| "example.com".to_owned());
+        match &row.body {
+            Some(body) => set_body(&mut ctx, row.content_type.as_deref(), body),
+            None => set_body(&mut ctx, Some("text/plain"), &FILLER_BODY.repeat(3)),
+        }
+        with_paranoia(&mut ctx, paranoia);
+        ctx
+    }
+
+    fn pct(text: &str) -> String {
+        text.bytes().fold(String::new(), |mut out, b| {
+            if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'~') {
+                out.push(char::from(b));
+            } else {
+                let _ = write!(out, "%{b:02X}");
+            }
+            out
+        })
+    }
+
+    /// `payload` as a body of one of the five kinds the body processors tell
+    /// apart: its content type and its text.
+    fn body_of(kind: usize, payload: &str) -> (&'static str, String) {
+        let json = serde_json::to_string(payload).expect("a string serialises");
+        let escaped = payload
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;");
+        match kind % 5 {
+            0 => (
+                "application/json",
+                format!("{{\"note\":{json},\"items\":[{{\"name\":\"a\",\"note\":{json}}}]}}"),
+            ),
+            1 => (
+                "application/xml",
+                format!("<?xml version=\"1.0\"?><doc><note lang=\"{escaped}\">{escaped}</note></doc>"),
+            ),
+            2 => (
+                "application/x-www-form-urlencoded",
+                format!("note={}&page=2", pct(payload)),
+            ),
+            3 => (
+                "multipart/form-data; boundary=b54-boundary",
+                format!(
+                    "--b54-boundary\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\n{payload}\r\n\
+                     --b54-boundary\r\nContent-Disposition: form-data; name=\"upload\"; filename=\"{}\"\r\n\
+                     Content-Type: text/plain\r\n\r\nplain file text\r\n--b54-boundary--\r\n",
+                    payload.replace(['"', '\r', '\n'], "_")
+                ),
+            ),
+            _ => ("text/plain", payload.to_owned()),
+        }
+    }
+
+    /// `head` in every head surface the CRS reads — a query argument, a
+    /// cookie, a non-curated header, `Referer` and `User-Agent` — with
+    /// `body` as a body of `kind`.
+    fn spread_ctx(id: &str, head: &str, kind: usize, body: &str, paranoia: u8) -> RequestCtx {
+        let mut ctx = make_ctx("POST", "/api/notes", 0);
+        ctx.req_id = id.to_owned();
+        ctx.query = format!("q={}&page=1", pct(head));
+        let line = head.replace(['\r', '\n'], " ");
+        for (name, value) in [
+            ("host", "example.com".to_owned()),
+            ("cookie", format!("session=abc123; note={}", line.replace(';', ","))),
+            ("x-note", line.clone()),
+            ("referer", format!("https://example.com/search?q={}", pct(head))),
+            ("user-agent", format!("Mozilla/5.0 {line}")),
+        ] {
+            ctx.headers.insert(name.to_owned(), value);
+        }
+        let (content_type, text) = body_of(kind, body);
+        set_body(&mut ctx, Some(content_type), &text);
+        with_paranoia(&mut ctx, paranoia);
+        ctx
+    }
+
+    /// Words for generated prose, ASCII and not.
+    const PROSE_WORDS: [&str; 16] = [
+        "the",
+        "quarterly",
+        "report",
+        "Grüße",
+        "München",
+        "café",
+        "日本語",
+        "テキスト",
+        "Привет",
+        "κόσμε",
+        "señor",
+        "über",
+        "straße",
+        "résumé",
+        "team",
+        "review",
+    ];
+
+    /// `len` bytes of prose, Unicode words included when `unicode`.
+    fn prose(seed: &mut u64, len: usize, unicode: bool) -> String {
+        let mut out = String::with_capacity(len + 16);
+        while out.len() < len {
+            *seed ^= *seed << 13;
+            *seed ^= *seed >> 7;
+            *seed ^= *seed << 17;
+            let pick = usize::try_from(*seed % 16).unwrap_or(0);
+            let word = PROSE_WORDS.get(pick).copied().unwrap_or("the");
+            out.push_str(if unicode || word.is_ascii() { word } else { "team" });
+            out.push(' ');
+        }
+        out
+    }
+
+    /// A request with a large head of prose — query, cookie, `User-Agent`,
+    /// `Referer` and six other headers — and a prose body of `kind`.
+    fn prose_ctx(seed: &mut u64, kind: usize, unicode: bool, paranoia: u8) -> RequestCtx {
+        let mut ctx = spread_ctx("prose", "", kind, &prose(seed, 600, unicode), paranoia);
+        ctx.query = format!("q={}", pct(&prose(seed, 2048, unicode)));
+        ctx.headers.insert(
+            "cookie".to_owned(),
+            format!("a={}", prose(seed, 2048, unicode).replace(';', ",")),
+        );
+        ctx.headers.insert("user-agent".to_owned(), prose(seed, 1024, unicode));
+        ctx.headers.insert("referer".to_owned(), prose(seed, 1024, unicode));
+        for index in 0..6 {
+            ctx.headers.insert(format!("x-pad-{index}"), prose(seed, 1024, unicode));
+        }
+        ctx
+    }
+
+    /// The test corpus of T1: every `tests/lane2/` row as it is; every attack
+    /// payload spread over the head surfaces with the next attack payload as
+    /// a body of each kind in turn; and large prose heads over each body kind.
+    fn split_corpus(paranoia: u8) -> Vec<RequestCtx> {
+        let rows = lane2_rows();
+        let mut requests: Vec<RequestCtx> = rows.iter().map(|row| row_ctx(row, paranoia)).collect();
+        let attacks: Vec<&CorpusRow> = rows.iter().filter(|row| row.attack).collect();
+        for (index, row) in attacks.iter().enumerate() {
+            let next = attacks
+                .get((index + 1) % attacks.len())
+                .map_or_else(String::new, |r| r.payload());
+            requests.push(spread_ctx(&row.id, &row.payload(), index, &next, paranoia));
+        }
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        for kind in 0..5 {
+            for unicode in [false, true] {
+                requests.push(prose_ctx(&mut seed, kind, unicode, paranoia));
+            }
+        }
+        requests
+    }
+
+    /// T1: for every split rule, at paranoia level 4, over the corpus, the
+    /// rule matches exactly when its head part or its body part does, and the
+    /// body part of a head-only rule never does. Checked on the view of a whole
+    /// body and on the body-phase view the structured-body scanner feeds.
+    #[test]
+    fn a_split_rule_matches_exactly_when_its_head_part_or_its_body_part_does() {
+        let check = OWASPCheck::from_directory(&crs_dir());
+        assert!(check.rules.len() > 200, "the shipped rule set must load");
+        let (mut head_hits, mut body_hits, mut chained_hits, mut both) = (0usize, 0usize, 0usize, 0usize);
+        let mut failures = Vec::new();
+        for ctx in split_corpus(4) {
+            let content_type = ctx.headers.get("content-type").map(String::as_str);
+            let members = body_processors::StructuredBodyScanner::new().feed(content_type, &ctx.body_preview, 0);
+            let views = [
+                ("whole", RequestView::new(&ctx)),
+                (
+                    "window",
+                    RequestView::with_window(&ctx, Some(members), Some(BodyWindow { offset: 0 })),
+                ),
+            ];
+            for (label, view) in &views {
+                for rule in &check.rules {
+                    let RuleSplit::Split { head_only } = rule.split else {
+                        failures.push(format!("{} is not split", rule.id));
+                        continue;
+                    };
+                    let whole = rule.matches(view);
+                    let head = rule.matches_part(view, Sides::HEAD);
+                    let body = rule.matches_part(view, Sides::BODY);
+                    if whole != (head || body) || (head_only && body) {
+                        failures.push(format!(
+                            "{} on {} ({label}): matches={whole} head={head} body={body} head_only={head_only}",
+                            rule.id, ctx.req_id
+                        ));
+                    }
+                    head_hits += usize::from(head);
+                    body_hits += usize::from(body);
+                    both += usize::from(head && body);
+                    chained_hits += usize::from(whole && !rule.chain.is_empty());
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+        assert!(
+            head_hits > 100 && body_hits > 100 && both > 0 && chained_hits > 0,
+            "the corpus must exercise both parts and the chains: head {head_hits}, body {body_hits}, \
+             both {both}, chained {chained_hits}"
+        );
+    }
+
+    /// Every shipped request rule splits; a rule whose chain link reads the
+    /// body, or a response surface, does not.
+    #[test]
+    fn every_shipped_request_rule_splits_and_a_body_reading_link_does_not() {
+        let check = OWASPCheck::from_directory(&crs_dir());
+        let opaque: Vec<&str> = check
+            .rules
+            .iter()
+            .filter(|rule| rule.split == RuleSplit::Opaque)
+            .map(|rule| rule.id.as_str())
+            .collect();
+        assert!(opaque.is_empty(), "shipped rules evaluated in full: {opaque:?}");
+        let head_only = check
+            .rules
+            .iter()
+            .filter(|rule| rule.split == RuleSplit::Split { head_only: true })
+            .count();
+        assert!(
+            head_only > 0 && head_only < check.rules.len(),
+            "{head_only} head-only rules"
+        );
+        let chained = check.rules.iter().filter(|rule| !rule.chain.is_empty()).count();
+        assert!(chained > 10, "the shipped chains are classified too: {chained}");
+
+        let rule = |id: &str, field: &str, chain: &str| {
+            format!(
+                "  - id: {id}\n    name: t\n    category: test\n    severity: critical\n    paranoia: 1\n    \
+                 field: {field}\n    operator: contains\n    value: mark\n{chain}    action: block\n"
+            )
+        };
+        let link = |field: &str| {
+            format!("    chain:\n      - field: {field}\n        operator: contains\n        value: mark\n")
+        };
+        let yaml = [
+            "version: \"1.0\"\nrules:\n".to_owned(),
+            rule("TEST-LINK-BODY", "method", &link("body")),
+            rule("TEST-LINK-ARGS", "method", &link("args")),
+            rule("TEST-LINK-XML", "query", &link("xml_text")),
+            rule("TEST-LINK-HEADER", "args", &link("header:x-a")),
+            rule("TEST-LINK-MATCHED", "args", &link("matched_value")),
+            rule("TEST-BODY", "body", ""),
+            rule("TEST-QUERY", "query", ""),
+            rule("TEST-NAMED", "files+header:x-filename", ""),
+            rule("TEST-RESPONSE", "response_body", ""),
+        ]
+        .concat();
+        let check = OWASPCheck::from_yaml(&yaml);
+        let split_of = |id: &str| {
+            check
+                .rules
+                .iter()
+                .chain(&check.response_rules)
+                .find(|rule| rule.id == id)
+                .map(|rule| rule.split)
+        };
+        let split = |head_only| Some(RuleSplit::Split { head_only });
+        assert_eq!(split_of("TEST-LINK-BODY"), Some(RuleSplit::Opaque));
+        assert_eq!(split_of("TEST-LINK-ARGS"), Some(RuleSplit::Opaque));
+        assert_eq!(split_of("TEST-LINK-XML"), Some(RuleSplit::Opaque));
+        assert_eq!(split_of("TEST-LINK-HEADER"), split(false));
+        assert_eq!(split_of("TEST-LINK-MATCHED"), split(false));
+        assert_eq!(split_of("TEST-BODY"), split(false));
+        assert_eq!(split_of("TEST-QUERY"), split(true));
+        assert_eq!(split_of("TEST-NAMED"), split(false));
+        assert_eq!(split_of("TEST-RESPONSE"), Some(RuleSplit::Opaque));
+    }
+
+    /// Every surface a rule can name is on one side, as the compile-time
+    /// assertion requires; this pins which.
+    #[test]
+    fn every_named_surface_is_on_the_side_it_is_read_from() {
+        let head = [
+            "path",
+            "path_raw",
+            "query",
+            "args_get",
+            "args_get_names",
+            "cookies",
+            "cookies_names",
+            "headers",
+            "user_agent",
+            "referer",
+        ];
+        let body = [
+            "args_post",
+            "args_post_names",
+            "body",
+            "xml_text",
+            "xml_attrs",
+            "files",
+            "files_names",
+            "multipart_part_headers",
+        ];
+        for (name, bits) in Surfaces::NAMED {
+            let expected = if head.contains(&name) {
+                Sides::HEAD
+            } else if body.contains(&name) {
+                Sides::BODY
+            } else {
+                // `args` and `args_names`: one bit on each side.
+                Sides::HEAD.union(Sides::BODY)
+            };
+            assert_eq!(Sides::of(Surfaces(bits)), expected, "{name}");
+        }
+        assert_eq!(Surfaces::HEAD_SIDE & Surfaces::BODY_SIDE, 0);
+        assert_eq!(Surfaces::HEAD_SIDE | Surfaces::BODY_SIDE, Surfaces::NAMED_BITS);
+    }
+
+    /// A body split into windows: the first `FIRST_WINDOW` bytes, then
+    /// `WINDOW` bytes at a time.
+    const FIRST_WINDOW: usize = 256;
+    const WINDOW: usize = 64;
+
+    fn windows(body: &[u8]) -> Vec<(u64, Bytes)> {
+        let mut out = Vec::new();
+        let mut start = 0usize;
+        while start < body.len() {
+            let len = if start == 0 { FIRST_WINDOW } else { WINDOW };
+            let end = body.len().min(start + len);
+            out.push((
+                start as u64,
+                Bytes::copy_from_slice(body.get(start..end).unwrap_or_default()),
+            ));
+            start = end;
+        }
+        out
+    }
+
+    /// What one evaluation decided, compared field by field.
+    type Verdict = Option<(Option<String>, String, String)>;
+
+    /// One request as the engine evaluates it: the header phase without the
+    /// body, then each window of the body through one structured-body scanner.
+    /// With `shared`, every evaluation uses one head memo; without it, every
+    /// rule is evaluated in full each time.
+    fn evaluate_request(check: &OWASPCheck, ctx: &RequestCtx, shared: bool) -> Vec<Verdict> {
+        let verdict = |result: Option<DetectionResult>| result.map(|r| (r.rule_id, r.rule_name, r.detail));
+        let mut memo = CrsHeadMemo::new();
+        let mut scanner = body_processors::StructuredBodyScanner::new();
+        let content_type = ctx.headers.get("content-type").map(String::as_str);
+        let mut head = ctx.clone();
+        head.body_preview = Bytes::new();
+        let mut out = vec![verdict(check.check_with_body(
+            &head,
+            None,
+            None,
+            shared.then_some(&mut memo),
+        ))];
+        for (offset, bytes) in windows(&ctx.body_preview) {
+            let mut window = ctx.clone();
+            window.body_preview = bytes;
+            let members = scanner.feed(content_type, &window.body_preview, offset);
+            out.push(verdict(check.check_with_body(
+                &window,
+                Some(members),
+                Some(BodyWindow { offset }),
+                shared.then_some(&mut memo),
+            )));
+        }
+        out
+    }
+
+    /// The audit lines without their timestamps.
+    fn audit_lines(text: &str) -> Vec<String> {
+        text.lines()
+            .map(|line| line.split_once("] ").map_or(line, |(_, rest)| rest).to_owned())
+            .collect()
+    }
+
+    fn with_audit(check: OWASPCheck) -> (OWASPCheck, crate::audit_log::AuditLogWorker) {
+        let sink = Arc::new(AuditLogSink::new(&waf_common::AuditLogConfig {
+            enabled: true,
+            ..waf_common::AuditLogConfig::default()
+        }));
+        let worker = sink.take_worker().expect("worker taken once");
+        (check.with_audit_log(Some(sink)), worker)
+    }
+
+    /// Evaluate `ctx` with the memo and in full, and return the failures:
+    /// verdicts or audit records that differ. `blocks` counts the evaluations
+    /// that returned a result.
+    fn memo_parity(
+        check: &OWASPCheck,
+        worker: &mut crate::audit_log::AuditLogWorker,
+        ctx: &RequestCtx,
+        blocks: &mut usize,
+    ) -> Option<String> {
+        let memoised = evaluate_request(check, ctx, true);
+        let memoised_log = audit_lines(&worker.drain_to_string());
+        let reference = evaluate_request(check, ctx, false);
+        let reference_log = audit_lines(&worker.drain_to_string());
+        *blocks += reference.iter().filter(|v| v.is_some()).count();
+        if memoised != reference {
+            return Some(format!(
+                "{}: verdicts differ\n  memo {memoised:?}\n  full {reference:?}",
+                ctx.req_id
+            ));
+        }
+        (memoised_log != reference_log).then(|| {
+            format!(
+                "{}: audit records differ\n  memo {memoised_log:#?}\n  full {reference_log:#?}",
+                ctx.req_id
+            )
+        })
+    }
+
+    /// T2 at the check: 50 attack and 50 benign `tests/lane2/` requests, each
+    /// a header phase and its body windows, give the same verdict and the same
+    /// audit record in every evaluation with the head memo as evaluated in
+    /// full — at paranoia levels 1 and 4, and with anomaly scoring off.
+    #[test]
+    fn the_head_memo_changes_no_verdict_and_no_audit_record_over_the_corpus() {
+        let rows = lane2_rows();
+        let attacks = rows.iter().filter(|row| row.attack).take(50);
+        let benign = rows.iter().filter(|row| !row.attack).take(50);
+        let picked: Vec<&CorpusRow> = attacks.chain(benign).collect();
+        assert_eq!(picked.len(), 100);
+        let scoring_off = OwaspConfig {
+            anomaly_scoring: false,
+            ..OwaspConfig::default()
+        };
+        let mut failures = Vec::new();
+        let mut blocks = 0usize;
+        for (config, paranoia) in [
+            (OwaspConfig::default(), 1),
+            (OwaspConfig::default(), 4),
+            (scoring_off, 1),
+        ] {
+            let (check, mut worker) = with_audit(OWASPCheck::from_directory(&crs_dir()).with_config(&config));
+            for row in &picked {
+                let ctx = row_ctx(row, paranoia);
+                failures.extend(memo_parity(&check, &mut worker, &ctx, &mut blocks));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+        assert!(blocks > 50, "the corpus must reach verdicts: {blocks}");
+    }
+
+    /// Rules built for the scoring cases of T2.
+    fn scoring_rules() -> String {
+        let rule = |id: &str, severity: &str, field: &str, mark: &str, action: &str| {
+            format!(
+                "  - id: {id}\n    name: {id}\n    category: test\n    severity: {severity}\n    \
+                 paranoia: 1\n    field: {field}\n    operator: contains\n    value: {mark}\n    \
+                 action: {action}\n"
+            )
+        };
+        [
+            "version: \"1.0\"\nrules:\n".to_owned(),
+            rule("TEST-HEAD-LOG", "warning", "header_referer", "memo-head-mark", "log"),
+            rule("TEST-HEAD-WARN", "warning", "header_referer", "memo-head-mark", "block"),
+            rule("TEST-BODY-WARN", "warning", "body", "memo-body-mark", "block"),
+            rule(
+                "TEST-HEAD-CRIT",
+                "critical",
+                "user_agent",
+                "memo-critical-mark",
+                "block",
+            ),
+            rule("TEST-DENY", "critical", "args", "memo-deny-mark", "deny"),
+        ]
+        .concat()
+    }
+
+    /// A request whose head and body carry the scoring marks named.
+    fn memo_scoring_ctx(
+        id: &str,
+        referer: &str,
+        user_agent: &str,
+        query: &str,
+        body: &str,
+        log_only: bool,
+    ) -> RequestCtx {
+        let mut ctx = make_ctx("POST", "/api/notes", 0);
+        ctx.req_id = id.to_owned();
+        ctx.query = query.to_owned();
+        ctx.headers.insert("host".to_owned(), "example.com".to_owned());
+        ctx.headers.insert("referer".to_owned(), referer.to_owned());
+        ctx.headers.insert("user-agent".to_owned(), user_agent.to_owned());
+        set_body(&mut ctx, Some("text/plain"), body);
+        let mut host = HostConfig::clone(&ctx.host_config);
+        host.log_only_mode = log_only;
+        ctx.host_config = Arc::new(host);
+        ctx
+    }
+
+    /// T2's scoring cases: a header warning and a body warning that reach the
+    /// threshold only together, in a window after the first; a header-only
+    /// critical on a `log_only` host, reported in every window as before; a
+    /// `deny` rule; and anomaly scoring off. Each gives the same verdict and
+    /// audit record with the memo as without it.
+    #[test]
+    fn the_head_memo_keeps_every_scoring_case_as_it_was() {
+        let filler = FILLER_BODY.repeat(3);
+        // The body mark opens the fourth window, after the header phase and
+        // three windows without it.
+        let mut late_body: String = FILLER_BODY.chars().cycle().take(FIRST_WINDOW + 2 * WINDOW).collect();
+        late_body.push_str("memo-body-mark and the rest of the note.");
+        let cases = [
+            memo_scoring_ctx(
+                "together",
+                "https://example.com/memo-head-mark",
+                "Mozilla/5.0",
+                "",
+                &late_body,
+                false,
+            ),
+            memo_scoring_ctx(
+                "critical",
+                "https://example.com/",
+                "memo-critical-mark",
+                "",
+                &filler,
+                true,
+            ),
+            memo_scoring_ctx(
+                "deny",
+                "https://example.com/memo-head-mark",
+                "Mozilla/5.0",
+                "a=memo-deny-mark",
+                &filler,
+                false,
+            ),
+        ];
+        let scoring_off = OwaspConfig {
+            anomaly_scoring: false,
+            ..OwaspConfig::default()
+        };
+        for config in [OwaspConfig::default(), scoring_off] {
+            let (check, mut worker) = with_audit(OWASPCheck::from_yaml(&scoring_rules()).with_config(&config));
+            assert_eq!(check.rule_count(), 5);
+            for ctx in &cases {
+                let mut blocks = 0;
+                assert_eq!(memo_parity(&check, &mut worker, ctx, &mut blocks), None);
+            }
+            // The cases decide what they were built to decide.
+            let rule_ids = |ctx: &RequestCtx| -> Vec<Option<String>> {
+                evaluate_request(&check, ctx, true)
+                    .into_iter()
+                    .map(|verdict| verdict.and_then(|(id, _, _)| id))
+                    .collect()
+            };
+            let [together, critical, deny] = &cases;
+            let every = |ctx: &RequestCtx, id: &str| {
+                let ids = rule_ids(ctx);
+                assert!(ids.len() > 5, "a header phase and several windows: {ids:?}");
+                assert!(
+                    ids.iter().all(|got| got.as_deref() == Some(id)),
+                    "{id} in every evaluation: {ids:?}"
+                );
+            };
+            every(critical, "TEST-HEAD-CRIT");
+            if config.anomaly_scoring {
+                let blocked: Vec<bool> = rule_ids(together).iter().map(Option::is_some).collect();
+                assert_eq!(
+                    blocked,
+                    [false, false, false, false, true],
+                    "only the window with the body mark"
+                );
+                every(deny, "TEST-DENY");
+            }
+            let _ = worker.drain_to_string();
+        }
+    }
+
+    /// A browser request with a text body of ten windows.
+    fn ten_window_ctx(req_id: &str) -> RequestCtx {
+        let mut ctx = make_ctx("POST", "/api/notes", 0);
+        ctx.req_id = req_id.to_owned();
+        ctx.query = "page=2&sort=recent".to_owned();
+        for (name, value) in [
+            ("host", "example.com"),
+            (
+                "user-agent",
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
+            ),
+            ("accept", "text/html,application/xhtml+xml"),
+            ("accept-language", "en-US,en;q=0.9"),
+            ("referer", "https://example.com/notes"),
+            ("cookie", "session=abc123; theme=dark"),
+        ] {
+            ctx.headers.insert(name.to_owned(), value.to_owned());
+        }
+        let body: String = FILLER_BODY.chars().cycle().take(FIRST_WINDOW + 9 * WINDOW).collect();
+        set_body(&mut ctx, Some("text/plain"), &body);
+        ctx
+    }
+
+    /// Head-side value tests made by one request's evaluations; `memo` is
+    /// shared by all of them, as the engine shares it.
+    fn head_tests_of(check: &OWASPCheck, ctx: &RequestCtx, memo: &mut CrsHeadMemo) -> (u64, Vec<Verdict>) {
+        let before = head_value_tests();
+        let verdict = |result: Option<DetectionResult>| result.map(|r| (r.rule_id, r.rule_name, r.detail));
+        let mut scanner = body_processors::StructuredBodyScanner::new();
+        let content_type = ctx.headers.get("content-type").map(String::as_str);
+        let mut head = ctx.clone();
+        head.body_preview = Bytes::new();
+        let mut out = vec![verdict(check.check_with_body(&head, None, None, Some(&mut *memo)))];
+        for (offset, bytes) in windows(&ctx.body_preview) {
+            let mut window = ctx.clone();
+            window.body_preview = bytes;
+            let members = scanner.feed(content_type, &window.body_preview, offset);
+            out.push(verdict(check.check_with_body(
+                &window,
+                Some(members),
+                Some(BodyWindow { offset }),
+                Some(&mut *memo),
+            )));
+        }
+        (head_value_tests() - before, out)
+    }
+
+    /// T3: a header phase and ten body windows test the head values once, in
+    /// the header phase; every later window reuses each rule's head part.
+    #[test]
+    fn a_header_phase_and_ten_windows_test_the_head_values_once() {
+        let check = OWASPCheck::from_directory(&crs_dir()).with_config(&OwaspConfig::default());
+        let ctx = ten_window_ctx("ten-windows");
+        assert_eq!(windows(&ctx.body_preview).len(), 10);
+        let mut head = ctx.clone();
+        head.body_preview = Bytes::new();
+        let before = head_value_tests();
+        assert!(check.check_with_body(&head, None, None, None).is_none());
+        let once = head_value_tests() - before;
+        assert!(once > 100, "one evaluation tests the head values: {once}");
+
+        let (tests, verdicts) = head_tests_of(&check, &ctx, &mut CrsHeadMemo::new());
+        assert!(verdicts.iter().all(Option::is_none), "{verdicts:?}");
+        assert_eq!(
+            tests, once,
+            "a header phase and 10 windows made {tests} head-value tests; one evaluation makes {once}"
+        );
+    }
+
+    /// T4: a head that changes between windows clears the memo, and the next
+    /// window evaluates the new head, exactly as a full evaluation does.
+    #[test]
+    fn a_head_changed_between_windows_is_evaluated_afresh() {
+        let check = OWASPCheck::from_directory(&crs_dir()).with_config(&OwaspConfig::default());
+        let attack = lane2_rows()
+            .into_iter()
+            .find(|row| row.id == "sqli-001")
+            .expect("the corpus has sqli-001");
+        let ctx = ten_window_ctx("changed-head");
+        let mut memo = CrsHeadMemo::new();
+        let (_, verdicts) = head_tests_of(&check, &ctx, &mut memo);
+        assert!(verdicts.iter().all(Option::is_none), "{verdicts:?}");
+
+        let mut changed = ctx.clone();
+        changed.query.clone_from(&attack.query);
+        changed.body_preview = Bytes::copy_from_slice(FILLER_BODY.as_bytes());
+        let mut scanner = body_processors::StructuredBodyScanner::new();
+        let members = scanner.feed(Some("text/plain"), &changed.body_preview, 0);
+        let before = head_value_tests();
+        let memoised = check.check_with_body(&changed, Some(members), Some(BodyWindow { offset: 0 }), Some(&mut memo));
+        assert!(head_value_tests() > before, "the new head is evaluated");
+        let members = body_processors::StructuredBodyScanner::new().feed(Some("text/plain"), &changed.body_preview, 0);
+        let reference = check.check_with_body(&changed, Some(members), Some(BodyWindow { offset: 0 }), None);
+        assert!(reference.is_some(), "the changed head blocks");
+        assert_eq!(memoised.map(|r| r.detail), reference.map(|r| r.detail));
+    }
+
+    /// One rule on `args`, so an override and the counter concern it alone.
+    const ONE_ARGS_RULE: &str = "version: \"1.0\"\nrules:\n  - id: TEST-ARGS\n    name: t\n    \
+        category: test\n    severity: critical\n    paranoia: 1\n    field: args\n    operator: contains\n    \
+        value: memo-probe-mark\n    action: block\n";
+
+    fn one_window(ctx: &RequestCtx, check: &OWASPCheck, memo: &mut CrsHeadMemo, offset: u64) -> Option<String> {
+        let mut window = ctx.clone();
+        window.body_preview = Bytes::copy_from_slice(FILLER_BODY.as_bytes());
+        let members = body_processors::StructuredBodyScanner::new().feed(Some("text/plain"), &window.body_preview, 0);
+        check
+            .check_with_body(&window, Some(members), Some(BodyWindow { offset }), Some(memo))
+            .and_then(|r| r.rule_id)
+    }
+
+    /// T4: an override that disables a rule between windows takes effect in
+    /// the next window, and one that enables it again restores it; a rule
+    /// first enabled after the header phase has its head part computed then.
+    #[test]
+    fn an_override_between_windows_takes_effect_in_the_next_window() {
+        let check = OWASPCheck::from_yaml(ONE_ARGS_RULE).with_config(&OwaspConfig::default());
+        let mut ctx = ten_window_ctx("override");
+        ctx.query = "q=memo-probe-mark".to_owned();
+        let mut head = ctx.clone();
+        head.body_preview = Bytes::new();
+        let disable = [override_spec("TEST-ARGS", None, RuleState::Disabled)];
+        let expected = Some("TEST-ARGS".to_owned());
+
+        let mut memo = CrsHeadMemo::new();
+        let verdict = check.check_with_body(&head, None, None, Some(&mut memo));
+        assert_eq!(verdict.and_then(|r| r.rule_id), expected);
+        let _ = check.load_overrides(&disable);
+        assert_eq!(
+            one_window(&ctx, &check, &mut memo, 256),
+            None,
+            "disabled in the next window"
+        );
+        let _ = check.load_overrides(&[]);
+        let before = head_value_tests();
+        assert_eq!(one_window(&ctx, &check, &mut memo, 320), expected, "enabled again");
+        assert_eq!(head_value_tests(), before, "its head part was already known");
+
+        // Disabled from the start: the header phase does not compute it, the
+        // first window after enabling does, and later windows reuse it.
+        let mut memo = CrsHeadMemo::new();
+        let _ = check.load_overrides(&disable);
+        let before = head_value_tests();
+        assert!(check.check_with_body(&head, None, None, Some(&mut memo)).is_none());
+        assert_eq!(head_value_tests(), before, "a disabled rule tests nothing");
+        let _ = check.load_overrides(&[]);
+        assert_eq!(one_window(&ctx, &check, &mut memo, 256), expected);
+        let computed = head_value_tests();
+        assert!(computed > before, "computed when first needed");
+        assert_eq!(one_window(&ctx, &check, &mut memo, 320), expected);
+        assert_eq!(head_value_tests(), computed, "and reused after");
+    }
+
+    /// A memo kept across two requests with identical heads is cleared for
+    /// the second, because the request id is part of its key; and a memo
+    /// filled by one rule list is cleared for another.
+    #[test]
+    fn a_memo_never_carries_over_to_another_request_or_rule_list() {
+        let check = OWASPCheck::from_directory(&crs_dir()).with_config(&OwaspConfig::default());
+        let first = ten_window_ctx("request-a");
+        let mut memo = CrsHeadMemo::new();
+        let (once, _) = head_tests_of(&check, &first, &mut memo);
+        assert!(once > 0);
+        let key = memo.key;
+
+        let mut second = first.clone();
+        second.req_id = "request-b".to_owned();
+        let (again, _) = head_tests_of(&check, &second, &mut memo);
+        assert_eq!(again, once, "the second request recomputes every head part");
+        assert_ne!(memo.key, key, "under its own key");
+
+        let other = OWASPCheck::from_directory(&crs_dir()).with_config(&OwaspConfig::default());
+        assert_ne!(other.generation, check.generation);
+        let (other_tests, _) = head_tests_of(&other, &second, &mut memo);
+        assert_eq!(other_tests, once, "another rule list recomputes too");
+    }
+
+    /// The engine keeps one head memo per request in its inspection state: a
+    /// header phase and ten body windows through the engine test the head
+    /// values as often as one evaluation does. The engine here loads the
+    /// embedded rule set (the shipped one is resolved from the working
+    /// directory), which is enough to see the memo shared.
+    #[tokio::test]
+    async fn the_engine_shares_one_head_memo_across_a_request() {
+        let db = waf_storage::Database::connect_lazy_for_tests().expect("a lazy database");
+        let engine = crate::engine::WafEngine::new(Arc::new(db), crate::engine::WafEngineConfig::default());
+        let check = engine.owasp_check();
+        assert!(check.rule_count() > 0);
+        let ctx = ten_window_ctx("engine-memo");
+        let mut request = ctx.clone();
+        request.body_preview = Bytes::new();
+        let mut host = HostConfig::clone(&request.host_config);
+        host.guard_status = true;
+        request.host_config = Arc::new(host);
+
+        let before = head_value_tests();
+        assert!(check.check_with_body(&request, None, None, None).is_none());
+        let once = head_value_tests() - before;
+        assert!(once > 0, "one evaluation tests head values");
+
+        let before = head_value_tests();
+        let mut state = engine.new_content_inspection_state();
+        assert!(engine.inspect_with_state(&mut request, &mut state).await.is_allowed());
+        for (offset, bytes) in windows(&ctx.body_preview) {
+            request.body_preview = bytes;
+            let decision = engine
+                .inspect_body_window(&mut request, &mut state, BodyWindow { offset })
+                .await;
+            assert!(decision.is_allowed(), "{decision:?}");
+        }
+        assert_eq!(
+            head_value_tests() - before,
+            once,
+            "the engine reused the memo in every window"
+        );
     }
 }

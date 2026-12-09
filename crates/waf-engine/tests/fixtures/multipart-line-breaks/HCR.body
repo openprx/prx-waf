@@ -1,0 +1,6 @@
+--REAL
+X-A: yContent-Disposition: form-data; name="f"; filename="shell.php"
+Content-Disposition: form-data; name="f"; filename="a.txt"
+
+xyz
+--REAL--

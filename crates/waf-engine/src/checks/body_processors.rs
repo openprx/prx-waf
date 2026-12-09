@@ -83,7 +83,9 @@
 //! bytes arrived in it. An open JSON value is flushed at every window end, so
 //! nothing in a JSON body waits for the end of the body to be inspected; an
 //! XML construct still incomplete when the body ends is never inspected, which
-//! is harmless because origins reject an unterminated construct.
+//! is harmless because origins reject an unterminated construct. A
+//! `multipart/*` body with a declared boundary is carried the same way, by
+//! [`MultipartScanner`].
 //!
 //! The JSON dialect is a lenient superset of what mainstream origins accept
 //! (BOM, `NaN`, lone surrogates, comments, trailing commas, single quotes,
@@ -123,6 +125,8 @@ use quick_xml::events::{BytesRef, BytesStart, Event};
 use quick_xml::reader::Reader;
 use waf_common::metrics::{self, BudgetEvent};
 
+use super::multipart::{self, Boundary, MultipartScanner, MultipartWindow};
+
 /// Pre-parse structural nesting guard for Lane 2's recursive parsers
 /// (`content_security::struct_extract`). A body whose bracket / paren nesting
 /// exceeds this is declined there **before** any recursive parser runs, so a
@@ -150,7 +154,7 @@ const MAX_JSON_ARGS: usize = 512;
 /// injection rules (CRS-932370 and CRS-932380) read any of those followed by a
 /// command name as a chained command, so `&url=` would turn an ordinary
 /// `url` key into a match. The fold must add no syntax of its own.
-const FOLD_SEPARATOR: &str = " ";
+pub(super) const FOLD_SEPARATOR: &str = " ";
 
 /// Name bytes the named members of one window may carry before the rest of
 /// the window is folded.
@@ -167,12 +171,12 @@ const JSON_KEY_NAME_BYTES: usize = 256;
 
 /// An open value (or long key) is emitted as a fragment once it reaches this
 /// size, and at every window end.
-const FRAGMENT_BYTES: usize = 64 * 1024;
+pub(super) const FRAGMENT_BYTES: usize = 64 * 1024;
 
 /// Decoded bytes a fragment shares with the next one, so any substring up to
 /// this long lies wholly inside one fragment — the guarantee the gateway's
 /// window overlap gives raw bytes.
-const FRAGMENT_OVERLAP_BYTES: usize = 4 * 1024;
+pub(super) const FRAGMENT_OVERLAP_BYTES: usize = 4 * 1024;
 
 /// Longest incomplete XML construct carried into the next window. A CDATA
 /// section or comment never needs a carry (both stream); a start tag, PI, XML
@@ -322,6 +326,8 @@ pub struct StructuredWindow {
     pub args: Vec<(String, String)>,
     /// `XML:/*` and `XML://@*` from the XML scanner; `None` for other routes.
     pub xml: Option<XmlBody>,
+    /// Everything CRS reads of a `multipart/*` body; `None` for other bodies.
+    pub multipart: Option<MultipartWindow>,
 }
 
 /// What `ModSecurity`'s XML body processor exposes to the two `XPath` selectors
@@ -373,8 +379,9 @@ enum ContentClass {
     /// [`is_envelope_stream`]): sniffed as JSON, where a root string opens
     /// the document too, as Json.NET reads `\0"…"`.
     EnvelopeStream,
-    /// Claimed by a processor that is not structured (multipart), or not
-    /// classified yet.
+    /// `multipart/*`: the multipart scanner, never JSON or XML.
+    Multipart,
+    /// Not classified yet.
     #[default]
     Other,
 }
@@ -417,7 +424,7 @@ fn classify(content_type: Option<&str>, charset: &Charset, first: &[u8]) -> Cont
         return ContentClass::Xml;
     }
     if media.starts_with("multipart/") {
-        return ContentClass::Other;
+        return ContentClass::Multipart;
     }
     // An HTML document is not read as XML: its markup is not data.
     ContentClass::Sniff {
@@ -958,6 +965,9 @@ enum Lexer {
     /// XML-typed body, also the one that decides whether it is JSON at all.
     Json(Box<JsonScanner>),
     Xml(Box<XmlScanner>),
+    /// The multipart scanner, for a body whose `Content-Type` declares a
+    /// boundary; a header that does not is refused by CRS on its own.
+    Multipart(Box<MultipartScanner>),
 }
 
 /// Resumable, linear JSON / XML scanner for one request body, fed one
@@ -1078,6 +1088,12 @@ impl StructuredBodyScanner {
                 if xml { Opening::JsonOrXml } else { Opening::Json },
             ),
             ContentClass::EnvelopeStream => (Plan::by_bytes(first), Opening::JsonOrString),
+            ContentClass::Multipart => {
+                if let Some(Boundary::Declared(boundary)) = content_type.map(multipart::boundary) {
+                    self.lexer = Lexer::Multipart(Box::new(MultipartScanner::new(boundary)));
+                }
+                return;
+            }
             ContentClass::Other => return,
         };
         if let Some(reason) = plan.lost {
@@ -1140,6 +1156,12 @@ impl StructuredBodyScanner {
                     xml.feed(text, at, &mut self.findings)
                 });
             }
+            Lexer::Multipart(scanner) => {
+                if gap {
+                    scanner.desync(abs);
+                }
+                out.multipart = Some(scanner.feed(text, at));
+            }
         }
         if let Some(from) = handoff {
             // The body is XML from here: sniffed unless its type routed it.
@@ -1184,10 +1206,13 @@ impl StructuredBodyScanner {
             Lexer::Json(json) if json.is_json() => BodyRoute::Json {
                 sniffed: json.sniffed(),
             },
-            Lexer::Inactive | Lexer::Json(_) => match self.class {
+            Lexer::Inactive | Lexer::Json(_) | Lexer::Multipart(_) => match self.class {
                 ContentClass::Json => BodyRoute::Json { sniffed: false },
                 ContentClass::Xml => BodyRoute::Xml,
-                ContentClass::Sniff { .. } | ContentClass::EnvelopeStream | ContentClass::Other => BodyRoute::None,
+                ContentClass::Sniff { .. }
+                | ContentClass::EnvelopeStream
+                | ContentClass::Multipart
+                | ContentClass::Other => BodyRoute::None,
             },
         }
     }
@@ -1230,6 +1255,7 @@ impl StructuredBodyScanner {
             Lexer::Inactive => 0,
             Lexer::Json(json) => json.retained_bytes(),
             Lexer::Xml(xml) => xml.carry.len().saturating_add(xml.tail.len()),
+            Lexer::Multipart(scanner) => scanner.retained_bytes(),
         };
         let mirror = self.mirror.as_ref().map_or(0, |mirror| mirror.retained_bytes());
         transcoder.saturating_add(lexer).saturating_add(mirror)
@@ -3310,7 +3336,7 @@ fn push_lossy(text: &mut String, bytes: &[u8]) {
 
 /// Bytes at the end of `bytes` that start a UTF-8 sequence the buffer ends
 /// before completing (0 to 3).
-fn incomplete_utf8_tail(bytes: &[u8]) -> usize {
+pub(super) fn incomplete_utf8_tail(bytes: &[u8]) -> usize {
     for back in 1..=3usize.min(bytes.len()) {
         let Some(&b) = bytes.get(bytes.len() - back) else {
             break;

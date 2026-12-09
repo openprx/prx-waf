@@ -1,0 +1,9 @@
+--REAL
+Content-Disposition: form-data; name="a"
+
+id
+--REAL
+Content-Disposition: form-data; name="b"
+
+uname
+--REAL--

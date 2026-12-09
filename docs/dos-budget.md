@@ -90,6 +90,14 @@ how often it fires.
 Setting either to `0` removes the bound entirely. This is a foot-gun worth
 knowing about before someone "disables" a limit by zeroing it.
 
+A ceiling set *very* low interacts with the strict multipart check
+(`BODY-200003`). Under `PRXWAF_BODY_INSPECT_OVERFLOW=log`, a ceiling that ends
+inside the first part's header block (in practice below about 100–200 bytes)
+leaves a first inspection window that holds no complete part, and the request
+is refused with `403` as `no_parts`. Under the default `reject` such a body is
+answered with `413` anyway, so the edge exists only with `log`. Keep the
+ceiling in kilobytes or more.
+
 ### 1.2 Body inspection windows
 
 | Constant | Value | Where |
@@ -138,20 +146,37 @@ Rejecting is deliberately not offered on the response side.
 All hardcoded. All fail-open except the structured-body scanner, which refuses
 a JSON or XML body it cannot inspect (below). None of the others reject.
 
-**multipart/form-data** — `crates/waf-engine/src/checks/multipart.rs`
+**multipart/form-data** — `crates/waf-engine/src/checks/multipart.rs` and the
+resumable scanner `crates/waf-engine/src/checks/multipart/stream.rs`
 
 | Limit | Value | Exceed behaviour |
 |---|---|---|
-| `MAX_BOUNDARY_LEN` (`:56`) | 70 bytes (RFC 2046) | envelope not parsed at all; zero parts, `malformed = true` |
-| `MAX_PARTS` (`:66`) | 256 parts | first 256 kept, envelope marked malformed; remainder **falls back to whole-body inspection** |
-| `MAX_PART_HEADER_BYTES` (`:74`) | 8 KiB per part | that single part is **dropped entirely** |
-| `MAX_PART_HEADER_LINES` (`:81`) | 32 lines per part | that single part is **dropped entirely** |
+| `MAX_BOUNDARY_LEN` | 70 bytes (RFC 2046) | `BODY-200003` (`invalid_boundary`) |
+| `MAX_PARTS` (`stream.rs`) | 1000 parts per request | `BODY-200003` (`parts`) |
+| `MAX_PART_HEADER_BYTES` | 8 KiB per part header block | `BODY-200003` (`part_header_bytes`) |
+| `MAX_PART_HEADER_LINES` | 32 lines per part header block | `BODY-200003` (`part_header_lines`) |
+| `MAX_PART_HEADER_LINE_BYTES` | 4096 bytes per part header line | `BODY-200003` (`part_header_line_bytes`) |
+| `MAX_FORM_ARGS` (`waf-common`) | members per window | the window's further members are folded into one more member |
 
-Note the second-order effect: a part whose header block is oversized is dropped
-*whole* — its `name`, `filename` and body never reach the detectors. An attacker
-who can attach 33 header lines to a part removes that part from inspection.
-The envelope is flagged `malformed`, which is the only signal that this
-happened.
+No part is dropped. A limit exceeded is a strict error, refused like
+ModSecurity's rule 200003, and the scanner reads the rest of the body raw from
+there, so a host in `log_only_mode` still has CRS inspect every byte. The
+scanner carries one envelope across all inspection windows and holds at most
+about 12.5 KiB between them.
+
+**Multipart residual: a file part without a part `Content-Type`.** formidable
+3.x (and koa-body and the frameworks built on it) reads a part that has a
+`filename` but no `Content-Type` as a form field. The engine, like
+ModSecurity, PHP, Werkzeug and busboy, reads it as a file: its name reaches
+the file-name rules, its content no `ARGS` rule. Inspecting every untyped file
+part as a field would refuse binary uploads from clients that send no part
+`Content-Type` (Python `requests`, .NET `StreamContent`, OkHttp), and a
+text-only bound is defeated by one leading NUL or a file signature. An
+application on formidable should take user input from `fields` only for parts
+it expects as fields. A per-host switch that also reads such parts as fields
+is a possible follow-up. A part with an *empty* `filename` is a field to
+busboy, and to formidable when the part has no `Content-Type`; the engine
+reads its content as a field either way.
 
 **Structured-body scanner (CRS JSON and XML)** — `crates/waf-engine/src/checks/body_processors.rs`
 
@@ -287,9 +312,11 @@ detectors, so SQL injection inside a message is not seen by the CRS rules that
 read `ARGS`, as in v0.3.0 for every `+json` type. When the first message's
 length bytes, NULs removed, are whitespace, `{`, `[`, `"` or `'` (for example
 lengths 9, 10, 13, 30, 32, 34, 39, 91 and 123), the body's UTF-8 reading opens
-and the messages are read as JSON members (R9). Such a benign stream can then
-score at paranoia level 2. A reader that understands the envelope is a
-follow-up.
+and the messages are read as JSON members (R9). Such a benign stream passes at
+paranoia level 1 and is likely to be refused at paranoia level 2 (in our
+probes, 50 of 52 opened streams over four message shapes; the same messages
+sent as one JSON array were refused at paranoia level 2 in three of the four).
+A reader that understands the envelope is a follow-up.
 
 **Note: JSON behind a leading comment under an XML type.** A body under an XML
 type is read as JSON only when its first significant byte is `{` or `[`. One
@@ -898,7 +925,12 @@ over the same binary with detection off
 Lane 2 barely moves because §2.1 bounds it; CRS got *cheaper* at 64 KiB in this
 measurement because its body processors then stopped at 64 KiB. The streaming
 scanner (§1.3) removed that cap, so the CRS figures above predate it and must be
-re-measured. Lane 1 had
+re-measured. They also predate `multiMatch` on the eight CRS rules upstream
+marks with it, which test a value once more per transformation step that
+changes it: about 1-15% more CRS time on benign bodies and header sets at
+paranoia level 1, up to about 20% at level 2, and a crafted, heavily encoded
+value can raise the CRS time of its request to about 1.5-2.3x, about 10-20 ms
+per 60 KiB body window, within the existing worst cases. Lane 1 had
 neither, and that cost was the throughput of the entire process: **15 rps of
 1 MiB bodies, reachable by any unauthenticated client that can POST.** That is
 what the default removes — and note what removing it exposes, in the two
@@ -995,6 +1027,62 @@ matters to anything reading a verdict:
 The budget's state is announced once at startup either way: `Lane 1 body budget
 ACTIVE` with the byte count, or a WARN naming the DoS surface when it is `0`. So
 "is this on?" is answerable from the log rather than from the config file.
+
+### 2.3 The CRS per-window cost — no knob
+
+The CRS runs once in the header phase and once per body window (§1.2), and each
+run scores the whole request from zero: header matches contribute in every
+window, so a header warning and a body warning still reach the threshold
+together in whichever window the body warning appears. Every run used to
+re-test every header and request-line value as well, so a large head was paid
+once per 64 KiB of body.
+
+**Now each rule's head part is evaluated once per request.** A rule matches
+when some value it reads satisfies it; every such value comes from the head
+(path, query, cookies, headers) or from the body window. The head part is a
+function of the head alone, so it is computed in the first evaluation of the
+request and kept as one bit per rule in the request's
+`ContentInspectionState` (`CrsHeadMemo` in
+`crates/waf-engine/src/checks/owasp.rs`). Later windows evaluate only the body
+part of the rules whose head part did not match. The memo keeps whether a rule
+matched, never a score, so verdicts, scores and audit records are byte-identical
+to evaluating everything in every window. It is keyed by a fingerprint of the
+head, the request id and the rule list, so a head an engine step changes, a
+reused state or a replaced rule list is evaluated afresh. A rule whose chain
+reads the body is evaluated in full every time; no shipped rule does.
+
+**Cost model per request.** Header phase: the head part of every rule, plus the
+body part of the rules that read the body. Each later window: the body part of
+the rules whose head part did not match. The head is paid once; the body is paid
+per window.
+
+| Per request, measured | Figure |
+|---|---|
+| Header phase, browser request (369 B head) | 0.1 ms |
+| Header phase, 64 KiB of Unicode query and cookie | 58-95 ms |
+| Header phase, about 300 KiB of Unicode head (`envU`) | 75-116 ms |
+| Later 64 KiB `text/plain` window, `envU` head: before → after | 99-101 ms → 0.6 ms |
+| Later 64 KiB JSON window, `envU` head: before → after | 181-185 ms → 86-88 ms, the same as with a browser head |
+| 160 windows (10 MiB) of `text/plain`, `envU` head, total: before → after | 15.8-16.1 s → 0.1 s |
+
+The header-phase rows were measured with the CRS alone (release build, LTO off,
+16 codegen units, load 16-28 on 12 cores); the window rows come from
+`crates/waf-engine/tests/crs_head_memo_timing.rs` on the same build profile at
+load 6-24 on 12 cores, with JSON leaves of Unicode prose. Absolute times are
+inflated by the load; the ratios hold.
+
+**What still bounds it, and what is open.** The header phase is linear in the
+head bytes (the CRS engines are linear-time) and bounded only by the gateway's
+head limits (§1.1): about 150 ms is computed at the 1 MiB HTTP/1.1 head. The JSON
+body part is the largest CRS cost left: about 0.25 s per MiB on ordinary JSON,
+and about 85 ms per 64 KiB window, about 1.3 s per MiB, measured under load for
+JSON whose string values are Unicode prose. That cost does not depend on the
+head: the memo neither causes nor changes it, and a browser-sized head pays the
+same per window (the table above).
+Two decisions are open: gateway head caps tighter than today's, and ASCII word
+boundaries in the CRS regexes, which roughly halve the Unicode header phase and
+move towards upstream's semantics but change detection, so they need their own
+change gated on the CRS regression suite.
 
 ---
 
@@ -1514,10 +1602,10 @@ counters and need none: they bound peak memory, not coverage, and cannot be
 
 | Limit | Behaviour | `subsystem` | `limit` |
 |---|---|---|---|
-| `MAX_BOUNDARY_LEN` | envelope not parsed | `multipart` | `boundary_len` |
-| `MAX_PARTS` | remainder → whole-body | `multipart` | `parts` |
-| `MAX_PART_HEADER_BYTES` | part dropped whole | `multipart` | `part_header_bytes` |
-| `MAX_PART_HEADER_LINES` | part dropped whole | `multipart` | `part_header_lines` |
+| `MAX_BOUNDARY_LEN` | `BODY-200003` | `multipart` | `boundary_len` |
+| `MAX_FORM_ARGS` members in one window | folded into one member | `multipart` | `parts` |
+| `MAX_PART_HEADER_BYTES` | `BODY-200003` | `multipart` | `part_header_bytes` |
+| `MAX_PART_HEADER_LINES` | `BODY-200003` | `multipart` | `part_header_lines` |
 | JSON syntax error inside the first value (routed) | fail-closed | `structured_body` | `json_syntax` |
 | `JSON_MAX_DEPTH` (routed) | fail-closed | `structured_body` | `json_depth` |
 | `charset` off the allowlist, given twice, or disagreeing with the bytes, or a JSON zero-byte pattern without a BOM or a UTF-16/32 `charset` (routed) | fail-closed | `structured_body` | `charset` |
@@ -1535,6 +1623,10 @@ counters and need none: they bound peak memory, not coverage, and cannot be
 | `MAX_EXTRACT_INPUT_BYTES` | extraction skipped | `lane2_extract` | `input_bytes` |
 | `MAX_GRAPHQL_RAW_OPENS` | parse declined | `lane2_extract` | `graphql_raw_opens` |
 | `AST_MAX_INPUT_BYTES`, `MAX_AST_NESTING`, `SHELL_AST_MAX_INPUT_BYTES`, `SHELL_MAX_NESTING_DEPTH`, `XSS_MAX_INPUT_BYTES`, `XSS_MAX_ELEMENTS`, `XSS_MAX_END_TAGS`, `XSS_MAX_ATTRIBUTES_PER_TAG`, `XSS_MAX_PARSE_WORK` | detector declines the view; an XSS DOM parse that spends `XSS_MAX_PARSE_WORK` is declined too, and when only its document reparse does, the fragment's findings stand | `lane2_detector` | `input_cap` |
+
+`multipart/parts` counts the windows whose members past `MAX_FORM_ARGS` were
+folded, not the 1000-part refusal; that refusal and `part_header_line_bytes`
+record no budget event and show only as `BODY-200003` with their reason.
 
 Two notes on the two rows that share a counter with something else.
 

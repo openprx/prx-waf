@@ -1,0 +1,24 @@
+# CRS rules upstream marks `multiMatch`: inputs only an intermediate form of the
+# rule's `t:` chain matches. Rows of the B09 security review (finding 6) and of
+# its traversal probes. Read by crates/waf-engine/tests/crs_transform_parity.rs.
+#
+# Columns, tab-separated: scope, paranoia level, the rule that must fire, input.
+#   query  the raw value of a `q` query parameter (percent-encoded on the wire)
+#   form   the raw value of a `q` field of an urlencoded body
+#   path   the request path, as received
+#
+# CRS-934100 / 934101 / 934160 run `t:base64Decode` mid-chain, so the final
+# form of a plaintext payload is base64 noise. CRS-930110 ends in `t:cmdLine`,
+# which turns `;` into a space.
+query	1	CRS-934100	process.mainModule.require('child_process').execSync('id')
+form	1	CRS-934100	process.mainModule.require('child_process').execSync('id')
+query	1	CRS-934100	this.constructor.constructor('return process')()
+form	1	CRS-934100	this.constructor.constructor('return process')()
+query	1	CRS-934160	while(true){}
+form	1	CRS-934160	while(true){}
+query	2	CRS-934101	process.mainModule.require('child_process').execSync('id')
+path	1	CRS-930110	/static/..;aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/admin/users
+query	1	CRS-930110	..;aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/admin/users
+# The base64 spelling of a serialised function: matched in its final form,
+# with or without `multiMatch`.
+query	1	CRS-934100	XyQkTkRfRlVOQyQkX2Z1bmN0aW9uKCl7cmVxdWlyZSgnY2hpbGRfcHJvY2VzcycpLmV4ZWMoJ2lkJyl9KCk=

@@ -51,6 +51,7 @@ use waf_common::content_security_config::SemanticBudgetConfig;
 use waf_common::metrics::{self, BudgetEvent};
 
 use crate::checks::body_processors::StructuredBodyScanner;
+use crate::checks::owasp::CrsHeadMemo;
 
 use super::types::InspectionScope;
 
@@ -249,6 +250,9 @@ pub struct ContentInspectionState {
     /// window to the next; it shares nothing with the Lane 2 counters above
     /// and never sets `degraded`.
     structured: StructuredBodyScanner,
+    /// The CRS head memo: each request rule's head part, computed once per
+    /// request and reused by every later body window.
+    crs_head: CrsHeadMemo,
 }
 
 impl Default for ContentInspectionState {
@@ -277,12 +281,19 @@ impl ContentInspectionState {
             semantic_evaluations: 0,
             xss_js_contexts: Vec::new(),
             structured: StructuredBodyScanner::new(),
+            crs_head: CrsHeadMemo::new(),
         }
     }
 
     /// The request's structured-body scanner, fed once per body window.
     pub(crate) const fn structured_mut(&mut self) -> &mut StructuredBodyScanner {
         &mut self.structured
+    }
+
+    /// The request's CRS head memo, shared by the header phase and every body
+    /// window.
+    pub(crate) const fn crs_head_mut(&mut self) -> &mut CrsHeadMemo {
+        &mut self.crs_head
     }
 
     /// Reset the per-phase field counter at the start of a phase. Per-request
