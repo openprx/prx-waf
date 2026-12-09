@@ -74,7 +74,7 @@ use crate::checks::{
 pub use budget::{Budget, ContentInspectionState};
 use budget::{Lane1HeaderMark, Lane1Members};
 pub use canary::{BreakerState, CircuitBreaker, canary_bucket, in_canary};
-pub use config::{Dialect, EnforcementMode, Lane2Clock, RuntimeContentSecurityConfig};
+pub use config::{Dialect, EnforcementMode, Lane1CpuClock, Lane2Clock, RuntimeContentSecurityConfig};
 pub use detectors::{
     AstSqlDetector, DeserStructuralDetector, LdapStructuralDetector, NoSqlStructuralDetector, RceAstDetector,
     RceStructuralDetector, RuleToggles, SemanticRuleInfo, SemanticRuleSource, SstiStructuralDetector,

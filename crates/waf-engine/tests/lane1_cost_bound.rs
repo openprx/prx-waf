@@ -10,17 +10,21 @@
 //! - T4.4: precedence of the refusals over a detection.
 //! - T5: benign controls are scanned and decided as the detectors alone
 //!   decide them.
+//! - B53c T5.1-T5.3, T5.6: the deadline charges the thread's CPU time, checked
+//!   on wall time first; wall mode charges wall time; phases on different
+//!   threads each charge their own time.
 //!
 //! Every request carries a browser User-Agent, and every engine runs on
-//! injected clocks: Lane 2's never moves, and Lane 1's is frozen or scripted
-//! per test. `waf_common::metrics` is a process-global registry, so the tests
+//! injected clocks: Lane 2's never moves, and Lane 1's wall clock is frozen
+//! or scripted per test. A test that moves the wall clock also injects the
+//! CPU clock; a frozen wall clock never reaches the CPU clock. `waf_common::metrics` is a process-global registry, so the tests
 //! that read it take [`SERIAL`] first.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -28,7 +32,7 @@ use waf_common::config::{AppConfig, load_config};
 use waf_common::content_security_config::ContentSecurityConfig;
 use waf_common::metrics::{self, MetricsConfig};
 use waf_common::{DetectionResult, HostConfig, Phase, RequestCtx, WafAction, WafDecision};
-use waf_engine::checks::content_security::Lane2Clock;
+use waf_engine::checks::content_security::{Lane1CpuClock, Lane2Clock};
 use waf_engine::checks::{Check, DirTraversalCheck, RceCheck, SqlInjectionCheck, XssCheck};
 use waf_engine::engine::BodyWindow;
 use waf_engine::{ContentInspectionState, Lane1BodyBudget, RuntimeContentSecurityConfig, WafEngine, WafEngineConfig};
@@ -59,12 +63,22 @@ fn frozen_clock() -> Lane2Clock {
 
 /// The shipped `[content_security]`, edited, compiled, on `lane1_clock`.
 fn engine_with(edit: impl FnOnce(&mut ContentSecurityConfig), lane1_clock: Lane2Clock) -> Result<WafEngine, AnyError> {
+    engine_on(edit, lane1_clock, Lane1CpuClock::thread())
+}
+
+/// [`engine_with`], with the Lane 1 deadline charging `cpu`.
+fn engine_on(
+    edit: impl FnOnce(&mut ContentSecurityConfig),
+    lane1_clock: Lane2Clock,
+    cpu: Lane1CpuClock,
+) -> Result<WafEngine, AnyError> {
     let _ = metrics::init(&MetricsConfig::default());
     let mut source = shipped_config()?.content_security;
     edit(&mut source);
     let mut content_security = RuntimeContentSecurityConfig::compile(&source)?;
     content_security.lane2_clock = frozen_clock();
     content_security.lane1_clock = lane1_clock;
+    content_security.lane1_cpu_clock = cpu;
     let db = Arc::new(Database::connect_lazy_for_tests()?);
     Ok(WafEngine::new(
         db,
@@ -73,6 +87,19 @@ fn engine_with(edit: impl FnOnce(&mut ContentSecurityConfig), lane1_clock: Lane2
             ..WafEngineConfig::default()
         },
     ))
+}
+
+/// A wall clock `step` further on at every read.
+fn stepping_clock(step: Duration) -> Lane2Clock {
+    let base = Instant::now();
+    let reads = AtomicU32::new(0);
+    Lane2Clock::from_fn(move || base + step.saturating_mul(reads.fetch_add(1, Ordering::SeqCst)))
+}
+
+/// A CPU clock `step` further on at every read.
+fn stepping_cpu(step: Duration) -> Lane1CpuClock {
+    let reads = AtomicU32::new(0);
+    Lane1CpuClock::from_fn(move || step.saturating_mul(reads.fetch_add(1, Ordering::SeqCst)))
 }
 
 fn shipped_engine() -> Result<WafEngine, AnyError> {
@@ -640,6 +667,41 @@ async fn the_deadline_refuses_only_past_the_scanned_bytes_floor() -> TestResult 
     );
     assert!(large_state.lane1_deadline_expired() && large_state.is_degraded());
     assert_eq!(large_counted, [0, 1, 1, 0], "once");
+    Ok(())
+}
+
+// ─── B53c T5 the deadline on CPU time ────────────────────────────────────────
+
+/// B53c T5.1: a request on a host where Lane 1 gets little of the core.
+/// Every read of the wall clock is 60 ms on, every read of the thread's CPU
+/// clock 0.1 ms: the request waited, it did not run. Nothing is refused, and
+/// the request is charged its CPU time, not its wall time.
+#[tokio::test]
+async fn a_request_that_waited_for_a_core_is_not_refused() -> TestResult {
+    let _serial = SERIAL.lock().await;
+    let engine = engine_on(
+        |_| {},
+        stepping_clock(Duration::from_millis(60)),
+        stepping_cpu(Duration::from_micros(100)),
+    )?;
+    let mut ctx = request(host(false), "/api/search", &over_floor_query(), &[], b"");
+    let mut state = engine.new_content_inspection_state();
+    let before = counters()?;
+    let (header, after_header, window, after_window) = header_then_body(&engine, &mut ctx, &mut state, JSON_BODY).await;
+    assert!(matches!(header.action, WafAction::Allow), "{header:?}");
+    assert!(matches!(window.action, WafAction::Allow), "{window:?}");
+    assert!(
+        after_header.0 >= u(4 * 32 * 1024),
+        "the header phase scanned the query: {after_header:?}"
+    );
+    assert_eq!(after_window.1, u(4 * JSON_BODY_SCANNED), "the window scanned");
+    assert!(!state.lane1_deadline_expired());
+    assert!(
+        state.lane1_spent() > Duration::ZERO && state.lane1_spent() < Duration::from_millis(10),
+        "charged {:?}",
+        state.lane1_spent()
+    );
+    assert_eq!(delta(counters()?, before), [0; 4]);
     Ok(())
 }
 
