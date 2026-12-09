@@ -655,6 +655,13 @@ impl ContentSecuritySubsystem {
     /// The header scan budget applies, because it is a property of `ctx`.
     /// The deadline does not: it is a per-request bound and this call carries
     /// no request state to charge (see [`Self::run_lane1`]).
+    ///
+    /// **Not a production entry point.** No request path calls this: the
+    /// engine inspects every request through [`Self::evaluate_scoped`] with
+    /// the request's [`ContentInspectionState`], where the deadline and the
+    /// body windows' header skip apply. Only tests, the parity harness and
+    /// timing harnesses call it. A new production caller must take the
+    /// stateful path instead, or `deadline_ms` would not bound it.
     #[must_use]
     pub fn evaluate(&self, ctx: &RequestCtx) -> ContentVerdict {
         match self.run_lane1(ctx, InspectionScope::Body, None) {

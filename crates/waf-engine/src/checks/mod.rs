@@ -504,8 +504,7 @@ impl Lane1Targets {
             body_withheld: false,
         };
         if parts == Lane1Parts::All {
-            collect_head(ctx, &mut targets.head);
-            collect_tail(ctx, &mut targets.tail);
+            collect_header_scope(ctx, &mut targets.head, &mut targets.tail);
         }
         targets.body_withheld = !collect_body(ctx, body_budget, &mut targets.body);
         targets
@@ -554,19 +553,17 @@ impl Lane1Targets {
     /// header phase and each body window.
     ///
     /// It hashes the raw fields the `head` and `tail` targets are derived
-    /// from: path, query, cookie and the curated headers. Every header-scope
-    /// target, label and decoded copy alike, is a pure function of these
-    /// fields, so equal digests mean equal targets, and a body window can
-    /// compare without decoding the header scope again. It guards against an
-    /// engine step changing those fields between phases; it is not an
-    /// adversarial boundary.
+    /// from, read from [`header_scope_fields`], the same list the collection
+    /// reads, so a field cannot feed the targets without feeding the digest.
+    /// Every header-scope target, label and decoded copy alike, is a pure
+    /// function of these fields, so equal digests mean equal targets, and a
+    /// body window can compare without decoding the header scope again. It
+    /// guards against an engine step changing those fields between phases;
+    /// it is not an adversarial boundary.
     pub(crate) fn header_fingerprint(ctx: &RequestCtx) -> u64 {
         let mut hasher = DefaultHasher::new();
-        ctx.path.hash(&mut hasher);
-        ctx.query.hash(&mut hasher);
-        ctx.headers.get("cookie").hash(&mut hasher);
-        for name in SCANNED_HEADERS {
-            ctx.headers.get(*name).hash(&mut hasher);
+        for field in header_scope_fields(ctx) {
+            field.value().hash(&mut hasher);
         }
         hasher.finish()
     }
@@ -596,18 +593,69 @@ fn push_decoded_three(out: &mut Vec<Lane1Target>, labels: [&'static str; 3], val
     }
 }
 
-/// Path, query and cookie, each raw, decoded and recursively decoded.
-fn collect_head(ctx: &RequestCtx, head: &mut Vec<Lane1Target>) {
-    push_decoded_three(head, ["path", "path(decoded)", "path(decoded-recursive)"], &ctx.path);
-    if !ctx.query.is_empty() {
-        push_decoded_three(
-            head,
-            ["query", "query(decoded)", "query(decoded-recursive)"],
-            &ctx.query,
-        );
+/// One request field of the Lane 1 header scope, with its value when the
+/// request carries one.
+enum HeaderScopeField<'a> {
+    /// Path, query or cookie, scanned raw, decoded and recursively decoded
+    /// under these labels, into `head`.
+    Head([&'static str; 3], Option<&'a str>),
+    /// A curated header ([`SCANNED_HEADERS`]), scanned raw and decoded, into
+    /// `tail`.
+    Tail(&'static str, Option<&'a str>),
+}
+
+impl HeaderScopeField<'_> {
+    const fn value(&self) -> Option<&str> {
+        match self {
+            Self::Head(_, value) | Self::Tail(_, value) => *value,
+        }
     }
-    if let Some(cookie) = ctx.headers.get("cookie") {
-        push_decoded_three(head, ["cookie", "cookie(decoded)", "cookie(decoded-recursive)"], cookie);
+}
+
+/// The request fields the header scope is derived from, in scan order: path,
+/// query and cookie, then the curated headers. The one list both
+/// [`collect_header_scope`] and [`Lane1Targets::header_fingerprint`] read
+/// (B53 D3), so a field added here feeds both. An empty query contributes no
+/// target.
+fn header_scope_fields(ctx: &RequestCtx) -> impl Iterator<Item = HeaderScopeField<'_>> {
+    [
+        HeaderScopeField::Head(
+            ["path", "path(decoded)", "path(decoded-recursive)"],
+            Some(ctx.path.as_str()),
+        ),
+        HeaderScopeField::Head(
+            ["query", "query(decoded)", "query(decoded-recursive)"],
+            Some(ctx.query.as_str()).filter(|query| !query.is_empty()),
+        ),
+        HeaderScopeField::Head(
+            ["cookie", "cookie(decoded)", "cookie(decoded-recursive)"],
+            ctx.headers.get("cookie").map(String::as_str),
+        ),
+    ]
+    .into_iter()
+    .chain(
+        SCANNED_HEADERS
+            .iter()
+            .map(|name| HeaderScopeField::Tail(name, ctx.headers.get(*name).map(String::as_str))),
+    )
+}
+
+/// The header scope: path, query and cookie, each raw, decoded and
+/// recursively decoded, into `head`; the curated headers, raw and single
+/// decoded (H-5), into `tail`.
+fn collect_header_scope(ctx: &RequestCtx, head: &mut Vec<Lane1Target>, tail: &mut Vec<Lane1Target>) {
+    for field in header_scope_fields(ctx) {
+        match field {
+            HeaderScopeField::Head(labels, Some(value)) => push_decoded_three(head, labels, value),
+            HeaderScopeField::Tail(name, Some(value)) if !value.is_empty() => {
+                tail.push((name, value.to_owned()));
+                let decoded = url_decode(value);
+                if decoded != value {
+                    tail.push((header_decoded_label(name), decoded));
+                }
+            }
+            HeaderScopeField::Head(_, None) | HeaderScopeField::Tail(..) => {}
+        }
     }
 }
 
@@ -642,23 +690,6 @@ fn collect_body(ctx: &RequestCtx, body_budget: Lane1BodyBudget, body: &mut Vec<L
         body.push(("body(transcoded)", text));
     }
     true
-}
-
-/// Curated request headers (raw + single decode) — H-5.
-fn collect_tail(ctx: &RequestCtx, tail: &mut Vec<Lane1Target>) {
-    for name in SCANNED_HEADERS {
-        let Some(value) = ctx.headers.get(*name) else {
-            continue;
-        };
-        if value.is_empty() {
-            continue;
-        }
-        tail.push((*name, value.clone()));
-        let decoded = url_decode(value);
-        if decoded != *value {
-            tail.push((header_decoded_label(name), decoded));
-        }
-    }
 }
 
 /// Collect all strings to inspect from the request context.
@@ -951,5 +982,107 @@ mod tests {
         // passes, leaving one encoded layer (%3C) un-decoded rather than
         // resolving all the way to `<`.
         assert_eq!(url_decode_recursive("%25252525253C"), "%3C");
+    }
+
+    // ── Header-scope fingerprint (B53 D3) ───────────────────────────────────
+
+    type Mutation = Box<dyn Fn(&mut RequestCtx)>;
+
+    fn header_scope(ctx: &RequestCtx) -> Vec<Lane1Target> {
+        let targets = Lane1Targets::collect(ctx, Lane1BodyBudget::DEFAULT, Lane1Parts::All);
+        targets.head.into_iter().chain(targets.tail).collect()
+    }
+
+    /// A request carrying a value in every field of the header scope, and in
+    /// fields outside it.
+    fn full_ctx() -> RequestCtx {
+        let mut headers: HashMap<String, String> = SCANNED_HEADERS
+            .iter()
+            .map(|name| ((*name).to_string(), format!("{name}-value")))
+            .collect();
+        headers.insert("cookie".into(), "sid=1".into());
+        headers.insert("accept".into(), "text/html".into());
+        headers.insert("authorization".into(), "Bearer abc".into());
+        let mut ctx = ctx_with_headers(headers);
+        ctx.path = "/search".into();
+        ctx.query = "q=shoes".into();
+        ctx.body_preview = Bytes::from_static(b"a=1");
+        ctx.content_length = 3;
+        ctx
+    }
+
+    /// Every field that feeds the header-scope targets feeds the fingerprint:
+    /// changing any one of them, or removing it, changes both. Fields outside
+    /// the scope change neither. The curated headers are read from
+    /// [`SCANNED_HEADERS`] itself, so a header added there is covered here.
+    #[test]
+    fn every_header_scope_field_feeds_the_fingerprint() {
+        let base = full_ctx();
+        let base_fp = Lane1Targets::header_fingerprint(&base);
+        let base_scope = header_scope(&base);
+        assert_eq!(Lane1Targets::header_fingerprint(&full_ctx()), base_fp, "deterministic");
+
+        let mut mutations: Vec<(String, Mutation)> = vec![
+            ("path".into(), Box::new(|c: &mut RequestCtx| c.path.push('x'))),
+            ("query".into(), Box::new(|c: &mut RequestCtx| c.query.push('x'))),
+            ("query removed".into(), Box::new(|c: &mut RequestCtx| c.query.clear())),
+        ];
+        for name in std::iter::once("cookie").chain(SCANNED_HEADERS.iter().copied()) {
+            mutations.push((
+                name.to_string(),
+                Box::new(move |c: &mut RequestCtx| {
+                    if let Some(value) = c.headers.get_mut(name) {
+                        value.push('x');
+                    }
+                }),
+            ));
+            mutations.push((
+                format!("{name} removed"),
+                Box::new(move |c: &mut RequestCtx| {
+                    c.headers.remove(name);
+                }),
+            ));
+        }
+        assert_eq!(mutations.len(), 3 + 2 * (1 + SCANNED_HEADERS.len()));
+        assert_eq!(header_scope_fields(&base).count(), 3 + SCANNED_HEADERS.len());
+        for (label, mutate) in &mutations {
+            let mut ctx = full_ctx();
+            mutate(&mut ctx);
+            assert_ne!(header_scope(&ctx), base_scope, "{label}: the targets change");
+            assert_ne!(
+                Lane1Targets::header_fingerprint(&ctx),
+                base_fp,
+                "{label}: so does the fingerprint"
+            );
+        }
+
+        let outside: [(&str, Mutation); 3] = [
+            (
+                "accept",
+                Box::new(|c: &mut RequestCtx| {
+                    c.headers.insert("accept".into(), "*/*".into());
+                }),
+            ),
+            (
+                "authorization",
+                Box::new(|c: &mut RequestCtx| {
+                    c.headers.remove("authorization");
+                }),
+            ),
+            (
+                "body",
+                Box::new(|c: &mut RequestCtx| c.body_preview = Bytes::from_static(b"a=2")),
+            ),
+        ];
+        for (label, mutate) in outside {
+            let mut ctx = full_ctx();
+            mutate(&mut ctx);
+            assert_eq!(header_scope(&ctx), base_scope, "{label}: outside the scope");
+            assert_eq!(
+                Lane1Targets::header_fingerprint(&ctx),
+                base_fp,
+                "{label}: outside the fingerprint"
+            );
+        }
     }
 }
