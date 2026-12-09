@@ -40,6 +40,15 @@ type NodeId = <HtmlTreeSink as TreeSink>::Handle;
 /// about 1 000 units.
 const VALUE_BYTES_PER_UNIT: u64 = 16;
 
+/// Units per attribute of an element created or merged into. One attribute
+/// costs about two units of work before and in the sink: the tokenizer's
+/// duplicate check against the tag's earlier attributes, interning its name
+/// as an atom, and scraper's sorted insert or binary search. Charged at one
+/// unit, attribute-heavy tags cost about 300 ns per unit, bounded per view by
+/// its bytes alone; mixed with a family that spends many units per byte, such
+/// as Noah's Ark, they took one call past 4 ms (B10 Addendum 1 search, S3).
+const UNITS_PER_ATTRIBUTE: u64 = 2;
+
 /// Tree-builder lookups (`elem_name`, `same_node`) per unit. The tree
 /// builder's own loops (scope checks, the open-element and active-formatting
 /// walks) go through these two calls, each a few nanoseconds; charging every
@@ -109,14 +118,15 @@ impl ParseMeter {
         }
     }
 
-    /// The charge for an attribute list: one per attribute and one per
-    /// [`VALUE_BYTES_PER_UNIT`] value bytes.
+    /// The charge for an attribute list: [`UNITS_PER_ATTRIBUTE`] per
+    /// attribute and one per [`VALUE_BYTES_PER_UNIT`] value bytes.
     fn attrs_charge(attrs: &[Attribute]) -> u64 {
         let bytes = attrs.iter().fold(0u64, |sum, attr| {
             sum.saturating_add(u64::try_from(attr.value.len()).unwrap_or(u64::MAX))
         });
         u64::try_from(attrs.len())
             .unwrap_or(u64::MAX)
+            .saturating_mul(UNITS_PER_ATTRIBUTE)
             .saturating_add(bytes / VALUE_BYTES_PER_UNIT)
     }
 
@@ -602,6 +612,19 @@ mod tests {
                 value: StrTendril::new(),
             })
             .collect()
+    }
+
+    /// Design Addendum 1, A1.8: two units per attribute, and one per 16
+    /// value bytes, whether the element is created or merged into.
+    #[test]
+    fn attributes_are_charged_two_units_each() {
+        assert_eq!(ParseMeter::attrs_charge(&attrs(names("a", 64))), 128);
+        let valued = vec![Attribute {
+            name: QualName::new(None, ns!(), LocalName::from("title")),
+            value: StrTendril::from("v".repeat(40)),
+        }];
+        assert_eq!(ParseMeter::attrs_charge(&valued), 2 + 40 / 16);
+        assert_eq!(ParseMeter::attrs_charge(&[]), 0);
     }
 
     /// Design Addendum 1, A1.2: each attribute added to an element is charged

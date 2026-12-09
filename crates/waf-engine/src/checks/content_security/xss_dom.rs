@@ -373,6 +373,25 @@ fn within_parse_caps(s: &str) -> bool {
     true
 }
 
+/// The parse work, in units, of the last detector call on this thread that
+/// parsed, its fragment parse and document reparse together.
+#[cfg(test)]
+mod parse_work {
+    use std::cell::Cell;
+
+    thread_local! {
+        static PARSE_WORK: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(super) fn set(units: u64) {
+        PARSE_WORK.with(|c| c.set(units));
+    }
+
+    pub(super) fn take() -> u64 {
+        PARSE_WORK.with(|c| c.replace(0))
+    }
+}
+
 /// Test-only work counters for the HTML half of the detector: walk steps and
 /// elements walked, per thread, so a test can prove the per-parse work is
 /// linear (or declined) without timing anything.
@@ -384,7 +403,6 @@ mod work {
         static WALK_STEPS: Cell<u64> = const { Cell::new(0) };
         static ELEMENTS: Cell<u64> = const { Cell::new(0) };
         static DECLINES: Cell<u64> = const { Cell::new(0) };
-        static PARSE_WORK: Cell<u64> = const { Cell::new(0) };
     }
 
     /// One `Lane2DetectorDegrade` recorded by this detector.
@@ -395,16 +413,6 @@ mod work {
     /// Declines since the last call; resets the count.
     pub(super) fn take_declines() -> u64 {
         DECLINES.with(|c| c.replace(0))
-    }
-
-    /// The parse work the last detector call spent.
-    pub(super) fn set_parse_work(units: u64) {
-        PARSE_WORK.with(|c| c.set(units));
-    }
-
-    /// The parse work the last detector call that parsed spent.
-    pub(super) fn parse_work() -> u64 {
-        PARSE_WORK.with(Cell::get)
     }
 
     pub(super) fn walk_step() {
@@ -1198,7 +1206,7 @@ impl SemanticDetector for XssDomDetector {
         let meter = ParseMeter::new(XSS_MAX_PARSE_WORK);
         let parsed = parse_bounded(text, ParseKind::Fragment, &meter);
         #[cfg(test)]
-        work::set_parse_work(meter.spent());
+        parse_work::set(meter.spent());
         let Some(html) = parsed else {
             decline(state);
             return None;
@@ -1230,7 +1238,7 @@ impl SemanticDetector for XssDomDetector {
         {
             let reparsed = parse_bounded(doc_input, ParseKind::Document, &meter);
             #[cfg(test)]
-            work::set_parse_work(meter.spent());
+            parse_work::set(meter.spent());
             match reparsed {
                 Some(document) => {
                     if let Some(cand) = Self::scan_fragment(&document, &self.toggles, &mut js_contexts) {
@@ -2156,10 +2164,10 @@ mod tests {
         let (_, walked, degraded) = detect_counted(&"</p>".repeat(200), InspectionScope::Body);
         assert_ne!(walked, (0, 0), "200 </p>: parsed");
         assert!(!degraded, "200 </p>");
+        let units = parse_work::take();
         assert!(
-            work::parse_work() >= 400,
-            "200 </p>: {} units, the elements they build are charged",
-            work::parse_work()
+            units >= 400,
+            "200 </p>: {units} units, the elements they build are charged"
         );
         // The reviewer's flood: 255 `<div>` and `</p>` to 16 KiB, 4 034 elements.
         let mut flood = divs;
@@ -2363,14 +2371,14 @@ mod tests {
         let mut st = ContentInspectionState::default();
         let _ = parse::hooks::take_parses();
         let _ = work::take_declines();
-        work::set_parse_work(0);
+        parse_work::set(0);
         let found = XssDomDetector::new()
             .detect(&view(text), &pctx, &mut st)
             .map(|f| f.rule_key);
         Call {
             found,
             degraded: st.is_degraded(),
-            spent: work::parse_work(),
+            spent: parse_work::take(),
             parses: parse::hooks::take_parses(),
             declines: work::take_declines(),
             contexts: st.take_xss_js_contexts(),
@@ -2515,12 +2523,35 @@ mod tests {
         }
     }
 
+    /// The same groups as [`misnested`] with `<a>`, each closed at once, so
+    /// no `<a>` finds one open: the same tags and attributes without the
+    /// adoption agency. (`<nobr>` has no such control: the Noah's Ark gate
+    /// charges it whether or not it is closed.)
+    fn a_closed_at_once(units: usize, k: usize, d: usize) -> String {
+        let mut s = String::new();
+        for i in 0..units {
+            s.push_str(&fmt_tag("a", k, i));
+            s.push_str("</a>");
+            s.push_str(&"<div>".repeat(d));
+        }
+        s
+    }
+
+    /// Misnested `<a>` at the start-tag cap: 28 groups of an `<a>` of 32
+    /// attributes and 8 `<div>`. Every `<a>` after the first runs the
+    /// adoption agency, and the fragment parse stays within the budget.
+    fn misnested_a_at_the_cap() -> String {
+        misnested("a", 28, 31, 8)
+    }
+
     /// Round-2 review: an `<a>` or `<nobr>` start tag with one of its name
     /// already open runs the adoption agency, which clones elements without
     /// any end tag. The clones are charged as they are built: nested `<nobr>`
-    /// is declined; misnested `<a>`, the costliest view the budget admits, is
-    /// parsed within it; with `<body>` its reparse is declined and the
-    /// fragment's findings stand.
+    /// is declined, and misnested `<a>` spends what the same `<a>` closed at
+    /// once do not, over two thirds of the budget. Misnested `<a>` at
+    /// the start-tag cap is parsed within the budget, at over nine tenths of
+    /// it; with `<body>` its reparse is declined and the fragment's findings
+    /// stand.
     #[test]
     fn adoption_agency_start_tags_are_metered() {
         assert_declined_by_the_meter(
@@ -2532,17 +2563,20 @@ mod tests {
             &format!("<body>{}{PAYLOAD}", misnested("nobr", 28, 63, 8)),
         );
 
-        let a = call(&format!("{}{PAYLOAD}", misnested("a", 28, 63, 8)));
+        let closed = call(&format!("{}{PAYLOAD}", a_closed_at_once(28, 31, 8)));
+        let a = call(&format!("{}{PAYLOAD}", misnested_a_at_the_cap()));
         assert!(
             a.found == Some("xss.event_handler")
                 && !a.degraded
                 && a.parses == 1
                 && a.spent > XSS_MAX_PARSE_WORK * 9 / 10
-                && a.spent <= XSS_MAX_PARSE_WORK,
-            "28 x (<a> of 64 attributes + 8 <div>): parsed within the budget, got {a:?}"
+                && a.spent <= XSS_MAX_PARSE_WORK
+                && a.spent.saturating_sub(closed.spent) > XSS_MAX_PARSE_WORK * 2 / 3,
+            "28 x (<a> of 32 attributes + 8 <div>): parsed within the budget, the adoption \
+             agency's clones most of it; got {a:?}, closed at once {closed:?}"
         );
 
-        let body = call(&format!("<body>{}{PAYLOAD}", misnested("a", 28, 63, 8)));
+        let body = call(&format!("<body>{}{PAYLOAD}", misnested_a_at_the_cap()));
         assert!(
             body.found == Some("xss.event_handler")
                 && body.degraded
@@ -3178,12 +3212,47 @@ mod tests {
         assert!(!page.degraded && page.declines == 0 && page.spent < 64, "{page:?}");
     }
 
+    /// B10 Addendum 1, A1.8: an attribute costs about two units of work, in
+    /// the tokenizer's duplicate check, interning its name and scraper's
+    /// sorted insert or search. Charged at one, 56 `<html>` tags of 64 names
+    /// the root already holds and then 18 Noah's Ark tags were admitted at
+    /// 23 629 units over both parses and took 4.1 ms: the held-name tags fill
+    /// the view at few units per byte, Noah's Ark the rest of the budget at
+    /// many. At two units per attribute the reparse runs out. The held-name
+    /// tags alone stay parsed: the view's bytes bound them.
+    #[test]
+    fn attribute_heavy_tags_mixed_with_noahs_ark_are_declined() {
+        let pool = descending_names(256 * 64);
+        let held: Vec<String> = pool.iter().take(64).cycle().take(56 * 64).cloned().collect();
+        let noah: String = (0..18).map(|i| fmt_tag("b", 62, i)).collect();
+        let mix = call(&format!("{}{noah}", host_attrs("html", "", &held)));
+        assert!(
+            mix.degraded
+                && mix.parses == 2
+                && mix.declines == 1
+                && mix.spent > XSS_MAX_PARSE_WORK
+                && mix.spent <= METER_BOUND,
+            "56 held-name <html> + 18 Noah's Ark: the reparse is declined within the bound: {mix:?}"
+        );
+        let alone = call(&host_attrs("html", "", &held));
+        assert!(
+            !alone.degraded && alone.declines == 0,
+            "the held-name tags alone: {alone:?}"
+        );
+    }
+
     /// The reparse spends what the fragment parse left. When it runs out, the
     /// fragment's findings and the contexts it stashed stand, and the request
-    /// is degraded.
+    /// is degraded. The fragment parse alone is admitted and spends over half
+    /// the budget, so the reparse of the same markup cannot fit in the rest.
     #[test]
     fn reparse_decline_keeps_fragment_findings() {
-        let call = call(&format!("{PAYLOAD}<body>{}", misnested("a", 28, 63, 8)));
+        let alone = call(&format!("{PAYLOAD}{}", misnested_a_at_the_cap()));
+        assert!(
+            !alone.degraded && alone.parses == 1 && alone.spent > XSS_MAX_PARSE_WORK / 2,
+            "the fragment alone is admitted and spends over half the budget: {alone:?}"
+        );
+        let call = call(&format!("{PAYLOAD}<body>{}", misnested_a_at_the_cap()));
         assert_eq!(call.found, Some("xss.event_handler"), "{call:?}");
         assert!(call.contexts.iter().any(|c| c == "id()"), "{call:?}");
         assert!(
