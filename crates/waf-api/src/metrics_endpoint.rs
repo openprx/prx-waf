@@ -66,9 +66,9 @@ fn warn_once_if_host_labels_are_folding() {
     }
     warn!(
         max_host_labels = waf_common::metrics::host_label_bound(),
-        "Metrics host labels exhausted: distinct hostnames past [metrics] max_host_labels are now folded into \
-         host=\"__other__\", so per-host panels cover only the first ones seen and the rest are summed into one \
-         series that names none of them. The log still records the real Host on every line — the fold is a \
+        "Metrics host labels exhausted: configured sites past [metrics] max_host_labels are now folded into \
+         host=\"__other__\", so per-host panels cover only the first ones registered and the rest are summed into \
+         one series that names none of them. The log still records the real Host on every line — the fold is a \
          property of the metric, not of the request. Raise [metrics] max_host_labels (or \
          PRXWAF_METRICS_MAX_HOST_LABELS) to cover every site this node fronts, at roughly 28 extra series per \
          host, or leave it and read __other__ as an explicit aggregate. Reported once per process."

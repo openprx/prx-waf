@@ -201,6 +201,13 @@ pub fn build_tls_config(cert_pem: &str, key_pem: &str) -> anyhow::Result<rustls:
 /// `upstream_timeouts` is the resolved `[proxy.upstream_timeouts]`, shared with
 /// the Pingora path. It defaults to unlimited, in which case the upstream
 /// clients are built exactly as they always were.
+///
+/// `max_head_bytes` is the request head ceiling, counted as RFC 9114 section
+/// 4.2.2 counts it (name + value + 32 bytes per field), which is how RFC 9113
+/// section 6.5.2 counts the HTTP/2 header list. `main` passes
+/// `[proxy.http2] max_header_list_size_bytes`, so both protocols share one
+/// knob. A larger head is answered 431 before any inspection or upstream call.
+#[allow(clippy::too_many_arguments)]
 pub async fn start_http3_server(
     listen_addr: SocketAddr,
     cert_pem: String,
@@ -210,6 +217,7 @@ pub async fn start_http3_server(
     engine: Arc<WafEngine>,
     router: Arc<HostRouter>,
     upstream_timeouts: UpstreamTimeouts,
+    max_head_bytes: u32,
 ) -> anyhow::Result<()> {
     if !upstream_timeouts.is_unlimited() {
         info!("HTTP/3 upstream timeouts: {}", upstream_timeouts.reqwest_summary());
@@ -237,8 +245,16 @@ pub async fn start_http3_server(
         tokio::spawn(async move {
             match incoming.await {
                 Ok(conn) => {
-                    if let Err(e) =
-                        handle_quic_connection(conn, verify_tls, smuggling_detection, eng, rtr, upstream_timeouts).await
+                    if let Err(e) = handle_quic_connection(
+                        conn,
+                        verify_tls,
+                        smuggling_detection,
+                        eng,
+                        rtr,
+                        upstream_timeouts,
+                        max_head_bytes,
+                    )
+                    .await
                     {
                         warn!("HTTP/3 connection error: {e}");
                     }
@@ -259,12 +275,14 @@ async fn handle_quic_connection(
     engine: Arc<WafEngine>,
     router: Arc<HostRouter>,
     upstream_timeouts: UpstreamTimeouts,
+    max_head_bytes: u32,
 ) -> anyhow::Result<()> {
     let peer = conn.remote_address();
     debug!(%peer, "HTTP/3 connection accepted");
 
     let h3_conn = h3_quinn::Connection::new(conn);
     let mut server_conn: h3::server::Connection<_, bytes::Bytes> = h3::server::builder()
+        .max_field_section_size(u64::from(max_head_bytes))
         .build(h3_conn)
         .await
         .context("h3 handshake failed")?;
@@ -288,7 +306,7 @@ async fn handle_quic_connection(
                                 warn!("HTTP/3 request error: {e}");
                             }
                         }
-                        Err(e) => warn!("H3 request resolve error: {e}"),
+                        Err(e) => warn!("H3 request resolve error: ip={remote} {e}"),
                     }
                 });
             }
@@ -621,7 +639,7 @@ where
     // Intern the host label once, from the configured host this request routed
     // to, exactly as the HTTP/1.1 path does. HTTP/3 shares the one bounded
     // table, so `max_host_labels` governs both protocols.
-    outcome.host = metrics::resolve_host(&host_config.host);
+    outcome.host = metrics::resolve_host(&host_config);
 
     // ── HTTP request-smuggling structural detection (shadow / log-only) ──────
     // The CL/TE desync primitives are HTTP/1.1-specific: HTTP/3 carries body
@@ -1288,7 +1306,11 @@ mod tests {
             "no other gateway test may initialise the global registry"
         );
 
-        let host = waf_common::metrics::resolve_host("h3.test");
+        let site = HostConfig {
+            host: "h3.test".to_owned(),
+            ..HostConfig::default()
+        };
+        let host = waf_common::metrics::resolve_host(&site);
         // The refusals that happen before an authority is settled on keep the
         // default slot, which is the `__other__` fold.
         let unsettled = HostSlot::default();
@@ -1422,7 +1444,7 @@ mod tests {
 
         // The host label came from the shared bounded table, not a second one,
         // so `max_host_labels` governs HTTP/3 as well.
-        assert_eq!(waf_common::metrics::resolve_host("h3.test"), host);
+        assert_eq!(waf_common::metrics::resolve_host(&site), host);
     }
 
     /// The default an unfinished outcome carries is the HTTP/1.1 default:

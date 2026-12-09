@@ -942,7 +942,8 @@ pub struct Http2Config {
     pub max_concurrent_streams: u32,
     /// `SETTINGS_MAX_HEADER_LIST_SIZE`: the decoded header-list byte ceiling,
     /// enforced by `h2` *during* header accumulation, not only at the end — so
-    /// it also bounds a CONTINUATION flood. Default 65536 (64 KiB).
+    /// it also bounds a CONTINUATION flood. Default 65536 (64 KiB). The HTTP/3
+    /// listener applies the same value as its request head ceiling.
     #[serde(default = "default_h2_max_header_list_size")]
     pub max_header_list_size_bytes: u32,
     /// How many streams a client may reset *before this server has accepted

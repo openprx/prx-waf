@@ -32,7 +32,7 @@ codebase. The whole document is easier once these are named:
 
 Two things follow that are worth internalising before the tables:
 
-* **Only three limits in the entire request path reject.** Everything else is
+* **Only a few limits in the request path reject (§1.1).** Everything else is
   truncate, skip or degrade. prx-waf is overwhelmingly fail-open by
   construction: it prefers to deliver an uninspected request over dropping a
   legitimate one. That is a defensible product decision, but it means most of
@@ -47,16 +47,35 @@ Two things follow that are worth internalising before the tables:
 
 ## 1. Request-path size and count limits
 
-### 1.1 The three limits that reject
+### 1.1 The limits that reject
 
-These are the only places a client can be refused for a resource reason.
+These are the places a client can be refused for a resource reason once a
+request is being inspected. The whole-head limits further down act earlier.
 
 | Limit | Value | Response | Where | Tunable |
 |---|---|---|---|---|
-| `MAX_HEADER_VALUES_PER_NAME` | 64 lines of one header name | **431** | `crates/gateway/src/context.rs:29` | no (rebuild) |
-| `MAX_FOLDED_HEADER_BYTES` | 32 KiB folded per header name, after decoding | **431** | `crates/gateway/src/context.rs:36` | no (rebuild) |
-| `MAX_INSPECTED_BODY_BYTES` | 10 MiB request body | **413** | `crates/gateway/src/context.rs:149` | env `PRXWAF_BODY_INSPECT_MAX_BYTES` |
-| `MAX_H3_REQUEST_BODY` | 10 MiB (HTTP/3 buffer) | **413** | `crates/gateway/src/http3.rs:41` | no (rebuild) |
+| `MAX_HEADER_VALUES_PER_NAME` | 64 lines of one header name | **431** | `crates/gateway/src/context.rs:67` | no (rebuild) |
+| `MAX_FOLDED_HEADER_BYTES` | 32 KiB folded per header name, after decoding | **431** | `crates/gateway/src/context.rs:79` | no (rebuild) |
+| `MAX_INSPECTED_BODY_BYTES` | 10 MiB request body | **413** | `crates/gateway/src/context.rs:223` | env `PRXWAF_BODY_INSPECT_MAX_BYTES` |
+| `MAX_H3_REQUEST_BODY` | 10 MiB (HTTP/3 buffer) | **413** | `crates/gateway/src/http3.rs:53` | no (rebuild) |
+
+Whole-head limits sit in front of these. They are enforced by the transport,
+not by the gateway's own checks, and a head over the limit is refused before any
+inspection runs:
+
+| Protocol | Whole-head limit | Tunable |
+|---|---|---|
+| HTTP/1.1 | about 1 MiB (Pingora `MAX_HEADER_SIZE`) | no (rebuild) |
+| HTTP/2 | `[proxy.http2] max_header_list_size_bytes`, default 64 KiB | yes, at least 1024, no upper bound |
+| HTTP/3 | the same `[proxy.http2] max_header_list_size_bytes`, passed to h3 as `max_field_section_size`; an over-limit head is answered 431 | yes, as for HTTP/2 |
+
+HTTP/2 and HTTP/3 count a head the same way (name + value + 32 bytes per field,
+RFC 9113 section 6.5.2 and RFC 9114 section 4.2.2), so one setting serves both.
+On HTTP/3 the setting bounds the decoded request head and its inspection: an
+over-limit head is answered 431 before any inspection and before any upstream
+request. The HTTP/3 refusal is logged with the client address. Refusals of a
+whole head at the transport level are not counted in the metrics on any of the
+three protocols.
 
 The header limits reject rather than truncate deliberately: a truncated header
 fold *is* a bypass, so refusing is the only safe answer
@@ -1183,8 +1202,14 @@ reads the body is evaluated in full every time; no shipped rule does.
 
 **Cost model per request.** Header phase: the head part of every rule, plus the
 body part of the rules that read the body. Each later window: the body part of
-the rules whose head part did not match. The head is paid once; the body is paid
-per window.
+the rules whose head part did not match. The rules over the head are evaluated
+once per request; the body is paid per window. Two terms stay linear in the head:
+the fingerprint, a keyed hash of the whole head computed in every window (about
+0.29 ms at a 1 MiB head, release build, so about 47 ms over the 160 windows of a
+10 MiB request), and, on HTTP/3, a second evaluation of the head when the
+buffered body length differs from the declared `Content-Length` (including a
+missing header), because the content length is part of the fingerprint. That
+second evaluation happens once per request, not per window.
 
 | Per request, measured | Figure |
 |---|---|
@@ -1203,8 +1228,11 @@ inflated by the load; the ratios hold.
 
 **What still bounds it, and what is open.** The header phase is linear in the
 head bytes (the CRS engines are linear-time) and bounded only by the gateway's
-head limits (§1.1): about 150 ms is computed at the 1 MiB HTTP/1.1 head. The JSON
-body part is the largest CRS cost left: about 0.25 s per MiB on ordinary JSON,
+whole-head limits (§1.1): about 1 MiB on HTTP/1.1, and
+`max_header_list_size_bytes` on HTTP/2 and HTTP/3, which defaults to 64 KiB but
+is operator-settable with no upper bound, so the header-phase cost scales with
+whatever it is set to. About 150 ms is computed at the 1 MiB HTTP/1.1 head.
+The JSON body part is the largest CRS cost left: about 0.25 s per MiB on ordinary JSON,
 and about 85 ms per 64 KiB window, about 1.3 s per MiB, measured under load for
 JSON whose string values are Unicode prose. That cost does not depend on the
 head: the memo neither causes nor changes it, and a browser-sized head pays the

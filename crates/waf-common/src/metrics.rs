@@ -61,7 +61,7 @@ use prometheus_client::metrics::MetricType;
 use prometheus_client::registry::Registry;
 use serde::{Deserialize, Serialize};
 
-use crate::types::Phase;
+use crate::types::{HostConfig, Phase};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Configuration
@@ -1624,15 +1624,19 @@ pub fn host_label_bound() -> usize {
 /// Intern a configured host name into its label slot: once when the host is
 /// registered, and once per request that routed to it.
 ///
-/// Only ever called with the configured name, never with what a client sent:
-/// a request that matched no route is counted under [`HostSlot::UNROUTED`].
+/// Takes the [`HostConfig`] itself rather than a string, so passing a client's
+/// string cannot happen by accident: it takes a deliberate construction. This
+/// is a guard against slips, not a boundary. `HostConfig` has public fields and
+/// a `Default`, so code that builds one from client input would compile; keep
+/// every caller to a configuration the router holds. A request that matched no
+/// route is counted under [`HostSlot::UNROUTED`].
 /// A name [`host_label_is_valid`] refuses is exported as `host="__invalid__"`
 /// ([`HostSlot::INVALID`]), and hosts past `max_host_labels` collapse to
 /// [`HostSlot::OTHER`], which is exported as `host="__other__"`.
 #[inline]
 #[must_use]
-pub fn resolve_host(host: &str) -> HostSlot {
-    metrics().map_or(HostSlot::OTHER, |m| m.state.hosts.resolve(host))
+pub fn resolve_host(host: &HostConfig) -> HostSlot {
+    metrics().map_or(HostSlot::OTHER, |m| m.state.hosts.resolve(&host.host))
 }
 
 /// One request reached a decision.
@@ -2476,7 +2480,7 @@ mod tests {
         // The global is process-wide and other tests may have set it; this only
         // asserts the no-op path does not panic and returns the fold slot.
         if !enabled() {
-            assert_eq!(resolve_host("anything"), HostSlot::OTHER);
+            assert_eq!(resolve_host(&HostConfig::default()), HostSlot::OTHER);
             assert!(encode().is_none());
         }
         record_request(HostSlot::OTHER, RequestAction::Allow);

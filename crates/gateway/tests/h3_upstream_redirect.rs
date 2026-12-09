@@ -23,6 +23,10 @@ use waf_storage::Database;
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 type H3Send = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
 
+/// The request head ceiling the listener runs with in these tests: the default
+/// of `[proxy.http2] max_header_list_size_bytes`.
+const HEAD_LIMIT: u32 = 65_536;
+
 const SITE: &str = "h3.example.invalid";
 
 /// Backslash, built at run time so no tool can fold it into an escape.
@@ -84,8 +88,11 @@ fn site(origin_port: u16) -> Arc<HostConfig> {
 }
 
 /// Start the real HTTP/3 listener in front of an origin on `origin_port` and
-/// return a connected client.
-async fn start_h3(origin_port: u16, timeouts: UpstreamTimeouts) -> Result<H3Send, Box<dyn std::error::Error>> {
+/// return its address and certificate.
+fn start_listener(
+    origin_port: u16,
+    timeouts: UpstreamTimeouts,
+) -> Result<(SocketAddr, rustls::pki_types::CertificateDer<'static>), Box<dyn std::error::Error>> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let router = Arc::new(HostRouter::new());
     router.register(&site(origin_port));
@@ -107,7 +114,15 @@ async fn start_h3(origin_port: u16, timeouts: UpstreamTimeouts) -> Result<H3Send
         engine,
         router,
         timeouts,
+        HEAD_LIMIT,
     ));
+    Ok((addr, cert))
+}
+
+/// Start the real HTTP/3 listener in front of an origin on `origin_port` and
+/// return a connected client.
+async fn start_h3(origin_port: u16, timeouts: UpstreamTimeouts) -> Result<H3Send, Box<dyn std::error::Error>> {
+    let (addr, cert) = start_listener(origin_port, timeouts)?;
     h3_client(addr, cert).await
 }
 
@@ -277,6 +292,121 @@ async fn a_backslash_in_the_path_is_refused_before_the_upstream() -> TestResult 
     assert!(
         has("prxwaf_responses_total", r#"host="__other__",status="4xx""#),
         "{text}"
+    );
+    Ok(())
+}
+
+/// `count` distinct small header names, so neither per-name cap (64 lines, 32
+/// KiB folded) can trigger before the whole-head ceiling does. Each field is 4
+/// + 1 + 32 = 37 bytes by the RFC 9114 section 4.2.2 count (38 from `h1000` on).
+fn many_small_headers(count: usize) -> Vec<(String, String)> {
+    (0..count).map(|i| (format!("h{i:03}"), "v".to_owned())).collect()
+}
+
+/// A QUIC variable-length integer (RFC 9000 section 16), 4-byte form.
+const fn varint(value: u32) -> [u8; 4] {
+    (value | 0x8000_0000).to_be_bytes()
+}
+
+/// One request head as raw HTTP/3 bytes: a HEADERS frame whose QPACK block uses
+/// only the static table and literal fields. Written by hand because the h3
+/// client refuses to send a head larger than the ceiling the server advertised,
+/// and a hostile client does not.
+fn raw_head(path: &str, extra: &[(String, String)]) -> Vec<u8> {
+    let mut block = vec![0x00, 0x00, 0xd1, 0xd7]; // prefix; :method GET; :scheme https
+    // `user-agent` (static index 95, past the 4-bit prefix) with a browser value.
+    let agent = "Mozilla/5.0 (X11; Linux x86_64) Firefox/120.0";
+    block.extend_from_slice(&[0x5f, 80, u8::try_from(agent.len()).unwrap_or(0)]);
+    block.extend_from_slice(agent.as_bytes());
+    let mut field = |name_ref: Option<u8>, name: &str, value: &str| {
+        if let Some(index) = name_ref {
+            // Literal field line with a static name reference.
+            block.push(0x50 | index);
+        } else {
+            // Literal field line with a literal name (fewer than 7 bytes).
+            block.push(0x20 | u8::try_from(name.len()).unwrap_or(0));
+            block.extend_from_slice(name.as_bytes());
+        }
+        block.push(u8::try_from(value.len()).unwrap_or(0));
+        block.extend_from_slice(value.as_bytes());
+    };
+    field(Some(0), ":authority", SITE);
+    field(Some(1), ":path", path);
+    for (name, value) in extra {
+        field(None, name, value);
+    }
+    let mut out = vec![0x01];
+    out.extend_from_slice(&varint(u32::try_from(block.len()).unwrap_or(0)));
+    out.extend_from_slice(&block);
+    out
+}
+
+/// Send `head` on a fresh request stream of a raw QUIC connection to the h3
+/// listener and return every byte the server answered with, until it finishes
+/// or resets the stream.
+async fn raw_exchange(
+    addr: SocketAddr,
+    cert: rustls::pki_types::CertificateDer<'static>,
+    head: &[u8],
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert)?;
+    let mut tls = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let quic = quinn::crypto::rustls::QuicClientConfig::try_from(tls)?;
+    let mut endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic)));
+    let conn = endpoint.connect(addr, "localhost")?.await?;
+    // The client control stream, with an empty SETTINGS frame.
+    let mut control = conn.open_uni().await?;
+    control.write_all(&[0x00, 0x04, 0x00]).await?;
+    let (mut tx, mut rx) = conn.open_bi().await?;
+    tx.write_all(head).await?;
+    tx.finish()?;
+    let answer = tokio::time::timeout(Duration::from_secs(5), rx.read_to_end(1 << 20)).await?;
+    Ok(answer.unwrap_or_default())
+}
+
+/// A head just under the ceiling is forwarded; a head over it is refused by the
+/// listener with 431 and never reaches the origin.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_head_over_the_ceiling_is_refused_before_the_upstream() -> TestResult {
+    let (origin, origin_hits) = serve(ok_reply("origin")).await?;
+    let (addr, cert) = start_listener(origin, UpstreamTimeouts::default())?;
+
+    // 1500 fields of 37 bytes is about 55 KiB: under the 64 KiB ceiling.
+    let mut send = h3_client(addr, cert.clone()).await?;
+    let under = many_small_headers(1500);
+    let refs: Vec<(&str, &str)> = under.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let (head, body) = get(&mut send, "/under", &refs).await?;
+    assert_eq!(head.status.as_u16(), 200, "a head under the ceiling is served");
+    assert_eq!(body, b"origin");
+    assert_eq!(origin_hits.load(Ordering::SeqCst), 1);
+
+    // The same shape on the raw path is served too, so the refusal below is the
+    // size and not the hand-made encoding.
+    let answer = raw_exchange(addr, cert.clone(), &raw_head("/raw-under", &under)).await?;
+    assert!(
+        String::from_utf8_lossy(&answer).contains("origin"),
+        "a raw head under the ceiling is served: {answer:?}"
+    );
+    assert_eq!(origin_hits.load(Ordering::SeqCst), 2);
+
+    // 2000 fields is about 73 KiB: over it. The listener answers 431.
+    let over = many_small_headers(2000);
+    let answer = raw_exchange(addr, cert, &raw_head("/over", &over)).await?;
+    // A HEADERS frame whose `:status` value is the Huffman-coded string "431".
+    assert!(
+        answer.first() == Some(&0x01) && answer.ends_with(&[0x83, 0x69, 0x90, 0xff]),
+        "an over-long head is answered 431: {answer:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        origin_hits.load(Ordering::SeqCst),
+        2,
+        "the over-long head reached the origin"
     );
     Ok(())
 }

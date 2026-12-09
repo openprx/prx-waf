@@ -671,6 +671,12 @@ impl Surfaces {
     const XML_TEXT: u32 = 1 << 16;
     /// `XML://@*`: each attribute value of a body parsed as XML.
     const XML_ATTRS: u32 = 1 << 17;
+    /// How many surface bits are declared above (bits `0..DECLARED_BITS`).
+    /// Raise it together with a new bit; the assertion below fails until every
+    /// declared bit has a side and a name.
+    const DECLARED_BITS: u32 = 18;
+    /// Every declared surface bit, whether or not a rule file can name it.
+    const DECLARED: u32 = (1 << Self::DECLARED_BITS) - 1;
 
     /// Every `ARGS` value bit, i.e. what the bare `ARGS` variable covers.
     const ARGS: u32 = Self::ARGS_GET | Self::ARGS_POST;
@@ -791,8 +797,11 @@ impl Surfaces {
 // surface bit fails to compile here until it is given a side, so the head memo
 // can never skip a body-dependent value by omission.
 const _: () = assert!(
-    Surfaces::HEAD_SIDE & Surfaces::BODY_SIDE == 0 && Surfaces::HEAD_SIDE | Surfaces::BODY_SIDE == Surfaces::NAMED_BITS,
-    "every request surface must be on exactly one side: Surfaces::HEAD_SIDE or Surfaces::BODY_SIDE"
+    Surfaces::HEAD_SIDE & Surfaces::BODY_SIDE == 0
+        && Surfaces::HEAD_SIDE | Surfaces::BODY_SIDE == Surfaces::DECLARED
+        && Surfaces::NAMED_BITS == Surfaces::DECLARED
+        && Surfaces::ALL.0 & !Surfaces::DECLARED == 0,
+    "every declared request surface must be on exactly one side (Surfaces::HEAD_SIDE or Surfaces::BODY_SIDE), nameable, and within Surfaces::DECLARED"
 );
 
 /// The parts of a request a field reads its values from.
@@ -11626,7 +11635,8 @@ rules:
             assert_eq!(Sides::of(Surfaces(bits)), expected, "{name}");
         }
         assert_eq!(Surfaces::HEAD_SIDE & Surfaces::BODY_SIDE, 0);
-        assert_eq!(Surfaces::HEAD_SIDE | Surfaces::BODY_SIDE, Surfaces::NAMED_BITS);
+        assert_eq!(Surfaces::HEAD_SIDE | Surfaces::BODY_SIDE, Surfaces::DECLARED);
+        assert_eq!(Surfaces::NAMED_BITS, Surfaces::DECLARED);
     }
 
     /// A body split into windows: the first `FIRST_WINDOW` bytes, then
@@ -11995,6 +12005,64 @@ rules:
         check
             .check_with_body(&window, Some(members), Some(BodyWindow { offset }), Some(memo))
             .and_then(|r| r.rule_id)
+    }
+
+    /// Every input the head fingerprint covers, changed between two windows of
+    /// one request, makes the next window recompute the head parts; an
+    /// unchanged request does not.
+    #[test]
+    fn every_fingerprint_input_changed_between_windows_forces_a_recompute() {
+        type Mutation = (&'static str, fn(&mut RequestCtx));
+        let check = OWASPCheck::from_directory(&crs_dir()).with_config(&OwaspConfig::default());
+        let base = ten_window_ctx("fingerprint-inputs");
+        let mutations: [Mutation; 10] = [
+            ("req_id", |c| c.req_id = "fingerprint-inputs-2".to_owned()),
+            ("method", |c| c.method = "PUT".to_owned()),
+            ("path", |c| c.path = "/api/notes/2".to_owned()),
+            ("query", |c| c.query = "page=3&sort=recent".to_owned()),
+            ("content_length", |c| c.content_length += 1),
+            ("header value", |c| {
+                c.headers
+                    .insert("user-agent".to_owned(), "Mozilla/5.0 changed".to_owned());
+            }),
+            ("header added", |c| {
+                c.headers.insert("x-added".to_owned(), "1".to_owned());
+            }),
+            ("header renamed", |c| {
+                if let Some(value) = c.headers.remove("referer") {
+                    c.headers.insert("referrer".to_owned(), value);
+                }
+            }),
+            ("header removed", |c| {
+                c.headers.remove("accept");
+            }),
+            ("cookie value", |c| {
+                c.headers
+                    .insert("cookie".to_owned(), "session=abc124; theme=dark".to_owned());
+            }),
+        ];
+        let mut stale = Vec::new();
+        for (label, mutate) in mutations {
+            let mut memo = CrsHeadMemo::new();
+            let _ = head_tests_of(&check, &base, &mut memo);
+            let mut changed = base.clone();
+            mutate(&mut changed);
+            let before = head_value_tests();
+            let _ = one_window(&changed, &check, &mut memo, 4096);
+            if head_value_tests() == before {
+                stale.push(label);
+            }
+        }
+        assert!(
+            stale.is_empty(),
+            "the memo was reused after these inputs changed: {stale:?}"
+        );
+
+        let mut memo = CrsHeadMemo::new();
+        let _ = head_tests_of(&check, &base, &mut memo);
+        let before = head_value_tests();
+        let _ = one_window(&base, &check, &mut memo, 4096);
+        assert_eq!(head_value_tests(), before, "an unchanged request reuses the memo");
     }
 
     /// T4: an override that disables a rule between windows takes effect in
