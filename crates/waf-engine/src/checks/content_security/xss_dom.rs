@@ -88,29 +88,67 @@ const XSS_MAX_INPUT_BYTES: usize = 16 * 1024;
 /// document reparse together (B10 fix round 3).
 ///
 /// The tree builder's work is metered as it happens, not predicted from the
-/// bytes: one unit per element, two per attribute, one per 16
+/// bytes: one unit per element and per attribute it holds, one per 16
 /// attribute-value bytes, per tree mutation and per child moved, one per 16
 /// tree-builder lookups, one per parse error, one per 16 attributes an
 /// element already holds for each attribute added to it, and the Noah's Ark
-/// comparisons of every formatting start tag, charged before they run
-/// (`xss_dom/parse.rs`). A unit costs 20 to about 145 ns of parse, walk and
-/// token detection. A parse that runs out is
+/// comparisons of every formatting start tag, charged before they run. The
+/// gate between the tokenizer and the tree builder charges the tokenizer's
+/// work on every tag token, whatever the tree builder then does with it:
+/// one unit per attribute, `ceil(a² / 64)` for a tag of `a` attributes (its
+/// duplicate check), and one per 16 attribute-value bytes
+/// (`xss_dom/parse.rs`; B10b design, section 4.3). A unit costs 20 to about
+/// 150 ns of parse, walk and token detection. A parse that runs out is
 /// stopped at the next tag and its tree dropped; the view is declined like an
 /// oversized one (no signal, counted as `lane2_detector/input_cap`, request
 /// degraded). If only the reparse runs out, the fragment's findings stand and
 /// the request is degraded.
 ///
-/// Ordinary markup stays far below it: a 31-section article uses about 1 250
-/// units, 90 links of ten attributes about 2 700, 255 nested `<div>` about
+/// Ordinary markup stays far below it: a 31-section article uses about 1 300
+/// units, 90 links of ten attributes about 3 200, 255 nested `<div>` about
 /// 4 600, and 120 `<font>` tags with all-distinct styles, the largest benign
-/// shape found, about 18 100 (74 %). The costliest call measured, the
-/// document reparse included, took up to 4.2 ms in a release build: the
-/// tokenizer work the meter never charges, its run to the next tag once the
-/// budget is spent, the tags the tree builder ignores and attribute values
-/// under 16 bytes, costs up to about 1.2 ms per parse of 16 KiB and adds to
-/// what the budget charges. The documents state about 4.5 ms
+/// shape found, about 18 200 (74 %). The costliest call measured, the
+/// document reparse included, took up to about 3.3 ms in a release build.
+/// The tokenizer work the meter never charges is its run to the next tag
+/// once the budget is spent, up to about 1 ms once per call, and it adds to
+/// what the budget charges. The documents state about 4 ms
 /// (`docs/dos-budget.md` §1.3).
 const XSS_MAX_PARSE_WORK: u64 = 24_576;
+
+/// Creations (an intern or a clone) of dynamic names that one detector call
+/// may cause, over both parses (B10b design, Addendum 1, A1.9). Each creation
+/// is dropped once, so the call makes at most twice as many updates to the
+/// shared entries.
+///
+/// html5ever interns every tag and attribute name. A name of more than seven
+/// bytes that is not one of the parser's known names is a dynamic atom: its
+/// entry lives in one table that every parse in the process shares (keyed per
+/// process, `vendor/string_cache/README.md`), and every copy or drop of it
+/// updates the entry's reference count. Calls that carry the same names at
+/// once take turns on those entries, which the parse-work meter, counting the
+/// work of one call, cannot see. The patched `string_cache` counts the
+/// creations on the parsing thread as they happen (`op_count`), and the gate
+/// between the tokenizer and the tree builder forwards a token only if what
+/// it may add still fits under this cap and [`XSS_MAX_NAME_CREATIONS_PER_NAME`]
+/// (`xss_dom/parse.rs`). Past either the call's parse is stopped, its tree
+/// dropped and the view declined like a spent budget (no signal, counted as
+/// `lane2_detector/input_cap`, request degraded; if only the reparse crosses
+/// it, the fragment's findings stand).
+///
+/// At least one and a half times the largest benign view measured: a 60-item
+/// product grid of three `data-*` attributes sent as a whole document, 720
+/// creations over its two parses.
+const XSS_MAX_NAME_CREATIONS: u32 = 1_280;
+
+/// The most of [`XSS_MAX_NAME_CREATIONS`] on any one name, counted per bucket
+/// of names (two names that share a bucket share a count, which only
+/// over-counts; B10b design, Addendum 1, A1.9).
+///
+/// The extra time a call takes with others running at once grows with the
+/// updates to its most-used name: an entry that every call updates is a
+/// queue. At least one and a half times the busiest name of a benign view:
+/// 40 Ionic list items, 240 creations of `ion-item`.
+const XSS_MAX_NAME_CREATIONS_PER_NAME: u32 = 512;
 
 /// Most start tags one view may hand the HTML parser (audit V1, CS-01).
 ///
@@ -293,7 +331,9 @@ impl Reading {
 /// [`XSS_MAX_ELEMENTS`] start tags or [`XSS_MAX_END_TAGS`] end tags, or gives
 /// one tag more than [`XSS_MAX_ATTRIBUTES_PER_TAG`] attributes. The tree
 /// builder's work is not predicted here; [`XSS_MAX_PARSE_WORK`] meters it
-/// (B10 fix round 3).
+/// (B10 fix round 3). Nor are the names a view carries: the gate between the
+/// tokenizer and the tree builder caps their creations as they happen
+/// ([`XSS_MAX_NAME_CREATIONS`], [`XSS_MAX_NAME_CREATIONS_PER_NAME`]; B10b).
 ///
 /// **Elements and end tags.** A start tag here is `<` followed by an ASCII
 /// letter, which is what the HTML tokenizer needs to open one, counted
@@ -376,23 +416,42 @@ fn within_parse_caps(s: &str) -> bool {
     true
 }
 
-/// The parse work, in units, of the last detector call on this thread that
-/// parsed, its fragment parse and document reparse together: for unit tests,
+/// The parse work, in units, and the creations of dynamic names, in total
+/// (against [`XSS_MAX_NAME_CREATIONS`]) and in the busiest bucket of names
+/// (against [`XSS_MAX_NAME_CREATIONS_PER_NAME`]), of the last detector call on
+/// this thread that parsed, its fragment parse and document reparse
+/// together, and the creations the gate's last check read: for unit tests,
 /// and with the `test-support` feature for the timing harness.
 #[cfg(any(test, feature = "test-support"))]
 mod parse_work {
     use std::cell::Cell;
 
+    use super::ParseMeter;
+
     thread_local! {
         static PARSE_WORK: Cell<u64> = const { Cell::new(0) };
+        static CREATIONS: Cell<[(u32, u32); 2]> = const { Cell::new([(0, 0); 2]) };
     }
 
-    pub(super) fn set(units: u64) {
-        PARSE_WORK.with(|c| c.set(units));
+    /// Note `meter` as it stands.
+    pub(super) fn set(meter: &ParseMeter) {
+        PARSE_WORK.with(|c| c.set(meter.spent()));
+        CREATIONS.with(|c| c.set([meter.creations(), meter.checked()]));
+    }
+
+    #[cfg(test)]
+    pub(super) fn reset() {
+        PARSE_WORK.with(|c| c.set(0));
+        CREATIONS.with(|c| c.set([(0, 0); 2]));
     }
 
     pub(super) fn take() -> u64 {
         PARSE_WORK.with(|c| c.replace(0))
+    }
+
+    /// `[(total, hottest) now, (total, hottest) at the last check]`.
+    pub(super) fn take_creations() -> [(u32, u32); 2] {
+        CREATIONS.with(|c| c.replace([(0, 0); 2]))
     }
 }
 
@@ -407,6 +466,23 @@ mod parse_work {
 #[must_use]
 pub fn take_parse_work() -> u64 {
     parse_work::take()
+}
+
+/// Takes the creations of dynamic names of the last [`XssDomDetector`] call
+/// on this thread that parsed.
+///
+/// They are counted in total and in the busiest bucket of names, as the
+/// patched `string_cache` counted them on this thread from the start of the
+/// call to its end.
+///
+/// The counts are those of both parses together, or `(0, 0)` if no call has
+/// parsed since the last take; they are reset. Only with the `test-support`
+/// feature, for the timing harness.
+#[cfg(feature = "test-support")]
+#[must_use]
+pub fn take_name_creations() -> (u32, u32) {
+    let [now, _] = parse_work::take_creations();
+    now
 }
 
 /// Test-only work counters for the HTML half of the detector: walk steps and
@@ -1220,10 +1296,14 @@ impl SemanticDetector for XssDomDetector {
         // fragment parse left (B10 fix round 3). A parse that runs out is
         // declined like an oversized view; the contexts stashed above stay
         // empty.
-        let meter = ParseMeter::new(XSS_MAX_PARSE_WORK);
+        let meter = ParseMeter::new(
+            XSS_MAX_PARSE_WORK,
+            XSS_MAX_NAME_CREATIONS,
+            XSS_MAX_NAME_CREATIONS_PER_NAME,
+        );
         let parsed = parse_bounded(text, ParseKind::Fragment, &meter);
         #[cfg(any(test, feature = "test-support"))]
-        parse_work::set(meter.spent());
+        parse_work::set(&meter);
         let Some(html) = parsed else {
             decline(state);
             return None;
@@ -1255,7 +1335,7 @@ impl SemanticDetector for XssDomDetector {
         {
             let reparsed = parse_bounded(doc_input, ParseKind::Document, &meter);
             #[cfg(any(test, feature = "test-support"))]
-            parse_work::set(meter.spent());
+            parse_work::set(&meter);
             match reparsed {
                 Some(document) => {
                     if let Some(cand) = Self::scan_fragment(&document, &self.toggles, &mut js_contexts) {
@@ -1265,6 +1345,10 @@ impl SemanticDetector for XssDomDetector {
                 None => decline(state),
             }
         }
+        // Once more after the walks: they create no dynamic name (U8 checks
+        // that the count still equals the one the last check read).
+        #[cfg(any(test, feature = "test-support"))]
+        parse_work::set(&meter);
         // Hand the extracted JS contexts to the token detector (P-XSS-2). Done
         // before the weak-signal fallback: `dangling_open_tag` is text-level and
         // exposes no parsed attribute, so it contributes no JS context.
@@ -1295,6 +1379,7 @@ mod tests {
     use std::sync::Arc;
 
     use bytes::Bytes;
+    use html5ever::LocalName;
     use waf_common::{HostConfig, RequestCtx};
 
     use super::*;
@@ -2349,6 +2434,14 @@ mod tests {
         degraded: bool,
         /// Parse work the call spent, both parses.
         spent: u64,
+        /// Creations of dynamic names, against [`XSS_MAX_NAME_CREATIONS`],
+        /// both parses, at the end of the call.
+        creations: u32,
+        /// The creations in the busiest bucket of names, against
+        /// [`XSS_MAX_NAME_CREATIONS_PER_NAME`].
+        hottest: u32,
+        /// `(creations, hottest)` as the gate's last check read them.
+        checked: (u32, u32),
         /// Parses started: 0 when the pre-scan declined the view, 2 when the
         /// document reparse ran.
         parses: u64,
@@ -2372,6 +2465,9 @@ mod tests {
                 .field("found", &self.found)
                 .field("degraded", &self.degraded)
                 .field("spent", &self.spent)
+                .field("creations", &self.creations)
+                .field("hottest", &self.hottest)
+                .field("checked", &self.checked)
                 .field("parses", &self.parses)
                 .field("declines", &self.declines)
                 .field("contexts", &(self.contexts.len(), first))
@@ -2388,14 +2484,18 @@ mod tests {
         let mut st = ContentInspectionState::default();
         let _ = parse::hooks::take_parses();
         let _ = work::take_declines();
-        parse_work::set(0);
+        parse_work::reset();
         let found = XssDomDetector::new()
             .detect(&view(text), &pctx, &mut st)
             .map(|f| f.rule_key);
+        let [(creations, hottest), checked] = parse_work::take_creations();
         Call {
             found,
             degraded: st.is_degraded(),
             spent: parse_work::take(),
+            creations,
+            hottest,
+            checked,
             parses: parse::hooks::take_parses(),
             declines: work::take_declines(),
             contexts: st.take_xss_js_contexts(),
@@ -2554,18 +2654,21 @@ mod tests {
         s
     }
 
-    /// Misnested `<a>` at the start-tag cap: 28 groups of an `<a>` of 32
+    /// Misnested `<a>` at the start-tag cap: 28 groups of an `<a>` of 51
     /// attributes and 8 `<div>`. Every `<a>` after the first runs the
     /// adoption agency, and the fragment parse stays within the budget.
+    /// (32 attributes until B10b: a clone now pays one unit per attribute in
+    /// the sink, the token's other unit at the gate, so it takes more
+    /// attributes to come as close to the budget.)
     fn misnested_a_at_the_cap() -> String {
-        misnested("a", 28, 31, 8)
+        misnested("a", 28, 50, 8)
     }
 
     /// Round-2 review: an `<a>` or `<nobr>` start tag with one of its name
     /// already open runs the adoption agency, which clones elements without
     /// any end tag. The clones are charged as they are built: nested `<nobr>`
     /// is declined, and misnested `<a>` spends what the same `<a>` closed at
-    /// once do not, over two thirds of the budget. Misnested `<a>` at
+    /// once do not, over three fifths of the budget. Misnested `<a>` at
     /// the start-tag cap is parsed within the budget, at over nine tenths of
     /// it; with `<body>` its reparse is declined and the fragment's findings
     /// stand.
@@ -2580,7 +2683,7 @@ mod tests {
             &format!("<body>{}{PAYLOAD}", misnested("nobr", 28, 63, 8)),
         );
 
-        let closed = call(&format!("{}{PAYLOAD}", a_closed_at_once(28, 31, 8)));
+        let closed = call(&format!("{}{PAYLOAD}", a_closed_at_once(28, 50, 8)));
         let a = call(&format!("{}{PAYLOAD}", misnested_a_at_the_cap()));
         assert!(
             a.found == Some("xss.event_handler")
@@ -2588,8 +2691,8 @@ mod tests {
                 && a.parses == 1
                 && a.spent > XSS_MAX_PARSE_WORK * 9 / 10
                 && a.spent <= XSS_MAX_PARSE_WORK
-                && a.spent.saturating_sub(closed.spent) > XSS_MAX_PARSE_WORK * 2 / 3,
-            "28 x (<a> of 32 attributes + 8 <div>): parsed within the budget, the adoption \
+                && a.spent.saturating_sub(closed.spent) > XSS_MAX_PARSE_WORK * 3 / 5,
+            "28 x (<a> of 51 attributes + 8 <div>): parsed within the budget, the adoption \
              agency's clones most of it; got {a:?}, closed at once {closed:?}"
         );
 
@@ -2745,7 +2848,7 @@ mod tests {
         for input in &inputs {
             for kind in [ParseKind::Fragment, ParseKind::Document] {
                 for budget in 1..=64 {
-                    let meter = ParseMeter::new(budget);
+                    let meter = ParseMeter::new(budget, u32::MAX, u32::MAX);
                     let parsed = parse_bounded(input, kind, &meter);
                     let (tags, others) = parse::hooks::take_tokens_after_exhaustion();
                     let ends = parse::hooks::take_ends();
@@ -2759,7 +2862,7 @@ mod tests {
                     );
                 }
                 // Control: the same input, unmetered, is parsed and ended.
-                let meter = ParseMeter::new(u64::MAX);
+                let meter = ParseMeter::new(u64::MAX, u32::MAX, u32::MAX);
                 assert!(parse_bounded(input, kind, &meter).is_some(), "{kind:?}: {input:?}");
                 assert_eq!(parse::hooks::take_ends(), 1, "{kind:?}: {input:?}");
                 assert_eq!(parse::hooks::take_tokens_after_exhaustion(), (0, 0));
@@ -3048,6 +3151,7 @@ mod tests {
         }
         v.push(("rich text, 255 closed <b> / <i> / <code>", rich, false));
         v.push(("255 nested <div>", "<div>".repeat(255), false));
+        v.extend(dynamic_name_corpus());
         let mut font = String::new();
         for i in 0..120 {
             let _ = write!(
@@ -3061,12 +3165,116 @@ mod tests {
         v
     }
 
+    /// The benign shapes with uncommon names of the B10b design (section 6,
+    /// B1 to B6): `data-*` attributes longer than seven bytes, custom
+    /// elements and framework attributes, each a dynamic name every time the
+    /// tokenizer reads it.
+    fn dynamic_name_corpus() -> Vec<(&'static str, String, bool)> {
+        let mut v = Vec::new();
+        let mut gallery = String::from("<div class=\"gallery\">");
+        for i in 0..60 {
+            let _ = write!(
+                gallery,
+                "<img src=\"/img/blank.gif\" alt=\"Photo {i}\" data-src=\"https://cdn.example.invalid/p/{i}.jpg\" \
+                 data-srcset=\"https://cdn.example.invalid/p/{i}-2x.jpg 2x\" loading=\"lazy\">"
+            );
+        }
+        gallery.push_str("</div>");
+        v.push((
+            "B1 lazy gallery, 60 <img> with data-src and data-srcset",
+            gallery,
+            false,
+        ));
+        let mut grid = String::from("<ul class=\"grid\">");
+        for i in 0..60 {
+            let _ = write!(
+                grid,
+                "<li class=\"product\" data-product-id=\"{i}\" data-price=\"1{i}.99\" data-category=\"tools\">\
+                 <a href=\"/p/{i}\">Product {i}</a></li>"
+            );
+        }
+        grid.push_str("</ul>");
+        v.push(("B2 product grid, 60 <li> of 3 data-* attributes", grid.clone(), false));
+        let mut page = String::from(
+            "<body class=\"bg-light\"><nav class=\"navbar\" aria-label=\"Main navigation\">\
+             <button class=\"navbar-toggler\" type=\"button\" data-bs-toggle=\"collapse\" data-bs-target=\"#nav\" \
+             aria-controls=\"nav\" aria-expanded=\"false\" aria-label=\"Toggle navigation\">\
+             <span class=\"navbar-toggler-icon\"></span></button><div class=\"collapse\" id=\"nav\"><ul class=\"navbar-nav\">",
+        );
+        for d in 0..3 {
+            let _ = write!(
+                page,
+                "<li class=\"nav-item dropdown\"><a class=\"nav-link dropdown-toggle\" href=\"#\" role=\"button\" \
+                 data-bs-toggle=\"dropdown\" aria-expanded=\"false\">Menu {d}</a><ul class=\"dropdown-menu\">"
+            );
+            for j in 0..4 {
+                let _ = write!(
+                    page,
+                    "<li><a class=\"dropdown-item\" href=\"/m/{d}/{j}\">Item {j}</a></li>"
+                );
+            }
+            page.push_str("</ul></li>");
+        }
+        page.push_str(
+            "</ul></div></nav><button type=\"button\" class=\"btn\" data-bs-toggle=\"modal\" data-bs-target=\"#dlg\">\
+             Open</button><div class=\"modal fade\" id=\"dlg\" tabindex=\"-1\" aria-labelledby=\"dlg-title\" \
+             aria-hidden=\"true\"><div class=\"modal-dialog\"><div class=\"modal-content\"><div class=\"modal-header\">\
+             <h5 class=\"modal-title\" id=\"dlg-title\">Title</h5><button type=\"button\" class=\"btn-close\" \
+             data-bs-dismiss=\"modal\" aria-label=\"Close\"></button></div><div class=\"modal-body\">Body</div>\
+             <div class=\"modal-footer\"><button type=\"button\" class=\"btn\" data-bs-dismiss=\"modal\">Close</button>\
+             </div></div></div></div>",
+        );
+        v.push(("B3 component page in <body>: navbar, 3 dropdowns, a modal", page, false));
+        let mut ionic = String::from("<ion-list>");
+        for i in 0..40 {
+            let _ = write!(
+                ionic,
+                "<ion-item button detail=\"false\"><ion-label>Item {i}</ion-label></ion-item>"
+            );
+        }
+        ionic.push_str("</ion-list>");
+        v.push(("B4 web components, 40 <ion-item> with <ion-label>", ionic, false));
+        let mut template = String::from("<div id=\"app\">");
+        for i in 0..80 {
+            let _ = match i % 4 {
+                0 => write!(
+                    template,
+                    "<button v-on:click=\"pick({i})\" v-bind:class=\"c{i}\">A{i}</button>"
+                ),
+                1 => write!(template, "<a routerlink=\"/item/{i}\">B{i}</a>"),
+                2 => write!(template, "<li ng-click=\"open({i})\" ng-class=\"c{i}\">C{i}</li>"),
+                _ => write!(template, "<span ng-click=\"go({i})\">D{i}</span>"),
+            };
+        }
+        template.push_str("</div>");
+        v.push((
+            "B5 framework template, 80 elements with v-on / ng-click / routerlink",
+            template,
+            false,
+        ));
+        v.push((
+            "B6 the B2 product grid as a whole document, both parses",
+            format!(
+                "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Shop</title></head>\
+                 <body>{grid}</body></html>"
+            ),
+            false,
+        ));
+        v
+    }
+
     /// Ordinary markup is parsed, with room to spare: every view of the
     /// design's benign corpus, with a handler appended, is detected and not
     /// degraded, and spends at most a quarter of the budget, the synthetic
     /// all-distinct `<font>` email at most three quarters. Before fix round 3
     /// the article and the forum were declined, because their `</p>` counted
-    /// as elements.
+    /// as elements. Every view causes at most two thirds of
+    /// [`XSS_MAX_NAME_CREATIONS`] creations of dynamic names, and at most two
+    /// thirds of [`XSS_MAX_NAME_CREATIONS_PER_NAME`] in one bucket of names
+    /// (B10b design, Addendum 1, A1.9.7: each cap is at least one and a half
+    /// times the largest benign view). The buckets come from the process's
+    /// random key, so two of a view's names may share one and add up; the
+    /// test then allows the whole per-name cap and names them if it fails.
     #[test]
     fn benign_markup_is_parsed_with_margin() {
         let mut failures = Vec::new();
@@ -3077,9 +3285,22 @@ mod tests {
             } else {
                 XSS_MAX_PARSE_WORK / 4
             };
-            let call = call(&input);
-            if call.found != Some("xss.event_handler") || call.degraded || call.spent > at_most {
-                failures.push(format!("{label} (at most {at_most}): {call:?}"));
+            let (call, _, names) = recorded_call(&input);
+            let shared = names_sharing_a_bucket(&names);
+            let hottest_at_most = if shared.is_empty() {
+                XSS_MAX_NAME_CREATIONS_PER_NAME * 2 / 3
+            } else {
+                XSS_MAX_NAME_CREATIONS_PER_NAME
+            };
+            if call.found != Some("xss.event_handler")
+                || call.degraded
+                || call.spent > at_most
+                || call.creations > XSS_MAX_NAME_CREATIONS * 2 / 3
+                || call.hottest > hottest_at_most
+            {
+                failures.push(format!(
+                    "{label} (at most {at_most}, names sharing a bucket {shared:?}): {call:?}"
+                ));
             }
         }
         assert_eq!(failures, Vec::<String>::new());
@@ -3127,10 +3348,15 @@ mod tests {
                         && html.quirks_mode == reference.quirks_mode
                         && html.html() == reference.html()
                 };
-                if !parse_bounded(input, kind, &ParseMeter::new(u64::MAX)).is_some_and(|h| same(&h)) {
+                if !parse_bounded(input, kind, &ParseMeter::new(u64::MAX, u32::MAX, u32::MAX)).is_some_and(|h| same(&h))
+                {
                     mismatches.push(format!("#{i} {kind:?} unlimited"));
                 }
-                match parse_bounded(input, kind, &ParseMeter::new(2_000)) {
+                match parse_bounded(
+                    input,
+                    kind,
+                    &ParseMeter::new(2_000, XSS_MAX_NAME_CREATIONS, XSS_MAX_NAME_CREATIONS_PER_NAME),
+                ) {
                     None => declined += 1,
                     Some(h) if same(&h) => {}
                     Some(_) => mismatches.push(format!("#{i} {kind:?} at 2 000 units")),
@@ -3402,6 +3628,804 @@ mod tests {
         }
         // A bare unclosed non-dangerous fragment stays clean on the default set.
         assert!(fire("<span class=x").is_none());
+    }
+
+    // ── B10b: the parser's shared name table ───────────────────────────────────
+
+    /// `count` distinct names `{prefix}` and five hex digits. With a prefix of
+    /// three bytes or more they are longer than seven bytes and not among the
+    /// parser's known names, so every one the tokenizer interns is dynamic.
+    fn long_names(prefix: &str, count: usize) -> Vec<String> {
+        (0..count).map(|i| format!("{prefix}{i:05x}")).collect()
+    }
+
+    /// `<{open} n n …>` with `per_tag` of `names` each, as many tags as it
+    /// takes. `open` may be an end tag (`/name`).
+    fn tags_with(open: &str, names: &[String], per_tag: usize) -> String {
+        let mut s = String::new();
+        for tag in names.chunks(per_tag) {
+            let _ = write!(s, "<{open}");
+            for name in tag {
+                let _ = write!(s, " {name}");
+            }
+            s.push('>');
+        }
+        s
+    }
+
+    /// `<{name}` with `count` distinct two-letter attribute names: inline
+    /// atoms, so none is dynamic.
+    fn two_letter_tag(name: &str, count: usize) -> String {
+        const LETTERS: &[u8] = b"abcdefghijklmnopqrstuvwxyz";
+        let mut s = format!("<{name}");
+        for i in 0..count {
+            let first = LETTERS.get(i / LETTERS.len()).copied().unwrap_or(b'z');
+            let second = LETTERS.get(i % LETTERS.len()).copied().unwrap_or(b'z');
+            s.push(' ');
+            s.push(char::from(first));
+            s.push(char::from(second));
+        }
+        s.push('>');
+        s
+    }
+
+    /// A meter with the call's budget and caps of creations.
+    fn call_meter() -> ParseMeter {
+        ParseMeter::new(
+            XSS_MAX_PARSE_WORK,
+            XSS_MAX_NAME_CREATIONS,
+            XSS_MAX_NAME_CREATIONS_PER_NAME,
+        )
+    }
+
+    /// Declined on the caps of creations in the fragment parse: the view
+    /// passed the pre-scan, the parse stopped at a token, nothing was found
+    /// or stashed, the request is degraded and the decline counted once; with
+    /// the budget alone the fragment parse is admitted.
+    fn assert_declined_on_names(label: &str, input: &str) {
+        assert!(input.len() <= XSS_MAX_INPUT_BYTES, "{label}: within the byte cap");
+        assert!(within_parse_caps(input), "{label}: within the pre-scan caps");
+        let unlimited = ParseMeter::new(XSS_MAX_PARSE_WORK, u32::MAX, u32::MAX);
+        assert!(
+            parse_bounded(input, ParseKind::Fragment, &unlimited).is_some(),
+            "{label}: within the budget"
+        );
+        // Only the call's own parse counts in the hooks below.
+        let _ = parse::hooks::take_ends();
+        let _ = parse::hooks::take_tokens_after_exhaustion();
+        let call = call(input);
+        assert!(
+            call.found.is_none() && call.degraded && call.declines == 1 && call.parses == 1 && call.contexts.is_empty(),
+            "{label}: must be declined on the caps of creations, got {call:?}"
+        );
+    }
+
+    /// Admitted: the handler appended is found and the request not degraded.
+    fn assert_admitted(label: &str, call: &Call) {
+        assert!(
+            call.found == Some("xss.event_handler") && !call.degraded && call.declines == 0,
+            "{label}: must be admitted, got {call:?}"
+        );
+    }
+
+    /// One detector call on `text` with every forwarded token's growth
+    /// recorded: the call, the tokens, and the hashes of the dynamic names
+    /// their tags carried.
+    fn recorded_call(text: &str) -> (Call, Vec<parse::hooks::Growth>, Vec<u32>) {
+        let _ = parse::hooks::take_growth();
+        parse::hooks::record(true);
+        let call = call(text);
+        parse::hooks::record(false);
+        let (growth, names) = parse::hooks::take_growth();
+        (call, growth, names)
+    }
+
+    /// The distinct names among `hashes`, grouped by the bucket of the
+    /// shared-name count they fall in, for the buckets that hold more than
+    /// one.
+    fn names_sharing_a_bucket(hashes: &[u32]) -> Vec<Vec<u32>> {
+        let mut distinct = hashes.to_vec();
+        distinct.sort_unstable();
+        distinct.dedup();
+        let mut buckets: HashMap<usize, Vec<u32>> = HashMap::new();
+        for hash in distinct {
+            buckets
+                .entry(string_cache::op_count::bucket(hash))
+                .or_default()
+                .push(hash);
+        }
+        buckets.into_values().filter(|names| names.len() > 1).collect()
+    }
+
+    /// The most distinct names among `hashes` that share one bucket of the
+    /// shared-name count, at least one.
+    fn names_per_bucket(hashes: &[u32]) -> u32 {
+        let most = names_sharing_a_bucket(hashes).iter().map(Vec::len).max().unwrap_or(1);
+        u32::try_from(most).unwrap_or(u32::MAX)
+    }
+
+    /// B10b design, Addendum 1, A1.9.7 (U1): one call may cause
+    /// [`XSS_MAX_NAME_CREATIONS`] creations of dynamic names. A dynamic
+    /// attribute name on `<p>` makes two, the tokenizer's intern and the
+    /// element's copy, and the gate forwards a tag only with room for four
+    /// per name: 158 tags of four distinct names make 1 264 and are
+    /// admitted; at the 159th, its names interned, 1 268 and room for 16
+    /// pass the cap, and the view is declined like a spent budget, degrading
+    /// the request and counted once. The parse stops at that tag and is
+    /// never ended.
+    #[test]
+    fn name_creations_are_capped_per_call() {
+        let names = long_names("data-x", 159 * 4);
+        let (at_edge, _) = names.split_at(158 * 4);
+        let admitted = call(&format!("{PAYLOAD}{}", tags_with("p", at_edge, 4)));
+        assert_admitted("158 tags", &admitted);
+        assert_eq!(admitted.creations, 1_264, "{admitted:?}");
+        let over = format!("{}{PAYLOAD}", tags_with("p", &names, 4));
+        let _ = parse::hooks::take_ends();
+        let _ = parse::hooks::take_tokens_after_exhaustion();
+        assert_declined_on_names("159 tags", &over);
+        assert_eq!(parse::hooks::take_ends(), 0, "the declined parse is never ended");
+        assert_eq!(
+            parse::hooks::take_tokens_after_exhaustion(),
+            (1, 0),
+            "the tag that would pass the cap is the last token"
+        );
+        let declined = call(&over);
+        assert_eq!(
+            (declined.creations, declined.checked.0),
+            (1_268, 1_268),
+            "nothing is created after the check: {declined:?}"
+        );
+    }
+
+    /// B10b design, Addendum 1, A1.9.4: an input that ends inside a tag. The
+    /// tokenizer interns that tag's attribute names but never emits the tag;
+    /// the gate still reads them at the end-of-input tokens (the parse error
+    /// and the end of file), which it checks like any other token. U1's 158
+    /// tags of four names (1 264 creations), then `<p` and 64 more names with
+    /// no `>`, end past the cap and are declined (B10b review F5).
+    #[test]
+    fn names_of_an_unfinished_last_tag_are_capped() {
+        let names = long_names("data-x", 158 * 4 + 64);
+        let (tags, last) = names.split_at(158 * 4);
+        let input = format!("{PAYLOAD}{}<p {}", tags_with("p", tags, 4), last.join(" "));
+        assert!(input.len() <= XSS_MAX_INPUT_BYTES && within_parse_caps(&input));
+        let _ = parse::hooks::take_ends();
+        let call = call(&input);
+        assert_eq!(parse::hooks::take_ends(), 1, "the parse reaches its end: {call:?}");
+        assert!(
+            call.found.is_none() && call.degraded && call.declines == 1 && call.parses == 1,
+            "declined after the end of input: {call:?}"
+        );
+        assert!(call.creations > XSS_MAX_NAME_CREATIONS, "{call:?}");
+    }
+
+    /// B10b design, Addendum 1, A1.9.4: the read after `Tokenizer::end`.
+    /// Every token the gate sees, the end-of-input ones included, is checked
+    /// before the tree builder runs it, so what the tree builder creates
+    /// while it ends the parse is read only after the end. A test hook
+    /// creates 64 dynamic names there, on top of U1's 158 tags (1 264): the
+    /// view is declined (B10b review F5).
+    #[test]
+    fn creations_after_the_end_of_input_are_read() {
+        let names = long_names("data-x", 158 * 4);
+        let input = format!("{PAYLOAD}{}", tags_with("p", &names, 4));
+        assert_admitted("158 tags", &call(&input));
+        parse::hooks::create_after_end(64);
+        let call = call(&input);
+        assert!(
+            call.found.is_none() && call.degraded && call.declines == 1 && call.parses == 1,
+            "declined after the end of input: {call:?}"
+        );
+        assert_eq!(call.creations, 1_264 + 64, "{call:?}");
+    }
+
+    /// B10b design, section 4.2 (U2): only dynamic names count. Ten tags of
+    /// 60 distinct known names longer than seven bytes (event handlers,
+    /// `contenteditable`, `aria-*`), and ten tags of 60 distinct names of
+    /// seven bytes, create no dynamic name.
+    #[test]
+    fn static_and_inline_names_do_not_count() {
+        use string_cache::StaticAtomSet as _;
+        let mut known: Vec<String> = ["onmouseover", "contenteditable", "aria-label"]
+            .iter()
+            .map(|n| (*n).to_string())
+            .collect();
+        for atom in html5ever::LocalNameStaticSet::get().atoms {
+            if known.len() >= 60 {
+                break;
+            }
+            if atom.len() > 7
+                && atom.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
+                && !known.iter().any(|k| k == atom)
+            {
+                known.push((*atom).to_string());
+            }
+        }
+        assert_eq!(known.len(), 60);
+        assert!(
+            known.iter().all(|n| LocalName::from(n.as_str()).is_static()),
+            "known names are static atoms"
+        );
+        let short: Vec<String> = (0..60).map(|i| format!("n{i:06}")).collect();
+        assert!(
+            short
+                .iter()
+                .all(|n| n.len() == 7 && LocalName::from(n.as_str()).is_inline()),
+            "names of seven bytes are inline atoms"
+        );
+        for (label, names) in [("600 known long names", &known), ("600 names of seven bytes", &short)] {
+            let input = format!("{}{PAYLOAD}", tags_with("p", names, 60).repeat(10));
+            let meter = call_meter();
+            assert!(parse_bounded(&input, ParseKind::Fragment, &meter).is_some(), "{label}");
+            assert_eq!(meter.creations(), (0, 0), "{label}");
+            let call = call(&input);
+            assert_admitted(label, &call);
+            assert_eq!((call.creations, call.hottest), (0, 0), "{label}: {call:?}");
+        }
+    }
+
+    /// B10b design, Addendum 1, A1.9.7 (U3): the cap covers the call, both
+    /// parses together. With `<body>`, the document reparse creates the
+    /// fragment's names again: 384 names on six `<span>` make 768 in each
+    /// parse, which alone fits, both do not. The reparse is declined at its
+    /// third `<span>`, 1 024 + 64 interned and room for 256 more, and the
+    /// fragment's finding and contexts stand.
+    #[test]
+    fn the_name_cap_spans_both_parses() {
+        let names = long_names("data-y", 384);
+        let input = format!("{PAYLOAD}<body>{}", tags_with("span", &names, 64));
+        let call = call(&input);
+        assert_eq!(call.found, Some("xss.event_handler"), "{call:?}");
+        assert!(call.contexts.iter().any(|c| c == "id()"), "{call:?}");
+        assert!(
+            call.degraded
+                && call.parses == 2
+                && call.declines == 1
+                && call.creations == 768 + 2 * 128 + 64
+                && call.checked.0 + 4 * 64 > XSS_MAX_NAME_CREATIONS,
+            "the reparse is declined at its third <span>: {call:?}"
+        );
+        let alone = call_without_reparse(&format!("{PAYLOAD}{}", tags_with("span", &names, 64)));
+        assert_admitted("one parse", &alone);
+        assert_eq!(alone.creations, 768, "one parse alone is within the cap: {alone:?}");
+    }
+
+    /// One detector call on `text`, which must open no document-level host,
+    /// so only the fragment parse runs.
+    fn call_without_reparse(text: &str) -> Call {
+        assert!(first_document_level_host(text).is_none(), "no reparse");
+        call(text)
+    }
+
+    /// B10b design, section 4.2 and Addendum 1 (U4): the tokenizer interns
+    /// the names of end tags, their attributes included, and of the tags the
+    /// tree builder ignores (`<head>` in body), and nothing copies them. 100
+    /// end tags and 100 ignored tags of four distinct names create 400 each,
+    /// exactly, one in each name's bucket; 220 end tags of six names, 170
+    /// ignored tags of eight, or 110 and 85 of them, pass the cap.
+    #[test]
+    fn end_and_ignored_tags_count_their_names() {
+        let names = long_names("dzz", 1_400);
+        for (label, open) in [("end tags </p>", "/p"), ("ignored <head>", "head")] {
+            let names = names.get(..400).unwrap_or_default();
+            let hashes: Vec<u32> = names.iter().map(|n| LocalName::from(n.as_str()).get_hash()).collect();
+            let input = format!("{PAYLOAD}{}", tags_with(open, names, 4));
+            let call = call_without_reparse(&input);
+            assert_admitted(label, &call);
+            assert_eq!(
+                (call.creations, call.hottest),
+                (400, names_per_bucket(&hashes)),
+                "{label}: {call:?}"
+            );
+        }
+        let end_tags = tags_with("/p", names.get(..1_320).unwrap_or_default(), 6);
+        let ignored = tags_with("head", names.get(..1_360).unwrap_or_default(), 8);
+        let half_end: String = end_tags.split_inclusive('>').take(110).collect();
+        let half_ignored: String = ignored.split_inclusive('>').take(85).collect();
+        for (label, input) in [
+            (
+                "110 end tags of six and 85 ignored tags of eight",
+                format!("{half_end}{half_ignored}"),
+            ),
+            ("220 end tags of six dynamic attributes", end_tags),
+            ("170 ignored <head> of eight dynamic attributes", ignored),
+        ] {
+            assert_declined_on_names(label, &format!("{input}{PAYLOAD}"));
+        }
+    }
+
+    /// B10b design, section 4.1: the shared table takes a name's bucket from
+    /// a per-process random key, not from the static atom set's public one:
+    /// the hash a dynamic atom stores is not the one the public key gives.
+    /// Red if the workspace's `[patch.crates-io]` for `string_cache` is lost,
+    /// or a bump moves to a `string_cache` the patch does not apply to.
+    #[test]
+    fn the_name_table_is_keyed_per_process() {
+        use string_cache::StaticAtomSet as _;
+        let key = html5ever::LocalNameStaticSet::get().key;
+        let names = long_names("data-keyed-", 16);
+        let atoms: Vec<LocalName> = names.iter().map(|n| LocalName::from(n.as_str())).collect();
+        assert!(atoms.iter().all(LocalName::is_dynamic), "dynamic atoms");
+        let unkeyed: Vec<&String> = names
+            .iter()
+            .zip(&atoms)
+            .filter(|(name, atom)| atom.get_hash() == phf_shared::hash(name.as_str(), &key).g)
+            .map(|(name, _)| name)
+            .collect();
+        assert!(
+            unkeyed.len() <= 1,
+            "{} of 16 dynamic atoms carry the public-key hash: {unkeyed:?}",
+            unkeyed.len()
+        );
+    }
+
+    /// B10b design, Addendum 1, A1.9.1: the shared-name count belongs to the
+    /// thread and the meter that started it. Creations on the thread count,
+    /// whoever makes them; a second meter on the thread ends the first one's
+    /// count, which then reads as spent; another thread's creations do not
+    /// count.
+    #[test]
+    fn the_name_count_is_per_thread_and_per_meter() {
+        let first = call_meter();
+        let name = LocalName::from("data-count-name");
+        let copy = name.clone();
+        assert_eq!(first.creations(), (2, 2), "an intern and a clone");
+        std::thread::spawn(|| {
+            let other = LocalName::from("data-other-thread");
+            let copy = other.clone();
+            other == copy
+        })
+        .join()
+        .map_or_else(|_| panic!("the other thread"), |same| assert!(same));
+        assert_eq!(first.creations(), (2, 2), "another thread's creations do not count");
+        let second = call_meter();
+        assert_eq!(second.creations(), (0, 0), "a new meter starts from zero");
+        assert_eq!(
+            first.creations(),
+            (u32::MAX, u32::MAX),
+            "the first meter's count has ended"
+        );
+        assert!(
+            parse_bounded("<p>x", ParseKind::Fragment, &first).is_none(),
+            "a meter whose count has ended parses nothing"
+        );
+        assert!(parse_bounded("<p>x", ParseKind::Fragment, &second).is_some());
+        drop((name, copy));
+    }
+
+    /// The largest `k` up to `max` for which `view(k)` is admitted, and the
+    /// call at `k`; `view(k + 1)` must be declined.
+    fn largest_admitted(label: &str, max: usize, view: impl Fn(usize) -> String) -> (usize, Call) {
+        let mut admitted = None;
+        for k in 1..=max {
+            let call = call(&view(k));
+            if call.degraded {
+                break;
+            }
+            admitted = Some((k, call));
+        }
+        let (k, call) = admitted.unwrap_or_else(|| panic!("{label}: nothing admitted"));
+        assert!(k < max, "{label}: still admitted at {max}");
+        assert_admitted(label, &call);
+        assert_declined_on_names(&format!("{label}, {} times", k + 1), &view(k + 1));
+        (k, call)
+    }
+
+    /// B10b design, Addendum 1, A1.9.7 (U5): one name is capped at
+    /// [`XSS_MAX_NAME_CREATIONS_PER_NAME`] creations, whatever the total.
+    /// `<p N>` of one dynamic name makes two on it; the gate forwards a tag
+    /// only with room for four, so 254 of them, 508, are admitted, and the
+    /// 255th is declined, well within [`XSS_MAX_NAME_CREATIONS`].
+    #[test]
+    fn one_name_is_capped() {
+        let tag = "<p data-one-name>";
+        let admitted = call(&format!("{PAYLOAD}{}", tag.repeat(254)));
+        assert_admitted("254 tags", &admitted);
+        assert_eq!((admitted.creations, admitted.hottest), (508, 508), "{admitted:?}");
+        assert_declined_on_names("255 tags", &format!("{}{PAYLOAD}", tag.repeat(255)));
+    }
+
+    /// `count` `<span>` start tags, never closed.
+    fn open_spans(count: usize) -> String {
+        "<span>".repeat(count)
+    }
+
+    /// B10b design, Addendum 1, A1.6 and A1.9.4 (U6): an end tag of a dynamic
+    /// name clones the name for every open element it passes, so the gate
+    /// forwards one only if a scan past every element the parse has created
+    /// still fits under the per-name cap. After 250 `<span>` (252 elements
+    /// with the fragment's `html` and context), an unmatched `</N>` creates
+    /// 252; two fit under 512, the third is declined before the tree builder
+    /// runs it. The review's 250 `<span>` and 250 `</N>`, about 63 000
+    /// creations on one name, are declined.
+    #[test]
+    fn end_tag_scans_are_prechecked() {
+        let end = "</data-scan-name>";
+        let two = call_without_reparse(&format!("{PAYLOAD}{}{}", open_spans(250), end.repeat(2)));
+        assert_admitted("two scans", &two);
+        assert!(
+            two.hottest == two.creations && two.hottest <= XSS_MAX_NAME_CREATIONS_PER_NAME && two.hottest >= 2 * 250,
+            "{two:?}"
+        );
+        assert_declined_on_names("three scans", &format!("{}{}{PAYLOAD}", open_spans(250), end.repeat(3)));
+        assert_declined_on_names(
+            "250 <span> and 250 </N>",
+            &format!("{}{}{PAYLOAD}", open_spans(250), end.repeat(250)),
+        );
+    }
+
+    /// `<b data-hot=i>` for `i` in `0..k`: formatting elements of one dynamic
+    /// attribute name with distinct values, so the list of active formatting
+    /// elements keeps every one.
+    fn hot_bold(k: usize) -> String {
+        (0..k).fold(String::new(), |mut s, i| {
+            let _ = write!(s, "<b data-hot={i}>");
+            s
+        })
+    }
+
+    /// B10b design, Addendum 1, A1.9.6 (U7): ten `<b data-hot=i>` in a `<p>`
+    /// make 130 creations on `data-hot` (Noah's Ark compares included), and
+    /// each `<p>x` after `</p>` rebuilds all ten, 30 more. The gate allows
+    /// every token room for one rebuild, so the rebuilds are admitted while
+    /// the count stays within the per-name cap, and the view is declined at
+    /// the token that would pass it, before the tree builder runs it: real
+    /// creations never pass the cap.
+    #[test]
+    fn reconstruction_is_bounded_before_it_runs() {
+        let view = |rounds: usize| format!("{PAYLOAD}<p>{}</p>{}", hot_bold(10), "<p>x".repeat(rounds));
+        let (rounds, admitted) = largest_admitted("<p>x rebuilding ten <b>", 60, view);
+        assert!(
+            (10..=14).contains(&rounds)
+                && admitted.hottest <= XSS_MAX_NAME_CREATIONS_PER_NAME
+                && admitted.hottest + 2 * 30 > XSS_MAX_NAME_CREATIONS_PER_NAME,
+            "{rounds} rebuilds: {admitted:?}"
+        );
+        let over = call(&view(rounds + 1));
+        assert!(
+            over.degraded && over.hottest <= XSS_MAX_NAME_CREATIONS_PER_NAME,
+            "declined before the rebuild runs: {over:?}"
+        );
+    }
+
+    /// `<i data-feather=i></i>` for `i` in `0..k`: icons, each closed at once.
+    fn icons(k: usize) -> String {
+        (0..k).fold(String::new(), |mut s, i| {
+            let _ = write!(s, "<i data-feather=\"icon-{i}\"></i>");
+            s
+        })
+    }
+
+    /// `<b n0=i … n7=i>` of eight dynamic names, for `i` in `0..k`.
+    fn wide_bold(k: usize) -> String {
+        let names = long_names("data-wide-", 8);
+        (0..k).fold(String::new(), |mut s, i| {
+            s.push_str("<b");
+            for name in &names {
+                let _ = write!(s, " {name}={i}");
+            }
+            s.push('>');
+            s
+        })
+    }
+
+    /// B10b design, Addendum 1, A1.9 (U9): a formatting start tag is compared
+    /// with every entry of its name in the list of active formatting
+    /// elements, each compare copying both attribute lists, so `k` nested
+    /// `<b data-hot=i>` make `k² + 3k` creations on `data-hot` (the `k`-th
+    /// interns it, copies it twice in each of `k - 1` compares, and three
+    /// times for the element and its entry). The gate allows each one room
+    /// for its compares and declines the view at the tag that would pass the
+    /// per-name cap, at the 20th; 15 are
+    /// admitted, 73 declined. Twenty `<b>` of eight names pass the total cap
+    /// first. Icons closed at once, `<i data-feather=…></i>`, make five each
+    /// and leave no entry, but the gate cannot see the entry go and keeps
+    /// room for it: 30 are admitted, the edge is at about 51, and 80 are
+    /// declined (Lane 2 then skips the view and the request is degraded).
+    #[test]
+    fn noah_compares_are_capped() {
+        let (k, at_edge) = largest_admitted("nested <b data-hot=i>", 40, |k| format!("{PAYLOAD}<p>{}", hot_bold(k)));
+        assert!(
+            (18..=21).contains(&k) && at_edge.hottest <= XSS_MAX_NAME_CREATIONS_PER_NAME,
+            "{k} <b>: {at_edge:?}"
+        );
+        assert_admitted("15 <b>", &call(&format!("{PAYLOAD}<p>{}", hot_bold(15))));
+        let many = call(&format!("<p>{}{PAYLOAD}", hot_bold(73)));
+        assert!(
+            many.degraded && many.hottest <= XSS_MAX_NAME_CREATIONS_PER_NAME,
+            "73 <b>: {many:?}"
+        );
+        let (wide, recorded, names) = recorded_call(&format!("<p>{}{PAYLOAD}", wide_bold(20)));
+        assert!(
+            wide.degraded
+                && wide.creations <= XSS_MAX_NAME_CREATIONS
+                && wide.hottest <= names_per_bucket(&names) * XSS_MAX_NAME_CREATIONS_PER_NAME / 3,
+            "20 <b> of 8 names, declined on the total: {wide:?}, {} tokens",
+            recorded.len()
+        );
+        assert_admitted("30 icons", &call(&format!("{PAYLOAD}{}", icons(30))));
+        let (edge, at_edge) = largest_admitted("icons", 80, |k| format!("{PAYLOAD}{}", icons(k)));
+        assert!(
+            (45..=57).contains(&edge) && at_edge.hottest == 5 * u32::try_from(edge).unwrap_or(u32::MAX),
+            "{edge} icons: {at_edge:?}"
+        );
+        assert!(call(&format!("{PAYLOAD}{}", icons(80))).degraded, "80 icons");
+    }
+
+    /// B10b design, section 4.3: tags the tree builder ignores pay for the
+    /// tokenizer's work on their attributes. 50 `<head>` tags of 64
+    /// two-letter names in body cost the gate 64 + 64 units each.
+    #[test]
+    fn ignored_tags_pay_for_their_attributes() {
+        let input = format!("{}{PAYLOAD}", two_letter_tag("head", 64).repeat(50));
+        let call = call_without_reparse(&input);
+        assert_admitted("50 <head>", &call);
+        assert_eq!(call.creations, 0, "{call:?}");
+        assert!(call.spent >= 50 * (64 + 64), "{call:?}");
+    }
+
+    /// B10b design, section 4.3: a tag token's attributes are charged at the
+    /// gate, once per token, and an element's in the sink, once per element
+    /// instance. `<p>` with ten attributes costs the gate
+    /// 10 + ceil(100 / 64) = 12 and the sink 1 + 10 = 11, ten more than a bare
+    /// `<p>`. A clone of `<b x=1>` (closed by `<p>`, rebuilt for the text)
+    /// costs the sink 1 + 1, one more than a clone of `<b>`, and the gate
+    /// nothing. The detector never asks scraper for an element's classes,
+    /// which would intern each class name.
+    #[test]
+    fn attribute_units_are_split_between_gate_and_sink() {
+        let spent = |input: &str| {
+            let meter = ParseMeter::new(u64::MAX, u32::MAX, u32::MAX);
+            assert!(parse_bounded(input, ParseKind::Fragment, &meter).is_some(), "{input}");
+            meter.spent()
+        };
+        assert_eq!(
+            spent(&one_tag_with_attrs("p", 10)) - spent("<p>"),
+            12 + 10,
+            "gate 12, sink 10 more"
+        );
+        let token = spent("<p><b x=1><p>") - spent("<p><b><p>");
+        assert_eq!(token, 2 + 1, "the token: gate 1 + 1; the element: sink 1 more");
+        let with_clone = spent("<p><b x=1><p>x") - spent("<p><b><p>x");
+        assert_eq!(with_clone - token, 1, "the clone: sink 1 more, gate nothing");
+        for (file, source) in [
+            ("xss_dom.rs", include_str!("xss_dom.rs")),
+            ("xss_dom/parse.rs", include_str!("xss_dom/parse.rs")),
+        ] {
+            assert!(
+                !source.contains(concat!(".class", "es(")),
+                "{file} asks scraper for an element's class list"
+            );
+        }
+    }
+
+    /// B10b design, section 4.3, the B10 review's R3c-2 mix: about 11 KiB of
+    /// `<head>` tags of 64 two-letter names, which the tree builder ignores
+    /// in body, put first so that both parses tokenize them, then 20
+    /// formatting tags of 62 short attributes and a `<div>` tail. Uncharged,
+    /// the filler cost about 190 units for 2 ms and the mix was admitted at
+    /// 22 943 units in 4.1 ms. Now the filler alone, 54 whole tags, spends
+    /// 64 + 64 units a tag in each parse, about 14 000 over both, and the mix
+    /// is declined in the reparse.
+    #[test]
+    fn the_r3c2_mix_is_declined_or_cheap() {
+        let formatting: String = (0..20).map(|i| fmt_tag("b", 62, i)).collect();
+        let dense = format!("<div>{formatting}</div>{}", "x<div></div>".repeat(60));
+        let room = XSS_MAX_INPUT_BYTES - 8 - "<body>".len() - dense.len();
+        let head = two_letter_tag("head", 64);
+        let heads = room / head.len();
+        let filler = head.repeat(heads);
+        let alone = call(&format!("<body>{filler}"));
+        assert!(
+            heads >= 54 && !alone.degraded && alone.parses == 2 && alone.spent >= count(2 * heads * 128),
+            "{heads} <head> filler tags, both parses: {alone:?}"
+        );
+        let mix = format!("<body>{filler}{dense}");
+        assert!(mix.len() <= XSS_MAX_INPUT_BYTES && within_parse_caps(&mix));
+        let call = call(&mix);
+        assert!(
+            call.degraded && call.parses == 2 && call.declines == 1 && call.spent <= METER_BOUND,
+            "the mix: the reparse is declined within the bound: {call:?}"
+        );
+    }
+
+    /// `<nobr><p>`, `k` formatting tags of one dynamic name over the twelve
+    /// formatting names other than `nobr` and `a`, then `</p><nobr>x`: the
+    /// second `<nobr>` rebuilds the `k` entries, runs the adoption agency on
+    /// the first, which is still in scope, and rebuilds them again (B10b
+    /// review F4).
+    fn nobr_rebuilt_twice(k: usize) -> String {
+        const NAMES: [&str; 12] = [
+            "b", "big", "code", "em", "font", "i", "s", "small", "strike", "strong", "tt", "u",
+        ];
+        let mut s = format!("{PAYLOAD}<nobr><p>");
+        for i in 0..k {
+            let _ = write!(
+                s,
+                "<{} data-hot={i}>",
+                NAMES.get(i % NAMES.len()).copied().unwrap_or("b")
+            );
+        }
+        s.push_str("</p><nobr>x");
+        s
+    }
+
+    /// B10b design, Addendum 1, A1.9.7 (U8): what the gate allows each token
+    /// covers what the token creates. For every forwarded token of every
+    /// shape below, the growth of the call's creations of dynamic names over
+    /// the tree builder's run is at most the headroom the gate allowed it, in
+    /// total and, per bucket of names, times the most of the view's names
+    /// that share a bucket. For an admitted view, the count at the end of the
+    /// call equals the one the last check read: nothing after the last check,
+    /// the walks included, creates a dynamic name. A declined view ends at
+    /// most one tag's interns past its last check. The shapes: every path of
+    /// A1.2, the shapes of the tests above, the search's dynamic-name filler
+    /// before a dense family, and the benign B1 to B6.
+    #[test]
+    fn headroom_covers_every_token() {
+        let n = "data-op-name";
+        let filler = format!("<body>{}", tags_with("head", &long_names("data-f", 512), 64));
+        let shapes: Vec<(&str, String)> = vec![
+            (
+                "start tag names",
+                format!("{PAYLOAD}{}", format!("<{n}>x</{n}>").repeat(40)),
+            ),
+            (
+                "plain attributes",
+                format!("{PAYLOAD}{}", tags_with("p", &long_names("data-a", 200), 8)),
+            ),
+            ("formatting attributes", format!("{PAYLOAD}<p>{}", hot_bold(18))),
+            (
+                "reconstruction, 50 times",
+                format!("{PAYLOAD}<p><b {n} data-op-other>{}", "<p>x".repeat(50)),
+            ),
+            (
+                "adoption agency",
+                format!("{PAYLOAD}{}", format!("<b {n}=1><p>x</b>y</p>").repeat(20)),
+            ),
+            (
+                "misnested <a>",
+                format!("{PAYLOAD}{}", format!("<a {n}=1>x<div><a {n}=2>y</div>").repeat(20)),
+            ),
+            ("<a> rebuilt", format!("{PAYLOAD}<p><a {n}=1></p>{}", "<p>x".repeat(20))),
+            (
+                "misnested <a> past eight <div>, rebuilt",
+                format!(
+                    "{PAYLOAD}{}{}",
+                    (0..28).fold(String::new(), |mut s, i| {
+                        let _ = write!(s, "<a {n}={i} data-op-other={i}>{}", "<div>".repeat(8));
+                        s
+                    }),
+                    "</div>x".repeat(20)
+                ),
+            ),
+            (
+                "<a> in table cells, rebuilt",
+                format!(
+                    "{PAYLOAD}<table><tr>{}</table>",
+                    format!("<td><a {n}=1><p>x</p><p>y</td>").repeat(20)
+                ),
+            ),
+            (
+                "misnested <nobr> over <b>",
+                format!("{PAYLOAD}{}", format!("<nobr><b {n}=1><nobr>x").repeat(10)),
+            ),
+            ("<nobr> rebuilt twice, 36 entries", nobr_rebuilt_twice(36)),
+            ("<nobr> rebuilt twice, 40 entries", nobr_rebuilt_twice(40)),
+            ("<nobr> rebuilt twice, 42 entries", nobr_rebuilt_twice(42)),
+            ("<nobr> rebuilt twice, 44 entries", nobr_rebuilt_twice(44)),
+            (
+                "end-tag scan at depth 250",
+                format!("{PAYLOAD}{}</{n}>", open_spans(250)),
+            ),
+            (
+                "end tag matched under 20",
+                format!("{PAYLOAD}<{n}>{}</{n}>", open_spans(20)),
+            ),
+            (
+                "end-tag attributes",
+                format!("{PAYLOAD}{}", tags_with("/p", &long_names("data-e", 200), 4)),
+            ),
+            (
+                "ignored tags",
+                format!("{PAYLOAD}{}", tags_with("head", &long_names("data-h", 200), 4)),
+            ),
+            (
+                "foreign content",
+                format!("{PAYLOAD}<svg>{}</svg>", format!("<{n} {n}=1/>").repeat(40)),
+            ),
+            (
+                "svg and math start tags",
+                format!(
+                    "{PAYLOAD}{}",
+                    format!("<svg {n}=1></svg><math {n}=1></math>").repeat(20)
+                ),
+            ),
+            (
+                "foster parenting",
+                format!("{PAYLOAD}<table>{}</table>", format!("<{n} {n}=1>").repeat(30)),
+            ),
+            (
+                "U1, 158 tags of four",
+                format!("{PAYLOAD}{}", tags_with("p", &long_names("data-x", 158 * 4), 4)),
+            ),
+            ("U5, 254 <p N>", format!("{PAYLOAD}{}", format!("<p {n}>").repeat(254))),
+            (
+                "U6, two scans",
+                format!("{PAYLOAD}{}{}", open_spans(250), format!("</{n}>").repeat(2)),
+            ),
+            (
+                "U7, ten <b> rebuilt",
+                format!("{PAYLOAD}<p>{}</p>{}", hot_bold(10), "<p>x".repeat(12)),
+            ),
+            ("U9, 30 icons", format!("{PAYLOAD}{}", icons(30))),
+            ("U9, 51 icons", format!("{PAYLOAD}{}", icons(51))),
+            ("declined: U9, 80 icons", format!("{PAYLOAD}{}", icons(80))),
+            ("dynamic filler, both parses", format!("{filler}{PAYLOAD}")),
+            (
+                "dynamic filler, then reconstruction",
+                format!("{filler}{}", recon("<p>", "b", 20, 20, "<p>x", 40)),
+            ),
+            (
+                "dynamic filler, then misnested <a>",
+                format!("{filler}{}", misnested("a", 20, 20, 4)),
+            ),
+            (
+                "declined: 255 <p N>",
+                format!("{}{PAYLOAD}", format!("<p {n}>").repeat(255)),
+            ),
+            (
+                "declined: 250 <span> and 250 </N>",
+                format!("{}{}", open_spans(250), format!("</{n}>").repeat(250)),
+            ),
+            ("declined: U9, 73 <b>", format!("<p>{}{PAYLOAD}", hot_bold(73))),
+            (
+                "declined: U9, 20 <b> of 8 names",
+                format!("<p>{}{PAYLOAD}", wide_bold(20)),
+            ),
+            (
+                "declined: U7, ten <b> rebuilt 40 times",
+                format!("<p>{}</p>{}{PAYLOAD}", hot_bold(10), "<p>x".repeat(40)),
+            ),
+        ];
+        let mut failures = Vec::new();
+        let mut report = Vec::new();
+        for (label, input) in shapes.into_iter().chain(
+            dynamic_name_corpus()
+                .into_iter()
+                .map(|(label, markup, _)| (label, format!("{markup}{PAYLOAD}"))),
+        ) {
+            let (call, growth, names) = recorded_call(&input);
+            let per_bucket = names_per_bucket(&names);
+            let mut worst = (0u32, 0u32);
+            for (i, g) in growth.iter().enumerate() {
+                let total = g.after.0.saturating_sub(g.before.0);
+                let hottest = g.after.1.saturating_sub(g.before.1);
+                if total > g.room.0 || hottest > g.room.1.saturating_mul(per_bucket) {
+                    failures.push(format!(
+                        "{label}: token {i} grew ({total}, {hottest}) past its room {:?} x {per_bucket}",
+                        g.room
+                    ));
+                }
+                worst = (worst.0.max(total), worst.1.max(hottest));
+            }
+            let end = if call.degraded {
+                call.creations <= call.checked.0.saturating_add(65)
+                    && call.hottest <= call.checked.1.saturating_add(65)
+                    && call.hottest <= XSS_MAX_NAME_CREATIONS_PER_NAME.saturating_add(65)
+            } else {
+                (call.creations, call.hottest) == call.checked
+            };
+            if !end {
+                failures.push(format!("{label}: created after the last check: {call:?}"));
+            }
+            report.push(format!(
+                "{label}: {} tokens, largest growth {worst:?}, names per bucket {per_bucket}, {call:?}",
+                growth.len()
+            ));
+        }
+        assert_eq!(failures, Vec::<String>::new(), "{report:#?}");
     }
 
     // ── Default-off weak signal (dangling_open_tag) ────────────────────────────
