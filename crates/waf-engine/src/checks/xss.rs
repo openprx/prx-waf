@@ -3,7 +3,8 @@ use std::sync::LazyLock;
 use regex::{Regex, RegexSet};
 use waf_common::{DetectionResult, Phase, RequestCtx};
 
-use super::{Check, Lane1BodyBudget, request_targets};
+use super::lane1_match::{self, DFA_2_MIB, Lane1Regex, XSS_016_GAP, Xss016Gap};
+use super::{Check, Lane1BodyBudget, Lane1Detector};
 
 static XSS_DESCS: &[&str] = &[
     "<script> tag",
@@ -30,84 +31,103 @@ static XSS_DESCS: &[&str] = &[
 /// failed to compile; `check()` then treats every request as a match
 /// (fail-closed) instead of falling back to `RegexSet::empty()`, which would
 /// match nothing and fail open.
-static XSS_SET: LazyLock<Option<RegexSet>> = LazyLock::new(|| {
-    match RegexSet::new([
-        // <script...>
-        r"(?i)<\s*/?\s*script[\s/>]",
-        // Event handlers: on[event]=
-        r"(?i)\bon(abort|blur|change|click|dblclick|drag|drop|error|focus|hashchange|input|keydown|keypress|keyup|load|message|mousedown|mousemove|mouseout|mouseover|mouseup|paste|popstate|reset|resize|scroll|select|submit|touchend|touchmove|touchstart|unload|wheel)\s*=",
-        // ── XSS-003 — javascript: URI ────────────────────────────────────────
-        // The letter-by-letter `[\s]*` spacing is kept (it is what defeats
-        // `j a v a s c r i p t:` obfuscation), but the bare colon match blocked
-        // any prose that names the language with a colon after it —
-        // "JavaScript: The Good Parts", "JavaScript: null vs undefined" — which
-        // is everyday CMS/blog/docs content. A URI is only dangerous if
-        // something executable follows the colon.
-        concat!(
-            r"(?i)j[\s]*a[\s]*v[\s]*a[\s]*s[\s]*c[\s]*r[\s]*i[\s]*p[\s]*t[\s]*:[\s]{0,4}",
-            r"(?:[a-z_$][\w$.]{0,32}[\s]{0,4}[(\[]",
-            r"|//|/\*|void|alert|prompt|confirm|eval|document|window|location|top\b|self\b|this\b",
-            r"|fetch|import|new[\s]|&#|%[0-9a-f]{2}|\\u00)",
-        ),
-        // vbscript:
-        r"(?i)v[\s]*b[\s]*s[\s]*c[\s]*r[\s]*i[\s]*p[\s]*t[\s]*:",
-        // CSS expression()
-        r"(?i)expression\s*\(",
-        // data: URIs with html content
-        r"(?i)data:\s*text/html",
-        // document.cookie / document.write / document.location
-        r"(?i)document\s*\.\s*(cookie|write|writeln|body|location|domain|referrer)",
-        // eval(
-        r"(?i)\beval\s*\(",
-        // ── XSS-009 — `.innerHTML =` ─────────────────────────────────────────
-        // A bare `.innerHTML =` is ordinary JavaScript and appears in every
-        // code-review / snippet-sharing payload (`el.innerHTML = escapeHtml(x)`).
-        // Only an assignment whose right-hand side actually starts markup is a
-        // sink being fed a payload.
-        r"(?i)\.innerHTML\s*=\s*[`'\x22]?\s*(?:<|&lt;|&#)",
-        // fromCharCode
-        r"(?i)\bfromCharCode\b",
-        // ── XSS-011 — HTML numeric character reference ───────────────────────
-        // `&#<any number>;` matched every typographic entity in ordinary rich
-        // text (`Caf&#233;`, `&#8217;`, `&#8212;`) — a 403 on any CMS/editor
-        // payload. Only two things make an entity an attack: it encodes a
-        // markup-critical character (`<`, `>`, `"`, `'`, backtick), or the
-        // input is a long unbroken entity run, which is the classic
-        // fully-encoded `javascript:` obfuscation.
-        concat!(
-            r"(?:&#\s*0*(?:x0*(?:3[ceCE]|2[27]|60)|60|62|34|39|96)\s*;",
-            r"|(?:&#\s*x?0*[0-9a-fA-F]{1,6}\s*;){8,})",
-        ),
-        // <svg onload=...>
-        r"(?i)<\s*svg[^>]*\bon\w+\s*=",
-        // <img src=javascript:
-        r"(?i)<\s*img[^>]*src\s*=\s*javascript:",
-        // <iframe ...>
-        r"(?i)<\s*iframe[\s/>]",
-        // <object> / <embed>
-        r"(?i)<\s*(object|embed)[\s/>]",
-        // ── XSS-016 — inline SVG / MathML vector ─────────────────────────────
-        // A plain `<svg>` is inert markup — an icon in a rich-text field or an
-        // uploaded logo — and blocking it 403s ordinary content. The vector is
-        // always what the element *carries*: a nested script, an event handler
-        // (also covered by XSS-002/XSS-012), an `xlink:href`, or one of the SVG
-        // elements that can execute (`use`, `animate`, `set`, `foreignObject`,
-        // MathML `maction`).
-        concat!(
-            r"(?i)<\s*(?:svg|math)\b[\s\S]{0,300}?",
-            r"(?:<\s*script|\bon\w{2,20}\s*=|xlink:href|<\s*(?:use|animate|set|foreignobject|maction)\b)",
-        ),
-    ]) {
-        Ok(set) => Some(set),
-        Err(e) => {
-            tracing::error!(
-                "BUG: XSS regex set failed to compile: {e} — failing closed \
-                 (this checker will now flag every request until the code is fixed)"
-            );
-            None
-        }
-    }
-});
+static XSS_SET: LazyLock<Option<RegexSet>> = LazyLock::new(|| XSS_SET_REGEX.build_set());
+
+/// [`XSS_SET`] as declared: its patterns and its lazy DFA cache capacity.
+const XSS_SET_REGEX: Lane1Regex = Lane1Regex {
+    name: "XSS set",
+    patterns: XSS_PATTERNS,
+    set: true,
+    finds: false,
+    dfa_size_limit: XSS_SET_DFA_SIZE_LIMIT,
+};
+
+/// [`XSS_SET`]'s lazy DFA cache capacity, per thread. The set fills 0.75 MiB
+/// over the DFA stability corpus; 4 MiB is what the B53 design measured for
+/// inputs built against the bounded `\w` and `[\w$.]` runs of XSS-003.
+const XSS_SET_DFA_SIZE_LIMIT: usize = 4 << 20;
+
+/// The rule (XSS-001 is 0) each [`XSS_SET`] pattern reports, by set index.
+const XSS_RULE_OF_SET: [usize; 15] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
+
+/// XSS-016's rule index; it is matched by [`XSS_016_GAP`], not by [`XSS_SET`].
+const XSS_016_RULE: usize = 15;
+
+/// XSS-017's rule index; it is not a member of [`XSS_SET`].
+const XSS_017_RULE: usize = 16;
+
+const XSS_PATTERNS: &[&str] = &[
+    // <script...>
+    r"(?i)<\s*/?\s*script[\s/>]",
+    // Event handlers: on[event]= (WB-1, see `lane1_match`)
+    r"(?i)(?:^|\W)on(abort|blur|change|click|dblclick|drag|drop|error|focus|hashchange|input|keydown|keypress|keyup|load|message|mousedown|mousemove|mouseout|mouseover|mouseup|paste|popstate|reset|resize|scroll|select|submit|touchend|touchmove|touchstart|unload|wheel)\s*=",
+    // ── XSS-003 — javascript: URI ────────────────────────────────────────
+    // The letter-by-letter `[\s]*` spacing is kept (it is what defeats
+    // `j a v a s c r i p t:` obfuscation), but the bare colon match blocked
+    // any prose that names the language with a colon after it —
+    // "JavaScript: The Good Parts", "JavaScript: null vs undefined" — which
+    // is everyday CMS/blog/docs content. A URI is only dangerous if
+    // something executable follows the colon. The boundaries after `top`,
+    // `self` and `this` end the pattern: WB-2.
+    concat!(
+        r"(?i)j[\s]*a[\s]*v[\s]*a[\s]*s[\s]*c[\s]*r[\s]*i[\s]*p[\s]*t[\s]*:[\s]{0,4}",
+        r"(?:[a-z_$][\w$.]{0,32}[\s]{0,4}[(\[]",
+        r"|//|/\*|void|alert|prompt|confirm|eval|document|window|location|top(?:$|\W)|self(?:$|\W)|this(?:$|\W)",
+        r"|fetch|import|new[\s]|&#|%[0-9a-f]{2}|\\u00)",
+    ),
+    // vbscript:
+    r"(?i)v[\s]*b[\s]*s[\s]*c[\s]*r[\s]*i[\s]*p[\s]*t[\s]*:",
+    // CSS expression()
+    r"(?i)expression\s*\(",
+    // data: URIs with html content
+    r"(?i)data:\s*text/html",
+    // document.cookie / document.write / document.location
+    r"(?i)document\s*\.\s*(cookie|write|writeln|body|location|domain|referrer)",
+    // eval( (WB-1)
+    r"(?i)(?:^|\W)eval\s*\(",
+    // ── XSS-009 — `.innerHTML =` ─────────────────────────────────────────
+    // A bare `.innerHTML =` is ordinary JavaScript and appears in every
+    // code-review / snippet-sharing payload (`el.innerHTML = escapeHtml(x)`).
+    // Only an assignment whose right-hand side actually starts markup is a
+    // sink being fed a payload.
+    r"(?i)\.innerHTML\s*=\s*[`'\x22]?\s*(?:<|&lt;|&#)",
+    // fromCharCode (WB-1, WB-2)
+    r"(?i)(?:^|\W)fromCharCode(?:$|\W)",
+    // ── XSS-011 — HTML numeric character reference ───────────────────────
+    // `&#<any number>;` matched every typographic entity in ordinary rich
+    // text (`Caf&#233;`, `&#8217;`, `&#8212;`) — a 403 on any CMS/editor
+    // payload. Only two things make an entity an attack: it encodes a
+    // markup-critical character (`<`, `>`, `"`, `'`, backtick), or the
+    // input is a long unbroken entity run, which is the classic
+    // fully-encoded `javascript:` obfuscation.
+    concat!(
+        r"(?:&#\s*0*(?:x0*(?:3[ceCE]|2[27]|60)|60|62|34|39|96)\s*;",
+        r"|(?:&#\s*x?0*[0-9a-fA-F]{1,6}\s*;){8,})",
+    ),
+    // <svg onload=...>
+    //
+    // Was `<\s*svg[^>]*\bon\w+\s*=` (WB-5): the boundary before `o` needs a
+    // non-word char in front of it. With an empty `[^>]*` that char is the
+    // `g` of `svg`, so the run is never empty and its last char is a non-word
+    // char other than `>`.
+    r"(?i)<\s*svg[^>]*[^>\w]on\w+\s*=",
+    // <img src=javascript:
+    r"(?i)<\s*img[^>]*src\s*=\s*javascript:",
+    // <iframe ...>
+    r"(?i)<\s*iframe[\s/>]",
+    // <object> / <embed>
+    r"(?i)<\s*(object|embed)[\s/>]",
+    // ── XSS-016 — inline SVG / MathML vector ─────────────────────────────
+    // A plain `<svg>` is inert markup — an icon in a rich-text field or an
+    // uploaded logo — and blocking it 403s ordinary content. The vector is
+    // always what the element *carries*: a nested script, an event handler
+    // (also covered by XSS-002/XSS-012), an `xlink:href`, or one of the SVG
+    // elements that can execute (`use`, `animate`, `set`, `foreignObject`,
+    // MathML `maction`).
+    //
+    // It is matched in code by [`XSS_016_GAP`], not here: its 300-char gap
+    // multiplies the states of the set's lazy DFA.
+];
 
 // ── XSS-017 — any `on*=` handler inside a markup tag ─────────────────
 // XSS-002 names 35 events; browsers ship well over a hundred
@@ -140,16 +160,16 @@ const XSS_017: &str = concat!(
 );
 
 /// XSS-017 compiled on its own; `None` fails closed exactly as a failed set does.
-static XSS_017_RE: LazyLock<Option<Regex>> = LazyLock::new(|| match Regex::new(XSS_017) {
-    Ok(re) => Some(re),
-    Err(e) => {
-        tracing::error!(
-            "BUG: XSS-017 failed to compile: {e} — failing closed \
-             (this checker will now flag every request until the code is fixed)"
-        );
-        None
-    }
-});
+static XSS_017_RE: LazyLock<Option<Regex>> = LazyLock::new(|| XSS_017_REGEX.build());
+
+/// [`XSS_017_RE`] as declared.
+const XSS_017_REGEX: Lane1Regex = Lane1Regex {
+    name: "XSS-017",
+    patterns: &[XSS_017],
+    set: false,
+    finds: false,
+    dfa_size_limit: DFA_2_MIB,
+};
 
 /// XSS detection checker.
 pub struct XssCheck {
@@ -185,46 +205,95 @@ impl Default for XssCheck {
     }
 }
 
+impl XssCheck {
+    /// Every rule that matches `value`, ascending (XSS-001 is 0); empty when a
+    /// pattern set failed to compile. The exactness test compares it with the
+    /// patterns as they were before the linear-time rewrite.
+    #[doc(hidden)]
+    pub fn matched_rules(&self, value: &str) -> Vec<usize> {
+        let (Some(set), Some(svg), Some(handler)) = (XSS_SET.as_ref(), XSS_016_GAP.as_ref(), XSS_017_RE.as_ref())
+        else {
+            return Vec::new();
+        };
+        let mut rules: Vec<usize> = set
+            .matches(value)
+            .iter()
+            .filter_map(|i| XSS_RULE_OF_SET.get(i).copied())
+            .collect();
+        if svg.is_match(value) {
+            rules.push(XSS_016_RULE);
+        }
+        if handler.is_match(value) {
+            rules.push(XSS_017_RULE);
+        }
+        rules.sort_unstable();
+        rules
+    }
+
+    /// Every regex this detector runs, as the DFA stability test rebuilds them.
+    #[doc(hidden)]
+    pub fn lane1_regexes() -> Vec<Lane1Regex> {
+        let mut regexes = vec![XSS_SET_REGEX, XSS_017_REGEX];
+        regexes.extend(Xss016Gap::REGEXES);
+        regexes
+    }
+}
+
+/// The verdict for `rule` (XSS-001 is 0) found in `location`.
+fn detection(rule: usize, location: &str) -> DetectionResult {
+    let desc = XSS_DESCS.get(rule).copied().unwrap_or("XSS pattern");
+    DetectionResult {
+        rule_id: Some(format!("XSS-{:03}", rule + 1)),
+        rule_name: "XSS".to_string(),
+        phase: Phase::Xss,
+        detail: format!("{desc} detected in {location}"),
+    }
+}
+
+impl Lane1Detector for XssCheck {
+    fn enabled(&self, ctx: &RequestCtx) -> bool {
+        ctx.host_config.defense_config.xss
+    }
+
+    fn fail_closed(&self) -> Option<DetectionResult> {
+        // Fail-closed: the pattern set failed to compile at startup.
+        (XSS_SET.is_none() || XSS_016_GAP.is_none() || XSS_017_RE.is_none()).then(|| DetectionResult {
+            rule_id: Some("XSS-000".to_string()),
+            rule_name: "XSS".to_string(),
+            phase: Phase::Xss,
+            detail: "fail-closed: XSS pattern set failed to compile at startup".to_string(),
+        })
+    }
+
+    fn scan_target(&self, location: &str, value: &str) -> Option<DetectionResult> {
+        let (Some(set), Some(svg), Some(handler)) = (XSS_SET.as_ref(), XSS_016_GAP.as_ref(), XSS_017_RE.as_ref())
+        else {
+            return None;
+        };
+        if let Some(rule) = set
+            .matches(value)
+            .iter()
+            .next()
+            .and_then(|i| XSS_RULE_OF_SET.get(i).copied())
+        {
+            return Some(detection(rule, location));
+        }
+        // XSS-016 was the set's last member, so it runs when the set found
+        // nothing.
+        if svg.is_match(value) {
+            return Some(detection(XSS_016_RULE, location));
+        }
+        // XSS-017 runs after the set, on a value that holds both characters
+        // it needs, so the rule reported is the one it was as the set's last
+        // member.
+        (value.contains('<') && value.contains('=') && handler.is_match(value))
+            .then(|| detection(XSS_017_RULE, location))
+    }
+}
+
 impl Check for XssCheck {
     fn check(&self, ctx: &RequestCtx) -> Option<DetectionResult> {
-        if !ctx.host_config.defense_config.xss {
-            return None;
-        }
-
-        let (Some(set), Some(handler)) = (XSS_SET.as_ref(), XSS_017_RE.as_ref()) else {
-            // Fail-closed: the pattern set failed to compile at startup.
-            return Some(DetectionResult {
-                rule_id: Some("XSS-000".to_string()),
-                rule_name: "XSS".to_string(),
-                phase: Phase::Xss,
-                detail: "fail-closed: XSS pattern set failed to compile at startup".to_string(),
-            });
-        };
-
-        for (location, value) in request_targets(ctx, self.body_budget) {
-            let matches = set.matches(&value);
-            if matches.matched_any() {
-                let idx = matches.iter().next().unwrap_or(0);
-                let desc = XSS_DESCS.get(idx).copied().unwrap_or("XSS pattern");
-                return Some(DetectionResult {
-                    rule_id: Some(format!("XSS-{:03}", idx + 1)),
-                    rule_name: "XSS".to_string(),
-                    phase: Phase::Xss,
-                    detail: format!("{desc} detected in {location}"),
-                });
-            }
-            if value.contains('<') && value.contains('=') && handler.is_match(&value) {
-                // XSS-017's entry: the set holds XSS-001 to XSS-016.
-                let desc = XSS_DESCS.get(16).copied().unwrap_or("XSS pattern");
-                return Some(DetectionResult {
-                    rule_id: Some("XSS-017".to_string()),
-                    rule_name: "XSS".to_string(),
-                    phase: Phase::Xss,
-                    detail: format!("{desc} detected in {location}"),
-                });
-            }
-        }
-        None
+        lane1_match::check_request(self, ctx, self.body_budget)
     }
 }
 
@@ -414,5 +483,18 @@ mod tests {
                 "benign text must not fire: {body}"
             );
         }
+    }
+
+    /// XSS-016 runs outside the set, yet reports after every set rule and
+    /// before XSS-017, as it did as the set's last member.
+    #[test]
+    fn svg_vector_keeps_its_place_in_the_rule_order() {
+        let check = XssCheck::new();
+        let rule = |value: &str| check.scan_target("body", value).and_then(|d| d.rule_id);
+        assert_eq!(rule("<svg><use href=#x>").as_deref(), Some("XSS-016"));
+        assert_eq!(rule("<svg><script>").as_deref(), Some("XSS-001"));
+        assert_eq!(rule("<math><maction ontoggle=x>").as_deref(), Some("XSS-016"));
+        assert_eq!(rule("<p ontoggle=x>").as_deref(), Some("XSS-017"));
+        assert_eq!(check.matched_rules("<math><maction ontoggle=x>"), [15, 16]);
     }
 }

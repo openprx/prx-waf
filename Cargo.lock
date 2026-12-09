@@ -5752,6 +5752,7 @@ dependencies = [
  "quick-xml",
  "rand 0.8.8",
  "regex",
+ "regex-automata",
  "reqwest",
  "rhai",
  "rustls",

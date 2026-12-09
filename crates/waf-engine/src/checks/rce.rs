@@ -4,7 +4,8 @@ use std::sync::LazyLock;
 use regex::{Regex, RegexSet};
 use waf_common::{DetectionResult, Phase, RequestCtx};
 
-use super::{Check, Lane1BodyBudget, request_targets};
+use super::lane1_match::{self, DFA_2_MIB, Lane1Regex, SeparatorShape};
+use super::{Check, Lane1BodyBudget, Lane1Detector};
 
 static RCE_DESCS: &[&str] = &[
     "shell command via pipe/semicolon (|; with command)",
@@ -84,12 +85,14 @@ static RCE_DESCS: &[&str] = &[
 // the separator; the bare forms are shape 7 below.
 //
 // Four further shapes are recognised, each scoped so the prose and field-list
-// cases above stay clean. They are separate patterns ([`RCE_001_PIPE`],
-// [`RCE_001_LINE`], [`RCE_001_QUOTED`], [`RCE_001_PAD`]) reported as RCE-001,
-// not alternatives of this one: added to [`RCE_SET`] they multiply the states
-// its lazy DFA has to build, and on a 64 KiB body the set falls off the DFA
-// and runs some 90 times slower. On their own each costs about as much as one
-// more pass of the set, and each runs only on a value that holds the
+// cases above stay clean. They are separate matchers (shapes 4 and 5 and branch
+// (g) of shape 7 in [`SeparatorShape`], shape 6 in [`RCE_001_QUOTED`],
+// branches (e) and (f) of shape 7 in [`RCE_001_PAD`]) reported as RCE-001, not
+// alternatives of this one: added to [`RCE_SET`] they multiply the states its
+// lazy DFA has to build, and on a 64 KiB body the set falls off the DFA and
+// runs some 90 times slower. Shapes 4 and 5 and branch (g) are matched from
+// their separators in linear time, as their own regexes fell off the lazy DFA
+// on long runs of head chars. Each runs only on a value that holds the
 // characters it needs.
 //
 //  4. **A lone `|` in front of an ambiguous name** (`127.0.0.1|id`). Branch (b)
@@ -144,9 +147,19 @@ static RCE_DESCS: &[&str] = &[
 // shell's word-splitting quotes, empty expansions and line continuations
 // removed (see [`without_shell_quoting`]), so `w'h'oami`, `c"u"rl`,
 // `who$()ami` and `;$1 id` read as the commands a shell would run.
+//
+// The run after an opener in the value-boundary prefix holds no opener (the
+// "last opener" form). The old run allowed them, but every opener is itself a
+// run char, so a match whose run holds one is also a match that starts at the
+// last such opener, with a shorter opener-free run and the same end; the
+// narrowed form matches the same values and keeps the lazy DFA small. The same
+// holds for RCE-003 and RCE-007, which share the prefix, and for the head of
+// shape 7's branches (e) and (f); the value-like heads of shapes 4 and 5 and of
+// shape 7's branch (g) are checked from the nearest opener the same way in
+// [`SeparatorShape`].
 const RCE_001: &str = concat!(
     // (1) value-boundary prefix
-    r#"(?:^[^\s|;&`]{1,64}|[=?:,"'\[{(][^\s|;&`]{0,64})"#,
+    r#"(?:^[^\s|;&`]{1,64}|[=?:,"'\[{(][^\s|;&`=?:,"'\[{(]{0,64})"#,
     r"(?:",
     // (a) any separator + unambiguous command, bare
     r"[|;&`]{1,2}[ \t]*",
@@ -171,27 +184,6 @@ const RCE_001: &str = concat!(
     r")",
 );
 
-/// RCE-001 shape 4: a lone `|` before an ambiguous command, behind a
-/// value-like head or opening the value.
-const RCE_001_PIPE: &str = concat!(
-    r#"(?:^|[=?:,"'\[{(])"#,
-    r"(?:(?:[^\s|;&`]{0,63}[0-9]|[^\s|;&`]{0,64}[./][A-Za-z0-9_-][^\s|;&`]{0,64})\|[ \t]*|\|)",
-    r"(?:cat|ls|dir|sh|fish|nc|python[23]?|perl|ruby|php|exec|system|id|rm|echo|base64)",
-    r"(?:$|[^\w=.|-])",
-);
-
-/// RCE-001 shape 5: a line break as the separator, behind a value-like head or
-/// opening the value, optionally with a separator and blanks in front of it.
-/// The run in front of such a separator may hold a CR; with no separator, a CR
-/// is the break.
-const RCE_001_LINE: &str = concat!(
-    r#"(?:(?:^|[=?:,"'\[{(])(?:[^\s|;&`]{0,63}[0-9]|[^\s|;&`]{0,64}[./][A-Za-z0-9_-][^\s|;&`]{0,64})|^|=)"#,
-    r"(?:[^\S\n]*(?:[;&`]{1,2}|\|\|?)[^\S\r\n]*|[^\S\r\n]*)[\r\n][\r\n \t\x0b\x0c]*",
-    r"(?:(?:whoami|uname|passthru|popen|mkfifo|chmod|nmap|ncat|wget|curl|bash|zsh)(?:$|[\s;|&`])",
-    r"|(?:cat|ls|dir|sh|fish|nc|netcat|python[23]?|perl|ruby|php|exec|system|id|rm|echo|base64|chown|dd|shred)",
-    r"(?:[ \t]*(?:$|[\r\n;|&`])|[ \t]+(?:[-+]{1,2}[A-Za-z0-9]|[^\s;|&`]{0,40}/|[0-9])))",
-);
-
 /// RCE-001 shape 6: a command word wrapped whole in quotes right behind a
 /// separator, followed by an argument, or (`whoami`, `uname`) by the end of the
 /// value or another separator. A `"` counts as the end of the value: it closes
@@ -206,7 +198,7 @@ const RCE_001_LINE: &str = concat!(
 /// JSON body undecoded; the `\` of a closing `\"` also ends an argument-less
 /// `whoami` or `uname`.
 const RCE_001_QUOTED: &str = concat!(
-    r#"(?:^[^\s|;&`]{0,64}|[=?:,"'\[{(][^\s|;&`]{0,64})[^\S\n]*"#,
+    r#"(?:^[^\s|;&`]{0,64}|[=?:,"'\[{(][^\s|;&`=?:,"'\[{(]{0,64})[^\S\n]*"#,
     r"(?:[;&`\r\n]{1,2}|\|\|?)[ \t]*",
     r#"(?:(?:'(?:whoami|uname)'|\\?"(?:whoami|uname)\\?")[ \t]*(?:$|[;|&`\r\n"\\])"#,
     r"|(?:'(?:whoami|uname|curl|wget|nc|ncat|netcat|nmap|bash|zsh|sh|python[23]?|perl|ruby|php|cat|rm|chmod|base64|mkfifo)'",
@@ -214,12 +206,15 @@ const RCE_001_QUOTED: &str = concat!(
     r#"[ \t]+(?:[-+]{1,2}[a-z0-9]|[^\s;,'"|&]{0,40}[/.:0-9]))"#,
 );
 
-/// RCE-001 shape 7: a blank other than a space, tab or line feed in front of
-/// the separator, with the command bare behind it; see branches (e)-(g) in the
-/// shape list above. Every branch needs a CR, VT, FF or non-ASCII blank and a
-/// separator, which is what [`Rce001::may_hold_a_padded_separator`] checks.
+/// RCE-001 shape 7, branches (e) and (f): a blank other than a space, tab or
+/// line feed in front of the separator, with the command bare behind it; see
+/// the shape list above. Branch (g), behind a value-like head, is
+/// [`SeparatorShape::padded_matches`]: as part of this regex its head took the
+/// lazy DFA off on long runs of head chars at any cache capacity. Every branch
+/// needs a CR, VT, FF or non-ASCII blank and a separator, which is what
+/// [`Rce001::may_hold_a_padded_separator`] checks.
 const RCE_001_PAD: &str = concat!(
-    r#"(?:^[^\s|;&`]{1,64}|[=?:,"'\[{(][^\s|;&`]{0,64})"#,
+    r#"(?:^[^\s|;&`]{1,64}|[=?:,"'\[{(][^\s|;&`=?:,"'\[{(]{0,64})"#,
     r"(?:",
     // (e) a run of Unicode blanks, VT or FF, then a non-pipe separator
     r"[^\S \t\r\n]+(?:[;&`]{1,2}|\|\|)",
@@ -230,14 +225,6 @@ const RCE_001_PAD: &str = concat!(
     r"(?:whoami|uname|passthru|popen|mkfifo|chmod|nmap|ncat|wget|curl|bash|zsh",
     r"|cat|ls|dir|sh|fish|nc|python[23]?|perl|ruby|php|exec|system|id|rm|echo|base64)",
     r"(?:$|[^\w=.|-])",
-    r"|",
-    // (g) a value-like head, a run holding a blank other than a space, tab or
-    //     line feed, then any separator and blanks
-    r#"(?:^|[=?:,"'\[{(])(?:[^\s|;&`]{0,63}[0-9]|[^\s|;&`]{0,64}[./][A-Za-z0-9_-][^\s|;&`]{0,64})"#,
-    r"[^\S\n]*[^\S \t\n][^\S\n]*(?:[;&`]{1,2}|\|\|?)[ \t]*",
-    r"(?:whoami|uname|passthru|popen|mkfifo|chmod|nmap|ncat|wget|curl|bash|zsh",
-    r"|cat|ls|dir|sh|fish|nc|python[23]?|perl|ruby|php|exec|system|id|rm|echo|base64)",
-    r"(?:$|[^\w=.|-])",
 );
 
 /// Fail-closed compile result (Low-1): see the equivalent comment in
@@ -245,111 +232,171 @@ const RCE_001_PAD: &str = concat!(
 /// failed to compile; `check()` then treats every request as a match
 /// (fail-closed) instead of falling back to `RegexSet::empty()`, which would
 /// match nothing and fail open.
-static RCE_SET: LazyLock<Option<RegexSet>> = LazyLock::new(|| {
-    match RegexSet::new([
-        RCE_001,
-        // ── RCE-002 — $() command substitution ───────────────────────────────
-        // `$ (…)` with a space is NOT command substitution in any shell, so the
-        // original `\$\s*\(` only added false positives on prose
-        // (`total is $ (USD) 42`). Requiring the tight `$(` and rejecting a
-        // following `.`/`(` also clears the single most common benign hit:
-        // jQuery (`$(document).ready(…)`, `$('#a').val(1)`).
-        r"\$\([^)]{1,200}\)(?:$|[^.(])",
-        // ── RCE-003 — backtick command substitution ──────────────────────────
-        // `` `[^`]{1,200}` `` matched every markdown inline code span, i.e. a
-        // 403 on any doc/comment/issue body. Same value-boundary prefix as
-        // RCE-001 (an injected `` `id` `` sits directly behind the value head,
-        // a code span in prose does not) plus the requirement that the span
-        // actually starts with a command word.
-        concat!(
-            r#"(?:^[^\s|;&`]{1,64}|[=?:,"'\[{(][^\s|;&`]{0,64})"#,
-            r"`[ \t]*(?:/[a-z][a-z0-9/_.-]{0,24}/)?",
-            r"(?:cat|ls|dir|id|whoami|uname|wget|curl|nc|ncat|nmap|bash|sh|zsh|python[23]?|perl|ruby|php",
-            r"|rm|chmod|mkfifo|echo|base64|touch|mv|cp|dd|env|printenv|hostname|ifconfig|netstat|ps|which",
-            r"|system|exec|powershell|cmd)",
-            r"\b[^`]{0,200}`",
-        ),
-        // Sensitive file paths
-        r"(?i)/etc/passwd",
-        r"(?i)/proc/self",
-        r"(?i)/etc/shadow",
-        // ── RCE-007 — `&&` chained command ───────────────────────────────────
-        // Same value-boundary prefix as RCE-001 (see there), which is what
-        // separates an injected `?x=1 && ls` from a pasted transcript
-        // (`cd /tmp && ls`) or prose. Because the prefix already does the
-        // filtering, a *bare* command with blanks around `&&` is safe to keep
-        // here — that is the one shape RCE-001 branch (a)/(b) cannot see. The
-        // run in front of `&&` is any blank but a line feed, a CR included.
-        concat!(
-            r#"(?:^[^\s|;&`]{1,64}|[=?:,"'\[{(][^\s|;&`]{0,64})[^\S\n]*"#,
-            r"&&[ \t]*(?:cat|ls|wget|curl|bash|sh|nc|nmap|python|perl|ruby|rm|chmod|echo|base64|mkfifo)\b",
-        ),
-        // PHP opening tag
-        r"<\?php",
-        // ── RCE-009 — cmd.exe ────────────────────────────────────────────────
-        // The bare word blocked every Windows incident ticket that names the
-        // binary ("cmd.exe crashed on the CI runner"). An execution attempt is
-        // either a full path to the binary or an invocation with a switch.
-        r"(?i)(?:[\\/]cmd\.exe\b|cmd\.exe\b[\s\x22']{0,4}[/-][a-z])",
-        // ── RCE-010 — PowerShell ─────────────────────────────────────────────
-        // Same reasoning: `\bpowershell\b` blocked "run the powershell script".
-        // Require the invocation shape (a path, or a switch such as `-nop`,
-        // `-enc`, `-w hidden`).
-        r"(?i)(?:[\\/]powershell(?:\.exe)?\b|\bpowershell(?:\.exe)?\b[\s\x22']{0,4}[-/][a-z])",
-        // PHP functions commonly used in webshells
-        r"(?i)\bbase64_decode\s*\(",
-        r"(?i)\bsystem\s*\(",
-        // `exec(` — but not the JavaScript method call `re.exec(s)` /
-        // `$exec(`, which is ordinary code in a snippet-sharing or code-review
-        // payload. A PHP webshell `exec($_GET['c'])` still fires.
-        r"(?i)(?:^|[^\w.$])exec\s*\(",
-        r"(?i)\bpassthru\s*\(",
-        r"(?i)\bshell_exec\s*\(",
-        r"(?i)\bpopen\s*\(",
-        // Windows %SYSTEMROOT%
-        r"(?i)%SystemRoot%",
-        // ── RCE-018/019 — curl / wget fetching an external URL ───────────────
-        // `\bcurl\s+https?://` blocked every API-documentation payload that
-        // shows a copy-paste example, which is the single most common body an
-        // API/dev-tools product receives. What makes a fetch an attack is that
-        // it is *chained onto something else* — a separator in front of it —
-        // not that a URL follows the word. The chained form is what RCE-001
-        // branch (d) sees too; these keep their own rule id for the flagged
-        // variants (`;curl -sk -o /tmp/p https://…`).
-        r"(?i)[|;&`][ \t]*curl[ \t]+(?:-{1,2}[a-z]{1,12}[ \t]+){0,4}https?://",
-        r"(?i)[|;&`][ \t]*wget[ \t]+(?:-{1,2}[a-z]{1,12}[ \t]+){0,4}https?://",
-        // ── RCE-020 — netcat reverse / bind shell ────────────────────────────
-        // The original `\bnc\b.*-[el]` had an unbounded `.*`: any text
-        // containing the token `nc` and, anywhere later in the same value, a
-        // `-e`/`-l` matched (`{"state":"nc","tag":"e-learning"}`). The flag has
-        // to belong to the same invocation, so it must arrive within a few
-        // argument tokens.
-        r"(?i)\bnc(?:at)?[ \t]+(?:[^\s;|&]{1,40}[ \t]+){0,4}-[el]\b",
-        // Interpreter exec flag: `sh -c id`, `bash -c "..."`, `python -c "..."`,
-        // `perl -e`, `ruby -e`, `node -e`, `--command`/`-eval` variants. Plain
-        // command injection through an interpreter that carries no shell
-        // metacharacter otherwise slips past every pattern above.
-        r"(?i)\b(?:sh|bash|zsh|ksh|dash|ash|busybox|python[0-9.]*|perl|ruby|node|nodejs|php|pwsh|powershell)\s+-{1,2}(?:c|e|eval|command)\b",
-    ]) {
-        Ok(set) => Some(set),
-        Err(e) => {
-            tracing::error!(
-                "BUG: RCE regex set failed to compile: {e} — failing closed \
-                 (this checker will now flag every request until the code is fixed)"
-            );
-            None
-        }
-    }
-});
+static RCE_SET: LazyLock<Option<RegexSet>> = LazyLock::new(|| RCE_SET_REGEX.build_set());
 
-/// RCE-001's five patterns as standalone matchers: the four scoped shapes for
+/// [`RCE_SET`] as declared: its patterns and its lazy DFA cache capacity.
+const RCE_SET_REGEX: Lane1Regex = Lane1Regex {
+    name: "RCE set",
+    patterns: RCE_PATTERNS,
+    set: true,
+    finds: false,
+    dfa_size_limit: RCE_SET_DFA_SIZE_LIMIT,
+};
+
+/// [`RCE_SET`]'s lazy DFA cache capacity, per thread. The set fills 7.9 MiB
+/// over the DFA stability corpus without a cache clear, and its worst single
+/// input (`tok-rce`) 2.8 MiB; at 4 MiB the corpus run gives up. RCE-020 is kept
+/// out of it (see [`RCE_020`]): inside, one input built against RCE-020 filled
+/// 13.1 MiB on its own.
+const RCE_SET_DFA_SIZE_LIMIT: usize = 8 << 20;
+
+/// The lazy DFA cache capacity of each RCE-001 matcher, per thread. Over the
+/// DFA stability corpus the base pattern fills 1.05 MiB and the quoted shape
+/// 0.55 MiB; at 2 MiB the base pattern thrashed on benign prose.
+const RCE_001_DFA_SIZE_LIMIT: usize = 4 << 20;
+
+/// The rule (RCE-001 is 0) each [`RCE_SET`] pattern reports, by set index.
+/// RCE-002 (rule 1) is matched by [`lane1_match::rce_002`] instead, and
+/// RCE-020 (rule 19) by [`RCE_020_RE`].
+const RCE_RULE_OF_SET: [usize; 19] = [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 20];
+
+/// RCE-002's rule index.
+const RCE_002_RULE: usize = 1;
+
+/// RCE-001's rule index, also reported by its standalone shapes.
+const RCE_001_RULE: usize = 0;
+
+const RCE_PATTERNS: &[&str] = &[
+    RCE_001,
+    // ── RCE-002 — $() command substitution ───────────────────────────────
+    // `$ (…)` with a space is NOT command substitution in any shell, so the
+    // original `\$\s*\(` only added false positives on prose
+    // (`total is $ (USD) 42`). Requiring the tight `$(` and rejecting a
+    // following `.`/`(` also clears the single most common benign hit:
+    // jQuery (`$(document).ready(…)`, `$('#a').val(1)`).
+    //
+    // The pattern, `\$\([^)]{1,200}\)(?:$|[^.(])`, is matched in code by
+    // `lane1_match::rce_002`: its bounded gap multiplies the states of the
+    // set's lazy DFA.
+    // ── RCE-003 — backtick command substitution ──────────────────────────
+    // `` `[^`]{1,200}` `` matched every markdown inline code span, i.e. a
+    // 403 on any doc/comment/issue body. Same value-boundary prefix as
+    // RCE-001 (an injected `` `id` `` sits directly behind the value head,
+    // a code span in prose does not) plus the requirement that the span
+    // actually starts with a command word.
+    //
+    // The boundary after the command word was `\b[^`]{0,200}` (WB-5, see
+    // `lane1_match`): it needs a non-word char after the word's last letter,
+    // which is the closing backtick when the run is empty and the run's first
+    // char otherwise.
+    concat!(
+        r#"(?:^[^\s|;&`]{1,64}|[=?:,"'\[{(][^\s|;&`=?:,"'\[{(]{0,64})"#,
+        r"`[ \t]*(?:/[a-z][a-z0-9/_.-]{0,24}/)?",
+        r"(?:cat|ls|dir|id|whoami|uname|wget|curl|nc|ncat|nmap|bash|sh|zsh|python[23]?|perl|ruby|php",
+        r"|rm|chmod|mkfifo|echo|base64|touch|mv|cp|dd|env|printenv|hostname|ifconfig|netstat|ps|which",
+        r"|system|exec|powershell|cmd)",
+        r"(?:`|[^`\w][^`]{0,199}`)",
+    ),
+    // Sensitive file paths
+    r"(?i)/etc/passwd",
+    r"(?i)/proc/self",
+    r"(?i)/etc/shadow",
+    // ── RCE-007 — `&&` chained command ───────────────────────────────────
+    // Same value-boundary prefix as RCE-001 (see there), which is what
+    // separates an injected `?x=1 && ls` from a pasted transcript
+    // (`cd /tmp && ls`) or prose. Because the prefix already does the
+    // filtering, a *bare* command with blanks around `&&` is safe to keep
+    // here — that is the one shape RCE-001 branch (a)/(b) cannot see. The
+    // run in front of `&&` is any blank but a line feed, a CR included. The
+    // trailing boundary is WB-2.
+    concat!(
+        r#"(?:^[^\s|;&`]{1,64}|[=?:,"'\[{(][^\s|;&`=?:,"'\[{(]{0,64})[^\S\n]*"#,
+        r"&&[ \t]*(?:cat|ls|wget|curl|bash|sh|nc|nmap|python|perl|ruby|rm|chmod|echo|base64|mkfifo)(?:$|\W)",
+    ),
+    // PHP opening tag
+    r"<\?php",
+    // ── RCE-009 — cmd.exe ────────────────────────────────────────────────
+    // The bare word blocked every Windows incident ticket that names the
+    // binary ("cmd.exe crashed on the CI runner"). An execution attempt is
+    // either a full path to the binary or an invocation with a switch.
+    // WB-2 ends the first alternative; the boundary of the second always
+    // held (WB-3), a non-word char follows `exe` there.
+    r"(?i)(?:[\\/]cmd\.exe(?:$|\W)|cmd\.exe[\s\x22']{0,4}[/-][a-z])",
+    // ── RCE-010 — PowerShell ─────────────────────────────────────────────
+    // Same reasoning: `\bpowershell\b` blocked "run the powershell script".
+    // Require the invocation shape (a path, or a switch such as `-nop`,
+    // `-enc`, `-w hidden`). WB-2 ends the first alternative, WB-1 opens the
+    // second, and its boundary before the switch always held (WB-3).
+    r"(?i)(?:[\\/]powershell(?:\.exe)?(?:$|\W)|(?:^|\W)powershell(?:\.exe)?[\s\x22']{0,4}[-/][a-z])",
+    // PHP functions commonly used in webshells (WB-1 for these five)
+    r"(?i)(?:^|\W)base64_decode\s*\(",
+    r"(?i)(?:^|\W)system\s*\(",
+    // `exec(` — but not the JavaScript method call `re.exec(s)` /
+    // `$exec(`, which is ordinary code in a snippet-sharing or code-review
+    // payload. A PHP webshell `exec($_GET['c'])` still fires.
+    r"(?i)(?:^|[^\w.$])exec\s*\(",
+    r"(?i)(?:^|\W)passthru\s*\(",
+    r"(?i)(?:^|\W)shell_exec\s*\(",
+    r"(?i)(?:^|\W)popen\s*\(",
+    // Windows %SYSTEMROOT%
+    r"(?i)%SystemRoot%",
+    // ── RCE-018/019 — curl / wget fetching an external URL ───────────────
+    // `\bcurl\s+https?://` blocked every API-documentation payload that
+    // shows a copy-paste example, which is the single most common body an
+    // API/dev-tools product receives. What makes a fetch an attack is that
+    // it is *chained onto something else* — a separator in front of it —
+    // not that a URL follows the word. The chained form is what RCE-001
+    // branch (d) sees too; these keep their own rule id for the flagged
+    // variants (`;curl -sk -o /tmp/p https://…`).
+    r"(?i)[|;&`][ \t]*curl[ \t]+(?:-{1,2}[a-z]{1,12}[ \t]+){0,4}https?://",
+    r"(?i)[|;&`][ \t]*wget[ \t]+(?:-{1,2}[a-z]{1,12}[ \t]+){0,4}https?://",
+    // RCE-020 is matched by [`RCE_020_RE`], outside the set.
+    // Interpreter exec flag: `sh -c id`, `bash -c "..."`, `python -c "..."`,
+    // `perl -e`, `ruby -e`, `node -e`, `--command`/`-eval` variants. Plain
+    // command injection through an interpreter that carries no shell
+    // metacharacter otherwise slips past every pattern above. WB-1, WB-2.
+    r"(?i)(?:^|\W)(?:sh|bash|zsh|ksh|dash|ash|busybox|python[0-9.]*|perl|ruby|node|nodejs|php|pwsh|powershell)\s+-{1,2}(?:c|e|eval|command)(?:$|\W)",
+];
+
+// ── RCE-020 — netcat reverse / bind shell ────────────────────────────────────
+// The original `\bnc\b.*-[el]` had an unbounded `.*`: any text containing the
+// token `nc` and, anywhere later in the same value, a `-e`/`-l` matched
+// (`{"state":"nc","tag":"e-learning"}`). The flag has to belong to the same
+// invocation, so it must arrive within a few argument tokens. WB-1, WB-2 (see
+// `lane1_match`).
+//
+// It is a standalone pattern, not a member of [`RCE_SET`]: inside the set its
+// token run multiplies the states of the value-boundary prefix that RCE-001,
+// RCE-003 and RCE-007 share, so that one 64 KiB input built against it filled
+// 13.1 MiB of the set's lazy DFA cache. On its own it fills 0.6 MiB. It runs
+// only when no lower rule has matched, on a value that holds the `-` it needs,
+// so the rule reported for a value is the same as when it was in the set.
+const RCE_020: &str = r"(?i)(?:^|\W)nc(?:at)?[ \t]+(?:[^\s;|&]{1,40}[ \t]+){0,4}-[el](?:$|\W)";
+
+/// RCE-020 compiled on its own; `None` fails closed exactly as a failed set does.
+static RCE_020_RE: LazyLock<Option<Regex>> = LazyLock::new(|| RCE_020_REGEX.build());
+
+/// [`RCE_020_RE`] as declared, at the default lazy DFA cache capacity.
+const RCE_020_REGEX: Lane1Regex = Lane1Regex {
+    name: "RCE-020",
+    patterns: &[RCE_020],
+    set: false,
+    finds: false,
+    dfa_size_limit: DFA_2_MIB,
+};
+
+/// RCE-020's rule index.
+const RCE_020_RULE: usize = 19;
+
+/// RCE-001's five shapes as standalone matchers: the four scoped shapes for
 /// every value, and all five for the copy of a value with its word-splitting
 /// quotes, empty expansions and line continuations removed.
 struct Rce001 {
     base: Regex,
-    pipe: Regex,
-    line: Regex,
+    /// Shapes 4 (pipe) and 5 (line break), and shape 7's branch (g).
+    separators: SeparatorShape,
     quoted: Regex,
+    /// Shape 7's branches (e) and (f).
     pad: Regex,
 }
 
@@ -357,12 +404,13 @@ impl Rce001 {
     /// Shapes 4, 5, 6 and 7, each only on a value that holds its separator
     /// (and, for shape 6, a quote; for shape 7, the blank it needs).
     fn scoped_shapes_match(&self, value: &str) -> bool {
-        (value.contains('|') && self.pipe.is_match(value))
-            || (value.contains(['\r', '\n']) && self.line.is_match(value))
+        self.separators.pipe_matches(value)
+            || self.separators.line_matches(value)
             || (value.contains(['\'', '"'])
                 && value.contains([';', '&', '|', '`', '\r', '\n'])
                 && self.quoted.is_match(value))
-            || (Self::may_hold_a_padded_separator(value) && self.pad.is_match(value))
+            || (Self::may_hold_a_padded_separator(value)
+                && (self.pad.is_match(value) || self.separators.padded_matches(value)))
     }
 
     /// Whether `value` can match shape 7 at all: every branch needs a blank in
@@ -382,26 +430,33 @@ impl Rce001 {
 /// Compiled from the same constants as the set entry, so the two cannot drift;
 /// `None` fails closed exactly as a failed set does.
 static RCE_001_MATCHERS: LazyLock<Option<Rce001>> = LazyLock::new(|| {
-    let compiled = Regex::new(RCE_001).and_then(|base| {
-        Ok(Rce001 {
-            base,
-            pipe: Regex::new(RCE_001_PIPE)?,
-            line: Regex::new(RCE_001_LINE)?,
-            quoted: Regex::new(RCE_001_QUOTED)?,
-            pad: Regex::new(RCE_001_PAD)?,
-        })
-    });
-    match compiled {
-        Ok(matchers) => Some(matchers),
-        Err(e) => {
-            tracing::error!(
-                "BUG: RCE-001 failed to compile: {e} — failing closed \
-                 (this checker will now flag every request until the code is fixed)"
-            );
-            None
-        }
-    }
+    Some(Rce001 {
+        base: RCE_001_BASE_REGEX.build()?,
+        separators: SeparatorShape::build()?,
+        quoted: RCE_001_QUOTED_REGEX.build()?,
+        pad: RCE_001_PAD_REGEX.build()?,
+    })
 });
+
+/// The RCE-001 regexes as declared; [`SeparatorShape::REGEXES`] has those of
+/// shapes 4 and 5.
+const RCE_001_BASE_REGEX: Lane1Regex = Lane1Regex {
+    name: "RCE-001",
+    patterns: &[RCE_001],
+    set: false,
+    finds: false,
+    dfa_size_limit: RCE_001_DFA_SIZE_LIMIT,
+};
+const RCE_001_QUOTED_REGEX: Lane1Regex = Lane1Regex {
+    name: "RCE-001 quoted shape",
+    patterns: &[RCE_001_QUOTED],
+    ..RCE_001_BASE_REGEX
+};
+const RCE_001_PAD_REGEX: Lane1Regex = Lane1Regex {
+    name: "RCE-001 padded separator e/f",
+    patterns: &[RCE_001_PAD],
+    ..RCE_001_BASE_REGEX
+};
 
 /// `value` with the empty shell expansions, the line continuations and the
 /// shell quoting that splits a word removed, or `None` when nothing was
@@ -680,57 +735,122 @@ impl Default for RceCheck {
     }
 }
 
+impl RceCheck {
+    /// Every rule that matches `value`, ascending (RCE-001 is 0); empty when a
+    /// pattern set failed to compile. RCE-001 counts when its set member or one
+    /// of its standalone shapes matches; the copy without shell quoting is a
+    /// second value, not part of this one. The exactness test compares it with
+    /// the patterns as they were before the linear-time rewrite.
+    #[doc(hidden)]
+    pub fn matched_rules(&self, value: &str) -> Vec<usize> {
+        let (Some(set), Some(netcat), Some(rce_001)) =
+            (RCE_SET.as_ref(), RCE_020_RE.as_ref(), RCE_001_MATCHERS.as_ref())
+        else {
+            return Vec::new();
+        };
+        let mut rules: Vec<usize> = set
+            .matches(value)
+            .iter()
+            .filter_map(|i| RCE_RULE_OF_SET.get(i).copied())
+            .collect();
+        if lane1_match::rce_002(value) {
+            rules.push(RCE_002_RULE);
+        }
+        if netcat.is_match(value) {
+            rules.push(RCE_020_RULE);
+        }
+        if rce_001.separators.pipe_matches(value)
+            || rce_001.separators.line_matches(value)
+            || rce_001.quoted.is_match(value)
+            || rce_001.pad.is_match(value)
+            || rce_001.separators.padded_matches(value)
+        {
+            rules.push(RCE_001_RULE);
+        }
+        rules.sort_unstable();
+        rules.dedup();
+        rules
+    }
+
+    /// Every regex this detector runs, as the DFA stability test rebuilds them.
+    #[doc(hidden)]
+    pub fn lane1_regexes() -> Vec<Lane1Regex> {
+        let mut regexes = vec![
+            RCE_SET_REGEX,
+            RCE_020_REGEX,
+            RCE_001_BASE_REGEX,
+            RCE_001_QUOTED_REGEX,
+            RCE_001_PAD_REGEX,
+        ];
+        regexes.extend(SeparatorShape::REGEXES);
+        regexes
+    }
+}
+
+/// The verdict for `rule` (RCE-001 is 0) found in `location`, with `suffix`
+/// appended to the detail.
+fn detection(rule: usize, location: &str, suffix: &str) -> DetectionResult {
+    let desc = RCE_DESCS.get(rule).copied().unwrap_or("RCE pattern");
+    DetectionResult {
+        rule_id: Some(format!("RCE-{:03}", rule + 1)),
+        rule_name: "RCE".to_string(),
+        phase: Phase::Rce,
+        detail: format!("{desc} detected in {location}{suffix}"),
+    }
+}
+
+impl Lane1Detector for RceCheck {
+    fn enabled(&self, ctx: &RequestCtx) -> bool {
+        ctx.host_config.defense_config.rce
+    }
+
+    fn fail_closed(&self) -> Option<DetectionResult> {
+        // Fail-closed: the pattern set failed to compile at startup.
+        (RCE_SET.is_none() || RCE_020_RE.is_none() || RCE_001_MATCHERS.is_none()).then(|| DetectionResult {
+            rule_id: Some("RCE-000".to_string()),
+            rule_name: "RCE".to_string(),
+            phase: Phase::Rce,
+            detail: "fail-closed: RCE pattern set failed to compile at startup".to_string(),
+        })
+    }
+
+    fn scan_target(&self, location: &str, value: &str) -> Option<DetectionResult> {
+        let (Some(set), Some(netcat), Some(rce_001)) =
+            (RCE_SET.as_ref(), RCE_020_RE.as_ref(), RCE_001_MATCHERS.as_ref())
+        else {
+            return None;
+        };
+        let first = set
+            .matches(value)
+            .iter()
+            .next()
+            .and_then(|i| RCE_RULE_OF_SET.get(i).copied());
+        // RCE-002 and RCE-020 left the set; each runs only when no lower rule
+        // has matched, so the lowest rule of the old set still wins.
+        let rule = match first {
+            Some(RCE_001_RULE) => Some(RCE_001_RULE),
+            _ if lane1_match::rce_002(value) => Some(RCE_002_RULE),
+            Some(rule) if rule < RCE_020_RULE => Some(rule),
+            _ if value.contains('-') && netcat.is_match(value) => Some(RCE_020_RULE),
+            _ => first,
+        };
+        if let Some(rule) = rule {
+            return Some(detection(rule, location, ""));
+        }
+        if rce_001.scoped_shapes_match(value) {
+            return Some(detection(RCE_001_RULE, location, ""));
+        }
+        // Quote splitting (`;w'h'oami`): the shell joins the pieces back
+        // into one word, so RCE-001 looks at the value the way it will.
+        without_shell_quoting(value)
+            .is_some_and(|unquoted| rce_001.any_shape_matches(&unquoted))
+            .then(|| detection(RCE_001_RULE, location, " after shell quote removal"))
+    }
+}
+
 impl Check for RceCheck {
     fn check(&self, ctx: &RequestCtx) -> Option<DetectionResult> {
-        if !ctx.host_config.defense_config.rce {
-            return None;
-        }
-
-        let (Some(set), Some(rce_001)) = (RCE_SET.as_ref(), RCE_001_MATCHERS.as_ref()) else {
-            // Fail-closed: the pattern set failed to compile at startup.
-            return Some(DetectionResult {
-                rule_id: Some("RCE-000".to_string()),
-                rule_name: "RCE".to_string(),
-                phase: Phase::Rce,
-                detail: "fail-closed: RCE pattern set failed to compile at startup".to_string(),
-            });
-        };
-
-        for (location, value) in request_targets(ctx, self.body_budget) {
-            let matches = set.matches(&value);
-            if matches.matched_any() {
-                let idx = matches.iter().next().unwrap_or(0);
-                let desc = RCE_DESCS.get(idx).copied().unwrap_or("RCE pattern");
-                return Some(DetectionResult {
-                    rule_id: Some(format!("RCE-{:03}", idx + 1)),
-                    rule_name: "RCE".to_string(),
-                    phase: Phase::Rce,
-                    detail: format!("{desc} detected in {location}"),
-                });
-            }
-            let desc = RCE_DESCS.first().copied().unwrap_or("RCE pattern");
-            if rce_001.scoped_shapes_match(&value) {
-                return Some(DetectionResult {
-                    rule_id: Some("RCE-001".to_string()),
-                    rule_name: "RCE".to_string(),
-                    phase: Phase::Rce,
-                    detail: format!("{desc} detected in {location}"),
-                });
-            }
-            // Quote splitting (`;w'h'oami`): the shell joins the pieces back
-            // into one word, so RCE-001 looks at the value the way it will.
-            if let Some(unquoted) = without_shell_quoting(&value)
-                && rce_001.any_shape_matches(&unquoted)
-            {
-                return Some(DetectionResult {
-                    rule_id: Some("RCE-001".to_string()),
-                    rule_name: "RCE".to_string(),
-                    phase: Phase::Rce,
-                    detail: format!("{desc} detected in {location} after shell quote removal"),
-                });
-            }
-        }
-        None
+        lane1_match::check_request(self, ctx, self.body_budget)
     }
 }
 
@@ -1276,6 +1396,27 @@ mod tests {
         }
     }
 
+    /// A CR among the blanks in front of a separator that ends the line, which
+    /// a shell reads as part of the blank run (the B55 follow-up ruling).
+    #[test]
+    fn cr_in_front_of_a_separator_before_a_line_break_is_detected() {
+        for body in [
+            "192.0.2.1\r;\nid",
+            "192.0.2.1 \r\r &&\n  cat -n notes",
+            "192.0.2.1\r\u{a0}|\r\nwhoami",
+            "x=\r||\nid",
+        ] {
+            assert_eq!(
+                rule_of("", body).as_deref(),
+                Some("RCE-001"),
+                "command on the line after a CR and a separator must fire: {body:?}"
+            );
+        }
+        for body in ["line one\r;\nid", "Total: 5\r;\ncat"] {
+            assert_eq!(rule_of("", body), None, "{body:?}");
+        }
+    }
+
     /// French typography, padded CSV, multi-line lists and positional
     /// parameters in text.
     #[test]
@@ -1636,5 +1777,33 @@ mod tests {
         ] {
             assert!(rule_of("", body).is_none(), "text must not fire: {body:?}");
         }
+    }
+
+    /// RCE-002 runs outside the set, yet reports ahead of every higher rule
+    /// and behind RCE-001, as it did in the set.
+    #[test]
+    fn command_substitution_keeps_its_place_in_the_rule_order() {
+        let check = RceCheck::new();
+        let rule = |value: &str| check.scan_target("body", value).and_then(|d| d.rule_id);
+        assert_eq!(rule("$(id)").as_deref(), Some("RCE-002"));
+        assert_eq!(rule("x=$(cat /etc/passwd)").as_deref(), Some("RCE-002"));
+        assert_eq!(rule("1;id $(x)").as_deref(), Some("RCE-001"));
+        assert_eq!(rule("x=/etc/passwd").as_deref(), Some("RCE-004"));
+        assert_eq!(check.matched_rules("1;id $(x)"), [0, 1]);
+        assert_eq!(check.matched_rules("x=$(cat /etc/passwd)"), [1, 3]);
+    }
+
+    /// RCE-020 runs outside the set, yet reports behind every lower rule and
+    /// ahead of RCE-021, as it did in the set.
+    #[test]
+    fn netcat_keeps_its_place_in_the_rule_order() {
+        let check = RceCheck::new();
+        let rule = |value: &str| check.scan_target("body", value).and_then(|d| d.rule_id);
+        assert_eq!(rule("nc -e /bin/sh").as_deref(), Some("RCE-020"));
+        assert_eq!(rule("nc -e /etc/passwd").as_deref(), Some("RCE-004"));
+        assert_eq!(rule("nc -l 4444; sh -c id").as_deref(), Some("RCE-020"));
+        assert_eq!(rule("run sh -c id").as_deref(), Some("RCE-021"));
+        assert_eq!(check.matched_rules("nc -e /etc/passwd"), [3, 19]);
+        assert_eq!(check.matched_rules("nc -l 4444; sh -c id"), [19, 20]);
     }
 }

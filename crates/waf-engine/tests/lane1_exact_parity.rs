@@ -1,0 +1,927 @@
+//! Lane 1 exactness test (B53 T2): the linear-time rewrite of the SQL injection,
+//! XSS, command injection and traversal patterns must change no detection.
+//!
+//! The oracle is the four detectors' patterns as they were once B55b merged
+//! (`9a7584d`), copied below verbatim and compiled with plain `RegexSet::new`
+//! and `Regex::new`. For every input, each detector's full set of matched rules
+//! (`matched_rules`) must equal the oracle's, and the verdict `Check::check`
+//! returns for the input as a request body (rule id, and the "after shell quote
+//! removal" detail of the command-injection copy) must equal the oracle's first
+//! hit under the old evaluation order.
+//!
+//! Inputs, all from fixed seeds (see `support/lane1_corpus.rs`):
+//!
+//! * in CI (debug profile): `CI_INPUTS` generated strings of 1 to 320
+//!   characters and every committed fixture row;
+//! * in release, run by the runner at acceptance (both `#[ignore]`): 200,000
+//!   generated strings, and the soak of 10 million generated strings plus the
+//!   64 KiB DFA corpus:
+//!
+//!   ```text
+//!   cargo test --release --locked -p waf-engine --test lane1_exact_parity -- --ignored --nocapture
+//!   ```
+//!
+//! The volume is split because the oracle is slow by construction: its
+//! patterns are the ones that fall back to the `PikeVM`, and an unoptimised
+//! build runs them at about 14 ms per input.
+
+// The soak prints its progress and the mismatches it finds.
+#![allow(clippy::print_stdout)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+#[path = "support/lane1_corpus.rs"]
+mod lane1_corpus;
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use bytes::Bytes;
+use regex::{Regex, RegexSet};
+use waf_common::{DefenseConfig, DetectionResult, HostConfig, RequestCtx};
+use waf_engine::checks::{Check, DirTraversalCheck, RceCheck, SqlInjectionCheck, XssCheck};
+
+use lane1_corpus::{Generator, dfa_corpus, fixture_inputs, literal_tokens};
+
+/// The Lane 1 patterns and the command-injection quote-removal copy as at
+/// `9a7584d` (B55b merged into `embargo`), before the linear-time rewrite.
+/// Frozen: never edit these to follow a production change; a deliberate
+/// detection change updates the oracle in its own reviewed commit.
+#[allow(clippy::all, clippy::pedantic, clippy::nursery)]
+mod oracle {
+    use std::ops::Range;
+
+    pub const SQLI: &[&str] = &[
+        r"(?i)\bunion\b(?:[\s/*(]|all\b)+select\b",
+        concat!(
+            r"(?i)(?:'\s{0,4}--",
+            r#"|'\s{0,4}#[ \t]{0,4}(?:$|[&"'\]}])"#,
+            r"|/\*[\s\S]{0,64}?\*/\s*(?:select|union|drop|insert|update|delete|exec|xp_)",
+            r"|(?:select|union|drop|insert|update|delete)\s*/\*[\s\S]{0,64}?\*/)",
+        ),
+        concat!(
+            r"(?i)(?:'[\s]*;[\s]*(?:drop|delete|insert|update|exec|select|truncate)\b",
+            r"|;\s*(?:drop|truncate)\s+(?:table|database)\b",
+            r"|;\s*delete\s+from\b",
+            r"|;\s*insert\s+into\b",
+            r"|;\s*update\s+\w{1,64}\s+set\b",
+            r"|;\s*exec(?:ute)?\s)",
+        ),
+        r"(?i)\b(sleep|benchmark|waitfor[\s]+delay|pg_sleep)\s*\(",
+        r"(?i)\bxp_cmdshell\b",
+        r"(?i)\b(information_schema\s*\.\s*\w+|sys\.(tables|columns|databases)|sysobjects|sysusers)\b",
+        concat!(
+            r"(?i)(?:\b(?:or|and)\b\s*'[^']*'\s*=\s*'",
+            r#"|(?:^|[=(,'"\[{:])\s*-?[0-9]+\s+(?:or|and)\s+[0-9]+\s*(?:=|<>|!=|<=?|>=?)\s*[0-9])"#,
+        ),
+        r"(?i)\bload_file\s*\(",
+        r"(?i)\binto[\s]+(outfile|dumpfile)\b",
+        r"(?i)[=(,<>]\s*0x[0-9a-f]{4,}\b",
+        concat!(
+            r"(?i)(?:'\s*(?:or|and)\s+[^']{0,32}[=<>]",
+            r"|'\s*union\s+(?:all\s+)?select\b",
+            r"|'\s*(?:drop|truncate)\s+(?:table|database)\b",
+            r"|'\s*insert\s+into\b",
+            r"|'\s*update\s+\w{1,64}\s+set\b",
+            r"|'\s*delete\s+from\b",
+            r"|'\s*exec(?:ute)?\b",
+            r"|'\s*select\s+[\w*])",
+        ),
+        r"(?i)\b(mysql\.(user|db)|master\.\.(sysdatabases|sysobjects))\b",
+    ];
+
+    pub const XSS: &[&str] = &[
+        r"(?i)<\s*/?\s*script[\s/>]",
+        r"(?i)\bon(abort|blur|change|click|dblclick|drag|drop|error|focus|hashchange|input|keydown|keypress|keyup|load|message|mousedown|mousemove|mouseout|mouseover|mouseup|paste|popstate|reset|resize|scroll|select|submit|touchend|touchmove|touchstart|unload|wheel)\s*=",
+        concat!(
+            r"(?i)j[\s]*a[\s]*v[\s]*a[\s]*s[\s]*c[\s]*r[\s]*i[\s]*p[\s]*t[\s]*:[\s]{0,4}",
+            r"(?:[a-z_$][\w$.]{0,32}[\s]{0,4}[(\[]",
+            r"|//|/\*|void|alert|prompt|confirm|eval|document|window|location|top\b|self\b|this\b",
+            r"|fetch|import|new[\s]|&#|%[0-9a-f]{2}|\\u00)",
+        ),
+        r"(?i)v[\s]*b[\s]*s[\s]*c[\s]*r[\s]*i[\s]*p[\s]*t[\s]*:",
+        r"(?i)expression\s*\(",
+        r"(?i)data:\s*text/html",
+        r"(?i)document\s*\.\s*(cookie|write|writeln|body|location|domain|referrer)",
+        r"(?i)\beval\s*\(",
+        r"(?i)\.innerHTML\s*=\s*[`'\x22]?\s*(?:<|&lt;|&#)",
+        r"(?i)\bfromCharCode\b",
+        concat!(
+            r"(?:&#\s*0*(?:x0*(?:3[ceCE]|2[27]|60)|60|62|34|39|96)\s*;",
+            r"|(?:&#\s*x?0*[0-9a-fA-F]{1,6}\s*;){8,})",
+        ),
+        r"(?i)<\s*svg[^>]*\bon\w+\s*=",
+        r"(?i)<\s*img[^>]*src\s*=\s*javascript:",
+        r"(?i)<\s*iframe[\s/>]",
+        r"(?i)<\s*(object|embed)[\s/>]",
+        concat!(
+            r"(?i)<\s*(?:svg|math)\b[\s\S]{0,300}?",
+            r"(?:<\s*script|\bon\w{2,20}\s*=|xlink:href|<\s*(?:use|animate|set|foreignobject|maction)\b)",
+        ),
+    ];
+
+    pub const XSS_017: &str = concat!(
+        r#"(?i)<[a-z][a-z0-9:-]{0,31}(?:[^<>"';{}()&|]|=\s*[^\s>"'][^\s>]*|"[^"]*"|'[^']*')*?"#,
+        r#"(?:[\s/]|"[^"]*"|'[^']*')on[a-z]{3,30}\s*=(?:[^=]|$)"#,
+    );
+
+    pub const RCE_001: &str = concat!(
+        // (1) value-boundary prefix
+        r#"(?:^[^\s|;&`]{1,64}|[=?:,"'\[{(][^\s|;&`]{0,64})"#,
+        r"(?:",
+        // (a) any separator + unambiguous command, bare
+        r"[|;&`]{1,2}[ \t]*",
+        r"(?:whoami|uname|passthru|popen|mkfifo|chmod|nmap|ncat|wget|curl|bash|zsh)",
+        r"(?:$|[^\w=.|-])",
+        r"|",
+        // (b) non-pipe separator + ambiguous command, bare
+        r"(?:[;&`]{1,2}|\|\|)[ \t]*",
+        r"(?:cat|ls|dir|sh|fish|nc|python[23]?|perl|ruby|php|exec|system|id|rm|echo|base64)",
+        r"(?:$|[^\w=.|-])",
+        r"|",
+        // (c) any separator + ambiguous command carrying an argument
+        r"[|;&`]{1,2}[ \t]*",
+        r"(?:cat|ls|dir|sh|fish|nc|python[23]?|perl|ruby|php|exec|system|id|rm|echo|base64)",
+        r#"[ \t]+[^\s;|&"'\]}]"#,
+        r"|",
+        // (d) blanks other than a line feed tolerated before the separator, but
+        //     only for a destructive/exfil command with a flag or path argument
+        r"[^\S\n]*[|;&`]{1,2}[ \t]*",
+        r"(?:rm|chmod|chown|mkfifo|dd|shred|nc|ncat|netcat|wget|curl|base64|bash|sh|zsh|python[23]?|perl|ruby|php|cat)",
+        r"[ \t]+(?:[^\s;|&]{1,40}[ \t]+){0,1}(?:[-+]{1,2}[a-z0-9]|[^\s;|&]{0,40}/)",
+        r")",
+    );
+
+    pub const RCE_001_PIPE: &str = concat!(
+        r#"(?:^|[=?:,"'\[{(])"#,
+        r"(?:(?:[^\s|;&`]{0,63}[0-9]|[^\s|;&`]{0,64}[./][A-Za-z0-9_-][^\s|;&`]{0,64})\|[ \t]*|\|)",
+        r"(?:cat|ls|dir|sh|fish|nc|python[23]?|perl|ruby|php|exec|system|id|rm|echo|base64)",
+        r"(?:$|[^\w=.|-])",
+    );
+
+    pub const RCE_001_LINE: &str = concat!(
+        r#"(?:(?:^|[=?:,"'\[{(])(?:[^\s|;&`]{0,63}[0-9]|[^\s|;&`]{0,64}[./][A-Za-z0-9_-][^\s|;&`]{0,64})|^|=)"#,
+        r"(?:[^\S\n]*(?:[;&`]{1,2}|\|\|?)[^\S\r\n]*|[^\S\r\n]*)[\r\n][\r\n \t\x0b\x0c]*",
+        r"(?:(?:whoami|uname|passthru|popen|mkfifo|chmod|nmap|ncat|wget|curl|bash|zsh)(?:$|[\s;|&`])",
+        r"|(?:cat|ls|dir|sh|fish|nc|netcat|python[23]?|perl|ruby|php|exec|system|id|rm|echo|base64|chown|dd|shred)",
+        r"(?:[ \t]*(?:$|[\r\n;|&`])|[ \t]+(?:[-+]{1,2}[A-Za-z0-9]|[^\s;|&`]{0,40}/|[0-9])))",
+    );
+
+    pub const RCE_001_QUOTED: &str = concat!(
+        r#"(?:^[^\s|;&`]{0,64}|[=?:,"'\[{(][^\s|;&`]{0,64})[^\S\n]*"#,
+        r"(?:[;&`\r\n]{1,2}|\|\|?)[ \t]*",
+        r#"(?:(?:'(?:whoami|uname)'|\\?"(?:whoami|uname)\\?")[ \t]*(?:$|[;|&`\r\n"\\])"#,
+        r"|(?:'(?:whoami|uname|curl|wget|nc|ncat|netcat|nmap|bash|zsh|sh|python[23]?|perl|ruby|php|cat|rm|chmod|base64|mkfifo)'",
+        r#"|\\?"(?:whoami|uname|curl|wget|nc|ncat|netcat|nmap|bash|zsh|sh|python[23]?|perl|ruby|php|cat|rm|chmod|base64|mkfifo)\\?")"#,
+        r#"[ \t]+(?:[-+]{1,2}[a-z0-9]|[^\s;,'"|&]{0,40}[/.:0-9]))"#,
+    );
+
+    pub const RCE_001_PAD: &str = concat!(
+        r#"(?:^[^\s|;&`]{1,64}|[=?:,"'\[{(][^\s|;&`]{0,64})"#,
+        r"(?:",
+        // (e) a run of Unicode blanks, VT or FF, then a non-pipe separator
+        r"[^\S \t\r\n]+(?:[;&`]{1,2}|\|\|)",
+        r"|",
+        // (f) a run holding a CR, then any separator and blanks
+        r"[^\S\n]*\r[^\S\n]*(?:[;&`]{1,2}|\|\|?)[ \t]*",
+        r")",
+        r"(?:whoami|uname|passthru|popen|mkfifo|chmod|nmap|ncat|wget|curl|bash|zsh",
+        r"|cat|ls|dir|sh|fish|nc|python[23]?|perl|ruby|php|exec|system|id|rm|echo|base64)",
+        r"(?:$|[^\w=.|-])",
+        r"|",
+        // (g) a value-like head, a run holding a blank other than a space, tab or
+        //     line feed, then any separator and blanks
+        r#"(?:^|[=?:,"'\[{(])(?:[^\s|;&`]{0,63}[0-9]|[^\s|;&`]{0,64}[./][A-Za-z0-9_-][^\s|;&`]{0,64})"#,
+        r"[^\S\n]*[^\S \t\n][^\S\n]*(?:[;&`]{1,2}|\|\|?)[ \t]*",
+        r"(?:whoami|uname|passthru|popen|mkfifo|chmod|nmap|ncat|wget|curl|bash|zsh",
+        r"|cat|ls|dir|sh|fish|nc|python[23]?|perl|ruby|php|exec|system|id|rm|echo|base64)",
+        r"(?:$|[^\w=.|-])",
+    );
+
+    pub const RCE: &[&str] = &[
+        RCE_001,
+        r"\$\([^)]{1,200}\)(?:$|[^.(])",
+        concat!(
+            r#"(?:^[^\s|;&`]{1,64}|[=?:,"'\[{(][^\s|;&`]{0,64})"#,
+            r"`[ \t]*(?:/[a-z][a-z0-9/_.-]{0,24}/)?",
+            r"(?:cat|ls|dir|id|whoami|uname|wget|curl|nc|ncat|nmap|bash|sh|zsh|python[23]?|perl|ruby|php",
+            r"|rm|chmod|mkfifo|echo|base64|touch|mv|cp|dd|env|printenv|hostname|ifconfig|netstat|ps|which",
+            r"|system|exec|powershell|cmd)",
+            r"\b[^`]{0,200}`",
+        ),
+        r"(?i)/etc/passwd",
+        r"(?i)/proc/self",
+        r"(?i)/etc/shadow",
+        concat!(
+            r#"(?:^[^\s|;&`]{1,64}|[=?:,"'\[{(][^\s|;&`]{0,64})[^\S\n]*"#,
+            r"&&[ \t]*(?:cat|ls|wget|curl|bash|sh|nc|nmap|python|perl|ruby|rm|chmod|echo|base64|mkfifo)\b",
+        ),
+        r"<\?php",
+        r"(?i)(?:[\\/]cmd\.exe\b|cmd\.exe\b[\s\x22']{0,4}[/-][a-z])",
+        r"(?i)(?:[\\/]powershell(?:\.exe)?\b|\bpowershell(?:\.exe)?\b[\s\x22']{0,4}[-/][a-z])",
+        r"(?i)\bbase64_decode\s*\(",
+        r"(?i)\bsystem\s*\(",
+        r"(?i)(?:^|[^\w.$])exec\s*\(",
+        r"(?i)\bpassthru\s*\(",
+        r"(?i)\bshell_exec\s*\(",
+        r"(?i)\bpopen\s*\(",
+        r"(?i)%SystemRoot%",
+        r"(?i)[|;&`][ \t]*curl[ \t]+(?:-{1,2}[a-z]{1,12}[ \t]+){0,4}https?://",
+        r"(?i)[|;&`][ \t]*wget[ \t]+(?:-{1,2}[a-z]{1,12}[ \t]+){0,4}https?://",
+        r"(?i)\bnc(?:at)?[ \t]+(?:[^\s;|&]{1,40}[ \t]+){0,4}-[el]\b",
+        r"(?i)\b(?:sh|bash|zsh|ksh|dash|ash|busybox|python[0-9.]*|perl|ruby|node|nodejs|php|pwsh|powershell)\s+-{1,2}(?:c|e|eval|command)\b",
+    ];
+
+    pub const TRAV: &[&str] = &[
+        r"\.\.(?:;[^/\\?#\s]*)?[/\\]",
+        r"(?i)%2e%2e(%2f|%5c|/|\\)",
+        r"(?i)%252e%252e",
+        r"(?i)\.\.((%c0%af)|(%c1%9c)|(%e0%80%af)|(%c0%9v))",
+        r"\.\.\\",
+        r"%00",
+        concat!(
+            r"(?i)/(?:etc/(?:passwd|shadow|gshadow|master\.passwd|sudoers|ssh/|ssl/private|security/opasswd)",
+            r"|proc/(?:self|version|cmdline|environ|net/|[0-9]{1,10}/)",
+            r"|root/\.[a-z_]",
+            r"|home/[^/\s]{1,32}/\.(?:ssh|bash_history|aws|config|npmrc|docker|git-credentials|mysql_history)",
+            r"|var/log/(?:auth\.log|secure)",
+            r"|dev/(?:tcp|udp)/",
+            r"|windows/(?:win\.ini|system32/config)",
+            r"|winnt/win\.ini",
+            r"|boot\.ini)",
+        ),
+        r"(?i)[a-z]:[\\/]{1,2}(?:windows|winnt|inetpub|xampp|wamp|boot\.ini)\b",
+    ];
+
+    pub fn without_shell_quoting(value: &str) -> Option<String> {
+        let expanded = without_empty_expansions(value);
+        let text = expanded.as_deref().unwrap_or(value);
+        without_split_quotes(text).or(expanded)
+    }
+
+    fn without_empty_expansions(value: &str) -> Option<String> {
+        if !value.contains(['$', '`']) {
+            return None;
+        }
+        let bytes = value.as_bytes();
+        let word_at = |k: Option<usize>| k.and_then(|k| bytes.get(k)).copied().is_some_and(is_shell_word);
+
+        // Byte offsets to drop, ascending; every one is an ASCII byte.
+        let mut drop = Vec::new();
+        let mut at = 0;
+        while let Some(&b) = bytes.get(at) {
+            let len = match (b, bytes.get(at + 1), bytes.get(at + 2)) {
+                (b'$', Some(b'@' | b'*' | b'!'), _) => 2,
+                (b'$', Some(b'('), Some(b')')) | (b'$', Some(b'{'), Some(b'}')) => 3,
+                (b'$', Some(b'{'), Some(_)) => empty_braced_parameter(bytes.get(at..).unwrap_or_default()),
+                (b'$', Some(b'\''), _) => 1,
+                // `$1`-`$9`, unless a `.` or `,` makes it a price.
+                (b'$', Some(b'1'..=b'9'), next) if !matches!(next, Some(b'.' | b',')) => 2,
+                // An empty backtick pair, only between word characters.
+                (b'`', Some(b'`'), _) if word_at(at.checked_sub(1)) && word_at(Some(at + 2)) => 2,
+                _ => 0,
+            };
+            drop.extend(at..at + len);
+            at += len.max(1);
+        }
+        (!drop.is_empty()).then(|| without_offsets(value, &drop))
+    }
+
+    fn empty_braced_parameter(text: &[u8]) -> usize {
+        match text {
+            [b'$', b'{', b'@' | b'*' | b'!', b'}', ..] => 4,
+            [b'$', b'{', b'1'..=b'9', rest @ ..] => {
+                let digits = rest.iter().take(5).take_while(|b| b.is_ascii_digit()).count();
+                if rest.get(digits) == Some(&b'}') { digits + 4 } else { 0 }
+            }
+            _ => 0,
+        }
+    }
+
+    fn without_offsets(value: &str, drop: &[usize]) -> String {
+        value
+            .char_indices()
+            .filter(|(at, _)| drop.binary_search(at).is_err())
+            .map(|(_, c)| c)
+            .collect()
+    }
+
+    fn without_split_quotes(value: &str) -> Option<String> {
+        let bytes = value.as_bytes();
+        if !bytes.iter().copied().any(is_shell_quoting) {
+            return None;
+        }
+        let word_at = |k: Option<usize>| k.and_then(|k| bytes.get(k)).copied().is_some_and(is_shell_word);
+
+        // Byte offsets to drop. Every one is an ASCII byte, so it is also the
+        // offset of a whole `char`.
+        let mut drop = Vec::new();
+        let mut word = ShellWord::default();
+        let mut at = 0;
+        while let Some(&b) = bytes.get(at) {
+            let joined = match (b, bytes.get(at + 1)) {
+                (b'\\', Some(b'\n')) => 2,
+                (b'"', Some(b'"')) | (b'\'', Some(b'\'')) if word_at(at.checked_sub(1)) || word_at(Some(at + 2)) => 2,
+                _ => 0,
+            };
+            if joined > 0 {
+                word.cut(at);
+                drop.extend(at..at + joined);
+                at += joined;
+                continue;
+            }
+            if is_shell_word(b) || is_shell_quoting(b) {
+                word.extend(at, is_shell_quoting(b));
+            } else {
+                word.end(bytes, at, &mut drop);
+            }
+            at += 1;
+        }
+        word.end(bytes, bytes.len(), &mut drop);
+        drop.sort_unstable();
+        (!drop.is_empty()).then(|| without_offsets(value, &drop))
+    }
+
+    #[derive(Default)]
+    struct ShellWord {
+        pieces: Vec<Range<usize>>,
+        start: Option<usize>,
+        quoted: bool,
+        chars: Vec<(usize, u8)>,
+        enclosed: Vec<bool>,
+    }
+
+    impl ShellWord {
+        /// The word byte or quoting byte at `at` belongs to the word.
+        fn extend(&mut self, at: usize, quoting: bool) {
+            self.start.get_or_insert(at);
+            self.quoted |= quoting;
+        }
+
+        /// A join starts at `at`: the current piece ends, the word goes on.
+        fn cut(&mut self, at: usize) {
+            if let Some(start) = self.start.take() {
+                self.pieces.push(start..at);
+            }
+        }
+
+        /// A separator at `at` ends the word: push the offsets of its quoting
+        /// bytes that split it, and start the next word.
+        fn end(&mut self, bytes: &[u8], at: usize, drop: &mut Vec<usize>) {
+            self.cut(at);
+            if self.quoted {
+                self.chars.clear();
+                self.chars.extend(
+                    self.pieces
+                        .iter()
+                        .flat_map(|piece| piece.clone().filter_map(|k| bytes.get(k).map(|&b| (k, b)))),
+                );
+                split_quoting(&self.chars, &mut self.enclosed, drop);
+            }
+            self.pieces.clear();
+            self.quoted = false;
+        }
+    }
+
+    const fn is_shell_quoting(b: u8) -> bool {
+        matches!(b, b'\\' | b'"' | b'\'' | b'^')
+    }
+
+    const fn is_shell_word(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || b == b'_'
+    }
+
+    fn split_quoting(word: &[(usize, u8)], enclosed: &mut Vec<bool>, drop: &mut Vec<usize>) {
+        // A quoting byte is enclosed when its run of quoting bytes has a word
+        // byte on both sides. `word` holds only word and quoting bytes, so a run
+        // that neither starts the word nor reaches its end is enclosed.
+        enclosed.clear();
+        enclosed.resize(word.len(), false);
+        let mut run_start = None;
+        for (k, &(_, b)) in word.iter().enumerate() {
+            if is_shell_quoting(b) {
+                run_start.get_or_insert(k);
+            } else if let Some(start) = run_start.take()
+                && start > 0
+                && let Some(run) = enclosed.get_mut(start..k)
+            {
+                run.fill(true);
+            }
+        }
+
+        // A quote character splits the word when one of them is enclosed and
+        // they pair up, as the shell requires of a quote.
+        let splits = |quote: u8| {
+            let mut quotes = word.iter().zip(enclosed.iter()).filter(|((_, b), _)| *b == quote);
+            let count = quotes.clone().count();
+            count % 2 == 0 && quotes.any(|(_, inside)| *inside)
+        };
+        let (single, double) = (splits(b'\''), splits(b'"'));
+
+        for (&(at, b), &inside) in word.iter().zip(enclosed.iter()) {
+            let removable = match b {
+                b'\'' => single,
+                b'"' => double,
+                b'\\' | b'^' => inside,
+                _ => false,
+            };
+            if removable {
+                drop.push(at);
+            }
+        }
+    }
+}
+
+const DETECTORS: [&str; 4] = ["sqli", "xss", "rce", "trav"];
+
+/// Generated inputs in CI, in the debug profile, sized to take about a minute
+/// on a 4 vCPU runner. Measured on an Apple M2 Max: 66 s on 4 threads under a
+/// load average of 33 to 46 (132 s of CPU), 18 s on all 12 cores.
+const CI_INPUTS: u64 = 20_000;
+
+/// Generated inputs of the release run at acceptance.
+const RELEASE_INPUTS: u64 = 200_000;
+
+/// Generated inputs of the release soak.
+const SOAK_INPUTS: u64 = 10_000_000;
+
+/// The oracle, compiled once.
+struct Oracle {
+    sqli: RegexSet,
+    xss: RegexSet,
+    xss_017: Regex,
+    rce: RegexSet,
+    rce_001: Regex,
+    pipe: Regex,
+    line: Regex,
+    quoted: Regex,
+    pad: Regex,
+    trav: RegexSet,
+}
+
+impl Oracle {
+    fn new() -> Self {
+        Self {
+            sqli: RegexSet::new(oracle::SQLI).expect("oracle SQLi set"),
+            xss: RegexSet::new(oracle::XSS).expect("oracle XSS set"),
+            xss_017: Regex::new(oracle::XSS_017).expect("oracle XSS-017"),
+            rce: RegexSet::new(oracle::RCE).expect("oracle RCE set"),
+            rce_001: Regex::new(oracle::RCE_001).expect("oracle RCE-001"),
+            pipe: Regex::new(oracle::RCE_001_PIPE).expect("oracle RCE-001 pipe"),
+            line: Regex::new(oracle::RCE_001_LINE).expect("oracle RCE-001 line"),
+            quoted: Regex::new(oracle::RCE_001_QUOTED).expect("oracle RCE-001 quoted"),
+            pad: Regex::new(oracle::RCE_001_PAD).expect("oracle RCE-001 padded separator"),
+            trav: RegexSet::new(oracle::TRAV).expect("oracle traversal set"),
+        }
+    }
+
+    /// Every pattern evaluated once on `value`.
+    fn eval(&self, value: &str) -> OracleView {
+        let set = |set: &RegexSet| set.matches(value).iter().collect::<Vec<usize>>();
+        OracleView {
+            sqli: set(&self.sqli),
+            xss: set(&self.xss),
+            xss_017: self.xss_017.is_match(value),
+            rce: set(&self.rce),
+            shapes: self.pipe.is_match(value)
+                || self.line.is_match(value)
+                || self.quoted.is_match(value)
+                || self.pad.is_match(value),
+            trav: set(&self.trav),
+        }
+    }
+
+    /// The RCE-001 quote-removal copy's verdict: any RCE-001 shape on it.
+    fn copy_hit(&self, value: &str) -> bool {
+        oracle::without_shell_quoting(value).is_some_and(|copy| {
+            let shapes = self.eval_rce_001(&copy);
+            self.rce_001.is_match(&copy) || shapes
+        })
+    }
+
+    /// The four scoped RCE-001 shapes as `check` ran them, on `value`.
+    fn eval_rce_001(&self, value: &str) -> bool {
+        (value.contains('|') && self.pipe.is_match(value))
+            || (value.contains(['\r', '\n']) && self.line.is_match(value))
+            || (value.contains(['\'', '"'])
+                && value.contains([';', '&', '|', '`', '\r', '\n'])
+                && self.quoted.is_match(value))
+            || (value.bytes().any(|b| matches!(b, b'\r' | 0x0b | 0x0c) || b >= 0x80)
+                && value.contains([';', '&', '|', '`'])
+                && self.pad.is_match(value))
+    }
+}
+
+/// The oracle's matches on one value.
+struct OracleView {
+    sqli: Vec<usize>,
+    xss: Vec<usize>,
+    xss_017: bool,
+    rce: Vec<usize>,
+    /// Any of the four scoped RCE-001 shapes (pipe, line, quoted, padded
+    /// separator).
+    shapes: bool,
+    trav: Vec<usize>,
+}
+
+impl OracleView {
+    /// Every rule of `detector` that matched, ascending, as `matched_rules`
+    /// defines it.
+    fn rules(&self, detector: &str) -> Vec<usize> {
+        let mut rules = match detector {
+            "sqli" => self.sqli.clone(),
+            "xss" => {
+                let mut rules = self.xss.clone();
+                if self.xss_017 {
+                    rules.push(16);
+                }
+                rules
+            }
+            "rce" => {
+                let mut rules = self.rce.clone();
+                if self.shapes {
+                    rules.push(0);
+                }
+                rules
+            }
+            _ => self.trav.clone(),
+        };
+        rules.sort_unstable();
+        rules.dedup();
+        rules
+    }
+
+    /// The old `Check::check` verdict for `value` as the only target that can
+    /// match: the rule id, and whether it came from the quote-removal copy.
+    fn first_hit(&self, oracle: &Oracle, detector: &str, value: &str) -> Option<(String, bool)> {
+        match detector {
+            "sqli" => self.sqli.first().map(|i| (format!("SQLI-{:03}", i + 1), false)),
+            "xss" => self
+                .xss
+                .first()
+                .copied()
+                .or_else(|| (value.contains('<') && value.contains('=') && self.xss_017).then_some(16))
+                .map(|i| (format!("XSS-{:03}", i + 1), false)),
+            "rce" => {
+                if let Some(i) = self.rce.first() {
+                    return Some((format!("RCE-{:03}", i + 1), false));
+                }
+                // The scoped shapes ran only on a value holding their
+                // characters; those guards are exact, so the flags decide.
+                if self.shapes {
+                    return Some(("RCE-001".to_string(), false));
+                }
+                oracle.copy_hit(value).then(|| ("RCE-001".to_string(), true))
+            }
+            _ if value.is_empty() => None,
+            _ => self.trav.first().map(|i| (format!("TRAV-{:03}", i + 1), false)),
+        }
+    }
+}
+
+/// The production detectors.
+struct Production {
+    sqli: SqlInjectionCheck,
+    xss: XssCheck,
+    rce: RceCheck,
+    trav: DirTraversalCheck,
+}
+
+impl Production {
+    const fn new() -> Self {
+        Self {
+            sqli: SqlInjectionCheck::new(),
+            xss: XssCheck::new(),
+            rce: RceCheck::new(),
+            trav: DirTraversalCheck::new(),
+        }
+    }
+
+    fn rules(&self, detector: &str, value: &str) -> Vec<usize> {
+        match detector {
+            "sqli" => self.sqli.matched_rules(value),
+            "xss" => self.xss.matched_rules(value),
+            "rce" => self.rce.matched_rules(value),
+            _ => self.trav.matched_rules(value),
+        }
+    }
+
+    fn check(&self, detector: &str, ctx: &RequestCtx) -> Option<DetectionResult> {
+        match detector {
+            "sqli" => self.sqli.check(ctx),
+            "xss" => self.xss.check(ctx),
+            "rce" => self.rce.check(ctx),
+            _ => self.trav.check(ctx),
+        }
+    }
+}
+
+/// A POST to `/` whose body is `value`, every Lane 1 detector switched on.
+fn body_ctx(value: &str) -> RequestCtx {
+    RequestCtx {
+        req_id: "lane1-parity".into(),
+        client_ip: std::net::IpAddr::from([192, 0, 2, 1]),
+        client_port: 0,
+        method: "POST".into(),
+        host: "example.invalid".into(),
+        port: 80,
+        path: "/".into(),
+        query: String::new(),
+        headers: HashMap::new(),
+        body_preview: Bytes::copy_from_slice(value.as_bytes()),
+        content_length: value.len() as u64,
+        is_tls: false,
+        host_config: Arc::new(HostConfig {
+            defense_config: DefenseConfig {
+                sqli: true,
+                xss: true,
+                rce: true,
+                dir_traversal: true,
+                ..DefenseConfig::default()
+            },
+            ..HostConfig::default()
+        }),
+        geo: None,
+    }
+}
+
+/// Mismatches found so far, the first few kept for the report.
+#[derive(Default)]
+struct Diff {
+    count: usize,
+    checked: usize,
+    /// Verdicts on a value with targets the oracle does not model where the
+    /// oracle missed: compared only when production hit the raw body.
+    relaxed: usize,
+    /// Of those, the verdicts production hit on such a target, accepted.
+    extra_hits: usize,
+    /// The inputs with at least one such accepted verdict.
+    extra_hit_inputs: usize,
+    examples: Vec<String>,
+}
+
+impl Diff {
+    fn record(&mut self, what: String) {
+        self.count += 1;
+        if self.examples.len() < 25 {
+            self.examples.push(what);
+        }
+    }
+
+    fn add(&mut self, part: Self) {
+        self.count += part.count;
+        self.checked += part.checked;
+        self.relaxed += part.relaxed;
+        self.extra_hits += part.extra_hits;
+        self.extra_hit_inputs += part.extra_hit_inputs;
+        self.examples.extend(part.examples);
+        self.examples.truncate(25);
+    }
+
+    /// The comparison counts, one line.
+    fn summary(&self, label: &str) -> String {
+        format!(
+            "{label}: {} inputs compared; {} verdicts relaxed (oracle miss on a value with unmodelled body targets), \
+             {} of them hit on such a target and were accepted, on {} inputs",
+            self.checked, self.relaxed, self.extra_hits, self.extra_hit_inputs
+        )
+    }
+
+    fn assert_none(&self, label: &str) {
+        assert!(
+            self.count == 0,
+            "{label}: {} differences over {} inputs; first ones:\n{}",
+            self.count,
+            self.checked,
+            self.examples.join("\n")
+        );
+    }
+}
+
+/// Compare oracle and production on `value`: every detector's matched rules,
+/// and, for a value that the body decoding leaves as it is (no `%`, no `+`),
+/// the verdict of `Check::check` on it as a request body.
+fn compare(oracle: &Oracle, production: &Production, value: &str, diff: &mut Diff) -> OracleView {
+    diff.checked += 1;
+    let view = oracle.eval(value);
+    for detector in DETECTORS {
+        let (want, have) = (view.rules(detector), production.rules(detector, value));
+        if want != have {
+            diff.record(format!(
+                "{detector} rules {value:?}: oracle {want:?}, production {have:?}"
+            ));
+        }
+    }
+    if value.contains(['%', '+']) {
+        return view;
+    }
+    // A body with a backslash escape is also read JSON-unescaped, and a
+    // NUL-interleaved one transcoded, as targets after the raw body
+    // (`request_targets` in `checks/mod.rs`). The oracle models the raw body
+    // only. The relaxation is one-sided: where the oracle misses on such a
+    // value, production may hit, but only on one of those later targets, which
+    // it reads after the raw body missed; a hit on the raw body, and every
+    // verdict where the oracle hits, is compared as before.
+    let later_targets = value.contains(['\\', '\0']);
+    let ctx = body_ctx(value);
+    let extra_hits = diff.extra_hits;
+    for detector in DETECTORS {
+        let want = view.first_hit(oracle, detector, value);
+        let hit = production.check(detector, &ctx);
+        if later_targets && want.is_none() {
+            diff.relaxed += 1;
+            if hit.as_ref().is_some_and(|hit| {
+                [
+                    "body(json-unescaped)",
+                    "body(transcoded)",
+                    "body(transcoded-json-unescaped)",
+                ]
+                .iter()
+                .any(|target| hit.detail.contains(&format!("detected in {target}")))
+            }) {
+                diff.extra_hits += 1;
+                continue;
+            }
+        }
+        let have = hit.map(|hit| {
+            let from_copy = hit.detail.ends_with(" after shell quote removal");
+            (hit.rule_id.unwrap_or_default(), from_copy)
+        });
+        if want != have {
+            diff.record(format!(
+                "{detector} verdict {value:?}: oracle {want:?}, production {have:?}"
+            ));
+        }
+    }
+    diff.extra_hit_inputs += usize::from(diff.extra_hits > extra_hits);
+    view
+}
+
+/// Every oracle pattern: the generator's tokens and shapes.
+fn oracle_patterns() -> Vec<&'static str> {
+    [oracle::SQLI, oracle::XSS, oracle::RCE, oracle::TRAV]
+        .into_iter()
+        .flatten()
+        .copied()
+        .chain([
+            oracle::XSS_017,
+            oracle::RCE_001_PIPE,
+            oracle::RCE_001_LINE,
+            oracle::RCE_001_QUOTED,
+        ])
+        .collect()
+}
+
+/// Inputs per generator stream. The streams are independent and seeded by
+/// their index, so the inputs do not depend on how many threads run them, and
+/// every run starts with the same streams: the release run extends CI's inputs.
+const STREAM_LEN: u64 = 1_000;
+
+/// How many inputs matched each rule of each detector.
+type Coverage = [Vec<u64>; 4];
+
+fn empty_coverage() -> Coverage {
+    [vec![0; 12], vec![0; 17], vec![0; 21], vec![0; 8]]
+}
+
+fn note_coverage(coverage: &mut Coverage, view: &OracleView) {
+    for (detector, seen) in DETECTORS.iter().zip(coverage.iter_mut()) {
+        for rule in view.rules(detector) {
+            if let Some(count) = seen.get_mut(rule) {
+                *count += 1;
+            }
+        }
+    }
+}
+
+/// Compare `inputs` generated inputs, in streams of `STREAM_LEN` spread over
+/// the machine's threads. Returns the differences and the rules reached.
+fn generated_parity(seed: u64, inputs: u64, label: &str) -> (Diff, Coverage) {
+    let streams = inputs.div_ceil(STREAM_LEN);
+    let (oracle, production) = (Oracle::new(), Production::new());
+    let patterns = oracle_patterns();
+    let literals = literal_tokens(patterns.iter().copied());
+    let next = std::sync::atomic::AtomicU64::new(0);
+    let threads = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    let results: Vec<(Diff, Coverage)> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                scope.spawn(|| {
+                    let (mut diff, mut coverage) = (Diff::default(), empty_coverage());
+                    loop {
+                        let stream = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if stream >= streams {
+                            break;
+                        }
+                        let mut generator = Generator::new(seed.wrapping_add(stream), literals.clone())
+                            .shaped_by(patterns.iter().copied());
+                        let len = STREAM_LEN.min(inputs - stream * STREAM_LEN);
+                        for _ in 0..len {
+                            let view = compare(&oracle, &production, &generator.next_input(), &mut diff);
+                            note_coverage(&mut coverage, &view);
+                        }
+                        if stream > 0 && stream.is_multiple_of(1_000) {
+                            println!("{label}: stream {stream} of {streams} done");
+                        }
+                    }
+                    (diff, coverage)
+                })
+            })
+            .collect();
+        workers.into_iter().map(|w| w.join().expect("parity worker")).collect()
+    });
+    let (mut diff, mut coverage) = (Diff::default(), empty_coverage());
+    for (part, seen) in results {
+        diff.add(part);
+        for (all, one) in coverage.iter_mut().zip(seen) {
+            for (count, hits) in all.iter_mut().zip(one) {
+                *count += hits;
+            }
+        }
+    }
+    (diff, coverage)
+}
+
+/// The rules no input reached, as `detector rule n`.
+fn missing_rules(coverage: &Coverage) -> Vec<String> {
+    DETECTORS
+        .iter()
+        .zip(coverage)
+        .flat_map(|(detector, seen)| {
+            seen.iter()
+                .enumerate()
+                .filter(|(_, hits)| **hits == 0)
+                .map(move |(rule, _)| format!("{detector} rule {}", rule + 1))
+        })
+        .collect()
+}
+
+/// `inputs` generated inputs: no difference, and every rule reached, since a
+/// parity test whose inputs never match would pass vacuously.
+fn assert_generated_parity(inputs: u64, label: &str) {
+    let (diff, coverage) = generated_parity(0x0B53_7200, inputs, label);
+    println!("{}", diff.summary(label));
+    for (detector, counts) in DETECTORS.iter().zip(&coverage) {
+        println!("{label}: {detector} inputs per rule {counts:?}");
+    }
+    diff.assert_none(label);
+    let missing = missing_rules(&coverage);
+    assert!(missing.is_empty(), "rules the generator never reaches: {missing:?}");
+}
+
+#[test]
+fn generated_inputs_match_the_oracle() {
+    assert_generated_parity(CI_INPUTS, "generated");
+}
+
+/// The same check over 200,000 inputs, in release at acceptance:
+///
+/// ```text
+/// cargo test --release --locked -p waf-engine --test lane1_exact_parity \
+///     generated_inputs_match_the_oracle_in_release -- --ignored --exact --nocapture
+/// ```
+#[test]
+#[ignore = "200,000 inputs: run in release by the runner at acceptance"]
+fn generated_inputs_match_the_oracle_in_release() {
+    assert_generated_parity(RELEASE_INPUTS, "release");
+}
+
+#[test]
+fn fixture_rows_match_the_oracle() {
+    let (oracle, production) = (Oracle::new(), Production::new());
+    let mut diff = Diff::default();
+    let inputs = fixture_inputs();
+    assert!(inputs.len() > 100, "the Lane 1 fixtures were not read");
+    for value in &inputs {
+        compare(&oracle, &production, value, &mut diff);
+    }
+    println!("{}", diff.summary("fixtures"));
+    diff.assert_none("fixtures");
+}
+
+/// The soak: 10 million generated inputs (other seeds) and the 64 KiB DFA
+/// corpus, in release at acceptance:
+///
+/// ```text
+/// cargo test --release --locked -p waf-engine --test lane1_exact_parity \
+///     soak_matches_the_oracle -- --ignored --exact --nocapture
+/// ```
+#[test]
+#[ignore = "soak: 10 million inputs, run once by the runner in release"]
+fn soak_matches_the_oracle() {
+    let (diff, _) = generated_parity(0x0B53_7201_0000_0000, SOAK_INPUTS, "soak");
+    println!("{}", diff.summary("soak"));
+    diff.assert_none("soak");
+    let (oracle, production) = (Oracle::new(), Production::new());
+    let mut diff = Diff::default();
+    let literals = [oracle::SQLI, oracle::XSS, oracle::RCE, oracle::TRAV].map(|p| literal_tokens(p.iter().copied()));
+    for (name, value) in dfa_corpus(&literals) {
+        let before = diff.count;
+        compare(&oracle, &production, &value, &mut diff);
+        println!(
+            "corpus {name}: {}",
+            if diff.count == before { "same" } else { "DIFFERENT" }
+        );
+    }
+    println!("{}", diff.summary("corpus"));
+    diff.assert_none("corpus");
+}
