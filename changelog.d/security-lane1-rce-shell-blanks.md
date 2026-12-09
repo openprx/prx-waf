@@ -1,18 +1,28 @@
-- **The built-in command-injection detector now accepts the blanks and line
-  breaks a shell accepts around a separator, and the positional parameters it
-  drops anywhere in a word.** A command behind more than four spaces or tabs
-  (`127.0.0.1;      id`), behind a no-break space or vertical tab in front of
-  the separator (`127.0.0.1` + NBSP + `;id`), on the line after a separator
-  (`127.0.0.1;` + line break + `id`), or split by `$1`-`$9` at the start of a
-  word or in a run (`;$1whoami`, `w$1$2hoami`) reached the origin in a
-  `text/plain` body, and most of these also in a query string. French
-  typography, padded CSV, multi-line `;` lists and `$1` placeholders in text
-  still pass. A short value line ending in `;` followed by a line holding
-  only a command word (`x=1;` + line break + `ls`) is now matched, as the same
-  text without the `;` already was. The detector costs the same as before on
-  every input measured, except text made of positional parameters only, which
-  costs about 11% more (1.5 ms per 64 KiB).
-  Known limit: a space or tab between the value and the separator, in front of
-  a bare command with no flag or path argument (`127.0.0.1 ;id`), is still not
-  matched by this detector, because ordinary prose has the same shape
-  (`name ; id`).
+- **The built-in command-injection detector now accepts the blanks, line breaks
+  and empty expansions a shell accepts around a command separator.** A command
+  injected behind a value could reach the origin in a `text/plain` body, and in
+  most cases in a query string, when the separator was padded with a long run of
+  spaces or tabs, with a no-break or other Unicode space, a vertical tab, a form
+  feed or a carriage return in front of it, or with a line break after it, or
+  when the command name was prefixed or split by shell constructs that expand to
+  nothing (unset positional or special parameters, plain or braced, and empty
+  quote pairs) or by a backslash line continuation. These forms are now
+  detected. French typography, space-padded CSV, CRLF text and the other benign
+  samples in the test fixtures still pass. Some benign text is known to match: a
+  `;`-separated row padded with a no-break, narrow no-break or ideographic space
+  in which a cell named like a shell command follows directly; a value that
+  starts with a number, version or path followed by such a space, a separator
+  and a command name; a short value line ending in a separator followed by a
+  line that holds only a command name; and text whose lines end in a bare
+  carriage return, where a line opens with a separator and a command-like word.
+  On input dense in no-break or other Unicode spaces the command-injection
+  detector costs about the same as before or less; on other input it costs up
+  to about 1 ms more per 64 KiB of body, most on input dense in shell parameter
+  expansions, empty quote pairs or line continuations.
+  Known limits. The signature layer does not tokenise input the way a shell
+  does, and some padded or chained forms are still not detected: among them,
+  blanks between the value and the separator in front of a command without a
+  flag or path argument, Unicode spaces around the separator when the value is a
+  plain word, a command chained behind a command name the rules do not list,
+  some placements of empty expansions next to a separator, and a comment line or
+  a line of Unicode spaces between the separator and the command.

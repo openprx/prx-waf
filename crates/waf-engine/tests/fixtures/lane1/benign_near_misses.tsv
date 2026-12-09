@@ -7,6 +7,23 @@
 # each has a twin without the separator that matched before this change too:
 # "total=42;\n  id  ", "note=2024;\nsh", "a=1;\necho 1;", "$a=1;\necho 1;",
 # "x=1;\nls\n", "items=1;\nid\n", "v=2;\nrm 3 items".
+# The same twin class also matches a Rust tail expression: "assert!(x.is_none());\n    id\n".
+# Known hits of RCE-001 shape 7, accepted in the B55 follow-up ruling (B55b). Branch (e): a
+# ;-separated cell padded with a no-break, narrow no-break or ideographic space and followed
+# directly by a cell named like a command: "Nom\u{a0};id\u{a0};email", "name\u{a0};id",
+# "{\"cols\":\"Nom\u{a0};cat\u{a0};prix\"}", "Nom\u{202f};id\u{202f};adresse",
+# "Ville\u{a0};dir\u{a0};rue", "R\u{e9}f\u{a0};echo\u{a0};stock", "Total\u{a0};id",
+# "Attention\u{a0};ls", "valeur\u{a0}&&id", "a\u{3000};ls", "\u{9805}\u{76ee}\u{3000};id".
+# Branch (g): a number, version or path at the start of a value, then a Unicode blank, a
+# separator and a command word: "2024\u{a0}; ls des fichiers", "12,50\u{a0}; cat food",
+# "{\"a\":\"1\u{a0}; id est\"}", "{\"t\":\"v2\u{a0}; echo du texte\"}", "x=5\u{a0}; sh",
+# "3\u{a0}| id | nom", "v1.2\u{a0}| ls".
+# Known hits of RCE-001 shape 7 branch (f) and of RCE-007, accepted in the B55b review: text
+# whose lines end in a bare CR (no LF), where a line opens with a separator and a command-like
+# word; the same text with CRLF line ends does not match: "2024\r;ls des fichiers\r",
+# "0.5\r;id\r", "Nom\r;id\r;email\r", "intro:\r`curl` fetches it\r" (RCE-001),
+# "x=1\r&&echo\r" (RCE-007).
+# Pre-existing and unchanged by B55b: "name;id;email\r\n1;id;x\r\n" is an RCE-001 branch (b) hit.
 # Known false positives of RCE-001 shape 6, accepted in review (a version after a quoted tool
 # name in a ;-separated row, and its JSON-escaped twin): "\"cmd\";\"curl\" 7.88.1", "\"tools\";\"wget\" 1.21;\"curl\" 8.0",
 # "\"pkg\";\"bash\" 5.2\n\"pkg\";\"perl\" 5.36" and "{\"a\":\"\\\"name\\\";\\\"bash\\\" 5.2\"}".
@@ -124,3 +141,42 @@ text/plain	pass	"Use $1 and $2 here"
 text/plain	pass	"total=$100;id=5"
 text/plain	pass	"replace with $1foo and $2bar"
 text/plain	pass	"{\"tpl\":\"Hello ${name}, you owe $5\"}"
+# B55b: CRLF prose and CSV, a multipart part, French typography with a word head, and
+# text with $1-$9, $!, empty quote pairs and backslash-newline continuations.
+text/plain	pass	"Hello world;\r\nid card attached\r\n"
+text/plain	pass	"Line one\r\n; id est\r\n"
+text/plain	pass	"a;b\r\n;id\r\n"
+text/plain	pass	"total=42\r\n;id\r\n"
+text/plain	pass	"x=1\r\n&& echo\r\n"
+text/plain	pass	"Notes:\r\n- id\r\n- ls\r\n"
+text/plain	pass	"v1.2\r\n\r\n; cat\r\n"
+text/plain	pass	"a=1;\r\n"
+text/plain	pass	"Total: 5;\r\nid: 7\r\n"
+text/plain	pass	"\"x\";\"id\"\r\n\"1\";\"cat\"\r\n"
+text/plain	pass	"item 1 | id\r\nitem 2 | ls\r\n"
+text/plain	pass	"1|2\r\n|id|\r\n"
+text/plain	pass	"--b\r\nContent-Disposition: form-data; name=\"id\"\r\n\r\nid\r\n--b--\r\n"
+text/plain	pass	"Bonjour\u{a0}; cat est un chat"
+text/plain	pass	"Price $5 each"
+text/plain	pass	"\"$1\""
+text/plain	pass	"cost $1; id=7"
+text/plain	pass	"Pay $1 id card"
+text/plain	pass	"$1,000;id=4"
+text/plain	pass	"{\"tpl\":\"$1 $2\"}"
+text/plain	pass	"{\"q\":\"$1 cat\"}"
+text/plain	pass	"$1 ls"
+text/plain	pass	"Use \"\" for empty"
+text/plain	pass	"a\"\"b"
+text/plain	pass	"say ''hello''"
+text/plain	pass	"{\"a\":\"\",\"id\":1}"
+text/plain	pass	"\"\",\"\""
+text/plain	pass	"It''s"
+text/plain	pass	"x=\"\"; id=1"
+text/plain	pass	"./configure \\\n  --prefix=/usr \\\n  && make\n"
+text/plain	pass	"docker run \\\n  --rm \\\n  example/x:1 id\n"
+text/plain	pass	"C:\\dir\\\nnext"
+text/plain	pass	"a\\\n;b"
+text/plain	pass	"die \"open: $!\";"
+text/plain	pass	"val=$!;id=9"
+text/plain	pass	"echo \"$1\" | cut -d, -f1"
+text/plain	pass	"sed -e \"s/a/$1/\" ; id=3"
