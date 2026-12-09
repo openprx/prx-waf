@@ -17,10 +17,11 @@ runs the suite; prints a classified report; and tears everything down again.
 
 ## Where we stand
 
-CRS v4.25.0, go-ftw v1.3.0, 4674 tests, CRS check only. Recorded on 2026-07-26
-from the generic `REQUEST_HEADERS:<name>` accessor; the same numbers are the CI
-gate in `baseline.json`, which is the authority — this table used to drift from
-it and is now transcribed from it.
+CRS v4.25.0, go-ftw v1.3.0, 4674 tests, CRS check only. PL1 and PL2 were
+recorded on 2026-12-09 for the 0.3.1 release from two identical full runs; PL4
+is carried over from the 2026-07-26 recording and has not been re-measured. The
+same numbers are the CI gate in `baseline.json`, which is the authority — this
+table used to drift from it and is now transcribed from it.
 **A pass rate is meaningless without its mode and its paranoia level — always
 quote all three.**
 
@@ -31,12 +32,12 @@ the posture ModSecurity v2 + CRS and Coraza are measured in.
 
 | | PL1 | PL2 | PL4 |
 |---|---|---|---|
-| passed | 2850 | 3814 | 4301 |
-| **pass rate** | **60.98%** | **81.60%** | **92.02%** |
-| not-implemented | 196 | 196 | 196 |
+| passed | 2904 | 3873 | 4301 |
+| **pass rate** | **62.13%** | **82.86%** | **92.02%** |
+| not-implemented | 197 | 197 | 196 |
 | paranoia-scope | 1516 | 497 | 0 |
 | over-block | 25 | 31 | 33 |
-| missed-detection | 86 | 135 | 143 |
+| missed-detection | 31 | 75 | 143 |
 | harness | 1 | 1 | 1 |
 
 ### cloud mode — the blocking decision
@@ -45,13 +46,17 @@ WAF enforcing, verdicts from HTTP status codes.
 
 | | PL1 | PL2 | PL4 |
 |---|---|---|---|
-| passed | 3182 | 3717 | 4063 |
-| **pass rate** | **68.08%** | **79.53%** | **86.93%** |
-| not-implemented | 196 | 192 | 180 |
-| paranoia-scope | 1076 | 384 | 0 |
-| over-block | 89 | 238 | 301 |
-| missed-detection | 130 | 142 | 129 |
+| passed | 3228 | 3756 | 4063 |
+| **pass rate** | **69.06%** | **80.36%** | **86.93%** |
+| not-implemented | 194 | 186 | 180 |
+| paranoia-scope | 1071 | 384 | 0 |
+| over-block | 90 | 240 | 301 |
+| missed-detection | 90 | 107 | 129 |
 | harness | 1 | 1 | 1 |
+
+Delta of the 0.3.1 recording against the one below, PL1 / PL2: log
+`2850 / 3814` -> `2904 / 3873` and cloud `3182 / 3717` -> `3228 / 3756`. The
+PL4 column is still the recording described next.
 
 Previous recording, for the delta: log `2782 / 3746 / 4229` and cloud
 `3122 / 3657 / 3999` at `a3b7647`, re-measured the same way on the same host and
@@ -78,7 +83,7 @@ cloud column is a different question with a different answer.
 
 ### Why the two columns disagree in both directions
 
-At PL1 cloud looks *better* (68.08% vs 60.98%) and at PL4 it looks *worse*
+At PL1 cloud looks *better* (69.06% vs 62.13%) and at PL4 it looks *worse*
 (86.93% vs 92.02%). Neither is noise — a status code is a lossy projection of
 the corpus's assertions, and it loses information in both directions. Comparing
 the two failure **sets** at PL4 (284 tests fail in both modes):
@@ -99,7 +104,7 @@ the two failure **sets** at PL4 (284 tests fail in both modes):
   request the test passes without the rule under test ever matching. Those are
   the 89 — and they are not marginal: 28 of them are for rules that do not
   exist in `rules/owasp-crs/` at all. The same effect explains PL1, where
-  cloud's `paranoia-scope` is 1076 against log mode's 1516: 440 tests for rules
+  cloud's `paranoia-scope` is 1071 against log mode's 1516: 445 tests for rules
   that were never even evaluated at PL1 still "passed" in cloud because
   something else blocked.
 
