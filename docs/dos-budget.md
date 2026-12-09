@@ -721,8 +721,8 @@ call is **about 4 ms**.
 
 **The parser's shared name table.** The HTML parser keeps uncommon element
 and attribute names in one table that every parse in the process shares. Its
-bucket index is keyed per process (the engine builds a patched `string_cache`
-0.9.0, `vendor/string_cache/README.md`), and the updates one detector call
+bucket index is keyed per process (the engine builds a patched copy of the
+table, kept under `vendor/`), and the updates one detector call
 makes to the table are counted and capped as they happen: at most 2 560, at
 most 1 024 on any one name, over both parses together. A view past either is
 declined, degraded and counted under `limit="input_cap"`, like the other parse
