@@ -3213,8 +3213,9 @@ fn metrics_startup_broadcast(metrics: &MetricsConfig) -> Vec<BroadcastLine> {
         )
     };
     let cardinality = format!(
-        "Cardinality is bounded: at most {hosts} distinct host label values plus one __other__ fold, so the series \
-         count is a property of this setting and not of the traffic.{clamped}"
+        "Cardinality is bounded: at most {hosts} distinct host label values plus the fixed values __other__, \
+         __unrouted__ and __invalid__, so the series count is a property of this setting and not of the \
+         traffic.{clamped}"
     );
 
     let Some(scope) = classify_admin_bind_scope(addr) else {
@@ -4589,6 +4590,18 @@ mod tests {
             text.contains(&waf_common::metrics::MAX_HOST_LABELS_CEILING.to_string()),
             "{text}"
         );
+    }
+
+    /// The cardinality line names every fixed `host` value, so the startup log
+    /// agrees with `docs/metrics.md` on what can appear besides the configured
+    /// hosts.
+    #[test]
+    fn cardinality_line_names_the_fixed_host_values() {
+        let lines = metrics_startup_broadcast(&MetricsConfig::default());
+        let text = &lines.first().expect("broadcast is never empty").text;
+        for fixed in ["__other__", "__unrouted__", "__invalid__"] {
+            assert!(text.contains(fixed), "{fixed}: {text}");
+        }
     }
 
     #[test]

@@ -114,9 +114,9 @@ listed in [§8](#8-known-gaps-not-closed-here).
 
 | | metrics | log |
 |---|---|---|
-| Value | the `Host` header, interned into a bounded slot (`metrics.rs:906-943`), everything past `max_host_labels` folded to the literal `__other__` (`metrics.rs:850`) | the raw `Host` header, unbounded, interpolated into the message (`proxy.rs:678`, `:603`, `:619`) |
-| Bound | `max_host_labels`, default 128, hard ceiling 4096 (`metrics.rs:90`, `:126`) | none |
-| Where set | `proxy.rs:598` (HTTP/1.1), `http3.rs:600` (HTTP/3) — one shared table | every site formats its own |
+| Value | the configured host the request routed to, interned into a bounded slot (`HostSlots::resolve` in `metrics.rs`), everything past `max_host_labels` folded to the literal `__other__`; requests that matched no route are counted under the fixed `__unrouted__`, and a configured name outside hostname, IP-literal and port syntax, or one starting with `__`, under the fixed `__invalid__` (`FIXED_HOST_LABELS` in `metrics.rs`) | the raw `Host` header, unbounded, interpolated into the message (`proxy.rs:678`, `:603`, `:619`) |
+| Bound | `max_host_labels`, default 128, hard ceiling 4096 (`MetricsConfig::default` and `MAX_HOST_LABELS_CEILING` in `metrics.rs`) | none |
+| Where set | after routing, in `request_filter` (`proxy.rs`, HTTP/1.1) and `serve_h3_request` (`http3.rs`, HTTP/3), and for each configured host when `HostRouter::register` adds it (`router.rs`) — one shared table | every site formats its own |
 
 **The pivot works in one direction only.** Log → metric is fine: the log names
 the real host, and the operator can check whether that host has its own series by

@@ -576,10 +576,12 @@ bounded resource in [`docs/dos-budget.md`](docs/dos-budget.md) — so "how much
 inspection am I losing" is a query rather than a log grep.
 
 **Cardinality is a property of the config, not of the traffic.** Every label
-except `host` is a compile-time enumeration; `host` is bounded by
-`max_host_labels` and folds into `__other__` past it. Client IP, rule id, path
-and user agent are never labels. Total series is `28 × max_host_labels + 214` —
-about 3 800 at the default, whatever the traffic does.
+except `host` is a compile-time enumeration; `host` is the configured host a
+request routed to, bounded by `max_host_labels` and folded into `__other__` past
+it, with the fixed values `__unrouted__` (no route matched) and `__invalid__`
+beside it. Client IP, rule id, path and user agent are never labels. Total
+series is `28 × max_host_labels + 299` — 3 883 at the default, whatever the
+traffic does.
 
 The endpoint is **unauthenticated by design** and its own listener, not a route
 on the management API: Prometheus cannot carry a JWT well, and reusing the admin
