@@ -3,7 +3,8 @@ use std::sync::LazyLock;
 use regex::RegexSet;
 use waf_common::{DetectionResult, Phase, RequestCtx};
 
-use super::{Check, Lane1BodyBudget, request_targets};
+use super::lane1_match::{self, DFA_2_MIB, Lane1Regex};
+use super::{Check, Lane1BodyBudget, Lane1Detector};
 
 /// Pattern descriptions aligned by index with `SQLI_SET` patterns.
 static SQLI_DESCS: &[&str] = &[
@@ -32,112 +33,115 @@ static SQLI_DESCS: &[&str] = &[
 /// engine's checker construction — out of scope here. Instead `check()`
 /// below treats a `None` set as an unconditional match, i.e. fail-closed
 /// (block/alert on every request) rather than fail-open.
-static SQLI_SET: LazyLock<Option<RegexSet>> = LazyLock::new(|| {
-    match RegexSet::new([
-        // ── SQLI-001 — UNION … SELECT ────────────────────────────────────────
-        // Between the two keywords: whitespace, inline comments, an opening
-        // parenthesis (`union(select …)`) and the `ALL` modifier
-        // (`UNION ALL SELECT`), the two shapes that used to walk past. Both
-        // keywords still have to be whole words, so prose that merely holds
-        // the two words (`the union all but selected`, `union members select
-        // a plan`) stays clean.
-        r"(?i)\bunion\b(?:[\s/*(]|all\b)+select\b",
-        // ── SQLI-002 — comment-based injection ───────────────────────────────
-        //
-        // The original `(--|#|/*…*/)\s*?(select|union|drop|…)` blocked every
-        // markdown heading that happens to start with a DML verb — `# Update
-        // the billing schema`, `## Delete stale rows` — i.e. a 403 on any
-        // docs / issue / comment API. That branch also had close to zero
-        // detection value: text *after* a `--` or `#` comment marker is inert,
-        // so `-- select` is not an injection at all. What is worth matching is
-        // the comment used as a *query terminator* right behind an injected
-        // quote (`admin'--`, `admin'#`), and inline `/*…*/` comments used to
-        // split a keyword (`/*!50000union*/select`). The `'#` form additionally
-        // requires the value to end there, because `'#…'` is also how every
-        // jQuery/CSS id selector is written (`$('#app')`).
-        concat!(
-            r"(?i)(?:'\s{0,4}--",
-            r#"|'\s{0,4}#[ \t]{0,4}(?:$|[&"'\]}])"#,
-            r"|/\*[\s\S]{0,64}?\*/\s*(?:select|union|drop|insert|update|delete|exec|xp_)",
-            r"|(?:select|union|drop|insert|update|delete)\s*/\*[\s\S]{0,64}?\*/)",
-        ),
-        // ── SQLI-003 — stacked query ─────────────────────────────────────────
-        // The quoted form (`'; DROP …`) plus the unquoted structural forms: a
-        // numeric injection point (`?id=1; DROP TABLE users--`) never carries a
-        // quote and was previously missed entirely. Each unquoted alternative
-        // requires the full statement shape (`DROP TABLE`, `DELETE FROM`,
-        // `INSERT INTO`, `UPDATE … SET`), so ordinary prose with a semicolon
-        // ("update shipped; delete request pending") does not match.
-        concat!(
-            r"(?i)(?:'[\s]*;[\s]*(?:drop|delete|insert|update|exec|select|truncate)\b",
-            r"|;\s*(?:drop|truncate)\s+(?:table|database)\b",
-            r"|;\s*delete\s+from\b",
-            r"|;\s*insert\s+into\b",
-            r"|;\s*update\s+\w{1,64}\s+set\b",
-            r"|;\s*exec(?:ute)?\s)",
-        ),
-        // Time-based blind
-        r"(?i)\b(sleep|benchmark|waitfor[\s]+delay|pg_sleep)\s*\(",
-        // xp_cmdshell
-        r"(?i)\bxp_cmdshell\b",
-        // INFORMATION_SCHEMA / sys.tables / sysobjects. `information_schema`
-        // requires the structural `.<identifier>` form so a bare field named
-        // `information_schema` (e.g. `?column=information_schema`) no longer
-        // fires, while ANY catalog view/table selected off it (`.triggers`,
-        // `.views`, `.statistics`, `.key_column_usage`, … not just the original
-        // five) is caught — mirrors the narrowed content-security detector.
-        r"(?i)\b(information_schema\s*\.\s*\w+|sys\.(tables|columns|databases)|sysobjects|sysusers)\b",
-        // ── SQLI-007 — OR/AND always-true tautology ──────────────────────────
-        // Two scoped shapes:
-        //  * quote context: `or '1'='1'`, now also with no space after the
-        //    keyword (`x' or'1'='1`) and with the closing quote left for the
-        //    application's own query to supply, so the pattern ends at the
-        //    quote that opens the right operand. The left operand must be a
-        //    quoted string, which prose with `or` in it does not produce;
-        //  * numeric context: `1 or 1=1`, a number that opens the value (start
-        //    of input, `=`, a quote or a bracket) followed by `or`/`and` and a
-        //    number-to-number comparison. Prose puts a word, not a value
-        //    boundary, in front of the number (`pick 1 or 2`, `4 or 5 stars`).
-        concat!(
-            r"(?i)(?:\b(?:or|and)\b\s*'[^']*'\s*=\s*'",
-            r#"|(?:^|[=(,'"\[{:])\s*-?[0-9]+\s+(?:or|and)\s+[0-9]+\s*(?:=|<>|!=|<=?|>=?)\s*[0-9])"#,
-        ),
-        // LOAD_FILE()
-        r"(?i)\bload_file\s*\(",
-        // INTO OUTFILE / DUMPFILE
-        r"(?i)\binto[\s]+(outfile|dumpfile)\b",
-        // Hex literals 0x41… in an SQL syntactic position (right of an operator
-        // / delimiter). A bare long hex run in free text (colour codes, hashes)
-        // no longer fires — only hex used as an SQL operand does.
-        r"(?i)[=(,<>]\s*0x[0-9a-f]{4,}\b",
-        // ── SQLI-011 — quote followed by an SQL keyword ──────────────────────
-        // `'\s*(or|and|union|…)` fires on any language that writes an elided
-        // article: `l'union fait la force`, `l'and…`, `d'insert…`. The keyword
-        // alone is not the signal — the *statement shape* behind it is, so each
-        // alternative now demands the syntax that actually makes it SQL.
-        concat!(
-            r"(?i)(?:'\s*(?:or|and)\s+[^']{0,32}[=<>]",
-            r"|'\s*union\s+(?:all\s+)?select\b",
-            r"|'\s*(?:drop|truncate)\s+(?:table|database)\b",
-            r"|'\s*insert\s+into\b",
-            r"|'\s*update\s+\w{1,64}\s+set\b",
-            r"|'\s*delete\s+from\b",
-            r"|'\s*exec(?:ute)?\b",
-            r"|'\s*select\s+[\w*])",
-        ),
-        // MySQL/MSSQL catalog tables
-        r"(?i)\b(mysql\.(user|db)|master\.\.(sysdatabases|sysobjects))\b",
-    ]) {
-        Ok(set) => Some(set),
-        Err(e) => {
-            tracing::error!(
-                "BUG: SQL injection regex set failed to compile: {e} — failing closed \
-                 (this checker will now flag every request until the code is fixed)"
-            );
-            None
-        }
-    }
-});
+static SQLI_SET: LazyLock<Option<RegexSet>> = LazyLock::new(|| SQLI_SET_REGEX.build_set());
+
+/// [`SQLI_SET`] as declared: its patterns and its lazy DFA cache capacity.
+const SQLI_SET_REGEX: Lane1Regex = Lane1Regex {
+    name: "SQLi set",
+    patterns: SQLI_PATTERNS,
+    set: true,
+    finds: false,
+    dfa_size_limit: DFA_2_MIB,
+};
+
+/// The rule (SQLI-001 is 0) each [`SQLI_SET`] pattern reports, by set index.
+const SQLI_RULE_OF_SET: [usize; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+
+const SQLI_PATTERNS: &[&str] = &[
+    // ── SQLI-001 — UNION … SELECT ────────────────────────────────────────
+    // Between the two keywords: whitespace, inline comments, an opening
+    // parenthesis (`union(select …)`) and the `ALL` modifier
+    // (`UNION ALL SELECT`), the two shapes that used to walk past. Both
+    // keywords still have to be whole words, so prose that merely holds
+    // the two words (`the union all but selected`, `union members select
+    // a plan`) stays clean.
+    r"(?i)\bunion\b(?:[\s/*(]|all\b)+select\b",
+    // ── SQLI-002 — comment-based injection ───────────────────────────────
+    //
+    // The original `(--|#|/*…*/)\s*?(select|union|drop|…)` blocked every
+    // markdown heading that happens to start with a DML verb — `# Update
+    // the billing schema`, `## Delete stale rows` — i.e. a 403 on any
+    // docs / issue / comment API. That branch also had close to zero
+    // detection value: text *after* a `--` or `#` comment marker is inert,
+    // so `-- select` is not an injection at all. What is worth matching is
+    // the comment used as a *query terminator* right behind an injected
+    // quote (`admin'--`, `admin'#`), and inline `/*…*/` comments used to
+    // split a keyword (`/*!50000union*/select`). The `'#` form additionally
+    // requires the value to end there, because `'#…'` is also how every
+    // jQuery/CSS id selector is written (`$('#app')`).
+    concat!(
+        r"(?i)(?:'\s{0,4}--",
+        r#"|'\s{0,4}#[ \t]{0,4}(?:$|[&"'\]}])"#,
+        r"|/\*[\s\S]{0,64}?\*/\s*(?:select|union|drop|insert|update|delete|exec|xp_)",
+        r"|(?:select|union|drop|insert|update|delete)\s*/\*[\s\S]{0,64}?\*/)",
+    ),
+    // ── SQLI-003 — stacked query ─────────────────────────────────────────
+    // The quoted form (`'; DROP …`) plus the unquoted structural forms: a
+    // numeric injection point (`?id=1; DROP TABLE users--`) never carries a
+    // quote and was previously missed entirely. Each unquoted alternative
+    // requires the full statement shape (`DROP TABLE`, `DELETE FROM`,
+    // `INSERT INTO`, `UPDATE … SET`), so ordinary prose with a semicolon
+    // ("update shipped; delete request pending") does not match.
+    concat!(
+        r"(?i)(?:'[\s]*;[\s]*(?:drop|delete|insert|update|exec|select|truncate)\b",
+        r"|;\s*(?:drop|truncate)\s+(?:table|database)\b",
+        r"|;\s*delete\s+from\b",
+        r"|;\s*insert\s+into\b",
+        r"|;\s*update\s+\w{1,64}\s+set\b",
+        r"|;\s*exec(?:ute)?\s)",
+    ),
+    // Time-based blind
+    r"(?i)\b(sleep|benchmark|waitfor[\s]+delay|pg_sleep)\s*\(",
+    // xp_cmdshell
+    r"(?i)\bxp_cmdshell\b",
+    // INFORMATION_SCHEMA / sys.tables / sysobjects. `information_schema`
+    // requires the structural `.<identifier>` form so a bare field named
+    // `information_schema` (e.g. `?column=information_schema`) no longer
+    // fires, while ANY catalog view/table selected off it (`.triggers`,
+    // `.views`, `.statistics`, `.key_column_usage`, … not just the original
+    // five) is caught — mirrors the narrowed content-security detector.
+    r"(?i)\b(information_schema\s*\.\s*\w+|sys\.(tables|columns|databases)|sysobjects|sysusers)\b",
+    // ── SQLI-007 — OR/AND always-true tautology ──────────────────────────
+    // Two scoped shapes:
+    //  * quote context: `or '1'='1'`, now also with no space after the
+    //    keyword (`x' or'1'='1`) and with the closing quote left for the
+    //    application's own query to supply, so the pattern ends at the
+    //    quote that opens the right operand. The left operand must be a
+    //    quoted string, which prose with `or` in it does not produce;
+    //  * numeric context: `1 or 1=1`, a number that opens the value (start
+    //    of input, `=`, a quote or a bracket) followed by `or`/`and` and a
+    //    number-to-number comparison. Prose puts a word, not a value
+    //    boundary, in front of the number (`pick 1 or 2`, `4 or 5 stars`).
+    concat!(
+        r"(?i)(?:\b(?:or|and)\b\s*'[^']*'\s*=\s*'",
+        r#"|(?:^|[=(,'"\[{:])\s*-?[0-9]+\s+(?:or|and)\s+[0-9]+\s*(?:=|<>|!=|<=?|>=?)\s*[0-9])"#,
+    ),
+    // LOAD_FILE()
+    r"(?i)\bload_file\s*\(",
+    // INTO OUTFILE / DUMPFILE
+    r"(?i)\binto[\s]+(outfile|dumpfile)\b",
+    // Hex literals 0x41… in an SQL syntactic position (right of an operator
+    // / delimiter). A bare long hex run in free text (colour codes, hashes)
+    // no longer fires — only hex used as an SQL operand does.
+    r"(?i)[=(,<>]\s*0x[0-9a-f]{4,}\b",
+    // ── SQLI-011 — quote followed by an SQL keyword ──────────────────────
+    // `'\s*(or|and|union|…)` fires on any language that writes an elided
+    // article: `l'union fait la force`, `l'and…`, `d'insert…`. The keyword
+    // alone is not the signal — the *statement shape* behind it is, so each
+    // alternative now demands the syntax that actually makes it SQL.
+    concat!(
+        r"(?i)(?:'\s*(?:or|and)\s+[^']{0,32}[=<>]",
+        r"|'\s*union\s+(?:all\s+)?select\b",
+        r"|'\s*(?:drop|truncate)\s+(?:table|database)\b",
+        r"|'\s*insert\s+into\b",
+        r"|'\s*update\s+\w{1,64}\s+set\b",
+        r"|'\s*delete\s+from\b",
+        r"|'\s*exec(?:ute)?\b",
+        r"|'\s*select\s+[\w*])",
+    ),
+    // MySQL/MSSQL catalog tables
+    r"(?i)\b(mysql\.(user|db)|master\.\.(sysdatabases|sysobjects))\b",
+];
 
 /// SQL injection detection checker.
 pub struct SqlInjectionCheck {
@@ -173,36 +177,71 @@ impl Default for SqlInjectionCheck {
     }
 }
 
+impl SqlInjectionCheck {
+    /// Every rule that matches `value`, ascending (SQLI-001 is 0); empty when
+    /// the pattern set failed to compile. The exactness test compares it with
+    /// the patterns as they were before the linear-time rewrite.
+    #[doc(hidden)]
+    pub fn matched_rules(&self, value: &str) -> Vec<usize> {
+        let Some(set) = SQLI_SET.as_ref() else {
+            return Vec::new();
+        };
+        let mut rules: Vec<usize> = set
+            .matches(value)
+            .iter()
+            .filter_map(|i| SQLI_RULE_OF_SET.get(i).copied())
+            .collect();
+        rules.sort_unstable();
+        rules
+    }
+
+    /// Every regex this detector runs, as the DFA stability test rebuilds them.
+    #[doc(hidden)]
+    pub fn lane1_regexes() -> Vec<Lane1Regex> {
+        vec![SQLI_SET_REGEX]
+    }
+}
+
+/// The verdict for `rule` (SQLI-001 is 0) found in `location`.
+fn detection(rule: usize, location: &str) -> DetectionResult {
+    let desc = SQLI_DESCS.get(rule).copied().unwrap_or("SQL Injection pattern");
+    DetectionResult {
+        rule_id: Some(format!("SQLI-{:03}", rule + 1)),
+        rule_name: "SQL Injection".to_string(),
+        phase: Phase::SqlInjection,
+        detail: format!("{desc} detected in {location}"),
+    }
+}
+
+impl Lane1Detector for SqlInjectionCheck {
+    fn enabled(&self, ctx: &RequestCtx) -> bool {
+        ctx.host_config.defense_config.sqli
+    }
+
+    fn fail_closed(&self) -> Option<DetectionResult> {
+        // Fail-closed: the pattern set failed to compile at startup.
+        SQLI_SET.is_none().then(|| DetectionResult {
+            rule_id: Some("SQLI-000".to_string()),
+            rule_name: "SQL Injection".to_string(),
+            phase: Phase::SqlInjection,
+            detail: "fail-closed: SQL injection pattern set failed to compile at startup".to_string(),
+        })
+    }
+
+    fn scan_target(&self, location: &str, value: &str) -> Option<DetectionResult> {
+        let set = SQLI_SET.as_ref()?;
+        let rule = set
+            .matches(value)
+            .iter()
+            .next()
+            .and_then(|i| SQLI_RULE_OF_SET.get(i).copied())?;
+        Some(detection(rule, location))
+    }
+}
+
 impl Check for SqlInjectionCheck {
     fn check(&self, ctx: &RequestCtx) -> Option<DetectionResult> {
-        if !ctx.host_config.defense_config.sqli {
-            return None;
-        }
-
-        let Some(set) = SQLI_SET.as_ref() else {
-            // Fail-closed: the pattern set failed to compile at startup.
-            return Some(DetectionResult {
-                rule_id: Some("SQLI-000".to_string()),
-                rule_name: "SQL Injection".to_string(),
-                phase: Phase::SqlInjection,
-                detail: "fail-closed: SQL injection pattern set failed to compile at startup".to_string(),
-            });
-        };
-
-        for (location, value) in request_targets(ctx, self.body_budget) {
-            let matches = set.matches(&value);
-            if matches.matched_any() {
-                let idx = matches.iter().next().unwrap_or(0);
-                let desc = SQLI_DESCS.get(idx).copied().unwrap_or("SQL Injection pattern");
-                return Some(DetectionResult {
-                    rule_id: Some(format!("SQLI-{:03}", idx + 1)),
-                    rule_name: "SQL Injection".to_string(),
-                    phase: Phase::SqlInjection,
-                    detail: format!("{desc} detected in {location}"),
-                });
-            }
-        }
-        None
+        lane1_match::check_request(self, ctx, self.body_budget)
     }
 }
 

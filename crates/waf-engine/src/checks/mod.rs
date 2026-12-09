@@ -5,6 +5,7 @@ pub mod cc;
 pub mod content_security;
 pub mod dir_traversal;
 pub mod geo;
+pub(crate) mod lane1_match;
 pub(crate) mod multipart;
 pub mod owasp;
 pub mod rce;
@@ -49,6 +50,22 @@ use waf_common::{DetectionResult, RequestCtx, ResponseCtx};
 /// short-circuits on the first `Some(result)`.
 pub trait Check: Send + Sync {
     fn check(&self, ctx: &RequestCtx) -> Option<DetectionResult>;
+}
+
+/// A Lane 1 signature detector (SQL injection, XSS, command injection, path
+/// traversal) seen as a scanner of one request target at a time.
+///
+/// Its [`Check::check`] is the toggle, then [`Self::fail_closed`], then
+/// [`Self::scan_target`] over [`request_targets`] in order, so a caller that
+/// collects the targets once can run every detector over them.
+pub(crate) trait Lane1Detector: Send + Sync {
+    /// The per-host toggle (`defense_config.sqli` and its siblings).
+    fn enabled(&self, ctx: &RequestCtx) -> bool;
+    /// `Some(XXX-000)` when a pattern set failed to compile at startup: the
+    /// detector then reports every request rather than none.
+    fn fail_closed(&self) -> Option<DetectionResult>;
+    /// The first detection (lowest rule) in one target value.
+    fn scan_target(&self, location: &str, value: &str) -> Option<DetectionResult>;
 }
 
 // ─── Response phase ───────────────────────────────────────────────────────────

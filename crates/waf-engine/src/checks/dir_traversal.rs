@@ -3,7 +3,8 @@ use std::sync::LazyLock;
 use regex::RegexSet;
 use waf_common::{DetectionResult, Phase, RequestCtx};
 
-use super::{Check, Lane1BodyBudget, request_targets};
+use super::lane1_match::{self, DFA_2_MIB, Lane1Regex};
+use super::{Check, Lane1BodyBudget, Lane1Detector};
 
 static TRAVERSAL_DESCS: &[&str] = &[
     "directory traversal (../)",
@@ -21,73 +22,76 @@ static TRAVERSAL_DESCS: &[&str] = &[
 /// failed to compile; `check()` then treats every request as a match
 /// (fail-closed) instead of falling back to `RegexSet::empty()`, which would
 /// match nothing and fail open.
-static TRAVERSAL_SET: LazyLock<Option<RegexSet>> = LazyLock::new(|| {
-    match RegexSet::new([
-        // ── TRAV-001 — `../` and `..\` ────────────────────────────────────────
-        // Also with a path parameter on the dot segment (`..;/`,
-        // `..;jsessionid=x/`): Tomcat and Spring strip `;…` from a segment
-        // before resolving it, so `/a/..;/WEB-INF/web.xml` climbs out exactly
-        // as `/a/../WEB-INF/web.xml` does. The parameter may be any length
-        // (a bound is a bypass: Tomcat strips `..;<65 bytes>/` all the same)
-        // but may not cross a separator, so an ellipsis in prose
-        // (`wait..; then`, `1..;2`) does not match. The run is a single
-        // character class, so the match stays linear.
-        r"\.\.(?:;[^/\\?#\s]*)?[/\\]",
-        // URL single-encoded: %2e%2e or %2E%2E (with / or %2f after)
-        r"(?i)%2e%2e(%2f|%5c|/|\\)",
-        // Double URL-encoded: %252e%252e
-        r"(?i)%252e%252e",
-        // Unicode / overlong encoding
-        r"(?i)\.\.((%c0%af)|(%c1%9c)|(%e0%80%af)|(%c0%9v))",
-        // Windows backslash traversal
-        r"\.\.\\",
-        // Null byte
-        r"%00",
-        // ── TRAV-007 — absolute path to a sensitive file ─────────────────────
-        //
-        // The original pattern was `/(etc|proc|var/log|usr/local|root|home|tmp|
-        // dev|sys)(/|$)`, i.e. *any* absolute path under one of nine very
-        // ordinary directories. Because `request_targets` also feeds it the
-        // request path, a site whose own routes are `/home`, `/dev/api/v1` or
-        // `/tmp/preview` returned 403 for its own pages, and any ops/config
-        // payload mentioning `/etc/nginx/nginx.conf`, `/etc/resolv.conf`,
-        // `/var/log/nginx` or `/home/deploy/app` was blocked as well. An
-        // absolute path is not by itself a traversal attempt — the traversal
-        // *sequence* is what TRAV-001..006 detect — so this rule is now the
-        // narrow net for the handful of targets that have no benign reason to
-        // appear in a request: credential stores, private keys, process
-        // memory/env, and the bash `/dev/tcp` reverse-shell pseudo-device.
-        // `/etc/hosts`, `/etc/resolv.conf`, `/etc/nginx/**`, `/var/log/**`,
-        // `/usr/local/**`, `/tmp/**`, `/sys/**` and plain `/home/<user>/…`
-        // deliberately no longer match: they are normal content in runbooks,
-        // config-management payloads and log shippers.
-        concat!(
-            r"(?i)/(?:etc/(?:passwd|shadow|gshadow|master\.passwd|sudoers|ssh/|ssl/private|security/opasswd)",
-            r"|proc/(?:self|version|cmdline|environ|net/|[0-9]{1,10}/)",
-            r"|root/\.[a-z_]",
-            r"|home/[^/\s]{1,32}/\.(?:ssh|bash_history|aws|config|npmrc|docker|git-credentials|mysql_history)",
-            r"|var/log/(?:auth\.log|secure)",
-            r"|dev/(?:tcp|udp)/",
-            r"|windows/(?:win\.ini|system32/config)",
-            r"|winnt/win\.ini",
-            r"|boot\.ini)",
-        ),
-        // ── TRAV-008 — Windows system path ───────────────────────────────────
-        // `[A-Za-z]:\` matched every Windows path a user ever pastes into a bug
-        // report or a log shipper sends (`C:\Users\alice\Desktop\report.xlsx`).
-        // Windows LFI targets the system tree, so that is all this matches now.
-        r"(?i)[a-z]:[\\/]{1,2}(?:windows|winnt|inetpub|xampp|wamp|boot\.ini)\b",
-    ]) {
-        Ok(set) => Some(set),
-        Err(e) => {
-            tracing::error!(
-                "BUG: directory traversal regex set failed to compile: {e} — failing closed \
-                 (this checker will now flag every request until the code is fixed)"
-            );
-            None
-        }
-    }
-});
+static TRAVERSAL_SET: LazyLock<Option<RegexSet>> = LazyLock::new(|| TRAVERSAL_SET_REGEX.build_set());
+
+/// [`TRAVERSAL_SET`] as declared: its patterns and its lazy DFA cache capacity.
+const TRAVERSAL_SET_REGEX: Lane1Regex = Lane1Regex {
+    name: "traversal set",
+    patterns: TRAVERSAL_PATTERNS,
+    set: true,
+    finds: false,
+    dfa_size_limit: DFA_2_MIB,
+};
+
+/// The rule (TRAV-001 is 0) each [`TRAVERSAL_SET`] pattern reports, by set index.
+const TRAVERSAL_RULE_OF_SET: [usize; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+
+const TRAVERSAL_PATTERNS: &[&str] = &[
+    // ── TRAV-001 — `../` and `..\` ────────────────────────────────────────
+    // Also with a path parameter on the dot segment (`..;/`,
+    // `..;jsessionid=x/`): Tomcat and Spring strip `;…` from a segment
+    // before resolving it, so `/a/..;/WEB-INF/web.xml` climbs out exactly
+    // as `/a/../WEB-INF/web.xml` does. The parameter may be any length
+    // (a bound is a bypass: Tomcat strips `..;<65 bytes>/` all the same)
+    // but may not cross a separator, so an ellipsis in prose
+    // (`wait..; then`, `1..;2`) does not match. The run is a single
+    // character class, so the match stays linear.
+    r"\.\.(?:;[^/\\?#\s]*)?[/\\]",
+    // URL single-encoded: %2e%2e or %2E%2E (with / or %2f after)
+    r"(?i)%2e%2e(%2f|%5c|/|\\)",
+    // Double URL-encoded: %252e%252e
+    r"(?i)%252e%252e",
+    // Unicode / overlong encoding
+    r"(?i)\.\.((%c0%af)|(%c1%9c)|(%e0%80%af)|(%c0%9v))",
+    // Windows backslash traversal
+    r"\.\.\\",
+    // Null byte
+    r"%00",
+    // ── TRAV-007 — absolute path to a sensitive file ─────────────────────
+    //
+    // The original pattern was `/(etc|proc|var/log|usr/local|root|home|tmp|
+    // dev|sys)(/|$)`, i.e. *any* absolute path under one of nine very
+    // ordinary directories. Because `request_targets` also feeds it the
+    // request path, a site whose own routes are `/home`, `/dev/api/v1` or
+    // `/tmp/preview` returned 403 for its own pages, and any ops/config
+    // payload mentioning `/etc/nginx/nginx.conf`, `/etc/resolv.conf`,
+    // `/var/log/nginx` or `/home/deploy/app` was blocked as well. An
+    // absolute path is not by itself a traversal attempt — the traversal
+    // *sequence* is what TRAV-001..006 detect — so this rule is now the
+    // narrow net for the handful of targets that have no benign reason to
+    // appear in a request: credential stores, private keys, process
+    // memory/env, and the bash `/dev/tcp` reverse-shell pseudo-device.
+    // `/etc/hosts`, `/etc/resolv.conf`, `/etc/nginx/**`, `/var/log/**`,
+    // `/usr/local/**`, `/tmp/**`, `/sys/**` and plain `/home/<user>/…`
+    // deliberately no longer match: they are normal content in runbooks,
+    // config-management payloads and log shippers.
+    concat!(
+        r"(?i)/(?:etc/(?:passwd|shadow|gshadow|master\.passwd|sudoers|ssh/|ssl/private|security/opasswd)",
+        r"|proc/(?:self|version|cmdline|environ|net/|[0-9]{1,10}/)",
+        r"|root/\.[a-z_]",
+        r"|home/[^/\s]{1,32}/\.(?:ssh|bash_history|aws|config|npmrc|docker|git-credentials|mysql_history)",
+        r"|var/log/(?:auth\.log|secure)",
+        r"|dev/(?:tcp|udp)/",
+        r"|windows/(?:win\.ini|system32/config)",
+        r"|winnt/win\.ini",
+        r"|boot\.ini)",
+    ),
+    // ── TRAV-008 — Windows system path ───────────────────────────────────
+    // `[A-Za-z]:\` matched every Windows path a user ever pastes into a bug
+    // report or a log shipper sends (`C:\Users\alice\Desktop\report.xlsx`).
+    // Windows LFI targets the system tree, so that is all this matches now.
+    r"(?i)[a-z]:[\\/]{1,2}(?:windows|winnt|inetpub|xampp|wamp|boot\.ini)\b",
+];
 
 /// Directory traversal / path injection detection checker.
 pub struct DirTraversalCheck {
@@ -123,41 +127,71 @@ impl Default for DirTraversalCheck {
     }
 }
 
-impl Check for DirTraversalCheck {
-    fn check(&self, ctx: &RequestCtx) -> Option<DetectionResult> {
-        if !ctx.host_config.defense_config.dir_traversal {
+impl DirTraversalCheck {
+    /// Every rule that matches `value`, ascending (TRAV-001 is 0); empty when
+    /// the pattern set failed to compile. The exactness test compares it with
+    /// the patterns as they were before the linear-time rewrite.
+    #[doc(hidden)]
+    pub fn matched_rules(&self, value: &str) -> Vec<usize> {
+        let Some(set) = TRAVERSAL_SET.as_ref() else {
+            return Vec::new();
+        };
+        let mut rules: Vec<usize> = set
+            .matches(value)
+            .iter()
+            .filter_map(|i| TRAVERSAL_RULE_OF_SET.get(i).copied())
+            .collect();
+        rules.sort_unstable();
+        rules
+    }
+
+    /// Every regex this detector runs, as the DFA stability test rebuilds them.
+    #[doc(hidden)]
+    pub fn lane1_regexes() -> Vec<Lane1Regex> {
+        vec![TRAVERSAL_SET_REGEX]
+    }
+}
+
+impl Lane1Detector for DirTraversalCheck {
+    fn enabled(&self, ctx: &RequestCtx) -> bool {
+        ctx.host_config.defense_config.dir_traversal
+    }
+
+    fn fail_closed(&self) -> Option<DetectionResult> {
+        // Fail-closed: the pattern set failed to compile at startup.
+        TRAVERSAL_SET.is_none().then(|| DetectionResult {
+            rule_id: Some("TRAV-000".to_string()),
+            rule_name: "Directory Traversal".to_string(),
+            phase: Phase::DirTraversal,
+            detail: "fail-closed: directory traversal pattern set failed to compile at startup".to_string(),
+        })
+    }
+
+    fn scan_target(&self, location: &str, value: &str) -> Option<DetectionResult> {
+        // Path / query / cookie / body plus curated headers, in raw and
+        // (recursively) decoded forms — shared with the other content checkers.
+        if value.is_empty() {
             return None;
         }
+        let set = TRAVERSAL_SET.as_ref()?;
+        let rule = set
+            .matches(value)
+            .iter()
+            .next()
+            .and_then(|i| TRAVERSAL_RULE_OF_SET.get(i).copied())?;
+        let desc = TRAVERSAL_DESCS.get(rule).copied().unwrap_or("path traversal");
+        Some(DetectionResult {
+            rule_id: Some(format!("TRAV-{:03}", rule + 1)),
+            rule_name: "Directory Traversal".to_string(),
+            phase: Phase::DirTraversal,
+            detail: format!("{desc} detected in {location}"),
+        })
+    }
+}
 
-        let Some(set) = TRAVERSAL_SET.as_ref() else {
-            // Fail-closed: the pattern set failed to compile at startup.
-            return Some(DetectionResult {
-                rule_id: Some("TRAV-000".to_string()),
-                rule_name: "Directory Traversal".to_string(),
-                phase: Phase::DirTraversal,
-                detail: "fail-closed: directory traversal pattern set failed to compile at startup".to_string(),
-            });
-        };
-
-        // Scan path / query / cookie / body plus curated headers, in raw and
-        // (recursively) decoded forms — shared with the other content checkers.
-        for (location, value) in request_targets(ctx, self.body_budget) {
-            if value.is_empty() {
-                continue;
-            }
-            let matches = set.matches(&value);
-            if matches.matched_any() {
-                let idx = matches.iter().next().unwrap_or(0);
-                let desc = TRAVERSAL_DESCS.get(idx).copied().unwrap_or("path traversal");
-                return Some(DetectionResult {
-                    rule_id: Some(format!("TRAV-{:03}", idx + 1)),
-                    rule_name: "Directory Traversal".to_string(),
-                    phase: Phase::DirTraversal,
-                    detail: format!("{desc} detected in {location}"),
-                });
-            }
-        }
-        None
+impl Check for DirTraversalCheck {
+    fn check(&self, ctx: &RequestCtx) -> Option<DetectionResult> {
+        lane1_match::check_request(self, ctx, self.body_budget)
     }
 }
 

@@ -87,6 +87,10 @@ serde_json = { workspace = true, features = ["raw_value"] }
 # Test-only: thread CPU time for the ignored HTML cost harness
 # (`tests/lane2_html_cost_timing.rs`), which a loaded host does not inflate.
 nix = { workspace = true, features = ["time"] }
+# Test-only: the Lane 1 DFA stability test builds each detector regex as the
+# lazy DFA `regex` runs it. Only features `regex` already enables are listed, so
+# the regex engines a test build uses stay the ones a release build uses.
+regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "hybrid", "unicode"] }
 
 [lints]
 workspace = true
