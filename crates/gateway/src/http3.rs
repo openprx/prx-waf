@@ -134,7 +134,16 @@ impl UpstreamClients {
     /// `danger_accept_invalid_certs` only relaxes verification for `https`
     /// upstreams; `http` backends are unaffected.
     fn build(upstream_tls_verify: bool, timeouts: UpstreamTimeouts) -> reqwest::Result<Self> {
-        let base = || reqwest::Client::builder().danger_accept_invalid_certs(!upstream_tls_verify);
+        // An origin's redirect is the client's to follow, never the WAF's: a
+        // followed `Location` would make the gateway fetch whatever the origin
+        // names, with the client's headers. Proxy variables in the environment
+        // must not redirect origin traffic either.
+        let base = || {
+            reqwest::Client::builder()
+                .danger_accept_invalid_certs(!upstream_tls_verify)
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+        };
 
         let bounded = timeouts.apply_to_reqwest(base(), false).build()?;
         // Only worth a second client when an exemption would change something.
@@ -479,6 +488,30 @@ where
     let path = parts.uri.path().to_string();
     let query = parts.uri.query().unwrap_or("").to_string();
     let method = parts.method.to_string();
+
+    // ── Backslash in the `:path` path ────────────────────────────────────────
+    // The forwarder rebuilds the target as a URL string and reqwest's parser
+    // turns `\` into `/` after inspection, so `/\admin` would reach the origin
+    // as `//admin` having passed a `/admin` rule (some origins fold `\` too).
+    // Refused before routing and before any upstream call. Only the path: a
+    // backslash in the query is not rewritten and HTTP/1.1 and HTTP/2 accept it.
+    // No authority has been settled on, so this lands on `__other__` like the
+    // other pre-routing refusals.
+    if path.contains('\\') {
+        outcome.action = Some(RequestAction::Block);
+        warn!(
+            "Rejecting H3 request with a backslash in the :path path: ip={}",
+            client_ip
+        );
+        return respond_simple(
+            &mut stream,
+            http::StatusCode::BAD_REQUEST,
+            "text/plain; charset=utf-8",
+            Bytes::from_static(b"Bad Request"),
+            outcome,
+        )
+        .await;
+    }
 
     // ── Header folding (identical semantics to the HTTP/1.1 path) ────────────
     // Repeated header names are folded into one RFC-shaped value so the
@@ -1263,6 +1296,8 @@ mod tests {
         // (host, action, status, times) — one row per return path of
         // `serve_h3_request`, in the order they appear in it.
         let paths: &[(HostSlot, Option<RequestAction>, Option<u16>, usize)] = &[
+            // backslash in :path → 400
+            (unsettled, Some(RequestAction::Block), Some(400), 1),
             // duplicate Host → 400
             (unsettled, Some(RequestAction::Block), Some(400), 1),
             // header fold overflow → 431
@@ -1304,13 +1339,13 @@ mod tests {
             .expect("metrics are enabled")
             .expect("encode");
 
-        // Requests, by action. 15 sent, 15 counted, none twice.
+        // Requests, by action. 16 sent, 16 counted, none twice.
         let routed = r#"host="h3.test""#;
         let other = r#"host="__other__""#;
         let unrouted = r#"host="__unrouted__""#;
         assert_eq!(
             series(&text, "prxwaf_requests_total", &format!("{other},action=\"block\"")),
-            3
+            4
         );
         assert_eq!(
             series(&text, "prxwaf_requests_total", &format!("{unrouted},action=\"block\"")),
@@ -1347,7 +1382,7 @@ mod tests {
         // stream died wrote no header.
         assert_eq!(
             series(&text, "prxwaf_responses_total", &format!("{other},status=\"4xx\"")),
-            3
+            4
         );
         assert_eq!(
             series(&text, "prxwaf_responses_total", &format!("{routed},status=\"2xx\"")),
