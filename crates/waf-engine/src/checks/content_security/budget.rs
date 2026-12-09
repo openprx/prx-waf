@@ -45,12 +45,13 @@
 //! the miss window stays observable without weakening the scored result
 //! ([`super::scoring::score`]).
 
+use std::mem;
 use std::time::Duration;
 
 use waf_common::content_security_config::{DEFAULT_LANE1_DEADLINE_MS, SemanticBudgetConfig};
 use waf_common::metrics::{self, BudgetEvent};
 
-use crate::checks::body_processors::StructuredBodyScanner;
+use crate::checks::body_processors::{BodyRoute, StructuredBodyScanner};
 use crate::checks::owasp::CrsHeadMemo;
 
 use super::types::InspectionScope;
@@ -220,8 +221,21 @@ pub(crate) enum Lane1HeaderMark {
     Refused(u64),
 }
 
-/// Lane 1's per-request accounting (B53 D3, D5), kept apart from Lane 2's.
-#[derive(Debug, Clone, Copy, Default)]
+/// One body window's JSON or XML members as Lane 1 reads them (B53 D8).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum Lane1Members {
+    /// No structured-body feed ran for this evaluation (the header phase, or
+    /// a caller that evaluates without the engine): the Lane 1 collection
+    /// renders an admitted body itself.
+    #[default]
+    NotFed,
+    /// The engine fed this window to the structured-body scanner with the
+    /// rendering requested; its route and rendering, when it brought one.
+    Fed(Option<(BodyRoute, String)>),
+}
+
+/// Lane 1's per-request accounting (B53 D3, D5, D8), kept apart from Lane 2's.
+#[derive(Debug, Clone, Default)]
 struct Lane1Work {
     /// Whether the header-scope targets were scanned clean, or refused, and
     /// from which header scope.
@@ -235,6 +249,12 @@ struct Lane1Work {
     /// scanned, summed over the detectors: a deterministic work counter for
     /// tests (B53 T4.1).
     scanned: (u64, u64),
+    /// The current body window's rendering, set by the engine's feed and
+    /// taken by the Lane 1 collection of that window (B53 D8).
+    members: Lane1Members,
+    /// On a host without the CRS, a body window Lane 1 did not admit stopped
+    /// the structured-body feed for the rest of the request (B53 D8).
+    structured_stopped: bool,
 }
 
 /// Mutable per-request Lane 2 work-accounting state (plan §12.3).
@@ -326,6 +346,8 @@ impl ContentInspectionState {
                 spent: Duration::ZERO,
                 deadline_expired: false,
                 scanned: (0, 0),
+                members: Lane1Members::NotFed,
+                structured_stopped: false,
             },
             semantic_evaluations: 0,
             xss_js_contexts: Vec::new(),
@@ -505,6 +527,28 @@ impl ContentInspectionState {
     pub(crate) const fn count_lane1_scanned(&mut self, header: u64, body: u64) {
         self.lane1.scanned.0 = self.lane1.scanned.0.saturating_add(header);
         self.lane1.scanned.1 = self.lane1.scanned.1.saturating_add(body);
+    }
+
+    /// Keep this body window's structured members for the Lane 1 collection
+    /// (B53 D8): `rendered` is `None` when the window brought none.
+    pub(crate) fn set_lane1_members(&mut self, route: BodyRoute, rendered: Option<String>) {
+        self.lane1.members = Lane1Members::Fed(rendered.map(|rendered| (route, rendered)));
+    }
+
+    /// Take the current window's structured members, leaving
+    /// [`Lane1Members::NotFed`] for the next evaluation.
+    pub(crate) fn take_lane1_members(&mut self) -> Lane1Members {
+        mem::take(&mut self.lane1.members)
+    }
+
+    /// Whether the structured-body feed stopped for Lane 1 on this request.
+    pub(crate) const fn lane1_structured_stopped(&self) -> bool {
+        self.lane1.structured_stopped
+    }
+
+    /// Stop the structured-body feed for Lane 1 for the rest of the request.
+    pub(crate) const fn stop_lane1_structured(&mut self) {
+        self.lane1.structured_stopped = true;
     }
 
     /// **Test only.** Header-scope and body target bytes the Lane 1

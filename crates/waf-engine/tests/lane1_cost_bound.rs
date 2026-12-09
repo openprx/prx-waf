@@ -186,6 +186,12 @@ async fn header_then_body(
 
 const JSON_BODY: &[u8] = br#"{"query":"running shoes","filters":{"size":42,"colour":"blue"},"page":2}"#;
 
+/// Its members as Lane 1 also reads them, `body(json-members)` (B53 D8).
+const JSON_MEMBERS: &str = "query=running shoes&size=42&colour=blue&page=2";
+
+/// The body bytes one detector scans in a window of [`JSON_BODY`].
+const JSON_BODY_SCANNED: usize = JSON_BODY.len() + JSON_MEMBERS.len();
+
 fn u(n: usize) -> u64 {
     u64::try_from(n).unwrap_or(u64::MAX)
 }
@@ -215,7 +221,7 @@ async fn a_body_window_skips_the_header_scope_scanned_clean() -> TestResult {
     );
     assert_eq!(
         after_window,
-        (u(detectors * header_bytes), u(detectors * JSON_BODY.len())),
+        (u(detectors * header_bytes), u(detectors * JSON_BODY_SCANNED)),
         "the window scans the body only"
     );
 
@@ -226,7 +232,7 @@ async fn a_body_window_skips_the_header_scope_scanned_clean() -> TestResult {
     assert!(matches!(again.action, WafAction::Allow), "{again:?}");
     assert_eq!(
         state.lane1_scanned_bytes(),
-        (u(detectors * header_bytes), u(2 * detectors * JSON_BODY.len()))
+        (u(detectors * header_bytes), u(2 * detectors * JSON_BODY_SCANNED))
     );
 
     // A body inspected on a fresh state, as `inspect_body` does: everything.
@@ -238,7 +244,7 @@ async fn a_body_window_skips_the_header_scope_scanned_clean() -> TestResult {
     assert!(matches!(alone.action, WafAction::Allow), "{alone:?}");
     assert_eq!(
         fresh.lane1_scanned_bytes(),
-        (u(detectors * header_bytes), u(detectors * JSON_BODY.len()))
+        (u(detectors * header_bytes), u(detectors * JSON_BODY_SCANNED))
     );
     Ok(())
 }
@@ -407,7 +413,7 @@ async fn a_log_only_host_logs_the_header_scan_refusal_once() -> TestResult {
     assert_eq!(rule_id(&header), Some("LANE1-001"));
     assert_eq!(after_header, (0, 0));
     assert!(matches!(window.action, WafAction::Allow), "{window:?}");
-    assert_eq!(after_window, (0, u(4 * JSON_BODY.len())), "the body only");
+    assert_eq!(after_window, (0, u(4 * JSON_BODY_SCANNED)), "the body only");
     assert_eq!(delta(counters()?, before), [1, 0, 0, 1], "counted and logged once");
     Ok(())
 }
@@ -474,7 +480,7 @@ async fn a_zero_deadline_never_refuses() -> TestResult {
     let (header, _, window, after_window) = header_then_body(&engine, &mut ctx, &mut state, JSON_BODY).await;
     assert!(matches!(header.action, WafAction::Allow), "{header:?}");
     assert!(matches!(window.action, WafAction::Allow), "{window:?}");
-    assert_eq!(after_window.1, u(4 * JSON_BODY.len()), "scanned");
+    assert_eq!(after_window.1, u(4 * JSON_BODY_SCANNED), "scanned");
     assert_eq!(delta(counters()?, before), [0; 4]);
     Ok(())
 }

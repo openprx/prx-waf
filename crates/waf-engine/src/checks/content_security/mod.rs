@@ -71,8 +71,8 @@ use crate::checks::{
     record_lane1_body_skip,
 };
 
-use budget::Lane1HeaderMark;
 pub use budget::{Budget, ContentInspectionState};
+use budget::{Lane1HeaderMark, Lane1Members};
 pub use canary::{BreakerState, CircuitBreaker, canary_bucket, in_canary};
 pub use config::{Dialect, EnforcementMode, Lane2Clock, RuntimeContentSecurityConfig};
 pub use detectors::{
@@ -700,6 +700,11 @@ impl ContentSecuritySubsystem {
         scope: InspectionScope,
         mut state: Option<&mut ContentInspectionState>,
     ) -> Lane1Outcome {
+        // This window's structured members are this evaluation's alone, read
+        // or not (B53 D8).
+        let members = state
+            .as_deref_mut()
+            .map_or(Lane1Members::NotFed, ContentInspectionState::take_lane1_members);
         let enabled: Vec<&dyn Lane1Detector> = self
             .lane1
             .iter()
@@ -730,7 +735,7 @@ impl ContentSecuritySubsystem {
             _ => Lane1Parts::All,
         };
         let body_budget = self.config.lane1_body_budget;
-        let targets = Lane1Targets::collect(ctx, body_budget, parts);
+        let targets = Lane1Targets::collect(ctx, body_budget, parts, members);
         if targets.body_withheld() {
             // One per enabled detector: the counter's unit is detector
             // invocations, as it was when each detector collected its own.

@@ -44,6 +44,9 @@ use std::time::Instant;
 use waf_common::metrics::{self, BudgetEvent};
 use waf_common::{DetectionResult, RequestCtx, ResponseCtx};
 
+use self::body_processors::BodyRoute;
+use self::content_security::budget::Lane1Members;
+
 /// Trait implemented by every WAF checker module.
 ///
 /// Each checker is stateless (detection patterns) or uses interior mutability
@@ -352,7 +355,7 @@ impl Lane1BodyBudget {
     /// above the 68 KiB maximum window, a **chunked** body of unknown length
     /// satisfies both terms and is scanned in full. Budgets below the 64 KiB
     /// window size are unaffected by this.
-    fn admits_body(self, ctx: &RequestCtx) -> bool {
+    pub(crate) fn admits_body(self, ctx: &RequestCtx) -> bool {
         if self.max_body_bytes == 0 {
             return true;
         }
@@ -493,10 +496,19 @@ impl Lane1Targets {
     /// the body copies; [`Lane1BodyBudget::UNLIMITED`] reproduces the
     /// pre-budget target set.
     ///
+    /// `members` is the body window's JSON or XML members as the engine's
+    /// structured-body feed rendered them (B53 D8);
+    /// [`Lane1Members::NotFed`] renders an admitted body here instead.
+    ///
     /// Recording an over-budget body is left to the caller, because the
     /// counter's unit is detector invocations
     /// ([`record_lane1_body_skip`]).
-    pub(crate) fn collect(ctx: &RequestCtx, body_budget: Lane1BodyBudget, parts: Lane1Parts) -> Self {
+    pub(crate) fn collect(
+        ctx: &RequestCtx,
+        body_budget: Lane1BodyBudget,
+        parts: Lane1Parts,
+        members: Lane1Members,
+    ) -> Self {
         let mut targets = Self {
             head: Vec::new(),
             body: Vec::new(),
@@ -506,7 +518,7 @@ impl Lane1Targets {
         if parts == Lane1Parts::All {
             collect_header_scope(ctx, &mut targets.head, &mut targets.tail);
         }
-        targets.body_withheld = !collect_body(ctx, body_budget, &mut targets.body);
+        targets.body_withheld = !collect_body(ctx, body_budget, members, &mut targets.body);
         targets
     }
 
@@ -665,7 +677,12 @@ fn collect_header_scope(ctx: &RequestCtx, head: &mut Vec<Lane1Target>, tail: &mu
 ///
 /// The admission test comes first so an over-budget body costs one
 /// comparison instead of a lossy-UTF-8 copy plus up to five decode passes.
-fn collect_body(ctx: &RequestCtx, body_budget: Lane1BodyBudget, body: &mut Vec<Lane1Target>) -> bool {
+fn collect_body(
+    ctx: &RequestCtx,
+    body_budget: Lane1BodyBudget,
+    members: Lane1Members,
+    body: &mut Vec<Lane1Target>,
+) -> bool {
     if ctx.body_preview.is_empty() {
         return true;
     }
@@ -689,6 +706,22 @@ fn collect_body(ctx: &RequestCtx, body_budget: Lane1BodyBudget, body: &mut Vec<L
         }
         body.push(("body(transcoded)", text));
     }
+    // What an origin's JSON or XML parser hands the application: each member
+    // as a delimited value, the shape a form gives (B53 D8). Last, so every
+    // earlier copy keeps its attribution.
+    let rendered = match members {
+        Lane1Members::Fed(rendered) => rendered,
+        Lane1Members::NotFed => {
+            body_processors::lane1_members_whole(ctx.headers.get("content-type").map(String::as_str), &ctx.body_preview)
+        }
+    };
+    if let Some((route, rendered)) = rendered {
+        match route {
+            BodyRoute::Json { .. } => body.push(("body(json-members)", rendered)),
+            BodyRoute::Xml => body.push(("body(xml-members)", rendered)),
+            BodyRoute::None => {}
+        }
+    }
     true
 }
 
@@ -710,7 +743,7 @@ fn collect_body(ctx: &RequestCtx, body_budget: Lane1BodyBudget, body: &mut Vec<L
 /// reproduces the pre-budget target set byte for byte; the shipped default
 /// ([`Lane1BodyBudget::DEFAULT`], 64 KiB) drops them for a larger body.
 pub(crate) fn request_targets(ctx: &RequestCtx, body_budget: Lane1BodyBudget) -> Vec<Lane1Target> {
-    let targets = Lane1Targets::collect(ctx, body_budget, Lane1Parts::All);
+    let targets = Lane1Targets::collect(ctx, body_budget, Lane1Parts::All, Lane1Members::NotFed);
     if targets.body_withheld() {
         record_lane1_body_skip(ctx, body_budget);
     }
@@ -989,7 +1022,7 @@ mod tests {
     type Mutation = Box<dyn Fn(&mut RequestCtx)>;
 
     fn header_scope(ctx: &RequestCtx) -> Vec<Lane1Target> {
-        let targets = Lane1Targets::collect(ctx, Lane1BodyBudget::DEFAULT, Lane1Parts::All);
+        let targets = Lane1Targets::collect(ctx, Lane1BodyBudget::DEFAULT, Lane1Parts::All, Lane1Members::NotFed);
         targets.head.into_iter().chain(targets.tail).collect()
     }
 

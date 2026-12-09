@@ -23,8 +23,8 @@ use crate::checks::body_processors::{
 use crate::checks::content_security::config::UninspectableBodyPolicy;
 use crate::checks::{
     AntiHotlinkCheck, BotAction, BotCheck, CcCheck, Check, ContentInspectionState, ContentSecuritySubsystem,
-    ContentVerdict, GeoCheck, InspectionScope, OWASPCheck, OverrideLoadReport, RuleOverrideSpec, RuleState,
-    RuntimeContentSecurityConfig, ScannerCheck, SemanticAction, SensitiveCheck, UserBotPattern,
+    ContentVerdict, GeoCheck, InspectionScope, Lane1BodyBudget, OWASPCheck, OverrideLoadReport, RuleOverrideSpec,
+    RuleState, RuntimeContentSecurityConfig, ScannerCheck, SemanticAction, SensitiveCheck, UserBotPattern,
 };
 use crate::community::{CommunityChecker, CommunityReporter, RequestInfo};
 use crate::crowdsec::{AppSecClient, AppSecResult, CrowdSecChecker, FallbackAction, appsec_to_detection};
@@ -691,8 +691,10 @@ impl WafEngine {
         // Fed first, before any phase below can return, so that every window
         // of the body reaches it: a window skipped because Lane 1 vetoed or a
         // custom rule short-circuited would look like a gap to the next one.
-        // The scanner exists to feed CRS, so a host without CRS skips it.
-        let structured = feed_structured_body(ctx, state, body_window);
+        // It feeds CRS, and Lane 1's rendering of an admitted window's
+        // members (B53 D8); a host with neither skips it.
+        let lane1_body_budget = self.content_security.load().config().lane1_body_budget;
+        let structured = feed_structured_body(ctx, state, body_window, lane1_body_budget);
 
         // ── Phase 5-9: SQLi / XSS / RCE / traversal (Lane 1 legacy_veto) ──────
         // Single zero-side-effect subsystem call. `LegacyVeto` maps onto the
@@ -803,7 +805,10 @@ impl WafEngine {
         // A JSON or XML body routed by its Content-Type that the scanner could
         // not fully inspect. Runs after CRS, so a body that also carries an
         // attack keeps its CRS attribution.
+        // Only a CRS host refuses: elsewhere the scanner reads for Lane 1,
+        // which adds no refusal (B53 D8).
         if scope == InspectionScope::Body
+            && ctx.host_config.defense_config.owasp_set
             && let Some(decision) = self.structured_body_integrity(ctx, state)
         {
             return Some(decision);
@@ -1508,19 +1513,51 @@ impl WafEngine {
 /// Feed one body window to the request's structured-body scanner and return
 /// its members for CRS. `None` outside the body phase and for a host whose CRS
 /// is off.
+///
+/// When Lane 1 reads bodies on this host and admits this window, the window's
+/// members are also rendered for it and kept in `state` for the Lane 1
+/// collection (B53 D8). On a host without the CRS the scanner serves Lane 1
+/// alone, and only while every window of the request so far was admitted: it
+/// is not fed again after the first one that is not, so it does no work on a
+/// large body and never sees a gap. Its signals are then not recorded.
 fn feed_structured_body(
     ctx: &RequestCtx,
     state: &mut ContentInspectionState,
     body_window: Option<BodyWindow>,
+    lane1_body_budget: Lane1BodyBudget,
 ) -> Option<StructuredWindow> {
+    // A rendering is read by the evaluation of its own window only, never by
+    // a later one, even if that window's Lane 1 did not run.
+    drop(state.take_lane1_members());
     let window = body_window?;
-    if !ctx.host_config.defense_config.owasp_set {
+    let defense = &ctx.host_config.defense_config;
+    let crs = defense.owasp_set;
+    let lane1 =
+        (defense.sqli || defense.xss || defense.rce || defense.dir_traversal) && lane1_body_budget.admits_body(ctx);
+    if !crs && (!lane1 || state.lane1_structured_stopped()) {
+        state.stop_lane1_structured();
+        if lane1 {
+            // Admitted, but the scanner lost its place: nothing to render.
+            state.set_lane1_members(BodyRoute::None, None);
+        }
         return None;
     }
     let content_type = ctx.headers.get("content-type").map(String::as_str);
     let scanner = state.structured_mut();
-    let members = scanner.feed(content_type, &ctx.body_preview, window.offset);
-    record_structured_signals(scanner.take_signals());
+    scanner.set_crs_reads(crs);
+    if lane1 {
+        scanner.request_lane1_members();
+    }
+    let mut members = scanner.feed(content_type, &ctx.body_preview, window.offset);
+    let signals = scanner.take_signals();
+    if lane1 {
+        let rendered = members.lane1_members.take();
+        state.set_lane1_members(members.route, rendered);
+    }
+    if !crs {
+        return None;
+    }
+    record_structured_signals(signals);
     Some(members)
 }
 
