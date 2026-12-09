@@ -67,6 +67,7 @@ fn build_engine(cfg: &AppConfig) -> Result<WafEngine, Box<dyn std::error::Error>
     let mut content_security = RuntimeContentSecurityConfig::compile(&cfg.content_security)?;
     let frozen = Instant::now();
     content_security.lane2_clock = Lane2Clock::from_fn(move || frozen);
+    content_security.lane1_clock = Lane2Clock::from_fn(move || frozen);
     let db = Arc::new(Database::connect_lazy_for_tests()?);
     Ok(WafEngine::new(
         db,

@@ -56,6 +56,7 @@ fn compile(cfg: &AppConfig, mode: &str, clock: Lane2Clock) -> Result<RuntimeCont
     source.rollout_bps = 10_000;
     let mut cs = RuntimeContentSecurityConfig::compile(&source)?;
     cs.lane2_clock = clock;
+    cs.lane1_clock = frozen_clock();
     Ok(cs)
 }
 

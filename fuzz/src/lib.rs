@@ -188,6 +188,7 @@ pub fn lane2_enabled_config() -> RuntimeContentSecurityConfig {
     runtime.enforcement_mode = EnforcementMode::LogOnly;
     let frozen = Instant::now();
     runtime.lane2_clock = Lane2Clock::from_fn(move || frozen);
+    runtime.lane1_clock = Lane2Clock::from_fn(move || frozen);
     runtime
 }
 

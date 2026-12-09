@@ -35,10 +35,12 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Instant;
 
 use bytes::Bytes;
 use waf_common::config::load_config;
 use waf_common::{HostConfig, RequestCtx, WafAction, WafDecision};
+use waf_engine::checks::content_security::Lane2Clock;
 use waf_engine::checks::{Check, DirTraversalCheck, RceCheck, SqlInjectionCheck, XssCheck};
 use waf_engine::{RuntimeContentSecurityConfig, WafEngine, WafEngineConfig};
 use waf_storage::Database;
@@ -141,10 +143,18 @@ const BENIGN_CORPUS: &[&str] = &[
     "rock'n'roll; it's fine",
 ];
 
+/// A clock that never moves, for the Lane 1 deadline (`LANE1-002`, B53 D5):
+/// the verdicts below must not depend on how loaded the test host is.
+fn frozen_lane1_clock() -> Lane2Clock {
+    let frozen = Instant::now();
+    Lane2Clock::from_fn(move || frozen)
+}
+
 fn build_engine() -> Result<Arc<WafEngine>, Box<dyn std::error::Error>> {
     std::env::set_current_dir(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."))?;
     let cfg = load_config("configs/default.toml")?;
-    let content_security = RuntimeContentSecurityConfig::compile(&cfg.content_security)?;
+    let mut content_security = RuntimeContentSecurityConfig::compile(&cfg.content_security)?;
+    content_security.lane1_clock = frozen_lane1_clock();
     let engine = Arc::new(WafEngine::new(
         Arc::new(Database::connect_lazy_for_tests()?),
         WafEngineConfig {

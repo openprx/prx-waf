@@ -709,6 +709,12 @@ impl WafEngine {
             ContentVerdict::LegacyVeto { result } => {
                 return Some(self.record_block(ctx, result, true));
             }
+            // B53 D6: Lane 1 could not inspect the request within its bounds.
+            // Its own status, no community report: the client exceeded a
+            // limit, it was not seen attacking.
+            ContentVerdict::Lane1Refused { result, status } => {
+                return Some(self.record_block_status(ctx, result, status, None, false));
+            }
             ContentVerdict::Semantic(verdict) => {
                 if let Some(decision) = self.dispatch_semantic(ctx, scope, verdict) {
                     return Some(decision);

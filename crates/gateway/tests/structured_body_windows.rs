@@ -64,6 +64,7 @@ fn shipped_engine() -> Result<WafEngine, Box<dyn std::error::Error>> {
     let cfg = load_config("configs/default.toml")?;
     let mut content_security = RuntimeContentSecurityConfig::compile(&cfg.content_security)?;
     content_security.lane2_clock = frozen_lane2_clock();
+    content_security.lane1_clock = frozen_lane2_clock();
     let db = Arc::new(Database::connect_lazy_for_tests()?);
     let engine = WafEngine::new(
         db,

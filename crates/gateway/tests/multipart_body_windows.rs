@@ -20,6 +20,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 use bytes::Bytes;
 use gateway::context::{BodyInspectionPolicy, BodyInspector, BodyWindows, GatewayCtx};
@@ -31,6 +32,7 @@ use pingora_proxy::{ProxyHttp, Session};
 use tokio::io::{AsyncWriteExt, DuplexStream};
 use waf_common::config::load_config;
 use waf_common::{HostConfig, RequestCtx, WafAction, WafDecision};
+use waf_engine::checks::content_security::Lane2Clock;
 use waf_engine::{RuntimeContentSecurityConfig, WafEngine, WafEngineConfig};
 use waf_storage::Database;
 
@@ -52,11 +54,19 @@ const NOTES_END: usize = 250 * 1024;
 /// The audit's canonical SQL injection (CRS-942100).
 const SQLI: &str = "1' UNION SELECT password FROM users-- -";
 
+/// A clock that never moves, for the Lane 1 deadline (`LANE1-002`, B53 D5):
+/// the verdicts below must not depend on how loaded the test host is.
+fn frozen_lane1_clock() -> Lane2Clock {
+    let frozen = Instant::now();
+    Lane2Clock::from_fn(move || frozen)
+}
+
 fn shipped_engine() -> Result<WafEngine, Box<dyn std::error::Error>> {
     // CRS and rule files are resolved relative to the working directory.
     std::env::set_current_dir(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."))?;
     let cfg = load_config("configs/default.toml")?;
-    let content_security = RuntimeContentSecurityConfig::compile(&cfg.content_security)?;
+    let mut content_security = RuntimeContentSecurityConfig::compile(&cfg.content_security)?;
+    content_security.lane1_clock = frozen_lane1_clock();
     let db = Arc::new(Database::connect_lazy_for_tests()?);
     let engine = WafEngine::new(
         db,

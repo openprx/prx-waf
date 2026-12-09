@@ -164,6 +164,7 @@ fn lane2_subsystem() -> ContentSecuritySubsystem {
     // measurement below would pass without exercising the parser at all.
     let frozen = Instant::now();
     runtime.lane2_clock = Lane2Clock::from_fn(move || frozen);
+    runtime.lane1_clock = Lane2Clock::from_fn(move || frozen);
     ContentSecuritySubsystem::with_config(runtime)
 }
 

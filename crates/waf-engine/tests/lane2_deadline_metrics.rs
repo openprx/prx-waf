@@ -47,6 +47,8 @@ fn build_engine(cfg: &AppConfig, mode: &str) -> Result<WafEngine, Box<dyn std::e
     source.rollout_bps = 10_000;
     let mut content_security = RuntimeContentSecurityConfig::compile(&source)?;
     content_security.lane2_clock = stepping_clock();
+    let frozen = Instant::now();
+    content_security.lane1_clock = Lane2Clock::from_fn(move || frozen);
     let db = Arc::new(Database::connect_lazy_for_tests()?);
     Ok(WafEngine::new(
         db,

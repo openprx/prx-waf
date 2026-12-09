@@ -420,7 +420,9 @@ fn precedence_clean_request_no_hit() {
 /// Run the real production subsystem, returning the `LegacyVeto` detection (if any).
 fn subsystem_legacy(c: &RequestCtx) -> Option<waf_common::DetectionResult> {
     match ContentSecuritySubsystem::new().evaluate(c) {
-        ContentVerdict::LegacyVeto { result } => Some(result),
+        // A Lane 1 refusal (B53) is not a legacy detection; returning it makes
+        // a parity input that trips a Lane 1 bound fail loudly.
+        ContentVerdict::LegacyVeto { result } | ContentVerdict::Lane1Refused { result, .. } => Some(result),
         // `evaluate` is Lane-1-only and never returns `Semantic`; the arm exists
         // solely for exhaustiveness after the P1a verdict gained the variant.
         ContentVerdict::Semantic(_) | ContentVerdict::None => None,

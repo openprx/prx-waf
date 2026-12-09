@@ -64,10 +64,14 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 
 use waf_common::metrics;
-use waf_common::{DetectionResult, RequestCtx};
+use waf_common::{DetectionResult, Phase, RequestCtx};
 
-use crate::checks::{Check, DirTraversalCheck, RceCheck, SqlInjectionCheck, XssCheck};
+use crate::checks::{
+    DirTraversalCheck, Lane1Detector, Lane1Parts, Lane1Targets, RceCheck, SqlInjectionCheck, XssCheck,
+    record_lane1_body_skip,
+};
 
+use budget::Lane1HeaderMark;
 pub use budget::{Budget, ContentInspectionState};
 pub use canary::{BreakerState, CircuitBreaker, canary_bucket, in_canary};
 pub use config::{Dialect, EnforcementMode, Lane2Clock, RuntimeContentSecurityConfig};
@@ -106,9 +110,70 @@ pub enum ContentVerdict {
     },
     /// Lane 2 semantic scoring result (advisory; never a hard veto).
     Semantic(SemanticVerdict),
+    /// Lane 1 could not finish inspecting the request within its bounds
+    /// (B53 D6): the header scan budget (`LANE1-001`, 431) or the deadline
+    /// (`LANE1-002`, 403). A skipped Lane 1 would be a bypass, so the request
+    /// is refused; the engine maps it onto the `record_block` path with
+    /// `status`, so host `log_only_mode` still decides Block vs `LogOnly`.
+    Lane1Refused {
+        /// The refusal, `phase` [`Phase::Owasp`].
+        result: DetectionResult,
+        /// The HTTP status of the refusal.
+        status: u16,
+    },
     /// No content-attack hit; fall through to the unchanged suffix pipeline.
     None,
 }
+
+/// What one Lane 1 pass over a request phase found (B53 D2).
+#[derive(Debug)]
+enum Lane1Outcome {
+    /// Every scan ran and none matched, or Lane 1 had nothing to do.
+    Clean,
+    /// A detector matched, or a detector's pattern set failed to compile.
+    Hit(DetectionResult),
+    /// Lane 1 could not inspect the request within its bounds.
+    Refused(Lane1Refusal),
+}
+
+/// A Lane 1 refusal and its status code (B53 D6).
+#[derive(Debug)]
+struct Lane1Refusal {
+    result: DetectionResult,
+    status: u16,
+}
+
+/// Rule id of the header scan budget refusal.
+const LANE1_HEADER_BUDGET_RULE_ID: &str = "LANE1-001";
+
+/// Rule id of the deadline refusal.
+const LANE1_DEADLINE_RULE_ID: &str = "LANE1-002";
+
+/// 431 Request Header Fields Too Large: a legitimate client that meets it
+/// can act on it.
+const LANE1_HEADER_BUDGET_STATUS: u16 = 431;
+
+/// 403, like every other refusal of a request Lane 1 could not clear.
+const LANE1_DEADLINE_STATUS: u16 = 403;
+
+/// How many of the largest header-scope targets a budget refusal names.
+const LANE1_REFUSAL_LARGEST: usize = 3;
+
+/// Lane 1 header scan budget refusals since the process started (requests).
+/// Never reset; the throttled WARN prints it.
+static LANE1_HEADER_BUDGET_REFUSALS: AtomicU64 = AtomicU64::new(0);
+
+/// Seconds since [`DEADLINE_WARN_EPOCH`] at the last header-budget WARN, or
+/// `u64::MAX` before the first one.
+static LANE1_HEADER_BUDGET_LAST_WARN: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Lane 1 deadline refusals since the process started (requests). Never
+/// reset; the throttled WARN prints it.
+static LANE1_DEADLINE_REFUSALS: AtomicU64 = AtomicU64::new(0);
+
+/// Seconds since [`DEADLINE_WARN_EPOCH`] at the last Lane 1 deadline WARN, or
+/// `u64::MAX` before the first one.
+static LANE1_DEADLINE_LAST_WARN: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// Lane 2 deadline expiries since the process started (requests, not
 /// phases). Never reset; the throttled WARN prints it.
@@ -180,6 +245,123 @@ fn warn_lane2_header_deadline(ctx: &RequestCtx, slice: Duration) {
     );
 }
 
+/// Count a header scan budget refusal and say so, at most once per
+/// [`DEADLINE_WARN_INTERVAL_SECS`] (B53 D4). Host and path only, no values.
+fn warn_lane1_header_budget(ctx: &RequestCtx, total: usize, budget: usize) {
+    metrics::record_budget_event(metrics::BudgetEvent::Lane1HeaderScanBytes);
+    let refused = LANE1_HEADER_BUDGET_REFUSALS
+        .fetch_add(1, Ordering::Relaxed)
+        .saturating_add(1);
+    if !deadline_warn_due(&LANE1_HEADER_BUDGET_LAST_WARN) {
+        return;
+    }
+    tracing::warn!(
+        refused_requests = refused,
+        header_scan_bytes = total,
+        max_header_scan_bytes = budget,
+        host = %ctx.host,
+        path = %ctx.path,
+        "Lane 1 header scan budget exceeded (content_security.lane1.max_header_scan_bytes): the path, \
+         query, cookie and inspected headers, decoded copies included, are more than the sqli/xss/rce/\
+         traversal detectors may read, so the request was refused with 431 (LANE1-001), or logged in a \
+         log_only host. See docs/dos-budget.md §2.2."
+    );
+}
+
+/// Count a Lane 1 deadline refusal and say so, at most once per
+/// [`DEADLINE_WARN_INTERVAL_SECS`] (B53 D5). Host and path only, no values.
+fn warn_lane1_deadline(ctx: &RequestCtx, scope: InspectionScope, deadline: Duration) {
+    metrics::record_budget_event(metrics::BudgetEvent::Lane1Deadline);
+    let refused = LANE1_DEADLINE_REFUSALS
+        .fetch_add(1, Ordering::Relaxed)
+        .saturating_add(1);
+    if !deadline_warn_due(&LANE1_DEADLINE_LAST_WARN) {
+        return;
+    }
+    tracing::warn!(
+        refused_requests = refused,
+        deadline_ms = deadline.as_millis(),
+        scope = scope.as_str(),
+        host = %ctx.host,
+        path = %ctx.path,
+        "Lane 1 deadline reached (content_security.lane1.deadline_ms): the sqli/xss/rce/traversal \
+         detectors could not finish this request in time, so it was refused with 403 (LANE1-002), or \
+         logged in a log_only host, where Lane 1 stops for the rest of the request. See \
+         docs/dos-budget.md §2.2."
+    );
+}
+
+/// The `LANE1-001` refusal (B53 D6): the total, the budget and the largest
+/// header-scope targets by label and length, never their content.
+fn lane1_header_budget_refusal(targets: &Lane1Targets, total: usize, budget: usize) -> Lane1Refusal {
+    let largest = targets
+        .largest_header_targets(LANE1_REFUSAL_LARGEST)
+        .iter()
+        .map(|(label, len)| format!("{label} {len}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Lane1Refusal {
+        result: DetectionResult {
+            rule_id: Some(LANE1_HEADER_BUDGET_RULE_ID.to_string()),
+            rule_name: "Lane 1 inspection limit: header fields too large".to_string(),
+            phase: Phase::Owasp,
+            detail: format!(
+                "content_security.lane1.max_header_scan_bytes: {total} bytes of path, query, cookie and \
+                 header targets (decoded copies included) against a budget of {budget}; largest: {largest}"
+            ),
+        },
+        status: LANE1_HEADER_BUDGET_STATUS,
+    }
+}
+
+/// The `LANE1-002` refusal (B53 D6): the deadline, the Lane 1 time spent on
+/// the request and the scope it was refused in.
+fn lane1_deadline_refusal(deadline: Duration, spent: Duration, scope: InspectionScope) -> Lane1Refusal {
+    Lane1Refusal {
+        result: DetectionResult {
+            rule_id: Some(LANE1_DEADLINE_RULE_ID.to_string()),
+            rule_name: "Lane 1 inspection limit: time exceeded".to_string(),
+            phase: Phase::Owasp,
+            detail: format!(
+                "content_security.lane1.deadline_ms: {spent} ms of Lane 1 time reached the {deadline} ms \
+                 deadline in the {} phase",
+                scope.as_str(),
+                spent = spent.as_millis(),
+                deadline = deadline.as_millis(),
+            ),
+        },
+        status: LANE1_DEADLINE_STATUS,
+    }
+}
+
+/// What a config load says about the Lane 1 header scan budget and deadline
+/// (B53 D4, D5). Both refuse rather than skip, so switching one off, or an
+/// unlimited body under a deadline, is said once per load.
+fn lane1_load_warnings(config: &RuntimeContentSecurityConfig) -> Vec<&'static str> {
+    let mut warnings = Vec::new();
+    if config.lane1_header_scan_budget == 0 {
+        warnings.push(
+            "Lane 1 header scan budget DISABLED (content_security.lane1.max_header_scan_bytes = 0): the \
+             sqli/xss/rce/traversal detectors read the path, query, cookie and inspected headers in full, so \
+             per-request CPU tracks the header surface. See docs/dos-budget.md §2.2.",
+        );
+    }
+    if config.budget.lane1_deadline.is_zero() {
+        warnings.push(
+            "Lane 1 deadline DISABLED (content_security.lane1.deadline_ms = 0): nothing bounds the time the \
+             sqli/xss/rce/traversal detectors spend on one request. See docs/dos-budget.md §2.2.",
+        );
+    } else if config.lane1_body_budget.is_unlimited() {
+        warnings.push(
+            "content_security.lane1.max_body_bytes = 0 with content_security.lane1.deadline_ms set: a large \
+             request body is inspected in full until Lane 1 time passes the deadline, and the request is then \
+             refused (LANE1-002). Raise deadline_ms, or set it to 0 to inspect large bodies in full. See \
+             docs/dos-budget.md §2.2.",
+        );
+    }
+    warnings
+}
+
 /// Whether a throttled deadline WARN may be emitted now: the first call, and
 /// then at most once per [`DEADLINE_WARN_INTERVAL_SECS`]. `last_warn` holds
 /// the seconds since [`DEADLINE_WARN_EPOCH`] at the last emitted line; a
@@ -199,7 +381,7 @@ fn deadline_warn_due(last_warn: &AtomicU64) -> bool {
 /// set (empty in P1a) and the compiled Lane 2 runtime config + breaker state.
 pub struct ContentSecuritySubsystem {
     /// Lane 1 detectors, in the frozen order `SQLi` → XSS → RCE → Traversal.
-    legacy_checkers: Vec<Box<dyn Check>>,
+    lane1: Vec<Box<dyn Lane1Detector>>,
     /// Compiled, immutable Lane 2 config (default = lane off).
     config: RuntimeContentSecurityConfig,
     /// Lane 2 semantic detectors: the structural + AST `SQLi` detectors, the
@@ -275,7 +457,10 @@ impl ContentSecuritySubsystem {
                  scope uses the smaller of the two"
             );
         }
-        let legacy_checkers: Vec<Box<dyn Check>> = vec![
+        for warning in lane1_load_warnings(&config) {
+            tracing::warn!("{warning}");
+        }
+        let lane1: Vec<Box<dyn Lane1Detector>> = vec![
             Box::new(SqlInjectionCheck::with_body_budget(lane1_body_budget)),
             Box::new(XssCheck::with_body_budget(lane1_body_budget)),
             Box::new(RceCheck::with_body_budget(lane1_body_budget)),
@@ -414,7 +599,7 @@ impl ContentSecuritySubsystem {
             Box::new(detectors::DeserStructuralDetector::with_toggles(toggles)),
         ];
         Self {
-            legacy_checkers,
+            lane1,
             config,
             detectors,
             breaker,
@@ -454,7 +639,7 @@ impl ContentSecuritySubsystem {
         let breaker_cfg = next.config.breaker;
         let carried = self.breaker.lock().reconfigured(breaker_cfg, Instant::now());
         Self {
-            legacy_checkers: next.legacy_checkers,
+            lane1: next.lane1,
             config: next.config,
             detectors: next.detectors,
             breaker: Mutex::new(carried),
@@ -463,16 +648,157 @@ impl ContentSecuritySubsystem {
     }
 
     /// Lane 1 `legacy_veto` **only** — the frozen G1 behaviour. Runs the four
-    /// detectors in order and returns the first hit, else `None`. Zero side
-    /// effects. Used where Lane 2 is not wired (e.g. the G0/G1 parity tests).
+    /// detectors in order over every target of `ctx` and returns the first
+    /// hit, else `None`. Used where Lane 2 is not wired (e.g. the G0/G1
+    /// parity tests).
+    ///
+    /// The header scan budget applies, because it is a property of `ctx`.
+    /// The deadline does not: it is a per-request bound and this call carries
+    /// no request state to charge (see [`Self::run_lane1`]).
     #[must_use]
     pub fn evaluate(&self, ctx: &RequestCtx) -> ContentVerdict {
-        for checker in &self.legacy_checkers {
-            if let Some(result) = checker.check(ctx) {
-                return ContentVerdict::LegacyVeto { result };
+        match self.run_lane1(ctx, InspectionScope::Body, None) {
+            Lane1Outcome::Hit(result) => ContentVerdict::LegacyVeto { result },
+            Lane1Outcome::Refused(Lane1Refusal { result, status }) => ContentVerdict::Lane1Refused { result, status },
+            Lane1Outcome::Clean => ContentVerdict::None,
+        }
+    }
+
+    /// The single Lane 1 loop (B53 D2), behind both [`Self::evaluate`] and
+    /// [`Self::evaluate_scoped`].
+    ///
+    /// 1. Leave if no detector is enabled for the host.
+    /// 2. Return the first enabled detector's fail-closed result, in detector
+    ///    order.
+    /// 3. With `state`: leave, degraded, if the deadline already refused this
+    ///    request (only a `log_only` host gets here; elsewhere it is gone).
+    /// 4. Collect the targets once. A body window whose header scope was
+    ///    already scanned clean, or refused, from the same header fields
+    ///    (D3) collects only the body.
+    /// 5. When the header scope was collected, refuse it with `LANE1-001` if
+    ///    it is over `max_header_scan_bytes` (D4).
+    /// 6. For each detector in order, then each target in order: with
+    ///    `state`, refuse with `LANE1-002` if the request's Lane 1 time has
+    ///    reached `deadline_ms` (D5); scan; return the first hit.
+    /// 7. Charge the time to the request and, when the header scope was
+    ///    scanned with no hit, mark it clean for the body windows.
+    ///
+    /// Without `state` (the parity entry point) the deadline does not apply
+    /// and nothing is marked. A scan already running is never interrupted, so
+    /// a scan that finishes past the deadline does not refuse its own phase:
+    /// inspection did complete. The next scan, phase or window refuses.
+    fn run_lane1(
+        &self,
+        ctx: &RequestCtx,
+        scope: InspectionScope,
+        mut state: Option<&mut ContentInspectionState>,
+    ) -> Lane1Outcome {
+        let enabled: Vec<&dyn Lane1Detector> = self
+            .lane1
+            .iter()
+            .map(AsRef::as_ref)
+            .filter(|detector| detector.enabled(ctx))
+            .collect();
+        if enabled.is_empty() {
+            return Lane1Outcome::Clean;
+        }
+        if let Some(result) = enabled.iter().find_map(|detector| detector.fail_closed()) {
+            return Lane1Outcome::Hit(result);
+        }
+        if let Some(state) = state.as_deref_mut()
+            && state.lane1_deadline_expired()
+        {
+            state.mark_degraded();
+            return Lane1Outcome::Clean;
+        }
+
+        let clock = &self.config.lane1_clock;
+        let started = clock.now();
+        let parts = match state.as_deref().map(ContentInspectionState::lane1_header_mark) {
+            Some(Lane1HeaderMark::Clean(fp) | Lane1HeaderMark::Refused(fp))
+                if fp == Lane1Targets::header_fingerprint(ctx) =>
+            {
+                Lane1Parts::BodyOnly
+            }
+            _ => Lane1Parts::All,
+        };
+        let body_budget = self.config.lane1_body_budget;
+        let targets = Lane1Targets::collect(ctx, body_budget, parts);
+        if targets.body_withheld() {
+            // One per enabled detector: the counter's unit is detector
+            // invocations, as it was when each detector collected its own.
+            for _ in &enabled {
+                record_lane1_body_skip(ctx, body_budget);
             }
         }
-        ContentVerdict::None
+
+        let budget = self.config.lane1_header_scan_budget;
+        let total = targets.header_bytes();
+        if parts == Lane1Parts::All && budget != 0 && total > budget {
+            if let Some(state) = state.as_deref_mut() {
+                // Counted once per request: a body window that collects the
+                // header scope again after a refusal does not count again.
+                if !matches!(state.lane1_header_mark(), Lane1HeaderMark::Refused(_)) {
+                    warn_lane1_header_budget(ctx, total, budget);
+                }
+                state.set_lane1_header_mark(Lane1HeaderMark::Refused(Lane1Targets::header_fingerprint(ctx)));
+                state.mark_degraded();
+            } else {
+                warn_lane1_header_budget(ctx, total, budget);
+            }
+            return Lane1Outcome::Refused(lane1_header_budget_refusal(&targets, total, budget));
+        }
+
+        let mut outcome = Lane1Outcome::Clean;
+        'scan: for detector in &enabled {
+            for (header, label, value) in targets.iter() {
+                if let Some(state) = state.as_deref_mut() {
+                    let running = clock.now().saturating_duration_since(started);
+                    if let Some(refusal) = self.lane1_deadline_refusal(ctx, scope, state, running) {
+                        return Lane1Outcome::Refused(refusal);
+                    }
+                    let bytes = u64::try_from(value.len()).unwrap_or(u64::MAX);
+                    if header {
+                        state.count_lane1_scanned(bytes, 0);
+                    } else {
+                        state.count_lane1_scanned(0, bytes);
+                    }
+                }
+                if let Some(result) = detector.scan_target(label, value) {
+                    outcome = Lane1Outcome::Hit(result);
+                    break 'scan;
+                }
+            }
+        }
+        if let Some(state) = state {
+            state.charge_lane1_time(clock.now().saturating_duration_since(started));
+            if parts == Lane1Parts::All && matches!(outcome, Lane1Outcome::Clean) {
+                state.set_lane1_header_mark(Lane1HeaderMark::Clean(Lane1Targets::header_fingerprint(ctx)));
+            }
+        }
+        outcome
+    }
+
+    /// The `LANE1-002` refusal when the request's Lane 1 time, `running` in
+    /// the current phase on top of what earlier phases charged, has reached
+    /// the deadline (B53 D5). The running time is charged, the request
+    /// degraded, and the refusal counted and logged the first time only.
+    fn lane1_deadline_refusal(
+        &self,
+        ctx: &RequestCtx,
+        scope: InspectionScope,
+        state: &mut ContentInspectionState,
+        running: Duration,
+    ) -> Option<Lane1Refusal> {
+        if !state.lane1_deadline_reached(running) {
+            return None;
+        }
+        state.charge_lane1_time(running);
+        let deadline = self.config.budget.lane1_deadline;
+        if state.expire_lane1_deadline() {
+            warn_lane1_deadline(ctx, scope, deadline);
+        }
+        Some(lane1_deadline_refusal(deadline, state.lane1_spent(), scope))
     }
 
     /// Full two-lane evaluation. Lane 1 runs first and, on a hit, short-circuits
@@ -491,23 +817,29 @@ impl ContentSecuritySubsystem {
         state: &mut ContentInspectionState,
     ) -> ContentVerdict {
         // ── Lane 1: frozen legacy veto ───────────────────────────────────────
-        // Single source of truth: delegate to [`Self::evaluate`] so the frozen
-        // four-detector loop exists in exactly ONE place. The default parity
-        // suite (which calls `evaluate`) and the production engine (which calls
+        // Single source of truth: [`Self::run_lane1`] is the one Lane 1 loop,
+        // behind both this and [`Self::evaluate`]. The default parity suite
+        // (which calls `evaluate`) and the production engine (which calls
         // `evaluate_scoped`) therefore exercise the identical Lane 1 code — a
         // future change to the loop can no longer pass the parity gate while
-        // silently diverging on the production path (codex A-3).
-        // Timed here rather than inside `evaluate` so the parity suite, which
+        // silently diverging on the production path (codex A-3). This path
+        // passes the request state, so the deadline and the body windows'
+        // header skip apply here (B53 D3, D5).
+        // Timed here rather than inside `run_lane1` so the parity suite, which
         // calls `evaluate` directly, does not record production metrics from a
         // test harness. `enabled()` gates the clock read: with metrics off this
         // is a `OnceLock` load, not two `clock_gettime` calls per request phase.
         let lane1_started = metrics::enabled().then(Instant::now);
-        let lane1 = self.evaluate(ctx);
+        let lane1 = self.run_lane1(ctx, scope, Some(state));
         if let Some(started) = lane1_started {
             metrics::record_lane_duration(metrics::Lane::Lane1, started.elapsed());
         }
-        if let ContentVerdict::LegacyVeto { result } = lane1 {
-            return ContentVerdict::LegacyVeto { result };
+        match lane1 {
+            Lane1Outcome::Hit(result) => return ContentVerdict::LegacyVeto { result },
+            Lane1Outcome::Refused(Lane1Refusal { result, status }) => {
+                return ContentVerdict::Lane1Refused { result, status };
+            }
+            Lane1Outcome::Clean => {}
         }
 
         // ── Lane 1 body budget: degrade, not silent skip ─────────────────────
@@ -825,6 +1157,7 @@ mod tests {
     fn frozen_subsystem(mut cfg: RuntimeContentSecurityConfig) -> ContentSecuritySubsystem {
         let frozen = Instant::now();
         cfg.lane2_clock = Lane2Clock::from_fn(move || frozen);
+        cfg.lane1_clock = Lane2Clock::from_fn(move || frozen);
         ContentSecuritySubsystem::with_config(cfg)
     }
 
@@ -904,7 +1237,9 @@ mod tests {
         match sub.evaluate_scoped(req, scope, &mut st) {
             ContentVerdict::Semantic(v) => v.signals.iter().map(|s| s.rule_key.to_string()).collect(),
             ContentVerdict::None => Vec::new(),
-            other @ ContentVerdict::LegacyVeto { .. } => panic!("expected Semantic or None, got {other:?}"),
+            other @ (ContentVerdict::LegacyVeto { .. } | ContentVerdict::Lane1Refused { .. }) => {
+                panic!("expected Semantic or None, got {other:?}")
+            }
         }
     }
 
@@ -1028,7 +1363,8 @@ mod tests {
     #[test]
     fn default_subsystem_never_produces_semantic() {
         // No detectors + lane off → evaluate_scoped never returns Semantic.
-        let sub = ContentSecuritySubsystem::new();
+        // Lane 1 still runs, on a frozen clock so its deadline cannot trip.
+        let sub = frozen_subsystem(RuntimeContentSecurityConfig::default());
         let mut st = ContentInspectionState::default();
         let v = sub.evaluate_scoped(&ctx(), InspectionScope::Body, &mut st);
         assert!(matches!(v, ContentVerdict::None), "clean request with lane off → None");
@@ -2861,6 +3197,10 @@ mod tests {
             cfg.budget.lane2_header_deadline = slice;
         }
         cfg.lane2_clock = time.clock();
+        // Lane 1 runs first on the real request; its own deadline is not under
+        // test here, and a slow build must not trip it.
+        let frozen = Instant::now();
+        cfg.lane1_clock = Lane2Clock::from_fn(move || frozen);
         let mut sub = ContentSecuritySubsystem::with_config(cfg);
         let calls = DeadlineCalls {
             before: Arc::new(AtomicU64::new(0)),
@@ -3113,5 +3453,132 @@ mod tests {
 
     fn sub_state(sub: &ContentSecuritySubsystem) -> ContentInspectionState {
         ContentInspectionState::new(sub.config().budget)
+    }
+
+    // ── Lane 1 envelope (B53 D4, D5) ────────────────────────────────────────
+
+    /// A Lane 1 detector whose pattern set failed to compile: it decides
+    /// every request with its `XXX-000` result and never scans.
+    struct FailedPatternSet;
+
+    impl Lane1Detector for FailedPatternSet {
+        fn enabled(&self, _: &RequestCtx) -> bool {
+            true
+        }
+
+        fn fail_closed(&self) -> Option<DetectionResult> {
+            Some(DetectionResult {
+                rule_id: Some("XXX-000".to_string()),
+                rule_name: "pattern set failed to compile".to_string(),
+                phase: Phase::SqlInjection,
+                detail: String::new(),
+            })
+        }
+
+        fn scan_target(&self, _: &str, _: &str) -> Option<DetectionResult> {
+            None
+        }
+    }
+
+    fn lane1_rule(verdict: &ContentVerdict) -> Option<&str> {
+        match verdict {
+            ContentVerdict::LegacyVeto { result } | ContentVerdict::Lane1Refused { result, .. } => {
+                result.rule_id.as_deref()
+            }
+            _ => None,
+        }
+    }
+
+    /// T4.4: a failed pattern set decides first, before the header scan
+    /// budget and before an expired deadline; without one, the budget is
+    /// checked before any scan, so an attack over it is refused for the
+    /// budget. A detector whose set failed scans nothing (`scan_target` is
+    /// `None`, as for the real detectors), so a path that scanned the shared
+    /// targets without asking `fail_closed` first would let every request
+    /// through: the body window after a clean header phase, which collects
+    /// only the body, asks too (B53a review, note for B53b).
+    #[test]
+    fn a_failed_pattern_set_decides_before_the_budget_and_the_deadline() {
+        let mut source = enabled_enforce_source();
+        source.lane1.max_header_scan_bytes = 16 * 1024;
+        let over = RequestCtx {
+            query: format!("id=1' UNION SELECT password FROM users--&pad={}", "a".repeat(16 * 1024)),
+            ..ctx()
+        };
+        let mut sub = frozen_subsystem(RuntimeContentSecurityConfig::compile(&source).expect("valid"));
+
+        // A header phase scanned clean before the set is lost: the body
+        // window that follows would scan the body only.
+        let mut body_st = sub_state(&sub);
+        let clean = sub.evaluate_scoped(&ctx(), InspectionScope::Header, &mut body_st);
+        assert_eq!(lane1_rule(&clean), None, "{clean:?}");
+        assert!(matches!(body_st.lane1_header_mark(), Lane1HeaderMark::Clean(_)));
+        let scanned = body_st.lane1_scanned_bytes();
+
+        let mut st = sub_state(&sub);
+        let refused = sub.evaluate_scoped(&over, InspectionScope::Header, &mut st);
+        assert_eq!(lane1_rule(&refused), Some("LANE1-001"), "{refused:?}");
+        assert!(
+            matches!(refused, ContentVerdict::Lane1Refused { status: 431, .. }),
+            "{refused:?}"
+        );
+
+        sub.lane1.insert(0, Box::new(FailedPatternSet));
+        let mut st = sub_state(&sub);
+        let failed = sub.evaluate_scoped(&over, InspectionScope::Header, &mut st);
+        assert_eq!(lane1_rule(&failed), Some("XXX-000"), "over the budget: {failed:?}");
+        assert!(matches!(failed, ContentVerdict::LegacyVeto { .. }));
+        assert_eq!(st.lane1_scanned_bytes(), (0, 0));
+
+        let mut st = sub_state(&sub);
+        st.charge_lane1_time(sub.config().budget.lane1_deadline);
+        let failed = sub.evaluate_scoped(&ctx(), InspectionScope::Header, &mut st);
+        assert_eq!(lane1_rule(&failed), Some("XXX-000"), "past the deadline: {failed:?}");
+        assert!(!st.lane1_deadline_expired());
+
+        assert_eq!(lane1_rule(&sub.evaluate(&over)), Some("XXX-000"), "no state");
+
+        let failed = sub.evaluate_scoped(&ctx(), InspectionScope::Body, &mut body_st);
+        assert_eq!(lane1_rule(&failed), Some("XXX-000"), "body window: {failed:?}");
+        assert_eq!(body_st.lane1_scanned_bytes(), scanned, "body window: nothing scanned");
+    }
+
+    /// T4.5: a load says when either Lane 1 bound is off, and when a body
+    /// read in full is bounded only by the deadline; the shipped values say
+    /// nothing.
+    #[test]
+    fn lane1_load_warnings_name_what_is_unbounded() {
+        let compiled = |edit: fn(&mut ContentSecurityConfig)| {
+            let mut source = enabled_enforce_source();
+            edit(&mut source);
+            RuntimeContentSecurityConfig::compile(&source).expect("valid")
+        };
+        // The one warning a load says, or `None` when it says nothing or more.
+        let only = |edit: fn(&mut ContentSecurityConfig)| match lane1_load_warnings(&compiled(edit)).as_slice() {
+            [warning] => Some(*warning),
+            _ => None,
+        };
+        assert_eq!(lane1_load_warnings(&compiled(|_| {})), Vec::<&str>::new());
+
+        let warning = only(|s| s.lane1.max_header_scan_bytes = 0).unwrap_or_default();
+        assert!(warning.contains("max_header_scan_bytes = 0"), "{warning}");
+
+        let warning = only(|s| s.lane1.deadline_ms = 0).unwrap_or_default();
+        assert!(warning.contains("deadline_ms = 0"), "{warning}");
+
+        let warning = only(|s| s.lane1.max_body_bytes = 0).unwrap_or_default();
+        assert!(
+            warning.contains("max_body_bytes = 0 with content_security.lane1.deadline_ms set")
+                && warning.contains("LANE1-002"),
+            "{warning}"
+        );
+
+        // A body read in full with no deadline: the deadline WARN says it.
+        let warning = only(|s| {
+            s.lane1.max_body_bytes = 0;
+            s.lane1.deadline_ms = 0;
+        })
+        .unwrap_or_default();
+        assert!(warning.contains("deadline_ms = 0"), "{warning}");
     }
 }

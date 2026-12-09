@@ -23,11 +23,13 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Instant;
 
 use bytes::Bytes;
 use serde::Deserialize;
 use waf_common::config::load_config;
 use waf_common::{DefenseConfig, HostConfig, RequestCtx, WafAction};
+use waf_engine::checks::content_security::Lane2Clock;
 use waf_engine::checks::owasp::RejectCategory;
 use waf_engine::{OWASPCheck, RuntimeContentSecurityConfig, WafEngine, WafEngineConfig};
 use waf_storage::Database;
@@ -394,6 +396,13 @@ fn multimatch_probe_rows_fire_their_rule() -> TestResult {
     Ok(())
 }
 
+/// A clock that never moves, for the Lane 1 deadline (`LANE1-002`, B53 D5):
+/// the verdicts below must not depend on how loaded the test host is.
+fn frozen_lane1_clock() -> Lane2Clock {
+    let frozen = Instant::now();
+    Lane2Clock::from_fn(move || frozen)
+}
+
 /// The paranoia-level 1 query and form rows through the whole engine with the
 /// shipped `configs/default.toml` and Lane 1 on: every one is blocked, and a
 /// CRS verdict names the row's rule. These are the rows that passed every
@@ -405,7 +414,10 @@ async fn multimatch_probe_rows_block_through_the_default_engine() -> TestResult 
     let engine = WafEngine::new(
         Arc::new(Database::connect_lazy_for_tests()?),
         WafEngineConfig {
-            content_security: RuntimeContentSecurityConfig::compile(&cfg.content_security)?,
+            content_security: RuntimeContentSecurityConfig {
+                lane1_clock: frozen_lane1_clock(),
+                ..RuntimeContentSecurityConfig::compile(&cfg.content_security)?
+            },
             owasp: cfg.owasp.clone(),
             audit_log: cfg.audit_log,
             ..WafEngineConfig::default()
