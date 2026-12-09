@@ -13,10 +13,12 @@
   counting decoded forms; a larger request is refused with 431, rule
   `LANE1-001`, counted as
   `prxwaf_budget_events_total{subsystem="lane1_header",limit="max_header_scan_bytes"}`)
-  and `[content_security.lane1] deadline_ms` (default 50: the rules' time per
-  request; when it passes the request is refused with 403, rule `LANE1-002`,
+  and `[content_security.lane1] deadline_ms` (default 50: the rules' CPU time
+  per request; when it passes the request is refused with 403, rule `LANE1-002`,
   counted as `{subsystem="lane1",limit="deadline_ms"}`). In `log_only` hosts
   both are logged instead of refused. Setting either key to 0 switches it off.
-  The deadline is wall time, so on an overloaded host a legitimate request can
-  also be refused with 403: if `{subsystem="lane1",limit="deadline_ms"}` counts
-  legitimate traffic, raise `deadline_ms` or set it to 0.
+  The deadline is the CPU time of the thread running these rules; time it
+  waits for a core or is throttled by a CPU quota does not count, and a
+  request that has scanned less than 64 KiB is never refused by it. If
+  `{subsystem="lane1",limit="deadline_ms"}` counts legitimate traffic, raise
+  `deadline_ms` or set it to 0.

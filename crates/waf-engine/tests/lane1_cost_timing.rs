@@ -11,9 +11,13 @@
 //! host load printed before and after. Each block prints Lane 1 alone (the
 //! subsystem with Lane 2 off, through the same entry point the engine uses),
 //! the whole engine on the shipped config, the four detectors one by one, and
-//! the decision. The Lane 1 deadline runs on the system clock as shipped, so
-//! every row also counts how many of its runs it refused (`LANE1-002 n/15`):
-//! a row whose runs were refused measured the deadline, not the scan.
+//! the decision. The Lane 1 deadline runs on the shipped clocks, so every row
+//! also counts how many of its runs it refused (`LANE1-002 n/15`): a row whose
+//! runs were refused measured the deadline, not the scan. Next to the wall
+//! time each row prints the thread CPU time of the timed phase (`cpu`) and of
+//! the whole request, header phase included (`request cpu`), which is what
+//! the deadline charges since B53c. The last block checks B53c's acceptance:
+//! no `LANE1-002` in any row whose request CPU time is under 40 ms.
 //!
 //! The units are B53a's DFA corpus (`support/lane1_corpus.rs`, the inputs of
 //! the T1 stability test), 64 KiB each; a header value takes a unit's first
@@ -61,6 +65,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use nix::time::{ClockId, clock_gettime};
 use regex_automata::hybrid::{self, dfa::DFA};
 use regex_automata::nfa::thompson::{self, WhichCaptures};
 use regex_automata::util::syntax;
@@ -120,6 +125,63 @@ fn median(mut v: Vec<Duration>) -> Duration {
     v.sort();
     v.get(v.len() / 2).copied().unwrap_or_default()
 }
+
+/// The calling thread's CPU time, zero if the clock cannot be read.
+fn thread_cpu() -> Duration {
+    clock_gettime(ClockId::CLOCK_THREAD_CPUTIME_ID).map_or(Duration::ZERO, Duration::from)
+}
+
+/// Wall and thread CPU time from [`Self::start`]. The benches run every
+/// phase on the calling thread, so its CPU clock covers the whole phase.
+struct Timer {
+    wall: Instant,
+    cpu: Duration,
+}
+
+impl Timer {
+    fn start() -> Self {
+        Self {
+            wall: Instant::now(),
+            cpu: thread_cpu(),
+        }
+    }
+
+    /// `(wall, cpu)` since the start.
+    fn stop(&self) -> (Duration, Duration) {
+        (self.wall.elapsed(), thread_cpu().saturating_sub(self.cpu))
+    }
+}
+
+/// One row's [`RUNS`] runs.
+#[derive(Default)]
+struct Runs {
+    wall: Vec<Duration>,
+    cpu: Vec<Duration>,
+    request_cpu: Vec<Duration>,
+    refused: usize,
+}
+
+impl Runs {
+    /// One run: the timed phase's `(wall, cpu)`, the CPU time of the phases
+    /// before it in the same request, and its verdict.
+    fn push(&mut self, (wall, cpu): (Duration, Duration), before: Duration, verdict: &str) {
+        self.wall.push(wall);
+        self.cpu.push(cpu);
+        self.request_cpu.push(before + cpu);
+        self.refused += usize::from(is_lane1_002(verdict));
+    }
+}
+
+/// A row for the acceptance block.
+struct Row {
+    label: String,
+    request_cpu: Duration,
+    refused: usize,
+}
+
+/// B53c's acceptance line: a request under this much CPU time is never
+/// refused by the deadline.
+const ACCEPTANCE_CPU: Duration = Duration::from_millis(40);
 
 fn load() -> String {
     Command::new("uptime").output().map_or_else(
@@ -304,12 +366,6 @@ fn verdict_name(v: &ContentVerdict) -> String {
     }
 }
 
-/// The verdict text with how many of the [`RUNS`] runs the Lane 1 deadline
-/// refused.
-fn with_refusals(last: &str, refused: usize) -> String {
-    format!("{last}; LANE1-002 {refused}/{RUNS}")
-}
-
 fn is_lane1_002(rule: &str) -> bool {
     rule == "LANE1-002"
 }
@@ -320,6 +376,9 @@ struct Bench<'a> {
     engine: &'a WafEngine,
     lane1: &'a ContentSecuritySubsystem,
     seed: u32,
+    /// The block and unit the next rows belong to.
+    label: String,
+    rows: Vec<Row>,
 }
 
 impl Bench<'_> {
@@ -328,41 +387,58 @@ impl Bench<'_> {
         self.seed
     }
 
+    /// The row's median wall time, and its verdict text with how many of the
+    /// [`RUNS`] runs the Lane 1 deadline refused and the median CPU times.
+    fn finish(&mut self, column: &str, runs: Runs, last: &str) -> (Duration, String) {
+        let cpu = median(runs.cpu);
+        let request_cpu = median(runs.request_cpu);
+        self.rows.push(Row {
+            label: format!("{} | {column}", self.label),
+            request_cpu,
+            refused: runs.refused,
+        });
+        (
+            median(runs.wall),
+            format!(
+                "{last}; LANE1-002 {}/{RUNS}; cpu {cpu:?}, request cpu {request_cpu:?}",
+                runs.refused
+            ),
+        )
+    }
+
     /// Lane 1 alone, header phase, on a fresh state.
     fn lane1_header(&mut self, query: &str, headers: &[(String, String)]) -> (Duration, String) {
-        let mut t = Vec::new();
+        let mut runs = Runs::default();
         let mut last = String::new();
-        let mut refused = 0;
         for _ in 0..RUNS {
             let ctx = request(self.next_seed(), query, headers, b"");
             let mut st = ContentInspectionState::new(self.lane1.config().budget);
-            let started = Instant::now();
+            let timer = Timer::start();
             let v = self.lane1.evaluate_scoped(&ctx, InspectionScope::Header, &mut st);
-            t.push(started.elapsed());
+            let elapsed = timer.stop();
             last = verdict_name(&v);
-            refused += usize::from(is_lane1_002(&last));
+            runs.push(elapsed, Duration::ZERO, &last);
         }
-        (median(t), with_refusals(&last, refused))
+        self.finish("Lane 1 header", runs, &last)
     }
 
     /// The engine, header phase.
     fn engine_header(&mut self, query: &str, headers: &[(String, String)]) -> (Duration, String) {
-        let mut t = Vec::new();
+        let mut runs = Runs::default();
         let mut last = String::new();
-        let mut refused = 0;
         for _ in 0..RUNS {
             let mut ctx = request(self.next_seed(), query, headers, b"");
             let mut st = self.engine.new_content_inspection_state();
-            let started = Instant::now();
+            let timer = Timer::start();
             let d = self.rt.block_on(self.engine.inspect_with_state(&mut ctx, &mut st));
-            t.push(started.elapsed());
+            let elapsed = timer.stop();
             last = d
                 .result
                 .and_then(|r| r.rule_id)
                 .unwrap_or_else(|| format!("{:?}", d.action));
-            refused += usize::from(is_lane1_002(&last));
+            runs.push(elapsed, Duration::ZERO, &last);
         }
-        (median(t), with_refusals(&last, refused))
+        self.finish("engine header", runs, &last)
     }
 
     /// Lane 1 alone, one body window, after a header phase on the same state
@@ -374,60 +450,67 @@ impl Bench<'_> {
         body: &[u8],
         after_header: bool,
     ) -> (Duration, String) {
-        let mut t = Vec::new();
+        let mut runs = Runs::default();
         let mut last = String::new();
-        let mut refused = 0;
         for _ in 0..RUNS {
             // The header phase sees no body, as in the gateway.
             let seed = self.next_seed();
             let mut st = ContentInspectionState::new(self.lane1.config().budget);
+            let head_timer = Timer::start();
             if after_header {
                 let head = request(seed, query, headers, b"");
                 let _ = self.lane1.evaluate_scoped(&head, InspectionScope::Header, &mut st);
             }
+            let head_cpu = head_timer.stop().1;
             let ctx = request(seed, query, headers, body);
             let before = st.lane1_scanned_bytes();
-            let started = Instant::now();
+            let timer = Timer::start();
             let v = self.lane1.evaluate_scoped(&ctx, InspectionScope::Body, &mut st);
-            t.push(started.elapsed());
+            let elapsed = timer.stop();
             let after = st.lane1_scanned_bytes();
             let name = verdict_name(&v);
-            refused += usize::from(is_lane1_002(&name));
+            runs.push(elapsed, head_cpu, &name);
             last = format!(
                 "{name}, window scanned header {} B, body {} B",
                 after.0 - before.0,
                 after.1 - before.1
             );
         }
-        (median(t), with_refusals(&last, refused))
+        let column = if after_header {
+            "Lane 1 window after the header phase"
+        } else {
+            "Lane 1 window on a fresh state"
+        };
+        self.finish(column, runs, &last)
     }
 
     /// The engine, one body window after its header phase.
     fn engine_window(&mut self, query: &str, headers: &[(String, String)], body: &[u8]) -> (Duration, String) {
-        let mut t = Vec::new();
+        let mut runs = Runs::default();
         let mut last = String::new();
-        let mut refused = 0;
         for _ in 0..RUNS {
             // The header phase sees no body, as in the gateway.
             let mut ctx = request(self.next_seed(), query, headers, b"");
             let mut st = self.engine.new_content_inspection_state();
+            let head_timer = Timer::start();
             let _ = self.rt.block_on(self.engine.inspect_with_state(&mut ctx, &mut st));
+            let head_cpu = head_timer.stop().1;
             ctx.body_preview = Bytes::copy_from_slice(body);
             ctx.content_length = u64::try_from(body.len()).unwrap_or(u64::MAX);
             ctx.method = "POST".into();
-            let started = Instant::now();
+            let timer = Timer::start();
             let d = self.rt.block_on(
                 self.engine
                     .inspect_body_window(&mut ctx, &mut st, BodyWindow { offset: 0 }),
             );
-            t.push(started.elapsed());
+            let elapsed = timer.stop();
             last = d
                 .result
                 .and_then(|r| r.rule_id)
                 .unwrap_or_else(|| format!("{:?}", d.action));
-            refused += usize::from(is_lane1_002(&last));
+            runs.push(elapsed, head_cpu, &last);
         }
-        (median(t), with_refusals(&last, refused))
+        self.finish("engine window", runs, &last)
     }
 }
 
@@ -492,6 +575,8 @@ fn lane1_cost_envelope_timings() -> TestResult {
         engine: &engine,
         lane1: &lane1_only,
         seed: 1,
+        label: String::new(),
+        rows: Vec::new(),
     };
 
     println!("load before: {}", load());
@@ -506,6 +591,7 @@ fn lane1_cost_envelope_timings() -> TestResult {
     println!("\n== header phase at the default envelope ==");
     let mut envelopes = Vec::new();
     for (name, unit) in &units {
+        bench.label = format!("header at the envelope: {name}");
         let (query, headers, bytes) = at_envelope(&probe, unit, budget);
         let (lane1, lane1_v) = bench.lane1_header(&query, &headers);
         let (engine_t, engine_v) = bench.engine_header(&query, &headers);
@@ -524,6 +610,7 @@ fn lane1_cost_envelope_timings() -> TestResult {
 
     println!("\n== header phase uncapped (max_header_scan_bytes = 0, deadline_ms = 0), the {SLOWEST} slowest units ==");
     for (_, name, unit, _, _) in &envelopes {
+        bench.label = format!("header uncapped: {name}");
         let (query, headers) = uncapped(unit);
         bench.lane1 = &lane1_uncapped;
         bench.engine = &engine_uncapped;
@@ -540,6 +627,7 @@ fn lane1_cost_envelope_timings() -> TestResult {
 
     println!("\n== one 64 KiB body window after a typical header phase ==");
     for (name, unit) in &units {
+        bench.label = format!("64 KiB window: {name}");
         let body = format!("q={}", repeat_to(unit, 64 * KIB - 2));
         let headers = vec![(
             "content-type".to_string(),
@@ -556,6 +644,7 @@ fn lane1_cost_envelope_timings() -> TestResult {
         64 * KIB,
     );
     for (_, name, _, query, mut headers) in envelopes {
+        bench.label = format!("later window: {name}");
         headers.push(("content-type".to_string(), "application/json".to_string()));
         let (after, after_v) = bench.lane1_window(&query, &headers, body.as_bytes(), true);
         let (fresh, fresh_v) = bench.lane1_window(&query, &headers, body.as_bytes(), false);
@@ -614,6 +703,7 @@ fn lane1_cost_envelope_timings() -> TestResult {
         ("7 x adoption, 256 tags", v1(&adoption)),
     ];
     for (name, headers) in &inputs {
+        bench.label = format!("V1: {name}");
         let (lane1, lane1_v) = bench.lane1_header("", headers);
         let (engine_t, engine_v) = bench.engine_header("", headers);
         println!("{name:24} Lane 1 {lane1:>12?} ({lane1_v}) | engine {engine_t:>12?} ({engine_v})");
@@ -671,30 +761,62 @@ fn lane1_cost_envelope_timings() -> TestResult {
         ),
     ];
     for (name, content_type, body) in &d8 {
+        bench.label = format!("D8: {name}");
         let headers = vec![("content-type".to_string(), (*content_type).to_string())];
         let (lane1, lane1_v) = bench.lane1_window("page=2", &headers, body, true);
         let (engine_t, engine_v) = bench.engine_window("page=2", &headers, body);
         println!("{name:25} Lane 1 {lane1:>12?} ({lane1_v}) | engine {engine_t:>12?} ({engine_v})");
     }
 
+    acceptance(&bench.rows);
     println!("\nload after: {}", load());
     Ok(())
 }
 
+/// B53c's acceptance: no `LANE1-002` in the [`RUNS`] runs of any row whose
+/// median request CPU time is under [`ACCEPTANCE_CPU`]. Printed, not
+/// asserted, like every figure here.
+fn acceptance(rows: &[Row]) {
+    println!("\n== B53c acceptance: no LANE1-002 where the request CPU time is under {ACCEPTANCE_CPU:?} ==");
+    let (under, over): (Vec<&Row>, Vec<&Row>) = rows.iter().partition(|row| row.request_cpu < ACCEPTANCE_CPU);
+    let failed: Vec<&&Row> = under.iter().filter(|row| row.refused > 0).collect();
+    for row in &failed {
+        println!(
+            "REFUSED under {ACCEPTANCE_CPU:?}: {} (request cpu {:?}, LANE1-002 {}/{RUNS})",
+            row.label, row.request_cpu, row.refused
+        );
+    }
+    for row in &over {
+        println!(
+            "over {ACCEPTANCE_CPU:?}, not gated: {} (request cpu {:?}, LANE1-002 {}/{RUNS})",
+            row.label, row.request_cpu, row.refused
+        );
+    }
+    let refused_runs: usize = rows.iter().map(|row| row.refused).sum();
+    println!(
+        "rows {}, under {ACCEPTANCE_CPU:?} {}, of them with a refusal {}; refused runs in all rows {refused_runs}; {}",
+        rows.len(),
+        under.len(),
+        failed.len(),
+        if failed.is_empty() { "PASS" } else { "FAIL" }
+    );
+}
+
 /// One whole request through the engine on the calling thread: the header
-/// phase, then, with a `body`, one body window. Each phase's wall time and
-/// the Lane 1 time charged to the request after it, and the decision.
+/// phase, then, with a `body`, one body window. Each phase's wall time, its
+/// thread CPU time, the Lane 1 time charged to the request for it, and the
+/// decision.
 fn cold_row(rt: &tokio::runtime::Runtime, engine: &WafEngine, seed: u32, body: Option<&[u8]>) -> String {
     let headers = body.map_or_else(Vec::new, |_| {
         vec![("content-type".to_string(), "application/json".to_string())]
     });
     let mut ctx = request(seed, "q=running+shoes&page=2", &headers, b"");
     let mut st = engine.new_content_inspection_state();
-    let started = Instant::now();
+    let timer = Timer::start();
     let header = rt.block_on(engine.inspect_with_state(&mut ctx, &mut st));
+    let (wall, cpu) = timer.stop();
     let mut row = format!(
-        "header phase {:>12?}, Lane 1 {:>12?} ({})",
-        started.elapsed(),
+        "header phase {wall:>12?}, cpu {cpu:>12?}, Lane 1 {:>12?} ({})",
         st.lane1_spent(),
         header
             .result
@@ -706,12 +828,12 @@ fn cold_row(rt: &tokio::runtime::Runtime, engine: &WafEngine, seed: u32, body: O
         ctx.content_length = u64::try_from(body.len()).unwrap_or(u64::MAX);
         ctx.method = "POST".into();
         let charged = st.lane1_spent();
-        let started = Instant::now();
+        let timer = Timer::start();
         let window = rt.block_on(engine.inspect_body_window(&mut ctx, &mut st, BodyWindow { offset: 0 }));
+        let (wall, cpu) = timer.stop();
         let _ = write!(
             row,
-            " | 64 KiB window {:>12?}, Lane 1 {:>12?} ({})",
-            started.elapsed(),
+            " | 64 KiB window {wall:>12?}, cpu {cpu:>12?}, Lane 1 {:>12?} ({})",
             st.lane1_spent().saturating_sub(charged),
             window
                 .result
@@ -729,7 +851,8 @@ fn cold_row(rt: &tokio::runtime::Runtime, engine: &WafEngine, seed: u32, body: O
 /// the test thread, which runs no request (INIT-1, INIT-2). The rows size
 /// the first-search cost; they are reported, not gated: the scanned-bytes
 /// floor (INIT-3) keeps a small first request from being refused for it.
-/// Wall time only; Lane 1 is charged on the shipped clock.
+/// Each phase prints its wall and thread CPU time; Lane 1 is charged on the
+/// shipped clocks.
 ///
 /// Run it alone, so that it is the first search of a fresh test binary;
 /// after another test's searches the regex pools hand out caches already
@@ -1054,17 +1177,17 @@ fn rce_set_on_a_long_lived_cache() -> TestResult {
                     let mut st = ContentInspectionState::new(lane1_only.config().budget);
                     let mut head = request(seed, &query, &headers, b"");
                     head.host_config = rce_only_host();
-                    let started = Instant::now();
+                    let timer = Timer::start();
                     let header_v = lane1_only.evaluate_scoped(&head, InspectionScope::Header, &mut st);
-                    let header_t = started.elapsed();
+                    let (header_t, header_cpu) = timer.stop();
                     let mut ctx = request(seed, &query, &headers, body.as_bytes());
                     ctx.host_config = rce_only_host();
-                    let started = Instant::now();
+                    let timer = Timer::start();
                     let body_v = lane1_only.evaluate_scoped(&ctx, InspectionScope::Body, &mut st);
-                    let body_t = started.elapsed();
+                    let (body_t, body_cpu) = timer.stop();
                     println!(
-                        "{name:32} header scope {bytes} B: {header_t:?} ({}) | 64 KiB body window: {body_t:?} ({}) | \
-                         Lane 1 time charged {:?}, deadline refused {}",
+                        "{name:32} header scope {bytes} B: {header_t:?}, cpu {header_cpu:?} ({}) | 64 KiB body \
+                         window: {body_t:?}, cpu {body_cpu:?} ({}) | Lane 1 time charged {:?}, deadline refused {}",
                         verdict_name(&header_v),
                         verdict_name(&body_v),
                         st.lane1_spent(),

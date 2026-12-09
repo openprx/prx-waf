@@ -74,7 +74,8 @@ use crate::checks::{
 pub use budget::{Budget, ContentInspectionState};
 use budget::{Lane1HeaderMark, Lane1Members};
 pub use canary::{BreakerState, CircuitBreaker, canary_bucket, in_canary};
-pub use config::{Dialect, EnforcementMode, Lane2Clock, RuntimeContentSecurityConfig};
+use config::Lane1Segment;
+pub use config::{Dialect, EnforcementMode, Lane1CpuClock, Lane2Clock, RuntimeContentSecurityConfig};
 pub use detectors::{
     AstSqlDetector, DeserStructuralDetector, LdapStructuralDetector, NoSqlStructuralDetector, RceAstDetector,
     RceStructuralDetector, RuleToggles, SemanticRuleInfo, SemanticRuleSource, SstiStructuralDetector,
@@ -370,7 +371,14 @@ fn lane1_load_warnings(config: &RuntimeContentSecurityConfig) -> Vec<&'static st
             "Lane 1 deadline DISABLED (content_security.lane1.deadline_ms = 0): nothing bounds the time the \
              sqli/xss/rce/traversal detectors spend on one request. See docs/dos-budget.md §2.2.",
         );
-    } else if config.lane1_body_budget.is_unlimited() {
+    } else if config.lane1_cpu_clock.is_wall() {
+        warnings.push(
+            "Lane 1 deadline on WALL time (content_security.lane1.deadline_ms): this host's thread CPU clock \
+             cannot be read, so time a request waits for a core or is throttled by a CPU quota counts too, and \
+             a loaded host can refuse legitimate requests with 403 (LANE1-002). See docs/dos-budget.md §2.2.",
+        );
+    }
+    if !config.budget.lane1_deadline.is_zero() && config.lane1_body_budget.is_unlimited() {
         warnings.push(
             "content_security.lane1.max_body_bytes = 0 with content_security.lane1.deadline_ms set: a large \
              request body is inspected in full until Lane 1 time passes the deadline, and the request is then \
@@ -724,8 +732,9 @@ impl ContentSecuritySubsystem {
     ///    reached `deadline_ms` (D5) and it has scanned at least 64 KiB of
     ///    targets, summed over the detectors (R.4a INIT-3); scan; return the
     ///    first hit.
-    /// 7. Charge the time to the request and, when the header scope was
-    ///    scanned with no hit, mark it clean for the body windows.
+    /// 7. Charge this call's thread CPU time to the request (B53c) and, when
+    ///    the header scope was scanned with no hit, mark it clean for the
+    ///    body windows.
     ///
     /// Without `state` (the parity entry point) the deadline does not apply
     /// and nothing is marked. A scan already running is never interrupted, so
@@ -761,8 +770,11 @@ impl ContentSecuritySubsystem {
             return Lane1Outcome::Clean;
         }
 
-        let clock = &self.config.lane1_clock;
-        let started = clock.now();
+        // This call is one deadline segment (B53c D5.1). It has no `.await`, so
+        // it runs on one thread from here to its charge, and the thread's CPU
+        // clock read here is the one read at the end; the next phase or window
+        // starts its own.
+        let segment = Lane1Segment::start(&self.config.lane1_clock, &self.config.lane1_cpu_clock);
         let parts = match state.as_deref().map(ContentInspectionState::lane1_header_mark) {
             Some(Lane1HeaderMark::Clean(fp) | Lane1HeaderMark::Refused(fp))
                 if fp == Lane1Targets::header_fingerprint(ctx) =>
@@ -802,8 +814,7 @@ impl ContentSecuritySubsystem {
         'scan: for detector in &enabled {
             for (header, label, value) in targets.iter() {
                 if let Some(state) = state.as_deref_mut() {
-                    let running = clock.now().saturating_duration_since(started);
-                    if let Some(refusal) = self.lane1_deadline_refusal(ctx, scope, state, running) {
+                    if let Some(refusal) = self.lane1_deadline_refusal(ctx, scope, state, &segment) {
                         return Lane1Outcome::Refused(refusal);
                     }
                     let bytes = u64::try_from(value.len()).unwrap_or(u64::MAX);
@@ -820,7 +831,7 @@ impl ContentSecuritySubsystem {
             }
         }
         if let Some(state) = state {
-            state.charge_lane1_time(clock.now().saturating_duration_since(started));
+            state.charge_lane1_time(segment.elapsed());
             if parts == Lane1Parts::All && matches!(outcome, Lane1Outcome::Clean) {
                 state.set_lane1_header_mark(Lane1HeaderMark::Clean(Lane1Targets::header_fingerprint(ctx)));
             }
@@ -828,10 +839,13 @@ impl ContentSecuritySubsystem {
         outcome
     }
 
-    /// The `LANE1-002` refusal when the request's Lane 1 time, `running` in
-    /// the current phase on top of what earlier phases charged, has reached
-    /// the deadline (B53 D5), and the request has scanned the floor of
-    /// [`budget::LANE1_DEADLINE_FLOOR_BYTES`] (R.4a INIT-3). The running
+    /// The `LANE1-002` refusal when the request's Lane 1 time, the current
+    /// `segment`'s on top of what earlier phases charged, has reached the
+    /// deadline (B53 D5), and the request has scanned the floor of
+    /// [`budget::LANE1_DEADLINE_FLOOR_BYTES`] (R.4a INIT-3). Checked on wall
+    /// time first; only past the deadline on wall time is the CPU clock read,
+    /// and the refusal needs the CPU time to reach it too (B53c D5.1). Both
+    /// checks take the same deadline, and the floor gates both. The running
     /// time is charged, the request degraded, and the refusal counted and
     /// logged the first time only.
     fn lane1_deadline_refusal(
@@ -839,11 +853,16 @@ impl ContentSecuritySubsystem {
         ctx: &RequestCtx,
         scope: InspectionScope,
         state: &mut ContentInspectionState,
-        running: Duration,
+        segment: &Lane1Segment<'_>,
     ) -> Option<Lane1Refusal> {
         // This phase's configuration, which a reload may have changed since
-        // the request started (R.4a INIT-4).
+        // the request started (R.4a INIT-4); the wall and the CPU checks read
+        // this one value.
         let deadline = self.config.budget.lane1_deadline;
+        if !state.lane1_deadline_reached(deadline, segment.wall_elapsed()) {
+            return None;
+        }
+        let running = segment.elapsed();
         if !state.lane1_deadline_reached(deadline, running) {
             return None;
         }
@@ -3502,6 +3521,150 @@ mod tests {
         assert_eq!(format!("{:?}", cfg.lane2_clock), "Lane2Clock(system)");
         let before = Instant::now();
         assert!(cfg.lane2_clock.now() >= before);
+    }
+
+    // ── Lane 1 deadline on CPU time (B53c D5.1) ─────────────────────────────
+
+    /// A request the four Lane 1 detectors scan for 128 KiB, above the 64 KiB
+    /// floor below which the deadline never refuses (B53b-R INIT-3), so the
+    /// floor is never what lets a CPU-clock test through.
+    fn above_floor_ctx() -> RequestCtx {
+        RequestCtx {
+            query: format!("q={}", "a".repeat(32 * 1024 - 2)),
+            ..ctx()
+        }
+    }
+
+    /// The shipped Lane 1 deadline, on a wall clock `wall_step` further on at
+    /// every read and on the CPU clock `cpu`.
+    fn lane1_clocks_subsystem(wall_step: Duration, cpu: Lane1CpuClock) -> ContentSecuritySubsystem {
+        use std::sync::atomic::AtomicU32;
+        let mut cfg = RuntimeContentSecurityConfig::compile(&ContentSecurityConfig::default()).expect("valid");
+        assert_eq!(
+            cfg.budget.lane1_deadline,
+            Duration::from_millis(50),
+            "the shipped deadline"
+        );
+        let base = Instant::now();
+        cfg.lane2_clock = Lane2Clock::from_fn(move || base);
+        let reads = AtomicU32::new(0);
+        cfg.lane1_clock =
+            Lane2Clock::from_fn(move || base + wall_step.saturating_mul(reads.fetch_add(1, Ordering::SeqCst)));
+        cfg.lane1_cpu_clock = cpu;
+        ContentSecuritySubsystem::with_config(cfg)
+    }
+
+    /// A CPU clock `step` further on at every read, and its read count.
+    fn counted_cpu(step: Duration) -> (Lane1CpuClock, Arc<AtomicU64>) {
+        let reads = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&reads);
+        let clock = Lane1CpuClock::from_fn(move || {
+            let read = counter.fetch_add(1, Ordering::SeqCst);
+            step.saturating_mul(u32::try_from(read).unwrap_or(u32::MAX))
+        });
+        (clock, reads)
+    }
+
+    /// B53c D5.1: within the deadline on wall time, a phase reads the CPU
+    /// clock twice, at its start and at its charge; and it is charged at most
+    /// its wall time, so a frozen wall clock, as the tests that are not about
+    /// the deadline use, still charges nothing.
+    #[test]
+    fn within_the_deadline_on_wall_time_a_phase_reads_the_cpu_clock_twice() {
+        let (cpu, reads) = counted_cpu(Duration::from_secs(1));
+        let sub = lane1_clocks_subsystem(Duration::ZERO, cpu);
+        let mut st = sub_state(&sub);
+        let v = sub.evaluate_scoped(&above_floor_ctx(), InspectionScope::Header, &mut st);
+        assert_eq!(lane1_rule(&v), None, "{v:?}");
+        assert!(st.lane1_scanned_bytes().0 >= 4 * 32 * 1024, "scanned in full");
+        assert_eq!(reads.load(Ordering::SeqCst), 2, "the start and the charge");
+        assert_eq!(st.lane1_spent(), Duration::ZERO, "at most the wall time");
+    }
+
+    /// B53c D5.1: past the deadline on wall time, every check reads the CPU
+    /// clock, and only CPU time refuses. 60 ms of wall time and 0.1 ms of CPU
+    /// time per read: nothing is refused, and the phase is charged its CPU
+    /// time, one 0.1 ms step per read after the start.
+    #[test]
+    fn past_the_deadline_on_wall_time_only_cpu_time_refuses() {
+        let (cpu, reads) = counted_cpu(Duration::from_micros(100));
+        let sub = lane1_clocks_subsystem(Duration::from_millis(60), cpu);
+        let mut st = sub_state(&sub);
+        let v = sub.evaluate_scoped(&above_floor_ctx(), InspectionScope::Header, &mut st);
+        assert_eq!(lane1_rule(&v), None, "{v:?}");
+        assert!(!st.lane1_deadline_expired());
+        let reads = u32::try_from(reads.load(Ordering::SeqCst)).unwrap_or(u32::MAX);
+        assert!(reads > 2, "a read per check");
+        assert_eq!(st.lane1_spent(), Duration::from_micros(100).saturating_mul(reads - 1));
+    }
+
+    /// B53c T5.3: with the CPU clock in wall mode, a CPU read failing at the
+    /// start or after it, or a CPU reading below its start, the phase is
+    /// charged wall time, which refuses earlier, never later: 403
+    /// `LANE1-002`.
+    #[test]
+    fn without_a_cpu_reading_the_deadline_charges_wall_time() {
+        use std::sync::atomic::AtomicU32;
+        let fails_later = {
+            let reads = AtomicU32::new(0);
+            Lane1CpuClock::from_fallible_fn(move || {
+                (reads.fetch_add(1, Ordering::SeqCst) == 0).then_some(Duration::ZERO)
+            })
+        };
+        let goes_back = {
+            let reads = AtomicU32::new(0);
+            Lane1CpuClock::from_fn(move || {
+                if reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Duration::from_secs(1)
+                } else {
+                    Duration::ZERO
+                }
+            })
+        };
+        let cases = [
+            ("wall mode", Lane1CpuClock::wall()),
+            ("a failed first read", Lane1CpuClock::from_fallible_fn(|| None)),
+            ("a failed later read", fails_later),
+            ("a reading below its start", goes_back),
+        ];
+        for (name, cpu) in cases {
+            let sub = lane1_clocks_subsystem(Duration::from_millis(60), cpu);
+            let mut st = sub_state(&sub);
+            let v = sub.evaluate_scoped(&above_floor_ctx(), InspectionScope::Header, &mut st);
+            assert_eq!(lane1_rule(&v), Some("LANE1-002"), "{name}: {v:?}");
+            assert!(
+                matches!(v, ContentVerdict::Lane1Refused { status: 403, .. }),
+                "{name}: {v:?}"
+            );
+            assert!(st.lane1_deadline_expired(), "{name}");
+            assert!(
+                st.lane1_spent() >= Duration::from_millis(50),
+                "{name}: {:?}",
+                st.lane1_spent()
+            );
+        }
+    }
+
+    /// B53c D5.1: a host whose thread CPU clock cannot be read says once per
+    /// load that the deadline is on wall time; with the deadline off it says
+    /// only that.
+    #[test]
+    fn a_wall_mode_cpu_clock_is_said_at_load() {
+        let mut cfg = RuntimeContentSecurityConfig::compile(&enabled_enforce_source()).expect("valid");
+        cfg.lane1_cpu_clock = Lane1CpuClock::wall();
+        let warnings = lane1_load_warnings(&cfg);
+        assert!(
+            matches!(warnings.as_slice(), [w] if w.contains("WALL time") && w.contains("deadline_ms") && w.contains("LANE1-002")),
+            "{warnings:?}"
+        );
+        cfg.lane1_body_budget = crate::Lane1BodyBudget::from_bytes(0);
+        assert_eq!(lane1_load_warnings(&cfg).len(), 2, "with an unlimited body as well");
+        cfg.budget.lane1_deadline = Duration::ZERO;
+        let warnings = lane1_load_warnings(&cfg);
+        assert!(
+            matches!(warnings.as_slice(), [w] if w.contains("deadline_ms = 0")),
+            "{warnings:?}"
+        );
     }
 
     fn sub_state(sub: &ContentSecuritySubsystem) -> ContentInspectionState {

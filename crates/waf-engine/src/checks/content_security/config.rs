@@ -11,6 +11,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use nix::time::{ClockId, clock_gettime};
 use waf_common::content_security_config::ContentSecurityConfig;
 
 use crate::checks::Lane1BodyBudget;
@@ -125,6 +126,152 @@ impl fmt::Debug for Lane2Clock {
     }
 }
 
+/// The CPU clock the Lane 1 deadline charges (B53c, D5.1).
+///
+/// Production reads `CLOCK_THREAD_CPUTIME_ID`, the CPU time of the calling
+/// thread: time the thread waits for a core, or is held back by a CPU quota,
+/// does not advance it. One probe read when a config is compiled decides the
+/// mode; if it fails, the clock is in wall mode, the deadline charges wall
+/// time ([`Lane2Clock`]) as before, and the load says so once. A test injects
+/// its own (see [`Self::from_fn`]).
+#[derive(Clone)]
+pub struct Lane1CpuClock(CpuSource);
+
+#[derive(Clone)]
+enum CpuSource {
+    /// The calling thread's CPU clock.
+    Thread,
+    /// No CPU clock: the deadline charges wall time.
+    Wall,
+    /// A test's clock; `None` is a failed read.
+    Injected(Arc<dyn Fn() -> Option<Duration> + Send + Sync>),
+}
+
+impl Lane1CpuClock {
+    /// The calling thread's CPU clock, or wall mode when a probe read of it
+    /// fails.
+    #[must_use]
+    pub fn thread() -> Self {
+        if thread_cpu_time().is_some() {
+            Self(CpuSource::Thread)
+        } else {
+            Self::wall()
+        }
+    }
+
+    /// Wall mode: there is no CPU reading, so the deadline charges wall time,
+    /// which refuses earlier, never later. What [`Self::thread`] falls back
+    /// to; public, and hidden from the documentation, for the tests in
+    /// `tests/`.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn wall() -> Self {
+        Self(CpuSource::Wall)
+    }
+
+    /// **Test only.** A clock that reads `now` instead of the thread's CPU
+    /// time.
+    ///
+    /// Public, and hidden from the documentation, for the same reason as
+    /// [`Lane2Clock::from_fn`]: the deadline tests in `tests/` are a separate
+    /// crate. A config compiled from a file always has [`Self::thread`].
+    #[doc(hidden)]
+    #[must_use]
+    pub fn from_fn(now: impl Fn() -> Duration + Send + Sync + 'static) -> Self {
+        Self(CpuSource::Injected(Arc::new(move || Some(now()))))
+    }
+
+    /// A clock whose reads may fail (`None`), for the fallback tests.
+    #[cfg(test)]
+    pub(crate) fn from_fallible_fn(now: impl Fn() -> Option<Duration> + Send + Sync + 'static) -> Self {
+        Self(CpuSource::Injected(Arc::new(now)))
+    }
+
+    /// Whether the clock is in wall mode: the deadline charges wall time.
+    #[must_use]
+    pub const fn is_wall(&self) -> bool {
+        matches!(self.0, CpuSource::Wall)
+    }
+
+    /// The calling thread's CPU time on this clock: `None` in wall mode or
+    /// when the read fails.
+    #[must_use]
+    pub fn now(&self) -> Option<Duration> {
+        match &self.0 {
+            CpuSource::Thread => thread_cpu_time(),
+            CpuSource::Wall => None,
+            CpuSource::Injected(now) => now(),
+        }
+    }
+}
+
+impl Default for Lane1CpuClock {
+    fn default() -> Self {
+        Self::thread()
+    }
+}
+
+impl fmt::Debug for Lane1CpuClock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self.0 {
+            CpuSource::Thread => "Lane1CpuClock(thread)",
+            CpuSource::Wall => "Lane1CpuClock(wall)",
+            CpuSource::Injected(_) => "Lane1CpuClock(injected)",
+        })
+    }
+}
+
+/// The calling thread's CPU time, `None` when the clock cannot be read.
+fn thread_cpu_time() -> Option<Duration> {
+    clock_gettime(ClockId::CLOCK_THREAD_CPUTIME_ID).ok().map(Duration::from)
+}
+
+/// One Lane 1 segment's clocks (B53c D5.1): the header phase or one body
+/// window, timed from its start to now.
+///
+/// A segment is one synchronous `run_lane1` call: with no `.await` in it,
+/// tokio cannot move it to another worker thread, and when the OS moves the
+/// thread to another core its CPU clock moves with it. The segments of one
+/// request may run on different threads, so a start reading belongs to its
+/// segment alone and is never carried to the next.
+pub(super) struct Lane1Segment<'a> {
+    wall: &'a Lane2Clock,
+    cpu: &'a Lane1CpuClock,
+    wall_started: Instant,
+    cpu_started: Option<Duration>,
+}
+
+impl<'a> Lane1Segment<'a> {
+    /// Start a segment: one read of each clock.
+    pub(super) fn start(wall: &'a Lane2Clock, cpu: &'a Lane1CpuClock) -> Self {
+        Self {
+            wall,
+            cpu,
+            wall_started: wall.now(),
+            cpu_started: cpu.now(),
+        }
+    }
+
+    /// Wall time since the start. A thread's CPU time over an interval never
+    /// exceeds the interval's wall time, so a segment within the deadline on
+    /// this is within it on CPU time, and the CPU clock need not be read.
+    pub(super) fn wall_elapsed(&self) -> Duration {
+        self.wall.now().saturating_duration_since(self.wall_started)
+    }
+
+    /// The time the segment is charged so far: the thread's CPU time since
+    /// the start, never more than the wall time since the start. Wall time
+    /// when a CPU read fails, reads below its start, or the clock is in wall
+    /// mode, which charges more, so refuses earlier, never later.
+    pub(super) fn elapsed(&self) -> Duration {
+        let wall = self.wall_elapsed();
+        match (self.cpu_started, self.cpu.now()) {
+            (Some(started), Some(now)) if now >= started => now.saturating_sub(started).min(wall),
+            _ => wall,
+        }
+    }
+}
+
 /// Compiled, immutable Lane 2 configuration held by the subsystem.
 #[derive(Debug, Clone)]
 pub struct RuntimeContentSecurityConfig {
@@ -169,11 +316,17 @@ pub struct RuntimeContentSecurityConfig {
     /// replace it (see [`Lane2Clock::from_fn`]), and nothing else should.
     #[doc(hidden)]
     pub lane2_clock: Lane2Clock,
-    /// The clock the Lane 1 deadline (`budget.lane1_deadline`, B53 D5) is
-    /// measured on. Always the system clock when compiled from a config file;
-    /// tests replace it, and nothing else should.
+    /// The wall clock of the Lane 1 deadline (`budget.lane1_deadline`, B53
+    /// D5): the deadline is checked on it first, and the CPU clock is read
+    /// only once it has passed. Always the system clock when compiled from a
+    /// config file; tests replace it, and nothing else should.
     #[doc(hidden)]
     pub lane1_clock: Lane2Clock,
+    /// The CPU clock the Lane 1 deadline charges (B53c D5.1). Always
+    /// [`Lane1CpuClock::thread`] when compiled from a config file; tests
+    /// replace it, and nothing else should.
+    #[doc(hidden)]
+    pub lane1_cpu_clock: Lane1CpuClock,
 }
 
 impl Default for RuntimeContentSecurityConfig {
@@ -199,6 +352,7 @@ impl Default for RuntimeContentSecurityConfig {
             uninspectable_body: UninspectableBodyPolicy::Block,
             lane2_clock: Lane2Clock::system(),
             lane1_clock: Lane2Clock::system(),
+            lane1_cpu_clock: Lane1CpuClock::thread(),
         }
     }
 }
@@ -256,6 +410,8 @@ impl RuntimeContentSecurityConfig {
             uninspectable_body: parse_uninspectable_body(&cfg.uninspectable_body)?,
             lane2_clock: Lane2Clock::system(),
             lane1_clock: Lane2Clock::system(),
+            // One probe read: wall mode if this host cannot read it.
+            lane1_cpu_clock: Lane1CpuClock::thread(),
         })
     }
 }
@@ -295,6 +451,59 @@ mod tests {
         let default = RuntimeContentSecurityConfig::default();
         assert_eq!(default.lane1_header_scan_budget, 262_144);
         assert_eq!(default.budget.lane1_deadline, Duration::from_millis(50));
+    }
+
+    /// B53c T5.4: a compiled config, and the default, charge the thread's
+    /// CPU clock; the other modes say what they are.
+    #[test]
+    fn lane1_cpu_clock_names_its_mode() {
+        let rt = RuntimeContentSecurityConfig::compile(&ContentSecurityConfig::default()).expect("valid");
+        assert_eq!(format!("{:?}", rt.lane1_cpu_clock), "Lane1CpuClock(thread)");
+        assert!(!rt.lane1_cpu_clock.is_wall());
+        let default = RuntimeContentSecurityConfig::default();
+        assert_eq!(format!("{:?}", default.lane1_cpu_clock), "Lane1CpuClock(thread)");
+
+        let injected = Lane1CpuClock::from_fn(|| Duration::from_millis(7));
+        assert_eq!(format!("{injected:?}"), "Lane1CpuClock(injected)");
+        assert_eq!(injected.now(), Some(Duration::from_millis(7)));
+
+        let wall = Lane1CpuClock::wall();
+        assert_eq!(format!("{wall:?}"), "Lane1CpuClock(wall)");
+        assert!(wall.is_wall());
+        assert_eq!(wall.now(), None, "wall mode has no CPU reading");
+    }
+
+    /// B53c T5.5, on the real clock: a sleeping thread does not advance it,
+    /// and a busy one does, at the rate it runs. Neither depends on the load:
+    /// the sleep advances it by far less than it lasts, and 20 ms of CPU take
+    /// far less than 5 s of wall time on any host that runs the suite.
+    #[test]
+    fn the_thread_cpu_clock_counts_running_not_waiting() {
+        let clock = Lane1CpuClock::thread();
+        assert!(!clock.is_wall(), "macOS and Linux read the thread CPU clock");
+        let read = || clock.now().expect("the thread CPU clock reads");
+
+        let before = read();
+        std::thread::sleep(Duration::from_millis(100));
+        let slept = read().saturating_sub(before);
+        assert!(
+            slept < Duration::from_millis(10),
+            "a 100 ms sleep advanced it {slept:?}"
+        );
+
+        let wall = Instant::now();
+        let from = read();
+        let mut spins = 0_u64;
+        while read().saturating_sub(from) < Duration::from_millis(20) && wall.elapsed() < Duration::from_secs(5) {
+            spins = std::hint::black_box(spins.wrapping_add(1));
+        }
+        let busy = read().saturating_sub(from);
+        assert!(busy >= Duration::from_millis(20), "20 ms of CPU not reached: {busy:?}");
+        assert!(
+            wall.elapsed() < Duration::from_secs(5),
+            "{:?} of wall time",
+            wall.elapsed()
+        );
     }
 
     #[test]

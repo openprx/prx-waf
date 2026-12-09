@@ -67,6 +67,10 @@ futures-util = { workspace = true }
 # creations of dynamic names (`op_count`) to cap them per call (B10b design,
 # Addendum 1, A1.9). The version is pinned with scraper and html5ever.
 string_cache = { version = "=0.9.0", default-features = false }
+# The Lane 1 deadline charges the thread's CPU time (`CLOCK_THREAD_CPUTIME_ID`,
+# B53c), so time a request waits for a core or is throttled by a CPU quota does
+# not count. Safe wrapper; the crate keeps `unsafe_code = "deny"`.
+nix = { workspace = true, features = ["time"] }
 
 [features]
 # Exposes `xss_dom::take_parse_work`, the parse-work units of the last XSS DOM
@@ -90,9 +94,6 @@ rustls = { workspace = true }
 # binary; asking for it here keeps the tests from passing vacuously if that
 # edge ever disappears.
 serde_json = { workspace = true, features = ["raw_value"] }
-# Test-only: thread CPU time for the ignored HTML cost harness
-# (`tests/lane2_html_cost_timing.rs`), which a loaded host does not inflate.
-nix = { workspace = true, features = ["time"] }
 # Test-only: the Lane 1 DFA stability test builds each detector regex as the
 # lazy DFA `regex` runs it. Only features `regex` already enables are listed, so
 # the regex engines a test build uses stay the ones a release build uses.
