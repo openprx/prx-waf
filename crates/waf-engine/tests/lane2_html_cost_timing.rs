@@ -1122,8 +1122,9 @@ fn random_heavy(rng: &mut Rng) -> String {
 /// The search for a call the parse-work budget does not bound (B10 fix
 /// round 3, design section 4.5), repeated on the production detector pair:
 /// every reconstruction pop with 16-64 formatting tags of 1-63 attributes,
-/// misnested `<a>` and nested `<nobr>`, Noah's Ark with an error flood,
-/// twelve-name pools, a reparse of each, and 2 000 random heavy views. Stage
+/// misnested `<a>` and nested `<nobr>`, Noah's Ark alone, with an error
+/// flood, rebuilt after `</div>` or walked by `</b>`, twelve-name pools, a
+/// reparse of each, and 2 000 random heavy views. Stage
 /// one times every candidate three times; stage two times the slowest 25
 /// fifteen times. It prints the slowest and what the detector did with each.
 #[test]
@@ -1169,6 +1170,23 @@ fn xss_detector_worst_case_search() -> TestResult {
                 format!("noah {b}{f} x 59 + error flood"),
                 error_flood_after(&format!("{b}<p>{run}")),
             ));
+        }
+        // Formatting runs alone, closed by a block's end tag and rebuilt in
+        // front of every `x<div></div>`, or walked by `</b>` end tags.
+        for f in [16usize, 20, 22, 24, 26, 28, 32, 40, 48, 64] {
+            for k in [15usize, 31, 47, 55, 62] {
+                let run = noahs_ark_s(f, k);
+                let rounds = 256 - base - 1 - f;
+                for input in [
+                    format!("{b}{run}"),
+                    format!("{b}<div>{run}</div>{}", "x<div></div>".repeat(rounds)),
+                    format!("{b}{run}{}{}", "<div>".repeat(256 - base - f), "</b>".repeat(f.min(64))),
+                ] {
+                    if input.len() <= KIB16 {
+                        candidates.push((format!("formatting {b}f={f} k={k} {} bytes", input.len()), input));
+                    }
+                }
+            }
         }
         for e in [36usize, 60, 84, 103, 120] {
             let run = spread_pool(e);
