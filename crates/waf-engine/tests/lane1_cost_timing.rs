@@ -49,6 +49,8 @@
 //!   search a fallback), and
 //!   runs whole requests of them through Lane 1, the command-injection
 //!   detector alone, at the shipped deadline.
+//! - First requests on cold threads (B53 R.4a), in its own test, which must
+//!   run alone in a fresh test binary (see [`first_requests_on_cold_threads`]).
 #![allow(clippy::print_stdout)]
 
 use std::collections::HashMap;
@@ -676,6 +678,109 @@ fn lane1_cost_envelope_timings() -> TestResult {
     }
 
     println!("\nload after: {}", load());
+    Ok(())
+}
+
+/// One whole request through the engine on the calling thread: the header
+/// phase, then, with a `body`, one body window. Each phase's wall time and
+/// the Lane 1 time charged to the request after it, and the decision.
+fn cold_row(rt: &tokio::runtime::Runtime, engine: &WafEngine, seed: u32, body: Option<&[u8]>) -> String {
+    let headers = body.map_or_else(Vec::new, |_| {
+        vec![("content-type".to_string(), "application/json".to_string())]
+    });
+    let mut ctx = request(seed, "q=running+shoes&page=2", &headers, b"");
+    let mut st = engine.new_content_inspection_state();
+    let started = Instant::now();
+    let header = rt.block_on(engine.inspect_with_state(&mut ctx, &mut st));
+    let mut row = format!(
+        "header phase {:>12?}, Lane 1 {:>12?} ({})",
+        started.elapsed(),
+        st.lane1_spent(),
+        header
+            .result
+            .and_then(|r| r.rule_id)
+            .unwrap_or_else(|| format!("{:?}", header.action))
+    );
+    if let Some(body) = body {
+        ctx.body_preview = Bytes::copy_from_slice(body);
+        ctx.content_length = u64::try_from(body.len()).unwrap_or(u64::MAX);
+        ctx.method = "POST".into();
+        let charged = st.lane1_spent();
+        let started = Instant::now();
+        let window = rt.block_on(engine.inspect_body_window(&mut ctx, &mut st, BodyWindow { offset: 0 }));
+        let _ = write!(
+            row,
+            " | 64 KiB window {:>12?}, Lane 1 {:>12?} ({})",
+            started.elapsed(),
+            st.lane1_spent().saturating_sub(charged),
+            window
+                .result
+                .and_then(|r| r.rule_id)
+                .unwrap_or_else(|| format!("{:?}", window.action))
+        );
+    }
+    row
+}
+
+/// T6 cold-thread rows (B53 R.4a): a typical request, then a 64 KiB benign
+/// JSON window after a typical header phase, each on a newly spawned thread
+/// whose regex caches nothing has built yet, then the same request again on
+/// that thread. The engine is built, and every Lane 1 pattern compiled, on
+/// the test thread, which runs no request (INIT-1, INIT-2). The rows size
+/// the first-search cost; they are reported, not gated: the scanned-bytes
+/// floor (INIT-3) keeps a small first request from being refused for it.
+/// Wall time only; Lane 1 is charged on the shipped clock.
+///
+/// Run it alone, so that it is the first search of a fresh test binary;
+/// after another test's searches the regex pools hand out caches already
+/// built:
+///
+/// ```text
+/// CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 RUST_LOG=off \
+///   cargo test --release --locked -p waf-engine --test lane1_cost_timing -- \
+///   --ignored --nocapture --exact first_requests_on_cold_threads
+/// ```
+#[test]
+#[ignore = "timing evidence; run alone in release with --ignored --nocapture --exact"]
+fn first_requests_on_cold_threads() -> TestResult {
+    println!("load before: {}", load());
+    let cfg = shipped_config()?;
+    let build_rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let started = Instant::now();
+    let engine = {
+        let _guard = build_rt.enter();
+        engine_for(&cfg, compile(&cfg.content_security, |_| {})?)?
+    };
+    println!("engine build, every Lane 1 pattern compiled: {:?}", started.elapsed());
+    let mut json = String::from("[");
+    while json.len() + 60 < 64 * KIB {
+        json.push_str("{\"id\":12345,\"name\":\"Widget v2\",\"tags\":[\"a\",\"b\"]},");
+    }
+    json.push_str("{}]");
+    let rows: [(&str, Option<&[u8]>); 2] = [
+        ("typical request", None),
+        ("typical request + 64 KiB JSON window", Some(json.as_bytes())),
+    ];
+    for (seed, (name, body)) in (1u32..).zip(rows) {
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| -> Result<(), String> {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|e| e.to_string())?;
+                    println!("{name:38} new thread, cold: {}", cold_row(&rt, &engine, seed, body));
+                    println!(
+                        "{name:38} same thread, again: {}",
+                        cold_row(&rt, &engine, seed + 100, body)
+                    );
+                    Ok(())
+                })
+                .join()
+                .map_err(|_| "the request thread panicked".to_string())?
+        })?;
+    }
+    println!("load after: {}", load());
     Ok(())
 }
 
