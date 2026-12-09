@@ -384,54 +384,73 @@ fn expensive_headers_cannot_starve_the_body() -> TestResult {
     Ok(())
 }
 
-/// Review round 2, R2-1, in a header: `<body><p>`, 64 formatting elements of
-/// 31 attributes, and 190 `<p>x`, 7.9 KiB, within the header-scope field cap
-/// and every pre-scan cap. At 12cd704 the fragment parse and its document
-/// reparse took about 49 ms in the header phase; the parse-work meter
-/// declines it. The clock never moves, so only the meter can stop the parse:
-/// the header verdict is degraded, the request-wide deadline is untouched, and
-/// the body's XSS is still scored. Lane 1 is off for this host, because its
-/// XSS regex would veto the body before Lane 2 runs.
-#[test]
-fn header_reconstruction_is_declined() -> TestResult {
-    let cfg = shipped_config()?;
+/// `<body><p>`, then 64 `<{tag}>` of 31 attributes, 189 `<p>x` and an inert
+/// handler: 7.9 KiB, within the header-scope field cap and every pre-scan
+/// cap. With `b`, review round 2's R2-1 (every `<p>x` reconstructs the 64
+/// formatting elements); with `q`, which is not a formatting element, the
+/// same bytes and tokens parse cheaply.
+fn header_markup(tag: &str) -> Result<String, std::fmt::Error> {
     let mut markup = String::from("<body><p>");
     for i in 0..64 {
-        markup.push_str("<b");
+        write!(markup, "<{tag}")?;
         for a in 0..30 {
             write!(markup, " a{a:x}")?;
         }
         write!(markup, " x={i:x}>")?;
     }
-    markup.push_str(&"<p>x".repeat(190));
-    assert!(markup.len() < 8 * 1024, "within the header-scope field cap");
+    markup.push_str(&"<p>x".repeat(189));
+    markup.push_str("<img src=x onerror=id()>");
+    Ok(markup)
+}
+
+/// Review round 2, R2-1, in a header. At 12cd704 the fragment parse and its
+/// document reparse took about 49 ms in the header phase; the parse-work
+/// meter declines it. The clock never moves, so only the meter can stop the
+/// parse: the header view yields no XSS signal although its handler is
+/// detected in the cheap control, the request-wide deadline is untouched, and
+/// the body's XSS is still scored. (The header verdict is degraded either way:
+/// 2 048 attributes are past the view's token cap.) Lane 1 is off for this
+/// host, because its XSS regex would veto the body before Lane 2 runs.
+#[test]
+fn header_reconstruction_is_declined() -> TestResult {
+    let cfg = shipped_config()?;
     let sub = ContentSecuritySubsystem::with_config(compile(&cfg, "enforce", frozen_clock())?);
     let body = br#"{"bio":"<img src=x onerror=id()>"}"#;
-    let ctx = request(
-        host(false),
-        "",
-        &[("referer", markup.as_str()), ("content-type", "application/json")],
-        body,
-    );
-    let mut state = ContentInspectionState::new(sub.config().budget);
+    for (tag, declined) in [("q", false), ("b", true)] {
+        let markup = header_markup(tag)?;
+        assert!(markup.len() < 8 * 1024, "<{tag}>: within the header-scope field cap");
+        let ctx = request(
+            host(false),
+            "",
+            &[("referer", markup.as_str()), ("content-type", "application/json")],
+            body,
+        );
+        let mut state = ContentInspectionState::new(sub.config().budget);
 
-    let header = sub.evaluate_scoped(&ctx, InspectionScope::Header, &mut state);
-    assert!(
-        matches!(header, ContentVerdict::Semantic(ref v) if v.degraded),
-        "the header view is declined and the verdict degraded, got {header:?}"
-    );
-    assert!(
-        !state.lane2_header_deadline_expired() && !state.lane2_deadline_expired(),
-        "the meter stopped the parse, not the deadline"
-    );
+        let ContentVerdict::Semantic(header) = sub.evaluate_scoped(&ctx, InspectionScope::Header, &mut state) else {
+            return Err(format!("<{tag}>: expected a Lane 2 header verdict").into());
+        };
+        assert_eq!(
+            rule_keys(&header).contains(&"xss.event_handler"),
+            !declined,
+            "<{tag}>: the handler is found only if the view is parsed: {:?}",
+            rule_keys(&header)
+        );
+        assert!(header.degraded, "<{tag}>: degraded");
+        assert!(
+            !state.lane2_header_deadline_expired() && !state.lane2_deadline_expired(),
+            "<{tag}>: the clock never moves, so no deadline passed"
+        );
 
-    let ContentVerdict::Semantic(body_verdict) = sub.evaluate_scoped(&ctx, InspectionScope::Body, &mut state) else {
-        return Err("expected a Lane 2 body verdict".into());
-    };
-    assert!(
-        rule_keys(&body_verdict).contains(&"xss.event_handler"),
-        "the body XSS is still scored: {:?}",
-        rule_keys(&body_verdict)
-    );
+        let ContentVerdict::Semantic(body_verdict) = sub.evaluate_scoped(&ctx, InspectionScope::Body, &mut state)
+        else {
+            return Err(format!("<{tag}>: expected a Lane 2 body verdict").into());
+        };
+        assert!(
+            rule_keys(&body_verdict).contains(&"xss.event_handler"),
+            "<{tag}>: the body XSS is still scored: {:?}",
+            rule_keys(&body_verdict)
+        );
+    }
     Ok(())
 }

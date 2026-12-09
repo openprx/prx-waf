@@ -231,34 +231,43 @@ async fn v1_inputs_complete_with_a_degrade_reason() -> TestResult {
 
     // Review round 2, R2-1, in a header within every pre-scan cap (B10 fix
     // round 3): the parse-work meter declines the view, and the decline is
-    // counted where the pre-scan's are, as `lane2_detector/input_cap`.
-    let mut markup = String::from("<body><p>");
-    for i in 0..64 {
-        markup.push_str("<b");
-        for a in 0..30 {
-            write!(markup, " a{a:x}")?;
+    // counted where the pre-scan's are, as `lane2_detector/input_cap`. The
+    // SQL and shell detectors' size caps count there too, so the R2-1 header
+    // is compared with the same bytes and tokens built on `<q>`, which is not
+    // a formatting element and parses cheaply.
+    let mut moved_by = Vec::new();
+    for tag in ["q", "b"] {
+        let mut markup = String::from("<body><p>");
+        for i in 0..64 {
+            write!(markup, "<{tag}")?;
+            for a in 0..30 {
+                write!(markup, " a{a:x}")?;
+            }
+            write!(markup, " x={i:x}>")?;
         }
-        write!(markup, " x={i:x}>")?;
+        markup.push_str(&"<p>x".repeat(190));
+        let (_, _, moved) = header_phase(
+            &engine,
+            request_with(HashMap::from([
+                ("user-agent".to_string(), BROWSER_UA.to_string()),
+                ("referer".to_string(), markup),
+            ])),
+        )
+        .await?;
+        assert_eq!(
+            (moved.fields_refused, moved.parses_refused),
+            (0, 0),
+            "<{tag}>: admitted and parsed, got {moved:?}"
+        );
+        moved_by.push(moved.views_declined);
     }
-    markup.push_str(&"<p>x".repeat(190));
-    let (_, degraded, moved) = header_phase(
-        &engine,
-        request_with(HashMap::from([
-            ("user-agent".to_string(), BROWSER_UA.to_string()),
-            ("referer".to_string(), markup),
-        ])),
-    )
-    .await?;
-    assert_eq!(
-        (moved.fields_refused, moved.parses_refused),
-        (0, 0),
-        "R2-1 header: admitted and parsed, got {moved:?}"
-    );
+    let [control, r2_1] = moved_by.as_slice() else {
+        return Err("two header phases".into());
+    };
     assert!(
-        moved.views_declined >= 1,
-        "R2-1 header: the meter's decline is counted, got {moved:?}"
+        r2_1 > control,
+        "R2-1 header: the meter's decline is counted, {r2_1} views declined against {control} for <q>"
     );
-    assert!(degraded, "R2-1 header: and degrades the request");
 
     // Control: a typical browser request moves no counter and is not
     // degraded.
