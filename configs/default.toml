@@ -1048,13 +1048,19 @@ max_body_bytes = 65536                # 64 KiB, same boundary as the CRS body
 # and the curated headers, counting each decoded copy. A request over it is
 # refused with 431 (rule LANE1-001). 0 = unlimited; otherwise at least 16384.
 max_header_scan_bytes = 262144
-# Lane 1 time per request, summed over the header phase and every body window.
-# When it passes, the request is refused with 403 (rule LANE1-002); in log_only
-# hosts it is logged and Lane 1 stops for that request. 0 = off; otherwise
-# 10..=10000. It is wall time. Measured on a moderately loaded host, dense
-# adversarial input reached about 13.5 ms in the header phase plus about 12 ms
-# per 64 KiB body window; under heavy host load some requests passed 50 ms and
-# were refused. If benign traffic is refused, raise it or set it to 0; watch
+# Lane 1 CPU time per request, summed over the header phase and every body
+# window. When it passes, the request is refused with 403 (rule LANE1-002); in
+# log_only hosts it is logged and Lane 1 stops for that request. It can refuse
+# only a request that has scanned 64 KiB of Lane 1 targets, summed over the
+# four detectors; a smaller request is never refused for time. 0 = off;
+# otherwise 10..=10000. It is the CPU time of the thread running these rules:
+# time it waits for a core or is throttled by a CPU quota does not count; a
+# slower core, or VM steal time the guest kernel does not account for, does.
+# Measured on a moderately loaded host, dense adversarial input reached about
+# 13.5 ms in the header phase plus about 12 ms per 64 KiB body window; benign
+# requests stay at least 10x below 50 ms. If the thread CPU clock cannot be
+# read, the deadline is wall time and the load logs a WARN. If benign traffic
+# is refused, raise it or set it to 0; watch
 # prxwaf_budget_events_total{subsystem="lane1",limit="deadline_ms"}.
 # With max_body_bytes = 0 a large body is refused once it passes the deadline:
 # raise deadline_ms, or set it to 0, to inspect large bodies in full.

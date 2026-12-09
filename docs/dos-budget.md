@@ -1298,21 +1298,26 @@ a 16 KiB dashboard URL, the seven-field V1 inputs) all pass.
 #### Lane 1 deadline — 50 ms per request, refuses
 
 `[content_security.lane1] deadline_ms`, default **50**, `0` = off, otherwise
-10 to 10000. It is the time the four detectors may spend on one request,
-summed over the header phase and every body window, read from a monotonic
-clock.
+10 to 10000. It is the CPU time the four detectors may spend on one request,
+summed over the header phase and every body window: each phase is charged the
+CPU time of the thread that ran it.
 
 | Key | Default | Applies to | Exceed behaviour |
 |---|---|---|---|
-| `deadline_ms` | **50** (`0` = off) | Lane 1 time per request, all phases | **reject** — `403`, rule `LANE1-002`, before the next scan, once the request has scanned 64 KiB |
+| `deadline_ms` | **50** (`0` = off) | Lane 1 CPU time per request, all phases | **reject** — `403`, rule `LANE1-002`, before the next scan, once the request has scanned 64 KiB |
 
 The deadline is checked before every (detector, target) scan. When the time
 already spent plus the running phase reaches it, the request is refused with
 `LANE1-002`, counted once, and a WARN (same throttle) says `Lane 1 deadline
-reached`. A scan that finishes past the deadline does not refuse its own phase,
-because that inspection did complete; the next phase or window refuses before
-it scans. The overrun is therefore at most one scan. It mirrors the Lane 2
-deadline (§2.1), but the action is refuse, not skip, for the reason above.
+reached`. The check reads wall time first, which over any interval is never
+below the thread's CPU time; only once wall time reaches the deadline is the
+thread's CPU clock read, and only CPU time refuses. A request's phases may run
+on different worker threads, so each phase is timed on its own thread and
+charged only its own CPU time. A scan that finishes past the deadline does not
+refuse its own phase, because that inspection did complete; the next phase or
+window refuses before it scans. The overrun is therefore at most one scan. It
+mirrors the Lane 2 deadline (§2.1), but the action is refuse, not skip, for the
+reason above.
 
 **A request under 64 KiB of scanning is never refused for time.** The
 deadline refuses only a request that has already scanned at least 64 KiB of
@@ -1324,20 +1329,29 @@ the overrun the deadline allows anyway. This keeps a typical request from
 being refused on an overloaded host, and keeps the first requests a worker
 thread serves, which also build that thread's regex caches, from being
 refused for that. The 64 KiB is fixed, not a configuration key. The patterns
-themselves are compiled when the engine starts and at every configuration
-reload, never on a request; a reload takes effect for the deadline from the
-next phase of a request already in flight.
+are process-wide statics, compiled when the engine is built, before it serves a
+request, never on one; a configuration reload checks them again, through each
+detector's fail-closed check, but compiles nothing new. A reload takes effect
+for the deadline from the next phase of a request already in flight.
 
 **A slow request is blocked, not passed.** The deadline refuses with `403`:
-a request that has scanned 64 KiB and whose Lane 1 work takes longer than
-`deadline_ms` (50 ms by default) is blocked, benign or not. A typical request spends well under a millisecond in
-Lane 1; in the cost harness the heaviest crafted header sets the envelope
-admits took up to about 14 ms at a load average of 13 on 12 cores. Monotonic
-time includes preemption, so on an overloaded host a request well within the
-deadline on a quiet host can pass 50 ms and be refused: the same harness at a
-load average of 28 took 30-40 ms on those header sets and saw up to 5 of 15
-runs refused. Refusals are counted under
-`prxwaf_budget_events_total{subsystem="lane1",limit="deadline_ms"}` and
+a request that has scanned 64 KiB and whose Lane 1 work takes more than
+`deadline_ms` (50 ms by default) of CPU time is blocked, benign or not. A
+typical request spends well under a millisecond in Lane 1; in the cost harness
+the heaviest crafted header sets the envelope admits took up to about 14 ms at
+a load average of 13 on 12 cores. The deadline counts the CPU time of the thread running each phase. Waiting for
+a core, preemption and CPU quota throttling (a CFS or cgroup v2 `cpu.max`
+stall) do not count, so a loaded or throttled host does not by itself refuse a
+request. Two things still inflate it: slower execution on an efficiency core or
+a busy SMT sibling, plus cache contention, which can reach about 2x on dense
+input; and hypervisor steal time, where the guest kernel does not account for
+it. The stacked worst case, the worst header phase plus two of the worst
+admitted body windows, is about 37 ms and is crafted input, so refusing it
+under such contention is acceptable. Benign requests stay at least 10x below
+50 ms. If the thread CPU clock cannot be read when the configuration loads, the
+deadline is wall time, which counts waiting and throttling too, and the load
+logs one WARN saying so (`Lane 1 deadline on WALL time`). Refusals are counted
+under `prxwaf_budget_events_total{subsystem="lane1",limit="deadline_ms"}` and
 logged as `Lane 1 deadline reached`. If they hit legitimate traffic, raise
 `[content_security.lane1] deadline_ms`, or set it to `0` to switch the
 deadline off; the header scan budget and the body budget then bound the work
@@ -1350,17 +1364,17 @@ body budget admits it (§2.2): none of a body whose declared length is over
 larger than the budget, in practice its first and its short last window. Each
 admitted window is read raw, in its decoded forms and, for a JSON or XML body,
 as its members copy. In the cost harness, at a load average of 13 on 12 cores,
-the densest crafted inputs cost Lane 1 at most about 14 ms in a header phase at
-the 256 KiB budget, about 30 ms in a header phase with both limits off (a 64
-KiB query, a 32 KiB cookie and six 32 KiB headers), and about 12 ms per
-admitted 64 KiB body window. Those figures hold while every search stays on the
-lazy DFA; for the rare search that falls back, no time bound applies, only the
-byte bound above.
+the densest crafted inputs cost Lane 1 at most about 14 ms of wall time, and no
+more CPU time, in a header phase at the 256 KiB budget, about 30 ms in a header
+phase with both limits off (a 64 KiB query, a 32 KiB cookie and six 32 KiB
+headers), and about 12 ms per admitted 64 KiB body window. Those figures hold
+while every search stays on the lazy DFA; for the rare search that falls back,
+no time bound applies, only the byte bound above.
 
 **With `max_body_bytes = 0`.** An unlimited Lane 1 body is read in full until
-the request's Lane 1 time passes the deadline, and the request is then refused.
-The load logs a WARN for that combination: raise `deadline_ms`, or set it to
-`0`, to inspect large bodies in full.
+the request's Lane 1 CPU time passes the deadline, and the request is then
+refused. The load logs a WARN for that combination: raise `deadline_ms`, or set
+it to `0`, to inspect large bodies in full.
 
 #### Both refusals
 
