@@ -221,14 +221,15 @@ pub struct SemanticBudgetConfig {
     /// request is marked degraded. Lane 1 and OWASP CRS run regardless and
     /// still decide, in `log_only` and in `enforce` mode. A detector already
     /// running is not interrupted, so one view can overrun it by one
-    /// detector call: about 4.5 ms for the costliest view the XSS detector
-    /// admits or declines (measured up to 4.2 ms), the document reparse and
-    /// the tokenizer work its parse-work meter never charges included: the
-    /// run to the next tag once the budget is spent, tags the parser ignores
-    /// and attribute values under 16 bytes, which add to the charged work
-    /// (`docs/dos-budget.md` §1.3). With the 5 ms default that is about
-    /// 5 + 2 x 4.5 = 14 ms per request, one call over in each phase. Audit V1,
-    /// CS-01: without it one request held a proxy worker thread for 220 ms.
+    /// detector call: about 4 ms for the costliest view the XSS detector
+    /// admits or declines (measured up to about 3.3 ms), the document reparse
+    /// and the tokenizer work its parse-work meter never charges included:
+    /// the run to the next tag once the budget is spent (`docs/dos-budget.md`
+    /// §1.3). With N detector calls running at once, each may take up to
+    /// about 0.5 + (N - 1) x 0.17 ms longer (§1.3, the parser's shared name
+    /// table). With the 5 ms default that is about 5 + 2 x 4 = 13 ms per
+    /// request, one call over in each phase. Audit V1, CS-01: without it one
+    /// request held a proxy worker thread for 220 ms.
     pub lane2_deadline_ms: u64,
     /// The header phase's slice of [`Self::lane2_deadline_ms`], in
     /// milliseconds. Default 2; must be > 0 and at most `lane2_deadline_ms`.

@@ -464,7 +464,8 @@ charges the work the tree builder actually does:
 
 | Charged | Units |
 |---|---|
-| an element built: a start tag, a clone, the `<p>` a `</p>` builds | 1, plus 2 per attribute and 1 per 16 attribute-value bytes |
+| a tag token, at the gate, whatever the tree builder then does with it (end tags and the tags it ignores included) | 1 per attribute, `ceil(a² / 64)` for a tag of `a` attributes, and 1 per 16 attribute-value bytes |
+| an element built: a start tag, a clone, the `<p>` a `</p>` builds | 1, plus 1 per attribute and 1 per 16 attribute-value bytes |
 | attributes merged into an element (a repeated `<html>`, or `<body>` in the document reparse) | the same, plus, for each attribute the element does not hold yet, 1 per 16 attributes it holds |
 | a node appended or inserted; a comment, doctype or processing instruction; a node removed | 1 |
 | children moved to a new parent | 1, plus 1 per child |
@@ -472,11 +473,15 @@ charges the work the tree builder actually does:
 | a parse error | 1 |
 | a formatting start tag's Noah's Ark comparisons | 1 per 3 attributes cloned or entries passed, charged before the comparisons run |
 
-An attribute is charged two units because it costs about two of the
-calibrated 148 ns: the tokenizer checks it against the tag's earlier attributes
-and interns its name as an atom, and scraper sorts it into the new element or,
-for a merge, searches the element's sorted attributes for it, in each parse
-that reads it. Charged at one unit, attribute-heavy tags ran at about 275 to
+An attribute costs about two of the calibrated 148 ns: the tokenizer checks it
+against the tag's earlier attributes and interns its name as an atom, and
+scraper sorts it into the new element or, for a merge, searches the element's
+sorted attributes for it, in each parse that reads it. The gate charges the
+tokenizer's unit, and the duplicate check, which is quadratic in the tag's
+attributes, for every tag token, so the tags the tree builder ignores pay for
+them too (B10 review R3c-2, B10b design, section 4.3); the sink charges the
+other unit for each element built or merged into, clones included. Charged at
+one unit in all, attribute-heavy tags ran at about 275 to
 300 ns per unit. Alone that did no harm, because a view's bytes stop them at
 about 11 000 units, but the worst-case search found a mix that it did: 56
 `<html>` tags of 64 names the root already held, then 18 Noah's Ark tags, were
@@ -503,14 +508,14 @@ start tag first runs the adoption agency on any open `<a>`, but when that runs
 out of its eight iterations a clone of the old `<a>` stays in the list, and
 every later `<a>` is compared with it uncharged (B10 review R3-2). What bounds
 those comparisons is the 256-start-tag cap together with the budget, not
-html5ever: the costliest such view the search found, 22 groups of an `<a>` of
-49 attributes and 8 `<div>`, takes 1.71 ms at 23 961 units, and 28 groups of
-an `<a>` of 64 attributes, 2.9 ms at 23 660 units before attributes cost two
-units, are now declined. Charging every `<a>` would make link-heavy pages pay,
-because the gate cannot see which `</a>` removes an entry. **Raising the
-start-tag cap requires charging `<a>` first** (the B10 design's decision O2),
-for example each `<a>` start tag while the gate has seen more `<a>` start tags
-than `</a>` end tags.
+html5ever: the costliest such view the search found, 25 groups of an `<a>` of
+63 attributes, `x` and 8 `<div>`, takes 2.54 ms at 23 715 units, and 28 groups
+of an `<a>` of 64 attributes, 2.9 ms at 23 660 units before attributes cost
+two units, are now declined. Charging every `<a>` would make link-heavy
+pages pay, because the gate cannot see which `</a>` removes an entry.
+**Raising the start-tag cap requires charging `<a>` first** (the B10 design's
+decision O2), for example each `<a>` start tag while the gate has seen more
+`<a>` start tags than `</a>` end tags.
 
 Before any parse, one linear pre-scan still declines, in microseconds, a view
 with more than 256 start tags (`<` followed by a letter), more than 256 end tags
@@ -528,24 +533,30 @@ it (B10 review F1). A tag that is opened and never closed adds one to the depth,
 so the start-tag count bounds the nesting depth; there is no separate depth cap.
 
 Ordinary markup stays far below the budget, measured by the unit tests
-(`benign_markup_is_parsed_with_margin`):
+(`benign_markup_is_parsed_with_margin`, with the B10b gate charge):
 
 | View | Bytes | Units |
 |---|---|---|
-| article, 31 sections (248 elements; declined before round 3) | 4 868 | 1 246 |
-| forum, 40 quotes (declined before round 3) | 4 060 | 1 087 |
-| 90 links of 10 attributes | 15 700 | 2 688 |
-| 200 inline runs and one link of 9 attributes | 2 860 | 1 966 |
-| syntax highlighting, 250 spans | 12 554 | 2 217 |
-| email document, with the document reparse | 4 084 | 1 703 |
-| rich text, 255 closed `<b>` / `<i>` / `<code class>` | 4 750 | 2 700 |
-| 255 nested `<div>` | 1 275 | 4 632 |
-| synthetic: 120 `<font>` with all-distinct styles, the largest benign shape found | 6 720 | 18 094 |
+| article, 31 sections (248 elements; declined before round 3) | 4 868 | 1 309 |
+| forum, 40 quotes (declined before round 3) | 4 060 | 1 128 |
+| 90 links of 10 attributes | 15 700 | 3 219 |
+| 200 inline runs and one link of 9 attributes | 2 860 | 1 969 |
+| syntax highlighting, 250 spans | 12 554 | 2 468 |
+| email document, with the document reparse | 4 084 | 1 957 |
+| rich text, 255 closed `<b>` / `<i>` / `<code class>` | 4 750 | 2 786 |
+| 255 nested `<div>` | 1 275 | 4 633 |
+| lazy gallery, 60 `<img>` with `data-src` and `data-srcset` | 9 657 | 1 523 |
+| web components, 40 `<ion-item>` with `<ion-label>` | 2 931 | 442 |
+| a product grid of 60 `<li>` of 3 `data-*` attributes as a whole document, both parses | 7 167 | 2 529 |
+| synthetic: 120 `<font>` with all-distinct styles, the largest benign shape found | 6 720 | 18 215 |
 
-The synthetic `<font>` email is the benign shape closest to the budget: 18 094
-units, 73.6 % of it, 338 units under the three quarters the test holds
-synthetic shapes to; ordinary views peak at 4 632 units (255 nested `<div>`),
-18.8 % of it.
+The synthetic `<font>` email is the benign shape closest to the budget: 18 215
+units, 74.1 % of it, 217 units under the three quarters the test holds
+synthetic shapes to; ordinary views peak at 4 633 units (255 nested `<div>`),
+18.9 % of it. The gallery, web-component and product-grid views are the ones
+that use the parser's shared name table most (below): they make 480, 972 and
+1 440 of the 2 560 updates a call may make, and 240, 480 and 480 of the 1 024
+on one name.
 
 Cost of one unbounded parse (scraper's own, no meter), release build, thread
 CPU time, min / median of 15 (`tests/lane2_html_cost_timing.rs`,
@@ -571,7 +582,11 @@ prints each view's parse-work units; at `a2c8bf3`, load average about 2 on 12
 cores; "Before" is the fix-round-3 design's measurement at 12cd704, load 7-12,
 for the two pre-scan rows this table's earlier figure, and for the R3 rows the
 round-3 review's at 0663571; the S rows are the B10 design's search shapes,
-compared per family below):
+compared per family below). These are B10's figures: since B10b the gate also
+charges each tag's attributes (above), so the rows of tags with many
+attributes spend more units, and the tags the tree builder ignores (S1
+control, S4 after `x`, S5 `=1`) are no longer nearly free; the costliest calls
+measured since are the ones below the table:
 
 | Shape | Before | Now | Units | Decision |
 |---|---|---|---|---|
@@ -622,85 +637,97 @@ compared per family below):
 | mix: 12 KiB of the S4 `x<body>` view, then the 15-tag S8 view to the budget's edge | — | 3.44 / 3.61 ms | 21 518 | parsed |
 
 The costliest view the search found per family of the B10 design's shapes,
-median of 15 in ms, admitted and declined: at b954c76, when an attribute cost
-one unit (`reports/.../B10/timing-r3c-b954c76-worst-case-search.txt`), and at
-`a2c8bf3` (`timing-r3c-worst-case-search.txt`):
+median of 15 in ms, admitted and declined: at `a2c8bf3`, B10's charges
+(`reports/.../B10/timing-r3c-worst-case-search.txt`), and with B10b's gate
+charge and name-table caps, the larger of two runs at 44b149f and 691e83d
+(`reports/.../B10b/timing-search-a19*.txt`, 1-minute load 3-5 and 20-30):
 
-| Family | Before: admitted | Before: declined | Now: admitted | Now: declined |
+| Family | B10: admitted | B10: declined | B10b: admitted | B10b: declined |
 |---|---|---|---|---|
-| S1, other routes to the root merge | 0.57 | 0.67 | 0.55 | 0.66 |
-| S1 control, `<html>` in `<template>` (ignored) | 2.13 | 1.67 | 1.97 | 1.61 |
-| S2, root and body merges alternated | 0.80 | 0.82 | 0.70 | 0.76 |
-| S3, a root merge, then another family | **4.26** | **4.44** | 3.17 | 3.29 |
-| S4, names the element already holds | 3.31 | none | 3.07 | none |
-| S5, fresh names on ordinary elements | 2.29 | 1.55 | 2.20 | 1.40 |
-| S6, a long formatting list, then adoption agencies | 1.10 | 1.27 | 1.12 | 1.25 |
-| S7, residual `<a>` clones | 2.93 | 2.79 | 1.70 | 1.71 |
-| S8, the reparse crossing the budget, then a tail | 3.41 | 3.74 | 3.45 | 2.91 |
-| S9, each family run out, then a tail | 3.22 | 3.64 | 3.08 | 3.46 |
-| tags the tree builder ignores | not searched | | 2.04 | none |
-| mixes of two families (A1.8) | not searched | | 3.64 | 2.95 |
+| S1, other routes to the root merge | 0.55 | 0.66 | 0.51 | 0.64 |
+| S1 control, `<html>` in `<template>` (ignored) | 1.97 | 1.61 | 2.22 | 1.58 |
+| S2, root and body merges alternated | 0.70 | 0.76 | 0.75 | 0.79 |
+| S3, a root merge, then another family | 3.17 | 3.29 | 2.61 | 2.64 |
+| S4, names the element already holds | 3.07 | none | 2.62 | 2.70 |
+| S5, fresh names on ordinary elements | 2.20 | 1.40 | 2.22 | 2.18 |
+| S6, a long formatting list, then adoption agencies | 1.12 | 1.25 | 1.17 | 1.33 |
+| S7, residual `<a>` clones | 1.70 | 1.71 | 2.54 | 2.64 |
+| S8, the reparse crossing the budget, then a tail | **3.45** | 2.91 | 3.11 | **3.27** |
+| S9, each family run out, then a tail | 3.08 | **3.46** | 2.79 | **3.27** |
+| tags the tree builder ignores | 2.04 | none | 2.72 | none |
+| mixes of two families (A1.8) | **3.64** | 2.95 | 2.85 | 2.90 |
+| the R3c-2 mix: ignored-tag filler, then formatting tags | 4.11 (found by the review) | — | none | 2.81 |
+| ignored-tag filler first, then each dense family | not searched | | 2.67 | 2.88 |
+| the name-table cap filled first, then each dense family | not searched | | 2.86 | 3.08 |
 
-The costliest call measured is about **4.2 ms**, the document reparse
-included, for a mix the B10 review found (round 3c, R3c-2) and the search
-missed: about 11 KiB of `<head>` tags of 64 two-letter names, which the tree
-builder ignores in body, put first so that both parses tokenize them before
-the budget runs out, then 20 formatting tags of 62 short attributes and a
-`<div>` tail. It is admitted at 22 943 units in 3.95 / 4.11 ms (min / median,
-load 4-6), and with 22 formatting tags the reparse is declined in 4.02 /
-4.23 ms. The costliest call the search itself found is 3.49 / 3.64 ms (min /
-median of 15, load about 2), for a mix its mix stage built: 12 KiB of `<body>`
-tags of 64 names after `x`, which the fragment parse ignores and the reparse
-merges into the body element, then 15 Noah's Ark tags, `<body>` and a
-character-reference tail. Close behind come the shapes that spend the budget
-and then run a tag-free tail to the end of the view
-(S8, S9: 30 or 31 Noah's Ark tags of 62 attributes, then NUL or
-`&CounterClockwiseContourIntegra` to 16 KiB, 3.43-3.46 ms), and the S3 mixes
-of held-name `<html>` tags and Noah's Ark (3.2-3.3 ms). That is the result of
-the fix-round-3 design's search repeated against the production detector
-(`xss_detector_worst_case_search`, 4 337 candidates and 715 mixes): every
-reconstruction pop with 16-64 formatting tags of 1-63 attributes, misnested
-`<a>` and nested `<nobr>`, Noah's Ark alone, with an error flood, rebuilt after
-`</div>` or walked by `</b>`, twelve-name pools, attributes gathered on the
-root or body element (R3-1), the R3-3 tail, the B10 design's shapes S1 to S9
-(every route to the root merge, held-name repeats, fresh-name floods, long
-formatting lists before adoption agencies, residual `<a>` clones, a reparse
-that crosses the budget, each family run out before each tail), tags the tree
-builder ignores, each with and without `<body>` and in the 8 KiB header form,
-2 000 random heavy views, and a mix stage that pairs the families with the
-most ns per unit with those that spend the most units per byte, at every
-sixteenth of the view (B10 design, Addendum 1, A1.8). The figure this document
-uses for one detector call is **about 4.5 ms**.
+The costliest call measured is about **3.3 ms**, the document reparse
+included (min / median of 15, 1-minute load 3-5): 29 Noah's Ark tags of 62
+attributes, `<body>` and a tag-free character-reference tail to 16 KiB (S8,
+3.25 / 3.27 ms), and the same tags run out on `x<p>` before a NUL tail (S9,
+3.26 / 3.27 ms), with misnested `<a>` before the same tails close behind
+(3.07-3.11 ms). The second run's costliest were Noah's Ark before a
+tokenizer-error flood (3.15 ms) and the name-table filler before S9
+(3.08 ms). Before B10b the costliest was about 4.2 ms, for a mix the B10
+review found (round 3c, R3c-2) and the search missed: about 11 KiB of `<head>`
+tags of 64 two-letter names, which the tree builder ignores in body, put first
+so that both parses tokenize them before the budget runs out, then 20
+formatting tags of 62 short attributes and a `<div>` tail, admitted at 22 943
+units in 3.95 / 4.11 ms. The gate now charges every tag token for its
+attributes, so that filler alone spends about 14 500 units over the two
+parses, and the mix is declined in the reparse. That is the result of the
+fix-round-3 design's search repeated against the production detector
+(`xss_detector_worst_case_search`, 4 368 candidates, 806 mixes and 48 filled
+views): every reconstruction pop with 16-64 formatting tags of 1-63
+attributes, misnested `<a>` and nested `<nobr>`, Noah's Ark alone, with an
+error flood, rebuilt after `</div>` or walked by `</b>`, twelve-name pools,
+attributes gathered on the root or body element (R3-1), the R3-3 tail, the B10
+design's shapes S1 to S9 (every route to the root merge, held-name repeats,
+fresh-name floods, long formatting lists before adoption agencies, residual
+`<a>` clones, a reparse that crosses the budget, each family run out before
+each tail), tags the tree builder ignores, each with and without `<body>` and
+in the 8 KiB header form, 2 000 random heavy views, a mix stage that pairs the
+families with the most ns per unit with those that spend the most units per
+byte, at every sixteenth of the view (B10 design, Addendum 1, A1.8), and a
+filler stage that puts ignored tags, or ignored tags of uncommon names up to
+the name-table limit below, before each dense family to the budget's edge
+(B10b design, section 7.3). The figure this document uses for one detector
+call is **about 4 ms**.
 
-**Known exception: many concurrent parses.** The HTML parser keeps one table
-of element and attribute names that every parse in the process shares. Many
-concurrent parses of crafted markup can contend on that table, and the
-parse-work budget, which counts the work of one call, cannot see it. Under
-that load the per-call figure above, and the per-request figure in §2.1, are
-not a bound. The behaviour predates the budget, and a fix is tracked (B10
-review R3c-1).
+**The parser's shared name table.** The HTML parser keeps uncommon element
+and attribute names in one table that every parse in the process shares. Its
+bucket index is keyed per process (the engine builds a patched `string_cache`
+0.9.0, `vendor/string_cache/README.md`), and the updates one detector call
+makes to the table are counted and capped as they happen: at most 2 560, at
+most 1 024 on any one name, over both parses together. A view past either is
+declined, degraded and counted under `limit="input_cap"`, like the other parse
+caps. Calls running at once still share the table, so each may take a little
+longer. Measured on a 12-core host at low load (B10b design, Addendum 1,
+A1.3): at most 0.74 ms more per call with 8 calls at once and 1.76 ms with
+12. Computed: with N calls at once, each may take up to about
+0.5 + (N - 1) x 0.17 ms longer than the figures above, more on hosts with
+slower transfers between cores. Ordinary pages that repeat uncommon names pay
+part of this too. (B10b design, Addendum 1.)
 
 The computed ceiling of one call is the budget times the costliest unit, plus
-the one token that crosses the budget, plus the tokenizer work the sink never
-sees. That is the tokenizer's run to the next tag after the budget is spent,
-because the gate can stop the tokenizer only at a tag and every other token is
-dropped but still tokenized (B10 review R3-3), and the tags the tree builder
-ignores, which are tokenized, attributes and all, and never charged: `<body>`
-in the fragment parse, `<head>` in body, `<html>` in `<template>`, an
-unmatched end tag. With the costliest charged unit at about 145 ns (the
-calibration is 148 ns) the budget comes to about 3.6 ms; the uncharged work is
-bounded by the view, up to about 1.2 ms for each parse of a 16 KiB view of NUL
-or of ignored tags of 64 attributes. The tokenizer's work on ignored tags and
-on attribute values under 16 bytes, which the per-16-bytes value charge rounds
-to nothing, is not charged, and in a mix it adds to the charged work: the
-charged families need few bytes to spend the budget, so the rest of the view
-can carry ignored tags that both parses tokenize for nothing. That is the
-4.11 / 4.23 ms mix above, and why the figure is about 4.5 ms, not the 3.6 ms
-the budget alone comes to. The search prints each row's units and ns per unit
-and flags a family whose admitted views over a quarter of the budget cost more
-than 148 ns per unit; the rows it flags are all of that uncharged kind: the
-ignored `<body>` tags (243 ns per unit), a Noah's Ark prefix before a
-character-reference tail (205) and 1-byte attribute values (157). A request
+the one token that crosses the budget, plus the tokenizer work the meter never
+sees. Every tag token is charged at the gate for its attributes and their
+values, the tags the tree builder ignores and end tags included, so what stays
+uncharged is the tokenizer's run to the next tag after the budget is spent:
+the gate can stop the tokenizer only at a tag, and every other token is
+dropped but still tokenized (B10 review R3-3). With the costliest charged unit
+at about 148 ns the budget comes to about 3.6 ms; the crossing token adds at
+most about 0.1 ms, and the tag-free run at most about 1 ms, once per call,
+for a view of NUL or character references to 16 KiB. That comes to about 4.7
+ms computed, against 3.3 ms measured, and the figure this document uses is
+about 4 ms. The search prints each row's units and ns per unit and flags a
+family whose admitted views over a quarter of the budget cost more than 148 ns
+per unit; the rows it flags in the two runs are views that end in such a
+run (a Noah's Ark prefix, or fresh names on `<p>`, before a
+character-reference tail: 150 and 161 ns per unit at 7 556 and 7 945 units),
+ignored tags of 64 fresh names with 1-byte values (157 ns per unit at 6 175
+units), and `<html>` in `<template>`, ignored by both parses, whose median was
+disturbed (2.19 / 2.81 ms, 159 ns per unit at 17 592 units; 126 ns per unit
+by its minimum). A request
 admits at most
 `max_html_parse_attempts_per_request` parses (6), of which the header phase may
 take `max_header_html_parse_attempts` (3), all inside the Lane 2 deadline
@@ -935,10 +962,11 @@ while Lane 2 runs and summed over the header phase and every body window. It is
 checked before each view and before each detector. A detector call that is
 already running is never cut short; a request's Lane 2 time is bounded by the
 deadline plus one detector call per phase (the header phase, and the body window
-in which the deadline passes), about 4.5 ms each at the defaults: the XSS DOM
+in which the deadline passes), about 4 ms each at the defaults: the XSS DOM
 detector's parse-work budget bounds its costliest call, the document reparse
-and the tokenizer work the meter never sees included, measured up to 4.2 ms
-(§1.3), except under the many concurrent parses of §1.3's known exception. When
+and the tokenizer work the meter never sees included, measured up to 3.3 ms
+(§1.3); with N detector calls running at once, each may take up to about
+0.5 + (N - 1) x 0.17 ms longer (§1.3, the parser's shared name table). When
 it passes, the request's remaining Lane 2 work is skipped, the request is marked
 `degraded`, and signals already found stand. In every phase Lane 1 runs before
 Lane 2 and CRS (phase 13) after it, and the deadline skips neither, so they
@@ -961,7 +989,9 @@ past the whole deadline; the header phase is therefore charged at most its
 slice against the request, all its charges together (B10 fix rounds 2 and 3),
 and the body windows keep at least `lane2_deadline_ms` minus the slice, 3 ms by
 default. That leaves the bound above: the deadline plus one detector call per
-phase, at most about 5 + 2 x 4.5 = 14 ms at the defaults. A header-phase expiry
+phase, at most about 5 + 2 x 4 = 13 ms at the defaults, plus
+2 x (0.5 + (N - 1) x 0.17) ms with N detector calls running at once. A
+header-phase expiry
 degrades the request, counts under `limit="header_deadline_ms"` and has its own
 throttled `WARN`; the request-wide expiry is still counted once, under
 `deadline_ms`, if the body then runs out too. Setting the slice equal to
@@ -1780,7 +1810,7 @@ counters and need none: they bound peak memory, not coverage, and cannot be
 | `MAX_FORM_ARGS` | remainder folded anonymous | `crs_body_processor` | `form_args` |
 | `MAX_EXTRACT_INPUT_BYTES` | extraction skipped | `lane2_extract` | `input_bytes` |
 | `MAX_GRAPHQL_RAW_OPENS` | parse declined | `lane2_extract` | `graphql_raw_opens` |
-| `AST_MAX_INPUT_BYTES`, `MAX_AST_NESTING`, `SHELL_AST_MAX_INPUT_BYTES`, `SHELL_MAX_NESTING_DEPTH`, `XSS_MAX_INPUT_BYTES`, `XSS_MAX_ELEMENTS`, `XSS_MAX_END_TAGS`, `XSS_MAX_ATTRIBUTES_PER_TAG`, `XSS_MAX_PARSE_WORK` | detector declines the view; an XSS DOM parse that spends `XSS_MAX_PARSE_WORK` is declined too, and when only its document reparse does, the fragment's findings stand | `lane2_detector` | `input_cap` |
+| `AST_MAX_INPUT_BYTES`, `MAX_AST_NESTING`, `SHELL_AST_MAX_INPUT_BYTES`, `SHELL_MAX_NESTING_DEPTH`, `XSS_MAX_INPUT_BYTES`, `XSS_MAX_ELEMENTS`, `XSS_MAX_END_TAGS`, `XSS_MAX_ATTRIBUTES_PER_TAG`, `XSS_MAX_PARSE_WORK`, `XSS_MAX_NAME_CREATIONS`, `XSS_MAX_NAME_CREATIONS_PER_NAME` | detector declines the view; an XSS DOM parse that spends `XSS_MAX_PARSE_WORK`, or would pass either cap on the shared name table's updates (§1.3), is declined too, and when only its document reparse does, the fragment's findings stand | `lane2_detector` | `input_cap` |
 
 `multipart/parts` counts the windows whose members past `MAX_FORM_ARGS` were
 folded, not the 1000-part refusal; that refusal and `part_header_line_bytes`
