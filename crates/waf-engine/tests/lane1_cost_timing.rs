@@ -11,21 +11,44 @@
 //! host load printed before and after. Each block prints Lane 1 alone (the
 //! subsystem with Lane 2 off, through the same entry point the engine uses),
 //! the whole engine on the shipped config, the four detectors one by one, and
-//! the decision.
+//! the decision. The Lane 1 deadline runs on the system clock as shipped, so
+//! every row also counts how many of its runs it refused (`LANE1-002 n/15`):
+//! a row whose runs were refused measured the deadline, not the scan.
 //!
-//! - Header phase, every corpus unit at the default envelope: a 16 KiB query,
-//!   a 16 KiB cookie, then the scanned headers grown until the header scope,
+//! The units are B53a's DFA corpus (`support/lane1_corpus.rs`, the inputs of
+//! the T1 stability test), 64 KiB each; a header value takes a unit's first
+//! bytes.
+//!
+//! - Header phase, every unit at the default envelope: a 16 KiB query, a
+//!   16 KiB cookie, then the scanned headers grown until the header scope,
 //!   decoded copies included, is just within `max_header_scan_bytes`.
-//! - The same units uncapped (`max_header_scan_bytes = 0`, `deadline_ms = 0`):
-//!   a 64 KiB query, a 32 KiB cookie and six 32 KiB headers.
-//! - One 64 KiB body window, after a typical header phase.
-//! - A later body window after a clean header phase at the envelope, against
-//!   the same window on a fresh state, which scans the header scope again.
+//! - The ten units whose Lane 1 header phase took longest, uncapped
+//!   (`max_header_scan_bytes = 0`, `deadline_ms = 0`): a 64 KiB query, a
+//!   32 KiB cookie and six 32 KiB headers.
+//! - One 64 KiB body window per unit, after a typical header phase.
+//! - For the same ten units, a later body window after a clean header phase at
+//!   the envelope, against the same window on a fresh state, which scans the
+//!   header scope again.
 //! - The audit's V1 inputs.
 //! - D8: one 64 KiB JSON or XML body window after a typical header phase, on
 //!   benign documents and on the shapes whose members rendering is largest per
 //!   byte. Lane 1 alone renders the members itself (no engine feed); the
 //!   engine renders them in its structured-body feed.
+//! - The RCE set on a long-lived cache (B53a review P3-2): `regex-automata`
+//!   counts a lazy DFA cache's clears over the cache's whole life, and the
+//!   meta engine keeps one cache per worker thread across requests. Past three
+//!   clears, a clear during a search that read fewer than 10 bytes per cached
+//!   state since the last clear makes that search give up, and the `regex`
+//!   crate reruns it on the `PikeVM`: the same verdict at a higher cost. The
+//!   block finds the corpus units that build the most RCE-set states, mirrors
+//!   the production cache with `regex-automata` to warm it past three clears
+//!   and count the searches that give up, then searches only fresh
+//!   generated input, which fills the cache fastest; it times the same units
+//!   and the fresh input on the production detector on one thread before and
+//!   after the same warming, times the RCE set on the `PikeVM` alone (every
+//!   search a fallback), and
+//!   runs whole requests of them through Lane 1, the command-injection
+//!   detector alone, at the shipped deadline.
 #![allow(clippy::print_stdout)]
 
 use std::collections::HashMap;
@@ -36,6 +59,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use regex_automata::hybrid::{self, dfa::DFA};
+use regex_automata::nfa::thompson::{self, WhichCaptures};
+use regex_automata::util::syntax;
+use regex_automata::{Input, MatchKind, PatternSet};
 use waf_common::config::{AppConfig, load_config};
 use waf_common::content_security_config::ContentSecurityConfig;
 use waf_common::{HostConfig, RequestCtx};
@@ -46,6 +73,15 @@ use waf_engine::checks::{Check, DirTraversalCheck, RceCheck, SqlInjectionCheck, 
 use waf_engine::engine::BodyWindow;
 use waf_engine::{ContentVerdict, Lane1BodyBudget, WafEngine, WafEngineConfig};
 use waf_storage::Database;
+
+#[path = "support/lane1_corpus.rs"]
+#[allow(
+    clippy::panic,
+    reason = "the shared corpus stops at a malformed fixture literal, as in T1 and T2"
+)]
+mod lane1_corpus;
+
+use lane1_corpus::{Generator, dfa_corpus, literal_tokens};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 type AnyError = Box<dyn std::error::Error>;
@@ -104,30 +140,25 @@ fn repeat_to(unit: &str, len: usize) -> String {
     s
 }
 
-/// The named units of the design's §2.1 table, built without a random
-/// generator: three fixed repetitions and three targeted grammars written out
-/// as one period each.
-fn units() -> Vec<(&'static str, String)> {
-    let unit = |name: &'static str, period: &str| (name, period.to_string());
-    vec![
-        unit("caf-mix", "Caf\u{e9}=a.b1,a/b2:c.d3 ' or '' <a x=1 on "),
-        unit("rce-head-spam", "=a.b1,a/b2:c.d3"),
-        unit(
-            "prose",
-            "The quick brown fox jumps over the lazy dog; union members or staff may select a plan. ",
-        ),
-        unit("t-dollar-paren", "$(a.b c/d e=f g,h $(x y z) $(.( $( q r"),
-        unit("t-nc", "nc  a.b c/d -e;ncat x y -l\nNC  z -x nc\u{e9} q -\u{e9} "),
-        unit(
-            "t-svg",
-            "<svg a=1 b=2 c d=e f <math g h=i <SVG j k <svg\u{e9} l m < svg n o ",
-        ),
-        unit(
-            "cjk-prose",
-            "\u{6570}\u{636e}union\u{67e5}\u{8be2}select\u{8868}\u{683c}or\u{548c}and\u{4e2d}\u{6587} ",
-        ),
+/// The units: B53a's DFA corpus, 64 KiB each, without the 16 and 32 KiB cuts
+/// of the B55 cost units, whose 64 KiB forms are kept.
+fn units() -> Vec<(String, String)> {
+    let literals = [
+        SqlInjectionCheck::lane1_regexes(),
+        XssCheck::lane1_regexes(),
+        RceCheck::lane1_regexes(),
+        DirTraversalCheck::lane1_regexes(),
     ]
+    .map(|regexes| literal_tokens(regexes.iter().flat_map(|r| r.patterns.iter().copied())));
+    dfa_corpus(&literals)
+        .into_iter()
+        .filter(|(name, text)| !text.is_empty() && !name.ends_with("-16k") && !name.ends_with("-32k"))
+        .collect()
 }
+
+/// How many units the uncapped and later-window blocks take: those whose
+/// Lane 1 header phase at the envelope took longest.
+const SLOWEST: usize = 10;
 
 fn shipped_config() -> Result<AppConfig, AnyError> {
     std::env::set_current_dir(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."))?;
@@ -165,6 +196,16 @@ fn host() -> Arc<HostConfig> {
         remote_port: 8080,
         ..HostConfig::default()
     })
+}
+
+/// [`host`] with only the command-injection detector on.
+fn rce_only_host() -> Arc<HostConfig> {
+    let mut config = (*host()).clone();
+    let defense = &mut config.defense_config;
+    defense.sqli = false;
+    defense.xss = false;
+    defense.dir_traversal = false;
+    Arc::new(config)
 }
 
 /// A request from a distinct client per `seed`, so no rate limit carries over.
@@ -261,6 +302,16 @@ fn verdict_name(v: &ContentVerdict) -> String {
     }
 }
 
+/// The verdict text with how many of the [`RUNS`] runs the Lane 1 deadline
+/// refused.
+fn with_refusals(last: &str, refused: usize) -> String {
+    format!("{last}; LANE1-002 {refused}/{RUNS}")
+}
+
+fn is_lane1_002(rule: &str) -> bool {
+    rule == "LANE1-002"
+}
+
 /// Everything one block prints for one request.
 struct Bench<'a> {
     rt: &'a tokio::runtime::Runtime,
@@ -279,6 +330,7 @@ impl Bench<'_> {
     fn lane1_header(&mut self, query: &str, headers: &[(String, String)]) -> (Duration, String) {
         let mut t = Vec::new();
         let mut last = String::new();
+        let mut refused = 0;
         for _ in 0..RUNS {
             let ctx = request(self.next_seed(), query, headers, b"");
             let mut st = ContentInspectionState::new(self.lane1.config().budget);
@@ -286,14 +338,16 @@ impl Bench<'_> {
             let v = self.lane1.evaluate_scoped(&ctx, InspectionScope::Header, &mut st);
             t.push(started.elapsed());
             last = verdict_name(&v);
+            refused += usize::from(is_lane1_002(&last));
         }
-        (median(t), last)
+        (median(t), with_refusals(&last, refused))
     }
 
     /// The engine, header phase.
     fn engine_header(&mut self, query: &str, headers: &[(String, String)]) -> (Duration, String) {
         let mut t = Vec::new();
         let mut last = String::new();
+        let mut refused = 0;
         for _ in 0..RUNS {
             let mut ctx = request(self.next_seed(), query, headers, b"");
             let mut st = self.engine.new_content_inspection_state();
@@ -304,8 +358,9 @@ impl Bench<'_> {
                 .result
                 .and_then(|r| r.rule_id)
                 .unwrap_or_else(|| format!("{:?}", d.action));
+            refused += usize::from(is_lane1_002(&last));
         }
-        (median(t), last)
+        (median(t), with_refusals(&last, refused))
     }
 
     /// Lane 1 alone, one body window, after a header phase on the same state
@@ -319,6 +374,7 @@ impl Bench<'_> {
     ) -> (Duration, String) {
         let mut t = Vec::new();
         let mut last = String::new();
+        let mut refused = 0;
         for _ in 0..RUNS {
             // The header phase sees no body, as in the gateway.
             let seed = self.next_seed();
@@ -333,20 +389,22 @@ impl Bench<'_> {
             let v = self.lane1.evaluate_scoped(&ctx, InspectionScope::Body, &mut st);
             t.push(started.elapsed());
             let after = st.lane1_scanned_bytes();
+            let name = verdict_name(&v);
+            refused += usize::from(is_lane1_002(&name));
             last = format!(
-                "{}, window scanned header {} B, body {} B",
-                verdict_name(&v),
+                "{name}, window scanned header {} B, body {} B",
                 after.0 - before.0,
                 after.1 - before.1
             );
         }
-        (median(t), last)
+        (median(t), with_refusals(&last, refused))
     }
 
     /// The engine, one body window after its header phase.
     fn engine_window(&mut self, query: &str, headers: &[(String, String)], body: &[u8]) -> (Duration, String) {
         let mut t = Vec::new();
         let mut last = String::new();
+        let mut refused = 0;
         for _ in 0..RUNS {
             // The header phase sees no body, as in the gateway.
             let mut ctx = request(self.next_seed(), query, headers, b"");
@@ -365,8 +423,9 @@ impl Bench<'_> {
                 .result
                 .and_then(|r| r.rule_id)
                 .unwrap_or_else(|| format!("{:?}", d.action));
+            refused += usize::from(is_lane1_002(&last));
         }
-        (median(t), last)
+        (median(t), with_refusals(&last, refused))
     }
 }
 
@@ -439,26 +498,31 @@ fn lane1_cost_envelope_timings() -> TestResult {
         source.lane1.deadline_ms
     );
 
+    let units = units();
+    println!("units: {} of B53a's DFA corpus", units.len());
+
     println!("\n== header phase at the default envelope ==");
     let mut envelopes = Vec::new();
-    for (name, unit) in units() {
-        let (query, headers, bytes) = at_envelope(&probe, &unit, budget);
+    for (name, unit) in &units {
+        let (query, headers, bytes) = at_envelope(&probe, unit, budget);
         let (lane1, lane1_v) = bench.lane1_header(&query, &headers);
         let (engine_t, engine_v) = bench.engine_header(&query, &headers);
         println!(
-            "{name:15} scope {bytes:>7} B | Lane 1 {lane1:>12?} ({lane1_v}) | engine {engine_t:>12?} ({engine_v})"
+            "{name:32} scope {bytes:>7} B | Lane 1 {lane1:>12?} ({lane1_v}) | engine {engine_t:>12?} ({engine_v})"
         );
         println!(
-            "{:15} per detector: {}",
+            "{:32} per detector: {}",
             "",
             per_detector(&request(0, &query, &headers, b""))
         );
-        envelopes.push((name, unit, query, headers));
+        envelopes.push((lane1, name.as_str(), unit.as_str(), query, headers));
     }
+    envelopes.sort_by_key(|(lane1, ..)| std::cmp::Reverse(*lane1));
+    envelopes.truncate(SLOWEST);
 
-    println!("\n== header phase uncapped (max_header_scan_bytes = 0, deadline_ms = 0) ==");
-    for (name, unit) in units() {
-        let (query, headers) = uncapped(&unit);
+    println!("\n== header phase uncapped (max_header_scan_bytes = 0, deadline_ms = 0), the {SLOWEST} slowest units ==");
+    for (_, name, unit, _, _) in &envelopes {
+        let (query, headers) = uncapped(unit);
         bench.lane1 = &lane1_uncapped;
         bench.engine = &engine_uncapped;
         let (lane1, lane1_v) = bench.lane1_header(&query, &headers);
@@ -467,35 +531,35 @@ fn lane1_cost_envelope_timings() -> TestResult {
         bench.engine = &engine;
         let (shipped_t, shipped_v) = bench.engine_header(&query, &headers);
         println!(
-            "{name:15} Lane 1 {lane1:>12?} ({lane1_v}) | engine {engine_t:>12?} ({engine_v}) | engine at the \
+            "{name:32} Lane 1 {lane1:>12?} ({lane1_v}) | engine {engine_t:>12?} ({engine_v}) | engine at the \
              default envelope {shipped_t:>12?} ({shipped_v})"
         );
     }
 
     println!("\n== one 64 KiB body window after a typical header phase ==");
-    for (name, unit) in units() {
-        let body = format!("q={}", repeat_to(&unit, 64 * KIB - 2));
+    for (name, unit) in &units {
+        let body = format!("q={}", repeat_to(unit, 64 * KIB - 2));
         let headers = vec![(
             "content-type".to_string(),
             "application/x-www-form-urlencoded".to_string(),
         )];
         let (lane1, lane1_v) = bench.lane1_window("page=2", &headers, body.as_bytes(), true);
         let (engine_t, engine_v) = bench.engine_window("page=2", &headers, body.as_bytes());
-        println!("{name:15} Lane 1 {lane1:>12?} ({lane1_v}) | engine {engine_t:>12?} ({engine_v})");
+        println!("{name:32} Lane 1 {lane1:>12?} ({lane1_v}) | engine {engine_t:>12?} ({engine_v})");
     }
 
-    println!("\n== a later 64 KiB body window, header scope at the envelope ==");
+    println!("\n== a later 64 KiB body window, header scope at the envelope, the {SLOWEST} slowest units ==");
     let body = repeat_to(
         "{\"id\":12345,\"name\":\"Widget v2\",\"tags\":[\"a\",\"b\"]},",
         64 * KIB,
     );
-    for (name, _, query, mut headers) in envelopes {
+    for (_, name, _, query, mut headers) in envelopes {
         headers.push(("content-type".to_string(), "application/json".to_string()));
         let (after, after_v) = bench.lane1_window(&query, &headers, body.as_bytes(), true);
         let (fresh, fresh_v) = bench.lane1_window(&query, &headers, body.as_bytes(), false);
         let (engine_t, engine_v) = bench.engine_window(&query, &headers, body.as_bytes());
         println!(
-            "{name:15} Lane 1 after a clean header phase {after:>12?} ({after_v}) | on a fresh state \
+            "{name:32} Lane 1 after a clean header phase {after:>12?} ({after_v}) | on a fresh state \
              {fresh:>12?} ({fresh_v}) | engine {engine_t:>12?} ({engine_v})"
         );
     }
@@ -610,6 +674,303 @@ fn lane1_cost_envelope_timings() -> TestResult {
         let (engine_t, engine_v) = bench.engine_window("page=2", &headers, body);
         println!("{name:25} Lane 1 {lane1:>12?} ({lane1_v}) | engine {engine_t:>12?} ({engine_v})");
     }
+
+    println!("\nload after: {}", load());
+    Ok(())
+}
+
+/// The RCE set's forward lazy DFA as the meta engine builds it for a set, in
+/// T1's configuration: `MatchKind::All`, the production cache capacity, and
+/// the give-up rule of three clears below 10 bytes per state.
+fn rce_set_dfa() -> Result<DFA, AnyError> {
+    let set = RceCheck::lane1_regexes()
+        .into_iter()
+        .find(|r| r.set)
+        .ok_or("the RCE detector has no set")?;
+    println!(
+        "RCE set: {} patterns, cache capacity {} MiB",
+        set.patterns.len(),
+        set.dfa_size_limit >> 20
+    );
+    let nfa = thompson::Compiler::new()
+        .syntax(syntax::Config::new())
+        .configure(
+            thompson::Config::new()
+                .utf8(true)
+                .shrink(false)
+                .which_captures(WhichCaptures::None)
+                .nfa_size_limit(Some(10 << 20)),
+        )
+        .build_many(set.patterns)?;
+    let config = hybrid::dfa::Config::new()
+        .match_kind(MatchKind::All)
+        .starts_for_each_pattern(true)
+        .byte_classes(true)
+        .unicode_word_boundary(false)
+        .cache_capacity(set.dfa_size_limit)
+        .skip_cache_capacity_check(false)
+        .minimum_cache_clear_count(Some(3))
+        .minimum_bytes_per_state(Some(10));
+    Ok(hybrid::dfa::Builder::new().configure(config).build_from_nfa(nfa)?)
+}
+
+/// One overlapping search of `text`, as `RegexSet::matches` runs it on the
+/// lazy DFA; `false` when the DFA gave up.
+fn mirror_search(dfa: &DFA, cache: &mut hybrid::dfa::Cache, text: &str) -> bool {
+    let mut patset = PatternSet::new(dfa.pattern_len());
+    dfa.try_which_overlapping_matches(cache, &Input::new(text), &mut patset)
+        .is_ok()
+}
+
+/// Each of `dense` searched [`RUNS`] times on the production detector, in
+/// rotated order so no unit always follows the same one; median and max.
+fn time_dense(rce: &RceCheck, dense: &[(&str, &str)], label: &str) {
+    let mut times: Vec<Vec<Duration>> = vec![Vec::new(); dense.len()];
+    for run in 0..RUNS {
+        // Rotated, so no unit always follows the same one.
+        let mut order: Vec<_> = dense.iter().zip(times.iter_mut()).collect();
+        order.rotate_left(run % dense.len().max(1));
+        for ((_, text), t) in order {
+            let started = Instant::now();
+            let _ = std::hint::black_box(rce.matched_rules(text));
+            t.push(started.elapsed());
+        }
+    }
+    let line: Vec<String> = dense
+        .iter()
+        .zip(times)
+        .map(|((name, _), t)| {
+            let max = t.iter().max().copied().unwrap_or_default();
+            format!("{name} median {:?} max {max:?}", median(t))
+        })
+        .collect();
+    println!("{label}: {}", line.join(" | "));
+}
+
+/// How many warming passes run, at most: enough to pass three clears on the
+/// mirror.
+const WARM_PASSES: usize = 16;
+
+/// Generated 64 KiB inputs per warming pass.
+const WARM_GENERATED: usize = 8;
+
+/// One warming pass: every corpus unit, then [`WARM_GENERATED`] 64 KiB inputs
+/// from the exactness generator, shaped by the RCE patterns, on a seed of
+/// their own, so that no pass repeats another's generated text.
+fn warming_pass(units: &[(String, String)], pass: usize) -> Vec<String> {
+    let mut out: Vec<String> = units.iter().map(|(_, text)| text.clone()).collect();
+    out.extend(generated(pass));
+    out
+}
+
+/// [`WARM_GENERATED`] 64 KiB inputs from the exactness generator, shaped by
+/// the RCE patterns, on a seed of `pass`'s own: text no earlier pass searched,
+/// built from the RCE literals and shapes, so it builds new states densely.
+fn generated(pass: usize) -> Vec<String> {
+    let rce = RceCheck::lane1_regexes();
+    let patterns = || rce.iter().flat_map(|r| r.patterns.iter().copied());
+    let mut generator = Generator::new(0x0B53_B000 + pass as u64, literal_tokens(patterns())).shaped_by(patterns());
+    (0..WARM_GENERATED)
+        .map(|_| {
+            let mut text = String::new();
+            while text.len() < 64 * KIB {
+                text.push_str(&generator.next_input());
+                text.push(' ');
+            }
+            text
+        })
+        .collect()
+}
+
+/// Passes of fresh generated input searched after the warming, with no corpus
+/// text between them: the traffic that fills the cache fastest.
+const FRESH_PASSES: usize = 4;
+
+/// How many of the units that build the most RCE-set states are timed.
+const DENSE: usize = 4;
+
+/// The RCE set with no lazy DFA: a cache capacity too small to build one, so
+/// the meta engine runs every search on the `PikeVM`, the engine a search
+/// that gives up falls back to. Each of `dense` searched [`RUNS`] times.
+fn time_pikevm(dense: &[(&str, &str)]) -> Result<(), String> {
+    let set = RceCheck::lane1_regexes()
+        .into_iter()
+        .find(|r| r.set)
+        .ok_or("the RCE detector has no set")?;
+    let pikevm = regex::RegexSetBuilder::new(set.patterns)
+        .dfa_size_limit(0)
+        .build()
+        .map_err(|e| e.to_string())?;
+    let line: Vec<String> = dense
+        .iter()
+        .map(|(name, text)| {
+            let mut t = Vec::new();
+            for _ in 0..RUNS {
+                let started = Instant::now();
+                let _ = std::hint::black_box(pikevm.matches(text));
+                t.push(started.elapsed());
+            }
+            let max = t.iter().max().copied().unwrap_or_default();
+            format!("{name} median {:?} max {max:?}", median(t))
+        })
+        .collect();
+    println!("RCE set on the PikeVM, each unit 64 KiB: {}", line.join(" | "));
+    Ok(())
+}
+
+/// B53a review P3-2: the RCE set on a cache that has been cleared more than
+/// three times over its life, as a long-lived worker thread's cache is.
+#[test]
+#[ignore = "timing evidence; run in release with --ignored --nocapture"]
+fn rce_set_on_a_long_lived_cache() -> TestResult {
+    let cfg = shipped_config()?;
+    let source = &cfg.content_security;
+    let budget = source.lane1.max_header_scan_bytes;
+    let lane1_only = ContentSecuritySubsystem::with_config(compile(source, |s| s.enabled = false)?);
+    let probe = ContentSecuritySubsystem::with_config(compile(source, |s| {
+        s.enabled = false;
+        s.lane1.max_header_scan_bytes = 16 * KIB;
+    })?);
+    let units = units();
+    println!("load before: {}", load());
+    println!(
+        "units: {} of B53a's DFA corpus; deadline_ms = {}",
+        units.len(),
+        source.lane1.deadline_ms
+    );
+
+    // The mirror: the units that build the most states from an empty cache.
+    let dfa = rce_set_dfa()?;
+    let mut cache = dfa.create_cache();
+    let mut built: Vec<(usize, usize, &str, &str)> = units
+        .iter()
+        .map(|(name, text)| {
+            cache.reset(&dfa);
+            let _ = mirror_search(&dfa, &mut cache, text);
+            (cache.clear_count(), cache.memory_usage(), name.as_str(), text.as_str())
+        })
+        .collect();
+    built.sort_by_key(|(clears, memory, ..)| std::cmp::Reverse((*clears, *memory)));
+    built.truncate(DENSE);
+    println!("\n== the {DENSE} units that build the most RCE-set states from an empty cache ==");
+    for (clears, memory, name, _) in &built {
+        println!(
+            "{name:32} {:>6} KiB of cache, {clears} clears in one search",
+            memory >> 10
+        );
+    }
+    let dense: Vec<(&str, &str)> = built.iter().map(|(_, _, name, text)| (*name, *text)).collect();
+
+    // The mirror, warmed pass by pass until its fourth clear, then the dense
+    // units in turn, three rounds.
+    cache.reset(&dfa);
+    let mut passes = 0;
+    let mut warm_gave_up = 0;
+    while passes < WARM_PASSES && cache.clear_count() < 4 {
+        for text in warming_pass(&units, passes) {
+            warm_gave_up += usize::from(!mirror_search(&dfa, &mut cache, &text));
+        }
+        passes += 1;
+    }
+    println!(
+        "\n== mirror: {passes} warming passes (the corpus and {WARM_GENERATED} generated 64 KiB inputs each), \
+         {} clears, {warm_gave_up} searches gave up while warming ==",
+        cache.clear_count()
+    );
+    let mut gave_up = 0;
+    for round in 0..3 {
+        let line: Vec<String> = dense
+            .iter()
+            .map(|(name, text)| {
+                let ok = mirror_search(&dfa, &mut cache, text);
+                gave_up += usize::from(!ok);
+                format!("{name} {}", if ok { "dfa" } else { "GAVE UP" })
+            })
+            .collect();
+        println!(
+            "round {round}: {} (clears now {})",
+            line.join(", "),
+            cache.clear_count()
+        );
+    }
+    println!("mirror: {gave_up} of {} dense searches gave up", 3 * dense.len());
+
+    // Then only fresh generated input, which no earlier search has seen.
+    let fresh: Vec<String> = (passes..passes + FRESH_PASSES).flat_map(generated).collect();
+    let before = cache.clear_count();
+    let fresh_gave_up = fresh
+        .iter()
+        .filter(|text| !mirror_search(&dfa, &mut cache, text))
+        .count();
+    println!(
+        "mirror, fresh generated input only: {fresh_gave_up} of {} searches gave up; clears {before} -> {}",
+        fresh.len(),
+        cache.clear_count()
+    );
+
+    // Production, on one new thread, so its cache is its own: the dense units
+    // timed, the same warming, the dense units again, then whole requests.
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let rce = RceCheck::new();
+                println!("\n== production RCE detector (matched_rules), one thread, each unit 64 KiB ==");
+                time_dense(&rce, &dense, "fresh cache");
+                for pass in 0..passes {
+                    for text in warming_pass(&units, pass) {
+                        let _ = std::hint::black_box(rce.matched_rules(&text));
+                    }
+                }
+                time_dense(&rce, &dense, &format!("after {passes} warming passes"));
+                time_pikevm(&dense)?;
+                let mut t: Vec<Duration> = fresh
+                    .iter()
+                    .map(|text| {
+                        let started = Instant::now();
+                        let _ = std::hint::black_box(rce.matched_rules(text));
+                        started.elapsed()
+                    })
+                    .collect();
+                t.sort_unstable();
+                let max = t.last().copied().unwrap_or_default();
+                println!(
+                    "fresh generated input only, {} searches of 64 KiB after the warming: median {:?}, max {max:?}",
+                    t.len(),
+                    median(t)
+                );
+
+                println!(
+                    "\n== whole requests through Lane 1 at the shipped deadline, same thread, the \
+                     command-injection detector alone =="
+                );
+                for (seed, (name, text)) in (1u32..).zip(&dense) {
+                    let (query, headers, bytes) = at_envelope(&probe, text, budget);
+                    let body = format!("q={}", repeat_to(text, 64 * KIB - 2));
+                    let mut st = ContentInspectionState::new(lane1_only.config().budget);
+                    let mut head = request(seed, &query, &headers, b"");
+                    head.host_config = rce_only_host();
+                    let started = Instant::now();
+                    let header_v = lane1_only.evaluate_scoped(&head, InspectionScope::Header, &mut st);
+                    let header_t = started.elapsed();
+                    let mut ctx = request(seed, &query, &headers, body.as_bytes());
+                    ctx.host_config = rce_only_host();
+                    let started = Instant::now();
+                    let body_v = lane1_only.evaluate_scoped(&ctx, InspectionScope::Body, &mut st);
+                    let body_t = started.elapsed();
+                    println!(
+                        "{name:32} header scope {bytes} B: {header_t:?} ({}) | 64 KiB body window: {body_t:?} ({}) | \
+                         Lane 1 time charged {:?}, deadline refused {}",
+                        verdict_name(&header_v),
+                        verdict_name(&body_v),
+                        st.lane1_spent(),
+                        st.lane1_deadline_expired()
+                    );
+                }
+                Ok::<(), String>(())
+            })
+            .join()
+            .map_err(|_| "the production thread panicked".to_string())?
+    })?;
 
     println!("\nload after: {}", load());
     Ok(())
