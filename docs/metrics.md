@@ -72,11 +72,27 @@ system the outage instead of the thing that reports it.
 `waf-common::metrics` that accepts a caller-supplied label string, so this is a
 structural property and not a review convention.
 
-**`host` is bounded by `max_host_labels`.** The first *N* distinct hostnames get
-their own series; every one after that is folded into `host="__other__"`. The
-series count is therefore a function of the setting, not of the traffic — a
-client sending a million distinct `Host` headers produces `N + 1` label values,
-which the test suite asserts directly.
+**A client never chooses a `host` value.** The label is the *configured* host a
+request routed to, interned only after routing succeeded, never the `Host` or
+`:authority` the client sent. Three values are fixed and always exported:
+
+| `host` value | What it counts |
+|---|---|
+| a configured host | requests that routed to it, whatever spelling of it the client sent (`site.example` and `site.example:80` are one series) |
+| `__unrouted__` | requests whose `Host` / `:authority` matched no configured host (the 404s); the log line names the host |
+| `__other__` | configured hosts past `max_host_labels`, and requests refused before an authority was settled on (a duplicate `Host`, an over-long header fold, a contradicting `:authority`) |
+| `__invalid__` | configured hosts whose name is not hostname, IP-literal and port syntax (ASCII letters, digits, `-`, `_`, `.`; an IPv4 address; an IPv6 literal; an optional `:port`), or that start with `__` |
+
+So no label value can contain `"`, `\` or a newline, whatever a client sends,
+and from prometheus-client 0.25.2 on the library escapes those three as well.
+
+**`host` is bounded by `max_host_labels`.** Configured hosts are interned when
+they are registered, so they hold their slots, and their series at zero, from
+the first scrape. The first *N* distinct configured hosts get their own series;
+every one after that is folded into `host="__other__"`. The series count is
+therefore a function of the setting, not of the traffic — a client sending a
+million distinct `Host` headers adds to `__unrouted__` and produces no label
+value at all, which the test suite asserts directly.
 
 The first time a hostname is actually turned away, **the log says so once** —
 one WARN naming the bound and the settings that move it, emitted from the scrape
@@ -88,9 +104,9 @@ what is inside the fold; naming it is what the bound exists to prevent.
 
 | Metric | Label combinations | Series each | Total |
 |---|--:|--:|--:|
-| `prxwaf_requests_total` | `(H+1) × 4` actions | 1 | `4H + 4` |
-| `prxwaf_responses_total` | `(H+1) × 5` classes | 1 | `5H + 5` |
-| `prxwaf_request_duration_seconds` | `H+1` hosts | 19 (16 buckets + `+Inf` + sum + count) | `19H + 19` |
+| `prxwaf_requests_total` | `(H+3) × 4` actions | 1 | `4H + 12` |
+| `prxwaf_responses_total` | `(H+3) × 5` classes | 1 | `5H + 15` |
+| `prxwaf_request_duration_seconds` | `H+3` hosts | 19 (16 buckets + `+Inf` + sum + count) | `19H + 57` |
 | `prxwaf_detections_total` | 26 phases × 3 actions | 1 | 78 |
 | `prxwaf_degraded_requests_total` | — | 1 | 1 |
 | `prxwaf_inspection_duration_seconds` | 3 lanes | 21 (18 buckets + `+Inf` + sum + count) | 63 |
@@ -98,25 +114,27 @@ what is inside the fold; naming it is what the bound exists to prevent.
 | `prxwaf_queue_depth` | 5 queues | 1 | 5 |
 | `prxwaf_db_pool` | 2 states | 1 | 2 |
 
-Total = **`28H + 245`**, where `H` = `max_host_labels`.
+Total = **`28H + 301`**, where `H` = `max_host_labels`: 28 series for each of
+the `H` host slots and for each of the three fixed values `__other__`,
+`__unrouted__` and `__invalid__`, plus 217 without a host label.
 
 | `max_host_labels` | Series |
 |--:|--:|
-| 0 (fold everything) | 245 |
-| 4 | 357 |
-| 16 | 693 |
-| **128 (default)** | **3 829** |
-| 4096 (the clamp) | 114 933 |
+| 0 (fold everything) | 301 |
+| 4 | 413 |
+| 16 | 749 |
+| **128 (default)** | **3 885** |
+| 4096 (the clamp) | 114 989 |
 
 The rows up to 128 are measured, not only calculated: the `waf-common` unit
 test `the_documented_series_count_is_the_exposition` builds the registry in
 process with each bound, resolves three more hostnames than the bound admits,
-and counts the sample lines of the exposition — **exactly 245, 357, 693 and
-3 829 series**, the host label values plus `__other__`, with the extra
-hostnames folded into it. A family, label value or bucket added without
-updating the formula there fails that test.
+and counts the sample lines of the exposition — **exactly 301, 413, 749 and
+3 885 series**, the host label values plus the three fixed values, with the
+extra hostnames folded into `__other__`. A family, label value or bucket added
+without updating the formula there fails that test.
 
-A **100-host deployment at the default** produces about **3 000 series** — the
+A **100-host deployment at the default** produces about **3 100 series** — the
 order of magnitude of a single small exporter, and roughly what one `node_exporter`
 emits. Nothing in that number moves with request rate, attack volume, distinct
 client IPs, distinct paths or rule-set size.
@@ -160,8 +178,9 @@ contributes one.
 
 The duration histogram starts before host routing, so it covers ACME probes,
 404s for unrouted hosts and refusals — not only the requests that reached an
-upstream. `host="__other__"` therefore also collects requests refused before a
-host was resolved at all (an over-long header fold, a duplicate `Host`).
+upstream. The 404s for unrouted hosts are counted under `host="__unrouted__"`,
+and `host="__other__"` also collects requests refused before a host was
+resolved at all (an over-long header fold, a duplicate `Host`).
 
 **HTTP/3 is in these series too, on the same labels.** The QUIC forwarder does
 not run under Pingora and has no `logging` callback, so it records from a
@@ -169,16 +188,16 @@ wrapper around its request handler — the one place all of its return paths pas
 through — but everything downstream of that is shared: the same
 decision-to-`action` mapping, the same `resolve_host` and therefore the same
 `max_host_labels` bound, the same "status actually written" rule. An HTTP/3 404
-for an unrouted authority is `action="block"` with a 4xx exactly as the
-HTTP/1.1 one is, and a site reached over both protocols on the same port lands
-on one series. HTTP/3 refusals that fire before an authority is settled on — a
+for an unrouted authority is `action="block"` with a 4xx on
+`host="__unrouted__"` exactly as the HTTP/1.1 one is, and a site reached over
+both protocols lands on one series, its configured name. HTTP/3 refusals that fire before an authority is settled on — a
 duplicate `Host`, an over-long fold, an `:authority` its `Host` line
 contradicts — join the `__other__` fold alongside their HTTP/1.1 equivalents.
 `tests/e2e-http3-red-metrics.sh` reconciles a scrape against a real QUIC client
 request by request.
 
 **There is no `proto` label, and no HTTP/3-specific metric names.** A protocol
-dimension would double the `28H` above — about 3 800 series at the default — to
+dimension would double the `28(H + 3)` host-labelled series above — about 3 700 more at the default — to
 answer a question the per-host SLO dashboards do not ask, and would halve the
 sample count behind every per-host quantile. The protocol-specific failure
 modes that do need separating have their own unlabelled counters:

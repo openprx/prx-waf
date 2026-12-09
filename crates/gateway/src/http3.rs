@@ -546,16 +546,6 @@ where
         RouteAuthority::Missing => "",
     };
 
-    // Intern the host label once, before routing, so a 404 is attributed to the
-    // authority that asked for it: per-authority 404 volume is what tells an
-    // operator a site is misconfigured rather than merely quiet. The empty
-    // string an unroutable request carries is interned as-is, which is what the
-    // HTTP/1.1 path does with a missing `Host` header, so the two protocols
-    // agree on that label value too. Every host past `max_host_labels` folds
-    // into `__other__` inside `resolve_host` — HTTP/3 shares that one bounded
-    // table rather than keeping its own.
-    outcome.host = metrics::resolve_host(authority);
-
     // The detectors must not see a different request depending on the wire
     // protocol: a rule that matches on the `Host` header has to fire on HTTP/3
     // too, where the same value arrives as `:authority`. `entry` rather than
@@ -577,6 +567,12 @@ where
         // reached an upstream. `prxwaf_responses_total{status="4xx"}` carries
         // the 404 itself, which is what separates "refused by routing" from
         // "refused by detection".
+        //
+        // Attributed to the fixed `__unrouted__` label, as on HTTP/1.1, never
+        // to the authority the client sent: that is the client's choice, and
+        // interning it would let any client name a series or use up the
+        // bounded host slots.
+        outcome.host = HostSlot::UNROUTED;
         outcome.action = Some(RequestAction::Block);
         warn!("No H3 route found for authority: {authority}");
         return respond_simple(
@@ -588,6 +584,11 @@ where
         )
         .await;
     };
+
+    // Intern the host label once, from the configured host this request routed
+    // to, exactly as the HTTP/1.1 path does. HTTP/3 shares the one bounded
+    // table, so `max_host_labels` governs both protocols.
+    outcome.host = metrics::resolve_host(&host_config.host);
 
     // ── HTTP request-smuggling structural detection (shadow / log-only) ──────
     // The CL/TE desync primitives are HTTP/1.1-specific: HTTP/3 carries body
@@ -1257,19 +1258,20 @@ mod tests {
         let host = waf_common::metrics::resolve_host("h3.test");
         // The refusals that happen before an authority is settled on keep the
         // default slot, which is the `__other__` fold.
-        let unrouted = HostSlot::default();
+        let unsettled = HostSlot::default();
 
         // (host, action, status, times) — one row per return path of
         // `serve_h3_request`, in the order they appear in it.
         let paths: &[(HostSlot, Option<RequestAction>, Option<u16>, usize)] = &[
             // duplicate Host → 400
-            (unrouted, Some(RequestAction::Block), Some(400), 1),
+            (unsettled, Some(RequestAction::Block), Some(400), 1),
             // header fold overflow → 431
-            (unrouted, Some(RequestAction::Block), Some(431), 1),
+            (unsettled, Some(RequestAction::Block), Some(431), 1),
             // :authority contradicted by Host → 400
-            (unrouted, Some(RequestAction::Block), Some(400), 1),
-            // unknown authority → 404
-            (host, Some(RequestAction::Block), Some(404), 2),
+            (unsettled, Some(RequestAction::Block), Some(400), 1),
+            // unknown authority → 404, on the fixed `__unrouted__` slot: the
+            // authority is the client's choice and is never interned
+            (HostSlot::UNROUTED, Some(RequestAction::Block), Some(404), 2),
             // site administratively closed → 503
             (host, Some(RequestAction::Block), Some(503), 1),
             // WAF header- or body-phase block → the rule's status
@@ -1305,13 +1307,18 @@ mod tests {
         // Requests, by action. 15 sent, 15 counted, none twice.
         let routed = r#"host="h3.test""#;
         let other = r#"host="__other__""#;
+        let unrouted = r#"host="__unrouted__""#;
         assert_eq!(
             series(&text, "prxwaf_requests_total", &format!("{other},action=\"block\"")),
             3
         );
         assert_eq!(
+            series(&text, "prxwaf_requests_total", &format!("{unrouted},action=\"block\"")),
+            2
+        );
+        assert_eq!(
             series(&text, "prxwaf_requests_total", &format!("{routed},action=\"block\"")),
-            5
+            3
         );
         assert_eq!(
             series(&text, "prxwaf_requests_total", &format!("{routed},action=\"redirect\"")),
@@ -1331,7 +1338,7 @@ mod tests {
 
         let total: u64 = ["allow", "block", "log_only", "redirect"]
             .iter()
-            .flat_map(|action| [other, routed].map(|host| format!("{host},action=\"{action}\"")))
+            .flat_map(|action| [other, unrouted, routed].map(|host| format!("{host},action=\"{action}\"")))
             .map(|labels| series(&text, "prxwaf_requests_total", &labels))
             .sum();
         assert_eq!(total, sent, "one request in, one counted");
@@ -1351,8 +1358,12 @@ mod tests {
             1
         );
         assert_eq!(
+            series(&text, "prxwaf_responses_total", &format!("{unrouted},status=\"4xx\"")),
+            2
+        );
+        assert_eq!(
             series(&text, "prxwaf_responses_total", &format!("{routed},status=\"4xx\"")),
-            4
+            2
         );
         assert_eq!(
             series(&text, "prxwaf_responses_total", &format!("{routed},status=\"5xx\"")),
@@ -1361,7 +1372,7 @@ mod tests {
 
         let responses: u64 = ["1xx", "2xx", "3xx", "4xx", "5xx"]
             .iter()
-            .flat_map(|class| [other, routed].map(|host| format!("{host},status=\"{class}\"")))
+            .flat_map(|class| [other, unrouted, routed].map(|host| format!("{host},status=\"{class}\"")))
             .map(|labels| series(&text, "prxwaf_responses_total", &labels))
             .sum();
         assert_eq!(responses, sent - 1, "every request but the aborted one wrote a status");
@@ -1369,7 +1380,8 @@ mod tests {
         // Durations: one observation per request, refusals included.
         assert_eq!(
             series(&text, "prxwaf_request_duration_seconds_count", routed)
-                + series(&text, "prxwaf_request_duration_seconds_count", other),
+                + series(&text, "prxwaf_request_duration_seconds_count", other)
+                + series(&text, "prxwaf_request_duration_seconds_count", unrouted),
             sent,
         );
 

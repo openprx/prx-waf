@@ -10,7 +10,7 @@ use pingora_core::upstreams::peer::HttpPeer;
 use pingora_http::{RequestHeader, ResponseHeader};
 use pingora_proxy::{ProxyHttp, Session};
 
-use waf_common::metrics::{self, BudgetEvent, RequestAction};
+use waf_common::metrics::{self, BudgetEvent, HostSlot, RequestAction};
 use waf_common::{HostConfig, RequestCtx, WafAction};
 use waf_engine::WafEngine;
 use waf_engine::checks::ResponseCheckSet;
@@ -738,16 +738,16 @@ impl ProxyHttp for WafProxy {
 
         debug!("Routing request for host: {}", host_header);
 
-        // Intern the host label once. Everything downstream indexes with the
-        // integer, so this is the only hash+probe on the request path. An
-        // unroutable host is deliberately resolved anyway: 404 volume per
-        // requested hostname is exactly the signal that tells an operator a
-        // site is misconfigured rather than merely quiet.
-        ctx.metric_host = metrics::resolve_host(&host_header);
-
         let Some(host_config) = self.router.resolve(&host_header) else {
             // Unknown host: previously fell through to a pass-through; now we
             // respond 404 so unrouted traffic is never forwarded / inspected.
+            //
+            // Counted under the fixed `__unrouted__` label, never under the
+            // name the client sent: that name is the client's choice, and
+            // interning it would let any client name a series, break the
+            // scrape's quoting or use up the bounded host slots. The log line
+            // below carries the name.
+            ctx.metric_host = HostSlot::UNROUTED;
             warn!(
                 action = RequestAction::Block.label(),
                 "No route found for host: {host_header}"
@@ -765,6 +765,12 @@ impl ProxyHttp for WafProxy {
                 .await?;
             return Ok(true);
         };
+
+        // Intern the host label once, from the configured host this request
+        // routed to. Everything downstream indexes with the integer, so this is
+        // the only hash+probe on the request path, and the configured hosts
+        // were already interned when they were registered.
+        ctx.metric_host = metrics::resolve_host(&host_config.host);
 
         // Site administratively closed → 503 (previously an opaque proxy error).
         if !host_config.start_status {
