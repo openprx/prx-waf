@@ -143,7 +143,13 @@ impl ParseMeter {
 /// scraper's tree sink, charging every tree operation to a [`ParseMeter`].
 ///
 /// Every `TreeSink` method delegates to the inner sink, including those with
-/// a default body, so an override in a future scraper is still called.
+/// a default body, so an override in a future scraper is still called. Those
+/// pass through uncharged, as do `pop`, `mark_script_already_started`,
+/// `set_quirks_mode`, `get_document` and `get_template_contents`, because
+/// each is O(1) in scraper 0.27.0, the exact version the workspace pins (design
+/// Addendum 1, A1.1). On any scraper or html5ever bump, re-check
+/// `maybe_clone_an_option_into_selectedcontent` first: implemented, it would
+/// deep-copy an option's subtree on every `</option>`, uncharged.
 struct MeteredSink<'m> {
     inner: HtmlTreeSink,
     meter: &'m ParseMeter,
@@ -575,5 +581,50 @@ pub(super) mod hooks {
     /// was spent, since the last call; resets both.
     pub(in super::super) fn take_tokens_after_exhaustion() -> (u64, u64) {
         (TAGS_AFTER.with(|c| c.replace(0)), OTHERS_AFTER.with(|c| c.replace(0)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Attribute, LocalName, ParseMeter, QualName, StrTendril, ns};
+
+    fn names(prefix: &str, count: usize) -> Vec<QualName> {
+        (0..count)
+            .map(|i| QualName::new(None, ns!(), LocalName::from(format!("{prefix}{i:02x}"))))
+            .collect()
+    }
+
+    fn attrs(names: Vec<QualName>) -> Vec<Attribute> {
+        names
+            .into_iter()
+            .map(|name| Attribute {
+                name,
+                value: StrTendril::new(),
+            })
+            .collect()
+    }
+
+    /// Design Addendum 1, A1.2: each attribute added to an element is charged
+    /// one unit per 16 attributes the element holds at the moment it is
+    /// inserted, rounded up. An element of 64 that gains 64 new ones holds 64,
+    /// 65, … 127 in turn: 4 + 16 x 5 + 16 x 6 + 16 x 7 + 15 x 8 = 412 units on
+    /// top of `attrs_charge`. Names it already holds cost no insert.
+    #[test]
+    fn held_attributes_are_charged_as_each_one_is_inserted() {
+        let mut held: Vec<(QualName, ())> = names("h", 64).into_iter().map(|name| (name, ())).collect();
+        held.sort_by(|a, b| a.0.cmp(&b.0));
+        let new = attrs(names("n", 64));
+        assert_eq!(ParseMeter::held_attrs_charge(&held, &new), 412);
+        assert_eq!(
+            ParseMeter::held_attrs_charge::<()>(&[], &new),
+            156,
+            "an empty element: 0 + 16 x 1 + 16 x 2 + 16 x 3 + 15 x 4"
+        );
+        let again = attrs(held.iter().map(|(name, ())| name.clone()).collect());
+        assert_eq!(
+            ParseMeter::held_attrs_charge(&held, &again),
+            0,
+            "every name already held"
+        );
     }
 }
