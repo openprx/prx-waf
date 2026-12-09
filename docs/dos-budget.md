@@ -91,7 +91,11 @@ before its payload is received:
 
 Frames of unknown type are discarded as they arrive and are never held,
 whatever length they declare. DATA frames are streamed, not held whole; the
-body they carry is bounded by `MAX_H3_REQUEST_BODY`. These refusals are not
+body they carry is bounded by `MAX_H3_REQUEST_BODY`. Whatever the size of its
+frames, a stream holds at most one incomplete frame within the limit plus the
+data just received: the frames already received are taken before more is
+read. A DATA frame cut short by the end of its stream is refused as a framing
+error (`H3_FRAME_ERROR`, RFC 9114 section 7.1). These refusals are not
 counted in the metrics either; the head and connection refusals are logged
 with the client address. The listener gets this bound from a patched copy of
 the `h3` 0.0.8 crate (`vendor/h3/README.md`), kept until an upstream release
