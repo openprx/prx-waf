@@ -88,24 +88,26 @@ const XSS_MAX_INPUT_BYTES: usize = 16 * 1024;
 /// document reparse together (B10 fix round 3).
 ///
 /// The tree builder's work is metered as it happens, not predicted from the
-/// bytes: one unit per element, per attribute, per 16 attribute-value bytes,
-/// per tree mutation and per child moved, one per 16 tree-builder lookups,
-/// one per parse error, one per 16 attributes an element already holds for
-/// each attribute added to it, and the Noah's Ark comparisons of every
-/// formatting start tag, charged before they run (`xss_dom/parse.rs`). A unit costs 30
-/// to about 150 ns of parse, walk and token detection. A parse that runs out is
+/// bytes: one unit per element, two per attribute, one per 16
+/// attribute-value bytes, per tree mutation and per child moved, one per 16
+/// tree-builder lookups, one per parse error, one per 16 attributes an
+/// element already holds for each attribute added to it, and the Noah's Ark
+/// comparisons of every formatting start tag, charged before they run
+/// (`xss_dom/parse.rs`). A unit costs 20 to about 145 ns of parse, walk and
+/// token detection. A parse that runs out is
 /// stopped at the next tag and its tree dropped; the view is declined like an
 /// oversized one (no signal, counted as `lane2_detector/input_cap`, request
 /// degraded). If only the reparse runs out, the fragment's findings stand and
 /// the request is degraded.
 ///
-/// Ordinary markup stays far below it: a 31-section article uses about 1 200
-/// units, 90 links of ten attributes about 1 800, 255 nested `<div>` about
+/// Ordinary markup stays far below it: a 31-section article uses about 1 250
+/// units, 90 links of ten attributes about 2 700, 255 nested `<div>` about
 /// 4 600, and 120 `<font>` tags with all-distinct styles, the largest benign
-/// shape found, about 17 700. The costliest call measured, the document reparse
-/// included, took up to 3.6 ms in a release build on a loaded host: once the
-/// budget is spent the parse stops only at the next tag, and a tag-free tail
-/// is still tokenized, up to about 1 ms. The documents state about 4 ms
+/// shape found, about 18 100 (74 %). The costliest call measured, the
+/// document reparse included, took up to 3.6 ms in a release build: the
+/// tokenizer work the meter never sees, its run to the next tag once the
+/// budget is spent and the tags the tree builder ignores, adds up to about
+/// 1 ms per parse to what the budget charges. The documents state about 4 ms
 /// (`docs/dos-budget.md` §1.3).
 const XSS_MAX_PARSE_WORK: u64 = 24_576;
 

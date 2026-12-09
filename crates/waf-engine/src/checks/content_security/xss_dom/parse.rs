@@ -324,9 +324,10 @@ impl TreeSink for MeteredSink<'_> {
 /// (`handle_misnested_a_tags`), but when that runs out of its eight
 /// iterations a clone of the old `a` stays in the list and later `a` tags
 /// are compared with it. What bounds that is the 256-start-tag pre-scan cap
-/// (about 28 such groups fit; B10 review R3-2). Charging every `a` would make
-/// link-heavy pages pay, since the gate cannot see which `</a>` removes an
-/// entry; raising the start-tag cap would need `a` counted.
+/// together with the budget (about 22 groups of 49 attributes fit; B10
+/// review R3-2). Charging every `a` would make link-heavy pages pay, since the
+/// gate cannot see which `</a>` removes an entry; raising the start-tag cap
+/// requires charging `a` first (the B10 design's decision O2).
 const NOAH_NAMES: [LocalName; 13] = [
     local_name!("b"),
     local_name!("big"),

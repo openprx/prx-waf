@@ -445,7 +445,7 @@ charges the work the tree builder actually does:
 
 | Charged | Units |
 |---|---|
-| an element built: a start tag, a clone, the `<p>` a `</p>` builds | 1, plus 1 per attribute and per 16 attribute-value bytes |
+| an element built: a start tag, a clone, the `<p>` a `</p>` builds | 1, plus 2 per attribute and 1 per 16 attribute-value bytes |
 | attributes merged into an element (a repeated `<html>`, or `<body>` in the document reparse) | the same, plus, for each attribute the element does not hold yet, 1 per 16 attributes it holds |
 | a node appended or inserted; a comment, doctype or processing instruction; a node removed | 1 |
 | children moved to a new parent | 1, plus 1 per child |
@@ -453,10 +453,24 @@ charges the work the tree builder actually does:
 | a parse error | 1 |
 | a formatting start tag's Noah's Ark comparisons | 1 per 3 attributes cloned or entries passed, charged before the comparisons run |
 
+An attribute is charged two units because it costs about two of the
+calibrated 148 ns: the tokenizer checks it against the tag's earlier attributes
+and interns its name as an atom, and scraper sorts it into the new element or,
+for a merge, searches the element's sorted attributes for it, in each parse
+that reads it. Charged at one unit, attribute-heavy tags ran at about 275 to
+300 ns per unit. Alone that did no harm, because a view's bytes stop them at
+about 11 000 units, but the worst-case search found a mix that it did: 56
+`<html>` tags of 64 names the root already held, then 18 Noah's Ark tags, were
+admitted at 23 629 units and took 4.1 ms, the held-name tags filling the view
+at few units per byte and Noah's Ark spending the rest of the budget at many
+(B10 design, Addendum 1, A1.8). At two units the held-name tags run at about
+142 ns per unit and that mix is declined.
+
 One budget of `XSS_MAX_PARSE_WORK` = 24 576 units covers one detector call,
-the fragment parse and the document reparse together. A unit costs 30 to about
-150 ns of parse, walk and token detection on the measuring host, depending on
-the path (the misnested-`<a>` adoption agency is the costliest). When the
+the fragment parse and the document reparse together. A unit costs 20 to about
+145 ns of parse, walk and token detection on the measuring host, depending on
+the path (attribute-heavy tags and Noah's Ark are the costliest; the timing
+harness prints the figure for every row with `--features test-support`). When the
 budget is spent, the parse is stopped at the next tag and its partial tree is
 dropped, and the view is declined like an oversized one; if only the document
 reparse runs out, the fragment's findings stand. The Noah's Ark charge is the
@@ -465,17 +479,19 @@ tree builder charges it for every formatting start tag before forwarding it,
 from an upper bound on the list: one pool across the formatting names, in which
 a signature (name and attributes) counts at most three times, because the list
 keeps at most three identical entries. That keeps ordinary rich text cheap: 255
-closed `<b>x</b>` cost 1 212 units. `<a>` is not charged there, and what
-bounds its comparisons is the 256-start-tag cap, not html5ever: an `<a>` start
-tag first runs the adoption agency on any open `<a>`, but when that runs out of
-its eight iterations a clone of the old `<a>` stays in the list, and every
-later `<a>` is compared with it uncharged. 28 groups of an `<a>` of 64
-attributes and 8 `<div>` cost about 2.9 ms at 23 660 units, against about
-1.4 ms at 19 735 units with 7 `<div>` and no residue (B10 review R3-2); the cap
-fits about 28 such groups. Charging every `<a>` would make link-heavy pages
-pay, because the gate cannot see which `</a>` removes an entry; a higher
-start-tag cap would need it (counting `<a>` minus `</a>` in the gate, for
-example).
+closed `<b>x</b>` cost 1 212 units. `<a>` is not charged there. An `<a>`
+start tag first runs the adoption agency on any open `<a>`, but when that runs
+out of its eight iterations a clone of the old `<a>` stays in the list, and
+every later `<a>` is compared with it uncharged (B10 review R3-2). What bounds
+those comparisons is the 256-start-tag cap together with the budget, not
+html5ever: the costliest such view the search found, 22 groups of an `<a>` of
+49 attributes and 8 `<div>`, takes 1.71 ms at 23 961 units, and 28 groups of
+an `<a>` of 64 attributes, 2.9 ms at 23 660 units before attributes cost two
+units, are now declined. Charging every `<a>` would make link-heavy pages pay,
+because the gate cannot see which `</a>` removes an entry. **Raising the
+start-tag cap requires charging `<a>` first** (the B10 design's decision O2),
+for example each `<a>` start tag while the gate has seen more `<a>` start tags
+than `</a>` end tags.
 
 Before any parse, one linear pre-scan still declines, in microseconds, a view
 with more than 256 start tags (`<` followed by a letter), more than 256 end tags
@@ -497,15 +513,20 @@ Ordinary markup stays far below the budget, measured by the unit tests
 
 | View | Bytes | Units |
 |---|---|---|
-| article, 31 sections (248 elements; declined before round 3) | 4 868 | 1 178 |
-| forum, 40 quotes (declined before round 3) | 4 060 | 1 041 |
-| 90 links of 10 attributes | 15 700 | 1 782 |
-| 200 inline runs and one link of 9 attributes | 2 860 | 1 951 |
-| syntax highlighting, 250 spans | 12 554 | 1 711 |
-| email document, with the document reparse | 4 084 | 1 435 |
-| rich text, 255 closed `<b>` / `<i>` / `<code class>` | 4 750 | 2 609 |
-| 255 nested `<div>` | 1 275 | 4 626 |
-| synthetic: 120 `<font>` with all-distinct styles, the largest benign shape found | 6 720 | 17 728 |
+| article, 31 sections (248 elements; declined before round 3) | 4 868 | 1 246 |
+| forum, 40 quotes (declined before round 3) | 4 060 | 1 087 |
+| 90 links of 10 attributes | 15 700 | 2 688 |
+| 200 inline runs and one link of 9 attributes | 2 860 | 1 966 |
+| syntax highlighting, 250 spans | 12 554 | 2 217 |
+| email document, with the document reparse | 4 084 | 1 703 |
+| rich text, 255 closed `<b>` / `<i>` / `<code class>` | 4 750 | 2 700 |
+| 255 nested `<div>` | 1 275 | 4 632 |
+| synthetic: 120 `<font>` with all-distinct styles, the largest benign shape found | 6 720 | 18 094 |
+
+The synthetic `<font>` email is the benign shape closest to the budget: 18 094
+units, 73.6 % of it, 338 units under the three quarters the test holds
+synthetic shapes to; ordinary views peak at 4 632 units (255 nested `<div>`),
+18.8 % of it.
 
 Cost of one unbounded parse (scraper's own, no meter), release build, thread
 CPU time, min / median of 15 (`tests/lane2_html_cost_timing.rs`,
@@ -526,56 +547,123 @@ more than one parse: a view that opens `<body`, `<frameset>` or `<html>` is
 parsed a second time as a document, and the JS token detector runs after the
 DOM detector on the same view. The XSS DOM detector and the JS token detector
 on one view, release build, thread CPU time, min / median of 15
-(`xss_detector_cost_by_shape`, load average about 5 on 12 cores; "At 12cd704"
-is the fix-round-3 design's measurement, load 7-12, for the two pre-scan rows
-this table's earlier figure, and for the R3 rows the round-3 review's at
-0663571):
+(`xss_detector_cost_by_shape` with `--features test-support`, which also
+prints each view's parse-work units; at `a2c8bf3`, load average about 2 on 12
+cores; "Before" is the fix-round-3 design's measurement at 12cd704, load 7-12,
+for the two pre-scan rows this table's earlier figure, and for the R3 rows the
+round-3 review's at 0663571; the S rows are the B10 design's search shapes,
+compared per family below):
 
-| Shape | At 12cd704 | Now | Decision |
-|---|---|---|---|
-| one tag, 3 330 distinct attributes | 2.5 µs | 2.3 µs | declined (pre-scan: attributes) |
-| 255 `<div>`, then `</p>` to 16 KiB | 16 µs | 19 µs | declined (pre-scan: end tags) |
-| R2-1: `<p>`, 45 `<b>` of 64 attributes, 210 `<p>x` | 46.0 ms | 2.53 / 2.54 ms | declined (parse work) |
-| the same with `<body>` | 101.4 ms | 2.54 / 2.58 ms | declined (parse work) |
-| 210 `<div>`, 45 `<b>` of 64 attributes, 210 `</div>x` | 52.7 ms | 2.42 / 2.45 ms | declined (parse work) |
-| the same pops as `<li>x`, `<dd>x`, `<table>x`, `<h1>x`, `<button>x`, `<option>x`, table cells; `<font>`, `<strike>`, `<code>` for `<b>` | 4.8-53 ms | 2.52-2.53 / 2.54-2.59 ms | declined (parse work) |
-| header: `<body><p>`, 64 `<b>` of 31 attributes, 190 `<p>x` (7.9 KiB) | 48.7 ms | 1.69 / 1.70 ms | declined (parse work) |
-| 28 x (`<a>` of 64 attributes, 8 `<div>`) | 3.9 ms | 2.89 / 2.90 ms | parsed (23 660 units) |
-| the same with `<body>` | 5.6 ms | 3.04 / 3.04 ms | parsed, reparse declined |
-| 28 x (`<nobr>` of 64 attributes, 8 `<div>`) | 2.9 ms | 1.80 / 1.84 ms | declined (parse work) |
-| 32 `<b>` of 63 attributes, 223 `<div>`, 32 `</b>` (round 2's clone cap) | 4.2 ms | 3.16 / 3.17 ms | declined (parse work) |
-| `<p>`, 30 `<b>` of 59 attributes, then a tokenizer-error flood to 16 KiB | 3.1 ms | 3.11 / 3.12 ms | declined (parse work) |
-| twelve formatting names, 103 tags of 59 attributes, `<p>x` | 0.14 ms (declined) | 0.72 / 0.73 ms | declined (parse work) |
-| `<p><a href="javascript:…">` of 15 KiB, 253 `<p>x` | 14.2 ms | 0.14 / 0.14 ms | declined (parse work) |
-| `<p>`, 30 `<b>` of 64 `onz…` attributes, 225 `<p>x` | 47.3 ms | 2.32 / 2.35 ms | declined (parse work) |
-| `<a>`, then NUL to 16 KiB | 1.3 ms | 1.14 / 1.14 ms | declined (parse work) |
-| `<body """…` to 16 KiB | 2.1 ms | 2.01 / 2.03 ms | parsed, reparse declined |
-| R3-1: 76 `<html>` of 64 new attribute names, descending (16 312 B) | 18.0 ms | 0.69 / 0.70 ms | declined (parse work) |
-| the same names on `<body>` after `x` (document reparse only) | 9.9 ms | 1.77 / 1.78 ms | parsed, reparse declined |
-| 41 `<html>` of 64 new names, the 8 KiB header form | 5.1 ms | 0.62 / 0.63 ms | declined (parse work) |
-| R3-3: 28 misnested `<a>` run out on a last `x`, then NUL to 16 KiB | 3.5 ms | 3.55 / 3.58 ms | declined (parse work) |
+| Shape | Before | Now | Units | Decision |
+|---|---|---|---|---|
+| one tag, 3 330 distinct attributes | 2.5 µs | 2.0 µs | 0 | declined (pre-scan: attributes) |
+| 255 `<div>`, then `</p>` to 16 KiB | 16 µs | 20 µs | 0 | declined (pre-scan: end tags) |
+| R2-1: `<p>`, 45 `<b>` of 64 attributes, 210 `<p>x` | 46.0 ms | 2.23 / 2.36 ms | 24 697 | declined (parse work) |
+| the same with `<body>` | 101.4 ms | 2.22 / 2.38 ms | 24 698 | declined (parse work) |
+| 210 `<div>`, 45 `<b>` of 64 attributes, 210 `</div>x` | 52.7 ms | 2.04 / 2.17 ms | 24 940 | declined (parse work) |
+| the same pops as `<li>x`, `<dd>x`, `<table>x`, `<h1>x`, `<button>x`, `<option>x`, table cells; `<font>`, `<strike>`, `<code>` for `<b>` | 4.8-53 ms | 2.20-2.27 / 2.32-2.40 ms | 24 697-24 704 | declined (parse work) |
+| header: `<body><p>`, 64 `<b>` of 31 attributes, 190 `<p>x` (7.9 KiB) | 48.7 ms | 1.50 / 1.59 ms | 25 104 | declined (parse work) |
+| 28 x (`<a>` of 64 attributes, 8 `<div>`) | 3.9 ms | 1.52 / 1.58 ms | 24 866 | declined (parse work); parsed at 23 660 units before attributes cost two |
+| the same with `<body>` | 5.6 ms | 1.47 / 1.58 ms | 24 867 | declined (parse work) |
+| 28 x (`<nobr>` of 64 attributes, 8 `<div>`) | 2.9 ms | 1.20 / 1.30 ms | 25 863 | declined (parse work) |
+| 32 `<b>` of 63 attributes, 223 `<div>`, 32 `</b>` (round 2's clone cap) | 4.2 ms | 2.72 / 2.87 ms | 25 645 | declined (parse work) |
+| `<p>`, 30 `<b>` of 59 attributes, then a tokenizer-error flood to 16 KiB | 3.1 ms | 2.90 / 3.03 ms | 24 577 | declined (parse work) |
+| twelve formatting names, 103 tags of 59 attributes, `<p>x` | 0.14 ms (declined) | 0.64 / 0.69 ms | 25 444 | declined (parse work) |
+| `<p><a href="javascript:…">` of 15 KiB, 253 `<p>x` | 14.2 ms | 0.13 / 0.14 ms | 25 137 | declined (parse work) |
+| `<p>`, 30 `<b>` of 64 `onz…` attributes, 225 `<p>x` | 47.3 ms | 2.16 / 2.24 ms | 27 171 | declined (parse work) |
+| `<a>`, then NUL to 16 KiB | 1.3 ms | 1.12 / 1.14 ms | 24 577 | declined (parse work) |
+| `<body """…` to 16 KiB | 2.1 ms | 1.93 / 1.97 ms | 24 577 | parsed, reparse declined |
+| R3-1: 76 `<html>` of 64 new attribute names, descending (16 312 B) | 18.0 ms | 0.64 / 0.67 ms | 27 304 | declined (parse work) |
+| the same names on `<body>` after `x` (document reparse only) | 9.9 ms | 1.55 / 1.62 ms | 27 237 | parsed, reparse declined |
+| 41 `<html>` of 64 new names, the 8 KiB header form | 5.1 ms | 0.55 / 0.60 ms | 27 304 | declined (parse work) |
+| R3-3: 28 misnested `<a>` run out on a last `x`, then NUL to 16 KiB | 3.5 ms | 1.51 / 1.64 ms | 24 866 | declined (parse work) |
+| S1: 9 `<html>` of 64 new names reached in head (document reparse), at the edge (1.8 KiB) | — | 0.52 / 0.57 ms | 23 596 | parsed |
+| S1, the same in select to 16 KiB, both parses | — | 0.64 / 0.67 ms | 27 309 | declined (parse work) |
+| S1 control: `<body><template>`, 68 `<html>` of 64 new names, ignored in both parses | — | 1.91 / 2.01 ms | 184 | parsed |
+| S2: `<html>` and `<body>` merges alternated, at the edge | — | 0.66 / 0.71 ms | 22 157 | parsed |
+| S2, the same to 16 KiB | — | 0.78 / 0.84 ms | 27 319 | declined (parse work) |
+| S3: 56 `<html>` of 64 held names, then 12 Noah's Ark tags (with 18, admitted at 4.1 ms when an attribute cost one unit) | — | 3.01 / 3.17 ms | 23 909 | parsed |
+| S3: 64 `<html>` of 64 held names, then 11 Noah's Ark tags | — | 3.14 / 3.33 ms | 24 631 | parsed, reparse declined |
+| S3: `<html>` of 256 new names, then 74 `<html>` of held names | — | 3.12 / 3.28 ms | 24 471 | parsed |
+| S4: 82 `<html>` of 64 names the root holds (16 KiB) | — | 2.93 / 3.08 ms | 21 504 | parsed |
+| S4: `x`, then 82 `<body>` of 64 held names, ignored by the fragment parse | — | 2.52 / 2.62 ms | 10 777 | parsed (243 ns per unit) |
+| S5: `<body>`, 70 `<p>` of 64 fresh names (16 KiB) | — | 2.06 / 2.18 ms | 17 995 | parsed |
+| S5: 46 `<p>` of 64 fresh names `=1` (16 KiB) | — | 0.90 / 0.97 ms | 6 181 | parsed (157 ns per unit) |
+| S5: `<body>`, 21 `<i>` of 64 fresh names `=1` | — | 1.28 / 1.38 ms | 24 604 | parsed, reparse declined |
+| S6: `<b>`, 200 `<i>`, `<div>`, 256 `</b>` | — | 1.08 / 1.11 ms | 22 644 | parsed |
+| S6: the same after `<body>` (8 KiB form) | — | 1.25 / 1.25 ms | 24 596 | parsed, reparse declined |
+| S7: 22 x (`<a>` of 49 attributes, 8 `<div>`), residual `<a>` clones | — | 1.63 / 1.71 ms | 23 961 | parsed |
+| S7: 23 such groups | — | 1.71 / 1.79 ms | 25 036 | declined (parse work) |
+| S8: 30 Noah's Ark tags, `<body>`, `&CounterClockwiseContourIntegra` to 16 KiB | — | 3.36 / 3.43 ms | 24 272 | parsed |
+| S8: 15 Noah's Ark tags, the same tail | — | 1.74 / 1.77 ms | 8 601 | parsed (205 ns per unit) |
+| S8: 71 held-name `<html>`, `<body>`, NUL to 16 KiB | — | 2.83 / 2.98 ms | 24 577 | parsed, reparse declined |
+| S9: `<body>`, 82 held-name `<html>`, 35 `x<p>` run out, CR LF to 16 KiB | — | 2.95 / 3.05 ms | 21 912 | parsed |
+| S9: 31 Noah's Ark tags, 73 `x<p>` run out on a last `x`, NUL to 16 KiB | — | 3.32 / 3.45 ms | 24 577 | declined (parse work) |
+| ignored: `<head>` of 64 fresh names in body, to 16 KiB | — | 1.03 / 1.11 ms | 75 | parsed |
+| mix: 12 KiB of the S4 `x<body>` view, then the 15-tag S8 view to the budget's edge | — | 3.44 / 3.61 ms | 21 518 | parsed |
+
+The costliest view the search found per family of the B10 design's shapes,
+median of 15 in ms, admitted and declined: at b954c76, when an attribute cost
+one unit (`reports/.../B10/timing-r3c-b954c76-worst-case-search.txt`), and at
+`a2c8bf3` (`timing-r3c-worst-case-search.txt`):
+
+| Family | Before: admitted | Before: declined | Now: admitted | Now: declined |
+|---|---|---|---|---|
+| S1, other routes to the root merge | 0.57 | 0.67 | 0.55 | 0.66 |
+| S1 control, `<html>` in `<template>` (ignored) | 2.13 | 1.67 | 1.97 | 1.61 |
+| S2, root and body merges alternated | 0.80 | 0.82 | 0.70 | 0.76 |
+| S3, a root merge, then another family | **4.26** | **4.44** | 3.17 | 3.29 |
+| S4, names the element already holds | 3.31 | none | 3.07 | none |
+| S5, fresh names on ordinary elements | 2.29 | 1.55 | 2.20 | 1.40 |
+| S6, a long formatting list, then adoption agencies | 1.10 | 1.27 | 1.12 | 1.25 |
+| S7, residual `<a>` clones | 2.93 | 2.79 | 1.70 | 1.71 |
+| S8, the reparse crossing the budget, then a tail | 3.41 | 3.74 | 3.45 | 2.91 |
+| S9, each family run out, then a tail | 3.22 | 3.64 | 3.08 | 3.46 |
+| tags the tree builder ignores | not searched | | 2.04 | none |
+| mixes of two families (A1.8) | not searched | | 3.64 | 2.95 |
 
 The costliest call found is about **3.6 ms**, the document reparse included:
-28 misnested `<a>` of 64 attributes run out on a last text token, then NUL to
-16 KiB, measured at 3.37 / 3.45 ms in the search and 3.55 / 3.58 ms in the
-per-shape table (min / median of 15, load about 5; the round-3 review measured
-3.46 / 3.56 ms). Once the budget is spent the gate stops the parse only at the
-next tag, so a tail without one is still tokenized to its end, up to about
-1 ms; a NUL flood is the costliest such tail (B10 review R3-3). Without a tail,
-the costliest call is `<body>` and 24 to 32 `<b>` of 63 attributes, whose
-fragment parse takes about half the budget and whose reparse is declined, at
-3.2-3.3 ms. That is the result of the fix-round-3 design's search repeated
-against the production detector (`xss_detector_worst_case_search`, 3 438
-candidates): every reconstruction pop with 16-64 formatting tags of 1-63
-attributes, misnested `<a>` and nested `<nobr>`, Noah's Ark alone, with an
-error flood, rebuilt after `</div>` or walked by `</b>`, twelve-name pools,
-attributes gathered on the root element by repeated `<html>` tags or on the
-body element by repeated `<body>` tags (R3-1; none among the 25 costliest,
-which start at 3.0 ms), the R3-3 tail, each with and without `<body>`, and
-2 000 random heavy views. The figure this document uses for one detector call
-is **about 4 ms**; the computed ceiling, the budget at the costliest unit seen
-(about 148 ns, so about 3.6 ms) plus the tokenizer's run to the next tag after
-it is spent (up to about 1 ms), is about 4.6 ms. A request admits at most
+3.49 / 3.64 ms (min / median of 15, load about 2) for a mix the search's mix
+stage built: 12 KiB of `<body>` tags of 64 names after `x`, which the fragment
+parse ignores and the reparse merges into the body element, then 15 Noah's Ark
+tags, `<body>` and a character-reference tail. Close behind come the shapes
+that spend the budget and then run a tag-free tail to the end of the view
+(S8, S9: 30 or 31 Noah's Ark tags of 62 attributes, then NUL or
+`&CounterClockwiseContourIntegra` to 16 KiB, 3.43-3.46 ms), and the S3 mixes
+of held-name `<html>` tags and Noah's Ark (3.2-3.3 ms). That is the result of
+the fix-round-3 design's search repeated against the production detector
+(`xss_detector_worst_case_search`, 4 337 candidates and 715 mixes): every
+reconstruction pop with 16-64 formatting tags of 1-63 attributes, misnested
+`<a>` and nested `<nobr>`, Noah's Ark alone, with an error flood, rebuilt after
+`</div>` or walked by `</b>`, twelve-name pools, attributes gathered on the
+root or body element (R3-1), the R3-3 tail, the B10 design's shapes S1 to S9
+(every route to the root merge, held-name repeats, fresh-name floods, long
+formatting lists before adoption agencies, residual `<a>` clones, a reparse
+that crosses the budget, each family run out before each tail), tags the tree
+builder ignores, each with and without `<body>` and in the 8 KiB header form,
+2 000 random heavy views, and a mix stage that pairs the families with the
+most ns per unit with those that spend the most units per byte, at every
+sixteenth of the view (B10 design, Addendum 1, A1.8). The figure this document
+uses for one detector call is **about 4 ms**.
+
+The computed ceiling of one call is the budget times the costliest unit, plus
+the one token that crosses the budget, plus the tokenizer work the sink never
+sees. That is the tokenizer's run to the next tag after the budget is spent,
+because the gate can stop the tokenizer only at a tag and every other token is
+dropped but still tokenized (B10 review R3-3), and the tags the tree builder
+ignores, which are tokenized, attributes and all, and never charged: `<body>`
+in the fragment parse, `<head>` in body, `<html>` in `<template>`, an
+unmatched end tag. With the costliest charged unit at about 145 ns (the
+calibration is 148 ns) the budget comes to about 3.6 ms; the uncharged work is
+bounded by the view, about 1 ms for each parse of a 16 KiB view of NUL or of
+ignored tags of 64 attributes. Bytes spent on uncharged work are bytes the
+charged work cannot use, which is why no shape or mix found comes near the
+sum. The search prints each row's units and ns per unit and flags a family
+whose admitted views over a quarter of the budget cost more than 148 ns per
+unit; the rows it flags are all of that uncharged kind: the ignored `<body>`
+tags (243 ns per unit), a Noah's Ark prefix before a character-reference tail
+(205) and 1-byte attribute values, which the per-16-bytes value charge rounds
+to nothing (157). A request admits at most
 `max_html_parse_attempts_per_request` parses (6), of which the header phase may
 take `max_header_html_parse_attempts` (3), all inside the Lane 2 deadline
 (§2.1). A declined view, by the pre-scan or by the budget, is counted under
@@ -811,7 +899,8 @@ already running is never cut short; a request's Lane 2 time is bounded by the
 deadline plus one detector call per phase (the header phase, and the body window
 in which the deadline passes), about 4 ms each at the defaults: the XSS DOM
 detector's parse-work budget bounds its costliest call, the document reparse
-included (§1.3). When it
+and the tokenizer work the meter never sees included, measured up to 3.6 ms
+(§1.3). When it
 passes, the request's remaining Lane 2 work is skipped, the request is marked
 `degraded`, and signals already found stand. In every phase Lane 1 runs before
 Lane 2 and CRS (phase 13) after it, and the deadline skips neither, so they

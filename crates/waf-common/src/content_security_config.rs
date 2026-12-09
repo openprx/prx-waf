@@ -223,8 +223,10 @@ pub struct SemanticBudgetConfig {
     /// running is not interrupted, so one view can overrun it by one
     /// detector call: about 4 ms for the costliest view the XSS detector
     /// admits or declines (measured up to 3.6 ms), the document reparse and
-    /// the tokenizer's run to the next tag after its parse-work budget is
-    /// spent included (`docs/dos-budget.md` §1.3). Audit V1, CS-01: without it one
+    /// the tokenizer work its parse-work meter never sees included: the run to
+    /// the next tag once the budget is spent, and tags the parser ignores
+    /// (`docs/dos-budget.md` §1.3). With the 5 ms default that is about
+    /// 5 + 2 x 4 = 13 ms per request, one call over in each phase. Audit V1, CS-01: without it one
     /// request held a proxy worker thread for 220 ms.
     pub lane2_deadline_ms: u64,
     /// The header phase's slice of [`Self::lane2_deadline_ms`], in
