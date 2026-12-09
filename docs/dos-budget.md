@@ -67,7 +67,7 @@ inspection runs:
 |---|---|---|
 | HTTP/1.1 | about 1 MiB (Pingora `MAX_HEADER_SIZE`) | no (rebuild) |
 | HTTP/2 | `[proxy.http2] max_header_list_size_bytes`, default 64 KiB | yes, at least 1024, no upper bound |
-| HTTP/3 | the same `[proxy.http2] max_header_list_size_bytes`, passed to h3 as `max_field_section_size`; an over-limit head is answered 431 | yes, as for HTTP/2 |
+| HTTP/3 | the same `[proxy.http2] max_header_list_size_bytes`, passed to h3 as `max_field_section_size`; an over-limit head is answered 431. The same value plus 2 bytes also bounds every frame h3 holds whole | yes, as for HTTP/2 |
 
 HTTP/2 and HTTP/3 count a head the same way (name + value + 32 bytes per field,
 RFC 9113 section 6.5.2 and RFC 9114 section 4.2.2), so one setting serves both.
@@ -76,6 +76,28 @@ over-limit head is answered 431 before any inspection and before any upstream
 request. The HTTP/3 refusal is logged with the client address. Refusals of a
 whole head at the transport level are not counted in the metrics on any of the
 three protocols.
+
+On HTTP/3 the same setting also bounds the frames the listener must hold whole
+to parse them: a request's HEADERS and trailing HEADERS frames, and the frames
+of the control stream. A frame that declares a length over the setting plus
+2 bytes (the QPACK field-section prefix) is refused from its frame header,
+before its payload is received:
+
+- an over-limit request head gets the same 431;
+- an over-limit trailer cancels the request stream, with no response and no
+  upstream request;
+- an over-limit control-stream frame closes the connection with
+  `H3_EXCESSIVE_LOAD`.
+
+Frames of unknown type are discarded as they arrive and are never held,
+whatever length they declare. DATA frames are streamed, not held whole; the
+body they carry is bounded by `MAX_H3_REQUEST_BODY`. These refusals are not
+counted in the metrics either; the head and connection refusals are logged
+with the client address. The listener gets this bound from a patched copy of
+the `h3` 0.0.8 crate (`vendor/h3/README.md`), kept until an upstream release
+carries an equivalent one. What HTTP/3 still leaves at quinn's defaults per
+connection, the number of concurrent streams and the flow-control windows, is
+in §5.3.
 
 The header limits reject rather than truncate deliberately: a truncated header
 fold *is* a bypass, so refusing is the only safe answer
@@ -1620,9 +1642,11 @@ number of connections needed to wedge it; it does not bound them.
 
 There is likewise **no configurable connection-concurrency limit** for the proxy
 listener, and no `quinn::TransportConfig` for HTTP/3 — no `max_idle_timeout`,
-no `max_concurrent_bidi_streams`, no `receive_window`. HTTP/3 does set
-`max_early_data_size = u32::MAX` (`crates/gateway/src/http3.rs:106`), which is
-permissive 0-RTT and carries the usual replay surface.
+no `max_concurrent_bidi_streams`, no `receive_window`. The HTTP/3 frames h3
+holds are bounded by the request head limit (§1.1); the number of streams per
+connection and the flow-control windows are still quinn's defaults. HTTP/3 does
+set `max_early_data_size = u32::MAX` (`crates/gateway/src/http3.rs:106`), which
+is permissive 0-RTT and carries the usual replay surface.
 
 Database pool: `storage.max_connections = 20`
 (`configs/default.toml:10`).
