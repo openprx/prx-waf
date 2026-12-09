@@ -782,7 +782,9 @@ impl WafEngine {
         // and the window's offset tells the strict multipart rule whether the
         // buffer starts the body. Its refusal stays out of the community feed.
         let crs_started = metrics::enabled().then(Instant::now);
-        let crs_result = self.owasp.check_with_body(ctx, structured, body_window);
+        let crs_result = self
+            .owasp
+            .check_with_body(ctx, structured, body_window, Some(state.crs_head_mut()));
         if let Some(started) = crs_started {
             metrics::record_lane_duration(metrics::Lane::Crs, started.elapsed());
         }
