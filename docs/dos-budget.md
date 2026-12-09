@@ -58,6 +58,11 @@ These are the only places a client can be refused for a resource reason.
 | `MAX_INSPECTED_BODY_BYTES` | 10 MiB request body | **413** | `crates/gateway/src/context.rs:149` | env `PRXWAF_BODY_INSPECT_MAX_BYTES` |
 | `MAX_H3_REQUEST_BODY` | 10 MiB (HTTP/3 buffer) | **413** | `crates/gateway/src/http3.rs:41` | no (rebuild) |
 
+Two whole-head limits sit in front of these and are enforced by the transport,
+not by the gateway code: the HTTP/1.1 request head is capped at about 1 MiB
+(Pingora `MAX_HEADER_SIZE`), and the HTTP/2 header list at 64 KiB. A larger head
+is refused before any inspection runs.
+
 The header limits reject rather than truncate deliberately: a truncated header
 fold *is* a bypass, so refusing is the only safe answer
 (`crates/gateway/src/context.rs:24-28`). `MAX_FOLDED_HEADER_BYTES` bounds the
@@ -1183,8 +1188,14 @@ reads the body is evaluated in full every time; no shipped rule does.
 
 **Cost model per request.** Header phase: the head part of every rule, plus the
 body part of the rules that read the body. Each later window: the body part of
-the rules whose head part did not match. The head is paid once; the body is paid
-per window.
+the rules whose head part did not match. The rules over the head are evaluated
+once per request; the body is paid per window. Two terms stay linear in the head:
+the fingerprint, a keyed hash of the whole head computed in every window (about
+0.29 ms at a 1 MiB head, release build, so about 47 ms over the 160 windows of a
+10 MiB request), and, on HTTP/3, a second evaluation of the head when the
+buffered body length differs from the declared `Content-Length` (including a
+missing header), because the content length is part of the fingerprint. That
+second evaluation happens once per request, not per window.
 
 | Per request, measured | Figure |
 |---|---|
@@ -1203,7 +1214,7 @@ inflated by the load; the ratios hold.
 
 **What still bounds it, and what is open.** The header phase is linear in the
 head bytes (the CRS engines are linear-time) and bounded only by the gateway's
-head limits (§1.1): about 150 ms is computed at the 1 MiB HTTP/1.1 head. The JSON
+whole-head limits (§1.1: the 1 MiB HTTP/1.1 head and the 64 KiB HTTP/2 header list): about 150 ms is computed at the 1 MiB HTTP/1.1 head. The JSON
 body part is the largest CRS cost left: about 0.25 s per MiB on ordinary JSON,
 and about 85 ms per 64 KiB window, about 1.3 s per MiB, measured under load for
 JSON whose string values are Unicode prose. That cost does not depend on the
