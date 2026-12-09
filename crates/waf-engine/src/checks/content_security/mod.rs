@@ -1359,6 +1359,30 @@ mod tests {
         );
     }
 
+    /// With the default host, Lane 1's SQLI-007 vetoes `req` on the
+    /// JSON-unescaped copy of its body, before Lane 2 runs.
+    fn assert_lane1_vetoes_the_unescaped_tautology(sub: &ContentSecuritySubsystem, req: &RequestCtx) {
+        assert!(req.host_config.defense_config.sqli, "the default host runs Lane 1 SQLi");
+        let mut st = ContentInspectionState::default();
+        match sub.evaluate_scoped(req, InspectionScope::Body, &mut st) {
+            ContentVerdict::LegacyVeto { result } => {
+                assert_eq!(result.rule_id.as_deref(), Some("SQLI-007"), "{result:?}");
+                assert!(
+                    result.detail.ends_with(" in body(json-unescaped)"),
+                    "the veto must come from the unescaped copy: {}",
+                    result.detail
+                );
+            }
+            other => panic!("the default host must veto the escaped tautology in Lane 1, got {other:?}"),
+        }
+    }
+
+    /// Turn Lane 1's SQL injection detector off for `req`'s host, so Lane 2
+    /// sees a request that detector would veto; the other three still run.
+    fn lane1_sqli_off(req: &mut RequestCtx) {
+        Arc::make_mut(&mut req.host_config).defense_config.sqli = false;
+    }
+
     #[test]
     fn laneb_json_unicode_escaped_sqli_fires_only_via_field_extraction() {
         // Lane B acceptance (k3 probe): a SQLi tautology whose quotes are JSON
@@ -1368,6 +1392,12 @@ mod tests {
         // production `AstSqlDetector` fires — driven through the REAL
         // `evaluate_scoped` (preprocess → extraction → detector → score). Shadow
         // keeps it advisory.
+        //
+        // Lane 1 now reads a JSON-unescaped copy of every body, whatever its type,
+        // and its SQLI-007 vetoes both requests below there, before Lane 2 runs.
+        // The default host still blocks them (asserted first); the Lane 2 checks
+        // run with Lane 1's SQLi detector off for the host, and the other three
+        // Lane 1 detectors must stay clean.
         let sub = ContentSecuritySubsystem::with_config(single_family_log_only_rt("sql_injection", "ast"));
         // The body carries the LITERAL six-byte `'` sequences (JSON escape for
         // an apostrophe); only JSON parsing turns them into the `'` quotes that form
@@ -1381,6 +1411,8 @@ mod tests {
         let mut plain = ctx();
         plain.body_preview = Bytes::from_static(b"q=1\\u0027 OR \\u00271\\u0027=\\u00271");
         plain.content_length = plain.body_preview.len() as u64;
+        assert_lane1_vetoes_the_unescaped_tautology(&sub, &plain);
+        lane1_sqli_off(&mut plain);
         let mut st0 = ContentInspectionState::default();
         let plain_sqli = match sub.evaluate_scoped(&plain, InspectionScope::Body, &mut st0) {
             ContentVerdict::Semantic(v) => v.signals.iter().any(|s| s.attack == AttackKind::SqlInjection),
@@ -1397,6 +1429,8 @@ mod tests {
             .insert("content-type".to_string(), "application/json".to_string());
         req.body_preview = Bytes::copy_from_slice(&escaped[..]);
         req.content_length = req.body_preview.len() as u64;
+        assert_lane1_vetoes_the_unescaped_tautology(&sub, &req);
+        lane1_sqli_off(&mut req);
         let mut st = ContentInspectionState::default();
         let verdict = match sub.evaluate_scoped(&req, InspectionScope::Body, &mut st) {
             ContentVerdict::Semantic(v) => v,
@@ -2137,14 +2171,19 @@ mod tests {
         // the pipeline had ALREADY fully inspected. The verdict must now survive.
         let sub = ContentSecuritySubsystem::with_config(wide_body_sqli_rt());
         // JSON-unicode-escaped tautology: the raw body carries only the literal
-        // `'` text so Lane 1 stays clean and Lane 2 gets to run; extraction
-        // unescapes the leaf to `1' OR '1'='1` (same fixture as the Lane B test).
+        // `'` text; extraction unescapes the leaf to `1' OR '1'='1` (same
+        // fixture as the Lane B test). Lane 1's SQLI-007 vetoes it on the
+        // JSON-unescaped copy of the body (asserted first), so Lane 1's SQLi
+        // detector is off for the host to let Lane 2 run; the other three Lane 1
+        // detectors must stay clean.
         let body = wide_json_body(80, "1\\u0027 OR \\u00271\\u0027=\\u00271");
         let mut req = ctx();
         req.headers
             .insert("content-type".to_string(), "application/json".to_string());
         req.body_preview = Bytes::from(body);
         req.content_length = req.body_preview.len() as u64;
+        assert_lane1_vetoes_the_unescaped_tautology(&sub, &req);
+        lane1_sqli_off(&mut req);
 
         let mut st = ContentInspectionState::new(sub.config().budget);
         let verdict = match sub.evaluate_scoped(&req, InspectionScope::Body, &mut st) {
