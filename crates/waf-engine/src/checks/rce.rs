@@ -4,7 +4,7 @@ use std::sync::LazyLock;
 use regex::{Regex, RegexSet};
 use waf_common::{DetectionResult, Phase, RequestCtx};
 
-use super::lane1_match::{self, DFA_2_MIB, Lane1Regex};
+use super::lane1_match::{self, DFA_2_MIB, Lane1Regex, SeparatorShape};
 use super::{Check, Lane1BodyBudget, Lane1Detector};
 
 static RCE_DESCS: &[&str] = &[
@@ -85,13 +85,14 @@ static RCE_DESCS: &[&str] = &[
 // the separator; the bare forms are shape 7 below.
 //
 // Four further shapes are recognised, each scoped so the prose and field-list
-// cases above stay clean. They are separate patterns ([`RCE_001_PIPE`],
-// [`RCE_001_LINE`], [`RCE_001_QUOTED`], [`RCE_001_PAD`]) reported as RCE-001,
-// not alternatives of this one: added to [`RCE_SET`] they multiply the states
-// its lazy DFA has to build, and on a 64 KiB body the set falls off the DFA
-// and runs some 90 times slower. On their own each costs about as much as one
-// more pass of the set, and each runs only on a value that holds the
-// characters it needs.
+// cases above stay clean. They are separate matchers (shapes 4 and 5 in
+// [`SeparatorShape`], shape 6 in [`RCE_001_QUOTED`], shape 7 in
+// [`RCE_001_PAD`]) reported as RCE-001, not alternatives of this one: added to
+// [`RCE_SET`] they multiply the states its lazy DFA has to build, and on a
+// 64 KiB body the set falls off the DFA and runs some 90 times slower. Shapes 4
+// and 5 are matched from their separators in linear time, as their own regexes
+// fell off the lazy DFA on long runs of head chars. Each runs only on a value
+// that holds the characters it needs.
 //
 //  4. **A lone `|` in front of an ambiguous name** (`127.0.0.1|id`). Branch (b)
 //     refuses a single pipe because `?sort=name|id` is a field list, and that
@@ -151,8 +152,9 @@ static RCE_DESCS: &[&str] = &[
 // run char, so a match whose run holds one is also a match that starts at the
 // last such opener, with a shorter opener-free run and the same end; the
 // narrowed form matches the same values and keeps the lazy DFA small. The same
-// holds for the first run of the pipe, line and padded-separator heads, and for
-// RCE-003 and RCE-007, which share the prefix.
+// holds for RCE-003 and RCE-007, which share the prefix, and for the first run
+// of the padded-separator heads; the pipe and line heads of [`SeparatorShape`]
+// are checked from the nearest opener the same way.
 const RCE_001: &str = concat!(
     // (1) value-boundary prefix
     r#"(?:^[^\s|;&`]{1,64}|[=?:,"'\[{(][^\s|;&`=?:,"'\[{(]{0,64})"#,
@@ -178,27 +180,6 @@ const RCE_001: &str = concat!(
     r"(?:rm|chmod|chown|mkfifo|dd|shred|nc|ncat|netcat|wget|curl|base64|bash|sh|zsh|python[23]?|perl|ruby|php|cat)",
     r"[ \t]+(?:[^\s;|&]{1,40}[ \t]+){0,1}(?:[-+]{1,2}[a-z0-9]|[^\s;|&]{0,40}/)",
     r")",
-);
-
-/// RCE-001 shape 4: a lone `|` before an ambiguous command, behind a
-/// value-like head or opening the value.
-const RCE_001_PIPE: &str = concat!(
-    r#"(?:^|[=?:,"'\[{(])"#,
-    r#"(?:(?:[^\s|;&`=?:,"'\[{(]{0,63}[0-9]|[^\s|;&`=?:,"'\[{(]{0,64}[./][A-Za-z0-9_-][^\s|;&`]{0,64})\|[ \t]*|\|)"#,
-    r"(?:cat|ls|dir|sh|fish|nc|python[23]?|perl|ruby|php|exec|system|id|rm|echo|base64)",
-    r"(?:$|[^\w=.|-])",
-);
-
-/// RCE-001 shape 5: a line break as the separator, behind a value-like head or
-/// opening the value, optionally with a separator and blanks in front of it.
-/// The run in front of such a separator may hold a CR; with no separator, a CR
-/// is the break.
-const RCE_001_LINE: &str = concat!(
-    r#"(?:(?:^|[=?:,"'\[{(])(?:[^\s|;&`=?:,"'\[{(]{0,63}[0-9]|[^\s|;&`=?:,"'\[{(]{0,64}[./][A-Za-z0-9_-][^\s|;&`]{0,64})|^|=)"#,
-    r"(?:[^\S\n]*(?:[;&`]{1,2}|\|\|?)[^\S\r\n]*|[^\S\r\n]*)[\r\n][\r\n \t\x0b\x0c]*",
-    r"(?:(?:whoami|uname|passthru|popen|mkfifo|chmod|nmap|ncat|wget|curl|bash|zsh)(?:$|[\s;|&`])",
-    r"|(?:cat|ls|dir|sh|fish|nc|netcat|python[23]?|perl|ruby|php|exec|system|id|rm|echo|base64|chown|dd|shred)",
-    r"(?:[ \t]*(?:$|[\r\n;|&`])|[ \t]+(?:[-+]{1,2}[A-Za-z0-9]|[^\s;|&`]{0,40}/|[0-9])))",
 );
 
 /// RCE-001 shape 6: a command word wrapped whole in quotes right behind a
@@ -410,13 +391,13 @@ const RCE_020_REGEX: Lane1Regex = Lane1Regex {
 /// RCE-020's rule index.
 const RCE_020_RULE: usize = 19;
 
-/// RCE-001's five patterns as standalone matchers: the four scoped shapes for
+/// RCE-001's five shapes as standalone matchers: the four scoped shapes for
 /// every value, and all five for the copy of a value with its word-splitting
 /// quotes, empty expansions and line continuations removed.
 struct Rce001 {
     base: Regex,
-    pipe: Regex,
-    line: Regex,
+    /// Shapes 4 (pipe) and 5 (line break).
+    separators: SeparatorShape,
     quoted: Regex,
     pad: Regex,
 }
@@ -425,8 +406,8 @@ impl Rce001 {
     /// Shapes 4, 5, 6 and 7, each only on a value that holds its separator
     /// (and, for shape 6, a quote; for shape 7, the blank it needs).
     fn scoped_shapes_match(&self, value: &str) -> bool {
-        (value.contains('|') && self.pipe.is_match(value))
-            || (value.contains(['\r', '\n']) && self.line.is_match(value))
+        self.separators.pipe_matches(value)
+            || self.separators.line_matches(value)
             || (value.contains(['\'', '"'])
                 && value.contains([';', '&', '|', '`', '\r', '\n'])
                 && self.quoted.is_match(value))
@@ -452,30 +433,20 @@ impl Rce001 {
 static RCE_001_MATCHERS: LazyLock<Option<Rce001>> = LazyLock::new(|| {
     Some(Rce001 {
         base: RCE_001_BASE_REGEX.build()?,
-        pipe: RCE_001_PIPE_REGEX.build()?,
-        line: RCE_001_LINE_REGEX.build()?,
+        separators: SeparatorShape::build()?,
         quoted: RCE_001_QUOTED_REGEX.build()?,
         pad: RCE_001_PAD_REGEX.build()?,
     })
 });
 
-/// The five RCE-001 matchers as declared.
+/// The RCE-001 regexes as declared; [`SeparatorShape::REGEXES`] has those of
+/// shapes 4 and 5.
 const RCE_001_BASE_REGEX: Lane1Regex = Lane1Regex {
     name: "RCE-001",
     patterns: &[RCE_001],
     set: false,
     finds: false,
     dfa_size_limit: RCE_001_DFA_SIZE_LIMIT,
-};
-const RCE_001_PIPE_REGEX: Lane1Regex = Lane1Regex {
-    name: "RCE-001 pipe shape",
-    patterns: &[RCE_001_PIPE],
-    ..RCE_001_BASE_REGEX
-};
-const RCE_001_LINE_REGEX: Lane1Regex = Lane1Regex {
-    name: "RCE-001 line shape",
-    patterns: &[RCE_001_LINE],
-    ..RCE_001_BASE_REGEX
 };
 const RCE_001_QUOTED_REGEX: Lane1Regex = Lane1Regex {
     name: "RCE-001 quoted shape",
@@ -789,8 +760,8 @@ impl RceCheck {
         if netcat.is_match(value) {
             rules.push(RCE_020_RULE);
         }
-        if rce_001.pipe.is_match(value)
-            || rce_001.line.is_match(value)
+        if rce_001.separators.pipe_matches(value)
+            || rce_001.separators.line_matches(value)
             || rce_001.quoted.is_match(value)
             || rce_001.pad.is_match(value)
         {
@@ -804,15 +775,15 @@ impl RceCheck {
     /// Every regex this detector runs, as the DFA stability test rebuilds them.
     #[doc(hidden)]
     pub fn lane1_regexes() -> Vec<Lane1Regex> {
-        vec![
+        let mut regexes = vec![
             RCE_SET_REGEX,
             RCE_020_REGEX,
             RCE_001_BASE_REGEX,
-            RCE_001_PIPE_REGEX,
-            RCE_001_LINE_REGEX,
             RCE_001_QUOTED_REGEX,
             RCE_001_PAD_REGEX,
-        ]
+        ];
+        regexes.extend(SeparatorShape::REGEXES);
+        regexes
     }
 }
 
@@ -1422,6 +1393,27 @@ mod tests {
                 Some("RCE-001"),
                 "command on the line after a separator must fire: {body:?}"
             );
+        }
+    }
+
+    /// A CR among the blanks in front of a separator that ends the line, which
+    /// a shell reads as part of the blank run (the B55 follow-up ruling).
+    #[test]
+    fn cr_in_front_of_a_separator_before_a_line_break_is_detected() {
+        for body in [
+            "192.0.2.1\r;\nid",
+            "192.0.2.1 \r\r &&\n  cat -n notes",
+            "192.0.2.1\r\u{a0}|\r\nwhoami",
+            "x=\r||\nid",
+        ] {
+            assert_eq!(
+                rule_of("", body).as_deref(),
+                Some("RCE-001"),
+                "command on the line after a CR and a separator must fire: {body:?}"
+            );
+        }
+        for body in ["line one\r;\nid", "Total: 5\r;\ncat"] {
+            assert_eq!(rule_of("", body), None, "{body:?}");
         }
     }
 

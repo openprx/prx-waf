@@ -45,6 +45,15 @@
 //! restarted one char after each match **start**, so overlapping matches are
 //! not lost. Gaps are counted in chars, as `[\s\S]` and `[^)]` take one char
 //! each.
+//!
+//! # Separator-anchored shapes
+//!
+//! RCE-001's pipe and line shapes are a bounded value-like head, a separator,
+//! and a command behind it. As regexes their lazy DFAs track every place a
+//! head might have started and thrash on long runs of head chars, so
+//! [`SeparatorShape`] matches them from their separators instead: a byte
+//! search for each separator, a backward scan of at most 131 chars for the
+//! head, and an anchored regex for the command behind the separator.
 
 use std::iter::Peekable;
 use std::sync::LazyLock;
@@ -217,6 +226,30 @@ const XSS_016_TAG_CLOSER_REGEX: Lane1Regex = helper(
 /// [`Xss016Gap`] checks in code because the gap is measured from it.
 const XSS_016_HANDLER_CLOSER_REGEX: Lane1Regex = helper("XSS-016 handler closer", &[r"(?i)on\w{2,20}\s*="]);
 
+/// The command and its guard behind RCE-001 shape 4's `|`, anchored where the
+/// command starts. Matched on the rest of the value, so `$` is its end.
+const RCE_001_PIPE_COMMAND_REGEX: Lane1Regex = Lane1Regex {
+    finds: false,
+    ..helper(
+        "RCE-001 pipe command",
+        &[r"\A(?:cat|ls|dir|sh|fish|nc|python[23]?|perl|ruby|php|exec|system|id|rm|echo|base64)(?:$|[^\w=.|-])"],
+    )
+};
+
+/// The command and its guard behind RCE-001 shape 5's line break and the
+/// blanks after it, anchored where the command starts.
+const RCE_001_LINE_COMMAND_REGEX: Lane1Regex = Lane1Regex {
+    finds: false,
+    ..helper(
+        "RCE-001 line command",
+        &[concat!(
+            r"\A(?:(?:whoami|uname|passthru|popen|mkfifo|chmod|nmap|ncat|wget|curl|bash|zsh)(?:$|[\s;|&`])",
+            r"|(?:cat|ls|dir|sh|fish|nc|netcat|python[23]?|perl|ruby|php|exec|system|id|rm|echo|base64|chown|dd|shred)",
+            r"(?:[ \t]*(?:$|[\r\n;|&`])|[ \t]+(?:[-+]{1,2}[A-Za-z0-9]|[^\s;|&`]{0,40}/|[0-9])))",
+        )],
+    )
+};
+
 /// The word-char test, compiled once; `None` fails the gap matchers closed.
 static WORD_CHAR: LazyLock<Option<Regex>> = LazyLock::new(|| WORD_CHAR_REGEX.build());
 
@@ -345,6 +378,292 @@ impl Xss016Gap {
     }
 }
 
+/// RCE-001's pipe and line shapes (shapes 4 and 5), matched from their
+/// separators rather than as regexes. The regexes they replace are kept, as
+/// the oracle of the Lane 1 exactness test, in `tests/lane1_exact_parity.rs`;
+/// each method below gives its own and the argument that the two agree.
+pub struct SeparatorShape {
+    pipe_command: Regex,
+    line_command: Regex,
+}
+
+impl SeparatorShape {
+    /// The regexes, as the DFA stability test rebuilds them.
+    pub const REGEXES: [Lane1Regex; 2] = [RCE_001_PIPE_COMMAND_REGEX, RCE_001_LINE_COMMAND_REGEX];
+
+    /// The matcher, or `None` (logged) when a regex does not compile, in
+    /// which case the detector fails closed.
+    pub fn build() -> Option<Self> {
+        Some(Self {
+            pipe_command: RCE_001_PIPE_COMMAND_REGEX.build()?,
+            line_command: RCE_001_LINE_COMMAND_REGEX.build()?,
+        })
+    }
+
+    /// Whether RCE-001's pipe shape matches `value`. The regex it replaces is
+    ///
+    /// ```text
+    /// (?:^|[=?:,"'\[{(])(?:(?:[^\s|;&`]{0,63}[0-9]|[^\s|;&`]{0,64}[./][A-Za-z0-9_-][^\s|;&`]{0,64})\|[ \t]*|\|)
+    /// (?:cat|ls|dir|sh|fish|nc|python[23]?|perl|ruby|php|exec|system|id|rm|echo|base64)(?:$|[^\w=.|-])
+    /// ```
+    ///
+    /// (one line in the pattern). Every match holds a `|`, and the head in
+    /// front of it holds none, so a match exists exactly when, for some `|`
+    /// at `bar`:
+    ///
+    /// * the command and its guard match where the blanks behind `bar` end
+    ///   (a command starts with a letter, so no blank is left over), and the
+    ///   value-like head ends at `bar` (see [`value_like_head_ends_at`]); or
+    /// * the command and its guard match right behind `bar`, and `bar` opens
+    ///   the value (it is the first char, or follows an opener).
+    ///
+    /// **Linear time.** Each `|` is found once. The blank run behind it is
+    /// read only from that `|`; the anchored command regex reads at most the
+    /// longest command and one char; the head scan reads at most 131 chars of
+    /// the run in front of `bar`, which holds no `|` and so belongs to no
+    /// other `|`.
+    pub fn pipe_matches(&self, value: &str) -> bool {
+        let bytes = value.as_bytes();
+        value.match_indices('|').any(|(bar, _)| {
+            let after = bar + 1;
+            let command = after + blanks_from(bytes, after);
+            value
+                .get(command..)
+                .is_some_and(|rest| starts_like_a_command(rest) && self.pipe_command.is_match(rest))
+                && (value_like_head_ends_at(value, bar) || (command == after && opens_value_at(bytes, bar)))
+        })
+    }
+
+    /// Whether RCE-001's line shape matches `value`. The regex it replaces is
+    ///
+    /// ```text
+    /// (?:(?:^|[=?:,"'\[{(])(?:[^\s|;&`]{0,63}[0-9]|[^\s|;&`]{0,64}[./][A-Za-z0-9_-][^\s|;&`]{0,64})|^|=)
+    /// (?:[^\S\n]*(?:[;&`]{1,2}|\|\|?)[^\S\r\n]*|[^\S\r\n]*)[\r\n][\r\n \t\x0b\x0c]*
+    /// (?:(?:whoami|uname|passthru|popen|mkfifo|chmod|nmap|ncat|wget|curl|bash|zsh)(?:$|[\s;|&`])
+    /// |(?:cat|ls|dir|sh|fish|nc|netcat|python[23]?|perl|ruby|php|exec|system|id|rm|echo|base64|chown|dd|shred)
+    /// (?:[ \t]*(?:$|[\r\n;|&`])|[ \t]+(?:[-+]{1,2}[A-Za-z0-9]|[^\s;|&`]{0,40}/|[0-9])))
+    /// ```
+    ///
+    /// (one line in the pattern; the B55 follow-up ruling's text, which lets
+    /// the blanks in front of a separator hold a CR). Call the chars
+    /// `[\r\n \t\x0b\x0c]` line blanks. A command starts with a letter, so
+    /// the line blanks in front of it in a match are a whole run. The break
+    /// the pattern names is that run's first: the run starts after the
+    /// separator, or after the head when there is none (both end in chars
+    /// that are not line blanks), and the pattern allows no break between
+    /// there and its break. So a match exists exactly when, for some run of
+    /// line blanks holding a break, the command and its guard match where the
+    /// run ends, and in front of its first break:
+    ///
+    /// * after the blanks other than `\r` and `\n` (all of them: the head
+    ///   ends in a char that is not blank), the value opens (see
+    ///   [`line_head_ends_at`]); or
+    /// * those blanks follow a separator of one or two chars, and after the
+    ///   blanks other than `\n` in front of it, the value opens.
+    ///
+    /// **Linear time.** Each run of line blanks is read once, by the byte
+    /// search and the skip behind its first break, and the anchored command
+    /// regex reads at most about 50 chars past it. The blanks skipped in front
+    /// of its first break end at that break, and the blanks skipped in front
+    /// of its separator end at that separator, so no two runs skip the same
+    /// chars. A head scan reads at most 131 chars, and none crosses the place
+    /// another starts at, which is followed by a blank, a separator or a
+    /// break, none of which a head holds.
+    pub fn line_matches(&self, value: &str) -> bool {
+        let bytes = value.as_bytes();
+        let mut from = 0;
+        while let Some(found) = bytes
+            .get(from..)
+            .and_then(|rest| rest.iter().position(|&b| b == b'\r' || b == b'\n'))
+        {
+            let first_break = from + found;
+            let after = first_break + 1;
+            let command = after
+                + bytes
+                    .get(after..)
+                    .unwrap_or_default()
+                    .iter()
+                    .take_while(|&&b| is_line_blank(b))
+                    .count();
+            if value
+                .get(command..)
+                .is_some_and(|rest| starts_like_a_command(rest) && self.line_command.is_match(rest))
+                && value.get(..first_break).is_some_and(line_opens_before)
+            {
+                return true;
+            }
+            from = command;
+        }
+        false
+    }
+}
+
+/// Whether `rest` starts with an ASCII lowercase letter, as every command of
+/// shapes 4 and 5 does: the command regexes are asked only where one may
+/// start, which spares a regex call at most separators.
+fn starts_like_a_command(rest: &str) -> bool {
+    rest.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+}
+
+/// A line blank of shape 5, `[\r\n \t\x0b\x0c]`.
+const fn is_line_blank(b: u8) -> bool {
+    matches!(b, b'\r' | b'\n' | b' ' | b'\t' | 0x0b | 0x0c)
+}
+
+/// Whether shape 5's opening, with the separator and the blanks it allows,
+/// fills the end of `text`: the part of the pattern in front of `[\r\n]`.
+fn line_opens_before(text: &str) -> bool {
+    let blanks = start_of_trailing(text, is_inline_blank);
+    if line_head_ends_at(text, blanks) {
+        return true;
+    }
+    let bytes = text.as_bytes();
+    let before = |n: usize| blanks.checked_sub(n).and_then(|at| bytes.get(at)).copied();
+    let one = before(1).is_some_and(|b| matches!(b, b';' | b'&' | b'`' | b'|'));
+    let two = match (before(2), before(1)) {
+        (Some(b'|'), Some(b'|')) => true,
+        (Some(first), Some(second)) => is_chain(first) && is_chain(second),
+        _ => false,
+    };
+    [(one, 1), (two, 2)].into_iter().any(|(holds, len)| {
+        holds
+            && blanks
+                .checked_sub(len)
+                .and_then(|separator| text.get(..separator))
+                .is_some_and(|front| {
+                    line_head_ends_at(text, start_of_trailing(front, |c| c.is_whitespace() && c != '\n'))
+                })
+    })
+}
+
+/// A blank other than a line break, `[^\S\r\n]`.
+const fn is_inline_blank(c: char) -> bool {
+    c.is_whitespace() && c != '\r' && c != '\n'
+}
+
+/// `;`, `&` or a backtick: a char of shape 5's two-char separators.
+const fn is_chain(b: u8) -> bool {
+    matches!(b, b';' | b'&' | b'`')
+}
+
+/// Where the longest run of chars at the end of `text` that `blank` accepts
+/// begins.
+fn start_of_trailing(text: &str, blank: impl Fn(char) -> bool) -> usize {
+    text.char_indices()
+        .rev()
+        .find(|&(_, c)| !blank(c))
+        .map_or(0, |(at, c)| at + c.len_utf8())
+}
+
+/// Whether shape 5's opening, `(?:^|[=?:,"'\[{(])(?:…)|^|=`, ends at `end`:
+/// the value-like head, the start of the value, or a `=`.
+fn line_head_ends_at(value: &str, end: usize) -> bool {
+    end == 0
+        || end.checked_sub(1).and_then(|at| value.as_bytes().get(at)) == Some(&b'=')
+        || value_like_head_ends_at(value, end)
+}
+
+/// The number of spaces and tabs that start `bytes[from..]`.
+fn blanks_from(bytes: &[u8], from: usize) -> usize {
+    bytes
+        .get(from..)
+        .unwrap_or_default()
+        .iter()
+        .take_while(|&&b| b == b' ' || b == b'\t')
+        .count()
+}
+
+/// A value-boundary opener, `[=?:,"'\[{(]`.
+const fn is_opener(c: char) -> bool {
+    matches!(c, '=' | '?' | ':' | ',' | '"' | '\'' | '[' | '{' | '(')
+}
+
+/// A char of the value-like head's run: anything but whitespace, `|`, `;`,
+/// `&` and a backtick. `char::is_whitespace` is the Unicode `White_Space`
+/// property, as the patterns' `\s` is.
+const fn is_head_char(c: char) -> bool {
+    !c.is_whitespace() && !matches!(c, '|' | ';' | '&' | '`')
+}
+
+/// Whether `at` opens the value: it is the start, or follows an opener.
+fn opens_value_at(bytes: &[u8], at: usize) -> bool {
+    at == 0
+        || at
+            .checked_sub(1)
+            .and_then(|k| bytes.get(k))
+            .is_some_and(|&b| is_opener(char::from(b)))
+}
+
+/// Whether the value-like head of RCE-001 shapes 4 and 5,
+///
+/// ```text
+/// (?:^|[=?:,"'\[{(])(?:[^\s|;&`]{0,63}[0-9]|[^\s|;&`]{0,64}[./][A-Za-z0-9_-][^\s|;&`]{0,64})
+/// ```
+///
+/// ends at `end`. Both alternatives start right after an opener, or at the
+/// start of the value. Any opener in the run would do; the nearest one in
+/// front of the part that may hold none gives the shortest run, so it is the
+/// one checked.
+fn value_like_head_ends_at(value: &str, end: usize) -> bool {
+    value.get(..end).is_some_and(|text| digit_head(text) || path_head(text))
+}
+
+/// The digit alternative, up to 63 head chars and an ASCII digit, ending
+/// where `text` ends, behind its anchor: at most 64 run chars, the last a
+/// digit, back to the nearest opener or to the start of the value.
+fn digit_head(text: &str) -> bool {
+    let mut chars = text.chars().rev();
+    if !chars.next().is_some_and(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    // `run` chars of the head have been read when `c` is.
+    for (run, c) in (1_usize..).zip(chars) {
+        if is_opener(c) {
+            return true;
+        }
+        if run == 64 || !is_head_char(c) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The path alternative, up to 64 head chars, a `.` or `/`, a char of
+/// `[A-Za-z0-9_-]` and up to 64 head chars, ending where `text` ends, behind
+/// its anchor. Read backwards, a `.` or `/`
+/// whose next char is in `[A-Za-z0-9_-]`, at most 66 chars from the end, is a
+/// candidate; it needs its nearest opener, or the start of the value, at most
+/// 64 chars further back, with no opener and only run chars between. Of the
+/// candidates still waiting, the one read last is the nearest to that opener,
+/// so it is the only one tracked. At most 131 chars are read.
+fn path_head(text: &str) -> bool {
+    // Run chars read since the candidate that waits for its opener.
+    let mut waiting: Option<usize> = None;
+    let mut next: Option<char> = None;
+    for (read, c) in (1_usize..).zip(text.chars().rev()) {
+        if is_opener(c) {
+            if waiting.is_some() {
+                return true;
+            }
+        } else if !is_head_char(c) {
+            return false;
+        } else if let Some(gap) = waiting {
+            waiting = (gap < 64).then_some(gap + 1);
+        }
+        if matches!(c, '.' | '/')
+            && read <= 66
+            && next.is_some_and(|z| z.is_ascii_alphanumeric() || z == '_' || z == '-')
+        {
+            waiting = Some(0);
+        }
+        if waiting.is_none() && read >= 66 {
+            return false;
+        }
+        next = Some(c);
+    }
+    waiting.is_some()
+}
+
 /// RCE-002, `\$\([^)]{1,200}\)(?:$|[^.(])`, which left the RCE set: the first
 /// `)` after a `$(` is at least one and at most 200 chars after it, and is the
 /// last char or followed by neither `.` nor `(`. `[^)]` cannot pass a `)`, so
@@ -379,6 +698,21 @@ mod tests {
         r"(?:<\s*script|\bon\w{2,20}\s*=|xlink:href|<\s*(?:use|animate|set|foreignobject|maction)\b)",
     );
     const OLD_RCE_002: &str = r"\$\([^)]{1,200}\)(?:$|[^.(])";
+    /// RCE-001 shape 4 as it was before the last-opener rewrite.
+    const OLD_RCE_001_PIPE: &str = concat!(
+        r#"(?:^|[=?:,"'\[{(])"#,
+        r"(?:(?:[^\s|;&`]{0,63}[0-9]|[^\s|;&`]{0,64}[./][A-Za-z0-9_-][^\s|;&`]{0,64})\|[ \t]*|\|)",
+        r"(?:cat|ls|dir|sh|fish|nc|python[23]?|perl|ruby|php|exec|system|id|rm|echo|base64)",
+        r"(?:$|[^\w=.|-])",
+    );
+    /// RCE-001 shape 5 as the B55 follow-up ruling gives it.
+    const OLD_RCE_001_LINE: &str = concat!(
+        r#"(?:(?:^|[=?:,"'\[{(])(?:[^\s|;&`]{0,63}[0-9]|[^\s|;&`]{0,64}[./][A-Za-z0-9_-][^\s|;&`]{0,64})|^|=)"#,
+        r"(?:[^\S\n]*(?:[;&`]{1,2}|\|\|?)[^\S\r\n]*|[^\S\r\n]*)[\r\n][\r\n \t\x0b\x0c]*",
+        r"(?:(?:whoami|uname|passthru|popen|mkfifo|chmod|nmap|ncat|wget|curl|bash|zsh)(?:$|[\s;|&`])",
+        r"|(?:cat|ls|dir|sh|fish|nc|netcat|python[23]?|perl|ruby|php|exec|system|id|rm|echo|base64|chown|dd|shred)",
+        r"(?:[ \t]*(?:$|[\r\n;|&`])|[ \t]+(?:[-+]{1,2}[A-Za-z0-9]|[^\s;|&`]{0,40}/|[0-9])))",
+    );
 
     /// Asserts that `matcher` gives `expected` on every value, and that the
     /// regex it replaces gives the same.
@@ -497,6 +831,220 @@ mod tests {
             table.push((format!("$({})", fill.repeat(n)), expected));
         }
         assert_same(OLD_RCE_002, rce_002, &table);
+    }
+
+    /// Rows that probe the value-like head's bounds: `fill` repeated `n`
+    /// times, as the digit run and as each run of the path form.
+    fn head_bound_rows(separator: &str) -> Vec<(String, bool)> {
+        let mut table = Vec::new();
+        for (fill, n, expected) in [
+            ("a", 63, true),
+            ("a", 64, false),
+            ("\u{e9}", 63, true),
+            ("\u{e9}", 64, false),
+        ] {
+            let run = fill.repeat(n);
+            table.push((format!("{run}1{separator}"), expected));
+            table.push((format!("x={run}1{separator}"), expected));
+            table.push((format!("{fill}{run}=1{separator}"), true));
+        }
+        for (n, expected) in [(64, true), (65, false)] {
+            let run = "a".repeat(n);
+            let wide = "\u{4e2d}".repeat(n);
+            table.push((format!("{run}.b{separator}"), expected));
+            table.push((format!("q=x,{wide}/b{separator}"), expected));
+            table.push((format!(".b{run}{separator}"), expected));
+            table.push((format!("=a/-{wide}{separator}"), expected));
+        }
+        // A candidate whose run to the opener is too long, and one further
+        // back whose run behind it is short enough, or one char too long.
+        let short = "a".repeat(10);
+        for (n, expected) in [(61, true), (62, false)] {
+            let mid = "a".repeat(n);
+            table.push((format!("={short}.b{mid}.cd{separator}"), expected));
+        }
+        table
+    }
+
+    #[test]
+    fn whitespace_is_the_regex_class() {
+        let all: String = (0..=0x0010_ffff_u32).filter_map(char::from_u32).collect();
+        let class = Regex::new(r"\s").unwrap();
+        let by_regex: Vec<usize> = class.find_iter(&all).map(|m| m.start()).collect();
+        let by_char: Vec<usize> = all
+            .char_indices()
+            .filter(|&(_, c)| c.is_whitespace())
+            .map(|(at, _)| at)
+            .collect();
+        assert_eq!(by_regex, by_char);
+    }
+
+    #[test]
+    fn rce_001_pipe_shape_matches_the_old_regex() {
+        let shapes = SeparatorShape::build().unwrap();
+        let mut table = rows(&[
+            ("127.0.0.1|id", true),
+            ("127.0.0.1| id", true),
+            ("127.0.0.1|\t \tcat /etc", true),
+            ("1.2.3.4|python3", true),
+            ("1|python4", false),
+            ("name|id", false),
+            ("|id", true),
+            ("| id", false),
+            ("=|id", true),
+            ("x=|id", true),
+            ("x= |id", false),
+            ("a.b|id", true),
+            ("a.|id", false),
+            (".b|id", true),
+            ("=.b|id", true),
+            ("a//b|id", true),
+            ("a/-|id", true),
+            ("a.b=c=d|id", true),
+            ("q=/x|cat", true),
+            ("1|identity", false),
+            ("1|id=", false),
+            ("1|id.", false),
+            ("1|id-x", false),
+            ("1|id|", false),
+            ("1|id\u{e9}", false),
+            ("1|id\u{a0}", true),
+            ("1|id x", true),
+            ("1 |id", false),
+            ("1\u{a0}|id", false),
+            ("1|\u{a0}id", false),
+            ("a|b|1|id", false),
+            ("a|b=1|id", true),
+            ("x||id", false),
+            ("=||id", false),
+            ("(1|id", true),
+            ("{\"a\":\"1|id\"}", true),
+            ("1;|id", false),
+            ("sort=name|id", false),
+            ("| id |", false),
+            ("", false),
+        ]);
+        table.extend(head_bound_rows("|id"));
+        assert_same(OLD_RCE_001_PIPE, |v| shapes.pipe_matches(v), &table);
+    }
+
+    #[test]
+    fn rce_001_line_shape_matches_the_ruling_regex() {
+        let shapes = SeparatorShape::build().unwrap();
+        let mut table = rows(&[
+            ("127.0.0.1\nid", true),
+            ("127.0.0.1\r\nid", true),
+            ("127.0.0.1\rid", true),
+            ("127.0.0.1 \n\nid", true),
+            ("127.0.0.1;\nid", true),
+            ("127.0.0.1 &&\n  id", true),
+            ("127.0.0.1\r;\nid", true),
+            ("127.0.0.1\r\r ;\nid", true),
+            ("127.0.0.1\u{a0};\nid", true),
+            ("1\r\u{a0};\nid", true),
+            ("1 \r ; \nid", true),
+            ("1;\u{a0}\nid", true),
+            ("1;\r\nid", true),
+            ("1\u{b}\nid", true),
+            ("1\u{3000}\nid", true),
+            ("1\n;\nid", false),
+            ("1\r\n;\nid", false),
+            ("1;;\nid", true),
+            ("1;&\nid", true),
+            ("1;;;\nid", false),
+            ("1||\nid", true),
+            ("1|\nid", true),
+            ("1|||\nid", false),
+            ("1&|\nid", false),
+            ("1|;\nid", false),
+            ("Skills:\npython", false),
+            ("Hello\ncat food", false),
+            ("id: 5\nid", false),
+            ("version 1.2\r\ncat", false),
+            ("line one\r\nid", false),
+            ("pets=dog;\ncat;\nfish", false),
+            ("x=\nid", true),
+            ("x= \r\nid", true),
+            ("\nid", true),
+            ("  \nid", true),
+            ("\r\nid", true),
+            (";\nid", true),
+            ("\u{a0};\nid", true),
+            ("a;\nid", false),
+            ("1\ncat", true),
+            ("1\ncat food", false),
+            ("1\ncat /etc/passwd", true),
+            ("1\ncat -n", true),
+            ("1\ncat\t+x", true),
+            ("1\nrm 5", true),
+            ("1\ncat \n", true),
+            ("1\ncat ;", true),
+            ("1\nwhoami", true),
+            ("1\nwhoami;", true),
+            ("1\nwhoami\u{a0}", true),
+            ("1\nwhoamix", false),
+            ("1\ncurl x", true),
+            ("1\npython3 -c", true),
+            ("1\n \t\u{b}\u{c}\r\nid", true),
+            ("1\n\u{a0}id", false),
+            ("1\nnetcat", true),
+            ("1\nidentity", false),
+            ("1\nx\nid", false),
+            ("1\nx\n2\nid", false),
+            ("1\nx=\nid", true),
+            ("", false),
+            ("\n", false),
+        ]);
+        table.extend(head_bound_rows("\nid"));
+        table.extend(head_bound_rows(";\r\nid"));
+        table.extend(head_bound_rows("\r\u{a0}&&\t\ncat\t-x"));
+        let breaks = "\n".repeat(100);
+        table.push((format!("1{breaks}id"), true));
+        table.push((format!("=1.2{breaks}"), false));
+        assert_same(OLD_RCE_001_LINE, |v| shapes.line_matches(v), &table);
+    }
+
+    /// Both separator shapes against the regexes they replace, on values
+    /// assembled from the chars and words the patterns turn on.
+    #[test]
+    fn separator_shapes_match_the_old_regexes_on_generated_values() {
+        let (long_ascii, long_wide) = ("a".repeat(30), "\u{e9}".repeat(15));
+        let mut pieces = vec![
+            "1", "9", "a", "x", "\u{e9}", "\u{4e2d}", ".", "/", "-", "_", "+", "=", "?", ":", ",", "\"", "'", "[", "{",
+            "(", "|", "||", ";", "&", "&&", "`", " ", "\t", "\r", "\n", "\r\n", "\u{b}", "\u{c}", "\u{a0}", "\u{3000}",
+            "id", "cat", "whoami", "python3", "echo", "ls", "rm", "curl", "dd", "netcat", "/etc", " -n", " 5", "a.b",
+            "1.2", "|id", "| cat", "1|", "\nid", ";\n",
+        ];
+        pieces.extend([long_ascii.as_str(), long_wide.as_str()]);
+        let (old_pipe, old_line) = (
+            Regex::new(OLD_RCE_001_PIPE).unwrap(),
+            Regex::new(OLD_RCE_001_LINE).unwrap(),
+        );
+        let shapes = SeparatorShape::build().unwrap();
+        let mut state = 0x0B53_A4A4_u64;
+        let mut next = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            usize::try_from(state % n as u64).unwrap()
+        };
+        let (mut pipes, mut lines) = (0, 0);
+        for _ in 0..50_000 {
+            let len = 1 + next(24);
+            let value: String = (0..len)
+                .filter_map(|_| pieces.get(next(pieces.len())).copied())
+                .collect();
+            let pipe = old_pipe.is_match(&value);
+            let line = old_line.is_match(&value);
+            assert_eq!(shapes.pipe_matches(&value), pipe, "pipe shape on {value:?}");
+            assert_eq!(shapes.line_matches(&value), line, "line shape on {value:?}");
+            pipes += usize::from(pipe);
+            lines += usize::from(line);
+        }
+        assert!(
+            pipes > 500 && lines > 500,
+            "too few matches: {pipes} pipe, {lines} line"
+        );
     }
 
     #[test]
