@@ -51,19 +51,20 @@ const XSS_017_RULE: usize = 16;
 const XSS_PATTERNS: &[&str] = &[
     // <script...>
     r"(?i)<\s*/?\s*script[\s/>]",
-    // Event handlers: on[event]=
-    r"(?i)\bon(abort|blur|change|click|dblclick|drag|drop|error|focus|hashchange|input|keydown|keypress|keyup|load|message|mousedown|mousemove|mouseout|mouseover|mouseup|paste|popstate|reset|resize|scroll|select|submit|touchend|touchmove|touchstart|unload|wheel)\s*=",
+    // Event handlers: on[event]= (WB-1, see `lane1_match`)
+    r"(?i)(?:^|\W)on(abort|blur|change|click|dblclick|drag|drop|error|focus|hashchange|input|keydown|keypress|keyup|load|message|mousedown|mousemove|mouseout|mouseover|mouseup|paste|popstate|reset|resize|scroll|select|submit|touchend|touchmove|touchstart|unload|wheel)\s*=",
     // ── XSS-003 — javascript: URI ────────────────────────────────────────
     // The letter-by-letter `[\s]*` spacing is kept (it is what defeats
     // `j a v a s c r i p t:` obfuscation), but the bare colon match blocked
     // any prose that names the language with a colon after it —
     // "JavaScript: The Good Parts", "JavaScript: null vs undefined" — which
     // is everyday CMS/blog/docs content. A URI is only dangerous if
-    // something executable follows the colon.
+    // something executable follows the colon. The boundaries after `top`,
+    // `self` and `this` end the pattern: WB-2.
     concat!(
         r"(?i)j[\s]*a[\s]*v[\s]*a[\s]*s[\s]*c[\s]*r[\s]*i[\s]*p[\s]*t[\s]*:[\s]{0,4}",
         r"(?:[a-z_$][\w$.]{0,32}[\s]{0,4}[(\[]",
-        r"|//|/\*|void|alert|prompt|confirm|eval|document|window|location|top\b|self\b|this\b",
+        r"|//|/\*|void|alert|prompt|confirm|eval|document|window|location|top(?:$|\W)|self(?:$|\W)|this(?:$|\W)",
         r"|fetch|import|new[\s]|&#|%[0-9a-f]{2}|\\u00)",
     ),
     // vbscript:
@@ -74,16 +75,16 @@ const XSS_PATTERNS: &[&str] = &[
     r"(?i)data:\s*text/html",
     // document.cookie / document.write / document.location
     r"(?i)document\s*\.\s*(cookie|write|writeln|body|location|domain|referrer)",
-    // eval(
-    r"(?i)\beval\s*\(",
+    // eval( (WB-1)
+    r"(?i)(?:^|\W)eval\s*\(",
     // ── XSS-009 — `.innerHTML =` ─────────────────────────────────────────
     // A bare `.innerHTML =` is ordinary JavaScript and appears in every
     // code-review / snippet-sharing payload (`el.innerHTML = escapeHtml(x)`).
     // Only an assignment whose right-hand side actually starts markup is a
     // sink being fed a payload.
     r"(?i)\.innerHTML\s*=\s*[`'\x22]?\s*(?:<|&lt;|&#)",
-    // fromCharCode
-    r"(?i)\bfromCharCode\b",
+    // fromCharCode (WB-1, WB-2)
+    r"(?i)(?:^|\W)fromCharCode(?:$|\W)",
     // ── XSS-011 — HTML numeric character reference ───────────────────────
     // `&#<any number>;` matched every typographic entity in ordinary rich
     // text (`Caf&#233;`, `&#8217;`, `&#8212;`) — a 403 on any CMS/editor
@@ -96,7 +97,12 @@ const XSS_PATTERNS: &[&str] = &[
         r"|(?:&#\s*x?0*[0-9a-fA-F]{1,6}\s*;){8,})",
     ),
     // <svg onload=...>
-    r"(?i)<\s*svg[^>]*\bon\w+\s*=",
+    //
+    // Was `<\s*svg[^>]*\bon\w+\s*=` (WB-5): the boundary before `o` needs a
+    // non-word char in front of it. With an empty `[^>]*` that char is the
+    // `g` of `svg`, so the run is never empty and its last char is a non-word
+    // char other than `>`.
+    r"(?i)<\s*svg[^>]*[^>\w]on\w+\s*=",
     // <img src=javascript:
     r"(?i)<\s*img[^>]*src\s*=\s*javascript:",
     // <iframe ...>

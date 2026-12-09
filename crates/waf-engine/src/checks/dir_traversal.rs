@@ -90,7 +90,8 @@ const TRAVERSAL_PATTERNS: &[&str] = &[
     // `[A-Za-z]:\` matched every Windows path a user ever pastes into a bug
     // report or a log shipper sends (`C:\Users\alice\Desktop\report.xlsx`).
     // Windows LFI targets the system tree, so that is all this matches now.
-    r"(?i)[a-z]:[\\/]{1,2}(?:windows|winnt|inetpub|xampp|wamp|boot\.ini)\b",
+    // The trailing boundary is WB-2 (see `lane1_match`).
+    r"(?i)[a-z]:[\\/]{1,2}(?:windows|winnt|inetpub|xampp|wamp|boot\.ini)(?:$|\W)",
 ];
 
 /// Directory traversal / path injection detection checker.

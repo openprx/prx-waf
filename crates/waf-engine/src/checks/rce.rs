@@ -145,9 +145,17 @@ static RCE_DESCS: &[&str] = &[
 // shell's word-splitting quotes, empty expansions and line continuations
 // removed (see [`without_shell_quoting`]), so `w'h'oami`, `c"u"rl`,
 // `who$()ami` and `;$1 id` read as the commands a shell would run.
+//
+// The run after an opener in the value-boundary prefix holds no opener (the
+// "last opener" form). The old run allowed them, but every opener is itself a
+// run char, so a match whose run holds one is also a match that starts at the
+// last such opener, with a shorter opener-free run and the same end; the
+// narrowed form matches the same values and keeps the lazy DFA small. The same
+// holds for the first run of the pipe, line and padded-separator heads, and for
+// RCE-003 and RCE-007, which share the prefix.
 const RCE_001: &str = concat!(
     // (1) value-boundary prefix
-    r#"(?:^[^\s|;&`]{1,64}|[=?:,"'\[{(][^\s|;&`]{0,64})"#,
+    r#"(?:^[^\s|;&`]{1,64}|[=?:,"'\[{(][^\s|;&`=?:,"'\[{(]{0,64})"#,
     r"(?:",
     // (a) any separator + unambiguous command, bare
     r"[|;&`]{1,2}[ \t]*",
@@ -176,7 +184,7 @@ const RCE_001: &str = concat!(
 /// value-like head or opening the value.
 const RCE_001_PIPE: &str = concat!(
     r#"(?:^|[=?:,"'\[{(])"#,
-    r"(?:(?:[^\s|;&`]{0,63}[0-9]|[^\s|;&`]{0,64}[./][A-Za-z0-9_-][^\s|;&`]{0,64})\|[ \t]*|\|)",
+    r#"(?:(?:[^\s|;&`=?:,"'\[{(]{0,63}[0-9]|[^\s|;&`=?:,"'\[{(]{0,64}[./][A-Za-z0-9_-][^\s|;&`]{0,64})\|[ \t]*|\|)"#,
     r"(?:cat|ls|dir|sh|fish|nc|python[23]?|perl|ruby|php|exec|system|id|rm|echo|base64)",
     r"(?:$|[^\w=.|-])",
 );
@@ -186,7 +194,7 @@ const RCE_001_PIPE: &str = concat!(
 /// The run in front of such a separator may hold a CR; with no separator, a CR
 /// is the break.
 const RCE_001_LINE: &str = concat!(
-    r#"(?:(?:^|[=?:,"'\[{(])(?:[^\s|;&`]{0,63}[0-9]|[^\s|;&`]{0,64}[./][A-Za-z0-9_-][^\s|;&`]{0,64})|^|=)"#,
+    r#"(?:(?:^|[=?:,"'\[{(])(?:[^\s|;&`=?:,"'\[{(]{0,63}[0-9]|[^\s|;&`=?:,"'\[{(]{0,64}[./][A-Za-z0-9_-][^\s|;&`]{0,64})|^|=)"#,
     r"(?:[^\S\n]*(?:[;&`]{1,2}|\|\|?)[^\S\r\n]*|[^\S\r\n]*)[\r\n][\r\n \t\x0b\x0c]*",
     r"(?:(?:whoami|uname|passthru|popen|mkfifo|chmod|nmap|ncat|wget|curl|bash|zsh)(?:$|[\s;|&`])",
     r"|(?:cat|ls|dir|sh|fish|nc|netcat|python[23]?|perl|ruby|php|exec|system|id|rm|echo|base64|chown|dd|shred)",
@@ -207,7 +215,7 @@ const RCE_001_LINE: &str = concat!(
 /// JSON body undecoded; the `\` of a closing `\"` also ends an argument-less
 /// `whoami` or `uname`.
 const RCE_001_QUOTED: &str = concat!(
-    r#"(?:^[^\s|;&`]{0,64}|[=?:,"'\[{(][^\s|;&`]{0,64})[^\S\n]*"#,
+    r#"(?:^[^\s|;&`]{0,64}|[=?:,"'\[{(][^\s|;&`=?:,"'\[{(]{0,64})[^\S\n]*"#,
     r"(?:[;&`\r\n]{1,2}|\|\|?)[ \t]*",
     r#"(?:(?:'(?:whoami|uname)'|\\?"(?:whoami|uname)\\?")[ \t]*(?:$|[;|&`\r\n"\\])"#,
     r"|(?:'(?:whoami|uname|curl|wget|nc|ncat|netcat|nmap|bash|zsh|sh|python[23]?|perl|ruby|php|cat|rm|chmod|base64|mkfifo)'",
@@ -220,7 +228,7 @@ const RCE_001_QUOTED: &str = concat!(
 /// shape list above. Every branch needs a CR, VT, FF or non-ASCII blank and a
 /// separator, which is what [`Rce001::may_hold_a_padded_separator`] checks.
 const RCE_001_PAD: &str = concat!(
-    r#"(?:^[^\s|;&`]{1,64}|[=?:,"'\[{(][^\s|;&`]{0,64})"#,
+    r#"(?:^[^\s|;&`]{1,64}|[=?:,"'\[{(][^\s|;&`=?:,"'\[{(]{0,64})"#,
     r"(?:",
     // (e) a run of Unicode blanks, VT or FF, then a non-pipe separator
     r"[^\S \t\r\n]+(?:[;&`]{1,2}|\|\|)",
@@ -234,7 +242,7 @@ const RCE_001_PAD: &str = concat!(
     r"|",
     // (g) a value-like head, a run holding a blank other than a space, tab or
     //     line feed, then any separator and blanks
-    r#"(?:^|[=?:,"'\[{(])(?:[^\s|;&`]{0,63}[0-9]|[^\s|;&`]{0,64}[./][A-Za-z0-9_-][^\s|;&`]{0,64})"#,
+    r#"(?:^|[=?:,"'\[{(])(?:[^\s|;&`=?:,"'\[{(]{0,63}[0-9]|[^\s|;&`=?:,"'\[{(]{0,64}[./][A-Za-z0-9_-][^\s|;&`]{0,64})"#,
     r"[^\S\n]*[^\S \t\n][^\S\n]*(?:[;&`]{1,2}|\|\|?)[ \t]*",
     r"(?:whoami|uname|passthru|popen|mkfifo|chmod|nmap|ncat|wget|curl|bash|zsh",
     r"|cat|ls|dir|sh|fish|nc|python[23]?|perl|ruby|php|exec|system|id|rm|echo|base64)",
@@ -278,13 +286,18 @@ const RCE_PATTERNS: &[&str] = &[
     // RCE-001 (an injected `` `id` `` sits directly behind the value head,
     // a code span in prose does not) plus the requirement that the span
     // actually starts with a command word.
+    //
+    // The boundary after the command word was `\b[^`]{0,200}` (WB-5, see
+    // `lane1_match`): it needs a non-word char after the word's last letter,
+    // which is the closing backtick when the run is empty and the run's first
+    // char otherwise.
     concat!(
-        r#"(?:^[^\s|;&`]{1,64}|[=?:,"'\[{(][^\s|;&`]{0,64})"#,
+        r#"(?:^[^\s|;&`]{1,64}|[=?:,"'\[{(][^\s|;&`=?:,"'\[{(]{0,64})"#,
         r"`[ \t]*(?:/[a-z][a-z0-9/_.-]{0,24}/)?",
         r"(?:cat|ls|dir|id|whoami|uname|wget|curl|nc|ncat|nmap|bash|sh|zsh|python[23]?|perl|ruby|php",
         r"|rm|chmod|mkfifo|echo|base64|touch|mv|cp|dd|env|printenv|hostname|ifconfig|netstat|ps|which",
         r"|system|exec|powershell|cmd)",
-        r"\b[^`]{0,200}`",
+        r"(?:`|[^`\w][^`]{0,199}`)",
     ),
     // Sensitive file paths
     r"(?i)/etc/passwd",
@@ -296,10 +309,11 @@ const RCE_PATTERNS: &[&str] = &[
     // (`cd /tmp && ls`) or prose. Because the prefix already does the
     // filtering, a *bare* command with blanks around `&&` is safe to keep
     // here — that is the one shape RCE-001 branch (a)/(b) cannot see. The
-    // run in front of `&&` is any blank but a line feed, a CR included.
+    // run in front of `&&` is any blank but a line feed, a CR included. The
+    // trailing boundary is WB-2.
     concat!(
-        r#"(?:^[^\s|;&`]{1,64}|[=?:,"'\[{(][^\s|;&`]{0,64})[^\S\n]*"#,
-        r"&&[ \t]*(?:cat|ls|wget|curl|bash|sh|nc|nmap|python|perl|ruby|rm|chmod|echo|base64|mkfifo)\b",
+        r#"(?:^[^\s|;&`]{1,64}|[=?:,"'\[{(][^\s|;&`=?:,"'\[{(]{0,64})[^\S\n]*"#,
+        r"&&[ \t]*(?:cat|ls|wget|curl|bash|sh|nc|nmap|python|perl|ruby|rm|chmod|echo|base64|mkfifo)(?:$|\W)",
     ),
     // PHP opening tag
     r"<\?php",
@@ -307,22 +321,25 @@ const RCE_PATTERNS: &[&str] = &[
     // The bare word blocked every Windows incident ticket that names the
     // binary ("cmd.exe crashed on the CI runner"). An execution attempt is
     // either a full path to the binary or an invocation with a switch.
-    r"(?i)(?:[\\/]cmd\.exe\b|cmd\.exe\b[\s\x22']{0,4}[/-][a-z])",
+    // WB-2 ends the first alternative; the boundary of the second always
+    // held (WB-3), a non-word char follows `exe` there.
+    r"(?i)(?:[\\/]cmd\.exe(?:$|\W)|cmd\.exe[\s\x22']{0,4}[/-][a-z])",
     // ── RCE-010 — PowerShell ─────────────────────────────────────────────
     // Same reasoning: `\bpowershell\b` blocked "run the powershell script".
     // Require the invocation shape (a path, or a switch such as `-nop`,
-    // `-enc`, `-w hidden`).
-    r"(?i)(?:[\\/]powershell(?:\.exe)?\b|\bpowershell(?:\.exe)?\b[\s\x22']{0,4}[-/][a-z])",
-    // PHP functions commonly used in webshells
-    r"(?i)\bbase64_decode\s*\(",
-    r"(?i)\bsystem\s*\(",
+    // `-enc`, `-w hidden`). WB-2 ends the first alternative, WB-1 opens the
+    // second, and its boundary before the switch always held (WB-3).
+    r"(?i)(?:[\\/]powershell(?:\.exe)?(?:$|\W)|(?:^|\W)powershell(?:\.exe)?[\s\x22']{0,4}[-/][a-z])",
+    // PHP functions commonly used in webshells (WB-1 for these five)
+    r"(?i)(?:^|\W)base64_decode\s*\(",
+    r"(?i)(?:^|\W)system\s*\(",
     // `exec(` — but not the JavaScript method call `re.exec(s)` /
     // `$exec(`, which is ordinary code in a snippet-sharing or code-review
     // payload. A PHP webshell `exec($_GET['c'])` still fires.
     r"(?i)(?:^|[^\w.$])exec\s*\(",
-    r"(?i)\bpassthru\s*\(",
-    r"(?i)\bshell_exec\s*\(",
-    r"(?i)\bpopen\s*\(",
+    r"(?i)(?:^|\W)passthru\s*\(",
+    r"(?i)(?:^|\W)shell_exec\s*\(",
+    r"(?i)(?:^|\W)popen\s*\(",
     // Windows %SYSTEMROOT%
     r"(?i)%SystemRoot%",
     // ── RCE-018/019 — curl / wget fetching an external URL ───────────────
@@ -340,13 +357,13 @@ const RCE_PATTERNS: &[&str] = &[
     // containing the token `nc` and, anywhere later in the same value, a
     // `-e`/`-l` matched (`{"state":"nc","tag":"e-learning"}`). The flag has
     // to belong to the same invocation, so it must arrive within a few
-    // argument tokens.
-    r"(?i)\bnc(?:at)?[ \t]+(?:[^\s;|&]{1,40}[ \t]+){0,4}-[el]\b",
+    // argument tokens. WB-1, WB-2.
+    r"(?i)(?:^|\W)nc(?:at)?[ \t]+(?:[^\s;|&]{1,40}[ \t]+){0,4}-[el](?:$|\W)",
     // Interpreter exec flag: `sh -c id`, `bash -c "..."`, `python -c "..."`,
     // `perl -e`, `ruby -e`, `node -e`, `--command`/`-eval` variants. Plain
     // command injection through an interpreter that carries no shell
-    // metacharacter otherwise slips past every pattern above.
-    r"(?i)\b(?:sh|bash|zsh|ksh|dash|ash|busybox|python[0-9.]*|perl|ruby|node|nodejs|php|pwsh|powershell)\s+-{1,2}(?:c|e|eval|command)\b",
+    // metacharacter otherwise slips past every pattern above. WB-1, WB-2.
+    r"(?i)(?:^|\W)(?:sh|bash|zsh|ksh|dash|ash|busybox|python[0-9.]*|perl|ruby|node|nodejs|php|pwsh|powershell)\s+-{1,2}(?:c|e|eval|command)(?:$|\W)",
 ];
 
 /// RCE-001's five patterns as standalone matchers: the four scoped shapes for

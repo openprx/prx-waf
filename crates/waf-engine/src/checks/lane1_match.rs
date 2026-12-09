@@ -7,6 +7,30 @@
 //! that declaration with its own lazy DFA cache capacity. The detectors list
 //! their declarations through a `lane1_regexes()` function, which is how the
 //! DFA stability test rebuilds each regex exactly as production does.
+//!
+//! # No Unicode word boundary
+//!
+//! A Unicode `\b` makes the `regex` crate's lazy DFA quit at the first
+//! non-ASCII byte and hand the search to the `PikeVM`, about a hundred times
+//! slower. No Lane 1 pattern holds one. Each `\b` the patterns had was replaced
+//! by an exact equivalent, tagged at the pattern with its rule ("word char" is
+//! the Unicode `\w`; under `(?i)` the `k` and `s` of a keyword also match
+//! U+212A and U+017F, both word chars, which changes none of this):
+//!
+//! * **WB-1.** Nothing in the pattern precedes the `\b` (the pattern or a
+//!   top-level alternative starts there) and a word char always follows it:
+//!   `(?:^|\W)`. The boundary holds exactly when the char before is absent or
+//!   not a word char, and consuming that char changes nothing these regexes
+//!   report, since every one of them is only asked whether it matches.
+//! * **WB-2.** The mirror: nothing follows the `\b` and a word char always
+//!   precedes it: `(?:$|\W)`.
+//! * **WB-3.** One neighbour is always a word char and the other never is:
+//!   the `\b` always held and is deleted.
+//! * **WB-5.** A neighbour is a class that can hold either kind of char: the
+//!   pattern is restructured by hand, with the proof next to it.
+//!
+//! The rule WB-4, `(?-u:\b)` between ASCII neighbours, has no site; the DFA
+//! stability test fails on any `\b` outside its (empty) allowlist.
 
 use regex::{Regex, RegexBuilder, RegexSet, RegexSetBuilder};
 use waf_common::{DetectionResult, RequestCtx};

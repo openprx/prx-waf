@@ -55,7 +55,13 @@ const SQLI_PATTERNS: &[&str] = &[
     // keywords still have to be whole words, so prose that merely holds
     // the two words (`the union all but selected`, `union members select
     // a plan`) stays clean.
-    r"(?i)\bunion\b(?:[\s/*(]|all\b)+select\b",
+    //
+    // Was `\bunion\b(?:[\s/*(]|all\b)+select\b` (WB-5, see `lane1_match`):
+    // no boundary lies between `union` and `all`, nor between `all` and
+    // `select` or a second `all`, so the old run always opened and closed
+    // with a separator and put one after every `all`. That language is
+    // exactly the one below; the outer boundaries are WB-1 and WB-2.
+    r"(?i)(?:^|\W)union[\s/*(]+(?:all[\s/*(]+)*select(?:$|\W)",
     // ── SQLI-002 — comment-based injection ───────────────────────────────
     //
     // The original `(--|#|/*…*/)\s*?(select|union|drop|…)` blocked every
@@ -82,25 +88,27 @@ const SQLI_PATTERNS: &[&str] = &[
     // requires the full statement shape (`DROP TABLE`, `DELETE FROM`,
     // `INSERT INTO`, `UPDATE … SET`), so ordinary prose with a semicolon
     // ("update shipped; delete request pending") does not match.
+    // Each trailing boundary is WB-2 (see `lane1_match`).
     concat!(
-        r"(?i)(?:'[\s]*;[\s]*(?:drop|delete|insert|update|exec|select|truncate)\b",
-        r"|;\s*(?:drop|truncate)\s+(?:table|database)\b",
-        r"|;\s*delete\s+from\b",
-        r"|;\s*insert\s+into\b",
-        r"|;\s*update\s+\w{1,64}\s+set\b",
+        r"(?i)(?:'[\s]*;[\s]*(?:drop|delete|insert|update|exec|select|truncate)(?:$|\W)",
+        r"|;\s*(?:drop|truncate)\s+(?:table|database)(?:$|\W)",
+        r"|;\s*delete\s+from(?:$|\W)",
+        r"|;\s*insert\s+into(?:$|\W)",
+        r"|;\s*update\s+\w{1,64}\s+set(?:$|\W)",
         r"|;\s*exec(?:ute)?\s)",
     ),
-    // Time-based blind
-    r"(?i)\b(sleep|benchmark|waitfor[\s]+delay|pg_sleep)\s*\(",
-    // xp_cmdshell
-    r"(?i)\bxp_cmdshell\b",
+    // Time-based blind (WB-1)
+    r"(?i)(?:^|\W)(sleep|benchmark|waitfor[\s]+delay|pg_sleep)\s*\(",
+    // xp_cmdshell (WB-1, WB-2)
+    r"(?i)(?:^|\W)xp_cmdshell(?:$|\W)",
     // INFORMATION_SCHEMA / sys.tables / sysobjects. `information_schema`
     // requires the structural `.<identifier>` form so a bare field named
     // `information_schema` (e.g. `?column=information_schema`) no longer
     // fires, while ANY catalog view/table selected off it (`.triggers`,
     // `.views`, `.statistics`, `.key_column_usage`, … not just the original
     // five) is caught — mirrors the narrowed content-security detector.
-    r"(?i)\b(information_schema\s*\.\s*\w+|sys\.(tables|columns|databases)|sysobjects|sysusers)\b",
+    // WB-1, WB-2: every alternative starts and ends with a word char.
+    r"(?i)(?:^|\W)(information_schema\s*\.\s*\w+|sys\.(tables|columns|databases)|sysobjects|sysusers)(?:$|\W)",
     // ── SQLI-007 — OR/AND always-true tautology ──────────────────────────
     // Two scoped shapes:
     //  * quote context: `or '1'='1'`, now also with no space after the
@@ -112,35 +120,38 @@ const SQLI_PATTERNS: &[&str] = &[
     //    of input, `=`, a quote or a bracket) followed by `or`/`and` and a
     //    number-to-number comparison. Prose puts a word, not a value
     //    boundary, in front of the number (`pick 1 or 2`, `4 or 5 stars`).
+    // WB-1 before the keyword; the boundary after it sits between its last
+    // letter and `\s` or `'`, so it always held (WB-3) and is gone.
     concat!(
-        r"(?i)(?:\b(?:or|and)\b\s*'[^']*'\s*=\s*'",
+        r"(?i)(?:(?:^|\W)(?:or|and)\s*'[^']*'\s*=\s*'",
         r#"|(?:^|[=(,'"\[{:])\s*-?[0-9]+\s+(?:or|and)\s+[0-9]+\s*(?:=|<>|!=|<=?|>=?)\s*[0-9])"#,
     ),
-    // LOAD_FILE()
-    r"(?i)\bload_file\s*\(",
-    // INTO OUTFILE / DUMPFILE
-    r"(?i)\binto[\s]+(outfile|dumpfile)\b",
+    // LOAD_FILE() (WB-1)
+    r"(?i)(?:^|\W)load_file\s*\(",
+    // INTO OUTFILE / DUMPFILE (WB-1, WB-2)
+    r"(?i)(?:^|\W)into[\s]+(outfile|dumpfile)(?:$|\W)",
     // Hex literals 0x41… in an SQL syntactic position (right of an operator
     // / delimiter). A bare long hex run in free text (colour codes, hashes)
-    // no longer fires — only hex used as an SQL operand does.
-    r"(?i)[=(,<>]\s*0x[0-9a-f]{4,}\b",
+    // no longer fires — only hex used as an SQL operand does. WB-2.
+    r"(?i)[=(,<>]\s*0x[0-9a-f]{4,}(?:$|\W)",
     // ── SQLI-011 — quote followed by an SQL keyword ──────────────────────
     // `'\s*(or|and|union|…)` fires on any language that writes an elided
     // article: `l'union fait la force`, `l'and…`, `d'insert…`. The keyword
     // alone is not the signal — the *statement shape* behind it is, so each
     // alternative now demands the syntax that actually makes it SQL.
+    // Each trailing boundary is WB-2.
     concat!(
         r"(?i)(?:'\s*(?:or|and)\s+[^']{0,32}[=<>]",
-        r"|'\s*union\s+(?:all\s+)?select\b",
-        r"|'\s*(?:drop|truncate)\s+(?:table|database)\b",
-        r"|'\s*insert\s+into\b",
-        r"|'\s*update\s+\w{1,64}\s+set\b",
-        r"|'\s*delete\s+from\b",
-        r"|'\s*exec(?:ute)?\b",
+        r"|'\s*union\s+(?:all\s+)?select(?:$|\W)",
+        r"|'\s*(?:drop|truncate)\s+(?:table|database)(?:$|\W)",
+        r"|'\s*insert\s+into(?:$|\W)",
+        r"|'\s*update\s+\w{1,64}\s+set(?:$|\W)",
+        r"|'\s*delete\s+from(?:$|\W)",
+        r"|'\s*exec(?:ute)?(?:$|\W)",
         r"|'\s*select\s+[\w*])",
     ),
-    // MySQL/MSSQL catalog tables
-    r"(?i)\b(mysql\.(user|db)|master\.\.(sysdatabases|sysobjects))\b",
+    // MySQL/MSSQL catalog tables (WB-1, WB-2)
+    r"(?i)(?:^|\W)(mysql\.(user|db)|master\.\.(sysdatabases|sysobjects))(?:$|\W)",
 ];
 
 /// SQL injection detection checker.
