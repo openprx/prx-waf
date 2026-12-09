@@ -1231,6 +1231,11 @@ def build_chain(head_field: str, head_operator: str, head_value: str, head_opts:
         transforms = child["opts"].get("_transforms") or []
         if transforms:
             condition["transform"] = list(transforms)
+        # `multiMatch` is a property of the `SecRule` line that declares it,
+        # like its `t:` list; no shipped chain link declares one, but a link
+        # that did would be evaluated the same way as a head.
+        if "multimatch" in child["opts"]:
+            condition["multi_match"] = True
         if negate:
             condition["negate"] = True
         conditions.append(condition)
@@ -1376,6 +1381,11 @@ def extract_rule(variables: str, operator_str: str, opts: dict,
         # declares no transformation, which in `ModSecurity` means the value is
         # matched exactly as the parser produced it.
         "transform": list(opts.get("_transforms") or []) or None,
+        # `multiMatch`: test the operator against the value before the `t:`
+        # chain and again after every step that changed it, not only against
+        # the final value.  Omitted when absent, so every other rule file stays
+        # byte-identical.
+        "multi_match": True if "multimatch" in opts else None,
         # `!@op`: the condition holds for a value the matcher rejects.  Omitted
         # entirely when the head is positive, so every pre-negation rule file
         # stays byte-identical.
@@ -1466,21 +1476,18 @@ def parse_conf_file(path: str, default_category: str) -> list[dict]:
             continue
         seen_ids.add(rule["crs_id"])
 
-        _warn_transform_gaps(os.path.basename(path), rule, opts)
+        _warn_transform_gaps(os.path.basename(path), rule)
         rules.append({k: v for k, v in rule.items() if v is not None})
 
     return rules
 
 
-def _warn_transform_gaps(source: str, rule: dict, opts: dict) -> None:
-    """Name every transformation property of `rule` the engine cannot honour.
+def _warn_transform_gaps(source: str, rule: dict) -> None:
+    """Name every transformation of `rule` the engine cannot honour.
 
-    Two kinds exist.  A `t:` name outside `ENGINE_TRANSFORMS` is kept in the
-    YAML and makes the engine refuse the rule at load time.  `multiMatch` asks
-    ModSecurity to run the operator after *every* transformation step, not just
-    on the final value; the YAML has no field for it and the engine matches the
-    final value only, so the rule is enforced but can miss a value one of the
-    intermediate forms would have matched.  Neither may disappear silently.
+    A `t:` name outside `ENGINE_TRANSFORMS` is kept in the YAML and makes the
+    engine refuse the rule at load time; it must not disappear silently.
+    `multiMatch` is carried as `multi_match` and needs no warning.
     """
     conditions = [("rule", rule.get("transform") or [])]
     for position, link in enumerate(rule.get("chain") or [], start=1):
@@ -1490,9 +1497,6 @@ def _warn_transform_gaps(source: str, rule: dict, opts: dict) -> None:
             if name.lower() not in ENGINE_TRANSFORMS:
                 print(f"  [warn] {source} rule {rule['crs_id']}: {where} transformation "
                       f"t:{name} is not implemented by the engine; the rule will be refused")
-    if "multimatch" in opts:
-        print(f"  [warn] {source} rule {rule['crs_id']}: multiMatch is not implemented; "
-              f"the engine matches only the fully transformed value")
 
 
 # ── YAML writer ───────────────────────────────────────────────────────────────

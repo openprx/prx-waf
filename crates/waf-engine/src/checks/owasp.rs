@@ -162,6 +162,11 @@ struct YamlRule {
     /// (or with only `t:none`) means upstream.
     #[serde(default)]
     transform: Vec<String>,
+    /// `multiMatch` in `ModSecurity`: test the operator against the value
+    /// before the `t:` chain and again after every step that changed it, not
+    /// only against the fully transformed value. See [`Condition::multi_match`].
+    #[serde(default)]
+    multi_match: bool,
     /// `!@op` in `ModSecurity`: the condition holds for a value the matcher
     /// does *not* accept.
     #[serde(default)]
@@ -192,6 +197,10 @@ struct YamlCondition {
     /// own list.
     #[serde(default)]
     transform: Vec<String>,
+    /// This link's own `multiMatch`; like its `t:` chain, it belongs to the
+    /// `SecRule` line that declares it.
+    #[serde(default)]
+    multi_match: bool,
     #[serde(default)]
     negate: bool,
     #[serde(default)]
@@ -1272,6 +1281,10 @@ fn decode_args(surface: &str) -> Vec<Arg> {
 /// value, or `None` when the chain left it alone.
 type TransformMemo = HashMap<(u32, usize, usize), Option<Rc<str>>>;
 
+/// Same key → every form that chain gave that value on the way
+/// ([`TransformChain::stages`]), or `None` when no step changed it.
+type StagesMemo = HashMap<(u32, usize, usize), Option<Rc<[String]>>>;
+
 /// The response surfaces, attached to a [`RequestView`] for the response phase.
 ///
 /// Kept as an `Option` on the view rather than as a second view type because a
@@ -1388,8 +1401,14 @@ struct RequestView<'a> {
     /// scalar values are therefore tested under [`Self::unmemoised`], and chain
     /// links transform short-lived temporaries and take the uncached path.
     memo: RefCell<TransformMemo>,
+    /// [`Self::memo`] for the `multiMatch` conditions, which test every form a
+    /// chain passes through rather than the last one; same key, same
+    /// soundness argument. Kept apart so a rule without `multiMatch` reads and
+    /// stores exactly what it did before.
+    stages_memo: RefCell<StagesMemo>,
     /// Set while a value that is borrowed from neither the request nor this
-    /// view is being tested; [`Self::transformed`] then bypasses the memo.
+    /// view is being tested; [`Self::transformed`] and [`Self::stages`] then
+    /// bypass their memos.
     memo_bypass: Cell<bool>,
     /// The structured-body scanner's output for this body window, when the
     /// engine's body phase supplied one. `None` everywhere else (header
@@ -1475,6 +1494,7 @@ impl<'a> RequestView<'a> {
             multipart,
             multipart_error,
             memo: RefCell::new(TransformMemo::new()),
+            stages_memo: RefCell::new(StagesMemo::new()),
             memo_bypass: Cell::new(false),
             structured,
         }
@@ -1619,6 +1639,32 @@ impl<'a> RequestView<'a> {
         }
         let produced = chain.apply(value).map(Rc::from);
         self.memo.borrow_mut().insert(key, produced.clone());
+        produced
+    }
+
+    /// Every form `chain` gives `value` on the way ([`TransformChain::stages`]),
+    /// reusing this request's earlier answer for the same chain and value.
+    /// `None` when no step changed it, which is the answer for an identity
+    /// chain and costs no allocation.
+    ///
+    /// Memoised under the same rules as [`Self::transformed`].
+    fn stages(&self, chain: &TransformChain, value: &str) -> Option<Rc<[String]>> {
+        if chain.is_identity() {
+            return None;
+        }
+        let compute = || {
+            let stages = chain.stages(value);
+            (!stages.is_empty()).then(|| Rc::from(stages))
+        };
+        if chain.id == TransformChain::UNINTERNED || self.memo_bypass.get() {
+            return compute();
+        }
+        let key = (chain.id, value.as_ptr() as usize, value.len());
+        if let Some(hit) = self.stages_memo.borrow().get(&key) {
+            return hit.clone();
+        }
+        let produced = compute();
+        self.stages_memo.borrow_mut().insert(key, produced.clone());
         produced
     }
 
@@ -2605,6 +2651,42 @@ impl TransformChain {
         let text = String::from_utf8_lossy(&bytes).into_owned();
         (text != value).then_some(text)
     }
+
+    /// The value after every step that changed it, in chain order: what a
+    /// `multiMatch` condition tests besides the value itself.
+    ///
+    /// `ModSecurity` runs the operator on the untransformed value and then
+    /// again after each transformation that reports a change; a step that
+    /// leaves the value alone does not trigger a test. A step that rewrites
+    /// the bytes into the same text as the form before it (a no-op decode, or
+    /// two invalid sequences that both read as U+FFFD) is not a change the
+    /// operator could tell apart, so it is not listed either. The list
+    /// therefore has at most one entry per step, and a chain of N steps costs
+    /// at most N + 1 operator runs per value. The final form [`Self::apply`]
+    /// computes is always among them: it is the last entry, or the value
+    /// itself when the list is empty.
+    ///
+    /// Each form is converted to text the way [`Self::apply`] converts the
+    /// final one; the next step still reads the bytes, so the chain itself is
+    /// unchanged by being observed.
+    fn stages(&self, value: &str) -> Vec<String> {
+        let mut stages: Vec<String> = Vec::new();
+        let mut current: Option<Vec<u8>> = None;
+        for step in &self.steps {
+            let next = current
+                .as_ref()
+                .map_or_else(|| step.apply(value.as_bytes()), |buffer| step.apply(buffer));
+            let Some(next) = next else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(&next);
+            if text != stages.last().map_or(value, String::as_str) {
+                stages.push(text.into_owned());
+            }
+            current = Some(next);
+        }
+        stages
+    }
 }
 
 // ── Operands ──────────────────────────────────────────────────────────────────
@@ -2826,6 +2908,22 @@ struct Condition {
     /// `ModSecurity` `t:` chain for this condition, applied to every value
     /// before the matcher sees it.
     transform: TransformChain,
+    /// `ModSecurity` `multiMatch`: test the matcher against the value itself
+    /// and against its form after every [`Self::transform`] step that changed
+    /// it ([`TransformChain::stages`]), instead of against the final form
+    /// only. The condition holds for a value when any of those forms satisfies
+    /// it.
+    ///
+    /// This is not a widening of the rule: it is how the rule was written.
+    /// CRS-934100 decodes base64 in the middle of its chain, so the final form
+    /// of a plaintext payload is base64 noise and only the untransformed form
+    /// can carry the pattern; CRS-930110 ends in `t:cmdLine`, which turns the
+    /// `;` of `..;` into a space.
+    ///
+    /// A form that satisfies the condition is what [`Self::hits`] and
+    /// [`Self::advance`] record, as `ModSecurity` records the value as it stood
+    /// when the operator matched in `MATCHED_VAR` and takes `TX:N` from it.
+    multi_match: bool,
     /// `!@op`: the condition holds for values the matcher rejects.
     negate: bool,
     /// Bind this condition's regex groups to `tx:0..` for later conditions.
@@ -2833,6 +2931,35 @@ struct Condition {
 }
 
 impl Condition {
+    /// Whether one form of a value satisfies this condition: the matcher's
+    /// verdict, inverted under `!@op`. A comparison that cannot be made at all
+    /// satisfies neither polarity.
+    fn accepts(&self, subject: &str, ctx: &RequestCtx, state: &ChainState<'_>) -> bool {
+        match self.matcher.test(subject, ctx, state) {
+            Outcome::Match => !self.negate,
+            Outcome::NoMatch => self.negate,
+            Outcome::Unresolvable => false,
+        }
+    }
+
+    /// The forms of `value` this condition tests, in the order it tests them:
+    /// the fully transformed value, or under [`Self::multi_match`] the value
+    /// itself followed by its form after every step that changed it.
+    ///
+    /// Materialised for the chain paths ([`Self::hits`], [`Self::advance`]),
+    /// which keep the forms that matched; [`Self::matches_any`] tests them in
+    /// place.
+    fn subjects<'v>(&self, value: Cow<'v, str>) -> Vec<Cow<'v, str>> {
+        if !self.multi_match {
+            return vec![self.transform.apply(&value).map_or(value, Cow::Owned)];
+        }
+        let stages = self.transform.stages(&value);
+        let mut subjects = Vec::with_capacity(stages.len() + 1);
+        subjects.push(value);
+        subjects.extend(stages.into_iter().map(Cow::Owned));
+        subjects
+    }
+
     /// Short-circuiting test used for the head of every rule.
     ///
     /// Allocation-free on the hot path: the surfaces are already normalised in
@@ -2847,13 +2974,17 @@ impl Condition {
         };
         let empty = ChainState::default();
         field.any_value(view, |value| {
+            if self.multi_match {
+                // The untransformed value first: it is the form a plaintext
+                // payload matches in, and testing it needs no transformation.
+                return self.accepts(value, view.ctx, &empty)
+                    || view
+                        .stages(&self.transform, value)
+                        .is_some_and(|stages| stages.iter().any(|stage| self.accepts(stage, view.ctx, &empty)));
+            }
             let transformed = view.transformed(&self.transform, value);
             let subject = transformed.as_deref().unwrap_or(value);
-            match self.matcher.test(subject, view.ctx, &empty) {
-                Outcome::Match => !self.negate,
-                Outcome::NoMatch => self.negate,
-                Outcome::Unresolvable => false,
-            }
+            self.accepts(subject, view.ctx, &empty)
         })
     }
 
@@ -2861,7 +2992,9 @@ impl Condition {
     ///
     /// Used for the head of a chained rule, which is re-evaluated one value at
     /// a time so each hit can drive the chain on its own — see
-    /// [`CompiledRule::matches`].
+    /// [`CompiledRule::matches`]. Under [`Self::multi_match`] each form that
+    /// satisfies the condition is a hit of its own, carrying the text the
+    /// operator matched.
     fn hits<'v>(&self, view: &'v RequestView<'_>) -> Vec<Cow<'v, str>> {
         let CondField::Request(field) = &self.field else {
             return Vec::new();
@@ -2869,10 +3002,10 @@ impl Condition {
         let empty = ChainState::default();
         let mut hits: Vec<Cow<'v, str>> = Vec::new();
         for value in field.collect_values(view) {
-            let subject: Cow<'v, str> = self.transform.apply(&value).map_or(value, Cow::Owned);
-            match (self.matcher.test(&subject, view.ctx, &empty), self.negate) {
-                (Outcome::Match, false) | (Outcome::NoMatch, true) => hits.push(subject),
-                _ => {}
+            for subject in self.subjects(value) {
+                if self.accepts(&subject, view.ctx, &empty) {
+                    hits.push(subject);
+                }
             }
         }
         hits
@@ -2905,7 +3038,7 @@ impl Condition {
     /// what `ModSecurity` puts in `MATCHED_VARS` and `TX:N`: a later link must
     /// see what its predecessor actually matched.
     fn advance<'v>(&self, view: &'v RequestView<'_>, state: &mut ChainState<'v>) -> bool {
-        let subjects: Vec<Cow<'v, str>> = match &self.field {
+        let values: Vec<Cow<'v, str>> = match &self.field {
             CondField::Request(field) => field.collect_values(view),
             CondField::MatchedValue => std::mem::take(&mut state.matched),
             CondField::Capture(n) => state
@@ -2918,13 +3051,13 @@ impl Condition {
         };
 
         let mut hits: Vec<Cow<'v, str>> = Vec::new();
-        for value in subjects {
-            // `apply` yields an owned `String` or nothing, so the untransformed
-            // subject can be moved into `hits` without keeping a borrow alive.
-            let subject: Cow<'v, str> = self.transform.apply(&value).map_or(value, Cow::Owned);
-            match (self.matcher.test(&subject, view.ctx, state), self.negate) {
-                (Outcome::Match, false) | (Outcome::NoMatch, true) => hits.push(subject),
-                _ => {}
+        for value in values {
+            // The forms are owned or moved, so a matching one can go into
+            // `hits` without keeping a borrow of `value` alive.
+            for subject in self.subjects(value) {
+                if self.accepts(&subject, view.ctx, state) {
+                    hits.push(subject);
+                }
             }
         }
         let Some(first) = hits.first() else {
@@ -3556,6 +3689,7 @@ impl Loader {
             &rule.operator,
             &rule.value,
             &rule.transform,
+            rule.multi_match,
             rule.negate,
             rule.capture,
             &mut bound_captures,
@@ -3571,6 +3705,7 @@ impl Loader {
                     &link.operator,
                     &link.value,
                     &link.transform,
+                    link.multi_match,
                     link.negate,
                     link.capture,
                     &mut bound_captures,
@@ -3631,6 +3766,7 @@ impl Loader {
         operator: &str,
         value: &YamlValue,
         transform: &[String],
+        multi_match: bool,
         negate: bool,
         capture: bool,
         bound_captures: &mut usize,
@@ -3752,6 +3888,7 @@ impl Loader {
             field,
             matcher,
             transform,
+            multi_match,
             negate,
             capture,
         })
@@ -8698,6 +8835,353 @@ rules:
         ] {
             assert!(chain(name).apply(input).is_none(), "t:{name} must borrow for {input:?}");
         }
+    }
+
+    /// A one-rule set reading the `Referer` header (which the parser does not
+    /// decode) through `transform`, with `multi_match` as given and `extra`
+    /// appended to the rule (a chain, a capture).
+    fn multi_match_rule(id: &str, multi_match: bool, pattern: &str, transform: &[&str], extra: &str) -> String {
+        let steps = transform.iter().fold(String::new(), |mut out, t| {
+            let _ = writeln!(out, "      - {t}");
+            out
+        });
+        format!(
+            "version: \"1.0\"\nrules:\n  - id: {id}\n    name: t\n    category: test\n    \
+             severity: critical\n    paranoia: 1\n    field: header_referer\n    operator: regex\n    \
+             value: '{pattern}'\n    transform:\n{steps}    multi_match: {multi_match}\n{extra}    \
+             action: block\n"
+        )
+    }
+
+    /// `multiMatch` tests the untransformed value and each changed form, so a
+    /// value whose final form is noise still meets a pattern written for its
+    /// plain form. Without it only the final form is tested.
+    #[test]
+    fn multi_match_tests_every_form_the_chain_passes_through() {
+        // `abc` is base64 alphabet: `t:base64Decode` turns it into two bytes of
+        // noise. `YWJj` is the base64 of `abc`.
+        let single = OWASPCheck::from_yaml(&multi_match_rule("TEST-SINGLE", false, "^abc$", &["base64Decode"], ""));
+        let multi = OWASPCheck::from_yaml(&multi_match_rule("TEST-MULTI", true, "^abc$", &["base64Decode"], ""));
+        assert_eq!((single.rule_count(), multi.rule_count()), (1, 1));
+
+        let plain = make_ctx_with_header("referer", "abc");
+        assert!(!fires(&single, "TEST-SINGLE", &plain), "the final form is noise");
+        assert!(fires(&multi, "TEST-MULTI", &plain), "the untransformed form matches");
+
+        // The final form keeps matching in both modes.
+        let encoded = make_ctx_with_header("referer", "YWJj");
+        assert!(fires(&single, "TEST-SINGLE", &encoded));
+        assert!(fires(&multi, "TEST-MULTI", &encoded));
+
+        // An intermediate form, neither first nor last: `ABC` → lowercase
+        // `abc` → base64 noise.
+        let steps = ["lowercase", "base64Decode"];
+        let single = OWASPCheck::from_yaml(&multi_match_rule("TEST-SINGLE", false, "^abc$", &steps, ""));
+        let multi = OWASPCheck::from_yaml(&multi_match_rule("TEST-MULTI", true, "^abc$", &steps, ""));
+        let upper = make_ctx_with_header("referer", "ABC");
+        assert!(!fires(&single, "TEST-SINGLE", &upper));
+        assert!(fires(&multi, "TEST-MULTI", &upper), "the lower-cased form matches");
+
+        // And nothing matches that no form matches.
+        assert!(!fires(&multi, "TEST-MULTI", &make_ctx_with_header("referer", "xyz")));
+    }
+
+    /// A step that leaves the value alone is not a form of its own, so a chain
+    /// of N steps is tested at most N + 1 times per value; and the final form
+    /// the single-match path tests is always among the forms tested.
+    #[test]
+    fn multi_match_tests_only_the_forms_a_step_changed() {
+        let chain = |names: &[&str]| {
+            let names: Vec<String> = names.iter().map(|n| (*n).to_owned()).collect();
+            TransformChain::compile("test", &names).unwrap_or_else(|e| panic!("{names:?}: {e}"))
+        };
+        let crs_934100 = chain(&[
+            "urlDecodeUni",
+            "jsDecode",
+            "removeWhitespace",
+            "base64Decode",
+            "urlDecodeUni",
+            "jsDecode",
+            "removeWhitespace",
+        ]);
+        // Nothing to decode, no whitespace: of the steps up to and including
+        // `t:base64Decode`, only that one changes it. (What the later steps
+        // make of the decoded noise depends on the noise.)
+        let up_to_base64 = chain(&["urlDecodeUni", "jsDecode", "removeWhitespace", "base64Decode"]);
+        assert_eq!(up_to_base64.stages("plainword").len(), 1);
+        assert!(crs_934100.stages("plainword").len() <= 4);
+        // `t:base64Decode` keeps only the leading base64 run, so a value that
+        // starts outside the alphabet decodes to nothing: a change, tested as
+        // the empty form.
+        assert_eq!(up_to_base64.stages("..._"), vec![String::new()]);
+        // A value no step changes is tested once, as before `multiMatch`.
+        let crs_942500 = chain(&["urlDecodeUni"]);
+        assert_eq!(crs_942500.stages("plain text"), Vec::<String>::new());
+        assert!(crs_942500.apply("plain text").is_none());
+
+        let lower_decode = chain(&["lowercase", "urlDecodeUni", "removeNulls"]);
+        assert_eq!(
+            lower_decode.stages("ABC%41"),
+            vec!["abc%41".to_owned(), "abcA".to_owned()],
+            "one form per changing step, in chain order; removeNulls changed nothing"
+        );
+        // A step that rewrites the bytes into the text it read is no change.
+        assert_eq!(chain(&["urlDecodeUni"]).stages("100%zz"), Vec::<String>::new());
+
+        let inputs = [
+            "plainword",
+            "a b\tc",
+            "%41%42",
+            "this.constructor('x')",
+            "\\x61\\u0062",
+            "W\u{0}HO AM I",
+            "",
+            "中文 %e4%b8%ad",
+        ];
+        for steps in [
+            &[
+                "urlDecodeUni",
+                "jsDecode",
+                "base64Decode",
+                "urlDecodeUni",
+                "jsDecode",
+                "replaceComments",
+            ][..],
+            &["utf8toUnicode", "urlDecodeUni", "removeNulls", "cmdLine"][..],
+            &["urlDecodeUni", "replaceComments"][..],
+            &["lowercase", "lowercase", "lowercase"][..],
+        ] {
+            let chain = chain(steps);
+            for input in inputs {
+                let stages = chain.stages(input);
+                assert!(stages.len() <= steps.len(), "{steps:?} on {input:?}: {stages:?}");
+                let last = stages.last().map_or(input, String::as_str);
+                assert_eq!(
+                    chain.apply(input).as_deref().unwrap_or(input),
+                    last,
+                    "{steps:?} on {input:?}: the final form must be the last one tested"
+                );
+                assert!(
+                    stages.windows(2).all(|pair| pair.first() != pair.get(1))
+                        && stages.first().map(String::as_str) != Some(input),
+                    "{steps:?} on {input:?}: a form must differ from the one before it: {stages:?}"
+                );
+            }
+        }
+        // `lowercase` thrice changes the value once.
+        assert_eq!(chain(&["lowercase", "lowercase", "lowercase"]).stages("AB").len(), 1);
+    }
+
+    /// The text a chained `multiMatch` head hands its chain is the form the
+    /// operator matched, as `ModSecurity` records it in `MATCHED_VAR` and takes
+    /// `TX:N` from it: neither the bytes off the wire nor the final form when
+    /// an earlier form was the one that matched.
+    #[test]
+    fn a_multi_match_hit_carries_the_form_that_matched() {
+        let matched = |want: &str| {
+            format!("    chain:\n      - field: matched_value\n        operator: equals\n        value: {want}\n")
+        };
+        // The untransformed form matched; the chain sees `abc`, not the noise.
+        let plain = OWASPCheck::from_yaml(&multi_match_rule(
+            "TEST-HIT",
+            true,
+            "^abc$",
+            &["base64Decode"],
+            &matched("abc"),
+        ));
+        assert_eq!(plain.rule_count(), 1);
+        assert!(fires(&plain, "TEST-HIT", &make_ctx_with_header("referer", "abc")));
+        assert!(fires(&plain, "TEST-HIT", &make_ctx_with_header("referer", "YWJj")));
+        // The raw `YWJj` never matched, so it is not what the chain sees.
+        let raw = OWASPCheck::from_yaml(&multi_match_rule(
+            "TEST-HIT",
+            true,
+            "^abc$",
+            &["base64Decode"],
+            &matched("YWJj"),
+        ));
+        assert!(!fires(&raw, "TEST-HIT", &make_ctx_with_header("referer", "YWJj")));
+
+        // Captures come from the form that matched: `A-B` lower-cased.
+        let capture = OWASPCheck::from_yaml(&multi_match_rule(
+            "TEST-CAPTURE",
+            true,
+            "^([a-z])-([a-z])$",
+            &["lowercase", "base64Decode"],
+            "    capture: true\n    chain:\n      - field: tx:1\n        operator: equals\n        value: a\n",
+        ));
+        assert_eq!(capture.rule_count(), 1);
+        assert!(fires(&capture, "TEST-CAPTURE", &make_ctx_with_header("referer", "A-B")));
+        assert!(!fires(
+            &capture,
+            "TEST-CAPTURE",
+            &make_ctx_with_header("referer", "B-A")
+        ));
+    }
+
+    /// `multi_match` on a chain link applies to that link, as `multiMatch` on
+    /// a chained `SecRule` line does.
+    #[test]
+    fn multi_match_on_a_chain_link_applies_to_the_link() {
+        let rule = |multi_match: bool| {
+            format!(
+                "version: \"1.0\"\nrules:\n  - id: TEST-LINK\n    name: t\n    category: test\n    \
+                 severity: critical\n    paranoia: 1\n    field: method\n    operator: equals\n    \
+                 value: GET\n    chain:\n      - field: header_referer\n        operator: regex\n        \
+                 value: '^abc$'\n        transform:\n          - base64Decode\n        \
+                 multi_match: {multi_match}\n    action: block\n"
+            )
+        };
+        let ctx = make_ctx_with_header("referer", "abc");
+        let single = OWASPCheck::from_yaml(&rule(false));
+        let multi = OWASPCheck::from_yaml(&rule(true));
+        assert_eq!((single.rule_count(), multi.rule_count()), (1, 1));
+        assert!(!fires(&single, "TEST-LINK", &ctx));
+        assert!(fires(&multi, "TEST-LINK", &ctx));
+    }
+
+    /// A `multiMatch` rule and a single-match rule sharing one interned chain
+    /// read separate memos within one request, so neither changes what the
+    /// other tests.
+    #[test]
+    fn multi_match_and_single_match_rules_share_a_chain_without_sharing_answers() {
+        let yaml = format!(
+            "{}{}",
+            multi_match_rule("TEST-MULTI", true, "^abc$", &["base64Decode"], ""),
+            multi_match_rule("TEST-SINGLE", false, "^abc$", &["base64Decode"], "")
+                .trim_start_matches("version: \"1.0\"\nrules:\n")
+        );
+        let checker = OWASPCheck::from_yaml(&yaml);
+        assert_eq!(checker.rule_count(), 2);
+        let ids = |ctx: &RequestCtx| {
+            let view = RequestView::new(ctx);
+            checker
+                .rules
+                .iter()
+                .filter(|r| r.matches(&view))
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&make_ctx_with_header("referer", "abc")), vec!["TEST-MULTI"]);
+        assert_eq!(
+            ids(&make_ctx_with_header("referer", "YWJj")),
+            vec!["TEST-MULTI", "TEST-SINGLE"]
+        );
+    }
+
+    /// The forms of one value are remembered per chain: two `multiMatch` rules
+    /// with different chains on the same value in one request each test their
+    /// own chain's forms, whichever runs first.
+    #[test]
+    fn multi_match_rules_with_different_chains_keep_their_own_forms() {
+        let yaml = format!(
+            "{}{}",
+            multi_match_rule("TEST-LOWER", true, "^ywjj$", &["lowercase"], ""),
+            multi_match_rule("TEST-BASE64", true, "^abc$", &["base64Decode"], "")
+                .trim_start_matches("version: \"1.0\"\nrules:\n")
+        );
+        let checker = OWASPCheck::from_yaml(&yaml);
+        assert_eq!(checker.rule_count(), 2);
+        // `YWJj` lower-cases to `ywjj` and base64-decodes to `abc`: each rule
+        // matches only through its own chain's form.
+        let ctx = make_ctx_with_header("referer", "YWJj");
+        for order in [[0, 1], [1, 0]] {
+            let view = RequestView::new(&ctx);
+            let fired: Vec<&str> = order
+                .iter()
+                .filter_map(|&i| checker.rules.get(i))
+                .filter(|r| r.matches(&view))
+                .map(|r| r.id.as_str())
+                .collect();
+            assert_eq!(fired.len(), 2, "order {order:?}: only {fired:?} fired");
+        }
+    }
+
+    /// A negated operator under `multiMatch` holds when some form fails the
+    /// pattern, as upstream negates each operator call (`ModSecurity` v2
+    /// `execute_operator` applies `op_negated` per form; libmodsecurity v3
+    /// runs the operator once per form). So `!@rx` with `multiMatch` fires
+    /// unless every form matches, where the single-match path asks only
+    /// whether the final form fails.
+    #[test]
+    fn a_negated_multi_match_operator_holds_when_any_form_fails_it() {
+        let negated = |multi_match: bool, pattern: &str, transform: &[&str], extra: &str| {
+            let yaml = multi_match_rule("TEST-NEG", multi_match, pattern, transform, extra)
+                .replace("    action: block", "    negate: true\n    action: block");
+            let checker = OWASPCheck::from_yaml(&yaml);
+            assert_eq!(checker.rule_count(), 1);
+            checker
+        };
+
+        // `YWJj` fails `^abc$`; its decoded form `abc` passes it. One failing
+        // form is enough under `multiMatch`; the single-match path sees only
+        // `abc`.
+        let encoded = make_ctx_with_header("referer", "YWJj");
+        let multi = negated(true, "^abc$", &["base64Decode"], "");
+        let single = negated(false, "^abc$", &["base64Decode"], "");
+        assert!(
+            fires(&multi, "TEST-NEG", &encoded),
+            "the untransformed form fails the pattern"
+        );
+        assert!(!fires(&single, "TEST-NEG", &encoded), "the final form passes it");
+
+        // Every form passes: neither fires. No form passes: both fire.
+        let multi = negated(true, "(?i)^abc$", &["lowercase"], "");
+        let single = negated(false, "(?i)^abc$", &["lowercase"], "");
+        let upper = make_ctx_with_header("referer", "ABC");
+        assert!(!fires(&multi, "TEST-NEG", &upper), "`ABC` and `abc` both pass");
+        assert!(!fires(&single, "TEST-NEG", &upper));
+        let other = make_ctx_with_header("referer", "ABD");
+        assert!(fires(&multi, "TEST-NEG", &other));
+        assert!(fires(&single, "TEST-NEG", &other));
+
+        // A chained rule: the hit is the form for which the negated operator
+        // held, which is the text upstream records as `MATCHED_VAR`.
+        let matched = |want: &str| {
+            format!("    chain:\n      - field: matched_value\n        operator: equals\n        value: {want}\n")
+        };
+        let raw = negated(true, "^abc$", &["base64Decode"], &matched("YWJj"));
+        let decoded = negated(true, "^abc$", &["base64Decode"], &matched("abc"));
+        assert!(fires(&raw, "TEST-NEG", &encoded));
+        assert!(
+            !fires(&decoded, "TEST-NEG", &encoded),
+            "`abc` passed the pattern, so it is no hit"
+        );
+    }
+
+    /// The shipped rule set: exactly the eight rules upstream marks
+    /// `multiMatch` are loaded with it, on their head.
+    #[test]
+    fn shipped_multi_match_rules_are_loaded_with_the_flag() {
+        let checker = OWASPCheck::from_directory(&crs_dir());
+        let mut flagged: Vec<&str> = checker
+            .rules
+            .iter()
+            .filter(|r| r.head.multi_match)
+            .map(|r| r.id.as_str())
+            .collect();
+        flagged.sort_unstable();
+        assert_eq!(
+            flagged,
+            vec![
+                "CRS-930110",
+                "CRS-934100",
+                "CRS-934101",
+                "CRS-934130",
+                "CRS-934160",
+                "CRS-942100",
+                "CRS-942131",
+                "CRS-942500"
+            ]
+        );
+        assert!(
+            checker
+                .rules
+                .iter()
+                .chain(&checker.response_rules)
+                .all(|r| r.chain.iter().all(|link| !link.multi_match)),
+            "no shipped chain link declares multiMatch"
+        );
     }
 
     /// A `multipart/form-data` envelope is not `ARGS`.

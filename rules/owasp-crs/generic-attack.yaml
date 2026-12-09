@@ -26,6 +26,7 @@ rules:
       - urlDecodeUni
       - jsDecode
       - removeWhitespace
+    multi_match: true
     action: block
     tags:
       - owasp-crs
@@ -70,6 +71,7 @@ rules:
     transform:
       - urlDecodeUni
       - jsDecode
+    multi_match: true
     action: block
     tags:
       - owasp-crs
@@ -108,6 +110,7 @@ rules:
       - urlDecodeUni
       - jsDecode
       - replaceComments
+    multi_match: true
     action: block
     tags:
       - owasp-crs
@@ -145,6 +148,7 @@ rules:
       - base64Decode
       - urlDecodeUni
       - jsDecode
+    multi_match: true
     action: block
     tags:
       - owasp-crs
