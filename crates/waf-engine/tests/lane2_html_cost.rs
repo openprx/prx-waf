@@ -146,6 +146,10 @@ async fn lane1_and_crs_still_decide_after_the_lane2_deadline() -> TestResult {
         // The header phase is charged at most its slice (B10 fix round 2), so
         // it is the slice that passes here; the rest is the body's.
         assert!(state.lane2_header_deadline_expired(), "{mode}: the header slice passed");
+        assert!(
+            !state.lane2_deadline_expired(),
+            "{mode}: the request-wide deadline did not"
+        );
         assert!(state.is_degraded(), "{mode}: and the request is degraded");
 
         // Lane 1 on: it vetoes before Lane 2 is reached.
@@ -166,6 +170,10 @@ async fn lane1_and_crs_still_decide_after_the_lane2_deadline() -> TestResult {
             "{mode}: a benign request passes, got {benign:?}"
         );
         assert!(state.lane2_header_deadline_expired() && state.is_degraded(), "{mode}");
+        assert!(
+            !state.lane2_deadline_expired(),
+            "{mode}: the request-wide deadline did not"
+        );
 
         // The body phase spends the rest of the deadline before its first
         // detector, and CRS still reads the body.
@@ -294,27 +302,30 @@ fn benign_html_and_json_fields_keep_their_lane2_verdicts() -> TestResult {
     Ok(())
 }
 
-/// A clock that moves a millisecond on every read until it is frozen, then
-/// stays where it is: the header phase looks slow and the body phase free.
+/// A clock that moves `step` on every read until it is frozen, then stays
+/// where it is: the header phase looks slow and the body phase free.
 struct HeaderOnlyTime {
     base: Instant,
+    step_us: u64,
     offset_us: Arc<AtomicU64>,
     stepping: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl HeaderOnlyTime {
-    fn new() -> Self {
+    fn new(step: Duration) -> Self {
         Self {
             base: Instant::now(),
+            step_us: u64::try_from(step.as_micros()).unwrap_or(u64::MAX),
             offset_us: Arc::new(AtomicU64::new(0)),
             stepping: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         }
     }
 
     fn clock(&self) -> Lane2Clock {
-        let (base, offset, stepping) = (self.base, Arc::clone(&self.offset_us), Arc::clone(&self.stepping));
+        let (base, step_us) = (self.base, self.step_us);
+        let (offset, stepping) = (Arc::clone(&self.offset_us), Arc::clone(&self.stepping));
         Lane2Clock::from_fn(move || {
-            let step = if stepping.load(Ordering::SeqCst) { 1_000 } else { 0 };
+            let step = if stepping.load(Ordering::SeqCst) { step_us } else { 0 };
             base + Duration::from_micros(offset.fetch_add(step, Ordering::SeqCst))
         })
     }
@@ -324,31 +335,22 @@ impl HeaderOnlyTime {
     }
 }
 
-/// `<b><p>` pairs closed by `</b>`: the costliest markup the element cap
-/// admits, 256 start tags that the adoption agency grows to 8 260 elements.
-fn adoption(pairs: usize) -> String {
-    let mut s = String::new();
-    for i in 0..pairs {
-        let _ = write!(s, "<b x={i}><p>");
-    }
-    s.push_str(&"</b>".repeat(pairs));
-    s
-}
-
 /// B10 review F2: the header phase may spend only its own slice of the Lane 2
 /// deadline, so expensive header fields cannot starve the body. Two headers of
-/// 256-tag adoption-agency markup and a clock that runs a millisecond per read
-/// while the header phase is inspected: the header phase stops, and the body's
-/// XSS is still scored. Before the slice existed, the header phase spent the
-/// whole 5 ms and the body ran no Lane 2 at all.
+/// markup the parse-work budget admits (255 nested `<div>` and a handler), and
+/// a clock that runs 6 ms per read while the header phase is inspected, past
+/// the whole 5 ms deadline in one detector call: the header phase stops, it is
+/// charged only its slice (fix rounds 2 and 3), and the body's XSS is still
+/// scored. Before the slice existed, the header phase spent the whole deadline
+/// and the body ran no Lane 2 at all; charged in full, it still does.
 #[test]
 fn expensive_headers_cannot_starve_the_body() -> TestResult {
     let cfg = shipped_config()?;
-    let markup = adoption(128);
+    let markup = format!("{}<img src=x onerror=id()>", "<div>".repeat(255));
     let headers = [("referer", markup.as_str()), ("x-forwarded-for", markup.as_str())];
     let body = br#"{"bio":"<img src=x onerror=alert(document.cookie)>"}"#;
     for mode in ["log_only", "enforce"] {
-        let time = HeaderOnlyTime::new();
+        let time = HeaderOnlyTime::new(Duration::from_millis(6));
         let sub = ContentSecuritySubsystem::with_config(compile(&cfg, mode, time.clock())?);
         // Lane 1 is off for this host: its XSS regex would veto the body
         // before Lane 2 runs.
@@ -379,5 +381,57 @@ fn expensive_headers_cannot_starve_the_body() -> TestResult {
         );
         assert_eq!(body_verdict.recommendation, SemanticAction::Block, "{mode}");
     }
+    Ok(())
+}
+
+/// Review round 2, R2-1, in a header: `<body><p>`, 64 formatting elements of
+/// 31 attributes, and 190 `<p>x`, 7.9 KiB, within the header-scope field cap
+/// and every pre-scan cap. At 12cd704 the fragment parse and its document
+/// reparse took about 49 ms in the header phase; the parse-work meter
+/// declines it. The clock never moves, so only the meter can stop the parse:
+/// the header verdict is degraded, the request-wide deadline is untouched, and
+/// the body's XSS is still scored. Lane 1 is off for this host, because its
+/// XSS regex would veto the body before Lane 2 runs.
+#[test]
+fn header_reconstruction_is_declined() -> TestResult {
+    let cfg = shipped_config()?;
+    let mut markup = String::from("<body><p>");
+    for i in 0..64 {
+        markup.push_str("<b");
+        for a in 0..30 {
+            write!(markup, " a{a:x}")?;
+        }
+        write!(markup, " x={i:x}>")?;
+    }
+    markup.push_str(&"<p>x".repeat(190));
+    assert!(markup.len() < 8 * 1024, "within the header-scope field cap");
+    let sub = ContentSecuritySubsystem::with_config(compile(&cfg, "enforce", frozen_clock())?);
+    let body = br#"{"bio":"<img src=x onerror=id()>"}"#;
+    let ctx = request(
+        host(false),
+        "",
+        &[("referer", markup.as_str()), ("content-type", "application/json")],
+        body,
+    );
+    let mut state = ContentInspectionState::new(sub.config().budget);
+
+    let header = sub.evaluate_scoped(&ctx, InspectionScope::Header, &mut state);
+    assert!(
+        matches!(header, ContentVerdict::Semantic(ref v) if v.degraded),
+        "the header view is declined and the verdict degraded, got {header:?}"
+    );
+    assert!(
+        !state.lane2_header_deadline_expired() && !state.lane2_deadline_expired(),
+        "the meter stopped the parse, not the deadline"
+    );
+
+    let ContentVerdict::Semantic(body_verdict) = sub.evaluate_scoped(&ctx, InspectionScope::Body, &mut state) else {
+        return Err("expected a Lane 2 body verdict".into());
+    };
+    assert!(
+        rule_keys(&body_verdict).contains(&"xss.event_handler"),
+        "the body XSS is still scored: {:?}",
+        rule_keys(&body_verdict)
+    );
     Ok(())
 }

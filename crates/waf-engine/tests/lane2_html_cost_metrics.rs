@@ -16,6 +16,7 @@
 //! 230 ms of tree building per request.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -227,6 +228,37 @@ async fn v1_inputs_complete_with_a_degrade_reason() -> TestResult {
         degraded,
         "7 KiB nested: a declined view is counted and degrades the request"
     );
+
+    // Review round 2, R2-1, in a header within every pre-scan cap (B10 fix
+    // round 3): the parse-work meter declines the view, and the decline is
+    // counted where the pre-scan's are, as `lane2_detector/input_cap`.
+    let mut markup = String::from("<body><p>");
+    for i in 0..64 {
+        markup.push_str("<b");
+        for a in 0..30 {
+            write!(markup, " a{a:x}")?;
+        }
+        write!(markup, " x={i:x}>")?;
+    }
+    markup.push_str(&"<p>x".repeat(190));
+    let (_, degraded, moved) = header_phase(
+        &engine,
+        request_with(HashMap::from([
+            ("user-agent".to_string(), BROWSER_UA.to_string()),
+            ("referer".to_string(), markup),
+        ])),
+    )
+    .await?;
+    assert_eq!(
+        (moved.fields_refused, moved.parses_refused),
+        (0, 0),
+        "R2-1 header: admitted and parsed, got {moved:?}"
+    );
+    assert!(
+        moved.views_declined >= 1,
+        "R2-1 header: the meter's decline is counted, got {moved:?}"
+    );
+    assert!(degraded, "R2-1 header: and degrades the request");
 
     // Control: a typical browser request moves no counter and is not
     // degraded.
