@@ -52,10 +52,11 @@ use crate::upstream_timeout::{UpstreamTimeouts, headers_are_streaming};
 /// behave identically out of the box.
 const MAX_H3_REQUEST_BODY: usize = 10 * 1024 * 1024;
 
-/// Longest h3 error text a resolve-error log line carries; longer text is cut
-/// on a character boundary and marked. A backstop: the texts h3 builds itself
-/// are short, and the one that can carry client bytes is not logged at all
-/// ([`h3_resolve_error_text`]).
+/// Longest h3 error text an HTTP/3 log line carries; longer text is cut on a
+/// character boundary and marked. The texts h3 builds itself are short; the
+/// cap bounds what a peer can put in the rest, such as the reason of a
+/// transport-level close, and the stream-error reason that quotes a client's
+/// field bytes is not logged at all ([`h3_resolve_error_text`]).
 const MAX_H3_ERROR_LOG_TEXT: usize = 256;
 
 // The listener needs the patched h3 0.0.8 in `vendor/h3` (see its README), which
@@ -342,7 +343,11 @@ async fn handle_quic_connection(
             }
             Ok(None) => break,
             Err(e) => {
-                warn!("HTTP/3 accept error: {e}: ip={client_ip}");
+                warn!(
+                    "HTTP/3 accept error: {}: ip={}",
+                    capped_log_text(&e.to_string(), MAX_H3_ERROR_LOG_TEXT),
+                    client_ip
+                );
                 break;
             }
         }
@@ -356,22 +361,34 @@ async fn handle_quic_connection(
 /// A stream error is logged by its code alone: for a malformed request h3's
 /// reason quotes the offending field's name and value bytes, which are the
 /// client's and can be anything it sent. The other errors print sizes, codes or
-/// h3's own messages, cut at [`MAX_H3_ERROR_LOG_TEXT`] bytes as a backstop.
+/// h3's own messages, through [`capped_log_text`] as a backstop.
 fn h3_resolve_error_text(e: &h3::error::StreamError) -> String {
     match e {
         h3::error::StreamError::StreamError { code, .. } => format!("stream error {code:?}"),
-        other => capped_log_text(other.to_string(), MAX_H3_ERROR_LOG_TEXT),
+        other => capped_log_text(&other.to_string(), MAX_H3_ERROR_LOG_TEXT),
     }
 }
 
-/// `text` cut to at most `max` bytes on a character boundary, with a marker
-/// when anything was cut.
-fn capped_log_text(mut text: String, max: usize) -> String {
-    if text.len() > max {
-        text.truncate(text.floor_char_boundary(max));
-        text.push_str("…(truncated)");
+/// `text` for one log line: control characters escaped, so a peer's text
+/// cannot start a line of its own, then cut to at most `max` bytes on a
+/// character boundary, with a marker when anything was cut.
+fn capped_log_text(text: &str, max: usize) -> String {
+    let mut out = String::with_capacity(text.len().min(max));
+    for c in text.chars() {
+        if out.len() > max {
+            break;
+        }
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
     }
-    text
+    if out.len() > max {
+        out.truncate(out.floor_char_boundary(max));
+        out.push_str("…(truncated)");
+    }
+    out
 }
 
 // ─── RED accounting ───────────────────────────────────────────────────────────
@@ -1545,18 +1562,30 @@ mod tests {
 
     #[test]
     fn a_log_text_within_the_cap_is_kept_whole() {
-        assert_eq!(capped_log_text("short".to_owned(), 256), "short");
+        assert_eq!(capped_log_text("short", 256), "short");
         let exact = "a".repeat(256);
-        assert_eq!(capped_log_text(exact.clone(), 256), exact);
+        assert_eq!(capped_log_text(&exact, 256), exact);
     }
 
     #[test]
     fn a_long_log_text_is_cut_on_a_char_boundary_and_marked() {
-        let cut = capped_log_text("x".repeat(1000), 256);
+        let cut = capped_log_text(&"x".repeat(1000), 256);
         assert_eq!(cut, format!("{}…(truncated)", "x".repeat(256)));
         // A three-byte character straddles byte 256: the cut falls before it.
         let text = format!("{}€tail", "y".repeat(255));
-        let cut = capped_log_text(text, 256);
+        let cut = capped_log_text(&text, 256);
         assert_eq!(cut, format!("{}…(truncated)", "y".repeat(255)));
+    }
+
+    #[test]
+    fn a_peer_text_cannot_start_a_log_line_of_its_own() {
+        let text = "closed by peer: bye\nWARN forged line\r\u{1b}[31m\u{0}";
+        let logged = capped_log_text(text, 256);
+        assert!(!logged.contains(['\n', '\r', '\u{1b}', '\u{0}']), "{logged:?}");
+        assert_eq!(logged, "closed by peer: bye\\nWARN forged line\\r\\u{1b}[31m\\u{0}");
+        // Escaping counts against the cap.
+        let cut = capped_log_text(&"\n".repeat(300), 256);
+        assert!(cut.len() <= 256 + "…(truncated)".len(), "{}", cut.len());
+        assert!(cut.ends_with("…(truncated)"));
     }
 }
