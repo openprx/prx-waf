@@ -1025,7 +1025,8 @@ async fn frame_bound_timing() -> TestResult {
     }
 
     let frames = 8 * MIB;
-    let (mut tx, rx) = raw_conn(addr, cert.clone()).await?.conn.open_bi().await?;
+    let raw = raw_conn(addr, cert.clone()).await?;
+    let (mut tx, rx) = raw.conn.open_bi().await?;
     let filler = repeated_frames(&DATA_ONE_BYTE, 64 * 1024);
     let (cpu0, rss0) = process_usage();
     let started = Instant::now();
