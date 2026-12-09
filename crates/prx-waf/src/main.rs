@@ -2268,6 +2268,8 @@ fn run_server(config: &AppConfig, taking_over: bool) -> anyhow::Result<()> {
         // Same `[proxy.upstream_timeouts]` the Pingora path resolves below; the
         // H3 forwarder maps it onto reqwest (see `UpstreamTimeouts::apply_to_reqwest`).
         let h3_upstream_timeouts = gateway::UpstreamTimeouts::from_config(&config.proxy.upstream_timeouts);
+        // The same request head ceiling HTTP/2 enforces: h3 defaults to none.
+        let h3_max_head_bytes = config.proxy.http2.max_header_list_size_bytes;
         let h3_engine = Arc::clone(&engine);
         let h3_router = Arc::clone(&router);
         std::thread::spawn(move || {
@@ -2332,6 +2334,7 @@ fn run_server(config: &AppConfig, taking_over: bool) -> anyhow::Result<()> {
                         Arc::clone(&h3_engine),
                         Arc::clone(&h3_router),
                         h3_upstream_timeouts,
+                        h3_max_head_bytes,
                     )
                 })
                 .await;

@@ -201,6 +201,12 @@ pub fn build_tls_config(cert_pem: &str, key_pem: &str) -> anyhow::Result<rustls:
 /// `upstream_timeouts` is the resolved `[proxy.upstream_timeouts]`, shared with
 /// the Pingora path. It defaults to unlimited, in which case the upstream
 /// clients are built exactly as they always were.
+///
+/// `max_head_bytes` is the request head ceiling, counted as RFC 9114 section
+/// 4.2.2 counts it (name + value + 32 bytes per field), which is how RFC 9113
+/// section 6.5.2 counts the HTTP/2 header list. `main` passes
+/// `[proxy.http2] max_header_list_size_bytes`, so both protocols share one
+/// knob. A larger head is answered 431 before any inspection or upstream call.
 pub async fn start_http3_server(
     listen_addr: SocketAddr,
     cert_pem: String,
@@ -210,6 +216,7 @@ pub async fn start_http3_server(
     engine: Arc<WafEngine>,
     router: Arc<HostRouter>,
     upstream_timeouts: UpstreamTimeouts,
+    max_head_bytes: u32,
 ) -> anyhow::Result<()> {
     if !upstream_timeouts.is_unlimited() {
         info!("HTTP/3 upstream timeouts: {}", upstream_timeouts.reqwest_summary());
@@ -237,8 +244,16 @@ pub async fn start_http3_server(
         tokio::spawn(async move {
             match incoming.await {
                 Ok(conn) => {
-                    if let Err(e) =
-                        handle_quic_connection(conn, verify_tls, smuggling_detection, eng, rtr, upstream_timeouts).await
+                    if let Err(e) = handle_quic_connection(
+                        conn,
+                        verify_tls,
+                        smuggling_detection,
+                        eng,
+                        rtr,
+                        upstream_timeouts,
+                        max_head_bytes,
+                    )
+                    .await
                     {
                         warn!("HTTP/3 connection error: {e}");
                     }
@@ -259,12 +274,14 @@ async fn handle_quic_connection(
     engine: Arc<WafEngine>,
     router: Arc<HostRouter>,
     upstream_timeouts: UpstreamTimeouts,
+    max_head_bytes: u32,
 ) -> anyhow::Result<()> {
     let peer = conn.remote_address();
     debug!(%peer, "HTTP/3 connection accepted");
 
     let h3_conn = h3_quinn::Connection::new(conn);
     let mut server_conn: h3::server::Connection<_, bytes::Bytes> = h3::server::builder()
+        .max_field_section_size(u64::from(max_head_bytes))
         .build(h3_conn)
         .await
         .context("h3 handshake failed")?;

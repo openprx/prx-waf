@@ -311,6 +311,7 @@ async fn a_client_cannot_choose_a_host_label_on_either_protocol() -> TestResult 
         Arc::clone(&engine),
         Arc::clone(&router),
         UpstreamTimeouts::default(),
+        65_536,
     ));
     let mut send = h3_client(addr, cert).await?;
     for i in 0..JUNK {

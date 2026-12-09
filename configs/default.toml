@@ -118,7 +118,8 @@ drain_timeout_secs = 30
 # (SETTINGS_MAX_CONCURRENT_STREAMS). Lower to cap per-connection fan-out.
 # max_concurrent_streams = 100
 # The decoded header-list byte ceiling (SETTINGS_MAX_HEADER_LIST_SIZE), enforced
-# by h2 DURING accumulation, so it also bounds a CONTINUATION flood.
+# by h2 DURING accumulation, so it also bounds a CONTINUATION flood. The HTTP/3
+# listener ([http3]) applies the same value to the request head and answers 431.
 # max_header_list_size_bytes = 65536
 # How many streams a client may reset before this server has accepted them
 # before the whole connection is failed with GOAWAY(ENHANCE_YOUR_CALM). This is
