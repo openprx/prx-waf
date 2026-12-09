@@ -12015,7 +12015,7 @@ rules:
         type Mutation = (&'static str, fn(&mut RequestCtx));
         let check = OWASPCheck::from_directory(&crs_dir()).with_config(&OwaspConfig::default());
         let base = ten_window_ctx("fingerprint-inputs");
-        let mutations: [Mutation; 9] = [
+        let mutations: [Mutation; 10] = [
             ("req_id", |c| c.req_id = "fingerprint-inputs-2".to_owned()),
             ("method", |c| c.method = "PUT".to_owned()),
             ("path", |c| c.path = "/api/notes/2".to_owned()),
@@ -12027,6 +12027,11 @@ rules:
             }),
             ("header added", |c| {
                 c.headers.insert("x-added".to_owned(), "1".to_owned());
+            }),
+            ("header renamed", |c| {
+                if let Some(value) = c.headers.remove("referer") {
+                    c.headers.insert("referrer".to_owned(), value);
+                }
             }),
             ("header removed", |c| {
                 c.headers.remove("accept");

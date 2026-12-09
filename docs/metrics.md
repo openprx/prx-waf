@@ -105,6 +105,7 @@ Two known properties of the bound, both by design for now:
 - **Host slots are never released.** The table is append-only. If an admin
   creates and deletes more than `max_host_labels` distinct site names over the
   life of the process, later new sites fold into `__other__` until a restart.
+  Renaming a site takes a new slot too, and the old name keeps its own.
   At startup, hosts loaded from the database register before hosts from the
   config file, so when the two together exceed the bound it is the config-file
   hosts that fold.

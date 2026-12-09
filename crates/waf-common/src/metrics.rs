@@ -1624,10 +1624,12 @@ pub fn host_label_bound() -> usize {
 /// Intern a configured host name into its label slot: once when the host is
 /// registered, and once per request that routed to it.
 ///
-/// Takes the [`HostConfig`] itself rather than a string, so a caller cannot
-/// pass what a client sent: the only values of that type come from
-/// configuration. A request that matched no route is counted under
-/// [`HostSlot::UNROUTED`].
+/// Takes the [`HostConfig`] itself rather than a string, so passing a client's
+/// string cannot happen by accident: it takes a deliberate construction. This
+/// is a guard against slips, not a boundary. `HostConfig` has public fields and
+/// a `Default`, so code that builds one from client input would compile; keep
+/// every caller to a configuration the router holds. A request that matched no
+/// route is counted under [`HostSlot::UNROUTED`].
 /// A name [`host_label_is_valid`] refuses is exported as `host="__invalid__"`
 /// ([`HostSlot::INVALID`]), and hosts past `max_host_labels` collapse to
 /// [`HostSlot::OTHER`], which is exported as `host="__other__"`.
