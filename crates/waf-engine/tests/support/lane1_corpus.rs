@@ -724,7 +724,7 @@ fn random_ascii(rng: &mut Rng, alphabet: &[u8], bytes: usize) -> String {
 /// One input of a corpus: its name and text.
 pub type CorpusInput = (String, String);
 
-/// The DFA stability corpus: about sixty inputs of 64 KiB each, from fixed
+/// The DFA stability corpus: about eighty inputs of 64 KiB each, from fixed
 /// seeds. `literals` are the token grammars' keywords per detector, in the
 /// order SQL injection, XSS, command injection, traversal.
 pub fn dfa_corpus(literals: &[Vec<String>; 4]) -> Vec<CorpusInput> {
@@ -1037,6 +1037,45 @@ pub fn dfa_corpus(literals: &[Vec<String>; 4]) -> Vec<CorpusInput> {
     add("comment-spam", repeat_to("/* a */ select /*", N));
     add("svg-spam", repeat_to("<svg a=1 b=2 c ", N));
     add("dollar-paren-spam", repeat_to("$(a b c ", N));
+
+    // Unicode blanks around RCE separators: the two inputs of the B53 design's
+    // Addendum 2 (shapes 5 and 6 behind no-break spaces), and the inputs the
+    // B55 review measured above B53's recorded RCE worst case, some with the
+    // `%2541` head that gives a value three decoded copies.
+    add("nbsp-line-spam", repeat_to("1\u{a0}\u{a0};\n ", N));
+    add("nbsp-quoted-spam", repeat_to("1\u{a0}\u{a0}\u{a0};'curl' x ", N));
+    for (name, head, unit) in [
+        ("nbsp-sep-spam", "", "1\u{a0};x"),
+        ("nbsp-sep-cmd-spam", "", "1\u{a0};idx"),
+        ("ideo-sep-spam", "", "1\u{3000};"),
+        ("mixed-blank-sep-spam", "", "1\u{a0}\u{2003}\u{3000}\u{b}\u{c};"),
+        (
+            "head64-nbsp-spam",
+            "",
+            "=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\u{a0}\u{a0};x",
+        ),
+        ("opener-nbsp-spam", "", "=\u{a0}"),
+        ("nbsp-only", "", "\u{a0}"),
+        ("ideo-only", "", "\u{3000}"),
+        ("enspace-only", "", "\u{2002}"),
+        ("nbsp-sep-line-spam", "", "1\u{a0}\u{a0};\u{a0}\u{a0}\n"),
+        ("nbsp-and-and-spam", "", "1\u{a0}\u{a0}\u{a0}\u{a0}&&"),
+        ("positional-nbsp-spam", "", "$1a=1\u{a0}\u{a0};\u{a0}\n "),
+        ("positional-quote-nbsp-spam", "", "$1a'b'c\u{a0};\n"),
+        ("all-args-nbsp-spam", "", "$@a=1\u{a0}\u{a0};\u{a0}\n "),
+        ("positional-ideo-spam", "", "$1a\u{3000}\u{3000}\u{3000};\n"),
+        ("pct3-positional-nbsp-spam", "%2541", "$1a=1\u{a0}\u{a0};\u{a0}\n "),
+        ("pct3-positional-quote-nbsp-spam", "%2541", "$1a'b'c\u{a0};\n"),
+        ("pct3-all-args-quote-nbsp-spam", "%2541", "$@a'b'c\u{a0};\n"),
+    ] {
+        add(name, format!("{head}{}", repeat_to(unit, N - head.len())));
+    }
+    add("nbsp-run-then-sep", format!("1{};id", "\u{a0}".repeat(N / 2 - 3)));
+    add("ideo-run-then-sep", format!("1{};id", "\u{3000}".repeat(N / 3 - 3)));
+    add(
+        "sep-nbsp-run-then-break",
+        format!("1;{}\nid", "\u{a0}".repeat(N / 2 - 6)),
+    );
 
     corpus.extend(fixture_corpus());
     corpus
