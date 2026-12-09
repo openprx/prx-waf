@@ -1,0 +1,316 @@
+//! The HTTP/3 front end must hand an upstream redirect to the client instead of
+//! following it, must not honour proxy environment variables when it dials an
+//! origin, and must refuse a backslash in `:path` before any upstream call.
+//!
+//! Everything runs through the real QUIC listener, as in `metrics_host_label.rs`.
+
+use std::net::{SocketAddr, UdpSocket};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use bytes::Bytes;
+use gateway::UpstreamTimeouts;
+use gateway::http3::start_http3_server;
+use gateway::router::HostRouter;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use waf_common::HostConfig;
+use waf_common::metrics::{self, MetricsConfig};
+use waf_engine::{WafEngine, WafEngineConfig};
+use waf_storage::Database;
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+type H3Send = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
+
+const SITE: &str = "h3.example.invalid";
+
+/// Backslash, built at run time so no tool can fold it into an escape.
+const BS: char = '\x5c';
+
+/// A TCP listener that answers every connection with `reply` and counts them.
+async fn serve(reply: String) -> Result<(u16, Arc<AtomicUsize>), Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&hits);
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            counter.fetch_add(1, Ordering::SeqCst);
+            let reply = reply.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock.write_all(reply.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    Ok((port, hits))
+}
+
+fn ok_reply(body: &str) -> String {
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+fn site(origin_port: u16) -> Arc<HostConfig> {
+    Arc::new(HostConfig {
+        code: format!("{SITE}:443"),
+        host: SITE.to_owned(),
+        port: 443,
+        remote_host: "127.0.0.1".to_owned(),
+        remote_port: origin_port,
+        start_status: true,
+        ..HostConfig::default()
+    })
+}
+
+/// Start the real HTTP/3 listener in front of an origin on `origin_port` and
+/// return a connected client.
+async fn start_h3(origin_port: u16, timeouts: UpstreamTimeouts) -> Result<H3Send, Box<dyn std::error::Error>> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let router = Arc::new(HostRouter::new());
+    router.register(&site(origin_port));
+    let engine = Arc::new(WafEngine::new(
+        Arc::new(Database::connect_lazy_for_tests()?),
+        WafEngineConfig::default(),
+    ));
+    let socket = UdpSocket::bind("127.0.0.1:0")?;
+    let addr = socket.local_addr()?;
+    drop(socket);
+    let key = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])?;
+    let cert = key.cert.der().clone();
+    tokio::spawn(start_http3_server(
+        addr,
+        key.cert.pem(),
+        key.signing_key.serialize_pem(),
+        false,
+        false,
+        engine,
+        router,
+        timeouts,
+    ));
+    h3_client(addr, cert).await
+}
+
+async fn h3_client(
+    addr: SocketAddr,
+    cert: rustls::pki_types::CertificateDer<'static>,
+) -> Result<H3Send, Box<dyn std::error::Error>> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert)?;
+    let mut tls = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let quic = quinn::crypto::rustls::QuicClientConfig::try_from(tls)?;
+    let mut endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic)));
+
+    let mut last = None;
+    for _ in 0..50 {
+        match endpoint.connect(addr, "localhost")?.await {
+            Ok(conn) => {
+                let (mut driver, send) = h3::client::new(h3_quinn::Connection::new(conn)).await?;
+                tokio::spawn(async move {
+                    let _closed = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+                });
+                return Ok(send);
+            }
+            Err(e) => last = Some(e),
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Err(format!("the HTTP/3 listener never answered: {last:?}").into())
+}
+
+/// One GET over HTTP/3; returns the response head and body.
+async fn get(
+    send: &mut H3Send,
+    path_and_query: &str,
+    extra: &[(&str, &str)],
+) -> Result<(http::response::Parts, Vec<u8>), Box<dyn std::error::Error>> {
+    let mut request = http::Request::get(format!("https://{SITE}{path_and_query}"))
+        .header("user-agent", "Mozilla/5.0 (X11; Linux x86_64) Firefox/120.0");
+    for (k, v) in extra {
+        request = request.header(*k, *v);
+    }
+    let mut stream = send.send_request(request.body(())?).await?;
+    stream.finish().await?;
+    let (parts, ()) = stream.recv_response().await?.into_parts();
+    let mut body = Vec::new();
+    while let Some(mut chunk) = stream.recv_data().await? {
+        use bytes::Buf as _;
+        body.extend_from_slice(chunk.copy_to_bytes(chunk.remaining()).as_ref());
+    }
+    Ok((parts, body))
+}
+
+/// An origin that redirects to a second listener, and that second listener.
+async fn redirecting_origin() -> Result<(u16, Arc<AtomicUsize>, Arc<AtomicUsize>), Box<dyn std::error::Error>> {
+    let (internal_port, internal_hits) = serve(ok_reply("INTERNAL-ONLY")).await?;
+    let (origin_port, origin_hits) = serve(format!(
+        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{internal_port}/internal\r\n\
+         Set-Cookie: sid=abc; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    ))
+    .await?;
+    Ok((origin_port, origin_hits, internal_hits))
+}
+
+async fn assert_redirect_passes_through(
+    send: &mut H3Send,
+    extra: &[(&str, &str)],
+    internal: &AtomicUsize,
+) -> TestResult {
+    let (head, body) = get(send, "/redirect", extra).await?;
+    assert_eq!(
+        head.status.as_u16(),
+        302,
+        "the origin's 302 reaches the client as a 302"
+    );
+    let location = head.headers.get("location").and_then(|v| v.to_str().ok()).unwrap_or("");
+    assert!(
+        location.ends_with("/internal"),
+        "Location is relayed intact: {location:?}"
+    );
+    assert_eq!(
+        head.headers.get("set-cookie").and_then(|v| v.to_str().ok()),
+        Some("sid=abc; Path=/"),
+        "Set-Cookie is relayed intact"
+    );
+    assert_eq!(body, Vec::<u8>::new());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        internal.load(Ordering::SeqCst),
+        0,
+        "the redirect target received a request"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upstream_redirect_is_relayed_not_followed() -> TestResult {
+    let (origin, origin_hits, internal) = redirecting_origin().await?;
+    let mut send = start_h3(origin, UpstreamTimeouts::default()).await?;
+    assert_redirect_passes_through(&mut send, &[("metadata-flavor", "Google")], &internal).await?;
+    assert_eq!(origin_hits.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upstream_redirect_is_relayed_on_the_stream_exempt_client_too() -> TestResult {
+    let (origin, origin_hits, internal) = redirecting_origin().await?;
+    // A read bound plus the exemption builds the second client; an
+    // event-stream `Accept` selects it.
+    let timeouts = UpstreamTimeouts {
+        read: Some(Duration::from_secs(30)),
+        stream_exempt: true,
+        ..UpstreamTimeouts::default()
+    };
+    let mut send = start_h3(origin, timeouts).await?;
+    assert_redirect_passes_through(&mut send, &[("accept", "text/event-stream")], &internal).await?;
+    // And the bounded client of the same listener.
+    assert_redirect_passes_through(&mut send, &[], &internal).await?;
+    assert_eq!(origin_hits.load(Ordering::SeqCst), 2);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backslash_in_the_path_is_refused_before_the_upstream() -> TestResult {
+    assert!(
+        metrics::init(&MetricsConfig::default()),
+        "the only test in this binary that initialises the registry"
+    );
+    let (origin, origin_hits) = serve(ok_reply("origin")).await?;
+    let mut send = start_h3(origin, UpstreamTimeouts::default()).await?;
+
+    for path in [format!("/{BS}admin"), format!("/a/{BS}b"), format!("/ok?x={BS}y")] {
+        let (head, _) = get(&mut send, &path, &[]).await?;
+        assert_eq!(head.status.as_u16(), 400, "{path:?} is refused");
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(origin_hits.load(Ordering::SeqCst), 0, "the origin received a request");
+
+    // A clean path still goes through.
+    let (head, body) = get(&mut send, "/admin", &[]).await?;
+    assert_eq!(head.status.as_u16(), 200);
+    assert_eq!(body, b"origin");
+    assert_eq!(origin_hits.load(Ordering::SeqCst), 1);
+
+    // Counted as the other pre-routing refusals are: a block on `__other__`.
+    let text = metrics::encode().ok_or("metrics are enabled")??;
+    let has = |name: &str, labels: &str| text.lines().any(|l| l.starts_with(&format!("{name}{{{labels}}} 3")));
+    assert!(
+        has("prxwaf_requests_total", r#"host="__other__",action="block""#),
+        "{text}"
+    );
+    assert!(
+        has("prxwaf_responses_total", r#"host="__other__",status="4xx""#),
+        "{text}"
+    );
+    Ok(())
+}
+
+/// Name of the child half of [`proxy_environment_is_ignored`].
+const CHILD: &str = "proxy_environment_child";
+/// Set only in the child process; carries the address of the decoy proxy.
+const CHILD_ENV: &str = "H3_REDIRECT_TEST_DECOY_PROXY";
+
+/// The decoy proxy must never be dialled. The process environment is not
+/// touched here (`unsafe_code` is denied, and other tests share it): the test
+/// re-runs this binary with proxy variables set on the child only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn proxy_environment_is_ignored() -> TestResult {
+    let (proxy_port, proxy_hits) =
+        serve("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()).await?;
+    let proxy = format!("http://127.0.0.1:{proxy_port}");
+    let exe = std::env::current_exe()?;
+    let output = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(exe)
+            .args(["--exact", CHILD, "--nocapture", "--test-threads=1"])
+            .env(CHILD_ENV, "1")
+            .env("HTTP_PROXY", &proxy)
+            .env("http_proxy", &proxy)
+            .env("ALL_PROXY", &proxy)
+            .env("all_proxy", &proxy)
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .output()
+    })
+    .await??;
+    let log = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success(), "the child run failed:\n{log}");
+    assert!(log.contains("child ran"), "the child test did not run:\n{log}");
+    assert_eq!(
+        proxy_hits.load(Ordering::SeqCst),
+        0,
+        "the origin was dialled through the proxy"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(
+    clippy::print_stdout,
+    reason = "the parent process reads this marker from the child's output"
+)]
+async fn proxy_environment_child() -> TestResult {
+    if std::env::var_os(CHILD_ENV).is_none() {
+        return Ok(()); // only meaningful when re-run by the parent
+    }
+    let (origin, origin_hits) = serve(ok_reply("origin")).await?;
+    let mut send = start_h3(origin, UpstreamTimeouts::default()).await?;
+    let (head, body) = get(&mut send, "/", &[]).await?;
+    assert_eq!(head.status.as_u16(), 200, "the request must reach the origin directly");
+    assert_eq!(body, b"origin");
+    assert_eq!(origin_hits.load(Ordering::SeqCst), 1);
+    println!("child ran");
+    Ok(())
+}
