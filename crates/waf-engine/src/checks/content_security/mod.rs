@@ -334,6 +334,25 @@ fn lane1_deadline_refusal(deadline: Duration, spent: Duration, scope: Inspection
     }
 }
 
+/// Compile every pattern set and matcher of `lane1` now (B53 R.4a INIT-1):
+/// [`Lane1Detector::fail_closed`] dereferences each one. A detector whose
+/// compile failed stays fail-closed, as on a request, and each build says so
+/// at ERROR, so a failure is visible at start and at every reload rather
+/// than at the first request.
+fn force_lane1_compiles(lane1: &[Box<dyn Lane1Detector>]) {
+    for detector in lane1 {
+        if let Some(result) = detector.fail_closed() {
+            tracing::error!(
+                rule_id = result.rule_id.as_deref().unwrap_or_default(),
+                "Lane 1 {} pattern set did not compile: every request on a host with this detector \
+                 enabled is reported as {} (fail-closed)",
+                result.rule_name,
+                result.rule_id.as_deref().unwrap_or_default(),
+            );
+        }
+    }
+}
+
 /// What a config load says about the Lane 1 header scan budget and deadline
 /// (B53 D4, D5). Both refuse rather than skip, so switching one off, or an
 /// unlimited body under a deadline, is said once per load.
@@ -431,6 +450,28 @@ impl ContentSecuritySubsystem {
         // `content_security.lane1.max_body_bytes = 65536` shipped); `0` restores
         // the historical unlimited target set and is an explicit opt-in.
         let lane1_body_budget = config.lane1_body_budget;
+        let lane1: Vec<Box<dyn Lane1Detector>> = vec![
+            Box::new(SqlInjectionCheck::with_body_budget(lane1_body_budget)),
+            Box::new(XssCheck::with_body_budget(lane1_body_budget)),
+            Box::new(RceCheck::with_body_budget(lane1_body_budget)),
+            Box::new(DirTraversalCheck::with_body_budget(lane1_body_budget)),
+        ];
+        Self::with_lane1(config, lane1)
+    }
+
+    /// The build behind [`Self::with_config`], over the given Lane 1
+    /// detectors (tests pass doubles).
+    ///
+    /// Every Lane 1 pattern set and matcher is compiled here, before the
+    /// subsystem serves a request (B53 R.4a INIT-1), so no compile, and no
+    /// wait on another thread's compile, is charged to a request's Lane 1
+    /// deadline. A config reload builds through here too. Only compiles are
+    /// forced, never a search (INIT-2): the regex pool gives its fastest
+    /// cache to the first thread that searches, and a search here would give
+    /// it to this thread, which serves no request.
+    fn with_lane1(config: RuntimeContentSecurityConfig, lane1: Vec<Box<dyn Lane1Detector>>) -> Self {
+        force_lane1_compiles(&lane1);
+        let lane1_body_budget = config.lane1_body_budget;
         if lane1_body_budget.is_unlimited() {
             // `0` is a deliberate operator choice and the process should say so:
             // it restores full body coverage AND the unbounded per-request CPU
@@ -460,12 +501,6 @@ impl ContentSecuritySubsystem {
         for warning in lane1_load_warnings(&config) {
             tracing::warn!("{warning}");
         }
-        let lane1: Vec<Box<dyn Lane1Detector>> = vec![
-            Box::new(SqlInjectionCheck::with_body_budget(lane1_body_budget)),
-            Box::new(XssCheck::with_body_budget(lane1_body_budget)),
-            Box::new(RceCheck::with_body_budget(lane1_body_budget)),
-            Box::new(DirTraversalCheck::with_body_budget(lane1_body_budget)),
-        ];
         let now = Instant::now();
         let breaker = Mutex::new(CircuitBreaker::new(config.breaker, now));
         // The operator's per-rule amendment, already resolved against the rule
@@ -3499,6 +3534,57 @@ mod tests {
             }
             _ => None,
         }
+    }
+
+    /// A Lane 1 detector that counts how often it is asked for its
+    /// fail-closed result, which is what compiles a real detector's patterns.
+    struct CountingCompile(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl Lane1Detector for CountingCompile {
+        fn enabled(&self, _: &RequestCtx) -> bool {
+            true
+        }
+
+        fn fail_closed(&self) -> Option<DetectionResult> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            None
+        }
+
+        fn scan_target(&self, _: &str, _: &str) -> Option<DetectionResult> {
+            None
+        }
+    }
+
+    /// T5.8 (B53 R.4a INIT-1): building the subsystem from the shipped config
+    /// compiles every Lane 1 detector, once per build, before any request;
+    /// a reload builds the same way. A detector whose set failed stays
+    /// fail-closed after the build.
+    #[test]
+    fn building_the_subsystem_forces_every_lane1_compile() {
+        let shipped =
+            waf_common::config::load_config(concat!(env!("CARGO_MANIFEST_DIR"), "/../../configs/default.toml"))
+                .expect("the shipped config loads");
+        let rt = RuntimeContentSecurityConfig::compile(&shipped.content_security).expect("compiles");
+        let sub = ContentSecuritySubsystem::with_config(rt.clone());
+        assert_eq!(sub.lane1.len(), 4);
+        for detector in &sub.lane1 {
+            assert!(detector.fail_closed().is_none(), "every shipped pattern compiles");
+        }
+        let reloaded = sub.reconfigured(rt.clone());
+        assert!(reloaded.lane1.iter().all(|detector| detector.fail_closed().is_none()));
+
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted =
+            ContentSecuritySubsystem::with_lane1(rt.clone(), vec![Box::new(CountingCompile(Arc::clone(&calls)))]);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "one call at build, before any request");
+        let mut st = sub_state(&counted);
+        let _ = counted.evaluate_scoped(&ctx(), InspectionScope::Header, &mut st);
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "and one per evaluation, as before");
+
+        let failed = ContentSecuritySubsystem::with_lane1(rt, vec![Box::new(FailedPatternSet)]);
+        let mut st = sub_state(&failed);
+        let verdict = failed.evaluate_scoped(&ctx(), InspectionScope::Header, &mut st);
+        assert_eq!(lane1_rule(&verdict), Some("XXX-000"), "{verdict:?}");
     }
 
     /// T4.4: a failed pattern set decides first, before the header scan
