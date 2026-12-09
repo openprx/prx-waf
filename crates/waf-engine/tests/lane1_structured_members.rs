@@ -156,17 +156,26 @@ impl Verdict {
     }
 }
 
-/// The header phase (no body), then the body window by window on one state,
-/// as the gateway runs a request. The first decision that is not `Allow`.
+/// A `POST` of `body` to `host`.
 async fn drive(engine: &WafEngine, host: &Arc<HostConfig>, content_type: Option<&str>, body: &[u8]) -> Verdict {
+    drive_request(engine, &body_ctx(host, content_type, b"", body.len()), body).await
+}
+
+/// The header phase of `request` (no body), then `body` window by window on
+/// one state, as the gateway runs a request. The first decision that is not
+/// `Allow`.
+async fn drive_request(engine: &WafEngine, request: &RequestCtx, body: &[u8]) -> Verdict {
     let mut state = engine.new_content_inspection_state();
-    let mut head = body_ctx(host, content_type, b"", body.len());
+    let mut head = request.clone();
     let decision = engine.inspect_with_state(&mut head, &mut state).await;
     if !matches!(decision.action, WafAction::Allow) {
         return Verdict::of(decision);
     }
     for (offset, window) in gateway_windows(body) {
-        let mut ctx = body_ctx(host, content_type, window, body.len());
+        let mut ctx = RequestCtx {
+            body_preview: Bytes::copy_from_slice(window),
+            ..request.clone()
+        };
         let offset = u64::try_from(offset).unwrap_or(u64::MAX);
         let decision = engine
             .inspect_body_window(&mut ctx, &mut state, BodyWindow { offset })
@@ -262,6 +271,7 @@ async fn a_host_without_the_crs_reads_members_through_lane1() -> TestResult {
     let before = structured_signals()?;
     for (label, content_type, body) in [
         ("malformed routed JSON", JSON, "{\"a\" \"b\"}"),
+        ("truncated routed JSON", JSON, "{\"a\":"),
         ("malformed routed XML", XML, "<a><b></a"),
         ("routed JSON with a dialect deviation", JSON, "{'a':1,}"),
     ] {
@@ -324,6 +334,75 @@ async fn benign_json_and_xml_members_pass() -> TestResult {
     for host in [host(true), host(false)] {
         expect(&engine, &host, &cases).await;
     }
+    Ok(())
+}
+
+/// T-D8.3: none of the 220 benign requests of the Lane 2 corpus
+/// (`tests/lane2/`) is refused through the members, with or without the CRS.
+/// The corpus holds technical content that the pattern rules, the CRS and the
+/// scanner check refuse on their own; those decisions are D8's base, and the
+/// members are scanned last, so a request they newly refused would name them.
+#[tokio::test]
+async fn the_benign_corpus_is_not_refused_through_the_members() -> TestResult {
+    let engine = shipped_engine()?;
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/lane2/corpus");
+    let hosts = [host(true), host(false)];
+    let mut replayed = 0;
+    let mut wrong = Vec::new();
+    for file in ["benign-app.jsonl", "benign-content.jsonl"] {
+        let corpus = std::fs::read_to_string(root.join(file))?;
+        for line in corpus.lines().filter(|line| !line.trim().is_empty()) {
+            let row: serde_json::Value = serde_json::from_str(line)?;
+            let text = |key: &str| {
+                row.get(key)
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            let mut headers: HashMap<String, String> = row
+                .get("headers")
+                .and_then(serde_json::Value::as_object)
+                .map(|map| {
+                    map.iter()
+                        .filter_map(|(name, value)| Some((name.to_ascii_lowercase(), value.as_str()?.to_string())))
+                        .collect()
+                })
+                .unwrap_or_default();
+            headers
+                .entry("user-agent".to_string())
+                .or_insert_with(|| BROWSER_UA.to_string());
+            let content_type = text("content_type");
+            if !content_type.is_empty() {
+                headers.insert("content-type".to_string(), content_type);
+            }
+            let body = text("body");
+            for host in &hosts {
+                let request = RequestCtx {
+                    method: text("method"),
+                    path: text("path"),
+                    query: text("query"),
+                    headers: headers.clone(),
+                    ..body_ctx(host, None, b"", body.len())
+                };
+                let verdict = drive_request(&engine, &request, body.as_bytes()).await;
+                if verdict.detail.contains("-members)") {
+                    wrong.push(format!(
+                        "{} (CRS {}): {} {}",
+                        text("id"),
+                        host.defense_config.owasp_set,
+                        verdict.rule,
+                        verdict.detail
+                    ));
+                }
+            }
+            replayed += 1;
+        }
+    }
+    assert_eq!(replayed, 220);
+    assert!(
+        wrong.is_empty(),
+        "benign requests refused through the members: {wrong:#?}"
+    );
     Ok(())
 }
 

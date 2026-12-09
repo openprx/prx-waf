@@ -5759,6 +5759,36 @@ mod tests {
         }
     }
 
+    /// T-D8.6 on the named cases of the engine tests: one window, requested,
+    /// renders what the stateless rendering does.
+    #[test]
+    fn the_stateless_rendering_equals_the_window_rendering_on_the_named_cases() {
+        let cases: [(Option<&str>, &str); 11] = [
+            (XML, "<?xml version=\"1.0\"?><req><host>127.0.0.1&#59;id</host></req>"),
+            (XML, "<?xml version=\"1.0\"?><req host=\"127.0.0.1&#59;id\"/>"),
+            (Some("text/xml"), "<req><host>127.0.0.1&#x3b;id</host></req>"),
+            (None, "<req><host>127.0.0.1&#59;id</host></req>"),
+            (JSON, r#"{"host":"127.0.0.1\nid"}"#),
+            (PLAIN, r#"{"host":"127.0.0.1\u000aid"}"#),
+            (None, r#"{"host":"127.0.0.1\r\nid"}"#),
+            (JSON, r#"{"cmd":"ls","env":"prod","id":"5"}"#),
+            (JSON, r#"["id","ls","cat","env","ping"]"#),
+            (JSON, r#"{"a" "b"}"#),
+            (
+                Some("application/soap+xml"),
+                "<s:Envelope xmlns:s=\"urn:s\"><s:Body><Item>Apples</Item></s:Body></s:Envelope>",
+            ),
+        ];
+        for (content_type, body) in cases {
+            let mut scanner = StructuredBodyScanner::new();
+            scanner.request_lane1_members();
+            let fed = scanner.feed(content_type, body.as_bytes(), 0);
+            let window = fed.lane1_members.map(|out| (fed.route, out));
+            assert!(window.is_some(), "{body}");
+            assert_eq!(lane1_members_whole(content_type, body.as_bytes()), window, "{body}");
+        }
+    }
+
     /// T-D8.6: the stateless rendering is the window rendering of a body that
     /// fits in one window, over random JSON and XML with escapes, surrogate
     /// pairs, lone surrogates and references.
