@@ -6,4 +6,5 @@
   match it in a form. Each JSON or XML body of up to 64 KiB is now also read
   as its decoded members, one delimited value each, reported as
   `body(json-members)` or `body(xml-members)`. There is no new setting and no
-  new refusal, and hosts without the OWASP CRS get the same reading.
+  new refusal. Hosts without the OWASP CRS also get this reading, but it covers
+  less there than on hosts with the CRS.

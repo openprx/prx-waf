@@ -1273,6 +1273,20 @@ logged as `Lane 1 deadline reached`. If they hit legitimate traffic, raise
 deadline off; the header scan budget and the body budget then bound the work
 on their own.
 
+**With `deadline_ms = 0`, only bytes bound the work.** The header phase reads
+at most `max_header_scan_bytes` of copies. A body window is read only if the
+body budget admits it (§2.2): none of a body whose declared length is over
+`max_body_bytes`, and of a chunked body, which declares none, every window no
+larger than the budget, in practice its first and its short last window. Each
+admitted window is read raw, in its decoded forms and, for a JSON or XML body,
+as its members copy. In the cost harness, at a load average of 13 on 12 cores,
+the densest crafted inputs cost Lane 1 at most about 14 ms in a header phase at
+the 256 KiB budget, about 30 ms in a header phase with both limits off (a 64
+KiB query, a 32 KiB cookie and six 32 KiB headers), and about 12 ms per
+admitted 64 KiB body window. Those figures hold while every search stays on the
+lazy DFA; for the rare search that falls back, no time bound applies, only the
+byte bound above.
+
 **With `max_body_bytes = 0`.** An unlimited Lane 1 body is read in full until
 the request's Lane 1 time passes the deadline, and the request is then refused.
 The load logs a WARN for that combination: raise `deadline_ms`, or set it to
@@ -1330,13 +1344,18 @@ without the percent-encoding.
   already reads it as `body` and `body(json-unescaped)`, and its literals are
   rendered.
 * **What does not change.** No key and no refusal is added, and Lane 1's 64 KiB
-  body budget (§2.2) still decides which bodies are read: the members of a
-  larger body are not rendered, exactly as the body itself is not scanned.
-  Multipart part values are not rendered.
+  body budget (§2.2) still decides which windows are read: a window it does not
+  admit gets no members copy, exactly as it is not scanned. Multipart part
+  values are not rendered.
 * **Hosts without the CRS.** The scanner now also runs there, for Lane 1 alone,
-  while every window of the request so far was admitted. It refuses nothing
-  there and counts no structured-body signal; a JSON or XML body it cannot
-  read simply renders nothing.
+  while every window of the request so far was admitted, and is not fed again
+  after the first window that is not. That differs from a CRS host for a
+  chunked body over the budget: it declares no length, so the budget admits its
+  windows one by one by their own size (§2.2), and a short last window after
+  windows that were not admitted is scanned as text but gets no members copy,
+  where a CRS host, which keeps the scanner fed, renders it. The scanner
+  refuses nothing there and counts no structured-body signal; a JSON or XML
+  body it cannot read simply renders nothing.
 
 ### 2.3 The CRS per-window cost — no knob
 

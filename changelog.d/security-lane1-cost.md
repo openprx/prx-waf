@@ -17,3 +17,6 @@
   request; when it passes the request is refused with 403, rule `LANE1-002`,
   counted as `{subsystem="lane1",limit="deadline_ms"}`). In `log_only` hosts
   both are logged instead of refused. Setting either key to 0 switches it off.
+  The deadline is wall time, so on an overloaded host a legitimate request can
+  also be refused with 403: if `{subsystem="lane1",limit="deadline_ms"}` counts
+  legitimate traffic, raise `deadline_ms` or set it to 0.
