@@ -62,15 +62,26 @@ static RCE_DESCS: &[&str] = &[
 //         (`x|base64 -d`, `1|echo pwned`). `?sort=name|id` and
 //         `{"encoding":"hex|base64"}` stay clean;
 //       * destructive/exfil names (`rm`, `chmod`, `dd`, `curl`, …) get
-//         the one relaxation that lets a single space sit before the
-//         separator, but only with a flag or path argument — this is
-//         what makes `x && rm -rf /` visible to Lane1 while a pasted
-//         transcript (`cd /tmp && rm -rf build`) still passes, because
-//         its separator follows a *second* token, not the value head.
+//         the one relaxation that lets blanks sit before the separator,
+//         but only with a flag or path argument — this is what makes
+//         `x && rm -rf /` visible to Lane1 while a pasted transcript
+//         (`cd /tmp && rm -rf build`) still passes, because its separator
+//         follows a *second* token, not the value head.
 //
 // A trailing `[^\w=.|-]`/end guard keeps `;id=42` (a cookie pair) and
 // `|id|name|` (a field list) out while `;id` at the end of a value and
 // `;id ` in front of an argument still fire.
+//
+// A shell skips any number of spaces and tabs after a separator and between a
+// command and its argument, so those runs are unbounded here and in every
+// shape below (`127.0.0.1;      id`). The space or tab between the value head
+// and the separator stays refused in branches (a)-(c): that is what keeps
+// `name | id` clean. A no-break space, vertical tab or other blank that is not
+// a space, tab or line break is different: prose does not put one there,
+// while the value-like head stops at it and a shell reads it as part of the
+// word in front of the separator. Branch (e) takes it, for a non-pipe
+// separator with the command directly behind it (`127.0.0.1\u{a0};id`), so
+// French typography (`Bonjour\u{a0}; cat est un chat`) stays clean.
 //
 // Three further shapes are recognised, each scoped so the prose and field-list
 // cases above stay clean. They are separate patterns ([`RCE_001_PIPE`],
@@ -98,9 +109,13 @@ static RCE_DESCS: &[&str] = &[
 //     a YAML `id: 5` line and a pretty-printed JSON `"id": 1` key all stay
 //     clean. A shell skips blank lines and trailing blanks, so any number of
 //     blanks may precede the break and any number of further breaks or blanks
-//     may follow it (`127.0.0.1 \n\nid`). A vertical tab or form feed counts as
-//     a blank there: the value-like head stops at it, and a shell does not
-//     run it as part of the command word.
+//     may follow it (`127.0.0.1 \n\nid`). Any blank other than a line break
+//     counts in front of the break, a no-break space included: the value-like
+//     head stops at it, and a shell does not run it as part of the command
+//     word. A separator may also end the line (`127.0.0.1;\nid`,
+//     `127.0.0.1 &&\n  id`), since the shell then reads the command on the
+//     next line; the head stays value-like, so a multi-line `;` list
+//     (`pets=dog;\ncat;\nfish`) stays clean.
 //  6. **A command word wrapped whole in quotes right behind a separator**
 //     (`127.0.0.1;'curl' http://…`). The shell strips the quotes, but the
 //     same text is a quoted CSV field (`"a";"id"`) or a JSON string, so this
@@ -119,25 +134,33 @@ const RCE_001: &str = concat!(
     r#"(?:^[^\s|;&`]{1,64}|[=?:,"'\[{(][^\s|;&`]{0,64})"#,
     r"(?:",
     // (a) any separator + unambiguous command, bare
-    r"[|;&`]{1,2}[ \t]{0,4}",
+    r"[|;&`]{1,2}[ \t]*",
     r"(?:whoami|uname|passthru|popen|mkfifo|chmod|nmap|ncat|wget|curl|bash|zsh)",
     r"(?:$|[^\w=.|-])",
     r"|",
     // (b) non-pipe separator + ambiguous command, bare
-    r"(?:[;&`]{1,2}|\|\|)[ \t]{0,4}",
+    r"(?:[;&`]{1,2}|\|\|)[ \t]*",
     r"(?:cat|ls|dir|sh|fish|nc|python[23]?|perl|ruby|php|exec|system|id|rm|echo|base64)",
     r"(?:$|[^\w=.|-])",
     r"|",
     // (c) any separator + ambiguous command carrying an argument
-    r"[|;&`]{1,2}[ \t]{0,4}",
+    r"[|;&`]{1,2}[ \t]*",
     r"(?:cat|ls|dir|sh|fish|nc|python[23]?|perl|ruby|php|exec|system|id|rm|echo|base64)",
-    r#"[ \t]{1,4}[^\s;|&"'\]}]"#,
+    r#"[ \t]+[^\s;|&"'\]}]"#,
     r"|",
-    // (d) one space tolerated before the separator, but only for a
+    // (d) blanks tolerated before the separator, but only for a
     //     destructive/exfil command with a flag or path argument
-    r"[ \t]{0,3}[|;&`]{1,2}[ \t]{0,4}",
+    r"[^\S\r\n]*[|;&`]{1,2}[ \t]*",
     r"(?:rm|chmod|chown|mkfifo|dd|shred|nc|ncat|netcat|wget|curl|base64|bash|sh|zsh|python[23]?|perl|ruby|php|cat)",
-    r"[ \t]{1,4}(?:[^\s;|&]{1,40}[ \t]{1,4}){0,1}(?:[-+]{1,2}[a-z0-9]|[^\s;|&]{0,40}/)",
+    r"[ \t]+(?:[^\s;|&]{1,40}[ \t]+){0,1}(?:[-+]{1,2}[a-z0-9]|[^\s;|&]{0,40}/)",
+    r"|",
+    // (e) a blank other than a space, tab or line break (a no-break space,
+    //     vertical tab, form feed, ideographic space, …) between the value and
+    //     a non-pipe separator, with the command directly behind it
+    r"[^\S \t\r\n]+(?:[;&`]{1,2}|\|\|)",
+    r"(?:whoami|uname|passthru|popen|mkfifo|chmod|nmap|ncat|wget|curl|bash|zsh",
+    r"|cat|ls|dir|sh|fish|nc|python[23]?|perl|ruby|php|exec|system|id|rm|echo|base64)",
+    r"(?:$|[^\w=.|-])",
     r")",
 );
 
@@ -145,19 +168,19 @@ const RCE_001: &str = concat!(
 /// value-like head or opening the value.
 const RCE_001_PIPE: &str = concat!(
     r#"(?:^|[=?:,"'\[{(])"#,
-    r"(?:(?:[^\s|;&`]{0,63}[0-9]|[^\s|;&`]{0,64}[./][A-Za-z0-9_-][^\s|;&`]{0,64})\|[ \t]{0,4}|\|)",
+    r"(?:(?:[^\s|;&`]{0,63}[0-9]|[^\s|;&`]{0,64}[./][A-Za-z0-9_-][^\s|;&`]{0,64})\|[ \t]*|\|)",
     r"(?:cat|ls|dir|sh|fish|nc|python[23]?|perl|ruby|php|exec|system|id|rm|echo|base64)",
     r"(?:$|[^\w=.|-])",
 );
 
 /// RCE-001 shape 5: a line break as the separator, behind a value-like head or
-/// opening the value.
+/// opening the value, optionally with a separator and blanks in front of it.
 const RCE_001_LINE: &str = concat!(
     r#"(?:(?:^|[=?:,"'\[{(])(?:[^\s|;&`]{0,63}[0-9]|[^\s|;&`]{0,64}[./][A-Za-z0-9_-][^\s|;&`]{0,64})|^|=)"#,
-    r"[ \t\x0b\x0c]*[\r\n][\r\n \t\x0b\x0c]*",
+    r"[^\S\r\n]*(?:(?:[;&`]{1,2}|\|\|?)[^\S\r\n]*)?[\r\n][\r\n \t\x0b\x0c]*",
     r"(?:(?:whoami|uname|passthru|popen|mkfifo|chmod|nmap|ncat|wget|curl|bash|zsh)(?:$|[\s;|&`])",
     r"|(?:cat|ls|dir|sh|fish|nc|netcat|python[23]?|perl|ruby|php|exec|system|id|rm|echo|base64|chown|dd|shred)",
-    r"(?:[ \t]{0,4}(?:$|[\r\n;|&`])|[ \t]{1,4}(?:[-+]{1,2}[A-Za-z0-9]|[^\s;|&`]{0,40}/|[0-9])))",
+    r"(?:[ \t]*(?:$|[\r\n;|&`])|[ \t]+(?:[-+]{1,2}[A-Za-z0-9]|[^\s;|&`]{0,40}/|[0-9])))",
 );
 
 /// RCE-001 shape 6: a command word wrapped whole in quotes right behind a
@@ -175,11 +198,11 @@ const RCE_001_LINE: &str = concat!(
 /// `whoami` or `uname`.
 const RCE_001_QUOTED: &str = concat!(
     r#"(?:^[^\s|;&`]{0,64}|[=?:,"'\[{(][^\s|;&`]{0,64})[^\S\r\n]*"#,
-    r"(?:[;&`\r\n]{1,2}|\|\|?)[ \t]{0,4}",
-    r#"(?:(?:'(?:whoami|uname)'|\\?"(?:whoami|uname)\\?")[ \t]{0,4}(?:$|[;|&`\r\n"\\])"#,
+    r"(?:[;&`\r\n]{1,2}|\|\|?)[ \t]*",
+    r#"(?:(?:'(?:whoami|uname)'|\\?"(?:whoami|uname)\\?")[ \t]*(?:$|[;|&`\r\n"\\])"#,
     r"|(?:'(?:whoami|uname|curl|wget|nc|ncat|netcat|nmap|bash|zsh|sh|python[23]?|perl|ruby|php|cat|rm|chmod|base64|mkfifo)'",
     r#"|\\?"(?:whoami|uname|curl|wget|nc|ncat|netcat|nmap|bash|zsh|sh|python[23]?|perl|ruby|php|cat|rm|chmod|base64|mkfifo)\\?")"#,
-    r#"[ \t]{1,4}(?:[-+]{1,2}[a-z0-9]|[^\s;,'"|&]{0,40}[/.:0-9]))"#,
+    r#"[ \t]+(?:[-+]{1,2}[a-z0-9]|[^\s;,'"|&]{0,40}[/.:0-9]))"#,
 );
 
 /// Fail-closed compile result (Low-1): see the equivalent comment in
@@ -205,7 +228,7 @@ static RCE_SET: LazyLock<Option<RegexSet>> = LazyLock::new(|| {
         // actually starts with a command word.
         concat!(
             r#"(?:^[^\s|;&`]{1,64}|[=?:,"'\[{(][^\s|;&`]{0,64})"#,
-            r"`[ \t]{0,4}(?:/[a-z][a-z0-9/_.-]{0,24}/)?",
+            r"`[ \t]*(?:/[a-z][a-z0-9/_.-]{0,24}/)?",
             r"(?:cat|ls|dir|id|whoami|uname|wget|curl|nc|ncat|nmap|bash|sh|zsh|python[23]?|perl|ruby|php",
             r"|rm|chmod|mkfifo|echo|base64|touch|mv|cp|dd|env|printenv|hostname|ifconfig|netstat|ps|which",
             r"|system|exec|powershell|cmd)",
@@ -219,11 +242,11 @@ static RCE_SET: LazyLock<Option<RegexSet>> = LazyLock::new(|| {
         // Same value-boundary prefix as RCE-001 (see there), which is what
         // separates an injected `?x=1 && ls` from a pasted transcript
         // (`cd /tmp && ls`) or prose. Because the prefix already does the
-        // filtering, a *bare* command with spaces around `&&` is safe to keep
+        // filtering, a *bare* command with blanks around `&&` is safe to keep
         // here — that is the one shape RCE-001 branch (a)/(b) cannot see.
         concat!(
-            r#"(?:^[^\s|;&`]{1,64}|[=?:,"'\[{(][^\s|;&`]{0,64})[ \t]{0,3}"#,
-            r"&&[ \t]{0,4}(?:cat|ls|wget|curl|bash|sh|nc|nmap|python|perl|ruby|rm|chmod|echo|base64|mkfifo)\b",
+            r#"(?:^[^\s|;&`]{1,64}|[=?:,"'\[{(][^\s|;&`]{0,64})[^\S\r\n]*"#,
+            r"&&[ \t]*(?:cat|ls|wget|curl|bash|sh|nc|nmap|python|perl|ruby|rm|chmod|echo|base64|mkfifo)\b",
         ),
         // PHP opening tag
         r"<\?php",
@@ -257,8 +280,8 @@ static RCE_SET: LazyLock<Option<RegexSet>> = LazyLock::new(|| {
         // not that a URL follows the word. The chained form is what RCE-001
         // branch (d) sees too; these keep their own rule id for the flagged
         // variants (`;curl -sk -o /tmp/p https://…`).
-        r"(?i)[|;&`][ \t]{0,4}curl[ \t]+(?:-{1,2}[a-z]{1,12}[ \t]+){0,4}https?://",
-        r"(?i)[|;&`][ \t]{0,4}wget[ \t]+(?:-{1,2}[a-z]{1,12}[ \t]+){0,4}https?://",
+        r"(?i)[|;&`][ \t]*curl[ \t]+(?:-{1,2}[a-z]{1,12}[ \t]+){0,4}https?://",
+        r"(?i)[|;&`][ \t]*wget[ \t]+(?:-{1,2}[a-z]{1,12}[ \t]+){0,4}https?://",
         // ── RCE-020 — netcat reverse / bind shell ────────────────────────────
         // The original `\bnc\b.*-[el]` had an unbounded `.*`: any text
         // containing the token `nc` and, anywhere later in the same value, a
@@ -356,9 +379,11 @@ fn without_shell_quoting(value: &str) -> Option<String> {
 /// separator and a run of three opens a Markdown code fence, so a pair is
 /// dropped only between two word characters (`w``hoami`). The positional
 /// parameters `$1` to `$9` are empty in `sh -c '…'` run with no arguments, so
-/// they are dropped between two word characters too (`w$1hoami`); a `$1` next
-/// to anything else is a price or a placeholder (`cost=$1;id=7`) and stays.
-/// `$0` is never dropped: it expands to the shell's name.
+/// they are dropped wherever a word character or another `$` follows them,
+/// whatever precedes: inside a word (`w$1hoami`), at its start (`;$1whoami`)
+/// and in a run (`w$1$2hoami`, `w$@$1hoami`). A `$1` followed by anything
+/// else is a price or a placeholder (`cost=$1;id=7`) and stays. `$0` is never
+/// dropped: it expands to the shell's name.
 fn without_empty_expansions(value: &str) -> Option<String> {
     if !value.contains(['$', '`']) {
         return None;
@@ -374,12 +399,10 @@ fn without_empty_expansions(value: &str) -> Option<String> {
             (b'$', Some(b'@' | b'*'), _) => 2,
             (b'$', Some(b'('), Some(b')')) | (b'$', Some(b'{'), Some(b'}')) => 3,
             (b'$', Some(b'\''), _) => 1,
-            // `$1`-`$9` and an empty backtick pair, only between word characters.
-            (b'$', Some(b'1'..=b'9'), _) | (b'`', Some(b'`'), _)
-                if word_at(at.checked_sub(1)) && word_at(Some(at + 2)) =>
-            {
-                2
-            }
+            // `$1`-`$9` in front of a word character or another `$`.
+            (b'$', Some(b'1'..=b'9'), next) if next.copied().is_some_and(|n| is_shell_word(n) || n == b'$') => 2,
+            // An empty backtick pair, only between word characters.
+            (b'`', Some(b'`'), _) if word_at(at.checked_sub(1)) && word_at(Some(at + 2)) => 2,
             _ => 0,
         };
         drop.extend(at..at + len);
@@ -1069,6 +1092,78 @@ mod tests {
         }
     }
 
+    /// A shell skips any number of blanks after a separator and between a
+    /// command and its argument, and reads a no-break space or vertical tab in
+    /// front of a separator as part of the word before it.
+    #[test]
+    fn unbounded_blanks_around_the_separator_are_detected() {
+        for body in [
+            "192.0.2.1;      id",
+            "192.0.2.1;      uname -a",
+            "192.0.2.1&&      whoami",
+            "192.0.2.1;     'whoami'",
+            "192.0.2.1;\"uname\"      -a",
+            "192.0.2.1\u{a0};id",
+            "192.0.2.1\x0b;whoami",
+            "192.0.2.1\u{3000}&&uname",
+        ] {
+            assert_eq!(
+                rule_of("", body).as_deref(),
+                Some("RCE-001"),
+                "command behind padding must fire: {body:?}"
+            );
+        }
+    }
+
+    /// A separator in front of a line break, blanks other than a line break
+    /// around it, and blanks after the command.
+    #[test]
+    fn separator_before_a_line_break_is_detected() {
+        for body in [
+            "192.0.2.1;\nid",
+            "192.0.2.1;\n\n\nid",
+            "192.0.2.1&&\nwhoami",
+            "192.0.2.1|\nid",
+            "192.0.2.1 ;\r\n  id",
+            "=;\nid",
+            "192.0.2.1;\u{a0}\nuname -a",
+            "192.0.2.1;\n\tid",
+            "192.0.2.1\u{a0}\nid",
+            "192.0.2.1\u{2003}\nwhoami",
+            "192.0.2.1\n      id     -a",
+        ] {
+            assert_eq!(
+                rule_of("", body).as_deref(),
+                Some("RCE-001"),
+                "command on the line after a separator must fire: {body:?}"
+            );
+        }
+    }
+
+    /// French typography, padded CSV, multi-line lists and positional
+    /// parameters in text.
+    #[test]
+    fn padded_text_lists_and_placeholders_stay_clean() {
+        for body in [
+            "Bonjour\u{a0}; cat est un chat",
+            "note=voir\u{a0};\u{a0}id",
+            r#"{"rows":"1    ; cat    ; dog"}"#,
+            "col1    ;    col2\n1    ;    id\n",
+            "sku=A-100   ; rm 3",
+            "x ;cat 5",
+            "Item 3      ;   nc 1 2",
+            "pets=dog;\ncat;\nfish",
+            "Allergies:peanuts;\ncat\n",
+            "a=b;\n\nid\n",
+            "x=1;\nid = 5",
+            "replace with $1foo and $2bar",
+            "total=$100;id=5",
+            r"s/(\w+)/$1x/g",
+        ] {
+            assert!(rule_of("", body).is_none(), "text must not fire: {body:?}");
+        }
+    }
+
     /// An expansion that expands to nothing splits a word as quotes do.
     #[test]
     fn empty_expansion_split_commands_are_detected() {
@@ -1082,6 +1177,12 @@ mod tests {
             "192.0.2.1;w``hoami",
             "192.0.2.1;w$1hoami",
             "192.0.2.1;w$9hoami",
+            // At the start of the word, and in a run of expansions.
+            "192.0.2.1;$1whoami",
+            "192.0.2.1;$9uname -a",
+            "192.0.2.1;w$1$2hoami",
+            "192.0.2.1;w$@$1hoami",
+            "192.0.2.1;u$1$2name -a",
         ] {
             assert_eq!(
                 rule_of("", body).as_deref(),
@@ -1103,6 +1204,12 @@ mod tests {
             (";w``hoami", ";whoami"),
             (";w$1hoami", ";whoami"),
             (";wh$9oami", ";whoami"),
+            (";$1whoami", ";whoami"),
+            (";w$1$2hoami", ";whoami"),
+            (";w$@$1hoami", ";whoami"),
+            ("$1abc", "abc"),
+            // `$10` is `$1` followed by `0` to a shell.
+            ("Price: $5; total $10", "Price: $5; total 0"),
             ("é$@ü", "éü"),
         ] {
             assert_eq!(without_shell_quoting(value).as_deref(), Some(expected), "{value:?}");
@@ -1119,9 +1226,10 @@ mod tests {
             // non-word character is a price or a placeholder.
             ";w$0hoami",
             "cost=$1;id=7",
-            "Price: $5; total $10",
-            "$1abc",
+            "Price: $5; total",
             "abc$1",
+            "Use $1 and $2 here",
+            ";$0whoami",
         ] {
             assert_eq!(without_empty_expansions(value).as_deref(), None, "{value:?}");
         }
