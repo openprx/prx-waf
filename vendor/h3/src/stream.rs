@@ -14,7 +14,7 @@ use crate::{
     error::{internal_error::InternalConnectionError, Code},
     frame::FrameStream,
     proto::{
-        coding::{Decode as _, Encode},
+        coding::Encode,
         frame::{Frame, Settings},
         stream::StreamType,
         varint::VarInt,
@@ -285,10 +285,17 @@ where
         }
     }
 
-    pub fn into_stream(self) -> AcceptedRecvStream<S, B> {
+    /// `max_buffered` is the payload ceiling of a held frame on a control or
+    /// push stream (vendored patch).
+    pub fn into_stream(self, max_buffered: u64) -> AcceptedRecvStream<S, B> {
         match self.ty.expect("Stream type not resolved yet") {
-            StreamType::CONTROL => AcceptedRecvStream::Control(FrameStream::new(self.stream)),
-            StreamType::PUSH => AcceptedRecvStream::Push(FrameStream::new(self.stream)),
+            StreamType::CONTROL => AcceptedRecvStream::Control(
+                FrameStream::new_with_max_buffered_frame(self.stream, max_buffered),
+            ),
+            StreamType::PUSH => AcceptedRecvStream::Push(FrameStream::new_with_max_buffered_frame(
+                self.stream,
+                max_buffered,
+            )),
             StreamType::ENCODER => AcceptedRecvStream::Encoder(self.stream),
             StreamType::DECODER => AcceptedRecvStream::Decoder(self.stream),
             StreamType::WEBTRANSPORT_UNI => AcceptedRecvStream::WebTransportUni(
@@ -321,12 +328,12 @@ where
                 Err(StreamErrorIncoming::ConnectionErrorIncoming { connection_error }) => {
                     return Poll::Ready(Err(PollTypeError::IncomingError(connection_error)));
                 }
-                Err(StreamErrorIncoming::StreamTerminated { error_code }) => {
-                    Some(StreamEnd::Reset(error_code))
+                Err(StreamErrorIncoming::StreamTerminated { error_code: _ }) => {
+                    Some(StreamEnd::Reset)
                 }
-                Err(StreamErrorIncoming::Unknown(err)) => {
+                Err(StreamErrorIncoming::Unknown(_err)) => {
                     #[cfg(feature = "tracing")]
-                    tracing::error!("Unknown error when reading stream {}", err);
+                    tracing::error!("Unknown error when reading stream {}", _err);
 
                     Some(StreamEnd::Other)
                 }
@@ -383,7 +390,7 @@ where
 
 enum StreamEnd {
     EndOfStream,
-    Reset(u64),
+    Reset,
     // if the quic layer returns an unknown error
     Other,
 }

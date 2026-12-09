@@ -7,6 +7,7 @@ use bytes::Buf;
 use crate::{
     connection::ConnectionInner,
     frame::FrameStreamError,
+    proto::frame::FrameType,
     quic::{self, ConnectionErrorIncoming, StreamErrorIncoming},
     shared_state::ConnectionState,
 };
@@ -203,6 +204,31 @@ where
                     Code::H3_FRAME_ERROR,
                     "received incomplete frame".to_string(),
                 ))
+            }
+            // Vendored patch: a held frame declared more than the stream's
+            // ceiling and was refused from its header. A HEADERS frame is the
+            // message's field section, so it is the stream error a decoded
+            // overflow gives; any other held type on a request stream is a
+            // connection error.
+            FrameStreamError::PayloadTooLarge {
+                frame_type,
+                actual_size,
+                max_size,
+            } => {
+                if frame_type == FrameType::HEADERS.value() {
+                    StreamError::HeaderTooBig {
+                        actual_size,
+                        max_size,
+                    }
+                } else {
+                    self.handle_connection_error_on_stream(InternalConnectionError::new(
+                        Code::H3_EXCESSIVE_LOAD,
+                        format!(
+                            "frame 0x{:x} declares {} bytes, over the limit of {}",
+                            frame_type, actual_size, max_size
+                        ),
+                    ))
+                }
             }
         }
     }

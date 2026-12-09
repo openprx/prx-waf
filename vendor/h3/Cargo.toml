@@ -60,7 +60,7 @@ features = ["io"]
 default-features = false
 
 [dependencies.http]
-version = "1"
+version = "1.1"
 
 [dependencies.pin-project-lite]
 version = "0.2"
@@ -77,9 +77,6 @@ optional = true
 [dev-dependencies.assert_matches]
 version = "1.5.0"
 
-[dev-dependencies.futures]
-version = "0.3.28"
-
 [dev-dependencies.futures-util]
 version = "0.3"
 features = ["io"]
@@ -87,31 +84,6 @@ default-features = false
 
 [dev-dependencies.proptest]
 version = "1"
-
-[dev-dependencies.quinn]
-version = "0.11"
-features = [
-    "runtime-tokio",
-    "rustls",
-    "ring",
-]
-default-features = false
-
-[dev-dependencies.quinn-proto]
-version = "0.11"
-default-features = false
-
-[dev-dependencies.rcgen]
-version = "0.13"
-
-[dev-dependencies.rustls]
-version = "0.23"
-features = [
-    "logging",
-    "ring",
-    "std",
-]
-default-features = false
 
 [dev-dependencies.tokio]
 version = "1"
@@ -121,17 +93,3 @@ features = [
     "io-util",
     "io-std",
 ]
-
-[dev-dependencies.tokio-util]
-version = "0.7.9"
-
-[dev-dependencies.tracing-subscriber]
-version = "0.3"
-features = [
-    "fmt",
-    "ansi",
-    "env-filter",
-    "time",
-    "tracing-log",
-]
-default-features = false

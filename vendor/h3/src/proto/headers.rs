@@ -204,7 +204,10 @@ impl Iterator for HeaderIter {
 impl TryFrom<Vec<HeaderField>> for Header {
     type Error = HeaderError;
     fn try_from(headers: Vec<HeaderField>) -> Result<Self, Self::Error> {
-        let mut fields = HeaderMap::with_capacity(headers.len());
+        // Vendored patch: `HeaderMap` panics past its capacity; too many
+        // fields is a malformed message instead.
+        let mut fields =
+            HeaderMap::try_with_capacity(headers.len()).map_err(|_| HeaderError::TooManyFields)?;
         let mut pseudo = Pseudo::default();
 
         for field in headers.into_iter() {
@@ -231,7 +234,9 @@ impl TryFrom<Vec<HeaderField>> for Header {
                     pseudo.len += 1;
                 }
                 Field::Header((n, v)) => {
-                    fields.append(n, v);
+                    fields
+                        .try_append(n, v)
+                        .map_err(|_| HeaderError::TooManyFields)?;
                 }
                 Field::Protocol(p) => {
                     pseudo.protocol = Some(p);
@@ -438,6 +443,8 @@ pub enum HeaderError {
     MissingStatus,
     MissingAuthority,
     ContradictedAuthority,
+    /// More fields than a `HeaderMap` can hold (vendored patch)
+    TooManyFields,
 }
 
 impl HeaderError {
@@ -475,6 +482,7 @@ impl fmt::Display for HeaderError {
             HeaderError::ContradictedAuthority => {
                 write!(f, "uri and authority field are in contradiction")
             }
+            HeaderError::TooManyFields => write!(f, "too many header fields"),
         }
     }
 }
@@ -633,5 +641,23 @@ mod tests {
                 value: std::borrow::Cow::Borrowed(b"other-header-value")
             },]
         );
+    }
+
+    // Vendored patch: `HeaderMap` holds at most 24 576 fields (32 768 raw
+    // slots); more is a malformed message, not a panic.
+    #[test]
+    fn too_many_fields_is_an_error_not_a_panic() {
+        let fields: Vec<HeaderField> = (0..40_000)
+            .map(|i| HeaderField::new(format!("h{i}"), "v"))
+            .collect();
+        assert_matches!(Header::try_from(fields), Err(HeaderError::TooManyFields));
+    }
+
+    #[test]
+    fn many_fields_under_the_capacity_still_parse() {
+        let fields: Vec<HeaderField> = (0..20_000)
+            .map(|i| HeaderField::new(format!("h{i}"), "v"))
+            .collect();
+        assert_matches!(Header::try_from(fields), Ok(h) if h.fields.len() == 20_000);
     }
 }

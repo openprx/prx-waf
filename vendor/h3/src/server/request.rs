@@ -16,7 +16,7 @@ use crate::{
     },
     frame::{FrameStream, FrameStreamError},
     proto::{
-        frame::{Frame, PayloadLen},
+        frame::{Frame, FrameType, PayloadLen},
         headers::Header,
     },
     qpack,
@@ -84,8 +84,17 @@ where
         mut self,
         frame: Result<Option<Frame<PayloadLen>>, FrameStreamError>,
     ) -> Result<ResolvedRequest<C, B>, StreamError> {
-        let mut encoded = match frame {
-            Ok(Some(Frame::Headers(h))) => h,
+        let encoded = match frame {
+            Ok(Some(Frame::Headers(h))) => Ok(h),
+
+            // Vendored patch: a first HEADERS frame refused from its declared
+            // length takes the path of a decoded overflow, so `resolve` answers
+            // it 431 as well.
+            Err(FrameStreamError::PayloadTooLarge {
+                frame_type,
+                actual_size,
+                ..
+            }) if frame_type == FrameType::HEADERS.value() => Err(actual_size),
 
             //= https://www.rfc-editor.org/rfc/rfc9114#section-4.1
             //# If a client-initiated
@@ -125,19 +134,24 @@ where
             }
         };
 
-        let decoded = match qpack::decode_stateless(&mut encoded, self.max_field_section_size) {
-            //= https://www.rfc-editor.org/rfc/rfc9114#section-4.2.2
-            //# An HTTP/3 implementation MAY impose a limit on the maximum size of
-            //# the message header it will accept on an individual HTTP message.
-            Err(qpack::DecoderError::HeaderTooLong(cancel_size)) => Err(cancel_size),
-            Ok(decoded) => Ok(decoded),
-            Err(_e) => {
-                return Err(
-                    self.handle_connection_error_on_stream(InternalConnectionError {
-                        code: Code::QPACK_DECOMPRESSION_FAILED,
-                        message: "Failed to decode headers".to_string(),
-                    }),
-                );
+        let decoded = match encoded {
+            Err(declared_size) => Err(declared_size),
+            Ok(mut encoded) => {
+                match qpack::decode_stateless(&mut encoded, self.max_field_section_size) {
+                    //= https://www.rfc-editor.org/rfc/rfc9114#section-4.2.2
+                    //# An HTTP/3 implementation MAY impose a limit on the maximum size of
+                    //# the message header it will accept on an individual HTTP message.
+                    Err(qpack::DecoderError::HeaderTooLong(cancel_size)) => Err(cancel_size),
+                    Ok(decoded) => Ok(decoded),
+                    Err(_e) => {
+                        return Err(self.handle_connection_error_on_stream(
+                            InternalConnectionError {
+                                code: Code::QPACK_DECOMPRESSION_FAILED,
+                                message: "Failed to decode headers".to_string(),
+                            },
+                        ));
+                    }
+                }
             }
         };
 
@@ -207,6 +221,12 @@ where
                             .expect("header too big response"),
                     )
                     .await?;
+
+                // Vendored patch: the rest of the request is not needed.
+                //= https://www.rfc-editor.org/rfc/rfc9114#section-4.1.1
+                //# The error code H3_NO_ERROR SHOULD be used when requesting that
+                //# the client stop sending on the request stream.
+                self.request_stream.stop_sending(Code::H3_NO_ERROR);
 
                 return Err(StreamError::HeaderTooBig {
                     actual_size: cancel_size,

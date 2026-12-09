@@ -18,7 +18,7 @@ use tokio::sync::mpsc;
 use crate::{
     connection::ConnectionInner,
     error::{internal_error::InternalConnectionError, Code, ConnectionError},
-    frame::FrameStream,
+    frame::{max_buffered_frame, FrameStream},
     proto::{
         frame::{Frame, PayloadLen},
         push::PushId,
@@ -123,7 +123,12 @@ where
     pub async fn accept(&mut self) -> Result<Option<RequestResolver<C, B>>, ConnectionError> {
         // Accept the incoming stream
         let stream = match poll_fn(|cx| self.poll_accept_request_stream_internal(cx)).await? {
-            Some(s) => FrameStream::new(BufRecvStream::new(s)),
+            // Vendored patch: a held frame on a request stream is refused
+            // from its header above the head limit plus the QPACK prefix.
+            Some(s) => FrameStream::new_with_max_buffered_frame(
+                BufRecvStream::new(s),
+                max_buffered_frame(self.max_field_section_size),
+            ),
             None => {
                 // We always send a last GoAway frame to the client, so it knows which was the last
                 // non-rejected request.

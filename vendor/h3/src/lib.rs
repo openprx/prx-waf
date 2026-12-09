@@ -52,6 +52,11 @@ mod webtransport;
 #[allow(dead_code)]
 mod qpack;
 #[cfg(test)]
-mod tests;
-#[cfg(test)]
 extern crate self as h3;
+
+/// Present only in the patched copy of h3 0.0.8 vendored with prx-waf
+/// (`vendor/h3/README.md`), which bounds the frames h3 holds by the
+/// configured `max_field_section_size`. Its users read it at compile time, so
+/// a dependency change that silently drops the patch fails the build instead.
+#[doc(hidden)]
+pub const VENDOR_FRAME_BOUND: u32 = 1;

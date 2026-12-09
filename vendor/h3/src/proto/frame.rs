@@ -19,7 +19,26 @@ use super::{
 pub enum FrameError {
     Malformed,
     UnsupportedFrame(u64), // Known frames that should generate an error
-    UnknownFrame(u64),     // Unknown frames that should be ignored
+    /// A frame of a type this endpoint does not hold (unknown, reserved or
+    /// grease). Only its type and length have been read: the caller discards
+    /// the `len` payload bytes as they arrive (vendored patch).
+    SkipUnknown {
+        /// The frame type
+        ty: u64,
+        /// The declared payload length
+        len: u64,
+    },
+    /// A frame that must be held whole to be parsed declares a payload longer
+    /// than the caller's ceiling. Decided from the frame header alone, before
+    /// any payload is waited for (vendored patch).
+    TooLarge {
+        /// The frame type
+        ty: u64,
+        /// The declared payload length
+        len: u64,
+        /// The ceiling it exceeds
+        limit: u64,
+    },
     InvalidFrameValue,
     Incomplete(usize),
     Settings(SettingsError),
@@ -34,7 +53,14 @@ impl fmt::Display for FrameError {
         match self {
             FrameError::Malformed => write!(f, "frame is malformed"),
             FrameError::UnsupportedFrame(c) => write!(f, "frame 0x{:x} is not allowed h3", c),
-            FrameError::UnknownFrame(c) => write!(f, "frame 0x{:x} ignored", c),
+            FrameError::SkipUnknown { ty, len } => {
+                write!(f, "frame 0x{:x} of {} bytes ignored", ty, len)
+            }
+            FrameError::TooLarge { ty, len, limit } => write!(
+                f,
+                "frame 0x{:x} declares {} bytes, over the limit of {}",
+                ty, len, limit
+            ),
             FrameError::InvalidFrameValue => write!(f, "frame value is invalid"),
             FrameError::Incomplete(x) => write!(f, "internal error: frame incomplete {}", x),
             FrameError::Settings(x) => write!(f, "invalid settings: {}", x),
@@ -75,11 +101,29 @@ impl From<usize> for PayloadLen {
     }
 }
 
+/// The frame types this endpoint holds whole in order to parse them (vendored
+/// patch). Every other type except DATA, which is streamed, and the HTTP/2
+/// types, which are refused, is discarded as it arrives.
+enum HeldFrame {
+    Headers,
+    Settings,
+    CancelPush,
+    PushPromise,
+    Goaway,
+    MaxPushId,
+}
+
 impl Frame<PayloadLen> {
     pub const MAX_ENCODED_SIZE: usize = VarInt::MAX_SIZE * 7;
 
     /// Decodes a Frame from the stream according to <https://www.rfc-editor.org/rfc/rfc9114#section-7.1>
-    pub fn decode<T: Buf>(buf: &mut T) -> Result<Self, FrameError> {
+    ///
+    /// Vendored patch: the frame is classified from its type and length
+    /// before any payload is waited for. A frame that must be held whole and
+    /// declares more than `max_buffered` payload bytes is `TooLarge`; a type
+    /// that is not held is `SkipUnknown`, with only its header consumed; an
+    /// HTTP/2 type is `UnsupportedFrame`.
+    pub fn decode<T: Buf>(buf: &mut T, max_buffered: u64) -> Result<Self, FrameError> {
         let remaining = buf.remaining();
         let ty = FrameType::decode(buf).map_err(|_| FrameError::Incomplete(remaining + 1))?;
 
@@ -101,22 +145,13 @@ impl Frame<PayloadLen> {
             return Ok(Frame::Data((len as usize).into()));
         }
 
-        if buf.remaining() < len as usize {
-            return Err(FrameError::Incomplete(2 + len as usize));
-        }
-
-        let mut payload = buf.take(len as usize);
-
-        #[cfg(feature = "tracing")]
-        trace!("frame ty: {:?}", ty);
-
-        let frame = match ty {
-            FrameType::HEADERS => Ok(Frame::Headers(payload.copy_to_bytes(len as usize))),
-            FrameType::SETTINGS => Ok(Frame::Settings(Settings::decode(&mut payload)?)),
-            FrameType::CANCEL_PUSH => Ok(Frame::CancelPush(payload.get_var()?.try_into()?)),
-            FrameType::PUSH_PROMISE => Ok(Frame::PushPromise(PushPromise::decode(&mut payload)?)),
-            FrameType::GOAWAY => Ok(Frame::Goaway(VarInt::decode(&mut payload)?)),
-            FrameType::MAX_PUSH_ID => Ok(Frame::MaxPushId(payload.get_var()?.try_into()?)),
+        let held = match ty {
+            FrameType::HEADERS => HeldFrame::Headers,
+            FrameType::SETTINGS => HeldFrame::Settings,
+            FrameType::CANCEL_PUSH => HeldFrame::CancelPush,
+            FrameType::PUSH_PROMISE => HeldFrame::PushPromise,
+            FrameType::GOAWAY => HeldFrame::Goaway,
+            FrameType::MAX_PUSH_ID => HeldFrame::MaxPushId,
             //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.8
             //# These frame
             //# types MUST NOT be sent, and their receipt MUST be treated as a
@@ -124,15 +159,43 @@ impl Frame<PayloadLen> {
             FrameType::H2_PRIORITY
             | FrameType::H2_PING
             | FrameType::H2_WINDOW_UPDATE
-            | FrameType::H2_CONTINUATION => Err(FrameError::UnsupportedFrame(ty.0)),
-            FrameType::WEBTRANSPORT_BI_STREAM | FrameType::DATA => unreachable!(),
-            _ => {
-                buf.advance(len as usize);
-                //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.8
-                //# Endpoints MUST
-                //# NOT consider these frames to have any meaning upon receipt.
-                Err(FrameError::UnknownFrame(ty.0))
-            }
+            | FrameType::H2_CONTINUATION => return Err(FrameError::UnsupportedFrame(ty.0)),
+            //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.8
+            //# Endpoints MUST
+            //# NOT consider these frames to have any meaning upon receipt.
+            _ => return Err(FrameError::SkipUnknown { ty: ty.0, len }),
+        };
+
+        // Compared as u64, before any conversion to usize.
+        if len > max_buffered {
+            return Err(FrameError::TooLarge {
+                ty: ty.0,
+                len,
+                limit: max_buffered,
+            });
+        }
+        let len = usize::try_from(len).map_err(|_| FrameError::TooLarge {
+            ty: ty.0,
+            len,
+            limit: max_buffered,
+        })?;
+
+        if buf.remaining() < len {
+            return Err(FrameError::Incomplete(len.saturating_add(2)));
+        }
+
+        let mut payload = buf.take(len);
+
+        #[cfg(feature = "tracing")]
+        trace!("frame ty: {:?}", ty);
+
+        let frame = match held {
+            HeldFrame::Headers => Ok(Frame::Headers(payload.copy_to_bytes(len))),
+            HeldFrame::Settings => Ok(Frame::Settings(Settings::decode(&mut payload)?)),
+            HeldFrame::CancelPush => Ok(Frame::CancelPush(payload.get_var()?.try_into()?)),
+            HeldFrame::PushPromise => Ok(Frame::PushPromise(PushPromise::decode(&mut payload)?)),
+            HeldFrame::Goaway => Ok(Frame::Goaway(VarInt::decode(&mut payload)?)),
+            HeldFrame::MaxPushId => Ok(Frame::MaxPushId(payload.get_var()?.try_into()?)),
         };
 
         if let Ok(_frame) = &frame {
@@ -328,6 +391,11 @@ impl FrameType {
     }
     pub fn encode<B: BufMut>(&self, buf: &mut B) {
         buf.write_var(self.0);
+    }
+
+    /// The type's value on the wire (vendored patch).
+    pub(crate) const fn value(&self) -> u64 {
+        self.0
     }
 
     #[cfg(test)]
@@ -619,31 +687,44 @@ mod tests {
     use assert_matches::assert_matches;
     use std::io::Cursor;
 
+    // Vendored patch: `Frame::decode` takes the held-frame ceiling. The
+    // upstream tests run without one.
+    const NO_LIMIT: u64 = u64::MAX;
+
     #[test]
     fn unknown_frame_type() {
         let mut buf = Cursor::new(&[22, 4, 0, 255, 128, 0, 3, 1, 2]);
-        assert_matches!(Frame::decode(&mut buf), Err(FrameError::UnknownFrame(22)));
-        assert_matches!(Frame::decode(&mut buf), Ok(Frame::CancelPush(PushId(2))));
+        assert_matches!(
+            Frame::decode(&mut buf, NO_LIMIT),
+            Err(FrameError::SkipUnknown { ty: 22, len: 4 })
+        );
+        // Only the header is consumed; the caller discards the payload.
+        assert_eq!(buf.position(), 2);
+        buf.advance(4);
+        assert_matches!(
+            Frame::decode(&mut buf, NO_LIMIT),
+            Ok(Frame::CancelPush(PushId(2)))
+        );
     }
 
     #[test]
     fn len_unexpected_end() {
         let mut buf = Cursor::new(&[0, 255]);
-        let decoded = Frame::decode(&mut buf);
+        let decoded = Frame::decode(&mut buf, NO_LIMIT);
         assert_matches!(decoded, Err(FrameError::Incomplete(3)));
     }
 
     #[test]
     fn type_unexpected_end() {
         let mut buf = Cursor::new(&[255]);
-        let decoded = Frame::decode(&mut buf);
+        let decoded = Frame::decode(&mut buf, NO_LIMIT);
         assert_matches!(decoded, Err(FrameError::Incomplete(2)));
     }
 
     #[test]
     fn buffer_too_short() {
         let mut buf = Cursor::new(&[4, 4, 0, 255, 128]);
-        let decoded = Frame::decode(&mut buf);
+        let decoded = Frame::decode(&mut buf, NO_LIMIT);
         assert_matches!(decoded, Err(FrameError::Incomplete(6)));
     }
 
@@ -653,8 +734,7 @@ mod tests {
         assert_eq!(&buf, &wire);
 
         let mut read = Cursor::new(&buf);
-        let decoded = Frame::decode(&mut read).unwrap();
-        assert_eq!(check_frame, decoded);
+        assert_matches!(Frame::decode(&mut read, NO_LIMIT), Ok(decoded) if check_frame == decoded);
     }
 
     #[test]
@@ -756,7 +836,129 @@ mod tests {
         VarInt::from_u32(0x21 + 2 * 0x1f).encode(&mut raw);
         raw.extend(&[6, 0, 255, 128, 0, 250, 218]);
         let mut buf = Cursor::new(&raw);
-        let decoded = Frame::decode(&mut buf);
-        assert_matches!(decoded, Err(FrameError::UnknownFrame(95)));
+        let decoded = Frame::decode(&mut buf, NO_LIMIT);
+        assert_matches!(decoded, Err(FrameError::SkipUnknown { ty: 95, len: 6 }));
+        assert_eq!(buf.position(), 3);
+    }
+
+    // ── Vendored patch: frames classified from their header ──────────────
+
+    /// A frame header alone: the type, then the declared length, both as
+    /// varints, with no payload after them.
+    fn header(ty: u64, len: u64) -> Vec<u8> {
+        let mut raw = Vec::new();
+        raw.write_var(ty);
+        raw.write_var(len);
+        raw
+    }
+
+    const HELD: [FrameType; 6] = [
+        FrameType::HEADERS,
+        FrameType::SETTINGS,
+        FrameType::CANCEL_PUSH,
+        FrameType::PUSH_PROMISE,
+        FrameType::GOAWAY,
+        FrameType::MAX_PUSH_ID,
+    ];
+
+    #[test]
+    fn oversized_buffered_frame_is_refused_from_its_length_alone() {
+        for ty in HELD {
+            let raw = header(ty.0, 1000);
+            assert_matches!(
+                Frame::decode(&mut Cursor::new(&raw), 999),
+                Err(FrameError::TooLarge { ty: t, len: 1000, limit: 999 }) if t == ty.0,
+                "type {:#x}",
+                ty.0
+            );
+            // At the ceiling the decoder still waits for the payload.
+            assert_matches!(
+                Frame::decode(&mut Cursor::new(&raw), 1000),
+                Err(FrameError::Incomplete(_)),
+                "type {:#x}",
+                ty.0
+            );
+        }
+    }
+
+    #[test]
+    fn a_reserved_frame_is_refused_without_its_payload() {
+        for ty in [
+            FrameType::H2_PRIORITY,
+            FrameType::H2_PING,
+            FrameType::H2_WINDOW_UPDATE,
+            FrameType::H2_CONTINUATION,
+        ] {
+            let raw = header(ty.0, 64 << 20);
+            assert_matches!(
+                Frame::decode(&mut Cursor::new(&raw), NO_LIMIT),
+                Err(FrameError::UnsupportedFrame(t)) if t == ty.0
+            );
+            assert_matches!(
+                Frame::decode(&mut Cursor::new(&raw), 0),
+                Err(FrameError::UnsupportedFrame(t)) if t == ty.0
+            );
+        }
+    }
+
+    #[test]
+    fn data_frames_are_not_subject_to_the_buffered_ceiling() {
+        let raw = header(FrameType::DATA.0, 1 << 20);
+        assert_matches!(
+            Frame::decode(&mut Cursor::new(&raw), 10),
+            Ok(Frame::Data(PayloadLen(len))) if len == 1 << 20
+        );
+    }
+
+    #[test]
+    fn unknown_frames_are_skipped_from_their_header_at_any_length() {
+        // Grease, PRIORITY_UPDATE (RFC 9218) and an unassigned type, up to the
+        // largest length a varint carries; the ceiling does not apply.
+        for ty in [0x21, 0x21 + 0x1f * 1337, 0xf0700, 0x0a, 0x0e, 0x40] {
+            for len in [0, 6, 64 << 20, VarInt::MAX.0] {
+                let raw = header(ty, len);
+                let mut buf = Cursor::new(&raw);
+                assert_matches!(
+                    Frame::decode(&mut buf, 0),
+                    Err(FrameError::SkipUnknown { ty: t, len: l }) if t == ty && l == len
+                );
+                assert_eq!(buf.position() as usize, raw.len());
+            }
+        }
+    }
+
+    #[test]
+    fn a_declared_length_past_u32_is_compared_before_any_cast() {
+        let len = u64::from(u32::MAX) + 1;
+        let raw = header(FrameType::HEADERS.0, len);
+        assert_matches!(
+            Frame::decode(&mut Cursor::new(&raw), u64::from(u32::MAX)),
+            Err(FrameError::TooLarge { ty: 1, len: l, limit }) if l == len && limit == u64::from(u32::MAX)
+        );
+        // The largest varint under an unbounded ceiling: still a wait, with no
+        // overflow in the length arithmetic.
+        let raw = header(FrameType::HEADERS.0, VarInt::MAX.0);
+        assert_matches!(
+            Frame::decode(&mut Cursor::new(&raw), NO_LIMIT),
+            Err(FrameError::Incomplete(_))
+        );
+    }
+
+    #[test]
+    fn a_held_frame_within_the_ceiling_still_decodes() {
+        let mut raw = header(FrameType::HEADERS.0, 5);
+        raw.extend_from_slice(b"salut");
+        assert_matches!(
+            Frame::decode(&mut Cursor::new(&raw), 5),
+            Ok(Frame::Headers(h)) if &h[..] == b"salut"
+        );
+        assert_matches!(
+            Frame::decode(&mut Cursor::new(&raw), 4),
+            Err(FrameError::TooLarge {
+                ty: 1,
+                len: 5,
+                limit: 4
+            })
+        );
     }
 }

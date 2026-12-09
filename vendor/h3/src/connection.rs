@@ -22,7 +22,7 @@ use crate::{
         internal_error::InternalConnectionError,
         Code, ConnectionError, StreamError,
     },
-    frame::{FrameStream, FrameStreamError},
+    frame::{max_buffered_frame, FrameStream, FrameStreamError},
     proto::{
         frame::{self, Frame, PayloadLen},
         headers::Header,
@@ -434,7 +434,9 @@ where
                 Poll::Pending => continue,
             };
 
-            match resolved.into_stream() {
+            match resolved.into_stream(max_buffered_frame(
+                self.config.settings.max_field_section_size,
+            )) {
                 //= https://www.rfc-editor.org/rfc/rfc9114#section-6.2.1
                 //# Only one control stream per peer is permitted;
                 //# receipt of a second stream claiming to be a control stream MUST be
@@ -568,6 +570,23 @@ where
             Err(FrameStreamError::Proto(frame_error)) => {
                 return Poll::Ready(Err(self.handle_connection_error(
                     InternalConnectionError::got_frame_error(frame_error),
+                )));
+            }
+            // Vendored patch: a held frame on the control stream declared more
+            // than the ceiling; refused from its header.
+            Err(FrameStreamError::PayloadTooLarge {
+                frame_type,
+                actual_size,
+                max_size,
+            }) => {
+                return Poll::Ready(Err(self.handle_connection_error(
+                    InternalConnectionError::new(
+                        Code::H3_EXCESSIVE_LOAD,
+                        format!(
+                            "control stream frame 0x{:x} declares {} bytes, over the limit of {}",
+                            frame_type, actual_size, max_size
+                        ),
+                    ),
                 )));
             }
             Ok(None) =>
@@ -858,9 +877,10 @@ where
         if !self.stream.has_data() {
             match ready!(self.stream.poll_next(cx)) {
                 Err(frame_stream_error) => {
+                    self.stop_sending_on_oversized_headers(&frame_stream_error);
                     return Poll::Ready(Err(
                         self.handle_frame_stream_error_on_request_stream(frame_stream_error)
-                    ))
+                    ));
                 }
                 Ok(None) => return Poll::Ready(Ok(None)),
                 Ok(Some(Frame::Headers(encoded))) => {
@@ -919,9 +939,10 @@ where
         } else {
             match ready!(self.stream.poll_next(cx)) {
                 Err(frame_stream_error) => {
+                    self.stop_sending_on_oversized_headers(&frame_stream_error);
                     return Poll::Ready(Err(
                         self.handle_frame_stream_error_on_request_stream(frame_stream_error)
-                    ))
+                    ));
                 }
                 Ok(None) => return Poll::Ready(Ok(None)),
                 Ok(Some(Frame::Headers(encoded))) => encoded,
@@ -967,9 +988,10 @@ where
 
             match self.stream.poll_next(cx) {
                 Poll::Ready(Err(frame_stream_error)) => {
+                    self.stop_sending_on_oversized_headers(&frame_stream_error);
                     return Poll::Ready(Err(
                         self.handle_frame_stream_error_on_request_stream(frame_stream_error)
-                    ))
+                    ));
                 }
                 Poll::Ready(Ok(Some(trailing_frame))) => {
                     // Received a known frame after trailers -> fail.
@@ -1029,6 +1051,16 @@ where
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
     pub fn stop_sending(&mut self, err_code: Code) {
         self.stream.stop_sending(err_code);
+    }
+
+    /// Vendored patch: a trailing HEADERS frame over the ceiling is refused
+    /// from its header, and the peer is told to stop sending the rest.
+    fn stop_sending_on_oversized_headers(&mut self, error: &FrameStreamError) {
+        if let FrameStreamError::PayloadTooLarge { frame_type, .. } = error {
+            if *frame_type == frame::FrameType::HEADERS.value() {
+                self.stop_sending(Code::H3_REQUEST_CANCELLED);
+            }
+        }
     }
 }
 

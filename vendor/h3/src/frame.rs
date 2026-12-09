@@ -27,11 +27,35 @@ pub struct FrameStream<S, B> {
     remaining_data: usize,
 }
 
+/// The ceiling [`FrameStream::new`] puts on the payload of a frame that must be
+/// held whole to be parsed (vendored patch; upstream's value). The server's
+/// request, control and push streams use [`max_buffered_frame`] instead.
+pub const DEFAULT_MAX_BUFFERED_FRAME: u64 = 1024 * 1024;
+
+/// The payload ceiling for held frames under a `max_field_section_size`
+/// (vendored patch): the limit plus the 2-byte QPACK field section prefix
+/// (Required Insert Count and Base, one byte each while the dynamic table is
+/// off). A field line never encodes longer than RFC 9114 section 4.2.2
+/// counts it, unless its strings are Huffman-coded into more bytes than they
+/// decode to, so a HEADERS frame over this cannot carry a section under the
+/// limit from any encoder that picks the shorter form.
+pub fn max_buffered_frame(max_field_section_size: u64) -> u64 {
+    max_field_section_size.saturating_add(2)
+}
+
 impl<S, B> FrameStream<S, B> {
     pub fn new(stream: BufRecvStream<S, B>) -> Self {
+        Self::new_with_max_buffered_frame(stream, DEFAULT_MAX_BUFFERED_FRAME)
+    }
+
+    /// Like [`FrameStream::new`], with `max_buffered` as the payload ceiling of
+    /// a frame that must be held whole to be parsed (vendored patch). A held
+    /// frame that declares more is refused from its header with
+    /// [`FrameStreamError::PayloadTooLarge`].
+    pub fn new_with_max_buffered_frame(stream: BufRecvStream<S, B>, max_buffered: u64) -> Self {
         Self {
             stream,
-            decoder: FrameDecoder::default(),
+            decoder: FrameDecoder::new(max_buffered),
             remaining_data: 0,
         }
     }
@@ -77,8 +101,9 @@ where
                     Poll::Ready(false) => continue,
                     Poll::Pending => Poll::Pending,
                     Poll::Ready(true) => {
-                        if self.stream.buf_mut().has_remaining() {
-                            // Reached the end of receive stream, but there is still some data:
+                        if self.stream.buf_mut().has_remaining() || self.decoder.is_incomplete() {
+                            // Reached the end of receive stream, but there is still some data,
+                            // or an ignored frame's payload is still owed:
                             // The frame is incomplete.
                             Poll::Ready(Err(FrameStreamError::UnexpectedEnd))
                         } else {
@@ -202,12 +227,46 @@ where
     }
 }
 
-#[derive(Default)]
 pub struct FrameDecoder {
     expected: Option<usize>,
+    // Payload bytes of an ignored or refused frame still to be discarded as
+    // they arrive (vendored patch).
+    skipping: u64,
+    // Payload ceiling of a frame that must be held whole (vendored patch).
+    max_buffered: u64,
+}
+
+impl Default for FrameDecoder {
+    fn default() -> Self {
+        Self::new(DEFAULT_MAX_BUFFERED_FRAME)
+    }
 }
 
 impl FrameDecoder {
+    fn new(max_buffered: u64) -> Self {
+        Self {
+            expected: None,
+            skipping: 0,
+            max_buffered,
+        }
+    }
+
+    /// Whether a frame's payload is still owed: the end of the stream now
+    /// truncates it (vendored patch).
+    fn is_incomplete(&self) -> bool {
+        self.skipping > 0
+    }
+
+    /// Discards up to `self.skipping` buffered bytes; returns whether the
+    /// whole payload has been discarded (vendored patch).
+    fn skip<B: Buf>(&mut self, src: &mut BufList<B>) -> bool {
+        let n = usize::try_from(self.skipping)
+            .map_or(src.remaining(), |owed| owed.min(src.remaining()));
+        src.advance(n);
+        self.skipping = self.skipping.saturating_sub(n as u64);
+        self.skipping == 0
+    }
+
     fn decode<B: Buf>(
         &mut self,
         src: &mut BufList<B>,
@@ -215,6 +274,10 @@ impl FrameDecoder {
         // Decode in a loop since we ignore unknown frames, and there may be
         // other frames already in our BufList.
         loop {
+            if !self.skip(src) {
+                return Ok(None);
+            }
+
             if !src.has_remaining() {
                 return Ok(None);
             }
@@ -227,21 +290,38 @@ impl FrameDecoder {
 
             let (pos, decoded) = {
                 let mut cur = src.cursor();
-                let decoded = Frame::decode(&mut cur);
+                let decoded = Frame::decode(&mut cur, self.max_buffered);
                 (cur.position(), decoded)
             };
 
             match decoded {
-                Err(frame::FrameError::UnknownFrame(_ty)) => {
+                Err(frame::FrameError::SkipUnknown { ty: _ty, len }) => {
                     //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.8
                     //# Endpoints MUST
                     //# NOT consider these frames to have any meaning upon receipt.
                     #[cfg(feature = "tracing")]
                     trace!("ignore unknown frame type {:#x}", _ty);
 
+                    // Only the header is consumed; the payload is discarded
+                    // as it arrives instead of being held until complete.
                     src.advance(pos);
                     self.expected = None;
+                    self.skipping = len;
                     continue;
+                }
+                Err(frame::FrameError::TooLarge { ty, len, limit }) => {
+                    // Refused from the header. What is buffered of it is
+                    // released now, and the rest is discarded if the stream
+                    // is read again, so nothing of it is ever held or parsed.
+                    src.advance(pos);
+                    self.expected = None;
+                    self.skipping = len;
+                    let _ = self.skip(src);
+                    return Err(FrameStreamError::PayloadTooLarge {
+                        frame_type: ty,
+                        actual_size: len,
+                        max_size: limit,
+                    });
                 }
                 Err(frame::FrameError::Incomplete(min)) => {
                     self.expected = Some(min);
@@ -290,6 +370,16 @@ pub enum FrameStreamError {
     Proto(FrameProtocolError),
     Quic(StreamErrorIncoming),
     UnexpectedEnd,
+    /// A frame that must be held whole to be parsed declared a payload over
+    /// the stream's ceiling; refused from its header (vendored patch).
+    PayloadTooLarge {
+        /// The frame type
+        frame_type: u64,
+        /// The declared payload length
+        actual_size: u64,
+        /// The ceiling it exceeds
+        max_size: u64,
+    },
 }
 
 #[derive(Debug, PartialEq)]
@@ -577,6 +667,180 @@ mod tests {
         assert_poll_matches!(
             |cx| to_bytes(stream.poll_data(cx)),
             Ok(Some(b)) if &*b == b"dy"
+        );
+    }
+
+    // ── Vendored patch: unknown frames discarded as they arrive, held frames
+    // refused from their header ─────────────────────────────────────────────
+
+    fn frame_header(ty: u64, len: u64) -> BytesMut {
+        use crate::proto::varint::BufMutExt as _;
+        let mut buf = BytesMut::new();
+        buf.write_var(ty);
+        buf.write_var(len);
+        buf
+    }
+
+    #[test]
+    fn skips_unknown_payload_incrementally_then_decodes_next_frame() {
+        let mut decoder = FrameDecoder::default();
+        let mut list = BufList::<Bytes>::new();
+
+        let mut first = frame_header(0x21, 10);
+        first.put_slice(b"abc");
+        list.push_bytes(&mut first.freeze());
+        assert_matches!(decoder.decode(&mut list), Ok(None));
+        assert_eq!(list.remaining(), 0, "the payload is not held");
+        assert!(decoder.is_incomplete());
+
+        list.push_bytes(&mut Bytes::from_static(b"defg"));
+        assert_matches!(decoder.decode(&mut list), Ok(None));
+        assert_eq!(list.remaining(), 0, "the payload is not held");
+
+        // The tail and the next frame share one chunk.
+        let mut last = BytesMut::from(&b"hij"[..]);
+        Frame::headers(&b"salut"[..]).encode_with_payload(&mut last);
+        list.push_bytes(&mut last.freeze());
+        assert_matches!(decoder.decode(&mut list), Ok(Some(Frame::Headers(h))) if &h[..] == b"salut");
+        assert!(!decoder.is_incomplete());
+        assert_eq!(list.remaining(), 0);
+    }
+
+    #[test]
+    fn an_enormous_unknown_frame_costs_nothing_to_ignore() {
+        const CHUNK: usize = 1 << 20;
+        let declared: u64 = 4 << 30;
+        let zeros = Bytes::from(vec![0u8; CHUNK]);
+        let mut decoder = FrameDecoder::new(1024);
+        let mut list = BufList::<Bytes>::new();
+
+        list.push_bytes(&mut frame_header(0x21 + 0x1f * 7, declared).freeze());
+        assert_matches!(decoder.decode(&mut list), Ok(None));
+        let mut sent: u64 = 0;
+        while sent + (CHUNK as u64) < declared {
+            list.push_bytes(&mut zeros.clone());
+            sent += CHUNK as u64;
+            assert_matches!(decoder.decode(&mut list), Ok(None));
+            assert_eq!(list.remaining(), 0, "after {} bytes", sent);
+        }
+
+        // The tail and the next frame share one chunk.
+        let tail = usize::try_from(declared - sent).unwrap_or(CHUNK);
+        let mut last = BytesMut::from(&zeros[..tail]);
+        Frame::headers(&b"next"[..]).encode_with_payload(&mut last);
+        list.push_bytes(&mut last.freeze());
+        assert_matches!(decoder.decode(&mut list), Ok(Some(Frame::Headers(h))) if &h[..] == b"next");
+        assert_eq!(list.remaining(), 0);
+    }
+
+    #[test]
+    fn a_held_frame_over_the_ceiling_is_refused_and_released() {
+        let mut decoder = FrameDecoder::new(100);
+        let mut list = BufList::<Bytes>::new();
+        let mut chunk = frame_header(FrameType::HEADERS.value(), 101);
+        chunk.put_slice(&[7u8; 10]);
+        list.push_bytes(&mut chunk.freeze());
+        assert_matches!(
+            decoder.decode(&mut list),
+            Err(FrameStreamError::PayloadTooLarge {
+                frame_type: 1,
+                actual_size: 101,
+                max_size: 100
+            })
+        );
+        assert_eq!(list.remaining(), 0, "what was buffered of it is released");
+
+        // Read again, the rest of it is discarded, never parsed as frames.
+        let mut rest = BytesMut::from(&[7u8; 91][..]);
+        Frame::Data(Bytes::from("body")).encode_with_payload(&mut rest);
+        list.push_bytes(&mut rest.freeze());
+        assert_matches!(
+            decoder.decode(&mut list),
+            Ok(Some(Frame::Data(PayloadLen(4))))
+        );
+    }
+
+    #[test]
+    fn the_default_ceiling_is_one_mebibyte() {
+        let mut list = BufList::<Bytes>::new();
+        list.push_bytes(
+            &mut frame_header(FrameType::SETTINGS.value(), DEFAULT_MAX_BUFFERED_FRAME + 1).freeze(),
+        );
+        assert_matches!(
+            FrameDecoder::default().decode(&mut list),
+            Err(FrameStreamError::PayloadTooLarge { frame_type: 4, .. })
+        );
+        assert_eq!(max_buffered_frame(65_536), 65_538);
+        assert_eq!(max_buffered_frame(u64::MAX), u64::MAX);
+    }
+
+    #[tokio::test]
+    async fn truncated_unknown_frame_is_an_unexpected_end() {
+        let mut recv = FakeRecv::default();
+        let mut buf = frame_header(0x21, 10);
+        buf.put_slice(b"abcd");
+        recv.chunk(buf.freeze());
+        let mut stream: FrameStream<_, ()> = FrameStream::new(BufRecvStream::new(recv));
+
+        assert_poll_matches!(
+            |cx| stream.poll_next(cx),
+            Err(FrameStreamError::UnexpectedEnd)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_complete_unknown_frame_then_the_end_is_a_clean_end() {
+        let mut recv = FakeRecv::default();
+        let mut buf = frame_header(0x21, 4);
+        buf.put_slice(b"abcd");
+        recv.chunk(buf.freeze());
+        let mut stream: FrameStream<_, ()> = FrameStream::new(BufRecvStream::new(recv));
+
+        assert_poll_matches!(|cx| stream.poll_next(cx), Ok(None));
+    }
+
+    #[tokio::test]
+    async fn oversized_buffered_frame_fails_from_header_alone() {
+        let mut recv = FakeRecv::default();
+        // A HEADERS frame declaring 64 MiB, of which one small chunk is sent.
+        let mut buf = frame_header(FrameType::HEADERS.value(), 64 << 20);
+        buf.put_slice(&[0u8; 1000]);
+        recv.chunk(buf.freeze());
+        let mut stream: FrameStream<_, ()> =
+            FrameStream::new_with_max_buffered_frame(BufRecvStream::new(recv), 65_538);
+
+        assert_poll_matches!(
+            |cx| stream.poll_next(cx),
+            Err(FrameStreamError::PayloadTooLarge {
+                frame_type: 1,
+                actual_size,
+                max_size: 65_538
+            }) if actual_size == 64 << 20
+        );
+        assert!(!stream.stream.buf().has_remaining());
+    }
+
+    #[tokio::test]
+    async fn unknown_frames_on_a_stream_are_streamed_past() {
+        let mut recv = FakeRecv::default();
+        let mut buf = frame_header(0x21, 6);
+        recv.chunk(buf.split().freeze());
+        recv.chunk(Bytes::from_static(b"gre"));
+        let mut tail = BytesMut::from(&b"ase"[..]);
+        Frame::headers(&b"header"[..]).encode_with_payload(&mut tail);
+        recv.chunk(tail.freeze());
+        let mut stream: FrameStream<_, ()> =
+            FrameStream::new_with_max_buffered_frame(BufRecvStream::new(recv), 0);
+
+        // The unknown frame is not held against the ceiling of 0; the HEADERS
+        // frame after it is.
+        assert_poll_matches!(
+            |cx| stream.poll_next(cx),
+            Err(FrameStreamError::PayloadTooLarge {
+                frame_type: 1,
+                actual_size: 6,
+                max_size: 0
+            })
         );
     }
 
