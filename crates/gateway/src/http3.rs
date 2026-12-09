@@ -281,10 +281,10 @@ pub async fn start_http3_server(
                     )
                     .await
                     {
-                        warn!("HTTP/3 connection error: {e}");
+                        warn!("HTTP/3 connection error: {}", peer_error_text(&e));
                     }
                 }
-                Err(e) => warn!("QUIC accept error: {e}"),
+                Err(e) => warn!("QUIC accept error: {}", peer_error_text(&e)),
             }
         });
     }
@@ -330,7 +330,7 @@ async fn handle_quic_connection(
                             if let Err(e) =
                                 handle_h3_request(req, stream, &clients, &eng, &rtr, remote, smuggling_detection).await
                             {
-                                warn!("HTTP/3 request error: {e}");
+                                warn!("HTTP/3 request error: {}", peer_error_text(&e));
                             }
                         }
                         Err(e) => warn!(
@@ -343,11 +343,7 @@ async fn handle_quic_connection(
             }
             Ok(None) => break,
             Err(e) => {
-                warn!(
-                    "HTTP/3 accept error: {}: ip={}",
-                    capped_log_text(&e.to_string(), MAX_H3_ERROR_LOG_TEXT),
-                    client_ip
-                );
+                warn!("HTTP/3 accept error: {}: ip={}", peer_error_text(&e), client_ip);
                 break;
             }
         }
@@ -365,8 +361,17 @@ async fn handle_quic_connection(
 fn h3_resolve_error_text(e: &h3::error::StreamError) -> String {
     match e {
         h3::error::StreamError::StreamError { code, .. } => format!("stream error {code:?}"),
-        other => capped_log_text(&other.to_string(), MAX_H3_ERROR_LOG_TEXT),
+        other => peer_error_text(other),
     }
+}
+
+/// An error's text for one log line, through [`capped_log_text`] at
+/// [`MAX_H3_ERROR_LOG_TEXT`]. Every error from quinn, h3 or h3-quinn that the
+/// listener logs goes through here: quinn's `Display` for a closed connection
+/// writes the peer's `CONNECTION_CLOSE` reason verbatim, and h3 and anyhow pass
+/// that text on, so it can carry any bytes the peer chose.
+fn peer_error_text(e: &dyn std::fmt::Display) -> String {
+    capped_log_text(&e.to_string(), MAX_H3_ERROR_LOG_TEXT)
 }
 
 /// `text` for one log line: control characters escaped, so a peer's text
@@ -1587,5 +1592,32 @@ mod tests {
         let cut = capped_log_text(&"\n".repeat(300), 256);
         assert!(cut.len() <= 256 + "…(truncated)".len(), "{}", cut.len());
         assert!(cut.ends_with("…(truncated)"));
+    }
+
+    #[test]
+    fn a_peer_close_reason_in_an_error_cannot_start_a_log_line() {
+        let closed = |reason: Vec<u8>| {
+            quinn::ConnectionError::ConnectionClosed(quinn::ConnectionClose {
+                error_code: quinn::TransportErrorCode::PROTOCOL_VIOLATION,
+                frame_type: None,
+                reason: Bytes::from(reason),
+            })
+        };
+        let e = closed(b"bye\nWARN forged line\r".to_vec());
+        // quinn writes the peer's reason into the error's text as it came.
+        assert!(e.to_string().contains("bye\nWARN"), "{e}");
+        let logged = peer_error_text(&e);
+        assert!(!logged.contains(['\n', '\r']), "{logged:?}");
+        assert!(logged.ends_with("bye\\nWARN forged line\\r"), "{logged:?}");
+        // The request and connection lines get it wrapped in anyhow.
+        assert_eq!(peer_error_text(&anyhow::Error::new(e)), logged);
+        // A reason as long as a datagram allows is cut to the cap.
+        let long = peer_error_text(&closed(vec![b'z'; 1200]));
+        assert!(
+            long.len() <= MAX_H3_ERROR_LOG_TEXT + "…(truncated)".len(),
+            "{}",
+            long.len()
+        );
+        assert!(long.ends_with("…(truncated)"));
     }
 }
