@@ -90,7 +90,9 @@ pub struct Budget {
     /// Lane 1 time budget per request, summed over its phases and body
     /// windows (`[content_security.lane1] deadline_ms`, B53 D5). Checked by
     /// the subsystem before every Lane 1 scan; when it has passed the request
-    /// is refused. Zero switches it off.
+    /// is refused. Zero switches it off. Each phase checks the value of the
+    /// configuration it runs on (R.4a INIT-4), not this copy in a request's
+    /// state.
     pub lane1_deadline: Duration,
 }
 
@@ -499,17 +501,22 @@ impl ContentInspectionState {
         self.lane1.header = mark;
     }
 
-    /// Whether the Lane 1 deadline has passed, given `running`, the Lane 1
+    /// Whether the Lane 1 `deadline` has passed, given `running`, the Lane 1
     /// time spent so far in the current phase or window (B53 D5). Earlier
     /// phases count through [`Self::charge_lane1_time`]. Never, with the
     /// deadline switched off (zero), and never before the request has
     /// scanned `LANE1_DEADLINE_FLOOR_BYTES` (R.4a INIT-3): below the floor
     /// the bytes bound the work, and the time is still charged.
+    ///
+    /// The deadline is the caller's, read from the configuration the
+    /// current phase runs on, not from the one the request started on: a
+    /// reload between phases applies to the next phase, and the time and
+    /// bytes charged so far carry across it (R.4a INIT-4).
     #[must_use]
-    pub fn lane1_deadline_reached(&self, running: Duration) -> bool {
-        !self.budget.lane1_deadline.is_zero()
+    pub fn lane1_deadline_reached(&self, deadline: Duration, running: Duration) -> bool {
+        !deadline.is_zero()
             && self.lane1.scanned.0.saturating_add(self.lane1.scanned.1) >= LANE1_DEADLINE_FLOOR_BYTES
-            && self.lane1.spent.saturating_add(running) >= self.budget.lane1_deadline
+            && self.lane1.spent.saturating_add(running) >= deadline
     }
 
     /// Add one phase's or window's Lane 1 time to the request's total.
@@ -1041,31 +1048,29 @@ mod tests {
     /// expiry is reported once and degrades the request.
     #[test]
     fn lane1_deadline_is_per_request_and_expires_once() {
+        let deadline = tiny_budget().lane1_deadline;
         let mut st = ContentInspectionState::new(tiny_budget());
         st.count_lane1_scanned(LANE1_DEADLINE_FLOOR_BYTES - 1, 0);
         assert!(
-            !st.lane1_deadline_reached(Duration::from_secs(3600)),
+            !st.lane1_deadline_reached(deadline, Duration::from_secs(3600)),
             "never below the scanned-bytes floor"
         );
         st.count_lane1_scanned(0, 1);
-        assert!(!st.lane1_deadline_reached(Duration::from_millis(49)));
-        assert!(st.lane1_deadline_reached(Duration::from_millis(50)));
+        assert!(!st.lane1_deadline_reached(deadline, Duration::from_millis(49)));
+        assert!(st.lane1_deadline_reached(deadline, Duration::from_millis(50)));
         st.charge_lane1_time(Duration::from_millis(30));
-        assert!(!st.lane1_deadline_reached(Duration::from_millis(19)));
-        assert!(st.lane1_deadline_reached(Duration::from_millis(20)));
+        assert!(!st.lane1_deadline_reached(deadline, Duration::from_millis(19)));
+        assert!(st.lane1_deadline_reached(deadline, Duration::from_millis(20)));
         assert!(!st.lane1_deadline_expired() && !st.is_degraded());
         assert!(st.expire_lane1_deadline(), "the first expiry reports");
         assert!(!st.expire_lane1_deadline(), "a second one does not");
         assert!(st.lane1_deadline_expired() && st.is_degraded());
 
-        let mut off = ContentInspectionState::new(Budget {
-            lane1_deadline: Duration::ZERO,
-            ..tiny_budget()
-        });
+        let mut off = ContentInspectionState::new(tiny_budget());
         off.charge_lane1_time(Duration::from_secs(3600));
         off.count_lane1_scanned(LANE1_DEADLINE_FLOOR_BYTES, LANE1_DEADLINE_FLOOR_BYTES);
         assert!(
-            !off.lane1_deadline_reached(Duration::from_secs(3600)),
+            !off.lane1_deadline_reached(Duration::ZERO, Duration::from_secs(3600)),
             "0 switches it off"
         );
     }

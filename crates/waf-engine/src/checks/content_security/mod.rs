@@ -841,11 +841,13 @@ impl ContentSecuritySubsystem {
         state: &mut ContentInspectionState,
         running: Duration,
     ) -> Option<Lane1Refusal> {
-        if !state.lane1_deadline_reached(running) {
+        // This phase's configuration, which a reload may have changed since
+        // the request started (R.4a INIT-4).
+        let deadline = self.config.budget.lane1_deadline;
+        if !state.lane1_deadline_reached(deadline, running) {
             return None;
         }
         state.charge_lane1_time(running);
-        let deadline = self.config.budget.lane1_deadline;
         if state.expire_lane1_deadline() {
             warn_lane1_deadline(ctx, scope, deadline);
         }
@@ -3644,6 +3646,55 @@ mod tests {
         let failed = sub.evaluate_scoped(&ctx(), InspectionScope::Body, &mut body_st);
         assert_eq!(lane1_rule(&failed), Some("XXX-000"), "body window: {failed:?}");
         assert_eq!(body_st.lane1_scanned_bytes(), scanned, "body window: nothing scanned");
+    }
+
+    /// The subsystem a reload would build, on a frozen clock, with a Lane 1
+    /// deadline of `deadline_ms`.
+    fn lane1_deadline_subsystem(deadline_ms: u64) -> ContentSecuritySubsystem {
+        let mut source = enabled_enforce_source();
+        source.lane1.deadline_ms = deadline_ms;
+        frozen_subsystem(RuntimeContentSecurityConfig::compile(&source).expect("valid"))
+    }
+
+    /// B53 R.4a INIT-4: a reload between two phases of one request. Each
+    /// phase reads `deadline_ms` from the subsystem it runs on, not from the
+    /// one the request started on; the request's charged time and scanned
+    /// bytes carry across unchanged.
+    #[test]
+    fn each_phase_reads_the_lane1_deadline_of_its_own_config() {
+        let (at_50, at_20, off) = (
+            lane1_deadline_subsystem(50),
+            lane1_deadline_subsystem(20),
+            lane1_deadline_subsystem(0),
+        );
+
+        // Started under 50 ms; the body phase runs after a reload to 20 ms.
+        let mut st = sub_state(&at_50);
+        st.count_lane1_scanned(budget::LANE1_DEADLINE_FLOOR_BYTES, 0);
+        st.charge_lane1_time(Duration::from_millis(30));
+        let refused = at_20.evaluate_scoped(&ctx(), InspectionScope::Body, &mut st);
+        assert_eq!(lane1_rule(&refused), Some("LANE1-002"), "{refused:?}");
+        let detail = match &refused {
+            ContentVerdict::Lane1Refused { result, .. } => result.detail.as_str(),
+            _ => "",
+        };
+        assert_eq!(
+            detail,
+            "content_security.lane1.deadline_ms: 30 ms of Lane 1 time reached the 20 ms deadline in the body phase"
+        );
+
+        // Started under 20 ms; reloads to off, then to 50 ms.
+        let mut st = sub_state(&at_20);
+        st.count_lane1_scanned(budget::LANE1_DEADLINE_FLOOR_BYTES, 0);
+        st.charge_lane1_time(Duration::from_millis(30));
+        for (sub, label) in [(&off, "switched off"), (&at_50, "50 ms")] {
+            let scanned = st.lane1_scanned_bytes();
+            let verdict = sub.evaluate_scoped(&ctx(), InspectionScope::Body, &mut st);
+            assert_eq!(lane1_rule(&verdict), None, "{label}: {verdict:?}");
+            assert!(!st.lane1_deadline_expired(), "{label}");
+            assert_eq!(st.lane1_spent(), Duration::from_millis(30), "{label}: time carried");
+            assert!(st.lane1_scanned_bytes().0 >= scanned.0, "{label}: bytes carried");
+        }
     }
 
     /// T4.5: a load says when either Lane 1 bound is off, and when a body
