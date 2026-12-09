@@ -3,6 +3,10 @@
 # Left out: "v1.2\n\nid" (line shape) and "see a..;b and c..;d/e for details" (TRAV-001)
 # match the shape of "v1.2\nid" and "c..;d/e", which matched before this change too;
 # "if (i <n) x = a; onLoad = f;" is matched by XSS-002 (onload =), unchanged since before.
+# Known hits of RCE-001 shape 5 with a separator before the break, accepted in review (B55):
+# each has a twin without the separator that matched before this change too:
+# "total=42;\n  id  ", "note=2024;\nsh", "a=1;\necho 1;", "$a=1;\necho 1;",
+# "x=1;\nls\n", "items=1;\nid\n", "v=2;\nrm 3 items".
 # Known false positives of RCE-001 shape 6, accepted in review (a version after a quoted tool
 # name in a ;-separated row, and its JSON-escaped twin): "\"cmd\";\"curl\" 7.88.1", "\"tools\";\"wget\" 1.21;\"curl\" 8.0",
 # "\"pkg\";\"bash\" 5.2\n\"pkg\";\"perl\" 5.36" and "{\"a\":\"\\\"name\\\";\\\"bash\\\" 5.2\"}".
@@ -72,3 +76,51 @@ text/plain	pass	"\"tool\"    ;\"curl\""
 text/plain	pass	"x    ;'whoami' is a command"
 text/plain	pass	"name    ;\"id\"    ;\"cat\" food"
 text/plain	pass	"It's fine    ; i'd say 'bash' rocks"
+# B55: French typography (a no-break space before ; or :), padded CSV and prose around
+# a separator, multi-line ;-separated lists, and $1-$9 in text.
+text/plain	pass	"{\"note\":\"Bonjour\u{a0}; cat est un chat\"}"
+text/plain	pass	"{\"t\":\"Attention\u{a0}; ceci est important\"}"
+text/plain	pass	"{\"t\":\"Voir\u{a0}: id du client\"}"
+text/plain	pass	"Bonjour\u{a0}; id est clair"
+text/plain	pass	"note=voir\u{a0};\u{a0}id"
+text/plain	pass	"name    ;    id"
+text/plain	pass	"id    |    name"
+text/plain	pass	"version 1.2    ;   echo"
+text/plain	pass	"{\"rows\":\"1    ; cat    ; dog\"}"
+text/plain	pass	"sku=A-100   ; rm 3"
+text/plain	pass	"{\"n\":\"room 101 ; id card\"}"
+text/plain	pass	"{\"a\":\"1.0    & curl\"}"
+text/plain	pass	"{\"x\":\"10    ;    ls\"}"
+text/plain	pass	"col1    ;    col2\n1    ;    id\n"
+text/plain	pass	"{\"m\":\"see 3.1    ; rm -f is dangerous\"}"
+text/plain	pass	"Name:  Bob    &&    cat lover"
+text/plain	pass	"1      |     cat"
+text/plain	pass	"Fields:   id    |    name"
+text/plain	pass	"10     ;     ls of items"
+text/plain	pass	"total 5      ;      cat 3"
+text/plain	pass	"Item 3      ;   nc 1 2"
+text/plain	pass	"1 ;nc 2 3"
+text/plain	pass	"host 10.0.0.5 ;cat 5 lives"
+text/plain	pass	"x ;cat 5"
+text/plain	pass	"v1.2 ;rm 3 files"
+text/plain	pass	"A 1 ;curl is nice"
+text/plain	pass	"x=1;\nid = 5"
+text/plain	pass	"a=1;\nls = []"
+text/plain	pass	"var a=1;\necho(\"x\");"
+text/plain	pass	"FOO=1;\necho $FOO"
+text/plain	pass	"count=5;\ncat food is great"
+text/plain	pass	"{\"code\":\"int a=1;\\nid++;\"}"
+text/plain	pass	"v=1.2;\nid: 5"
+text/plain	pass	"a=b;\n\nid\n"
+text/plain	pass	"pets=dog;\ncat;\nfish"
+text/plain	pass	"Allergies:peanuts;\ncat\n"
+text/plain	pass	"Hello;\ncat food"
+text/plain	pass	"note: see 1.2;\nid card"
+text/plain	pass	"list=A;\nB;\nid\n"
+text/plain	pass	"{\"code\":\"x=1;\\ny=2;\"}"
+text/plain	pass	"\"$1abc\""
+text/plain	pass	"s/(\\w+)/$1x/g"
+text/plain	pass	"Use $1 and $2 here"
+text/plain	pass	"total=$100;id=5"
+text/plain	pass	"replace with $1foo and $2bar"
+text/plain	pass	"{\"tpl\":\"Hello ${name}, you owe $5\"}"
