@@ -544,8 +544,8 @@ rows this table's earlier figure):
 
 The costliest call found is about **3.3 ms**, the document reparse included:
 `<body>` and 24 `<b>` of 63 attributes, whose fragment parse takes about half
-the budget and whose reparse is declined, measured at 3.24-3.29 / 3.25-3.30 ms
-(min / median of 15). That is the result of the fix-round-3 design's search
+the budget and whose reparse is declined, measured at 3.24 / 3.25 ms (min /
+median of 15; 3.29 / 3.30 ms in an earlier run of the same search). That is the result of the fix-round-3 design's search
 (3.0-3.2 ms) repeated against the production detector
 (`xss_detector_worst_case_search`): every reconstruction pop with 16-64
 formatting tags of 1-63 attributes, misnested `<a>` and nested `<nobr>`, Noah's
