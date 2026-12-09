@@ -10,17 +10,17 @@
   declares, chunked included), a delimiter line after the closing delimiter, a
   line that starts with the delimiter but is neither a delimiter nor the close
   (spaces or tabs after the boundary included, as ModSecurity refuses them), a
-  delimiter line, closing delimiter line or part header line whose line break
-  (CRLF or a bare LF) differs from the first delimiter line's (part content,
-  the preamble and the epilogue may hold either), the delimiter inside a part
-  rather than at the start of a line, a part header block cut short by a
-  delimiter line, a part header continued on the next line or holding a NUL or
-  a bare CR, more than one `Content-Disposition` in a part, or a
-  `Content-Disposition` that common origin parsers would read differently (a
-  repeated `name` or `filename`, `name*`, a `filename*` other than one
-  non-empty `filename*=UTF-8''<percent-encoded>` beside a `filename`, a
-  `name=`, `filename=` or `filename*=` elsewhere in the header value, such as
-  in another parameter's name or value, a quoted `filename` followed by
+  delimiter line, closing delimiter line or part header line that follows or
+  ends in a line break (CRLF or a bare LF) other than the first delimiter
+  line's (part content, the preamble and the epilogue may hold either), the
+  delimiter inside a part rather than at the start of a line, a part header
+  block cut short by a delimiter line, a part header continued on the next
+  line or holding a NUL or a bare CR, more than one `Content-Disposition` in a
+  part, or a `Content-Disposition` that common origin parsers would read
+  differently (a repeated `name` or `filename`, `name*`, a `filename*` other
+  than one non-empty `filename*=UTF-8''<percent-encoded>` beside a `filename`,
+  a `name=`, `filename=` or `filename*=` elsewhere in the header value, such
+  as in another parameter's name or value, a quoted `filename` followed by
   another quoted value without the usual separator (`;` and a space), single
   quotes, backslash escapes, or anything outside the token and quoted-string
   grammar; other parameters, such as RFC 2183's `size`, stay accepted). The
