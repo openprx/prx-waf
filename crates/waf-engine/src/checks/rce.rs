@@ -85,14 +85,15 @@ static RCE_DESCS: &[&str] = &[
 // the separator; the bare forms are shape 7 below.
 //
 // Four further shapes are recognised, each scoped so the prose and field-list
-// cases above stay clean. They are separate matchers (shapes 4 and 5 in
-// [`SeparatorShape`], shape 6 in [`RCE_001_QUOTED`], shape 7 in
-// [`RCE_001_PAD`]) reported as RCE-001, not alternatives of this one: added to
-// [`RCE_SET`] they multiply the states its lazy DFA has to build, and on a
-// 64 KiB body the set falls off the DFA and runs some 90 times slower. Shapes 4
-// and 5 are matched from their separators in linear time, as their own regexes
-// fell off the lazy DFA on long runs of head chars. Each runs only on a value
-// that holds the characters it needs.
+// cases above stay clean. They are separate matchers (shapes 4 and 5 and branch
+// (g) of shape 7 in [`SeparatorShape`], shape 6 in [`RCE_001_QUOTED`],
+// branches (e) and (f) of shape 7 in [`RCE_001_PAD`]) reported as RCE-001, not
+// alternatives of this one: added to [`RCE_SET`] they multiply the states its
+// lazy DFA has to build, and on a 64 KiB body the set falls off the DFA and
+// runs some 90 times slower. Shapes 4 and 5 and branch (g) are matched from
+// their separators in linear time, as their own regexes fell off the lazy DFA
+// on long runs of head chars. Each runs only on a value that holds the
+// characters it needs.
 //
 //  4. **A lone `|` in front of an ambiguous name** (`127.0.0.1|id`). Branch (b)
 //     refuses a single pipe because `?sort=name|id` is a field list, and that
@@ -152,9 +153,10 @@ static RCE_DESCS: &[&str] = &[
 // run char, so a match whose run holds one is also a match that starts at the
 // last such opener, with a shorter opener-free run and the same end; the
 // narrowed form matches the same values and keeps the lazy DFA small. The same
-// holds for RCE-003 and RCE-007, which share the prefix, and for the first run
-// of the padded-separator heads; the pipe and line heads of [`SeparatorShape`]
-// are checked from the nearest opener the same way.
+// holds for RCE-003 and RCE-007, which share the prefix, and for the head of
+// shape 7's branches (e) and (f); the value-like heads of shapes 4 and 5 and of
+// shape 7's branch (g) are checked from the nearest opener the same way in
+// [`SeparatorShape`].
 const RCE_001: &str = concat!(
     // (1) value-boundary prefix
     r#"(?:^[^\s|;&`]{1,64}|[=?:,"'\[{(][^\s|;&`=?:,"'\[{(]{0,64})"#,
@@ -204,10 +206,13 @@ const RCE_001_QUOTED: &str = concat!(
     r#"[ \t]+(?:[-+]{1,2}[a-z0-9]|[^\s;,'"|&]{0,40}[/.:0-9]))"#,
 );
 
-/// RCE-001 shape 7: a blank other than a space, tab or line feed in front of
-/// the separator, with the command bare behind it; see branches (e)-(g) in the
-/// shape list above. Every branch needs a CR, VT, FF or non-ASCII blank and a
-/// separator, which is what [`Rce001::may_hold_a_padded_separator`] checks.
+/// RCE-001 shape 7, branches (e) and (f): a blank other than a space, tab or
+/// line feed in front of the separator, with the command bare behind it; see
+/// the shape list above. Branch (g), behind a value-like head, is
+/// [`SeparatorShape::padded_matches`]: as part of this regex its head took the
+/// lazy DFA off on long runs of head chars at any cache capacity. Every branch
+/// needs a CR, VT, FF or non-ASCII blank and a separator, which is what
+/// [`Rce001::may_hold_a_padded_separator`] checks.
 const RCE_001_PAD: &str = concat!(
     r#"(?:^[^\s|;&`]{1,64}|[=?:,"'\[{(][^\s|;&`=?:,"'\[{(]{0,64})"#,
     r"(?:",
@@ -217,14 +222,6 @@ const RCE_001_PAD: &str = concat!(
     // (f) a run holding a CR, then any separator and blanks
     r"[^\S\n]*\r[^\S\n]*(?:[;&`]{1,2}|\|\|?)[ \t]*",
     r")",
-    r"(?:whoami|uname|passthru|popen|mkfifo|chmod|nmap|ncat|wget|curl|bash|zsh",
-    r"|cat|ls|dir|sh|fish|nc|python[23]?|perl|ruby|php|exec|system|id|rm|echo|base64)",
-    r"(?:$|[^\w=.|-])",
-    r"|",
-    // (g) a value-like head, a run holding a blank other than a space, tab or
-    //     line feed, then any separator and blanks
-    r#"(?:^|[=?:,"'\[{(])(?:[^\s|;&`=?:,"'\[{(]{0,63}[0-9]|[^\s|;&`=?:,"'\[{(]{0,64}[./][A-Za-z0-9_-][^\s|;&`]{0,64})"#,
-    r"[^\S\n]*[^\S \t\n][^\S\n]*(?:[;&`]{1,2}|\|\|?)[ \t]*",
     r"(?:whoami|uname|passthru|popen|mkfifo|chmod|nmap|ncat|wget|curl|bash|zsh",
     r"|cat|ls|dir|sh|fish|nc|python[23]?|perl|ruby|php|exec|system|id|rm|echo|base64)",
     r"(?:$|[^\w=.|-])",
@@ -396,9 +393,10 @@ const RCE_020_RULE: usize = 19;
 /// quotes, empty expansions and line continuations removed.
 struct Rce001 {
     base: Regex,
-    /// Shapes 4 (pipe) and 5 (line break).
+    /// Shapes 4 (pipe) and 5 (line break), and shape 7's branch (g).
     separators: SeparatorShape,
     quoted: Regex,
+    /// Shape 7's branches (e) and (f).
     pad: Regex,
 }
 
@@ -411,7 +409,8 @@ impl Rce001 {
             || (value.contains(['\'', '"'])
                 && value.contains([';', '&', '|', '`', '\r', '\n'])
                 && self.quoted.is_match(value))
-            || (Self::may_hold_a_padded_separator(value) && self.pad.is_match(value))
+            || (Self::may_hold_a_padded_separator(value)
+                && (self.pad.is_match(value) || self.separators.padded_matches(value)))
     }
 
     /// Whether `value` can match shape 7 at all: every branch needs a blank in
@@ -454,7 +453,7 @@ const RCE_001_QUOTED_REGEX: Lane1Regex = Lane1Regex {
     ..RCE_001_BASE_REGEX
 };
 const RCE_001_PAD_REGEX: Lane1Regex = Lane1Regex {
-    name: "RCE-001 padded separator shape",
+    name: "RCE-001 padded separator e/f",
     patterns: &[RCE_001_PAD],
     ..RCE_001_BASE_REGEX
 };
@@ -764,6 +763,7 @@ impl RceCheck {
             || rce_001.separators.line_matches(value)
             || rce_001.quoted.is_match(value)
             || rce_001.pad.is_match(value)
+            || rce_001.separators.padded_matches(value)
         {
             rules.push(RCE_001_RULE);
         }
