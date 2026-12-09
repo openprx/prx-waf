@@ -1,0 +1,6 @@
+--REAL
+Content-Disposition: form-data; name="a"
+
+id
+--REAL--
+whoami

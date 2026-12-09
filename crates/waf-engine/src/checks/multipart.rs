@@ -217,21 +217,31 @@ pub enum StrictError {
     /// to it `--<boundary>` and a NUL is a delimiter, and a part the rules
     /// read as data is a part there; a padded line is none to PHP, which then
     /// skips lines to the next exact one, even one its 5 KiB line buffer cuts
-    /// out of the middle of what the rules read as a part.
+    /// out of the middle of what the rules read as a part. Also a delimiter
+    /// line, the close included, after the first one whose line break, or
+    /// the line break before it, is in the other style than the first one's:
+    /// parsers that end a line at a bare LF and parsers that need CRLF
+    /// throughout split such a body at different places.
     InvalidDelimiter,
     /// A part header line that is folded onto the one before it, has no `:`,
     /// or holds a bare CR, a second or misspelt `Content-Disposition`, or a
     /// NUL anywhere in a part header block, even one a delimiter line cuts
     /// short: PHP ends the block at a line that starts with one, and
-    /// `ModSecurity` refuses one anywhere in it.
+    /// `ModSecurity` refuses one anywhere in it. Also a part header line, or
+    /// the empty line that ends the block, whose line break is in the other
+    /// style than the body's first delimiter line's.
     InvalidPartHeader,
     /// A `Content-Disposition` whose `name` or `filename` PHP and RFC readers
     /// would take differently.
     InvalidDisposition,
-    /// The delimiter stands inside a line of the preamble or the epilogue.
-    /// PHP reads the lines there through a 5 KiB buffer, so it cuts a longer
-    /// line into pieces and may read a delimiter line in the middle of one: a
-    /// part the rules read as text is a part there.
+    /// The delimiter stands anywhere but at the start of a line, in every
+    /// phase: inside a line of the preamble or the epilogue, of a part header
+    /// block or of a part's content, right after a bare CR included. PHP
+    /// reads the preamble and epilogue lines through a 5 KiB buffer, so it
+    /// cuts a longer line into pieces and may read a delimiter line in the
+    /// middle of one; Werkzeug and Django split a part at the delimiter after
+    /// a bare CR, and Django at the delimiter anywhere: a part the rules read
+    /// as text or data is a part there.
     EmbeddedDelimiter,
     /// More than 1 000 parts in one request.
     Parts,
@@ -1171,13 +1181,15 @@ mod tests {
         assert_eq!(mp.body, "f\n--bounXtra");
     }
 
-    /// A delimiter that is not at the start of a line is not a delimiter.
+    /// A delimiter that is not at the start of a line is no delimiter, and
+    /// it is refused where it stands (R6-1): Django splits a part there. The
+    /// value up to it is shown, and the rest is read raw.
     #[test]
-    fn a_mid_line_boundary_is_not_a_delimiter() {
+    fn a_mid_line_boundary_is_refused() {
         let body = "--b\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nx--b\r\ny\r\n--b--\r\n";
         let mp = parse(body.as_bytes(), "b");
-        assert_eq!(mp.args, pairs(&[("f", "x--b\r\ny")]));
-        assert_eq!(mp.body, "f\nx--b\r\ny");
+        assert_eq!(mp.strict, Some((StrictError::EmbeddedDelimiter, 50)));
+        assert_eq!(mp.args, pairs(&[("f", "x--b"), ("", "\r\ny\r\n--b--\r\n")]));
     }
 
     /// RFC 2046 transport padding between the boundary and the line break is

@@ -892,8 +892,10 @@ async fn benign_shapes_the_strict_reading_accepts() -> TestResult {
 /// what the engine read as file content (S1, S6). A header block a delimiter
 /// cuts short is read on across the delimiter by PHP, which files the next
 /// payload under the cut block's name (S4, S5). Each made PHP parse the XSS
-/// as a form field while the engine allowed the request. S2 is the control:
-/// without the padding, PHP and the engine both read a file.
+/// as a form field while the engine allowed the request. S2 was the control,
+/// without the padding: PHP and the engine both read a file. Its delimiter
+/// stands in the middle of the file's line, where Django splits the part, so
+/// it is refused now too (R6-1).
 #[tokio::test]
 async fn php_line_buffer_differentials_block() -> TestResult {
     let engine = shipped_engine()?;
@@ -948,9 +950,9 @@ async fn php_line_buffer_differentials_block() -> TestResult {
             false,
         ),
         (
-            "R3-S2-5120-line-split-no-padding-control",
+            "R3-S2-5120-line-split-no-padding",
             split("", &"A".repeat(5120)),
-            Expect::Allow,
+            Expect::Strict("embedded_delimiter"),
             true,
         ),
     ];
@@ -1471,6 +1473,270 @@ async fn a_decoy_file_or_field_name_is_refused() -> TestResult {
         ),
     ];
     let wrong = decide_origin_cases(&engine, &cases, 1_900).await;
+    assert!(wrong.is_empty(), "unexpected outcome for {wrong:#?}");
+    Ok(())
+}
+
+// ── R6-1: one line-break style, the delimiter nowhere else ───────────────────
+
+/// An R6-1 body: the review's replay bodies (`L*`, and the clients `C*`) and
+/// the ruling's (`CR*`, `MID1`, `MID2`, `HCR`, `OK1`, `OK4`) byte for byte,
+/// and inert shapes for the ruling's other cases (`MID3`, `ST*`, `OK2`–`OK6`).
+macro_rules! line_break_fixture {
+    ($name:literal) => {
+        include_str!(concat!("fixtures/multipart-line-breaks/", $name, ".body")).as_bytes()
+    };
+}
+
+/// The `Content-Type` of the R6-1 bodies.
+const REAL_TYPE: &str = "multipart/form-data; boundary=REAL";
+
+/// The first offset of `needle` in `body`, plus `plus`; past the body when
+/// it is absent, so a wrong needle fails its case.
+fn offset_of(body: &[u8], needle: &[u8], plus: usize) -> usize {
+    body.windows(needle.len())
+        .position(|window| window == needle)
+        .map_or(usize::MAX, |at| at.saturating_add(plus))
+}
+
+/// The bodies the ruling refuses, the reason, and a byte of the line that
+/// decides it: a delimiter line in the other style, the delimiter anywhere
+/// but at a line start, and a part header line or empty line in the other
+/// style, or with a bare CR inside it.
+fn refused_line_break_bodies() -> Vec<(&'static str, &'static [u8], &'static str, usize)> {
+    let (delimiter, embedded, header) = ("invalid_delimiter", "embedded_delimiter", "invalid_part_header");
+    let block = |body: &[u8]| offset_of(body, b"\r\n--REAL\r\n", 10);
+    let (l9, l6, l7) = (
+        line_break_fixture!("L9"),
+        line_break_fixture!("L6"),
+        line_break_fixture!("L7"),
+    );
+    let (l1, l3, l4) = (
+        line_break_fixture!("L1"),
+        line_break_fixture!("L3"),
+        line_break_fixture!("L4"),
+    );
+    let (cr1, cr2, cr3) = (
+        line_break_fixture!("CR1"),
+        line_break_fixture!("CR2"),
+        line_break_fixture!("CR3"),
+    );
+    let (mid1, mid2, mid3) = (
+        line_break_fixture!("MID1"),
+        line_break_fixture!("MID2"),
+        line_break_fixture!("MID3"),
+    );
+    let (st1, st2, st3) = (
+        line_break_fixture!("ST1"),
+        line_break_fixture!("ST2"),
+        line_break_fixture!("ST3"),
+    );
+    let (st4, st5, st6) = (
+        line_break_fixture!("ST4"),
+        line_break_fixture!("ST5"),
+        line_break_fixture!("ST6"),
+    );
+    vec![
+        ("L9", l9, delimiter, offset_of(l9, b"hello\n--REAL", 6)),
+        ("L6", l6, delimiter, offset_of(l6, b"hello\r\n--REAL", 7)),
+        ("L7", l7, delimiter, offset_of(l7, b"hello\r\n--REAL", 7)),
+        ("L1", l1, header, block(l1)),
+        ("L3", l3, header, block(l3)),
+        ("L4", l4, header, block(l4)),
+        ("CR1", cr1, embedded, offset_of(cr1, b"\r--REAL", 1)),
+        ("CR2", cr2, embedded, offset_of(cr2, b"\r--REAL", 1)),
+        ("CR3", cr3, embedded, offset_of(cr3, b"\r--REAL", 1)),
+        ("MID1", mid1, embedded, offset_of(mid1, b"abc--REAL", 3)),
+        ("MID2", mid2, embedded, offset_of(mid2, b"abc--REAL", 3)),
+        ("MID3", mid3, embedded, offset_of(mid3, b"a--REAL", 1)),
+        ("ST1", st1, delimiter, offset_of(st1, b"id\n--REAL", 3)),
+        ("ST2", st2, header, 7),
+        ("ST3", st3, delimiter, offset_of(st3, b"id\r\n--REAL--", 4)),
+        ("ST4", st4, delimiter, offset_of(st4, b"id\n--REAL--", 3)),
+        ("ST5", st5, delimiter, offset_of(st5, b"id\r\n--REAL", 4)),
+        ("ST6", st6, header, offset_of(st6, b"\"a\"\r\n\n", 5)),
+        ("HCR", line_break_fixture!("HCR"), header, 8),
+    ]
+}
+
+/// The bodies the ruling accepts: one style throughout (`OK1` and the
+/// clients), a bare LF or CR inside content (`OK2`, `OK3`), a preamble in the
+/// other style (`OK4`), the close ending the body (`OK5`), and near misses
+/// of the delimiter (`OK6`).
+fn accepted_line_break_bodies() -> Vec<(&'static str, &'static [u8])> {
+    vec![
+        ("OK1", line_break_fixture!("OK1")),
+        ("C1", line_break_fixture!("C1")),
+        ("C2", line_break_fixture!("C2")),
+        ("C3", line_break_fixture!("C3")),
+        ("C4", line_break_fixture!("C4")),
+        ("C5", line_break_fixture!("C5")),
+        ("C6", line_break_fixture!("C6")),
+        ("C7", line_break_fixture!("C7")),
+        ("C8", line_break_fixture!("C8")),
+        ("OK2", line_break_fixture!("OK2")),
+        ("OK3", line_break_fixture!("OK3")),
+        ("OK4", line_break_fixture!("OK4")),
+        ("OK4-LF", line_break_fixture!("OK4-LF")),
+        ("OK5", line_break_fixture!("OK5")),
+        ("OK5-LF", line_break_fixture!("OK5-LF")),
+        ("OK6", line_break_fixture!("OK6")),
+        ("OK6-LF", line_break_fixture!("OK6-LF")),
+    ]
+}
+
+/// A `pad` field `len` bytes long, in the line-break style `brk`.
+fn pad_to(len: usize, brk: &str) -> Vec<u8> {
+    let mut pad = format!("--REAL{brk}Content-Disposition: form-data; name=\"pad\"{brk}{brk}").into_bytes();
+    let fill = len.saturating_sub(pad.len() + brk.len());
+    pad.resize(pad.len() + fill, b'A');
+    pad.extend_from_slice(brk.as_bytes());
+    pad
+}
+
+/// The line break of the first delimiter line of `body`.
+fn first_break(body: &[u8]) -> &'static str {
+    let after = offset_of(body, b"--REAL", 6);
+    if body.get(after..).is_some_and(|rest| rest.starts_with(b"\r\n")) {
+        "\r\n"
+    } else {
+        "\n"
+    }
+}
+
+/// `body` with a pad field in its own line-break style after its preamble,
+/// so the first inspection window holds the preamble and the pad alone.
+fn past_the_first_window(body: &[u8]) -> Vec<u8> {
+    let first = offset_of(body, b"--REAL", 0).min(body.len());
+    let (preamble, envelope) = body.split_at(first);
+    let mut padded = preamble.to_vec();
+    padded.extend_from_slice(&pad_to(66_100, first_break(body)));
+    padded.extend_from_slice(envelope);
+    padded
+}
+
+/// A first attempt that stopped after `first` windows, then the retry from
+/// byte 0 on the same request state: the retry's verdict, or the first
+/// attempt's when that blocked.
+async fn drive_retried(engine: &WafEngine, ip: IpAddr, body: &[u8], first: usize) -> Verdict {
+    let host = host();
+    let mut state = engine.new_content_inspection_state();
+    let mut header = ctx(&host, ip, REAL_TYPE, &[], Some(body.len()));
+    let decision = engine.inspect_with_state(&mut header, &mut state).await;
+    if !matches!(decision.action, WafAction::Allow) {
+        return Verdict::of(decision);
+    }
+    let windows = gateway_windows(body);
+    let attempts = windows.iter().take(first).chain(windows.iter());
+    for (offset, window) in attempts {
+        let mut window_ctx = ctx(&host, ip, REAL_TYPE, window, Some(body.len()));
+        let offset = u64::try_from(*offset).unwrap_or(u64::MAX);
+        let decision = engine
+            .inspect_body_window(&mut window_ctx, &mut state, BodyWindow { offset })
+            .await;
+        if !matches!(decision.action, WafAction::Allow) {
+            return Verdict::of(decision);
+        }
+    }
+    Verdict::of(WafDecision::allow())
+}
+
+/// The five deliveries of `body`: declared and chunked, as sent and past the
+/// first inspection window, and a retry past it after one window.
+async fn five_deliveries(engine: &WafEngine, ip: &mut usize, body: &[u8]) -> Vec<(&'static str, Verdict)> {
+    let padded = past_the_first_window(body);
+    let mut verdicts = Vec::new();
+    for (delivery, body, framing) in [
+        ("declared", body, Framing::Declared),
+        ("chunked", body, Framing::Chunked),
+        ("declared past 64 KiB", &padded, Framing::Declared),
+        ("chunked past 64 KiB", &padded, Framing::Chunked),
+    ] {
+        *ip += 1;
+        verdicts.push((
+            delivery,
+            drive_framed(engine, client(*ip), REAL_TYPE, body, framing).await,
+        ));
+    }
+    *ip += 1;
+    verdicts.push((
+        "retry past 64 KiB",
+        drive_retried(engine, client(*ip), &padded, 1).await,
+    ));
+    verdicts
+}
+
+/// R6-1: the first delimiter line fixes the body's line-break style, CRLF or
+/// LF. A delimiter line, part header line or empty line in the other style is
+/// refused, and so is the delimiter anywhere but at a line start: busboy,
+/// formidable and multiparty need CRLF throughout, PHP, Werkzeug and Django
+/// split at a bare LF, Werkzeug and Django after a bare CR, and Django
+/// anywhere, so each split hides a field or a file name from one family.
+/// Every shape is refused for its reason in all five deliveries.
+#[tokio::test]
+async fn a_mixed_line_break_or_an_embedded_delimiter_is_refused() -> TestResult {
+    let engine = shipped_engine()?;
+    let mut ip = 2_100;
+    let mut wrong = Vec::new();
+    for (label, body, reason, _) in refused_line_break_bodies() {
+        for (delivery, verdict) in five_deliveries(&engine, &mut ip, body).await {
+            if !verdict.strict(reason) {
+                wrong.push(format!("{label} ({delivery}): expected {reason}, got {verdict:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "unexpected outcome for {wrong:#?}");
+    Ok(())
+}
+
+/// What the ruling keeps: one style throughout, the clients' own bodies, a
+/// bare LF or CR inside content, a preamble in the other style, a close that
+/// ends the body, and near misses of the delimiter, all allowed in all five
+/// deliveries.
+#[tokio::test]
+async fn one_line_break_style_and_content_line_breaks_pass() -> TestResult {
+    let engine = shipped_engine()?;
+    let mut ip = 2_300;
+    let mut wrong = Vec::new();
+    for (label, body) in accepted_line_break_bodies() {
+        for (delivery, verdict) in five_deliveries(&engine, &mut ip, body).await {
+            if !verdict.allowed() {
+                wrong.push(format!("{label} ({delivery}): got {verdict:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "unexpected outcome for {wrong:#?}");
+    Ok(())
+}
+
+/// The 64 KiB window edge at every byte from the line break before each
+/// refused shape's decisive line to that line's end: the shape sits behind a
+/// pad field in its own style, so the second window's first new byte is the
+/// shape's byte `d`.
+#[tokio::test]
+async fn a_mixed_line_break_is_refused_at_every_window_edge() -> TestResult {
+    let engine = shipped_engine()?;
+    let mut ip = 10_000;
+    let mut wrong = Vec::new();
+    for (label, body, reason, decisive) in refused_line_break_bodies() {
+        let line_start = body
+            .get(..decisive)
+            .and_then(|head| head.iter().rposition(|&b| b == b'\n'))
+            .map_or(0, |at| at + 1);
+        let line_end = body
+            .get(decisive..)
+            .and_then(|tail| tail.iter().position(|&b| b == b'\n'))
+            .map_or(body.len(), |at| decisive + at + 1);
+        for d in line_start.saturating_sub(2)..=line_end {
+            let mut edged = pad_to(WINDOW - d, first_break(body));
+            edged.extend_from_slice(body);
+            ip += 1;
+            let verdict = drive_framed(&engine, client(ip), REAL_TYPE, &edged, Framing::Declared).await;
+            if !verdict.strict(reason) {
+                wrong.push(format!("{label} edge at byte {d}: expected {reason}, got {verdict:?}"));
+            }
+        }
+    }
     assert!(wrong.is_empty(), "unexpected outcome for {wrong:#?}");
     Ok(())
 }
