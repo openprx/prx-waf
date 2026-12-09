@@ -204,12 +204,46 @@ fn site(origin_port: u16) -> Arc<HostConfig> {
     })
 }
 
+/// How long a client connection may go without hearing from the listener.
+/// With keep-alives every second a quiet live connection stays open, and a
+/// listener that is not there fails a test in seconds instead of after quinn's
+/// default of 30 s per handshake attempt.
+const CLIENT_IDLE: Duration = Duration::from_secs(5);
+
+/// Times the listener is started on a fresh port before a test gives up.
+const LISTENER_ATTEMPTS: usize = 5;
+
+type Cert = rustls::pki_types::CertificateDer<'static>;
+
+/// A client endpoint trusting `cert` that gives up on a silent peer after
+/// `idle`.
+fn client_endpoint(cert: Cert, idle: Duration) -> AnyResult<quinn::Endpoint> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert)?;
+    let mut tls = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let quic = quinn::crypto::rustls::QuicClientConfig::try_from(tls)?;
+    let mut transport = quinn::TransportConfig::default();
+    transport.max_idle_timeout(Some(quinn::IdleTimeout::try_from(idle)?));
+    transport.keep_alive_interval(Some(Duration::from_secs(1)));
+    let mut client = quinn::ClientConfig::new(Arc::new(quic));
+    client.transport_config(Arc::new(transport));
+    let mut endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+    endpoint.set_default_client_config(client);
+    Ok(endpoint)
+}
+
 /// Start the real HTTP/3 listener, with `head_limit` as its head limit, in
-/// front of an origin on `origin_port`; return its address and certificate.
-fn start_listener(
-    origin_port: u16,
-    head_limit: u32,
-) -> AnyResult<(SocketAddr, rustls::pki_types::CertificateDer<'static>)> {
+/// front of an origin on `origin_port`; return its address and certificate
+/// once it has completed a handshake.
+///
+/// The listener binds its own socket, so its port comes from binding port 0
+/// and releasing it, and another socket can take the port in between. When no
+/// handshake completes, the listener is started again on a fresh port, and the
+/// error it stopped with is reported instead of being lost in its task.
+async fn start_listener(origin_port: u16, head_limit: u32) -> AnyResult<(SocketAddr, Cert)> {
     let _ = logs();
     let _ = rustls::crypto::ring::default_provider().install_default();
     let router = Arc::new(HostRouter::new());
@@ -218,23 +252,66 @@ fn start_listener(
         Arc::new(Database::connect_lazy_for_tests()?),
         WafEngineConfig::default(),
     ));
-    let socket = UdpSocket::bind("127.0.0.1:0")?;
-    let addr = socket.local_addr()?;
-    drop(socket);
-    let key = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])?;
-    let cert = key.cert.der().clone();
-    tokio::spawn(start_http3_server(
-        addr,
-        key.cert.pem(),
-        key.signing_key.serialize_pem(),
-        false,
-        false,
-        engine,
-        router,
-        UpstreamTimeouts::default(),
-        head_limit,
-    ));
-    Ok((addr, cert))
+    let mut failures = Vec::new();
+    for _ in 0..LISTENER_ATTEMPTS {
+        let socket = UdpSocket::bind("127.0.0.1:0")?;
+        let addr = socket.local_addr()?;
+        drop(socket);
+        let key = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])?;
+        let cert = key.cert.der().clone();
+        let mut server = tokio::spawn(start_http3_server(
+            addr,
+            key.cert.pem(),
+            key.signing_key.serialize_pem(),
+            false,
+            false,
+            Arc::clone(&engine),
+            Arc::clone(&router),
+            UpstreamTimeouts::default(),
+            head_limit,
+        ));
+        match listener_answers(addr, cert.clone(), &mut server).await {
+            Ok(()) => return Ok((addr, cert)),
+            Err(failure) => {
+                server.abort();
+                failures.push(format!("{addr}: {failure}"));
+            }
+        }
+    }
+    Err(format!("the HTTP/3 listener never came up: {failures:?}").into())
+}
+
+/// Wait up to five seconds for a handshake with the listener at `addr`; the
+/// listener's own error if its task ends first.
+async fn listener_answers(
+    addr: SocketAddr,
+    cert: Cert,
+    server: &mut tokio::task::JoinHandle<anyhow::Result<()>>,
+) -> Result<(), String> {
+    let endpoint = client_endpoint(cert, Duration::from_secs(1)).map_err(|e| e.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut last = String::from("no attempt");
+    while Instant::now() < deadline {
+        if server.is_finished() {
+            return Err(match server.await {
+                Ok(Ok(())) => "the listener stopped".to_owned(),
+                Ok(Err(e)) => format!("the listener stopped: {e:#}"),
+                Err(e) => format!("the listener task failed: {e}"),
+            });
+        }
+        match endpoint.connect(addr, "localhost") {
+            Ok(connecting) => match connecting.await {
+                Ok(conn) => {
+                    conn.close(quinn::VarInt::from_u32(0x100), b"");
+                    return Ok(());
+                }
+                Err(e) => last = e.to_string(),
+            },
+            Err(e) => last = e.to_string(),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Err(format!("no handshake within 5 s: {last}"))
 }
 
 /// A raw QUIC connection to the listener, with the client control stream open
@@ -245,34 +322,17 @@ struct RawConn {
     control: quinn::SendStream,
 }
 
-async fn raw_conn(addr: SocketAddr, cert: rustls::pki_types::CertificateDer<'static>) -> AnyResult<RawConn> {
-    let mut roots = rustls::RootCertStore::empty();
-    roots.add(cert)?;
-    let mut tls = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    tls.alpn_protocols = vec![b"h3".to_vec()];
-    let quic = quinn::crypto::rustls::QuicClientConfig::try_from(tls)?;
-    let mut endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
-    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic)));
-    let mut last = None;
-    for _ in 0..50 {
-        match endpoint.connect(addr, "localhost")?.await {
-            Ok(conn) => {
-                let mut control = conn.open_uni().await?;
-                // Stream type 0x00 (control), then SETTINGS with no entries.
-                control.write_all(&[0x00, 0x04, 0x00]).await?;
-                return Ok(RawConn {
-                    _endpoint: endpoint,
-                    conn,
-                    control,
-                });
-            }
-            Err(e) => last = Some(e),
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    Err(format!("the HTTP/3 listener never answered: {last:?}").into())
+async fn raw_conn(addr: SocketAddr, cert: Cert) -> AnyResult<RawConn> {
+    let endpoint = client_endpoint(cert, CLIENT_IDLE)?;
+    let conn = endpoint.connect(addr, "localhost")?.await?;
+    let mut control = conn.open_uni().await?;
+    // Stream type 0x00 (control), then SETTINGS with no entries.
+    control.write_all(&[0x00, 0x04, 0x00]).await?;
+    Ok(RawConn {
+        _endpoint: endpoint,
+        conn,
+        control,
+    })
 }
 
 // ── Wire encoding ─────────────────────────────────────────────────────────────
@@ -486,7 +546,7 @@ async fn send_declared_headers(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_headers_frame_declared_over_the_ceiling_is_refused_from_its_header() -> TestResult {
     let origin = serve().await?;
-    let (addr, cert) = start_listener(origin.port, HEAD_LIMIT)?;
+    let (addr, cert) = start_listener(origin.port, HEAD_LIMIT).await?;
     let raw = raw_conn(addr, cert).await?;
 
     let (written, answer, after) = send_declared_headers(&raw.conn, 64 * MIB, 8 * MIB, Duration::from_secs(5)).await?;
@@ -511,7 +571,7 @@ async fn a_headers_frame_declared_over_the_ceiling_is_refused_from_its_header() 
 async fn the_frame_ceiling_follows_the_head_limit_to_the_byte() -> TestResult {
     const LIMIT: u32 = 16_384;
     let origin = serve().await?;
-    let (addr, cert) = start_listener(origin.port, LIMIT)?;
+    let (addr, cert) = start_listener(origin.port, LIMIT).await?;
     let raw = raw_conn(addr, cert).await?;
     let ceiling = usize::try_from(LIMIT)? + 2;
 
@@ -562,7 +622,7 @@ async fn the_frame_ceiling_follows_the_head_limit_to_the_byte() -> TestResult {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_headers_frame_is_refused_before_its_payload_arrives() -> TestResult {
     let origin = serve().await?;
-    let (addr, cert) = start_listener(origin.port, HEAD_LIMIT)?;
+    let (addr, cert) = start_listener(origin.port, HEAD_LIMIT).await?;
     let raw = raw_conn(addr, cert).await?;
 
     let (written, answer, after) = send_declared_headers(&raw.conn, 64 * MIB, 4 * MIB, Duration::from_secs(5)).await?;
@@ -586,7 +646,7 @@ async fn a_headers_frame_is_refused_before_its_payload_arrives() -> TestResult {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unknown_frame_is_discarded_and_the_request_after_it_served() -> TestResult {
     let origin = serve().await?;
-    let (addr, cert) = start_listener(origin.port, HEAD_LIMIT)?;
+    let (addr, cert) = start_listener(origin.port, HEAD_LIMIT).await?;
     let raw = raw_conn(addr, cert).await?;
 
     let (mut tx, rx) = raw.conn.open_bi().await?;
@@ -613,7 +673,7 @@ async fn an_unknown_frame_is_discarded_and_the_request_after_it_served() -> Test
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_oversized_trailer_is_refused_from_its_header() -> TestResult {
     let origin = serve().await?;
-    let (addr, cert) = start_listener(origin.port, HEAD_LIMIT)?;
+    let (addr, cert) = start_listener(origin.port, HEAD_LIMIT).await?;
     let raw = raw_conn(addr, cert).await?;
 
     let (mut tx, rx) = raw.conn.open_bi().await?;
@@ -642,7 +702,7 @@ async fn an_oversized_trailer_is_refused_from_its_header() -> TestResult {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_oversized_control_frame_closes_the_connection() -> TestResult {
     let origin = serve().await?;
-    let (addr, cert) = start_listener(origin.port, HEAD_LIMIT)?;
+    let (addr, cert) = start_listener(origin.port, HEAD_LIMIT).await?;
     let mut raw = raw_conn(addr, cert).await?;
 
     let started = Instant::now();
@@ -672,7 +732,7 @@ async fn an_oversized_control_frame_closes_the_connection() -> TestResult {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unknown_frames_on_the_control_stream_are_discarded() -> TestResult {
     let origin = serve().await?;
-    let (addr, cert) = start_listener(origin.port, HEAD_LIMIT)?;
+    let (addr, cert) = start_listener(origin.port, HEAD_LIMIT).await?;
     let mut raw = raw_conn(addr, cert).await?;
 
     let mut frames = Vec::new();
@@ -694,7 +754,7 @@ async fn unknown_frames_on_the_control_stream_are_discarded() -> TestResult {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_http2_frame_type_is_refused_from_its_header() -> TestResult {
     let origin = serve().await?;
-    let (addr, cert) = start_listener(origin.port, HEAD_LIMIT)?;
+    let (addr, cert) = start_listener(origin.port, HEAD_LIMIT).await?;
     let raw = raw_conn(addr, cert).await?;
 
     let (mut tx, _rx) = raw.conn.open_bi().await?;
@@ -722,7 +782,7 @@ async fn an_http2_frame_type_is_refused_from_its_header() -> TestResult {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn data_is_streamed_not_held_against_the_ceiling() -> TestResult {
     let origin = serve().await?;
-    let (addr, cert) = start_listener(origin.port, HEAD_LIMIT)?;
+    let (addr, cert) = start_listener(origin.port, HEAD_LIMIT).await?;
     let raw = raw_conn(addr, cert).await?;
 
     let mut request = raw_head(true, "/upload", &[]);
@@ -738,6 +798,97 @@ async fn data_is_streamed_not_held_against_the_ceiling() -> TestResult {
     Ok(())
 }
 
+// ── Floods of small frames ───────────────────────────────────────────────────
+
+/// The most bytes a frame stream may hold when it reads more from QUIC: one
+/// incomplete frame within the ceiling at the default limit (65,538 bytes),
+/// and its header of at most 16 bytes. The read adds one QUIC chunk.
+const HELD_BEFORE_READ: usize = 65_538 + 16;
+
+/// The most bytes a frame stream may hold right after a read: one chunk more,
+/// and quinn hands out at most a stream window (1,250,000 bytes by default)
+/// in one chunk.
+const HELD_AFTER_READ: usize = HELD_BEFORE_READ + 1_250_000;
+
+/// `MAX_PUSH_ID(0)`, which the listener reads and ignores.
+const MAX_PUSH_ID_0: [u8; 3] = [0x0d, 0x01, 0x00];
+
+/// A DATA frame carrying one byte.
+const DATA_ONE_BYTE: [u8; 3] = [0x00, 0x01, b'a'];
+
+/// `frame` repeated to `len` bytes, rounded down to whole frames.
+fn repeated_frames(frame: &[u8], len: usize) -> Vec<u8> {
+    frame.iter().copied().cycle().take(len - len % frame.len()).collect()
+}
+
+/// The high-water marks of what h3's frame streams held, before and right
+/// after a read (`h3::held_bytes_probe`, compiled in through this crate's
+/// dev-dependency only).
+fn held_peaks() -> (usize, usize) {
+    (
+        h3::held_bytes_probe::peak_before_read(),
+        h3::held_bytes_probe::peak_after_read(),
+    )
+}
+
+/// The marks are process-wide, so the bounds are checked for every stream of
+/// every test in this binary at once; each of them must keep within them.
+fn assert_held_within_bounds(case: &str) {
+    let (before, after) = held_peaks();
+    assert!(
+        before <= HELD_BEFORE_READ,
+        "{case}: a frame stream held {before} bytes when it read more (after the read: {after})"
+    );
+    assert!(
+        after <= HELD_AFTER_READ,
+        "{case}: a frame stream held {after} bytes after a read"
+    );
+}
+
+/// 4 MiB of 3-byte `MAX_PUSH_ID` frames on the control stream: the frames
+/// already received are decoded before more is read, so what arrives behind
+/// them is not held. The connection then serves a request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flood_of_small_control_frames_is_not_held() -> TestResult {
+    let origin = serve().await?;
+    let (addr, cert) = start_listener(origin.port, HEAD_LIMIT).await?;
+    let mut raw = raw_conn(addr, cert).await?;
+
+    let flood = repeated_frames(&MAX_PUSH_ID_0, 4 * MIB);
+    let written = write_until(&mut raw.control, &flood, &[], flood.len(), Duration::from_secs(60)).await;
+    assert_eq!(written.bytes, flood.len(), "{written:?}");
+    let answer = exchange(&raw.conn, &get_head("/after-flood")).await?;
+    assert!(served(&answer), "the request is served: {answer:?}");
+    assert_eq!(raw.conn.close_reason(), None, "the connection stays open");
+    assert_eq!(origin.hits(), 1);
+    assert_held_within_bounds("control-stream flood");
+    Ok(())
+}
+
+/// A request body of 512 Ki DATA frames of one byte each (1.5 MiB on the
+/// wire): each is taken from what the listener holds before it reads more,
+/// and the body reaches the origin whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_body_of_one_byte_data_frames_is_not_held() -> TestResult {
+    let origin = serve().await?;
+    let (addr, cert) = start_listener(origin.port, HEAD_LIMIT).await?;
+    let raw = raw_conn(addr, cert).await?;
+
+    let frames = 512 * 1024;
+    let mut request = raw_head(true, "/drip", &[]);
+    request.extend_from_slice(&repeated_frames(&DATA_ONE_BYTE, frames * DATA_ONE_BYTE.len()));
+    let answer = exchange(&raw.conn, &request).await?;
+    assert!(served(&answer), "the upload is served: {answer:?}");
+    assert_eq!(origin.hits(), 1);
+    assert_eq!(
+        origin.body_bytes.load(Ordering::SeqCst),
+        frames,
+        "the origin got the whole body"
+    );
+    assert_held_within_bounds("one-byte DATA frames");
+    Ok(())
+}
+
 // ── Log: a malformed head ─────────────────────────────────────────────────────
 
 /// A malformed request head is logged by its error code and the bare client
@@ -745,7 +896,7 @@ async fn data_is_streamed_not_held_against_the_ceiling() -> TestResult {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_malformed_head_is_logged_without_its_field_bytes() -> TestResult {
     let origin = serve().await?;
-    let (addr, cert) = start_listener(origin.port, HEAD_LIMIT)?;
+    let (addr, cert) = start_listener(origin.port, HEAD_LIMIT).await?;
     let raw = raw_conn(addr, cert).await?;
 
     // A NUL in a field value makes the request malformed (RFC 9114 section 10.3).
@@ -792,16 +943,17 @@ fn process_usage() -> (f64, u64) {
 /// Run with `cargo test --release -p gateway --test h3_frame_bound -- --ignored
 /// --nocapture frame_bound_timing`. The test process is the listener too, so
 /// the CPU figure is the whole process; RSS is shown but not relied on (macOS
-/// compresses repetitive pages).
+/// compresses repetitive pages). `held` is the high-water mark of what h3's
+/// frame streams held, before and right after a read, cumulative over the run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "timing evidence; run on demand in release"]
 #[allow(clippy::print_stdout, reason = "the figures are the output")]
 async fn frame_bound_timing() -> TestResult {
     let origin = serve().await?;
-    let (addr, cert) = start_listener(origin.port, HEAD_LIMIT)?;
+    let (addr, cert) = start_listener(origin.port, HEAD_LIMIT).await?;
     let budget = Duration::from_secs(600);
 
-    for mib in [4usize, 8, 16, 32] {
+    for mib in [32usize] {
         let raw = raw_conn(addr, cert.clone()).await?;
         let (mut tx, rx) = raw.conn.open_bi().await?;
         let declared = mib * MIB;
@@ -815,17 +967,18 @@ async fn frame_bound_timing() -> TestResult {
         let (cpu1, rss1) = process_usage();
         println!(
             "TIMING headers_mib={mib} declared={declared} written={} stopped={:?} write_s={:.3} answer_s={:.3} \
-             is_431={} cpu_s={:.2} rss_kib={rss0}->{rss1}",
+             is_431={} cpu_s={:.2} rss_kib={rss0}->{rss1} held={:?}",
             written.bytes,
             written.stopped,
             written.took.as_secs_f64(),
             at.duration_since(started).as_secs_f64(),
             answer.as_deref().is_some_and(is_431),
             cpu1 - cpu0,
+            held_peaks(),
         );
     }
 
-    for mib in [32usize, 128] {
+    for mib in [128usize] {
         let raw = raw_conn(addr, cert.clone()).await?;
         let (mut tx, rx) = raw.conn.open_bi().await?;
         let declared = mib * MIB;
@@ -839,13 +992,66 @@ async fn frame_bound_timing() -> TestResult {
         let (cpu1, rss1) = process_usage();
         println!(
             "TIMING unknown_mib={mib} declared={declared} written={} write_s={:.3} served_s={:.3} served={} \
-             cpu_s={:.2} rss_kib={rss0}->{rss1}",
+             cpu_s={:.2} rss_kib={rss0}->{rss1} held={:?}",
             written.bytes,
             written.took.as_secs_f64(),
             at.duration_since(started).as_secs_f64(),
             answer.as_deref().is_some_and(served),
             cpu1 - cpu0,
+            held_peaks(),
         );
     }
+
+    let filler = repeated_frames(&MAX_PUSH_ID_0, 64 * 1024);
+    for mib in [32usize, 128] {
+        let mut raw = raw_conn(addr, cert.clone()).await?;
+        let total = mib * MIB - (mib * MIB) % MAX_PUSH_ID_0.len();
+        let (cpu0, rss0) = process_usage();
+        let started = Instant::now();
+        let written = write_until(&mut raw.control, &[], &filler, total, budget).await;
+        let answer = exchange(&raw.conn, &get_head("/after-flood")).await?;
+        let (cpu1, rss1) = process_usage();
+        println!(
+            "TIMING control_flood_mib={mib} written={} write_s={:.3} served_s={:.3} served={} open={} \
+             cpu_s={:.2} rss_kib={rss0}->{rss1} held={:?}",
+            written.bytes,
+            written.took.as_secs_f64(),
+            started.elapsed().as_secs_f64(),
+            served(&answer),
+            raw.conn.close_reason().is_none(),
+            cpu1 - cpu0,
+            held_peaks(),
+        );
+    }
+
+    let frames = 8 * MIB;
+    let (mut tx, rx) = raw_conn(addr, cert.clone()).await?.conn.open_bi().await?;
+    let filler = repeated_frames(&DATA_ONE_BYTE, 64 * 1024);
+    let (cpu0, rss0) = process_usage();
+    let started = Instant::now();
+    let reader = tokio::spawn(read_answer(rx, budget));
+    let head = raw_head(true, "/drip", &[]);
+    let written = write_until(
+        &mut tx,
+        &head,
+        &filler,
+        head.len() + frames * DATA_ONE_BYTE.len(),
+        budget,
+    )
+    .await;
+    tx.finish()?;
+    let (answer, at) = reader.await?;
+    let (cpu1, rss1) = process_usage();
+    println!(
+        "TIMING data_flood_frames={frames} written={} write_s={:.3} served_s={:.3} served={} origin_body={} \
+         cpu_s={:.2} rss_kib={rss0}->{rss1} held={:?}",
+        written.bytes,
+        written.took.as_secs_f64(),
+        at.duration_since(started).as_secs_f64(),
+        answer.as_deref().is_some_and(served),
+        origin.body_bytes.load(Ordering::SeqCst),
+        cpu1 - cpu0,
+        held_peaks(),
+    );
     Ok(())
 }

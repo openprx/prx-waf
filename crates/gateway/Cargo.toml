@@ -40,6 +40,10 @@ parking_lot = { workspace = true }
 ipnet = { workspace = true }
 
 [dev-dependencies]
+# Test-only: the high-water marks of what h3's frame streams hold, read by
+# `tests/h3_frame_bound.rs` (`vendor/h3/README.md`). A dev-dependency feature,
+# so `cargo build` of the binary never carries it.
+h3 = { workspace = true, features = ["held-bytes-probe"] }
 # Test-only: the never-connecting `Database` for end-to-end gateway tests.
 waf-storage = { path = "../waf-storage", features = ["test-support"] }
 

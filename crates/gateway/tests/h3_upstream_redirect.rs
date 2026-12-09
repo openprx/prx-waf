@@ -7,7 +7,7 @@
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use gateway::UpstreamTimeouts;
@@ -87,49 +87,20 @@ fn site(origin_port: u16) -> Arc<HostConfig> {
     })
 }
 
-/// Start the real HTTP/3 listener in front of an origin on `origin_port` and
-/// return its address and certificate.
-fn start_listener(
-    origin_port: u16,
-    timeouts: UpstreamTimeouts,
-) -> Result<(SocketAddr, rustls::pki_types::CertificateDer<'static>), Box<dyn std::error::Error>> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let router = Arc::new(HostRouter::new());
-    router.register(&site(origin_port));
-    let engine = Arc::new(WafEngine::new(
-        Arc::new(Database::connect_lazy_for_tests()?),
-        WafEngineConfig::default(),
-    ));
-    let socket = UdpSocket::bind("127.0.0.1:0")?;
-    let addr = socket.local_addr()?;
-    drop(socket);
-    let key = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])?;
-    let cert = key.cert.der().clone();
-    tokio::spawn(start_http3_server(
-        addr,
-        key.cert.pem(),
-        key.signing_key.serialize_pem(),
-        false,
-        false,
-        engine,
-        router,
-        timeouts,
-        HEAD_LIMIT,
-    ));
-    Ok((addr, cert))
-}
+/// How long a client connection may go without hearing from the listener.
+/// With keep-alives every second a quiet live connection stays open, and a
+/// listener that is not there fails a test in seconds instead of after quinn's
+/// default of 30 s per handshake attempt.
+const CLIENT_IDLE: Duration = Duration::from_secs(5);
 
-/// Start the real HTTP/3 listener in front of an origin on `origin_port` and
-/// return a connected client.
-async fn start_h3(origin_port: u16, timeouts: UpstreamTimeouts) -> Result<H3Send, Box<dyn std::error::Error>> {
-    let (addr, cert) = start_listener(origin_port, timeouts)?;
-    h3_client(addr, cert).await
-}
+/// Times the listener is started on a fresh port before a test gives up.
+const LISTENER_ATTEMPTS: usize = 5;
 
-async fn h3_client(
-    addr: SocketAddr,
-    cert: rustls::pki_types::CertificateDer<'static>,
-) -> Result<H3Send, Box<dyn std::error::Error>> {
+type Cert = rustls::pki_types::CertificateDer<'static>;
+
+/// A client endpoint trusting `cert` that gives up on a silent peer after
+/// `idle`.
+fn client_endpoint(cert: Cert, idle: Duration) -> Result<quinn::Endpoint, Box<dyn std::error::Error>> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert)?;
     let mut tls = rustls::ClientConfig::builder()
@@ -137,24 +108,111 @@ async fn h3_client(
         .with_no_client_auth();
     tls.alpn_protocols = vec![b"h3".to_vec()];
     let quic = quinn::crypto::rustls::QuicClientConfig::try_from(tls)?;
+    let mut transport = quinn::TransportConfig::default();
+    transport.max_idle_timeout(Some(quinn::IdleTimeout::try_from(idle)?));
+    transport.keep_alive_interval(Some(Duration::from_secs(1)));
+    let mut client = quinn::ClientConfig::new(Arc::new(quic));
+    client.transport_config(Arc::new(transport));
     let mut endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
-    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic)));
+    endpoint.set_default_client_config(client);
+    Ok(endpoint)
+}
 
-    let mut last = None;
-    for _ in 0..50 {
-        match endpoint.connect(addr, "localhost")?.await {
-            Ok(conn) => {
-                let (mut driver, send) = h3::client::new(h3_quinn::Connection::new(conn)).await?;
-                tokio::spawn(async move {
-                    let _closed = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
-                });
-                return Ok(send);
+/// Start the real HTTP/3 listener in front of an origin on `origin_port` and
+/// return its address and certificate once it has completed a handshake.
+///
+/// The listener binds its own socket, so its port comes from binding port 0
+/// and releasing it, and another socket can take the port in between. When no
+/// handshake completes, the listener is started again on a fresh port, and the
+/// error it stopped with is reported instead of being lost in its task.
+async fn start_listener(
+    origin_port: u16,
+    timeouts: UpstreamTimeouts,
+) -> Result<(SocketAddr, Cert), Box<dyn std::error::Error>> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let router = Arc::new(HostRouter::new());
+    router.register(&site(origin_port));
+    let engine = Arc::new(WafEngine::new(
+        Arc::new(Database::connect_lazy_for_tests()?),
+        WafEngineConfig::default(),
+    ));
+    let mut failures = Vec::new();
+    for _ in 0..LISTENER_ATTEMPTS {
+        let socket = UdpSocket::bind("127.0.0.1:0")?;
+        let addr = socket.local_addr()?;
+        drop(socket);
+        let key = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])?;
+        let cert = key.cert.der().clone();
+        let mut server = tokio::spawn(start_http3_server(
+            addr,
+            key.cert.pem(),
+            key.signing_key.serialize_pem(),
+            false,
+            false,
+            Arc::clone(&engine),
+            Arc::clone(&router),
+            timeouts,
+            HEAD_LIMIT,
+        ));
+        match listener_answers(addr, cert.clone(), &mut server).await {
+            Ok(()) => return Ok((addr, cert)),
+            Err(failure) => {
+                server.abort();
+                failures.push(format!("{addr}: {failure}"));
             }
-            Err(e) => last = Some(e),
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    Err(format!("the HTTP/3 listener never answered: {last:?}").into())
+    Err(format!("the HTTP/3 listener never came up: {failures:?}").into())
+}
+
+/// Wait up to five seconds for a handshake with the listener at `addr`; the
+/// listener's own error if its task ends first.
+async fn listener_answers(
+    addr: SocketAddr,
+    cert: Cert,
+    server: &mut tokio::task::JoinHandle<anyhow::Result<()>>,
+) -> Result<(), String> {
+    let endpoint = client_endpoint(cert, Duration::from_secs(1)).map_err(|e| e.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut last = String::from("no attempt");
+    while Instant::now() < deadline {
+        if server.is_finished() {
+            return Err(match server.await {
+                Ok(Ok(())) => "the listener stopped".to_owned(),
+                Ok(Err(e)) => format!("the listener stopped: {e:#}"),
+                Err(e) => format!("the listener task failed: {e}"),
+            });
+        }
+        match endpoint.connect(addr, "localhost") {
+            Ok(connecting) => match connecting.await {
+                Ok(conn) => {
+                    conn.close(quinn::VarInt::from_u32(0x100), b"");
+                    return Ok(());
+                }
+                Err(e) => last = e.to_string(),
+            },
+            Err(e) => last = e.to_string(),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Err(format!("no handshake within 5 s: {last}"))
+}
+
+/// Start the real HTTP/3 listener in front of an origin on `origin_port` and
+/// return a connected client.
+async fn start_h3(origin_port: u16, timeouts: UpstreamTimeouts) -> Result<H3Send, Box<dyn std::error::Error>> {
+    let (addr, cert) = start_listener(origin_port, timeouts).await?;
+    h3_client(addr, cert).await
+}
+
+async fn h3_client(addr: SocketAddr, cert: Cert) -> Result<H3Send, Box<dyn std::error::Error>> {
+    let endpoint = client_endpoint(cert, CLIENT_IDLE)?;
+    let conn = endpoint.connect(addr, "localhost")?.await?;
+    let (mut driver, send) = h3::client::new(h3_quinn::Connection::new(conn)).await?;
+    tokio::spawn(async move {
+        let _closed = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+    });
+    Ok(send)
 }
 
 /// One GET over HTTP/3; returns the response head and body.
@@ -344,20 +402,8 @@ fn raw_head(path: &str, extra: &[(String, String)]) -> Vec<u8> {
 /// Send `head` on a fresh request stream of a raw QUIC connection to the h3
 /// listener and return every byte the server answered with, until it finishes
 /// or resets the stream.
-async fn raw_exchange(
-    addr: SocketAddr,
-    cert: rustls::pki_types::CertificateDer<'static>,
-    head: &[u8],
-) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    let mut roots = rustls::RootCertStore::empty();
-    roots.add(cert)?;
-    let mut tls = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    tls.alpn_protocols = vec![b"h3".to_vec()];
-    let quic = quinn::crypto::rustls::QuicClientConfig::try_from(tls)?;
-    let mut endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
-    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic)));
+async fn raw_exchange(addr: SocketAddr, cert: Cert, head: &[u8]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let endpoint = client_endpoint(cert, CLIENT_IDLE)?;
     let conn = endpoint.connect(addr, "localhost")?.await?;
     // The client control stream, with an empty SETTINGS frame.
     let mut control = conn.open_uni().await?;
@@ -374,7 +420,7 @@ async fn raw_exchange(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_request_head_over_the_ceiling_is_refused_before_the_upstream() -> TestResult {
     let (origin, origin_hits) = serve(ok_reply("origin")).await?;
-    let (addr, cert) = start_listener(origin, UpstreamTimeouts::default())?;
+    let (addr, cert) = start_listener(origin, UpstreamTimeouts::default()).await?;
 
     // 1500 fields of 37 bytes is about 55 KiB: under the 64 KiB ceiling.
     let mut send = h3_client(addr, cert.clone()).await?;
