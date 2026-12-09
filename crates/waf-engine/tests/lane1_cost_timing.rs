@@ -22,6 +22,10 @@
 //! - A later body window after a clean header phase at the envelope, against
 //!   the same window on a fresh state, which scans the header scope again.
 //! - The audit's V1 inputs.
+//! - D8: one 64 KiB JSON or XML body window after a typical header phase, on
+//!   benign documents and on the shapes whose members rendering is largest per
+//!   byte. Lane 1 alone renders the members itself (no engine feed); the
+//!   engine renders them in its structured-body feed.
 #![allow(clippy::print_stdout)]
 
 use std::collections::HashMap;
@@ -552,6 +556,59 @@ fn lane1_cost_envelope_timings() -> TestResult {
             "",
             per_detector(&request(0, "", headers, b""))
         );
+    }
+
+    println!("\n== D8: one 64 KiB JSON or XML body window after a typical header phase ==");
+    let utf16 = |text: &str| -> Vec<u8> {
+        let mut out: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        out.truncate(64 * KIB);
+        out
+    };
+    // `open`, then `unit` repeated, then `close`, in 64 KiB.
+    let json = |unit: &str, open: &str, close: &str| format!("{open}{}", fill(unit, close, 64 * KIB - open.len()));
+    let d8: [(&str, &str, Vec<u8>); 6] = [
+        (
+            "benign JSON",
+            "application/json",
+            json(
+                "{\"id\":12345,\"name\":\"Widget v2\",\"tags\":[\"a\",\"b\"]},",
+                "[",
+                "{}]",
+            )
+            .into_bytes(),
+        ),
+        (
+            "benign XML",
+            "application/xml",
+            json(
+                "<item sku=\"A-1\"><name>Running shoes</name><qty>2</qty></item>",
+                "<order>",
+                "</order>",
+            )
+            .into_bytes(),
+        ),
+        ("[1,1,...]", "application/json", json("1,", "[", "1]").into_bytes()),
+        (
+            "{\"a\":1,...}",
+            "application/json",
+            json("\"a\":1,", "{", "\"a\":1}").into_bytes(),
+        ),
+        (
+            "UTF-16 [1,1,...], no BOM",
+            "application/json",
+            utf16(&json("1,", "[", "1]")),
+        ),
+        (
+            "XML attributes",
+            "application/xml",
+            json(" a=\"1\"", "<a", "/>").into_bytes(),
+        ),
+    ];
+    for (name, content_type, body) in &d8 {
+        let headers = vec![("content-type".to_string(), (*content_type).to_string())];
+        let (lane1, lane1_v) = bench.lane1_window("page=2", &headers, body, true);
+        let (engine_t, engine_v) = bench.engine_window("page=2", &headers, body);
+        println!("{name:25} Lane 1 {lane1:>12?} ({lane1_v}) | engine {engine_t:>12?} ({engine_v})");
     }
 
     println!("\nload after: {}", load());
