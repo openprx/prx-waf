@@ -4,7 +4,7 @@ use std::sync::LazyLock;
 use regex::{Regex, RegexSet};
 use waf_common::{DetectionResult, Phase, RequestCtx};
 
-use super::lane1_match::{self, Lane1Regex};
+use super::lane1_match::{self, DFA_2_MIB, Lane1Regex};
 use super::{Check, Lane1BodyBudget, Lane1Detector};
 
 static RCE_DESCS: &[&str] = &[
@@ -265,13 +265,12 @@ const RCE_SET_REGEX: Lane1Regex = Lane1Regex {
     dfa_size_limit: RCE_SET_DFA_SIZE_LIMIT,
 };
 
-/// [`RCE_SET`]'s lazy DFA cache capacity, per thread: the 16 MiB ceiling. RCE-020's
-/// token run, `(?:[^\s;|&]{1,40}[ \t]+){0,4}`, multiplies the states of the
-/// value-boundary prefix that RCE-001, RCE-003 and RCE-007 share: one 64 KiB
-/// input built against RCE-020 (`t-nc` in the DFA stability corpus) fills
-/// 13.1 MiB on its own, and the whole corpus 15 MiB with two cache clears. At
-/// 4 or 8 MiB the corpus run gives up.
-const RCE_SET_DFA_SIZE_LIMIT: usize = 16 << 20;
+/// [`RCE_SET`]'s lazy DFA cache capacity, per thread. The set fills 7.9 MiB
+/// over the DFA stability corpus without a cache clear, and its worst single
+/// input (`tok-rce`) 2.8 MiB; at 4 MiB the corpus run gives up. RCE-020 is kept
+/// out of it (see [`RCE_020`]): inside, one input built against RCE-020 filled
+/// 13.1 MiB on its own.
+const RCE_SET_DFA_SIZE_LIMIT: usize = 8 << 20;
 
 /// The lazy DFA cache capacity of each RCE-001 matcher, per thread. Over the
 /// DFA stability corpus the base pattern fills 1.05 MiB and the quoted shape
@@ -279,8 +278,9 @@ const RCE_SET_DFA_SIZE_LIMIT: usize = 16 << 20;
 const RCE_001_DFA_SIZE_LIMIT: usize = 4 << 20;
 
 /// The rule (RCE-001 is 0) each [`RCE_SET`] pattern reports, by set index.
-/// RCE-002 (rule 1) is matched by [`lane1_match::rce_002`] instead.
-const RCE_RULE_OF_SET: [usize; 20] = [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20];
+/// RCE-002 (rule 1) is matched by [`lane1_match::rce_002`] instead, and
+/// RCE-020 (rule 19) by [`RCE_020_RE`].
+const RCE_RULE_OF_SET: [usize; 19] = [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 20];
 
 /// RCE-002's rule index.
 const RCE_002_RULE: usize = 1;
@@ -372,19 +372,43 @@ const RCE_PATTERNS: &[&str] = &[
     // variants (`;curl -sk -o /tmp/p https://…`).
     r"(?i)[|;&`][ \t]*curl[ \t]+(?:-{1,2}[a-z]{1,12}[ \t]+){0,4}https?://",
     r"(?i)[|;&`][ \t]*wget[ \t]+(?:-{1,2}[a-z]{1,12}[ \t]+){0,4}https?://",
-    // ── RCE-020 — netcat reverse / bind shell ────────────────────────────
-    // The original `\bnc\b.*-[el]` had an unbounded `.*`: any text
-    // containing the token `nc` and, anywhere later in the same value, a
-    // `-e`/`-l` matched (`{"state":"nc","tag":"e-learning"}`). The flag has
-    // to belong to the same invocation, so it must arrive within a few
-    // argument tokens. WB-1, WB-2.
-    r"(?i)(?:^|\W)nc(?:at)?[ \t]+(?:[^\s;|&]{1,40}[ \t]+){0,4}-[el](?:$|\W)",
+    // RCE-020 is matched by [`RCE_020_RE`], outside the set.
     // Interpreter exec flag: `sh -c id`, `bash -c "..."`, `python -c "..."`,
     // `perl -e`, `ruby -e`, `node -e`, `--command`/`-eval` variants. Plain
     // command injection through an interpreter that carries no shell
     // metacharacter otherwise slips past every pattern above. WB-1, WB-2.
     r"(?i)(?:^|\W)(?:sh|bash|zsh|ksh|dash|ash|busybox|python[0-9.]*|perl|ruby|node|nodejs|php|pwsh|powershell)\s+-{1,2}(?:c|e|eval|command)(?:$|\W)",
 ];
+
+// ── RCE-020 — netcat reverse / bind shell ────────────────────────────────────
+// The original `\bnc\b.*-[el]` had an unbounded `.*`: any text containing the
+// token `nc` and, anywhere later in the same value, a `-e`/`-l` matched
+// (`{"state":"nc","tag":"e-learning"}`). The flag has to belong to the same
+// invocation, so it must arrive within a few argument tokens. WB-1, WB-2 (see
+// `lane1_match`).
+//
+// It is a standalone pattern, not a member of [`RCE_SET`]: inside the set its
+// token run multiplies the states of the value-boundary prefix that RCE-001,
+// RCE-003 and RCE-007 share, so that one 64 KiB input built against it filled
+// 13.1 MiB of the set's lazy DFA cache. On its own it fills 0.6 MiB. It runs
+// only when no lower rule has matched, on a value that holds the `-` it needs,
+// so the rule reported for a value is the same as when it was in the set.
+const RCE_020: &str = r"(?i)(?:^|\W)nc(?:at)?[ \t]+(?:[^\s;|&]{1,40}[ \t]+){0,4}-[el](?:$|\W)";
+
+/// RCE-020 compiled on its own; `None` fails closed exactly as a failed set does.
+static RCE_020_RE: LazyLock<Option<Regex>> = LazyLock::new(|| RCE_020_REGEX.build());
+
+/// [`RCE_020_RE`] as declared, at the default lazy DFA cache capacity.
+const RCE_020_REGEX: Lane1Regex = Lane1Regex {
+    name: "RCE-020",
+    patterns: &[RCE_020],
+    set: false,
+    finds: false,
+    dfa_size_limit: DFA_2_MIB,
+};
+
+/// RCE-020's rule index.
+const RCE_020_RULE: usize = 19;
 
 /// RCE-001's five patterns as standalone matchers: the four scoped shapes for
 /// every value, and all five for the copy of a value with its word-splitting
@@ -749,7 +773,9 @@ impl RceCheck {
     /// the patterns as they were before the linear-time rewrite.
     #[doc(hidden)]
     pub fn matched_rules(&self, value: &str) -> Vec<usize> {
-        let (Some(set), Some(rce_001)) = (RCE_SET.as_ref(), RCE_001_MATCHERS.as_ref()) else {
+        let (Some(set), Some(netcat), Some(rce_001)) =
+            (RCE_SET.as_ref(), RCE_020_RE.as_ref(), RCE_001_MATCHERS.as_ref())
+        else {
             return Vec::new();
         };
         let mut rules: Vec<usize> = set
@@ -759,6 +785,9 @@ impl RceCheck {
             .collect();
         if lane1_match::rce_002(value) {
             rules.push(RCE_002_RULE);
+        }
+        if netcat.is_match(value) {
+            rules.push(RCE_020_RULE);
         }
         if rce_001.pipe.is_match(value)
             || rce_001.line.is_match(value)
@@ -777,6 +806,7 @@ impl RceCheck {
     pub fn lane1_regexes() -> Vec<Lane1Regex> {
         vec![
             RCE_SET_REGEX,
+            RCE_020_REGEX,
             RCE_001_BASE_REGEX,
             RCE_001_PIPE_REGEX,
             RCE_001_LINE_REGEX,
@@ -805,7 +835,7 @@ impl Lane1Detector for RceCheck {
 
     fn fail_closed(&self) -> Option<DetectionResult> {
         // Fail-closed: the pattern set failed to compile at startup.
-        (RCE_SET.is_none() || RCE_001_MATCHERS.is_none()).then(|| DetectionResult {
+        (RCE_SET.is_none() || RCE_020_RE.is_none() || RCE_001_MATCHERS.is_none()).then(|| DetectionResult {
             rule_id: Some("RCE-000".to_string()),
             rule_name: "RCE".to_string(),
             phase: Phase::Rce,
@@ -814,7 +844,9 @@ impl Lane1Detector for RceCheck {
     }
 
     fn scan_target(&self, location: &str, value: &str) -> Option<DetectionResult> {
-        let (Some(set), Some(rce_001)) = (RCE_SET.as_ref(), RCE_001_MATCHERS.as_ref()) else {
+        let (Some(set), Some(netcat), Some(rce_001)) =
+            (RCE_SET.as_ref(), RCE_020_RE.as_ref(), RCE_001_MATCHERS.as_ref())
+        else {
             return None;
         };
         let first = set
@@ -822,11 +854,13 @@ impl Lane1Detector for RceCheck {
             .iter()
             .next()
             .and_then(|i| RCE_RULE_OF_SET.get(i).copied());
-        // RCE-002 runs only when RCE-001 has not matched in the set, so the
-        // lowest rule of the old set still wins.
+        // RCE-002 and RCE-020 left the set; each runs only when no lower rule
+        // has matched, so the lowest rule of the old set still wins.
         let rule = match first {
             Some(RCE_001_RULE) => Some(RCE_001_RULE),
             _ if lane1_match::rce_002(value) => Some(RCE_002_RULE),
+            Some(rule) if rule < RCE_020_RULE => Some(rule),
+            _ if value.contains('-') && netcat.is_match(value) => Some(RCE_020_RULE),
             _ => first,
         };
         if let Some(rule) = rule {
@@ -1765,5 +1799,19 @@ mod tests {
         assert_eq!(rule("x=/etc/passwd").as_deref(), Some("RCE-004"));
         assert_eq!(check.matched_rules("1;id $(x)"), [0, 1]);
         assert_eq!(check.matched_rules("x=$(cat /etc/passwd)"), [1, 3]);
+    }
+
+    /// RCE-020 runs outside the set, yet reports behind every lower rule and
+    /// ahead of RCE-021, as it did in the set.
+    #[test]
+    fn netcat_keeps_its_place_in_the_rule_order() {
+        let check = RceCheck::new();
+        let rule = |value: &str| check.scan_target("body", value).and_then(|d| d.rule_id);
+        assert_eq!(rule("nc -e /bin/sh").as_deref(), Some("RCE-020"));
+        assert_eq!(rule("nc -e /etc/passwd").as_deref(), Some("RCE-004"));
+        assert_eq!(rule("nc -l 4444; sh -c id").as_deref(), Some("RCE-020"));
+        assert_eq!(rule("run sh -c id").as_deref(), Some("RCE-021"));
+        assert_eq!(check.matched_rules("nc -e /etc/passwd"), [3, 19]);
+        assert_eq!(check.matched_rules("nc -l 4444; sh -c id"), [19, 20]);
     }
 }
