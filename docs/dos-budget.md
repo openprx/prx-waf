@@ -1248,7 +1248,7 @@ clock.
 
 | Key | Default | Applies to | Exceed behaviour |
 |---|---|---|---|
-| `deadline_ms` | **50** (`0` = off) | Lane 1 time per request, all phases | **reject** — `403`, rule `LANE1-002`, before the next scan |
+| `deadline_ms` | **50** (`0` = off) | Lane 1 time per request, all phases | **reject** — `403`, rule `LANE1-002`, before the next scan, once the request has scanned 64 KiB |
 
 The deadline is checked before every (detector, target) scan. When the time
 already spent plus the running phase reaches it, the request is refused with
@@ -1258,9 +1258,23 @@ because that inspection did complete; the next phase or window refuses before
 it scans. The overrun is therefore at most one scan. It mirrors the Lane 2
 deadline (§2.1), but the action is refuse, not skip, for the reason above.
 
+**A request under 64 KiB of scanning is never refused for time.** The
+deadline refuses only a request that has already scanned at least 64 KiB of
+Lane 1 targets, header scope and body, summed over the four detectors: a
+16 KiB query read by all four, for example. Below that the time is still
+charged, but the request is neither refused nor marked. Lane 1 matching takes
+linear time, so there the bytes bound the work: at most about one 64 KiB scan,
+the overrun the deadline allows anyway. This keeps a typical request from
+being refused on an overloaded host, and keeps the first requests a worker
+thread serves, which also build that thread's regex caches, from being
+refused for that. The 64 KiB is fixed, not a configuration key. The patterns
+themselves are compiled when the engine starts and at every configuration
+reload, never on a request; a reload takes effect for the deadline from the
+next phase of a request already in flight.
+
 **A slow request is blocked, not passed.** The deadline refuses with `403`:
-a request whose Lane 1 work takes longer than `deadline_ms` (50 ms by default)
-is blocked, benign or not. A typical request spends well under a millisecond in
+a request that has scanned 64 KiB and whose Lane 1 work takes longer than
+`deadline_ms` (50 ms by default) is blocked, benign or not. A typical request spends well under a millisecond in
 Lane 1; in the cost harness the heaviest crafted header sets the envelope
 admits took up to about 14 ms at a load average of 13 on 12 cores. Monotonic
 time includes preemption, so on an overloaded host a request well within the
