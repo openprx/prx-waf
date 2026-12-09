@@ -162,6 +162,10 @@ wasmtime = { version = "48.0.11", default-features = false, features = ["craneli
 moka = { version = "0.12", features = ["future"] }
 quinn = { version = "0.11", features = ["rustls"] }
 rustls = { version = ">=0.23.47, <0.23.48", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+# h3 resolves to the patched copy in `vendor/h3` (`[patch.crates-io]` below),
+# and h3-quinn uses the same h3. Moving either to a release the patch does not
+# fit fails the gateway build on `h3::VENDOR_FRAME_BOUND`, on purpose: port the
+# patch or drop it (see `vendor/h3/README.md`) before bumping.
 h3 = "0.0.8"
 h3-quinn = "0.0.10"
 rustls-pki-types = { version = "1", features = ["std"] }

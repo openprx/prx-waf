@@ -52,6 +52,20 @@ use crate::upstream_timeout::{UpstreamTimeouts, headers_are_streaming};
 /// behave identically out of the box.
 const MAX_H3_REQUEST_BODY: usize = 10 * 1024 * 1024;
 
+/// Longest h3 error text a resolve-error log line carries; longer text is cut
+/// on a character boundary and marked. A backstop: the texts h3 builds itself
+/// are short, and the one that can carry client bytes is not logged at all
+/// ([`h3_resolve_error_text`]).
+const MAX_H3_ERROR_LOG_TEXT: usize = 256;
+
+// The listener needs the patched h3 0.0.8 in `vendor/h3` (see its README), which
+// refuses a frame it must hold whole from the frame's declared length and
+// discards frames of unknown type as they arrive. The constant exists only in
+// that copy: a dependency change that drops the `[patch.crates-io]` entry, or
+// moves h3-quinn to another h3, fails the build here instead of silently
+// losing the bound.
+const _: u32 = h3::VENDOR_FRAME_BOUND;
+
 // ─── Alt-Svc header value ─────────────────────────────────────────────────────
 
 /// Returns the `Alt-Svc` header value advertising HTTP/3 on the given port.
@@ -207,6 +221,16 @@ pub fn build_tls_config(cert_pem: &str, key_pem: &str) -> anyhow::Result<rustls:
 /// section 6.5.2 counts the HTTP/2 header list. `main` passes
 /// `[proxy.http2] max_header_list_size_bytes`, so both protocols share one
 /// knob. A larger head is answered 431 before any inspection or upstream call.
+///
+/// The same value also bounds the declared length of every HTTP/3 frame h3 must
+/// hold whole to parse it: a request's HEADERS and trailing HEADERS, and the
+/// frames of the control stream. A frame whose encoded length is over the limit
+/// plus 2 bytes (the QPACK prefix) is refused from its frame header, before its
+/// payload is received; a request head refused this way is answered the same
+/// 431. Frames of unknown type are discarded as they arrive, without being held.
+/// DATA is streamed and bounded by [`MAX_H3_REQUEST_BODY`]. The number of
+/// streams per connection and the QUIC flow-control windows are still quinn's
+/// defaults.
 #[allow(clippy::too_many_arguments)]
 pub async fn start_http3_server(
     listen_addr: SocketAddr,
@@ -279,6 +303,8 @@ async fn handle_quic_connection(
 ) -> anyhow::Result<()> {
     let peer = conn.remote_address();
     debug!(%peer, "HTTP/3 connection accepted");
+    // The bare canonical address every other HTTP/3 refusal logs as `ip=`.
+    let client_ip = waf_common::net::canonicalize_client_ip(peer.ip());
 
     let h3_conn = h3_quinn::Connection::new(conn);
     let mut server_conn: h3::server::Connection<_, bytes::Bytes> = h3::server::builder()
@@ -306,19 +332,46 @@ async fn handle_quic_connection(
                                 warn!("HTTP/3 request error: {e}");
                             }
                         }
-                        Err(e) => warn!("H3 request resolve error: ip={remote} {e}"),
+                        Err(e) => warn!(
+                            "H3 request resolve error: {}: ip={}",
+                            h3_resolve_error_text(&e),
+                            client_ip
+                        ),
                     }
                 });
             }
             Ok(None) => break,
             Err(e) => {
-                warn!("HTTP/3 accept error: {e}");
+                warn!("HTTP/3 accept error: {e}: ip={client_ip}");
                 break;
             }
         }
     }
 
     Ok(())
+}
+
+/// The text of a request resolve error for the log.
+///
+/// A stream error is logged by its code alone: for a malformed request h3's
+/// reason quotes the offending field's name and value bytes, which are the
+/// client's and can be anything it sent. The other errors print sizes, codes or
+/// h3's own messages, cut at [`MAX_H3_ERROR_LOG_TEXT`] bytes as a backstop.
+fn h3_resolve_error_text(e: &h3::error::StreamError) -> String {
+    match e {
+        h3::error::StreamError::StreamError { code, .. } => format!("stream error {code:?}"),
+        other => capped_log_text(other.to_string(), MAX_H3_ERROR_LOG_TEXT),
+    }
+}
+
+/// `text` cut to at most `max` bytes on a character boundary, with a marker
+/// when anything was cut.
+fn capped_log_text(mut text: String, max: usize) -> String {
+    if text.len() > max {
+        text.truncate(text.floor_char_boundary(max));
+        text.push_str("…(truncated)");
+    }
+    text
 }
 
 // ─── RED accounting ───────────────────────────────────────────────────────────
@@ -1488,5 +1541,22 @@ mod tests {
         // content-length / host are handled explicitly, not via this filter.
         assert!(!is_hop_by_hop("content-length"));
         assert!(!is_hop_by_hop("host"));
+    }
+
+    #[test]
+    fn a_log_text_within_the_cap_is_kept_whole() {
+        assert_eq!(capped_log_text("short".to_owned(), 256), "short");
+        let exact = "a".repeat(256);
+        assert_eq!(capped_log_text(exact.clone(), 256), exact);
+    }
+
+    #[test]
+    fn a_long_log_text_is_cut_on_a_char_boundary_and_marked() {
+        let cut = capped_log_text("x".repeat(1000), 256);
+        assert_eq!(cut, format!("{}…(truncated)", "x".repeat(256)));
+        // A three-byte character straddles byte 256: the cut falls before it.
+        let text = format!("{}€tail", "y".repeat(255));
+        let cut = capped_log_text(text, 256);
+        assert_eq!(cut, format!("{}…(truncated)", "y".repeat(255)));
     }
 }
