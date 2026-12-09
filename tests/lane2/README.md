@@ -38,8 +38,9 @@ Recorded on 2026-07-31 from the corpus in `corpus/`, at the shipped
 
 ### shadow mode — detection quality
 
-The shipped `log_only` posture, verbatim. Verdicts come from the
-`semantic_observations` rows the lane persists.
+The shipped `log_only` posture, verbatim except for the Lane 2 wall-clock
+deadlines ([below](#both-modes-the-lane-2-wall-clock-deadlines)). Verdicts come
+from the `semantic_observations` rows the lane persists.
 
 | | attack (170) | benign (220) |
 |---|---|---|
@@ -178,7 +179,7 @@ second half of the run.
 
 The `[content_security]` block itself is **sliced out of `configs/default.toml`**
 rather than restated in the harness, so a run always measures the posture that
-actually ships. Each enforce-mode override is a single-line substitution that
+actually ships. Each override is a single-line substitution that
 must match exactly once; `run.sh` dies if `default.toml` stops carrying the line
 being replaced, so config drift cannot silently change what is measured.
 
@@ -198,6 +199,19 @@ report:
 
 Neither touches detection, scoring or thresholds. They exist because the shipped
 values are tuned for production traffic shape and a corpus replay is not that.
+
+### Both modes: the Lane 2 wall-clock deadlines
+
+`budget.lane2_deadline_ms` 5 → 60000 and `budget.lane2_header_deadline_ms`
+2 → 60000, in shadow and enforce mode alike. They are wall-clock limits, so
+whether a request reaches them depends on the machine and on how warm the
+process is, not on the request: a cold first request can spend more than the
+2 ms header-phase slice on a CI runner and lose every Lane 2 signal, which makes
+the gate timing-dependent. The work caps in `[content_security.budget]`
+(`max_header_ast_attempts`, `max_header_html_parse_attempts`,
+`max_header_field_input_bytes` and the rest) are deterministic and stay at their
+shipped values. The baseline stays at 141 detected (shadow) and 75 blocked
+(enforce).
 
 ## How a corpus row is joined to its verdict
 
@@ -337,9 +351,10 @@ requests are flagged than recorded, or when the corpus shrinks.
 gate, because a latency number on a shared runner is noise and a noisy gate
 becomes a `continue-on-error` ornament. This measurement has no such property:
 static corpus, config derived from a committed file, detectors that are pure
-functions of their input, and the engine's only two time-dependent components
-neutralised by `run.sh`. Same inputs, same verdict, on any machine — two runs on
-the same tree produced identical numbers. That is the same argument that makes
+functions of their input, and the engine's time-dependent components (the
+restart shadow latch, the anomaly-rate breaker and the Lane 2 wall-clock
+deadlines) neutralised by `run.sh`. Same inputs, same verdict, on any machine —
+two runs on the same tree produced identical numbers. That is the same argument that makes
 `crs-regression` a gate, so the tolerance here is **zero**. If this ever starts
 flapping, find what stopped being deterministic rather than adding a tolerance.
 

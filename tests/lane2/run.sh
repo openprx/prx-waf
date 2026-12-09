@@ -37,7 +37,8 @@
 # is being measured.
 #
 # ── The two modes ────────────────────────────────────────────────────────────
-# MODE=shadow (default) — the shipped `log_only` posture, verbatim. Verdicts come
+# MODE=shadow (default) — the shipped `log_only` posture, verbatim except for the
+#   Lane 2 wall-clock deadlines (below). Verdicts come
 #   from the `semantic_observations` rows the lane persists for every request
 #   that produced a signal. This is the detection-quality number and the only one
 #   carrying per-detector / per-rule attribution.
@@ -59,6 +60,17 @@
 #       construction, so at the shipped 200 the breaker would trip part-way
 #       through and the second half of the corpus would be measured with
 #       enforcement already suppressed.
+#
+# ── Both modes: the Lane 2 wall-clock deadlines ──────────────────────────────
+# `budget.lane2_deadline_ms` 5 -> 60000 and `budget.lane2_header_deadline_ms`
+# 2 -> 60000, in shadow and enforce alike, recorded in the generated config.
+# They are wall-clock limits: whether a request reaches them depends on the
+# machine and on how warm the process is, not on the request. A cold first
+# request can spend more than the 2 ms header-phase slice on a CI runner and
+# lose every Lane 2 signal, which makes the gate timing-dependent. The work caps
+# in `[content_security.budget]` (`max_header_ast_attempts`,
+# `max_header_html_parse_attempts`, `max_header_field_input_bytes` and the
+# rest) are deterministic and stay exactly as shipped.
 # ─────────────────────────────────────────────────────────────────────────────
 set -euo pipefail
 
@@ -274,12 +286,21 @@ for i in range(start + 1, len(lines)):
         break
 block = lines[start:end]
 
+# Each substitution must match exactly once. A default.toml that stops
+# carrying the line being replaced is a hard error, not a silent no-op: a
+# missed substitution here would report "enforce mode blocks nothing", or let
+# a wall-clock deadline decide which rows are detected, and look like a
+# detection result rather than a harness bug.
+#
+# Both modes: the Lane 2 wall-clock deadlines, raised so that no corpus row
+# can reach them. See the run.sh header. Every work cap in
+# [content_security.budget] stays exactly as shipped.
+subs = [
+    (r'^lane2_deadline_ms\s*=\s*5\b', "lane2_deadline_ms = 60000"),
+    (r'^lane2_header_deadline_ms\s*=\s*2\b', "lane2_header_deadline_ms = 60000"),
+]
 if mode == "enforce":
-    # Each substitution must match exactly once. A default.toml that stops
-    # carrying the line being replaced is a hard error, not a silent no-op:
-    # a missed substitution here would report "enforce mode blocks nothing"
-    # and look like a detection result rather than a harness bug.
-    subs = [
+    subs += [
         (r'^enforcement_mode\s*=\s*"log_only"', 'enforcement_mode = "enforce"'),
         (r'^rollout_bps\s*=\s*0\b', "rollout_bps = 10000"),
         # See the run.sh header for why the breaker has to be neutralised.
@@ -288,15 +309,15 @@ if mode == "enforce":
         (r'^anomaly_rate_threshold\s*=\s*0\.05\b', "anomaly_rate_threshold = 1.0"),
         (r'^cooldown_secs\s*=\s*900\b', "cooldown_secs = 1"),
     ]
-    for pattern, replacement in subs:
-        hits = [i for i, line in enumerate(block) if re.match(pattern, line.strip())]
-        if len(hits) != 1:
-            sys.exit(
-                f"configs/default.toml drift: /{pattern}/ matched {len(hits)} lines in "
-                "[content_security]; the enforce-mode override can no longer be applied"
-            )
-        indent = block[hits[0]][: len(block[hits[0]]) - len(block[hits[0]].lstrip())]
-        block[hits[0]] = f"{indent}{replacement}   # OVERRIDDEN by tests/lane2/run.sh"
+for pattern, replacement in subs:
+    hits = [i for i, line in enumerate(block) if re.match(pattern, line.strip())]
+    if len(hits) != 1:
+        sys.exit(
+            f"configs/default.toml drift: /{pattern}/ matched {len(hits)} lines in "
+            "[content_security]; the harness override can no longer be applied"
+        )
+    indent = block[hits[0]][: len(block[hits[0]]) - len(block[hits[0]].lstrip())]
+    block[hits[0]] = f"{indent}{replacement}   # OVERRIDDEN by tests/lane2/run.sh"
 
 print("\n".join(block))
 PY
