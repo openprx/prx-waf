@@ -8841,7 +8841,10 @@ rules:
     /// decode) through `transform`, with `multi_match` as given and `extra`
     /// appended to the rule (a chain, a capture).
     fn multi_match_rule(id: &str, multi_match: bool, pattern: &str, transform: &[&str], extra: &str) -> String {
-        let steps: String = transform.iter().map(|t| format!("      - {t}\n")).collect();
+        let steps = transform.iter().fold(String::new(), |mut out, t| {
+            let _ = writeln!(out, "      - {t}");
+            out
+        });
         format!(
             "version: \"1.0\"\nrules:\n  - id: {id}\n    name: t\n    category: test\n    \
              severity: critical\n    paranoia: 1\n    field: header_referer\n    operator: regex\n    \
@@ -8913,7 +8916,7 @@ rules:
         assert_eq!(up_to_base64.stages("..._"), vec![String::new()]);
         // A value no step changes is tested once, as before `multiMatch`.
         let crs_942500 = chain(&["urlDecodeUni"]);
-        assert!(crs_942500.stages("plain text").is_empty());
+        assert_eq!(crs_942500.stages("plain text"), Vec::<String>::new());
         assert!(crs_942500.apply("plain text").is_none());
 
         let lower_decode = chain(&["lowercase", "urlDecodeUni", "removeNulls"]);
@@ -8923,7 +8926,7 @@ rules:
             "one form per changing step, in chain order; removeNulls changed nothing"
         );
         // A step that rewrites the bytes into the text it read is no change.
-        assert!(chain(&["urlDecodeUni"]).stages("100%zz").is_empty());
+        assert_eq!(chain(&["urlDecodeUni"]).stages("100%zz"), Vec::<String>::new());
 
         let inputs = [
             "plainword",
