@@ -784,6 +784,62 @@ The budget's state is announced once at startup either way: `Lane 1 body budget
 ACTIVE` with the byte count, or a WARN naming the DoS surface when it is `0`. So
 "is this on?" is answerable from the log rather than from the config file.
 
+### 2.3 The CRS per-window cost — no knob
+
+The CRS runs once in the header phase and once per body window (§1.2), and each
+run scores the whole request from zero: header matches contribute in every
+window, so a header warning and a body warning still reach the threshold
+together in whichever window the body warning appears. Every run used to
+re-test every header and request-line value as well, so a large head was paid
+once per 64 KiB of body.
+
+**Now each rule's head part is evaluated once per request.** A rule matches
+when some value it reads satisfies it; every such value comes from the head
+(path, query, cookies, headers) or from the body window. The head part is a
+function of the head alone, so it is computed in the first evaluation of the
+request and kept as one bit per rule in the request's
+`ContentInspectionState` (`CrsHeadMemo` in
+`crates/waf-engine/src/checks/owasp.rs`). Later windows evaluate only the body
+part of the rules whose head part did not match. The memo keeps whether a rule
+matched, never a score, so verdicts, scores and audit records are byte-identical
+to evaluating everything in every window. It is keyed by a fingerprint of the
+head, the request id and the rule list, so a head an engine step changes, a
+reused state or a replaced rule list is evaluated afresh. A rule whose chain
+reads the body is evaluated in full every time; no shipped rule does.
+
+**Cost model per request.** Header phase: the head part of every rule, plus the
+body part of the rules that read the body. Each later window: the body part of
+the rules whose head part did not match. The head is paid once; the body is paid
+per window.
+
+| Per request, measured | Figure |
+|---|---|
+| Header phase, browser request (369 B head) | 0.1 ms |
+| Header phase, 64 KiB of Unicode query and cookie | 58-95 ms |
+| Header phase, about 300 KiB of Unicode head (`envU`) | 75-116 ms |
+| Later 64 KiB `text/plain` window, `envU` head: before → after | 99-101 ms → 0.6 ms |
+| Later 64 KiB JSON window, `envU` head: before → after | 181-185 ms → 86-88 ms, the same as with a browser head |
+| 160 windows (10 MiB) of `text/plain`, `envU` head, total: before → after | 15.8-16.1 s → 0.1 s |
+
+The header-phase rows were measured with the CRS alone (release build, LTO off,
+16 codegen units, load 16-28 on 12 cores); the window rows come from
+`crates/waf-engine/tests/crs_head_memo_timing.rs` on the same build profile at
+load 6-24 on 12 cores, with JSON leaves of Unicode prose. Absolute times are
+inflated by the load; the ratios hold.
+
+**What still bounds it, and what is open.** The header phase is linear in the
+head bytes (the CRS engines are linear-time) and bounded only by the gateway's
+head limits (§1.1): about 150 ms is computed at the 1 MiB HTTP/1.1 head. The JSON
+body part is the largest CRS cost left: about 0.25 s per MiB on ordinary JSON,
+and about 85 ms per 64 KiB window, about 1.3 s per MiB, measured under load for
+JSON whose string values are Unicode prose. That cost does not depend on the
+head: the memo neither causes nor changes it, and a browser-sized head pays the
+same per window (the table above).
+Two decisions are open: gateway head caps tighter than today's, and ASCII word
+boundaries in the CRS regexes, which roughly halve the Unicode header phase and
+move towards upstream's semantics but change detection, so they need their own
+change gated on the CRS regression suite.
+
 ---
 
 ## 3. Queues and background sinks
