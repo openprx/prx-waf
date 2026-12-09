@@ -364,11 +364,13 @@ fn html_parse_cost_by_shape() -> TestResult {
 enum Decision {
     /// Declined before any parse, by the named pre-scan cap.
     PreScan(&'static str),
-    /// The fragment parse ran out of parse work.
+    /// The fragment parse ran out of parse work, or passed a cap on the
+    /// operations on shared dynamic names.
     ParseWork,
     /// Parsed; the document reparse, if any, too.
     Parsed,
-    /// The fragment was parsed and the document reparse ran out.
+    /// The fragment was parsed and the document reparse ran out, or passed
+    /// a cap on the operations on shared dynamic names.
     ReparseDeclined,
 }
 
@@ -376,7 +378,7 @@ impl std::fmt::Display for Decision {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::PreScan(cap) => write!(f, "declined (pre-scan: {cap})"),
-            Self::ParseWork => f.write_str("declined (parse work)"),
+            Self::ParseWork => f.write_str("declined (parse work or name operations)"),
             Self::Parsed => f.write_str("parsed"),
             Self::ReparseDeclined => f.write_str("parsed, reparse declined"),
         }
@@ -1869,6 +1871,7 @@ fn xss_detector_worst_case_search() -> TestResult {
         }
     }
     candidates.extend(review_r3_shapes()?);
+    candidates.extend(review_r3c2_shapes());
     for cap in [16 * 1024, 8 * 1024] {
         candidates.extend(addendum_shapes(cap)?);
         candidates.extend(ignored_shapes(cap));
@@ -1932,22 +1935,46 @@ fn xss_detector_worst_case_search() -> TestResult {
     mixes.sort_by_key(|r| std::cmp::Reverse(r.med));
     let _ = report_families(&mixes)?;
     println!("the mix stage's slowest 10, min / median of {RUNS} runs");
-    let mut top = Vec::new();
-    for row in mixes.iter().take(10) {
-        let (min, med, decision) = time_pair(&row.input, RUNS)?;
-        top.push((med, min, row, decision));
+    print_slowest(&mixes, 10)?;
+    // B10b design, section 7.3: filler put first, so that both parses read it
+    // before the budget runs out, then each dense family to the edge the
+    // budget admits: tags the tree builder ignores, which the gate now
+    // charges, at several sizes, and tags of dynamic names that fill the
+    // dynamic-name cap over both parses.
+    let fillers = [
+        (
+            "filler-ignored <body> + <head> of 64 two-letter names",
+            ignored_filler(KIB16),
+        ),
+        (
+            "filler-dynamic <body> + <head> of 64 dynamic names, the cap over both parses",
+            dynamic_filler(),
+        ),
+    ];
+    let mut filled = Vec::new();
+    for (label, filler) in &fillers {
+        let parts: &[usize] = if label.starts_with("filler-ignored") {
+            &[4, 8, 11, 12]
+        } else {
+            &[16]
+        };
+        for (second, part) in unit_dense.iter().flat_map(|r| parts.iter().map(move |p| (*r, *p))) {
+            for (mixed, input) in mix_edge((label, filler), (&second.label, &second.input), part, KIB16)? {
+                filled.push(Row::measure(mixed, input)?);
+            }
+        }
     }
-    top.sort_by_key(|c| std::cmp::Reverse(c.0));
-    for (med, min, row, decision) in &top {
-        println!(
-            "  {min:>10.3?} / {med:>10.3?}, {}  {} ({} bytes, {decision})",
-            per_unit(*med, row.units),
-            row.label,
-            row.input.len()
-        );
-    }
-    println!("stage 2: the slowest 25 of the search and the mix stage, min / median of {RUNS} runs");
-    let mut all: Vec<&Row> = stage1.iter().chain(&mixes).collect();
+    println!(
+        "filler stage: {} views, each filler before {}",
+        filled.len(),
+        unit_dense.iter().map(|r| r.family()).collect::<Vec<_>>().join(", ")
+    );
+    filled.sort_by_key(|r| std::cmp::Reverse(r.med));
+    let _ = report_families(&filled)?;
+    println!("the filler stage's slowest 10, min / median of {RUNS} runs");
+    print_slowest(&filled, 10)?;
+    println!("stage 2: the slowest 25 of the search, the mix stage and the filler stage, min / median of {RUNS} runs");
+    let mut all: Vec<&Row> = stage1.iter().chain(&mixes).chain(&filled).collect();
     all.sort_by_key(|r| std::cmp::Reverse(r.med));
     let mut stage2 = Vec::new();
     for row in all.iter().take(25) {
@@ -1965,6 +1992,94 @@ fn xss_detector_worst_case_search() -> TestResult {
     }
     println!("load after: {}", load_average());
     Ok(())
+}
+
+/// The slowest `n` of `rows`, sorted costliest first, re-timed: min / median
+/// of [`RUNS`].
+fn print_slowest(rows: &[Row], n: usize) -> Result<(), nix::Error> {
+    let mut top = Vec::new();
+    for row in rows.iter().take(n) {
+        let (min, med, decision) = time_pair(&row.input, RUNS)?;
+        top.push((med, min, row, decision));
+    }
+    top.sort_by_key(|c| std::cmp::Reverse(c.0));
+    for (med, min, row, decision) in &top {
+        println!(
+            "  {min:>10.3?} / {med:>10.3?}, {}  {} ({} bytes, {decision})",
+            per_unit(*med, row.units),
+            row.label,
+            row.input.len()
+        );
+    }
+    Ok(())
+}
+
+/// `<head>` with 64 distinct two-letter attribute names, the `i`th of a
+/// series: ignored in body, inline atoms.
+fn two_letter_head(i: usize) -> String {
+    const LETTERS: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+    let mut s = String::from("<head");
+    for a in 0..64 {
+        let n = i * 64 + a;
+        let first = LETTERS.get(n / LETTERS.len() % LETTERS.len()).copied().unwrap_or(b'z');
+        let second = LETTERS.get(n % LETTERS.len()).copied().unwrap_or(b'z');
+        s.push(' ');
+        s.push(char::from(first));
+        s.push(char::from(second));
+    }
+    s.push('>');
+    s
+}
+
+/// `<body>`, then `<head>` tags of 64 two-letter names to `cap` bytes: the
+/// tree builder ignores them in both parses, and since B10b the gate
+/// charges their attributes.
+fn ignored_filler(cap: usize) -> String {
+    let mut s = String::from("<body>");
+    let mut i = 0;
+    loop {
+        let head = two_letter_head(i);
+        if s.len() + head.len() > cap {
+            break s;
+        }
+        s.push_str(&head);
+        i += 1;
+    }
+}
+
+/// `<body>`, then `<head>` tags of 64 dynamic names, one creation (the
+/// intern) each in each parse: both parses read them, two creations a name,
+/// so they fill the creation cap to the edge the gate admits.
+fn dynamic_filler() -> String {
+    let names: Vec<String> = (0..names_at_cap(2)).map(|i| format!("data-f{i:05x}")).collect();
+    let mut s = String::from("<body>");
+    for tag in names.chunks(64) {
+        s.push_str("<head");
+        for name in tag {
+            s.push(' ');
+            s.push_str(name);
+        }
+        s.push('>');
+    }
+    s
+}
+
+/// The B10 review's R3c-2 mixes (`review_r3c_d`): about 11 KiB of ignored
+/// `<head>` filler first, then `<div>`, `f` formatting tags of 62 short
+/// attributes, `</div>` and `r` times `x<div></div>`, to 16 KiB.
+fn review_r3c2_shapes() -> Vec<(String, String)> {
+    let mut v = Vec::new();
+    for f in [16usize, 18, 20, 22] {
+        for r in [60usize, 100, 140] {
+            let dense = format!("<div>{}</div>{}", noahs_ark_s(f, 62), "x<div></div>".repeat(r));
+            let filler = ignored_filler(16 * 1024 - 8 - dense.len());
+            v.push((
+                format!("r3c2 ignored <head> filler + {f} <b> of 62 + x + {r} x<div></div>"),
+                format!("{filler}{dense}"),
+            ));
+        }
+    }
+    v
 }
 
 /// One view of the search: its stage-1 median of 3 runs, label and input,
@@ -2105,4 +2220,537 @@ fn mix_edge(
         .map(|(n, at)| (format!("{label} ({at})"), make(n)))
         .filter(|(_, text)| text.len() <= cap)
         .collect())
+}
+
+/// `XSS_MAX_NAME_CREATIONS` in `xss_dom.rs`: the creations (interns and
+/// clones) of dynamic names one detector call may cause, both parses
+/// together.
+const NAME_CREATIONS_CAP: usize = 1_280;
+
+/// `XSS_MAX_NAME_CREATIONS_PER_NAME` in `xss_dom.rs`: the most of them on one
+/// name.
+const NAME_CREATIONS_PER_NAME_CAP: usize = 512;
+
+/// Creations per dynamic attribute name on an element built from a start
+/// tag: the intern and the element's copy.
+const CREATIONS_PER_ATTRIBUTE: usize = 2;
+
+/// The room the gate keeps for each dynamic name of a tag before it
+/// forwards it (`xss_dom/parse.rs`, the Own term).
+const ROOM_PER_NAME: usize = 4;
+
+/// Dynamic names, 64 to a tag, that a detector call admits when each one
+/// costs `per_name` creations: the most whole tags `m` for which the last
+/// one, its 64 interns made and its room kept, still fits under the cap.
+const fn names_at_cap(per_name: usize) -> usize {
+    let tag = 64 * per_name;
+    let last = 64 + 64 * ROOM_PER_NAME;
+    (NAME_CREATIONS_CAP.saturating_sub(last) / tag + 1) * 64
+}
+
+/// `count` distinct names of eight lowercase letters and digits, from a
+/// seeded generator: longer than an inline atom, and never a known name, so
+/// each is a dynamic name.
+fn random_names(count: usize, seed: u64) -> Result<Vec<String>, std::str::Utf8Error> {
+    const ALPHABET: &[u8; 36] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+    let mut rng = Rng(seed);
+    let mut drawn = std::collections::HashSet::new();
+    let mut names = Vec::with_capacity(count);
+    let mut name = [0u8; 8];
+    while names.len() < count {
+        for byte in &mut name {
+            *byte = ALPHABET.get(rng.below(ALPHABET.len())).copied().unwrap_or(b'a');
+        }
+        let text = std::str::from_utf8(&name)?;
+        if html5ever::LocalName::try_static(text).is_none() && drawn.insert(name) {
+            names.push(text.to_string());
+        }
+    }
+    Ok(names)
+}
+
+/// `prefix`, then `<span>` tags of 64 of `names` each while they fit in `cap`
+/// bytes.
+fn span_names(prefix: &str, names: &[String], cap: usize) -> String {
+    let mut s = String::from(prefix);
+    for tag in names.chunks(64) {
+        let mut next = String::from("<span");
+        for name in tag {
+            next.push(' ');
+            next.push_str(name);
+        }
+        next.push('>');
+        if s.len() + next.len() > cap {
+            break;
+        }
+        s.push_str(&next);
+    }
+    s
+}
+
+/// The creations of dynamic names the XSS DOM detector caused on `text`,
+/// both parses together, and the most in one bucket of names.
+#[cfg(feature = "test-support")]
+fn creations_of(text: &str) -> Result<Option<(u32, u32)>, nix::Error> {
+    use waf_engine::checks::content_security::xss_dom::take_name_creations;
+    let _ = take_name_creations();
+    detector_pair(text)?;
+    Ok(Some(take_name_creations()))
+}
+
+/// Without the `test-support` feature the count is not visible.
+#[cfg(not(feature = "test-support"))]
+#[allow(clippy::unnecessary_wraps, reason = "the signature of the test-support version")]
+const fn creations_of(_text: &str) -> Result<Option<(u32, u32)>, nix::Error> {
+    Ok(None)
+}
+
+/// `threads` threads, each running the XSS DOM and JS token detectors
+/// `RUNS` times on its own view after one barrier, in wall time, which
+/// includes waiting on the shared name table. The worst thread's minimum and
+/// median.
+fn concurrent_pairs(views: &[String], threads: usize) -> (Duration, Duration) {
+    let barrier = std::sync::Barrier::new(threads);
+    let host = Arc::new(HostConfig::default());
+    let per_thread: Vec<(Duration, Duration)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = views
+            .iter()
+            .cycle()
+            .take(threads)
+            .map(|text| {
+                let (barrier, host) = (&barrier, &host);
+                scope.spawn(move || {
+                    let req = request(0, &[], host);
+                    let ctx = PreprocessCtx {
+                        scope: InspectionScope::Body,
+                        req: &req,
+                    };
+                    let view = View {
+                        location: "body".into(),
+                        round: 0,
+                        text: text.as_str().into(),
+                        lower_trunc: text.to_ascii_lowercase(),
+                        provenance: Provenance::Raw,
+                    };
+                    let (dom, js) = (XssDomDetector::new(), XssJsTokenDetector::new());
+                    let mut times = Vec::with_capacity(RUNS);
+                    barrier.wait();
+                    for _ in 0..RUNS {
+                        let mut st = ContentInspectionState::default();
+                        let started = Instant::now();
+                        let a = dom.detect(&view, &ctx, &mut st);
+                        let b = js.detect(&view, &ctx, &mut st);
+                        times.push(started.elapsed());
+                        std::hint::black_box((a, b));
+                    }
+                    min_median(times)
+                })
+            })
+            .collect();
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    });
+    let min = per_thread.iter().map(|t| t.0).max().unwrap_or_default();
+    let med = per_thread.iter().map(|t| t.1).max().unwrap_or_default();
+    (min, med)
+}
+
+/// The host's performance cores: `hw.perflevel0.physicalcpu` on macOS,
+/// otherwise every core `available_parallelism` reports. Past them the worst
+/// thread's median measures which kind of core it ran on, not contention.
+fn performance_cores() -> usize {
+    let all = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    std::process::Command::new("sysctl")
+        .args(["-n", "hw.perflevel0.physicalcpu"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .and_then(|text| text.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .map_or(all, |n| n.min(all))
+}
+
+/// A dynamic name of ten bytes, `data-{scope}-{k}`: `scope` is `sh` for the
+/// name every thread shares, or the thread's two digits for its own.
+fn hot_name(scope: &str, k: usize) -> String {
+    format!("data-{scope}-n{k}")
+}
+
+/// Builds a view from the names `name(k)`.
+type ShapeOfNames = Box<dyn Fn(&dyn Fn(usize) -> String) -> String>;
+
+/// `<b {name}={i}>` for `i` in `0..k`: formatting elements of one dynamic
+/// attribute name with distinct values, which the list of active formatting
+/// elements keeps and compares.
+fn hot_bold(name: &str, k: usize) -> String {
+    (0..k).fold(String::new(), |mut s, i| {
+        let _ = write!(s, "<b {name}={i}>");
+        s
+    })
+}
+
+/// The Addendum 1 rows (A1.6 and A1.9.7): each builds its view from the
+/// names `name(k)`, so the same shape runs with names every thread shares and
+/// with names of each thread's own. A row whose label starts with "C4u" is
+/// information only and must be declined.
+fn addendum1_rows() -> Vec<(&'static str, ShapeOfNames)> {
+    let at_cap = (NAME_CREATIONS_PER_NAME_CAP - ROOM_PER_NAME) / CREATIONS_PER_ATTRIBUTE;
+    vec![
+        (
+            "C4a one name at the per-name cap: 254 <p N>",
+            Box::new(move |name| format!("<p {}>", name(0)).repeat(at_cap)),
+        ),
+        (
+            "C4b two names at the per-name cap each: 254 <p N1 N2>",
+            Box::new(move |name| format!("<p {} {}>", name(0), name(1)).repeat(at_cap)),
+        ),
+        (
+            "C4c one name at the per-name cap by end-tag scans: 250 <span>, </N> x 2",
+            Box::new(|name| format!("{}{}", "<span>".repeat(250), format!("</{}>", name(0)).repeat(2))),
+        ),
+        (
+            "C4c2 five names by end-tag scans, to the total cap: 250 <span>, </N1> ... </N5>",
+            Box::new(|name| {
+                let mut s = "<span>".repeat(250);
+                for k in 0..5 {
+                    let _ = write!(s, "</{}>", name(k));
+                }
+                s
+            }),
+        ),
+        (
+            "C4d 38 <span> of the same 16 names, to the total cap",
+            Box::new(|name| {
+                let names: Vec<String> = (0..16).map(name).collect();
+                format!("<span {}>", names.join(" ")).repeat(38)
+            }),
+        ),
+        (
+            "C4e one name at 320, then 10 <b N=i> compared and rebuilt once",
+            Box::new(|name| {
+                let n = name(0);
+                format!("{}<p>{}</p><p>x", format!("<p {n}>").repeat(160), hot_bold(&n, 10))
+            }),
+        ),
+        (
+            "C4f Noah's Ark at the per-name edge: 19 <b N=i>",
+            Box::new(|name| format!("<p>{}", hot_bold(&name(0), 19))),
+        ),
+        (
+            "C4g 10 <b> of the same 8 names",
+            Box::new(|name| {
+                let names: Vec<String> = (0..8).map(name).collect();
+                (0..10).fold(String::from("<p>"), |mut s, i| {
+                    s.push_str("<b");
+                    for n in &names {
+                        let _ = write!(s, " {n}={i}");
+                    }
+                    s.push('>');
+                    s
+                })
+            }),
+        ),
+        (
+            "C4u (information) 250 <span> and 250 </N>: the review's end-scan shape",
+            Box::new(|name| format!("{}{}", "<span>".repeat(250), format!("</{}>", name(0)).repeat(250))),
+        ),
+        (
+            "C4u2 (information) 73 <b N=i>: Noah's Ark past the cap",
+            Box::new(|name| format!("<p>{}", hot_bold(&name(0), 73))),
+        ),
+    ]
+}
+
+/// The benign views with uncommon names of the B10b design, section 6, B1
+/// to B6, as the unit tests build them (`xss_dom.rs`, `dynamic_name_corpus`).
+fn benign_dynamic_views() -> Vec<(&'static str, String)> {
+    let mut gallery = String::from("<div class=\"gallery\">");
+    for i in 0..60 {
+        let _ = write!(
+            gallery,
+            "<img src=\"/img/blank.gif\" alt=\"Photo {i}\" data-src=\"https://cdn.example.invalid/p/{i}.jpg\" \
+             data-srcset=\"https://cdn.example.invalid/p/{i}-2x.jpg 2x\" loading=\"lazy\">"
+        );
+    }
+    gallery.push_str("</div>");
+    let mut grid = String::from("<ul class=\"grid\">");
+    for i in 0..60 {
+        let _ = write!(
+            grid,
+            "<li class=\"product\" data-product-id=\"{i}\" data-price=\"1{i}.99\" data-category=\"tools\">\
+             <a href=\"/p/{i}\">Product {i}</a></li>"
+        );
+    }
+    grid.push_str("</ul>");
+    let mut page = String::from(
+        "<body class=\"bg-light\"><nav class=\"navbar\" aria-label=\"Main navigation\">\
+         <button class=\"navbar-toggler\" type=\"button\" data-bs-toggle=\"collapse\" data-bs-target=\"#nav\" \
+         aria-controls=\"nav\" aria-expanded=\"false\" aria-label=\"Toggle navigation\">\
+         <span class=\"navbar-toggler-icon\"></span></button><div class=\"collapse\" id=\"nav\"><ul class=\"navbar-nav\">",
+    );
+    for d in 0..3 {
+        let _ = write!(
+            page,
+            "<li class=\"nav-item dropdown\"><a class=\"nav-link dropdown-toggle\" href=\"#\" role=\"button\" \
+             data-bs-toggle=\"dropdown\" aria-expanded=\"false\">Menu {d}</a><ul class=\"dropdown-menu\">"
+        );
+        for j in 0..4 {
+            let _ = write!(
+                page,
+                "<li><a class=\"dropdown-item\" href=\"/m/{d}/{j}\">Item {j}</a></li>"
+            );
+        }
+        page.push_str("</ul></li>");
+    }
+    page.push_str(
+        "</ul></div></nav><button type=\"button\" class=\"btn\" data-bs-toggle=\"modal\" data-bs-target=\"#dlg\">\
+         Open</button><div class=\"modal fade\" id=\"dlg\" tabindex=\"-1\" aria-labelledby=\"dlg-title\" \
+         aria-hidden=\"true\"><div class=\"modal-dialog\"><div class=\"modal-content\"><div class=\"modal-header\">\
+         <h5 class=\"modal-title\" id=\"dlg-title\">Title</h5><button type=\"button\" class=\"btn-close\" \
+         data-bs-dismiss=\"modal\" aria-label=\"Close\"></button></div><div class=\"modal-body\">Body</div>\
+         <div class=\"modal-footer\"><button type=\"button\" class=\"btn\" data-bs-dismiss=\"modal\">Close</button>\
+         </div></div></div></div>",
+    );
+    let mut ionic = String::from("<ion-list>");
+    for i in 0..40 {
+        let _ = write!(
+            ionic,
+            "<ion-item button detail=\"false\"><ion-label>Item {i}</ion-label></ion-item>"
+        );
+    }
+    ionic.push_str("</ion-list>");
+    let mut template = String::from("<div id=\"app\">");
+    for i in 0..80 {
+        let _ = match i % 4 {
+            0 => write!(
+                template,
+                "<button v-on:click=\"pick({i})\" v-bind:class=\"c{i}\">A{i}</button>"
+            ),
+            1 => write!(template, "<a routerlink=\"/item/{i}\">B{i}</a>"),
+            2 => write!(template, "<li ng-click=\"open({i})\" ng-class=\"c{i}\">C{i}</li>"),
+            _ => write!(template, "<span ng-click=\"go({i})\">D{i}</span>"),
+        };
+    }
+    template.push_str("</div>");
+    let document = format!(
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Shop</title></head>\
+         <body>{grid}</body></html>"
+    );
+    vec![
+        ("B1", gallery),
+        ("B2", grid),
+        ("B3", page),
+        ("B4", ionic),
+        ("B5", template),
+        ("B6", document),
+    ]
+}
+
+/// Runs per benign view for the single-thread overhead row: enough for a
+/// median steady to about one per cent.
+const BENIGN_RUNS: usize = 801;
+
+/// The benign B1 to B6 single-thread medians, in thread CPU time, before the
+/// shared-name count (A1.9.1): `PRX_B10B_BENIGN_BEFORE`, `B1=123456,B2=…` in
+/// nanoseconds, as an earlier run of [`xss_detector_benign_overhead`] on a
+/// build without the count printed them.
+fn benign_before() -> HashMap<String, u128> {
+    std::env::var("PRX_B10B_BENIGN_BEFORE")
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|pair| pair.split_once('='))
+        .filter_map(|(label, ns)| Some((label.trim().to_string(), ns.trim().parse().ok()?)))
+        .collect()
+}
+
+/// The cost of the shared-name count on benign views (B10b design, Addendum
+/// 1, A1.9.1): the single-thread median of the XSS DOM and JS token detectors
+/// on B1 to B6, in thread CPU time, interleaved over [`BENIGN_RUNS`] rounds.
+/// With `PRX_B10B_BENIGN_BEFORE` set to the medians of a build without the
+/// count, it fails unless each view's median rises by at most 2 % or 5 us,
+/// whichever is larger.
+#[test]
+#[ignore = "timing evidence; run in release with --ignored --nocapture"]
+fn xss_detector_benign_overhead() -> TestResult {
+    let views = benign_dynamic_views();
+    println!("load before: {}", load_average());
+    let mut times: Vec<Vec<Duration>> = vec![Vec::with_capacity(BENIGN_RUNS); views.len()];
+    for _ in 0..BENIGN_RUNS {
+        for ((_, view), slot) in views.iter().zip(&mut times) {
+            slot.push(detector_pair(view)?.0);
+        }
+    }
+    let before = benign_before();
+    let mut failures = Vec::new();
+    let mut medians = Vec::new();
+    for ((label, view), slot) in views.iter().zip(times) {
+        let (min, med) = min_median(slot);
+        let (_, decision) = detector_pair(view)?;
+        let creations = creations_of(view)?.map_or_else(
+            || "n/a".to_string(),
+            |(total, hottest)| format!("{total} (hottest bucket {hottest})"),
+        );
+        medians.push(format!("{label}={}", med.as_nanos()));
+        let compared = before.get(*label).map_or_else(String::new, |&was| {
+            let now = med.as_nanos();
+            let allowed = (was / 50).max(5_000);
+            if now > was.saturating_add(allowed) {
+                failures.push(format!("{label}: {now} ns > {was} ns + {allowed} ns"));
+            }
+            format!(
+                ", before {was} ns, change {} ns",
+                i128::try_from(now).unwrap_or(i128::MAX) - i128::try_from(was).unwrap_or(0)
+            )
+        });
+        println!(
+            "  {label}: {min:>10.3?} / {med:>10.3?}, {} bytes, {decision}, creations {creations}{compared}",
+            view.len()
+        );
+    }
+    println!("medians: {}", medians.join(","));
+    println!("load after: {}", load_average());
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        println!("FAILED:\n  {}", failures.join("\n  "));
+        Err(format!("{} views over the overhead allowance", failures.len()).into())
+    }
+}
+
+/// The parser's shared name table under concurrent calls (B10b design,
+/// section 7.2 and Addendum 1, A1.6). At 1, 2, 4 and 8 threads, up to the
+/// host's performance cores, and at 12 for information when the host has 12
+/// cores, each thread runs the XSS DOM and JS token detectors 15 times on its
+/// view; the worst thread's min / median, in wall time.
+///
+/// - C5: the thread's own names filling the creation cap to the edge the
+///   gate admits, 64 to a `<span>`, fragment only; admitted.
+/// - C4a to C4g, and C4u and C4u2 for information: the shapes of Addendum 1
+///   (A1.6 and A1.9.7), each run twice, with names every thread shares and
+///   with each thread's own.
+///
+/// Rows C1 to C3 and criterion 1 of section 7.2 are kept outside the
+/// repository until the disclosure decision of the design's section 10.
+///
+/// It fails unless every criterion holds, on the worst thread's medians, at
+/// the thread counts up to the performance cores:
+/// 2. sharing names costs a call at most
+///    0.51 ms + 1 024 x (t - 1) x 0.16 us more than its own names: 0.67,
+///    0.99 and 1.66 ms at 2, 4 and 8 threads, for C4a to C4g;
+/// 3. at 8 threads every row takes at most 4.8 ms;
+///
+/// and C4u and C4u2 must be declined.
+#[test]
+#[ignore = "timing evidence; run in release with --ignored --nocapture"]
+fn xss_detector_concurrent_shared_names() -> TestResult {
+    const KIB16: usize = 16 * 1024;
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let performance = performance_cores();
+    let counts: Vec<usize> = [1usize, 2, 4, 8]
+        .into_iter()
+        .filter(|&t| t <= performance.max(1))
+        .collect();
+    let mut runs = counts.clone();
+    if cores >= 12 {
+        runs.push(12);
+    }
+    let most = runs.iter().copied().max().unwrap_or(1);
+    let per_cap = names_at_cap(CREATIONS_PER_ATTRIBUTE);
+    let started = Instant::now();
+    let names = random_names(per_cap * most, 0x5EED_0B11)?;
+    println!(
+        "{} names generated in {:?}; {cores} cores, {performance} performance cores; load: {}",
+        names.len(),
+        started.elapsed(),
+        load_average()
+    );
+    let own = |t: usize| names.get(t * per_cap..(t + 1) * per_cap).unwrap_or_default().to_vec();
+    let mut rows: Vec<(String, Vec<String>)> = vec![(
+        "C5 own names, the creation cap's edge, fragment".to_string(),
+        (0..most).map(|t| span_names("", &own(t), KIB16)).collect(),
+    )];
+    // (index of the shared row, index of the own row) of each Addendum 1 row.
+    let mut pairs = Vec::new();
+    for (label, make) in addendum1_rows() {
+        let shared = make(&|k| hot_name("sh", k));
+        let owned: Vec<String> = (0..most).map(|t| make(&|k| hot_name(&format!("{t:02}"), k))).collect();
+        pairs.push((label, rows.len(), rows.len() + 1));
+        rows.push((format!("{label}, shared"), vec![shared]));
+        rows.push((format!("{label}, own"), owned));
+    }
+    let mut failures = Vec::new();
+    for (label, views) in &rows {
+        let view = views.first().map(String::as_str).unwrap_or_default();
+        let (_, decision) = detector_pair(view)?;
+        let creations = creations_of(view)?.map_or_else(
+            || "n/a".to_string(),
+            |(total, hottest)| format!("{total} (hottest bucket {hottest})"),
+        );
+        println!(
+            "  {label}: {} bytes, {decision}, name creations {creations}",
+            view.len()
+        );
+        if label.starts_with("C4u") && decision == Decision::Parsed {
+            failures.push(format!("{label}: admitted, must be declined"));
+        }
+    }
+    // (thread count, row index) -> (min, median) of the worst thread.
+    let mut table: HashMap<(usize, usize), (Duration, Duration)> = HashMap::new();
+    for &t in &runs {
+        for (i, (label, views)) in rows.iter().enumerate() {
+            let (min, med) = concurrent_pairs(views, t);
+            println!("  {t:>2} thread(s)  {min:>10.3?} / {med:>10.3?}  {label}");
+            table.insert((t, i), (min, med));
+        }
+    }
+    let med = |t: usize, i: usize| table.get(&(t, i)).map_or(Duration::MAX, |m| m.1);
+    let ms = Duration::from_micros;
+    let allowance = |t: usize| {
+        let ops_per_name = 2 * NAME_CREATIONS_PER_NAME_CAP;
+        let extra = u64::try_from(ops_per_name * (t - 1) * 160).unwrap_or(u64::MAX);
+        ms(510) + Duration::from_nanos(extra)
+    };
+    for &t in &counts {
+        for (label, shared, owned) in &pairs {
+            if label.starts_with("C4u") {
+                continue;
+            }
+            let extra = med(t, *shared).saturating_sub(med(t, *owned));
+            if extra > allowance(t) {
+                failures.push(format!(
+                    "criterion 2, {t} threads, {label}: shared - own {extra:.3?} > {:.3?}",
+                    allowance(t)
+                ));
+            }
+        }
+    }
+    if counts.contains(&8) {
+        for (i, (label, _)) in rows.iter().enumerate() {
+            if med(8, i) > ms(4_800) {
+                failures.push(format!("criterion 3, 8 threads, {label}: {:?} > 4.8ms", med(8, i)));
+            }
+        }
+    }
+    println!("shared - own per row, worst thread's medians (criterion 2 allowance):");
+    for (label, shared, owned) in &pairs {
+        println!(
+            "  {label}: {}",
+            runs.iter()
+                .map(|&t| format!(
+                    "{t}: {:.3?} ({:.2?})",
+                    med(t, *shared).saturating_sub(med(t, *owned)),
+                    allowance(t)
+                ))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    println!("load after: {}", load_average());
+    if failures.is_empty() {
+        println!("criteria 2 and 3 hold");
+        Ok(())
+    } else {
+        println!("FAILED:\n  {}", failures.join("\n  "));
+        Err(format!("{} criteria failed", failures.len()).into())
+    }
 }

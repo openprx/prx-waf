@@ -8,10 +8,14 @@
 //! - [`MeteredSink`] wraps scraper's tree sink and charges every tree
 //!   operation to a [`ParseMeter`].
 //! - [`WorkGate`] sits between html5ever's tokenizer and its tree builder. It
-//!   charges the one tree-builder cost the sink cannot see (the "Noah's Ark"
-//!   comparisons of a formatting start tag) before the tree builder runs it,
-//!   and once the meter is spent it stops forwarding tokens and suspends the
-//!   tokenizer at the next tag.
+//!   counts the operations each tag will cause on the parser's shared entries
+//!   of uncommon names and declines the call past [`ParseMeter`]'s caps on
+//!   them, charges each tag token for the tokenizer's work on its attributes,
+//!   ignored tags and end tags included, and charges the one tree-builder cost
+//!   the sink cannot see (the "Noah's Ark" comparisons of a formatting start
+//!   tag) before the tree builder runs it (B10b design, section 4.3 and
+//!   Addendum 1). Once the meter is spent it stops forwarding tokens and
+//!   suspends the tokenizer at the next tag.
 //! - [`parse_bounded`] drives the two exactly as `Html::parse_fragment` and
 //!   `Html::parse_document` drive html5ever, feeding the whole input at once,
 //!   and drops the partial tree when the meter runs out.
@@ -23,7 +27,9 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+
+use string_cache::op_count;
 
 use html5ever::tendril::StrTendril;
 use html5ever::tokenizer::{BufferQueue, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts};
@@ -40,14 +46,63 @@ type NodeId = <HtmlTreeSink as TreeSink>::Handle;
 /// about 1 000 units.
 const VALUE_BYTES_PER_UNIT: u64 = 16;
 
-/// Units per attribute of an element created or merged into. One attribute
-/// costs about two units of work before and in the sink: the tokenizer's
-/// duplicate check against the tag's earlier attributes, interning its name
-/// as an atom, and scraper's sorted insert or binary search. Charged at one
-/// unit, attribute-heavy tags cost about 300 ns per unit, bounded per view by
-/// its bytes alone; mixed with a family that spends many units per byte, such
-/// as Noah's Ark, they took one call past 4 ms (B10 Addendum 1 search, S3).
-const UNITS_PER_ATTRIBUTE: u64 = 2;
+/// Units per attribute of an element created or merged into: scraper's
+/// sorted insert or binary search, and the later walk, once per element
+/// instance (the first, every clone, a merge).
+///
+/// One attribute costs about two units of work in all. B10 charged both in
+/// the sink (Addendum 1, A1.8: charged at one unit, attribute-heavy tags cost
+/// about 300 ns per unit, and mixed with Noah's Ark took one call past 4 ms).
+/// The tokenizer's unit, its work on the attribute and interning the name,
+/// is now charged at the gate for every tag token ([`ParseMeter::gate_attrs_charge`]),
+/// so that the tags the tree builder ignores pay for it too (B10 review
+/// R3c-2; B10b design, section 4.3). An element built from a token still pays
+/// two units per attribute.
+const UNITS_PER_ATTRIBUTE: u64 = 1;
+
+/// Attribute pairs per unit of the tokenizer's duplicate check: each new
+/// attribute is compared with every one the tag already has, `a(a - 1) / 2`
+/// string compares of about 4 ns for a tag of `a`, about `a² / 74` units of
+/// 148 ns. Charged at the gate as `ceil(a² / 64)` (B10b design, section 4.3);
+/// [`super::XSS_MAX_ATTRIBUTES_PER_TAG`] keeps `a` at 64 or fewer.
+const ATTRIBUTE_PAIRS_PER_UNIT: u64 = 64;
+
+/// Headroom, in creations of dynamic names (an intern or a clone, as
+/// `string_cache::op_count` counts them), for each dynamic name of a tag the
+/// gate forwards: what the tree builder may still copy of it, the element's
+/// copy of a start tag's name and attributes and the copy the list of active
+/// formatting elements keeps, or the copy an end tag's name gets once its
+/// scan has matched (`generate_implied_end_except`). The tokenizer's intern
+/// and its `last_start_tag_name` copy are made before the gate sees the token,
+/// so the count it reads holds them already (B10b design, Addendum 1, A1.9.4).
+const OWN_CREATIONS_PER_NAME: u32 = 4;
+
+/// The same for an `svg` or `math` start tag, whose attribute names the tree
+/// builder also copies in its two passes that adjust foreign names
+/// (`adjust_svg_attributes` or `adjust_mathml_attributes`, then
+/// `adjust_foreign_attributes`).
+const OWN_CREATIONS_PER_FOREIGN_NAME: u32 = 6;
+
+/// Headroom past the elements of the parse for a tag whose name is dynamic:
+/// an end tag's scan clones the name once for each open element it passes,
+/// and there are never more open elements than elements created.
+const SCAN_CREATIONS_SLACK: u32 = 2;
+
+/// Creations per dynamic attribute of a formatting entry when the tree
+/// builder reconstructs it: the entry's tag, its attribute list and the new
+/// element's copy.
+const RECONSTRUCTION_CREATIONS_PER_ATTRIBUTE: u32 = 3;
+
+/// Reconstructions of the list of active formatting elements one `nobr`
+/// start tag may run: one before it, and one more after the adoption agency
+/// when a `nobr` is in scope (html5ever 0.39, `tree_builder/rules.rs`, the
+/// `<nobr>` arm). Every other token runs at most one.
+const NOBR_RECONSTRUCTIONS: u32 = 2;
+
+/// Creations per dynamic attribute of a formatting entry in one run of the
+/// adoption agency: at most eight outer iterations of four copies, two
+/// creations each.
+const ADOPTION_CREATIONS_PER_ATTRIBUTE: u32 = 64;
 
 /// Tree-builder lookups (`elem_name`, `same_node`) per unit. The tree
 /// builder's own loops (scope checks, the open-element and active-formatting
@@ -74,21 +129,74 @@ const NOAH_COMPARES_PER_UNIT: u64 = 3;
 const NOAH_IDENTICAL_KEPT: u8 = 3;
 
 /// The work one detector call may spend parsing, in units of about 100 to
-/// 150 ns, shared by every parse of the call. The meter never shrinks: once
-/// spent, the call's remaining parses are declined.
+/// 150 ns, shared by every parse of the call, and the creations of dynamic
+/// names it may cause, in total and on any one name. The meter never
+/// shrinks: once spent, the call's remaining parses are declined.
+///
+/// A dynamic name is a tag or attribute name that is neither inline (seven
+/// bytes or fewer) nor one of the parser's static names; `string_cache` keeps
+/// it in one table that every parse in the process shares, and every intern,
+/// clone or drop of it updates its entry. Calls that carry the same names at
+/// once take turns on those entries. The patched `string_cache` counts the
+/// creations (interns and clones; each is dropped once) on this thread, in
+/// total and per bucket of names (`op_count`); the meter reads those counts,
+/// which are exact for everything that has happened, and only bounds what
+/// the next token may add (B10b design, Addendum 1, A1.9).
 pub(super) struct ParseMeter {
     limit: u64,
     spent: Cell<u64>,
     /// Lookups since the last one charged (see [`WALK_STEPS_PER_UNIT`]).
     walk: Cell<u8>,
+    /// The call's count of creations of dynamic names. It reads only on the
+    /// thread that made the meter, and only until another meter is made on
+    /// it; otherwise the meter reads as spent.
+    names: op_count::Session,
+    /// The most creations of dynamic names the call may cause.
+    creations_limit: u32,
+    /// The most of them on any one name (counted per bucket of names, which
+    /// only over-counts).
+    per_name_limit: u32,
+    /// Elements created in the current parse, never fewer than the open
+    /// elements an end tag can pass.
+    elements: Cell<u32>,
+    /// Set when the gate stops the call on the caps of creations; spent like
+    /// the budget from then on.
+    stopped: Cell<bool>,
+    /// The counts the last check read.
+    #[cfg(any(test, feature = "test-support"))]
+    checked: Cell<(u32, u32)>,
+}
+
+/// What the next token may add to the creations of dynamic names, in total
+/// and on any one name (B10b design, Addendum 1, A1.9.4).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Headroom {
+    total: u32,
+    name: u32,
+}
+
+impl Headroom {
+    const fn add(&mut self, total: u32, name: u32) {
+        self.total = self.total.saturating_add(total);
+        self.name = self.name.saturating_add(name);
+    }
 }
 
 impl ParseMeter {
-    pub(super) const fn new(limit: u64) -> Self {
+    /// A meter for one detector call; it starts the call's count of
+    /// creations of dynamic names on this thread.
+    pub(super) fn new(limit: u64, creations_limit: u32, per_name_limit: u32) -> Self {
         Self {
             limit,
             spent: Cell::new(0),
             walk: Cell::new(0),
+            names: op_count::begin(),
+            creations_limit,
+            per_name_limit,
+            elements: Cell::new(0),
+            stopped: Cell::new(false),
+            #[cfg(any(test, feature = "test-support"))]
+            checked: Cell::new((0, 0)),
         }
     }
 
@@ -98,13 +206,46 @@ impl ParseMeter {
         self.spent.get()
     }
 
-    /// Whether the charges have passed the limit.
+    /// The creations of dynamic names since the meter was made, in total and
+    /// in the busiest bucket of names, as they stand now; `u32::MAX` for both
+    /// if the count cannot be read.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn creations(&self) -> (u32, u32) {
+        op_count::read(&self.names).unwrap_or((u32::MAX, u32::MAX))
+    }
+
+    /// The counts the last check read.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) const fn checked(&self) -> (u32, u32) {
+        self.checked.get()
+    }
+
+    /// Whether the charges have passed the limit, or the gate stopped the
+    /// call on the caps of creations of dynamic names.
     pub(super) const fn exhausted(&self) -> bool {
-        self.spent.get() > self.limit
+        self.spent.get() > self.limit || self.stopped.get()
     }
 
     fn charge(&self, units: u64) {
         self.spent.set(self.spent.get().saturating_add(units));
+    }
+
+    /// Stop the call: the current parse stops at this token and every later
+    /// parse of the call is declined.
+    fn stop(&self) {
+        self.stopped.set(true);
+    }
+
+    /// Whether `room` more creations fit under both caps, read from the
+    /// call's count as it stands; a count that cannot be read fits nothing.
+    fn names_fit(&self, room: Headroom) -> bool {
+        let Some((total, hottest)) = op_count::read(&self.names) else {
+            return false;
+        };
+        #[cfg(any(test, feature = "test-support"))]
+        self.checked.set((total, hottest));
+        total.saturating_add(room.total) <= self.creations_limit
+            && hottest.saturating_add(room.name) <= self.per_name_limit
     }
 
     /// One tree-builder lookup; every [`WALK_STEPS_PER_UNIT`]th is charged.
@@ -118,16 +259,25 @@ impl ParseMeter {
         }
     }
 
-    /// The charge for an attribute list: [`UNITS_PER_ATTRIBUTE`] per
+    /// The sink's charge for an attribute list: [`UNITS_PER_ATTRIBUTE`] per
     /// attribute and one per [`VALUE_BYTES_PER_UNIT`] value bytes.
     fn attrs_charge(attrs: &[Attribute]) -> u64 {
-        let bytes = attrs.iter().fold(0u64, |sum, attr| {
-            sum.saturating_add(u64::try_from(attr.value.len()).unwrap_or(u64::MAX))
-        });
         u64::try_from(attrs.len())
             .unwrap_or(u64::MAX)
             .saturating_mul(UNITS_PER_ATTRIBUTE)
-            .saturating_add(bytes / VALUE_BYTES_PER_UNIT)
+            .saturating_add(value_bytes(attrs) / VALUE_BYTES_PER_UNIT)
+    }
+
+    /// The gate's charge for a tag token's attributes, whatever the tree
+    /// builder then does with the token (B10b design, section 4.3): one unit
+    /// per attribute for the tokenizer's work on it and interning its name,
+    /// `ceil(a² / 64)` for the duplicate check of a tag of `a` (see
+    /// [`ATTRIBUTE_PAIRS_PER_UNIT`]), and one per [`VALUE_BYTES_PER_UNIT`]
+    /// value bytes for tokenizing the values.
+    fn gate_attrs_charge(attrs: &[Attribute]) -> u64 {
+        let a = u64::try_from(attrs.len()).unwrap_or(u64::MAX);
+        a.saturating_add(a.saturating_mul(a).div_ceil(ATTRIBUTE_PAIRS_PER_UNIT))
+            .saturating_add(value_bytes(attrs) / VALUE_BYTES_PER_UNIT)
     }
 
     /// The charge for adding `attrs` to an element that holds `held`, on top
@@ -148,6 +298,19 @@ impl ParseMeter {
         }
         units
     }
+}
+
+/// The attributes of a list whose names are dynamic atoms.
+fn dynamic_count(attrs: &[Attribute]) -> u32 {
+    let count = attrs.iter().filter(|attr| attr.name.local.is_dynamic()).count();
+    u32::try_from(count).unwrap_or(u32::MAX)
+}
+
+/// The decoded value bytes of an attribute list.
+fn value_bytes(attrs: &[Attribute]) -> u64 {
+    attrs.iter().fold(0u64, |sum, attr| {
+        sum.saturating_add(u64::try_from(attr.value.len()).unwrap_or(u64::MAX))
+    })
 }
 
 /// scraper's tree sink, charging every tree operation to a [`ParseMeter`].
@@ -194,6 +357,7 @@ impl TreeSink for MeteredSink<'_> {
 
     fn create_element(&self, name: QualName, attrs: Vec<Attribute>, flags: ElementFlags) -> NodeId {
         self.meter.charge(1u64.saturating_add(ParseMeter::attrs_charge(&attrs)));
+        self.meter.elements.set(self.meter.elements.get().saturating_add(1));
         self.inner.create_element(name, attrs, flags)
     }
 
@@ -344,14 +508,37 @@ const NOAH_NAMES: [LocalName; 13] = [
     local_name!("u"),
 ];
 
+/// The HTML formatting elements: [`NOAH_NAMES`] and `a`. An end tag of one
+/// runs the adoption agency, which copies formatting entries with their
+/// attributes.
+const FORMATTING_NAMES: [LocalName; 14] = [
+    local_name!("a"),
+    local_name!("b"),
+    local_name!("big"),
+    local_name!("code"),
+    local_name!("em"),
+    local_name!("font"),
+    local_name!("i"),
+    local_name!("nobr"),
+    local_name!("s"),
+    local_name!("small"),
+    local_name!("strike"),
+    local_name!("strong"),
+    local_name!("tt"),
+    local_name!("u"),
+];
+
 /// What the gate knows of the list of active formatting elements: an upper
-/// bound on its entries and their attributes.
+/// bound on its entries and their attributes, and on the entries that carry
+/// each dynamic attribute name.
 ///
 /// One pool across names. Comparisons only run between entries of one name,
 /// but the pool also bounds the list itself, which one reconstructing token
 /// rebuilds whole; per-name pools would let a view spread a long list over
 /// the thirteen names cheaply. The pool never shrinks and ignores markers,
-/// both of which over-count.
+/// both of which over-count. It only bounds what the next token may do: the
+/// creations of dynamic names it allows for are never added to a count
+/// (B10b design, Addendum 1, A1.9.4).
 #[derive(Default)]
 struct NoahPool {
     entries: u64,
@@ -363,6 +550,23 @@ struct NoahPool {
     /// a hash: a collision would merge two signatures and under-count. At
     /// most one entry per formatting start tag.
     counted: BTreeMap<(usize, Vec<Attribute>), u8>,
+    /// For each dynamic attribute name, keyed by the atom's hash
+    /// (`Atom::get_hash`, the process's keyed hash for a dynamic atom), the
+    /// formatting start tags forwarded that carry it. Two names whose hashes
+    /// collide share a count, which only over-counts; the pool holds no atom.
+    dynamic: HashMap<u32, u32>,
+    /// The largest count in `dynamic`.
+    dynamic_max: u32,
+    /// The counts in `dynamic` added up: the dynamic attributes of every
+    /// formatting start tag forwarded.
+    dynamic_total: u32,
+    /// The most dynamic attributes on one formatting start tag forwarded.
+    dynamic_attrs_max: u32,
+    /// The most dynamic attributes on one `a` start tag forwarded. `a` is
+    /// kept out of the counts above: a new `<a>` first removes the earlier
+    /// one from the list (`handle_misnested_a_tags`), so one `a` entry is
+    /// bounded, and a page of links that share a name does not add up.
+    a_attrs_max: u32,
 }
 
 impl NoahPool {
@@ -394,6 +598,100 @@ impl NoahPool {
         self.carry = carry % NOAH_COMPARES_PER_UNIT;
         carry / NOAH_COMPARES_PER_UNIT
     }
+
+    /// Note a formatting start tag in [`NOAH_NAMES`] forwarded with
+    /// `attrs`: one more entry that may carry each of its dynamic attribute
+    /// names.
+    fn admit_dynamic(&mut self, attrs: &[Attribute]) {
+        let mut on_tag = 0u32;
+        for attr in attrs.iter().filter(|attr| attr.name.local.is_dynamic()) {
+            on_tag = on_tag.saturating_add(1);
+            let count = self.dynamic.entry(attr.name.local.get_hash()).or_insert(0);
+            *count = count.saturating_add(1);
+            self.dynamic_max = self.dynamic_max.max(*count);
+        }
+        self.dynamic_total = self.dynamic_total.saturating_add(on_tag);
+        self.dynamic_attrs_max = self.dynamic_attrs_max.max(on_tag);
+    }
+
+    /// Note an `a` start tag forwarded with `attrs`.
+    fn admit_link(&mut self, attrs: &[Attribute]) {
+        self.a_attrs_max = self.a_attrs_max.max(dynamic_count(attrs));
+    }
+
+    /// What `token` may add to the creations of dynamic names (B10b design,
+    /// Addendum 1, A1.9.4), given the elements of the parse so far: the
+    /// sum of the terms that apply to it.
+    ///
+    /// - Own: each dynamic name of a tag, [`OWN_CREATIONS_PER_NAME`], or
+    ///   [`OWN_CREATIONS_PER_FOREIGN_NAME`] on an `svg` or `math` start tag.
+    /// - Scan: a tag whose name is dynamic, one per element and
+    ///   [`SCAN_CREATIONS_SLACK`].
+    /// - Noah's Ark: a formatting start tag is compared with every entry,
+    ///   each compare copying both attribute lists: each of its dynamic
+    ///   names once per entry, and each entry's.
+    /// - Reconstruction: any token may rebuild every entry and one `a`,
+    ///   [`RECONSTRUCTION_CREATIONS_PER_ATTRIBUTE`] for each dynamic name; a
+    ///   `nobr` start tag [`NOBR_RECONSTRUCTIONS`] times.
+    /// - Adoption agency: run by the end tag of a formatting element, `a`
+    ///   included, and by an `a` or `nobr` start tag while one is open,
+    ///   [`ADOPTION_CREATIONS_PER_ATTRIBUTE`] for each dynamic attribute of
+    ///   one entry and of one `a`. Even a plain `</a>` copies its tag once.
+    fn headroom(&self, token: &Token, elements: u32) -> Headroom {
+        let mut room = Headroom::default();
+        let formatting = self.dynamic_total > 0 || self.a_attrs_max > 0;
+        if let Token::TagToken(tag) = token {
+            let start = tag.kind == TagKind::StartTag;
+            let dynamic_tag = tag.name.is_dynamic();
+            let attrs = dynamic_count(&tag.attrs);
+            let names = attrs.saturating_add(u32::from(dynamic_tag));
+            if names > 0 {
+                let own = if start && (tag.name == local_name!("svg") || tag.name == local_name!("math")) {
+                    OWN_CREATIONS_PER_FOREIGN_NAME
+                } else {
+                    OWN_CREATIONS_PER_NAME
+                };
+                room.add(names.saturating_mul(own), own);
+            }
+            if dynamic_tag {
+                let scan = elements.saturating_add(SCAN_CREATIONS_SLACK);
+                room.add(scan, scan);
+            }
+            if start && (attrs > 0 || formatting) && NOAH_NAMES.contains(&tag.name) {
+                let entries = u32::try_from(self.entries).unwrap_or(u32::MAX);
+                let per_name = if attrs > 0 { entries } else { 0 };
+                room.add(
+                    entries.saturating_mul(attrs).saturating_add(self.dynamic_total),
+                    per_name.saturating_add(self.dynamic_max),
+                );
+            }
+            let adopts = if start {
+                tag.name == local_name!("a") || tag.name == local_name!("nobr")
+            } else {
+                FORMATTING_NAMES.contains(&tag.name)
+            };
+            if formatting && adopts {
+                let copied = self.dynamic_attrs_max.saturating_add(self.a_attrs_max);
+                room.add(
+                    ADOPTION_CREATIONS_PER_ATTRIBUTE.saturating_mul(copied),
+                    ADOPTION_CREATIONS_PER_ATTRIBUTE,
+                );
+            }
+        }
+        if formatting {
+            let rebuilds = match token {
+                Token::TagToken(tag) if tag.kind == TagKind::StartTag && tag.name == local_name!("nobr") => {
+                    NOBR_RECONSTRUCTIONS
+                }
+                _ => 1,
+            };
+            let per_rebuild = RECONSTRUCTION_CREATIONS_PER_ATTRIBUTE.saturating_mul(rebuilds);
+            let total = self.dynamic_total.saturating_add(self.a_attrs_max);
+            let per_name = self.dynamic_max.saturating_add(u32::from(self.a_attrs_max > 0));
+            room.add(per_rebuild.saturating_mul(total), per_rebuild.saturating_mul(per_name));
+        }
+        room
+    }
 }
 
 /// The token sink between html5ever's tokenizer and its tree builder.
@@ -422,12 +720,17 @@ impl WorkGate<'_> {
         }
     }
 
-    /// Charge the Noah's Ark comparisons a formatting start tag will run.
+    /// Charge the Noah's Ark comparisons a formatting start tag will run, and
+    /// note the entry it adds.
     fn charge_noah(&self, token: &Token) {
         let Token::TagToken(tag) = token else {
             return;
         };
         if tag.kind != TagKind::StartTag {
+            return;
+        }
+        if tag.name == local_name!("a") {
+            self.noah.borrow_mut().admit_link(&tag.attrs);
             return;
         }
         let Some(name) = NOAH_NAMES.iter().position(|n| *n == tag.name) else {
@@ -436,18 +739,42 @@ impl WorkGate<'_> {
         let units = {
             let mut pool = self.noah.borrow_mut();
             let compares = pool.admit(name, &tag.attrs);
+            pool.admit_dynamic(&tag.attrs);
             pool.units(compares)
         };
         self.meter.charge(units);
+    }
+
+    /// Whether what `token` may add to the creations of dynamic names fits
+    /// under the call's caps, from the count as it stands.
+    fn names_fit(&self, token: &Token) -> bool {
+        let room = self.noah.borrow().headroom(token, self.meter.elements.get());
+        let fits = self.meter.names_fit(room);
+        #[cfg(test)]
+        hooks::token_checked(token, self.meter.checked(), (room.total, room.name));
+        fits
     }
 }
 
 impl TokenSink for WorkGate<'_> {
     type Handle = NodeId;
 
+    /// In this order (B10b design, section 4.2 and Addendum 1, A1.9.4):
+    /// refuse once the meter is spent; stop the call and refuse unless what
+    /// the token may add to the creations of dynamic names, on top of the
+    /// call's count as it stands, fits under both caps; charge the
+    /// tokenizer's work on a tag's attributes; charge Noah's Ark; refuse if
+    /// any of that spent the meter; forward.
     fn process_token(&self, token: Token, line_number: u64) -> TokenSinkResult<NodeId> {
         if self.meter.exhausted() {
             return self.refuse(&token);
+        }
+        if !self.names_fit(&token) {
+            self.meter.stop();
+            return self.refuse(&token);
+        }
+        if let Token::TagToken(tag) = &token {
+            self.meter.charge(ParseMeter::gate_attrs_charge(&tag.attrs));
         }
         // Charged before the tree builder runs the comparisons, so they never
         // run past the budget.
@@ -455,7 +782,10 @@ impl TokenSink for WorkGate<'_> {
         if self.meter.exhausted() {
             return self.refuse(&token);
         }
-        self.tb.process_token(token, line_number)
+        let result = self.tb.process_token(token, line_number);
+        #[cfg(test)]
+        hooks::token_forwarded(self.meter.creations());
+        result
     }
 
     fn end(&self) {
@@ -490,6 +820,7 @@ pub(super) enum ParseKind {
 pub(super) fn parse_bounded(input: &str, kind: ParseKind, meter: &ParseMeter) -> Option<Html> {
     #[cfg(test)]
     hooks::parse_started();
+    meter.elements.set(0);
     let opts = ParseOpts::default();
     let (tb, tokenizer_opts) = match kind {
         ParseKind::Document => {
@@ -545,7 +876,12 @@ pub(super) fn parse_bounded(input: &str, kind: ParseKind, meter: &ParseMeter) ->
     #[cfg(test)]
     hooks::parse_ended();
     tokenizer.end();
-    if meter.exhausted() {
+    #[cfg(test)]
+    hooks::ended();
+    // What the end of input made, the tree builder's last token included,
+    // must fit under both caps too (B10b design, Addendum 1, A1.9.4).
+    if meter.exhausted() || !meter.names_fit(Headroom::default()) {
+        meter.stop();
         return None;
     }
     Some(tokenizer.sink.tb.sink.finish())
@@ -553,16 +889,87 @@ pub(super) fn parse_bounded(input: &str, kind: ParseKind, meter: &ParseMeter) ->
 
 /// Test-only counters, per thread: parses started, parses ended (the
 /// tokenizer's end-of-input run), and tokens that reached the gate after the
-/// meter was spent.
+/// meter was spent; and, when switched on, each forwarded token's creations
+/// of dynamic names against the headroom the gate allowed it.
 #[cfg(test)]
 pub(super) mod hooks {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
+
+    use html5ever::tokenizer::Token;
+
+    /// One forwarded token: the call's creations of dynamic names, in total
+    /// and in the busiest bucket, as the gate read them before it, the
+    /// headroom the gate allowed it, and the creations after the tree
+    /// builder ran it.
+    #[derive(Clone, Copy, Debug)]
+    pub(in super::super) struct Growth {
+        pub(in super::super) before: (u32, u32),
+        pub(in super::super) room: (u32, u32),
+        pub(in super::super) after: (u32, u32),
+    }
+
+    /// The counts before a checked token and the room it was allowed.
+    type Checked = ((u32, u32), (u32, u32));
 
     thread_local! {
         static PARSES: Cell<u64> = const { Cell::new(0) };
         static ENDS: Cell<u64> = const { Cell::new(0) };
         static TAGS_AFTER: Cell<u64> = const { Cell::new(0) };
         static OTHERS_AFTER: Cell<u64> = const { Cell::new(0) };
+        static RECORDING: Cell<bool> = const { Cell::new(false) };
+        static PENDING: Cell<Option<Checked>> = const { Cell::new(None) };
+        static GROWTH: RefCell<Vec<Growth>> = const { RefCell::new(Vec::new()) };
+        static NAMES: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+        static AFTER_END: Cell<u32> = const { Cell::new(0) };
+    }
+
+    /// The next parse on this thread interns `names` dynamic names after
+    /// `Tokenizer::end` returns and before the meter's last read: creations
+    /// that only that read can see.
+    pub(in super::super) fn create_after_end(names: u32) {
+        AFTER_END.with(|c| c.set(names));
+    }
+
+    pub(super) fn ended() {
+        for i in 0..AFTER_END.with(|c| c.replace(0)) {
+            let _ = super::LocalName::from(format!("data-after-end-{i:05}").as_str());
+        }
+    }
+
+    /// Record every forwarded token's growth from now on, or stop.
+    pub(in super::super) fn record(on: bool) {
+        RECORDING.with(|c| c.set(on));
+        PENDING.with(|c| c.set(None));
+    }
+
+    pub(super) fn token_checked(token: &Token, before: (u32, u32), room: (u32, u32)) {
+        if !RECORDING.with(Cell::get) {
+            return;
+        }
+        PENDING.with(|c| c.set(Some((before, room))));
+        if let Token::TagToken(tag) = token {
+            NAMES.with(|names| {
+                let mut names = names.borrow_mut();
+                if tag.name.is_dynamic() {
+                    names.push(tag.name.get_hash());
+                }
+                for attr in tag.attrs.iter().filter(|attr| attr.name.local.is_dynamic()) {
+                    names.push(attr.name.local.get_hash());
+                }
+            });
+        }
+    }
+
+    pub(super) fn token_forwarded(after: (u32, u32)) {
+        if let Some((before, room)) = PENDING.with(Cell::take) {
+            GROWTH.with(|growth| growth.borrow_mut().push(Growth { before, room, after }));
+        }
+    }
+
+    /// The tokens recorded since the last call, and the hashes of the
+    /// dynamic names their tags carried; resets both.
+    pub(in super::super) fn take_growth() -> (Vec<Growth>, Vec<u32>) {
+        (GROWTH.with(RefCell::take), NAMES.with(RefCell::take))
     }
 
     pub(super) fn parse_started() {
@@ -615,17 +1022,32 @@ mod tests {
             .collect()
     }
 
-    /// Design Addendum 1, A1.8: two units per attribute, and one per 16
-    /// value bytes, whether the element is created or merged into.
+    /// B10b design, section 4.3: an attribute's two units are split between
+    /// the gate, which charges every tag token one per attribute, the
+    /// duplicate check as `ceil(a² / 64)` and one per 16 value bytes, and
+    /// the sink, which charges an element created or merged into one per
+    /// attribute and one per 16 value bytes. An element built from a token
+    /// still pays two units per attribute (Addendum 1, A1.8).
     #[test]
-    fn attributes_are_charged_two_units_each() {
-        assert_eq!(ParseMeter::attrs_charge(&attrs(names("a", 64))), 128);
+    fn attribute_list_charges_at_the_gate_and_in_the_sink() {
+        let wide = attrs(names("a", 64));
+        assert_eq!(ParseMeter::attrs_charge(&wide), 64, "sink: one unit per attribute");
+        assert_eq!(
+            ParseMeter::gate_attrs_charge(&wide),
+            64 + 64,
+            "gate: one per attribute and 64 x 64 / 64 for the duplicate check"
+        );
+        let ten = attrs(names("a", 10));
+        assert_eq!(ParseMeter::gate_attrs_charge(&ten), 10 + 2, "ceil(100 / 64) = 2");
+        assert_eq!(ParseMeter::gate_attrs_charge(&attrs(names("a", 1))), 1 + 1);
         let valued = vec![Attribute {
             name: QualName::new(None, ns!(), LocalName::from("title")),
             value: StrTendril::from("v".repeat(40)),
         }];
-        assert_eq!(ParseMeter::attrs_charge(&valued), 2 + 40 / 16);
+        assert_eq!(ParseMeter::attrs_charge(&valued), 1 + 40 / 16);
+        assert_eq!(ParseMeter::gate_attrs_charge(&valued), 1 + 1 + 40 / 16);
         assert_eq!(ParseMeter::attrs_charge(&[]), 0);
+        assert_eq!(ParseMeter::gate_attrs_charge(&[]), 0);
     }
 
     /// Design Addendum 1, A1.2: each attribute added to an element is charged

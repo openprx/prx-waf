@@ -62,13 +62,19 @@ pollster = { workspace = true }
 # `body_preview`); the future handed to `pollster::block_on` is pure-memory ready
 # and never awaits real I/O, so it cannot park a tokio worker.
 futures-util = { workspace = true }
+# The patched string_cache (`vendor/string_cache`, already in Cargo.lock
+# through html5ever): the XSS DOM detector reads its per-thread counts of the
+# creations of dynamic names (`op_count`) to cap them per call (B10b design,
+# Addendum 1, A1.9). The version is pinned with scraper and html5ever.
+string_cache = { version = "=0.9.0", default-features = false }
 
 [features]
 # Exposes `xss_dom::take_parse_work`, the parse-work units of the last XSS DOM
-# detector call on the thread, for the timing harness
-# (`tests/lane2_html_cost_timing.rs`), which reports time per unit. Enabled only
-# on the command line for those runs; it must never appear in a normal-profile
-# feature tree.
+# detector call on the thread, and the creations of shared dynamic names it
+# counted, for the timing harness (`tests/lane2_html_cost_timing.rs`), which
+# reports time per unit, and for the unit test that checks the gate's headroom
+# token by token (B10b design, Addendum 1, A1.9). Enabled only on the command
+# line for those runs; it must never appear in a normal-profile feature tree.
 test-support = []
 
 [dev-dependencies]
@@ -91,6 +97,14 @@ nix = { workspace = true, features = ["time"] }
 # lazy DFA `regex` runs it. Only features `regex` already enables are listed, so
 # the regex engines a test build uses stay the ones a release build uses.
 regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "hybrid", "unicode"] }
+# Test-only, already in Cargo.lock through html5ever:
+# `the_name_table_is_keyed_per_process` compares a name's hash in the
+# parser's shared name table with its hash under the static atom set's key
+# (`phf_shared::hash`, with the `StaticAtomSet` trait from the patched
+# string_cache, a normal dependency) to check that the table is keyed per
+# process. Default features off so that test builds unify no feature
+# production lacks.
+phf_shared = { version = "=0.13.1", default-features = false }
 
 [lints]
 workspace = true
