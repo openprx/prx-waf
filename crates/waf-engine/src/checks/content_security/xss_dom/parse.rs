@@ -93,7 +93,7 @@ impl ParseMeter {
     }
 
     /// Units charged so far.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) const fn spent(&self) -> u64 {
         self.spent.get()
     }

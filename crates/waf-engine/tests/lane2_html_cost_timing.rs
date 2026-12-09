@@ -7,9 +7,15 @@
 //! before and after a change can be compared side by side. Run it with
 //!
 //! ```text
-//! cargo test --release -p waf-engine --test lane2_html_cost_timing -- \
-//!     --ignored --nocapture --test-threads=1
+//! cargo test --release -p waf-engine --features test-support \
+//!     --test lane2_html_cost_timing -- --ignored --nocapture --test-threads=1
 //! ```
+//!
+//! With the `test-support` feature the XSS detector tables also print the
+//! parse-work units of each view and the median's time per unit, the search
+//! flags any family above the calibrated unit, and it pairs the families in a
+//! mix stage (B10 design, Addendum 1, A1.8). Without it they print the times
+//! only.
 //!
 //! The inputs are the audit's (`verify/poc-v1/v1_cs01.rs`): seven request
 //! headers of 16 KiB each, holding plain text, nested `<div>`, or nested `<div>`
@@ -460,6 +466,46 @@ fn time_pair(text: &str, runs: usize) -> Result<(Duration, Duration, Decision), 
     Ok((min, med, decision))
 }
 
+/// The XSS DOM detector's parse budget, `XSS_MAX_PARSE_WORK` in
+/// `xss_dom.rs`.
+const PARSE_BUDGET: u64 = 24_576;
+
+/// The calibrated unit in ns, `docs/dos-budget.md` §1.3: the most a unit may
+/// cost on the measuring host. A family whose views over a quarter of the
+/// budget cost more per unit is flagged (B10 design, A1.8 rule 2).
+const CALIBRATED_NS_PER_UNIT: u128 = 148;
+
+/// The parse-work units the XSS DOM detector spends on `text`, fragment parse
+/// and document reparse together: deterministic, so one untimed call.
+#[cfg(feature = "test-support")]
+fn units_of(text: &str) -> Result<Option<u64>, nix::Error> {
+    use waf_engine::checks::content_security::xss_dom::take_parse_work;
+    let _ = take_parse_work();
+    detector_pair(text)?;
+    Ok(Some(take_parse_work()))
+}
+
+/// Without the `test-support` feature the units are not visible.
+#[cfg(not(feature = "test-support"))]
+#[allow(clippy::unnecessary_wraps, reason = "the signature of the test-support version")]
+const fn units_of(_text: &str) -> Result<Option<u64>, nix::Error> {
+    Ok(None)
+}
+
+/// `time` per unit in ns, if the units are known and not 0.
+fn ns_per_unit(time: Duration, units: Option<u64>) -> Option<u128> {
+    units.filter(|u| *u > 0).map(|u| time.as_nanos() / u128::from(u))
+}
+
+/// The units and the median's ns per unit of a row, as printed.
+fn per_unit(med: Duration, units: Option<u64>) -> String {
+    match (units, ns_per_unit(med, units)) {
+        (Some(u), Some(ns)) => format!("{u:>6} units, {ns:>4} ns/unit"),
+        (Some(u), None) => format!("{u:>6} units"),
+        (None, _) => "units n/a (no test-support)".into(),
+    }
+}
+
 /// `s`, then `unit` repeated while the result stays within `cap` bytes.
 fn fill_to(mut s: String, unit: &str, cap: usize) -> String {
     while s.len() + unit.len() <= cap {
@@ -747,19 +793,23 @@ fn xss_detector_cost_by_shape() -> TestResult {
     }
     shapes.extend(round3_shapes());
     shapes.extend(review_r3_shapes()?);
+    shapes.extend(addendum_rows()?);
     println!(
-        "XSS DOM + JS token detector, one body view, thread CPU time, min / median of {RUNS} runs; load: {}",
+        "XSS DOM + JS token detector, one body view, thread CPU time, min / median of {RUNS} runs, \
+         parse-work units and the median per unit; load: {}",
         load_average()
     );
     for (label, input) in &shapes {
         let (min, med, decision) = time_pair(input, RUNS)?;
+        let units = units_of(input)?;
         let start_tags = input
             .as_bytes()
             .windows(2)
             .filter(|w| matches!(w, [b'<', next] if next.is_ascii_alphabetic()))
             .count();
         println!(
-            "  {label:<64}: {min:>10.3?} / {med:>10.3?} ({} bytes, {start_tags} start tags, {decision})",
+            "  {label:<64}: {min:>10.3?} / {med:>10.3?}, {} ({} bytes, {start_tags} start tags, {decision})",
+            per_unit(med, units),
             input.len(),
         );
     }
@@ -1534,6 +1584,95 @@ fn addendum_shapes(cap: usize) -> Result<Vec<(String, String)>, nix::Error> {
     Ok(v)
 }
 
+/// Tags the tree builder ignores: tokenized, attributes and all, but never
+/// handed to the sink, so they cost no units. `<head>` in body and an
+/// unmatched end tag in the fragment parse only (neither starts a reparse);
+/// `<html>` and `<head>` inside `<template>` after `<body>`, in both parses.
+/// Each fills `cap`; the edges of their mixes with the families that spend
+/// the budget are the mix stage's.
+fn ignored_shapes(cap: usize) -> Vec<(String, String)> {
+    let kib = cap / 1024;
+    let pool = descending_names(256 * 64);
+    let mut v = Vec::new();
+    let pairs = [
+        ("<head> in body", "", "head"),
+        ("unmatched </x>", "", "/x"),
+        ("<html> in <template>, both parses", "<body><template>", "html"),
+        ("<head> in <template>, both parses", "<body><template>", "head"),
+    ]
+    .into_iter()
+    .flat_map(|p| [false, true].map(move |value| (p, value)));
+    for ((route, prefix, host), value) in pairs {
+        let with = if value { "=1" } else { "" };
+        let make = |n: usize| merge_run(prefix, &[host], &pool, n, 64, value);
+        v.push((
+            format!("ignored {route}, 64 fresh names{with}, to {kib} KiB"),
+            fit(&make, cap),
+        ));
+    }
+    v
+}
+
+/// The labels of [`addendum_shapes`] and [`ignored_shapes`] that
+/// [`xss_detector_cost_by_shape`] times: per family S1 to S9, the costliest
+/// view the search at `1ef20a0` found the detector admitted and declined, the
+/// most ns per unit where a family was flagged, and the S3 mix that took 4.1
+/// ms before the 2-unit attribute charge (B10 design, A1.8). [`addendum_rows`]
+/// adds the mix stage's costliest mixes.
+const ADDENDUM_ROWS: [&str; 24] = [
+    "S1 <html> of 64 new names in head (reparse) n=9 (most admitted), 16 KiB",
+    "S1 <html> of 64 new names in select, both parses, to 16 KiB",
+    "S1-control <html> of 64 new names in template, both parses n=68 (most admitted), 16 KiB",
+    "S2 <body> then <html> / <body> alternated n=14 (most admitted), 8 KiB",
+    "S2 x then <html> / <body> alternated, to 16 KiB",
+    "S3 <html> 256 names + held-name <html> n=74 (most admitted), 16 KiB",
+    "S3 held-name <html> x 56 + Noah's Ark n=12 (most admitted), 16 KiB",
+    "S3 held-name <html> x 64 + Noah's Ark n=11 (one more), 16 KiB",
+    "S4 <html> of 64 names already held n=82 (most admitted), 16 KiB",
+    "S4 x<body> of 64 names already held n=82 (most admitted), 16 KiB",
+    "S5 <body><p> of 64 fresh names, to 16 KiB",
+    "S5 <p> of 64 fresh names=1, to 16 KiB",
+    "S5 <body><i> of 64 fresh names=1 n=21 (one more), 16 KiB",
+    "S6 <b> + 200 <i> + <div> + 256 </b>, 16 KiB",
+    "S6 <body><b> x n + 200 <i> + <div> + 256 </b> n=0 (most admitted), 8 KiB",
+    "S7 (<a> of 48 + x, 8 <div>) x n n=22 (most admitted), 8 KiB",
+    "S7 (<a> of 48 + x, 8 <div>) x n n=23 (one more), 8 KiB",
+    "S8 Noah's Ark r=30 + <body> + &CounterClockwiseContourIntegra tail, 16 KiB",
+    "S8 Noah's Ark r=15 + <body> + &CounterClockwiseContourIntegra tail, 16 KiB",
+    "S8 held-name <html> r=71 + <body> + NUL tail, 16 KiB",
+    "S9 <body>held-name <html> r=82 + 35 x<p>, run out, + CR LF tail, 16 KiB",
+    "S9 Noah's Ark r=31 + 73 x<p>, run out, + NUL tail, 16 KiB",
+    "ignored <head> in body, 64 fresh names, to 16 KiB",
+    "ignored <html> in <template>, both parses, 64 fresh names, to 16 KiB",
+];
+
+/// The rows of [`ADDENDUM_ROWS`], from the 16 KiB and 8 KiB forms.
+fn addendum_rows() -> Result<Vec<(String, String)>, nix::Error> {
+    let mut rows = Vec::new();
+    for cap in [16 * 1024, 8 * 1024] {
+        rows.extend(addendum_shapes(cap)?);
+        rows.extend(ignored_shapes(cap));
+    }
+    rows.retain(|(label, _)| ADDENDUM_ROWS.contains(&label.as_str()));
+    for label in ADDENDUM_ROWS {
+        if !rows.iter().any(|(l, _)| l == label) {
+            println!("  missing row, no shape is labelled: {label}");
+        }
+    }
+    // The mix stage's costliest: 12/16 of the flagged S4 view, or of the
+    // ignored `<html>` control, then the flagged S8 view to its edge.
+    let input = |label: &str| rows.iter().find(|(l, _)| l == label).map(|(_, i)| i.clone());
+    let s8 = ADDENDUM_ROWS[18];
+    let mut mixed = Vec::new();
+    for first in [ADDENDUM_ROWS[9], ADDENDUM_ROWS[2]] {
+        if let (Some(a), Some(b)) = (input(first), input(s8)) {
+            mixed.extend(mix_edge((first, &a), (s8, &b), 12, 16 * 1024)?);
+        }
+    }
+    rows.extend(mixed);
+    Ok(rows)
+}
+
 /// `make(n)` for the largest `n` up to 255 that fits in `cap` bytes.
 fn fit(make: &dyn Fn(usize) -> String, cap: usize) -> String {
     let mut n = 0;
@@ -1732,6 +1871,7 @@ fn xss_detector_worst_case_search() -> TestResult {
     candidates.extend(review_r3_shapes()?);
     for cap in [16 * 1024, 8 * 1024] {
         candidates.extend(addendum_shapes(cap)?);
+        candidates.extend(ignored_shapes(cap));
     }
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     for i in 0..2_000 {
@@ -1739,42 +1879,230 @@ fn xss_detector_worst_case_search() -> TestResult {
     }
     println!("{} candidates; load: {}", candidates.len(), load_average());
     let mut stage1 = Vec::with_capacity(candidates.len());
-    for (label, input) in &candidates {
-        let (_, med, decision) = time_pair(input, 3)?;
-        stage1.push((med, label, input, decision));
+    for (label, input) in candidates {
+        stage1.push(Row::measure(label, input)?);
     }
-    stage1.sort_by_key(|c| std::cmp::Reverse(c.0));
-    // Per family, a label's first word: the costliest view the detector
-    // parsed whole, and the costliest it declined (by the pre-scan, the
-    // budget, or the reparse running out), re-timed.
-    let mut seen: Vec<(&str, bool)> = Vec::new();
-    let mut per_family = Vec::new();
-    for (_, label, input, decision) in &stage1 {
-        let family = label.split_whitespace().next().unwrap_or_default();
-        let admitted = *decision == Decision::Parsed;
-        if seen.contains(&(family, admitted)) {
-            continue;
+    stage1.sort_by_key(|r| std::cmp::Reverse(r.med));
+    let flagged = report_families(&stage1)?;
+    if stage1.iter().all(|r| r.units.is_none()) {
+        println!("no units: run with --features test-support for the per-unit check and the mix stage");
+    } else if flagged.is_empty() {
+        println!("no family over {CALIBRATED_NS_PER_UNIT} ns/unit on its admitted views over a quarter of the budget");
+    } else {
+        println!("FLAGGED, over {CALIBRATED_NS_PER_UNIT} ns/unit: {}", flagged.join(", "));
+    }
+    // A1.8 rule 3: the families with the most ns per unit (few units per
+    // byte; views of at least 0.5 ms, so the call's fixed cost does not
+    // decide, and 12 KiB, so there is a view to cut), paired with those that
+    // spend the most units per byte and those
+    // that spend the budget at the most ns per unit, at every sixteenth of
+    // the view and in both orders, each to the edge the budget admits.
+    let timed: Vec<&Row> = stage1
+        .iter()
+        .filter(|r| r.admitted() && r.med >= Duration::from_micros(500) && r.input.len() >= 12 * 1024)
+        .collect();
+    let dense: Vec<&Row> = stage1.iter().filter(|r| r.measures_the_unit()).collect();
+    let time_heavy = top_families(&timed, |r| r.ns_per_unit().unwrap_or(0), 3);
+    let mut unit_dense = top_families(&dense, |r| u128::from(r.units_per_kib().unwrap_or(0)), 3);
+    unit_dense.extend(top_families(&dense, |r| r.ns_per_unit().unwrap_or(0), 3));
+    let pairs: Vec<(&Row, &Row)> = time_heavy
+        .iter()
+        .flat_map(|a| unit_dense.iter().map(move |b| (*a, *b)))
+        .filter(|(a, b)| a.family() != b.family())
+        .flat_map(|(a, b)| [(a, b), (b, a)])
+        .collect();
+    let mut mixes = Vec::new();
+    for ((first, second), part) in pairs.iter().flat_map(|p| (1..16usize).map(move |e| (*p, e))) {
+        for (label, input) in mix_edge(
+            (&first.label, &first.input),
+            (&second.label, &second.input),
+            part,
+            KIB16,
+        )? {
+            mixes.push(Row::measure(label, input)?);
         }
-        seen.push((family, admitted));
-        let (min, med, decision) = time_pair(input, RUNS)?;
-        per_family.push((family, admitted, min, med, label, input.len(), decision));
     }
-    per_family.sort_by(|a, b| a.0.cmp(b.0).then(b.1.cmp(&a.1)));
-    println!("per family, a label's first word: the costliest admitted and declined, min / median of {RUNS} runs");
-    for (family, admitted, min, med, label, bytes, decision) in &per_family {
-        let kind = if *admitted { "admitted" } else { "declined" };
-        println!("  {family:<10} {kind:<9} {min:>10.3?} / {med:>10.3?}  {label} ({bytes} bytes, {decision})");
+    println!(
+        "mix stage: {} views from {} pairs ({} by ns/unit x {} by units/KiB, then by ns/unit)",
+        mixes.len(),
+        pairs.len(),
+        time_heavy.iter().map(|r| r.family()).collect::<Vec<_>>().join(", "),
+        unit_dense.iter().map(|r| r.family()).collect::<Vec<_>>().join(", "),
+    );
+    mixes.sort_by_key(|r| std::cmp::Reverse(r.med));
+    let _ = report_families(&mixes)?;
+    println!("the mix stage's slowest 10, min / median of {RUNS} runs");
+    let mut top = Vec::new();
+    for row in mixes.iter().take(10) {
+        let (min, med, decision) = time_pair(&row.input, RUNS)?;
+        top.push((med, min, row, decision));
     }
-    println!("stage 2: the slowest 25, min / median of {RUNS} runs");
+    top.sort_by_key(|c| std::cmp::Reverse(c.0));
+    for (med, min, row, decision) in &top {
+        println!(
+            "  {min:>10.3?} / {med:>10.3?}, {}  {} ({} bytes, {decision})",
+            per_unit(*med, row.units),
+            row.label,
+            row.input.len()
+        );
+    }
+    println!("stage 2: the slowest 25 of the search and the mix stage, min / median of {RUNS} runs");
+    let mut all: Vec<&Row> = stage1.iter().chain(&mixes).collect();
+    all.sort_by_key(|r| std::cmp::Reverse(r.med));
     let mut stage2 = Vec::new();
-    for (_, label, input, _) in stage1.iter().take(25) {
-        let (min, med, decision) = time_pair(input, RUNS)?;
-        stage2.push((med, min, label, input.len(), decision));
+    for row in all.iter().take(25) {
+        let (min, med, decision) = time_pair(&row.input, RUNS)?;
+        stage2.push((med, min, row, decision));
     }
     stage2.sort_by_key(|c| std::cmp::Reverse(c.0));
-    for (med, min, label, bytes, decision) in &stage2 {
-        println!("  {min:>10.3?} / {med:>10.3?}  {label} ({bytes} bytes, {decision})");
+    for (med, min, row, decision) in &stage2 {
+        println!(
+            "  {min:>10.3?} / {med:>10.3?}, {}  {} ({} bytes, {decision})",
+            per_unit(*med, row.units),
+            row.label,
+            row.input.len()
+        );
     }
     println!("load after: {}", load_average());
     Ok(())
+}
+
+/// One view of the search: its stage-1 median of 3 runs, label and input,
+/// what the detector did with it, and its parse-work units.
+struct Row {
+    med: Duration,
+    label: String,
+    input: String,
+    decision: Decision,
+    units: Option<u64>,
+}
+
+impl Row {
+    fn measure(label: String, input: String) -> Result<Self, nix::Error> {
+        let (_, med, decision) = time_pair(&input, 3)?;
+        let units = units_of(&input)?;
+        Ok(Self {
+            med,
+            label,
+            input,
+            decision,
+            units,
+        })
+    }
+
+    /// The label's first word.
+    fn family(&self) -> &str {
+        self.label.split_whitespace().next().unwrap_or_default()
+    }
+
+    fn admitted(&self) -> bool {
+        self.decision == Decision::Parsed
+    }
+
+    /// Parsed whole at over a quarter of the budget: every unit of its time
+    /// is charged, and its fixed cost is small beside its units (A1.8 rule 2).
+    fn measures_the_unit(&self) -> bool {
+        self.admitted() && self.units.is_some_and(|u| u > PARSE_BUDGET / 4)
+    }
+
+    fn ns_per_unit(&self) -> Option<u128> {
+        ns_per_unit(self.med, self.units)
+    }
+
+    fn units_per_kib(&self) -> Option<u64> {
+        let kib = u64::try_from(self.input.len().max(1)).unwrap_or(u64::MAX);
+        self.units.map(|u| u.saturating_mul(1024) / kib)
+    }
+}
+
+/// Per family, the label's first word: the costliest view admitted and
+/// declined, and the admitted view over a quarter of the budget with the
+/// most ns per unit, each re-timed, the last flagged over the calibrated
+/// unit. `rows` are sorted costliest first. Returns the flagged families.
+fn report_families(rows: &[Row]) -> Result<Vec<String>, nix::Error> {
+    let mut families: Vec<&str> = rows.iter().map(Row::family).collect();
+    families.sort_unstable();
+    families.dedup();
+    println!(
+        "per family: the costliest admitted and declined, and the most ns per unit over a quarter \
+         of the budget; min / median of {RUNS} runs, units, median per unit"
+    );
+    let mut flagged = Vec::new();
+    for family in families {
+        let of = || rows.iter().filter(move |r| r.family() == family);
+        let picks = [
+            ("admitted", of().find(|r| r.admitted())),
+            ("declined", of().find(|r| !r.admitted())),
+            (
+                "ns/unit",
+                of().filter(|r| r.measures_the_unit()).max_by_key(|r| r.ns_per_unit()),
+            ),
+        ];
+        for (kind, row) in picks.into_iter().filter_map(|(k, r)| r.map(|r| (k, r))) {
+            let (min, med, decision) = time_pair(&row.input, RUNS)?;
+            let over = kind == "ns/unit" && ns_per_unit(med, row.units).is_some_and(|ns| ns > CALIBRATED_NS_PER_UNIT);
+            if over {
+                flagged.push(format!("{family} ({})", row.label));
+            }
+            println!(
+                "  {family:<10} {kind:<8} {min:>10.3?} / {med:>10.3?}, {}  {} ({} bytes, {decision}){}",
+                per_unit(med, row.units),
+                row.label,
+                row.input.len(),
+                if over { "  OVER THE CALIBRATED UNIT" } else { "" }
+            );
+        }
+    }
+    Ok(flagged)
+}
+
+/// The `n` families whose best row by `key` ranks highest, as that row each.
+fn top_families<'a>(rows: &[&'a Row], key: impl Fn(&Row) -> u128, n: usize) -> Vec<&'a Row> {
+    let mut best: Vec<&'a Row> = Vec::new();
+    for row in rows {
+        match best.iter_mut().find(|b| b.family() == row.family()) {
+            Some(b) if key(row) > key(b) => *b = row,
+            Some(_) => {}
+            None => best.push(row),
+        }
+    }
+    best.sort_by_key(|r| std::cmp::Reverse(key(r)));
+    best.truncate(n);
+    best
+}
+
+/// A mix of two views: `first` cut at its last tag within `part` sixteenths
+/// of `cap`, then as much of `second`, cut at a tag, as the detector parses
+/// whole within `cap`, and that with one tag more.
+/// Each is a `(label, input)` pair; a label's first word names its family.
+fn mix_edge(
+    first: (&str, &str),
+    second: (&str, &str),
+    part: usize,
+    cap: usize,
+) -> Result<Vec<(String, String)>, nix::Error> {
+    let cuts = |text: &str| -> Vec<usize> { text.match_indices('<').map(|(i, _)| i).chain([text.len()]).collect() };
+    let family = |label: &str| label.split_whitespace().next().unwrap_or_default().to_string();
+    let limit = cap * part / 16;
+    let head_end = cuts(first.1).into_iter().filter(|&i| i <= limit).max().unwrap_or(0);
+    let head = first.1.get(..head_end).unwrap_or_default();
+    let tail_cuts = cuts(second.1);
+    let make = |n: usize| {
+        let end = tail_cuts.get(n).copied().unwrap_or(second.1.len());
+        format!("{head}{}", second.1.get(..end).unwrap_or_default())
+    };
+    let n = largest_where(&make, tail_cuts.len().saturating_sub(1), cap, |d| d == Decision::Parsed)?;
+    let label = format!(
+        "mix {} {part}/16 + {}: [{}] + [{}]",
+        family(first.0),
+        family(second.0),
+        first.0,
+        second.0
+    );
+    Ok([(n, "most admitted"), (n + 1, "one more")]
+        .into_iter()
+        .filter(|(n, _)| *n < tail_cuts.len())
+        .map(|(n, at)| (format!("{label} ({at})"), make(n)))
+        .filter(|(_, text)| text.len() <= cap)
+        .collect())
 }

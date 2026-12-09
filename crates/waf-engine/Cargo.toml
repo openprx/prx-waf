@@ -60,6 +60,14 @@ pollster = { workspace = true }
 # and never awaits real I/O, so it cannot park a tokio worker.
 futures-util = { workspace = true }
 
+[features]
+# Exposes `xss_dom::take_parse_work`, the parse-work units of the last XSS DOM
+# detector call on the thread, for the timing harness
+# (`tests/lane2_html_cost_timing.rs`), which reports time per unit. Enabled only
+# on the command line for those runs; it must never appear in a normal-profile
+# feature tree.
+test-support = []
+
 [dev-dependencies]
 # Test-only: the never-connecting `Database` used by the engine smoke tests.
 waf-storage = { path = "../waf-storage", features = ["test-support"] }

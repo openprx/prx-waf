@@ -374,8 +374,9 @@ fn within_parse_caps(s: &str) -> bool {
 }
 
 /// The parse work, in units, of the last detector call on this thread that
-/// parsed, its fragment parse and document reparse together.
-#[cfg(test)]
+/// parsed, its fragment parse and document reparse together: for unit tests,
+/// and with the `test-support` feature for the timing harness.
+#[cfg(any(test, feature = "test-support"))]
 mod parse_work {
     use std::cell::Cell;
 
@@ -390,6 +391,19 @@ mod parse_work {
     pub(super) fn take() -> u64 {
         PARSE_WORK.with(|c| c.replace(0))
     }
+}
+
+/// Takes the parse-work units of the last [`XssDomDetector`] call on this
+/// thread.
+///
+/// The units are those of its fragment parse and document reparse together,
+/// or 0 if no call has parsed since the last take; the count is reset to 0.
+/// Only with the `test-support` feature, for the timing harness
+/// (`tests/lane2_html_cost_timing.rs`), which reports time per unit.
+#[cfg(feature = "test-support")]
+#[must_use]
+pub fn take_parse_work() -> u64 {
+    parse_work::take()
 }
 
 /// Test-only work counters for the HTML half of the detector: walk steps and
@@ -1205,7 +1219,7 @@ impl SemanticDetector for XssDomDetector {
         // empty.
         let meter = ParseMeter::new(XSS_MAX_PARSE_WORK);
         let parsed = parse_bounded(text, ParseKind::Fragment, &meter);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         parse_work::set(meter.spent());
         let Some(html) = parsed else {
             decline(state);
@@ -1237,7 +1251,7 @@ impl SemanticDetector for XssDomDetector {
             && state.try_take_html_parse_input_bytes(doc_input.len())
         {
             let reparsed = parse_bounded(doc_input, ParseKind::Document, &meter);
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             parse_work::set(meter.spent());
             match reparsed {
                 Some(document) => {
