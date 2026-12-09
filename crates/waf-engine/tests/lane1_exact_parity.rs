@@ -656,6 +656,9 @@ struct Diff {
     extra_hits: usize,
     /// The inputs with at least one such accepted verdict.
     extra_hit_inputs: usize,
+    /// Verdicts the oracle missed and production hit on the JSON or XML
+    /// members copy, accepted.
+    members_hits: usize,
     examples: Vec<String>,
 }
 
@@ -673,6 +676,7 @@ impl Diff {
         self.relaxed += part.relaxed;
         self.extra_hits += part.extra_hits;
         self.extra_hit_inputs += part.extra_hit_inputs;
+        self.members_hits += part.members_hits;
         self.examples.extend(part.examples);
         self.examples.truncate(25);
     }
@@ -681,8 +685,9 @@ impl Diff {
     fn summary(&self, label: &str) -> String {
         format!(
             "{label}: {} inputs compared; {} verdicts relaxed (oracle miss on a value with unmodelled body targets), \
-             {} of them hit on such a target and were accepted, on {} inputs",
-            self.checked, self.relaxed, self.extra_hits, self.extra_hit_inputs
+             {} of them hit on such a target and were accepted, on {} inputs; {} oracle misses hit on the members \
+             copy and were accepted",
+            self.checked, self.relaxed, self.extra_hits, self.extra_hit_inputs, self.members_hits
         )
     }
 
@@ -721,26 +726,41 @@ fn compare(oracle: &Oracle, production: &Production, value: &str, diff: &mut Dif
     // value, production may hit, but only on one of those later targets, which
     // it reads after the raw body missed; a hit on the raw body, and every
     // verdict where the oracle hits, is compared as before.
+    //
+    // A body that reads as JSON or XML also gets its members rendered as a
+    // delimited copy, the last body target (B53b D8), which the oracle does
+    // not model either. The same one-sided rule accepts a hit on it where the
+    // oracle misses.
     let later_targets = value.contains(['\\', '\0']);
     let ctx = body_ctx(value);
     let extra_hits = diff.extra_hits;
+    let hit_on = |hit: &Option<DetectionResult>, targets: &[&str]| {
+        hit.as_ref().is_some_and(|hit| {
+            targets
+                .iter()
+                .any(|target| hit.detail.contains(&format!("detected in {target}")))
+        })
+    };
     for detector in DETECTORS {
         let want = view.first_hit(oracle, detector, value);
         let hit = production.check(detector, &ctx);
         if later_targets && want.is_none() {
             diff.relaxed += 1;
-            if hit.as_ref().is_some_and(|hit| {
-                [
+            if hit_on(
+                &hit,
+                &[
                     "body(json-unescaped)",
                     "body(transcoded)",
                     "body(transcoded-json-unescaped)",
-                ]
-                .iter()
-                .any(|target| hit.detail.contains(&format!("detected in {target}")))
-            }) {
+                ],
+            ) {
                 diff.extra_hits += 1;
                 continue;
             }
+        }
+        if want.is_none() && hit_on(&hit, &["body(json-members)", "body(xml-members)"]) {
+            diff.members_hits += 1;
+            continue;
         }
         let have = hit.map(|hit| {
             let from_copy = hit.detail.ends_with(" after shell quote removal");
@@ -767,8 +787,74 @@ fn oracle_patterns() -> Vec<&'static str> {
             oracle::RCE_001_PIPE,
             oracle::RCE_001_LINE,
             oracle::RCE_001_QUOTED,
+            oracle::RCE_001_PAD,
         ])
         .collect()
+}
+
+/// Shape 7 (g) of [`oracle::RCE_001_PAD`] on its own: its last top-level
+/// branch, which B53a moved from the pattern into code. T2 counts the inputs
+/// that reach it, so a generator that stops aiming at it shows (B53a review
+/// P3-1).
+const RCE_001_PAD_G: &str = concat!(
+    r#"(?:^|[=?:,"'\[{(])(?:[^\s|;&`]{0,63}[0-9]|[^\s|;&`]{0,64}[./][A-Za-z0-9_-][^\s|;&`]{0,64})"#,
+    r"[^\S\n]*[^\S \t\n][^\S\n]*(?:[;&`]{1,2}|\|\|?)[ \t]*",
+    r"(?:whoami|uname|passthru|popen|mkfifo|chmod|nmap|ncat|wget|curl|bash|zsh",
+    r"|cat|ls|dir|sh|fish|nc|python[23]?|perl|ruby|php|exec|system|id|rm|echo|base64)",
+    r"(?:$|[^\w=.|-])",
+);
+
+/// How many generated inputs reach RCE-001's shape 7, and its (g) branch,
+/// on the oracle.
+#[derive(Default)]
+struct Shape7 {
+    /// Any branch of shape 7.
+    any: u64,
+    /// The (g) branch.
+    g: u64,
+    /// The (g) branch, and no other RCE-001 shape: base, pipe, line or
+    /// quoted.
+    g_only: u64,
+}
+
+impl Shape7 {
+    fn note(&mut self, oracle: &Oracle, g: &Regex, value: &str) {
+        if !oracle.pad.is_match(value) {
+            return;
+        }
+        self.any += 1;
+        if g.is_match(value) {
+            self.g += 1;
+            let other = oracle.rce_001.is_match(value)
+                || oracle.pipe.is_match(value)
+                || oracle.line.is_match(value)
+                || oracle.quoted.is_match(value);
+            if !other {
+                self.g_only += 1;
+            }
+        }
+    }
+
+    const fn add(&mut self, other: &Self) {
+        self.any += other.any;
+        self.g += other.g;
+        self.g_only += other.g_only;
+    }
+}
+
+#[test]
+fn the_shape_7_g_branch_is_the_oracle_text() {
+    let pad = oracle::RCE_001_PAD;
+    let start = pad.len() - RCE_001_PAD_G.len();
+    assert!(
+        pad.ends_with(RCE_001_PAD_G),
+        "RCE_001_PAD_G is not the tail of the oracle's shape 7"
+    );
+    assert_eq!(
+        pad.get(start - 1..start),
+        Some("|"),
+        "the (g) text is a whole top-level branch"
+    );
 }
 
 /// Inputs per generator stream. The streams are independent and seeded by
@@ -794,19 +880,21 @@ fn note_coverage(coverage: &mut Coverage, view: &OracleView) {
 }
 
 /// Compare `inputs` generated inputs, in streams of `STREAM_LEN` spread over
-/// the machine's threads. Returns the differences and the rules reached.
-fn generated_parity(seed: u64, inputs: u64, label: &str) -> (Diff, Coverage) {
+/// the machine's threads. Returns the differences, the rules reached and the
+/// inputs that reach shape 7.
+fn generated_parity(seed: u64, inputs: u64, label: &str) -> (Diff, Coverage, Shape7) {
     let streams = inputs.div_ceil(STREAM_LEN);
     let (oracle, production) = (Oracle::new(), Production::new());
+    let g = Regex::new(RCE_001_PAD_G).expect("oracle RCE-001 shape 7 (g)");
     let patterns = oracle_patterns();
     let literals = literal_tokens(patterns.iter().copied());
     let next = std::sync::atomic::AtomicU64::new(0);
     let threads = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-    let results: Vec<(Diff, Coverage)> = std::thread::scope(|scope| {
+    let results: Vec<(Diff, Coverage, Shape7)> = std::thread::scope(|scope| {
         let workers: Vec<_> = (0..threads)
             .map(|_| {
                 scope.spawn(|| {
-                    let (mut diff, mut coverage) = (Diff::default(), empty_coverage());
+                    let (mut diff, mut coverage, mut shape7) = (Diff::default(), empty_coverage(), Shape7::default());
                     loop {
                         let stream = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         if stream >= streams {
@@ -816,29 +904,32 @@ fn generated_parity(seed: u64, inputs: u64, label: &str) -> (Diff, Coverage) {
                             .shaped_by(patterns.iter().copied());
                         let len = STREAM_LEN.min(inputs - stream * STREAM_LEN);
                         for _ in 0..len {
-                            let view = compare(&oracle, &production, &generator.next_input(), &mut diff);
+                            let input = generator.next_input();
+                            let view = compare(&oracle, &production, &input, &mut diff);
                             note_coverage(&mut coverage, &view);
+                            shape7.note(&oracle, &g, &input);
                         }
                         if stream > 0 && stream.is_multiple_of(1_000) {
                             println!("{label}: stream {stream} of {streams} done");
                         }
                     }
-                    (diff, coverage)
+                    (diff, coverage, shape7)
                 })
             })
             .collect();
         workers.into_iter().map(|w| w.join().expect("parity worker")).collect()
     });
-    let (mut diff, mut coverage) = (Diff::default(), empty_coverage());
-    for (part, seen) in results {
+    let (mut diff, mut coverage, mut shape7) = (Diff::default(), empty_coverage(), Shape7::default());
+    for (part, seen, shape) in results {
         diff.add(part);
+        shape7.add(&shape);
         for (all, one) in coverage.iter_mut().zip(seen) {
             for (count, hits) in all.iter_mut().zip(one) {
                 *count += hits;
             }
         }
     }
-    (diff, coverage)
+    (diff, coverage, shape7)
 }
 
 /// The rules no input reached, as `detector rule n`.
@@ -855,17 +946,23 @@ fn missing_rules(coverage: &Coverage) -> Vec<String> {
         .collect()
 }
 
-/// `inputs` generated inputs: no difference, and every rule reached, since a
-/// parity test whose inputs never match would pass vacuously.
+/// `inputs` generated inputs: no difference, and every rule reached, shape 7
+/// (g) included, since a parity test whose inputs never match would pass
+/// vacuously.
 fn assert_generated_parity(inputs: u64, label: &str) {
-    let (diff, coverage) = generated_parity(0x0B53_7200, inputs, label);
+    let (diff, coverage, shape7) = generated_parity(0x0B53_7200, inputs, label);
     println!("{}", diff.summary(label));
     for (detector, counts) in DETECTORS.iter().zip(&coverage) {
         println!("{label}: {detector} inputs per rule {counts:?}");
     }
+    println!(
+        "{label}: RCE-001 shape 7 reached by {} inputs, its (g) branch by {}, {} of them with no other RCE-001 shape",
+        shape7.any, shape7.g, shape7.g_only
+    );
     diff.assert_none(label);
     let missing = missing_rules(&coverage);
     assert!(missing.is_empty(), "rules the generator never reaches: {missing:?}");
+    assert!(shape7.g_only > 0, "no input reaches shape 7 (g) on its own");
 }
 
 #[test]
@@ -908,7 +1005,7 @@ fn fixture_rows_match_the_oracle() {
 #[test]
 #[ignore = "soak: 10 million inputs, run once by the runner in release"]
 fn soak_matches_the_oracle() {
-    let (diff, _) = generated_parity(0x0B53_7201_0000_0000, SOAK_INPUTS, "soak");
+    let (diff, _, _) = generated_parity(0x0B53_7201_0000_0000, SOAK_INPUTS, "soak");
     println!("{}", diff.summary("soak"));
     diff.assert_none("soak");
     let (oracle, production) = (Oracle::new(), Production::new());
