@@ -649,6 +649,13 @@ fn body_ctx(value: &str) -> RequestCtx {
 struct Diff {
     count: usize,
     checked: usize,
+    /// Verdicts on a value with targets the oracle does not model where the
+    /// oracle missed: compared only when production hit the raw body.
+    relaxed: usize,
+    /// Of those, the verdicts production hit on such a target, accepted.
+    extra_hits: usize,
+    /// The inputs with at least one such accepted verdict.
+    extra_hit_inputs: usize,
     examples: Vec<String>,
 }
 
@@ -658,6 +665,25 @@ impl Diff {
         if self.examples.len() < 25 {
             self.examples.push(what);
         }
+    }
+
+    fn add(&mut self, part: Self) {
+        self.count += part.count;
+        self.checked += part.checked;
+        self.relaxed += part.relaxed;
+        self.extra_hits += part.extra_hits;
+        self.extra_hit_inputs += part.extra_hit_inputs;
+        self.examples.extend(part.examples);
+        self.examples.truncate(25);
+    }
+
+    /// The comparison counts, one line.
+    fn summary(&self, label: &str) -> String {
+        format!(
+            "{label}: {} inputs compared; {} verdicts relaxed (oracle miss on a value with unmodelled body targets), \
+             {} of them hit on such a target and were accepted, on {} inputs",
+            self.checked, self.relaxed, self.extra_hits, self.extra_hit_inputs
+        )
     }
 
     fn assert_none(&self, label: &str) {
@@ -689,17 +715,34 @@ fn compare(oracle: &Oracle, production: &Production, value: &str, diff: &mut Dif
         return view;
     }
     // A body with a backslash escape is also read JSON-unescaped, and a
-    // NUL-interleaved one transcoded, as targets after the raw body; the
-    // oracle does not model those, so for such a value only a hit on the raw
-    // body, which comes first, fixes the verdict.
+    // NUL-interleaved one transcoded, as targets after the raw body
+    // (`request_targets` in `checks/mod.rs`). The oracle models the raw body
+    // only. The relaxation is one-sided: where the oracle misses on such a
+    // value, production may hit, but only on one of those later targets, which
+    // it reads after the raw body missed; a hit on the raw body, and every
+    // verdict where the oracle hits, is compared as before.
     let later_targets = value.contains(['\\', '\0']);
     let ctx = body_ctx(value);
+    let extra_hits = diff.extra_hits;
     for detector in DETECTORS {
         let want = view.first_hit(oracle, detector, value);
+        let hit = production.check(detector, &ctx);
         if later_targets && want.is_none() {
-            continue;
+            diff.relaxed += 1;
+            if hit.as_ref().is_some_and(|hit| {
+                [
+                    "body(json-unescaped)",
+                    "body(transcoded)",
+                    "body(transcoded-json-unescaped)",
+                ]
+                .iter()
+                .any(|target| hit.detail.contains(&format!("detected in {target}")))
+            }) {
+                diff.extra_hits += 1;
+                continue;
+            }
         }
-        let have = production.check(detector, &ctx).map(|hit| {
+        let have = hit.map(|hit| {
             let from_copy = hit.detail.ends_with(" after shell quote removal");
             (hit.rule_id.unwrap_or_default(), from_copy)
         });
@@ -709,6 +752,7 @@ fn compare(oracle: &Oracle, production: &Production, value: &str, diff: &mut Dif
             ));
         }
     }
+    diff.extra_hit_inputs += usize::from(diff.extra_hits > extra_hits);
     view
 }
 
@@ -787,16 +831,13 @@ fn generated_parity(seed: u64, inputs: u64, label: &str) -> (Diff, Coverage) {
     });
     let (mut diff, mut coverage) = (Diff::default(), empty_coverage());
     for (part, seen) in results {
-        diff.count += part.count;
-        diff.checked += part.checked;
-        diff.examples.extend(part.examples);
+        diff.add(part);
         for (all, one) in coverage.iter_mut().zip(seen) {
             for (count, hits) in all.iter_mut().zip(one) {
                 *count += hits;
             }
         }
     }
-    diff.examples.truncate(25);
     (diff, coverage)
 }
 
@@ -818,7 +859,7 @@ fn missing_rules(coverage: &Coverage) -> Vec<String> {
 /// parity test whose inputs never match would pass vacuously.
 fn assert_generated_parity(inputs: u64, label: &str) {
     let (diff, coverage) = generated_parity(0x0B53_7200, inputs, label);
-    println!("{label}: {} inputs compared", diff.checked);
+    println!("{}", diff.summary(label));
     for (detector, counts) in DETECTORS.iter().zip(&coverage) {
         println!("{label}: {detector} inputs per rule {counts:?}");
     }
@@ -853,6 +894,7 @@ fn fixture_rows_match_the_oracle() {
     for value in &inputs {
         compare(&oracle, &production, value, &mut diff);
     }
+    println!("{}", diff.summary("fixtures"));
     diff.assert_none("fixtures");
 }
 
@@ -867,7 +909,7 @@ fn fixture_rows_match_the_oracle() {
 #[ignore = "soak: 10 million inputs, run once by the runner in release"]
 fn soak_matches_the_oracle() {
     let (diff, _) = generated_parity(0x0B53_7201_0000_0000, SOAK_INPUTS, "soak");
-    println!("soak: {} inputs compared", diff.checked);
+    println!("{}", diff.summary("soak"));
     diff.assert_none("soak");
     let (oracle, production) = (Oracle::new(), Production::new());
     let mut diff = Diff::default();
@@ -880,5 +922,6 @@ fn soak_matches_the_oracle() {
             if diff.count == before { "same" } else { "DIFFERENT" }
         );
     }
+    println!("{}", diff.summary("corpus"));
     diff.assert_none("corpus");
 }
