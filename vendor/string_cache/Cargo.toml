@@ -27,18 +27,13 @@ readme = "README.md"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/servo/string-cache"
 
+# False positive: used under its lib name `debug_unreachable` (src/atom.rs).
+[package.metadata.cargo-machete]
+ignored = ["new_debug_unreachable"]
+
 [lib]
 name = "string_cache"
 path = "src/lib.rs"
-
-[[example]]
-name = "simple"
-path = "examples/simple.rs"
-
-[[test]]
-name = "small-stack"
-path = "tests/small-stack.rs"
-harness = false
 
 [dependencies.malloc_size_of]
 version = "0.1"

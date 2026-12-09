@@ -34,9 +34,16 @@ web_atoms) interns every tag and attribute name with it.
   one call, in total and per name (B10b design, Addendum 1, A1.9).
 - This section of the README is added. The upstream README follows it
   unchanged.
+- `Cargo.toml`, two changes to the published, normalised manifest: the
+  `[[example]]` (`examples/simple.rs`) and `[[test]]`
+  (`tests/small-stack.rs`) entries are removed, because those files are not
+  copied, and a `[package.metadata.cargo-machete]` section ignores
+  `new_debug_unreachable`, which the crate uses under its lib name
+  `debug_unreachable` (`src/atom.rs`) and `cargo machete` would otherwise
+  report as unused.
 - Nothing else differs from the published package. Its `.cargo_vcs_info.json`,
   `.github/`, `.gitignore`, `Cargo.lock`, `Cargo.toml.orig`, `examples/` and
-  `tests/` are not copied; `Cargo.toml` is the published, normalised one.
+  `tests/` are not copied.
 
 To see the whole difference, compare with the registry copy:
 
