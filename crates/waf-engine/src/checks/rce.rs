@@ -4,7 +4,7 @@ use std::sync::LazyLock;
 use regex::{Regex, RegexSet};
 use waf_common::{DetectionResult, Phase, RequestCtx};
 
-use super::lane1_match::{self, DFA_2_MIB, Lane1Regex};
+use super::lane1_match::{self, Lane1Regex};
 use super::{Check, Lane1BodyBudget, Lane1Detector};
 
 static RCE_DESCS: &[&str] = &[
@@ -262,8 +262,21 @@ const RCE_SET_REGEX: Lane1Regex = Lane1Regex {
     patterns: RCE_PATTERNS,
     set: true,
     finds: false,
-    dfa_size_limit: DFA_2_MIB,
+    dfa_size_limit: RCE_SET_DFA_SIZE_LIMIT,
 };
+
+/// [`RCE_SET`]'s lazy DFA cache capacity, per thread: the 16 MiB ceiling. RCE-020's
+/// token run, `(?:[^\s;|&]{1,40}[ \t]+){0,4}`, multiplies the states of the
+/// value-boundary prefix that RCE-001, RCE-003 and RCE-007 share: one 64 KiB
+/// input built against RCE-020 (`t-nc` in the DFA stability corpus) fills
+/// 13.1 MiB on its own, and the whole corpus 15 MiB with two cache clears. At
+/// 4 or 8 MiB the corpus run gives up.
+const RCE_SET_DFA_SIZE_LIMIT: usize = 16 << 20;
+
+/// The lazy DFA cache capacity of each RCE-001 matcher, per thread. Over the
+/// DFA stability corpus the base pattern fills 1.05 MiB and the quoted shape
+/// 0.55 MiB; at 2 MiB the base pattern thrashed on benign prose.
+const RCE_001_DFA_SIZE_LIMIT: usize = 4 << 20;
 
 /// The rule (RCE-001 is 0) each [`RCE_SET`] pattern reports, by set index.
 /// RCE-002 (rule 1) is matched by [`lane1_match::rce_002`] instead.
@@ -428,7 +441,7 @@ const RCE_001_BASE_REGEX: Lane1Regex = Lane1Regex {
     patterns: &[RCE_001],
     set: false,
     finds: false,
-    dfa_size_limit: DFA_2_MIB,
+    dfa_size_limit: RCE_001_DFA_SIZE_LIMIT,
 };
 const RCE_001_PIPE_REGEX: Lane1Regex = Lane1Regex {
     name: "RCE-001 pipe shape",

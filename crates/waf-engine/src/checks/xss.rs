@@ -39,8 +39,13 @@ const XSS_SET_REGEX: Lane1Regex = Lane1Regex {
     patterns: XSS_PATTERNS,
     set: true,
     finds: false,
-    dfa_size_limit: DFA_2_MIB,
+    dfa_size_limit: XSS_SET_DFA_SIZE_LIMIT,
 };
+
+/// [`XSS_SET`]'s lazy DFA cache capacity, per thread. The set fills 0.75 MiB
+/// over the DFA stability corpus; 4 MiB is what the B53 design measured for
+/// inputs built against the bounded `\w` and `[\w$.]` runs of XSS-003.
+const XSS_SET_DFA_SIZE_LIMIT: usize = 4 << 20;
 
 /// The rule (XSS-001 is 0) each [`XSS_SET`] pattern reports, by set index.
 const XSS_RULE_OF_SET: [usize; 15] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];

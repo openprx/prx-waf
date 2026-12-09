@@ -3,7 +3,7 @@ use std::sync::LazyLock;
 use regex::RegexSet;
 use waf_common::{DetectionResult, Phase, RequestCtx};
 
-use super::lane1_match::{self, DFA_2_MIB, Lane1Regex, SQLI_002_GAPS, Sqli002Gaps};
+use super::lane1_match::{self, Lane1Regex, SQLI_002_GAPS, Sqli002Gaps};
 use super::{Check, Lane1BodyBudget, Lane1Detector};
 
 /// Pattern descriptions aligned by index with `SQLI_SET` patterns.
@@ -41,8 +41,14 @@ const SQLI_SET_REGEX: Lane1Regex = Lane1Regex {
     patterns: SQLI_PATTERNS,
     set: true,
     finds: false,
-    dfa_size_limit: DFA_2_MIB,
+    dfa_size_limit: SQLI_SET_DFA_SIZE_LIMIT,
 };
+
+/// [`SQLI_SET`]'s lazy DFA cache capacity, per thread. The meta engine runs a
+/// set on its lazy DFA only if the reverse DFA builds too, and that needs a
+/// cache of at least 5.75 MiB here; below it every search runs on the
+/// `PikeVM`. The forward DFA fills 2.7 MiB over the DFA stability corpus.
+const SQLI_SET_DFA_SIZE_LIMIT: usize = 8 << 20;
 
 /// The rule (SQLI-001 is 0) each [`SQLI_SET`] pattern reports, by set index.
 const SQLI_RULE_OF_SET: [usize; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
