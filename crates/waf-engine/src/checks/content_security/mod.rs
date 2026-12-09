@@ -2965,9 +2965,11 @@ mod tests {
             assert!(st.lane2_header_deadline_expired() && v.degraded, "{mode}");
             assert!(!st.lane2_deadline_expired(), "{mode}: 2 ms of 5: the request goes on");
 
-            // A second header phase of the same request runs nothing.
+            // A second header phase of the same request runs nothing, and
+            // is charged nothing.
             let _ = sub.evaluate_scoped(&req, InspectionScope::Header, &mut st);
             assert_eq!(calls.get(), (1, 1, 0, 0), "{mode}: the slice is spent");
+            assert!(!st.lane2_deadline_expired(), "{mode}: 2 ms of 5 after both");
 
             // The body runs the detectors the header phase never reached.
             let _ = sub.evaluate_scoped(&ctx(), InspectionScope::Body, &mut st);
@@ -2998,6 +3000,13 @@ mod tests {
                 "{mode}: the header phase is charged its 2 ms slice, not 10 ms"
             );
             assert!(st.lane2_header_deadline_expired() && v.degraded, "{mode}");
+            // A second header phase adds nothing: the slice caps the scope's
+            // charges together (fix round 3), not each one.
+            let _ = sub.evaluate_scoped(&req, InspectionScope::Header, &mut st);
+            assert!(
+                !st.lane2_deadline_expired(),
+                "{mode}: a second header phase leaves the body its share"
+            );
 
             let _ = sub.evaluate_scoped(&ctx(), InspectionScope::Body, &mut st);
             assert_eq!(

@@ -218,6 +218,9 @@ pub struct ContentInspectionState {
     /// Lane 2 time already spent on this request by earlier phases and body
     /// windows, charged by [`Self::charge_lane2_time`].
     lane2_spent: Duration,
+    /// The part of `lane2_spent` charged in the header scope, which together
+    /// may not pass the header slice (B10 fix round 3).
+    lane2_header_charged: Duration,
     /// Set once the Lane 2 deadline has expired; every later phase and window
     /// of the request skips Lane 2.
     lane2_deadline_expired: bool,
@@ -268,6 +271,7 @@ impl ContentInspectionState {
             degraded: false,
             scope: InspectionScope::Body,
             lane2_spent: Duration::ZERO,
+            lane2_header_charged: Duration::ZERO,
             lane2_deadline_expired: false,
             lane2_header_deadline_expired: false,
             semantic_evaluations: 0,
@@ -314,28 +318,40 @@ impl ContentInspectionState {
     }
 
     /// Add the Lane 2 time one phase or window spent to the request's total.
-    /// The header phase is charged at most its slice (see
+    /// The header scope is charged at most its slice in all (see
     /// [`Self::chargeable_lane2_time`]).
     pub const fn charge_lane2_time(&mut self, spent: Duration) {
-        self.lane2_spent = self.lane2_spent.saturating_add(self.chargeable_lane2_time(spent));
+        let charged = self.chargeable_lane2_time(spent);
+        self.lane2_spent = self.lane2_spent.saturating_add(charged);
+        if matches!(self.scope, InspectionScope::Header) {
+            self.lane2_header_charged = self.lane2_header_charged.saturating_add(charged);
+        }
     }
 
     /// The part of `spent`, Lane 2 time in the current phase, that counts
-    /// against the request's deadline (B10 fix round 2).
+    /// against the request's deadline (B10 fix rounds 2 and 3).
     ///
-    /// In the header scope that is at most the header slice. The slice is
-    /// checked between calls, so one header call can run past it, even past
-    /// the whole deadline; charging that overshoot to the request would leave
-    /// the body nothing, which is what the slice exists to prevent. With the
-    /// cap, the body windows keep at least `lane2_deadline_ms` minus the
-    /// slice, and a request's Lane 2 time is bounded by the deadline plus one
-    /// call's overshoot per phase. Outside the header scope all of it counts.
+    /// In the header scope that is at most what is left of the header slice,
+    /// across every charge of the scope (fix round 3: the cap was per charge
+    /// before, so two header charges could spend twice the slice). The slice
+    /// is checked between calls, so one header call can run past it, even
+    /// past the whole deadline; charging that overshoot to the request would
+    /// leave the body nothing, which is what the slice exists to prevent. With
+    /// the cap, the body windows keep at least `lane2_deadline_ms` minus the
+    /// slice. A detector call that is already running is never cut short; a
+    /// request's Lane 2 time is bounded by the deadline plus one detector call
+    /// per phase (the header phase, and the body window in which the deadline
+    /// passes), about 3.5 ms each at the defaults (`docs/dos-budget.md` §2.1).
+    /// Outside the header scope all of it counts.
     const fn chargeable_lane2_time(&self, spent: Duration) -> Duration {
         match self.scope {
             InspectionScope::Header => {
-                let slice = self.budget.lane2_deadline_in(InspectionScope::Header);
-                if spent.as_nanos() > slice.as_nanos() {
-                    slice
+                let left = self
+                    .budget
+                    .lane2_deadline_in(InspectionScope::Header)
+                    .saturating_sub(self.lane2_header_charged);
+                if spent.as_nanos() > left.as_nanos() {
+                    left
                 } else {
                     spent
                 }
@@ -807,6 +823,33 @@ mod tests {
         st.charge_lane2_time(Duration::from_millis(10));
         st.begin_scope(InspectionScope::Body);
         assert!(st.lane2_deadline_reached(Duration::ZERO));
+    }
+
+    /// B10 fix round 3 (round-2 review P3): the header slice caps the header
+    /// scope's charges together, not each charge. Two header-scope charges of
+    /// one and a half slices each are charged one slice in all.
+    #[test]
+    fn the_header_phase_is_charged_at_most_its_slice_across_calls() {
+        let mut st = ContentInspectionState::new(tiny_budget());
+        let slice = st.budget().lane2_deadline_in(InspectionScope::Header);
+        assert_eq!(slice, Duration::from_millis(2), "the tiny budget's slice");
+        st.begin_scope(InspectionScope::Header);
+        st.charge_lane2_time(slice * 3 / 2);
+        assert!(
+            !st.lane2_request_deadline_reached(slice * 3 / 2),
+            "the rest of the slice is all a second header call can be charged"
+        );
+        st.charge_lane2_time(slice * 3 / 2);
+        assert_eq!(st.lane2_spent, slice, "two header charges of 1.5 slices are one slice");
+        st.begin_scope(InspectionScope::Body);
+        assert!(!st.lane2_deadline_reached(Duration::from_millis(2)), "3 ms are left");
+        assert!(st.lane2_deadline_reached(Duration::from_millis(3)));
+        st.charge_lane2_time(Duration::from_millis(1));
+        assert_eq!(
+            st.lane2_spent,
+            slice + Duration::from_millis(1),
+            "the body is charged in full"
+        );
     }
 
     /// B10 review F5: a header cap above its request-wide cap changes
