@@ -16,10 +16,12 @@ cargo-fuzz = true
 [workspace]
 members = ["."]
 
-# The root workspace's patch does not reach this workspace, and waf-engine
-# needs the patched string_cache (`vendor/string_cache/README.md`): keep this
-# entry the same as the root `Cargo.toml`'s.
+# The root workspace's patches do not reach this workspace: gateway needs the
+# patched h3 (`vendor/h3/README.md`) and waf-engine the patched string_cache
+# (`vendor/string_cache/README.md`). Keep these entries the same as the root
+# `Cargo.toml`'s.
 [patch.crates-io]
+h3 = { path = "../vendor/h3" }
 string_cache = { path = "../vendor/string_cache" }
 
 [dependencies]

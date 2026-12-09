@@ -33,3 +33,7 @@ __pycache__/
 # Root-level tools/ was a duplicate of rules/tools/ — canonical path is rules/tools/
 /tools/
 .claude/worktrees/
+# Written by `cargo test --manifest-path vendor/h3/Cargo.toml` (the crate's own
+# unit tests): the vendored crate is outside the workspace, so it resolves its
+# own lockfile there. The workspace build uses the root Cargo.lock.
+/vendor/h3/Cargo.lock
