@@ -60,3 +60,32 @@ extern crate self as h3;
 /// a dependency change that silently drops the patch fails the build instead.
 #[doc(hidden)]
 pub const VENDOR_FRAME_BOUND: u32 = 1;
+
+/// Process-wide high-water marks of the bytes h3's frame streams hold, for
+/// tests that drive a server over a real connection (vendored patch). Compiled
+/// only with the `held-bytes-probe` feature, which prx-waf enables through a
+/// dev-dependency alone, so no production build carries it.
+#[cfg(feature = "held-bytes-probe")]
+#[doc(hidden)]
+pub mod held_bytes_probe {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static BEFORE_READ: AtomicUsize = AtomicUsize::new(0);
+    static AFTER_READ: AtomicUsize = AtomicUsize::new(0);
+
+    /// The most bytes a frame stream held when it read more from its QUIC
+    /// stream.
+    pub fn peak_before_read() -> usize {
+        BEFORE_READ.load(Ordering::Relaxed)
+    }
+
+    /// The most bytes a frame stream held right after such a read.
+    pub fn peak_after_read() -> usize {
+        AFTER_READ.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn record(before: usize, after: usize) {
+        BEFORE_READ.fetch_max(before, Ordering::Relaxed);
+        AFTER_READ.fetch_max(after, Ordering::Relaxed);
+    }
+}

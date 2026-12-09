@@ -41,6 +41,7 @@ license = "MIT"
 repository = "https://github.com/hyperium/h3"
 
 [features]
+held-bytes-probe = []
 i-implement-a-third-party-backend-and-opt-into-breaking-changes = []
 tracing = ["dep:tracing"]
 

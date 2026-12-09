@@ -13,8 +13,11 @@ Why: h3 0.0.8 applies its `max_field_section_size` only to a field section
 it has decoded. A frame it must hold whole to parse it (a request's HEADERS,
 trailing HEADERS, and the frames of the control stream) was received in full
 before any size check, and so was a frame of unknown type, which was skipped
-only once complete. The changes bound what h3 holds by the same setting, and
-make no other change to what it accepts.
+only once complete. A frame stream also read another chunk from QUIC for
+every frame it returned, so frames already received could sit behind newer
+data. The changes bound what h3 holds by the same setting. The only other
+change to what it accepts is that a DATA frame cut short by the end of its
+stream is now always an error, as RFC 9114 section 7.1 requires.
 
 - `src/proto/frame.rs`: `Frame::decode` takes a payload ceiling and
   classifies a frame from its type and length, before it waits for any
@@ -40,6 +43,16 @@ make no other change to what it accepts.
   - `FrameStream::new_with_max_buffered_frame` is added. `FrameStream::new`
     keeps a ceiling of 1 MiB (`DEFAULT_MAX_BUFFERED_FRAME`), which only the
     client's request streams use.
+  - `FrameStream::poll_next` decodes the frames already buffered before it
+    reads more, and `poll_data` reads only into an empty buffer. A stream so
+    holds at most one incomplete frame, within the ceiling, plus the chunk
+    just read, however small its frames. Upstream made the same change to
+    `poll_next` after 0.0.8 (hyperium/h3#344).
+  - With reads only into an empty buffer, the end of the stream inside a
+    DATA frame is always found by `poll_data`, and is `UnexpectedEnd`
+    (H3_FRAME_ERROR). 0.0.8 reported it only when the frame's last bytes
+    were still buffered as the end was read, and otherwise ended the body
+    as if the frame were complete.
   - `max_buffered_frame(limit)` is `limit + 2`: the 2-byte QPACK field
     section prefix while the dynamic table is off. A field line never
     encodes longer than RFC 9114 section 4.2.2 counts it, unless its strings
@@ -72,23 +85,32 @@ make no other change to what it accepts.
   message (H3_MESSAGE_ERROR), instead of a panic.
 - `src/lib.rs`: the marker `VENDOR_FRAME_BOUND`, which the gateway reads at
   compile time. The `#[cfg(test)] mod tests;` line goes with `src/tests/`.
+- `src/lib.rs`, `src/frame.rs`: the `held-bytes-probe` feature, off by
+  default, records process-wide high-water marks of the bytes frame streams
+  hold, before and right after each read, in `held_bytes_probe`. The gateway
+  turns it on through its dev-dependency only, for
+  `crates/gateway/tests/h3_frame_bound.rs`; a `cargo build` of the binary
+  does not compile it.
 - No warnings on the workspace toolchain: `'_` on elided lifetimes in
   `src/buf.rs`, `src/shared_state.rs`, `src/qpack/dynamic.rs` and
   `src/qpack/prefix_string/decode.rs`; in `src/stream.rs` an unused import,
   a binding used only with `tracing`, and a variant field that was never
   read. None changes behaviour.
 - `Cargo.toml`: the dev-dependencies are trimmed to what the kept unit tests
-  use, and `http` asks for 1.1, the first release with the `HeaderMap`
-  `try_*` methods. `version` stays `0.0.8`, so the patch matches.
+  use, `http` asks for 1.1, the first release with the `HeaderMap`
+  `try_*` methods, and the `held-bytes-probe` feature is declared.
+  `version` stays `0.0.8`, so the patch matches.
 - Unit tests are added in `src/buf.rs` (the count against a walk of the
   list, as a property test), `src/proto/frame.rs` (classification from the
   header, the ceiling at and one past the declared length, every held type,
   lengths past `u32`), `src/frame.rs` (unknown payloads discarded chunk by
   chunk, a 4 GiB unknown frame with nothing held, refusal and release,
-  truncation) and `src/proto/headers.rs` (too many fields). The upstream
-  tests in the kept modules still pass; those that called
-  `Frame::decode` pass it a ceiling, and the two unknown-frame tests check
-  `SkipUnknown`.
+  truncation, and small held and DATA frames read from a stream that always
+  has more, with what is held checked after each) and
+  `src/proto/headers.rs` (too many fields). The upstream tests in the kept
+  modules still pass; those that called `Frame::decode` pass it a ceiling,
+  the two unknown-frame tests check `SkipUnknown`, and
+  `poll_data_unexpected_end` receives the buffered byte before the error.
 - This section of the README is added. The upstream README follows it
   unchanged.
 - Nothing else differs from the published package. Its
