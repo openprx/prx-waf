@@ -1197,6 +1197,352 @@ fn review_r3_shapes() -> Result<Vec<(String, String)>, nix::Error> {
     Ok(v)
 }
 
+/// Tag-free tails the gate cannot stop in, since it suspends the tokenizer
+/// only at a tag: each fills the view to its end (B10 review R3-3).
+const TAILS: [(&str, &str); 5] = [
+    ("NUL", "\0"),
+    ("&CounterClockwiseContourIntegra", "&CounterClockwiseContourIntegra"),
+    ("<!---->", "<!---->"),
+    ("CR LF", "\r\n"),
+    ("&#x0;", "&#x0;"),
+];
+
+/// The largest `r` up to `hi` for which `make(r)` fits in `cap` bytes and
+/// `accept` holds of what the detector does with it, by bisection; 0 if none.
+fn largest_where(
+    make: &dyn Fn(usize) -> String,
+    hi: usize,
+    cap: usize,
+    accept: fn(Decision) -> bool,
+) -> Result<usize, nix::Error> {
+    let (mut lo, mut hi) = (0usize, hi);
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let text = make(mid);
+        if text.len() <= cap && accept(detector_pair(&text)?.1) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    Ok(lo)
+}
+
+/// The edge of a family that grows with `n`: the largest `n` up to `hi` the
+/// detector parses whole within `cap` bytes, and the next, if it fits.
+fn push_edge(
+    v: &mut Vec<(String, String)>,
+    label: &str,
+    make: &dyn Fn(usize) -> String,
+    hi: usize,
+    cap: usize,
+) -> Result<(), nix::Error> {
+    let n = largest_where(make, hi, cap, |d| d == Decision::Parsed)?;
+    for (n, at) in [(n, "most admitted"), (n + 1, "one more")] {
+        let text = make(n);
+        if text.len() <= cap {
+            v.push((format!("{label} n={n} ({at}), {} KiB", cap / 1024), text));
+        }
+    }
+    Ok(())
+}
+
+/// `prefix`, then `tags` tags of `per_tag` of `names` each, named by `hosts`
+/// in turn, each name bare or `=1`.
+fn merge_run(prefix: &str, hosts: &[&str], names: &[String], tags: usize, per_tag: usize, value: bool) -> String {
+    let mut s = String::from(prefix);
+    for (host, chunk) in hosts.iter().cycle().zip(names.chunks(per_tag.max(1)).take(tags)) {
+        let _ = write!(s, "<{host}");
+        for name in chunk {
+            let _ = if value {
+                write!(s, " {name}=1")
+            } else {
+                write!(s, " {name}")
+            };
+        }
+        s.push('>');
+    }
+    s
+}
+
+/// `<{name}>` with the `k` attributes `a0` … and nothing distinct: every
+/// such tag has one signature.
+fn same_tag(name: &str, k: usize) -> String {
+    let mut s = format!("<{name}");
+    for a in 0..k {
+        let _ = write!(s, " a{a:x}");
+    }
+    s.push('>');
+    s
+}
+
+/// A family of shapes that grows with `r`: a label, the most `r` can be, and
+/// the shape.
+type Family<'a> = (&'static str, usize, Box<dyn Fn(usize) -> String + 'a>);
+
+/// The families that spend a budget, after `prefix`, within `cap` bytes:
+/// the costliest per unit, and the costliest per byte (S4 and S5).
+fn spending_families(prefix: &str, cap: usize) -> Vec<Family<'_>> {
+    let f = 45 * cap / (16 * 1024);
+    let pool = descending_names(256 * 64);
+    let held: Vec<String> = pool.iter().take(64).cycle().take(256 * 64).cloned().collect();
+    vec![
+        (
+            "held-name <html>",
+            255,
+            Box::new(move |r| merge_run(prefix, &["html"], &held, r, 64, false)),
+        ),
+        (
+            "fresh-name <p>",
+            255,
+            Box::new(move |r| merge_run(prefix, &["p"], &pool, r, 64, false)),
+        ),
+        ("misnested <a>", 28, Box::new(move |r| misnested(prefix, "a", r, 63, 8))),
+        (
+            "nested <nobr>",
+            28,
+            Box::new(move |r| misnested(prefix, "nobr", r, 63, 8)),
+        ),
+        (
+            "Noah's Ark",
+            250,
+            Box::new(move |r| format!("{prefix}{}", noahs_ark_s(r, 62))),
+        ),
+        (
+            "reconstruction",
+            200,
+            Box::new(move |r| format!("{prefix}{}", recon("<p>", "b", f, 63, "<p>x", r))),
+        ),
+    ]
+}
+
+/// The design's Addendum 1 search shapes, S1 to S9, within `cap` bytes:
+/// 16 KiB for a body view, 8 KiB for the header form. Every label starts with
+/// the shape's number; the edge of each family is found by bisection.
+fn addendum_shapes(cap: usize) -> Result<Vec<(String, String)>, nix::Error> {
+    let kib = cap / 1024;
+    let pool = descending_names(256 * 64);
+    let mut v: Vec<(String, String)> = Vec::new();
+    // S1: the other routes to the root merge. Any `<html` starts a document
+    // reparse of the view from there; a route before the first `<html` is
+    // taken by the fragment parse only, one after a host tag by both.
+    // `<template>` ignores the merge, as a control.
+    for (route, prefix) in [
+        ("in table", "<table>"),
+        ("in table, both parses", "<body><table>"),
+        ("in select", "<select>"),
+        ("in select, both parses", "<body><select>"),
+        ("in caption", "<table><caption>"),
+        ("in caption, both parses", "<body><table><caption>"),
+        ("after </body> (reparse)", "<body>x</body>"),
+        ("after </html> (reparse)", "<body>x</body></html>"),
+        ("in head (reparse)", "<html><head>"),
+        ("in frameset (reparse)", "<html><frameset>"),
+        ("-control in template", "<template>"),
+        ("-control in template, both parses", "<body><template>"),
+    ] {
+        let (shape, route) = route
+            .strip_prefix("-control ")
+            .map_or(("S1", route), |r| ("S1-control", r));
+        let make = |n: usize| merge_run(prefix, &["html"], &pool, n, 64, false);
+        push_edge(
+            &mut v,
+            &format!("{shape} <html> of 64 new names {route}"),
+            &make,
+            255,
+            cap,
+        )?;
+        v.push((
+            format!("{shape} <html> of 64 new names {route}, to {kib} KiB"),
+            fit(&make, cap),
+        ));
+    }
+    // S2: root and body merges alternated, two lists in the reparse.
+    for prefix in ["x", "<body>"] {
+        let make = |n: usize| merge_run(prefix, &["html", "body"], &pool, n, 64, false);
+        push_edge(
+            &mut v,
+            &format!("S2 {prefix} then <html> / <body> alternated"),
+            &make,
+            255,
+            cap,
+        )?;
+        v.push((
+            format!("S2 {prefix} then <html> / <body> alternated, to {kib} KiB"),
+            fit(&make, cap),
+        ));
+    }
+    // S3: a root merge, then another family spending the rest of the budget.
+    // The root's names are new, or after the first tag held: held names cost
+    // few units per byte but the most time per unit.
+    let held: Vec<String> = pool.iter().take(64).cycle().take(256 * 64).cloned().collect();
+    let roots = [256usize, 512, 832].map(|count| {
+        (
+            format!("<html> {count} names"),
+            merge_run("", &["html"], &pool, count / 64, 64, false),
+        )
+    });
+    let held_roots = [8usize, 16, 24, 32, 40, 48, 56, 64].map(|tags| {
+        (
+            format!("held-name <html> x {tags}"),
+            merge_run("", &["html"], &held, tags, 64, false),
+        )
+    });
+    for (root_label, root) in roots.iter().chain(&held_roots) {
+        for (family, hi, make) in spending_families(root, cap) {
+            push_edge(&mut v, &format!("S3 {root_label} + {family}"), &*make, hi, cap)?;
+        }
+    }
+    // S4: repeated <html> (or <body> in the reparse) of names already held.
+    let held: Vec<String> = pool.iter().take(64).cycle().take(256 * 64).cloned().collect();
+    for (prefix, host) in [("", "html"), ("x", "body")] {
+        let make = |n: usize| merge_run(prefix, &[host], &held, n, 64, false);
+        push_edge(
+            &mut v,
+            &format!("S4 {prefix}<{host}> of 64 names already held"),
+            &make,
+            255,
+            cap,
+        )?;
+        v.push((
+            format!("S4 {prefix}<{host}> of 64 names already held, to {kib} KiB"),
+            fit(&make, cap),
+        ));
+    }
+    // S5: fresh names on ordinary elements: the create_element path.
+    for (name, prefix, value) in ["p", "i"].into_iter().flat_map(|n| {
+        ["", "<body>"]
+            .into_iter()
+            .flat_map(move |p| [false, true].map(|v| (n, p, v)))
+    }) {
+        let with = if value { "=1" } else { "" };
+        let make = |n: usize| merge_run(prefix, &[name], &pool, n, 64, value);
+        push_edge(
+            &mut v,
+            &format!("S5 {prefix}<{name}> of 64 fresh names{with}"),
+            &make,
+            255,
+            cap,
+        )?;
+        v.push((
+            format!("S5 {prefix}<{name}> of 64 fresh names{with}, to {kib} KiB"),
+            fit(&make, cap),
+        ));
+    }
+    // S6: a long active formatting list, then adoption agencies: the list is
+    // scanned by name and moved in memory on each.
+    for (e, prefix) in [64usize, 128, 200]
+        .into_iter()
+        .flat_map(|e| ["", "<body>"].map(|p| (e, p)))
+    {
+        let list: String = (1..=e).map(|n| fmt_tag("i", 0, n)).collect();
+        let base = usize::from(!prefix.is_empty());
+        v.push((
+            format!("S6 {prefix}<b> + {e} <i> + <div> + 256 </b>, {kib} KiB"),
+            format!("{prefix}<b>{list}<div>{}", "</b>".repeat(256)),
+        ));
+        let make = |m: usize| {
+            let front: String = (1..=m).map(|j| fmt_tag("b", 0, j)).collect();
+            format!("{prefix}{front}{list}<div>{}", "</b>".repeat(256))
+        };
+        push_edge(
+            &mut v,
+            &format!("S6 {prefix}<b> x n + {e} <i> + <div> + 256 </b>"),
+            &make,
+            254 - base - e,
+            cap,
+        )?;
+        let room = 254 - base - e;
+        v.push((
+            format!("S6 {prefix}<a> + {e} <i> + <div> + {room} misnested <a>, {kib} KiB"),
+            format!(
+                "{prefix}{}{list}<div>{}",
+                fmt_tag("a", 0, 0),
+                (1..=room).map(|n| fmt_tag("a", 0, n)).collect::<String>()
+            ),
+        ));
+    }
+    // S7: the most residual <a> clones, the later <a> of one signature with
+    // them or each distinct.
+    for (d, k, prefix) in [7usize, 8].into_iter().flat_map(|d| {
+        [1usize, 8, 16, 32, 48, 63, 64]
+            .into_iter()
+            .flat_map(move |k| ["", "<body>"].map(|p| (d, k, p)))
+    }) {
+        let room = 256 - usize::from(!prefix.is_empty());
+        let shared = format!("{}{}", same_tag("a", k), "<div>".repeat(d));
+        let groups = (room / (d + 1)).min((cap - prefix.len()) / shared.len());
+        v.push((
+            format!("S7 {prefix}{groups} x (<a> of {k} shared + {d} <div>), {kib} KiB"),
+            format!("{prefix}{}", shared.repeat(groups)),
+        ));
+        if k < 64 {
+            let make = |g: usize| misnested(prefix, "a", g, k, d);
+            push_edge(
+                &mut v,
+                &format!("S7 {prefix}(<a> of {k} + x, {d} <div>) x n"),
+                &make,
+                room / (d + 1),
+                cap,
+            )?;
+        }
+    }
+    // S8: a fragment parse just under the budget, then `<body>`: the
+    // document reparse of `<body>` and the tail crosses it on its first
+    // charges and then runs the tail to the end of the view. A smaller
+    // prefix leaves more of the view to the tail, which both parses run.
+    for (tail, unit) in TAILS {
+        for (family, hi, make) in spending_families("", cap) {
+            let with_tail = |r: usize| fill_to(format!("{}<body>", make(r)), unit, cap);
+            let most = largest_where(&with_tail, hi, cap, |d| {
+                matches!(d, Decision::Parsed | Decision::ReparseDeclined)
+            })?;
+            for r in [most, most * 7 / 8, most * 3 / 4, most / 2] {
+                v.push((
+                    format!("S8 {family} r={r} + <body> + {tail} tail, {kib} KiB"),
+                    with_tail(r),
+                ));
+            }
+        }
+    }
+    // S9: each family at its edge, then `x<p>` rounds that run the budget
+    // out on the last `x`, then each tail: the gate cannot stop before the
+    // end of the view.
+    let root = merge_run("", &["html"], &pool, 8, 64, false);
+    for prefix in ["", "<body>"] {
+        let mut families = spending_families(prefix, cap);
+        families.push((
+            "<html> 512 names + misnested <a>",
+            28,
+            Box::new(|r| misnested(&root, "a", r, 63, 8)),
+        ));
+        for (family, hi, make) in families {
+            let r = largest_where(&*make, hi, cap, |d| d == Decision::Parsed)?;
+            let edge = make(r);
+            let rounds = |n: usize| format!("{edge}<p>{}", "x<p>".repeat(n));
+            let n = largest_where(&rounds, 256, cap, |d| d == Decision::Parsed)? + 1;
+            let run_out = rounds(n).trim_end_matches("<p>").to_string();
+            for (tail, unit) in TAILS {
+                v.push((
+                    format!("S9 {prefix}{family} r={r} + {n} x<p>, run out, + {tail} tail, {kib} KiB"),
+                    fill_to(run_out.clone(), unit, cap),
+                ));
+            }
+        }
+    }
+    v.retain(|(_, text)| text.len() <= cap);
+    Ok(v)
+}
+
+/// `make(n)` for the largest `n` up to 255 that fits in `cap` bytes.
+fn fit(make: &dyn Fn(usize) -> String, cap: usize) -> String {
+    let mut n = 0;
+    while n < 255 && make(n + 1).len() <= cap {
+        n += 1;
+    }
+    make(n)
+}
+
 /// `n` formatting tags of 59 short attributes, spread over the twelve
 /// formatting names other than `a` and `nobr`.
 fn spread_pool(n: usize) -> String {
@@ -1384,6 +1730,9 @@ fn xss_detector_worst_case_search() -> TestResult {
         }
     }
     candidates.extend(review_r3_shapes()?);
+    for cap in [16 * 1024, 8 * 1024] {
+        candidates.extend(addendum_shapes(cap)?);
+    }
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     for i in 0..2_000 {
         candidates.push((format!("random heavy #{i}"), random_heavy(&mut rng)));
@@ -1395,6 +1744,27 @@ fn xss_detector_worst_case_search() -> TestResult {
         stage1.push((med, label, input, decision));
     }
     stage1.sort_by_key(|c| std::cmp::Reverse(c.0));
+    // Per family, a label's first word: the costliest view the detector
+    // parsed whole, and the costliest it declined (by the pre-scan, the
+    // budget, or the reparse running out), re-timed.
+    let mut seen: Vec<(&str, bool)> = Vec::new();
+    let mut per_family = Vec::new();
+    for (_, label, input, decision) in &stage1 {
+        let family = label.split_whitespace().next().unwrap_or_default();
+        let admitted = *decision == Decision::Parsed;
+        if seen.contains(&(family, admitted)) {
+            continue;
+        }
+        seen.push((family, admitted));
+        let (min, med, decision) = time_pair(input, RUNS)?;
+        per_family.push((family, admitted, min, med, label, input.len(), decision));
+    }
+    per_family.sort_by(|a, b| a.0.cmp(b.0).then(b.1.cmp(&a.1)));
+    println!("per family, a label's first word: the costliest admitted and declined, min / median of {RUNS} runs");
+    for (family, admitted, min, med, label, bytes, decision) in &per_family {
+        let kind = if *admitted { "admitted" } else { "declined" };
+        println!("  {family:<10} {kind:<9} {min:>10.3?} / {med:>10.3?}  {label} ({bytes} bytes, {decision})");
+    }
     println!("stage 2: the slowest 25, min / median of {RUNS} runs");
     let mut stage2 = Vec::new();
     for (_, label, input, _) in stage1.iter().take(25) {
