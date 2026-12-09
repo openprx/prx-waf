@@ -489,14 +489,20 @@ where
     let query = parts.uri.query().unwrap_or("").to_string();
     let method = parts.method.to_string();
 
-    // ── Backslash in `:path` ─────────────────────────────────────────────────
-    // Some origins read `\` as `/`, so `/\admin` would slip past a path rule
-    // that saw a different path than the origin serves. Refused before routing
-    // and before any upstream call; no authority has been settled on, so this
-    // lands on `__other__` like the other pre-routing refusals.
-    if path_and_query.contains('\\') {
+    // ── Backslash in the `:path` path ────────────────────────────────────────
+    // The forwarder rebuilds the target as a URL string and reqwest's parser
+    // turns `\` into `/` after inspection, so `/\admin` would reach the origin
+    // as `//admin` having passed a `/admin` rule (some origins fold `\` too).
+    // Refused before routing and before any upstream call. Only the path: a
+    // backslash in the query is not rewritten and HTTP/1.1 and HTTP/2 accept it.
+    // No authority has been settled on, so this lands on `__other__` like the
+    // other pre-routing refusals.
+    if path.contains('\\') {
         outcome.action = Some(RequestAction::Block);
-        warn!("Rejecting H3 request with a backslash in :path: ip={}", client_ip);
+        warn!(
+            "Rejecting H3 request with a backslash in the :path path: ip={}",
+            client_ip
+        );
         return respond_simple(
             &mut stream,
             http::StatusCode::BAD_REQUEST,

@@ -30,23 +30,38 @@ const BS: char = '\x5c';
 
 /// A TCP listener that answers every connection with `reply` and counts them.
 async fn serve(reply: String) -> Result<(u16, Arc<AtomicUsize>), Box<dyn std::error::Error>> {
+    let (port, hits, _heads) = serve_recording(reply).await?;
+    Ok((port, hits))
+}
+
+type Heads = Arc<tokio::sync::Mutex<Vec<String>>>;
+
+/// [`serve`], also keeping the bytes each connection sent first.
+async fn serve_recording(reply: String) -> Result<(u16, Arc<AtomicUsize>, Heads), Box<dyn std::error::Error>> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
     let hits = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&hits);
+    let heads: Heads = Arc::default();
+    let recorded = Arc::clone(&heads);
     tokio::spawn(async move {
         while let Ok((mut sock, _)) = listener.accept().await {
             counter.fetch_add(1, Ordering::SeqCst);
             let reply = reply.clone();
+            let recorded = Arc::clone(&recorded);
             tokio::spawn(async move {
                 let mut buf = [0u8; 4096];
-                let _ = sock.read(&mut buf).await;
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                recorded
+                    .lock()
+                    .await
+                    .push(String::from_utf8_lossy(buf.get(..n).unwrap_or_default()).into_owned());
                 let _ = sock.write_all(reply.as_bytes()).await;
                 let _ = sock.shutdown().await;
             });
         }
     });
-    Ok((port, hits))
+    Ok((port, hits, heads))
 }
 
 fn ok_reply(body: &str) -> String {
@@ -224,10 +239,10 @@ async fn a_backslash_in_the_path_is_refused_before_the_upstream() -> TestResult 
         metrics::init(&MetricsConfig::default()),
         "the only test in this binary that initialises the registry"
     );
-    let (origin, origin_hits) = serve(ok_reply("origin")).await?;
+    let (origin, origin_hits, heads) = serve_recording(ok_reply("origin")).await?;
     let mut send = start_h3(origin, UpstreamTimeouts::default()).await?;
 
-    for path in [format!("/{BS}admin"), format!("/a/{BS}b"), format!("/ok?x={BS}y")] {
+    for path in [format!("/{BS}admin"), format!("/a/{BS}b")] {
         let (head, _) = get(&mut send, &path, &[]).await?;
         assert_eq!(head.status.as_u16(), 400, "{path:?} is refused");
     }
@@ -240,9 +255,21 @@ async fn a_backslash_in_the_path_is_refused_before_the_upstream() -> TestResult 
     assert_eq!(body, b"origin");
     assert_eq!(origin_hits.load(Ordering::SeqCst), 1);
 
+    // A backslash in the query is not a path differential: HTTP/1.1 and HTTP/2
+    // accept it, so it is forwarded, unchanged.
+    let query = format!("/ok?x={BS}y");
+    let (head, _) = get(&mut send, &query, &[]).await?;
+    assert_eq!(head.status.as_u16(), 200, "{query:?} is forwarded");
+    assert_eq!(origin_hits.load(Ordering::SeqCst), 2);
+    let received = heads.lock().await.join("\n");
+    assert!(
+        received.contains(&format!("GET {query} HTTP/1.1")),
+        "the query reached the origin unchanged: {received}"
+    );
+
     // Counted as the other pre-routing refusals are: a block on `__other__`.
     let text = metrics::encode().ok_or("metrics are enabled")??;
-    let has = |name: &str, labels: &str| text.lines().any(|l| l.starts_with(&format!("{name}{{{labels}}} 3")));
+    let has = |name: &str, labels: &str| text.lines().any(|l| l == format!("{name}{{{labels}}} 2"));
     assert!(
         has("prxwaf_requests_total", r#"host="__other__",action="block""#),
         "{text}"
