@@ -1747,10 +1747,11 @@ Medians, CPU ms per MiB:
 | crafted: xml-nbsp-text | 633 | 714 | 715 | 717 | 1354 | 3149 | 3140 | 3142 |
 | crafted: json-records-unicode-digits | 410 | 536 | 551 | 556 | 1767 | 2464 | 2553 | 2575 |
 
-JSON of Unicode prose now costs 1.3-1.5 times ASCII JSON at every level on
-the performance cores (1.4-1.6 times on the efficiency cores), where it cost
-six to eight times before, and the costliest benign shape, prose with
-no-break spaces, 1.4-2.0 times. `text/plain` is cheap because its body becomes no
+JSON of Unicode prose now costs about 1.5 times ASCII JSON at level 1 and
+1.4 times at level 4 on the performance cores, where it cost six to eight
+times before (the interleaved measurement below), and the costliest benign
+shape, prose with no-break spaces, up to 2.0 times in this run. `text/plain`
+is cheap because its body becomes no
 arguments: only the few rules that read the raw body see it. The costliest
 crafted shapes put non-ASCII letters between angle brackets in one long
 value. They cost less than before (1.3 s per MiB at level 1, from 3.2 s), but
@@ -1812,6 +1813,28 @@ per MiB:
 | crafted: json-records-unicode-spaces | 1810 | 335 | 6084 | 836 |
 | crafted: xml-nbsp-text | 2139 | 633 | 7917 | 1354 |
 | crafted: json-records-unicode-digits | 1290 | 410 | 3232 | 1767 |
+
+Those two columns come from separate runs at different loads (1-minute load
+average 20-55 before, 18-26 after). An interleaved run compares the two
+builds under the same load: the harness's per-level child mode, the build
+before and the build after alternated one run at a time, A then B and B then
+A over three rounds, at levels 1 and 4 on the performance cores, with a
+1-minute load average of 20.7-28.9 recorded before each run. Medians of the
+three, CPU ms per MiB:
+
+| Level | Shape | before | after | after / before |
+|---|---|---|---|---|
+| 1 | json-ascii | 198 | 199 | 1.00 |
+| 1 | json-unicode-prose | 1179 | 303 | 0.26 |
+| 1 | json-comments-nbsp | 1226 | 334 | 0.27 |
+| 4 | json-ascii | 316 | 308 | 0.98 |
+| 4 | json-unicode-prose | 2520 | 430 | 0.17 |
+| 4 | json-comments-nbsp | 2617 | 462 | 0.18 |
+
+JSON of Unicode prose costs 1.52 times ASCII JSON at level 1 (1.51-1.53 in
+each round) and 1.39 times at level 4, where it cost 5.95 and 7.97 times
+before; prose with no-break spaces costs 1.68 and 1.50 times, from 6.19 and
+8.28. ASCII JSON costs the same.
 
 **Detection.** ASCII text matches exactly as before: every shipped regex
 gives the same match and capture spans with either reading over the Lane 1
