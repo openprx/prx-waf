@@ -470,8 +470,9 @@ pub struct OwaspConfig {
     /// `Content-Type` (CRS-920480, B59;
     /// `tx.allowed_request_content_type_charset` upstream). For every host
     /// and every media type; lowercase names, at least one, none of them a
-    /// UTF-16 or UTF-32 name, which CRS-920480 allows only for the JSON and
-    /// XML bodies prx-waf transcodes. Default
+    /// UTF-16 or UTF-32 name or an alias of one (UCS-2, UCS-4, Unicode, and
+    /// the forms without `-`, `_` or `.`), which CRS-920480 allows only for
+    /// the JSON and XML bodies prx-waf transcodes. Default
     /// [`crate::content_type_policy::DEFAULT_ALLOWED_REQUEST_CONTENT_TYPE_CHARSETS`].
     #[serde(default = "default_allowed_request_content_type_charsets")]
     pub allowed_request_content_type_charsets: Vec<String>,
@@ -3399,7 +3400,7 @@ mod content_type_policy_tests {
     }
 
     /// Each allowlist needs at least one valid lowercase entry, the charset
-    /// list no UTF-16 or UTF-32 name, and the refused list valid entries but
+    /// list no UTF-16 or UTF-32 name or alias, and the refused list valid entries but
     /// `*/*` (it may be empty), whatever the scoring model; the error names
     /// the key and the entry.
     #[test]
@@ -3457,13 +3458,17 @@ mod content_type_policy_tests {
                 "owasp.refused_request_content_types: entry 0 is not lowercase ('Application/X-YAML')"
             );
 
-            let err = with(&["*/*"], &["utf-8", "utf-16le"], scoring)
-                .validate()
-                .expect_err("UTF-16");
-            assert!(
-                err.starts_with("owasp.allowed_request_content_type_charsets: entry 1 names UTF-16 or UTF-32"),
-                "{err}"
-            );
+            for wide in ["utf-16le", "utf_16le", "ucs-2", "unicode", "x-utf-32"] {
+                let err = with(&["*/*"], &["utf-8", wide], scoring)
+                    .validate()
+                    .expect_err("UTF-16 or UTF-32");
+                assert!(
+                    err.starts_with(
+                        "owasp.allowed_request_content_type_charsets: entry 1 names UTF-16 or UTF-32 or an alias"
+                    ),
+                    "{wide}: {err}"
+                );
+            }
 
             let err = with(&["*/*"], &[], scoring).validate().expect_err("empty");
             assert!(

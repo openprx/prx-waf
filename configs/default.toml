@@ -916,8 +916,9 @@ refused_request_content_types = [
 # (CRS-920480, every host): upstream's four and us-ascii. CRS-920480 also
 # allows the UTF-16 and UTF-32 names for JSON (all six) and the UTF-16 names
 # for XML, the bodies prx-waf transcodes, and refuses them for every other
-# type; they may not be listed here. Any RFC 2231 charset* parameter is
-# refused. CRS-920530 refuses a Content-Type with two charsets.
+# type; neither they nor their aliases (utf16, ucs-2, unicode, x-utf-16le,
+# ...) may be listed here. Any RFC 2231 charset* parameter is refused.
+# CRS-920530 refuses a Content-Type with two charsets.
 allowed_request_content_type_charsets = ["utf-8", "iso-8859-1", "iso-8859-15", "windows-1252", "us-ascii"]
 
 # ── Rule-hit audit log ────────────────────────────────────────────────────────

@@ -88,17 +88,50 @@ pub const DEFAULT_REFUSED_REQUEST_CONTENT_TYPES: [&str; 30] = [
 ///
 /// Upstream CRS v4.25.0's four and `us-ascii`, for every media type. The
 /// UTF-16 and UTF-32 names are allowed by CRS-920480 itself where the
-/// structured-body scanner transcodes them ([`UTF16_UTF32_CHARSETS`]).
+/// structured-body scanner transcodes them; [`check_charsets`] refuses them
+/// and their aliases here.
 pub const DEFAULT_ALLOWED_REQUEST_CONTENT_TYPE_CHARSETS: [&str; 5] =
     ["utf-8", "iso-8859-1", "iso-8859-15", "windows-1252", "us-ascii"];
 
-/// The UTF-16 and UTF-32 charset names.
+/// The UTF-16, UTF-32, UCS-2 and UCS-4 charset names and their aliases.
 ///
-/// prx-waf transcodes them only in a body routed to the JSON scanner (all
-/// six) or the XML scanner (the three UTF-16 names); a form, multipart or
-/// text body in one of them is read as bytes while the origin may decode
-/// it, so the charset list may not name them for every media type.
-pub const UTF16_UTF32_CHARSETS: [&str; 6] = ["utf-16", "utf-16le", "utf-16be", "utf-32", "utf-32le", "utf-32be"];
+/// Prefixes of the name in ASCII lowercase with `-`, `_` and `.` removed:
+/// the canonical names and their `le`/`be` forms, the Python codec names
+/// (`utf_16le`, `u16`), .NET's (`unicode`, `unicodeFFFE`), IANA's
+/// (`ISO-10646-UCS-2`, `csUnicode`, `csUTF16LE`, `csUCS4`) and the `x-`
+/// forms. prx-waf transcodes UTF-16 and UTF-32 only in a body routed to the
+/// JSON scanner (all six names) or the XML scanner (the three UTF-16
+/// names); a form, multipart or text body in one of them is read as bytes
+/// while the origin may decode it, so the charset list, which applies to
+/// every media type, may not name them.
+const WIDE_CHARSET_PREFIXES: [&str; 14] = [
+    "utf16",
+    "utf32",
+    "ucs2",
+    "ucs4",
+    "unicode",
+    "xutf16",
+    "xutf32",
+    "u16",
+    "u32",
+    "csutf16",
+    "csutf32",
+    "csucs4",
+    "csunicode",
+    "iso10646ucs",
+];
+
+/// `name` starts with one of [`WIDE_CHARSET_PREFIXES`], compared ASCII
+/// case-insensitively with `-`, `_` and `.` left out.
+fn names_a_wide_charset(name: &str) -> bool {
+    WIDE_CHARSET_PREFIXES.iter().any(|prefix| {
+        let mut letters = name
+            .bytes()
+            .filter(|b| !matches!(b, b'-' | b'_' | b'.'))
+            .map(|b| b.to_ascii_lowercase());
+        prefix.bytes().all(|p| letters.next() == Some(p))
+    })
+}
 
 /// Why a policy list is invalid. Carries no entry text, so it can be logged
 /// or returned to a client without echoing a configured value.
@@ -193,7 +226,8 @@ pub fn check_refused_media_ranges<S: AsRef<str>>(entries: &[S]) -> Result<(), Po
 }
 
 /// Check a list of charset names: at least one entry, each a lowercase
-/// token and none of [`UTF16_UTF32_CHARSETS`].
+/// token and none of them UTF-16, UTF-32 or an alias of them
+/// ([`WIDE_CHARSET_PREFIXES`]).
 pub fn check_charsets<S: AsRef<str>>(entries: &[S]) -> Result<(), PolicyListError> {
     if entries.is_empty() {
         return Err(PolicyListError::Empty);
@@ -209,10 +243,10 @@ pub fn check_charsets<S: AsRef<str>>(entries: &[S]) -> Result<(), PolicyListErro
                 Some("is not lowercase")
             } else if !is_token(entry) {
                 Some("is not a charset name (an RFC 9110 token)")
-            } else if UTF16_UTF32_CHARSETS.contains(&entry) {
+            } else if names_a_wide_charset(entry) {
                 Some(
-                    "names UTF-16 or UTF-32, which prx-waf reads only in JSON and XML bodies, where \
-                     CRS-920480 allows it already",
+                    "names UTF-16 or UTF-32 or an alias of them (UCS-2, UCS-4, Unicode), which prx-waf reads \
+                     only in JSON and XML bodies, where CRS-920480 allows them already",
                 )
             } else {
                 None
@@ -530,16 +564,8 @@ mod tests {
                 reason: "is not a charset name (an RFC 9110 token)"
             })
         );
-        for wide in UTF16_UTF32_CHARSETS {
-            assert_eq!(
-                check_charsets(&["utf-8", wide]),
-                Err(PolicyListError::Entry {
-                    index: 1,
-                    reason: "names UTF-16 or UTF-32, which prx-waf reads only in JSON and XML bodies, where \
-                             CRS-920480 allows it already"
-                }),
-                "{wide}"
-            );
+        for wide in ["utf-16", "utf-16le", "utf-16be", "utf-32", "utf-32le", "utf-32be"] {
+            assert_eq!(check_charsets(&["utf-8", wide]), Err(wide_charset_error(1)), "{wide}");
             assert!(!charset_allowed(&DEFAULT_ALLOWED_REQUEST_CONTENT_TYPE_CHARSETS, wide));
         }
         assert!(charset_allowed(
@@ -554,5 +580,73 @@ mod tests {
             &DEFAULT_ALLOWED_REQUEST_CONTENT_TYPE_CHARSETS,
             "utf-80"
         ));
+    }
+
+    const fn wide_charset_error(index: usize) -> PolicyListError {
+        PolicyListError::Entry {
+            index,
+            reason: "names UTF-16 or UTF-32 or an alias of them (UCS-2, UCS-4, Unicode), which prx-waf reads \
+                     only in JSON and XML bodies, where CRS-920480 allows them already",
+        }
+    }
+
+    /// Review R3-2: an alias of UTF-16 or UTF-32 that an origin decodes is
+    /// refused like the six names, compared without case, `-`, `_` or `.`:
+    /// Python codec names, .NET names, IANA names and `x-` forms. Other
+    /// charsets stay valid.
+    #[test]
+    fn utf16_utf32_and_ucs_aliases_are_refused_in_the_charset_list() {
+        for alias in [
+            "utf16",
+            "utf_16",
+            "utf_16le",
+            "utf-16-le",
+            "utf.16",
+            "utf16be",
+            "utf32",
+            "utf_32_be",
+            "utf.32le",
+            "ucs-2",
+            "ucs2",
+            "ucs-2le",
+            "ucs-4",
+            "ucs4",
+            "unicode",
+            "unicodefffe",
+            "unicodefeff",
+            "unicode-1-1",
+            "x-utf-16le",
+            "x-utf-32be",
+            "x_utf16",
+            "u16",
+            "u32",
+            "csunicode",
+            "csutf16",
+            "csutf32le",
+            "csucs4",
+            "iso-10646-ucs-2",
+            "iso-10646-ucs-4",
+        ] {
+            assert_eq!(check_charsets(&["utf-8", alias]), Err(wide_charset_error(1)), "{alias}");
+        }
+        for name in [
+            "utf-8",
+            "utf8",
+            "utf-7",
+            "us-ascii",
+            "iso-8859-1",
+            "iso-8859-15",
+            "windows-1252",
+            "koi8-r",
+            "shift_jis",
+            "euc-jp",
+            "gb18030",
+            "big5",
+            "x-user-defined",
+            "u",
+            "ucs",
+        ] {
+            assert_eq!(check_charsets(&[name]), Ok(()), "{name}");
+        }
     }
 }
