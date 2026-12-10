@@ -871,11 +871,13 @@ const CRS_BODY_WARN_INTERVAL_SECS: u64 = 30;
 /// the costliest benign body shape at that level over the same at level 1,
 /// measured on the performance cores of the reference host by
 /// `crates/waf-engine/tests/crs_body_cost_timing.rs` and rounded up to a
-/// tenth (`docs/dos-budget.md` §2.3): 2.0, 2.4 and 2.2 at levels 2 to 4. A
-/// level evaluates every rule of the levels below it, so level 4 takes level
-/// 3's factor rather than a smaller one. Fixed in code, not configuration:
-/// the keys set the level 1 budget, and these keep its margin at every level.
-pub const CRS_BODY_PARANOIA_FACTOR_TENTHS: [u32; 4] = [10, 20, 24, 24];
+/// tenth (`docs/dos-budget.md` §2.3): 2.0, 2.4 and 2.2 at levels 2 to 4 over
+/// five runs, and 2.5 at level 3 in a single later run. Levels 3 and 4 take
+/// 2.5 for margin against that run-to-run noise, and no level takes less
+/// than the one below it, whose every rule it also evaluates. A larger
+/// factor never creates a refusal. Fixed in code, not configuration: the
+/// keys set the level 1 budget, and these keep its margin at every level.
+pub const CRS_BODY_PARANOIA_FACTOR_TENTHS: [u32; 4] = [10, 20, 25, 25];
 
 /// The paranoia factor of a host at paranoia level `level`, in tenths. A
 /// level below 1 counts as 1, and one above 4 as 4, which evaluates the same
@@ -1549,13 +1551,13 @@ mod crs_body_budget_tests {
     /// base and rate alike; a level outside 1 to 4 takes the nearest factor.
     #[test]
     fn the_paranoia_factor_scales_the_whole_budget() {
-        assert_eq!(CRS_BODY_PARANOIA_FACTOR_TENTHS, [10, 20, 24, 24]);
+        assert_eq!(CRS_BODY_PARANOIA_FACTOR_TENTHS, [10, 20, 25, 25]);
         let mut previous = 10;
         for tenths in CRS_BODY_PARANOIA_FACTOR_TENTHS {
             assert!(tenths >= previous, "a higher level never gets a smaller budget");
             previous = tenths;
         }
-        for (level, tenths) in [(0, 10), (1, 10), (2, 20), (3, 24), (4, 24), (5, 24), (u8::MAX, 24)] {
+        for (level, tenths) in [(0, 10), (1, 10), (2, 20), (3, 25), (4, 25), (5, 25), (u8::MAX, 25)] {
             assert_eq!(crs_body_paranoia_factor_tenths(level), tenths, "level {level}");
         }
         let limits = limits();
@@ -1573,7 +1575,7 @@ mod crs_body_budget_tests {
         assert_eq!(limits.at_paranoia(2).allowance(64 * 1024), Duration::from_millis(450));
         assert_eq!(
             limits.at_paranoia(4).allowance(1024 * 1024),
-            Duration::from_millis(5040)
+            Duration::from_millis(5250)
         );
         assert!(
             limits.at_paranoia(4).allowance(u64::MAX) > Duration::from_secs(1 << 33),

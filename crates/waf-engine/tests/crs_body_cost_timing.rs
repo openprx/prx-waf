@@ -38,7 +38,9 @@
 //! * The paranoia factor of level n: the costliest benign shape's median at
 //!   level n over the same at level 1, fast column, rounded up to a tenth,
 //!   and never below the factor of level n - 1: a level evaluates every rule
-//!   of the levels below it, so a lower figure is noise.
+//!   of the levels below it, so a lower figure is noise. The shipped factors
+//!   may sit above these figures for margin against run-to-run noise (levels
+//!   3 and 4 ship 2.5), never below them.
 //! * The rate: 1.5 times the costliest benign shape's slowest run at level 1,
 //!   efficiency column, rounded up to 100 ms.
 //!
