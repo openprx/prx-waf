@@ -54,6 +54,7 @@ use waf_common::content_security_config::{DEFAULT_LANE1_DEADLINE_MS, SemanticBud
 use waf_common::metrics::{self, BudgetEvent};
 use waf_common::{DetectionResult, OwaspConfig, Phase, RequestCtx};
 
+use crate::checks::body_policy::{BodyAccount, BodyAdmission, RawText};
 use crate::checks::body_processors::{BodyRoute, StructuredBodyScanner};
 use crate::checks::owasp::CrsHeadMemo;
 
@@ -252,6 +253,9 @@ pub(crate) enum Lane1Members {
 /// configuration key.
 pub(crate) const LANE1_DEADLINE_FLOOR_BYTES: u64 = 64 * 1024;
 
+/// One MiB: the unit of `deadline_ms_per_mib`.
+const MIB: u64 = 1024 * 1024;
+
 /// Lane 1's per-request accounting (B53 D3, D5, D8), kept apart from Lane 2's.
 #[derive(Debug, Clone, Default)]
 struct Lane1Work {
@@ -271,9 +275,6 @@ struct Lane1Work {
     /// The current body window's rendering, set by the engine's feed and
     /// taken by the Lane 1 collection of that window (B53 D8).
     members: Lane1Members,
-    /// On a host without the CRS, a body window Lane 1 did not admit stopped
-    /// the structured-body feed for the rest of the request (B53 D8).
-    structured_stopped: bool,
 }
 
 /// Mutable per-request Lane 2 work-accounting state (plan §12.3).
@@ -337,6 +338,9 @@ pub struct ContentInspectionState {
     crs_head: CrsHeadMemo,
     /// The CRS body budget's accounting for this request (B56).
     crs_budget: CrsBudget,
+    /// The body's class, data bytes against `body.max_data_bytes`, the bytes
+    /// Lane 1 admitted, and the current window's admission (B58).
+    body: BodyAccount,
 }
 
 impl Default for ContentInspectionState {
@@ -368,8 +372,8 @@ impl ContentInspectionState {
                 deadline_expired: false,
                 scanned: (0, 0),
                 members: Lane1Members::NotFed,
-                structured_stopped: false,
             },
+            body: BodyAccount::new(),
             semantic_evaluations: 0,
             xss_js_contexts: Vec::new(),
             structured: StructuredBodyScanner::new(),
@@ -577,14 +581,39 @@ impl ContentInspectionState {
         mem::take(&mut self.lane1.members)
     }
 
-    /// Whether the structured-body feed stopped for Lane 1 on this request.
-    pub(crate) const fn lane1_structured_stopped(&self) -> bool {
-        self.lane1.structured_stopped
+    /// The request's body accounting (B58), counted by the engine once per
+    /// body window.
+    pub(crate) const fn body_account_mut(&mut self) -> &mut BodyAccount {
+        &mut self.body
     }
 
-    /// Stop the structured-body feed for Lane 1 for the rest of the request.
-    pub(crate) const fn stop_lane1_structured(&mut self) {
-        self.lane1.structured_stopped = true;
+    /// Take the current body window's Lane 1 admission, and how its raw
+    /// bytes are read as text, leaving none for the next evaluation. `None`
+    /// when the engine set none: the caller then applies the whole-body
+    /// rule.
+    pub(crate) const fn take_body_admission(&mut self) -> Option<(BodyAdmission, RawText)> {
+        self.body.take_admission()
+    }
+
+    /// The request's Lane 1 deadline with its allowance for the body bytes
+    /// admitted so far (B58): `deadline` plus `per_mib` for every MiB, in
+    /// proportion. A zero `deadline` stays zero, so `deadline_ms = 0` keeps
+    /// switching the deadline off.
+    #[must_use]
+    pub fn lane1_allowance(&self, deadline: Duration, per_mib: Duration) -> Duration {
+        if deadline.is_zero() {
+            return Duration::ZERO;
+        }
+        let extra = per_mib.as_nanos().saturating_mul(u128::from(self.body.admitted())) / u128::from(MIB);
+        deadline.saturating_add(Duration::from_nanos(u64::try_from(extra).unwrap_or(u64::MAX)))
+    }
+
+    /// **Test only.** Body bytes Lane 1 admitted on this request (B58): what
+    /// [`Self::lane1_allowance`] is computed from.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn lane1_admitted_body_bytes(&self) -> u64 {
+        self.body.admitted()
     }
 
     /// **Test only.** Header-scope and body target bytes the Lane 1

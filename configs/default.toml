@@ -1052,75 +1052,107 @@ lane2_deadline_ms = 5
 # equal to it means no separate slice.
 lane2_header_deadline_ms = 2
 
-# ── Lane 1 body budget — ON BY DEFAULT at 64 KiB, and here is what it costs ───
-# The only work budget that applies to Lane 1: the four frozen legacy regex
-# detectors (sqli / xss / rce / dir_traversal). Lane 2 has the caps above and the
-# CRS body processors stop at a hardcoded 64 KiB; Lane 1 had nothing, so its cost
-# tracked body size all the way to the 10 MiB inspection ceiling.
+# ── Request body inspection limit — ON BY DEFAULT at 1 MiB ──────────────────
+# How much of a request body prx-waf inspects. The four frozen Lane 1 detectors
+# (sqli / xss / rce / dir_traversal) and the OWASP CRS read every 64 KiB window
+# of a body up to `max_data_bytes`; the CRS structured-body scanner (JSON, XML,
+# multipart) and its raw-body rules read every window up to the gateway's 10 MiB
+# inspection ceiling, with no 64 KiB stop of their own.
 #
-# WHY IT IS ON. Measured on a Ryzen 9 5900HX, CPU µs per request over the same
-# binary with detection off (tests/perf/RESULTS.md), UNBOUNDED:
+# WHAT COUNTS. Every byte of a JSON, XML, form or text body. Not counted: the
+# payload of multipart file parts, and bodies of an `opaque_types` type (file
+# content). A body that opens a JSON or XML document is never opaque, whatever
+# its Content-Type says.
 #
-#             small GET   1 KiB JSON   64 KiB upload   1 MiB body
-#   Lane 1        +83        +616         +21,469       +102,228
-#   CRS PL1       +88        +487            +199         +4,667
-#   Lane 2        +41        +127             +74            +20
+# OVER THE LIMIT the request is refused with 413 (rule BODY-LIMIT-001), counted
+# as prxwaf_budget_events_total{subsystem="request_body",limit="data_limit_reject"}
+# and WARNed (at most one line per 30 s). A declared Content-Length over it is
+# refused before any body byte is forwarded when the Content-Type alone fixes
+# the class: JSON, XML, form, text or any other type not on opaque_types, and
+# an untyped POST. A chunked body, and a multipart, opaque-typed or other
+# untyped body, whose class depends on its bytes, is refused at the window that
+# crosses it, after the bytes before it were forwarded. In log_only hosts the
+# refusal is logged once and Lane 1 stops reading that body; the rest of the
+# phase runs on, and the CRS still reads that window and the rest. With `over_data_limit = "allow"` the request is
+# forwarded instead: Lane 1 stops at the limit, the CRS reads on, and the
+# request is counted (limit="data_limit_forward"), WARNed and marked `degraded`.
 #
-# Those figures were measured on one worker thread, so read them PER THREAD: an
-# unbounded Lane 1 serves ~47 rps of 64 KiB uploads and ~9 rps of 1 MiB bodies
-# per thread. `worker_threads` above multiplies that, it does not change it —
-# body size, not request rate, is what exhausts prx-waf, and it needs no evasion
-# of any kind, just an unauthenticated client that can POST. That is a denial of
-# service, not a tuning preference, which is why the bound ships on. With it, the
-# per-request cost on those two workloads drops by more than an order of
-# magnitude (docs/dos-budget.md §2.2).
+# HOW TO SIZE IT. Watch prxwaf_request_body_bytes_total{class} and set it above
+# the largest JSON, XML, form or text body your application legitimately posts.
+# Per host, `defense_config.max_data_body_bytes` and
+# `defense_config.over_data_limit` override these two keys.
 #
-# WHAT IT COSTS YOU. A body larger than `max_body_bytes` is SKIPPED by those four
-# detectors — not truncated. Zero body bytes are examined, so a payload anywhere
-# in an oversized body is invisible to Lane 1. Still inspected: the path, query
-# string, cookies, the scanned request headers, every CRS rule (its own 64 KiB
-# structured cap, unlimited raw-body scan) and Lane 2 (its own budget). Every skip
-# is counted, WARNed (at most one line per 30 s) and marked `degraded` on the
-# verdict — "not inspected" is never allowed to look like "inspected and clean".
-# This is the same "skip past the cap" semantic the CRS body processors already
-# use, deliberately, so there is one rule to learn and one boundary — 64 KiB — at
-# which both detection chains stop reading a body.
+# `0` MEANS NO LIMIT below the 10 MiB gateway ceiling, bounded only by the Lane 1
+# deadline and its per-MiB allowance below; the process logs a WARN at startup.
+[content_security.body]
+# Largest request body, multipart file payloads and opaque_types excluded,
+# that prx-waf inspects. 0 = no limit below the gateway ceiling (10 MiB).
+# Otherwise at least 65536.
+max_data_bytes = 1048576
+over_data_limit = "refuse"            # "refuse" | "allow"
+# Bodies of these types are file content or binary RPC framing: not counted
+# against max_data_bytes, and read by Lane 1 only when the whole body is within
+# lane1.max_body_bytes. The CRS reads them only through its 13 rules that read
+# REQUEST_BODY, none of them an SQLi, XSS, RCE or LFI rule. Entries are
+# type/subtype, type/* or type/prefix* (the prefix itself and every subtype
+# after it); a subtype with a +json or +xml suffix, such as
+# application/grpc+json or image/svg+xml, is data and matches no entry, image/*
+# included. A body typed text, form, JSON, XML or multipart is never opaque,
+# nor is one that opens a JSON or XML document.
+# A body with no or an empty Content-Type is opaque when the request is not a
+# POST and its first window holds a NUL byte. An untyped POST is a form to Rack
+# and WebOb, so it is text whatever it holds: an untyped binary POST over
+# 64 KiB is read by Lane 1 in every window, can match a detector, and is
+# refused with 413 over max_data_bytes. Clients should send a Content-Type
+# (application/octet-stream at least) with binary uploads.
+opaque_types = ["application/octet-stream", "image/*", "audio/*", "video/*",
+                "font/*", "application/pdf", "application/zip", "application/gzip",
+                "application/x-gzip", "application/zstd", "application/x-tar",
+                "application/x-7z-compressed", "application/vnd.rar",
+                "application/wasm", "application/grpc", "application/grpc+*",
+                "application/grpc-web*", "application/x-protobuf"]
+
+# ── Lane 1 cost bounds ─────────────────────────────────────────────────────────
+# Lane 1 (the four frozen legacy regex detectors) reads data bodies window by
+# window up to body.max_data_bytes above, so its cost is bounded by the bytes a
+# client sends and by the deadline below, which grows with those bytes.
 #
-# HOW TO SIZE IT. Set it just above the largest body your application legitimately
-# posts. If you take file uploads, note that the budget is judged from the
-# declared Content-Length as well as from the 64 KiB inspection window, so a large
-# declared body is skipped from its first window rather than after paying for one.
-# A chunked request declares no length; with a budget at or above ~68 KiB such a
-# body still gets scanned in full.
-#
-# `0` MEANS UNLIMITED, and it is a DoS surface. It restores full Lane 1 body
-# coverage together with the unbounded per-request CPU above; the process logs a
-# WARN at startup when it is set. Choose it deliberately, with a rate limiter or
-# a body-size cap in front.
+# `max_body_bytes` now gates only the raw copies of an OPAQUE body and of a
+# MULTIPART body (a multipart body's fields are read in every window whatever its
+# size). Over it those copies are SKIPPED by the four detectors, not truncated:
+# counted as prxwaf_budget_events_total{subsystem="lane1_body",
+# limit="max_body_bytes"}, WARNed (at most one line per 30 s) and marked
+# `degraded`. The CRS raw-body rules still read every window. `0` means
+# unlimited: Lane 1 then reads opaque bodies and multipart raw windows too,
+# under the deadline and its allowance; the process logs a WARN at startup.
 [content_security.lane1]
-max_body_bytes = 65536                # 64 KiB, same boundary as the CRS body
-                                      # processors. 0 = UNLIMITED (see above).
+max_body_bytes = 65536                # opaque bodies and multipart raw copies
+                                      # only. 0 = UNLIMITED (see above).
 # Bytes the sqli/xss/rce/traversal patterns read from the path, query, cookie
 # and the curated headers, counting each decoded copy. A request over it is
 # refused with 431 (rule LANE1-001). 0 = unlimited; otherwise at least 16384.
 max_header_scan_bytes = 262144
 # Lane 1 CPU time per request, summed over the header phase and every body
-# window. When it passes, the request is refused with 403 (rule LANE1-002); in
-# log_only hosts it is logged and Lane 1 stops for that request. It can refuse
-# only a request that has scanned 64 KiB of Lane 1 targets, summed over the
-# four detectors; a smaller request is never refused for time. 0 = off;
-# otherwise 10..=10000. It is the CPU time of the thread running these rules:
-# time it waits for a core or is throttled by a CPU quota does not count; a
-# slower core, or VM steal time the guest kernel does not account for, does.
+# window, plus deadline_ms_per_mib for every MiB of body Lane 1 admitted. When
+# it passes, the request is refused with 403 (rule LANE1-002); in log_only
+# hosts it is logged and Lane 1 stops for that request. It can refuse only a
+# request that has scanned 64 KiB of Lane 1 targets, summed over the four
+# detectors; a smaller request is never refused for time. 0 = off; otherwise
+# 10..=10000. It is the CPU time of the thread running these rules: time it
+# waits for a core or is throttled by a CPU quota does not count; a slower
+# core, or VM steal time the guest kernel does not account for, does.
 # Measured on a moderately loaded host, dense adversarial input reached about
 # 13.5 ms in the header phase plus about 12 ms per 64 KiB body window; benign
-# requests stay at least 10x below 50 ms. If the thread CPU clock cannot be
-# read, the deadline is wall time and the load logs a WARN. If benign traffic
-# is refused, raise it or set it to 0; watch
-# prxwaf_budget_events_total{subsystem="lane1",limit="deadline_ms"}.
-# With max_body_bytes = 0 a large body is refused once it passes the deadline:
-# raise deadline_ms, or set it to 0, to inspect large bodies in full.
+# requests stay at least 10x below 50 ms, and a benign 1 MiB JSON body about
+# 40 ms. If the thread CPU clock cannot be read, the deadline is wall time and
+# the load logs a WARN. If benign traffic is refused, raise it or set it to 0;
+# watch prxwaf_budget_events_total{subsystem="lane1",limit="deadline_ms"}.
 deadline_ms = 50
+# Added to deadline_ms for every MiB of body Lane 1 admits (15 ms per 64 KiB
+# window), so a large benign body is not refused for its size while
+# super-linear work still is. 0 = no allowance (an absolute deadline);
+# otherwise at most 10000.
+deadline_ms_per_mib = 240
 
 [content_security.breaker]            # anomaly-rate circuit breaker
 window_secs = 300

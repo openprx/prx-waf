@@ -24,7 +24,8 @@ use gateway::router::HostRouter;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use waf_common::HostConfig;
-use waf_engine::{WafEngine, WafEngineConfig};
+use waf_engine::checks::content_security::Lane2Clock;
+use waf_engine::{RuntimeContentSecurityConfig, WafEngine, WafEngineConfig};
 use waf_storage::Database;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -248,9 +249,19 @@ async fn start_listener(origin_port: u16, head_limit: u32) -> AnyResult<(SocketA
     let _ = rustls::crypto::ring::default_provider().install_default();
     let router = Arc::new(HostRouter::new());
     router.register(&site(origin_port));
+    // Lane 1's deadline on a clock that never moves: since B58 Lane 1 reads
+    // every window of the 1 MiB upload below, which a debug build scans more
+    // slowly than the deadline allows. The deadline has its own tests.
+    let frozen = Instant::now();
     let engine = Arc::new(WafEngine::new(
         Arc::new(Database::connect_lazy_for_tests()?),
-        WafEngineConfig::default(),
+        WafEngineConfig {
+            content_security: RuntimeContentSecurityConfig {
+                lane1_clock: Lane2Clock::from_fn(move || frozen),
+                ..RuntimeContentSecurityConfig::default()
+            },
+            ..WafEngineConfig::default()
+        },
     ));
     let mut failures = Vec::new();
     for _ in 0..LISTENER_ATTEMPTS {

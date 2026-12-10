@@ -484,22 +484,34 @@ async fn the_benign_corpus_is_not_refused_through_the_members() -> TestResult {
     Ok(())
 }
 
-/// T-D8.4: the members of a body over Lane 1's 64 KiB body budget are not
-/// read, exactly as the body itself is not (residual R-D8.1): the rendering
-/// adds no admitted bytes. A change here is a deliberate change of the
-/// budget.
+/// T-D8.4, revised by B58: Lane 1 reads the members of every window of a
+/// body up to `content_security.body.max_data_bytes` (1 MiB), so a value past
+/// the first 64 KiB is read through them, on a CRS host and without one. The
+/// data limit is what bounds the members now: a body over it is refused
+/// before Lane 1 reads a window past it (`lane1_large_bodies.rs` pins the
+/// refusal). Until B58, Lane 1's 64 KiB body budget withheld this body and
+/// its members (residual R-D8.1), and this case passed.
 #[tokio::test]
-async fn the_lane1_body_budget_still_bounds_the_members() -> TestResult {
+async fn the_data_limit_bounds_the_members() -> TestResult {
     let engine = shipped_engine()?;
     let pad = "A".repeat(WINDOW);
     let cases = vec![(
         "X6 past 64 KiB",
         XML,
         format!("<req><pad>{pad}</pad><host>127.0.0.1&#59;id</host></req>"),
-        "",
+        "body(xml-members)",
     )];
+    let over = format!(
+        "<req><pad>{}</pad><host>127.0.0.1&#59;id</host></req>",
+        "A".repeat(1024 * 1024)
+    );
     for host in [host(true), host(false)] {
         expect(&engine, &host, &cases).await;
+        let verdict = drive(&engine, &host, XML, over.as_bytes()).await;
+        assert!(
+            matches!(verdict.action, WafAction::Block { status: 413, .. }) && verdict.rule == "BODY-LIMIT-001",
+            "{verdict:?}"
+        );
     }
     Ok(())
 }

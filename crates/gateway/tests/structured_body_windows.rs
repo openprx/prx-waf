@@ -11,9 +11,12 @@
 //! tests drive the two call sites themselves: `request_body_filter`, with
 //! Pingora's upstream retry hooks, and `inspect_buffered_body`.
 //!
-//! The body is a JSON API payload of about 260 KiB, past Lane 1's 64 KiB body
-//! budget, with the attack past 192 KiB and written with JSON escapes, so only
-//! the structured scanner's decoded `ARGS_POST` members reveal it.
+//! The body is a JSON API payload of about 260 KiB with the attack past
+//! 192 KiB and written with JSON escapes, so only the structured scanner's
+//! decoded members reveal it. The host runs the CRS alone: since B58 Lane 1
+//! reads every window of such a body as well, through the same scanner, and
+//! blocks the payload first (`body_data_limit.rs` and the engine's
+//! `lane1_large_bodies.rs` test that path).
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -32,7 +35,7 @@ use pingora_core::{Error, ErrorType, RetryType};
 use pingora_proxy::{ProxyHttp, Session};
 use tokio::io::{AsyncWriteExt, DuplexStream};
 use waf_common::config::load_config;
-use waf_common::{HostConfig, RequestCtx, WafAction, WafDecision};
+use waf_common::{DefenseConfig, HostConfig, RequestCtx, WafAction, WafDecision};
 use waf_engine::checks::content_security::Lane2Clock;
 use waf_engine::{RuntimeContentSecurityConfig, WafEngine, WafEngineConfig};
 use waf_storage::Database;
@@ -124,10 +127,18 @@ fn records(attack_at: usize, note: &str) -> Vec<u8> {
 }
 
 fn body_ctx(window: Bytes, declared: usize) -> RequestCtx {
+    // The CRS alone, as the module documentation says.
     let host = Arc::new(HostConfig {
         code: "h1".into(),
         host: "example.com".into(),
         guard_status: true,
+        defense_config: DefenseConfig {
+            sqli: false,
+            xss: false,
+            rce: false,
+            dir_traversal: false,
+            ..DefenseConfig::default()
+        },
         ..HostConfig::default()
     });
     let headers = HashMap::from([
