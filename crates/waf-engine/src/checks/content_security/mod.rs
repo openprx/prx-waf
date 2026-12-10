@@ -63,9 +63,11 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
+use waf_common::content_security_config::BODY_INSPECTION_CEILING_BYTES;
 use waf_common::metrics;
 use waf_common::{DetectionResult, Phase, RequestCtx};
 
+use crate::checks::body_policy::{BodyAdmission, BodyPolicy, OverDataLimit, RawText, Withheld};
 use crate::checks::{
     DirTraversalCheck, Lane1Detector, Lane1Parts, Lane1Targets, RceCheck, SqlInjectionCheck, XssCheck,
     record_lane1_body_skip,
@@ -381,9 +383,38 @@ fn lane1_load_warnings(config: &RuntimeContentSecurityConfig) -> Vec<&'static st
     if !config.budget.lane1_deadline.is_zero() && config.lane1_body_budget.is_unlimited() {
         warnings.push(
             "content_security.lane1.max_body_bytes = 0 with content_security.lane1.deadline_ms set: a large \
-             request body is inspected in full until Lane 1 time passes the deadline, and the request is then \
-             refused (LANE1-002). Raise deadline_ms, or set it to 0 to inspect large bodies in full. See \
+             opaque or multipart request body is inspected raw in full until Lane 1 time passes the deadline \
+             and its per-MiB allowance, and the request is then refused (LANE1-002). Raise deadline_ms or \
+             deadline_ms_per_mib, or set deadline_ms to 0 to inspect large bodies in full. See \
              docs/dos-budget.md §2.2.",
+        );
+    }
+    warnings.extend(body_load_warnings(&config.body));
+    warnings
+}
+
+/// What a `[content_security.body]` load leaves unbounded or open, said once
+/// per load (B58).
+fn body_load_warnings(body: &BodyPolicy) -> Vec<&'static str> {
+    let mut warnings = Vec::new();
+    if body.max_data_bytes == 0 {
+        warnings.push(
+            "Request body data limit DISABLED (content_security.body.max_data_bytes = 0): the \
+             sqli/xss/rce/traversal detectors and the CRS read request bodies up to the gateway's 10 MiB \
+             inspection ceiling, bounded only by the Lane 1 deadline and its per-MiB allowance. See \
+             docs/dos-budget.md §2.2.",
+        );
+    } else if body.max_data_bytes > BODY_INSPECTION_CEILING_BYTES {
+        warnings.push(
+            "content_security.body.max_data_bytes is above the gateway's 10 MiB inspection ceiling, which \
+             wins: a larger body is handled by the gateway's own limit. See docs/dos-budget.md §2.2.",
+        );
+    }
+    if body.over_data_limit == OverDataLimit::Allow {
+        warnings.push(
+            "content_security.body.over_data_limit = \"allow\": a request body over max_data_bytes is \
+             FORWARDED; the sqli/xss/rce/traversal detectors stop reading it at the limit, the CRS reads on, \
+             and the request is counted and marked degraded. See docs/dos-budget.md §2.2.",
         );
     }
     warnings
@@ -485,15 +516,18 @@ impl ContentSecuritySubsystem {
             // it restores full body coverage AND the unbounded per-request CPU
             // that made a large POST a denial-of-service primitive.
             tracing::warn!(
-                "Lane 1 body budget DISABLED (content_security.lane1.max_body_bytes = 0): every request \
-                 body is inspected in full by the sqli/xss/rce/traversal detectors, so per-request CPU \
-                 tracks body size up to the 10 MiB inspection ceiling. See docs/dos-budget.md §2.2."
+                "Lane 1 body budget DISABLED (content_security.lane1.max_body_bytes = 0): opaque request \
+                 bodies and the raw copies of multipart bodies are inspected in full by the \
+                 sqli/xss/rce/traversal detectors, so their per-request CPU tracks body size up to the 10 MiB \
+                 inspection ceiling, under the Lane 1 deadline. See docs/dos-budget.md §2.2."
             );
         } else {
             tracing::info!(
                 max_body_bytes = lane1_body_budget.max_body_bytes(),
-                "Lane 1 body budget ACTIVE: request bodies larger than this are not inspected by the \
-                 sqli/xss/rce/traversal detectors (content_security.lane1.max_body_bytes)"
+                "Lane 1 body budget ACTIVE: opaque request bodies, and the raw copies of multipart bodies, \
+                 larger than this are not inspected by the sqli/xss/rce/traversal detectors \
+                 (content_security.lane1.max_body_bytes); data bodies are read up to \
+                 content_security.body.max_data_bytes"
             );
         }
         // A header-scope cap above the request-wide cap it lowers changes
@@ -722,16 +756,20 @@ impl ContentSecuritySubsystem {
     ///    order.
     /// 3. With `state`: leave, degraded, if the deadline already refused this
     ///    request (only a `log_only` host gets here; elsewhere it is gone).
-    /// 4. Collect the targets once. A body window whose header scope was
+    /// 4. Collect the targets once, the body as far as the window's
+    ///    admission lets Lane 1 read it (B58; without one, the whole-body
+    ///    rule of `lane1.max_body_bytes`). A body withheld in whole or in
+    ///    part degrades the request. A body window whose header scope was
     ///    already scanned clean, or refused, from the same header fields
     ///    (D3) collects only the body.
     /// 5. When the header scope was collected, refuse it with `LANE1-001` if
     ///    it is over `max_header_scan_bytes` (D4).
     /// 6. For each detector in order, then each target in order: with
     ///    `state`, refuse with `LANE1-002` if the request's Lane 1 time has
-    ///    reached `deadline_ms` (D5) and it has scanned at least 64 KiB of
-    ///    targets, summed over the detectors (R.4a INIT-3); scan; return the
-    ///    first hit.
+    ///    reached `deadline_ms` plus its allowance for the body bytes
+    ///    admitted (D5, B58) and it has scanned at least 64 KiB of targets,
+    ///    summed over the detectors (R.4a INIT-3); scan; return the first
+    ///    hit.
     /// 7. Charge this call's thread CPU time to the request (B53c) and, when
     ///    the header scope was scanned with no hit, mark it clean for the
     ///    body windows.
@@ -746,11 +784,20 @@ impl ContentSecuritySubsystem {
         scope: InspectionScope,
         mut state: Option<&mut ContentInspectionState>,
     ) -> Lane1Outcome {
-        // This window's structured members are this evaluation's alone, read
-        // or not (B53 D8).
+        // This window's structured members and admission are this
+        // evaluation's alone, read or not (B53 D8, B58).
         let members = state
             .as_deref_mut()
             .map_or(Lane1Members::NotFed, ContentInspectionState::take_lane1_members);
+        let (admission, text) = state
+            .as_deref_mut()
+            .and_then(ContentInspectionState::take_body_admission)
+            .unwrap_or_else(|| {
+                (
+                    BodyAdmission::whole_body(self.config.lane1_body_budget, ctx),
+                    RawText::Whole,
+                )
+            });
         let enabled: Vec<&dyn Lane1Detector> = self
             .lane1
             .iter()
@@ -783,13 +830,24 @@ impl ContentSecuritySubsystem {
             }
             _ => Lane1Parts::All,
         };
-        let body_budget = self.config.lane1_body_budget;
-        let targets = Lane1Targets::collect(ctx, body_budget, parts, members);
-        if targets.body_withheld() {
-            // One per enabled detector: the counter's unit is detector
-            // invocations, as it was when each detector collected its own.
-            for _ in &enabled {
-                record_lane1_body_skip(ctx, body_budget);
+        let targets = Lane1Targets::collect(ctx, admission, text, parts, members);
+        if let Some(withheld) = targets.body_withheld() {
+            if withheld == Withheld::BodyBudget {
+                // One per enabled detector: the counter's unit is detector
+                // invocations, as it was when each detector collected its own.
+                for _ in &enabled {
+                    record_lane1_body_skip(ctx, self.config.lane1_body_budget);
+                }
+            }
+            // Degrade, not silent skip: without this a request whose body
+            // was never read is indistinguishable downstream from one that
+            // was read and found clean. The flag rides through `score()`
+            // onto `SemanticVerdict::degraded` and into the persisted
+            // observation, so it is set before Lane 2 runs. The data limit
+            // degraded the request when it was passed; a later window marks
+            // it again, idempotently.
+            if let Some(state) = state.as_deref_mut() {
+                state.mark_degraded();
             }
         }
 
@@ -841,7 +899,8 @@ impl ContentSecuritySubsystem {
 
     /// The `LANE1-002` refusal when the request's Lane 1 time, the current
     /// `segment`'s on top of what earlier phases charged, has reached the
-    /// deadline (B53 D5), and the request has scanned the floor of
+    /// deadline (B53 D5) with its allowance for the body bytes admitted so
+    /// far (B58), and the request has scanned the floor of
     /// [`budget::LANE1_DEADLINE_FLOOR_BYTES`] (R.4a INIT-3). Checked on wall
     /// time first; only past the deadline on wall time is the CPU clock read,
     /// and the refusal needs the CPU time to reach it too (B53c D5.1). Both
@@ -857,8 +916,9 @@ impl ContentSecuritySubsystem {
     ) -> Option<Lane1Refusal> {
         // This phase's configuration, which a reload may have changed since
         // the request started (R.4a INIT-4); the wall and the CPU checks read
-        // this one value.
-        let deadline = self.config.budget.lane1_deadline;
+        // this one value. The allowance counts the bytes admitted up to and
+        // including this window, before any of it was scanned (B58).
+        let deadline = state.lane1_allowance(self.config.budget.lane1_deadline, self.config.lane1_deadline_per_mib);
         if !state.lane1_deadline_reached(deadline, segment.wall_elapsed()) {
             return None;
         }
@@ -915,28 +975,9 @@ impl ContentSecuritySubsystem {
         }
 
         // ── Lane 1 body budget: degrade, not silent skip ─────────────────────
-        // The four detectors already count and WARN when the budget withholds a
-        // body (`checks::record_lane1_body_skip`), but a counter is a rate
-        // signal, not a per-request fact. Without this, a request whose body was
-        // never read is indistinguishable downstream from one that was read and
-        // found clean — "no detection" would silently mean "no inspection".
-        //
-        // Marking the shared inspection state is what turns the skip into the
-        // `degrade` behaviour docs/dos-budget.md defines: the flag rides through
-        // `score()` onto `SemanticVerdict::degraded` and into the persisted
-        // observation's `degraded` / `exhausted` columns. It is recorded before
-        // Lane 2 runs so a Lane 2 verdict on this request can never claim a
-        // complete view of it.
-        //
-        // Gated on a detector that would actually have read the body: with all
-        // four per-host toggles off, Lane 1 reads nothing regardless of size and
-        // there is no miss to report. Gated on a body that exists, because a
-        // request without one lost nothing.
-        let defense = &ctx.host_config.defense_config;
-        let lane1_reads_bodies = defense.sqli || defense.xss || defense.rce || defense.dir_traversal;
-        if lane1_reads_bodies && self.config.lane1_body_budget.withholds_body(ctx) {
-            state.mark_degraded();
-        }
+        // `run_lane1` marks the request degraded when it withheld a body, in
+        // whole or its raw copies (B58): it is where the window's admission
+        // is known.
 
         // ── Lane 2: additive semantic scoring ────────────────────────────────
         // The lane runs only when it is enabled AND the enforcement mode is not
@@ -3897,5 +3938,24 @@ mod tests {
         })
         .unwrap_or_default();
         assert!(warning.contains("deadline_ms = 0"), "{warning}");
+
+        // B58: the data limit off, above the gateway ceiling, or opted out.
+        let warning = only(|s| s.body.max_data_bytes = 0).unwrap_or_default();
+        assert!(warning.contains("max_data_bytes = 0"), "{warning}");
+        let warning = only(|s| s.body.max_data_bytes = 10 * 1024 * 1024 + 1).unwrap_or_default();
+        assert!(
+            warning.contains("above the gateway's 10 MiB inspection ceiling"),
+            "{warning}"
+        );
+        assert_eq!(
+            only(|s| s.body.max_data_bytes = 10 * 1024 * 1024),
+            None,
+            "the ceiling itself is not above it"
+        );
+        let warning = only(|s| s.body.over_data_limit = "allow".to_string()).unwrap_or_default();
+        assert!(
+            warning.contains("over_data_limit = \"allow\"") && warning.contains("FORWARDED"),
+            "{warning}"
+        );
     }
 }

@@ -1,3 +1,4 @@
+use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Instant;
@@ -17,14 +18,18 @@ use waf_storage::{
 use crate::audit_log::{AuditLogSink, spawn_worker_if_runtime as spawn_audit_worker_if_runtime};
 use crate::block_page::render_block_page;
 use crate::checker::{RuleStore, check_ip_blacklist, check_ip_whitelist, check_url_blacklist, check_url_whitelist};
+use crate::checks::body_policy::{
+    BODY_LIMIT_STATUS, BodyAdmission, BodyClass, BodyWindowFacts, OverDataLimit, WindowOutcome, Withheld,
+    body_limit_result, is_post, record_data_limit,
+};
 use crate::checks::body_processors::{
-    BodyRoute, StructuredSignals, StructuredWindow, Uninspectable, UninspectableReason,
+    self, BodyRoute, StructuredSignals, StructuredWindow, Uninspectable, UninspectableReason,
 };
 use crate::checks::content_security::config::UninspectableBodyPolicy;
 use crate::checks::{
     AntiHotlinkCheck, BotAction, BotCheck, CcCheck, Check, ContentInspectionState, ContentSecuritySubsystem,
-    ContentVerdict, GeoCheck, InspectionScope, Lane1BodyBudget, OWASPCheck, OverrideLoadReport, RuleOverrideSpec,
-    RuleState, RuntimeContentSecurityConfig, ScannerCheck, SemanticAction, SensitiveCheck, UserBotPattern,
+    ContentVerdict, GeoCheck, InspectionScope, OWASPCheck, OverrideLoadReport, RuleOverrideSpec, RuleState,
+    RuntimeContentSecurityConfig, ScannerCheck, SemanticAction, SensitiveCheck, UserBotPattern,
 };
 use crate::community::{CommunityChecker, CommunityReporter, RequestInfo};
 use crate::crowdsec::{AppSecClient, AppSecResult, CrowdSecChecker, FallbackAction, appsec_to_detection};
@@ -687,14 +692,18 @@ impl WafEngine {
         state: &mut ContentInspectionState,
         body_window: Option<BodyWindow>,
     ) -> Option<WafDecision> {
-        // ── Structured-body scanner (feeds Phase 13 and 13b) ──────────────────
+        // ── Structured-body scanner and body admission (B58) ──────────────────
         // Fed first, before any phase below can return, so that every window
         // of the body reaches it: a window skipped because Lane 1 vetoed or a
         // custom rule short-circuited would look like a gap to the next one.
-        // It feeds CRS, and Lane 1's rendering of an admitted window's
-        // members (B53 D8); a host with neither skips it.
-        let lane1_body_budget = self.content_security.load().config().lane1_body_budget;
-        let structured = feed_structured_body(ctx, state, body_window, lane1_body_budget);
+        // It feeds CRS, and Lane 1's rendering of a window's members (B53
+        // D8); a host with neither skips it. The window is then counted
+        // against `content_security.body.max_data_bytes`, which refuses a
+        // body over it here, before any detector reads the window.
+        let AdmittedBody { structured, logged } = match self.admit_body(ctx, state, body_window) {
+            ControlFlow::Continue(admitted) => admitted,
+            ControlFlow::Break(decision) => return Some(decision),
+        };
 
         // ── Phase 5-9: SQLi / XSS / RCE / traversal (Lane 1 legacy_veto) ──────
         // Single zero-side-effect subsystem call. `LegacyVeto` maps onto the
@@ -824,7 +833,9 @@ impl WafEngine {
             return Some(self.record_block(ctx, result, true));
         }
 
-        None
+        // A `log_only` host's data-limit decision, logged at admission, when
+        // nothing after it decided.
+        logged
     }
 
     /// Dispatch a Lane 2 semantic verdict (plan §3.1 / §13.4, E0 enforce wiring).
@@ -1379,6 +1390,124 @@ impl WafEngine {
         WafDecision::allow()
     }
 
+    /// Feed a body window to the structured-body scanner, count it against
+    /// the data limit and keep what Lane 1 reads of it in `state` (B58).
+    /// Returns the window's members for CRS, or the decision on a body over
+    /// the limit.
+    ///
+    /// Runs while the host reads bodies (any Lane 1 detector or the CRS
+    /// on). In the header phase (`body_window` is `None`) only a declared
+    /// `Content-Length` over the limit is decided, under `refuse`, and only
+    /// when the media type (and for an untyped body the method) alone fixes
+    /// the class: a multipart, opaque-typed or untyped body is counted as it
+    /// arrives. Under `allow` the request is counted, logged and degraded
+    /// once, and Lane 1 reads no more of it; the CRS reads on. In a
+    /// `log_only` host the refusal is logged and the phase runs on, with
+    /// Lane 1 stopped, so the CRS still reads the window that crossed it.
+    fn admit_body(
+        &self,
+        ctx: &RequestCtx,
+        state: &mut ContentInspectionState,
+        body_window: Option<BodyWindow>,
+    ) -> ControlFlow<WafDecision, AdmittedBody> {
+        // A rendering is read by the evaluation of its own window only, never
+        // by a later one, even if that window's Lane 1 did not run.
+        drop(state.take_lane1_members());
+        let defense = &ctx.host_config.defense_config;
+        let lane1 = defense.sqli || defense.xss || defense.rce || defense.dir_traversal;
+        let crs = defense.owasp_set;
+        if !lane1 && !crs {
+            return ControlFlow::Continue(AdmittedBody::default());
+        }
+        let subsystem = self.content_security.load();
+        let config = subsystem.config();
+        let (limit, policy) = config.body.for_host(ctx);
+        let content_type = ctx.headers.get("content-type").map(String::as_str);
+        let Some(window) = body_window else {
+            if policy == OverDataLimit::Refuse
+                && let Some(class) = BodyClass::by_type(content_type, &ctx.method, &config.body.opaque_types)
+                && let Some(WindowOutcome::OverLimit { data, class }) =
+                    state.body_account_mut().declared_over(ctx.content_length, class, limit)
+            {
+                return self.refuse_over_data_limit(ctx, state, data, limit, class, None);
+            }
+            return ControlFlow::Continue(AdmittedBody::default());
+        };
+        let lane1_reads = lane1 && !state.body_account_mut().passed();
+        let fed = feed_structured_body(ctx, state, window, lane1_reads, crs);
+        let media = content_type.map(body_processors::media_type).unwrap_or_default();
+        let scanner = state.structured_mut();
+        let facts = BodyWindowFacts {
+            offset: window.offset,
+            bytes: &ctx.body_preview,
+            declared: ctx.content_length,
+            content_type,
+            media: &media,
+            post: is_post(&ctx.method),
+            document: scanner.opened_document(),
+            multipart: scanner.is_multipart(),
+            file_bytes: fed.file_bytes,
+        };
+        let outcome =
+            state
+                .body_account_mut()
+                .window(&facts, limit, &config.body.opaque_types, config.lane1_body_budget);
+        let admission = match outcome {
+            WindowOutcome::Admitted(admission) => admission,
+            WindowOutcome::OverLimit { data, class } => match policy {
+                OverDataLimit::Refuse => {
+                    return self.refuse_over_data_limit(ctx, state, data, limit, class, fed.crs);
+                }
+                OverDataLimit::Allow => {
+                    record_data_limit(ctx, OverDataLimit::Allow, data, limit, class);
+                    state.mark_degraded();
+                    BodyAdmission::Withheld(Withheld::DataLimit)
+                }
+            },
+        };
+        state.body_account_mut().set_admission(admission);
+        ControlFlow::Continue(AdmittedBody {
+            structured: fed.crs,
+            logged: None,
+        })
+    }
+
+    /// The `BODY-LIMIT-001` decision: 413, which ends the phase, or one
+    /// `LogOnly` in a `log_only` host, after which Lane 1 reads no more of
+    /// the request while the rest of the phase, the CRS on `structured`
+    /// included, runs on. No community report: the client sent more than is
+    /// inspected, it was not seen attacking.
+    #[cold]
+    fn refuse_over_data_limit(
+        &self,
+        ctx: &RequestCtx,
+        state: &mut ContentInspectionState,
+        data: u64,
+        limit: usize,
+        class: BodyClass,
+        structured: Option<StructuredWindow>,
+    ) -> ControlFlow<WafDecision, AdmittedBody> {
+        record_data_limit(ctx, OverDataLimit::Refuse, data, limit, class);
+        state.mark_degraded();
+        let decision = self.record_block_status(
+            ctx,
+            body_limit_result(data, limit, class),
+            BODY_LIMIT_STATUS,
+            None,
+            false,
+        );
+        if !matches!(decision.action, WafAction::LogOnly) {
+            return ControlFlow::Break(decision);
+        }
+        state
+            .body_account_mut()
+            .set_admission(BodyAdmission::Withheld(Withheld::DataLimit));
+        ControlFlow::Continue(AdmittedBody {
+            structured,
+            logged: Some(decision),
+        })
+    }
+
     /// Phase 13b: decide a routed structured body the scanner could not fully
     /// inspect, once per request, by `content_security.uninspectable_body`.
     fn structured_body_integrity(&self, ctx: &RequestCtx, state: &mut ContentInspectionState) -> Option<WafDecision> {
@@ -1510,38 +1639,38 @@ impl WafEngine {
     }
 }
 
-/// Feed one body window to the request's structured-body scanner and return
-/// its members for CRS. `None` outside the body phase and for a host whose CRS
-/// is off.
+/// What a content phase runs on once [`WafEngine::admit_body`] let it.
+#[derive(Default)]
+struct AdmittedBody {
+    /// The window's members for the CRS.
+    structured: Option<StructuredWindow>,
+    /// A `log_only` host's data-limit decision, logged already: the phase's
+    /// result unless a later check decides.
+    logged: Option<WafDecision>,
+}
+
+/// One body window as the structured-body scanner read it.
+struct FedWindow {
+    /// Its members for CRS; `None` on a host whose CRS is off.
+    crs: Option<StructuredWindow>,
+    /// File-part payload bytes among its bytes (B58).
+    file_bytes: u64,
+}
+
+/// Feed one body window to the request's structured-body scanner, on a host
+/// that reads bodies (B58: every window, so the data limit can class and
+/// count it, whatever Lane 1 reads of it).
 ///
-/// When Lane 1 reads bodies on this host and admits this window, the window's
-/// members are also rendered for it and kept in `state` for the Lane 1
-/// collection (B53 D8). On a host without the CRS the scanner serves Lane 1
-/// alone, and only while every window of the request so far was admitted: it
-/// is not fed again after the first one that is not, so it does no work on a
-/// large body and never sees a gap. Its signals are then not recorded.
+/// With `lane1`, the window's members are also rendered for Lane 1 and kept
+/// in `state` for its collection (B53 D8). The scanner's signals are
+/// recorded, and its members returned, only when the CRS reads them.
 fn feed_structured_body(
     ctx: &RequestCtx,
     state: &mut ContentInspectionState,
-    body_window: Option<BodyWindow>,
-    lane1_body_budget: Lane1BodyBudget,
-) -> Option<StructuredWindow> {
-    // A rendering is read by the evaluation of its own window only, never by
-    // a later one, even if that window's Lane 1 did not run.
-    drop(state.take_lane1_members());
-    let window = body_window?;
-    let defense = &ctx.host_config.defense_config;
-    let crs = defense.owasp_set;
-    let lane1 =
-        (defense.sqli || defense.xss || defense.rce || defense.dir_traversal) && lane1_body_budget.admits_body(ctx);
-    if !crs && (!lane1 || state.lane1_structured_stopped()) {
-        state.stop_lane1_structured();
-        if lane1 {
-            // Admitted, but the scanner lost its place: nothing to render.
-            state.set_lane1_members(BodyRoute::None, None);
-        }
-        return None;
-    }
+    window: BodyWindow,
+    lane1: bool,
+    crs: bool,
+) -> FedWindow {
     let content_type = ctx.headers.get("content-type").map(String::as_str);
     let scanner = state.structured_mut();
     scanner.set_crs_reads(crs);
@@ -1554,11 +1683,15 @@ fn feed_structured_body(
         let rendered = members.lane1_members.take();
         state.set_lane1_members(members.route, rendered);
     }
+    let file_bytes = members.multipart.as_ref().map_or(0, |multipart| multipart.file_bytes);
     if !crs {
-        return None;
+        return FedWindow { crs: None, file_bytes };
     }
     record_structured_signals(signals);
-    Some(members)
+    FedWindow {
+        crs: Some(members),
+        file_bytes,
+    }
 }
 
 /// The security-event record of a structured-body fail-closed block.

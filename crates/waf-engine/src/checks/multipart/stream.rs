@@ -151,6 +151,10 @@ pub struct MultipartWindow {
     /// delimiter that cut no header block short. A caller whose buffer starts
     /// the body refuses it as [`StrictError::NoParts`].
     pub partless: bool,
+    /// Bytes of file-part payload read in this window (B58): what
+    /// `content_security.body.max_data_bytes` does not count. The line break
+    /// before a delimiter line is counted with the payload it ends.
+    pub file_bytes: u64,
 }
 
 /// Where the scanner is in the envelope.
@@ -741,8 +745,10 @@ impl MultipartScanner {
             Phase::FieldBody => self.field_bytes(bytes, brk, withheld, out),
             Phase::Raw => self.raw.push(bytes, Sink::Raw, out),
             // File content is never copied (upstream's rule, see the module
-            // documentation of `super`): it is only searched.
-            Phase::FileBody => {}
+            // documentation of `super`): it is only searched, and counted.
+            Phase::FileBody => {
+                out.window.file_bytes = out.window.file_bytes.saturating_add(len_u64(bytes.len()));
+            }
         }
     }
 

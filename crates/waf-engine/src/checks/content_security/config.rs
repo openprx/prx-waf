@@ -15,6 +15,7 @@ use nix::time::{ClockId, clock_gettime};
 use waf_common::content_security_config::ContentSecurityConfig;
 
 use crate::checks::Lane1BodyBudget;
+use crate::checks::body_policy::BodyPolicy;
 
 use super::budget::Budget;
 use super::canary::BreakerConfig;
@@ -300,6 +301,14 @@ pub struct RuntimeContentSecurityConfig {
     /// max_header_scan_bytes`, B53 D4). Over it the request is refused with
     /// `LANE1-001`. `0` = unlimited.
     pub lane1_header_scan_budget: usize,
+    /// What the Lane 1 deadline grows by per MiB of body admitted
+    /// (`[content_security.lane1] deadline_ms_per_mib`, B58). Zero keeps
+    /// the deadline absolute.
+    pub lane1_deadline_per_mib: Duration,
+    /// `[content_security.body]` (B58): the data limit, what a body over it
+    /// gets, and the opaque types. Like `uninspectable_body` it governs the
+    /// CRS hosts too, so it applies whether or not Lane 2 is `enabled`.
+    pub body: BodyPolicy,
     pub breaker: BreakerConfig,
     pub scoring: RuntimeScoringConfig,
     /// Per-rule amendment to the detectors' compiled-in `default_on` states,
@@ -346,6 +355,10 @@ impl Default for RuntimeContentSecurityConfig {
             budget: Budget::default(),
             lane1_body_budget: Lane1BodyBudget::DEFAULT,
             lane1_header_scan_budget: waf_common::content_security_config::DEFAULT_LANE1_MAX_HEADER_SCAN_BYTES,
+            lane1_deadline_per_mib: Duration::from_millis(
+                waf_common::content_security_config::DEFAULT_LANE1_DEADLINE_MS_PER_MIB,
+            ),
+            body: BodyPolicy::default(),
             breaker: BreakerConfig::default(),
             scoring: RuntimeScoringConfig::default(),
             rule_toggles: RuleToggles::default(),
@@ -400,6 +413,8 @@ impl RuntimeContentSecurityConfig {
             },
             lane1_body_budget: Lane1BodyBudget::from_bytes(cfg.lane1.max_body_bytes),
             lane1_header_scan_budget: cfg.lane1.max_header_scan_bytes,
+            lane1_deadline_per_mib: Duration::from_millis(cfg.lane1.deadline_ms_per_mib),
+            body: BodyPolicy::compile(&cfg.body)?,
             breaker: BreakerConfig::from_config(&cfg.breaker),
             scoring: RuntimeScoringConfig::compile(cfg)?,
             // Resolved here, against the engine's rule inventory, for the same
@@ -451,6 +466,36 @@ mod tests {
         let default = RuntimeContentSecurityConfig::default();
         assert_eq!(default.lane1_header_scan_budget, 262_144);
         assert_eq!(default.budget.lane1_deadline, Duration::from_millis(50));
+    }
+
+    /// B58: the data limit, its policy, the opaque types and the per-MiB
+    /// allowance compile, and the zero-config default carries the shipped
+    /// values.
+    #[test]
+    fn body_policy_and_allowance_compile() {
+        use crate::checks::body_policy::OverDataLimit;
+
+        let rt = RuntimeContentSecurityConfig::compile(&ContentSecurityConfig::default()).expect("valid");
+        let default = RuntimeContentSecurityConfig::default();
+        for config in [&rt, &default] {
+            assert_eq!(config.body.max_data_bytes, 1_048_576);
+            assert_eq!(config.body.over_data_limit, OverDataLimit::Refuse);
+            assert!(config.body.opaque_types.matches("image/webp"));
+            assert_eq!(config.lane1_deadline_per_mib, Duration::from_millis(240));
+        }
+        let mut cfg = ContentSecurityConfig::default();
+        cfg.body.max_data_bytes = 0;
+        cfg.body.over_data_limit = "allow".to_string();
+        cfg.body.opaque_types = vec!["Application/X-Thing".to_string()];
+        cfg.lane1.deadline_ms_per_mib = 0;
+        let rt = RuntimeContentSecurityConfig::compile(&cfg).expect("valid");
+        assert_eq!(rt.body.max_data_bytes, 0);
+        assert_eq!(rt.body.over_data_limit, OverDataLimit::Allow);
+        assert!(rt.body.opaque_types.matches("application/x-thing"));
+        assert!(!rt.body.opaque_types.matches("image/webp"));
+        assert_eq!(rt.lane1_deadline_per_mib, Duration::ZERO);
+        cfg.body.over_data_limit = "drop".to_string();
+        assert!(RuntimeContentSecurityConfig::compile(&cfg).is_err());
     }
 
     /// B53c T5.4: a compiled config, and the default, charge the thread's
