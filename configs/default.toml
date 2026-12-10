@@ -112,14 +112,15 @@ drain_timeout_secs = 30
 # trust_proxy_headers = true and the peer inside trusted_proxies, the peer is
 # appended to that proxy's chain; X-Real-IP is the client address the WAF acted
 # on; X-Forwarded-Proto is this hop's scheme, or a trusted proxy's single
-# `http`/`https`. The client-IP aliases True-Client-IP, Client-IP and
-# X-Client-IP are never forwarded, from any peer. Configure the origin to trust
-# these from the WAF's address.
+# `http`/`https`. The client-IP aliases True-Client-IP, Client-IP, X-Client-IP
+# and X-Cluster-Client-IP are never forwarded, from any peer. Configure the
+# origin to trust these from the WAF's address.
 #
 # forward_client_host_headers = false (default) drops the client's
 # X-Original-URL, X-Rewrite-URL, X-Forwarded-Host, Forwarded, X-Forwarded-Port,
-# X-Forwarded-Prefix, X-Forwarded-Ssl, X-Forwarded-Scheme, X-Forwarded-Server
-# and X-Host headers. Frameworks and servers read them as the request's real
+# X-Forwarded-Prefix, X-Forwarded-Ssl, X-Forwarded-Scheme, X-Forwarded-Server,
+# X-Host, X-Original-Host, X-HTTP-Host-Override, Front-End-Https and
+# X-Url-Scheme headers. Frameworks and servers read them as the request's real
 # path, host, port or scheme (IIS URL Rewrite; Symfony, Laravel, Spring and
 # Rails once they trust the WAF as a proxy; URL builders that honour
 # X-Forwarded-Host), so forwarding them lets a client have `/public` inspected

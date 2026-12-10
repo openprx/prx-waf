@@ -241,12 +241,14 @@ worker_threads  = 4          # optional; unset or 0 = the CPUs this process may 
 # X-Forwarded-For, X-Real-IP and X-Forwarded-Proto sent to the origin are always
 # the WAF's own (with trust_proxy_headers = true, a trusted proxy's
 # X-Forwarded-For chain is kept, with the proxy appended); True-Client-IP,
-# Client-IP and X-Client-IP are never forwarded. Names match in any case, `_`
-# read as `-`.
+# Client-IP, X-Client-IP and X-Cluster-Client-IP are never forwarded. Names
+# match in any case, `_` read as `-`.
 forward_client_host_headers = false  # true forwards the client's X-Original-URL,
                                      # X-Rewrite-URL, X-Forwarded-Host, Forwarded,
                                      # X-Forwarded-Port/-Prefix/-Ssl/-Scheme/-Server,
-                                     # X-Host (those requests skip the cache)
+                                     # X-Host, X-Original-Host,
+                                     # X-HTTP-Host-Override, Front-End-Https,
+                                     # X-Url-Scheme (those requests skip the cache)
 request_content_encoding = "refuse"  # 415 for an encoded request body; "passthrough"
                                      # forwards it, inspected only as encoded bytes
 

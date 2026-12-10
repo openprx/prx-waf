@@ -10,12 +10,13 @@
   `trusted_proxies` keeps its chain, with itself appended), `X-Real-IP` is the
   client address the WAF acted on, and `X-Forwarded-Proto` is this hop's
   scheme (or such a trusted proxy's). The client-IP aliases `True-Client-IP`,
-  `Client-IP` and `X-Client-IP` are never forwarded. `X-Original-URL`,
-  `X-Rewrite-URL`, `X-Forwarded-Host`, `Forwarded`, `X-Forwarded-Port`,
-  `X-Forwarded-Prefix`, `X-Forwarded-Ssl`, `X-Forwarded-Scheme`,
-  `X-Forwarded-Server` and `X-Host` are removed unless `[proxy]
-  forward_client_host_headers = true`; with that set, a request carrying one
-  of them bypasses the response cache, whose key does not cover them
+  `Client-IP`, `X-Client-IP` and `X-Cluster-Client-IP` are never forwarded.
+  `X-Original-URL`, `X-Rewrite-URL`, `X-Forwarded-Host`, `Forwarded`,
+  `X-Forwarded-Port`, `X-Forwarded-Prefix`, `X-Forwarded-Ssl`,
+  `X-Forwarded-Scheme`, `X-Forwarded-Server`, `X-Host`, `X-Original-Host`,
+  `X-HTTP-Host-Override`, `Front-End-Https` and `X-Url-Scheme` are removed
+  unless `[proxy] forward_client_host_headers = true`; with that set, a
+  request carrying one of them bypasses the response cache, whose key does not cover them
   (`prxwaf_budget_events_total{subsystem="response_cache",
   limit="routing_header_bypass"}`). Every name is matched in any case and with
   `_` read as `-`, since CGI-style origins read `X_Forwarded_For` as the same

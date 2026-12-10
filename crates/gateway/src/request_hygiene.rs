@@ -7,7 +7,7 @@
 //!
 //! - **Forwarding headers.** An origin learns the client address and scheme
 //!   from `X-Forwarded-For`, `X-Real-IP` and `X-Forwarded-Proto` (some read
-//!   `True-Client-IP`, `Client-IP` or `X-Client-IP` first), and several
+//!   [`CLIENT_IP_ALIASES`] such as `True-Client-IP` first), and several
 //!   frameworks take the request's real path, host, port or scheme from
 //!   [`CLIENT_ROUTING_HEADERS`]. Forwarded as the client wrote them, they let
 //!   a client choose its own address for the origin's allowlists and rate
@@ -48,7 +48,7 @@ pub const WAF_WRITTEN_HEADERS: [&str; 3] = ["x-forwarded-for", "x-real-ip", "x-f
 /// Client-IP aliases some origins read ahead of `X-Real-IP`, lower-cased. Never
 /// forwarded, whoever sent them: the gateway's `X-Forwarded-For` and
 /// `X-Real-IP` are the client address the origin is told.
-pub const CLIENT_IP_ALIASES: [&str; 3] = ["true-client-ip", "client-ip", "x-client-ip"];
+pub const CLIENT_IP_ALIASES: [&str; 4] = ["true-client-ip", "client-ip", "x-client-ip", "x-cluster-client-ip"];
 
 /// Client headers that origins read as the request's real path, host, port or
 /// scheme, lower-cased; dropped unless `[proxy] forward_client_host_headers`.
@@ -56,8 +56,9 @@ pub const CLIENT_IP_ALIASES: [&str; 3] = ["true-client-ip", "client-ip", "x-clie
 /// Frameworks that trust the WAF as a proxy honour the whole `X-Forwarded-*`
 /// family, not only the headers the WAF writes: Symfony and Laravel read
 /// `-Port` and `-Prefix`, Spring reads `-Prefix`, `-Port` and `-Ssl`, Rails
-/// reads `-Port`, `-Ssl` and `-Scheme`.
-pub const CLIENT_ROUTING_HEADERS: [&str; 10] = [
+/// reads `-Port`, `-Ssl` and `-Scheme`. The rest are host and scheme
+/// overrides other servers, frameworks and front ends honour.
+pub const CLIENT_ROUTING_HEADERS: [&str; 14] = [
     "x-original-url",
     "x-rewrite-url",
     "x-forwarded-host",
@@ -68,6 +69,10 @@ pub const CLIENT_ROUTING_HEADERS: [&str; 10] = [
     "x-forwarded-scheme",
     "x-forwarded-server",
     "x-host",
+    "x-original-host",
+    "x-http-host-override",
+    "front-end-https",
+    "x-url-scheme",
 ];
 
 /// Whether header `name` is the managed header `managed` (lower case, `-`
@@ -444,6 +449,9 @@ mod tests {
             "X_Original_URL",
             "x_forwarded_prefix",
             "X_HOST",
+            "x_cluster_client_ip",
+            "Front_End_Https",
+            "X_URL_SCHEME",
         ] {
             assert!(default.drops(name), "{name}");
         }

@@ -5,10 +5,12 @@
 //! the client's: `X-Forwarded-For` is replaced unless the peer is a trusted
 //! proxy (then the peer is appended to its chain), `X-Real-IP` and
 //! `X-Forwarded-Proto` are set, and the client-IP aliases (`True-Client-IP`,
-//! `Client-IP`, `X-Client-IP`) are never forwarded. The headers some origins
-//! take as the request's real path, host, port or scheme (`X-Original-URL`,
-//! `X-Rewrite-URL`, `X-Forwarded-Host`, `Forwarded`, `X-Forwarded-Port`,
-//! `-Prefix`, `-Ssl`, `-Scheme`, `-Server`, `X-Host`) are dropped unless
+//! `Client-IP`, `X-Client-IP`, `X-Cluster-Client-IP`) are never forwarded. The
+//! headers some origins take as the request's real path, host, port or scheme
+//! (`X-Original-URL`, `X-Rewrite-URL`, `X-Forwarded-Host`, `Forwarded`,
+//! `X-Forwarded-Port`, `-Prefix`, `-Ssl`, `-Scheme`, `-Server`, `X-Host`,
+//! `X-Original-Host`, `X-HTTP-Host-Override`, `Front-End-Https`,
+//! `X-Url-Scheme`) are dropped unless
 //! `[proxy] forward_client_host_headers` is on, because the detectors
 //! inspected the request line and `Host`, not them.
 //!
@@ -34,9 +36,11 @@ const ROUTING: &[u8] = b"X-Original-URL: /admin\r\nX-Rewrite-URL: /admin\r\n\
                          Forwarded: for=198.51.100.7;host=attacker.example;proto=https\r\n\
                          X-Forwarded-Port: 1337\r\nX-Forwarded-Prefix: //attacker.example\r\n\
                          X-Forwarded-Ssl: on\r\nX-Forwarded-Scheme: https\r\n\
-                         X-Forwarded-Server: attacker.example\r\nX-Host: attacker.example\r\n";
+                         X-Forwarded-Server: attacker.example\r\nX-Host: attacker.example\r\n\
+                         X-Original-Host: attacker.example\r\nX-HTTP-Host-Override: attacker.example\r\n\
+                         Front-End-Https: on\r\nX-Url-Scheme: https\r\n";
 
-const ROUTING_NAMES: [&str; 10] = [
+const ROUTING_NAMES: [&str; 14] = [
     "x-original-url",
     "x-rewrite-url",
     "x-forwarded-host",
@@ -47,26 +51,33 @@ const ROUTING_NAMES: [&str; 10] = [
     "x-forwarded-scheme",
     "x-forwarded-server",
     "x-host",
+    "x-original-host",
+    "x-http-host-override",
+    "front-end-https",
+    "x-url-scheme",
 ];
 
 /// Client-IP aliases some origins read ahead of `X-Real-IP`.
 const ALIASES: &[u8] = b"True-Client-IP: 6.6.6.6\r\nClient-IP: 6.6.6.6\r\nX-Client-IP: 6.6.6.6\r\n\
-                         True_Client_IP: 6.6.6.6\r\n";
+                         X-Cluster-Client-IP: 6.6.6.6\r\nTrue_Client_IP: 6.6.6.6\r\n\
+                         X_Cluster_Client_IP: 6.6.6.6\r\n";
 
 /// The managed headers in the spellings a CGI-style origin merges with the
 /// WAF's own: underscores for dashes, any case.
 const UNDERSCORED: &[u8] = b"X_Forwarded_For: 6.6.6.6\r\nX_Real_IP: 6.6.6.6\r\n\
                              X-Forwarded_Host: attacker.example\r\nX_Original_URL: /admin\r\n\
-                             x-FORWARDED-for: 7.7.7.7\r\nX_FORWARDED_PROTO: https\r\n";
+                             x-FORWARDED-for: 7.7.7.7\r\nX_FORWARDED_PROTO: https\r\n\
+                             X_Original_Host: attacker.example\r\nFront_End_Https: on\r\n";
 
 /// Every name the WAF manages, in the form the tests compare names in.
-const MANAGED: [&str; 16] = [
+const MANAGED: [&str; 21] = [
     "x-forwarded-for",
     "x-real-ip",
     "x-forwarded-proto",
     "true-client-ip",
     "client-ip",
     "x-client-ip",
+    "x-cluster-client-ip",
     "x-original-url",
     "x-rewrite-url",
     "x-forwarded-host",
@@ -77,6 +88,10 @@ const MANAGED: [&str; 16] = [
     "x-forwarded-scheme",
     "x-forwarded-server",
     "x-host",
+    "x-original-host",
+    "x-http-host-override",
+    "front-end-https",
+    "x-url-scheme",
 ];
 
 /// Every header line of the head the origin received whose name, read the
@@ -93,7 +108,7 @@ fn spelled_as(received: &Received, managed: &str) -> Vec<String> {
 
 /// The origin received no client-IP alias, in any spelling.
 fn assert_no_aliases(received: &Received) {
-    for name in ["true-client-ip", "client-ip", "x-client-ip"] {
+    for name in ["true-client-ip", "client-ip", "x-client-ip", "x-cluster-client-ip"] {
         assert!(
             spelled_as(received, name).is_empty(),
             "{name} reached the origin: {}",
@@ -218,6 +233,13 @@ fn the_routing_headers_reach_the_origin_when_forwarded_on_purpose() -> TestResul
         Some("attacker.example")
     );
     assert_eq!(received.header("x-host").as_deref(), Some("attacker.example"));
+    assert_eq!(received.header("x-original-host").as_deref(), Some("attacker.example"));
+    assert_eq!(
+        received.header("x-http-host-override").as_deref(),
+        Some("attacker.example")
+    );
+    assert_eq!(received.header("front-end-https").as_deref(), Some("on"));
+    assert_eq!(received.header("x-url-scheme").as_deref(), Some("https"));
     assert_set_by_the_waf(&received, "127.0.0.1", "http");
     Ok(())
 }
@@ -303,7 +325,12 @@ fn the_http3_forwarder_applies_the_same_rules() -> TestResult {
             ("x-forwarded-scheme", "http"),
             ("x-forwarded-server", "attacker.example"),
             ("x-host", "attacker.example"),
+            ("x-original-host", "attacker.example"),
+            ("x-http-host-override", "attacker.example"),
+            ("front-end-https", "on"),
+            ("x-url-scheme", "https"),
             ("true-client-ip", "6.6.6.6"),
+            ("x-cluster-client-ip", "6.6.6.6"),
             ("client-ip", "6.6.6.6"),
             ("x-client-ip", "6.6.6.6"),
         ];
@@ -330,6 +357,8 @@ fn underscore_spellings_are_dropped_over_http3_too() -> TestResult {
             ("x_original_url", "/admin"),
             ("x_forwarded_proto", "http"),
             ("true_client_ip", "6.6.6.6"),
+            ("x_cluster_client_ip", "6.6.6.6"),
+            ("x_http_host_override", "attacker.example"),
         ];
         let (status, _, _) = common::h3::request(&mut send, "GET", "/h3/underscore", &extra, b"").await?;
         assert_eq!(status, 200);
