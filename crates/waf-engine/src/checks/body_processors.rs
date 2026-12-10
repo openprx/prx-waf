@@ -481,6 +481,28 @@ pub fn routed_by_type(content_type: Option<&str>) -> bool {
     )
 }
 
+/// Whether the structured-body scanner transcodes a body of `content_type`
+/// whose `charset` parameter is `charset` from UTF-16 or UTF-32: a body the
+/// media type routes to the JSON scanner in one of the six UTF-16 and
+/// UTF-32 names, or to the XML scanner in one of the three UTF-16 names
+/// (CRS-920480, B59). Any other body in those charsets is read as bytes.
+///
+/// Only the media type is classified, without the parameters: upstream's
+/// XML predicate is unanchored, and a parameter (a multipart boundary may
+/// hold `/`) must not route a form to the XML scanner for this allowance.
+pub fn transcodes_charset(content_type: Option<&str>, charset: &str) -> bool {
+    let Some(media) = content_type.map(media_type) else {
+        return false;
+    };
+    let name = charset.to_ascii_lowercase();
+    let declared = match classify(Some(&media), &Charset::One(name.clone()), &[]) {
+        ContentClass::Json => json_charset(&name),
+        ContentClass::Xml => xml_charset(&name),
+        _ => None,
+    };
+    matches!(declared, Some(Declared::Utf16 | Declared::Utf32))
+}
+
 /// Streaming RPC types (Connect, gRPC and gRPC-Web with JSON messages). A
 /// request stream frames each message with a 5-byte envelope: a flag byte
 /// and a big-endian length. Routed as JSON, every such stream would be

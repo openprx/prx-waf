@@ -31,8 +31,8 @@ use waf_common::{HostConfig, RequestCtx, WafAction, WafDecision};
 use waf_engine::checks::content_security::Lane2Clock;
 use waf_engine::engine::BodyWindow;
 use waf_engine::{
-    CommunityClient, CommunityReporter, ContentInspectionState, RuntimeContentSecurityConfig, WafEngine,
-    WafEngineConfig,
+    CommunityClient, CommunityReporter, ContentInspectionState, RuleOverrideSpec, RuleState,
+    RuntimeContentSecurityConfig, WafEngine, WafEngineConfig,
 };
 use waf_storage::Database;
 
@@ -83,6 +83,23 @@ fn shipped_engine() -> Result<WafEngine, Box<dyn std::error::Error>> {
     );
     let rules = engine.owasp_check().rule_count();
     assert!(rules > 100, "full CRS must be loaded, got {rules}");
+    Ok(engine)
+}
+
+/// The shipped engine with CRS-920480 off, for the cases whose `charset`
+/// parameter holds something that is not a charset name, such as
+/// `charset="boundary=zz"`. CRS-920480 refuses those in the header phase
+/// (B59), before the multipart reader sees the body; with it off, these cases
+/// show the reader refusing the same headers on a host that switches the
+/// charset rule off.
+fn engine_without_the_charset_rule() -> Result<WafEngine, Box<dyn std::error::Error>> {
+    let engine = shipped_engine()?;
+    let report = engine.owasp_check().load_overrides(&[RuleOverrideSpec {
+        rule_id: "CRS-920480".into(),
+        host_code: None,
+        state: RuleState::Disabled,
+    }]);
+    assert!(report.unknown_rule_ids.is_empty(), "{report:?}");
     Ok(engine)
 }
 
@@ -341,7 +358,8 @@ async fn boundary_confusions_block() -> TestResult {
 /// parameter.
 #[tokio::test]
 async fn a_substring_boundary_reading_is_not_left_uninspected() -> TestResult {
-    let engine = shipped_engine()?;
+    let shipped = shipped_engine()?;
+    let engine = engine_without_the_charset_rule()?;
     let mut php_body = bio_envelope("zz\"", 0, XSS);
     php_body.extend_from_slice(&bio_envelope("REAL", 0, "hello"));
     let mut last_body = bio_envelope("zz", 0, XSS);
@@ -359,6 +377,10 @@ async fn a_substring_boundary_reading_is_not_left_uninspected() -> TestResult {
         if !verdict.strict("ambiguous_boundary") {
             wrong.push(format!("{content_type}: {verdict:?}"));
         }
+        let verdict = drive(&shipped, content_type, body).await;
+        if !(verdict.blocked() && verdict.rule == "CRS-920480") {
+            wrong.push(format!("{content_type} (shipped): {verdict:?}"));
+        }
     }
     assert!(wrong.is_empty(), "unexpected outcome for {wrong:#?}");
     Ok(())
@@ -369,7 +391,9 @@ async fn a_substring_boundary_reading_is_not_left_uninspected() -> TestResult {
 /// yields no part.
 #[tokio::test]
 async fn strict_multipart_errors_block() -> TestResult {
-    let engine = shipped_engine()?;
+    // One case quotes `x; boundary=REAL` as its charset (see
+    // `engine_without_the_charset_rule`).
+    let engine = engine_without_the_charset_rule()?;
     let benign = bio_envelope("REAL", 0, "hello");
     let long = "x".repeat(71);
     let long_body = bio_envelope(&long, 0, "hello");

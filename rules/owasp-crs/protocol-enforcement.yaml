@@ -151,6 +151,118 @@ rules:
       - attack-protocol
     crs_id: 920470
 
+  # The request content-type policy (B59). Written by hand: the converter
+  # cannot express `@within %{tx.allowed_request_content_type*}`, so a
+  # re-conversion must keep these three rules.
+  #
+  # CRS-920420 is `REQUEST_HEADERS:Content-Type "@rx ^[^;\s]+"` with
+  # `capture`, chained to `TX:content_type "!@within
+  # %{tx.allowed_request_content_type}"` under `t:lowercase`: the media type,
+  # as upstream captures it, is not on the policy list. Operator
+  # `not_in_policy request_content_type` (crates/waf-engine/src/checks/owasp.rs)
+  # reads two lists. The allowlist is the host's
+  # `defense_config.allowed_request_content_types` when it sets a valid one,
+  # `[owasp] allowed_request_content_types` otherwise; entries may be
+  # `type/*`, `type/prefix*` or `type/*suffix` where upstream's are literal,
+  # and `*/*` holds every type. The refused list,
+  # `[owasp] refused_request_content_types`, applies to every host and wins.
+  #
+  # A request with no Content-Type yields no value and cannot match, as
+  # upstream. The shipped allowlist is `*/*` and the shipped refused list the
+  # serialization formats the WAF cannot read into (YAML, Java serialization,
+  # Hessian, AMF, MessagePack, CBOR, BSON, property lists, Thrift, Avro,
+  # Python pickle, PHP serialization, Smile, WCF binary XML), so ordinary
+  # traffic passes.
+  # Upstream's list of six is opt-in; at the shipped default, upstream's
+  # regression tests 920420-12..-15 and -17..-22, which expect types off that
+  # list refused, pass instead.
+  - id: CRS-920420
+    name: Request content type is not allowed by policy
+    category: protocol-attack
+    severity: critical
+    paranoia: 1
+    field: content_type
+    operator: regex
+    value: ^[^;\s]+
+    capture: true
+    chain:
+      - field: tx:0
+        operator: not_in_policy
+        value: request_content_type
+        transform:
+          - lowercase
+    action: block
+    tags:
+      - owasp-crs
+      - protocol-attack
+      - attack-protocol
+    crs_id: 920420
+
+  # CRS-920480 is `REQUEST_HEADERS:Content-Type "@rx charset\s*=\s*["']?([^;"'\s]+)"`
+  # with `capture`, chained to `TX:content_type_charset "!@within
+  # %{tx.allowed_request_content_type_charset}"` under `t:lowercase`. Operator
+  # `not_in_policy request_content_type_charset` reads
+  # `[owasp] allowed_request_content_type_charsets`, for every host and every
+  # media type, and also allows the UTF-16 and UTF-32 names where the
+  # structured-body scanner transcodes them: all six for a body the media
+  # type routes to JSON, the UTF-16 names for one routed to XML. Under any
+  # other type (a form, multipart, text) they are refused, since prx-waf
+  # reads those bodies as bytes and an origin may decode them.
+  #
+  # Three deliberate differences from upstream's head:
+  # - the parameter name is matched without regard to ASCII case
+  #   (`(?i-u:charset)`): upstream's head runs under `t:none`, so
+  #   `CHARSET=utf-7` escapes it, while RFC 9110 parameter names are
+  #   case-insensitive. The folding is ASCII only, so a `charſet` (U+017F)
+  #   decoy is not read as the parameter and cannot hide the real one behind
+  #   it;
+  # - an RFC 2231 `charset*` parameter (`charset*=`, `charset*0=`) captures
+  #   nothing, which is on no list, so it is refused: origins that read
+  #   RFC 2231 take its charset, which upstream's head never sees;
+  # - blanks inside the quotes are skipped before the name, as origins that
+  #   normalise the name skip them.
+  - id: CRS-920480
+    name: Request content type charset is not allowed by policy
+    category: protocol-attack
+    severity: critical
+    paranoia: 1
+    field: content_type
+    operator: regex
+    value: (?i-u:charset)\s*(?:\*|=\s*["']?\s*([^;"'\s]+))
+    capture: true
+    chain:
+      - field: tx:1
+        operator: not_in_policy
+        value: request_content_type_charset
+        transform:
+          - lowercase
+    action: block
+    tags:
+      - owasp-crs
+      - protocol-attack
+      - attack-protocol
+    crs_id: 920480
+
+  # CRS-920530: `REQUEST_HEADERS:Content-Type "@rx charset.*?charset"` under
+  # `t:lowercase`, so a second `charset` parameter (or one hidden in another
+  # parameter's value) cannot pick the charset an origin reads.
+  - id: CRS-920530
+    name: Multiple charsets detected in content type header
+    category: protocol-attack
+    severity: critical
+    paranoia: 1
+    field: content_type
+    operator: regex
+    value: charset.*?charset
+    transform:
+      - lowercase
+    action: block
+    tags:
+      - owasp-crs
+      - protocol-attack
+      - attack-protocol
+    crs_id: 920530
+
   - id: CRS-920200
     name: 'Range: Too many fields (6 or more)'
     category: protocol-attack

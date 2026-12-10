@@ -440,6 +440,63 @@ pub struct OwaspConfig {
     /// [`DEFAULT_CRS_BODY_DEADLINE_MS_PER_MIB`].
     #[serde(default = "default_body_deadline_ms_per_mib")]
     pub body_deadline_ms_per_mib: u64,
+    /// The request media types the CRS accepts (CRS-920420, B59;
+    /// `tx.allowed_request_content_type` upstream).
+    ///
+    /// A request whose `Content-Type` names a media type off this list, or
+    /// on [`Self::refused_request_content_types`], matches CRS-920420, a PL1
+    /// `critical` rule, which reaches the default inbound threshold on its
+    /// own. A request without a `Content-Type` does not. Entries are
+    /// `type/subtype`, `type/*`, `type/prefix*`, `type/*suffix` or `*/*`;
+    /// lowercase, at least one ([`crate::content_type_policy`]). A host's
+    /// `defense_config.allowed_request_content_types` replaces this list for
+    /// that host. Default
+    /// [`crate::content_type_policy::DEFAULT_ALLOWED_REQUEST_CONTENT_TYPES`],
+    /// `*/*`: every type but the refused ones passes. Listing the types an
+    /// application takes opts into upstream's parity, which refuses the rest.
+    #[serde(default = "default_allowed_request_content_types")]
+    pub allowed_request_content_types: Vec<String>,
+    /// The request media types CRS-920420 refuses on every host, whatever
+    /// the allowlist says (B59): the serialization formats the WAF cannot
+    /// read into. Entries as for [`Self::allowed_request_content_types`],
+    /// but not `*/*`; the list may be empty. Default
+    /// [`crate::content_type_policy::DEFAULT_REFUSED_REQUEST_CONTENT_TYPES`]
+    /// (YAML, Java serialization, Hessian, AMF, `MessagePack`, CBOR, BSON,
+    /// property lists, Thrift, Avro, Python pickle, PHP serialization, Smile,
+    /// WCF binary XML).
+    #[serde(default = "default_refused_request_content_types")]
+    pub refused_request_content_types: Vec<String>,
+    /// The `charset` parameter values the CRS accepts in a request
+    /// `Content-Type` (CRS-920480, B59;
+    /// `tx.allowed_request_content_type_charset` upstream). For every host
+    /// and every media type; lowercase names, at least one, none of them a
+    /// UTF-16 or UTF-32 name or an alias of one (UCS-2, UCS-4, Unicode, and
+    /// the forms without `-`, `_` or `.`), which CRS-920480 allows only for
+    /// the JSON and XML bodies prx-waf transcodes. Default
+    /// [`crate::content_type_policy::DEFAULT_ALLOWED_REQUEST_CONTENT_TYPE_CHARSETS`].
+    #[serde(default = "default_allowed_request_content_type_charsets")]
+    pub allowed_request_content_type_charsets: Vec<String>,
+}
+
+fn default_allowed_request_content_types() -> Vec<String> {
+    crate::content_type_policy::DEFAULT_ALLOWED_REQUEST_CONTENT_TYPES
+        .iter()
+        .map(ToString::to_string)
+        .collect()
+}
+
+fn default_refused_request_content_types() -> Vec<String> {
+    crate::content_type_policy::DEFAULT_REFUSED_REQUEST_CONTENT_TYPES
+        .iter()
+        .map(ToString::to_string)
+        .collect()
+}
+
+fn default_allowed_request_content_type_charsets() -> Vec<String> {
+    crate::content_type_policy::DEFAULT_ALLOWED_REQUEST_CONTENT_TYPE_CHARSETS
+        .iter()
+        .map(ToString::to_string)
+        .collect()
 }
 
 /// Shipped default for [`OwaspConfig::body_deadline_ms`]: 100 ms.
@@ -503,20 +560,48 @@ impl Default for OwaspConfig {
             outbound_anomaly_score_threshold: default_outbound_anomaly_score_threshold(),
             body_deadline_ms: DEFAULT_CRS_BODY_DEADLINE_MS,
             body_deadline_ms_per_mib: DEFAULT_CRS_BODY_DEADLINE_MS_PER_MIB,
+            allowed_request_content_types: default_allowed_request_content_types(),
+            refused_request_content_types: default_refused_request_content_types(),
+            allowed_request_content_type_charsets: default_allowed_request_content_type_charsets(),
         }
     }
 }
 
 impl OwaspConfig {
-    /// Reject a scoring model that cannot express a decision, and a CRS body
-    /// budget outside its range.
+    /// Reject a scoring model that cannot express a decision, a CRS body
+    /// budget outside its range, and an invalid content-type policy list.
     ///
     /// A zero threshold denies every request (the score starts at 0 and `>=`
     /// holds immediately), and a threshold no severity can ever reach makes the
     /// check unable to block at all. Both are configuration mistakes that would
     /// otherwise only surface as a production outage or a silent hole. The body
-    /// budget is checked whatever the scoring model, since it applies to both.
+    /// budget and the policy lists are checked whatever the scoring model,
+    /// since they apply to both.
     pub fn validate(&self) -> Result<(), String> {
+        crate::content_type_policy::check_media_ranges(&self.allowed_request_content_types).map_err(|e| {
+            policy_list_error(
+                "owasp.allowed_request_content_types",
+                &self.allowed_request_content_types,
+                e,
+                "list \"*/*\" to switch the policy off",
+            )
+        })?;
+        crate::content_type_policy::check_refused_media_ranges(&self.refused_request_content_types).map_err(|e| {
+            policy_list_error(
+                "owasp.refused_request_content_types",
+                &self.refused_request_content_types,
+                e,
+                "",
+            )
+        })?;
+        crate::content_type_policy::check_charsets(&self.allowed_request_content_type_charsets).map_err(|e| {
+            policy_list_error(
+                "owasp.allowed_request_content_type_charsets",
+                &self.allowed_request_content_type_charsets,
+                e,
+                "disable rule CRS-920480 to switch the check off",
+            )
+        })?;
         if (1..MIN_CRS_BODY_DEADLINE_MS).contains(&self.body_deadline_ms)
             || self.body_deadline_ms > MAX_CRS_BODY_DEADLINE_MS
         {
@@ -558,6 +643,23 @@ impl OwaspConfig {
             );
         }
         Ok(())
+    }
+}
+
+/// The startup error for an invalid `[owasp]` policy list `key`: the entry
+/// at fault, or `empty_hint` for an empty list.
+fn policy_list_error(
+    key: &str,
+    list: &[String],
+    error: crate::content_type_policy::PolicyListError,
+    empty_hint: &str,
+) -> String {
+    match error {
+        crate::content_type_policy::PolicyListError::Entry { index, .. } => {
+            let entry = list.get(index).map_or("", String::as_str);
+            format!("{key}: {error} ('{entry}')")
+        }
+        crate::content_type_policy::PolicyListError::Empty => format!("{key}: {error}; {empty_hint}"),
     }
 }
 
@@ -3257,5 +3359,143 @@ mod crs_body_budget_tests {
             toml::from_str("body_deadline_ms = 0\nbody_deadline_ms_per_mib = 750\n").expect("the keys parse");
         assert_eq!((parsed.body_deadline_ms, parsed.body_deadline_ms_per_mib), (0, 750));
         assert!(toml::from_str::<OwaspConfig>("body_deadline_ms = -1\n").is_err());
+    }
+}
+
+#[cfg(test)]
+mod content_type_policy_tests {
+    use super::*;
+    use crate::content_type_policy::{
+        DEFAULT_ALLOWED_REQUEST_CONTENT_TYPE_CHARSETS, DEFAULT_ALLOWED_REQUEST_CONTENT_TYPES,
+        DEFAULT_REFUSED_REQUEST_CONTENT_TYPES,
+    };
+
+    /// B59: the compiled default, a table that omits the keys and the shipped
+    /// `configs/default.toml` all carry the shipped lists.
+    #[test]
+    fn the_policy_lists_default_compiled_omitted_and_shipped() {
+        let compiled = OwaspConfig::default();
+        let omitted: OwaspConfig = toml::from_str("anomaly_scoring = true\n").expect("an [owasp] table parses");
+        let shipped = load_config(concat!(env!("CARGO_MANIFEST_DIR"), "/../../configs/default.toml"))
+            .expect("the shipped config loads");
+        for (label, owasp) in [
+            ("compiled", &compiled),
+            ("omitted", &omitted),
+            ("shipped", &shipped.owasp),
+        ] {
+            assert_eq!(
+                owasp.allowed_request_content_types, DEFAULT_ALLOWED_REQUEST_CONTENT_TYPES,
+                "{label}"
+            );
+            assert_eq!(
+                owasp.refused_request_content_types, DEFAULT_REFUSED_REQUEST_CONTENT_TYPES,
+                "{label}"
+            );
+            assert_eq!(
+                owasp.allowed_request_content_type_charsets, DEFAULT_ALLOWED_REQUEST_CONTENT_TYPE_CHARSETS,
+                "{label}"
+            );
+            assert!(owasp.validate().is_ok(), "{label}");
+        }
+    }
+
+    /// Each allowlist needs at least one valid lowercase entry, the charset
+    /// list no UTF-16 or UTF-32 name or alias, and the refused list valid entries but
+    /// `*/*` (it may be empty), whatever the scoring model; the error names
+    /// the key and the entry.
+    #[test]
+    fn the_policy_lists_are_validated() {
+        let with = |types: &[&str], charsets: &[&str], anomaly_scoring: bool| OwaspConfig {
+            allowed_request_content_types: types.iter().map(ToString::to_string).collect(),
+            allowed_request_content_type_charsets: charsets.iter().map(ToString::to_string).collect(),
+            anomaly_scoring,
+            ..OwaspConfig::default()
+        };
+        for scoring in [true, false] {
+            assert!(with(&["*/*"], &["utf-8"], scoring).validate().is_ok());
+            assert!(
+                with(&["image/*", "application/*+json"], &["utf-8"], scoring)
+                    .validate()
+                    .is_ok()
+            );
+
+            let err = with(&[], &["utf-8"], scoring).validate().expect_err("empty");
+            assert_eq!(
+                err,
+                "owasp.allowed_request_content_types: must name at least one entry; list \"*/*\" to switch the \
+                 policy off"
+            );
+            let err = with(&["text/plain", "Image/PNG"], &["utf-8"], scoring)
+                .validate()
+                .expect_err("uppercase");
+            assert_eq!(
+                err,
+                "owasp.allowed_request_content_types: entry 1 is not lowercase ('Image/PNG')"
+            );
+            let err = with(&["text/plain; charset=utf-8"], &["utf-8"], scoring)
+                .validate()
+                .expect_err("parameters");
+            assert!(
+                err.starts_with("owasp.allowed_request_content_types: entry 0 is not type/subtype"),
+                "{err}"
+            );
+
+            let refused = |types: &[&str]| OwaspConfig {
+                refused_request_content_types: types.iter().map(ToString::to_string).collect(),
+                anomaly_scoring: scoring,
+                ..OwaspConfig::default()
+            };
+            assert!(refused(&[]).validate().is_ok(), "an empty refused list");
+            let err = refused(&["application/x-yaml", "*/*"]).validate().expect_err("*/*");
+            assert_eq!(
+                err,
+                "owasp.refused_request_content_types: entry 1 is */*, which would refuse every request that \
+                 names a media type ('*/*')"
+            );
+            let err = refused(&["Application/X-YAML"]).validate().expect_err("uppercase");
+            assert_eq!(
+                err,
+                "owasp.refused_request_content_types: entry 0 is not lowercase ('Application/X-YAML')"
+            );
+
+            for wide in ["utf-16le", "utf_16le", "ucs-2", "unicode", "x-utf-32"] {
+                let err = with(&["*/*"], &["utf-8", wide], scoring)
+                    .validate()
+                    .expect_err("UTF-16 or UTF-32");
+                assert!(
+                    err.starts_with(
+                        "owasp.allowed_request_content_type_charsets: entry 1 names UTF-16 or UTF-32 or an alias"
+                    ),
+                    "{wide}: {err}"
+                );
+            }
+
+            let err = with(&["*/*"], &[], scoring).validate().expect_err("empty");
+            assert!(
+                err.starts_with("owasp.allowed_request_content_type_charsets: must name"),
+                "{err}"
+            );
+            let err = with(&["*/*"], &["utf-8", "UTF-7"], scoring)
+                .validate()
+                .expect_err("uppercase");
+            assert_eq!(
+                err,
+                "owasp.allowed_request_content_type_charsets: entry 1 is not lowercase ('UTF-7')"
+            );
+        }
+    }
+
+    /// The three keys parse from an `[owasp]` table.
+    #[test]
+    fn the_policy_lists_parse() {
+        let parsed: OwaspConfig = toml::from_str(
+            "allowed_request_content_types = [\"*/*\"]\nallowed_request_content_type_charsets = [\"utf-8\"]\n\
+             refused_request_content_types = []\n",
+        )
+        .expect("the keys parse");
+        assert_eq!(parsed.allowed_request_content_types, ["*/*"]);
+        assert_eq!(parsed.refused_request_content_types, Vec::<String>::new());
+        assert_eq!(parsed.allowed_request_content_type_charsets, ["utf-8"]);
+        assert!(toml::from_str::<OwaspConfig>("allowed_request_content_types = \"*/*\"\n").is_err());
     }
 }
