@@ -223,9 +223,16 @@ transcoder's: under 4 bytes of a cut code unit and one surrogate carried
 between windows, text at most twice the bytes plus one character, fragmented
 at 64 KiB with a 4 KiB overlap like every field value. So the readings add at
 most about four times a field's bytes in text to what its bytes reading costs,
-and nothing for an ASCII-compatible field. Every other `charset` is refused rather than read: an origin that
-decodes UTF-7 or an EBCDIC code page reads ASCII the bytes do not show. The
-CRS's own part-charset rules, 922100 and 922110, were never converted, so
+and nothing for an ASCII-compatible field. A `charset` is ASCII-compatible
+when every byte below 0x80 that stands alone is its ASCII character and no
+escape or shift sequence turns ASCII bytes into other text: UTF-8, ISO-8859,
+windows-125x, Shift_JIS and code page 932, EUC-JP, EUC-KR and code page 949,
+GBK, GB18030, Big5, KOI8 and TIS-620, under their WHATWG labels. A trail byte
+below 0x80 shows an ASCII character the origin does not read, so the bytes
+can only over-detect. Every other `charset` is refused rather than read: an
+origin that decodes UTF-7, an EBCDIC code page, ISO-2022 or HZ reads ASCII
+the bytes do not show (an ISO-2022 escape between `SEL` and `ECT` decodes to
+`SELECT`). The CRS's own part-charset rules, 922100 and 922110, were never converted, so
 nothing else flags a part's charset. A file part's charset is not read.
 
 **Multipart residual: a file part without a part `Content-Type`.** formidable

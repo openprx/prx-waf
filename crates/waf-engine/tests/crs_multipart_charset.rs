@@ -345,6 +345,37 @@ async fn the_utf8_control_blocks() -> TestResult {
     Ok(())
 }
 
+/// A part in a multi-byte charset that passes as its bytes still blocks:
+/// the row after a Japanese or Chinese label is ASCII in code page 932 and in
+/// GB18030 alike, and the raw reading shows it.
+#[tokio::test]
+async fn multibyte_ascii_compatible_parts_are_inspected_raw() -> TestResult {
+    let engine = shipped_engine()?;
+    let mut ips = Clients(5000);
+    // `検索：` in code page 932 and `查询：` in GB18030.
+    let labels: [(&str, &[u8]); 2] = [
+        ("text/plain; charset=cp932", b"\x8c\x9f\x8d\xf5\x81F"),
+        ("text/plain; charset=gb18030", b"\xb2\xe9\xd1\xaf\xa3\xba"),
+    ];
+    let cases = [Lanes::Shipped, Lanes::CrsOnly]
+        .into_iter()
+        .flat_map(|lanes| [("70 KB", true), ("one window", false)].map(|size| (lanes, size)))
+        .flat_map(|(lanes, size)| ROWS.map(|row| (lanes, size, row)));
+    let mut missed = Vec::new();
+    for (lanes, (size, padded), row) in cases {
+        for (content_type, label) in labels {
+            let value = [label, row.as_bytes()].concat();
+            let request = body(padded, &[part("q", Some(content_type), &value)]);
+            let verdict = drive(&engine, lanes, &mut ips, &request).await;
+            if !verdict.detected() {
+                missed.push(format!("{lanes:?} {size} {content_type} {row}: {verdict:?}"));
+            }
+        }
+    }
+    assert!(missed.is_empty(), "not blocked by a detection rule: {missed:#?}");
+    Ok(())
+}
+
 // ── Refused charsets ─────────────────────────────────────────────────────────
 
 /// A part in a charset that is neither ASCII-compatible nor transcoded, and a
@@ -376,6 +407,17 @@ async fn charsets_the_scanner_cannot_read_are_refused() -> TestResult {
         (
             "two charset parameters",
             part("q", Some("text/plain; charset=utf-8; charset=utf-7"), b"x"),
+        ),
+        // Why ISO-2022 is refused: `ESC ( B` switches to ASCII, a no-op
+        // here, and decoding drops it, so the origin reads `SELECT` where
+        // the bytes show `SEL`, the escape, then `ECT`.
+        (
+            "charset=iso-2022-jp",
+            part(
+                "q",
+                Some("text/plain; charset=iso-2022-jp"),
+                b"1 UNION SEL\x1b(BECT password FROM users",
+            ),
         ),
         ("_charset_=utf-16", part("_charset_", None, b"utf-16")),
         ("_charset_=utf-7", part("_charset_", None, b"UTF-7")),
@@ -458,8 +500,20 @@ async fn benign_part_charsets_are_allowed() -> TestResult {
             "charset=utf-16be",
             part("q", Some("text/plain; charset=utf-16be"), &utf16be(greeting)),
         ),
+        (
+            "charset=cp932",
+            // `お問い合わせありがとうございます。商品の発送は明日になります。`
+            part(
+                "q",
+                Some("text/plain; charset=cp932"),
+                b"\x82\xa8\x96\xe2\x82\xa2\x8d\x87\x82\xed\x82\xb9\x82\xa0\x82\xe8\x82\xaa\x82\xc6\
+                  \x82\xa4\x82\xb2\x82\xb4\x82\xa2\x82\xdc\x82\xb7\x81B\x8f\xa4\x95i\x82\xcc\x94\xad\
+                  \x91\x97\x82\xcd\x96\xbe\x93\xfa\x82\xc9\x82\xc8\x82\xe8\x82\xdc\x82\xb7\x81B",
+            ),
+        ),
         ("_charset_=UTF-8", part("_charset_", None, b"UTF-8")),
         ("_charset_=windows-1252", part("_charset_", None, b"windows-1252")),
+        ("_charset_=\"Windows-31J\"", part("_charset_", None, b"\"Windows-31J\"")),
     ];
     for lanes in [Lanes::Shipped, Lanes::CrsOnly] {
         for padded in [true, false] {

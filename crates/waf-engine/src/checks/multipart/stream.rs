@@ -746,36 +746,162 @@ fn field_decode(content_type: Option<&[u8]>) -> Result<Decode, StrictError> {
     })
 }
 
-/// Whether `name` (lowercase) is a charset whose decoders turn no byte
-/// outside ASCII into an ASCII character, so the bytes show every ASCII
-/// character an origin reads: UTF-8, US-ASCII, ISO-8859-1 to ISO-8859-16
-/// and their `latin` names, windows-1250 to windows-1258, KOI8-R and KOI8-U,
-/// and the multi-byte East Asian sets.
+/// Whether `name` (unquoted, trimmed, lowercase) names a charset a field is
+/// read in as its bytes only.
+///
+/// The rule: a charset passes when every byte below 0x80 that stands alone
+/// decodes to its ASCII character, and no escape or shift sequence turns
+/// ASCII bytes into other text. A byte below 0x80 may still be the trail
+/// byte of a multi-byte character (`Shift_JIS`, GBK, GB18030, Big5, UHC): the
+/// bytes then show an ASCII character the origin does not read, so reading
+/// them raw can only over-detect, never miss. ISO-2022 and HZ fail the rule,
+/// since an escape between `SEL` and `ECT` is dropped on decoding and the
+/// origin reads `SELECT`; so do UTF-7 and the EBCDIC pages. Those, and names
+/// not listed here, are refused.
+///
+/// The names are the WHATWG Encoding Standard labels of the passing
+/// encodings, with the IANA and vendor aliases origins also accept.
 fn ascii_compatible(name: &str) -> bool {
-    matches!(
-        name,
-        "utf-8"
-            | "utf8"
-            | "us-ascii"
-            | "ascii"
-            | "koi8-r"
-            | "koi8-u"
-            | "gbk"
-            | "gb2312"
-            | "gb18030"
-            | "big5"
-            | "shift_jis"
-            | "sjis"
-            | "euc-jp"
-            | "euc-kr"
-    ) || ["iso-8859-", "iso_8859-", "iso8859-"]
-        .iter()
-        .any(|prefix| numbered(name, prefix, 1..=16))
+    PASS_THROUGH.contains(&name)
+        || ["iso-8859-", "iso_8859-", "iso8859-", "iso8859"]
+            .iter()
+            .any(|prefix| numbered(name, prefix, 1..=16))
         || numbered(name, "latin", 1..=10)
-        || ["windows-", "cp"]
+        || ["windows-", "cp", "x-cp"]
             .iter()
             .any(|prefix| numbered(name, prefix, 1250..=1258))
 }
+
+/// The charset names [`ascii_compatible`] passes besides the numbered
+/// ISO-8859, `latin` and windows-125x families, by encoding.
+const PASS_THROUGH: &[&str] = &[
+    // UTF-8.
+    "utf-8",
+    "utf8",
+    "unicode-1-1-utf-8",
+    "unicode11utf8",
+    "unicode20utf8",
+    "x-unicode20utf8",
+    // US-ASCII and ISO-8859-1, which WHATWG reads as windows-1252.
+    "us-ascii",
+    "ascii",
+    "ansi_x3.4-1968",
+    "cp819",
+    "ibm819",
+    "csisolatin1",
+    "iso-ir-100",
+    "iso_8859-1:1987",
+    "l1",
+    // ISO-8859-2 to ISO-8859-16 under their other labels.
+    "csisolatin2",
+    "iso-ir-101",
+    "iso_8859-2:1987",
+    "l2",
+    "csisolatin3",
+    "iso-ir-109",
+    "iso_8859-3:1988",
+    "l3",
+    "csisolatin4",
+    "iso-ir-110",
+    "iso_8859-4:1988",
+    "l4",
+    "csisolatincyrillic",
+    "cyrillic",
+    "iso-ir-144",
+    "iso_8859-5:1988",
+    "arabic",
+    "asmo-708",
+    "csiso88596e",
+    "csiso88596i",
+    "csisolatinarabic",
+    "ecma-114",
+    "iso-8859-6-e",
+    "iso-8859-6-i",
+    "iso-ir-127",
+    "iso_8859-6:1987",
+    "csisolatingreek",
+    "ecma-118",
+    "elot_928",
+    "greek",
+    "greek8",
+    "iso-ir-126",
+    "iso_8859-7:1987",
+    "sun_eu_greek",
+    "csiso88598e",
+    "csisolatinhebrew",
+    "hebrew",
+    "iso-8859-8-e",
+    "iso-ir-138",
+    "iso_8859-8:1988",
+    "visual",
+    "csiso88598i",
+    "iso-8859-8-i",
+    "logical",
+    "csisolatin5",
+    "iso-ir-148",
+    "iso_8859-9:1989",
+    "l5",
+    "csisolatin6",
+    "iso-ir-157",
+    "l6",
+    "csisolatin9",
+    "l9",
+    // KOI8-R and KOI8-U.
+    "koi8-r",
+    "koi8_r",
+    "koi8",
+    "koi",
+    "cskoi8r",
+    "koi8-u",
+    "koi8-ru",
+    // Thai: TIS-620 and windows-874 (ISO-8859-11 is numbered).
+    "tis-620",
+    "windows-874",
+    "dos-874",
+    // Shift_JIS and Microsoft's code page 932.
+    "shift_jis",
+    "shift-jis",
+    "sjis",
+    "x-sjis",
+    "ms_kanji",
+    "csshiftjis",
+    "windows-31j",
+    "cp932",
+    "ms932",
+    // EUC-JP.
+    "euc-jp",
+    "x-euc-jp",
+    "cseucpkdfmtjapanese",
+    // EUC-KR and its extension, code page 949.
+    "euc-kr",
+    "cseuckr",
+    "csksc56011987",
+    "iso-ir-149",
+    "korean",
+    "ks_c_5601-1987",
+    "ks_c_5601-1989",
+    "ksc5601",
+    "ksc_5601",
+    "windows-949",
+    "cp949",
+    // GBK, GB2312 and GB18030.
+    "gbk",
+    "x-gbk",
+    "gb2312",
+    "gb_2312",
+    "gb_2312-80",
+    "csgb2312",
+    "csiso58gb231280",
+    "iso-ir-58",
+    "chinese",
+    "gb18030",
+    // Big5 and Big5-HKSCS.
+    "big5",
+    "big5-hkscs",
+    "cn-big5",
+    "csbig5",
+    "x-x-big5",
+];
 
 /// Whether `name` is `prefix` and a number in `range`, written in decimal
 /// digits without a leading zero.
@@ -788,9 +914,13 @@ fn numbered(name: &str, prefix: &str, range: std::ops::RangeInclusive<u16>) -> b
 }
 
 /// Whether a `_charset_` field's value leaves every part without a `charset`
-/// read as its bytes: empty, or an ASCII-compatible name.
+/// read as its bytes: empty, or an ASCII-compatible name, quoted or not.
 fn is_default_charset(value: &[u8]) -> bool {
     let value = value.trim_ascii();
+    let value = value
+        .strip_prefix(b"\"")
+        .and_then(|inner| inner.strip_suffix(b"\""))
+        .map_or(value, <[u8]>::trim_ascii);
     value.is_empty()
         || (value.len() <= MAX_CHARSET_NAME_BYTES
             && std::str::from_utf8(value).is_ok_and(|name| ascii_compatible(&name.to_ascii_lowercase())))
@@ -3158,6 +3288,14 @@ mod tests {
             (Some("text/plain; charset=iso-8859-1"), b"Gr\xfc\xdfe"),
             (Some("text/plain; charset=windows-1252"), b"\x93q\x94"),
             (Some("text/plain; charset=Shift_JIS"), b"\x82\xb1\x82\xf1"),
+            // `東京都千代田区` in code page 932: trail bytes `s` and `c`.
+            (
+                Some("text/plain; charset=Windows-31J"),
+                b"\x93\x8c\x8b\x9e\x93s\x90\xe7\x91\xe3\x93c\x8b\xe6",
+            ),
+            (Some("text/plain; charset=GB18030"), b"\xc4\xe3\xba\xc3"),
+            (Some("text/plain; charset=\"Big5-HKSCS\""), b"\xa4\xa4"),
+            (Some("text/plain; charset=tis-620"), b"\xca\xc7\xd1\xca\xb4\xd5"),
             (Some("text/plain"), b"\xef\xbb\xbfGr\xc3\xbc\xc3\x9fe"),
             (Some("text/plain; charset=utf-8"), b"\xff"),
             (Some("text/plain; charset=koi8-r"), b"\xfe\xfe\x00\x00"),
@@ -3196,7 +3334,10 @@ mod tests {
             "text/plain; charset=cp500",
             "text/plain; charset=cp1140",
             "text/plain; charset=iso-2022-jp",
+            "text/plain; charset=ISO-2022-KR",
+            "text/plain; charset=\"csISO2022JP\"",
             "text/plain; charset=hz-gb-2312",
+            "text/plain; charset=ibm1047",
             "text/plain; charset=ucs-2",
             "text/plain; charset=utf-16-le",
             "text/plain; charset=x-unknown",
@@ -3295,11 +3436,16 @@ mod tests {
             ("UTF-8", false),
             (" windows-1252\t", false),
             ("iso-8859-15", false),
+            ("\"windows-31j\"", false),
+            ("cp932", false),
             ("", false),
             ("utf-16", true),
             ("UTF-32LE", true),
             ("utf-7", true),
             ("cp037", true),
+            ("\"utf-7\"", true),
+            ("iso-2022-jp", true),
+            ("\"windows-31j", true),
             (long.as_str(), true),
         ] {
             for name in ["_charset_", "_CHARSET_"] {
@@ -3344,9 +3490,25 @@ mod tests {
             "gb18030",
             "big5",
             "shift_jis",
+            "shift-jis",
             "sjis",
+            "x-sjis",
+            "ms_kanji",
+            "csshiftjis",
+            "windows-31j",
+            "cp932",
             "euc-jp",
             "euc-kr",
+            "cp949",
+            "big5-hkscs",
+            "tis-620",
+            "windows-874",
+            "iso-8859-11",
+            "iso88591",
+            "iso885916",
+            "x-cp1251",
+            "iso_8859-1:1987",
+            "unicode-1-1-utf-8",
         ] {
             assert!(ascii_compatible(name), "{name}");
         }
@@ -3369,10 +3531,43 @@ mod tests {
             "windows-1259",
             "cp125",
             "iso-2022-jp",
+            "iso-2022-jp-2",
+            "csiso2022jp",
+            "iso-2022-kr",
+            "csiso2022kr",
+            "iso-2022-cn",
+            "iso-2022-cn-ext",
             "hz-gb-2312",
+            "ibm1047",
+            "cp1047",
+            "ibm500",
+            "ucs-2",
+            "unicode",
+            "iso8859",
+            "iso88590",
+            "iso885917",
+            "x-cp1249",
             "UTF-8",
+            "\"utf-8\"",
+            " utf-8",
         ] {
             assert!(!ascii_compatible(name), "{name}");
+        }
+    }
+
+    /// Every listed name is a lowercase, trimmed label a `_charset_` field
+    /// can hold, listed once, and not a charset that is transcoded.
+    #[test]
+    fn pass_through_names_are_well_formed() {
+        for (i, name) in PASS_THROUGH.iter().enumerate() {
+            assert!(!name.is_empty() && name.len() <= MAX_CHARSET_NAME_BYTES, "{name}");
+            assert_eq!(*name, name.to_ascii_lowercase(), "{name}");
+            assert_eq!(*name, name.trim(), "{name}");
+            assert!(Declared::named(name).is_none(), "{name}");
+            assert!(
+                !PASS_THROUGH.get(i + 1..).unwrap_or_default().contains(name),
+                "{name} twice"
+            );
         }
     }
 
