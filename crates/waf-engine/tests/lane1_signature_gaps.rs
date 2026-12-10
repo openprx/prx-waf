@@ -503,6 +503,7 @@ const TRAVERSAL_LONG_PATH_PARAMETER: &str = include_str!("fixtures/lane1/travers
 const SHELL_EXPANSION_SPLIT: &str = include_str!("fixtures/lane1/shell_expansion_split.tsv");
 const BENIGN_NEAR_MISSES: &str = include_str!("fixtures/lane1/benign_near_misses.tsv");
 const COMMAND_BEHIND_A_BLANK_HEAD: &str = include_str!("fixtures/lane1/command_behind_a_blank_head.tsv");
+const COMMAND_BEHIND_A_PREFIX: &str = include_str!("fixtures/lane1/command_behind_a_prefix.tsv");
 
 /// Where a fixture row's input goes.
 #[derive(Debug, Clone, Copy)]
@@ -684,6 +685,31 @@ async fn check_fixture_on(name: &str, fixture: &str, host: &Arc<HostConfig>) -> 
     Ok(())
 }
 
+/// Every `block` row of `fixture` is blocked by a Lane 1 rule on the host
+/// with CRS off, so the verdict does not rest on CRS in any scope.
+async fn check_fixture_in_lane1(name: &str, fixture: &str) -> TestResult {
+    let engine = build_engine()?;
+    let without_crs = host_without_crs();
+    let rows = parse_rows(fixture).map_err(|e| format!("{name}: {e}"))?;
+    let mut failures = Vec::new();
+    for row in rows.iter().filter(|row| row.block) {
+        for (label, v) in row_verdicts(&engine, &without_crs, row).await {
+            println!(
+                "[{name}:{}, CRS off] {label} -> blocked={} rule={}",
+                row.line, v.blocked, v.rule
+            );
+            if !v.blocked_by_lane1_rule() {
+                failures.push(format!("NOT BLOCKED in Lane 1 {name}:{}: {label} ({v:?})", row.line));
+            }
+        }
+    }
+    report(
+        &failures,
+        &format!("request(s) of {name} not blocked in Lane 1 with CRS off"),
+    );
+    Ok(())
+}
+
 /// Review finding 1: `;'curl' http://…` and the like.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn quoted_command_word_rows_block() -> TestResult {
@@ -719,6 +745,23 @@ async fn shell_expansion_split_rows_block() -> TestResult {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn command_behind_a_blank_head_rows_block() -> TestResult {
     check_fixture("command_behind_a_blank_head", COMMAND_BEHIND_A_BLANK_HEAD).await
+}
+
+/// B109: a command word hidden by shell quoting, an escape or an ANSI-C quote
+/// behind a subshell, a brace group, `!`, assignments, redirections or a
+/// prefix word (`127.0.0.1;(w'g'et …)`, `x;time c'u'rl …`), and a command
+/// word behind a separator that a leading backslash, an ANSI-C quote or a
+/// quote around the whole word hides, in every scope.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn command_behind_a_prefix_rows_block() -> TestResult {
+    check_fixture("command_behind_a_prefix", COMMAND_BEHIND_A_PREFIX).await
+}
+
+/// The same rows with CRS off for the host: Lane 1 blocks each of them on
+/// its own, the query string and the JSON member included.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn command_behind_a_prefix_rows_block_in_lane1() -> TestResult {
+    check_fixture_in_lane1("command_behind_a_prefix", COMMAND_BEHIND_A_PREFIX).await
 }
 
 /// The review's benign rows (quoted CSV, contractions, prose that names a
