@@ -700,6 +700,8 @@ async fn a_part_charset_is_refused_on_a_lane1_only_host() -> TestResult {
     let hosts = [
         Host::new(Lanes::Lane1Only, false),
         Host::new(Lanes::Lane1Only, true),
+        Host::crs_off(Lanes::Full, false),
+        Host::crs_off(Lanes::CrsOnly, false),
         Host::new(Lanes::Full, false),
         Host::new(Lanes::CrsOnly, false),
     ];
@@ -718,13 +720,38 @@ async fn a_part_charset_is_refused_on_a_lane1_only_host() -> TestResult {
             let before = (part_charset_count()?, floor_count()?);
             let walk = driver.walk(host, content_type, body).await;
             let counted = (part_charset_count()? - before.0, floor_count()? - before.1);
-            if !refused_once(host, *request, &walk) || counted != (1, 0) {
+            // B59: CRS-920480 refuses a request `charset` off its list in
+            // the header phase, before the multipart scanner reads it.
+            let crs_first = !host.floor_first() && walk.block().is_some_and(refused_by_the_crs_policy);
+            let refused = if crs_first {
+                *request && counted == (0, 0)
+            } else {
+                refused_once(host, *request, &walk) && counted == (1, 0)
+            };
+            if !refused {
                 failures.push(format!("{row} | {host:?}: counted {counted:?}: {walk:?}"));
             }
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     Ok(())
+}
+
+/// A refusal in the header phase by one of the CRS's own charset rules.
+fn refused_by_the_crs_policy(block: &Event) -> bool {
+    block.at == At::Header && CRS_CHARSET_RULES.contains(&block.rule.as_str())
+}
+
+/// Whether `walk` passed, or, on a CRS host with its charset rules on, was
+/// refused or logged by those rules alone (B59's policy, stricter than the
+/// floor where it differs, C7).
+fn passed_or_crs_policy(host: Host, walk: &Walk) -> bool {
+    walk.allowed()
+        || (!host.floor_first()
+            && walk
+                .events
+                .iter()
+                .all(|event| CRS_CHARSET_RULES.contains(&event.rule.as_str())))
 }
 
 /// S1's outcome: one `part_charset` event, the request's in the header phase
@@ -742,7 +769,8 @@ fn refused_once(host: Host, request: bool, walk: &Walk) -> bool {
 }
 
 /// S2: a UTF-16 urlencoded form gets the copies a byte form gets, so a
-/// percent-encoded injection is found in its decoded copy.
+/// percent-encoded injection is found in its decoded copy. The full host has
+/// the CRS's charset rules off, which refuse a UTF-16 form first (B59).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_transcoded_form_is_decoded() -> TestResult {
     let _serial = SERIAL.lock().await;
@@ -769,7 +797,7 @@ async fn a_transcoded_form_is_decoded() -> TestResult {
         ("text/plain; charset=utf-16le", u16le(form), "body(transcoded-decoded)"),
     ];
     for (content_type, body, target) in rows {
-        for host in [Host::new(Lanes::Lane1Only, false), Host::new(Lanes::Full, false)] {
+        for host in [Host::new(Lanes::Lane1Only, false), Host::crs_off(Lanes::Full, false)] {
             let walk = driver.walk(host, content_type, &body).await;
             let found = walk
                 .block()
@@ -784,7 +812,7 @@ async fn a_transcoded_form_is_decoded() -> TestResult {
 }
 
 /// Groups B, C and D re-run: still refused or detected on every host with
-/// Lane 1.
+/// Lane 1, by Lane 1 where the CRS's charset rules are off.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn earlier_groups_stay_blocked() -> TestResult {
     let _serial = SERIAL.lock().await;
@@ -832,9 +860,16 @@ async fn earlier_groups_stay_blocked() -> TestResult {
         }),
     ];
     for (content_type, body) in &rows {
-        for host in [Host::new(Lanes::Lane1Only, false), Host::new(Lanes::Full, false)] {
+        for host in [
+            Host::new(Lanes::Lane1Only, false),
+            Host::crs_off(Lanes::Full, false),
+            Host::new(Lanes::Full, false),
+        ] {
             let walk = driver.walk(host, content_type, body).await;
-            if !walk.block().is_some_and(|block| block.rule.starts_with("SQLI-")) {
+            // A default CRS host refuses a UTF-16 `text/plain` body by its
+            // charset policy (B59) before Lane 1 reads it.
+            let detected = walk.block().is_some_and(|block| block.rule.starts_with("SQLI-"));
+            if !(detected || (!host.floor_first() && walk.block().is_some())) {
                 failures.push(format!("{content_type} | {} B | {host:?}: {walk:?}", body.len()));
             }
         }
@@ -870,8 +905,8 @@ async fn the_benign_set_passes() -> TestResult {
     let _serial = SERIAL.lock().await;
     let mut driver = Driver::new()?;
     let mut failures = Vec::new();
-    let mut check = |row: String, walk: &Walk, counted: (u64, u64)| {
-        if !walk.allowed() || counted != (0, 0) {
+    let mut check = |row: String, host: Host, walk: &Walk, counted: (u64, u64)| {
+        if !passed_or_crs_policy(host, walk) || counted != (0, 0) {
             failures.push(format!("{row}: counted {counted:?}: {walk:?}"));
         }
     };
@@ -902,15 +937,11 @@ async fn the_benign_set_passes() -> TestResult {
     ));
     for (content_type, body) in &every {
         for host in Host::all() {
-            // CRS-920470 refuses an empty `charset=` on CRS hosts; that is
-            // the CRS's verdict, not the floor's.
-            if content_type.ends_with("charset=") && host.lanes != Lanes::Lane1Only {
-                continue;
-            }
             let before = counts()?;
             let walk = driver.walk(host, content_type, body).await;
             check(
                 format!("{content_type} | {} B | {host:?}", body.len()),
+                host,
                 &walk,
                 delta(before, counts()?),
             );
@@ -1023,13 +1054,11 @@ async fn the_benign_set_passes() -> TestResult {
     ];
     for (content_type, body) in &multipart_rows {
         for host in Host::all() {
-            if content_type.ends_with("charset=") && host.lanes != Lanes::Lane1Only {
-                continue;
-            }
             let before = counts()?;
             let walk = driver.walk(host, content_type, body).await;
             check(
                 format!("multipart {content_type} | {body:?} | {host:?}"),
+                host,
                 &walk,
                 delta(before, counts()?),
             );
@@ -1079,6 +1108,7 @@ async fn the_benign_set_passes() -> TestResult {
             let walk = driver.walk(host, content_type, body).await;
             check(
                 format!("{content_type} | {} B | {host:?}", body.len()),
+                host,
                 &walk,
                 delta(before, counts()?),
             );
@@ -1115,11 +1145,48 @@ async fn the_benign_set_passes() -> TestResult {
                 let host = Host::new(Lanes::Lane1Only, log_only);
                 let before = counts()?;
                 let walk = driver.walk(host, &content_type, &body).await;
-                check(format!("{content_type} | {host:?}"), &walk, delta(before, counts()?));
+                check(
+                    format!("{content_type} | {host:?}"),
+                    host,
+                    &walk,
+                    delta(before, counts()?),
+                );
             }
         }
     }
     drop(check);
+
+    // B59's charset list passes on every host, the CRS's own rules on; the
+    // other names of the benign set are refused by CRS-920480 on a CRS host
+    // with its charset rules on, and by nothing else (C7: CRS hosts are
+    // stricter, never the floor).
+    let b59 = [
+        "utf-8",
+        "UTF-8",
+        "\"utf-8\"",
+        "iso-8859-1",
+        "iso-8859-15",
+        "windows-1252",
+        "us-ascii",
+    ];
+    for name in BENIGN_NAMES.iter().chain(&b59) {
+        let content_type = format!("text/plain; charset={name}");
+        for host in Host::all() {
+            let walk = driver.walk(host, &content_type, prose.as_bytes()).await;
+            let listed = b59.contains(name);
+            let expected = if listed || host.floor_first() {
+                walk.allowed()
+            } else if host.log_only {
+                walk.events.iter().all(|event| event.rule == "CRS-920480")
+            } else {
+                walk.block()
+                    .is_some_and(|block| block.at == At::Header && block.rule == "CRS-920480")
+            };
+            if !expected {
+                failures.push(format!("{content_type} | {host:?}: {walk:?}"));
+            }
+        }
+    }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     Ok(())
 }
