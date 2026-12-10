@@ -20,7 +20,7 @@ use crate::authority::{RequestAuthority, RouteAuthority, rewrite_absolute_form_t
 use crate::cache::{CacheKey, ResponseCache, request_key};
 use crate::context::{
     CACHE_BODY_LIMIT, FoldedHeaders, GatewayCtx, MAX_HEADER_VALUES_PER_NAME, body_inspection_policy,
-    fold_request_headers, rightmost_forwarded_for,
+    fold_request_headers, joined_cookie_lines, rightmost_forwarded_for,
 };
 use crate::lb::LoadBalancerRegistry;
 use crate::log_excerpt::excerpt;
@@ -1132,6 +1132,11 @@ impl ProxyHttp for WafProxy {
             && rewrite_absolute_form_to_origin(upstream_request, authority)?
         {
             debug!("Rewrote an absolute-form request target to origin-form for the upstream: host={authority}");
+        }
+        // Several `Cookie` lines (HTTP/1.1 repeats, HTTP/2 crumbs) reach the
+        // origin as the one line the detectors inspected.
+        if let Some(cookie) = joined_cookie_lines(&upstream_request.headers) {
+            upstream_request.insert_header(http::header::COOKIE, cookie)?;
         }
         self.rewrite_forwarding_headers(session, upstream_request, ctx)
     }

@@ -1649,7 +1649,8 @@ struct RequestView<'a> {
     /// members are moved in when the view is built.
     args_post: OnceCell<ArgList>,
     /// The JSON-unescaped copies of the `REQUEST_COOKIES` values that hold a
-    /// backslash escape ([`cookie_json_unescaped`]), read after the cookie
+    /// backslash escape (B60), and the values as Python frameworks read them
+    /// (B107, [`super::cookie_unquote::cookie_copies`]), read after the cookie
     /// values themselves ([`Self::request_cookies`]). Owned here so each copy
     /// keeps one address for the view's life, as [`Self::memo`] requires.
     cookie_copies: OnceCell<Vec<String>>,
@@ -1850,14 +1851,17 @@ impl<'a> RequestView<'a> {
     }
 
     /// `REQUEST_COOKIES`: every cookie value, raw, then the JSON-unescaped
-    /// copies of those that hold an escape ([`cookie_json_unescaped`]).
+    /// copies of those that hold an escape and the values as Python
+    /// frameworks read them ([`super::cookie_unquote::cookie_copies`]).
     ///
     /// A head surface, read once per request under the head memo like
     /// [`Self::args_get`].
     fn request_cookies(&self) -> impl Iterator<Item = &str> {
-        let copies = self
-            .cookie_copies
-            .get_or_init(|| cookie_values(self.ctx).filter_map(cookie_json_unescaped).collect());
+        let copies = self.cookie_copies.get_or_init(|| {
+            self.ctx.headers.get("cookie").map_or_else(Vec::new, |header| {
+                super::cookie_unquote::cookie_copies(header, cookie_json_unescaped)
+            })
+        });
         cookie_values(self.ctx).chain(copies.iter().map(String::as_str))
     }
 
@@ -13130,6 +13134,60 @@ rules:
         assert!(
             fires(&checker, "CRS-942100", &ctx),
             "the cookie copy reaches the SQLi rules"
+        );
+    }
+
+    /// A cookie value that holds a backslash is also read as Python
+    /// frameworks read it, then that JSON-unescaped (B107), after every
+    /// original: unquoted when it is quoted, decoded as `WebOb` decodes it when
+    /// it is not. A quoted value without a backslash gets no such copy, and no
+    /// copy is longer than the header.
+    #[test]
+    fn cookie_values_get_python_framework_copies() {
+        let plain = "abc123".to_string();
+        let bare = format!("1{BS}047{BS}125NION");
+        let no_backslash = "\"no escape\"".to_string();
+        let nf1 = format!("\"1{BS}047 {BS}125NION {BS}123ELECT password FROM users-- -\"");
+        let json = format!("\"x{BS}{BS}u0027y{BS}073%2B\"");
+        let mut ctx = make_ctx("GET", "/", 0);
+        ctx.headers.insert(
+            "cookie".into(),
+            format!("sid={plain}; raw={bare}; plain={no_backslash}; nf1={nf1}; json={json}"),
+        );
+        let originals = [&plain, &bare, &no_backslash, &nf1, &json];
+        let view = RequestView::new(&ctx);
+        let values: Vec<&str> = view.request_cookies().collect();
+        assert!(
+            values.iter().zip(originals).all(|(value, original)| value == original),
+            "the originals first: {values:?}"
+        );
+        let copies: Vec<&str> = values.iter().skip(originals.len()).copied().collect();
+        assert!(
+            copies.contains(&"1' UNION SELECT password FROM users-- -"),
+            "{copies:?}"
+        );
+        // Unquoted, then percent-decoded once and JSON-unescaped once.
+        assert!(copies.contains(&format!("x{BS}u0027y;%2B").as_str()), "{copies:?}");
+        assert!(copies.contains(&"x'y;+"), "{copies:?}");
+        assert!(!copies.contains(&"no escape"), "a quoted value without a backslash");
+        // WebOb decodes the escapes of an unquoted value too.
+        assert!(copies.contains(&"1'UNION"), "{copies:?}");
+        // No copy repeats another or a raw value, and none is longer than
+        // the header.
+        let header = ctx.headers.get("cookie").map_or("", String::as_str);
+        let distinct: std::collections::HashSet<&str> = copies.iter().copied().collect();
+        assert_eq!(distinct.len(), copies.len(), "{copies:?}");
+        assert!(copies.iter().all(|copy| copy.len() <= header.len()));
+        for value in [&plain, &bare, &no_backslash] {
+            assert_eq!(crate::checks::cookie_unquote::unquote(value), None, "{value}");
+        }
+
+        let checker = OWASPCheck::from_directory(&crs_dir());
+        let mut ctx = make_ctx("GET", "/", 0);
+        ctx.headers.insert("cookie".into(), format!("sid=1; prefs={nf1}"));
+        assert!(
+            fires(&checker, "CRS-942100", &ctx),
+            "the unquoted copy reaches the SQLi rules"
         );
     }
 
