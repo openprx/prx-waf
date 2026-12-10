@@ -4,9 +4,11 @@
   `charset`, and a byte-order mark at the start of a value were ignored, so the
   rules read such a field as its raw bytes while origins that decode a field
   by one of them (ASP.NET Core, busboy, Jetty, Tomcat, Django, Spring,
-  commons-fileupload) read the text. A field that declares UTF-16 or UTF-32,
-  has no `charset` of its own in a request that declares one, or opens with
-  their byte-order mark, is now also read transcoded, beside its bytes.
+  commons-fileupload) read the text. A field that declares UTF-16 or UTF-32
+  (under any name the JDK, Python, .NET, WHATWG or `iconv-lite` accept), has
+  no `charset` of its own in a request that declares one, or opens with their
+  byte-order mark, is now also read transcoded, beside its bytes, in both byte
+  orders where its `charset` fixes none or a mark contradicts it.
   Charsets in which every byte below 0x80 standing alone is its ASCII
   character, with no escape or shift sequences (UTF-8, ISO-8859, windows-125x,
   Shift_JIS and code page 932, EUC-JP, EUC-KR and code page 949, GBK, GB18030,

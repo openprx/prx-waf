@@ -38,8 +38,13 @@
   opaque bodies and the raw copies of multipart bodies, whose fields are read in
   every window, together with a copy of them with JSON escapes decoded. A
   UTF-16 or UTF-32 body, marked or declared by its `charset`, is decoded in
-  every window in the encoding its first window decides; a bare
-  `charset=utf-16` or `utf-32` without a byte order mark, on a body not routed
-  as JSON or XML, is decoded in both byte orders. The
+  every window in the encodings its first window decides. Its `charset` is
+  matched against every UTF-16 and UTF-32 name the JDK, Python, .NET, WHATWG
+  and `iconv-lite` accept, and a body is decoded in one byte order only when
+  one `charset` fixes it and a byte order mark, if any, agrees; otherwise, as
+  for a bare `charset=utf-16`, an alias origins read in different orders, two
+  `charset` parameters, a mark against the order named, or a zero-byte pattern
+  alone, it is decoded in every order an origin may read, unless it is routed
+  as JSON or XML and its scanner holds it to one. The
   `configs/default.toml` comment that said the CRS body processors stop at
   64 KiB was wrong and is corrected.

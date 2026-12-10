@@ -202,7 +202,7 @@ resumable scanner `crates/waf-engine/src/checks/multipart/stream.rs`
 | `MAX_PART_HEADER_LINES` | 32 lines per part header block | `BODY-200003` (`part_header_lines`) |
 | `MAX_PART_HEADER_LINE_BYTES` | 4096 bytes per part header line | `BODY-200003` (`part_header_line_bytes`) |
 | `MAX_FORM_ARGS` (`waf-common`) | members per window | the window's further members are folded into one more member |
-| field part and request `charset` (`stream.rs`) | ASCII-compatible or none: read as bytes; UTF-16 or UTF-32, declared on the part, on the request for a part without its own, or by byte-order mark: also transcoded, at most two readings per part | any other `charset`, two of them, a `Content-Type` mentioning `charset` other than as the one parameter read or with no media type before it, a part `charset` other than a UTF-16 or UTF-32 request `charset`, UTF-16 or UTF-32 text that is not well-formed, or a `_charset_` field naming a charset that is not ASCII-compatible: `BODY-200003` (`part_charset`), counted under `multipart` / `part_charset` |
+| field part and request `charset` (`stream.rs`) | ASCII-compatible or none: read as bytes; UTF-16 or UTF-32, declared on the part, on the request for a part without its own, or by byte-order mark: also transcoded, two readings at most, three when a mark of the other width opens a value whose `charset` fixes no byte order | any other `charset`, two of them, a `Content-Type` mentioning `charset` other than as the one parameter read or with no media type before it, a part `charset` other than a UTF-16 or UTF-32 request `charset`, UTF-16 or UTF-32 text that is not well-formed, or a `_charset_` field naming a charset that is not ASCII-compatible: `BODY-200003` (`part_charset`), counted under `multipart` / `part_charset` |
 
 No part is dropped. A limit exceeded is a strict error, refused like
 ModSecurity's rule 200003, and the scanner reads the rest of the body raw from
@@ -214,8 +214,8 @@ the refusal. A blocking host refuses before the rules read the window. The
 scanner carries one envelope across all inspection windows. Between them it
 holds, in heap (buffer capacity, which a flush does not shrink), about 128 KiB
 for the open field, whose fragment buffer grows once to twice the 64 KiB
-fragment; about 192 KiB with one transcoded reading and 256 KiB with two. One
-field is open at a time, whatever the part count.
+fragment; about 192 KiB with one transcoded reading, 256 KiB with two and 320
+KiB with three. One field is open at a time, whatever the part count.
 
 **Multipart part charsets.** A field's value is always shown as its bytes,
 which is how PHP and Werkzeug read it. Other origins decode it: ASP.NET Core
@@ -223,13 +223,18 @@ and busboy by the part `charset`, ASP.NET Core by a byte-order mark first;
 Jetty by the part `charset`, else the `_charset_` field, else the request's
 `charset`; Tomcat and Django by the request's `charset` alone; Spring and
 commons-fileupload by the part `charset` through their own parameter readers.
-A field is also transcoded, per part, when its `Content-Type` names `utf-16`,
-`utf-16le`, `utf-16be`, `utf-32`, `utf-32le` or `utf-32be`, when it has no
-`charset` and the request's `Content-Type` names one of them, or when its
-value opens with a UTF-16 or UTF-32 byte-order mark; it is read with the
-structured-body scanner's transcoder: in the mark's form, and in the declared
-byte order where that differs (a bare `utf-16` or `utf-32` without a mark in
-both orders). A part that names another `charset` than such a request's is
+A field is also transcoded, per part, when its `Content-Type` names UTF-16
+or UTF-32, when it has no `charset` and the request's `Content-Type` names
+one, or when its value opens with a UTF-16 or UTF-32 byte-order mark. The
+names are one table shared with whole bodies (§2.2, "Text encodings"): every
+spelling the JDK, Python's codecs, .NET, WHATWG and `iconv-lite` accept
+(`utf16`, `UTF_16`, `unicode`, `ucs-2`, `UnicodeBigUnmarked`, `utf_16_le`,
+`X-UTF-16LE-BOM` and the rest), matched without punctuation, each with the
+byte order it fixes when every origin that accepts it reads it in one. The
+field is read with the structured-body scanner's transcoder, in the mark's
+form first, and in the declared byte order where that differs; a `charset`
+that fixes no order (`utf-16`, `unicode`, `ucs-2`) is read in both orders,
+with a mark or without. A part that names another `charset` than such a request's is
 refused, since Tomcat and Django read it in the request's and Jetty in its
 own; so is a request `charset` the scanner cannot read, at offset 0. The
 parameter readers of Jetty, Spring and commons-fileupload treat a backslash, a
@@ -241,8 +246,8 @@ it, is refused. Bounds per reading are the transcoder's: under 4 bytes of a
 cut code unit and one surrogate carried between windows, text at most twice
 the bytes plus one character, fragmented at 64 KiB with a 4 KiB overlap like
 every field value. So the readings add at most about four times a field's
-bytes in text to what its bytes reading costs, and nothing for an
-ASCII-compatible field.
+bytes in text to what its bytes reading costs (six times with three
+readings), and nothing for an ASCII-compatible field.
 
 The CPU cost follows the text. Measured with a release build on a CRS-only
 host, one field per request (minimum of three runs, one at 10 MiB), base being
@@ -1197,18 +1202,33 @@ skipped such a body past 64 KiB. The same body sent as a `PUT`, or with any
 `opaque_types` type, is opaque. Clients should send a `Content-Type`
 (`application/octet-stream` at least) with binary uploads.
 
-**Text encodings.** A UTF-16 or UTF-32 body is decoded for Lane 1 (the
-`body(transcoded)` copy) in the encoding its first window decides: its byte
-order mark, else a UTF-16 or UTF-32 `charset`, else its zero-byte pattern.
-Every later window is decoded in that encoding on the code-unit grid of the
+**Text encodings.** A UTF-16 or UTF-32 body is decoded for Lane 1 in the
+forms its first window decides, the first as `body(transcoded)` and each other
+one as `body(transcoded-utf-16le)`, `-utf-16be`, `-utf-32le` or `-utf-32be`.
+Every later window is decoded in those forms on the code-unit grid of the
 body's start, whatever its own first bytes show and whatever offset it starts
-at. A bare `charset=utf-16` or `utf-32` names no byte order, and origins read
-it either way (ASP.NET Core, Python on x86 and `TextDecoder` little-endian,
-Java's decoders big-endian when there is no mark), so such a body without a
-mark is decoded in both, little-endian as `body(transcoded)` and big-endian as
-`body(transcoded-big-endian)`, as multipart field parts are. A body routed as
-JSON or XML keeps one order: its scanner reads a bare `utf-16` little-endian
-and refuses the big-endian pattern (§1.3).
+at. The `charset` names are the table multipart fields use (§1.3): every
+spelling the JDK, Python's codecs, .NET, WHATWG and `iconv-lite` accept,
+matched without punctuation, with the byte order it fixes when every origin
+that accepts it reads it in one (`utf-16le`, `UnicodeLittleUnmarked`,
+`utf_16_le`), and none when they differ: a bare `utf-16` is little-endian to
+ASP.NET Core, Python on x86 and `TextDecoder` and big-endian to Java without a
+mark, `unicode` is big-endian to Java and little-endian to .NET, `ucs-2` names
+no order in its standard. A body is read in one order only when one `charset`
+fixes it and a byte-order mark, if there is one, agrees. Otherwise it is read
+in the mark's form, which `TextDecoder` and .NET's `StreamReader` read, and in
+both orders of the width the `charset` names: an alias without a fixed order,
+two `charset` parameters (Spring and Python keep the last), a mark against
+the order named (Java's `UTF-16LE` and Python's `utf-16-le` read the declared
+order and the mark as a character), or a name in neither table. With no mark
+and no UTF-16 or UTF-32 `charset`, the zero-byte pattern, which the sender
+steers (CJK text shows the other order's pattern), names the width and both
+orders are read. A body routed as JSON or XML without a mark keeps one order
+when its `charset` is absent, ASCII-compatible or a bare `utf-16` or `utf-32`:
+its scanner holds it to the order its pattern shows, little-endian for a bare
+`utf-16` without one, and refuses any other (§1.3). Four forms is the most,
+one per UTF-16 and UTF-32 order, and more than two needs a crafted header
+(`utf-16` and `utf-32` both named, or a mark of the other width).
 
 A window's counted bytes are its new bytes: the 4 KiB it repeats from the
 previous window are not counted twice. The window that takes the request over
@@ -1676,13 +1696,13 @@ the code revert.
 | Lane 1 body window, `application/x-www-form-urlencoded` only | `body(decoded-json-unescaped)`, from the body decoded once, when decoding changed it | one more target per admitted window, no longer than the window |
 | Lane 1 multipart members (§2.2) | `body(multipart-members-json-unescaped)`, from the window's `body(multipart-members)` | one more target per admitted window, no longer than the members copy |
 
-One more Lane 1 body copy that is not JSON-unescaped sits beside these. A body
-with a bare `charset=utf-16` or `utf-32`, no byte order mark, and a type not
-routed as JSON or XML is decoded in both byte orders (§2.2):
-`body(transcoded-big-endian)` besides `body(transcoded)`, one more target per
-admitted window, at most 1.5 times the window (three UTF-8 bytes per UTF-16
-code unit), and only for those bodies. It has no JSON-unescaped copy of its
-own.
+More Lane 1 body copies that are not JSON-unescaped sit beside these. A body
+whose byte order no `charset` fixes is decoded in each other form it may be
+read in (§2.2): `body(transcoded-utf-16le)` and the like besides
+`body(transcoded)`, one more target per form per admitted window, each at most
+1.5 times the window (three UTF-8 bytes per UTF-16 code unit), one for an
+alias, a bare `utf-16` or a mark against the order named, at most three for a
+crafted header. They have no JSON-unescaped copy of their own.
 
 **Cost.** A value without a backslash costs one byte search and nothing else.
 CRS `ARGS` and cookie work grows at most twofold per evaluation, and only for
