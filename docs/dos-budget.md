@@ -58,24 +58,21 @@ request is being inspected. The whole-head limits further down act earlier.
 | `MAX_FOLDED_HEADER_BYTES` | 32 KiB folded per header name, after decoding | **431** | `crates/gateway/src/context.rs:79` | no (rebuild) |
 | `MAX_INSPECTED_BODY_BYTES` | 10 MiB request body | **413** | `crates/gateway/src/context.rs:223` | env `PRXWAF_BODY_INSPECT_MAX_BYTES` |
 | `MAX_H3_REQUEST_BODY` | 10 MiB (HTTP/3 buffer) | **413** | `crates/gateway/src/http3.rs:53` | no (rebuild) |
-| Request content-type policy (CRS-920420, 920480, 920530) | media type on `[owasp] allowed_request_content_types`; `charset` on `allowed_request_content_type_charsets`; one `charset` | **403** at the default anomaly threshold (each rule PL1, critical) | `rules/owasp-crs/protocol-enforcement.yaml`; operator `not_in_policy` in `crates/waf-engine/src/checks/owasp.rs` | yes: both lists; media types per host (`defense_config.allowed_request_content_types`); `["*/*"]` switches the media-type policy off; rule overrides |
+| Request content-type policy (CRS-920420, 920480, 920530) | media type on `[owasp] allowed_request_content_types` (default `*/*`) and not on `refused_request_content_types`; `charset` on `allowed_request_content_type_charsets`, or UTF-16/UTF-32 for JSON and XML only; no `charset*`; one `charset` | **403** at the default anomaly threshold (each rule PL1, critical) | `rules/owasp-crs/protocol-enforcement.yaml`; operator `not_in_policy` in `crates/waf-engine/src/checks/owasp.rs` | yes: the three lists; the allowlist per host (`defense_config.allowed_request_content_types`); rule overrides, per host too |
 
 The content-type policy is a policy, not a size limit, but it is listed here
 because it refuses requests on CRS hosts that passed before it (B59). It reads
 only the request's `Content-Type` header, once per request: a request without
-one is not refused by it. The list refuses the serialization formats the WAF
-cannot read into and lets ordinary uploads through. The shipped media-type
-list is upstream's six types, the families prx-waf's body readers parse
-(`application/*+json`, `text/json`, `application/*+xml`, `multipart/related`),
-`text/plain`, `application/octet-stream`, `application/csp-report`, gRPC,
-gRPC-Web and protobuf (`application/grpc`, `application/grpc+*`,
-`application/grpc-web*`, `application/x-protobuf`), which the body data limit
-reads as opaque, and `image/*`, `audio/*`, `video/*`, `font/*`,
-`application/wasm`, `application/pdf`, `application/zip`, `application/gzip`,
-`application/x-ndjson` and `application/x-sentry-envelope`. YAML, plist, AMF,
-Java serialization, msgpack, CBOR, BSON and other unlisted types need a
-per-host addition. Its rules carry no budget event; their hits show in the
-per-rule CRS detection metric.
+one is not refused by it. By default it refuses only the serialization formats
+the WAF cannot read into, the shipped `refused_request_content_types`: YAML,
+Java serialization, Hessian, AMF, MessagePack, CBOR, BSON, property lists,
+Thrift, Avro, Python pickle, PHP serialization and Smile. The shipped
+allowlist is `*/*`, so every other type passes; listing the types an
+application takes, globally or per host, opts into upstream's parity, which
+refuses the rest. The charset list (`utf-8`, `iso-8859-1`, `iso-8859-15`,
+`windows-1252`, `us-ascii`) applies to every type; UTF-16 and UTF-32 pass
+only for the JSON and XML bodies prx-waf transcodes. Its rules carry no budget
+event; their hits show in the per-rule CRS detection metric.
 
 Whole-head limits sit in front of these. They are enforced by the transport,
 not by the gateway's own checks, and a head over the limit is refused before any
