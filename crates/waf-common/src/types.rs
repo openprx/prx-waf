@@ -767,6 +767,23 @@ pub struct DefenseConfig {
         deserialize_with = "lenient_over_data_limit"
     )]
     pub over_data_limit: Option<String>,
+    /// This host's request media types for CRS-920420 (B59): replaces
+    /// `[owasp] allowed_request_content_types` for this host when set, with
+    /// the same entries (`type/subtype`, `type/*`, `type/prefix*`,
+    /// `type/*suffix`, or `*/*` for every type; lowercase, at least one).
+    /// `None` takes the global list. `[owasp] refused_request_content_types`
+    /// applies whatever this list says.
+    ///
+    /// Read leniently: a value that is not a list of strings is reported at
+    /// ERROR and read as absent, and a list with an invalid entry is reported
+    /// by the engine, which uses the global list instead. Either way only
+    /// this field falls back; the rest of the host's config is kept.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_allowed_request_content_types"
+    )]
+    pub allowed_request_content_types: Option<Vec<String>>,
 }
 
 /// A per-host override as read: the value, or something else in its place.
@@ -778,9 +795,14 @@ enum HostOverride<T> {
 }
 
 /// Read an optional per-host override without ever failing the host config
-/// around it: a value of the wrong type is reported at ERROR and read as
-/// absent, so the global value applies to that field alone.
-fn lenient_host_override<'de, D, T>(deserializer: D, field: &'static str) -> Result<Option<T>, D::Error>
+/// around it: a value of the wrong type is reported at ERROR, by field name
+/// and never by value, and read as absent, so the global value `global`
+/// applies to that field alone.
+fn lenient_host_override<'de, D, T>(
+    deserializer: D,
+    field: &'static str,
+    global: &'static str,
+) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: Deserialize<'de>,
@@ -790,8 +812,9 @@ where
         Some(HostOverride::Other(_)) => {
             tracing::error!(
                 field,
+                global,
                 "defense_config.{field} has a value of the wrong type; it is ignored and the global \
-                 content_security.body value applies to this host"
+                 {global} applies to this host"
             );
             None
         }
@@ -799,12 +822,26 @@ where
     })
 }
 
+fn lenient_allowed_request_content_types<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<String>>, D::Error> {
+    lenient_host_override(
+        deserializer,
+        "allowed_request_content_types",
+        "owasp.allowed_request_content_types",
+    )
+}
+
 fn lenient_max_data_body_bytes<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<usize>, D::Error> {
-    lenient_host_override(deserializer, "max_data_body_bytes")
+    lenient_host_override(
+        deserializer,
+        "max_data_body_bytes",
+        "content_security.body.max_data_bytes",
+    )
 }
 
 fn lenient_over_data_limit<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
-    lenient_host_override(deserializer, "over_data_limit")
+    lenient_host_override(deserializer, "over_data_limit", "content_security.body.over_data_limit")
 }
 
 const fn bool_true() -> bool {
@@ -847,6 +884,7 @@ impl Default for DefenseConfig {
             owasp_paranoia: default_owasp_paranoia(),
             max_data_body_bytes: None,
             over_data_limit: None,
+            allowed_request_content_types: None,
         }
     }
 }
@@ -1176,6 +1214,50 @@ mod tests {
                 (None, None),
                 "{wrong}"
             );
+            assert!(!read.sqli && read.xss, "the rest of the host config is kept: {wrong}");
+        }
+    }
+
+    /// B59: the per-host content-type list is optional, read when present,
+    /// and a value of the wrong type is read as absent without resetting the
+    /// rest of the host's config. Entries are the engine's to check.
+    #[test]
+    fn per_host_content_types_are_read_leniently() {
+        let absent: DefenseConfig = toml::from_str(TOGGLES).expect("parses");
+        assert_eq!(absent.allowed_request_content_types, None);
+        let written = toml::to_string(&absent).expect("serializes");
+        assert!(
+            !written.contains("allowed_request_content_types"),
+            "an absent list is not written back: {written}"
+        );
+
+        let set: DefenseConfig = toml::from_str(&format!(
+            "{TOGGLES}allowed_request_content_types = [\"application/json\", \"image/*\"]\n"
+        ))
+        .expect("parses");
+        assert_eq!(
+            set.allowed_request_content_types.as_deref(),
+            Some(&["application/json".to_string(), "image/*".to_string()][..])
+        );
+        let round: DefenseConfig = toml::from_str(&toml::to_string(&set).expect("serializes")).expect("parses");
+        assert_eq!(round.allowed_request_content_types, set.allowed_request_content_types);
+
+        // An invalid entry is still a list of strings: the engine reports it.
+        let upper: DefenseConfig =
+            toml::from_str(&format!("{TOGGLES}allowed_request_content_types = [\"Image/PNG\"]\n\n")).expect("parses");
+        assert_eq!(
+            upper.allowed_request_content_types.as_deref(),
+            Some(&["Image/PNG".to_string()][..])
+        );
+
+        for wrong in [
+            "allowed_request_content_types = \"image/png\"\n",
+            "allowed_request_content_types = [1, 2]\n",
+            "allowed_request_content_types = { png = true }\n",
+            "allowed_request_content_types = [\"image/png\", 3]\n",
+        ] {
+            let read: DefenseConfig = toml::from_str(&format!("{TOGGLES}{wrong}")).expect("never fails");
+            assert_eq!(read.allowed_request_content_types, None, "{wrong}");
             assert!(!read.sqli && read.xss, "the rest of the host config is kept: {wrong}");
         }
     }
