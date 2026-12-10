@@ -45,9 +45,9 @@
 //!   efficiency column, rounded up to 100 ms.
 //!
 //! The crafted shapes look for bodies that cost more per byte than benign
-//! traffic. Several do, up to about twice the benign worst at level 1 and
-//! about 1.5 times at levels 2 to 4; they match no rule, so refusing them is
-//! acceptable, and they do not size the budget.
+//! traffic. Several do, up to about four times the benign worst at level 1
+//! and about three times at levels 2 to 4; they match no rule, so refusing
+//! them is acceptable, and they do not size the budget.
 //!
 //! `CRS_COST_RUNS` (default 5) and `CRS_COST_EFFICIENCY_RUNS` (default 3)
 //! set the runs per shape and level; `CRS_COST_EFFICIENCY=0` skips the

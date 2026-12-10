@@ -1551,7 +1551,7 @@ config that omits the keys and one that spells them out behave identically.
 
 | Key | Default | Applies to | Exceed |
 |---|---|---|---|
-| `owasp.body_deadline_ms` + `body_deadline_ms_per_mib` | (100 ms + 9100 ms per MiB) x the host's paranoia factor: 1.0 / 2.0 / 2.5 / 2.5 at levels 1 / 2 / 3 / 4 (`0` = off, each key) | CRS CPU over body windows per request | **reject** — `403`, rule `CRS-LIMIT-001`, once the CRS has read 64 KiB of body |
+| `owasp.body_deadline_ms` + `body_deadline_ms_per_mib` | (100 ms + 2700 ms per MiB) x the host's paranoia factor: 1.0 / 2.0 / 2.5 / 2.5 at levels 1 / 2 / 3 / 4 (`0` = off, each key) | CRS CPU over body windows per request | **reject** — `403`, rule `CRS-LIMIT-001`, once the CRS has read 64 KiB of body |
 
 **What it bounds.** The CRS reads every body window (§1.2) with linear-time
 engines, so its cost per request grows with the body, and the rate depends on
@@ -1583,16 +1583,23 @@ grows with the body. Over it the request is refused.
   configuration: each is the costliest benign shape's CRS time at that level
   over the same at level 1, medians on the performance cores, rounded up to a
   tenth, and never below the factor of the level beneath it, since a level
-  evaluates every rule of the levels below. Measured over five runs: 1.99,
-  2.34 and 2.14 at levels 2, 3 and 4, which gives 2.0, 2.4 and 2.4; a single
-  later run measured 2.47 at level 3. Levels 3 and 4 ship 2.5 for margin
-  against that run-to-run noise; a larger factor never creates a refusal.
-  The efficiency cores give 1.98, 2.28 and 2.27 over five runs, inside the
-  same factors. The keys set the level 1 budget.
-* **The rate** (`body_deadline_ms_per_mib`, default 9100) is 1.5 times the
+  evaluates every rule of the levels below. The shipped factors, 2.0, 2.5
+  and 2.5 at levels 2, 3 and 4, were measured before the CRS read its class
+  escapes as ASCII (below): 1.99, 2.34 and 2.14 over five runs, one later run
+  2.47 at level 3, and 2.5 for margin against that noise. Since then the
+  ratios are lower: 1.58, 1.52 and 1.67 in the run tabled below, which gives
+  1.6, 1.6 and 1.7 (1.21, 1.26 and 1.27 on the efficiency cores), and 1.2,
+  1.4 and 1.4 in a second run. The factors are kept: they are above every
+  ratio measured, and a larger factor never creates a refusal. The keys set
+  the level 1 budget.
+* **The rate** (`body_deadline_ms_per_mib`, default 2700) is 1.5 times the
   costliest benign shape at level 1 on the efficiency cores, its slowest run,
-  rounded up to 100 ms: 6002 ms per MiB, JSON records of Unicode prose with
-  no-break spaces (`json-comments-nbsp`).
+  rounded up to 100 ms: 1767 ms per MiB, JSON records of Unicode prose with
+  no-break spaces (`json-comments-nbsp`), in the run tabled below (1-minute
+  load average 18-26). A second run, at the new keys and a load of 18-71,
+  measured 1440 ms per MiB (`json-unicode-prose`), which would give 2200; the
+  rate keeps the higher figure. Before the CRS read its class escapes as
+  ASCII the same method gave 9100.
 * **The reference host** is the development machine the figures below were
   taken on: an Apple M2 Max, 8 performance and 4 efficiency cores, macOS. The
   efficiency cores stand in for slower server hardware: the same body costs
@@ -1604,23 +1611,25 @@ What that leaves, per level, for the costliest benign body:
 
 | Level | Budget per MiB | Benign worst, performance cores | Benign worst, efficiency cores (slowest run) | Headroom on efficiency cores |
 |---|---|---|---|---|
-| 1 | 9.1 s | 1.6 s | 6.0 s | 1.5x |
-| 2 | 18.2 s | 3.1 s | 12.4 s | 1.5x |
-| 3 | 22.8 s | 3.7 s | 13.2 s | 1.7x |
-| 4 | 22.8 s | 3.4 s | 13.4 s | 1.7x |
+| 1 | 2.7 s | 0.34 s | 1.8 s | 1.5x |
+| 2 | 5.4 s | 0.54 s | 2.2 s | 2.5x |
+| 3 | 6.75 s | 0.52 s | 2.3 s | 3.0x |
+| 4 | 6.75 s | 0.57 s | 2.3 s | 2.9x |
 
-**A backstop, not a fix.** The budget does not make the CRS cheaper. It is
+**A backstop, not a fix.** The budget does not make the CRS cheaper; the
+ASCII class escapes (below) did, and the rate was measured after them. It is
 sized above the benign cost on slow cores, so on the reference host's
-performance cores it refuses only a body that costs about six times the benign
-worst per byte, and on its efficiency cores one that costs 1.5 times as much.
-The crafted shapes above stay inside it at every level on the performance
-cores; on the efficiency cores the costliest of them pass it at level 1 and
-come within a few percent of it at level 2, and are refused, which is
-acceptable because they match no rule. They cost up to twice the benign worst,
-so on a host slower than the efficiency cores the margin between them and
-benign traffic narrows first. The cost itself is what the change giving the
-CRS regexes ASCII word boundaries (B62, below) lowers; the rate and the
-factors are then measured again and lowered with it.
+performance cores it refuses only a body that costs seven to eight times the
+benign worst per byte at level 1, and on its efficiency cores one that costs
+1.5 times as much (more at levels 2 to 4, whose factors sit above the
+measured ratios). The crafted shapes above stay inside it at every level on
+the performance cores. On the efficiency cores the costliest of them exceed
+it at level 1: in a run at the new keys five were refused there in one to all
+three of their runs (non-ASCII letters between angle brackets, or no-break
+spaces, in one long value), which is acceptable because they match no rule;
+at levels 2 to 4 none was. They cost up to about four times the benign
+worst, so on a host slower than the efficiency cores the margin between them
+and benign traffic narrows first.
 
 **What is charged.** The CPU time of the thread that runs each body window's
 CRS evaluation, summed over the request's windows. The header phase is not
@@ -1679,15 +1688,15 @@ with no time limit, as before, and the load logs a WARN saying the budget is
 or 10 to 10000, `body_deadline_ms_per_mib` is at most 60000.
 
 **Bound at the defaults.** CRS body work is at most the factor times (100 ms
-plus 9100 ms per MiB of body read), plus one rule and one window's view. The
+plus 2700 ms per MiB of body read), plus one rule and one window's view. The
 body data limit (§2.2) comes first: a body whose counted data passes 1 MiB is
 refused with 413 at the window that crosses it, so the CRS reads at most 1 MiB
-of a parsed or text body, 1.06 MiB with the overlap: about 9.8 s at level 1,
-19.5 s at level 2 and 24.4 s at levels 3 and 4. The data limit does not count
+of a parsed or text body, 1.06 MiB with the overlap: about 3.0 s at level 1,
+5.9 s at level 2 and 7.4 s at levels 3 and 4. The data limit does not count
 multipart file payloads or `opaque_types` bodies, and it does not stop the CRS
 with `over_data_limit = "allow"`, with `max_data_bytes = 0` or in a `log_only`
 host. There the budget is the only bound on the 10 MiB the gateway inspects by
-default (§1.2): about 97 s at level 1, 194 s at level 2 and 243 s at levels 3
+default (§1.2): about 29 s at level 1, 58 s at level 2 and 72 s at levels 3
 and 4, the overlap included. That ceiling is loose because it sits above the
 benign cost of slow cores; what it rules out is a body that costs more per
 byte than 1.5 times the benign worst there.
@@ -1714,7 +1723,10 @@ showed their threads at priority 4 against the parent's 31, and the same
 shape costs 2-5 times as much CPU time in the efficiency column. Release
 build with LTO off and 16 codegen units, the four children and the parent
 running at once, load 18-26 on 12 cores (8 performance, 4 efficiency).
-Medians, CPU ms per MiB:
+No benign run was refused at the keys of the time (9100 ms per MiB), nor in
+a second run at the new keys (2700 ms per MiB, load 18-71, its
+efficiency-core children slowed to 39 minutes by other work on the host),
+in either column. Medians, CPU ms per MiB:
 
 | Shape | PL1 | PL2 | PL3 | PL4 | PL1 eff. | PL2 eff. | PL3 eff. | PL4 eff. |
 |---|---|---|---|---|---|---|---|---|
