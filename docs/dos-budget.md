@@ -202,7 +202,7 @@ resumable scanner `crates/waf-engine/src/checks/multipart/stream.rs`
 | `MAX_PART_HEADER_LINES` | 32 lines per part header block | `BODY-200003` (`part_header_lines`) |
 | `MAX_PART_HEADER_LINE_BYTES` | 4096 bytes per part header line | `BODY-200003` (`part_header_line_bytes`) |
 | `MAX_FORM_ARGS` (`waf-common`) | members per window | the window's further members are folded into one more member |
-| field part and request `charset` (`stream.rs`) | ASCII-compatible or none: read as bytes; UTF-16 or UTF-32, declared on the part, on the request for a part without its own, or by byte-order mark: also transcoded, two readings at most, three when a mark of the other width opens a value whose `charset` fixes no byte order | any other `charset`, two of them, a `Content-Type` mentioning `charset` other than as the one parameter read or with no media type before it, a part `charset` other than a UTF-16 or UTF-32 request `charset`, UTF-16 or UTF-32 text that is not well-formed, or a `_charset_` field naming a charset that is not ASCII-compatible: `BODY-200003` (`part_charset`), counted under `multipart` / `part_charset` |
+| field part and request `charset` (`stream.rs`) | ASCII-compatible or none: read as bytes; UTF-16 or UTF-32, declared on the part, on the request for a part without its own, or by byte-order mark: also transcoded, two readings at most, three when a mark of the other width opens a value whose `charset` fixes no byte order | any other `charset`, two of them, a `Content-Type` mentioning `charset` other than as the one parameter read, with no media type before it or with a byte above 0x7F, a part `charset` other than a UTF-16 or UTF-32 request `charset`, UTF-16 or UTF-32 text that is not well-formed, or a `_charset_` field naming a charset that is not ASCII-compatible: `BODY-200003` (`part_charset`), counted under `multipart` / `part_charset` |
 
 No part is dropped. A limit exceeded is a strict error, refused like
 ModSecurity's rule 200003, and the scanner reads the rest of the body raw from
@@ -242,7 +242,8 @@ quote and a missing media type each their own way, and can find a `charset`
 the RFC 9110 reader does not; rather than follow each of them, a
 `Content-Type` in which the word `charset` appears more or fewer times than
 the reader found the parameter, or whose `charset` has no media type before
-it, is refused. Bounds per reading are the transcoder's: under 4 bytes of a
+it, is refused, and so is one with a byte above 0x7F, which a reader that
+folds case beyond ASCII may read as `charset` (`charſet`, U+017F). Bounds per reading are the transcoder's: under 4 bytes of a
 cut code unit and one surrogate carried between windows, text at most twice
 the bytes plus one character, fragmented at 64 KiB with a 4 KiB overlap like
 every field value. So the readings add at most about four times a field's

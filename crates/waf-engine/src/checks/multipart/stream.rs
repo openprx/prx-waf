@@ -114,9 +114,10 @@
 //!   text transforms such as `unicode_escape`, an unknown name) or two of
 //!   them is [`StrictError::PartCharset`], on a part or on the request, the
 //!   request's at offset 0; and so is a `Content-Type` that mentions the
-//!   word `charset` other than as the one parameter the reader found, or
-//!   names one without a media type, where the Java readers may find
-//!   another (see [`declaration`]). Two `Content-Type` lines are
+//!   word `charset` other than as the one parameter the reader found,
+//!   names one without a media type, or holds a byte above 0x7F, where the
+//!   Java readers or one folding case beyond ASCII may find another (see
+//!   [`declaration`]). Two `Content-Type` lines are
 //!   [`StrictError::InvalidPartHeader`];
 //! * so is ([`StrictError::PartCharset`]) a value that is not well-formed
 //!   text in the one reading it is held to, the mark's or, without a mark,
@@ -735,8 +736,14 @@ const CHARSET_PARAM: &[u8] = b"charset";
 /// each their own way, and read a `charset` it does not see. Rather than
 /// follow each of them, a value is refused when the word `charset` appears
 /// in it, in any case, more or fewer times than the reader found the
-/// parameter, or when the parameter has no media type before it.
+/// parameter, or when the parameter has no media type before it. A value
+/// with a byte above 0x7F is refused too: a reader that folds case beyond
+/// ASCII reads `charſet` (U+017F) as `charset`, which neither this reader
+/// nor the count sees.
 fn declaration(value: &[u8]) -> Result<Declaration, StrictError> {
+    if !value.is_ascii() {
+        return Err(StrictError::PartCharset);
+    }
     let value = text(value);
     let mentions = value
         .as_bytes()
@@ -3490,6 +3497,10 @@ mod tests {
             // The word anywhere else.
             "text/plain; x=charset",
             "text/x-charset; charset=utf-8",
+            // A byte above 0x7F: `ſ` (U+017F) folds to `s` beyond ASCII.
+            "text/plain; char\u{17f}et=utf-16le",
+            "text/plain; charset=utf-8; x=caf\u{e9}",
+            "text/pl\u{e4}in",
         ] {
             let body = envelope(&[&first, &typed("q", Some(content_type), b"value")]);
             for step in CHARSET_STEPS {
@@ -3607,6 +3618,8 @@ mod tests {
             "charset=utf-8; charset=utf-16le",
             "x=\"\\\"; charset=utf-16le; y=\"z\"",
             "x=charset",
+            "char\u{17f}et=utf-16le",
+            "x=caf\u{e9}",
         ] {
             let content_type = format!("{REQUEST}; {params}");
             let body = envelope(&[&typed("q", None, b"value")]);

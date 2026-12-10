@@ -19,10 +19,12 @@
   a part or request `charset` that is none of these nor UTF-16 or UTF-32
   (UTF-7, EBCDIC code pages, ISO-2022, HZ, Python text transforms, unknown
   names) or is given twice; a `Content-Type` whose `charset` parameter readers
-  could disagree on, or that has none before a `charset`; a part `charset`
-  other than a UTF-16 or UTF-32 request `charset`; UTF-16 or UTF-32 text that
-  is not well-formed; and a `_charset_` field naming any charset that is not
-  ASCII-compatible (UTF-16 and UTF-32 included). A refused request `charset`
+  could disagree on, that has none before a `charset`, or that holds a byte
+  above 0x7F, which a reader folding case beyond ASCII can read as a
+  `charset`; a part `charset` other than a UTF-16 or UTF-32 request
+  `charset`; UTF-16 or UTF-32 text that is not well-formed; and a
+  `_charset_` field naming any charset that is not ASCII-compatible (UTF-16
+  and UTF-32 included). A refused request `charset`
   is refused before the body is sent, and in `log_only_mode` logged once, with
   the first body window. File parts are unaffected.
   The CRS part-charset rules 922100 and 922110 were never converted; the

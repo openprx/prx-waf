@@ -490,6 +490,7 @@ async fn request_charsets_the_scanner_cannot_read_are_refused() -> TestResult {
         "rot13",
         "punycode",
         "utf-8; charset=utf-16le",
+        "utf-8; char\u{17f}et=utf-16le",
     ] {
         let content_type = format!("{}; charset={charset}", form_data());
         for lanes in [Lanes::Shipped, Lanes::CrsOnly] {
@@ -602,6 +603,12 @@ async fn charsets_the_scanner_cannot_read_are_refused() -> TestResult {
         (
             "charset without a media type",
             part("q", Some("charset=utf-16le"), &utf16le(ROWS[0])),
+        ),
+        // A byte above 0x7F: a reader that folds `ſ` (U+017F) to `s` reads
+        // a `charset` the RFC 9110 reader does not.
+        (
+            "charſet, U+017F",
+            part("q", Some("text/plain; char\u{17f}et=utf-16le"), &utf16le(ROWS[0])),
         ),
         ("_charset_=utf-16", part("_charset_", None, b"utf-16")),
         ("_charset_=utf-7", part("_charset_", None, b"UTF-7")),
@@ -745,6 +752,22 @@ async fn benign_part_charsets_are_allowed() -> TestResult {
             part_raw(
                 "content-disposition: form-data; name=\"q\"\r\ncontent-type: text/plain; charset=utf-8\r\n",
                 b"plain value",
+            ),
+        ),
+        // UTF-8 outside a `Content-Type`, as a browser sends a field name and
+        // a file name: only a `Content-Type` value must be ASCII.
+        (
+            "a browser field named in UTF-8",
+            part_raw(
+                "Content-Disposition: form-data; name=\"gr\u{fc}\u{df}e\"\r\nContent-Type: text/plain; charset=utf-8\r\n",
+                greeting.as_bytes(),
+            ),
+        ),
+        (
+            "a browser file named in UTF-8",
+            part_raw(
+                "Content-Disposition: form-data; name=\"f\"; filename=\"caf\u{e9}.txt\"\r\nContent-Type: text/plain\r\n",
+                greeting.as_bytes(),
             ),
         ),
     ];
