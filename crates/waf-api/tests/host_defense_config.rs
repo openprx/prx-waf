@@ -310,6 +310,26 @@ fn invalid_writes() -> Vec<(Value, &'static str)> {
             with("allowed_request_content_types", json!(["text/plain; charset=utf-8"])),
             "defense_config.allowed_request_content_types: entry 0 is not type/subtype",
         ),
+        (
+            with("max_data_body_bytes", json!("SECRET-lots")),
+            "defense_config.max_data_body_bytes",
+        ),
+        (
+            with("max_data_body_bytes", json!(65_535)),
+            "defense_config.max_data_body_bytes: must be 0 (no limit) or at least 65536",
+        ),
+        (
+            with("max_data_body_bytes", json!(1.5)),
+            "defense_config.max_data_body_bytes: must be 0 (no limit) or at least 65536",
+        ),
+        (
+            with("over_data_limit", json!("SECRET-block")),
+            "defense_config.over_data_limit: must be refuse or allow",
+        ),
+        (
+            with("over_data_limit", json!(["refuse"])),
+            "defense_config.over_data_limit: must be refuse or allow",
+        ),
         (json!("SECRET"), "defense_config must be a JSON object"),
     ]
 }
@@ -335,22 +355,37 @@ async fn an_invalid_field_is_refused_with_400_naming_it() -> TestResult {
     Ok(())
 }
 
-/// A valid `defense_config`, a `null` media-type list (the global list) and
-/// a write without `defense_config` pass the check and go on to the
-/// database, which here is unreachable: 500, not 400.
+/// A valid `defense_config`, a `null` media-type list (the global list),
+/// valid body overrides (B58) and a write without `defense_config` pass the
+/// check and go on to the database, which here is unreachable: 500, not 400.
 #[tokio::test]
 async fn a_valid_defense_config_passes_the_check() -> TestResult {
     let app = app(state(Arc::new(Database::connect_lazy_for_tests()?)));
     let update = format!("/api/hosts/{}", Uuid::new_v4());
     let global = stored_defense_with("allowed_request_content_types", Value::Null);
     let open = stored_defense_with("allowed_request_content_types", json!(["*/*"]));
+    let mut body_overrides = Vec::new();
+    for (field, value) in [
+        ("max_data_body_bytes", json!(0)),
+        ("max_data_body_bytes", json!(65_536)),
+        ("max_data_body_bytes", Value::Null),
+        ("over_data_limit", json!("refuse")),
+        ("over_data_limit", json!("allow")),
+        ("over_data_limit", Value::Null),
+    ] {
+        body_overrides.push(json!({ "defense_config": stored_defense_with(field, value) }));
+    }
     for body in [
         json!({ "defense_config": stored_defense() }),
         json!({ "defense_config": global }),
         json!({ "defense_config": open }),
+        json!({ "defense_config": every_field() }),
         json!({ "defense_config": null }),
         json!({ "remarks": "no defense_config" }),
-    ] {
+    ]
+    .into_iter()
+    .chain(body_overrides)
+    {
         let (status, response) = send(&app, "PUT", &update, &body).await?;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}: {response}");
     }
@@ -397,8 +432,16 @@ async fn every_host_override_is_checked() -> TestResult {
     let Value::Object(defaults) = serde_json::to_value(DefenseConfig::default())? else {
         return Err("not an object".into());
     };
-    let overrides: Vec<&String> = every.keys().filter(|key| !defaults.contains_key(*key)).collect();
-    assert_eq!(overrides, ["allowed_request_content_types"]);
+    let mut overrides: Vec<&String> = every.keys().filter(|key| !defaults.contains_key(*key)).collect();
+    overrides.sort();
+    assert_eq!(
+        overrides,
+        [
+            "allowed_request_content_types",
+            "max_data_body_bytes",
+            "over_data_limit"
+        ]
+    );
 
     let app = app(state(Arc::new(Database::connect_lazy_for_tests()?)));
     let update = format!("/api/hosts/{}", Uuid::new_v4());

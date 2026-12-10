@@ -15,6 +15,7 @@ use waf_storage::models::{
     CreateSensitivePattern, CreateUrlRule, Host, SecurityEventQuery, UpdateHost, UpsertHotlinkConfig,
 };
 
+use waf_common::content_security_config::MIN_BODY_MAX_DATA_BYTES;
 use waf_common::content_type_policy;
 use waf_common::{DefenseConfig, HostConfig};
 
@@ -139,7 +140,11 @@ fn defense_config_from_stored(host_code: &str, stored: &Value) -> DefenseConfig 
 /// `every_host_override_is_checked` in `tests/host_defense_config.rs` names
 /// every override, and `unknown_keys_are_ignored_and_named_at_warn` there
 /// fails when one is missing here.
-const HOST_OVERRIDE_FIELDS: [&str; 1] = ["allowed_request_content_types"];
+const HOST_OVERRIDE_FIELDS: [&str; 3] = [
+    "allowed_request_content_types",
+    "max_data_body_bytes",
+    "over_data_limit",
+];
 
 /// At most this many unknown key names in one WARN, each cut to
 /// [`UNKNOWN_KEY_LOG_CHARS`] characters.
@@ -272,8 +277,11 @@ fn check_defense_config(body: &Value) -> ApiResult<()> {
 
 /// Why `value` cannot be `defense_config.<field>`, if it cannot.
 fn defense_field_problem(defaults: &Map<String, Value>, field: &str, value: &Value) -> Option<String> {
-    if field == "allowed_request_content_types" {
-        return media_ranges_problem(value);
+    match field {
+        "allowed_request_content_types" => return media_ranges_problem(value),
+        "max_data_body_bytes" => return data_limit_problem(value),
+        "over_data_limit" => return over_data_limit_problem(value),
+        _ => {}
     }
     let mut candidate = defaults.clone();
     candidate.insert(field.to_owned(), value.clone());
@@ -305,6 +313,31 @@ fn media_ranges_problem(value: &Value) -> Option<String> {
     content_type_policy::check_media_ranges(&entries)
         .err()
         .map(|error| error.to_string())
+}
+
+/// Why `value` cannot be `defense_config.max_data_body_bytes` (B58): `null`
+/// (the global `content_security.body.max_data_bytes`), `0` (no limit below
+/// the gateway ceiling) or a whole number of at least
+/// [`MIN_BODY_MAX_DATA_BYTES`], as the engine reads it.
+fn data_limit_problem(value: &Value) -> Option<String> {
+    if value.is_null() {
+        return None;
+    }
+    let usable = value
+        .as_u64()
+        .and_then(|bytes| usize::try_from(bytes).ok())
+        .is_some_and(|bytes| bytes == 0 || bytes >= MIN_BODY_MAX_DATA_BYTES);
+    (!usable).then(|| format!("must be 0 (no limit) or at least {MIN_BODY_MAX_DATA_BYTES}"))
+}
+
+/// Why `value` cannot be `defense_config.over_data_limit` (B58): `null` (the
+/// global `content_security.body.over_data_limit`), `"refuse"` or `"allow"`.
+fn over_data_limit_problem(value: &Value) -> Option<String> {
+    match value {
+        Value::Null => None,
+        Value::String(policy) if policy == "refuse" || policy == "allow" => None,
+        _ => Some("must be refuse or allow".to_owned()),
+    }
 }
 
 /// Read the body of a host create or update: `defense_config` checked field
