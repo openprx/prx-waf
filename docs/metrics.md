@@ -287,8 +287,9 @@ The request-body bytes read on hosts that inspect bodies, each byte once (the
 the body was given at its first window: `parsed` (a JSON or XML document, or an
 urlencoded form), `multipart_fields` and `multipart_files` (the two parts of a
 multipart body), `text` (any other body that is not opaque) and `opaque` (a
-body of an `opaque_types` type, or an untyped body whose first window holds a
-NUL byte, that does not open a JSON or XML document). Not
+body of an `opaque_types` type, or an untyped body of a request other than a
+`POST` whose first window holds a NUL byte, that does not open a JSON or XML
+document). Not
 coverage loss: it is the traffic to size `max_data_bytes` from, which counts
 every class but `multipart_files` and `opaque`. Bytes past the limit of a
 request forwarded under `allow` are counted too; a refused request stops at the

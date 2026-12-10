@@ -1059,11 +1059,15 @@ lane2_header_deadline_ms = 2
 # OVER THE LIMIT the request is refused with 413 (rule BODY-LIMIT-001), counted
 # as prxwaf_budget_events_total{subsystem="request_body",limit="data_limit_reject"}
 # and WARNed (at most one line per 30 s). A declared Content-Length over it is
-# refused before any body byte is forwarded; a chunked body at the window that
-# crosses it. In log_only hosts the refusal is logged once and Lane 1 stops for
-# that request. With `over_data_limit = "allow"` the request is forwarded
-# instead: Lane 1 stops at the limit, the CRS reads on, and the request is
-# counted (limit="data_limit_forward"), WARNed and marked `degraded`.
+# refused before any body byte is forwarded when the Content-Type alone fixes
+# the class: JSON, XML, form, text or any other type not on opaque_types, and
+# an untyped POST. A chunked body, and a multipart, opaque-typed or other
+# untyped body, whose class depends on its bytes, is refused at the window that
+# crosses it, after the bytes before it were forwarded. In log_only hosts the
+# refusal is logged once and Lane 1 stops for that request; the CRS still reads
+# that window and the rest. With `over_data_limit = "allow"` the request is
+# forwarded instead: Lane 1 stops at the limit, the CRS reads on, and the
+# request is counted (limit="data_limit_forward"), WARNed and marked `degraded`.
 #
 # HOW TO SIZE IT. Watch prxwaf_request_body_bytes_total{class} and set it above
 # the largest JSON, XML, form or text body your application legitimately posts.
@@ -1080,11 +1084,19 @@ max_data_bytes = 1048576
 over_data_limit = "refuse"            # "refuse" | "allow"
 # Bodies of these types are file content or binary RPC framing: not counted
 # against max_data_bytes, and read by Lane 1 only when the whole body is within
-# lane1.max_body_bytes. Entries are type/subtype, type/* or type/prefix* (the
-# prefix itself and every subtype after it). A body with no or an empty
-# Content-Type is opaque too when its first window holds a NUL byte; a body
-# typed text, form, JSON, XML or multipart never is. A body that opens a JSON
-# or XML document is never opaque. The CRS reads opaque bodies all the same.
+# lane1.max_body_bytes. The CRS reads them only through its 13 rules that read
+# REQUEST_BODY, none of them an SQLi, XSS, RCE or LFI rule. Entries are
+# type/subtype, type/* or type/prefix* (the prefix itself and every subtype
+# after it); a subtype with a +json or +xml suffix, such as
+# application/grpc+json, is data and matches no entry. A body typed text, form,
+# JSON, XML or multipart is never opaque, nor is one that opens a JSON or XML
+# document.
+# A body with no or an empty Content-Type is opaque when the request is not a
+# POST and its first window holds a NUL byte. An untyped POST is a form to Rack
+# and WebOb, so it is text whatever it holds: an untyped binary POST over
+# 64 KiB is read by Lane 1 in every window, can match a detector, and is
+# refused with 413 over max_data_bytes. Clients should send a Content-Type
+# (application/octet-stream at least) with binary uploads.
 opaque_types = ["application/octet-stream", "image/*", "audio/*", "video/*",
                 "font/*", "application/pdf", "application/zip", "application/gzip",
                 "application/x-gzip", "application/zstd", "application/x-tar",

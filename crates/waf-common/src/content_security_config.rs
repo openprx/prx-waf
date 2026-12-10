@@ -465,11 +465,13 @@ pub struct BodyInspectionConfig {
     /// or `type/prefix*` (every subtype that starts with `prefix`, `prefix`
     /// itself included), matched case-insensitively. Such a body is not
     /// counted against [`Self::max_data_bytes`] and Lane 1 reads it only
-    /// while the whole body is within `lane1.max_body_bytes`. A body with no
-    /// or an empty `Content-Type` whose first window holds a NUL byte is
-    /// opaque too. A body that opens a JSON or XML document is never opaque,
-    /// whatever its type, and neither is a multipart body with a boundary.
-    /// Default [`DEFAULT_OPAQUE_TYPES`].
+    /// while the whole body is within `lane1.max_body_bytes`. A subtype with
+    /// a `+json` or `+xml` suffix matches no entry. A body with no or an
+    /// empty `Content-Type` whose first window holds a NUL byte is opaque too,
+    /// unless the request is a `POST`, which origins parse as a form. A body
+    /// that opens a JSON or XML document is never opaque, whatever its type,
+    /// and neither is a multipart body with a boundary. Default
+    /// [`DEFAULT_OPAQUE_TYPES`].
     pub opaque_types: Vec<String>,
 }
 

@@ -262,7 +262,8 @@ Encodings: a UTF-16 or UTF-32 byte-order mark, or the RFC 4627 zero-byte
 pattern of the first four bytes, makes the scanner transcode the body to UTF-8
 as it streams (bounded: at most twice the window, one cut code unit carried
 between windows, invalid sequences to U+FFFD), and Lane 1 also reads such a
-body transcoded (`body(transcoded)`). A routed body's `charset` parameter must
+body, or one whose `charset` names UTF-16 or UTF-32, transcoded
+(`body(transcoded)`, in the encoding its first window decides, §2.2). A routed body's `charset` parameter must
 be on an allowlist and agree with the bytes: for JSON `utf-8`, `us-ascii` and
 the UTF-16 / UTF-32 names; for XML `utf-8`, `us-ascii`, `iso-8859-1`
 (transcoded) and the UTF-16 names, the same list applying to the XML
@@ -1083,27 +1084,51 @@ A body is classed once, at its first window that brings bytes:
 |---|---|---|---|
 | `parsed` | the body opens a JSON or XML document (by its type or sniffed), or is `application/x-www-form-urlencoded` | every byte | the raw copies (`body`, `body(decoded)`, `body(decoded-recursive)`, `body(json-unescaped)`, `body(transcoded*)`) and the members copy (`body(json-members)` / `body(xml-members)`) |
 | `multipart` | `multipart/*` with a declared boundary | every byte except file-part payloads | `body(multipart-members)`: the window's fields as `name=value&...`, and `body(multipart-members-json-unescaped)` when a field holds a backslash escape (§2.4), plus the raw copies while the **whole** body is within `max_body_bytes` |
-| `text` | any other type not on `opaque_types`, or none when the first window holds no NUL byte | every byte | the raw copies |
-| `opaque` | a type on `opaque_types`, or no (or an empty) `Content-Type` with a NUL byte in the first window, and the body does not open a JSON or XML document | none | the raw copies when the whole body is within `max_body_bytes`; otherwise nothing, counted and `degraded` |
+| `text` | any other type not on `opaque_types` (a `+json` or `+xml` subtype never is), or none on a `POST`, or none on another method when the first window holds no NUL byte | every byte | the raw copies |
+| `opaque` | a type on `opaque_types`, or no (or an empty) `Content-Type` on a request other than a `POST` with a NUL byte in the first window, and the body does not open a JSON or XML document | none | the raw copies when the whole body is within `max_body_bytes`; otherwise nothing, counted and `degraded` |
 
 `opaque_types` defaults to `application/octet-stream`, `image/*`, `audio/*`,
 `video/*`, `font/*`, `application/pdf`, the archive and compression types,
 `application/wasm`, and the binary RPC framings `application/grpc`,
 `application/grpc+*`, `application/grpc-web*` and `application/x-protobuf`.
 Entries are `type/subtype`, `type/*`, or `type/prefix*`, which matches the
-prefix itself and every subtype that starts with it. A body that opens a JSON
+prefix itself and every subtype that starts with it. A subtype with a `+json`
+or `+xml` structured-syntax suffix is data and matches no entry, the
+operator's included: `application/grpc+json` and `application/grpc-web+json`
+are gRPC's JSON codec, read and counted as `text`. A body that opens a JSON
 or XML document is never opaque, whatever its `Content-Type` says, and one
 whose first window leaves that open (nothing but whitespace yet) is counted as
 `text`.
 
-A body with no `Content-Type`, or an empty one, is sniffed: when its first
+A body with no `Content-Type`, or an empty one, is classed by its method and
+its bytes. An untyped `POST` is `text` whatever it holds: Rack (a `POST` with
+no media type) and WebOb (a `POST` without a `Content-Type`) parse it as a
+form. The method is the request line's, which is the one Rack checks under a
+method override. On any other method the body is sniffed: when its first
 window holds a NUL byte and it opens no JSON or XML document, it is binary
 content and opaque, as if it were sent as `application/octet-stream`. A NUL
 in a later window changes nothing, since the class is fixed at the first one,
 and a JSON document with a NUL inside a string value is still `parsed`. A body
 typed as text, a form, JSON, XML or multipart is never sniffed into `opaque`,
-whatever bytes it holds. Opaque bodies are read by the CRS in every window all
-the same.
+whatever bytes it holds. The CRS reads an opaque body in every window, but
+only through its 13 rules that read `REQUEST_BODY`, none of them an SQLi, XSS,
+RCE or LFI rule; its form parser runs only for an explicit
+`application/x-www-form-urlencoded`.
+
+**Accepted false-positive risk: untyped binary `POST`s.** A binary upload
+sent as a `POST` without a `Content-Type` is `text`: over 64 KiB, Lane 1 reads
+it in every window, where its bytes can match a detector, and over
+`max_data_bytes` it is refused with 413. Before the data limit, Lane 1
+skipped such a body past 64 KiB. The same body sent as a `PUT`, or with any
+`opaque_types` type, is opaque. Clients should send a `Content-Type`
+(`application/octet-stream` at least) with binary uploads.
+
+**Text encodings.** A UTF-16 or UTF-32 body is decoded for Lane 1 (the
+`body(transcoded)` copy) in the encoding its first window decides: its byte
+order mark, else a UTF-16 or UTF-32 `charset`, else its zero-byte pattern.
+Every later window is decoded in that encoding on the code-unit grid of the
+body's start, whatever its own first bytes show and whatever offset it starts
+at.
 
 A window's counted bytes are its new bytes: the 4 KiB it repeats from the
 previous window are not counted twice. The window that takes the request over
@@ -1111,10 +1136,11 @@ the limit is refused before any detector reads it, so Lane 1 and the CRS have
 read every byte the origin will receive. A declared `Content-Length` over the
 limit is refused in the header phase, before any body byte is forwarded or a
 `100-continue` is answered, when the media type alone fixes the class as
-`parsed` or `text`; a chunked body, which declares no length, and a multipart,
-opaque-typed or untyped body, whose class depends on its bytes, are refused at
-the window that crosses the limit. An upstream retry that replays the body (§1.2) counts
-it again from byte 0.
+`parsed` or `text`, as it does for an untyped `POST`; a chunked body, which
+declares no length, and a multipart, opaque-typed or other untyped body, whose
+class depends on its bytes, are refused at the window that crosses the limit,
+after the bytes before it were forwarded. An upstream retry that replays the
+body (§1.2) counts it again from byte 0.
 
 | | `BODY-LIMIT-001` |
 |---|---|
@@ -1133,7 +1159,10 @@ it again from byte 0.
   `degraded`. The load logs a WARN when it is set.
 * **In a `log_only` host** the refusal is logged once as a `LogOnly` decision;
   Lane 1 then stops reading the body and the request is `degraded`, as after
-  `LANE1-002`.
+  `LANE1-002`. The rest of the inspection runs on, from the window that
+  crossed the limit: the CRS and the custom rules read that window and every
+  later one, and a decision of theirs in that window is logged and returned in
+  place of the refusal.
 * **On every host that reads bodies.** The limit applies whenever any Lane 1
   detector or the CRS is on for the host, CRS-only hosts included.
 * **Per host**, `defense_config.max_data_body_bytes` (`0` or at least 65536)
@@ -1244,13 +1273,33 @@ written:
 The state of `max_body_bytes` is announced once at startup: `Lane 1 body budget
 ACTIVE` with the byte count, or a WARN when it is `0`.
 
-**What this leaves open.** A body labelled with an opaque type, or sent
-untyped with a NUL byte in its first window, that does not open a JSON or XML
-document is read by Lane 1 only up to 64 KiB, and by the CRS raw-body rules;
-it matters only for an origin that reads such a body as text or as a form. A multipart part with a `filename` is file content even
-when its part `Content-Type` is JSON, as in ModSecurity. In a large multipart
-body, a part without a name and the text before the first and after the last
-boundary are not among the fields Lane 1 reads; the CRS reads them.
+**What this leaves open.**
+
+* A body labelled with an opaque type, or sent untyped on a method other than
+  `POST` with a NUL byte in its first window, that does not open a JSON or XML
+  document is read by Lane 1 only up to 64 KiB, and by the CRS only through
+  its 13 `REQUEST_BODY` rules, none of them an SQLi, XSS, RCE or LFI rule; it
+  matters only for an origin that reads such a body as text or as a form.
+* **gRPC and protobuf string fields (R-B58-4).** Protobuf carries a string
+  field as verbatim UTF-8 in its wire format. An `application/grpc`,
+  `application/grpc+proto`, gRPC-Web or `application/x-protobuf` request over
+  64 KiB is opaque, so its strings are read by no Lane 1 detector, and by the
+  CRS only through the `REQUEST_BODY` rules. A reader of the gRPC envelope and
+  the protobuf wire format, which can hand the string fields to Lane 1, is the
+  follow-up.
+* **JSON gRPC messages are read as text.** An `application/grpc+json` or
+  `application/grpc-web+json` body is read by Lane 1 in every window through
+  its raw copies, the JSON-unescaped copy included, so a payload spelt with
+  `\uXXXX` escapes is read decoded. Its 5-byte envelope keeps the document
+  sniff from opening it, though, so its messages get no members copy, and the
+  CRS reads them only through its `REQUEST_BODY` rules, as for the Connect
+  streams of §1.3.
+* An untyped binary `POST` over 64 KiB is read as text (the false-positive
+  risk above).
+* A multipart part with a `filename` is file content even when its part
+  `Content-Type` is JSON, as in ModSecurity. In a large multipart body, a part
+  without a name and the text before the first and after the last boundary
+  are not among the fields Lane 1 reads; the CRS reads them.
 
 #### Lane 1 pattern engine — linear time, no knob
 
@@ -1405,8 +1454,10 @@ WARN for that combination: raise `deadline_ms` or `deadline_ms_per_mib`, or set
   feed.
 * In a `log_only` host each is logged once, as a `LogOnly` decision with its
   security event, and the request is marked `degraded`. After a deadline or a
-  data-limit refusal Lane 1 stops reading the request's body; after a
-  header-scope refusal later body windows scan the body only.
+  data-limit refusal Lane 1 stops reading the request's body (after a
+  data-limit refusal the CRS and the custom rules still read the window that
+  crossed the limit); after a header-scope refusal later body windows scan the
+  body only.
 * Setting `max_header_scan_bytes` and `deadline_ms` to `0` and
   `over_data_limit` to `"allow"` is the runtime rollback. The window rule below
   stays and does not change decisions.
@@ -2339,7 +2390,9 @@ If you are deploying prx-waf, the short version:
    text body up to it, and a larger one is refused with `413`
    (`BODY-LIMIT-001`). Multipart file payloads, `opaque_types` bodies (images,
    archives, `application/octet-stream`, gRPC and protobuf, ...) and untyped
-   bodies whose first window holds a NUL byte do not count. Before you upgrade:
+   bodies of a request other than a `POST` whose first window holds a NUL byte
+   do not count; an untyped `POST` is read as a form, so clients that upload
+   binary content should send a `Content-Type`. Before you upgrade:
    * **size it from traffic**: `prxwaf_request_body_bytes_total{class}` counts
      body bytes per class, and `{subsystem="request_body",limit=
      "data_limit_reject"}` counts the refusals. Raise it globally or per host
