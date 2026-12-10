@@ -180,3 +180,56 @@ text/plain	pass	"die \"open: $!\";"
 text/plain	pass	"val=$!;id=9"
 text/plain	pass	"echo \"$1\" | cut -d, -f1"
 text/plain	pass	"sed -e \"s/a/$1/\" ; id=3"
+# B57: ordinary text with a separator right behind a word and a command name after it, where
+# what follows the command name is not what a command line puts there (an ordinary word, not
+# a flag or a path, and not the end of the value), and padded separators, lists and
+# multi-line text near the multi-token head. Known hits of the multi-token head, accepted in
+# B57: each has a one-token twin that matched before (a command name that ends a value right
+# behind a glued ;, & or backtick, or with a flag or path behind it: "skills: java;python",
+# "first name;id\r\n", "use set -e;ls -la"), and a lone pipe or line break with a head of
+# two or more words from a value boundary and a command name that ends the value
+# ("first name|id", "{\"pets\":\"big dog\\ncat\"}"). A lower-case ;-separated row with a
+# cell named like a command anywhere after its first cell is one of them
+# ("name;email;id;city\nann;a@x.org;7;oslo"): it cannot be told from a dummy command put in
+# front of the real one, and its twin with the cell second ("name;id;email") matched before.
+# RCE-001 reads lower case only, so the capitalised header below passes.
+text/plain	pass	"rock & roll"
+text/plain	pass	"Tom & Jerry"
+text/plain	pass	"a; b"
+text/plain	pass	"cats|dogs"
+text/plain	pass	"terms & conditions"
+text/plain	pass	"R&D"
+text/plain	pass	"id=5"
+text/plain	pass	"5 && 6"
+text/plain	pass	"Please restart the service; then check the logs"
+text/plain	pass	"It is a classic example; id est, a model case"
+text/plain	pass	"3 apples; 2 pears; id est five fruits"
+text/plain	pass	"The server is down; curl returns 503"
+text/plain	pass	"rm is a Unix command; echo prints text"
+text/plain	pass	"I have a dog; cat and dog are friends"
+text/plain	pass	"Total: 5 items; ls output below"
+text/plain	pass	"Hello there; python is fun"
+text/plain	pass	"AT&T phone; echo chamber effect"
+text/plain	pass	"Q&A session; then lunch"
+text/plain	pass	"Tom & Jerry; then cartoons"
+text/plain	pass	"Pick one: tea|coffee|id card"
+text/plain	pass	"Sizes: S|M|L"
+text/plain	pass	"Rock & Roll | Jazz"
+text/plain	pass	"Languages: c, go | rust"
+text/plain	pass	"name | id | email"
+text/plain	pass	"cd /tmp && rm -rf build"
+text/plain	pass	"Fields:\nfirst name\nid\nemail"
+text/plain	pass	"Dear team,\nthe build failed\nthanks"
+text/plain	pass	"Notes: see below\ncat food is on sale"
+text/plain	pass	"See id(1) and ls(1); man pages"
+text/plain	pass	"{\"note\":\"server down; curl returns 503\",\"id\":7}"
+text/plain	pass	"{\"cols\":\"first name|last name\"}"
+text/plain	pass	"Status: done|id 42 closed"
+text/plain	pass	"It's O'Brien's turn; echo the results"
+text/plain	pass	"a b ;id est"
+text/plain	pass	"{&quot;id&quot;:5,&quot;name&quot;:&quot;cat&quot;}"
+text/plain	pass	"<td>Order&nbsp;id</td><td>User&nbsp;id&nbsp;</td>"
+text/plain	pass	"Tom&nbsp;cat"
+text/plain	pass	"Name;Email;ID;City\nAnn;a@x.org;7;Oslo\n"
+text/plain	pass	"Home\u{200b}|About us|Contact"
+text/plain	pass	"Price: 5\u{ad}|10 EUR"

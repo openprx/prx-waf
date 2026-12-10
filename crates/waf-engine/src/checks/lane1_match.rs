@@ -526,15 +526,20 @@ impl SeparatorShape {
     ///
     /// ```text
     /// (?:^|[=?:,"'\[{(])(?:[^\s|;&`]{0,63}[0-9]|[^\s|;&`]{0,64}[./][A-Za-z0-9_-][^\s|;&`]{0,64})
-    /// [^\S\n]*[^\S \t\n][^\S\n]*(?:[;&`]{1,2}|\|\|?)[ \t]*
+    /// (?:[^\S\n]|I)*(?:[^\S \t\n]|I)(?:[^\S\n]|I)*(?:[;&`]{1,2}|\|\|?)[ \t]*
     /// (?:whoami|uname|passthru|popen|mkfifo|chmod|nmap|ncat|wget|curl|bash|zsh
     /// |cat|ls|dir|sh|fish|nc|python[23]?|perl|ruby|php|exec|system|id|rm|echo|base64)(?:$|[^\w=.|-])
     /// ```
     ///
-    /// (one line in the pattern). The head ends in a char that is not blank
-    /// and the separator starts with one, so the blanks between them in a
-    /// match are the whole run of blanks other than `\n` in front of the
-    /// separator, and the char in front of that run is not blank. A command
+    /// (one line in the pattern), where `I` is an invisible non-blank (see
+    /// [`is_invisible_non_blank`]; B57). Here a blank means a blank other
+    /// than `\n` or an invisible non-blank. A head ends in a digit or, on its
+    /// path alternative, in any head char. An invisible non-blank is a head
+    /// char but not one of `[A-Za-z0-9_-]`, so a head that ends in some is
+    /// still a head without them, and the separator starts with no blank. So
+    /// the blanks between head and separator in a match may be taken as the
+    /// whole run of blanks in front of the separator, with the char in front
+    /// of that run not blank. A command
     /// starts with a letter, so the spaces and tabs behind the separator are
     /// a whole run too. So a match exists exactly when, for some `;`, `&`,
     /// `|` or backtick at `separator`:
@@ -558,7 +563,7 @@ impl SeparatorShape {
     /// does not hold, sits between that and any other separator's head.
     pub fn padded_matches(&self, value: &str) -> bool {
         let bytes = value.as_bytes();
-        let blank = |c: char| c.is_whitespace() && c != '\n';
+        let blank = |c: char| (c.is_whitespace() && c != '\n') || is_invisible_non_blank(c);
         value.match_indices([';', '&', '|', '`']).any(|(separator, _)| {
             let Some(front) = value.get(..separator) else {
                 return false;
@@ -577,6 +582,42 @@ impl SeparatorShape {
                 && value_like_head_ends_at(value, run)
         })
     }
+}
+
+/// Whether `c` is an invisible non-blank: a C0 or C1 control that is not
+/// `White_Space`, or a default-ignorable code point (a soft hyphen, a zero-width
+/// space, joiner or non-joiner, a bidirectional mark or embedding, a word
+/// joiner, a byte-order mark, a variation selector, a tag). It shows no glyph
+/// and is not `White_Space`, so a shell reads it as part of the word in front
+/// of a separator, as it does a no-break space, while the value-like head of
+/// RCE-001 shapes 4 and 7 stops at it; branch (g) of shape 7 counts it in its
+/// run (B57, review follow-up of B55b). The set is Unicode's
+/// `Default_Ignorable_Code_Point` plus the controls.
+const fn is_invisible_non_blank(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0}'..='\u{8}'
+            | '\u{e}'..='\u{1f}'
+            | '\u{7f}'..='\u{84}'
+            | '\u{86}'..='\u{9f}'
+            | '\u{ad}'
+            | '\u{34f}'
+            | '\u{61c}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fff8}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e0fff}'
+    )
 }
 
 /// The lengths, 1 or 2, of the separators that start at `at`: one or two of
@@ -1180,8 +1221,9 @@ mod tests {
             ("=1\u{202f};id", true),
             ("=1\u{205f};id", true),
             ("=1\u{3000};id", true),
-            ("=1\u{200b};id", false),
-            ("=1\u{feff};id", false),
+            // An invisible non-blank counts in the run since B57.
+            ("=1\u{200b};id", true),
+            ("=1\u{feff};id", true),
             ("=1 \u{a0} ;id", true),
             ("=1\t\r\t;id", true),
             ("=1\u{a0}\u{a0}\u{a0};id", true),
@@ -1239,12 +1281,156 @@ mod tests {
             table.extend(head_bound_rows(separator));
             table.extend(scan_limit_rows(separator));
         }
-        assert_same(OLD_RCE_001_PAD_G, |v| shapes.padded_matches(v), &table);
+        assert_same(&new_rce_001_pad_g(), |v| shapes.padded_matches(v), &table);
     }
 
-    /// Branch (g) against the regex it replaces, on values assembled mostly
-    /// from its edges: head chars and openers around the 64-char bounds,
-    /// every class of blank, line feeds, and runs of separators.
+    /// [`is_invisible_non_blank`] as a regex class.
+    const INVISIBLE_NON_BLANK: &str = concat!(
+        r"[\x00-\x08\x0e-\x1f\x7f-\x84\x86-\x9f\u{ad}\u{34f}\u{61c}\u{115f}\u{1160}\u{17b4}\u{17b5}",
+        r"\u{180b}-\u{180f}\u{200b}-\u{200f}\u{202a}-\u{202e}\u{2060}-\u{206f}\u{3164}\u{fe00}-\u{fe0f}",
+        r"\u{feff}\u{ffa0}\u{fff0}-\u{fff8}\u{1bca0}-\u{1bca3}\u{1d173}-\u{1d17a}\u{e0000}-\u{e0fff}]",
+    );
+
+    /// Branch (g) as B57 gives it: the old regex, with an invisible non-blank
+    /// allowed wherever its run takes a blank.
+    fn new_rce_001_pad_g() -> String {
+        let i = INVISIBLE_NON_BLANK;
+        OLD_RCE_001_PAD_G.replace(
+            r"[^\S\n]*[^\S \t\n][^\S\n]*",
+            &format!(r"(?:[^\S\n]|{i})*(?:[^\S \t\n]|{i})(?:[^\S\n]|{i})*"),
+        )
+    }
+
+    #[test]
+    fn the_invisible_non_blank_class_is_the_function() {
+        let class = Regex::new(&format!("^{INVISIBLE_NON_BLANK}$")).unwrap();
+        for c in (0..=0x10_ffff_u32).filter_map(char::from_u32) {
+            assert_eq!(
+                class.is_match(c.encode_utf8(&mut [0; 4])),
+                is_invisible_non_blank(c),
+                "U+{:04X}",
+                u32::from(c)
+            );
+            assert!(
+                !(is_invisible_non_blank(c) && c.is_whitespace()),
+                "U+{:04X}",
+                u32::from(c)
+            );
+        }
+    }
+
+    /// B55b review P3-6: an invisible non-blank between a digit-only head
+    /// and a separator, which the head does not end in, counts in the run.
+    #[test]
+    fn rce_001_padded_branch_takes_an_invisible_non_blank_in_its_run() {
+        let shapes = SeparatorShape::build().unwrap();
+        let new = new_rce_001_pad_g();
+        assert_ne!(new, OLD_RCE_001_PAD_G, "the run is rewritten");
+        let table = rows(&[
+            ("x=1\u{200b}|id", true),
+            ("x=1\u{1}|id", true),
+            ("8080\u{feff}| id", true),
+            ("8080\u{ad}|ls", true),
+            ("=1\u{200d}\u{a0}\u{2060};id", true),
+            ("=1 \u{200b}|id", true),
+            ("=1\u{e0001}&&whoami", true),
+            ("a/b\u{200b}|id", true),
+            ("x\u{200b}|id", false),
+            ("=1\u{200b}|ids", false),
+            ("=1\u{200b} |id|", false),
+            ("=1|\u{200b}id", false),
+            ("=1\u{200b}\n|id", false),
+            ("=1\u{85}|id", true),
+            ("=1\u{1c}|id", true),
+        ]);
+        assert_same(&new, |v| shapes.padded_matches(v), &table);
+    }
+
+    /// Branch (g) with invisible non-blanks against its regex, on values
+    /// assembled from heads, every class of blank and invisible non-blank,
+    /// and separators.
+    #[test]
+    fn rce_001_padded_branch_matches_its_regex_with_invisible_non_blanks() {
+        let new = Regex::new(&new_rce_001_pad_g()).unwrap();
+        let shapes = SeparatorShape::build().unwrap();
+        let pieces = [
+            "=",
+            "x",
+            "1",
+            "a/b",
+            ".c",
+            "\u{200b}",
+            "\u{1}",
+            "\u{ad}",
+            "\u{feff}",
+            "\u{e0001}",
+            "\u{a0}",
+            " ",
+            "\t",
+            "\n",
+            "\r",
+            "|",
+            ";",
+            "&",
+            "||",
+            "id",
+            "ls",
+            "whoami",
+            "-",
+        ];
+        let mut state = 0x0B57_06F6_u64;
+        let mut next = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            usize::try_from(state % n as u64).unwrap()
+        };
+        let (heads, runs, separators, commands) = (
+            ["", "=1", "x=1", "a/b", "8080", "=x", "1.c"],
+            [
+                "\u{200b}",
+                "\u{1}",
+                "\u{ad}",
+                "\u{feff}",
+                "\u{e0001}",
+                "\u{a0}",
+                " ",
+                "\t",
+                "\n",
+            ],
+            ["|", ";", "&&", "||", "`", "| ", ";\t"],
+            ["id", "ls", "whoami", "ids", "id|", "id=", "id\u{200b}"],
+        );
+        let mut matches = 0;
+        for round in 0..50_000 {
+            let value: String = if round % 2 == 0 {
+                let len = 1 + next(10);
+                (0..len)
+                    .filter_map(|_| pieces.get(next(pieces.len())).copied())
+                    .collect()
+            } else {
+                let run: String = (0..=next(3))
+                    .filter_map(|_| runs.get(next(runs.len())).copied())
+                    .collect();
+                [
+                    heads.get(next(heads.len())).copied().unwrap_or_default(),
+                    run.as_str(),
+                    separators.get(next(separators.len())).copied().unwrap_or_default(),
+                    commands.get(next(commands.len())).copied().unwrap_or_default(),
+                ]
+                .concat()
+            };
+            let want = new.is_match(&value);
+            assert_eq!(shapes.padded_matches(&value), want, "branch (g) on {value:?}");
+            matches += usize::from(want);
+        }
+        assert!(matches > 2_000, "too few matches: {matches}");
+    }
+
+    /// Branch (g) against the regex it replaces, with B57's invisible
+    /// non-blanks in its run, on values assembled mostly from its edges: head
+    /// chars and openers around the 64-char bounds, every class of blank,
+    /// line feeds, and runs of separators.
     #[test]
     fn rce_001_padded_branch_matches_the_old_regex_on_generated_values() {
         let (a31, a32, wide) = ("a".repeat(31), "a".repeat(32), "\u{e9}".repeat(16));
@@ -1312,7 +1498,7 @@ mod tests {
             "9\u{2028} ;",
         ];
         pieces.extend([a31.as_str(), a32.as_str(), wide.as_str()]);
-        let old = Regex::new(OLD_RCE_001_PAD_G).unwrap();
+        let old = Regex::new(&new_rce_001_pad_g()).unwrap();
         let shapes = SeparatorShape::build().unwrap();
         let mut state = 0x0B53_A4A7_u64;
         let mut next = |n: usize| {
