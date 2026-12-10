@@ -407,8 +407,8 @@ pub const MIN_BODY_MAX_DATA_BYTES: usize = 64 * 1024;
 pub const BODY_INSPECTION_CEILING_BYTES: usize = 10 * 1024 * 1024;
 
 /// Shipped default for [`BodyInspectionConfig::opaque_types`]: file content
-/// no origin reads as a form, JSON or XML.
-pub const DEFAULT_OPAQUE_TYPES: [&str; 14] = [
+/// and binary RPC framing no origin reads as a form, JSON or XML.
+pub const DEFAULT_OPAQUE_TYPES: [&str; 18] = [
     "application/octet-stream",
     "image/*",
     "audio/*",
@@ -423,6 +423,10 @@ pub const DEFAULT_OPAQUE_TYPES: [&str; 14] = [
     "application/x-7z-compressed",
     "application/vnd.rar",
     "application/wasm",
+    "application/grpc",
+    "application/grpc+*",
+    "application/grpc-web*",
+    "application/x-protobuf",
 ];
 
 /// Shipped default for [`Lane1BudgetConfig::deadline_ms_per_mib`]: 240 ms per
@@ -457,12 +461,15 @@ pub struct BodyInspectionConfig {
     /// `degraded`, with Lane 1 stopped at the limit. Anything else fails
     /// startup. A host may set its own in `defense_config.over_data_limit`.
     pub over_data_limit: String,
-    /// Media types whose bodies are file content, `type/subtype` or
-    /// `type/*`, matched case-insensitively. Such a body is not counted
-    /// against [`Self::max_data_bytes`] and Lane 1 reads it only while the
-    /// whole body is within `lane1.max_body_bytes`. A body that opens a JSON
-    /// or XML document is never opaque, whatever its type, and neither is a
-    /// multipart body with a boundary. Default [`DEFAULT_OPAQUE_TYPES`].
+    /// Media types whose bodies are file content, `type/subtype`, `type/*`
+    /// or `type/prefix*` (every subtype that starts with `prefix`, `prefix`
+    /// itself included), matched case-insensitively. Such a body is not
+    /// counted against [`Self::max_data_bytes`] and Lane 1 reads it only
+    /// while the whole body is within `lane1.max_body_bytes`. A body with no
+    /// or an empty `Content-Type` whose first window holds a NUL byte is
+    /// opaque too. A body that opens a JSON or XML document is never opaque,
+    /// whatever its type, and neither is a multipart body with a boundary.
+    /// Default [`DEFAULT_OPAQUE_TYPES`].
     pub opaque_types: Vec<String>,
 }
 
@@ -496,7 +503,8 @@ impl BodyInspectionConfig {
         for entry in &self.opaque_types {
             if !is_media_range(entry) {
                 return Err(format!(
-                    "content_security.body.opaque_types entries must be type/subtype or type/*, got '{entry}'"
+                    "content_security.body.opaque_types entries must be type/subtype, type/* or \
+                     type/prefix*, got '{entry}'"
                 ));
             }
         }
@@ -504,8 +512,9 @@ impl BodyInspectionConfig {
     }
 }
 
-/// `type/subtype` or `type/*`, each part an RFC 9110 token, the type not
-/// `*`, with no parameters or blanks.
+/// `type/subtype`, `type/*` or `type/prefix*`: each part an RFC 9110 token
+/// without `*` but for the one that may end the subtype, the type not `*`,
+/// with no parameters or blanks.
 fn is_media_range(entry: &str) -> bool {
     let Some((kind, subtype)) = entry.split_once('/') else {
         return false;
@@ -514,9 +523,10 @@ fn is_media_range(entry: &str) -> bool {
         !part.is_empty()
             && part
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+                .all(|b| b != b'*' && (b.is_ascii_alphanumeric() || b"!#$%&'+-.^_`|~".contains(&b)))
     };
-    kind != "*" && token(kind) && (subtype == "*" || (token(subtype) && !subtype.contains('*')))
+    let prefix = subtype.strip_suffix('*');
+    token(kind) && (prefix == Some("") || token(prefix.unwrap_or(subtype)))
 }
 
 /// Anomaly-rate circuit-breaker parameters (plan §13.3). Values are calibrated
@@ -1269,11 +1279,15 @@ mod tests {
             "image /png",
             "a/b/c",
             "image/p*g",
+            "image/**",
+            "image/*png",
+            "ima*/png",
         ] {
             assert_eq!(
                 body(1 << 20, "refuse", &[bad]).validate(),
                 Err(format!(
-                    "content_security.body.opaque_types entries must be type/subtype or type/*, got '{bad}'"
+                    "content_security.body.opaque_types entries must be type/subtype, type/* or \
+                     type/prefix*, got '{bad}'"
                 )),
             );
         }
@@ -1282,6 +1296,8 @@ mod tests {
             "application/vnd.rar",
             "application/x-7z-compressed",
             "font/woff2",
+            "application/grpc+*",
+            "application/grpc-web*",
         ] {
             assert!(body(1 << 20, "refuse", &[good]).validate().is_ok(), "{good}");
         }

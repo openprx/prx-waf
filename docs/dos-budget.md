@@ -1083,14 +1083,27 @@ A body is classed once, at its first window that brings bytes:
 |---|---|---|---|
 | `parsed` | the body opens a JSON or XML document (by its type or sniffed), or is `application/x-www-form-urlencoded` | every byte | the raw copies (`body`, `body(decoded)`, `body(decoded-recursive)`, `body(json-unescaped)`, `body(transcoded*)`) and the members copy (`body(json-members)` / `body(xml-members)`) |
 | `multipart` | `multipart/*` with a declared boundary | every byte except file-part payloads | `body(multipart-members)`: the window's fields as `name=value&...`, plus the raw copies while the **whole** body is within `max_body_bytes` |
-| `text` | any other type, or none, not on `opaque_types` | every byte | the raw copies |
-| `opaque` | a type on `opaque_types`, and the body does not open a JSON or XML document | none | the raw copies when the whole body is within `max_body_bytes`; otherwise nothing, counted and `degraded` |
+| `text` | any other type not on `opaque_types`, or none when the first window holds no NUL byte | every byte | the raw copies |
+| `opaque` | a type on `opaque_types`, or no (or an empty) `Content-Type` with a NUL byte in the first window, and the body does not open a JSON or XML document | none | the raw copies when the whole body is within `max_body_bytes`; otherwise nothing, counted and `degraded` |
 
 `opaque_types` defaults to `application/octet-stream`, `image/*`, `audio/*`,
-`video/*`, `font/*`, `application/pdf`, the archive and compression types and
-`application/wasm`. A body that opens a JSON or XML document is never opaque,
-whatever its `Content-Type` says, and one whose first window leaves that open
-(nothing but whitespace yet) is counted as `text`.
+`video/*`, `font/*`, `application/pdf`, the archive and compression types,
+`application/wasm`, and the binary RPC framings `application/grpc`,
+`application/grpc+*`, `application/grpc-web*` and `application/x-protobuf`.
+Entries are `type/subtype`, `type/*`, or `type/prefix*`, which matches the
+prefix itself and every subtype that starts with it. A body that opens a JSON
+or XML document is never opaque, whatever its `Content-Type` says, and one
+whose first window leaves that open (nothing but whitespace yet) is counted as
+`text`.
+
+A body with no `Content-Type`, or an empty one, is sniffed: when its first
+window holds a NUL byte and it opens no JSON or XML document, it is binary
+content and opaque, as if it were sent as `application/octet-stream`. A NUL
+in a later window changes nothing, since the class is fixed at the first one,
+and a JSON document with a NUL inside a string value is still `parsed`. A body
+typed as text, a form, JSON, XML or multipart is never sniffed into `opaque`,
+whatever bytes it holds. Opaque bodies are read by the CRS in every window all
+the same.
 
 A window's counted bytes are its new bytes: the 4 KiB it repeats from the
 previous window are not counted twice. The window that takes the request over
@@ -1098,9 +1111,9 @@ the limit is refused before any detector reads it, so Lane 1 and the CRS have
 read every byte the origin will receive. A declared `Content-Length` over the
 limit is refused in the header phase, before any body byte is forwarded or a
 `100-continue` is answered, when the media type alone fixes the class as
-`parsed` or `text`; a chunked body, which declares no length, and a multipart
-or opaque body, whose class depends on its bytes, are refused at the window
-that crosses the limit. An upstream retry that replays the body (§1.2) counts
+`parsed` or `text`; a chunked body, which declares no length, and a multipart,
+opaque-typed or untyped body, whose class depends on its bytes, are refused at
+the window that crosses the limit. An upstream retry that replays the body (§1.2) counts
 it again from byte 0.
 
 | | `BODY-LIMIT-001` |
@@ -1231,10 +1244,10 @@ written:
 The state of `max_body_bytes` is announced once at startup: `Lane 1 body budget
 ACTIVE` with the byte count, or a WARN when it is `0`.
 
-**What this leaves open.** A body labelled with an opaque type that does not
-open a JSON or XML document is read by Lane 1 only up to 64 KiB, and by the
-CRS raw-body rules; it matters only for an origin that reads such a body as
-text or as a form. A multipart part with a `filename` is file content even
+**What this leaves open.** A body labelled with an opaque type, or sent
+untyped with a NUL byte in its first window, that does not open a JSON or XML
+document is read by Lane 1 only up to 64 KiB, and by the CRS raw-body rules;
+it matters only for an origin that reads such a body as text or as a form. A multipart part with a `filename` is file content even
 when its part `Content-Type` is JSON, as in ModSecurity. In a large multipart
 body, a part without a name and the text before the first and after the last
 boundary are not among the fields Lane 1 reads; the CRS reads them.
@@ -2321,8 +2334,9 @@ If you are deploying prx-waf, the short version:
    above it (§2.2).** `[content_security.body] max_data_bytes = 1048576`: the
    four native detectors and the CRS read every byte of a JSON, XML, form or
    text body up to it, and a larger one is refused with `413`
-   (`BODY-LIMIT-001`). Multipart file payloads and `opaque_types` bodies (images,
-   archives, `application/octet-stream`, ...) do not count. Before you upgrade:
+   (`BODY-LIMIT-001`). Multipart file payloads, `opaque_types` bodies (images,
+   archives, `application/octet-stream`, gRPC and protobuf, ...) and untyped
+   bodies whose first window holds a NUL byte do not count. Before you upgrade:
    * **size it from traffic**: `prxwaf_request_body_bytes_total{class}` counts
      body bytes per class, and `{subsystem="request_body",limit=
      "data_limit_reject"}` counts the refusals. Raise it globally or per host

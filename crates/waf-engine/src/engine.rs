@@ -1438,6 +1438,7 @@ impl WafEngine {
             len: u64::try_from(ctx.body_preview.len()).unwrap_or(u64::MAX),
             declared: ctx.content_length,
             media: &media,
+            nul: media.is_empty() && ctx.body_preview.contains(&0),
             document: scanner.opened_document(),
             multipart: scanner.is_multipart(),
             file_bytes: fed.file_bytes,

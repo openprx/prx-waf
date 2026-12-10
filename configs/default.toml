@@ -1078,14 +1078,19 @@ lane2_header_deadline_ms = 2
 # Otherwise at least 65536.
 max_data_bytes = 1048576
 over_data_limit = "refuse"            # "refuse" | "allow"
-# Bodies of these types are file content: not counted against max_data_bytes,
-# and read by Lane 1 only when the whole body is within lane1.max_body_bytes.
-# A body that opens a JSON or XML document is never opaque. `type/*` wildcards.
+# Bodies of these types are file content or binary RPC framing: not counted
+# against max_data_bytes, and read by Lane 1 only when the whole body is within
+# lane1.max_body_bytes. Entries are type/subtype, type/* or type/prefix* (the
+# prefix itself and every subtype after it). A body with no or an empty
+# Content-Type is opaque too when its first window holds a NUL byte; a body
+# typed text, form, JSON, XML or multipart never is. A body that opens a JSON
+# or XML document is never opaque. The CRS reads opaque bodies all the same.
 opaque_types = ["application/octet-stream", "image/*", "audio/*", "video/*",
                 "font/*", "application/pdf", "application/zip", "application/gzip",
                 "application/x-gzip", "application/zstd", "application/x-tar",
                 "application/x-7z-compressed", "application/vnd.rar",
-                "application/wasm"]
+                "application/wasm", "application/grpc", "application/grpc+*",
+                "application/grpc-web*", "application/x-protobuf"]
 
 # ── Lane 1 cost bounds ─────────────────────────────────────────────────────────
 # Lane 1 (the four frozen legacy regex detectors) reads data bodies window by

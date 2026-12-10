@@ -818,8 +818,9 @@ pub enum BodyBytesClass {
     MultipartFiles,
     /// Any other body that is not opaque.
     Text,
-    /// A body of one of `content_security.body.opaque_types` that opened no
-    /// JSON or XML document, which the data limit does not count.
+    /// A body of one of `content_security.body.opaque_types`, or one without
+    /// a media type whose first window holds a NUL byte, that opened no JSON
+    /// or XML document, which the data limit does not count.
     Opaque,
 }
 

@@ -66,17 +66,18 @@ impl OverDataLimit {
     }
 }
 
-/// `opaque_types`, compiled: exact media types and `type/*` families, all
-/// lowercase.
+/// `opaque_types`, compiled: exact media types and `type/*` or
+/// `type/prefix*` families, all lowercase.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OpaqueTypes {
     exact: Vec<String>,
-    /// `type/` of each `type/*` entry.
+    /// What each `type/*` or `type/prefix*` entry has before its `*`.
     families: Vec<String>,
 }
 
 impl OpaqueTypes {
-    /// Compile validated `type/subtype` and `type/*` entries.
+    /// Compile validated `type/subtype`, `type/*` and `type/prefix*`
+    /// entries.
     #[must_use]
     pub fn compile<S: AsRef<str>>(entries: &[S]) -> Self {
         let mut types = Self::default();
@@ -91,13 +92,12 @@ impl OpaqueTypes {
     }
 
     /// Whether `media`, a lowercase media type without parameters, is
-    /// opaque.
+    /// opaque. A family matches a media type with a subtype only: `type/*`
+    /// is not `type/`, while `type/prefix*` is `type/prefix` too.
     pub(crate) fn matches(&self, media: &str) -> bool {
         self.exact.iter().any(|exact| exact == media)
-            || self
-                .families
-                .iter()
-                .any(|family| media.strip_prefix(family.as_str()).is_some_and(|sub| !sub.is_empty()))
+            || (media.split_once('/').is_some_and(|(_, subtype)| !subtype.is_empty())
+                && self.families.iter().any(|family| media.starts_with(family.as_str())))
     }
 }
 
@@ -182,11 +182,13 @@ impl BodyClass {
     }
 
     /// The class of a body whose media type alone decides it, before any
-    /// byte arrives: `None` for `multipart/*` (file payloads do not count)
-    /// and for an opaque type (the body may open a document, or not).
+    /// byte arrives: `None` for `multipart/*` (file payloads do not count),
+    /// for an opaque type (the body may open a document, or not) and for a
+    /// body with no or an empty media type (its first window decides
+    /// whether it is binary).
     pub(crate) fn by_type(content_type: Option<&str>, opaque: &OpaqueTypes) -> Option<Self> {
         let media = content_type.map(super::body_processors::media_type).unwrap_or_default();
-        if media.starts_with("multipart/") || opaque.matches(&media) {
+        if media.is_empty() || media.starts_with("multipart/") || opaque.matches(&media) {
             return None;
         }
         Some(
@@ -250,8 +252,12 @@ pub(crate) struct BodyWindowFacts<'a> {
     pub len: u64,
     /// The declared `Content-Length`, `0` when chunked.
     pub declared: u64,
-    /// The lowercase media type, without parameters.
+    /// The lowercase media type, without parameters; empty when the request
+    /// has no `Content-Type` or an empty one.
     pub media: &'a str,
+    /// The window holds a NUL byte. Looked for in an untyped body only
+    /// (`media` empty), `false` for any other.
+    pub nul: bool,
     /// [`super::body_processors::StructuredBodyScanner::opened_document`].
     pub document: Option<bool>,
     /// The multipart scanner reads the body.
@@ -401,13 +407,15 @@ impl BodyAccount {
 /// The class of a body at its first window that brings bytes. A document
 /// that opened makes it `parsed` whatever its type; a multipart body with a
 /// boundary is `multipart` even when listed as opaque, because its fields
-/// are data.
+/// are data. An untyped body whose first window holds a NUL byte sniffs as
+/// binary and is treated as an opaque type; a typed body is never sniffed
+/// into one.
 fn classify(facts: &BodyWindowFacts<'_>, opaque: &OpaqueTypes) -> BodyClass {
     if facts.document == Some(true) {
         BodyClass::Parsed
     } else if facts.multipart {
         BodyClass::Multipart
-    } else if opaque.matches(facts.media) {
+    } else if opaque.matches(facts.media) || (facts.media.is_empty() && facts.nul) {
         // Not opaque while a document may still open: its bytes count.
         if facts.document == Some(false) {
             BodyClass::Opaque
@@ -576,6 +584,7 @@ mod tests {
             len,
             declared: 0,
             media,
+            nul: false,
             document: Some(false),
             multipart: false,
             file_bytes: 0,
@@ -611,6 +620,27 @@ mod tests {
         assert!(opaque().matches("application/octet-stream"));
         assert!(opaque().matches("video/mp4"));
         assert!(!opaque().matches("application/json"));
+
+        // `type/prefix*` is the prefix itself and every subtype after it.
+        let grpc = OpaqueTypes::compile(&["application/grpc+*", "application/GRPC-web*"]);
+        assert!(grpc.matches("application/grpc+proto"));
+        assert!(grpc.matches("application/grpc+"), "the prefix itself");
+        assert!(grpc.matches("application/grpc-web"));
+        assert!(grpc.matches("application/grpc-web-text+proto"));
+        assert!(!grpc.matches("application/grpc"));
+        assert!(!grpc.matches("application/grpcx"));
+        for shipped in [
+            "application/grpc",
+            "application/grpc+proto",
+            "application/grpc+json",
+            "application/grpc-web",
+            "application/grpc-web+proto",
+            "application/grpc-web-text",
+            "application/x-protobuf",
+        ] {
+            assert!(opaque().matches(shipped), "{shipped}");
+        }
+        assert!(!opaque().matches("application/protobuf+json"));
     }
 
     #[test]
@@ -771,6 +801,62 @@ mod tests {
         assert_eq!(classify(&window, &listed), BodyClass::Multipart);
     }
 
+    /// An untyped body whose first window holds a NUL byte is opaque once
+    /// no document can open, parsed when one did, and text while one may;
+    /// one without a NUL is text. A typed body is never sniffed into opaque,
+    /// whatever `nul` says.
+    #[test]
+    fn an_untyped_body_with_a_nul_is_opaque() {
+        let types = opaque();
+        let class = |media: &str, nul: bool, document: Option<bool>| {
+            let mut window = facts(0, WINDOW, media);
+            window.nul = nul;
+            window.document = document;
+            classify(&window, &types)
+        };
+        assert_eq!(class("", true, Some(false)), BodyClass::Opaque);
+        assert_eq!(class("", true, Some(true)), BodyClass::Parsed);
+        assert_eq!(class("", true, None), BodyClass::Text);
+        assert_eq!(class("", false, Some(false)), BodyClass::Text);
+        for typed in [
+            "text/plain",
+            "application/x-www-form-urlencoded",
+            "application/json",
+            "application/xml",
+            "application/x-custom",
+        ] {
+            assert_ne!(class(typed, true, Some(false)), BodyClass::Opaque, "{typed}");
+        }
+
+        // Classed at the first window: a NUL in a later one changes nothing,
+        // and an opaque body's later windows are not counted.
+        let mut account = BodyAccount::new();
+        let mut text = facts(0, WINDOW, "");
+        assert_eq!(
+            account.window(&text, LIMIT, &types, Lane1BodyBudget::DEFAULT),
+            WindowOutcome::Admitted(BodyAdmission::Window)
+        );
+        text = facts(WINDOW - OVERLAP, WINDOW, "");
+        text.nul = true;
+        assert_eq!(
+            account.window(&text, LIMIT, &types, Lane1BodyBudget::DEFAULT),
+            WindowOutcome::Admitted(BodyAdmission::Window),
+            "still text"
+        );
+        let mut binary = BodyAccount::new();
+        for (offset, len) in windows(3 * LIMIT_BYTES) {
+            let mut window = facts(offset, len, "");
+            window.nul = offset == 0;
+            assert!(
+                matches!(
+                    binary.window(&window, LIMIT, &types, Lane1BodyBudget::DEFAULT),
+                    WindowOutcome::Admitted(_)
+                ),
+                "an untyped binary body is not counted"
+            );
+        }
+    }
+
     /// A restart at offset 0 counts the body again from its start; the
     /// admitted bytes of the allowance stay.
     #[test]
@@ -827,7 +913,14 @@ mod tests {
             Some(BodyClass::Parsed)
         );
         assert_eq!(BodyClass::by_type(Some("text/plain"), &types), Some(BodyClass::Text));
-        assert_eq!(BodyClass::by_type(None, &types), Some(BodyClass::Text));
+        assert_eq!(
+            BodyClass::by_type(None, &types),
+            None,
+            "untyped: the first window decides"
+        );
+        assert_eq!(BodyClass::by_type(Some(""), &types), None);
+        assert_eq!(BodyClass::by_type(Some(" ; charset=utf-8"), &types), None);
+        assert_eq!(BodyClass::by_type(Some("application/grpc+proto"), &types), None);
         assert_eq!(
             BodyClass::by_type(Some("multipart/form-data; boundary=x"), &types),
             None
