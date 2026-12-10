@@ -1082,7 +1082,7 @@ A body is classed once, at its first window that brings bytes:
 | Class | When | Counted | What Lane 1 reads in each window |
 |---|---|---|---|
 | `parsed` | the body opens a JSON or XML document (by its type or sniffed), or is `application/x-www-form-urlencoded` | every byte | the raw copies (`body`, `body(decoded)`, `body(decoded-recursive)`, `body(json-unescaped)`, `body(transcoded*)`) and the members copy (`body(json-members)` / `body(xml-members)`) |
-| `multipart` | `multipart/*` with a declared boundary | every byte except file-part payloads | `body(multipart-members)`: the window's fields as `name=value&...`, plus the raw copies while the **whole** body is within `max_body_bytes` |
+| `multipart` | `multipart/*` with a declared boundary | every byte except file-part payloads | `body(multipart-members)`: the window's fields as `name=value&...`, and `body(multipart-members-json-unescaped)` when a field holds a backslash escape (§2.4), plus the raw copies while the **whole** body is within `max_body_bytes` |
 | `text` | any other type not on `opaque_types`, or none when the first window holds no NUL byte | every byte | the raw copies |
 | `opaque` | a type on `opaque_types`, or no (or an empty) `Content-Type` with a NUL byte in the first window, and the body does not open a JSON or XML document | none | the raw copies when the whole body is within `max_body_bytes`; otherwise nothing, counted and `degraded` |
 
@@ -1542,6 +1542,7 @@ the code revert.
 | CRS `ARGS_GET`, `ARGS_POST` (urlencoded, JSON members, multipart fields), `REQUEST_COOKIES` | one member per value whose escapes change it, under the same name, after every original; a cookie value is percent-decoded once first | one copy per member at most, none longer than its original, made after the member caps and the fold (`MAX_FORM_ARGS`, the JSON and multipart per-window caps): each collection holds at most twice the members and bytes it held |
 | Lane 1 path, query, cookie | `<field>(json-unescaped)`, from the field decoded once (raw when decoding changes nothing) | one more header-scope target per field, no longer than its source, counted by `max_header_scan_bytes` (§2.2) |
 | Lane 1 body window, `application/x-www-form-urlencoded` only | `body(decoded-json-unescaped)`, from the body decoded once, when decoding changed it | one more target per admitted window, no longer than the window |
+| Lane 1 multipart members (§2.2) | `body(multipart-members-json-unescaped)`, from the window's `body(multipart-members)` | one more target per admitted window, no longer than the members copy |
 
 **Cost.** A value without a backslash costs one byte search and nothing else.
 CRS `ARGS` and cookie work grows at most twofold per evaluation, and only for
@@ -1558,8 +1559,10 @@ origin decodes it, and decodes no body but a form first: a second decode, or a
 decode of a JSON or text body, reads a `+` as a space, which next to an
 unescaped line break turns ordinary code into a command line. Exactly one
 unescape: an origin that unescapes a value twice reads `\\u0027` as `'`.
-Lane 1 does not yet render multipart members; a multipart body within its body
-budget is read through the raw body's unescaped copy.
+Lane 1 reads a multipart body's fields through the members copy in every
+window (§2.2), so their unescaped copy covers a multipart body of any size; a
+multipart body within `lane1.max_body_bytes` is read through the raw body's
+unescaped copy too.
 
 ---
 

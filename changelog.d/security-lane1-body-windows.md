@@ -23,5 +23,6 @@
   `deadline_ms_per_mib` (default 240 ms) per MiB of body read, so a large benign
   body is not refused for its size; `lane1.max_body_bytes` now applies only to
   opaque bodies and the raw copies of multipart bodies, whose fields are read in
-  every window. The `configs/default.toml` comment that said the CRS body processors stop at
+  every window, together with a copy of them with JSON escapes decoded. The
+  `configs/default.toml` comment that said the CRS body processors stop at
   64 KiB was wrong and is corrected.

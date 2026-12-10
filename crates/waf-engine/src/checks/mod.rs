@@ -720,9 +720,15 @@ fn collect_body(
                 collect_raw_body(ctx, body);
             }
             // What a form handler binds: each field as `name=value`, after
-            // every raw copy so those keep their attribution.
+            // every raw copy so those keep their attribution. Then what an
+            // origin that JSON-decodes a bound field reads (B60): the fields
+            // with their escapes decoded once, when any holds one.
             if let Lane1Members::Fed(Some((_, rendered))) = members {
+                let unescaped = body_processors::json_unescape_once(&rendered);
                 body.push(("body(multipart-members)", rendered));
+                if let Some(unescaped) = unescaped {
+                    body.push(("body(multipart-members-json-unescaped)", unescaped));
+                }
             }
             (!raw).then_some(Withheld::BodyBudget)
         }
@@ -1366,6 +1372,38 @@ mod tests {
         let targets = request_targets(&ctx_with_typed_body(FORM, raw_only), Lane1BodyBudget::DEFAULT);
         assert!(target(&targets, "body(decoded-json-unescaped)").is_none());
         assert_eq!(target(&targets, "body(json-unescaped)"), Some("a=A"));
+    }
+
+    /// The multipart members Lane 1 reads get one JSON-unescaped copy, after
+    /// them, when a field holds an escape (design 6.2, the line B60 left to
+    /// whichever of B58 and B60 merged second); none without one.
+    #[test]
+    fn the_multipart_members_get_a_json_unescaped_copy() {
+        let ctx = ctx_with_body(b"--b\r\n...".to_vec(), Some(200_000));
+        let members = |rendered: &str| Lane1Members::Fed(Some((BodyRoute::None, rendered.to_string())));
+        let body_of =
+            |admission, rendered: &str| Lane1Targets::collect(&ctx, admission, Lane1Parts::All, members(rendered)).body;
+
+        let escaped = r#"meta={"id":"1\u0027 \u0055NION"}&note=hi"#;
+        let body = body_of(BodyAdmission::MultipartMembers { raw: false }, escaped);
+        assert_eq!(
+            labels(&body),
+            ["body(multipart-members)", "body(multipart-members-json-unescaped)"]
+        );
+        assert_eq!(
+            target(&body, "body(multipart-members-json-unescaped)"),
+            Some(r#"meta={"id":"1' UNION"}&note=hi"#)
+        );
+
+        let plain = body_of(BodyAdmission::MultipartMembers { raw: false }, "meta=plain&note=hi");
+        assert_eq!(labels(&plain), ["body(multipart-members)"]);
+
+        // With the raw copies, the members and their copy come after them.
+        let with_raw = body_of(BodyAdmission::MultipartMembers { raw: true }, escaped);
+        assert_eq!(
+            labels(&with_raw).get(with_raw.len().saturating_sub(2)..),
+            Some(&["body(multipart-members)", "body(multipart-members-json-unescaped)"][..])
+        );
     }
 
     /// Only a form is decoded before it is unescaped: a JSON, text or untyped

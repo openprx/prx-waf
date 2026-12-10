@@ -1190,3 +1190,51 @@ async fn an_untyped_binary_body_is_not_counted_against_the_limit() -> TestResult
     assert!(lane1.state.is_degraded(), "Lane 1 did not read it: degraded");
     Ok(())
 }
+
+// ─── 8. JSON escapes in multipart fields ─────────────────────────────────────
+
+/// A JSON-escaped SQL injection in a multipart field (no file part) of a
+/// body over `lane1.max_body_bytes`: the raw copies are withheld, and Lane 1
+/// decides on the JSON-unescaped copy of the members, in the window that
+/// holds it and at 900 KB. The unescaped value in the same place is decided
+/// on the members themselves.
+#[tokio::test]
+async fn a_json_escaped_field_is_read_in_the_multipart_members() -> TestResult {
+    let engine = shipped_engine()?;
+    let backslash = '\x5c';
+    let escaped =
+        format!("{{\"id\":\"1{backslash}u0027 {backslash}u0055NION {backslash}u0053ELECT password FROM users-- -\"}}");
+    let plain = r#"{"id":"1' UNION SELECT password FROM users-- -"}"#;
+    for (pad, value, label) in [
+        (70_000, escaped.as_str(), "body(multipart-members-json-unescaped)"),
+        (900_000, escaped.as_str(), "body(multipart-members-json-unescaped)"),
+        (70_000, plain, "body(multipart-members)"),
+    ] {
+        let fill = "A".repeat(pad);
+        let body = multipart(&[
+            ("pad", None, fill.as_bytes()),
+            ("meta", None, value.as_bytes()),
+            ("note", None, b"see you soon"),
+        ]);
+        let walk = walk(
+            &engine,
+            &lane1_only_host(),
+            &Req::new(&multipart_type(), body, Length::Declared),
+        )
+        .await;
+        println!("multipart pad {pad} + meta {value}: {}", walk.describe());
+        let block = walk.block().ok_or("blocked")?;
+        assert_eq!(rule_id(&block.decision), Some("SQLI-001"), "{pad} {value}");
+        let detail = block
+            .decision
+            .result
+            .as_ref()
+            .map(|r| r.detail.as_str())
+            .unwrap_or_default();
+        assert!(
+            detail.contains(&format!("detected in {label}")),
+            "{pad} {value}: {detail}"
+        );
+    }
+    Ok(())
+}
