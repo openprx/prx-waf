@@ -271,6 +271,7 @@ async fn start_listener(
             Arc::clone(router),
             UpstreamTimeouts::default(),
             65_536,
+            gateway::RequestHygiene::default(),
         ));
         match listener_answers(addr, cert.clone(), &mut server).await {
             Ok(()) => return Ok((addr, cert, server)),

@@ -627,6 +627,11 @@ pub struct GatewayCtx {
     /// Streaming request-body inspector: buffers the body window by window and
     /// releases each window to the upstream only after it has been scanned.
     pub body_inspector: BodyInspector,
+    /// Client bytes relayed after a protocol upgrade (`101 Switching
+    /// Protocols`). They belong to the upgraded protocol, not to an HTTP body,
+    /// so they pass uninspected; this is their count, reported when the
+    /// connection ends.
+    pub upgraded_bytes: u64,
     /// Lane 2 semantic work-budget state, shared across the header and body
     /// phases of this request (plan §12.3 — HTTP/1.1 owns it in `GatewayCtx`;
     /// HTTP/3 uses a local instance). Initialised from the engine's compiled

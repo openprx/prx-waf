@@ -238,6 +238,13 @@ listen_addr_tls = "0.0.0.0:443"
 # tls_cert_pem  = "/etc/prx-waf/tls/cert.pem"   # both, or neither
 # tls_key_pem   = "/etc/prx-waf/tls/key.pem"
 worker_threads  = 4          # optional; unset or 0 = the CPUs this process may use
+# X-Forwarded-For, X-Real-IP and X-Forwarded-Proto sent to the origin are always
+# the WAF's own (a trusted proxy's X-Forwarded-For chain is kept, with the proxy
+# appended).
+forward_client_host_headers = false  # true forwards the client's X-Original-URL,
+                                     # X-Rewrite-URL, X-Forwarded-Host, Forwarded
+request_content_encoding = "refuse"  # 415 for an encoded request body; "passthrough"
+                                     # forwards it, inspected only as encoded bytes
 
 [api]
 listen_addr = "127.0.0.1:9527"

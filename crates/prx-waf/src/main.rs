@@ -2270,6 +2270,8 @@ fn run_server(config: &AppConfig, taking_over: bool) -> anyhow::Result<()> {
         let h3_upstream_timeouts = gateway::UpstreamTimeouts::from_config(&config.proxy.upstream_timeouts);
         // The same request head ceiling HTTP/2 enforces: h3 defaults to none.
         let h3_max_head_bytes = config.proxy.http2.max_header_list_size_bytes;
+        // The same forwarding-header and content-coding rules as the Pingora path.
+        let h3_request_hygiene = gateway::RequestHygiene::from_config(&config.proxy);
         let h3_engine = Arc::clone(&engine);
         let h3_router = Arc::clone(&router);
         std::thread::spawn(move || {
@@ -2335,6 +2337,7 @@ fn run_server(config: &AppConfig, taking_over: bool) -> anyhow::Result<()> {
                         Arc::clone(&h3_router),
                         h3_upstream_timeouts,
                         h3_max_head_bytes,
+                        h3_request_hygiene,
                     )
                 })
                 .await;
@@ -2451,6 +2454,24 @@ fn run_server(config: &AppConfig, taking_over: bool) -> anyhow::Result<()> {
     proxy.cache = response_cache;
     proxy.trust_proxy_headers = config.proxy.trust_proxy_headers;
     proxy.smuggling_detection = config.proxy.smuggling_detection;
+
+    // What reaches the origin besides the inspected request. Both opt-outs
+    // weaken what the detectors' verdict means for the origin, so an install
+    // that turned one on says so at every start.
+    proxy.request_hygiene = gateway::RequestHygiene::from_config(&config.proxy);
+    if config.proxy.forward_client_host_headers {
+        tracing::warn!(
+            "[proxy] forward_client_host_headers = true: the client's X-Original-URL, X-Rewrite-URL, \
+             X-Forwarded-Host and Forwarded headers reach the origin, which may read them as the request's \
+             real path or host"
+        );
+    }
+    if config.proxy.request_content_encoding == waf_common::config::RequestContentEncoding::Passthrough {
+        tracing::warn!(
+            "[proxy] request_content_encoding = \"passthrough\": request bodies in a content coding are \
+             forwarded, and the detectors read them still encoded"
+        );
+    }
 
     // Upstream timeouts are unlimited unless configured, so the log stays quiet
     // on a default install and is unambiguous on a configured one: an operator

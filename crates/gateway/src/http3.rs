@@ -34,6 +34,7 @@ use crate::context::{
     BodyInspectionPolicy, BodyOverflowAction, BodyWindows, body_inspection_policy, fold_request_headers,
 };
 use crate::proxy::request_action_of;
+use crate::request_hygiene::{ForwardingHeaders, RequestHygiene, X_FORWARDED_FOR, X_FORWARDED_PROTO, X_REAL_IP};
 use crate::router::HostRouter;
 use crate::upstream_timeout::{UpstreamTimeouts, headers_are_streaming};
 
@@ -232,6 +233,11 @@ pub fn build_tls_config(cert_pem: &str, key_pem: &str) -> anyhow::Result<rustls:
 /// DATA is streamed and bounded by [`MAX_H3_REQUEST_BODY`]. The number of
 /// streams per connection and the QUIC flow-control windows are still quinn's
 /// defaults.
+///
+/// `request_hygiene` is the resolved `[proxy] forward_client_host_headers` and
+/// `request_content_encoding`, shared with the Pingora path: the forwarding
+/// headers the origin receives and whether an encoded request body is refused
+/// are the same on every protocol.
 #[allow(clippy::too_many_arguments)]
 pub async fn start_http3_server(
     listen_addr: SocketAddr,
@@ -243,6 +249,7 @@ pub async fn start_http3_server(
     router: Arc<HostRouter>,
     upstream_timeouts: UpstreamTimeouts,
     max_head_bytes: u32,
+    request_hygiene: RequestHygiene,
 ) -> anyhow::Result<()> {
     if !upstream_timeouts.is_unlimited() {
         info!("HTTP/3 upstream timeouts: {}", upstream_timeouts.reqwest_summary());
@@ -278,6 +285,7 @@ pub async fn start_http3_server(
                         rtr,
                         upstream_timeouts,
                         max_head_bytes,
+                        request_hygiene,
                     )
                     .await
                     {
@@ -293,6 +301,10 @@ pub async fn start_http3_server(
 }
 
 /// Handle a single QUIC connection — serve all HTTP/3 requests on it.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the listener's settings, passed through one connection at a time"
+)]
 async fn handle_quic_connection(
     conn: quinn::Connection,
     upstream_tls_verify: bool,
@@ -301,6 +313,7 @@ async fn handle_quic_connection(
     router: Arc<HostRouter>,
     upstream_timeouts: UpstreamTimeouts,
     max_head_bytes: u32,
+    request_hygiene: RequestHygiene,
 ) -> anyhow::Result<()> {
     let peer = conn.remote_address();
     debug!(%peer, "HTTP/3 connection accepted");
@@ -327,8 +340,11 @@ async fn handle_quic_connection(
                     // h3 0.0.8: use resolver.resolve_request() to get (req, stream)
                     match resolver.resolve_request().await {
                         Ok((req, stream)) => {
-                            if let Err(e) =
-                                handle_h3_request(req, stream, &clients, &eng, &rtr, remote, smuggling_detection).await
+                            let settings = H3Settings {
+                                smuggling_detection,
+                                request_hygiene,
+                            };
+                            if let Err(e) = handle_h3_request(req, stream, &clients, &eng, &rtr, remote, settings).await
                             {
                                 warn!("HTTP/3 request error: {}", peer_error_text(&e));
                             }
@@ -398,6 +414,16 @@ fn capped_log_text(text: &str, max: usize) -> String {
 
 // ─── RED accounting ───────────────────────────────────────────────────────────
 
+/// The listener settings every HTTP/3 request on it is served with.
+#[derive(Debug, Clone, Copy)]
+struct H3Settings {
+    /// `[proxy] smuggling_detection`: log framing-header desync indicators.
+    smuggling_detection: bool,
+    /// What reaches the origin besides the inspected request; the same
+    /// [`RequestHygiene`] the HTTP/1.1 path applies.
+    request_hygiene: RequestHygiene,
+}
+
 /// What one finished HTTP/3 request contributes to the RED metrics.
 ///
 /// The HTTP/1.1 path stashes exactly these three values on `GatewayCtx` and
@@ -445,11 +471,30 @@ async fn respond_simple<C>(
 where
     C: h3::quic::BidiStream<Bytes>,
 {
-    let response = http::Response::builder()
+    respond_with_headers(stream, status, content_type, &[], body, outcome).await
+}
+
+/// [`respond_simple`] with `extra` response headers.
+async fn respond_with_headers<C>(
+    stream: &mut h3::server::RequestStream<C, Bytes>,
+    status: http::StatusCode,
+    content_type: &str,
+    extra: &[(http::HeaderName, &'static str)],
+    body: Bytes,
+    outcome: &mut H3Outcome,
+) -> anyhow::Result<()>
+where
+    C: h3::quic::BidiStream<Bytes>,
+{
+    let mut builder = http::Response::builder()
         .status(status)
         .header("content-length", body.len().to_string())
         .header("content-type", content_type)
-        .header("server", "prx-waf/h3")
+        .header("server", "prx-waf/h3");
+    for (name, value) in extra {
+        builder = builder.header(name, *value);
+    }
+    let response = builder
         .body(())
         .map_err(|e| anyhow::anyhow!("failed to build H3 response: {e}"))?;
 
@@ -485,7 +530,7 @@ async fn handle_h3_request<C>(
     engine: &WafEngine,
     router: &HostRouter,
     peer: SocketAddr,
-    smuggling_detection: bool,
+    settings: H3Settings,
 ) -> anyhow::Result<()>
 where
     C: h3::quic::BidiStream<Bytes>,
@@ -495,17 +540,7 @@ where
     let started = metrics::enabled().then(std::time::Instant::now);
     let mut outcome = H3Outcome::default();
 
-    let result = serve_h3_request(
-        req,
-        stream,
-        clients,
-        engine,
-        router,
-        peer,
-        smuggling_detection,
-        &mut outcome,
-    )
-    .await;
+    let result = serve_h3_request(req, stream, clients, engine, router, peer, settings, &mut outcome).await;
 
     // Recorded on the error path too: a request whose QUIC stream broke still
     // happened, and dropping it would make the request count disagree with the
@@ -561,7 +596,7 @@ async fn serve_h3_request<C>(
     engine: &WafEngine,
     router: &HostRouter,
     peer: SocketAddr,
-    smuggling_detection: bool,
+    settings: H3Settings,
     outcome: &mut H3Outcome,
 ) -> anyhow::Result<()>
 where
@@ -724,7 +759,7 @@ where
     // defence in depth — a duplicate/obfuscated framing header that somehow
     // survives into the parsed map is logged. In practice h3 requests rarely
     // trip it; the check is cheap and log-only, and never alters routing.
-    if smuggling_detection {
+    if settings.smuggling_detection {
         let findings = crate::smuggling::detect(&parts.headers);
         if !findings.is_empty() {
             crate::smuggling::log_findings(&findings, client_ip, authority, &path);
@@ -786,6 +821,27 @@ where
         && let Some(handled) = respond_waf_action(&mut stream, &decision.action, &request_ctx, outcome).await?
     {
         return handled;
+    }
+
+    // ── Request body content coding (MF-21), as on HTTP/1.1 ─────────────────
+    // Refused after the header phase and before a byte of the body is read:
+    // the detectors would read the encoded bytes while an origin that decodes
+    // request bodies acts on the plain text.
+    if settings.request_hygiene.refuses_body_coding(&parts.headers) {
+        outcome.action = Some(RequestAction::Block);
+        warn!(
+            "Refusing an H3 request body in a content coding the detectors cannot read: ip={} path={} host={}",
+            request_ctx.client_ip, request_ctx.path, request_ctx.host,
+        );
+        return respond_with_headers(
+            &mut stream,
+            http::StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "text/plain; charset=utf-8",
+            &[(http::header::ACCEPT_ENCODING, "identity")],
+            Bytes::from_static(b"Unsupported Media Type"),
+            outcome,
+        )
+        .await;
     }
 
     // ── Read the request body (bounded) ─────────────────────────────────────
@@ -896,12 +952,27 @@ where
     for (name, value) in &parts.headers {
         let key = name.as_str();
         // Skip hop-by-hop headers and content-length (reqwest sets it from the
-        // body). `host` is re-derived below from the routed authority.
-        if is_hop_by_hop(key) || key.eq_ignore_ascii_case("content-length") || key.eq_ignore_ascii_case("host") {
+        // body). `host` is re-derived below from the routed authority. The
+        // client's forwarding headers are replaced below, and its routing
+        // headers are dropped unless `[proxy] forward_client_host_headers`
+        // (MF-17, D-8; `crate::request_hygiene`).
+        if is_hop_by_hop(key)
+            || key.eq_ignore_ascii_case("content-length")
+            || key.eq_ignore_ascii_case("host")
+            || settings.request_hygiene.drops(key)
+        {
             continue;
         }
         req_builder = req_builder.header(key, value.as_bytes());
     }
+    // HTTP/3 takes the client address from the QUIC peer alone and honours
+    // no `X-Forwarded-For`, so the peer is never a trusted proxy here and
+    // nothing the client sent is kept; the connection is always encrypted.
+    let forwarding = ForwardingHeaders::new(&parts.headers, client_ip, client_ip, false, true);
+    req_builder = req_builder
+        .header(X_FORWARDED_FOR, forwarding.x_forwarded_for)
+        .header(X_REAL_IP, forwarding.x_real_ip)
+        .header(X_FORWARDED_PROTO, forwarding.x_forwarded_proto);
     // Name the origin's vhost with the authority this request was routed on.
     // A compliant HTTP/3 client sends no Host line, so left alone reqwest
     // derives one from the *upstream* address and a name-based origin serves

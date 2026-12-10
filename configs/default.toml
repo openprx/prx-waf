@@ -101,6 +101,38 @@ drain_timeout_secs = 30
 #
 # upgrade_sock = "/run/prx-waf/upgrade.sock"
 
+# ── What the origin receives besides the inspected request ────────────────────
+# The detectors inspect the request line, Host, the headers and the body as the
+# client sent them. These two keys close the ways an origin could act on
+# something else. Both ship on the safe answer, and each is a startup WARN when
+# turned off. The same rules apply on HTTP/1.1, HTTP/2 and HTTP/3.
+#
+# Forwarding headers are always the WAF's own, whatever is set here:
+# X-Forwarded-For is replaced with the connection's peer address, or, when the
+# peer is a trusted proxy (trust_proxy_headers + trusted_proxies), the peer is
+# appended to that proxy's chain; X-Real-IP is the client address the WAF acted
+# on; X-Forwarded-Proto is this hop's scheme, or a trusted proxy's single
+# `http`/`https`. Configure the origin to trust these from the WAF's address.
+#
+# forward_client_host_headers = false (default) drops the client's
+# X-Original-URL, X-Rewrite-URL, X-Forwarded-Host and Forwarded headers. Several
+# frameworks and servers read them as the request's real path or host (IIS URL
+# Rewrite, Symfony and Laminas behind a trusted proxy, URL builders that honour
+# X-Forwarded-Host), so forwarding them lets a client have `/public` inspected
+# and `/admin` served, or poison absolute URLs. Set it to true only for an origin
+# that needs one of them and knows it comes from the client.
+forward_client_host_headers = false
+#
+# request_content_encoding = "refuse" (default) answers a request whose body
+# declares a content coding (Content-Encoding other than `identity`: gzip,
+# deflate, br, ...) with 415 and `Accept-Encoding: identity`, before any of it
+# reaches the origin. The detectors would read the encoded bytes, while an
+# origin that decodes request bodies acts on the plain text. "passthrough"
+# forwards such bodies as earlier releases did; use it only for an origin that
+# needs compressed uploads and accept that their content is not inspected. Any
+# other value is a startup error.
+request_content_encoding = "refuse"
+
 # ── HTTP/2 frame-layer limits (TLS listener, ALPN h2) ─────────────────────────
 # These bound the HTTP/2 denial-of-service surface — Rapid Reset
 # (CVE-2023-44487), the CONTINUATION flood (CVE-2024-27316), and control-frame
