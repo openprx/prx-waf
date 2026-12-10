@@ -404,6 +404,11 @@ rejected as `InvalidValueType`; write `value: 1024`.
 
 The regex engine is `regex`, not PCRE. `(?!…)`, `(?<=…)` and `\1` are
 compile errors, and the rule is dropped with `InvalidRegex` at startup.
+In `rules/owasp-crs/`, `\b`, `\B`, `\w`, `\W`, `\d`, `\D`, `\s` and `\S`
+are given their ASCII meaning when the rules load, as upstream's PCRE reads
+them without `UCP`; `\p{…}` classes and literal non-ASCII text keep Unicode.
+A pattern that cannot be read that way exactly is refused at startup with a
+WARN (`regex refused`). See `docs/dos-budget.md` §2.3.
 
 ### Action Reference
 

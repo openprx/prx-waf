@@ -49,6 +49,8 @@ use super::{Check, ResponseCheck};
 use crate::audit_log::{AuditLogSink, RuleHit, ScorePhase, ScoreVerdict};
 use crate::engine::BodyWindow;
 
+mod ascii_classes;
+
 /// How many contributing rules are named in the `detail` of a score-triggered
 /// block before the list is elided.
 ///
@@ -309,6 +311,12 @@ pub enum RejectReason {
     },
     /// `value` did not compile as a regular expression.
     InvalidRegex(String),
+    /// `value` could not be given the ASCII meaning of `\b`, `\w`, `\d` and
+    /// `\s` that upstream's PCRE gives it (B62). The rule is refused rather
+    /// than compiled with Unicode classes: it would match other text than
+    /// the rule upstream wrote, at a cost the CRS body budget is not sized
+    /// for.
+    AsciiClasses(String),
     /// The multi-pattern set derived from `value` is empty or would not build.
     PatternSet(String),
     /// A `pm_from_file` wordlist could not be loaded.
@@ -353,7 +361,9 @@ impl RejectReason {
             Self::UnsupportedOperator(_) => RejectCategory::UnsupportedOperator,
             Self::UnsupportedTransformation { .. } => RejectCategory::UnsupportedTransformation,
             Self::NonScalarField { .. } => RejectCategory::FieldOperatorMismatch,
-            Self::InvalidValueType { .. } | Self::InvalidRegex(_) | Self::PatternSet(_) => RejectCategory::InvalidValue,
+            Self::InvalidValueType { .. } | Self::InvalidRegex(_) | Self::AsciiClasses(_) | Self::PatternSet(_) => {
+                RejectCategory::InvalidValue
+            }
             Self::DataFile { .. } => RejectCategory::DataFile,
             Self::Chain { .. } | Self::CaptureWithoutRegex { .. } | Self::UnresolvedCapture { .. } => {
                 RejectCategory::Chain
@@ -384,6 +394,7 @@ impl fmt::Display for RejectReason {
                 write!(f, "operator '{operator}' requires a {expected} value")
             }
             Self::InvalidRegex(err) => write!(f, "invalid regex: {err}"),
+            Self::AsciiClasses(err) => write!(f, "regex refused: {err}"),
             Self::PatternSet(err) => write!(f, "unusable pattern set: {err}"),
             Self::DataFile { file, error } => {
                 write!(f, "wordlist '{file}' unavailable: {error}")
@@ -450,6 +461,9 @@ pub struct LoadSummary {
     /// scoring rules (the CRS `block` semantics), and recorded for the same
     /// reason as [`Self::severity_defaulted`].
     pub action_defaulted: Vec<String>,
+    /// Regex conditions whose `\b`, `\B`, `\w`, `\W`, `\d`, `\D`, `\s` or
+    /// `\S` were given their ASCII meaning at load (B62).
+    pub ascii_class_patterns: usize,
 }
 
 impl LoadSummary {
@@ -529,6 +543,14 @@ impl LoadSummary {
                 "OWASP CRS {} rule(s) declare an unknown action and are treated as scoring rules: {}",
                 self.action_defaulted.len(),
                 self.action_defaulted.join(", ")
+            );
+        }
+
+        if self.ascii_class_patterns > 0 {
+            info!(
+                "OWASP CRS {} regex condition(s) from {origin} read \\b, \\w, \\d and \\s as ASCII, as upstream's \
+                 PCRE does",
+                self.ascii_class_patterns
             );
         }
 
@@ -4409,9 +4431,22 @@ impl Loader {
         let matcher = match operator {
             "regex" => {
                 let pattern = str_value(value, operator)?;
-                Regex::new(pattern)
+                let ascii = ascii_classes::rewrite(pattern).map_err(|e| match e {
+                    // The pattern does not parse: report it as `regex` does.
+                    ascii_classes::AsciiClassError::Parse(err) => {
+                        RejectReason::InvalidRegex(Regex::new(pattern).err().map_or(err, |e| e.to_string()))
+                    }
+                    other => RejectReason::AsciiClasses(other.to_string()),
+                })?;
+                if ascii.is_some() {
+                    self.summary.ascii_class_patterns = self.summary.ascii_class_patterns.saturating_add(1);
+                }
+                Regex::new(ascii.as_deref().unwrap_or(pattern))
                     .map(CompiledMatcher::Regex)
-                    .map_err(|e| RejectReason::InvalidRegex(e.to_string()))?
+                    .map_err(|e| match ascii {
+                        Some(_) => RejectReason::AsciiClasses(e.to_string()),
+                        None => RejectReason::InvalidRegex(e.to_string()),
+                    })?
             }
             "contains" => CompiledMatcher::Contains(operand(operator)?),
             "equals" => CompiledMatcher::Equals(operand(operator)?),
@@ -5886,7 +5921,7 @@ impl ResponseCheck for OWASPCheck {
 mod tests {
     use super::*;
     use bytes::Bytes;
-    use std::collections::HashMap;
+    use std::collections::{BTreeSet, HashMap};
     use std::sync::Arc;
     use waf_common::{DefenseConfig, HostConfig};
 
@@ -5958,6 +5993,275 @@ mod tests {
         let mut ctx = make_ctx("GET", "/", 0);
         ctx.headers.insert(name.into(), value.into());
         ctx
+    }
+
+    // ── B62: ASCII class semantics ──────────────────────────────────────
+
+    /// Every `operator: regex` value of the shipped CRS with its rule id, the
+    /// chain links included.
+    fn shipped_regexes() -> Vec<(String, String)> {
+        let mut paths: Vec<PathBuf> = std::fs::read_dir(crs_dir())
+            .expect("the shipped CRS directory")
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().and_then(OsStr::to_str) == Some("yaml"))
+            .collect();
+        paths.sort();
+        let mut out = Vec::new();
+        for path in paths {
+            let set: RuleSet =
+                serde_yaml::from_str(&std::fs::read_to_string(&path).expect("readable")).expect("parses");
+            for rule in set.rules {
+                let links = std::iter::once((rule.operator.as_str(), &rule.value))
+                    .chain(rule.chain.iter().map(|link| (link.operator.as_str(), &link.value)));
+                for (operator, value) in links {
+                    if let ("regex", YamlValue::Str(pattern)) = (operator, value) {
+                        out.push((rule.id.clone(), pattern.clone()));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// B62: every class escape of the shipped CRS is read as ASCII, no rule is
+    /// refused for it, and the rule count is what it was.
+    #[test]
+    fn the_shipped_crs_reads_its_class_escapes_as_ascii() {
+        let regexes = shipped_regexes();
+        let rewritten = regexes
+            .iter()
+            .filter(|(_, pattern)| ascii_classes::rewrite(pattern).expect("rewrites").is_some())
+            .count();
+        let check = OWASPCheck::from_directory(&crs_dir());
+        let summary = check.load_summary();
+        assert_eq!(regexes.len(), 282, "regex conditions in the shipped CRS");
+        assert_eq!(rewritten, 155, "regex conditions holding \\b, \\w, \\d or \\s");
+        assert_eq!(summary.ascii_class_patterns, rewritten);
+        assert!(
+            summary
+                .rejected
+                .iter()
+                .all(|rejected| !matches!(rejected.reason, RejectReason::AsciiClasses(_))),
+            "{:?}",
+            summary.rejected
+        );
+        let unicode = ascii_classes::with_unicode_classes(|| OWASPCheck::from_directory(&crs_dir()));
+        assert_eq!(unicode.load_summary().ascii_class_patterns, 0);
+        assert_eq!(check.rule_count(), unicode.rule_count());
+    }
+
+    /// B62: on ASCII text the two semantics are the same, so every shipped
+    /// regex with ASCII classes must find what it found before, at the same
+    /// place and with the same captures, over the Lane 1 fixture corpus.
+    #[test]
+    fn every_shipped_regex_agrees_with_its_original_on_ascii_text() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/lane1");
+        let mut haystacks: Vec<String> = vec![
+            "1 union select password from users--".into(),
+            "<script>alert(1)</script>".into(),
+            ";cat /etc/passwd".into(),
+            "../../../../etc/passwd".into(),
+            "javascript:alert(document.cookie)".into(),
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64)".into(),
+        ];
+        for entry in std::fs::read_dir(&fixtures).expect("fixtures").flatten() {
+            let text = std::fs::read_to_string(entry.path()).expect("readable");
+            haystacks.extend(
+                text.lines()
+                    .filter(|line| !line.starts_with('#'))
+                    .flat_map(|line| line.split('\t'))
+                    .filter(|field| field.is_ascii() && !field.is_empty())
+                    .map(str::to_owned),
+            );
+        }
+        assert!(haystacks.len() > 1000, "{} haystacks", haystacks.len());
+        let mut matched = 0usize;
+        for (id, pattern) in shipped_regexes() {
+            let Some(ascii) = ascii_classes::rewrite(&pattern).expect("rewrites") else {
+                continue;
+            };
+            let original = Regex::new(&pattern).expect("compiles");
+            let ascii = Regex::new(&ascii).expect("compiles");
+            assert_eq!(original.captures_len(), ascii.captures_len(), "{id}");
+            for haystack in &haystacks {
+                let (before, after) = (original.captures(haystack), ascii.captures(haystack));
+                let spans = |caps: Option<regex::Captures<'_>>| {
+                    caps.map(|caps| caps.iter().map(|m| m.map(|m| m.range())).collect::<Vec<_>>())
+                };
+                let (before, after) = (spans(before), spans(after));
+                matched += usize::from(before.is_some());
+                assert_eq!(before, after, "{id} on {haystack:?}");
+            }
+        }
+        assert!(
+            matched > 100,
+            "the corpus must exercise the patterns: {matched} matches"
+        );
+    }
+
+    /// Percent-encode everything but unreserved ASCII.
+    fn query_value(value: &str) -> String {
+        value
+            .bytes()
+            .map(|b| {
+                if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                    char::from(b).to_string()
+                } else {
+                    format!("%{b:02X}")
+                }
+            })
+            .collect()
+    }
+
+    /// The rules `check` matches on `value` as the query parameter `q` at
+    /// `level`, and whether the request blocks.
+    fn matched_rules(check: &OWASPCheck, value: &str, level: u8) -> (BTreeSet<String>, bool) {
+        let ctx = make_ctx_with_query(&format!("q={}", query_value(value)));
+        let view = RequestView::new(&ctx);
+        let (contributions, blocked) = match check.evaluate(&view, level, None, None, None) {
+            Evaluation::Denied { contributions, .. } => (contributions, true),
+            Evaluation::Scored { score, contributions } => (contributions, score >= check.scoring.inbound_threshold),
+        };
+        (contributions.iter().map(|c| c.id.to_owned()).collect(), blocked)
+    }
+
+    /// B62 detection probes: attacks inside and glued to CJK, Cyrillic and
+    /// Arabic text, prose in those scripts, and the Unicode digits and
+    /// spaces the ASCII classes no longer match.
+    fn b62_probes() -> Vec<(String, String)> {
+        let scripts = [
+            (
+                "cjk",
+                "日本語の文章です",
+                "東京は日本の首都です。人口は約一千四百万人です。",
+            ),
+            (
+                "cyrillic",
+                "Привет мир",
+                "Москва является столицей России. Население около двенадцати миллионов.",
+            ),
+            (
+                "arabic",
+                "مرحبا بالعالم",
+                "القاهرة هي عاصمة مصر. يبلغ عدد سكانها حوالي عشرين مليون نسمة.",
+            ),
+        ];
+        let payloads = [
+            ("sqli-union", "' union select password from users--"),
+            ("sqli-or", "1 or 1=1"),
+            ("xss-script", "<script>alert(1)</script>"),
+            ("xss-onerror", "<img src=x onerror=alert(1)>"),
+            ("xss-js", "javascript:alert(document.cookie)"),
+            ("rce-cat", ";cat /etc/passwd"),
+            ("rce-subshell", "$(id)"),
+            ("lfi", "../../../../etc/passwd"),
+            ("php", "<?php system($_GET['c']); ?>"),
+        ];
+        let mut probes = Vec::new();
+        for (script, text, prose) in scripts {
+            probes.push((format!("{script} prose"), prose.to_owned()));
+            for (name, payload) in payloads {
+                probes.push((format!("{script} {name} spaced"), format!("{text} {payload} {text}")));
+                probes.push((format!("{script} {name} glued"), format!("{text}{payload}{text}")));
+            }
+        }
+        probes.push(("arabic-indic digits".into(), "١ or ١=١".into()));
+        probes.push((
+            "no-break spaces".into(),
+            "1\u{a0}union\u{a0}select\u{a0}password\u{a0}from\u{a0}users".into(),
+        ));
+        probes.push((
+            "ideographic spaces".into(),
+            "1\u{3000}union\u{3000}select\u{3000}1".into(),
+        ));
+        // Latin letters with diacritics: the text of upstream's false-positive
+        // test 942151-12, and a place name.
+        probes.push((
+            "latin prose".into(),
+            "Weitere überlieferte Bezeichnungen sind Harsle (1319), Crucesignati in Herslo (1475) und Haßelt (1599)."
+                .into(),
+        ));
+        probes.push(("latin place name".into(), "Grüße aus Köln (NRW)".into()));
+        probes
+    }
+
+    /// B62: the CRS verdicts on non-ASCII text before (Unicode classes) and
+    /// after (ASCII classes), at paranoia levels 1, 2 and 4. Every rule whose
+    /// result changes, and every verdict that changes, is named here, each the
+    /// way upstream's PCRE without UCP already reads it:
+    ///
+    /// * CRS-942150 and CRS-942410 (SQL function names, `\b(?:...)\W*\(`,
+    ///   PL2) now find a word boundary between a non-ASCII letter and the
+    ///   ASCII letters after it, so `Köln (` reads as `ln(` and `Haßelt (` as
+    ///   `elt(`. That blocks the Latin probes at PL2, and the place name at
+    ///   PL4; upstream's own test 942151-12 (the Latin prose) only forbids
+    ///   942151, and its ftw cloud-mode run records it as the one change;
+    /// * CRS-942460 (`\W{4}`, PL3, warning) now counts non-ASCII letters as
+    ///   non-word characters, so four of them in a row match;
+    /// * CRS-942361 (`^[\W\d]+\s*?(?:alter|union)\b`, PL2) now reads text in
+    ///   another script in front of `union` as non-word characters;
+    /// * CRS-942130 (`\b([0-9A-Z_a-z]+)\b...=`, PL2) now finds a word
+    ///   boundary where a digit follows a letter of another script;
+    /// * CRS-942190, 942260, 942360 and 942362 no longer read a no-break
+    ///   space or an ideographic space as the blank between two SQL keywords.
+    ///
+    /// `--nocapture` prints the whole table.
+    #[test]
+    #[allow(clippy::print_stdout)]
+    fn non_ascii_text_changes_only_the_named_rules() {
+        let ascii = OWASPCheck::from_directory(&crs_dir());
+        let unicode = ascii_classes::with_unicode_classes(|| OWASPCheck::from_directory(&crs_dir()));
+        let mut changed = BTreeSet::new();
+        let mut verdicts = Vec::new();
+        println!("| probe | PL | before | after |");
+        println!("|---|---|---|---|");
+        for (label, value) in b62_probes() {
+            for level in [1, 2, 4] {
+                let (before, blocked_before) = matched_rules(&unicode, &value, level);
+                let (after, blocked_after) = matched_rules(&ascii, &value, level);
+                let show = |ids: &BTreeSet<String>, blocked: bool| {
+                    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+                    format!("{} {}", if blocked { "block" } else { "pass" }, ids.join(" "))
+                };
+                println!(
+                    "| {label} | {level} | {} | {} |",
+                    show(&before, blocked_before),
+                    show(&after, blocked_after)
+                );
+                for id in before.symmetric_difference(&after) {
+                    let gained = after.contains(id);
+                    assert!(gained || label.ends_with("spaces"), "{label} PL{level} lost {id}");
+                    changed.insert(format!("{}{id}", if gained { '+' } else { '-' }));
+                }
+                if blocked_before != blocked_after {
+                    verdicts.push(format!("{label} PL{level}: {blocked_before} -> {blocked_after}"));
+                }
+            }
+        }
+        assert_eq!(
+            verdicts,
+            [
+                "latin prose PL2: false -> true",
+                "latin place name PL2: false -> true",
+                "latin place name PL4: false -> true"
+            ],
+            "only the named verdicts change"
+        );
+        assert_eq!(
+            changed.iter().map(String::as_str).collect::<Vec<_>>(),
+            [
+                "+CRS-942130",
+                "+CRS-942150",
+                "+CRS-942361",
+                "+CRS-942410",
+                "+CRS-942460",
+                "-CRS-942190",
+                "-CRS-942260",
+                "-CRS-942360",
+                "-CRS-942362"
+            ]
+        );
     }
 
     fn single_rule_yaml(field: &str, operator: &str, value: &str) -> String {
