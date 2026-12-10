@@ -394,6 +394,88 @@ async fn the_request_charset_reads_fields_without_their_own() -> TestResult {
     Ok(())
 }
 
+/// The B58 review's D1 rows (`P16`, `P22`) in a field part: a part or
+/// request `charset` alias that origins read in either byte order, and a
+/// byte-order mark against the order the part's `charset` names, are read in
+/// both orders and blocked by a detection rule, in a 70 KB body and in a
+/// one-window body, with Lane 1 on and with the CRS alone; two `charset`
+/// parameters in a part are refused, as before.
+#[tokio::test]
+async fn an_order_no_charset_fixes_is_read_both_ways_in_a_field() -> TestResult {
+    let engine = shipped_engine()?;
+    let mut ips = Clients(8000);
+    let aliases: [(&str, Encode); 10] = [
+        ("utf16", utf16be),
+        ("utf16", utf16le),
+        ("UTF_16", utf16be),
+        ("unicode", utf16be),
+        ("unicode", utf16le),
+        ("ucs-2", utf16le),
+        ("UnicodeBig", utf16be),
+        ("UnicodeLittleUnmarked", utf16le),
+        ("utf_16_le", utf16le),
+        ("X-UTF-16LE-BOM", utf16le),
+    ];
+    let cases = [Lanes::Shipped, Lanes::CrsOnly]
+        .into_iter()
+        .flat_map(|lanes| [("70 KB", true), ("one window", false)].map(|size| (lanes, size)))
+        .flat_map(|(lanes, size)| ROWS.map(|row| (lanes, size, row)));
+    let mut missed = Vec::new();
+    for (lanes, (size, padded), row) in cases {
+        let mut requests: Vec<(String, String, Vec<u8>)> = Vec::new();
+        for (alias, encode) in aliases {
+            let part_type = format!("text/plain; charset={alias}");
+            requests.push((
+                format!("part charset={alias}"),
+                form_data(),
+                body(padded, &[part("q", Some(&part_type), &encode(row))]),
+            ));
+            requests.push((
+                format!("request charset={alias}"),
+                format!("{}; charset={alias}", form_data()),
+                body(padded, &[part("q", None, &encode(row))]),
+            ));
+        }
+        for (label, part_type, value) in [
+            (
+                "part utf-16le, big-endian mark, little-endian text",
+                "text/plain; charset=utf-16le",
+                marked(&[0xFE, 0xFF], &utf16le(row)),
+            ),
+            (
+                "part utf-16be, little-endian mark, big-endian text",
+                "text/plain; charset=utf-16be",
+                marked(&[0xFF, 0xFE], &utf16be(row)),
+            ),
+        ] {
+            requests.push((
+                label.to_owned(),
+                form_data(),
+                body(padded, &[part("q", Some(part_type), &value)]),
+            ));
+        }
+        for (label, content_type, request) in requests {
+            let verdict = drive_typed(&engine, lanes, &mut ips, &content_type, &request).await;
+            if !verdict.detected() {
+                missed.push(format!("{lanes:?} {size} {label} {row}: {verdict:?}"));
+            }
+        }
+    }
+    assert!(missed.is_empty(), "not blocked by a detection rule: {missed:#?}");
+    for part_type in [
+        "text/plain; charset=utf-8; charset=utf-16le",
+        "text/plain; charset=utf-16le; charset=utf-16le",
+        "text/plain; charset=utf-8; charset=utf-16be",
+    ] {
+        for lanes in [Lanes::Shipped, Lanes::CrsOnly] {
+            let request = body(true, &[part("q", Some(part_type), &utf16le(ROWS[0]))]);
+            let verdict = drive(&engine, lanes, &mut ips, &request).await;
+            assert!(verdict.refused_for_part_charset(), "{lanes:?} {part_type}: {verdict:?}");
+        }
+    }
+    Ok(())
+}
+
 /// A request `charset` the scanner cannot read refuses the body: Django
 /// decodes every field by any name Python's `codecs.lookup` accepts, its
 /// text transforms included.

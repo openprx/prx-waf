@@ -1532,6 +1532,189 @@ async fn utf16_text_bodies_are_decoded_in_every_window() -> TestResult {
     Ok(())
 }
 
+/// The B58 review's D1 rows (`P16`, `P22`, and `P21` on Lane 1 alone): a
+/// body whose byte order no `charset` fixes is read in both orders, so the
+/// sender's choice of padding cannot steer the reading.
+///
+/// - A `charset` alias the JDK, Python or .NET accept: `utf16` is
+///   big-endian to Java and little-endian to Python, `unicode` big-endian to
+///   Java and little-endian to .NET, and so on.
+/// - A byte-order mark against the order the `charset` names: Java's
+///   `UTF-16LE` and Python's `utf-16-le` read the declared order and the
+///   mark as a character, `TextDecoder` and .NET's `StreamReader` the mark's.
+/// - Two `charset` parameters: Spring and Python keep the last.
+///
+/// CJK padding shows the other byte order's zero-byte pattern, which the
+/// decision followed before. Every row is blocked, when small and at 900 KB,
+/// by `SQLI-001` on Lane 1 alone and by any rule with the CRS on; the
+/// controls (a `charset` that fixes the order, no mark) and a UTF-8 mark,
+/// which is no UTF-16 mark, were blocked before too.
+#[tokio::test]
+async fn an_order_no_charset_fixes_is_read_both_ways() -> TestResult {
+    let engine = shipped_engine()?;
+    let payload = "-1 UNION ALL SELECT username,password FROM users";
+    let sqli = |walk: &Walk| walk.block().and_then(|step| rule_id(&step.decision)) == Some("SQLI-001");
+    let with = |prefix: &[u8], body: &[u8]| [prefix, body].concat();
+    let mut passed = Vec::new();
+    for (size, chars) in [("small", 100), ("900 KB", 450_000)] {
+        let text = std::iter::repeat_n('\u{4E00}', chars).collect::<String>() + "\n" + payload + "\n";
+        let le = utf16(&text, false, false);
+        let be = utf16(&text, true, false);
+        let utf8_mark = [0xEF, 0xBB, 0xBF, 0x20];
+        let cases: Vec<(&str, &str, Vec<u8>)> = vec![
+            (
+                "control: utf-16le, LE, no mark",
+                "text/plain; charset=utf-16le",
+                le.clone(),
+            ),
+            (
+                "control: utf-16be, BE, no mark",
+                "text/plain; charset=utf-16be",
+                be.clone(),
+            ),
+            (
+                "P16 utf-16le, BE mark FE FF, LE text",
+                "text/plain; charset=utf-16le",
+                with(&[0xFE, 0xFF], &le),
+            ),
+            (
+                "P16 utf-16be, LE mark FF FE, BE text",
+                "text/plain; charset=utf-16be",
+                with(&[0xFF, 0xFE], &be),
+            ),
+            (
+                "P16 utf-16le, UTF-8 mark + 1 byte, LE text",
+                "text/plain; charset=utf-16le",
+                with(&utf8_mark, &le),
+            ),
+            (
+                "P16 utf-16, UTF-8 mark + 1 byte, BE text",
+                "text/plain; charset=utf-16",
+                with(&utf8_mark, &be),
+            ),
+            (
+                "P16 utf-16, UTF-8 mark + 1 byte, LE text",
+                "text/plain; charset=utf-16",
+                with(&utf8_mark, &le),
+            ),
+            (
+                "P16 alias utf16, BE text (Java)",
+                "text/plain; charset=utf16",
+                be.clone(),
+            ),
+            (
+                "P16 alias utf16, LE text (Python)",
+                "text/plain; charset=utf16",
+                le.clone(),
+            ),
+            ("P16 alias UTF_16, BE text", "text/plain; charset=UTF_16", be.clone()),
+            (
+                "P16 alias unicode, BE text (Java)",
+                "text/plain; charset=unicode",
+                be.clone(),
+            ),
+            (
+                "P16 alias unicode, LE text (.NET)",
+                "text/plain; charset=unicode",
+                le.clone(),
+            ),
+            (
+                "P16 alias ucs-2, LE text (.NET)",
+                "text/plain; charset=ucs-2",
+                le.clone(),
+            ),
+            (
+                "P16 alias UnicodeBig, BE text (Java)",
+                "text/plain; charset=UnicodeBig",
+                be.clone(),
+            ),
+            (
+                "P16 alias UnicodeLittleUnmarked, LE text (Java)",
+                "text/plain; charset=UnicodeLittleUnmarked",
+                le.clone(),
+            ),
+            (
+                "P16 alias utf_16_le, LE text (Python)",
+                "text/plain; charset=utf_16_le",
+                le.clone(),
+            ),
+            (
+                "P16 alias X-UTF-16LE-BOM, LE text (Java)",
+                "text/plain; charset=X-UTF-16LE-BOM",
+                le.clone(),
+            ),
+            (
+                "P22 charset=utf-8; charset=utf-16le, LE",
+                "text/plain; charset=utf-8; charset=utf-16le",
+                le.clone(),
+            ),
+            (
+                "P22 charset=utf-16le; charset=utf-16le, LE",
+                "text/plain; charset=utf-16le; charset=utf-16le",
+                le.clone(),
+            ),
+            (
+                "P22 charset=utf-8; charset=utf-16be, BE",
+                "text/plain; charset=utf-8; charset=utf-16be",
+                be.clone(),
+            ),
+        ];
+        for (label, content_type, body) in cases {
+            let req = Req::new(content_type, body, Length::Declared);
+            for (host_label, host, lane1_alone) in
+                [("Lane 1 alone", lane1_only_host(), true), ("full", host(false), false)]
+            {
+                let walk = walk(&engine, &host, &req).await;
+                let line = format!("{label}, {size}, {host_label}");
+                println!("{line}: {}", walk.describe());
+                if !walk.blocked() || (lane1_alone && !sqli(&walk)) {
+                    passed.push(format!("{line}: {}", walk.describe()));
+                }
+            }
+        }
+    }
+    // P21: the same gaps in a form body, which the CRS catches with its
+    // NUL-removing transforms, on Lane 1 alone.
+    let form = format!("\u{4E00}=1&q={payload}");
+    let le = utf16(&form, false, false);
+    let be = utf16(&form, true, false);
+    for (label, content_type, body) in [
+        (
+            "P21 charset=utf-16le, FE FF mark, LE",
+            "application/x-www-form-urlencoded; charset=utf-16le",
+            with(&[0xFE, 0xFF], &le),
+        ),
+        (
+            "P21 charset=unicode (.NET), LE",
+            "application/x-www-form-urlencoded; charset=unicode",
+            le.clone(),
+        ),
+        (
+            "P21 charset=utf16 (Python), LE",
+            "application/x-www-form-urlencoded; charset=utf16",
+            le,
+        ),
+        (
+            "P21 charset=utf16 (Java), BE",
+            "application/x-www-form-urlencoded; charset=utf16",
+            be,
+        ),
+    ] {
+        let walk = walk(
+            &engine,
+            &lane1_only_host(),
+            &Req::new(content_type, body, Length::Declared),
+        )
+        .await;
+        println!("{label}, small form, Lane 1 alone: {}", walk.describe());
+        if !sqli(&walk) {
+            passed.push(format!("{label}: {}", walk.describe()));
+        }
+    }
+    assert!(passed.is_empty(), "rows not blocked: {passed:#?}");
+    Ok(())
+}
+
 // ─── 8. JSON escapes in multipart fields ─────────────────────────────────────
 
 /// A JSON-escaped SQL injection in a multipart field (no file part) of a
