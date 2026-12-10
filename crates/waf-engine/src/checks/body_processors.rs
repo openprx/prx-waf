@@ -852,10 +852,10 @@ impl Transcoder {
         !self.partial.is_empty() || self.high.is_some()
     }
 
-    /// Bytes held between calls: a code unit cut short.
+    /// Heap held between calls, for a code unit cut short.
     #[cfg(test)]
     pub(super) const fn retained_bytes(&self) -> usize {
-        self.partial.len()
+        self.partial.capacity()
     }
 
     /// Transcode the next bytes of the body. The output is at most twice the
@@ -1187,7 +1187,7 @@ impl StructuredBodyScanner {
             ContentClass::EnvelopeStream => (Plan::by_bytes(first), Opening::JsonOrString),
             ContentClass::Multipart => {
                 if let Some(Boundary::Declared(boundary)) = content_type.map(multipart::boundary) {
-                    self.lexer = Lexer::Multipart(Box::new(MultipartScanner::new(boundary)));
+                    self.lexer = Lexer::Multipart(Box::new(MultipartScanner::new(boundary, content_type)));
                 }
                 return;
             }

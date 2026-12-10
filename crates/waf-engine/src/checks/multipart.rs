@@ -109,9 +109,11 @@
 //! can hide bytes an origin parses (see [`MultipartScanner`]).
 //!
 //! A field's value is read in its charset as well: a part that declares
-//! UTF-16 or UTF-32, or whose value opens with their byte-order mark, is
-//! shown transcoded besides its bytes, and a charset neither the bytes nor a
-//! transcoder read is a [`StrictError`] (see [`MultipartScanner`]).
+//! UTF-16 or UTF-32, one without a charset in a request that declares one of
+//! them, or one whose value opens with their byte-order mark, is shown
+//! transcoded besides its bytes, and a charset neither the bytes nor a
+//! transcoder read, on a part or on the request, is a [`StrictError`] (see
+//! [`MultipartScanner`]).
 //!
 //! # Bounds
 //!
@@ -164,12 +166,12 @@ const MAX_PART_HEADER_LINE_BYTES: usize = 4096;
 /// Read `body` as a whole multipart body, from its first byte: the scanner
 /// fed once, at offset 0.
 ///
-/// `boundary` is the value [`boundary`] declared for the `Content-Type`,
-/// already unquoted; the caller has established that the body claims to be
+/// `boundary` is the value [`boundary`] declared for the `Content-Type`
+/// `content_type`, already unquoted; the caller has established that the body claims to be
 /// multipart, so the result always describes an envelope and never "this was
 /// something else".
-pub fn parse(body: &[u8], boundary: &str) -> MultipartWindow {
-    MultipartScanner::new(boundary).feed(body, 0)
+pub fn parse(body: &[u8], boundary: &str, content_type: Option<&str>) -> MultipartWindow {
+    MultipartScanner::new(boundary, content_type).feed(body, 0)
 }
 
 /// Lossy UTF-8 view of a slice, borrowing whenever it already is UTF-8.
@@ -258,14 +260,16 @@ pub enum StrictError {
     PartHeaderLineBytes,
     /// The caller skipped bytes between two windows.
     WindowDesync,
-    /// A field part whose `Content-Type` names a charset that is neither
-    /// ASCII-compatible nor UTF-16 or UTF-32 (UTF-7, the EBCDIC family,
-    /// ISO-2022, an unknown name), names one twice, or whose value is not
-    /// well-formed UTF-16 or UTF-32 text (a lone surrogate, a unit that is no
-    /// Unicode scalar value, a code unit cut short at the end); or a
-    /// `_charset_` field whose value is not ASCII-compatible. An origin that
-    /// decodes the part by its charset reads other characters than the
-    /// rules (see [`MultipartScanner`]).
+    /// A field part, or the request, whose `Content-Type` names a charset
+    /// that is neither ASCII-compatible nor UTF-16 or UTF-32 (UTF-7, the
+    /// EBCDIC family, ISO-2022, an unknown name), names one twice, or
+    /// mentions `charset` where the parameter readers may disagree; a field
+    /// that names another charset than the request's UTF-16 or UTF-32 one;
+    /// a field whose value is not well-formed UTF-16 or UTF-32 text (a lone
+    /// surrogate, a unit that is no Unicode scalar value, a code unit cut
+    /// short at the end); or a `_charset_` field whose value is not
+    /// ASCII-compatible. An origin that decodes the part by a charset reads
+    /// other characters than the rules (see [`MultipartScanner`]).
     PartCharset,
 }
 
@@ -903,7 +907,7 @@ mod tests {
         let body = "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"report.pdf\"\r\n\
                     Content-Type: application/pdf\r\n\r\n%PDF-1.4 hello\r\n\
                     --b\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nhi\r\n--b--\r\n";
-        let mp = parse(body.as_bytes(), "b");
+        let mp = parse(body.as_bytes(), "b", None);
         assert_eq!(strict(&mp), None);
         assert!(!mp.partless, "a complete envelope has parts");
         assert_eq!(mp.files, strings(&["report.pdf"]));
@@ -937,7 +941,7 @@ mod tests {
             "--b\r\nContent-Disposition: form-data; name=\"doc\"; filename=\"q.pdf\"\r\n\r\n{sqlish}\r\n--b--\r\n"
         );
         assert_eq!(
-            parse(as_file.as_bytes(), "b").body,
+            parse(as_file.as_bytes(), "b", None).body,
             "doc\nq.pdf",
             "a file part contributes its declared names and nothing else"
         );
@@ -946,7 +950,7 @@ mod tests {
         // field, exactly as `ARGS_POST` would carry them upstream.
         let as_field = format!("--b\r\nContent-Disposition: form-data; name=\"doc\"\r\n\r\n{sqlish}\r\n--b--\r\n");
         assert_eq!(
-            parse(as_field.as_bytes(), "b").body,
+            parse(as_field.as_bytes(), "b", None).body,
             format!("doc\n{sqlish}"),
             "a non-file part is a parameter and must stay visible"
         );
@@ -958,7 +962,7 @@ mod tests {
         // read as one, and the empty name still reaches `FILES`.
         let empty_name =
             format!("--b\r\nContent-Disposition: form-data; name=\"doc\"; filename=\"\"\r\n\r\n{sqlish}\r\n--b--\r\n");
-        let mp = parse(empty_name.as_bytes(), "b");
+        let mp = parse(empty_name.as_bytes(), "b", None);
         assert_eq!(mp.body, format!("doc\n{sqlish}"));
         assert_eq!(mp.args, pairs(&[("doc", sqlish)]));
         assert_eq!(mp.files, strings(&[""]));
@@ -967,7 +971,7 @@ mod tests {
         // file, and its name reaches `FILES`.
         let unquoted =
             format!("--b\r\nContent-Disposition: form-data; name=\"doc\"; filename=q.pdf\r\n\r\n{sqlish}\r\n--b--\r\n");
-        let mp = parse(unquoted.as_bytes(), "b");
+        let mp = parse(unquoted.as_bytes(), "b", None);
         assert_eq!(mp.files, strings(&["q.pdf"]));
         assert!(!mp.body.contains(sqlish));
 
@@ -977,7 +981,7 @@ mod tests {
         let broken = format!(
             "--b\r\nContent-Disposition: form-data; name=\"doc\"; filename=\"q.pdf\r\n\r\n{sqlish}\r\n--b--\r\n"
         );
-        let mp = parse(broken.as_bytes(), "b");
+        let mp = parse(broken.as_bytes(), "b", None);
         assert_eq!(strict(&mp), Some(StrictError::InvalidDisposition));
         assert!(
             mp.body.contains(sqlish),
@@ -989,7 +993,7 @@ mod tests {
     #[test]
     fn bare_lf_line_endings_parse() {
         let body = "--b\nContent-Disposition: form-data; name=\"f\"; filename=\"a.php\"\n\nx\n--b--\n";
-        let mp = parse(body.as_bytes(), "b");
+        let mp = parse(body.as_bytes(), "b", None);
         assert_eq!(strict(&mp), None);
         assert_eq!(mp.files, strings(&["a.php"]));
         assert_eq!(mp.body, "f\na.php", "`x` is file content, not a parameter");
@@ -1000,7 +1004,7 @@ mod tests {
     #[test]
     fn a_quoted_parameter_may_contain_a_semicolon() {
         let body = "--b\nContent-Disposition: form-data; name=\"fi;le\"; filename=\"test\"\n\nx\n--b--\n";
-        let mp = parse(body.as_bytes(), "b");
+        let mp = parse(body.as_bytes(), "b", None);
         assert_eq!(mp.files_names, strings(&["fi;le"]));
         assert_eq!(mp.files, strings(&["test"]));
     }
@@ -1009,7 +1013,7 @@ mod tests {
     #[test]
     fn a_backslash_in_a_quoted_parameter_is_literal() {
         let body = "--b\nContent-Disposition: form-data; name=\"cv.p\\d\\f\"; filename=\"1.j\\s\\p\"\n\nx\n--b--\n";
-        let mp = parse(body.as_bytes(), "b");
+        let mp = parse(body.as_bytes(), "b", None);
         assert_eq!(mp.files, strings(&["1.j\\s\\p"]));
         assert_eq!(mp.files_names, strings(&["cv.p\\d\\f"]));
     }
@@ -1018,7 +1022,7 @@ mod tests {
     #[test]
     fn empty_parameter_values_are_preserved() {
         let body = "--b\nContent-Disposition: form-data; name=\"\"; filename=\"\"\n\nx\n--b--\n";
-        let mp = parse(body.as_bytes(), "b");
+        let mp = parse(body.as_bytes(), "b", None);
         assert_eq!(mp.files, strings(&[""]));
         assert_eq!(mp.files_names, strings(&[""]));
     }
@@ -1027,7 +1031,7 @@ mod tests {
     #[test]
     fn a_part_without_a_filename_is_not_a_file() {
         let body = "--b\nContent-Disposition: form-data; name=\"note\"\n\nhi\n--b--\n";
-        let mp = parse(body.as_bytes(), "b");
+        let mp = parse(body.as_bytes(), "b", None);
         assert_eq!(mp.files, strings(&[]));
         assert_eq!(mp.files_names, strings(&[]));
         assert_eq!(mp.args, pairs(&[("note", "hi")]));
@@ -1038,7 +1042,7 @@ mod tests {
     fn a_repeated_file_name_is_reported_once_per_part() {
         let body = "--b\nContent-Disposition: form-data; name=\"a\"; filename=\"x.php\"\n\n1\n\
                     --b\nContent-Disposition: form-data; name=\"b\"; filename=\"x.php\"\n\n2\n--b--\n";
-        let mp = parse(body.as_bytes(), "b");
+        let mp = parse(body.as_bytes(), "b", None);
         assert_eq!(mp.files, strings(&["x.php", "x.php"]));
         assert_eq!(mp.files_names, strings(&["a", "b"]));
     }
@@ -1059,7 +1063,7 @@ mod tests {
                 "--b\r\nContent-Disposition: form-data; name=\"first\"\r\n\r\n1\r\n\
                  --b\r\nContent-Disposition: form-data; {repeated}\r\n\r\nx\r\n--b--\r\n"
             );
-            let mp = parse(body.as_bytes(), "b");
+            let mp = parse(body.as_bytes(), "b", None);
             assert_eq!(strict(&mp), Some(StrictError::InvalidDisposition), "{repeated}");
             assert_eq!(
                 mp.args.first(),
@@ -1077,6 +1081,7 @@ mod tests {
             b"--b\r\nContent-Disposition: form-data; name=\"a\"; filename=\"one.txt\"\r\n\
               content-disposition: form-data; name=\"z\"; filename=\"two.php\"\r\n\r\nx\r\n--b--\r\n",
             "b",
+            None,
         );
         assert_eq!(strict(&mp), Some(StrictError::InvalidPartHeader));
         assert_eq!(mp.files, strings(&[]));
@@ -1089,7 +1094,7 @@ mod tests {
     fn header_lines_are_verbatim() {
         let body = "--b\r\n\x0eContent-Disposition: form-data; name=\"file\"; filename=\"1.php\"\r\n\
                     Content-Disposition: form-data; name=\"post\"\r\n\r\nx\r\n--b--";
-        let mp = parse(body.as_bytes(), "b");
+        let mp = parse(body.as_bytes(), "b", None);
         assert_eq!(mp.part_headers.len(), 2);
         assert!(
             mp.part_headers.first().is_some_and(|line| line.starts_with('\u{0e}')),
@@ -1106,7 +1111,7 @@ mod tests {
     /// able to tell it apart from an empty envelope.
     #[test]
     fn a_body_without_the_boundary_yields_no_part_and_is_shown_whole() {
-        let mp = parse(b"<?php system($_GET['c']); ?>", "b");
+        let mp = parse(b"<?php system($_GET['c']); ?>", "b", None);
         assert!(mp.partless);
         assert_eq!(mp.body, "<?php system($_GET['c']); ?>");
         assert_eq!(mp.args, pairs(&[]), "no part, no parameter");
@@ -1117,7 +1122,7 @@ mod tests {
     /// and an envelope made only of them yields no part.
     #[test]
     fn parts_without_a_header_terminator_yield_no_part() {
-        let mp = parse(b"--b\ntest\n--b\nyet another test\n--b--\n", "b");
+        let mp = parse(b"--b\ntest\n--b\nyet another test\n--b--\n", "b", None);
         assert!(mp.partless);
         assert_eq!(mp.part_headers, strings(&[]));
     }
@@ -1127,7 +1132,7 @@ mod tests {
     #[test]
     fn a_missing_closing_delimiter_keeps_the_parts_it_read() {
         let body = "--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\r\nhello";
-        let mp = parse(body.as_bytes(), "b");
+        let mp = parse(body.as_bytes(), "b", None);
         assert!(!mp.partless);
         assert_eq!(strict(&mp), None);
         assert_eq!(mp.files, strings(&["a.txt"]));
@@ -1138,7 +1143,7 @@ mod tests {
     #[test]
     fn a_truncated_quoted_parameter_yields_no_file_name() {
         let body = "--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"repo";
-        let mp = parse(body.as_bytes(), "b");
+        let mp = parse(body.as_bytes(), "b", None);
         assert!(mp.partless, "the header block never completed");
         assert_eq!(mp.files, strings(&[]), "no closing quote, no file name");
     }
@@ -1149,7 +1154,7 @@ mod tests {
     fn a_preamble_is_text_and_the_parts_after_it_parse() {
         let body = "…tail of a payload\r\n--b\r\nContent-Disposition: form-data; name=\"f\"; \
                     filename=\"second.txt\"\r\n\r\npayload\r\n--b--\r\n";
-        let mp = parse(body.as_bytes(), "b");
+        let mp = parse(body.as_bytes(), "b", None);
         assert_eq!(mp.files, strings(&["second.txt"]));
         assert!(!mp.partless);
         assert!(mp.body.starts_with("…tail of a payload"), "{:?}", mp.body);
@@ -1184,7 +1189,7 @@ mod tests {
             format!("{field}x\r\n--b-- \t\r\n"),
             format!("{field}x\r\n--b  "),
         ] {
-            let mp = parse(body.as_bytes(), "b");
+            let mp = parse(body.as_bytes(), "b", None);
             assert_eq!(strict(&mp), Some(StrictError::InvalidDelimiter), "{body:?}");
         }
 
@@ -1197,7 +1202,7 @@ mod tests {
             format!("{field}x\r\n--b"),
             format!("{field}x\r\n--b\r"),
         ] {
-            let mp = parse(body.as_bytes(), "b");
+            let mp = parse(body.as_bytes(), "b", None);
             assert_eq!(strict(&mp), None, "{body:?}");
             assert!(!mp.partless, "{body:?}");
         }
@@ -1209,14 +1214,14 @@ mod tests {
     #[test]
     fn a_line_that_only_starts_with_the_delimiter_is_refused() {
         let body = "--b\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nx\r\n--bXtra\r\n--b--\r\n";
-        let mp = parse(body.as_bytes(), "b");
+        let mp = parse(body.as_bytes(), "b", None);
         let at = body.find("--bX").and_then(|at| u64::try_from(at).ok());
         assert_eq!(mp.strict.map(|(_, offset)| offset), at);
         assert_eq!(strict(&mp), Some(StrictError::InvalidDelimiter));
         assert_eq!(mp.args, pairs(&[("f", "x"), ("", "\r\n--bXtra\r\n--b--\r\n")]));
 
         let body = "--bound\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\n--bounXtra\r\n--bound--\r\n";
-        let mp = parse(body.as_bytes(), "bound");
+        let mp = parse(body.as_bytes(), "bound", None);
         assert_eq!(strict(&mp), None);
         assert_eq!(mp.args, pairs(&[("f", "--bounXtra")]));
         assert_eq!(mp.body, "f\n--bounXtra");
@@ -1228,7 +1233,7 @@ mod tests {
     #[test]
     fn a_mid_line_boundary_is_refused() {
         let body = "--b\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nx--b\r\ny\r\n--b--\r\n";
-        let mp = parse(body.as_bytes(), "b");
+        let mp = parse(body.as_bytes(), "b", None);
         assert_eq!(mp.strict, Some((StrictError::EmbeddedDelimiter, 50)));
         assert_eq!(mp.args, pairs(&[("f", "x--b"), ("", "\r\ny\r\n--b--\r\n")]));
     }
@@ -1238,7 +1243,7 @@ mod tests {
     #[test]
     fn transport_padding_after_a_delimiter_is_refused() {
         let body = "--b  \r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\r\nx\r\n--b--\r\n";
-        let mp = parse(body.as_bytes(), "b");
+        let mp = parse(body.as_bytes(), "b", None);
         assert_eq!(mp.strict, Some((StrictError::InvalidDelimiter, 0)));
         assert_eq!(mp.files, strings(&[]));
         assert!(mp.body.contains("filename"), "read raw: {:?}", mp.body);
@@ -1254,7 +1259,7 @@ mod tests {
             "--B\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nx\r\n--B--\r\n",
         );
         for (boundary, body) in [(long.as_str(), body.as_str()), ("", "--\r\n\r\nx\r\n----\r\n")] {
-            let mp = parse(body.as_bytes(), boundary);
+            let mp = parse(body.as_bytes(), boundary, None);
             assert_eq!(mp.args, pairs(&[("", body)]), "{boundary:?}");
             assert_eq!(mp.files, strings(&[]), "{boundary:?}");
             assert!(mp.partless, "{boundary:?}");
@@ -1269,7 +1274,7 @@ mod tests {
             &boundary,
             "--B\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\r\nx\r\n--B--\r\n",
         );
-        let mp = parse(body.as_bytes(), &boundary);
+        let mp = parse(body.as_bytes(), &boundary, None);
         assert_eq!(strict(&mp), None);
         assert_eq!(mp.files, strings(&["a.txt"]));
     }
@@ -1289,10 +1294,10 @@ mod tests {
             body.push_str("--b--\r\n");
             body
         };
-        let mp = parse(form(1000).as_bytes(), "b");
+        let mp = parse(form(1000).as_bytes(), "b", None);
         assert_eq!(mp.files.len(), 1000, "every part is read");
         assert_eq!(strict(&mp), None);
-        let mp = parse(form(1001).as_bytes(), "b");
+        let mp = parse(form(1001).as_bytes(), "b", None);
         assert_eq!(strict(&mp), Some(StrictError::Parts));
         assert_eq!(mp.files.len(), 1000);
     }
@@ -1306,7 +1311,7 @@ mod tests {
         let body = format!(
             "--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n{filler}\r\nx\r\n--b--\r\n"
         );
-        let mp = parse(body.as_bytes(), "b");
+        let mp = parse(body.as_bytes(), "b", None);
         assert_eq!(strict(&mp), Some(StrictError::PartHeaderBytes));
         assert_eq!(mp.files, strings(&[]));
         assert!(mp.body.contains("filename=\"a.txt\""), "the block is read raw");
@@ -1322,7 +1327,7 @@ mod tests {
         let body = format!(
             "--b\r\n{headers}Content-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\r\nx\r\n--b--\r\n"
         );
-        let mp = parse(body.as_bytes(), "b");
+        let mp = parse(body.as_bytes(), "b", None);
         assert_eq!(strict(&mp), Some(StrictError::PartHeaderLines));
         assert_eq!(mp.files, strings(&[]));
     }
@@ -1335,7 +1340,7 @@ mod tests {
                     Content-Type: multipart/mixed; boundary=inner\r\n\r\n\
                     --inner\r\nContent-Disposition: attachment; filename=\"deep.php\"\r\n\r\nz\r\n\
                     --inner--\r\n--outer--\r\n";
-        let mp = parse(body.as_bytes(), "outer");
+        let mp = parse(body.as_bytes(), "outer", None);
         assert_eq!(mp.args.len(), 1);
         assert_eq!(
             mp.files,
@@ -1348,7 +1353,7 @@ mod tests {
     /// An empty body is an envelope that never started.
     #[test]
     fn an_empty_body_yields_no_part() {
-        let mp = parse(b"", "b");
+        let mp = parse(b"", "b", None);
         assert!(mp.partless);
         assert_eq!(mp.body, "");
     }
@@ -1356,7 +1361,7 @@ mod tests {
     /// A body that is only the closing delimiter is well formed and empty.
     #[test]
     fn a_closing_delimiter_alone_is_well_formed() {
-        let mp = parse(b"--b--\r\n", "b");
+        let mp = parse(b"--b--\r\n", "b", None);
         assert!(!mp.partless);
         assert_eq!(strict(&mp), None);
         assert_eq!(mp.body, "");
@@ -1368,7 +1373,7 @@ mod tests {
         let mut body = b"--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a\xff.txt\"\r\n\r\n".to_vec();
         body.extend_from_slice(&[0x89, 0x50, 0x4e, 0x47, 0xff, 0xfe]);
         body.extend_from_slice(b"\r\n--b--\r\n");
-        let mp = parse(&body, "b");
+        let mp = parse(&body, "b", None);
         // The invalid byte becomes U+FFFD; everything around it is preserved,
         // so the file name is still recognisable rather than dropped.
         assert_eq!(mp.files, strings(&["a\u{fffd}.txt"]));
@@ -1379,7 +1384,11 @@ mod tests {
     /// its payload reaches `REQUEST_BODY` without a name.
     #[test]
     fn a_bare_content_disposition_yields_no_parameters() {
-        let mp = parse(b"--b\r\nContent-Disposition: form-data\r\n\r\nx\r\n--b--\r\n", "b");
+        let mp = parse(
+            b"--b\r\nContent-Disposition: form-data\r\n\r\nx\r\n--b--\r\n",
+            "b",
+            None,
+        );
         assert_eq!(mp.files, strings(&[]));
         assert_eq!(mp.files_names, strings(&[]));
         assert_eq!(mp.args, pairs(&[]));
@@ -1394,6 +1403,7 @@ mod tests {
             b"--b\r\nContent-Disposition: form-data; name=f; filename=a.php\r\n\r\nx\r\n\
               --b\r\nContent-Disposition: form-data; name=bio\r\n\r\nhello\r\n--b--\r\n",
             "b",
+            None,
         );
         assert_eq!(strict(&mp), None);
         assert_eq!(mp.files, strings(&["a.php"]));
@@ -1407,6 +1417,7 @@ mod tests {
         let mp = parse(
             b"--b\r\nContent-Disposition: form-data; filename=\"a.php\"; name=\"f\"\r\n\r\nx\r\n--b--\r\n",
             "b",
+            None,
         );
         assert_eq!(mp.files, strings(&["a.php"]));
         assert_eq!(mp.files_names, strings(&["f"]));
@@ -1415,7 +1426,7 @@ mod tests {
     /// A part header block with no headers at all.
     #[test]
     fn a_headerless_part_is_payload_only() {
-        let mp = parse(b"--b\r\n\r\njust payload\r\n--b--\r\n", "b");
+        let mp = parse(b"--b\r\n\r\njust payload\r\n--b--\r\n", "b", None);
         assert_eq!(mp.part_headers, strings(&[]));
         assert_eq!(mp.body, "just payload");
     }
@@ -1438,14 +1449,14 @@ mod tests {
             b"--b\r\n:\r\n\r\n\r\n--b--",
         ];
         for seed in seeds {
-            let _ = parse(seed, "b");
+            let _ = parse(seed, "b", None);
         }
         // Every prefix of a realistic envelope, which is what a window boundary
         // produces.
         let full = "--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\
                     Content-Type: text/plain\r\n\r\npayload\r\n--b--\r\n";
         for end in 0..=full.len() {
-            let _ = parse(full.get(..end).unwrap_or_default().as_bytes(), "b");
+            let _ = parse(full.get(..end).unwrap_or_default().as_bytes(), "b", None);
         }
     }
 
@@ -1689,7 +1700,7 @@ mod tests {
             ("--b", true),
         ] {
             let body = format!("{part}--b--\r\n{epilogue}");
-            let mp = parse(body.as_bytes(), "b");
+            let mp = parse(body.as_bytes(), "b", None);
             let want = want.then_some(StrictError::DelimiterAfterClose);
             assert_eq!(strict(&mp), want, "{epilogue:?}");
             let (first, rest) = mp.args.split_first().unwrap_or_else(|| panic!("{epilogue:?}"));
@@ -1712,10 +1723,10 @@ mod tests {
             ("--c -b\r\n", None),
         ] {
             let body = format!("{part}--b--\r\n{epilogue}");
-            assert_eq!(strict(&parse(body.as_bytes(), "b")), want, "{epilogue:?}");
+            assert_eq!(strict(&parse(body.as_bytes(), "b", None)), want, "{epilogue:?}");
         }
         assert_eq!(
-            strict(&parse(format!("{part}--b----b\r\n").as_bytes(), "b")),
+            strict(&parse(format!("{part}--b----b\r\n").as_bytes(), "b", None)),
             Some(StrictError::InvalidDelimiter)
         );
         // Without a close there is no epilogue.
@@ -1723,7 +1734,7 @@ mod tests {
             format!("{part}--b\r\nContent-Disposition: form-data; name=\"c\"\r\n\r\n2\r\n"),
             format!("{part}--b--"),
         ] {
-            assert_eq!(strict(&parse(body.as_bytes(), "b")), None, "{body:?}");
+            assert_eq!(strict(&parse(body.as_bytes(), "b", None)), None, "{body:?}");
         }
     }
 
@@ -2132,7 +2143,7 @@ mod tests {
         ] {
             let body = part(headers);
             assert_eq!(
-                strict(&parse(body.as_bytes(), "b")),
+                strict(&parse(body.as_bytes(), "b", None)),
                 Some(StrictError::InvalidPartHeader),
                 "{headers:?}"
             );
@@ -2146,7 +2157,7 @@ mod tests {
              Content-Disposition: form-data; name=\"post\"",
         ] {
             let body = part(headers);
-            let mp = parse(body.as_bytes(), "b");
+            let mp = parse(body.as_bytes(), "b", None);
             assert_eq!(strict(&mp), None, "{headers:?}");
             assert!(!mp.partless, "{headers:?}");
         }

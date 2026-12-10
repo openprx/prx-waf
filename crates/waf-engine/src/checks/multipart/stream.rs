@@ -82,12 +82,15 @@
 //!
 //! # A field's charset
 //!
-//! PHP, Werkzeug and the Java servlet containers read a field's value as its
-//! bytes whatever its `Content-Type` says; ASP.NET Core
-//! (`FormMultipartSection`) and busboy decode it by its `charset`, and
-//! ASP.NET Core by a byte-order mark first. A field's value is therefore
-//! always shown as its bytes, and besides that transcoded wherever an origin
-//! decodes it to other characters:
+//! PHP and Werkzeug read a field's value as its bytes whatever any
+//! `Content-Type` says. ASP.NET Core (`FormMultipartSection`) and busboy
+//! decode it by its part `charset`, ASP.NET Core by a byte-order mark
+//! first; Jetty by its part `charset`, else the `_charset_` field, else the
+//! request's `charset`; Tomcat and Django by the request's `charset` alone;
+//! Spring and commons-fileupload by the part `charset` through their own
+//! parameter readers. A field's value is therefore always shown as its
+//! bytes, and besides that transcoded wherever an origin decodes it to other
+//! characters:
 //!
 //! * a `charset` of `utf-16`, `utf-16le`, `utf-16be`, `utf-32`, `utf-32le`
 //!   or `utf-32be` (parameter grammar of RFC 9110, as the whole-body scanner
@@ -95,6 +98,10 @@
 //!   little-endian order (ASP.NET Core, Python on x86, `TextDecoder`) and,
 //!   without a byte-order mark, in big-endian order as well (Java's
 //!   decoders, which Spring uses for a `@RequestPart` string);
+//! * the request's UTF-16 or UTF-32 `charset` is the `charset` of every
+//!   field without one of its own; a field that names another `charset`
+//!   than such a request's is [`StrictError::PartCharset`], as Tomcat and
+//!   Django read it in the request's and Jetty and Spring in its own;
 //! * a UTF-16 or UTF-32 byte-order mark at the start of the value is read in
 //!   the form it names, whatever the `charset` (ASP.NET Core lets the mark
 //!   win); where the `charset` names another form, the value is read in that
@@ -103,9 +110,14 @@
 //!   mark, or none, is read as the bytes only: an origin cannot decode ASCII
 //!   out of bytes that are not ASCII, so the bytes show every ASCII
 //!   character it reads;
-//! * any other `charset` (UTF-7, the EBCDIC family, ISO-2022, HZ, an unknown
-//!   name) or two of them is [`StrictError::PartCharset`], and two
-//!   `Content-Type` lines [`StrictError::InvalidPartHeader`];
+//! * any other `charset` (UTF-7, the EBCDIC family, ISO-2022, HZ, Python's
+//!   text transforms such as `unicode_escape`, an unknown name) or two of
+//!   them is [`StrictError::PartCharset`], on a part or on the request, the
+//!   request's at offset 0; and so is a `Content-Type` that mentions the
+//!   word `charset` other than as the one parameter the reader found, or
+//!   names one without a media type, where the Java readers may find
+//!   another (see [`declaration`]). Two `Content-Type` lines are
+//!   [`StrictError::InvalidPartHeader`];
 //! * so is ([`StrictError::PartCharset`]) a value that is not well-formed
 //!   text in the one reading it is held to, the mark's or, without a mark,
 //!   the `charset`'s (little-endian for a bare name): a lone surrogate, a
@@ -132,12 +144,15 @@
 //! line-break style, the head of a line that may still be a delimiter line,
 //! an open header block
 //! (at most [`MAX_PART_HEADER_BYTES`]), the open field's name and the 4 KiB
-//! fragment overlap: under 5 KiB in the steady state and about 12.5 KiB at
-//! most. A transcoded field adds, per reading (at most two), another 4 KiB
-//! overlap and a code unit cut short (under 4 bytes), and up to 3 bytes of a
-//! possible byte-order mark: under 13 KiB in the steady state and about
-//! 20.5 KiB at most. Each reading's text is at most twice the bytes it reads
-//! plus one character, and is fragmented like the bytes.
+//! fragment overlap. In heap, which is what the buffers' capacity holds (a
+//! flush drains a fragment buffer without shrinking it), an open field
+//! takes about 128 KiB: its fragment buffer grows once to twice the 64 KiB
+//! fragment. A transcoded field adds about 64 KiB per reading (at most two),
+//! with a code unit cut short (under 4 bytes) and up to 3 bytes of a
+//! possible byte-order mark: about 192 KiB with one reading, 256 KiB with
+//! two. One field is open at a time, whatever the part count. Each
+//! reading's text is at most twice the bytes it reads plus one character,
+//! and is fragmented like the bytes.
 //! Nothing can panic: all indexing goes through `get`.
 
 use std::mem;
@@ -651,18 +666,19 @@ impl Decode {
         *self = Self::Raw;
     }
 
+    /// Heap held between windows: buffer capacity, not length.
     #[cfg(test)]
     fn retained_bytes(&self) -> usize {
         match self {
             Self::Raw => 0,
-            Self::Sniff { head, .. } => head.len(),
+            Self::Sniff { head, .. } => head.capacity(),
             Self::Wide(readings) => readings
                 .iter()
                 .map(|reading| {
                     reading
                         .text
                         .buf
-                        .len()
+                        .capacity()
                         .saturating_add(reading.transcoder.retained_bytes())
                 })
                 .sum(),
@@ -727,18 +743,65 @@ impl Declared {
     }
 }
 
-/// How a field part's value is read, from the value of its `Content-Type`
-/// (the bytes after the colon), or [`StrictError::PartCharset`] for a
-/// `charset` neither its bytes nor a transcoder read, or two of them.
-fn field_decode(content_type: Option<&[u8]>) -> Result<Decode, StrictError> {
-    let declared = match content_type.map(|value| charset(Some(text(value).as_ref()))) {
-        None | Some(Charset::Absent) => None,
-        Some(Charset::One(name)) => match Declared::named(&name) {
-            Some(declared) => Some(declared),
-            None if ascii_compatible(&name) => None,
-            None => return Err(StrictError::PartCharset),
+/// What a `Content-Type` value says about the charset of the text it types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Declaration {
+    /// No `charset`.
+    Absent,
+    /// An ASCII-compatible `charset` ([`ascii_compatible`]).
+    Bytes,
+    /// A UTF-16 or UTF-32 `charset`.
+    Wide(Declared),
+}
+
+/// The parameter name, compared ASCII case-insensitively.
+const CHARSET_PARAM: &[u8] = b"charset";
+
+/// What the `Content-Type` value `value` (the bytes after the colon, a
+/// part's or the request's) declares, or [`StrictError::PartCharset`] for a
+/// `charset` neither the bytes nor a transcoder read, two of them, or one
+/// the parameter reader and the Java readers may not agree on.
+///
+/// The reader is RFC 9110's ([`charset`]); Jetty's, Spring's and
+/// commons-fileupload's treat a backslash, a quote and a missing media type
+/// each their own way, and read a `charset` it does not see. Rather than
+/// follow each of them, a value is refused when the word `charset` appears
+/// in it, in any case, more or fewer times than the reader found the
+/// parameter, or when the parameter has no media type before it.
+fn declaration(value: &[u8]) -> Result<Declaration, StrictError> {
+    let value = text(value);
+    let mentions = value
+        .as_bytes()
+        .windows(CHARSET_PARAM.len())
+        .filter(|word| word.eq_ignore_ascii_case(CHARSET_PARAM))
+        .count();
+    let media_type = value.split(';').next().is_some_and(|media| !media.trim().is_empty());
+    match charset(Some(&value)) {
+        Charset::Absent if mentions == 0 => Ok(Declaration::Absent),
+        Charset::One(name) if mentions == 1 && media_type => match Declared::named(&name) {
+            Some(declared) => Ok(Declaration::Wide(declared)),
+            None if ascii_compatible(&name) => Ok(Declaration::Bytes),
+            None => Err(StrictError::PartCharset),
         },
-        Some(Charset::Ambiguous) => return Err(StrictError::PartCharset),
+        Charset::Absent | Charset::One(_) | Charset::Ambiguous => Err(StrictError::PartCharset),
+    }
+}
+
+/// How a field part's value is read, from the value of its `Content-Type`
+/// and the request's UTF-16 or UTF-32 `charset`, if it has one.
+///
+/// Tomcat and Django decode every field by the request's `charset`, Jetty
+/// one without a `charset` of its own: such a field is read in the
+/// request's. A field that names another `charset` than a UTF-16 or UTF-32
+/// request's is read differently by the two families, and is refused.
+fn field_decode(content_type: Option<&[u8]>, request: Option<Declared>) -> Result<Decode, StrictError> {
+    let own = content_type.map_or(Ok(Declaration::Absent), declaration)?;
+    let declared = match (own, request) {
+        (Declaration::Absent, request) => request,
+        (Declaration::Bytes, None) => None,
+        (Declaration::Wide(own), None) => Some(own),
+        (Declaration::Wide(own), Some(request)) if own == request => Some(own),
+        (Declaration::Bytes | Declaration::Wide(_), Some(_)) => return Err(StrictError::PartCharset),
     };
     Ok(Decode::Sniff {
         declared,
@@ -846,6 +909,18 @@ const PASS_THROUGH: &[&str] = &[
     "l6",
     "csisolatin9",
     "l9",
+    // IBM866, the DOS Cyrillic page.
+    "ibm866",
+    "866",
+    "cp866",
+    "csibm866",
+    // Mac Roman and Mac Cyrillic.
+    "macintosh",
+    "mac",
+    "csmacintosh",
+    "x-mac-roman",
+    "x-mac-cyrillic",
+    "x-mac-ukrainian",
     // KOI8-R and KOI8-U.
     "koi8-r",
     "koi8_r",
@@ -981,6 +1056,12 @@ pub struct MultipartScanner {
     gap: Option<u64>,
     /// Absolute offset of the next byte.
     pos: u64,
+    /// The request's `charset`, when it is UTF-16 or UTF-32: the charset of
+    /// every field without one of its own.
+    request: Option<Declared>,
+    /// The request's `charset` is one the scanner cannot read: the first
+    /// feed refuses the body at offset 0.
+    request_refused: bool,
 }
 
 impl MultipartScanner {
@@ -989,8 +1070,11 @@ impl MultipartScanner {
     /// `boundary` is the declared value, unquoted. One that cannot delimit
     /// lines (empty, longer than RFC 2046 allows, or holding a line break)
     /// leaves the scanner reading the body raw; [`super::boundary`] refuses
-    /// such a header on its own.
-    pub fn new(boundary: &str) -> Self {
+    /// such a header on its own. `content_type` is the request's
+    /// `Content-Type`: its `charset` is read as a field part's is (see
+    /// [`field_decode`]), and one the scanner cannot read refuses the body.
+    pub fn new(boundary: &str, content_type: Option<&str>) -> Self {
+        let request = content_type.map_or(Ok(Declaration::Absent), |value| declaration(value.as_bytes()));
         let usable = !boundary.is_empty() && boundary.len() <= MAX_BOUNDARY_LEN && !boundary.contains(['\r', '\n']);
         let mut delimiter = Vec::with_capacity(boundary.len().saturating_add(2));
         delimiter.extend_from_slice(b"--");
@@ -1021,6 +1105,11 @@ impl MultipartScanner {
             reported: false,
             gap: None,
             pos: 0,
+            request: match request {
+                Ok(Declaration::Wide(declared)) => Some(declared),
+                Ok(Declaration::Absent | Declaration::Bytes) | Err(_) => None,
+            },
+            request_refused: request.is_err(),
         }
     }
 
@@ -1028,6 +1117,9 @@ impl MultipartScanner {
     /// offset `abs`, and return what this window shows the rules.
     pub fn feed(&mut self, new: &[u8], abs: u64) -> MultipartWindow {
         let mut out = Out::default();
+        if mem::take(&mut self.request_refused) {
+            self.refuse_charset(0, &mut out);
+        }
         if let Some(at) = self.gap.take() {
             self.fail(StrictError::WindowDesync, at, &mut out);
         }
@@ -1493,7 +1585,11 @@ impl MultipartScanner {
                 return;
             }
         }
-        let decode = match content_type.transpose().and_then(field_decode) {
+        let request = self.request;
+        let decode = match content_type
+            .transpose()
+            .and_then(|content_type| field_decode(content_type, request))
+        {
             Ok(decode) => decode,
             Err(StrictError::PartCharset) => {
                 self.refuse_charset(self.header_at, out);
@@ -1614,23 +1710,24 @@ impl MultipartScanner {
         }
     }
 
-    /// Bytes the scanner holds between windows. Exists so tests can pin the
+    /// Heap the scanner holds between windows: the capacity of its buffers,
+    /// which a flush drains without shrinking. Exists so tests can pin the
     /// memory bound.
     #[cfg(test)]
     pub fn retained_bytes(&self) -> usize {
         [
-            self.delimiter.len(),
-            self.fallback.len().saturating_mul(size_of::<usize>()),
+            self.delimiter.capacity(),
+            self.fallback.capacity().saturating_mul(size_of::<usize>()),
             self.finder.needle().len(),
-            self.line.len(),
+            self.line.capacity(),
             self.held.len(),
-            self.header.buf.len(),
-            self.field.name.as_ref().map_or(0, String::len),
-            self.field.value.buf.len(),
+            self.header.buf.capacity(),
+            self.field.name.as_ref().map_or(0, String::capacity),
+            self.field.value.buf.capacity(),
             self.field.decode.retained_bytes(),
-            self.field.default_charset.as_ref().map_or(0, Vec::len),
-            self.text.buf.len(),
-            self.raw.buf.len(),
+            self.field.default_charset.as_ref().map_or(0, Vec::capacity),
+            self.text.buf.capacity(),
+            self.raw.buf.capacity(),
         ]
         .iter()
         .sum()
@@ -1770,7 +1867,12 @@ mod tests {
     /// repeating up to `overlap` bytes of the one before, and feed each
     /// window's new bytes as `StructuredBodyScanner::feed` does.
     fn scan(boundary: &str, body: &[u8], step: usize, overlap: usize) -> Run {
-        let mut scanner = MultipartScanner::new(boundary);
+        scan_request(boundary, None, body, step, overlap)
+    }
+
+    /// [`scan`], for a request whose `Content-Type` is `content_type`.
+    fn scan_request(boundary: &str, content_type: Option<&str>, body: &[u8], step: usize, overlap: usize) -> Run {
+        let mut scanner = MultipartScanner::new(boundary, content_type);
         let mut run = Run::default();
         let mut consumed = 0usize;
         let mut end = 0usize;
@@ -2030,7 +2132,7 @@ mod tests {
             (terminator + 3, true),
             (terminator + 4, false),
         ] {
-            let mut scanner = MultipartScanner::new(B);
+            let mut scanner = MultipartScanner::new(B, None);
             let first = scanner.feed(body.get(..end).unwrap(), 0);
             assert_eq!(first.partless, partless, "cut at {end}");
             let rest = scanner.feed(body.get(end..).unwrap(), u64::try_from(end).unwrap());
@@ -2263,7 +2365,7 @@ mod tests {
         let head = "--b\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\nAAAA";
         let forged = "--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\r\npayload";
         let body = format!("{head}{forged}\r\n--b--\r\n");
-        let mut scanner = MultipartScanner::new(B);
+        let mut scanner = MultipartScanner::new(B, None);
         let first = scanner.feed(head.as_bytes(), 0);
         let second = scanner.feed(
             body.as_bytes().get(head.len()..).unwrap(),
@@ -2311,7 +2413,7 @@ mod tests {
     fn a_character_cut_by_the_window_edge_is_not_mangled() {
         let body = "--b\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n\u{1d11e}x\r\n--b--";
         let cut = body.find('\u{1d11e}').unwrap() + 2;
-        let mut scanner = MultipartScanner::new(B);
+        let mut scanner = MultipartScanner::new(B, None);
         let first = scanner.feed(body.as_bytes().get(..cut).unwrap(), 0);
         let second = scanner.feed(body.as_bytes().get(cut..).unwrap(), u64::try_from(cut).unwrap());
         assert!(first.args.is_empty(), "{first:?}");
@@ -2756,7 +2858,7 @@ mod tests {
         let mut body = "x".repeat(usize::try_from(NO_PARTS_WITHIN).unwrap() - 3);
         body.push_str("\n--b\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nv\r\n--b--");
         let edge = usize::try_from(NO_PARTS_WITHIN).unwrap();
-        let mut scanner = MultipartScanner::new(B);
+        let mut scanner = MultipartScanner::new(B, None);
         let first = scanner.feed(body.as_bytes().get(..edge).unwrap(), 0);
         assert_eq!(first.strict, None, "the line at the edge may still be a delimiter");
         assert!(first.partless);
@@ -2767,7 +2869,7 @@ mod tests {
 
     #[test]
     fn a_gap_is_a_desync_and_the_rest_is_raw() {
-        let mut scanner = MultipartScanner::new(B);
+        let mut scanner = MultipartScanner::new(B, None);
         let first = scanner.feed(b"--b\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nabc", 0);
         assert_eq!(first.args, pairs(&[("f", "abc")]));
         scanner.desync(100);
@@ -2929,7 +3031,7 @@ mod tests {
 
     /// Two windows, split at `cut`.
     fn two_windows(body: &[u8], cut: usize) -> Run {
-        let mut scanner = MultipartScanner::new(REAL);
+        let mut scanner = MultipartScanner::new(REAL, None);
         let mut run = Run::default();
         run.add(scanner.feed(body.get(..cut).unwrap(), 0));
         run.add(scanner.feed(body.get(cut..).unwrap(), u64::try_from(cut).unwrap()));
@@ -3208,6 +3310,19 @@ mod tests {
                 Some("text/plain; charset=utf-16"),
                 [little, &utf16le(text)].concat(),
             ),
+            // Spellings every reader agrees on.
+            ("spaces around =", Some("text/plain; charset = utf-16le"), utf16le(text)),
+            (
+                "tab before the value",
+                Some("text/plain;\tcharset=\tutf-16le"),
+                utf16le(text),
+            ),
+            (
+                "no space, trailing ;",
+                Some("text/plain;charset=utf-16le;"),
+                utf16le(text),
+            ),
+            ("upper case", Some("TEXT/PLAIN; CHARSET=UTF-16LE"), utf16le(text)),
         ] {
             let body = envelope(&[&typed("q", content_type, &value)]);
             for step in CHARSET_STEPS {
@@ -3344,6 +3459,18 @@ mod tests {
             "text/plain; charset=",
             "text/plain; charset=utf-8; charset=utf-7",
             "text/plain; charset=utf-8; CHARSET=utf-8",
+            // Where the Java readers find a `charset` this reader does not:
+            // Jetty and Spring 5.3 do not let a backslash escape a quote,
+            // Spring 6.2 and commons-fileupload let one escape it outside
+            // quotes too, and commons-fileupload needs no media type.
+            "text/plain; x=\"\\\"; charset=utf-16le; y=\"z\"",
+            "text/plain; x='\\\"'; charset=utf-16le; y='\\\"'",
+            "charset=utf-16le",
+            "charset=utf-8",
+            "; charset=utf-8",
+            // The word anywhere else.
+            "text/plain; x=charset",
+            "text/x-charset; charset=utf-8",
         ] {
             let body = envelope(&[&first, &typed("q", Some(content_type), b"value")]);
             for step in CHARSET_STEPS {
@@ -3353,6 +3480,136 @@ mod tests {
                 assert!(run.args.contains(&("a".to_owned(), "1".to_owned())), "{context}");
                 assert!(!run.args.iter().any(|(name, _)| name == "after"), "{context}");
                 assert!(run.bodies.concat().contains("SECRET"), "{context}: read raw");
+            }
+        }
+    }
+
+    /// A request `Content-Type` with no `charset`.
+    const REQUEST: &str = "multipart/form-data; boundary=b";
+
+    /// [`scan_step`], for a request whose `Content-Type` is `content_type`.
+    fn request_step(content_type: &str, body: &[u8], step: usize) -> Run {
+        let step = if step == 0 { body.len().max(1) } else { step };
+        scan_request(B, Some(content_type), body, step, 0)
+    }
+
+    /// The request's UTF-16 or UTF-32 `charset` is the charset of every
+    /// field without one of its own, as Tomcat, Jetty and Django decode it,
+    /// and agrees with a field that names the same: the field is shown
+    /// transcoded besides its bytes, whatever window edge cuts it.
+    #[test]
+    fn the_request_charset_reads_the_fields_without_their_own() {
+        let text = "127.0.0.1;whoami \u{e9}\u{1f600}";
+        for (charset, value) in [
+            ("utf-16le", utf16le(text)),
+            ("\"UTF-16LE\"", utf16le(text)),
+            ("utf-16", utf16le(text)),
+            ("utf-16", utf16be(text)),
+            ("utf-16be", utf16be(text)),
+            ("utf-32le", utf32le(text)),
+            ("UTF-32BE", utf32be(text)),
+        ] {
+            let content_type = format!("{REQUEST}; charset={charset}");
+            let own = format!("text/plain; charset={charset}");
+            for part_type in [None, Some("text/plain"), Some(own.as_str())] {
+                let body = [typed("q", part_type, &value), b"--b--\r\n".to_vec()].concat();
+                for step in CHARSET_STEPS {
+                    let run = request_step(&content_type, &body, step);
+                    let context = format!("{content_type} part {part_type:?} step {step}");
+                    assert_eq!(run.strict, NO_STRICT, "{context}");
+                    let shown = values(&run, "q");
+                    assert!(shown.iter().any(|v| v == text), "{context}: {shown:?}");
+                    assert!(
+                        shown.iter().any(|v| *v == String::from_utf8_lossy(&value)),
+                        "{context}: the bytes are shown too"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A field that names another `charset` than the request's UTF-16 or
+    /// UTF-32 one is refused at its header block: Tomcat and Django read it
+    /// in the request's, Jetty and Spring in its own.
+    #[test]
+    fn a_field_charset_that_contradicts_a_wide_request_charset_is_refused() {
+        // An empty value is well-formed in every charset.
+        let first = typed("a", None, b"");
+        let at = block_after(&first);
+        for (request, part_type) in [
+            ("utf-16le", "text/plain; charset=utf-8"),
+            ("utf-16le", "text/plain; charset=iso-8859-1"),
+            ("utf-16le", "text/plain; charset=utf-16be"),
+            ("utf-16", "text/plain; charset=utf-16le"),
+            ("utf-32le", "text/plain; charset=utf-16le"),
+        ] {
+            let content_type = format!("{REQUEST}; charset={request}");
+            let body = envelope(&[&first, &typed("q", Some(part_type), &utf16le("v"))]);
+            for step in CHARSET_STEPS {
+                let run = request_step(&content_type, &body, step);
+                let context = format!("{request} / {part_type} step {step}");
+                assert_eq!(run.strict, [(StrictError::PartCharset, at)], "{context}");
+                assert!(run.body().contains("SECRET"), "{context}: read raw");
+            }
+        }
+    }
+
+    /// A request `charset` the scanner cannot read, two of them, or one the
+    /// Java readers may find where this reader does not, refuses the body at
+    /// offset 0 and reads it raw: Tomcat and Django decode every field, and
+    /// Django every file name, by it. Python's text codecs count: Django
+    /// accepts any name `codecs.lookup` does.
+    #[test]
+    fn a_request_charset_the_scanner_cannot_read_refuses_the_body() {
+        for params in [
+            "charset=utf-7",
+            "charset=unicode_escape",
+            "charset=raw_unicode_escape",
+            "charset=rot13",
+            "charset=punycode",
+            "charset=cp037",
+            "charset=x-unknown",
+            "charset=",
+            "charset=utf-8; charset=utf-16le",
+            "x=\"\\\"; charset=utf-16le; y=\"z\"",
+            "x=charset",
+        ] {
+            let content_type = format!("{REQUEST}; {params}");
+            let body = envelope(&[&typed("q", None, b"value")]);
+            for step in CHARSET_STEPS {
+                let run = request_step(&content_type, &body, step);
+                let context = format!("{content_type} step {step}");
+                assert_eq!(run.strict, [(StrictError::PartCharset, 0)], "{context}");
+                assert!(values(&run, "q").is_empty(), "{context}: no field is read");
+                assert!(run.body().contains("SECRET"), "{context}: read raw");
+            }
+        }
+    }
+
+    /// An ASCII-compatible request `charset`, or none, changes nothing: a
+    /// field is read as its own `charset` says.
+    #[test]
+    fn an_ascii_compatible_request_charset_changes_nothing() {
+        let text = "127.0.0.1;whoami";
+        for content_type in [
+            REQUEST.to_owned(),
+            format!("{REQUEST}; charset=UTF-8"),
+            format!("{REQUEST}; charset=ISO-8859-1"),
+            format!("{REQUEST}; charset=\"windows-31j\""),
+            "multipart/form-data; charset=utf-8; boundary=b".to_owned(),
+        ] {
+            for (part_type, value, readings) in [
+                (None, text.as_bytes().to_vec(), 1),
+                (Some("text/plain; charset=utf-8"), text.as_bytes().to_vec(), 1),
+                (Some("text/plain; charset=utf-16le"), utf16le(text), 2),
+            ] {
+                let body = envelope(&[&typed("q", part_type, &value)]);
+                let run = request_step(&content_type, &body, 0);
+                let context = format!("{content_type} part {part_type:?}");
+                assert_eq!(run.strict, NO_STRICT, "{context}");
+                let shown = values(&run, "q");
+                assert_eq!(shown.len(), readings, "{context}: {shown:?}");
+                assert!(shown.iter().any(|v| v == text), "{context}: {shown:?}");
             }
         }
     }
@@ -3587,36 +3844,49 @@ mod tests {
         }
     }
 
-    /// A transcoded field keeps its state bounded too, two readings of a
-    /// 1 MiB bare `utf-16` value under a 4000-byte name, and shows each
-    /// transcoded reading in fragments of at most [`FRAGMENT_BYTES`] that
-    /// overlap, so a word a window edge cuts is whole in one of them. (The
-    /// bytes reading is shown as every field's bytes are, with U+FFFD for
-    /// bytes that are not UTF-8.)
+    /// A transcoded field keeps its heap bounded too, one reading of a 1 MiB
+    /// `utf-16le` value and two of a bare `utf-16` one under a 4000-byte
+    /// name: each reading's fragment buffer adds about 64 KiB of capacity to
+    /// the bytes' 128 KiB. Each transcoded reading is shown in fragments of
+    /// at most [`FRAGMENT_BYTES`] that overlap, so a word a window edge cuts
+    /// is whole in one of them. (The bytes reading is shown as every field's
+    /// bytes are, with U+FFFD for bytes that are not UTF-8.)
     #[test]
     fn a_transcoded_field_keeps_its_state_small() {
         let filler = "v\u{e9}\u{1f600}".repeat(1 << 16);
         let word = "127.0.0.1;whoami";
         let value = utf16le(&format!("{filler}{word}{filler}"));
-        let body = envelope(&[&typed(&"n".repeat(4000), Some("text/plain; charset=utf-16"), &value)]);
-        let edge = body.len() / 2;
-        for step in [64 * 1024, 7919, 509, edge] {
-            let run = scan(B, &body, step, 4 * 1024);
-            assert!(run.strict.is_empty(), "step {step}: {:?}", run.strict);
-            assert!(run.max_retained <= 21_000, "step {step}: {}", run.max_retained);
-            let text: Vec<usize> = run
-                .args
-                .iter()
-                .filter(|(name, value)| name.len() == 4000 && !value.contains('\u{FFFD}'))
-                .map(|(_, value)| value.len())
-                .collect();
-            assert!(text.len() > 2, "step {step}: {text:?}");
-            assert!(
-                text.iter().all(|&len| len <= FRAGMENT_BYTES),
-                "step {step}: a fragment over the cap: {text:?}"
-            );
-            assert!(run.args.iter().any(|(_, v)| v.contains(word)), "step {step}");
+        for (content_type, cap) in [
+            ("text/plain; charset=utf-16le", 196 * 1024),
+            ("text/plain; charset=utf-16", 260 * 1024),
+        ] {
+            let body = envelope(&[&typed(&"n".repeat(4000), Some(content_type), &value)]);
+            let edge = body.len() / 2;
+            for step in [64 * 1024, 7919, 509, edge] {
+                let context = format!("{content_type} step {step}");
+                let run = scan(B, &body, step, 4 * 1024);
+                assert!(run.strict.is_empty(), "{context}: {:?}", run.strict);
+                assert!(run.max_retained <= cap, "{context}: {}", run.max_retained);
+                transcoded_fragments_overlap(&run, word, &context);
+            }
         }
+    }
+
+    /// The transcoded fragments of the 4000-byte-named field are within the
+    /// cap, and one of them holds `word` whole.
+    fn transcoded_fragments_overlap(run: &Run, word: &str, context: &str) {
+        let text: Vec<usize> = run
+            .args
+            .iter()
+            .filter(|(name, value)| name.len() == 4000 && !value.contains('\u{FFFD}'))
+            .map(|(_, value)| value.len())
+            .collect();
+        assert!(text.len() > 2, "{context}: {text:?}");
+        assert!(
+            text.iter().all(|&len| len <= FRAGMENT_BYTES),
+            "{context}: a fragment over the cap: {text:?}"
+        );
+        assert!(run.args.iter().any(|(_, v)| v.contains(word)), "{context}");
     }
 
     // ── Bounds ───────────────────────────────────────────────────────────────
@@ -3651,7 +3921,14 @@ mod tests {
             for step in [64 * 1024, 7919, 509] {
                 let run = scan(B, body, step, 4 * 1024);
                 assert!(run.strict.is_empty(), "{label}");
-                assert!(run.max_retained <= 12_800, "{label} step {step}: {}", run.max_retained);
+                // Heap: an open value's fragment buffer, which grows to 128
+                // KiB once and is drained without shrinking, its name and
+                // the header block.
+                assert!(
+                    run.max_retained <= 132 * 1024,
+                    "{label} step {step}: {}",
+                    run.max_retained
+                );
             }
         }
     }
@@ -3811,7 +4088,7 @@ mod tests {
         ];
         let mut checked = 0usize;
         for boundary in boundaries {
-            let mut scanner = MultipartScanner::new(boundary);
+            let mut scanner = MultipartScanner::new(boundary, None);
             let needle = scanner.delimiter.clone();
             assert_eq!(needle, [b"--".as_slice(), boundary.as_bytes()].concat());
             let table = fallback(&needle);

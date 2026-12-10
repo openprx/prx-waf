@@ -2010,7 +2010,7 @@ fn multipart_envelope(
         Boundary::Declared(boundary) => {
             let starts_body = window.is_none_or(|window| window.offset == 0);
             let envelope = scanned.unwrap_or_else(|| {
-                let mut envelope = multipart::parse(&ctx.body_preview, boundary);
+                let mut envelope = multipart::parse(&ctx.body_preview, boundary, content_type);
                 // Read on its own, a later window is a slice: its first byte
                 // is not the body's, and neither is its first 64 KiB.
                 if !starts_body && matches!(envelope.strict, Some((StrictError::NoParts, _))) {
