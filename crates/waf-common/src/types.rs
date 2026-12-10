@@ -743,6 +743,30 @@ pub struct DefenseConfig {
     /// OWASP CRS paranoia level (1-4, default 1 = most permissive)
     #[serde(default = "default_owasp_paranoia")]
     pub owasp_paranoia: u8,
+    /// This host's `content_security.body.max_data_bytes` (B58): `0` = no
+    /// limit below the gateway ceiling, otherwise at least 65 536. `None`
+    /// takes the global value.
+    ///
+    /// Read leniently: a value of the wrong type is reported at ERROR and
+    /// ignored, and a value out of range is reported by the engine, which
+    /// uses the global value instead. Either way only this field falls back;
+    /// a strict read would fail the whole `DefenseConfig`, and the admin API
+    /// then serves the host with every toggle at its default.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_max_data_body_bytes"
+    )]
+    pub max_data_body_bytes: Option<usize>,
+    /// This host's `content_security.body.over_data_limit` (B58):
+    /// `"refuse"` or `"allow"`. `None` takes the global value. Read and
+    /// checked as [`Self::max_data_body_bytes`] is.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_over_data_limit"
+    )]
+    pub over_data_limit: Option<String>,
     /// This host's request media types for CRS-920420 (B59): replaces
     /// `[owasp] allowed_request_content_types` for this host when set, with
     /// the same entries (`type/subtype`, `type/*`, `type/prefix*`,
@@ -807,6 +831,22 @@ fn lenient_allowed_request_content_types<'de, D: serde::Deserializer<'de>>(
     )
 }
 
+fn lenient_max_data_body_bytes<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<usize>, D::Error> {
+    lenient_host_override(
+        deserializer,
+        "max_data_body_bytes",
+        "content_security.body.max_data_bytes",
+    )
+}
+
+fn lenient_over_data_limit<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    lenient_host_override(
+        deserializer,
+        "over_data_limit",
+        "content_security.body.over_data_limit",
+    )
+}
+
 const fn bool_true() -> bool {
     true
 }
@@ -845,6 +885,8 @@ impl Default for DefenseConfig {
             cc_ban_threshold: default_cc_ban_threshold(),
             cc_ban_duration_secs: default_cc_ban_duration_secs(),
             owasp_paranoia: default_owasp_paranoia(),
+            max_data_body_bytes: None,
+            over_data_limit: None,
             allowed_request_content_types: None,
         }
     }
@@ -1132,15 +1174,59 @@ mod tests {
 
     /// The toggles every stored `DefenseConfig` carries, `sqli` off so a
     /// reset to the default would show.
-    const DEFENSE_TOGGLES: &str = "bot = true\nsqli = false\nxss = true\nscan = true\nrce = true\n\
-                                   sensitive = true\ndir_traversal = true\nowasp_set = true\n";
+    const TOGGLES: &str = "bot = true\nsqli = false\nxss = true\nscan = true\nrce = true\n\
+                           sensitive = true\ndir_traversal = true\nowasp_set = true\n";
+
+    /// B58: the per-host body overrides are optional, read when present, and
+    /// a value of the wrong type is read as absent without resetting the
+    /// rest of the host's config.
+    #[test]
+    fn per_host_body_overrides_are_read_leniently() {
+        let absent: DefenseConfig = toml::from_str(TOGGLES).expect("parses");
+        assert_eq!(
+            (absent.max_data_body_bytes, absent.over_data_limit.as_deref()),
+            (None, None)
+        );
+        let written = toml::to_string(&absent).expect("serializes");
+        assert!(
+            !written.contains("max_data_body_bytes") && !written.contains("over_data_limit"),
+            "absent overrides are not written back: {written}"
+        );
+
+        let set: DefenseConfig = toml::from_str(&format!(
+            "{TOGGLES}max_data_body_bytes = 2097152\nover_data_limit = \"allow\"\n"
+        ))
+        .expect("parses");
+        assert_eq!(set.max_data_body_bytes, Some(2_097_152));
+        assert_eq!(set.over_data_limit.as_deref(), Some("allow"));
+        let round: DefenseConfig = toml::from_str(&toml::to_string(&set).expect("serializes")).expect("parses");
+        assert_eq!(round.max_data_body_bytes, Some(2_097_152));
+
+        // Out of range is the engine's to report: it is still a number.
+        let small: DefenseConfig = toml::from_str(&format!("{TOGGLES}max_data_body_bytes = 5\n")).expect("parses");
+        assert_eq!(small.max_data_body_bytes, Some(5));
+
+        for wrong in [
+            "max_data_body_bytes = \"lots\"\nover_data_limit = 5\n",
+            "max_data_body_bytes = -1\nover_data_limit = [\"refuse\"]\n",
+            "max_data_body_bytes = 1.5\nover_data_limit = { mode = \"allow\" }\n",
+        ] {
+            let read: DefenseConfig = toml::from_str(&format!("{TOGGLES}{wrong}")).expect("never fails");
+            assert_eq!(
+                (read.max_data_body_bytes, read.over_data_limit.as_deref()),
+                (None, None),
+                "{wrong}"
+            );
+            assert!(!read.sqli && read.xss, "the rest of the host config is kept: {wrong}");
+        }
+    }
 
     /// B59: the per-host content-type list is optional, read when present,
     /// and a value of the wrong type is read as absent without resetting the
     /// rest of the host's config. Entries are the engine's to check.
     #[test]
     fn per_host_content_types_are_read_leniently() {
-        let absent: DefenseConfig = toml::from_str(DEFENSE_TOGGLES).expect("parses");
+        let absent: DefenseConfig = toml::from_str(TOGGLES).expect("parses");
         assert_eq!(absent.allowed_request_content_types, None);
         let written = toml::to_string(&absent).expect("serializes");
         assert!(
@@ -1149,7 +1235,7 @@ mod tests {
         );
 
         let set: DefenseConfig = toml::from_str(&format!(
-            "{DEFENSE_TOGGLES}allowed_request_content_types = [\"application/json\", \"image/*\"]\n"
+            "{TOGGLES}allowed_request_content_types = [\"application/json\", \"image/*\"]\n"
         ))
         .expect("parses");
         assert_eq!(
@@ -1161,7 +1247,7 @@ mod tests {
 
         // An invalid entry is still a list of strings: the engine reports it.
         let upper: DefenseConfig = toml::from_str(&format!(
-            "{DEFENSE_TOGGLES}allowed_request_content_types = [\"Image/PNG\"]\n\n"
+            "{TOGGLES}allowed_request_content_types = [\"Image/PNG\"]\n\n"
         ))
         .expect("parses");
         assert_eq!(
@@ -1175,7 +1261,7 @@ mod tests {
             "allowed_request_content_types = { png = true }\n",
             "allowed_request_content_types = [\"image/png\", 3]\n",
         ] {
-            let read: DefenseConfig = toml::from_str(&format!("{DEFENSE_TOGGLES}{wrong}")).expect("never fails");
+            let read: DefenseConfig = toml::from_str(&format!("{TOGGLES}{wrong}")).expect("never fails");
             assert_eq!(read.allowed_request_content_types, None, "{wrong}");
             assert!(!read.sqli && read.xss, "the rest of the host config is kept: {wrong}");
         }

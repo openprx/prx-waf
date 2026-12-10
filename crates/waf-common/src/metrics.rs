@@ -95,7 +95,7 @@ pub struct MetricsConfig {
     ///
     /// This is the only number in the file that decides how many time series
     /// this process can produce, so it is worth setting deliberately: at most
-    /// `28 x max_host_labels + 306` series (`docs/metrics.md`). The default of
+    /// `28 x max_host_labels + 313` series (`docs/metrics.md`). The default of
     /// 128 fits every deployment that fits in one node's routing table with
     /// room to spare.
     pub max_host_labels: usize,
@@ -612,6 +612,16 @@ pub enum BudgetEvent {
     /// the cache key does not cover those headers. **Unit: requests.**
     CacheBypassRoutingHeader,
 
+    // ── §2.2 request body data limit (B58) ───────────────────────────────────
+    /// `[content_security.body] max_data_bytes` refused a request: its body
+    /// carried more data than the limit (413, `BODY-LIMIT-001`), or a
+    /// `log_only` host logged that. **Unit: requests.**
+    BodyDataLimitReject,
+    /// `max_data_bytes` was passed under `over_data_limit = "allow"`: the
+    /// body was forwarded, Lane 1 stopped at the limit and the request was
+    /// marked degraded. **Unit: requests.**
+    BodyDataLimitForward,
+
     // ── §2.3 the CRS body budget ─────────────────────────────────────────────
     /// `[owasp] body_deadline_ms` with `body_deadline_ms_per_mib` refused a
     /// request: the CRS CPU time of its body passed the budget (403,
@@ -623,7 +633,7 @@ impl BudgetEvent {
     /// Every variant, in declaration order. The exposition walks this, so a new
     /// variant appears in `/metrics` (at zero) the moment it is added — a
     /// counter an operator has never seen fire still has to be graphable.
-    const ALL: [Self; 73] = [
+    const ALL: [Self; 75] = [
         Self::HeaderValueCountExceeded,
         Self::HeaderFoldBytesExceeded,
         Self::DuplicateHost,
@@ -696,6 +706,8 @@ impl BudgetEvent {
         Self::Lane1Deadline,
         Self::UnverifiedUpgradeResponse,
         Self::CacheBypassRoutingHeader,
+        Self::BodyDataLimitReject,
+        Self::BodyDataLimitForward,
         Self::CrsBodyDeadline,
     ];
 
@@ -795,6 +807,52 @@ impl BudgetEvent {
             Self::UnverifiedUpgradeResponse => ("upstream_response", "unverified_upgrade"),
             Self::CacheBypassRoutingHeader => ("response_cache", "routing_header_bypass"),
             Self::CrsBodyDeadline => ("crs", "body_deadline_ms"),
+            Self::BodyDataLimitReject => ("request_body", "data_limit_reject"),
+            Self::BodyDataLimitForward => ("request_body", "data_limit_forward"),
+        }
+    }
+}
+
+/// What kind of request body bytes were, for
+/// `prxwaf_request_body_bytes_total` (B58): the traffic an operator sizes
+/// `content_security.body.max_data_bytes` from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BodyBytesClass {
+    /// A JSON or XML document, routed or sniffed, or a urlencoded form.
+    Parsed,
+    /// Multipart bytes outside file payloads: part headers and fields.
+    MultipartFields,
+    /// Multipart file payloads, which the data limit does not count.
+    MultipartFiles,
+    /// Any other body that is not opaque.
+    Text,
+    /// A body of one of `content_security.body.opaque_types`, or one without
+    /// a media type, sent by a request other than a `POST`, whose first
+    /// window holds a NUL byte, that opened no JSON or XML document, which
+    /// the data limit does not count.
+    Opaque,
+}
+
+impl BodyBytesClass {
+    const ALL: [Self; 5] = [
+        Self::Parsed,
+        Self::MultipartFields,
+        Self::MultipartFiles,
+        Self::Text,
+        Self::Opaque,
+    ];
+
+    const fn index(self) -> usize {
+        self as usize
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Parsed => "parsed",
+            Self::MultipartFields => "multipart_fields",
+            Self::MultipartFiles => "multipart_files",
+            Self::Text => "text",
+            Self::Opaque => "opaque",
         }
     }
 }
@@ -1322,6 +1380,8 @@ pub struct MetricsState {
     lane_duration: Box<[AtomicHistogram]>,
     /// One slot per [`BudgetEvent`].
     budget: Box<[AtomicU64]>,
+    /// Request body bytes inspected, one slot per [`BodyBytesClass`].
+    body_bytes: Box<[AtomicU64]>,
     /// One slot per [`QueueGauge`]. Signed because the increment and the
     /// decrement happen on different threads: a scrape that lands between a
     /// writer's decrement and its producer's increment can legitimately observe
@@ -1361,6 +1421,7 @@ impl MetricsState {
                 .map(|_| AtomicHistogram::new(&LANE_BUCKETS_NANOS))
                 .collect(),
             budget: BudgetEvent::ALL.iter().map(|_| AtomicU64::new(0)).collect(),
+            body_bytes: BodyBytesClass::ALL.iter().map(|_| AtomicU64::new(0)).collect(),
             queue_depth: QueueGauge::ALL.iter().map(|_| AtomicI64::new(0)).collect(),
             pool: PoolGauge::ALL.iter().map(|_| AtomicI64::new(0)).collect(),
             degraded: AtomicU64::new(0),
@@ -1512,6 +1573,24 @@ impl MetricsState {
             let value = self.budget.get(event.index()).map_or(0, |c| c.load(Ordering::Relaxed));
             let labels = [("subsystem", subsystem), ("limit", limit)];
             let mut family = budget.encode_family(&labels)?;
+            family.encode_counter::<NoLabelSet, u64, u64>(&value, None)?;
+        }
+
+        let mut body_bytes = encoder.encode_descriptor(
+            "prxwaf_request_body_bytes",
+            "Request body bytes the WAF inspected, by what they were: data counted against \
+             content_security.body.max_data_bytes (parsed, multipart_fields, text) or not \
+             (multipart_files, opaque)",
+            None,
+            MetricType::Counter,
+        )?;
+        for class in BodyBytesClass::ALL {
+            let value = self
+                .body_bytes
+                .get(class.index())
+                .map_or(0, |c| c.load(Ordering::Relaxed));
+            let labels = [("class", class.label())];
+            let mut family = body_bytes.encode_family(&labels)?;
             family.encode_counter::<NoLabelSet, u64, u64>(&value, None)?;
         }
         Ok(())
@@ -1730,6 +1809,17 @@ pub fn record_lane_duration(lane: Lane, elapsed: Duration) {
 pub fn record_budget_event(event: BudgetEvent) {
     if let Some(m) = metrics() {
         MetricsState::bump(&m.state.budget, event.index());
+    }
+}
+
+/// `bytes` more request body bytes of `class` were inspected (B58).
+#[inline]
+pub fn record_request_body_bytes(class: BodyBytesClass, bytes: u64) {
+    if bytes != 0
+        && let Some(m) = metrics()
+        && let Some(slot) = m.state.body_bytes.get(class.index())
+    {
+        slot.fetch_add(bytes, Ordering::Relaxed);
     }
 }
 
@@ -1985,6 +2075,51 @@ mod tests {
         for (i, l) in Lane::ALL.iter().enumerate() {
             assert_eq!(l.index(), i);
         }
+        for (i, c) in BodyBytesClass::ALL.iter().enumerate() {
+            assert_eq!(c.index(), i);
+        }
+    }
+
+    /// B58: the two data-limit events are appended with their labels, the
+    /// body-bytes family names every class from zero, and a recorded count
+    /// lands in its own class only.
+    #[test]
+    fn body_data_limit_events_and_body_bytes_are_exported() {
+        assert_eq!(
+            BudgetEvent::BodyDataLimitReject.labels(),
+            ("request_body", "data_limit_reject")
+        );
+        assert_eq!(
+            BudgetEvent::BodyDataLimitForward.labels(),
+            ("request_body", "data_limit_forward")
+        );
+        // Appended, with the CRS body budget's event (B56) after them.
+        assert!(BudgetEvent::ALL.ends_with(&[
+            BudgetEvent::BodyDataLimitReject,
+            BudgetEvent::BodyDataLimitForward,
+            BudgetEvent::CrsBodyDeadline,
+        ]));
+
+        let m = Metrics::new(0);
+        let text = m.encode().expect("encode");
+        for class in ["parsed", "multipart_fields", "multipart_files", "text", "opaque"] {
+            assert!(
+                text.contains(&format!("prxwaf_request_body_bytes_total{{class=\"{class}\"}} 0")),
+                "{text}"
+            );
+        }
+        if let Some(slot) = m.state.body_bytes.get(BodyBytesClass::MultipartFiles.index()) {
+            slot.fetch_add(5, Ordering::Relaxed);
+        }
+        let text = m.encode().expect("encode");
+        assert!(
+            text.contains("prxwaf_request_body_bytes_total{class=\"multipart_files\"} 5"),
+            "{text}"
+        );
+        assert!(
+            text.contains("prxwaf_request_body_bytes_total{class=\"opaque\"} 0"),
+            "{text}"
+        );
     }
 
     /// The `action` word is written on three surfaces — the metric label, the
@@ -2393,15 +2528,15 @@ mod tests {
         assert_eq!(distinct, 19, "16 bounded hosts plus the three fixed slots");
     }
 
-    /// `docs/metrics.md` gives the worst case as `28H + 306` series, `H` being
+    /// `docs/metrics.md` gives the worst case as `28H + 313` series, `H` being
     /// `max_host_labels`: 28 per host label value (4 request actions, 5 status
     /// classes, 19 duration samples) for `H` hosts plus the fixed `__other__`,
-    /// `__unrouted__` and `__invalid__`, and 222 without a host label. Counted
+    /// `__unrouted__` and `__invalid__`, and 229 without a host label. Counted
     /// here on the real exposition, with more hostnames than the bound admits,
     /// so the documented figures and the code cannot drift apart.
     #[test]
     fn the_documented_series_count_is_the_exposition() {
-        for (bound, documented) in [(0, 306), (4, 418), (16, 754), (128, 3_890)] {
+        for (bound, documented) in [(0, 313), (4, 425), (16, 761), (128, 3_897)] {
             let m = Metrics::new(bound);
             for i in 0..bound + 3 {
                 m.state.hosts.resolve(&format!("host-{i}.example"));
@@ -2411,7 +2546,7 @@ mod tests {
                 .lines()
                 .filter(|line| !line.is_empty() && !line.starts_with('#'))
                 .count();
-            assert_eq!(series, 28 * bound + 306, "max_host_labels = {bound}");
+            assert_eq!(series, 28 * bound + 313, "max_host_labels = {bound}");
             assert_eq!(series, documented, "the docs/metrics.md row for {bound}");
         }
     }

@@ -378,6 +378,8 @@ fn every_field() -> DefenseConfig {
         cc_ban_threshold: 10,
         cc_ban_duration_secs: 300,
         owasp_paranoia: 1,
+        max_data_body_bytes: Some(2_097_152),
+        over_data_limit: Some("allow".to_owned()),
         allowed_request_content_types: Some(vec!["application/json".to_owned()]),
     }
 }

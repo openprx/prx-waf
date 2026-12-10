@@ -117,6 +117,14 @@ fn shipped_engine() -> Result<WafEngine, AnyError> {
     engine_with(|_| {}, frozen_clock())
 }
 
+/// The shipped engine without the deadline's per-MiB allowance (B58), for
+/// the tests that charge exactly `deadline_ms` before a body window: the
+/// window's own bytes would otherwise raise the deadline a few microseconds
+/// above the charge. `lane1_large_bodies.rs` tests the allowance.
+fn absolute_deadline_engine() -> Result<WafEngine, AnyError> {
+    engine_with(|cs| cs.lane1.deadline_ms_per_mib = 0, frozen_clock())
+}
+
 fn host(log_only: bool) -> Arc<HostConfig> {
     Arc::new(HostConfig {
         code: "h1".into(),
@@ -485,7 +493,7 @@ async fn a_log_only_host_logs_the_header_scan_refusal_once() -> TestResult {
 #[tokio::test]
 async fn the_deadline_refuses_before_the_next_scan() -> TestResult {
     let _serial = SERIAL.lock().await;
-    let engine = shipped_engine()?;
+    let engine = absolute_deadline_engine()?;
     let mut ctx = request(host(false), "/api/search", &over_floor_query(), &[], b"");
     let mut state = engine.new_content_inspection_state();
     let header = engine.inspect_with_state(&mut ctx, &mut state).await;
@@ -525,7 +533,7 @@ async fn the_deadline_refuses_before_the_next_scan() -> TestResult {
 #[tokio::test]
 async fn a_log_only_host_logs_the_deadline_and_stops_lane1() -> TestResult {
     let _serial = SERIAL.lock().await;
-    let engine = shipped_engine()?;
+    let engine = absolute_deadline_engine()?;
     let mut ctx = request(host(true), "/api/search", &over_floor_query(), &[], b"");
     let mut state = engine.new_content_inspection_state();
     let header = engine.inspect_with_state(&mut ctx, &mut state).await;

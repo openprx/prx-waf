@@ -135,7 +135,13 @@ fn host() -> Arc<HostConfig> {
     })
 }
 
-fn body_ctx(host: &Arc<HostConfig>, content_type: Option<&str>, window: &[u8], declared: usize) -> RequestCtx {
+fn body_ctx(
+    host: &Arc<HostConfig>,
+    method: &str,
+    content_type: Option<&str>,
+    window: &[u8],
+    declared: usize,
+) -> RequestCtx {
     let mut headers = HashMap::new();
     if let Some(content_type) = content_type {
         headers.insert("content-type".to_string(), content_type.to_string());
@@ -146,7 +152,7 @@ fn body_ctx(host: &Arc<HostConfig>, content_type: Option<&str>, window: &[u8], d
         req_id: "structured-body".into(),
         client_ip: std::net::IpAddr::from([203, 0, 113, 9]),
         client_port: 0,
-        method: "POST".into(),
+        method: method.into(),
         host: "example.com".into(),
         port: 80,
         path: "/api/v1/items".into(),
@@ -227,9 +233,21 @@ async fn drive_windows(
     declared: usize,
     windows: &[(usize, &[u8])],
 ) -> Verdict {
+    drive_windows_as(engine, host, "POST", content_type, declared, windows).await
+}
+
+/// [`drive_windows`] for a request with `method` on its request line.
+async fn drive_windows_as(
+    engine: &WafEngine,
+    host: &Arc<HostConfig>,
+    method: &str,
+    content_type: Option<&str>,
+    declared: usize,
+    windows: &[(usize, &[u8])],
+) -> Verdict {
     let mut state = engine.new_content_inspection_state();
     for (offset, window) in windows {
-        let mut ctx = body_ctx(host, content_type, window, declared);
+        let mut ctx = body_ctx(host, method, content_type, window, declared);
         let offset = u64::try_from(*offset).unwrap_or(u64::MAX);
         let decision = engine
             .inspect_body_window(&mut ctx, &mut state, BodyWindow { offset })
@@ -244,6 +262,32 @@ async fn drive_windows(
 /// The whole body through the gateway's windowing, on the default host.
 async fn drive_body(engine: &WafEngine, content_type: Option<&str>, body: &[u8]) -> Verdict {
     drive_body_on(engine, &host(), content_type, body).await
+}
+
+/// The default host with the four Lane 1 detectors off: the CRS alone
+/// decides.
+///
+/// B58: Lane 1 reads every window of a data body up to 1 MiB, so it now
+/// reads the payloads these tests put past 64 KiB (the review's 66 000-byte
+/// pad) and blocks them first, as it blocks the same payload in a small
+/// body. The tests that pin what the CRS and its structured-body scanner see
+/// run on this host so the CRS outcome stays the one asserted.
+fn crs_only_host() -> Arc<HostConfig> {
+    Arc::new(HostConfig {
+        defense_config: DefenseConfig {
+            sqli: false,
+            xss: false,
+            rce: false,
+            dir_traversal: false,
+            ..DefenseConfig::default()
+        },
+        ..(*host()).clone()
+    })
+}
+
+/// [`drive_body`] on [`crs_only_host`].
+async fn drive_body_crs(engine: &WafEngine, content_type: Option<&str>, body: &[u8]) -> Verdict {
+    drive_body_on(engine, &crs_only_host(), content_type, body).await
 }
 
 async fn drive_body_on(engine: &WafEngine, host: &Arc<HostConfig>, content_type: Option<&str>, body: &[u8]) -> Verdict {
@@ -1022,14 +1066,27 @@ async fn r1_1_a_dual_view_body_is_refused_or_read_both_ways() -> TestResult {
     expect_refused(&engine, &routed, None).await;
     expect_refused(&engine, &benign, Some("charset")).await;
     expect_detected(&engine, &sniffed).await;
-    // A `charset` that names UTF-16 is what an origin honouring it reads.
-    let declared = drive_body(
+    // A `charset` that names UTF-16 is what an origin honouring it reads: the
+    // CRS reads that and passes it. Lane 1 reads the raw bytes, which hold
+    // the payload as ASCII, and blocks it at any size since B58, as it
+    // always blocked the small body.
+    let declared = drive_body_crs(
         &engine,
         Some("application/json; charset=utf-16"),
         &dual_view(SQLI, 66_000),
     )
     .await;
-    assert!(declared.allowed(), "J15 charset=utf-16: {declared:?}");
+    assert!(declared.allowed(), "J15 charset=utf-16, CRS: {declared:?}");
+    let lane1 = drive_body(
+        &engine,
+        Some("application/json; charset=utf-16"),
+        &dual_view(SQLI, 66_000),
+    )
+    .await;
+    assert!(
+        lane1.blocked() && lane1.rule.starts_with("SQLI-"),
+        "J15 charset=utf-16, Lane 1: {lane1:?}"
+    );
     // Under the opt-out the UTF-8 reading is inspected as well.
     expect_detected(&allowing_engine()?, &routed).await;
     Ok(())
@@ -1289,6 +1346,11 @@ fn binary_corpus() -> Vec<Sample> {
 /// pass at paranoia 1 and 2. At `1e1ac4b` that reading was CRS text, and
 /// every case but the ICO one blocked at both levels; the ICO case is a
 /// guard.
+///
+/// B58: Lane 1 reads a data body in every window, so a binary body passes
+/// as opaque: by its type, or, sent untyped, by the NUL in its first window.
+/// The untyped rows are `PUT`s: an untyped `POST` body is a form to Rack and
+/// `WebOb`, so it is text whatever it holds (`lane1_large_bodies.rs`).
 #[tokio::test]
 async fn r2_1_benign_binary_bodies_pass() -> TestResult {
     let engine = shipped_engine()?;
@@ -1297,9 +1359,18 @@ async fn r2_1_benign_binary_bodies_pass() -> TestResult {
         let host = host_at_paranoia(paranoia);
         for (format, body, content_types) in binary_corpus() {
             for content_type in content_types {
-                let verdict = drive_body_on(&engine, &host, content_type, &body).await;
+                let method = if content_type.is_none() { "PUT" } else { "POST" };
+                let verdict = drive_windows_as(
+                    &engine,
+                    &host,
+                    method,
+                    content_type,
+                    body.len(),
+                    &gateway_windows(&body),
+                )
+                .await;
                 if !verdict.allowed() {
-                    wrong.push(format!("PL{paranoia} {format} {content_type:?}: {verdict:?}"));
+                    wrong.push(format!("PL{paranoia} {format} {method} {content_type:?}: {verdict:?}"));
                 }
             }
         }
@@ -1368,11 +1439,16 @@ async fn r2_1_the_utf8_reading_is_inspected_when_it_opens_json() -> TestResult {
             late.clone(),
         ));
     }
+    // The CRS alone: Lane 1 reads these payloads too since B58.
     let mut wrong = Vec::new();
     for (label, content_type, body) in &cases {
-        let verdict = drive_body(&engine, *content_type, body).await;
+        let verdict = drive_body_crs(&engine, *content_type, body).await;
         if !seen_by_crs(&verdict) {
             wrong.push(format!("{label}: {verdict:?}"));
+        }
+        let both = drive_body(&engine, *content_type, body).await;
+        if !both.blocked() {
+            wrong.push(format!("{label}, Lane 1 and CRS: {both:?}"));
         }
     }
     let json = Some("application/json");
@@ -1380,13 +1456,13 @@ async fn r2_1_the_utf8_reading_is_inspected_when_it_opens_json() -> TestResult {
     if !routed.blocked() {
         wrong.push(format!("UTF-8 only application/json: {routed:?}"));
     }
-    let opted_out = drive_body(&allowing_engine()?, json, &only_utf8).await;
+    let opted_out = drive_body_crs(&allowing_engine()?, json, &only_utf8).await;
     if !seen_by_crs(&opted_out) {
         wrong.push(format!("UTF-8 only application/json, opt-out: {opted_out:?}"));
     }
     // The payload at the first, second and third window boundary, just
     // before, on and after it, under gateway and odd windows: 30 runs.
-    let host = host();
+    let host = crs_only_host();
     for boundary in [65_536usize, 126_976, 188_416] {
         for shift in [-40isize, -20, -1, 0, 30] {
             let at = boundary.saturating_add_signed(shift);
@@ -1429,7 +1505,8 @@ async fn sniffing_skips_what_json_net_skips() -> TestResult {
         let mut body = prefix.to_vec();
         body.extend_from_slice(document.as_bytes());
         for content_type in [Some("text/plain"), None, Some("application/octet-stream")] {
-            let verdict = drive_body(&engine, content_type, &body).await;
+            // The CRS alone: Lane 1 reads the opened document too since B58.
+            let verdict = drive_body_crs(&engine, content_type, &body).await;
             if !seen_by_crs(&verdict) {
                 wrong.push(format!("{prefix:02X?} {content_type:?}: {verdict:?}"));
             }
@@ -1688,6 +1765,11 @@ async fn r4_2_a_declared_wide_charset_must_match_the_zero_bytes() -> TestResult 
 /// (`00 20` is U+2000, `00 30` is U+3000), followed by a UTF-16LE document,
 /// was read by its bytes as UTF-16BE noise while Json.NET skips the
 /// whitespace and reads the document. At `1e882eb` every row was `Allow`.
+///
+/// B58: a body that names its byte order (`charset=utf-16le`) is read by
+/// Lane 1 in that order whatever its first bytes show, so Lane 1 may refuse
+/// its injection (in `body(transcoded)`) before the scanner refuses its
+/// charset. Either refusal holds the request.
 #[tokio::test]
 async fn r5_1_an_orderless_utf16_charset_is_little_endian() -> TestResult {
     let engine = shipped_engine()?;
@@ -1710,7 +1792,11 @@ async fn r5_1_an_orderless_utf16_charset_is_little_endian() -> TestResult {
                 let mut body = lead.to_vec();
                 body.extend_from_slice(&utf16(document, false, false));
                 let verdict = drive_body(&engine, Some(content_type), &body).await;
-                if !verdict.failed_closed("charset") {
+                let read_in_its_order = content_type.ends_with("utf-16le")
+                    && verdict.blocked()
+                    && verdict.rule == "SQLI-001"
+                    && verdict.detail.contains("body(transcoded");
+                if !verdict.failed_closed("charset") && !read_in_its_order {
                     wrong.push(format!("{content_type} document {n} lead {lead:02X?}: {verdict:?}"));
                 }
             }
@@ -1762,7 +1848,8 @@ async fn r5_2_a_root_string_behind_a_nul_is_read_under_the_stream_types() -> Tes
             for lead in leads {
                 let mut body = lead.to_vec();
                 body.extend_from_slice(string.as_bytes());
-                let verdict = drive_body(&engine, Some(media), &body).await;
+                // The CRS alone: Lane 1 reads these bodies too since B58.
+                let verdict = drive_body_crs(&engine, Some(media), &body).await;
                 if !seen_by_crs(&verdict) {
                     wrong.push(format!("{media} string {n} lead {lead:02X?}: {verdict:?}"));
                 }
@@ -2041,8 +2128,32 @@ async fn benign_large_bodies_pass() -> TestResult {
             label.starts_with("B4") || body.len() >= 1024 * 1024,
             "{label} is too small"
         );
-        let verdict = drive_body(&engine, Some(content_type), &body).await;
+        // B58: up to 1 MiB of data is read by default and a larger body is
+        // refused; these are larger, so they run on a host whose limit is
+        // raised to 2 MiB, where Lane 1 reads every window of them too.
+        let verdict = drive_body_on(&engine, &large_body_host(), Some(content_type), &body).await;
         assert!(verdict.allowed(), "{label}: {verdict:?}");
+        let default = drive_body(&engine, Some(content_type), &body).await;
+        let expected = if body.len() > 1024 * 1024 {
+            "BODY-LIMIT-001"
+        } else {
+            "-"
+        };
+        assert!(
+            default.rule == expected && (default.allowed() || default.action == Action::Block(413)),
+            "{label} at the default limit: {default:?}"
+        );
     }
     Ok(())
+}
+
+/// The default host with `defense_config.max_data_body_bytes` at 2 MiB.
+fn large_body_host() -> Arc<HostConfig> {
+    Arc::new(HostConfig {
+        defense_config: DefenseConfig {
+            max_data_body_bytes: Some(2 * 1024 * 1024),
+            ..DefenseConfig::default()
+        },
+        ..(*host()).clone()
+    })
 }
