@@ -21,7 +21,9 @@
 //! row per line: `<scope>\t<verdict>\t<input>`, where the scope is `query`
 //! (the raw value of a `host` query parameter), `text/plain` (the body shapes
 //! of [`text_plain_bodies`]), `form` (a `host=` form body), `json` (the
-//! input as a whole `application/json` body) or `path` (the request path), the
+//! input as a whole `application/json` body), `path` (the request path) or
+//! `header` (the value of a `Referer` header, percent-encoded only when it
+//! holds a CR or LF, which a header cannot carry raw), the
 //! verdict is `block` or `pass`, and the input is a Rust string literal (`\n`,
 //! `\r`, `\t`, `\"`, `\'`, `\\` and `\u{…}` escapes). Lines starting with `#`
 //! are comments.
@@ -500,6 +502,7 @@ const XSS_UNQUOTED_ATTRIBUTE_VALUE: &str = include_str!("fixtures/lane1/xss_unqu
 const TRAVERSAL_LONG_PATH_PARAMETER: &str = include_str!("fixtures/lane1/traversal_long_path_parameter.tsv");
 const SHELL_EXPANSION_SPLIT: &str = include_str!("fixtures/lane1/shell_expansion_split.tsv");
 const BENIGN_NEAR_MISSES: &str = include_str!("fixtures/lane1/benign_near_misses.tsv");
+const COMMAND_BEHIND_A_BLANK_HEAD: &str = include_str!("fixtures/lane1/command_behind_a_blank_head.tsv");
 
 /// Where a fixture row's input goes.
 #[derive(Debug, Clone, Copy)]
@@ -509,6 +512,7 @@ enum Scope {
     Form,
     Json,
     Path,
+    Header,
 }
 
 #[derive(Debug)]
@@ -539,6 +543,7 @@ fn parse_rows(fixture: &str) -> Result<Vec<Row>, String> {
             "form" => Scope::Form,
             "json" => Scope::Json,
             "path" => Scope::Path,
+            "header" => Scope::Header,
             other => return Err(format!("line {line}: unknown scope {other:?}")),
         };
         let block = match verdict {
@@ -635,6 +640,21 @@ async fn row_verdicts(engine: &WafEngine, host: &Arc<HostConfig>, row: &Row) -> 
             let d = engine.inspect_with_state(&mut ctx, &mut state).await;
             vec![(format!("path {raw:?}"), Verdict::from_decision(&d))]
         }
+        Scope::Header => {
+            let value = if raw.contains(['\r', '\n']) {
+                pct(raw)
+            } else {
+                raw.to_string()
+            };
+            let mut headers = HashMap::new();
+            headers.insert("user-agent".into(), BROWSER_UA.into());
+            headers.insert("referer".into(), value.clone());
+            let mut ctx = base_ctx("GET", "/ping", String::new(), headers);
+            ctx.host_config = Arc::clone(host);
+            let mut state = engine.new_content_inspection_state();
+            let d = engine.inspect_with_state(&mut ctx, &mut state).await;
+            vec![(format!("referer {value:?}"), Verdict::from_decision(&d))]
+        }
     }
 }
 
@@ -692,6 +712,13 @@ async fn traversal_long_path_parameter_rows_block() -> TestResult {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shell_expansion_split_rows_block() -> TestResult {
     check_fixture("shell_expansion_split", SHELL_EXPANSION_SPLIT).await
+}
+
+/// Regression audit RA-02 (B57): a command behind a head that holds blanks,
+/// option flags or quotes (`8.8.8.8 -c1;w'h'oami`, `a b|id`), in every scope.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn command_behind_a_blank_head_rows_block() -> TestResult {
+    check_fixture("command_behind_a_blank_head", COMMAND_BEHIND_A_BLANK_HEAD).await
 }
 
 /// The review's benign rows (quoted CSV, contractions, prose that names a
