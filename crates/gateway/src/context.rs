@@ -112,6 +112,38 @@ const fn fold_separator(name: &str) -> &'static str {
     }
 }
 
+/// The `Cookie` lines of `headers` joined into the one line the detectors
+/// inspect, or `None` when the request carries at most one `Cookie` line.
+///
+/// The origin must parse the cookie string the WAF inspected. Several
+/// `Cookie` lines reach an HTTP/1.1 origin as they came, and servers join them
+/// differently: gunicorn, wsgiref, the Werkzeug development server and Tornado
+/// join them with `,`, which can turn values the detectors read apart into one
+/// quoted value, and two plain lines `a=1` and `b=2` into one cookie `a` with
+/// the value `1,b=2`. [`fold_request_headers`] joins them with `"; "`, and
+/// the origin is sent that join as its only `Cookie` line. It is the join
+/// RFC 9113 §8.2.3 prescribes for HTTP/2 cookie crumbs forwarded over HTTP/1.1.
+///
+/// The bytes are joined as sent, so the origin decodes them exactly as the
+/// fold did ([`decode_header_value`]). The fold's bounds
+/// ([`MAX_HEADER_VALUES_PER_NAME`], [`MAX_FOLDED_HEADER_BYTES`]) refuse an
+/// oversized request before it is forwarded, so the join is never larger than
+/// what the detectors read.
+#[must_use]
+pub fn joined_cookie_lines(headers: &HeaderMap) -> Option<Vec<u8>> {
+    let lines = headers.get_all(http::header::COOKIE);
+    lines.iter().nth(1)?;
+    let separator = fold_separator("cookie").as_bytes();
+    let mut joined = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        if index > 0 {
+            joined.extend_from_slice(separator);
+        }
+        joined.extend_from_slice(line.as_bytes());
+    }
+    Some(joined)
+}
+
 /// Fold a parsed [`HeaderMap`] into the flat `name → value` map used by
 /// [`RequestCtx`], preserving **every** value of a repeated header name.
 ///
@@ -746,6 +778,42 @@ mod tests {
             map.append(name, value);
         }
         map
+    }
+
+    /// Several `Cookie` lines join into the fold the detectors read, byte for
+    /// byte and in order; one line, or none, is left as it is.
+    #[test]
+    fn cookie_lines_join_into_the_inspected_fold() {
+        let map = header_map(&[("cookie", "prefs=\"x"), ("accept", "*/*"), ("cookie", "b=2;c=3")]);
+        let joined = joined_cookie_lines(&map).expect("two lines join");
+        assert_eq!(joined, b"prefs=\"x; b=2;c=3");
+        let folded = fold_request_headers(&map);
+        assert_eq!(
+            folded.headers.get("cookie").map(String::as_bytes),
+            Some(joined.as_slice())
+        );
+
+        // A byte that is not UTF-8 is joined as sent; the fold reads it as
+        // Latin-1.
+        let mut map = HeaderMap::new();
+        map.append(http::header::COOKIE, HeaderValue::from_static("a=1"));
+        map.append(
+            http::header::COOKIE,
+            HeaderValue::from_bytes(b"b=\xe9").expect("valid header value bytes"),
+        );
+        assert_eq!(joined_cookie_lines(&map).as_deref(), Some(&b"a=1; b=\xe9"[..]));
+        assert_eq!(
+            fold_request_headers(&map).headers.get("cookie").map(String::as_str),
+            Some("a=1; b=\u{e9}")
+        );
+
+        for map in [
+            header_map(&[("cookie", "a=1;  b=2")]),
+            header_map(&[("accept", "*/*")]),
+            HeaderMap::new(),
+        ] {
+            assert_eq!(joined_cookie_lines(&map), None, "{map:?}");
+        }
     }
 
     // ── Bypass 1: duplicate headers ──────────────────────────────────────────

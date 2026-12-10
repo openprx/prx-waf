@@ -52,6 +52,9 @@ h3 = { workspace = true, features = ["held-bytes-probe"] }
 waf-storage = { path = "../waf-storage", features = ["test-support"] }
 # Test-only: `tests/log_bounds.rs` reads the WARN lines the gateway writes.
 tracing-subscriber = { workspace = true }
+# Test-only: an HTTP/2 client, so `tests/cookie_lines.rs` sends cookie crumbs
+# over h2c. The version Pingora already pulls in.
+h2 = { workspace = true }
 
 [lints]
 workspace = true
