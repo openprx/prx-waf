@@ -2093,7 +2093,15 @@ mod tests {
             BudgetEvent::BodyDataLimitForward.labels(),
             ("request_body", "data_limit_forward")
         );
-        assert_eq!(BudgetEvent::ALL.last(), Some(&BudgetEvent::BodyDataLimitForward));
+        // Appended in order; B56's CRS body deadline was appended after them.
+        assert_eq!(
+            BudgetEvent::ALL.iter().rev().nth(1),
+            Some(&BudgetEvent::BodyDataLimitForward)
+        );
+        assert_eq!(
+            BudgetEvent::ALL.iter().rev().nth(2),
+            Some(&BudgetEvent::BodyDataLimitReject)
+        );
 
         let m = Metrics::new(0);
         let text = m.encode().expect("encode");
