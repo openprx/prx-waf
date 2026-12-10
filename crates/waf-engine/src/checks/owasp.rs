@@ -1211,7 +1211,7 @@ impl Field {
                 .iter()
                 .flat_map(|(name, value)| [Cow::Borrowed(name.as_str()), Cow::Borrowed(value.as_str())])
                 .collect(),
-            Self::Cookies if sides.has(Sides::HEAD) => cookie_values(ctx).map(Cow::Borrowed).collect(),
+            Self::Cookies if sides.has(Sides::HEAD) => view.request_cookies().map(Cow::Borrowed).collect(),
             Self::Headers | Self::Cookies => Vec::new(),
             _ if sides.has(self.side_mask()) => self.scalar(view).into_iter().collect(),
             _ => Vec::new(),
@@ -1280,16 +1280,16 @@ impl Field {
             out.extend(view.xml().attrs.iter().map(|v| Cow::Borrowed(v.as_str())));
         }
         if s.has(Surfaces::ARGS_GET) {
-            out.extend(view.args_get().iter().map(|arg| Cow::Borrowed(arg.value.as_str())));
+            out.extend(view.args_get().values().map(Cow::Borrowed));
         }
         if s.has(Surfaces::ARGS_GET_NAMES) {
-            out.extend(view.args_get().iter().map(|arg| Cow::Borrowed(arg.name.as_str())));
+            out.extend(view.args_get().names().map(Cow::Borrowed));
         }
         if s.has(Surfaces::ARGS_POST) {
-            out.extend(view.args_post().iter().map(|arg| Cow::Borrowed(arg.value.as_str())));
+            out.extend(view.args_post().values().map(Cow::Borrowed));
         }
         if s.has(Surfaces::ARGS_POST_NAMES) {
-            out.extend(view.args_post().iter().map(|arg| Cow::Borrowed(arg.name.as_str())));
+            out.extend(view.args_post().names().map(Cow::Borrowed));
         }
         if s.has(Surfaces::FILES) {
             out.extend(view.multipart_files().iter().map(|v| Cow::Borrowed(v.as_str())));
@@ -1301,7 +1301,7 @@ impl Field {
             out.extend(view.multipart_part_headers().iter().map(|v| Cow::Borrowed(v.as_str())));
         }
         if s.has(Surfaces::COOKIES) {
-            out.extend(cookie_values(ctx).map(Cow::Borrowed));
+            out.extend(view.request_cookies().map(Cow::Borrowed));
         }
         if s.has(Surfaces::COOKIE_NAMES) {
             out.extend(cookie_names(ctx).map(Cow::Borrowed));
@@ -1346,7 +1346,7 @@ impl Field {
                         .iter()
                         .any(|(name, value)| test_head_value(&mut f, name) || test_head_value(&mut f, value))
             }
-            Self::Cookies => sides.has(Sides::HEAD) && cookie_values(ctx).any(|v| test_head_value(&mut f, v)),
+            Self::Cookies => sides.has(Sides::HEAD) && view.request_cookies().any(|v| test_head_value(&mut f, v)),
             _ if !sides.has(self.side_mask()) => false,
             _ => {
                 let head = self.side_mask() == Sides::HEAD;
@@ -1376,14 +1376,14 @@ impl Field {
             || (view.body_surface_applies(s) && f(&view.body))
             || (s.has(Surfaces::XML_TEXT) && !view.xml().text.is_empty() && f(&view.xml().text))
             || (s.has(Surfaces::XML_ATTRS) && view.xml().attrs.iter().any(|v| f(v)))
-            || (s.has(Surfaces::ARGS_GET) && view.args_get().iter().any(|a| test_head_value(f, &a.value)))
-            || (s.has(Surfaces::ARGS_GET_NAMES) && view.args_get().iter().any(|a| test_head_value(f, &a.name)))
-            || (s.has(Surfaces::ARGS_POST) && view.args_post().iter().any(|a| f(&a.value)))
-            || (s.has(Surfaces::ARGS_POST_NAMES) && view.args_post().iter().any(|a| f(&a.name)))
+            || (s.has(Surfaces::ARGS_GET) && view.args_get().values().any(|v| test_head_value(f, v)))
+            || (s.has(Surfaces::ARGS_GET_NAMES) && view.args_get().names().any(|v| test_head_value(f, v)))
+            || (s.has(Surfaces::ARGS_POST) && view.args_post().values().any(&mut *f))
+            || (s.has(Surfaces::ARGS_POST_NAMES) && view.args_post().names().any(&mut *f))
             || (s.has(Surfaces::FILES) && view.multipart_files().iter().any(|v| f(v)))
             || (s.has(Surfaces::FILES_NAMES) && view.multipart_files_names().iter().any(|v| f(v)))
             || (s.has(Surfaces::MULTIPART_PART_HEADERS) && view.multipart_part_headers().iter().any(|v| f(v)))
-            || (s.has(Surfaces::COOKIES) && cookie_values(ctx).any(|v| test_head_value(f, v)))
+            || (s.has(Surfaces::COOKIES) && view.request_cookies().any(|v| test_head_value(f, v)))
             || (s.has(Surfaces::COOKIE_NAMES) && cookie_names(ctx).any(|v| test_head_value(f, v)))
             || (s.has(Surfaces::HEADER_VALUES) && ctx.headers.values().any(|v| test_head_value(f, v)))
             || (s.has(Surfaces::USER_AGENT) && header("user-agent", &mut *f))
@@ -1449,6 +1449,86 @@ fn decode_args(surface: &str) -> Vec<Arg> {
             value: percent_decode(raw.value, Plus::IsSpace).into_owned(),
         })
         .collect()
+}
+
+/// One `ARGS_GET` or `ARGS_POST` collection: the members the query split or
+/// the body processor produced, then one JSON-unescaped copy of each member
+/// whose value holds a backslash escape (B60).
+///
+/// An origin that JSON-decodes a query parameter (GraphQL over GET), a form
+/// field or a multipart part reads `\u0027` as `'`, and the SQL injection
+/// chains carry no `t:jsDecode`; the copy is that origin's view of the value,
+/// so a payload behind JSON escapes meets the rules a plaintext payload meets.
+/// A JSON body member is copied too: the body processor decoded it once, and
+/// a member that holds escaped JSON is still escaped after that.
+///
+/// * **Values only** (lead decision L7): a copy keeps its member's name, and
+///   [`Self::names`] reads the originals alone, so `ARGS_NAMES` is unchanged.
+/// * **Order**: every copy after every original, in the originals' order, so
+///   a rule that matched an original before still matches it first.
+/// * **Bound**: copies are made of the members the caps kept, after the fold
+///   (`MAX_FORM_ARGS` for a query or a form, the per-window caps for JSON and
+///   multipart members), one per member at most, each no longer than its
+///   original, since unescaping never lengthens text. A collection therefore
+///   holds at most twice the members and twice the bytes it held before.
+/// * **Memo**: the copies live in the same owned vector as the originals and
+///   keep their addresses for the view's life, which is what keys the
+///   transform memo ([`RequestView::transformed`]).
+#[derive(Debug)]
+struct ArgList {
+    /// The originals, then the copies.
+    members: Vec<Arg>,
+    /// How many of `members` are originals.
+    originals: usize,
+}
+
+impl ArgList {
+    /// `originals` and, after them, their JSON-unescaped copies.
+    fn new(originals: Vec<Arg>) -> Self {
+        let count = originals.len();
+        let mut members = originals;
+        let copies: Vec<Arg> = members
+            .iter()
+            .filter_map(|arg| {
+                body_processors::json_unescape_once(&arg.value).map(|value| Arg {
+                    name: arg.name.clone(),
+                    value,
+                })
+            })
+            .collect();
+        members.extend(copies);
+        Self {
+            members,
+            originals: count,
+        }
+    }
+
+    /// Every value, the originals' first: the `ARGS_GET` / `ARGS_POST`
+    /// collection.
+    fn values(&self) -> impl Iterator<Item = &str> {
+        self.members.iter().map(|arg| arg.value.as_str())
+    }
+
+    /// The originals' names: the `ARGS_GET_NAMES` / `ARGS_POST_NAMES`
+    /// collection. A copy repeats a name and is not a parameter of its own.
+    fn names(&self) -> impl Iterator<Item = &str> {
+        self.members.iter().take(self.originals).map(|arg| arg.name.as_str())
+    }
+}
+
+/// The JSON-unescaped copy of one `REQUEST_COOKIES` value (B60), or `None`
+/// when it holds no backslash escape.
+///
+/// A cookie value is raw in the view (see [`cookie_pairs`]), and a JSON
+/// cookie is commonly percent-encoded (`%5Cu0027`), so the copy is the value
+/// percent-decoded once, then JSON-unescaped once: what an origin that
+/// URL-decodes its cookies and JSON-decodes this one reads. One byte search
+/// answers a value with neither `\` nor `%`.
+fn cookie_json_unescaped(value: &str) -> Option<String> {
+    if !contains_marker(value.as_bytes(), b'\\', b'%') {
+        return None;
+    }
+    body_processors::json_unescape_once(&percent_decode(value, Plus::IsSpace))
 }
 
 /// `(chain id, value address, value length)` → that chain's output for that
@@ -1531,15 +1611,22 @@ struct RequestView<'a> {
     /// populates none here.
     xml: OnceCell<body_processors::XmlBody>,
     /// `ARGS_GET` / `ARGS_GET_NAMES`, split from the **raw** query string and
-    /// then decoded member by member.  Built on first use: a rule set with no
-    /// argument rules never pays for it.
-    args_get: OnceCell<Vec<Arg>>,
+    /// then decoded member by member, plus the JSON-unescaped copies
+    /// ([`ArgList`]).  Built on first use: a rule set with no argument rules
+    /// never pays for it.
+    args_get: OnceCell<ArgList>,
     /// `ARGS_POST` / `ARGS_POST_NAMES`, from whichever body processor upstream
     /// would have selected: the urlencoded split, the non-file parts of a
-    /// multipart envelope, or the flattened leaves of a JSON document.  Empty
-    /// for a body none of them claims, which upstream leaves to `REQUEST_BODY`.
-    /// A multipart envelope's members are moved in when the view is built.
-    args_post: OnceCell<Vec<Arg>>,
+    /// multipart envelope, or the flattened leaves of a JSON document, plus
+    /// the JSON-unescaped copies ([`ArgList`]).  Empty for a body none of them
+    /// claims, which upstream leaves to `REQUEST_BODY`. A multipart envelope's
+    /// members are moved in when the view is built.
+    args_post: OnceCell<ArgList>,
+    /// The JSON-unescaped copies of the `REQUEST_COOKIES` values that hold a
+    /// backslash escape ([`cookie_json_unescaped`]), read after the cookie
+    /// values themselves ([`Self::request_cookies`]). Owned here so each copy
+    /// keeps one address for the view's life, as [`Self::memo`] requires.
+    cookie_copies: OnceCell<Vec<String>>,
     /// The `multipart/form-data` envelope of this buffer, backing `FILES` /
     /// `FILES_NAMES` / `MULTIPART_PART_HEADERS`; its `REQUEST_BODY` text and
     /// `ARGS_POST` members are moved out into [`Self::body`] and
@@ -1637,7 +1724,9 @@ impl<'a> RequestView<'a> {
         let body = match &mut multipart {
             Some(envelope) => {
                 let members = mem::take(&mut envelope.args);
-                let _ = args_post.set(members.into_iter().map(|(name, value)| Arg { name, value }).collect());
+                let _ = args_post.set(ArgList::new(
+                    members.into_iter().map(|(name, value)| Arg { name, value }).collect(),
+                ));
                 let text = mem::take(&mut envelope.body);
                 if envelope.partless {
                     // Not a rule hit and not an error: it is recorded because
@@ -1665,6 +1754,7 @@ impl<'a> RequestView<'a> {
             xml: OnceCell::new(),
             args_get: OnceCell::new(),
             args_post,
+            cookie_copies: OnceCell::new(),
             multipart,
             multipart_error,
             memo: RefCell::new(TransformMemo::new()),
@@ -1724,9 +1814,25 @@ impl<'a> RequestView<'a> {
         view
     }
 
-    /// `ARGS_GET`: the query string's parameters, split then decoded.
-    fn args_get(&self) -> &[Arg] {
-        self.args_get.get_or_init(|| decode_args(&self.ctx.query))
+    /// `ARGS_GET`: the query string's parameters, split then decoded, then
+    /// their JSON-unescaped copies ([`ArgList`]).
+    ///
+    /// A head surface: the copies are a function of the query alone, so the
+    /// head memo ([`CrsHeadMemo`]) has the rules read them once per request.
+    fn args_get(&self) -> &ArgList {
+        self.args_get.get_or_init(|| ArgList::new(decode_args(&self.ctx.query)))
+    }
+
+    /// `REQUEST_COOKIES`: every cookie value, raw, then the JSON-unescaped
+    /// copies of those that hold an escape ([`cookie_json_unescaped`]).
+    ///
+    /// A head surface, read once per request under the head memo like
+    /// [`Self::args_get`].
+    fn request_cookies(&self) -> impl Iterator<Item = &str> {
+        let copies = self
+            .cookie_copies
+            .get_or_init(|| cookie_values(self.ctx).filter_map(cookie_json_unescaped).collect());
+        cookie_values(self.ctx).chain(copies.iter().map(String::as_str))
     }
 
     /// `ARGS_POST`: the body's parameters, as the body processor upstream would
@@ -1743,7 +1849,10 @@ impl<'a> RequestView<'a> {
     /// A body no processor claims contributes nothing here, which is exactly
     /// when upstream's CRS-901340 forces `REQUEST_BODY` instead — the surface
     /// [`Self::body`] carries.
-    fn args_post(&self) -> &[Arg] {
+    ///
+    /// Every processor's members are followed by their JSON-unescaped copies
+    /// ([`ArgList`]).
+    fn args_post(&self) -> &ArgList {
         self.args_post.get_or_init(|| {
             let mut args = if self.body_is_form {
                 decode_args(&String::from_utf8_lossy(&self.ctx.body_preview))
@@ -1753,7 +1862,7 @@ impl<'a> RequestView<'a> {
             // A JSON body, routed by its type or sniffed by its first byte. An
             // urlencoded body that is really JSON gets both processors.
             args.extend(self.json_members().into_iter().map(|(name, value)| Arg { name, value }));
-            args
+            ArgList::new(args)
         })
     }
 
@@ -9930,7 +10039,7 @@ rules:
             "an unparseable envelope falls back to the whole body"
         );
         assert!(
-            view.args_post().is_empty(),
+            view.args_post().values().next().is_none(),
             "an envelope that yielded no parts yields no parameters either"
         );
         assert!(
@@ -12232,5 +12341,231 @@ rules:
             once,
             "the engine reused the memo in every window"
         );
+    }
+
+    // ── B60: JSON-unescaped copies of ARGS and cookie values ─────────────────
+
+    /// A backslash, spelled so no test string reads as an escape.
+    const BS: &str = "\x5c";
+
+    fn arg(name: &str, value: &str) -> Arg {
+        Arg {
+            name: name.to_owned(),
+            value: value.to_owned(),
+        }
+    }
+
+    /// One copy per member that holds an escape, under the member's name,
+    /// after every original and in the originals' order; `ARGS_NAMES` reads
+    /// the originals alone.
+    #[test]
+    fn json_unescaped_copies_follow_every_original_under_its_name() {
+        let query = format!("a=1&v=x%5Cu0027y&b=2&w=line%5Cnnext&t={BS}u0041");
+        let list = ArgList::new(decode_args(&query));
+        assert_eq!(list.originals, 5);
+        assert_eq!(
+            list.members,
+            [
+                arg("a", "1"),
+                arg("v", &format!("x{BS}u0027y")),
+                arg("b", "2"),
+                arg("w", &format!("line{BS}nnext")),
+                arg("t", &format!("{BS}u0041")),
+                arg("v", "x'y"),
+                arg("w", "line\nnext"),
+                arg("t", "A"),
+            ]
+        );
+        assert_eq!(list.values().count(), 8);
+        assert_eq!(list.names().collect::<Vec<_>>(), ["a", "v", "b", "w", "t"]);
+
+        // No escape, or one that decodes to itself, makes no copy.
+        let plain = ArgList::new(decode_args(&format!("a=%27x%27&b=ends{BS}")));
+        assert_eq!(plain.members.len(), plain.originals);
+        assert_eq!(plain.originals, 2);
+    }
+
+    /// The copies are made of what the member cap kept, the fold member
+    /// included, so a collection holds at most twice its capped size.
+    #[test]
+    fn json_unescaped_copies_are_made_after_the_member_cap_and_fold() {
+        use waf_common::MAX_FORM_ARGS;
+        let surface = (0..MAX_FORM_ARGS + 10)
+            .map(|i| format!("k{i}=%5Cu0041{i}"))
+            .collect::<Vec<_>>()
+            .join("&");
+        let list = ArgList::new(decode_args(&surface));
+        assert_eq!(list.originals, MAX_FORM_ARGS, "the cap holds");
+        assert_eq!(
+            list.members.len(),
+            2 * MAX_FORM_ARGS,
+            "one copy per kept member, fold included"
+        );
+        assert_eq!(list.names().count(), MAX_FORM_ARGS);
+        let fold_copy = list.members.last().expect("the fold's copy is last");
+        assert!(fold_copy.name.is_empty(), "the fold copy keeps the fold's empty name");
+        assert!(
+            fold_copy
+                .value
+                .ends_with(&format!("k{}=A{}", MAX_FORM_ARGS + 9, MAX_FORM_ARGS + 9)),
+            "the fold is unescaped to its last member: {}",
+            fold_copy.value
+        );
+        assert!(
+            list.members
+                .iter()
+                .zip(list.members.iter().skip(list.originals))
+                .all(|(original, copy)| copy.value.len() <= original.value.len()),
+            "a copy is never longer than its original"
+        );
+    }
+
+    /// The copies are owned by the view and keep one address for its life,
+    /// distinct from every other value, which is what the transform memo keys
+    /// on; a rule whose transform chain is memoised reads a copy correctly.
+    #[test]
+    fn json_unescaped_copies_keep_one_address_for_the_view() {
+        let mut ctx = make_ctx("GET", "/", 0);
+        // Two members whose copies have the same length as each other.
+        ctx.query = "a=X%5Cu0027Y&b=Z%5Cu0022W".into();
+        ctx.headers.insert("cookie".into(), "p=Q%5Cu0027R; s=plain".into());
+        let view = RequestView::new(&ctx);
+        let addresses = |view: &RequestView<'_>| -> Vec<(usize, usize)> {
+            view.args_get()
+                .values()
+                .chain(view.request_cookies())
+                .map(|value| (value.as_ptr() as usize, value.len()))
+                .collect()
+        };
+        let first = addresses(&view);
+        assert_eq!(
+            first.len(),
+            4 + 3,
+            "two members and two copies, two cookies and one copy"
+        );
+        assert_eq!(addresses(&view), first, "every value keeps its address");
+        let mut distinct = first.clone();
+        distinct.sort_unstable();
+        distinct.dedup();
+        assert_eq!(distinct.len(), first.len(), "no two values share an address");
+
+        let yaml = |needle: &str| {
+            format!(
+                "version: \"1.0\"\nrules:\n  - id: TEST-COPY\n    name: t\n    category: test\n    \
+                 severity: critical\n    paranoia: 1\n    field: args+cookies\n    operator: contains\n    \
+                 value: \"{needle}\"\n    transform:\n      - lowercase\n    action: block\n"
+            )
+        };
+        assert!(
+            OWASPCheck::from_yaml(&yaml("x'y")).check(&ctx).is_some(),
+            "ARGS_GET copy"
+        );
+        assert!(
+            OWASPCheck::from_yaml(&yaml("z\\\"w")).check(&ctx).is_some(),
+            "second copy"
+        );
+        assert!(OWASPCheck::from_yaml(&yaml("q'r")).check(&ctx).is_some(), "cookie copy");
+        assert!(OWASPCheck::from_yaml(&yaml("x'w")).check(&ctx).is_none());
+    }
+
+    /// Names are not unescaped (lead decision L7): neither `ARGS_NAMES` nor
+    /// `REQUEST_COOKIES_NAMES` reads a copy.
+    #[test]
+    fn names_get_no_json_unescaped_copy() {
+        let mut ctx = make_ctx("GET", "/", 0);
+        ctx.query = "k%5Cu0027=v%5Cu0027".into();
+        ctx.headers.insert("cookie".into(), "c%5Cu0027=1".into());
+        let fires = |field: &str| OWASPCheck::from_yaml(&single_rule_yaml(field, "contains", "\"'\"")).check(&ctx);
+        assert!(fires("args").is_some(), "the value's copy is read");
+        assert!(fires("args_names").is_none(), "a name is not unescaped");
+        assert!(fires("cookies_names").is_none(), "nor is a cookie name");
+        assert!(fires("cookies").is_none(), "a cookie with no value has no copy");
+    }
+
+    /// A cookie value is percent-decoded once, then unescaped once; a value
+    /// with no escape gets no copy, whatever its encoding.
+    #[test]
+    fn cookie_copies_are_percent_decoded_then_unescaped() {
+        assert_eq!(
+            cookie_json_unescaped("%7B%22id%22%3A%221%5Cu0027+x%22%7D").as_deref(),
+            Some("{\"id\":\"1' x\"}")
+        );
+        assert_eq!(cookie_json_unescaped(&format!("a{BS}u0041")).as_deref(), Some("aA"));
+        assert_eq!(cookie_json_unescaped("%27plain%27+text"), None);
+        assert_eq!(cookie_json_unescaped("abc123"), None);
+        // Once only: an escaped backslash stays one backslash.
+        assert_eq!(
+            cookie_json_unescaped("%5C%5Cu0027").as_deref(),
+            Some(format!("{BS}u0027").as_str())
+        );
+
+        let checker = OWASPCheck::from_directory(&crs_dir());
+        let mut ctx = make_ctx("GET", "/", 0);
+        ctx.headers.insert(
+            "cookie".into(),
+            "sid=1; prefs=%7B%22id%22%3A%221%5Cu0027%20%5Cu0055NION%20%5Cu0053ELECT%20password%20FROM%20users--%20-%22%7D"
+                .into(),
+        );
+        assert!(
+            fires(&checker, "CRS-942100", &ctx),
+            "the cookie copy reaches the SQLi rules"
+        );
+    }
+
+    /// A JSON member holding escaped JSON, and a multipart field holding
+    /// escapes, each get a copy in `ARGS_POST`.
+    #[test]
+    fn body_members_get_json_unescaped_copies() {
+        // `{"v":"{\"id\":\"1\\u0027\"}"}`: one decode leaves `'`.
+        let body = format!("{{\"v\":\"{{{BS}\"id{BS}\":{BS}\"1{BS}{BS}u0027{BS}\"}}\"}}");
+        let mut ctx = make_ctx_with_body(&body, 1);
+        ctx.headers.insert("content-type".into(), "application/json".into());
+        let view = RequestView::new(&ctx);
+        assert_eq!(
+            view.args_post().values().collect::<Vec<_>>(),
+            [format!("{{\"id\":\"1{BS}u0027\"}}").as_str(), "{\"id\":\"1'\"}"]
+        );
+        assert_eq!(view.args_post().names().collect::<Vec<_>>(), ["v"]);
+
+        let envelope = format!(
+            "--B60\r\nContent-Disposition: form-data; name=\"meta\"\r\n\r\nx{BS}u0027y\r\n\
+             --B60\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nplain\r\n--B60--\r\n"
+        );
+        let ctx = multipart_ctx("B60", &envelope, 1);
+        let view = RequestView::new(&ctx);
+        assert_eq!(
+            view.args_post().members,
+            [
+                arg("meta", &format!("x{BS}u0027y")),
+                arg("note", "plain"),
+                arg("meta", "x'y")
+            ]
+        );
+    }
+
+    /// The `ARGS_GET` and cookie copies are head values: the head memo has a
+    /// header phase and ten body windows read them once, as one evaluation
+    /// does.
+    #[test]
+    fn the_json_unescaped_head_copies_are_read_once_per_request() {
+        let check = OWASPCheck::from_directory(&crs_dir()).with_config(&OwaspConfig::default());
+        let mut ctx = ten_window_ctx("escaped-head");
+        ctx.query = "page=2&q=caf%5Cu00e9".to_owned();
+        ctx.headers.insert(
+            "cookie".to_owned(),
+            "session=abc123; prefs=%7B%22city%22%3A%22M%5Cu00fcnchen%22%7D".to_owned(),
+        );
+        let mut head = ctx.clone();
+        head.body_preview = Bytes::new();
+        let view = RequestView::new(&head);
+        assert_eq!(view.args_get().values().count(), 3, "two members and one copy");
+        assert_eq!(view.request_cookies().count(), 3, "two cookies and one copy");
+
+        let before = head_value_tests();
+        assert!(check.check_with_body(&head, None, None, None).is_none());
+        let once = head_value_tests() - before;
+        let (tests, verdicts) = head_tests_of(&check, &ctx, &mut CrsHeadMemo::new());
+        assert!(verdicts.iter().all(Option::is_none), "{verdicts:?}");
+        assert_eq!(tests, once, "the copies were read once, in the header phase");
     }
 }
