@@ -88,9 +88,12 @@
 //! first; Jetty by its part `charset`, else the `_charset_` field, else the
 //! request's `charset`; Tomcat and Django by the request's `charset` alone;
 //! Spring and commons-fileupload by the part `charset` through their own
-//! parameter readers. A field's value is therefore always shown as its
-//! bytes, and besides that transcoded wherever an origin decodes it to other
-//! characters:
+//! parameter readers. Tomcat decodes the part header block in the request's
+//! `charset` too; a UTF-16 or UTF-32 header block holds a NUL in every ASCII
+//! character, and a header line with a NUL is
+//! [`StrictError::InvalidPartHeader`], so no header is read in it. A
+//! field's value is therefore always shown as its bytes, and besides that
+//! transcoded wherever an origin decodes it to other characters:
 //!
 //! * a UTF-16 or UTF-32 `charset` (parameter grammar of RFC 9110, as the
 //!   whole-body scanner reads it; any name of the table whole bodies share,
@@ -2797,6 +2800,37 @@ mod tests {
         }
         let body = format!("--b\r\n{cd}\r\n\r\na\0b\r\n--b--");
         assert_eq!(whole(B, body.as_bytes()).strict, NO_STRICT);
+    }
+
+    /// Tomcat decodes a part's header block in the request's `charset`: a
+    /// header block in the request's UTF-16 or UTF-32 is refused by the NUL
+    /// rule, whatever window edges cut it, and read raw.
+    #[test]
+    fn a_header_block_in_a_wide_request_charset_is_refused() {
+        let cd = "Content-Disposition: form-data; name=\"q\"";
+        for (charset, encode) in [
+            ("utf-16le", utf16le as fn(&str) -> Vec<u8>),
+            ("utf-16be", utf16be),
+            ("utf-32le", utf32le),
+        ] {
+            let content_type = format!("{REQUEST}; charset={charset}");
+            for headers in [format!("{cd}\r\n"), format!("{cd}\r\nContent-Type: text/plain\r\n")] {
+                let mut body = b"--b\r\n".to_vec();
+                body.extend(encode(&headers));
+                body.extend_from_slice(b"\r\n\r\n");
+                body.extend(encode("127.0.0.1;whoami"));
+                body.extend_from_slice(
+                    b"\r\n--b\r\nContent-Disposition: form-data; name=\"after\"\r\n\r\nSECRET\r\n--b--\r\n",
+                );
+                for step in CHARSET_STEPS {
+                    let run = request_step(&content_type, &body, step);
+                    let context = format!("{charset} {headers:?} step {step}");
+                    assert_eq!(run.strict, [(StrictError::InvalidPartHeader, 5)], "{context}");
+                    assert!(values(&run, "q").is_empty(), "{context}: no field is read");
+                    assert!(run.body().contains("SECRET"), "{context}: read raw");
+                }
+            }
+        }
     }
 
     /// The delimiter anywhere in the preamble or the epilogue is refused at

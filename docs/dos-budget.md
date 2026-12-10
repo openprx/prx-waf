@@ -223,6 +223,9 @@ and busboy by the part `charset`, ASP.NET Core by a byte-order mark first;
 Jetty by the part `charset`, else the `_charset_` field, else the request's
 `charset`; Tomcat and Django by the request's `charset` alone; Spring and
 commons-fileupload by the part `charset` through their own parameter readers.
+Tomcat decodes the part header block in the request's `charset` too; a UTF-16
+or UTF-32 header block holds a NUL in every ASCII character, and the rule that
+refuses a header line with a NUL (`invalid_part_header`) refuses it.
 A field is also transcoded, per part, when its `Content-Type` names UTF-16
 or UTF-32, when it has no `charset` and the request's `Content-Type` names
 one, or when its value opens with a UTF-16 or UTF-32 byte-order mark. The
