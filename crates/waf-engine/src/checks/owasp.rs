@@ -1969,6 +1969,13 @@ impl<'a> RequestView<'a> {
 /// structured-body refusal `BODY-200002`.
 const MULTIPART_STRICT_RULE_ID: &str = "BODY-200003";
 
+/// The `ModSecurity` rule id the strict multipart refusal is logged under in
+/// the rule-hit audit log.
+const MULTIPART_STRICT_CRS_ID: u32 = 200_003;
+
+/// Name of the strict multipart refusal.
+const MULTIPART_STRICT_RULE_NAME: &str = "Multipart request body failed strict validation";
+
 /// The request's `multipart/*` envelope, read with the boundary its
 /// `Content-Type` declares, and the strict-validation error it fails, if any,
 /// with the body byte that decided it.
@@ -2039,7 +2046,7 @@ fn multipart_strict_detection(ctx: &RequestCtx, (error, at): (StrictError, Optio
     let at = at.map_or_else(String::new, |at| format!(" at byte {at}"));
     DetectionResult {
         rule_id: Some(MULTIPART_STRICT_RULE_ID.to_owned()),
-        rule_name: "Multipart request body failed strict validation".to_owned(),
+        rule_name: MULTIPART_STRICT_RULE_NAME.to_owned(),
         phase: Phase::Owasp,
         detail: format!(
             "multipart request body failed strict validation ({}){at}: the parts inspected \
@@ -5302,7 +5309,7 @@ impl OWASPCheck {
         ctx: &RequestCtx,
         body: Option<body_processors::StructuredWindow>,
         window: Option<BodyWindow>,
-        mut memo: Option<&mut CrsHeadMemo>,
+        memo: Option<&mut CrsHeadMemo>,
     ) -> Option<DetectionResult> {
         if !ctx.host_config.defense_config.owasp_set {
             return None;
@@ -5325,13 +5332,59 @@ impl OWASPCheck {
         // window after it: the scanner hands a body-level error over once,
         // and a header-level one, which every window shows, is logged by the
         // buffer that starts the body. Blocking, every window refuses it.
+        //
+        // Logging, the window that holds the error is read by the rules too,
+        // as `ModSecurity` in `DetectionOnly` goes on with the phase after
+        // 200003: its audit lines are written, 200003's first, and the
+        // refusal stays the window's result.
         let starts_body = window.is_none_or(|window| window.offset == 0);
         if let Some(error) = view.multipart_error
             && (starts_body || error.1.is_some() || !ctx.host_config.log_only_mode)
         {
-            return Some(multipart_strict_detection(ctx, error));
+            let refusal = multipart_strict_detection(ctx, error);
+            if !ctx.host_config.log_only_mode {
+                return Some(refusal);
+            }
+            self.record_strict_audit(ctx, paranoia, error.0);
+            let _ = self.rules_verdict(ctx, &view, paranoia, memo);
+            return Some(refusal);
         }
+        self.rules_verdict(ctx, &view, paranoia, memo)
+    }
 
+    /// 200003 in the rule-hit audit log, the line `ModSecurity` writes for a
+    /// strict multipart error, so a `log_only` host's audit tooling sees the
+    /// refusal next to the rules that read the window.
+    fn record_strict_audit(&self, ctx: &RequestCtx, paranoia: u8, error: StrictError) {
+        let Some(sink) = self.audit.as_ref() else {
+            return;
+        };
+        let name = format!("{MULTIPART_STRICT_RULE_NAME} ({})", error.label());
+        let hit = RuleHit {
+            crs_id: Some(MULTIPART_STRICT_CRS_ID),
+            rule_ref: MULTIPART_STRICT_RULE_ID,
+            name: &name,
+            severity: Severity::Critical.label(),
+            score: 0,
+        };
+        let verdict = ScoreVerdict {
+            score: 0,
+            threshold: self.scoring.inbound_threshold,
+            paranoia,
+            reached_threshold: false,
+            phase: ScorePhase::Inbound,
+        };
+        sink.record_rule_hits(ctx, &[hit], verdict);
+    }
+
+    /// The rules' verdict on `view`, with their audit lines.
+    fn rules_verdict(
+        &self,
+        ctx: &RequestCtx,
+        view: &RequestView<'_>,
+        paranoia: u8,
+        mut memo: Option<&mut CrsHeadMemo>,
+    ) -> Option<DetectionResult> {
         // One wait-free load. `None` — no operator override anywhere, the
         // shipped state — leaves the loops below byte-for-byte what they were.
         let overrides = self.overrides.load();
@@ -5345,7 +5398,7 @@ impl OWASPCheck {
 
         if !self.scoring.enabled {
             // Escape hatch: pre-scoring behaviour, first match wins.
-            let rule = self.first_match(&self.rules, &view, paranoia, states, memo, ctx, ScorePhase::Inbound)?;
+            let rule = self.first_match(&self.rules, view, paranoia, states, memo, ctx, ScorePhase::Inbound)?;
             return Some(DetectionResult {
                 rule_id: Some(rule.id.clone()),
                 rule_name: rule.name.clone(),
@@ -5354,7 +5407,7 @@ impl OWASPCheck {
             });
         }
 
-        let (score, contributions) = match self.evaluate(&view, paranoia, states, memo) {
+        let (score, contributions) = match self.evaluate(view, paranoia, states, memo) {
             Evaluation::Denied { rule, contributions } => {
                 self.record_audit(
                     ctx,
@@ -10139,6 +10192,70 @@ rules:
             ..HostConfig::default()
         });
         assert!(checker.check(&off).is_none(), "CRS off means no CRS verdict");
+    }
+
+    /// On a `log_only` host the window that holds a strict multipart error
+    /// is read by the rules too, as `ModSecurity` in `DetectionOnly` goes on
+    /// after 200003: the audit log has the refusal under 200003 and the
+    /// rules' own lines, and the window's result is still the refusal. A
+    /// blocking host refuses before the rules read anything, as before.
+    #[test]
+    fn a_log_only_host_still_runs_the_rules_over_a_strict_multipart_error() {
+        let (checker, mut worker) =
+            with_audit(OWASPCheck::from_directory(&crs_dir()).with_config(&OwaspConfig::default()));
+        let part = |headers: &[&str], value: &str| {
+            let mut out = "--boundary\r\n".to_owned();
+            for header in headers {
+                out.push_str(header);
+                out.push_str("\r\n");
+            }
+            out.push_str("\r\n");
+            out.push_str(value);
+            out.push_str("\r\n");
+            out
+        };
+        let close = "--boundary--\r\n";
+        let utf7 = "Content-Type: text/plain; charset=utf-7";
+        let field = |name: &str| format!("Content-Disposition: form-data; name=\"{name}\"");
+        let sqli = "x' union select username,password from users-- -";
+        // The ftw test 922120-1: its `charset=utf-7` part is refused, and
+        // its `Content-Transfer-Encoding` is what CRS-922120 matches.
+        let ftw = part(
+            &[&field("flavors"), "Content-Transfer-Encoding: 8bit", utf7],
+            "Pineapple. Pizza.",
+        ) + close;
+        let sqli_first = [part(&[&field("q")], sqli), part(&[&field("r"), utf7], "hello")].concat() + close;
+        let utf7_first = [part(&[&field("r"), utf7], "hello"), part(&[&field("q")], sqli)].concat() + close;
+        for (label, body, rule) in [
+            ("ftw 922120-1", ftw, "922120"),
+            ("a SQLi field, then a utf-7 part", sqli_first, "942100"),
+            ("a utf-7 part, then a SQLi field", utf7_first, "942100"),
+        ] {
+            for log_only in [true, false] {
+                let mut ctx = multipart_ctx("boundary", &body, 1);
+                let mut host = HostConfig::clone(&ctx.host_config);
+                host.log_only_mode = log_only;
+                ctx.host_config = Arc::new(host);
+                let context = format!("{label}, log_only {log_only}");
+                let verdict = checker.check(&ctx);
+                assert!(
+                    verdict.as_ref().is_some_and(|d| {
+                        d.rule_id.as_deref() == Some(MULTIPART_STRICT_RULE_ID) && d.detail.contains("(part_charset)")
+                    }),
+                    "{context}: {verdict:?}"
+                );
+                let audit = worker.drain_to_string();
+                if log_only {
+                    assert!(
+                        audit.contains("[id \"200003\"]") && audit.contains("(part_charset)"),
+                        "{context}: {audit}"
+                    );
+                    assert!(audit.contains(&format!("[id \"{rule}\"]")), "{context}: {audit}");
+                } else {
+                    assert!(audit.is_empty(), "{context}: refused before the rules: {audit}");
+                }
+            }
+        }
     }
 
     /// A chain the memo can see: interned, and one that changes its input.
