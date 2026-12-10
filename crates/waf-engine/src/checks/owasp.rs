@@ -6124,14 +6124,28 @@ mod tests {
             "ideographic spaces".into(),
             "1\u{3000}union\u{3000}select\u{3000}1".into(),
         ));
+        // Latin letters with diacritics: the text of upstream's false-positive
+        // test 942151-12, and a place name.
+        probes.push((
+            "latin prose".into(),
+            "Weitere überlieferte Bezeichnungen sind Harsle (1319), Crucesignati in Herslo (1475) und Haßelt (1599)."
+                .into(),
+        ));
+        probes.push(("latin place name".into(), "Grüße aus Köln (NRW)".into()));
         probes
     }
 
     /// B62: the CRS verdicts on non-ASCII text before (Unicode classes) and
-    /// after (ASCII classes), at paranoia levels 1, 2 and 4. No verdict
-    /// changes, and every rule whose result changes is named here, each the
+    /// after (ASCII classes), at paranoia levels 1, 2 and 4. Every rule whose
+    /// result changes, and every verdict that changes, is named here, each the
     /// way upstream's PCRE without UCP already reads it:
     ///
+    /// * CRS-942150 and CRS-942410 (SQL function names, `\b(?:...)\W*\(`,
+    ///   PL2) now find a word boundary between a non-ASCII letter and the
+    ///   ASCII letters after it, so `Köln (` reads as `ln(` and `Haßelt (` as
+    ///   `elt(`. That blocks the Latin probes at PL2, and the place name at
+    ///   PL4; upstream's own test 942151-12 (the Latin prose) only forbids
+    ///   942151, and its ftw cloud-mode run records it as the one change;
     /// * CRS-942460 (`\W{4}`, PL3, warning) now counts non-ASCII letters as
     ///   non-word characters, so four of them in a row match;
     /// * CRS-942361 (`^[\W\d]+\s*?(?:alter|union)\b`, PL2) now reads text in
@@ -6174,12 +6188,22 @@ mod tests {
                 }
             }
         }
-        assert_eq!(verdicts, Vec::<String>::new(), "no verdict changes");
+        assert_eq!(
+            verdicts,
+            [
+                "latin prose PL2: false -> true",
+                "latin place name PL2: false -> true",
+                "latin place name PL4: false -> true"
+            ],
+            "only the named verdicts change"
+        );
         assert_eq!(
             changed.iter().map(String::as_str).collect::<Vec<_>>(),
             [
                 "+CRS-942130",
+                "+CRS-942150",
                 "+CRS-942361",
+                "+CRS-942410",
                 "+CRS-942460",
                 "-CRS-942190",
                 "-CRS-942260",
