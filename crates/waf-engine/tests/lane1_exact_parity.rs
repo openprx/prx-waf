@@ -729,6 +729,14 @@ mod oracle {
     /// (and any further `)`, spaces and tabs) and then what shape 8's tail
     /// asks behind a command that ends the value also counts. Added by B111's
     /// own commit.
+    ///
+    /// RCE-001 shape 12 (B111) is [`plain::separator_matches`]: behind shape
+    /// 4's pipe and shape 5's line break, each behind the head its pattern
+    /// above asks, at least one prefix, then, behind the pipe, what shape 11
+    /// asks behind (h1) and (h2)'s separators, and behind the line break,
+    /// shape 5's command, or, behind a subshell `(`, one of its names
+    /// followed by the `)` (and any further `)`, spaces and tabs) and the end
+    /// of the value or of the line, or a separator.
     pub mod plain {
         use regex::Regex;
 
@@ -748,6 +756,20 @@ mod oracle {
             r#"(?:^|["'=])[^"'=;|&`\r\n]*[^\s"'=;|&`][^\S\r\n]+[^"'=;|&`\r\n]*[^\s"'=;|&`]"#,
             r"[^\S\r\n]*[\r\n][\r\n \t\x0b\x0c]*\z",
         );
+        /// Shape 4's head and its pipe, ending the text: a value-like head,
+        /// after which the pipe's spaces and tabs are skipped...
+        const H4: &str = concat!(
+            r#"(?:^|[=?:,"'\[{(])"#,
+            r"(?:[^\s|;&`]{0,63}[0-9]|[^\s|;&`]{0,64}[./][A-Za-z0-9_-][^\s|;&`]{0,64})\|\z",
+        );
+        /// ...or a value's start, where the command follows the pipe at once.
+        const H4_OPENS: &str = r#"(?:^|[=?:,"'\[{(])\|\z"#;
+        /// Shape 5's head and its line break, ending the text; the line
+        /// blanks after it are skipped.
+        const H5: &str = concat!(
+            r#"(?:(?:^|[=?:,"'\[{(])(?:[^\s|;&`]{0,63}[0-9]|[^\s|;&`]{0,64}[./][A-Za-z0-9_-][^\s|;&`]{0,64})|^|=)"#,
+            r"(?:[^\S\n]*(?:[;&`]{1,2}|\|\|?)[^\S\r\n]*|[^\S\r\n]*)[\r\n]\z",
+        );
         /// The commands of branches (a) and (b).
         const NAMES: &str = concat!(
             r"(?:whoami|uname|passthru|popen|mkfifo|chmod|nmap|ncat|wget|curl|bash|zsh",
@@ -762,6 +784,11 @@ mod oracle {
             line_tail: Regex,
             subshell_tail: Regex,
             subshell_line_tail: Regex,
+            h4: Regex,
+            h4_opens: Regex,
+            h5: Regex,
+            line_command: Regex,
+            subshell_line_command: Regex,
         }
 
         impl Regexes {
@@ -785,6 +812,22 @@ mod oracle {
                         r#"\A{NAMES}[ \t]*\)[ \t)]*(?:[ \t\r\n\x0b\x0c]*$|[ \t]*[;&`"'\\<])"#
                     ))
                     .expect("subshell line tail"),
+                    h4: Regex::new(H4).expect("h4 head"),
+                    h4_opens: Regex::new(H4_OPENS).expect("h4 opening"),
+                    h5: Regex::new(H5).expect("h5 head"),
+                    line_command: Regex::new(concat!(
+                        r"\A(?:(?:whoami|uname|passthru|popen|mkfifo|chmod|nmap|ncat|wget|curl|bash|zsh)(?:$|[\s;|&`])",
+                        r"|(?:cat|ls|dir|sh|fish|nc|netcat|python[23]?|perl|ruby|php|exec|system|id|rm|echo|base64",
+                        r"|chown|dd|shred)",
+                        r"(?:[ \t]*(?:$|[\r\n;|&`])|[ \t]+(?:[-+]{1,2}[A-Za-z0-9]|[^\s;|&`]{0,40}/|[0-9])))",
+                    ))
+                    .expect("line command"),
+                    subshell_line_command: Regex::new(concat!(
+                        r"\A(?:whoami|uname|passthru|popen|mkfifo|chmod|nmap|ncat|wget|curl|bash|zsh",
+                        r"|cat|ls|dir|sh|fish|nc|netcat|python[23]?|perl|ruby|php|exec|system|id|rm|echo|base64",
+                        r"|chown|dd|shred)[ \t]*\)[ \t)]*(?:$|[\r\n;|&`])",
+                    ))
+                    .expect("subshell line command"),
                 }
             }
         }
@@ -812,6 +855,35 @@ mod oracle {
                             &re.subshell_line_tail,
                             prefixes,
                         ))
+            })
+        }
+
+        /// Shape 12 on `value`; `prefixes` are shape 10's regexes.
+        pub fn separator_matches(value: &str, re: &Regexes, prefixes: &hidden::Regexes) -> bool {
+            value.char_indices().any(|(at, c)| {
+                let end = at + c.len_utf8();
+                let head = &value[..end];
+                let rest = &value[end..];
+                let pipe = c == '|'
+                    && ((re.h4.is_match(head)
+                        && behind(
+                            rest.trim_start_matches([' ', '\t']),
+                            &re.tail,
+                            &re.subshell_tail,
+                            prefixes,
+                        ))
+                        || (re.h4_opens.is_match(head)
+                            && !rest.starts_with([' ', '\t'])
+                            && behind(rest, &re.tail, &re.subshell_tail, prefixes)));
+                let line = matches!(c, '\r' | '\n')
+                    && re.h5.is_match(head)
+                    && behind(
+                        rest.trim_start_matches(['\r', '\n', ' ', '\t', '\x0b', '\x0c']),
+                        &re.line_command,
+                        &re.subshell_line_command,
+                        prefixes,
+                    );
+                pipe || line
             })
         }
 
@@ -1126,7 +1198,8 @@ impl Oracle {
                 || self.head.is_match(value)
                 || oracle::split_word(value, &self.word, &self.split)
                 || oracle::hidden::matches(value, &self.hidden, &self.split)
-                || oracle::plain::matches(value, &self.plain, &self.hidden),
+                || oracle::plain::matches(value, &self.plain, &self.hidden)
+                || oracle::plain::separator_matches(value, &self.plain, &self.hidden),
             trav: set(&self.trav),
         }
     }
@@ -1140,8 +1213,8 @@ impl Oracle {
     }
 
     /// The scoped RCE-001 shapes as `check` runs them, on `value`: the four
-    /// as they were, shapes 8 and 9 (B57), shape 10 (B109) and shape 11
-    /// (B111).
+    /// as they were, shapes 8 and 9 (B57), shape 10 (B109) and shapes 11 and
+    /// 12 (B111).
     fn eval_rce_001(&self, value: &str) -> bool {
         (value.contains('|') && self.pipe.is_match(value))
             || (value.contains(['\r', '\n']) && self.line.is_match(value))
@@ -1157,6 +1230,7 @@ impl Oracle {
             || oracle::split_word(value, &self.word, &self.split)
             || oracle::hidden::matches(value, &self.hidden, &self.split)
             || oracle::plain::matches(value, &self.plain, &self.hidden)
+            || oracle::plain::separator_matches(value, &self.plain, &self.hidden)
     }
 }
 
@@ -1441,6 +1515,7 @@ fn oracle_patterns() -> Vec<&'static str> {
             oracle::RCE_001_HEAD,
             RCE_001_PREFIXED_SAMPLE,
             RCE_001_PLAIN_PREFIXED_SAMPLE,
+            RCE_001_SEPARATOR_PREFIXED_SAMPLE,
         ])
         .collect()
 }
@@ -1486,6 +1561,28 @@ fn the_shape_11_sample_is_a_pattern() {
     assert!(Regex::new(RCE_001_PLAIN_PREFIXED_SAMPLE).is_ok());
 }
 
+/// What the generator writes for RCE-001 shape 12 (B111), which is code, not
+/// a pattern: one of shape 4's and shape 5's heads (or a near miss) and their
+/// pipe or line break, a few of the prefixes a shell reads in front of a
+/// command, then a command written plainly or a near miss, and what may
+/// follow it. Only the generator reads it; the oracle is
+/// [`oracle::plain::separator_matches`].
+const RCE_001_SEPARATOR_PREFIXED_SAMPLE: &str = concat!(
+    r#"(?:^|[=?:,"'\[{( a-z])(?:[a-z0-9.]{0,3}[0-9]|[a-z]{0,2}[./][a-z0-9_-]{1,3}|[a-z]{1,2})?"#,
+    r"(?:\|[ \t]{0,2}|[ \t]?(?:[;&]{1,2}|\|\|?)?[ \t]?\r?\n[\r\n \t]{0,2})",
+    r#"(?:\([ \t]?|\{ |! |[a-zA-Z_]{1,2}\+?=(?:[a-z0-9/]{0,3}|'[a-z ;|&]{0,3}'|"[a-z $;]{0,3}"|\\;)[ \t]"#,
+    r"|[0-9]?(?:>|>>|<|>&|<<<|<>|>\|)[ \t]?[a-z0-9&]{1,2}[ \t]",
+    r"|(?:time|exec|env|nohup|command|builtin)[ \t]{1,2}(?:-[a-zA-Z-]{1,2}[ \t])?(?:-[auCPSfo][ \t][a-z]{1,2}[ \t])?){1,4}",
+    r"(?:id|ls|cat|curl|whoami|uname|nc|netcat|dd|chown|shred|nmap|echo|rm|sh|php|wget|time|env|ids|cats|idx|netcats)",
+    r#"(?:$|[ \t]{1,2}(?:-[a-z]{1,2}|/[a-z]{0,3}|[a-z./:0-9]{1,6}|[0-9])?|[ \t]?[;&|`"'\\<>=.-]|\r?\n"#,
+    r#"|[ \t]?\)[ \t)]{0,2}(?:[;&|`"'\\<a-z\r\n]|$)?)"#,
+);
+
+#[test]
+fn the_shape_12_sample_is_a_pattern() {
+    assert!(Regex::new(RCE_001_SEPARATOR_PREFIXED_SAMPLE).is_ok());
+}
+
 /// Shape 7 (g) of [`oracle::RCE_001_PAD`] on its own: its last top-level
 /// branch, which B53a moved from the pattern into code. T2 counts the inputs
 /// that reach it, so a generator that stops aiming at it shows (B53a review
@@ -1519,6 +1616,8 @@ struct Shape7 {
     hidden_only: u64,
     /// RCE-001 shape 11 (B111) and no shape that existed before it.
     plain_only: u64,
+    /// RCE-001 shape 12 (B111) and no shape that existed before it.
+    separator_only: u64,
 }
 
 impl Shape7 {
@@ -1551,6 +1650,15 @@ impl Shape7 {
         {
             self.plain_only += 1;
         }
+        if oracle::plain::separator_matches(value, &oracle.plain, &oracle.hidden)
+            && !before_b57()
+            && !oracle.head.is_match(value)
+            && !oracle::split_word(value, &oracle.word, &oracle.split)
+            && !oracle::hidden::matches(value, &oracle.hidden, &oracle.split)
+            && !oracle::plain::matches(value, &oracle.plain, &oracle.hidden)
+        {
+            self.separator_only += 1;
+        }
         if !oracle.pad.is_match(value) {
             return;
         }
@@ -1575,6 +1683,7 @@ impl Shape7 {
         self.split_only += other.split_only;
         self.hidden_only += other.hidden_only;
         self.plain_only += other.plain_only;
+        self.separator_only += other.separator_only;
     }
 }
 
@@ -1701,13 +1810,14 @@ fn assert_generated_parity(inputs: u64, label: &str) {
     assert!(shape7.g_only > 0, "no input reaches shape 7 (g) on its own");
     println!(
         "{label}: RCE-001 shape 8 alone reached by {} inputs, shape 9 alone by {}, shape 10 alone by {}, \
-         shape 11 alone by {}",
-        shape7.head_only, shape7.split_only, shape7.hidden_only, shape7.plain_only
+         shape 11 alone by {}, shape 12 alone by {}",
+        shape7.head_only, shape7.split_only, shape7.hidden_only, shape7.plain_only, shape7.separator_only
     );
     assert!(shape7.head_only > 0, "no input reaches shape 8 on its own");
     assert!(shape7.split_only > 0, "no input reaches shape 9 on its own");
     assert!(shape7.hidden_only > 0, "no input reaches shape 10 on its own");
     assert!(shape7.plain_only > 0, "no input reaches shape 11 on its own");
+    assert!(shape7.separator_only > 0, "no input reaches shape 12 on its own");
 }
 
 #[test]
