@@ -840,11 +840,7 @@ fn lenient_max_data_body_bytes<'de, D: serde::Deserializer<'de>>(deserializer: D
 }
 
 fn lenient_over_data_limit<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
-    lenient_host_override(
-        deserializer,
-        "over_data_limit",
-        "content_security.body.over_data_limit",
-    )
+    lenient_host_override(deserializer, "over_data_limit", "content_security.body.over_data_limit")
 }
 
 const fn bool_true() -> bool {
@@ -1246,10 +1242,8 @@ mod tests {
         assert_eq!(round.allowed_request_content_types, set.allowed_request_content_types);
 
         // An invalid entry is still a list of strings: the engine reports it.
-        let upper: DefenseConfig = toml::from_str(&format!(
-            "{TOGGLES}allowed_request_content_types = [\"Image/PNG\"]\n\n"
-        ))
-        .expect("parses");
+        let upper: DefenseConfig =
+            toml::from_str(&format!("{TOGGLES}allowed_request_content_types = [\"Image/PNG\"]\n\n")).expect("parses");
         assert_eq!(
             upper.allowed_request_content_types.as_deref(),
             Some(&["Image/PNG".to_string()][..])
