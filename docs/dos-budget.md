@@ -1556,16 +1556,17 @@ config that omits the keys and one that spells them out behave identically.
 **What it bounds.** The CRS reads every body window (§1.2) with linear-time
 engines, so its cost per request grows with the body, and the rate depends on
 the body's shape and on the host's paranoia level. On the reference host
-(below), performance cores: about 0.2 s per MiB of ordinary ASCII JSON at
-level 1; 0.7-1.6 s per MiB of JSON, form, multipart or XML whose values are
-Unicode prose at level 1, and up to about 3.1 s, 3.7 s and 3.4 s at levels 2,
-3 and 4, where more rules run (levels 3 and 4 are within run-to-run noise of
-each other). Crafted bodies cost more: non-ASCII text next to the characters
-the CRS patterns key on (angle brackets, slashes, blanks, digits) in long
-parsed values reaches 2.9 s per MiB at level 1, about 1.8 times the benign
-worst, and 4.6-4.9 s at levels 2 to 4, about 1.3-1.5 times the benign worst
-there, while matching no rule. Nothing used to stop that, so a large body
-cost CPU in proportion to its size.
+(below), performance cores: about 0.25 s per MiB of ordinary ASCII JSON at
+level 1; 0.15-0.35 s per MiB of JSON, form, multipart or XML whose values are
+Unicode prose at level 1, and up to about 0.55 s, 0.5 s and 0.6 s at levels
+2, 3 and 4, where more rules run (levels 2 to 4 are within run-to-run noise
+of each other). Crafted bodies cost more: non-ASCII letters between angle
+brackets in one long parsed value reach 1.3 s per MiB at level 1, about 3.7
+times the benign worst, and 1.3-1.6 s at levels 2 to 4, about 2.4-3.1 times
+the benign worst there, while matching no rule. Nothing used to stop that, so
+a large body cost CPU in proportion to its size. These are the costs since
+the CRS regexes read their class escapes as ASCII (below); before, Unicode
+prose cost six to eight times what ASCII JSON does.
 
 **How the budget is sized.** Each request gets a CRS allowance of the host's
 paranoia factor times `body_deadline_ms` plus `body_deadline_ms_per_mib` for
@@ -1595,7 +1596,7 @@ grows with the body. Over it the request is refused.
 * **The reference host** is the development machine the figures below were
   taken on: an Apple M2 Max, 8 performance and 4 efficiency cores, macOS. The
   efficiency cores stand in for slower server hardware: the same body costs
-  2.5-4.7 times as much CPU time there at level 1 (2-5 times over every
+  3.8-5.2 times as much CPU time there at level 1 (1.8-5.4 times over every
   shape and level). On hardware slower than that, or where a busy SMT
   sibling slows a core, re-run the harness (below) and raise the rate.
 
@@ -1643,10 +1644,10 @@ being read included. Below that the time is still charged, so a request that
 reaches 64 KiB with its allowance already spent is refused at the first check
 of the window that reaches it. The 64 KiB is fixed, not a configuration key.
 What that leaves unbounded is one window's worth: a body just under 64 KiB
-costs at most 108 ms of CRS time at level 1 on the reference host's
-performance cores for the benign shapes, and 204 ms, 302 ms, 343 ms and
-332 ms at levels 1 to 4 for the costliest crafted ones (413 ms benign and
-758 ms, 1225 ms, 1339 ms and 1310 ms crafted on its efficiency cores).
+costs at most 23 ms of CRS time at level 1 on the reference host's
+performance cores for the benign shapes, and 82 ms, 87 ms, 106 ms and 87 ms
+at levels 1 to 4 for the costliest crafted ones (122 ms benign and 394 ms,
+350 ms, 346 ms and 327 ms crafted on its efficiency cores).
 
 **What a refusal does.**
 
@@ -1712,51 +1713,141 @@ That the children ran on the efficiency cores was checked two ways: `ps -M`
 showed their threads at priority 4 against the parent's 31, and the same
 shape costs 2-5 times as much CPU time in the efficiency column. Release
 build with LTO off and 16 codegen units, the four children and the parent
-running at once, load 24-54 on 12 cores (8 performance, 4 efficiency). No
-benign run was refused at the shipped keys in either column. Medians, CPU
-ms per MiB:
+running at once, load 18-26 on 12 cores (8 performance, 4 efficiency).
+Medians, CPU ms per MiB:
 
 | Shape | PL1 | PL2 | PL3 | PL4 | PL1 eff. | PL2 eff. | PL3 eff. | PL4 eff. |
 |---|---|---|---|---|---|---|---|---|
-| json-ascii | 206 | 326 | 316 | 325 | - | - | - | - |
-| json-unicode-prose | 1190 | 2249 | 2523 | 2549 | 4444 | 8708 | 8757 | 8812 |
-| json-unicode-long-strings | 1577 | 2499 | 2797 | 2865 | 4100 | 6692 | 7298 | 7339 |
-| json-cms-rich-text | 1394 | 2570 | 2888 | 3381 | 3660 | 11059 | 12765 | 12705 |
-| json-one-article | 1379 | 3135 | 3697 | 3060 | 3512 | 10685 | 12014 | 11933 |
-| json-comments-nbsp | 1230 | 2362 | 2988 | 2632 | 5598 | 8728 | 9001 | 9168 |
-| form-ascii | 157 | 230 | 264 | 286 | 642 | 847 | 838 | 824 |
-| form-unicode | 703 | 1388 | 1539 | 1852 | 3324 | 5032 | 6997 | 6972 |
-| multipart-unicode-fields | 1280 | 2482 | 2947 | 3074 | 4495 | 10944 | 7932 | 7690 |
-| xml-unicode | 1155 | 2190 | 2401 | 2405 | 4363 | 6350 | 8830 | 8892 |
-| text-ascii | 5 | 5 | 5 | 5 | 18 | 21 | 24 | 10 |
-| text-unicode-prose | 7 | 7 | 7 | 8 | 29 | 21 | 28 | 17 |
-| crafted: json-many-short-members | 142 | 187 | 201 | 204 | 530 | 698 | 646 | 862 |
-| crafted: json-cjk-no-blanks | 1089 | 1922 | 2441 | 2169 | 4280 | 6915 | 9225 | 9193 |
-| crafted: form-many-short-params | 284 | 349 | 430 | 361 | 709 | 1490 | 1401 | 1043 |
-| crafted: multipart-many-tiny-parts | 100 | 155 | 190 | 165 | 220 | 610 | 484 | 580 |
-| crafted: xml-many-attributes | 32 | 49 | 60 | 53 | 74 | 202 | 176 | 198 |
-| crafted: text-cjk-no-blanks | 4 | 4 | 4 | 4 | 9 | 9 | 16 | 20 |
-| crafted: text-punctuation | 3 | 4 | 5 | 4 | 14 | 10 | 18 | 20 |
-| crafted: json-one-string-lt-slash-e | 2880 | 3921 | 4877 | 4157 | 8637 | 16346 | 19014 | 19166 |
-| crafted: json-one-string-angle-cjk | 2815 | 4308 | 4737 | 4094 | 9953 | 16572 | 15353 | 15391 |
-| crafted: json-one-string-lt-e | 2727 | 4571 | 4576 | 4936 | 7900 | 15870 | 18036 | 18047 |
-| crafted: json-records-lt-slash-e | 1397 | 2552 | 2838 | 2811 | 5696 | 10346 | 11484 | 11494 |
-| crafted: json-one-string-nbsp | 2263 | 3272 | 4374 | 3781 | 8000 | 13927 | 12409 | 12574 |
-| crafted: json-records-a-nbsp | 1771 | 2773 | 3096 | 3162 | 5448 | 10044 | 13745 | 13889 |
-| crafted: json-records-unicode-spaces | 1723 | 2656 | 3208 | 2879 | 5454 | 11241 | 10144 | 10160 |
-| crafted: xml-nbsp-text | 2051 | 2990 | 4215 | 3297 | 7925 | 12884 | 13004 | 13057 |
-| crafted: json-records-unicode-digits | 1399 | 2111 | 2733 | 2356 | 5504 | 5973 | 11689 | 11719 |
+| json-ascii | 242 | 274 | 314 | 376 | 1005 | 1397 | 1552 | 1556 |
+| json-unicode-prose | 309 | 400 | 440 | 519 | 1596 | 2076 | 2157 | 2179 |
+| json-unicode-long-strings | 269 | 337 | 365 | 450 | 1272 | 1600 | 1694 | 1702 |
+| json-cms-rich-text | 257 | 324 | 347 | 412 | 1176 | 1486 | 1531 | 1534 |
+| json-one-article | 263 | 342 | 376 | 413 | 1236 | 1541 | 1558 | 1579 |
+| json-comments-nbsp | 344 | 542 | 522 | 573 | 1716 | 1949 | 1894 | 1884 |
+| form-ascii | 158 | 247 | 250 | 273 | 681 | 900 | 965 | 977 |
+| form-unicode | 155 | 233 | 217 | 237 | 597 | 890 | 894 | 892 |
+| multipart-unicode-fields | 248 | 371 | 329 | 365 | 932 | 1396 | 1434 | 1448 |
+| xml-unicode | 224 | 306 | 351 | 333 | 1003 | 1284 | 1297 | 1296 |
+| text-ascii | 4 | 5 | 5 | 5 | 21 | 23 | 25 | 22 |
+| text-unicode-prose | 7 | 7 | 9 | 7 | 24 | 33 | 32 | 35 |
+| crafted: json-many-short-members | 120 | 202 | 253 | 230 | 628 | 973 | 476 | 546 |
+| crafted: json-cjk-no-blanks | 320 | 450 | 530 | 479 | 1589 | 2014 | 2181 | 2130 |
+| crafted: form-many-short-params | 282 | 353 | 435 | 388 | 1295 | 1077 | 907 | 904 |
+| crafted: multipart-many-tiny-parts | 101 | 149 | 194 | 170 | 443 | 336 | 617 | 665 |
+| crafted: xml-many-attributes | 33 | 51 | 62 | 55 | 143 | 220 | 244 | 250 |
+| crafted: text-cjk-no-blanks | 4 | 4 | 4 | 4 | 14 | 16 | 22 | 23 |
+| crafted: text-punctuation | 3 | 4 | 6 | 4 | 6 | 20 | 16 | 13 |
+| crafted: json-one-string-lt-slash-e | 1263 | 1339 | 1626 | 1351 | 4593 | 4626 | 3515 | 3342 |
+| crafted: json-one-string-angle-cjk | 908 | 960 | 972 | 964 | 3394 | 3135 | 2999 | 2953 |
+| crafted: json-one-string-lt-e | 1079 | 1182 | 1195 | 1181 | 3324 | 3454 | 4994 | 5078 |
+| crafted: json-records-lt-slash-e | 489 | 613 | 621 | 722 | 1387 | 2722 | 1829 | 1611 |
+| crafted: json-one-string-nbsp | 687 | 771 | 775 | 926 | 2987 | 1632 | 1843 | 2008 |
+| crafted: json-records-a-nbsp | 338 | 486 | 478 | 480 | 1732 | 1908 | 2021 | 2051 |
+| crafted: json-records-unicode-spaces | 335 | 493 | 468 | 478 | 836 | 2080 | 2163 | 2190 |
+| crafted: xml-nbsp-text | 633 | 714 | 715 | 717 | 1354 | 3149 | 3140 | 3142 |
+| crafted: json-records-unicode-digits | 410 | 536 | 551 | 556 | 1767 | 2464 | 2553 | 2575 |
 
-`json-ascii`'s efficiency cells were lost to a harness parsing fault fixed
-since; it costs a tenth to an eighth of the benign worst in the other column,
-so it moves neither the rate nor a factor. The costliest benign shape is
-Unicode prose in a parsed body, six to eight times the cost of the same JSON
-in ASCII: the CRS regexes give `\b`, `\w`, `\d` and `\s` Unicode meaning, and
-non-ASCII text takes them off their fast path. The costliest crafted shapes
-put that text next to the characters the patterns anchor on, in long values,
-and cost up to 1.8 times the benign worst at level 1 and 1.3-1.5 times at
-levels 2 to 4. `text/plain` is cheap because its body becomes no arguments:
-only the few rules that read the raw body see it.
+JSON of Unicode prose now costs 1.3-1.5 times ASCII JSON at every level on
+the performance cores (1.4-1.6 times on the efficiency cores), where it cost
+six to eight times before, and the costliest benign shape, prose with
+no-break spaces, 1.4-2.0 times. `text/plain` is cheap because its body becomes no
+arguments: only the few rules that read the raw body see it. The costliest
+crafted shapes put non-ASCII letters between angle brackets in one long
+value. They cost less than before (1.3 s per MiB at level 1, from 3.2 s), but
+more as a share of the benign worst, 3.7 times at level 1 and 2.4-3.1 times
+at levels 2 to 4, because the benign cost fell further.
+
+#### The class escapes read as ASCII
+
+The CRS writes its regexes for PCRE, which ModSecurity runs without `UCP`:
+there `\b`, `\w`, `\d` and `\s` are ASCII (`[0-9A-Za-z_]`, `[0-9]`,
+`[\t\n\x0B\f\r ]`, and the boundary between an ASCII word character and
+anything else), and Coraza, on Go's `regexp`, reads them as ASCII too. The
+`regex` crate gives them Unicode meaning, and a Unicode word boundary keeps
+its lazy DFA off any text with a non-ASCII byte, so every value of Unicode
+prose went to a slower engine. When the CRS rules load, each regex condition is now parsed
+into the `regex` crate's syntax tree, `\b`, `\B`, `\w`, `\W`, `\d`, `\D`,
+`\s` and `\S` are replaced by their ASCII forms, and the tree is printed back
+and compiled (`crates/waf-engine/src/checks/owasp/ascii_classes.rs`).
+Explicit Unicode classes (`\p{L}`), literal non-ASCII text and an escaped
+backslash are untouched, and the YAML stays as converted from upstream. Under
+`(?i)` an ASCII `\w` would also fold to `ſ` and the Kelvin sign, which PCRE's
+`\w` never matches, so it is compiled with case folding off. A pattern that
+cannot be rewritten exactly is not compiled with Unicode classes: its rule is
+refused at load with a WARN (`regex refused`) and the load counts as
+degraded. Of the 282 regex conditions in the shipped CRS, 155 hold one of the
+escapes and are rewritten, and none is refused; the load logs that count at
+INFO.
+
+Cost, level 1, the same harness and method before and after, medians, CPU ms
+per MiB:
+
+| Shape (PL1) | before | after | before eff. | after eff. |
+|---|---|---|---|---|
+| json-ascii | 256 | 242 | 915 | 1005 |
+| json-unicode-prose | 1520 | 309 | 3202 | 1596 |
+| json-unicode-long-strings | 1585 | 269 | 5531 | 1272 |
+| json-cms-rich-text | 1785 | 257 | 4352 | 1176 |
+| json-one-article | 1753 | 263 | 5253 | 1236 |
+| json-comments-nbsp | 1525 | 344 | 5944 | 1716 |
+| form-ascii | 190 | 158 | 465 | 681 |
+| form-unicode | 883 | 155 | 3343 | 597 |
+| multipart-unicode-fields | 1601 | 248 | 6163 | 932 |
+| xml-unicode | 1414 | 224 | 5311 | 1003 |
+| text-ascii | 5 | 4 | 22 | 21 |
+| text-unicode-prose | 10 | 7 | 24 | 24 |
+| crafted: json-many-short-members | 159 | 120 | 612 | 628 |
+| crafted: json-cjk-no-blanks | 1403 | 320 | 4901 | 1589 |
+| crafted: form-many-short-params | 367 | 282 | 1122 | 1295 |
+| crafted: multipart-many-tiny-parts | 124 | 101 | 278 | 443 |
+| crafted: xml-many-attributes | 40 | 33 | 100 | 143 |
+| crafted: text-cjk-no-blanks | 4 | 4 | 9 | 14 |
+| crafted: text-punctuation | 3 | 3 | 13 | 6 |
+| crafted: json-one-string-lt-slash-e | 3209 | 1263 | 11890 | 4593 |
+| crafted: json-one-string-angle-cjk | 3043 | 908 | 5671 | 3394 |
+| crafted: json-one-string-lt-e | 3343 | 1079 | 6294 | 3324 |
+| crafted: json-records-lt-slash-e | 1856 | 489 | 7643 | 1387 |
+| crafted: json-one-string-nbsp | 2372 | 687 | 10203 | 2987 |
+| crafted: json-records-a-nbsp | 1853 | 338 | 7607 | 1732 |
+| crafted: json-records-unicode-spaces | 1810 | 335 | 6084 | 836 |
+| crafted: xml-nbsp-text | 2139 | 633 | 7917 | 1354 |
+| crafted: json-records-unicode-digits | 1290 | 410 | 3232 | 1767 |
+
+**Detection.** ASCII text matches exactly as before: every shipped regex
+gives the same match and capture spans with either reading over the Lane 1
+fixture corpus (`every_shipped_regex_agrees_with_its_original_on_ascii_text`
+in `checks/owasp.rs`). On non-ASCII text the rules now match where upstream's
+do, and each change below was checked against PCRE2 without `UCP` (ModSecurity's
+mode), which gives the new result, and with `UTF` and `UCP`, which gives the
+old one:
+
+* A non-ASCII letter is a non-word character. CRS-942460 (`\W{4}`, level 3,
+  warning) matches four of them in a row; CRS-942361 (level 2) reads text in
+  another script before `union` as the leading non-word run it looks for;
+  CRS-942130 (level 2) finds a word boundary where a digit follows such a
+  letter.
+* A word boundary falls between a non-ASCII letter and the ASCII letters
+  after it. CRS-942150 and CRS-942410 (level 2, SQL function names followed by
+  `(`) read `Köln (` as `ln(` and `Haßelt (` as `elt(`.
+* A no-break space or an ideographic space is not a blank. CRS-942190,
+  942260, 942360 and 942362 no longer read one as the space between two SQL
+  keywords; other rules (CRS-942270, and libinjection's CRS-942100) still
+  block the same probes.
+
+Over probes of CJK, Cyrillic and Arabic prose, of nine attack payloads spaced
+from and glued to text in each script, and of Unicode digits and spaces, no
+verdict changes at levels 1, 2 and 4. The Latin probes do change: the text of
+upstream's false-positive test 942151-12 (`Haßelt (1599)`) is now blocked at
+level 2, and `Grüße aus Köln (NRW)` at levels 2 and 4, as upstream blocks them
+(`non_ascii_text_changes_only_the_named_rules`). The CRS regression suite
+agrees: in log mode no test changes at levels 1, 2 and 4; in cloud mode one
+does, 942151-12 at level 2, a test that only forbids rule 942151 and that
+942410 now blocks. Lane 2 does not run the CRS, and its corpus gives the same
+status for every request in shadow and enforce mode.
+
+There is no switch back. The Unicode readings were never upstream's, and the
+rules were tuned for the ASCII ones; a host that sees the level 2 match on
+such text treats it as any other CRS false positive at that level.
 
 #### The per-window cost
 
@@ -1805,7 +1896,8 @@ The header-phase rows were measured with the CRS alone (release build, LTO off,
 16 codegen units, load 16-28 on 12 cores); the window rows come from
 `crates/waf-engine/tests/crs_head_memo_timing.rs` on the same build profile at
 load 6-24 on 12 cores, with JSON leaves of Unicode prose. Absolute times are
-inflated by the load; the ratios hold.
+inflated by the load; the ratios hold. All rows were measured before the CRS
+read its class escapes as ASCII (above) and have not been measured again.
 
 **What still bounds it, and what is open.** The header phase is linear in the
 head bytes (the CRS engines are linear-time) and bounded only by the gateway's
@@ -1815,15 +1907,13 @@ is operator-settable with no upper bound, so the header-phase cost scales with
 whatever it is set to. About 150 ms is computed at the 1 MiB HTTP/1.1 head.
 The body part of JSON, form, multipart and XML bodies is the largest CRS cost
 left, and the body budget above bounds it per request; its rate sits above
-the benign cost, so the cost itself stays: about 0.2 s per MiB on ordinary
-JSON and up to about 1.6 s per MiB at level 1, and 3.7 s at level 3, when the
-values are Unicode prose (performance cores). That cost does not
+the benign cost, so the cost itself stays: about 0.25 s per MiB on ordinary
+JSON and up to about 0.35 s per MiB at level 1, and 0.6 s at level 4, when
+the values are Unicode prose (performance cores). That cost does not
 depend on the head: the memo neither causes nor changes it, and a browser-sized
 head pays the same per window (the table above).
-Two decisions are open: gateway head caps tighter than today's, and ASCII word
-boundaries in the CRS regexes (B62), which roughly halve the Unicode header phase and
-move towards upstream's semantics but change detection, so they need their own
-change gated on the CRS regression suite.
+One decision is open: gateway head caps tighter than today's. The ASCII class
+escapes in the CRS regexes are done (above).
 
 ### 2.4 JSON-unescaped copies — no knob
 
