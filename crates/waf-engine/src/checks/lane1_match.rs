@@ -272,6 +272,9 @@ const RCE_001_SUBSHELL_LINE_COMMAND_REGEX: Lane1Regex = Lane1Regex {
 
 /// The command and its guard behind the separator of RCE-001 shape 7's branch
 /// (g) and the spaces and tabs after it, anchored where the command starts.
+/// Shape 12 asks it behind a pipe's prefixes when no subshell is among them:
+/// its names are shape 4's and those of RCE-001's branch (a), and its guard
+/// is the one they share.
 const RCE_001_PAD_COMMAND_REGEX: Lane1Regex = Lane1Regex {
     finds: false,
     ..helper(
@@ -280,6 +283,25 @@ const RCE_001_PAD_COMMAND_REGEX: Lane1Regex = Lane1Regex {
             r"\A(?:whoami|uname|passthru|popen|mkfifo|chmod|nmap|ncat|wget|curl|bash|zsh",
             r"|cat|ls|dir|sh|fish|nc|python[23]?|perl|ruby|php|exec|system|id|rm|echo|base64)",
             r"(?:$|[^\w=.|-])",
+        )],
+    )
+};
+
+/// RCE-001 shape 12's command behind a pipe's prefixes when a subshell `(` is
+/// among them: a command of [`RCE_001_PAD_COMMAND_REGEX`] followed by a
+/// space, a tab or a redirection, or by the subshell's `)` (and any further
+/// `)`, spaces and tabs) and then the end of the value, a separator, a quote,
+/// a backslash, a line break or a redirection. A closure's parameter list in
+/// code (`|(id, v)|`, `|(id)|`) follows its first name with a `,` or with a
+/// `)` and the closing `|`, so it stays clean.
+const RCE_001_SUBSHELL_PIPE_COMMAND_REGEX: Lane1Regex = Lane1Regex {
+    finds: false,
+    ..helper(
+        "RCE-001 pipe command in a subshell",
+        &[concat!(
+            r"\A(?:whoami|uname|passthru|popen|mkfifo|chmod|nmap|ncat|wget|curl|bash|zsh",
+            r"|cat|ls|dir|sh|fish|nc|python[23]?|perl|ruby|php|exec|system|id|rm|echo|base64)",
+            r#"(?:[ \t<>]|\)[ \t)]*(?:$|[;&`"'\\\r\n<>]|[0-9]{1,2}[<>]))"#,
         )],
     )
 };
@@ -423,19 +445,23 @@ pub struct SeparatorShape {
     pipe: Regex,
     /// The command behind shape 5's line break.
     line: Regex,
-    /// The command behind the separator of shape 7's branch (g).
+    /// The command behind the separator of shape 7's branch (g), and behind
+    /// shape 12's pipe and prefixes with no subshell among them.
     padded: Regex,
     /// The command a subshell's `)` ends behind shape 12's line break.
     subshell_line: Regex,
+    /// The command behind shape 12's pipe and a subshell among its prefixes.
+    subshell_pipe: Regex,
 }
 
 impl SeparatorShape {
     /// The regexes, as the DFA stability test rebuilds them.
-    pub const REGEXES: [Lane1Regex; 4] = [
+    pub const REGEXES: [Lane1Regex; 5] = [
         RCE_001_PIPE_COMMAND_REGEX,
         RCE_001_LINE_COMMAND_REGEX,
         RCE_001_PAD_COMMAND_REGEX,
         RCE_001_SUBSHELL_LINE_COMMAND_REGEX,
+        RCE_001_SUBSHELL_PIPE_COMMAND_REGEX,
     ];
 
     /// The matcher, or `None` (logged) when a regex does not compile, in
@@ -446,6 +472,7 @@ impl SeparatorShape {
             line: RCE_001_LINE_COMMAND_REGEX.build()?,
             padded: RCE_001_PAD_COMMAND_REGEX.build()?,
             subshell_line: RCE_001_SUBSHELL_LINE_COMMAND_REGEX.build()?,
+            subshell_pipe: RCE_001_SUBSHELL_PIPE_COMMAND_REGEX.build()?,
         })
     }
 
@@ -537,8 +564,15 @@ impl SeparatorShape {
     /// * behind the pipe, the command as shape 11 reads it behind shape 8's
     ///   lone pipe, which `chain_tail` asks of what follows the prefixes and
     ///   whether a subshell was among them (`127.0.0.1|(id)`,
-    ///   `127.0.0.1|x=1 curl http://…`); shape 4's own guard would read a
-    ///   closure's parameter list in code (`.map(|(id, v)| …)`) as a command;
+    ///   `127.0.0.1|x=1 curl http://…`), or as shape 4 and RCE-001's branch
+    ///   (a) read it unprefixed: with no subshell among the prefixes, a
+    ///   command of either and the guard they share (`127.0.0.1|x=1 cat
+    ///   .env`, `127.0.0.1|time id>x`); behind a subshell, such a command
+    ///   followed by a space, a tab or a redirection, or closed by the
+    ///   subshell and followed by what may follow a subshell
+    ///   (`127.0.0.1|(cat .env)`, `127.0.0.1|(id) 2>&1`). A closure's
+    ///   parameter list in code (`.map(|(id, v)| …)`, `.map(|(id)| …)`)
+    ///   stays clean;
     /// * behind the line break, a command of shape 5 and its guard, or,
     ///   behind a subshell, a command of shape 5 that the subshell's `)`
     ///   ends, then what shape 5 asks behind a command that ends its line
@@ -556,21 +590,34 @@ impl SeparatorShape {
     /// the prefixes, apart from a run of blanks and `)` behind a command,
     /// which ends at the first other char.
     pub fn prefixed_matches(&self, value: &str, chain_tail: impl Fn(&str, bool) -> bool) -> bool {
-        Self::prefixed_pipe_matches(value, chain_tail) || self.prefixed_line_matches(value)
+        self.prefixed_pipe_matches(value, chain_tail) || self.prefixed_line_matches(value)
     }
 
     /// Shape 12 behind shape 4's `|`.
-    fn prefixed_pipe_matches(value: &str, chain_tail: impl Fn(&str, bool) -> bool) -> bool {
+    fn prefixed_pipe_matches(&self, value: &str, chain_tail: impl Fn(&str, bool) -> bool) -> bool {
         let bytes = value.as_bytes();
         value.match_indices('|').any(|(bar, _)| {
             let after = bar + 1;
             let command = after + blanks_from(bytes, after);
             behind_prefixes(bytes, command).is_some_and(|prefixes| {
-                value
-                    .get(prefixes.end..)
-                    .is_some_and(|rest| chain_tail(rest, prefixes.in_subshell))
+                value.get(prefixes.end..).is_some_and(|rest| {
+                    chain_tail(rest, prefixes.in_subshell) || self.pipe_command_matches(rest, prefixes.in_subshell)
+                })
             }) && (value_like_head_ends_at(value, bar) || (command == after && opens_value_at(bytes, bar)))
         })
+    }
+
+    /// Shape 12's command at the start of `rest`, behind a pipe's prefixes,
+    /// as shape 4 and RCE-001's branch (a) read it unprefixed; behind a
+    /// subshell among the prefixes, as [`RCE_001_SUBSHELL_PIPE_COMMAND_REGEX`]
+    /// reads it.
+    fn pipe_command_matches(&self, rest: &str, in_subshell: bool) -> bool {
+        starts_like_a_command(rest)
+            && if in_subshell {
+                self.subshell_pipe.is_match(rest)
+            } else {
+                self.padded.is_match(rest)
+            }
     }
 
     /// Shape 12 behind shape 5's line break.
