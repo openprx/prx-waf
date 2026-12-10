@@ -862,6 +862,29 @@ outbound_anomaly_score_threshold = 4  # tx.outbound_anomaly_score_threshold — 
 # limit="body_deadline_ms"}.
 body_deadline_ms = 100
 body_deadline_ms_per_mib = 4700      # 3x the costliest benign body measured (docs/dos-budget.md §2.3)
+# Request content-type policy. A request whose Content-Type names a media type
+# off this list matches CRS-920420 (PL1, critical: refused at the default
+# threshold); a request without a Content-Type does not. Entries:
+# "type/subtype", "type/*", "type/prefix*", "type/*suffix"; ["*/*"] switches the
+# policy off. A host's defense_config.allowed_request_content_types replaces
+# the list for that host (add image/png there for an upload host, for example).
+# Upstream's six, the families prx-waf parses, text/plain, octet-stream and
+# CSP reports, plus gRPC, gRPC-Web and protobuf, which the body data limit
+# reads as opaque.
+allowed_request_content_types = [
+  "application/x-www-form-urlencoded", "multipart/form-data", "multipart/related",
+  "text/xml", "application/xml", "application/soap+xml", "application/*+xml",
+  "application/json", "application/*+json", "text/json",
+  "text/plain", "application/octet-stream", "application/csp-report",
+  "application/grpc", "application/grpc+*", "application/grpc-web*", "application/x-protobuf",
+]
+# The charset= values a request Content-Type may name (CRS-920480, every host):
+# upstream's four, us-ascii, and the UTF-16 and UTF-32 names the JSON and XML
+# readers transcode. CRS-920530 refuses a Content-Type with two charsets.
+allowed_request_content_type_charsets = [
+  "utf-8", "iso-8859-1", "iso-8859-15", "windows-1252", "us-ascii",
+  "utf-16", "utf-16le", "utf-16be", "utf-32", "utf-32le", "utf-32be",
+]
 
 # ── Rule-hit audit log ────────────────────────────────────────────────────────
 # One line per CRS rule that matched, plus one line for the anomaly-score verdict,

@@ -58,6 +58,19 @@ request is being inspected. The whole-head limits further down act earlier.
 | `MAX_FOLDED_HEADER_BYTES` | 32 KiB folded per header name, after decoding | **431** | `crates/gateway/src/context.rs:79` | no (rebuild) |
 | `MAX_INSPECTED_BODY_BYTES` | 10 MiB request body | **413** | `crates/gateway/src/context.rs:223` | env `PRXWAF_BODY_INSPECT_MAX_BYTES` |
 | `MAX_H3_REQUEST_BODY` | 10 MiB (HTTP/3 buffer) | **413** | `crates/gateway/src/http3.rs:53` | no (rebuild) |
+| Request content-type policy (CRS-920420, 920480, 920530) | media type on `[owasp] allowed_request_content_types`; `charset` on `allowed_request_content_type_charsets`; one `charset` | **403** at the default anomaly threshold (each rule PL1, critical) | `rules/owasp-crs/protocol-enforcement.yaml`; operator `not_in_policy` in `crates/waf-engine/src/checks/owasp.rs` | yes: both lists; media types per host (`defense_config.allowed_request_content_types`); `["*/*"]` switches the media-type policy off; rule overrides |
+
+The content-type policy is a policy, not a size limit, but it is listed here
+because it refuses requests on CRS hosts that passed before it (B59). It reads
+only the request's `Content-Type` header, once per request: a request without
+one is not refused by it. The shipped media-type list is upstream's six types,
+the families prx-waf's body readers parse (`application/*+json`, `text/json`,
+`application/*+xml`, `multipart/related`), `text/plain`,
+`application/octet-stream`, `application/csp-report`, and gRPC, gRPC-Web and
+protobuf (`application/grpc`, `application/grpc+*`, `application/grpc-web*`,
+`application/x-protobuf`), which the body data limit reads as opaque. Images,
+YAML and vendor formats need a per-host addition. Its rules carry no budget
+event; their hits show in the per-rule CRS detection metric.
 
 Whole-head limits sit in front of these. They are enforced by the transport,
 not by the gateway's own checks, and a head over the limit is refused before any

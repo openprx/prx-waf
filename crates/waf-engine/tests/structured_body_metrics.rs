@@ -18,7 +18,7 @@ use waf_common::metrics::{self, MetricsConfig};
 use waf_common::{HostConfig, RequestCtx, WafAction, WafDecision};
 use waf_engine::checks::content_security::Lane2Clock;
 use waf_engine::engine::BodyWindow;
-use waf_engine::{RuntimeContentSecurityConfig, WafEngine, WafEngineConfig};
+use waf_engine::{RuleOverrideSpec, RuleState, RuntimeContentSecurityConfig, WafEngine, WafEngineConfig};
 use waf_storage::Database;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -149,6 +149,15 @@ async fn structured_body_counters_count_each_request_once() -> TestResult {
     );
     let mut cfg = shipped_config()?;
     let blocking = build_engine(&cfg)?;
+    // CRS-920480 refuses `charset=utf-7` in the header phase (B59), before the
+    // body reader would count it; it is off here so the charset case below
+    // reads the body reader's counter.
+    let report = blocking.owasp_check().load_overrides(&[RuleOverrideSpec {
+        rule_id: "CRS-920480".into(),
+        host_code: None,
+        state: RuleState::Disabled,
+    }]);
+    assert!(report.unknown_rule_ids.is_empty(), "{report:?}");
     cfg.content_security.uninspectable_body = "allow".to_string();
     let allowing = build_engine(&cfg)?;
     assert_counts("start", &[])?;

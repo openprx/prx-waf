@@ -29,8 +29,9 @@ use std::hash::{BuildHasher, Hash, Hasher};
 use std::mem;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
+use std::time::Instant;
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use arc_swap::ArcSwapOption;
@@ -38,6 +39,7 @@ use regex::Regex;
 use serde::Deserialize;
 use tracing::{debug, error, info, warn};
 
+use waf_common::content_type_policy;
 use waf_common::{DetectionResult, OwaspConfig, Phase, RequestCtx, ResponseCtx, is_form_urlencoded, split_form_args};
 
 use super::body_processors;
@@ -289,8 +291,9 @@ pub enum RejectReason {
         /// The `ModSecurity` transformation name as written in the rule.
         name: String,
     },
-    /// A scalar operator (`equals` / `not_in` / `gt` / `lt`) was applied to a
-    /// multi-valued field (`all` / `headers` / `cookies`).
+    /// A scalar operator (`equals` / `not_in` / `not_in_policy` / `gt` /
+    /// `lt`) was applied to a multi-valued field (`all` / `headers` /
+    /// `cookies`).
     NonScalarField {
         /// The scalar operator that was requested.
         operator: String,
@@ -1111,7 +1114,8 @@ impl Field {
     }
 
     /// `false` for fields that expand to several values; scalar comparisons
-    /// (`equals` / `not_in` / `gt` / `lt`) are not meaningful on those.
+    /// (`equals` / `not_in` / `not_in_policy` / `gt` / `lt`) are not
+    /// meaningful on those.
     ///
     /// One named header on its own *is* a single value — that is what makes
     /// CRS-920520 (`REQUEST_HEADERS:Accept-Encoding "@gt 100"` under
@@ -3120,6 +3124,128 @@ enum CompiledMatcher {
     DetectSqli,
     /// libinjection XSS detection (CRS-941100 etc.)
     DetectXss,
+    /// `not_in_policy` (B59): the value is not on a request policy list of
+    /// `[owasp]`, or of the host where the list is per host — upstream's
+    /// `!@within %{tx.allowed_request_content_type}` (CRS-920420) and
+    /// `%{tx.allowed_request_content_type_charset}` (CRS-920480).
+    NotInPolicy(PolicyMatcher),
+}
+
+/// A request policy list a `not_in_policy` operand names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PolicyList {
+    /// Media types: the host's `defense_config.allowed_request_content_types`
+    /// when it sets a valid one, `[owasp] allowed_request_content_types`
+    /// otherwise.
+    ContentTypes,
+    /// `charset` values: `[owasp] allowed_request_content_type_charsets`.
+    Charsets,
+}
+
+impl PolicyList {
+    /// The list a `not_in_policy` operand names: the `[owasp]` key.
+    fn parse(operand: &str) -> Option<Self> {
+        match operand {
+            "allowed_request_content_types" => Some(Self::ContentTypes),
+            "allowed_request_content_type_charsets" => Some(Self::Charsets),
+            _ => None,
+        }
+    }
+}
+
+/// The compiled `not_in_policy` operator: which list, and the global value
+/// of that list, the shipped default until [`OWASPCheck::with_config`]
+/// installs the configured one.
+struct PolicyMatcher {
+    list: PolicyList,
+    global: Arc<[String]>,
+}
+
+impl PolicyMatcher {
+    fn new(list: PolicyList) -> Self {
+        let global = match list {
+            PolicyList::ContentTypes => &content_type_policy::DEFAULT_ALLOWED_REQUEST_CONTENT_TYPES[..],
+            PolicyList::Charsets => &content_type_policy::DEFAULT_ALLOWED_REQUEST_CONTENT_TYPE_CHARSETS[..],
+        };
+        Self {
+            list,
+            global: global.iter().map(ToString::to_string).collect(),
+        }
+    }
+
+    /// Whether `value` is on the list that applies to `ctx`'s host.
+    fn allows(&self, value: &str, ctx: &RequestCtx) -> bool {
+        match self.list {
+            PolicyList::ContentTypes => {
+                let list = host_content_types(ctx).unwrap_or(&self.global);
+                content_type_policy::media_type_allowed(list, value)
+            }
+            PolicyList::Charsets => content_type_policy::charset_allowed(&self.global, value),
+        }
+    }
+}
+
+/// The host's own media-type list, when it sets one and the list is valid.
+/// An invalid list is reported at ERROR (throttled, field name and host
+/// only) and not used: the global list applies to that field alone.
+fn host_content_types(ctx: &RequestCtx) -> Option<&[String]> {
+    let list = ctx
+        .host_config
+        .defense_config
+        .allowed_request_content_types
+        .as_deref()?;
+    match content_type_policy::check_media_ranges(list) {
+        Ok(()) => Some(list),
+        Err(error) => {
+            report_invalid_host_content_types(ctx, error);
+            None
+        }
+    }
+}
+
+/// Requests that met a host's invalid `allowed_request_content_types`.
+static INVALID_HOST_CONTENT_TYPES: AtomicU64 = AtomicU64::new(0);
+
+/// Seconds since [`POLICY_EPOCH`] of the last ERROR for an invalid host
+/// list, or [`POLICY_NEVER_REPORTED`].
+static INVALID_HOST_CONTENT_TYPES_LAST_REPORT: AtomicU64 = AtomicU64::new(POLICY_NEVER_REPORTED);
+
+/// No ERROR for an invalid host list yet.
+const POLICY_NEVER_REPORTED: u64 = u64::MAX;
+
+/// At most one ERROR for an invalid host list per this many seconds.
+const POLICY_REPORT_INTERVAL_SECS: u64 = 30;
+
+/// Monotonic anchor for the report throttle.
+static POLICY_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+/// Report a host's invalid `allowed_request_content_types`, at most once per
+/// [`POLICY_REPORT_INTERVAL_SECS`]. Names the field, the problem and the
+/// host, never an entry.
+#[cold]
+fn report_invalid_host_content_types(ctx: &RequestCtx, error: content_type_policy::PolicyListError) {
+    let total = INVALID_HOST_CONTENT_TYPES
+        .fetch_add(1, Ordering::Relaxed)
+        .saturating_add(1);
+    let now = POLICY_EPOCH.elapsed().as_secs();
+    let last = INVALID_HOST_CONTENT_TYPES_LAST_REPORT.load(Ordering::Relaxed);
+    if last != POLICY_NEVER_REPORTED && now.saturating_sub(last) < POLICY_REPORT_INTERVAL_SECS {
+        return;
+    }
+    if INVALID_HOST_CONTENT_TYPES_LAST_REPORT
+        .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    error!(
+        requests = total,
+        field = "allowed_request_content_types",
+        host = %ctx.host,
+        host_code = %ctx.host_config.code,
+        "defense_config.allowed_request_content_types of this host is invalid ({error}); the global \
+         owasp.allowed_request_content_types applies to this host (CRS-920420)"
+    );
 }
 
 impl CompiledMatcher {
@@ -3153,6 +3279,7 @@ impl CompiledMatcher {
             Self::MultiPattern(ac) => plain(ac.is_match(value)),
             Self::DetectSqli => plain(libinjectionrs::detect_sqli(value.as_bytes()).is_injection()),
             Self::DetectXss => plain(libinjectionrs::detect_xss(value.as_bytes()).is_injection()),
+            Self::NotInPolicy(policy) => plain(!policy.allows(value, ctx)),
         }
     }
 }
@@ -4221,7 +4348,7 @@ impl Loader {
         // `equals` on `cookies` would silently mean "any cookie".  Chain
         // pseudo-fields are exempt — they are single values by construction.
         if let CondField::Request(request_field) = &field
-            && matches!(operator, "equals" | "not_in" | "gt" | "lt")
+            && matches!(operator, "equals" | "not_in" | "not_in_policy" | "gt" | "lt")
             && !request_field.is_scalar()
         {
             return Err(RejectReason::NonScalarField {
@@ -4262,6 +4389,15 @@ impl Loader {
                     });
                 };
                 CompiledMatcher::NotIn(list.clone())
+            }
+            "not_in_policy" => {
+                let list = str_value(value, operator)?;
+                CompiledMatcher::NotInPolicy(PolicyMatcher::new(PolicyList::parse(list).ok_or_else(|| {
+                    RejectReason::InvalidValueType {
+                        operator: operator.to_owned(),
+                        expected: "allowed_request_content_types or allowed_request_content_type_charsets",
+                    }
+                })?))
             }
             "gt" => CompiledMatcher::Gt(int_value(value, operator)?),
             "lt" => CompiledMatcher::Lt(int_value(value, operator)?),
@@ -4856,9 +4992,24 @@ impl OWASPCheck {
     /// Kept separate from the constructors because they are infallible and run
     /// during engine wiring, before the TOML is threaded down. Consumes and
     /// returns `self` so the call site reads as one expression.
+    ///
+    /// Also installs the `[owasp]` request policy lists the `not_in_policy`
+    /// rules read (CRS-920420, CRS-920480; B59).
     #[must_use]
     pub fn with_config(mut self, cfg: &OwaspConfig) -> Self {
         self.scoring = AnomalyScoring::from(cfg);
+        let content_types: Arc<[String]> = cfg.allowed_request_content_types.iter().cloned().collect();
+        let charsets: Arc<[String]> = cfg.allowed_request_content_type_charsets.iter().cloned().collect();
+        for rule in self.rules.iter_mut().chain(self.response_rules.iter_mut()) {
+            for condition in std::iter::once(&mut rule.head).chain(rule.chain.iter_mut()) {
+                if let CompiledMatcher::NotInPolicy(policy) = &mut condition.matcher {
+                    policy.global = Arc::clone(match policy.list {
+                        PolicyList::ContentTypes => &content_types,
+                        PolicyList::Charsets => &charsets,
+                    });
+                }
+            }
+        }
         for line in self.scoring_broadcast() {
             info!("{line}");
         }
@@ -6559,8 +6710,10 @@ rules:
         // declared now that `FILES` / `FILES_NAMES` exist to carry them. 288
         // before `header:<name>`: six 920 rules that read one request header by
         // name are declared now that there is a field for them — 920210,
-        // 920275, 920310, 920520, 920521, 920600.
-        assert_eq!(summary.attempted, 294, "declared CRS rules");
+        // 920275, 920310, 920520, 920521, 920600. 294 before the request
+        // content-type policy (B59): 920420, 920480 and 920530, written by hand
+        // because the converter cannot express their `@within` list.
+        assert_eq!(summary.attempted, 297, "declared CRS rules");
         // 215 before per-parameter `ARGS`: CRS-942130 joins the set, because
         // its `TX:1 @streq %{TX.2}` capture equality is only a tautology test
         // when the head is evaluated one parameter at a time. 216 before the
@@ -6571,14 +6724,15 @@ rules:
         // 920 rules compile, and so do the seven that were rejected for naming
         // `FILES` / `FILES_NAMES` / `MULTIPART_PART_HEADERS` — 932180, 933110,
         // 933111, 933220, 944140, 922120, 922130. 285 before `header:<name>`:
-        // all six newly declared 920 rules compile.
-        assert_eq!(summary.compiled, 291, "enforceable CRS rules");
+        // all six newly declared 920 rules compile. 291 before the content-type
+        // policy: its three rules compile.
+        assert_eq!(summary.compiled, 294, "enforceable CRS rules");
         assert_eq!(checker.rule_count(), summary.compiled);
         assert_eq!(summary.attempted, summary.compiled + summary.rejected.len());
 
         // The split between the two pipelines, stated so a rule that quietly
         // changes sides is a test failure rather than a coverage surprise.
-        assert_eq!(checker.request_rule_count(), 232, "request-phase rules");
+        assert_eq!(checker.request_rule_count(), 235, "request-phase rules");
         assert_eq!(checker.response_rule_count(), 59, "response-phase rules");
         assert_eq!(
             checker.request_rule_count() + checker.response_rule_count(),
@@ -6683,6 +6837,9 @@ rules:
                 "CRS-944110",
                 "CRS-944120",
                 "CRS-933150",
+                // The content-type policy (B59): a capture, then the list.
+                "CRS-920420",
+                "CRS-920480",
                 "CRS-920200",
                 // Joins the set with the by-name header accessor: its head is
                 // `REQUEST_HEADERS:Accept "@rx ^$"`, and both links (`!^OPTIONS$`
@@ -7382,7 +7539,7 @@ Content-Disposition: form-data; name=\"file\"; filename=\"shell.php\"\r\n\r\n\
     fn rule_directory_load_status_is_pinned() {
         // (directory, declared, compiled)
         let expected = [
-            ("owasp-crs", 294, 291),
+            ("owasp-crs", 297, 294),
             ("advanced", 77, 75),
             ("owasp-api", 64, 61),
             ("modsecurity", 46, 40),
@@ -8310,7 +8467,13 @@ rules:
     /// this structural rather than incidental.
     #[test]
     fn a_negated_head_reads_nothing_when_the_header_is_absent() {
-        let checker = crs_checker();
+        // The content-type policy (CRS-920420) switched off, so the media types
+        // below are judged by CRS-920470's grammar alone; several of them are
+        // off the shipped policy list.
+        let checker = OWASPCheck::from_directory(&crs_dir()).with_config(&OwaspConfig {
+            allowed_request_content_types: vec![content_type_policy::ANY_MEDIA_TYPE.to_owned()],
+            ..OwaspConfig::default()
+        });
         let hit = |headers: &[(&str, &str)]| {
             // A body each media type can carry. The multipart one is a real
             // envelope: `a=1` under a multipart type holds no part, which is a
@@ -11054,7 +11217,7 @@ rules:
             checker.request_rule_count(),
             "the enforced request set is only critical, warning and notice rules: {counts:?}"
         );
-        // 220 critical / 11 warning / 1 notice. The scoring model changes the
+        // 223 critical / 11 warning / 1 notice. The scoring model changes the
         // verdict of a lone match for the 12 low-severity rules only — 95% of
         // the enforced set still blocks on a single hit — so this is a
         // false-positive control, not a relaxation of detection. Pinned so a
@@ -11065,10 +11228,12 @@ rules:
         // six 920 rules it turned on, four are CRITICAL (920275, 920520,
         // 920521, 920600), one WARNING (920210) and one is the first NOTICE in
         // the set (920310, an empty Accept header — upstream scores it 2, below
-        // the inbound threshold, so it cannot block on its own by design).
+        // the inbound threshold, so it cannot block on its own by design). 220
+        // critical before the content-type policy: its three rules are
+        // CRITICAL upstream (920420, 920480, 920530).
         assert_eq!(warning, 11, "the rules that stop blocking alone: {counts:?}");
         assert_eq!(notice, 1, "CRS-920310, the only notice-severity rule: {counts:?}");
-        assert_eq!(critical, 220, "the rules that still block alone: {counts:?}");
+        assert_eq!(critical, 223, "the rules that still block alone: {counts:?}");
 
         // The response set has its own shape and its own threshold, so it is
         // counted separately. 43 critical + 16 error, all of which reach the
@@ -12567,5 +12732,68 @@ rules:
         let (tests, verdicts) = head_tests_of(&check, &ctx, &mut CrsHeadMemo::new());
         assert!(verdicts.iter().all(Option::is_none), "{verdicts:?}");
         assert_eq!(tests, once, "the copies were read once, in the header phase");
+    }
+
+    /// B59: `not_in_policy` names one of the two `[owasp]` lists and reads a
+    /// single value; any other operand, or a multi-valued field, is refused
+    /// at load time.
+    #[test]
+    fn not_in_policy_names_a_known_list_and_reads_one_value() {
+        for list in ["allowed_request_content_types", "allowed_request_content_type_charsets"] {
+            let check = OWASPCheck::from_yaml(&single_rule_yaml("content_type", "not_in_policy", list));
+            assert_eq!(check.rule_count(), 1, "{list}");
+        }
+        for (field, operand) in [
+            ("content_type", "allowed_methods"),
+            ("content_type", "'[\"text/plain\"]'"),
+            ("headers", "allowed_request_content_types"),
+        ] {
+            let check = OWASPCheck::from_yaml(&single_rule_yaml(field, "not_in_policy", operand));
+            assert_eq!(check.rule_count(), 0, "{field} {operand}");
+            assert_eq!(check.load_summary().rejected.len(), 1, "{field} {operand}");
+        }
+    }
+
+    /// B59: the matcher reads the shipped default until `with_config`
+    /// installs the configured list, and a host's valid list replaces the
+    /// global one; charsets compare without case.
+    #[test]
+    fn not_in_policy_reads_the_configured_and_the_host_lists() {
+        let types = single_rule_yaml("content_type", "not_in_policy", "allowed_request_content_types");
+        let png = make_ctx_with_header("content-type", "image/png");
+        let json = make_ctx_with_header("content-type", "application/json");
+
+        let shipped = OWASPCheck::from_yaml(&types);
+        assert!(shipped.check(&png).is_some(), "off the default list");
+        assert!(shipped.check(&json).is_none(), "on the default list");
+
+        let images_only = OWASPCheck::from_yaml(&types).with_config(&OwaspConfig {
+            allowed_request_content_types: vec!["image/*".into()],
+            ..OwaspConfig::default()
+        });
+        assert!(images_only.check(&png).is_none(), "the configured list");
+        assert!(images_only.check(&json).is_some(), "replaces the default");
+
+        let mut host = HostConfig::clone(&json.host_config);
+        host.defense_config.allowed_request_content_types = Some(vec!["application/json".into()]);
+        let host_json = RequestCtx {
+            host_config: Arc::new(host.clone()),
+            ..json.clone()
+        };
+        assert!(images_only.check(&host_json).is_none(), "the host list replaces it");
+        host.defense_config.allowed_request_content_types = Some(vec!["Application/JSON".into()]);
+        let invalid = RequestCtx {
+            host_config: Arc::new(host),
+            ..json
+        };
+        assert!(
+            images_only.check(&invalid).is_some(),
+            "an invalid host list is not used"
+        );
+
+        let charsets = single_rule_yaml("content_type", "not_in_policy", "allowed_request_content_type_charsets");
+        let check = OWASPCheck::from_yaml(&charsets);
+        assert!(check.check(&make_ctx_with_header("content-type", "UTF-8")).is_none());
+        assert!(check.check(&make_ctx_with_header("content-type", "utf-7")).is_some());
     }
 }

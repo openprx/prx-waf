@@ -24,7 +24,7 @@ use waf_common::config::{AppConfig, load_config};
 use waf_common::{DefenseConfig, HostConfig, RequestCtx, WafAction, WafDecision};
 use waf_engine::checks::content_security::Lane2Clock;
 use waf_engine::engine::BodyWindow;
-use waf_engine::{RuntimeContentSecurityConfig, WafEngine, WafEngineConfig};
+use waf_engine::{RuleOverrideSpec, RuleState, RuntimeContentSecurityConfig, WafEngine, WafEngineConfig};
 use waf_storage::Database;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -107,6 +107,34 @@ fn build_engine(cfg: &AppConfig) -> Result<WafEngine, Box<dyn std::error::Error>
 
 fn shipped_engine() -> Result<WafEngine, Box<dyn std::error::Error>> {
     build_engine(&shipped_config()?)
+}
+
+/// The shipped engine with the CRS charset rules off (CRS-920480, a
+/// `charset` off `[owasp] allowed_request_content_type_charsets`; CRS-920530,
+/// two of them). Those refuse such a request in the header phase (B59), before
+/// the body reader sees it; with them off, a case shows what the body reader
+/// does with the same request on a host that switches them off.
+fn engine_without_the_charset_rules() -> Result<WafEngine, Box<dyn std::error::Error>> {
+    let engine = shipped_engine()?;
+    let disabled = ["CRS-920480", "CRS-920530"].map(|rule_id| RuleOverrideSpec {
+        rule_id: rule_id.into(),
+        host_code: None,
+        state: RuleState::Disabled,
+    });
+    let report = engine.owasp_check().load_overrides(&disabled);
+    assert!(report.unknown_rule_ids.is_empty(), "{report:?}");
+    Ok(engine)
+}
+
+/// The shipped engine with the request content-type policy off
+/// (`allowed_request_content_types = ["*/*"]`): the shipped list refuses
+/// image, video, font and WebAssembly uploads by media type (CRS-920420,
+/// B59), and a host that takes them lists them; these cases are about how
+/// such a body is read once it is let in.
+fn engine_without_the_media_type_policy() -> Result<WafEngine, Box<dyn std::error::Error>> {
+    let mut cfg = shipped_config()?;
+    cfg.owasp.allowed_request_content_types = vec!["*/*".to_owned()];
+    build_engine(&cfg)
 }
 
 fn host() -> Arc<HostConfig> {
@@ -737,7 +765,8 @@ async fn f2_utf16_and_utf32_json_is_inspected_on_every_route() -> TestResult {
 /// so a routed body's charset is an allowlist.
 #[tokio::test]
 async fn f3_a_charset_off_the_allowlist_fails_closed() -> TestResult {
-    let engine = shipped_engine()?;
+    let shipped = shipped_engine()?;
+    let engine = engine_without_the_charset_rules()?;
     let p = pad();
     let utf7 =
         "+ADEAJwAgAFUATgBJAE8ATgAgAFMARQBMAEUAQwBUACAAcABhAHMAcwB3AG8AcgBkACAARgBSAE8ATQAgAHUAcwBlAHIAcwAtAC0AIAAt-";
@@ -745,6 +774,11 @@ async fn f3_a_charset_off_the_allowlist_fails_closed() -> TestResult {
         let body = format!("{{\"pad\":\"{pp}\",\"q\":\"{utf7}\"}}");
         let verdict = drive_body(&engine, Some("application/json; charset=utf-7"), body.as_bytes()).await;
         assert!(verdict.failed_closed("charset"), "F-3 utf-7 {size}: {verdict:?}");
+        let verdict = drive_body(&shipped, Some("application/json; charset=utf-7"), body.as_bytes()).await;
+        assert!(
+            verdict.blocked() && verdict.rule == "CRS-920480",
+            "F-3 utf-7 {size}, shipped: {verdict:?}"
+        );
     }
     for content_type in [
         "application/json; charset=ibm037",
@@ -764,6 +798,8 @@ async fn f3_a_charset_off_the_allowlist_fails_closed() -> TestResult {
     ] {
         let verdict = drive_body(&engine, Some(content_type), br#"{"q":"hello"}"#).await;
         assert!(verdict.allowed(), "F-3 {content_type}: {verdict:?}");
+        let verdict = drive_body(&shipped, Some(content_type), br#"{"q":"hello"}"#).await;
+        assert!(verdict.allowed(), "F-3 {content_type}, shipped: {verdict:?}");
     }
     Ok(())
 }
@@ -1266,7 +1302,7 @@ fn binary_corpus() -> Vec<Sample> {
 /// guard.
 #[tokio::test]
 async fn r2_1_benign_binary_bodies_pass() -> TestResult {
-    let engine = shipped_engine()?;
+    let engine = engine_without_the_media_type_policy()?;
     let mut wrong = Vec::new();
     for paranoia in [1, 2] {
         let host = host_at_paranoia(paranoia);
@@ -1547,7 +1583,9 @@ fn ebcdic(text: &str) -> Vec<u8> {
 /// At `e6995c1` every refusal below was `Allow`.
 #[tokio::test]
 async fn r4_1_only_an_envelope_stream_leaves_the_json_contract() -> TestResult {
-    let (engine, allowing) = (shipped_engine()?, allowing_engine()?);
+    // `charset=ibm037` is refused by CRS-920480 in the header phase on the
+    // shipped engine; the body reader's verdict is read with it off.
+    let (engine, allowing) = (engine_without_the_charset_rules()?, allowing_engine()?);
     let p = pad();
     let in_ebcdic = ebcdic(&format!("{{\"pad\":\"{p}\",\"q\":\"{SQLI}\"}}"));
     let behind_ls = utf16(&format!("\u{2028}{{\"pad\":\"{p}\",\"q\":\"{SQLI}\"}}"), false, false);
@@ -1788,7 +1826,13 @@ async fn an_uninspectable_routed_body_fails_closed() -> TestResult {
 
     let c5 = drive_body(&engine, json, &utf16(r#"{"a":"b"}"#, false, true)).await;
     assert!(c5.allowed(), "C5 a UTF-16 body is transcoded and read: {c5:?}");
-    let c5b = drive_body(&engine, Some("application/json; charset=utf-7"), br#"{"a":"b"}"#).await;
+    let without_the_charset_rules = engine_without_the_charset_rules()?;
+    let c5b = drive_body(
+        &without_the_charset_rules,
+        Some("application/json; charset=utf-7"),
+        br#"{"a":"b"}"#,
+    )
+    .await;
     assert!(c5b.failed_closed("charset"), "C5 {c5b:?}");
 
     let c6 = drive_body(&engine, xml, b"<r a=>x</r>").await;
