@@ -28,9 +28,5 @@
   subset (`BODY-200002`, reasons `xml_encoding` and `xml_entity`, under the
   existing `uninspectable_body` switch); CRS-only hosts refuse .NET
   `Encoding.Unicode` JSON (`charset=utf-16`); `log_only_mode` is the escape,
-  and there is no new key. Not covered: an origin's configured default
-  charset for undeclared bodies, a charset an application takes from
-  outside the `Content-Type`, a multipart part an application decodes
-  through a typed converter from its own bytes, and a field part's
-  `Content-Transfer-Encoding` on hosts without CRS-922120; see
+  and there is no new key. What the rule does not cover is listed in
   `docs/dos-budget.md` §2.2.
