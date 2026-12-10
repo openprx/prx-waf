@@ -27,6 +27,10 @@ git status --porcelain   # must be empty
 # is gitignored, so nothing below compiles until you build the frontend once.
 (cd web/admin-ui && npm ci && npm run build)
 
+# CI sets this for every job; it makes rustc warnings fatal in the test and
+# build steps, not only in clippy.
+export RUSTFLAGS="-D warnings"
+
 scripts/check-conflict-markers.sh
 scripts/changelog.py check
 cargo fmt --all -- --check
@@ -34,10 +38,17 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo check --all-features
 cargo machete
 cargo audit
-cargo deny check
+cargo deny --all-features check
 cargo test --workspace --all-features
 cargo build --workspace --release
 (cd web/admin-ui && npm run typecheck)
+
+# ACME issuance against a Pebble test CA (CI job `acme-e2e`). CI runs it on every
+# push, and a Cargo.lock change can break it without touching the ACME code. It
+# needs podman (the default) or docker, curl, openssl and cargo, and starts its
+# own throwaway Postgres on 127.0.0.1:15942. On a Docker-only host:
+#   RUNTIME=docker tests/e2e-acme-pebble.sh
+tests/e2e-acme-pebble.sh
 
 # DB-gated suites (#[ignore]d, skipped by the cargo test line above). CI runs
 # both in its `db-parity` job. The database comes from the loopback-only test
@@ -51,17 +62,21 @@ DATABASE_URL=postgresql://prx_waf:prx_waf@127.0.0.1:15432/prx_waf \
 
 # Lane 2 corpus gate, both modes, against the recorded baseline. Linux only:
 # tests/lane2/send.py binds a per-case 127.x source address, which fails on
-# macOS. It needs podman or docker (it starts its own throwaway Postgres on
+# macOS: on a macOS release host, run this line in a Linux VM or container. It
+# needs podman or docker (it starts its own throwaway Postgres on
 # 127.0.0.1:15477) and python3, and builds the release binary itself unless
 # PRXWAF_BIN is set. It exits non-zero when fewer attacks are detected or more
 # benign requests are flagged than tests/lane2/baseline.json allows.
 MODE=shadow,enforce BASELINE="$PWD/tests/lane2/baseline.json" tests/lane2/run.sh
+
+git status --porcelain   # must still be empty: no gate may have rewritten Cargo.lock
 ```
 
 Every line above is mandatory, and none may be skipped because it is slow or
-because the tool is not installed: install the tool. A skipped line is how 0.3.1
-needed two extra fix commits after the release commit, one for `cargo machete`
-and one for the Lane 2 corpus gate, both of which went red on GitHub only.
+because the tool is not installed: install the tool. For 0.3.1, GitHub CI went
+red twice after the release commit and needed extra fix commits: `cargo machete`
+was a line in this list and was skipped, and the Lane 2 corpus gate was not in
+the list at all.
 
 The same workflows run more on GitHub than the block above covers. For each,
 this is why it stays there:
@@ -69,15 +84,13 @@ this is why it stays there:
 | Workflow or job | Local command | Why GitHub only |
 | --- | --- | --- |
 | `Sec Audit` (`cargo audit`, `cargo deny check`, ignore-expiry review) | `cargo audit`, `cargo deny check` above | The action pins its own `cargo-deny`, usually newer than a locally installed one, and a green local run can hide a failure there. The header of `.github/workflows/sec-audit.yml` shows how to reproduce with the pinned binary. The ignore-expiry review is a script embedded in that workflow. |
-| `CI` / `ACME issuance (Pebble)` | `tests/e2e-acme-pebble.sh` | Needs a container runtime for the Pebble test CA and the test database; run it by hand when the ACME code changed. |
-| `crs-regression` | `tests/ftw/run.sh` | Needs the pinned OWASP CRS corpus and go-ftw (downloaded on first run), four jobs (2 modes x 2 paranoia levels), and is slow. Path-filtered: it runs when detection code, rules or `Cargo.lock` changed. |
+| `crs-regression` | `MODE=log PL=1,2 BASELINE="$PWD/tests/ftw/baseline.json" tests/ftw/run.sh`, then again with `MODE=cloud` | Needs the pinned OWASP CRS corpus and go-ftw (downloaded on first run), four jobs (2 modes x 2 paranoia levels), and is slow. Path-filtered: it runs when detection code, rules or `Cargo.lock` changed. |
 | `Fuzz` (regression on pull and push, scheduled soak) | none | Needs a pinned nightly toolchain and `cargo-fuzz`; the soak is a long scheduled run. Path-filtered to `fuzz/**` and the parser code it covers. |
 
-Path-filtered workflows (`lane2-corpus`, `crs-regression`, `Sec Audit`, `Fuzz`)
-may not run on a given commit, but the push to `main` in section 4 diffs the
-whole release range, so one can run there that did not run on `next`. That is
-why the Lane 2 line is in the block above even for a release that touches no
-detection code.
+The release commit always changes `Cargo.lock`, which is in the path filters of
+`lane2-corpus`, `crs-regression` and `Sec Audit`, so all three always run on
+`$REL`, on `next` as well as on `main`. That is why the Lane 2 line is in the
+block above even for a release that touches no detection code.
 
 All green, or you do not tag.
 
@@ -97,7 +110,9 @@ Then refresh the lockfile so the workspace members' recorded versions follow:
 
 ```bash
 cargo update --workspace   # or: cargo check, which rewrites Cargo.lock
-git diff Cargo.lock        # expect only the prx-waf* crate versions to move
+git diff Cargo.lock        # expect only the seven workspace crates' versions to move
+                           # (prx-waf, gateway, waf-api, waf-cluster, waf-common,
+                           # waf-engine, waf-storage)
 ```
 
 Versioning rules (pre-1.0, SemVer-flavoured):
@@ -203,11 +218,17 @@ newest one (section 7), revert the release commit, not `$REL`:
 git revert "$(git log -1 --format=%H --grep='^chore: release 0.2.28$' origin/next)"
 ```
 
-The revert can conflict in `Cargo.lock` when later commits changed it. Resolve
-it by restoring the version lines (the `prx-waf*` workspace crates go back to
-the old version) and letting cargo regenerate the lockfile with
-`cargo update --workspace`, as in section 2, or a plain `cargo check`. Then
-check that `git diff` shows only version lines before you continue the revert.
+The revert can conflict in `Cargo.lock` when later commits changed it. Keep
+`next`'s dependency state and let cargo rewrite the seven workspace versions
+(`prx-waf`, `gateway`, `waf-api`, `waf-cluster`, `waf-common`, `waf-engine`,
+`waf-storage`) from the reverted `Cargo.toml`:
+
+```bash
+git checkout --ours Cargo.lock        # during a revert, "ours" is next's side
+cargo update --workspace              # or a plain cargo check
+git diff HEAD -- Cargo.lock           # must show only the seven version lines going back
+git add Cargo.lock && git revert --continue
+```
 
 ---
 
@@ -393,61 +414,106 @@ names the host `postgres`, which exists only inside compose, and startup runs th
 migrations, so a reachable PostgreSQL is required. `JWT_SECRET` is mandatory
 (unset, shorter than 32 characters, fewer than 8 distinct characters, or a known
 placeholder: the server refuses to start). `MASTER_KEY` (at least 32 characters,
-placeholders refused) is read only when a secret is written at runtime, such as
-a CrowdSec key or a notification channel, but set it anyway. `ADMIN_PASSWORD`
-is optional: if unset, a random admin password is generated and printed once to
-stdout. The proxy listens on port 80, which needs root on Linux, and no
-environment variable moves the listen addresses (`DATABASE_URL` does override
-`storage.database_url`), so the run below uses a temporary copy of the config
-with the proxy on a high port. Run it as a normal user on a Linux host, from
-the directory the tarball was downloaded to; `REPO` is your `prx-waf` checkout,
-which supplies `docker-compose.test.yml`:
+placeholders refused) is read only when a secret is written or a stored
+notification secret is decrypted, such as a CrowdSec key or a notification
+channel, but set it anyway. `ADMIN_PASSWORD` is optional: if unset, a random
+admin password is generated and printed once to stdout. The proxy listens on
+port 80, which needs root on Linux, and no environment variable moves the proxy
+or API listen address (`DATABASE_URL` does override `storage.database_url`), so
+the run below uses a temporary copy of the config: proxy and management API on
+loopback high ports, TLS listener off. Run it as a normal user on a Linux host,
+from the directory the tarball was downloaded to. `REPO` must be an **absolute**
+path to your `prx-waf` checkout, which supplies `docker-compose.test.yml`.
+
+Everything after `--version` runs in a subshell, so the secrets never reach your
+own shell, and the trap stops the server, runs `down -v` and removes the temp
+directory whether the checks pass, fail or you press Ctrl-C. Every check prints
+`PASS` or `FAIL`; the last line is `SMOKE PASS` only if all of them passed.
 
 ```bash
-REPO=/path/to/your/prx-waf-checkout
+REPO=/absolute/path/to/your/prx-waf-checkout
 tar -xzf "prx-waf-${VERSION}-${TARGET}.tar.gz"
 cd "prx-waf-${VERSION}-${TARGET}"
 ./prx-waf --version          # must print ${VERSION}
 
-# Throwaway database on 127.0.0.1:15432 (user, password, database: prx_waf).
-docker compose -f "$REPO/docker-compose.test.yml" up -d
-until docker compose -f "$REPO/docker-compose.test.yml" exec -T postgres \
-  pg_isready -U prx_waf -d prx_waf >/dev/null 2>&1; do sleep 1; done
+(
+  set -euo pipefail
+  COMPOSE=(docker compose -f "$REPO/docker-compose.test.yml")   # podman compose also works
+  SMOKE_DIR="$(mktemp -d)"
+  WAF_PID=""
+  cleanup() {
+    status=$?
+    trap - EXIT
+    if [ -n "$WAF_PID" ] && kill -0 "$WAF_PID" 2>/dev/null; then
+      kill -INT "$WAF_PID"      # SIGTERM is a graceful stop that waits; SIGINT is prompt
+      wait "$WAF_PID" 2>/dev/null || true
+    fi
+    "${COMPOSE[@]}" down -v >/dev/null 2>&1 || true
+    rm -rf "$SMOKE_DIR"
+    if [ "$status" -eq 0 ]; then echo "SMOKE PASS"; else echo "SMOKE FAIL"; fi
+    exit "$status"
+  }
+  trap cleanup EXIT
+  trap 'exit 130' INT TERM
+  fail() { echo "FAIL: $1"; tail -n 50 "$SMOKE_DIR/run.log" 2>/dev/null || true; exit 1; }
 
-# Secrets live in shell variables only: never in a file, never echoed.
-export JWT_SECRET="$(openssl rand -hex 32)"
-export MASTER_KEY="$(openssl rand -hex 32)"
-export ADMIN_PASSWORD="$(openssl rand -hex 16)"
-export DATABASE_URL=postgresql://prx_waf:prx_waf@127.0.0.1:15432/prx_waf
+  # Throwaway database on 127.0.0.1:15432 (user, password, database: prx_waf).
+  "${COMPOSE[@]}" up -d
+  ready=0
+  for _ in $(seq 1 60); do
+    if "${COMPOSE[@]}" exec -T postgres pg_isready -U prx_waf -d prx_waf >/dev/null 2>&1; then
+      ready=1; break
+    fi
+    sleep 1
+  done
+  [ "$ready" = 1 ] || { echo "FAIL: database"; exit 1; }
+  echo "PASS: database"
 
-# Temporary config copy with the proxy moved off port 80. The management API
-# stays on 9527. There is no TLS listener to move: it binds only once a
-# certificate exists, and a fresh database has none.
-SMOKE_DIR="$(mktemp -d)"
-sed 's|^listen_addr = "0.0.0.0:80"$|listen_addr = "127.0.0.1:8080"|' \
-  configs/default.toml > "$SMOKE_DIR/config.toml"
-grep -q '^listen_addr = "127.0.0.1:8080"$' "$SMOKE_DIR/config.toml"
+  # Secrets live in shell variables of this subshell only: never in a file,
+  # never echoed.
+  export JWT_SECRET="$(openssl rand -hex 32)"
+  export MASTER_KEY="$(openssl rand -hex 32)"
+  export ADMIN_PASSWORD="$(openssl rand -hex 16)"
+  export DATABASE_URL=postgresql://prx_waf:prx_waf@127.0.0.1:15432/prx_waf
 
-./prx-waf --config "$SMOKE_DIR/config.toml" run >"$SMOKE_DIR/run.log" 2>&1 &
-WAF_PID=$!
-for _ in $(seq 1 60); do
-  curl -fsS http://127.0.0.1:9527/health >"$SMOKE_DIR/health.json" 2>/dev/null && break
-  sleep 1
-done
+  # Temporary config copy: proxy on 127.0.0.1:8080, management API on
+  # 127.0.0.1:19527 (so it neither listens on every interface nor collides with
+  # another prx-waf on 9527), TLS listener off (it would otherwise bind
+  # 0.0.0.0:443 as soon as the database holds a certificate).
+  sed -e 's|^listen_addr = "0.0.0.0:80"$|listen_addr = "127.0.0.1:8080"|' \
+      -e 's|^listen_addr = "0.0.0.0:9527"$|listen_addr = "127.0.0.1:19527"|' \
+      -e 's|^listen_addr_tls = "0.0.0.0:443"$|listen_addr_tls = ""|' \
+      configs/default.toml > "$SMOKE_DIR/config.toml"
+  for want in 'listen_addr = "127.0.0.1:8080"' 'listen_addr = "127.0.0.1:19527"' 'listen_addr_tls = ""'; do
+    grep -qxF "$want" "$SMOKE_DIR/config.toml" || fail "config rewrite: $want"
+  done
+  echo "PASS: config"
 
-grep -q "\"version\":\"${VERSION}\"" "$SMOKE_DIR/health.json"   # /health is 200 and reports this version
-curl -fsS http://127.0.0.1:9527/ui/ | head -c 200                 # real UI, not a 404
-curl -fsS http://127.0.0.1:9527/ui/ | grep -qi '<!doctype html'
+  ./prx-waf --config "$SMOKE_DIR/config.toml" run >"$SMOKE_DIR/run.log" 2>&1 &
+  WAF_PID=$!
 
-# Tear down. SIGINT stops it promptly; SIGTERM is a graceful stop that waits.
-kill -INT "$WAF_PID"; wait "$WAF_PID" || true
-docker compose -f "$REPO/docker-compose.test.yml" down -v
-rm -rf "$SMOKE_DIR"
-unset JWT_SECRET MASTER_KEY ADMIN_PASSWORD DATABASE_URL
+  # Migrations plus start took about 55 s on a slow host: allow 180 s, and stop
+  # waiting the moment the process has exited.
+  up=0
+  for _ in $(seq 1 180); do
+    kill -0 "$WAF_PID" 2>/dev/null || break
+    if curl -fsS http://127.0.0.1:19527/health >"$SMOKE_DIR/health.json" 2>/dev/null; then
+      up=1; break
+    fi
+    sleep 1
+  done
+  [ "$up" = 1 ] || fail "/health did not answer (process exited or 180 s passed)"
+  echo "PASS: /health 200"
+  grep -qF "\"version\":\"${VERSION}\"" "$SMOKE_DIR/health.json" \
+    || fail "/health version is not ${VERSION}: $(cat "$SMOKE_DIR/health.json")"
+  echo "PASS: /health version ${VERSION}"
+
+  curl -fsS http://127.0.0.1:19527/ui/ >"$SMOKE_DIR/ui.html" || fail "/ui/ request"
+  grep -qi '<!doctype html' "$SMOKE_DIR/ui.html" || fail "/ui/ is not HTML"
+  echo "PASS: /ui/ is HTML"
+  head -c 200 "$SMOKE_DIR/ui.html"; echo
+)
 ```
-
-If the health check never succeeds, read `$SMOKE_DIR/run.log` before tearing
-down. Use `podman compose` in place of `docker compose` on a host without Docker.
 
 Step (d) is not optional. The embedded admin UI is the one thing that can be
 silently empty in a release — if `frontend` produced a stale or partial `dist/`,
@@ -488,7 +554,8 @@ docker buildx imagetools inspect ghcr.io/openprx/prx-waf:latest --format '{{.Man
 ```
 
 **cosign version.** The release images are signed with cosign v2.x
-(`sigstore/cosign-installer@v3` installs v2.5.2), which writes the legacy
+(`sigstore/cosign-installer@v3` is a floating tag; it installed v2.5.2 for
+0.3.1), which writes the legacy
 `.sig` / `.att` tag layout. With cosign v2.x the two commands above need no
 extra flag. With cosign v3, both fail by default (`no matching signatures
 exist`, and `none of the attestations matched the predicate type: cyclonedx`)
@@ -507,9 +574,10 @@ cosign verify-attestation --type cyclonedx --new-bundle-format=false \
 ```
 
 The release-asset check in step b (`cosign verify-blob`) works on both majors as
-documented. `gh attestation verify` does not use cosign.
+documented; cosign v3 prints a deprecation warning for `--certificate`, which is
+expected. `gh attestation verify` does not use cosign.
 
-If the image smoke test below goes beyond `--version` (it starts the server), it
+If the image smoke test above goes beyond `--version` (it starts the server), it
 needs the same database and secrets as step d.
 
 The manifest must be an image *index* with both platforms under it, and the
