@@ -1997,10 +1997,10 @@ Measured at the 32 KiB fold on eleven shapes built to make the readings dear
 (2,000 to 3,000 pairs, or one value, each holding backslashes), release
 build, the least CPU of 18 runs per shape, with the build without the cookie
 readings and the build with them run alternately under the same load (load
-average 3 to 8): the dearest shape costs 85.9 ms on the shipped host, where
-the dearest costs 55.0 ms without the readings. The largest ratio is a jar of
-space-separated unquoted values, 43.6 ms against 6.7 ms. Lane 1 alone stays
-under 5 ms and at most 142,017 bytes of its 256 KiB budget. The `ARGS_GET`
+average 11 to 13): the dearest shape costs 100.7 ms on the shipped host,
+where the dearest costs 64.3 ms without the readings. The largest ratio is a
+jar of space-separated unquoted values, 47.2 ms against 7.1 ms. Lane 1 alone
+stays under 7 ms and at most 142,017 bytes of its 256 KiB budget. The `ARGS_GET`
 and cookie copies are head values, so the head memo (§2.3) has the rules read
 them once per request, not once per window. A query or cookie stuffed with
 escapes reaches the Lane 1 header scan budget sooner and is refused with 431
