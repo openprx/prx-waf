@@ -39,6 +39,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use waf_common::content_security_config::{BodyInspectionConfig, DEFAULT_BODY_MAX_DATA_BYTES, DEFAULT_OPAQUE_TYPES};
+use waf_common::content_type_policy;
 use waf_common::metrics::{self, BodyBytesClass, BudgetEvent};
 use waf_common::{DetectionResult, Phase, RequestCtx};
 
@@ -75,13 +76,13 @@ impl OverDataLimit {
     }
 }
 
-/// `opaque_types`, compiled: exact media types and `type/*` or
-/// `type/prefix*` families, all lowercase.
+/// `opaque_types`, compiled: `type/subtype`, `type/*` and `type/prefix*`
+/// entries, lowercase, read as the media ranges of the content-type policy
+/// are ([`content_type_policy::media_range_matches`]), with one rule of its
+/// own (see [`Self::matches`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OpaqueTypes {
-    exact: Vec<String>,
-    /// What each `type/*` or `type/prefix*` entry has before its `*`.
-    families: Vec<String>,
+    ranges: Vec<String>,
 }
 
 impl OpaqueTypes {
@@ -89,15 +90,12 @@ impl OpaqueTypes {
     /// entries.
     #[must_use]
     pub fn compile<S: AsRef<str>>(entries: &[S]) -> Self {
-        let mut types = Self::default();
-        for entry in entries {
-            let entry = entry.as_ref().to_ascii_lowercase();
-            match entry.strip_suffix('*') {
-                Some(family) => types.families.push(family.to_string()),
-                None => types.exact.push(entry),
-            }
+        Self {
+            ranges: entries
+                .iter()
+                .map(|entry| entry.as_ref().to_ascii_lowercase())
+                .collect(),
         }
-        types
     }
 
     /// Whether `media`, a lowercase media type without parameters, is
@@ -115,8 +113,7 @@ impl OpaqueTypes {
         if subtype.is_empty() || subtype.ends_with("+json") || subtype.ends_with("+xml") {
             return false;
         }
-        self.exact.iter().any(|exact| exact == media)
-            || self.families.iter().any(|family| media.starts_with(family.as_str()))
+        content_type_policy::media_type_allowed(&self.ranges, media)
     }
 }
 
