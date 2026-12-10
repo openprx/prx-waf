@@ -6,7 +6,7 @@ use waf_common::{DetectionResult, Phase, RequestCtx, WafAction, WafDecision};
 use waf_storage::Database;
 
 use crate::checks::{MAX_DECODE_PASSES, url_decode};
-use crate::rules::{IpRuleSet, UrlCase, UrlMatchType, UrlRule, UrlRuleSet};
+use crate::rules::{IpRuleSet, UrlList, UrlMatchType, UrlRule, UrlRuleSet};
 
 /// In-memory rule store backed by `PostgreSQL`
 pub struct RuleStore {
@@ -454,22 +454,24 @@ pub(crate) fn deny_path_forms(path: &str) -> Vec<Cow<'_, str>> {
 
 /// Match a path against an allow rule set using the canonical path only.
 ///
-/// Byte-exact and on the canonical path alone: an allow rule never matches
-/// more than the operator wrote.
+/// Byte-exact, `Prefix` patterns ending at a path-segment boundary
+/// ([`UrlList::Allow`]), and on the canonical path alone: an allow rule never
+/// matches more than the operator wrote.
 pub(crate) fn match_url_whitelist(rules: &UrlRuleSet, host_code: &str, path: &str) -> Option<String> {
     let candidate = whitelist_path(path)?;
     rules.matches(host_code, &candidate)
 }
 
 /// Match a path against a deny rule set in every form an origin might resolve
-/// (see [`deny_path_forms`]), ASCII case folded.
+/// (see [`deny_path_forms`]), ASCII case folded, `Prefix` patterns as plain
+/// character prefixes ([`UrlList::Deny`]).
 pub(crate) fn match_url_blacklist(rules: &UrlRuleSet, host_code: &str, path: &str) -> Option<String> {
     if !rules.has_rules_for(host_code) {
         return None;
     }
     let forms = deny_path_forms(path);
     let views: Vec<&str> = forms.iter().map(AsRef::as_ref).collect();
-    rules.matches_any(host_code, &views, UrlCase::Insensitive)
+    rules.matches_any(host_code, &views, UrlList::Deny)
 }
 
 /// Run Phase 1 WAF check: IP whitelist
@@ -792,17 +794,36 @@ mod tests {
     }
 
     #[test]
-    fn deny_prefix_respects_segment_boundaries() {
+    /// A deny `Prefix` stays a character prefix on every path form, so no
+    /// existing deny rule stops covering a name that starts with its pattern;
+    /// the same pattern as an allow rule ends at a segment boundary.
+    fn deny_prefix_covers_every_name_starting_with_it() {
         let block = rule_set("/admin", UrlMatchType::Prefix);
-        assert_eq!(match_url_blacklist(&block, HOST, "/ADMIN").as_deref(), Some("r1"));
-        assert_eq!(match_url_blacklist(&block, HOST, "/administrator"), None);
-        assert_eq!(match_url_blacklist(&block, HOST, "/admin-panel"), None);
-        // A pattern that ends in `/` is a plain prefix.
+        for path in [
+            "/admin",
+            "/ADMIN",
+            "/administrator",
+            "/admin.php",
+            "/ADMIN.php",
+            "/admin-panel",
+            "/x/..;/Admin.php",
+            "/\\administrator",
+            "/%61dmin.php;jsessionid=1",
+        ] {
+            assert_eq!(match_url_blacklist(&block, HOST, path).as_deref(), Some("r1"), "{path}");
+        }
+        assert_eq!(match_url_blacklist(&block, HOST, "/public/admin"), None);
+        // A pattern that ends in `/` covers only what lies below it.
         let dir = rule_set("/admin/", UrlMatchType::Prefix);
         assert_eq!(match_url_blacklist(&dir, HOST, "/admin/x").as_deref(), Some("r1"));
         assert_eq!(match_url_blacklist(&dir, HOST, "/admin"), None);
         // An empty set answers without computing any form.
         assert_eq!(match_url_blacklist(&UrlRuleSet::new(), HOST, "/admin"), None);
+
+        let allow = rule_set("/admin", UrlMatchType::Prefix);
+        assert_eq!(match_url_whitelist(&allow, HOST, "/admin/x").as_deref(), Some("r1"));
+        assert_eq!(match_url_whitelist(&allow, HOST, "/administrator"), None);
+        assert_eq!(match_url_whitelist(&allow, HOST, "/admin.php"), None);
     }
 
     // ── Audit regression (ENG-07 / MF-37, GW-09 cross-lane note) ─────────────

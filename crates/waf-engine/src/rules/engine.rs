@@ -20,8 +20,10 @@
 //!   `not_in_list` and their `_ci` variants) reads the field as before (raw
 //!   `Query`, `Body` and `Cookie`, single-decoded `Path`), so no rule blocks
 //!   more ordinary traffic than it did.
-//! * Allow rules: every operator must hold for **every** reading, and an
-//!   Allow rule never matches a path whose meaning is ambiguous
+//! * Allow rules: every operator must hold for **every** reading, a
+//!   `starts_with` / `starts_with_ci` path condition ends at a path-segment
+//!   boundary unless its value ends in `/` (as a URL allow-list `Prefix`
+//!   does), and an Allow rule never matches a path whose meaning is ambiguous
 //!   ([`whitelist_path`] is `None`), whatever its conditions or script say.
 //!   An Allow match skips CRS, so it must not cover a request the origin may
 //!   read differently.
@@ -56,7 +58,9 @@ use waf_storage::models::{CreateCustomRule, CustomRule as DbCustomRule};
 
 use crate::checker::{deny_path_forms, whitelist_path};
 use crate::checks::url_decode;
-use crate::rules::{contains_ignore_ascii_case, ends_with_ignore_ascii_case, starts_with_ignore_ascii_case};
+use crate::rules::{
+    contains_ignore_ascii_case, ends_with_ignore_ascii_case, prefix_ends_at_segment, starts_with_ignore_ascii_case,
+};
 
 // ── Condition field ───────────────────────────────────────────────────────────
 
@@ -654,9 +658,25 @@ impl CustomRulesEngine {
                 .is_ok_and(|net| net.contains(&readings.ctx.client_ip));
         }
         let quantifier = Quantifier::for_condition(action, &cond.operator);
+        // An Allow rule's path prefix ends at a segment boundary, as a URL
+        // allow-list `Prefix` does: `/api/public` must not exempt
+        // `/api/public-admin`. Detecting rules keep the plain prefix.
+        let segment_prefix = matches!(action, RuleAction::Allow) && matches!(cond.field, ConditionField::Path);
         readings.holds(&cond.field, quantifier, |value| {
-            operator_holds(cond, compiled_regex, value)
+            operator_holds(cond, compiled_regex, value) && (!segment_prefix || prefix_at_segment(cond, value))
         })
+    }
+}
+
+/// For a `starts_with` / `starts_with_ci` condition already holding on `path`,
+/// whether the value ends at a path-segment boundary there; `true` for any
+/// other operator.
+fn prefix_at_segment(cond: &Condition, path: &str) -> bool {
+    match (&cond.operator, &cond.value) {
+        (Operator::StartsWith | Operator::StartsWithCi, ConditionValue::Str(v)) => {
+            prefix_ends_at_segment(path.as_bytes(), v.as_bytes())
+        }
+        _ => true,
     }
 }
 
@@ -1489,6 +1509,71 @@ mod tests {
         for path in ["/app/..;/admin", "/app/..%2fadmin", "/app\\admin", "/app/%2e%2e/admin"] {
             assert_eq!(hit(path), None, "Allow rule matched ambiguous {path}");
         }
+    }
+
+    /// Lead decision on B17: prefixes are asymmetric. An Allow rule's path
+    /// prefix ends at a segment boundary; a detecting rule's stays a plain
+    /// character prefix, so it covers at least what it did before.
+    #[test]
+    fn allow_path_prefixes_end_at_a_segment_and_block_prefixes_do_not() {
+        let allow = CustomRulesEngine::new();
+        allow.load_host(
+            "test",
+            vec![
+                one_condition_rule(
+                    "allow-public",
+                    RuleAction::Allow,
+                    ConditionField::Path,
+                    Operator::StartsWith,
+                    "/api/public",
+                ),
+                one_condition_rule(
+                    "allow-static-ci",
+                    RuleAction::Allow,
+                    ConditionField::Path,
+                    Operator::StartsWithCi,
+                    "/Static/",
+                ),
+            ],
+        );
+        let allowed = |p: &str| allow.check(&ctx_with(p, "")).and_then(|m| m.result.rule_id);
+        assert_eq!(allowed("/api/public").as_deref(), Some("allow-public"));
+        assert_eq!(allowed("/api/public/news").as_deref(), Some("allow-public"));
+        assert_eq!(allowed("/api/public-admin"), None);
+        assert_eq!(allowed("/api/publicity"), None);
+        // A value ending in `/` is a plain prefix.
+        assert_eq!(allowed("/static/app.js").as_deref(), Some("allow-static-ci"));
+        // Non-path fields keep the plain prefix for Allow rules too.
+        let ua_allow = CustomRulesEngine::new();
+        ua_allow.add_rule(one_condition_rule(
+            "allow-monitor",
+            RuleAction::Allow,
+            ConditionField::UserAgent,
+            Operator::StartsWith,
+            "Monitor",
+        ));
+        let mut ctx = ctx_with("/", "");
+        ctx.headers.insert("user-agent".to_string(), "MonitorBot/2".to_string());
+        assert!(ua_allow.check(&ctx).is_some());
+
+        let block = CustomRulesEngine::new();
+        block.add_rule(one_condition_rule(
+            "block-admin",
+            RuleAction::Block,
+            ConditionField::Path,
+            Operator::StartsWithCi,
+            "/admin",
+        ));
+        for path in [
+            "/admin",
+            "/administrator",
+            "/admin.php",
+            "/ADMIN.php",
+            "/x/..;/Admin.php",
+        ] {
+            assert!(block.check(&ctx_with(path, "")).is_some(), "Block rule missed {path}");
+        }
+        assert!(block.check(&ctx_with("/public/admin", "")).is_none());
     }
 
     fn script_error(source: &str, ctx: &RequestCtx) -> rhai::EvalAltResult {

@@ -8,8 +8,10 @@
   tests; negated operators (`ne`, `not_contains`, `not_in_list`) read the field
   as before, so they block no more ordinary traffic than they did. An Allow rule
   now matches only when every condition holds for every one of those readings,
-  and never on a path the URL allow list treats as ambiguous, whatever its
-  conditions or script say; a request it no longer matches is inspected as
-  usual. The new operators `contains_ci`, `not_contains_ci`, `starts_with_ci`,
-  `ends_with_ci`, `in_list_ci` and `not_in_list_ci` ignore ASCII letter case;
-  the existing operators are unchanged (`eq` and `ne` already ignored it).
+  its `starts_with` and `starts_with_ci` path conditions end at a path-segment
+  boundary unless the value ends in `/`, and it never matches a path the URL
+  allow list treats as ambiguous, whatever its conditions or script say; a
+  request it no longer matches is inspected as usual. The new operators
+  `contains_ci`, `not_contains_ci`, `starts_with_ci`, `ends_with_ci`,
+  `in_list_ci` and `not_in_list_ci` ignore ASCII letter case; the existing
+  operators are unchanged (`eq` and `ne` already ignored it).
