@@ -45,7 +45,8 @@
 //! stored one loads up to [`MAX_STORED_SCRIPT_BYTES`]. Scripts read the raw
 //! fields. A `///` or `/**` comment, which Rhai's `metadata` feature reads as
 //! a doc comment that an expression cannot hold, compiles as the plain comment
-//! it was without that feature.
+//! it was without that feature, where Rhai reports the error it causes (see
+//! `doc_comment_at` for the positions Rhai miscounts, where it does not).
 //!
 //! One evaluation ends in one of these ways:
 //!
@@ -480,6 +481,18 @@ fn parse_count() -> u64 {
     PARSES.with(std::cell::Cell::get)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The doc-comment rewrites of the last compile on this thread: the byte
+    /// offset each character went in at, in the text as it was then.
+    static REWRITES: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn last_rewrites() -> Vec<usize> {
+    REWRITES.with(|log| log.borrow().clone())
+}
+
 /// Rate limit for one rule's script-failure warnings.
 #[derive(Debug)]
 struct FailureLog {
@@ -572,6 +585,8 @@ impl RuleScript {
     fn parse(source: &str, lenient: bool) -> Result<Self, CustomRuleError> {
         #[cfg(test)]
         PARSES.with(|c| c.set(c.get() + 1));
+        #[cfg(test)]
+        REWRITES.with(|log| log.borrow_mut().clear());
         // The request fields are declared as variables, not constants, so the
         // optimizer does not fold these placeholder values into the script.
         let mut fields = rhai::Scope::new();
@@ -587,15 +602,17 @@ impl RuleScript {
                 Ok(ast) => break ast,
                 Err(error) => error,
             };
-            // A doc comment where the error is: read it as the plain comment
-            // it was before the `metadata` feature, then compile again. Each
-            // rewrite turns one opener into a plain one, so none is rewritten
-            // twice.
+            // An error a doc comment produces, at a doc comment: read it as the
+            // plain comment it was before the `metadata` feature, then compile
+            // again. Each rewrite turns one opener into a plain one, so none
+            // is rewritten twice.
             if rewrites < MAX_DOC_COMMENT_REWRITES
                 && let Some((at, plain)) = doc_comment_at(&text, &error)
             {
                 text.to_mut().insert(at, plain);
                 rewrites = rewrites.saturating_add(1);
+                #[cfg(test)]
+                REWRITES.with(|log| log.borrow_mut().push(at));
                 continue;
             }
             // Strict variables are checked when parsing only; the AST runs the
@@ -760,14 +777,41 @@ const MAX_DOC_COMMENT_REWRITES: usize = 256;
 /// the opener a plain comment (`///` becomes `////`, `/**` becomes `/***`),
 /// as Rhai read it without its `metadata` feature.
 ///
-/// The offset comes from the position Rhai's lexer reports, so text in a
-/// string literal is never taken for a comment. It is used only when the
-/// source there is a doc-comment opener and, when the error quotes the
-/// token, that token. Rhai counts lines at `\n` and columns in characters
-/// from 1, at most `u16::MAX` each, except that it counts a `\${` escape
-/// in a back-tick string as two characters: on a line with one before the
-/// comment the column is short, so nothing is rewritten there.
+/// Only an error a doc comment produces is taken: the comment quoted as
+/// unexpected input, a missing token, a misplaced doc comment, or a property
+/// or a switch case expected where the comment stands. The offset comes from
+/// the position Rhai's lexer reports and is used only when the source there
+/// is a doc-comment opener and, when the error quotes the comment, that
+/// comment. Rhai counts lines at `\n` and columns in characters from 1, at
+/// most `u16::MAX` each, except that:
+///
+/// - it counts a `\${` escape as two characters, so the column is short on a
+///   line with one before the comment, and nothing is rewritten there;
+/// - it counts a new line at a lone CR that ends a line comment or follows a
+///   back-tick, and none at a newline after a quote in a raw string. These
+///   are not mirrored: after one, the position points at a neighbouring line,
+///   so a doc comment further on is not found and the script is refused.
 fn doc_comment_at(source: &str, error: &rhai::ParseError) -> Option<(usize, char)> {
+    // Each error taken here comes from the kind of token at a position, never
+    // from what a string literal holds, and the lenient retry does not clear
+    // it. A rewrite that a miscounted line puts into a literal or a comment
+    // therefore leaves the comment that caused the error in place: the next
+    // compile fails on it at the same position, the source there now reads
+    // `////` or `/***`, and the script is refused. It never loads changed.
+    // Errors that a literal's text or the lenient retry can clear (a misspelt
+    // variable, a duplicated map property or switch case) are never taken.
+    let quoted = match error.err_type() {
+        rhai::ParseErrorType::BadInput(rhai::LexError::UnexpectedInput(token))
+            if token.starts_with("///") || token.starts_with("/**") =>
+        {
+            Some(token.as_str())
+        }
+        rhai::ParseErrorType::MissingToken(..)
+        | rhai::ParseErrorType::WrongDocComment
+        | rhai::ParseErrorType::PropertyExpected
+        | rhai::ParseErrorType::ExprExpected(_) => None,
+        _ => return None,
+    };
     let position = error.position();
     let (line, column) = (position.line()?, position.position()?);
     if line >= usize::from(u16::MAX) || column >= usize::from(u16::MAX) {
@@ -795,9 +839,7 @@ fn doc_comment_at(source: &str, error: &rhai::ParseError) -> Option<(usize, char
     } else {
         return None;
     };
-    if let rhai::ParseErrorType::BadInput(rhai::LexError::UnexpectedInput(token)) = error.err_type()
-        && !rest.starts_with(token.as_str())
-    {
+    if quoted.is_some_and(|token| !rest.starts_with(token)) {
         return None;
     }
     Some((offset.checked_add(2)?, plain))
@@ -4160,5 +4202,395 @@ mod tests {
             .map(|_| ())
             .map_err(|e| format!("{e:#}"));
         assert!(refused.as_ref().is_err_and(|e| e.contains("/// note")), "{refused:?}");
+    }
+
+    /// Doc comments where Rhai expects a map property, a property name after
+    /// `.` or `?.`, or a switch case: Rhai reports `PropertyExpected` or
+    /// `ExprExpected` there, not the comment. Each loads as the plain comment
+    /// it was on 8a97424 and gives the verdicts the plain comment gives.
+    #[test]
+    fn doc_comments_where_a_property_or_a_case_is_expected_compile_as_plain_comments() {
+        for (script, matched) in [
+            (
+                "#{a: \"/admin\", /// the login page\n b: \"/wp-login.php\"}.b == path",
+                [false, true, false, false],
+            ),
+            (
+                "#{a: \"/admin\", /** login */ \"b\": \"/wp-login.php\", /// last\n}.values().contains(path)",
+                [false, true, false, true],
+            ),
+            ("path./// its length\nlen() > 6", [false, true, false, false]),
+            (
+                "#{k: path}?./** the path */ k == \"/admin\"",
+                [false, false, false, true],
+            ),
+            (
+                "switch path { \"/admin\" => true, /// the login page\n \"/wp-login.php\" => true, _ => false }",
+                [false, true, false, true],
+            ),
+            (
+                "switch user_agent { /** scanners */ \"sqlmap/1.7\" => true, _ => path == \"/admin\" }",
+                [false, false, true, true],
+            ),
+            (
+                "switch path { \"/admin\" | /// login\n \"/wp-login.php\" => true, _ => false }",
+                [false, true, false, true],
+            ),
+        ] {
+            let plain = script.replace("///", "////").replace("/**", "/***");
+            for action in ["block", "allow"] {
+                let engine = stored(action, script);
+                let read_plain = stored(action, &plain);
+                for (ctx, expected) in doc_comment_requests().iter().zip(matched) {
+                    let label = format!(
+                        "{action} {script:?} on {} {:?}",
+                        ctx.path,
+                        ctx.headers.get("user-agent")
+                    );
+                    assert_eq!(read_plain.check(ctx).is_some(), expected, "plain: {label}");
+                    assert_eq!(engine.check(ctx).is_some(), expected, "{label}");
+                }
+            }
+            assert_eq!(validate_settled(&create_as("block", script)), Ok(()), "{script:?}");
+        }
+    }
+
+    /// R5-1: after a lone CR, a back-tick string opened before a lone CR, or a
+    /// raw string with a quote at a line end, Rhai 1.27's line count is off by
+    /// one, so the error of a misspelt variable or a duplicate key can point at
+    /// a `///` or `/**` in a string literal on the line before or after it.
+    /// Those errors are not ones a doc comment produces, so nothing is
+    /// rewritten: the round-5 review's five aligned scripts load unchanged,
+    /// with the 8a97424 verdicts (`targeted_base_verdicts.tsv`), or, like the
+    /// duplicate key that 8a97424 never compiled either, are refused. An
+    /// Allow rule still does not match a path the Allow path gate refuses,
+    /// such as `///` with its empty segments, whatever the rule says.
+    #[test]
+    fn errors_a_doc_comment_does_not_produce_change_no_string_literal() {
+        let paths = ["///", "////", "/**", "/***", "k///", "k////", "q", "/"];
+        let only = |i: usize| std::array::from_fn::<bool, 8, _>(|j| j == i);
+        for (script, matched) in [
+            (
+                format!(
+                    "user_agent == #\"x\"\n\"# || path == \"///\" ||\n{}paht == \"z\"",
+                    " ".repeat(15)
+                ),
+                only(0),
+            ),
+            (
+                format!(
+                    "user_agent == #\"x\"\n\"# || path == \"/**\" ||\n{}paht == \"z\"",
+                    " ".repeat(15)
+                ),
+                only(2),
+            ),
+            (
+                format!(
+                    "if path == \"q\" {{ // note\r{}paht == \"z\" }} else {{\n path == \"///\" }}",
+                    " ".repeat(10)
+                ),
+                only(0),
+            ),
+            (
+                format!(
+                    "if path == \"q\" {{ user_agent == `\rx` ||{}paht == \"z\" }} else {{\n path == \"///\" }}",
+                    " ".repeat(5)
+                ),
+                only(0),
+            ),
+        ] {
+            assert!(RuleScript::compile_stored(&script).is_ok(), "{script:?}");
+            assert_eq!(last_rewrites(), Vec::<usize>::new(), "{script:?}");
+            for action in ["block", "allow"] {
+                let engine = stored(action, &script);
+                for (path, base) in paths.iter().zip(matched) {
+                    let expected = base && (action == "block" || whitelist_path(path).is_some());
+                    assert_eq!(
+                        engine.check(&ctx_with(path, "")).is_some(),
+                        expected,
+                        "{action} {script:?} on {path}"
+                    );
+                }
+            }
+        }
+        let duplicate = format!(
+            "user_agent == #\"x\"\n\"# || #{{\"k///\": 1,\n{}\"k///\": 2}}[path] == 1",
+            " ".repeat(10)
+        );
+        let refused = from_db_rule(&script_row("block", &duplicate))
+            .map(|_| ())
+            .map_err(|e| format!("{e:#}"));
+        assert!(
+            refused.as_ref().is_err_and(|e| e.contains("Duplicated property")),
+            "{refused:?}"
+        );
+        assert_eq!(last_rewrites(), Vec::<usize>::new());
+    }
+
+    /// Xorshift: one seed, the same scripts on every run.
+    struct Rng(u64);
+
+    impl Rng {
+        fn pick(&mut self, n: usize) -> usize {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            usize::try_from(x % u64::try_from(n.max(1)).unwrap()).unwrap()
+        }
+
+        fn choose(&mut self, items: &[&'static str]) -> &'static str {
+            items.get(self.pick(items.len())).copied().unwrap_or_default()
+        }
+    }
+
+    /// A generated script (the round-5 review's generator), with the byte
+    /// offset of every doc-comment opener written into it.
+    #[derive(Default)]
+    struct Generated {
+        src: String,
+        openers: Vec<usize>,
+        /// Holds a lone CR or a raw string with a quote at a line end, after
+        /// which Rhai's line count is off.
+        drift: bool,
+        /// Holds a `\${` escape, after which Rhai's column is short.
+        short_column: bool,
+    }
+
+    impl Generated {
+        const VALUES: [&'static str; 12] = [
+            "///",
+            "/**",
+            "a///b",
+            "/** x */",
+            "\u{4e2d}///\u{6587}",
+            "x\"///",
+            "\\///",
+            "/**/",
+            "\u{e9}/**",
+            "${///}",
+            "q/**/z",
+            "\u{1F600}///",
+        ];
+
+        fn new(rng: &mut Rng, drift: bool) -> Self {
+            let mut g = Self::default();
+            if rng.pick(2) == 0 {
+                g.sep(rng, drift);
+            }
+            for i in 0..=rng.pick(4) {
+                if i > 0 {
+                    g.sep(rng, drift);
+                    g.push("||");
+                    g.sep(rng, drift);
+                }
+                g.clause(rng, drift);
+                // A misspelt variable on a line of its own: where the line
+                // count is off, its error points at the line before or after.
+                if drift && rng.pick(3) == 0 {
+                    g.push(" ||\n");
+                    g.push(&" ".repeat(rng.pick(24)));
+                    g.push("paht == \"z\"");
+                }
+            }
+            if rng.pick(3) == 0 {
+                g.push(" || paht == \"z\"");
+            }
+            if rng.pick(2) == 0 {
+                g.sep(rng, drift);
+            }
+            g
+        }
+
+        fn push(&mut self, s: &str) {
+            self.src.push_str(s);
+        }
+
+        fn opener(&mut self, before: &str, comment: &str, after: &str) {
+            self.push(before);
+            self.openers.push(self.src.len());
+            self.push(comment);
+            self.push(after);
+        }
+
+        fn sep(&mut self, rng: &mut Rng, drift: bool) {
+            for _ in 0..=rng.pick(3) {
+                match rng.pick(if drift { 18 } else { 16 }) {
+                    0 => self.push(" "),
+                    1 => self.push("\t"),
+                    2 => self.push("\n"),
+                    3 => self.push("\r\n"),
+                    4 => self.push(" // plain /// and /** \u{4e2d}\n"),
+                    5 => self.push(" // crlf ///\r\n"),
+                    6 => self.push(" /* a /** nested */ /// b */ "),
+                    7 => self.push(" /* \u{4e2d}\u{6587} \u{2713} \n /** */ */ "),
+                    8 => self.opener(" ", "/// doc \u{4e2d}\u{6587}", "\n"),
+                    9 => self.opener(" ", "/// doc", "\r\n"),
+                    10 => self.opener(" ", "/** doc \u{2713} */", " "),
+                    11 => self.opener(" ", "/**/", " "),
+                    12 => self.opener(" ", "/** multi\r\n line \u{1F600} */", " "),
+                    13 => self.push(" //// long\n"),
+                    14 => self.push(" /*** long */ "),
+                    15 => self.opener("\t", "///", "\n"),
+                    16 => {
+                        self.drift = true;
+                        self.push(" // c\r");
+                    }
+                    _ => {
+                        self.drift = true;
+                        self.opener(" ", "/// c", "\r");
+                    }
+                }
+            }
+        }
+
+        fn lit(&mut self, rng: &mut Rng, drift: bool, value: &str) {
+            let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+            let raw = !value.contains("\"#");
+            let tick = !value.contains('`');
+            match rng.pick(if drift { 10 } else { 8 }) {
+                1 => {
+                    let encoded = escaped
+                        .replacen('/', "\\x2F", 1)
+                        .replace('\u{4e2d}', "\\u4E2D")
+                        .replace('\u{1F600}', "\\U0001F600");
+                    self.push(&format!("\"{encoded}\""));
+                }
+                2 => {
+                    // A line continuation at a character boundary.
+                    let cut = escaped
+                        .char_indices()
+                        .map(|(i, _)| i)
+                        .filter(|&i| {
+                            i > 0
+                                && escaped
+                                    .get(i..)
+                                    .is_some_and(|rest| !rest.starts_with(char::is_whitespace))
+                                && escaped.get(..i).is_some_and(|head| !head.ends_with('\\'))
+                        })
+                        .nth(rng.pick(2));
+                    match cut.and_then(|i| Some((escaped.get(..i)?, escaped.get(i..)?))) {
+                        Some((head, rest)) => self.push(&format!("\"{head}\\\n{rest}\"")),
+                        None => self.push(&format!("\"{escaped}\"")),
+                    }
+                }
+                3 if raw => self.push(&format!("#\"{value}\"#")),
+                4 if raw => self.push(&format!("##\"{value}\"##")),
+                5 if tick => {
+                    self.short_column |= value.contains("${");
+                    let lead = rng.choose(&["\n", "\r\n", ""]);
+                    self.push(&format!("`{lead}{}`", value.replace("${", "\\${")));
+                }
+                6 => {
+                    self.push("`${");
+                    self.sep(rng, drift);
+                    self.push(&format!("\"{escaped}\""));
+                    self.sep(rng, drift);
+                    self.push("}`");
+                }
+                7 if tick && !value.contains("${") && value.starts_with('/') => {
+                    self.push("`/${");
+                    self.sep(rng, drift);
+                    self.push(&format!("\"{}\"}}`", escaped.get(1..).unwrap_or_default()));
+                }
+                8 if raw => {
+                    self.drift = true;
+                    self.push(&format!("#\"{value}\"\n\"#"));
+                }
+                9 if tick && !value.contains("${") => {
+                    self.drift = true;
+                    self.push(&format!("`\r{value}`"));
+                }
+                _ => self.push(&format!("\"{escaped}\"")),
+            }
+        }
+
+        fn clause(&mut self, rng: &mut Rng, drift: bool) {
+            let value = rng.choose(&Self::VALUES);
+            let field = rng.choose(&["path", "query", "user_agent"]);
+            match rng.pick(5) {
+                0 | 1 => {
+                    self.push(field);
+                    self.sep(rng, drift);
+                    self.push("==");
+                    self.sep(rng, drift);
+                    self.lit(rng, drift, value);
+                }
+                2 => {
+                    self.push("query.split(\"&\").some(|p|");
+                    self.sep(rng, drift);
+                    self.push("p ==");
+                    self.sep(rng, drift);
+                    self.lit(rng, drift, value);
+                    self.sep(rng, drift);
+                    self.push(")");
+                }
+                3 => {
+                    self.push("#{k:");
+                    self.sep(rng, drift);
+                    self.lit(rng, drift, value);
+                    self.sep(rng, drift);
+                    self.push(&format!("}}.k == {field}"));
+                }
+                _ => {
+                    self.push("(");
+                    self.sep(rng, drift);
+                    self.push(&format!("{field} == "));
+                    self.lit(rng, drift, value);
+                    self.sep(rng, drift);
+                    self.push(")");
+                }
+            }
+        }
+
+        /// The rewrites in `log` (as [`last_rewrites`] gives them) that did
+        /// not go in right after the first two characters of an opener the
+        /// generator wrote: the byte offset in the generated source, or `None`
+        /// in a character an earlier rewrite inserted.
+        fn misplaced(&self, log: &[usize]) -> Vec<Option<usize>> {
+            let mut origin: Vec<Option<usize>> = (0..self.src.len()).map(Some).collect();
+            let mut misplaced = Vec::new();
+            for &at in log {
+                let opener = at.checked_sub(2).and_then(|i| origin.get(i).copied().flatten());
+                if !opener.is_some_and(|o| self.openers.contains(&o)) {
+                    misplaced.push(opener);
+                }
+                origin.insert(at.min(origin.len()), None);
+            }
+            misplaced
+        }
+    }
+
+    /// R5-1, generated: the round-5 review's generator writes scripts that mix
+    /// doc comments with look-alikes in strings of every quoting, comments,
+    /// escapes, CRLF, characters of several bytes and misspelt variables;
+    /// every other script also holds the line-count drift sources. Whatever a
+    /// script holds, a load never keeps a rewrite that is not on an opener the
+    /// generator wrote; a compile with one is refused. A script without a
+    /// drift source or a `\${` escape loads. With this seed, the compile loop
+    /// of round 5 loaded script 2,367 with a rewrite in a plain comment, made
+    /// on a misspelt variable's error.
+    #[test]
+    fn generated_scripts_load_only_with_their_doc_comments_rewritten() {
+        const SCRIPTS: usize = 4_000;
+        let mut rng = Rng(7);
+        let (mut rewrites, mut misplaced_refused) = (0usize, 0usize);
+        for n in 0..SCRIPTS {
+            let g = Generated::new(&mut rng, n % 2 == 1);
+            let loaded = RuleScript::compile_stored(&g.src).is_ok();
+            let log = last_rewrites();
+            let misplaced = g.misplaced(&log);
+            assert!(
+                !loaded || misplaced.is_empty(),
+                "loaded with a rewrite off its openers at {misplaced:?}: {:?}",
+                g.src
+            );
+            assert!(loaded || g.drift || g.short_column, "refused: {:?}", g.src);
+            rewrites += log.len();
+            misplaced_refused += usize::from(!misplaced.is_empty());
+        }
+        assert!(rewrites > SCRIPTS, "{rewrites} rewrites");
+        assert!(misplaced_refused > 0, "no misplaced rewrite was tried");
     }
 }
