@@ -25,6 +25,9 @@ prometheus-client = { workspace = true }
 # Slow, salted KDF for encryption at rest (M-12)
 argon2 = { workspace = true }
 rand = { workspace = true }
+# The per-host overrides of `DefenseConfig` report a value of the wrong type
+# at ERROR when they read it, instead of failing the whole host config.
+tracing = { workspace = true }
 
 [lints]
 workspace = true
