@@ -1,9 +1,12 @@
 //! The request `Content-Type` policy of CRS-920420 and CRS-920480 (B59).
 //!
-//! The media ranges of `[owasp] allowed_request_content_types` and of a
-//! host's `defense_config.allowed_request_content_types`, the charset names
-//! of `[owasp] allowed_request_content_type_charsets`, their shipped
-//! defaults, their validation, and the matchers.
+//! CRS-920420 refuses a request whose media type is off the allowlist
+//! (`[owasp] allowed_request_content_types`, or a host's
+//! `defense_config.allowed_request_content_types`, which replaces it) or on
+//! the denylist (`[owasp] refused_request_content_types`, for every host).
+//! CRS-920480 refuses a `charset` off `[owasp]
+//! allowed_request_content_type_charsets`. This module holds the lists'
+//! shipped defaults, their validation and the matchers.
 //!
 //! # Media ranges
 //!
@@ -12,8 +15,8 @@
 //! | `type/subtype` | that media type |
 //! | `type/*` | every media type of `type` with a subtype |
 //! | `type/prefix*` | `type/prefix` and every subtype that starts with `prefix` (`application/grpc-web*`), as `[content_security.body] opaque_types` reads it |
-//! | `type/*suffix` | every subtype that ends with `suffix` and has something before it (`application/*+json`) |
-//! | `*/*` | every media type: the policy is off |
+//! | `type/*suffix` | every subtype that ends with `suffix` and has something before it (`application/*+yaml`) |
+//! | `*/*` | every media type: on the allowlist, the allowlist is off |
 //!
 //! An entry is lowercase: an RFC 9110 token, `/`, and a token with at most
 //! one `*` at its start or its end. A media type is the request header's
@@ -23,82 +26,79 @@
 //! # Charsets
 //!
 //! A charset entry is a lowercase RFC 9110 token, compared ASCII
-//! case-insensitively with the request's `charset` parameter.
+//! case-insensitively with the request's `charset` parameter. The UTF-16 and
+//! UTF-32 names are not entries: CRS-920480 allows them only where the
+//! structured-body scanner transcodes them, for routed JSON and XML bodies.
 
 use std::fmt;
 
-/// The entry that switches the content-type policy off.
+/// The entry that matches every media type: on the allowlist, it switches
+/// the allowlist off.
 pub const ANY_MEDIA_TYPE: &str = "*/*";
 
-/// Shipped default for `[owasp] allowed_request_content_types`.
+/// Shipped default for `[owasp] allowed_request_content_types`: every type.
 ///
-/// The principle: the policy refuses the serialization formats the WAF
-/// cannot read into — YAML, plist, AMF, Java serialization, msgpack, CBOR,
-/// BSON and other unlisted types, where a payload would travel uninspected
-/// to a deserializer — and lets ordinary uploads through. Media and archive
-/// uploads are not what the policy is for, and their bodies are still read
-/// as far as prx-waf can read them.
+/// Upstream CRS refuses every type off its list of six; prx-waf refuses by
+/// default only the types of
+/// [`DEFAULT_REFUSED_REQUEST_CONTENT_TYPES`], so ordinary traffic (git, DAV,
+/// archives, office documents, DNS over HTTPS and the like) is not refused.
+/// Upstream parity is opt-in, globally or per host, by listing the types an
+/// application takes.
+pub const DEFAULT_ALLOWED_REQUEST_CONTENT_TYPES: [&str; 1] = [ANY_MEDIA_TYPE];
+
+/// Shipped default for `[owasp] refused_request_content_types`.
 ///
-/// - Upstream CRS v4.25.0's six: urlencoded and multipart forms, `text/xml`,
-///   `application/xml`, `application/soap+xml`, `application/json`.
-/// - The families prx-waf's body processors parse: `application/*+json`,
-///   `text/json`, `application/*+xml`, `multipart/related`.
-/// - Types prx-waf inspects that upstream refuses: `text/plain` and
-///   `application/octet-stream` (sniffed, read window by window),
-///   `application/csp-report` (browser reports).
-/// - gRPC, gRPC-Web and protobuf, so the policy does not refuse traffic the
-///   body data limit forwards as opaque: `application/grpc`,
-///   `application/grpc+*`, `application/grpc-web*`, `application/x-protobuf`.
-/// - Media, fonts, documents, archives and line-delimited JSON:
-///   `image/*`, `audio/*`, `video/*`, `font/*`, `application/wasm`,
-///   `application/pdf`, `application/zip`, `application/gzip`,
-///   `application/x-ndjson`, `application/x-sentry-envelope`.
-pub const DEFAULT_ALLOWED_REQUEST_CONTENT_TYPES: [&str; 27] = [
-    "application/x-www-form-urlencoded",
-    "multipart/form-data",
-    "multipart/related",
-    "text/xml",
-    "application/xml",
-    "application/soap+xml",
-    "application/*+xml",
-    "application/json",
-    "application/*+json",
-    "text/json",
-    "text/plain",
-    "application/octet-stream",
-    "application/csp-report",
-    "application/grpc",
-    "application/grpc+*",
-    "application/grpc-web*",
-    "application/x-protobuf",
-    "image/*",
-    "audio/*",
-    "video/*",
-    "font/*",
-    "application/wasm",
-    "application/pdf",
-    "application/zip",
-    "application/gzip",
-    "application/x-ndjson",
-    "application/x-sentry-envelope",
+/// The serialization formats the WAF cannot read into, where a payload
+/// would travel uninspected to a deserializer. No type prx-waf reads, and no
+/// opaque file type, is on it.
+pub const DEFAULT_REFUSED_REQUEST_CONTENT_TYPES: [&str; 30] = [
+    "application/yaml",                      // YAML: SnakeYAML and Jackson YAML (Spring), PyYAML, Psych
+    "application/x-yaml",                    // YAML: Psych (Rails), PyYAML-based parsers
+    "text/yaml",                             // YAML: Psych (Rails), PyYAML-based parsers
+    "text/x-yaml",                           // YAML: PyYAML-based parsers
+    "application/*+yaml",                    // YAML documents with the RFC 9512 +yaml suffix
+    "application/x-java-serialized-object",  // Java serialization: Spring HTTP invoker, ObjectInputStream
+    "application/x-hessian",                 // Hessian: Spring HessianServiceExporter
+    "x-application/hessian",                 // Hessian: Caucho HessianServlet
+    "application/x-amf",                     // AMF: BlazeDS, GraniteDS (Flex remoting)
+    "application/msgpack",                   // MessagePack: msgpack decoders
+    "application/x-msgpack",                 // MessagePack: msgpack decoders
+    "application/vnd.msgpack",               // MessagePack: msgpack decoders
+    "application/cbor",                      // CBOR: Jackson CBOR (Spring), cbor2
+    "application/*+cbor",                    // CBOR documents with the RFC 8949 +cbor suffix
+    "application/cbor-seq",                  // CBOR sequences: CBOR decoders
+    "application/bson",                      // BSON: MongoDB BSON decoders
+    "application/x-bson",                    // BSON: MongoDB BSON decoders
+    "application/x-plist",                   // property lists: NSPropertyListSerialization, plistlib
+    "application/x-bplist",                  // binary property lists: NSPropertyListSerialization, plistlib
+    "application/x-apple-plist",             // property lists: NSPropertyListSerialization, plistlib
+    "application/x-thrift",                  // Thrift: TServlet, THttpServer
+    "application/vnd.apache.thrift.binary",  // Thrift binary protocol: TServlet, THttpServer
+    "application/vnd.apache.thrift.compact", // Thrift compact protocol: TServlet, THttpServer
+    "avro/binary",                           // Avro binary: Avro DatumReader
+    "application/avro",                      // Avro: Avro DatumReader
+    "application/x-python-serialize",        // Python pickle: Kombu (Celery) pickle serializer
+    "application/python-pickle",             // Python pickle: pickle.loads
+    "application/vnd.php.serialized",        // PHP serialization: unserialize() (Drupal Services)
+    "application/x-php-serialized",          // PHP serialization: unserialize()
+    "application/x-jackson-smile",           // Smile: Jackson Smile (Spring)
 ];
 
-/// Shipped default for `[owasp] allowed_request_content_type_charsets`:
-/// upstream CRS v4.25.0's four, plus `us-ascii` and the UTF-16 and UTF-32
-/// names the structured-body scanner transcodes.
-pub const DEFAULT_ALLOWED_REQUEST_CONTENT_TYPE_CHARSETS: [&str; 11] = [
-    "utf-8",
-    "iso-8859-1",
-    "iso-8859-15",
-    "windows-1252",
-    "us-ascii",
-    "utf-16",
-    "utf-16le",
-    "utf-16be",
-    "utf-32",
-    "utf-32le",
-    "utf-32be",
-];
+/// Shipped default for `[owasp] allowed_request_content_type_charsets`.
+///
+/// Upstream CRS v4.25.0's four and `us-ascii`, for every media type. The
+/// UTF-16 and UTF-32 names are allowed by CRS-920480 itself where the
+/// structured-body scanner transcodes them ([`UTF16_UTF32_CHARSETS`]).
+pub const DEFAULT_ALLOWED_REQUEST_CONTENT_TYPE_CHARSETS: [&str; 5] =
+    ["utf-8", "iso-8859-1", "iso-8859-15", "windows-1252", "us-ascii"];
+
+/// The UTF-16 and UTF-32 charset names.
+///
+/// prx-waf transcodes them only in a body routed to the JSON scanner (all
+/// six) or the XML scanner (the three UTF-16 names); a form, multipart or
+/// text body in one of them is read as bytes while the origin may decode
+/// it, so the charset list may not name them for every media type.
+pub const UTF16_UTF32_CHARSETS: [&str; 6] = ["utf-16", "utf-16le", "utf-16be", "utf-32", "utf-32le", "utf-32be"];
 
 /// Why a policy list is invalid. Carries no entry text, so it can be logged
 /// or returned to a client without echoing a configured value.
@@ -173,8 +173,27 @@ pub fn check_media_ranges<S: AsRef<str>>(entries: &[S]) -> Result<(), PolicyList
         .map_or(Ok(()), Err)
 }
 
+/// Check a list of refused media ranges: each entry valid and not `*/*`,
+/// which would refuse every request that names a media type. The list may
+/// be empty.
+pub fn check_refused_media_ranges<S: AsRef<str>>(entries: &[S]) -> Result<(), PolicyListError> {
+    entries
+        .iter()
+        .enumerate()
+        .find_map(|(index, entry)| {
+            let entry = entry.as_ref();
+            let reason = if entry == ANY_MEDIA_TYPE {
+                Some("is */*, which would refuse every request that names a media type")
+            } else {
+                media_range_problem(entry)
+            };
+            reason.map(|reason| PolicyListError::Entry { index, reason })
+        })
+        .map_or(Ok(()), Err)
+}
+
 /// Check a list of charset names: at least one entry, each a lowercase
-/// token.
+/// token and none of [`UTF16_UTF32_CHARSETS`].
 pub fn check_charsets<S: AsRef<str>>(entries: &[S]) -> Result<(), PolicyListError> {
     if entries.is_empty() {
         return Err(PolicyListError::Empty);
@@ -190,6 +209,11 @@ pub fn check_charsets<S: AsRef<str>>(entries: &[S]) -> Result<(), PolicyListErro
                 Some("is not lowercase")
             } else if !is_token(entry) {
                 Some("is not a charset name (an RFC 9110 token)")
+            } else if UTF16_UTF32_CHARSETS.contains(&entry) {
+                Some(
+                    "names UTF-16 or UTF-32, which prx-waf reads only in JSON and XML bodies, where \
+                     CRS-920480 allows it already",
+                )
             } else {
                 None
             };
@@ -242,11 +266,18 @@ pub fn media_range_matches(range: &str, media: &str) -> bool {
     range_subtype.eq_ignore_ascii_case(media_subtype)
 }
 
-/// Whether `media` is on the list `ranges`. A list that holds `*/*` allows
+/// Whether `media` is on the list `ranges`. A list that holds `*/*` holds
 /// every media type.
 #[must_use]
-pub fn media_type_allowed<S: AsRef<str>>(ranges: &[S], media: &str) -> bool {
+pub fn media_type_listed<S: AsRef<str>>(ranges: &[S], media: &str) -> bool {
     ranges.iter().any(|range| media_range_matches(range.as_ref(), media))
+}
+
+/// Whether the policy lets `media` through: on `allowed` and not on
+/// `refused`. The refused list wins.
+#[must_use]
+pub fn media_type_passes<S: AsRef<str>, R: AsRef<str>>(allowed: &[S], refused: &[R], media: &str) -> bool {
+    media_type_listed(allowed, media) && !media_type_listed(refused, media)
 }
 
 /// Whether `charset` is on the list `charsets`.
@@ -264,6 +295,10 @@ mod tests {
     #[test]
     fn the_defaults_are_valid() {
         assert_eq!(check_media_ranges(&DEFAULT_ALLOWED_REQUEST_CONTENT_TYPES), Ok(()));
+        assert_eq!(
+            check_refused_media_ranges(&DEFAULT_REFUSED_REQUEST_CONTENT_TYPES),
+            Ok(())
+        );
         assert_eq!(check_charsets(&DEFAULT_ALLOWED_REQUEST_CONTENT_TYPE_CHARSETS), Ok(()));
     }
 
@@ -300,59 +335,122 @@ mod tests {
         }
     }
 
+    /// Review F2: the default policy lets ordinary traffic through and
+    /// refuses the serialization formats the WAF cannot read into, in every
+    /// spelling the list names.
     #[test]
-    fn the_default_list_reads_the_design_cases() {
-        let allowed = |media: &str| media_type_allowed(&DEFAULT_ALLOWED_REQUEST_CONTENT_TYPES, media);
+    fn the_default_lists_read_the_design_cases() {
+        let passes = |media: &str| {
+            media_type_passes(
+                &DEFAULT_ALLOWED_REQUEST_CONTENT_TYPES,
+                &DEFAULT_REFUSED_REQUEST_CONTENT_TYPES,
+                media,
+            )
+        };
         for media in [
             "application/x-www-form-urlencoded",
             "multipart/form-data",
-            "multipart/related",
+            "application/json",
+            "application/json-seq",
+            "application/merge-patch+json",
             "application/soap+xml",
             "application/atom+xml",
-            "application/merge-patch+json",
             "text/plain",
+            "text/html",
+            "text/csv",
+            "text/markdown",
+            "text/calendar",
+            "text/vcard",
             "application/octet-stream",
-            "application/csp-report",
-            "application/grpc",
+            "application/x-git-upload-pack-request",
+            "application/x-git-receive-pack-request",
+            "application/x-tar",
+            "application/x-gzip",
+            "application/zstd",
+            "application/x-7z-compressed",
+            "application/vnd.rar",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "application/dns-message",
+            "application/ocsp-request",
+            "application/graphql",
             "application/grpc+proto",
-            "application/grpc-web",
-            "application/grpc-web-text",
-            "application/grpc-web+proto",
             "application/x-protobuf",
             "image/png",
-            "image/svg+xml",
-            "audio/mpeg",
-            "video/mp4",
-            "font/woff2",
-            "application/wasm",
             "application/pdf",
-            "application/zip",
-            "application/gzip",
-            "application/x-ndjson",
-            "application/x-sentry-envelope",
+            "application/x-foo",
+            "application/yaml-like",
+            "application/vnd.apache.thrift.json",
         ] {
-            assert!(allowed(media), "{media} must be allowed");
+            assert!(passes(media), "{media} must pass");
         }
-        // The serialization formats the WAF cannot read into stay refused.
         for media in [
-            "application/x-amf",
-            "application/x-java-serialized-object",
             "application/yaml",
-            "application/x-yaml",
+            "Application/X-YAML",
             "text/yaml",
-            "application/x-plist",
+            "text/x-yaml",
+            "application/openapi+yaml",
+            "application/x-java-serialized-object",
+            "application/x-hessian",
+            "x-application/hessian",
+            "application/x-amf",
             "application/msgpack",
             "application/x-msgpack",
+            "application/vnd.msgpack",
             "application/cbor",
+            "application/cose+cbor",
+            "application/cbor-seq",
             "application/bson",
-            "multipart/mixed",
-            "multipart/",
-            "application",
-            "*/*",
-            "text/html",
+            "application/x-plist",
+            "application/x-bplist",
+            "application/x-apple-plist",
+            "application/x-thrift",
+            "application/vnd.apache.thrift.binary",
+            "avro/binary",
+            "application/x-python-serialize",
+            "application/vnd.php.serialized",
+            "application/x-jackson-smile",
         ] {
-            assert!(!allowed(media), "{media} must be refused");
+            assert!(!passes(media), "{media} must be refused");
         }
+        // An allowlist refuses what it does not name; the refused list wins.
+        let parity = ["application/json", "application/x-yaml"];
+        assert!(media_type_passes(
+            &parity,
+            &DEFAULT_REFUSED_REQUEST_CONTENT_TYPES,
+            "application/json"
+        ));
+        assert!(!media_type_passes(
+            &parity,
+            &DEFAULT_REFUSED_REQUEST_CONTENT_TYPES,
+            "text/plain"
+        ));
+        assert!(!media_type_passes(
+            &parity,
+            &DEFAULT_REFUSED_REQUEST_CONTENT_TYPES,
+            "application/x-yaml"
+        ));
+        assert!(media_type_passes(&parity, &[] as &[&str], "application/x-yaml"));
+    }
+
+    /// The refused list may be empty, and may not hold `*/*`.
+    #[test]
+    fn the_refused_list_is_checked() {
+        assert_eq!(check_refused_media_ranges::<&str>(&[]), Ok(()));
+        assert_eq!(
+            check_refused_media_ranges(&["application/x-yaml", "*/*"]),
+            Err(PolicyListError::Entry {
+                index: 1,
+                reason: "is */*, which would refuse every request that names a media type"
+            })
+        );
+        assert_eq!(
+            check_refused_media_ranges(&["Application/X-YAML"]),
+            Err(PolicyListError::Entry {
+                index: 0,
+                reason: "is not lowercase"
+            })
+        );
+        assert_eq!(check_refused_media_ranges(&["application/*+yaml", "text/*"]), Ok(()));
     }
 
     #[test]
@@ -432,9 +530,21 @@ mod tests {
                 reason: "is not a charset name (an RFC 9110 token)"
             })
         );
+        for wide in UTF16_UTF32_CHARSETS {
+            assert_eq!(
+                check_charsets(&["utf-8", wide]),
+                Err(PolicyListError::Entry {
+                    index: 1,
+                    reason: "names UTF-16 or UTF-32, which prx-waf reads only in JSON and XML bodies, where \
+                             CRS-920480 allows it already"
+                }),
+                "{wide}"
+            );
+            assert!(!charset_allowed(&DEFAULT_ALLOWED_REQUEST_CONTENT_TYPE_CHARSETS, wide));
+        }
         assert!(charset_allowed(
             &DEFAULT_ALLOWED_REQUEST_CONTENT_TYPE_CHARSETS,
-            "UTF-16LE"
+            "US-ASCII"
         ));
         assert!(!charset_allowed(
             &DEFAULT_ALLOWED_REQUEST_CONTENT_TYPE_CHARSETS,

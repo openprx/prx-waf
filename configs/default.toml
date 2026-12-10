@@ -862,39 +862,62 @@ outbound_anomaly_score_threshold = 4  # tx.outbound_anomaly_score_threshold — 
 # limit="body_deadline_ms"}.
 body_deadline_ms = 100
 body_deadline_ms_per_mib = 4700      # 3x the costliest benign body measured (docs/dos-budget.md §2.3)
-# Request content-type policy. A request whose Content-Type names a media type
-# off this list matches CRS-920420 (PL1, critical: refused at the default
-# threshold); a request without a Content-Type does not. Entries:
-# "type/subtype", "type/*", "type/prefix*", "type/*suffix"; ["*/*"] switches the
-# policy off. A host's defense_config.allowed_request_content_types replaces
-# the list for that host.
-# The principle: refuse the serialization formats the WAF cannot read into,
-# where a payload would reach a deserializer uninspected, and let ordinary
-# uploads through. So YAML (application/yaml, application/x-yaml, text/yaml),
-# plist, application/x-amf, application/x-java-serialized-object, msgpack, CBOR,
-# BSON and every other unlisted type are refused by default; a host that needs
-# one lists it in its own allowed_request_content_types.
-# The list: upstream's six; the families prx-waf parses (*+json, *+xml,
-# text/json, multipart/related); text/plain, octet-stream and CSP reports;
-# gRPC, gRPC-Web and protobuf, which the body data limit reads as opaque; and
-# media, fonts, documents, archives and line-delimited JSON.
-allowed_request_content_types = [
-  "application/x-www-form-urlencoded", "multipart/form-data", "multipart/related",
-  "text/xml", "application/xml", "application/soap+xml", "application/*+xml",
-  "application/json", "application/*+json", "text/json",
-  "text/plain", "application/octet-stream", "application/csp-report",
-  "application/grpc", "application/grpc+*", "application/grpc-web*", "application/x-protobuf",
-  "image/*", "audio/*", "video/*", "font/*",
-  "application/wasm", "application/pdf", "application/zip", "application/gzip",
-  "application/x-ndjson", "application/x-sentry-envelope",
+# Request content-type policy (CRS-920420, PL1, critical: refused at the
+# default threshold). A request whose Content-Type names a media type off
+# allowed_request_content_types, or on refused_request_content_types, matches;
+# a request without a Content-Type does not. Entries: "type/subtype", "type/*",
+# "type/prefix*", "type/*suffix", "*/*".
+# The allowlist is off by default ("*/*"): ordinary traffic (git, CalDAV and
+# CardDAV, archives, office documents, DNS over HTTPS, ...) passes. To opt into
+# upstream CRS parity, list the types the application takes, globally or in a
+# host's defense_config.allowed_request_content_types, which replaces this list
+# for that host; upstream's list is
+#   ["application/x-www-form-urlencoded", "multipart/form-data", "text/xml",
+#    "application/xml", "application/soap+xml", "application/json"]
+allowed_request_content_types = ["*/*"]
+# Refused on every host, whatever the allowlist says: the serialization formats
+# the WAF cannot read into, where a payload would reach a deserializer
+# uninspected. Not "*/*"; [] refuses none. A host that must take one of these
+# disables CRS-920420 for that host (a rule override by host).
+refused_request_content_types = [
+  "application/yaml",                      # YAML: SnakeYAML and Jackson YAML (Spring), PyYAML, Psych
+  "application/x-yaml",                    # YAML: Psych (Rails), PyYAML-based parsers
+  "text/yaml",                             # YAML: Psych (Rails), PyYAML-based parsers
+  "text/x-yaml",                           # YAML: PyYAML-based parsers
+  "application/*+yaml",                    # YAML documents with the RFC 9512 +yaml suffix
+  "application/x-java-serialized-object",  # Java serialization: Spring HTTP invoker, ObjectInputStream
+  "application/x-hessian",                 # Hessian: Spring HessianServiceExporter
+  "x-application/hessian",                 # Hessian: Caucho HessianServlet
+  "application/x-amf",                     # AMF: BlazeDS, GraniteDS (Flex remoting)
+  "application/msgpack",                   # MessagePack: msgpack decoders
+  "application/x-msgpack",                 # MessagePack: msgpack decoders
+  "application/vnd.msgpack",               # MessagePack: msgpack decoders
+  "application/cbor",                      # CBOR: Jackson CBOR (Spring), cbor2
+  "application/*+cbor",                    # CBOR documents with the RFC 8949 +cbor suffix
+  "application/cbor-seq",                  # CBOR sequences: CBOR decoders
+  "application/bson",                      # BSON: MongoDB BSON decoders
+  "application/x-bson",                    # BSON: MongoDB BSON decoders
+  "application/x-plist",                   # property lists: NSPropertyListSerialization, plistlib
+  "application/x-bplist",                  # binary property lists: NSPropertyListSerialization, plistlib
+  "application/x-apple-plist",             # property lists: NSPropertyListSerialization, plistlib
+  "application/x-thrift",                  # Thrift: TServlet, THttpServer
+  "application/vnd.apache.thrift.binary",  # Thrift binary protocol: TServlet, THttpServer
+  "application/vnd.apache.thrift.compact", # Thrift compact protocol: TServlet, THttpServer
+  "avro/binary",                           # Avro binary: Avro DatumReader
+  "application/avro",                      # Avro: Avro DatumReader
+  "application/x-python-serialize",        # Python pickle: Kombu (Celery) pickle serializer
+  "application/python-pickle",             # Python pickle: pickle.loads
+  "application/vnd.php.serialized",        # PHP serialization: unserialize() (Drupal Services)
+  "application/x-php-serialized",          # PHP serialization: unserialize()
+  "application/x-jackson-smile",           # Smile: Jackson Smile (Spring)
 ]
-# The charset= values a request Content-Type may name (CRS-920480, every host):
-# upstream's four, us-ascii, and the UTF-16 and UTF-32 names the JSON and XML
-# readers transcode. CRS-920530 refuses a Content-Type with two charsets.
-allowed_request_content_type_charsets = [
-  "utf-8", "iso-8859-1", "iso-8859-15", "windows-1252", "us-ascii",
-  "utf-16", "utf-16le", "utf-16be", "utf-32", "utf-32le", "utf-32be",
-]
+# The charset= values a request Content-Type may name, for every media type
+# (CRS-920480, every host): upstream's four and us-ascii. CRS-920480 also
+# allows the UTF-16 and UTF-32 names for JSON (all six) and the UTF-16 names
+# for XML, the bodies prx-waf transcodes, and refuses them for every other
+# type; they may not be listed here. Any RFC 2231 charset* parameter is
+# refused. CRS-920530 refuses a Content-Type with two charsets.
+allowed_request_content_type_charsets = ["utf-8", "iso-8859-1", "iso-8859-15", "windows-1252", "us-ascii"]
 
 # ── Rule-hit audit log ────────────────────────────────────────────────────────
 # One line per CRS rule that matched, plus one line for the anomaly-score verdict,

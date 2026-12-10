@@ -3124,63 +3124,99 @@ enum CompiledMatcher {
     DetectSqli,
     /// libinjection XSS detection (CRS-941100 etc.)
     DetectXss,
-    /// `not_in_policy` (B59): the value is not on a request policy list of
-    /// `[owasp]`, or of the host where the list is per host — upstream's
-    /// `!@within %{tx.allowed_request_content_type}` (CRS-920420) and
-    /// `%{tx.allowed_request_content_type_charset}` (CRS-920480).
+    /// `not_in_policy` (B59): the value does not pass a request policy of
+    /// `[owasp]` — upstream's `!@within %{tx.allowed_request_content_type}`
+    /// (CRS-920420) and `%{tx.allowed_request_content_type_charset}`
+    /// (CRS-920480), with prx-waf's refused list and transcoded charsets.
     NotInPolicy(PolicyMatcher),
 }
 
-/// A request policy list a `not_in_policy` operand names.
+/// A request policy a `not_in_policy` operand names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PolicyList {
-    /// Media types: the host's `defense_config.allowed_request_content_types`
+    /// Media types: on the host's `defense_config.allowed_request_content_types`
     /// when it sets a valid one, `[owasp] allowed_request_content_types`
-    /// otherwise.
+    /// otherwise, and not on `[owasp] refused_request_content_types`.
     ContentTypes,
-    /// `charset` values: `[owasp] allowed_request_content_type_charsets`.
+    /// `charset` values: on `[owasp] allowed_request_content_type_charsets`,
+    /// or a UTF-16 or UTF-32 name the structured-body scanner transcodes for
+    /// the request's media type.
     Charsets,
 }
 
 impl PolicyList {
-    /// The list a `not_in_policy` operand names: the `[owasp]` key.
+    /// The policy a `not_in_policy` operand names: upstream's `tx.` variable
+    /// without `allowed_`.
     fn parse(operand: &str) -> Option<Self> {
         match operand {
-            "allowed_request_content_types" => Some(Self::ContentTypes),
-            "allowed_request_content_type_charsets" => Some(Self::Charsets),
+            "request_content_type" => Some(Self::ContentTypes),
+            "request_content_type_charset" => Some(Self::Charsets),
             _ => None,
         }
     }
 }
 
-/// The compiled `not_in_policy` operator: which list, and the global value
-/// of that list, the shipped default until [`OWASPCheck::with_config`]
-/// installs the configured one.
+/// The `[owasp]` request policy lists the `not_in_policy` rules read.
+struct PolicyLists {
+    allowed_types: Vec<String>,
+    refused_types: Vec<String>,
+    charsets: Vec<String>,
+}
+
+impl PolicyLists {
+    fn of<A: AsRef<str>, R: AsRef<str>, C: AsRef<str>>(
+        allowed_types: &[A],
+        refused_types: &[R],
+        charsets: &[C],
+    ) -> Self {
+        fn owned<S: AsRef<str>>(list: &[S]) -> Vec<String> {
+            list.iter().map(|entry| entry.as_ref().to_owned()).collect()
+        }
+        Self {
+            allowed_types: owned(allowed_types),
+            refused_types: owned(refused_types),
+            charsets: owned(charsets),
+        }
+    }
+
+    /// The shipped defaults.
+    fn shipped() -> Self {
+        Self::of(
+            &content_type_policy::DEFAULT_ALLOWED_REQUEST_CONTENT_TYPES,
+            &content_type_policy::DEFAULT_REFUSED_REQUEST_CONTENT_TYPES,
+            &content_type_policy::DEFAULT_ALLOWED_REQUEST_CONTENT_TYPE_CHARSETS,
+        )
+    }
+}
+
+/// The compiled `not_in_policy` operator: which policy, and the lists, the
+/// shipped defaults until [`OWASPCheck::with_config`] installs the
+/// configured ones.
 struct PolicyMatcher {
     list: PolicyList,
-    global: Arc<[String]>,
+    lists: Arc<PolicyLists>,
 }
 
 impl PolicyMatcher {
     fn new(list: PolicyList) -> Self {
-        let global = match list {
-            PolicyList::ContentTypes => &content_type_policy::DEFAULT_ALLOWED_REQUEST_CONTENT_TYPES[..],
-            PolicyList::Charsets => &content_type_policy::DEFAULT_ALLOWED_REQUEST_CONTENT_TYPE_CHARSETS[..],
-        };
         Self {
             list,
-            global: global.iter().map(ToString::to_string).collect(),
+            lists: Arc::new(PolicyLists::shipped()),
         }
     }
 
-    /// Whether `value` is on the list that applies to `ctx`'s host.
+    /// Whether `value` passes the policy that applies to `ctx`'s host.
     fn allows(&self, value: &str, ctx: &RequestCtx) -> bool {
+        let lists = &*self.lists;
         match self.list {
             PolicyList::ContentTypes => {
-                let list = host_content_types(ctx).unwrap_or(&self.global);
-                content_type_policy::media_type_allowed(list, value)
+                let allowed = host_content_types(ctx).unwrap_or(&lists.allowed_types);
+                content_type_policy::media_type_passes(allowed, &lists.refused_types, value)
             }
-            PolicyList::Charsets => content_type_policy::charset_allowed(&self.global, value),
+            PolicyList::Charsets => {
+                content_type_policy::charset_allowed(&lists.charsets, value)
+                    || body_processors::transcodes_charset(ctx.headers.get("content-type").map(String::as_str), value)
+            }
         }
     }
 }
@@ -4395,7 +4431,7 @@ impl Loader {
                 CompiledMatcher::NotInPolicy(PolicyMatcher::new(PolicyList::parse(list).ok_or_else(|| {
                     RejectReason::InvalidValueType {
                         operator: operator.to_owned(),
-                        expected: "allowed_request_content_types or allowed_request_content_type_charsets",
+                        expected: "request_content_type or request_content_type_charset",
                     }
                 })?))
             }
@@ -4994,19 +5030,20 @@ impl OWASPCheck {
     /// returns `self` so the call site reads as one expression.
     ///
     /// Also installs the `[owasp]` request policy lists the `not_in_policy`
-    /// rules read (CRS-920420, CRS-920480; B59).
+    /// rules read (CRS-920420, CRS-920480; B59): the allowed and refused
+    /// media types and the allowed charsets.
     #[must_use]
     pub fn with_config(mut self, cfg: &OwaspConfig) -> Self {
         self.scoring = AnomalyScoring::from(cfg);
-        let content_types: Arc<[String]> = cfg.allowed_request_content_types.iter().cloned().collect();
-        let charsets: Arc<[String]> = cfg.allowed_request_content_type_charsets.iter().cloned().collect();
+        let lists = Arc::new(PolicyLists::of(
+            &cfg.allowed_request_content_types,
+            &cfg.refused_request_content_types,
+            &cfg.allowed_request_content_type_charsets,
+        ));
         for rule in self.rules.iter_mut().chain(self.response_rules.iter_mut()) {
             for condition in std::iter::once(&mut rule.head).chain(rule.chain.iter_mut()) {
                 if let CompiledMatcher::NotInPolicy(policy) = &mut condition.matcher {
-                    policy.global = Arc::clone(match policy.list {
-                        PolicyList::ContentTypes => &content_types,
-                        PolicyList::Charsets => &charsets,
-                    });
+                    policy.lists = Arc::clone(&lists);
                 }
             }
         }
@@ -12734,19 +12771,20 @@ rules:
         assert_eq!(tests, once, "the copies were read once, in the header phase");
     }
 
-    /// B59: `not_in_policy` names one of the two `[owasp]` lists and reads a
-    /// single value; any other operand, or a multi-valued field, is refused
-    /// at load time.
+    /// B59: `not_in_policy` names one of the two request policies and reads
+    /// a single value; any other operand, the `[owasp]` key names included,
+    /// or a multi-valued field, is refused at load time.
     #[test]
     fn not_in_policy_names_a_known_list_and_reads_one_value() {
-        for list in ["allowed_request_content_types", "allowed_request_content_type_charsets"] {
+        for list in ["request_content_type", "request_content_type_charset"] {
             let check = OWASPCheck::from_yaml(&single_rule_yaml("content_type", "not_in_policy", list));
             assert_eq!(check.rule_count(), 1, "{list}");
         }
         for (field, operand) in [
             ("content_type", "allowed_methods"),
+            ("content_type", "allowed_request_content_types"),
             ("content_type", "'[\"text/plain\"]'"),
-            ("headers", "allowed_request_content_types"),
+            ("headers", "request_content_type"),
         ] {
             let check = OWASPCheck::from_yaml(&single_rule_yaml(field, "not_in_policy", operand));
             assert_eq!(check.rule_count(), 0, "{field} {operand}");
@@ -12754,43 +12792,113 @@ rules:
         }
     }
 
-    /// B59: the matcher reads the shipped default until `with_config`
-    /// installs the configured list, and a host's valid list replaces the
-    /// global one; charsets compare without case.
+    /// B59: the matcher reads the shipped defaults until `with_config`
+    /// installs the configured lists; a host's valid allowlist replaces the
+    /// global one, the refused list applies whatever the allowlist says, and
+    /// charsets compare without case.
     #[test]
     fn not_in_policy_reads_the_configured_and_the_host_lists() {
-        let types = single_rule_yaml("content_type", "not_in_policy", "allowed_request_content_types");
+        let types = single_rule_yaml("content_type", "not_in_policy", "request_content_type");
         let yaml = make_ctx_with_header("content-type", "application/x-yaml");
         let json = make_ctx_with_header("content-type", "application/json");
+        let foo = make_ctx_with_header("content-type", "application/x-foo");
 
         let shipped = OWASPCheck::from_yaml(&types);
-        assert!(shipped.check(&yaml).is_some(), "off the default list");
-        assert!(shipped.check(&json).is_none(), "on the default list");
+        assert!(shipped.check(&yaml).is_some(), "on the default refused list");
+        assert!(shipped.check(&json).is_none(), "the default allowlist is */*");
+        assert!(shipped.check(&foo).is_none(), "the default allowlist is */*");
 
-        let yaml_only = OWASPCheck::from_yaml(&types).with_config(&OwaspConfig {
-            allowed_request_content_types: vec!["application/x-yaml".into()],
+        let json_only = OWASPCheck::from_yaml(&types).with_config(&OwaspConfig {
+            allowed_request_content_types: vec!["application/json".into()],
+            refused_request_content_types: Vec::new(),
             ..OwaspConfig::default()
         });
-        assert!(yaml_only.check(&yaml).is_none(), "the configured list");
-        assert!(yaml_only.check(&json).is_some(), "replaces the default");
+        assert!(json_only.check(&json).is_none(), "the configured allowlist");
+        assert!(json_only.check(&foo).is_some(), "replaces the default");
+        assert!(json_only.check(&yaml).is_some(), "off the allowlist");
 
-        let mut host = HostConfig::clone(&json.host_config);
-        host.defense_config.allowed_request_content_types = Some(vec!["application/json".into()]);
-        let host_json = RequestCtx {
+        let open = OWASPCheck::from_yaml(&types).with_config(&OwaspConfig {
+            refused_request_content_types: Vec::new(),
+            ..OwaspConfig::default()
+        });
+        assert!(open.check(&yaml).is_none(), "an empty refused list refuses nothing");
+
+        let mut host = HostConfig::clone(&foo.host_config);
+        host.defense_config.allowed_request_content_types = Some(vec!["application/x-foo".into()]);
+        let host_foo = RequestCtx {
             host_config: Arc::new(host.clone()),
-            ..json.clone()
+            ..foo.clone()
         };
-        assert!(yaml_only.check(&host_json).is_none(), "the host list replaces it");
-        host.defense_config.allowed_request_content_types = Some(vec!["Application/JSON".into()]);
+        assert!(json_only.check(&host_foo).is_none(), "the host list replaces it");
+        host.defense_config.allowed_request_content_types =
+            Some(vec!["application/x-foo".into(), "application/x-yaml".into()]);
+        let host_yaml = RequestCtx {
+            host_config: Arc::new(host.clone()),
+            ..yaml
+        };
+        assert!(
+            shipped.check(&host_yaml).is_some(),
+            "the refused list wins over a host list"
+        );
+        host.defense_config.allowed_request_content_types = Some(vec!["Application/X-Foo".into()]);
         let invalid = RequestCtx {
             host_config: Arc::new(host),
-            ..json
+            ..foo
         };
-        assert!(yaml_only.check(&invalid).is_some(), "an invalid host list is not used");
+        assert!(json_only.check(&invalid).is_some(), "an invalid host list is not used");
 
-        let charsets = single_rule_yaml("content_type", "not_in_policy", "allowed_request_content_type_charsets");
+        let charsets = single_rule_yaml("content_type", "not_in_policy", "request_content_type_charset");
         let check = OWASPCheck::from_yaml(&charsets);
         assert!(check.check(&make_ctx_with_header("content-type", "UTF-8")).is_none());
         assert!(check.check(&make_ctx_with_header("content-type", "utf-7")).is_some());
+    }
+
+    /// Review F1: the UTF-16 and UTF-32 names pass only where the
+    /// structured-body scanner transcodes them: all six for a media type
+    /// routed to JSON, the UTF-16 names for one routed to XML, read from the
+    /// media type without its parameters.
+    #[test]
+    fn not_in_policy_allows_utf16_and_utf32_only_where_they_are_transcoded() {
+        let check = OWASPCheck::from_yaml(&single_rule_yaml(
+            "header:x-charset",
+            "not_in_policy",
+            "request_content_type_charset",
+        ));
+        let read = |content_type: &str, charset: &str| {
+            let mut ctx = make_ctx_with_header("content-type", content_type);
+            ctx.headers.insert("x-charset".into(), charset.into());
+            check.check(&ctx).is_none()
+        };
+        for charset in ["utf-16", "utf-16le", "UTF-16BE", "utf-32", "utf-32le", "utf-32be"] {
+            for json in [
+                "application/json; charset=x",
+                "Application/JSON",
+                "application/json-seq",
+                "text/json",
+                "application/merge-patch+json",
+            ] {
+                assert!(read(json, charset), "{json} {charset}");
+            }
+            for other in [
+                "application/x-www-form-urlencoded",
+                "multipart/form-data; boundary=b",
+                "multipart/form-data; boundary=\"application/xml\"",
+                "text/plain",
+                "application/octet-stream",
+                "",
+            ] {
+                assert!(!read(other, charset), "{other:?} {charset}");
+            }
+        }
+        for xml in ["text/xml", "application/xml", "application/soap+xml"] {
+            for charset in ["utf-16", "utf-16le", "utf-16be"] {
+                assert!(read(xml, charset), "{xml} {charset}");
+            }
+            for charset in ["utf-32", "utf-32le", "utf-32be"] {
+                assert!(!read(xml, charset), "{xml} {charset}");
+            }
+        }
+        assert!(read("text/plain", "utf-8"), "the configured list, for every type");
+        assert!(!read("application/json", "utf-7"));
     }
 }

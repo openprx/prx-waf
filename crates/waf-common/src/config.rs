@@ -441,24 +441,35 @@ pub struct OwaspConfig {
     /// The request media types the CRS accepts (CRS-920420, B59;
     /// `tx.allowed_request_content_type` upstream).
     ///
-    /// A request whose `Content-Type` names a media type off this list
-    /// matches CRS-920420, a PL1 `critical` rule, which reaches the default
-    /// inbound threshold on its own. A request without a `Content-Type` does
-    /// not. Entries are `type/subtype`, `type/*`, `type/prefix*`,
-    /// `type/*suffix` or `*/*`, which switches the policy off; lowercase, at
-    /// least one ([`crate::content_type_policy`]). A host's
+    /// A request whose `Content-Type` names a media type off this list, or
+    /// on [`Self::refused_request_content_types`], matches CRS-920420, a PL1
+    /// `critical` rule, which reaches the default inbound threshold on its
+    /// own. A request without a `Content-Type` does not. Entries are
+    /// `type/subtype`, `type/*`, `type/prefix*`, `type/*suffix` or `*/*`;
+    /// lowercase, at least one ([`crate::content_type_policy`]). A host's
     /// `defense_config.allowed_request_content_types` replaces this list for
     /// that host. Default
-    /// [`crate::content_type_policy::DEFAULT_ALLOWED_REQUEST_CONTENT_TYPES`]:
-    /// the serialization formats the WAF cannot read into (YAML, plist, AMF,
-    /// Java serialization, msgpack, CBOR, BSON, any unlisted type) are
-    /// refused, ordinary uploads are not.
+    /// [`crate::content_type_policy::DEFAULT_ALLOWED_REQUEST_CONTENT_TYPES`],
+    /// `*/*`: every type but the refused ones passes. Listing the types an
+    /// application takes opts into upstream's parity, which refuses the rest.
     #[serde(default = "default_allowed_request_content_types")]
     pub allowed_request_content_types: Vec<String>,
+    /// The request media types CRS-920420 refuses on every host, whatever
+    /// the allowlist says (B59): the serialization formats the WAF cannot
+    /// read into. Entries as for [`Self::allowed_request_content_types`],
+    /// but not `*/*`; the list may be empty. Default
+    /// [`crate::content_type_policy::DEFAULT_REFUSED_REQUEST_CONTENT_TYPES`]
+    /// (YAML, Java serialization, Hessian, AMF, `MessagePack`, CBOR, BSON,
+    /// property lists, Thrift, Avro, Python pickle, PHP serialization,
+    /// Smile).
+    #[serde(default = "default_refused_request_content_types")]
+    pub refused_request_content_types: Vec<String>,
     /// The `charset` parameter values the CRS accepts in a request
     /// `Content-Type` (CRS-920480, B59;
-    /// `tx.allowed_request_content_type_charset` upstream). For every host;
-    /// lowercase names, at least one. Default
+    /// `tx.allowed_request_content_type_charset` upstream). For every host
+    /// and every media type; lowercase names, at least one, none of them a
+    /// UTF-16 or UTF-32 name, which CRS-920480 allows only for the JSON and
+    /// XML bodies prx-waf transcodes. Default
     /// [`crate::content_type_policy::DEFAULT_ALLOWED_REQUEST_CONTENT_TYPE_CHARSETS`].
     #[serde(default = "default_allowed_request_content_type_charsets")]
     pub allowed_request_content_type_charsets: Vec<String>,
@@ -466,6 +477,13 @@ pub struct OwaspConfig {
 
 fn default_allowed_request_content_types() -> Vec<String> {
     crate::content_type_policy::DEFAULT_ALLOWED_REQUEST_CONTENT_TYPES
+        .iter()
+        .map(ToString::to_string)
+        .collect()
+}
+
+fn default_refused_request_content_types() -> Vec<String> {
+    crate::content_type_policy::DEFAULT_REFUSED_REQUEST_CONTENT_TYPES
         .iter()
         .map(ToString::to_string)
         .collect()
@@ -539,6 +557,7 @@ impl Default for OwaspConfig {
             body_deadline_ms: DEFAULT_CRS_BODY_DEADLINE_MS,
             body_deadline_ms_per_mib: DEFAULT_CRS_BODY_DEADLINE_MS_PER_MIB,
             allowed_request_content_types: default_allowed_request_content_types(),
+            refused_request_content_types: default_refused_request_content_types(),
             allowed_request_content_type_charsets: default_allowed_request_content_type_charsets(),
         }
     }
@@ -561,6 +580,14 @@ impl OwaspConfig {
                 &self.allowed_request_content_types,
                 e,
                 "list \"*/*\" to switch the policy off",
+            )
+        })?;
+        crate::content_type_policy::check_refused_media_ranges(&self.refused_request_content_types).map_err(|e| {
+            policy_list_error(
+                "owasp.refused_request_content_types",
+                &self.refused_request_content_types,
+                e,
+                "",
             )
         })?;
         crate::content_type_policy::check_charsets(&self.allowed_request_content_type_charsets).map_err(|e| {
@@ -3336,6 +3363,7 @@ mod content_type_policy_tests {
     use super::*;
     use crate::content_type_policy::{
         DEFAULT_ALLOWED_REQUEST_CONTENT_TYPE_CHARSETS, DEFAULT_ALLOWED_REQUEST_CONTENT_TYPES,
+        DEFAULT_REFUSED_REQUEST_CONTENT_TYPES,
     };
 
     /// B59: the compiled default, a table that omits the keys and the shipped
@@ -3356,6 +3384,10 @@ mod content_type_policy_tests {
                 "{label}"
             );
             assert_eq!(
+                owasp.refused_request_content_types, DEFAULT_REFUSED_REQUEST_CONTENT_TYPES,
+                "{label}"
+            );
+            assert_eq!(
                 owasp.allowed_request_content_type_charsets, DEFAULT_ALLOWED_REQUEST_CONTENT_TYPE_CHARSETS,
                 "{label}"
             );
@@ -3363,8 +3395,10 @@ mod content_type_policy_tests {
         }
     }
 
-    /// Each list needs at least one valid lowercase entry, whatever the
-    /// scoring model; the error names the key and the entry.
+    /// Each allowlist needs at least one valid lowercase entry, the charset
+    /// list no UTF-16 or UTF-32 name, and the refused list valid entries but
+    /// `*/*` (it may be empty), whatever the scoring model; the error names
+    /// the key and the entry.
     #[test]
     fn the_policy_lists_are_validated() {
         let with = |types: &[&str], charsets: &[&str], anomaly_scoring: bool| OwaspConfig {
@@ -3402,6 +3436,32 @@ mod content_type_policy_tests {
                 "{err}"
             );
 
+            let refused = |types: &[&str]| OwaspConfig {
+                refused_request_content_types: types.iter().map(ToString::to_string).collect(),
+                anomaly_scoring: scoring,
+                ..OwaspConfig::default()
+            };
+            assert!(refused(&[]).validate().is_ok(), "an empty refused list");
+            let err = refused(&["application/x-yaml", "*/*"]).validate().expect_err("*/*");
+            assert_eq!(
+                err,
+                "owasp.refused_request_content_types: entry 1 is */*, which would refuse every request that \
+                 names a media type ('*/*')"
+            );
+            let err = refused(&["Application/X-YAML"]).validate().expect_err("uppercase");
+            assert_eq!(
+                err,
+                "owasp.refused_request_content_types: entry 0 is not lowercase ('Application/X-YAML')"
+            );
+
+            let err = with(&["*/*"], &["utf-8", "utf-16le"], scoring)
+                .validate()
+                .expect_err("UTF-16");
+            assert!(
+                err.starts_with("owasp.allowed_request_content_type_charsets: entry 1 names UTF-16 or UTF-32"),
+                "{err}"
+            );
+
             let err = with(&["*/*"], &[], scoring).validate().expect_err("empty");
             assert!(
                 err.starts_with("owasp.allowed_request_content_type_charsets: must name"),
@@ -3417,14 +3477,16 @@ mod content_type_policy_tests {
         }
     }
 
-    /// Both keys parse from an `[owasp]` table.
+    /// The three keys parse from an `[owasp]` table.
     #[test]
     fn the_policy_lists_parse() {
         let parsed: OwaspConfig = toml::from_str(
-            "allowed_request_content_types = [\"*/*\"]\nallowed_request_content_type_charsets = [\"utf-8\"]\n",
+            "allowed_request_content_types = [\"*/*\"]\nallowed_request_content_type_charsets = [\"utf-8\"]\n\
+             refused_request_content_types = []\n",
         )
         .expect("the keys parse");
         assert_eq!(parsed.allowed_request_content_types, ["*/*"]);
+        assert_eq!(parsed.refused_request_content_types, Vec::<String>::new());
         assert_eq!(parsed.allowed_request_content_type_charsets, ["utf-8"]);
         assert!(toml::from_str::<OwaspConfig>("allowed_request_content_types = \"*/*\"\n").is_err());
     }

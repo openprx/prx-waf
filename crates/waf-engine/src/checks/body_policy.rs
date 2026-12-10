@@ -76,10 +76,12 @@ impl OverDataLimit {
     }
 }
 
-/// `opaque_types`, compiled: `type/subtype`, `type/*` and `type/prefix*`
-/// entries, lowercase, read as the media ranges of the content-type policy
-/// are ([`content_type_policy::media_range_matches`]), with one rule of its
-/// own (see [`Self::matches`]).
+/// `opaque_types`, compiled.
+///
+/// `type/subtype`, `type/*` and `type/prefix*` entries, lowercase, read as
+/// the media ranges of the content-type policy are
+/// ([`content_type_policy::media_range_matches`]), with one rule of its own
+/// (see [`Self::matches`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OpaqueTypes {
     ranges: Vec<String>,
@@ -113,7 +115,7 @@ impl OpaqueTypes {
         if subtype.is_empty() || subtype.ends_with("+json") || subtype.ends_with("+xml") {
             return false;
         }
-        content_type_policy::media_type_allowed(&self.ranges, media)
+        content_type_policy::media_type_listed(&self.ranges, media)
     }
 }
 
