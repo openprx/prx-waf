@@ -1965,7 +1965,7 @@ the code revert.
 | Lane 1 path, query, cookie | `<field>(json-unescaped)`, from the field decoded once (raw when decoding changes nothing) | one more header-scope target per field, no longer than its source, counted by `max_header_scan_bytes` (§2.2) |
 | Lane 1 body window, `application/x-www-form-urlencoded` only | `body(decoded-json-unescaped)`, from the body decoded once, when decoding changed it | one more target per admitted window, no longer than the window |
 | Lane 1 multipart members (§2.2) | `body(multipart-members-json-unescaped)`, from the window's `body(multipart-members)` | one more target per admitted window, no longer than the members copy |
-| CRS `REQUEST_COOKIES`, when the `Cookie` header holds a backslash | the values as Python frameworks read them, `\ooo` octal and `\X` escapes decoded (`checks/cookie_unquote.rs`): R0, each `;`-split value in double quotes unquoted (Django, Starlette, Tornado, Falcon, Sanic, Litestar; a chunk without `=` is a value); R1, each double-quoted string after an `=` (Werkzeug, `SimpleCookie`, aiohttp); R2, each value WebOb's parser finds, quoted or not. Each reading also read as UTF-8 where an escape wrote a byte of 0x80 or more and that reads differently, and each followed by its copy percent-decoded once and JSON-unescaped once; R1 and R2 readings only where new | see **Cost** below |
+| CRS `REQUEST_COOKIES`, when the `Cookie` header holds a backslash | the values as Python frameworks read them, `\ooo` octal and `\X` escapes decoded (`checks/cookie_unquote.rs`): R0, each `;`-split value in double quotes unquoted (Django, Starlette, Tornado, Falcon, Sanic, Litestar; a chunk without `=` is a value); R1, each double-quoted string after an `=` (Werkzeug, `SimpleCookie`, aiohttp); R2, each value WebOb's parser finds, quoted or not, except a quoted value it reads on past its closing quote (see **Cookie residuals**). Each reading also read as UTF-8 where an escape wrote a byte of 0x80 or more and that reads differently, and each followed by its copy percent-decoded once and JSON-unescaped once; R1 and R2 readings only where new | see **Cost** below |
 | Lane 1 cookie, when the header holds a backslash | `cookie(unquoted)` (R0); `cookie(unquoted-decoded)`, that percent-decoded once where it differs (Litestar); `cookie(unquoted-json-unescaped)`; `cookie(escapes-decoded)`, the header with every escape decoded once, globally, which holds each R1 and R2 reading as a substring; `cookie(escapes-decoded-utf8)`, that read as UTF-8 where it differs | at most five more header-scope targets, each no longer than the header, counted by `max_header_scan_bytes` (§2.2) |
 
 One more Lane 1 body copy that is not JSON-unescaped sits beside these. A body
@@ -1993,28 +1993,31 @@ is left, and a reading that repeats a raw value or an earlier copy is dropped.
 On Lane 1 the five cookie targets add at most five times *h* header-scope bytes.
 An octal escape of `\200` or more decodes to a character outside ASCII, which
 costs the CRS transforms more per byte, bounded by the same text sent raw.
-Measured at the 32 KiB fold, release build, the least CPU of 18 runs per
-shape on the shipped host: a jar of 2,818 `c="\a"` pairs costs 77.9 ms (75.7
-ms with the R0 copies alone), one `p="\377…"` value 34.1 ms (32.8 ms); the
-dearest shapes are 1,746 distinct unquoted `c=\302\240N` pairs, 93.7 ms (44.8
-ms), whose WebOb readings each come in both forms, and 2,818 `c="\\"` pairs,
-99.1 ms (78.2 ms). Lane 1 stays under 5 ms and 138,280 bytes of its 256 KiB
-budget. The `ARGS_GET` and cookie copies are head values,
-so the head memo (§2.3) has the rules read them once per request, not once per
-window. A query or cookie stuffed with escapes reaches the Lane 1 header scan
-budget sooner and is refused with 431 `LANE1-001`, which is the intended
-bound.
+Measured at the 32 KiB fold on eleven shapes built to make the readings dear
+(2,000 to 3,000 pairs, or one value, each holding backslashes), release
+build, the least CPU of 18 runs per shape, with the build without the cookie
+readings and the build with them run alternately under the same load (load
+average 3 to 8): the dearest shape costs 85.9 ms on the shipped host, where
+the dearest costs 55.0 ms without the readings. The largest ratio is a jar of
+space-separated unquoted values, 43.6 ms against 6.7 ms. Lane 1 alone stays
+under 5 ms and at most 142,017 bytes of its 256 KiB budget. The `ARGS_GET`
+and cookie copies are head values, so the head memo (§2.3) has the rules read
+them once per request, not once per window. A query or cookie stuffed with
+escapes reaches the Lane 1 header scan budget sooner and is refused with 431
+`LANE1-001`, which is the intended bound.
 
 **Cookie residuals (B107).** Werkzeug 1.0 also unquotes a quoted cookie
 *name*: Lane 1 reads it in `cookie(escapes-decoded)`, the CRS reads names
 raw. Several `Cookie` lines are not a residual: the gateway forwards them as
 the one line it inspected (`gateway::context::joined_cookie_lines`), so no
-origin server joins them with `,`. WebOb's quoted-value
-pattern, `"(?:\\"|.)*?"`, reads a value that ends in an escaped backslash
-(`"C:\\dir\\"`) past its closing quote up to the next `"`; when a later
-cookie is quoted, that reading holds `"; ` and CRS-942540 (authentication
-bypass, paranoia level 1) blocks it, where it allowed the request before R2.
-At paranoia level 2 the copies add CRS-942200 contributions on
+origin server joins them with `,`. WebOb's quoted-value pattern,
+`"(?:\\"|.)*?"`, reads a quoted value that ends in an escaped backslash past
+its closing quote, up to the next quote no backslash precedes. R2 does not
+take that reading, because it would block ordinary jars at paranoia level 1.
+The CRS reads such a value up to its closing quote, as the other parsers do,
+and Lane 1 reads WebOb's whole value in `cookie(escapes-decoded)`. On a host
+with the CRS alone, a payload that only that WebOb reading assembles is not
+read decoded. At paranoia level 2 the copies add CRS-942200 contributions on
 `SimpleCookie`-quoted text holding `\054` or `\073` and on quoted JSON
 values, each already blocked at level 2 by the raw value; no level 2 verdict
 changes.
