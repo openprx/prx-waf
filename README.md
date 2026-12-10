@@ -238,6 +238,19 @@ listen_addr_tls = "0.0.0.0:443"
 # tls_cert_pem  = "/etc/prx-waf/tls/cert.pem"   # both, or neither
 # tls_key_pem   = "/etc/prx-waf/tls/key.pem"
 worker_threads  = 4          # optional; unset or 0 = the CPUs this process may use
+# X-Forwarded-For, X-Real-IP and X-Forwarded-Proto sent to the origin are always
+# the WAF's own (with trust_proxy_headers = true, a trusted proxy's
+# X-Forwarded-For chain is kept, with the proxy appended); True-Client-IP,
+# Client-IP, X-Client-IP and X-Cluster-Client-IP are never forwarded. Names
+# match in any case, any byte but a letter or digit read as `-`.
+forward_client_host_headers = false  # true forwards the client's X-Original-URL,
+                                     # X-Rewrite-URL, X-Forwarded-Host, Forwarded,
+                                     # X-Forwarded-Port/-Prefix/-Ssl/-Scheme/-Server,
+                                     # X-Host, X-Original-Host,
+                                     # X-HTTP-Host-Override, Front-End-Https,
+                                     # X-Url-Scheme (those requests skip the cache)
+request_content_encoding = "refuse"  # 415 for an encoded request body; "passthrough"
+                                     # forwards it, inspected only as encoded bytes
 
 [api]
 listen_addr = "127.0.0.1:9527"
@@ -580,7 +593,7 @@ except `host` is a compile-time enumeration; `host` is the configured host a
 request routed to, bounded by `max_host_labels` and folded into `__other__` past
 it, with the fixed values `__unrouted__` (no route matched) and `__invalid__`
 beside it. Client IP, rule id, path and user agent are never labels. Total
-series is `28 × max_host_labels + 304` — 3 888 at the default, whatever the
+series is `28 × max_host_labels + 306` — 3 890 at the default, whatever the
 traffic does.
 
 The endpoint is **unauthenticated by design** and its own listener, not a route

@@ -845,6 +845,27 @@ pub struct ProxyConfig {
     /// altered. Defaults to `true`.
     #[serde(default = "default_true")]
     pub smuggling_detection: bool,
+    /// Forward the client's `X-Original-URL`, `X-Rewrite-URL`,
+    /// `X-Forwarded-Host` and `Forwarded` headers to the origin.
+    ///
+    /// `false` (the default) drops them. Several frameworks and servers read
+    /// them as the request's real path, host or client (IIS URL Rewrite,
+    /// Symfony and Laminas behind a trusted proxy, URL builders that honour
+    /// `X-Forwarded-Host`), while the detectors inspect the request line and
+    /// `Host`; forwarding them lets a client have one request inspected and
+    /// another served. Turn this on only for an origin that needs one of them
+    /// and does not take it from the client; the gateway never writes them
+    /// itself.
+    ///
+    /// `X-Forwarded-For`, `X-Real-IP` and `X-Forwarded-Proto` are not covered
+    /// by this key: the gateway always writes those itself.
+    #[serde(default)]
+    pub forward_client_host_headers: bool,
+    /// What the gateway does with a request whose body declares a content
+    /// coding (`Content-Encoding` other than `identity`). See
+    /// [`RequestContentEncoding`]; refused with `415` by default.
+    #[serde(default)]
+    pub request_content_encoding: RequestContentEncoding,
     /// Per-stage timeouts applied to the connection the proxy opens to the
     /// upstream. **Every stage is unlimited by default** — see
     /// [`UpstreamTimeoutConfig`].
@@ -900,6 +921,30 @@ const fn default_drain_timeout_secs() -> u64 {
     30
 }
 
+/// `[proxy] request_content_encoding`: what the gateway does with a request
+/// body in a content coding (`Content-Encoding: gzip`, `deflate`, `br`, ...).
+///
+/// The detectors read request bodies as they arrive, so an encoded body is
+/// inspected as compressed bytes, while an origin that decodes request bodies
+/// (Apache `SetInputFilter DEFLATE`, ASP.NET Core request decompression,
+/// decompression middleware, most ingest APIs) acts on content nothing
+/// inspected. Any other value in the configuration file is a load error.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RequestContentEncoding {
+    /// Refuse the request with `415 Unsupported Media Type` and
+    /// `Accept-Encoding: identity` before any of it reaches the origin. A
+    /// `Content-Encoding` that lists only `identity` is not a coding and
+    /// passes. The default.
+    #[default]
+    Refuse,
+    /// Forward the request unchanged, as releases before this key did: the
+    /// encoded bytes are inspected as they are, which finds nothing in a
+    /// compressed body. For an origin that needs compressed uploads and does
+    /// not decode them before acting on them.
+    Passthrough,
+}
+
 impl Default for ProxyConfig {
     fn default() -> Self {
         Self {
@@ -911,6 +956,8 @@ impl Default for ProxyConfig {
             trust_proxy_headers: false,
             trusted_proxies: Vec::new(),
             smuggling_detection: true,
+            forward_client_host_headers: false,
+            request_content_encoding: RequestContentEncoding::default(),
             upstream_timeouts: UpstreamTimeoutConfig::default(),
             upgrade_sock: None,
             drain_timeout_secs: default_drain_timeout_secs(),
@@ -3013,5 +3060,64 @@ mod cache_config_tests {
         app.cache.max_ttl_secs = u64::MAX;
         let err = app.validate().expect_err("the app config is refused");
         assert!(err.contains("[cache] max_ttl_secs"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod proxy_request_hygiene_tests {
+    use super::*;
+
+    const MINIMAL: &str = "listen_addr = \"0.0.0.0:80\"\nlisten_addr_tls = \"\"\n";
+
+    /// The safe answer is the default, compiled and shipped alike: client
+    /// routing headers are dropped and encoded request bodies are refused.
+    #[test]
+    fn the_defaults_drop_routing_headers_and_refuse_encoded_bodies() {
+        let compiled = ProxyConfig::default();
+        assert!(!compiled.forward_client_host_headers);
+        assert_eq!(compiled.request_content_encoding, RequestContentEncoding::Refuse);
+
+        let omitted: ProxyConfig = toml::from_str(MINIMAL).expect("a [proxy] table without the keys parses");
+        assert!(!omitted.forward_client_host_headers);
+        assert_eq!(omitted.request_content_encoding, RequestContentEncoding::Refuse);
+
+        let shipped = load_config(concat!(env!("CARGO_MANIFEST_DIR"), "/../../configs/default.toml"))
+            .expect("the shipped config loads");
+        assert!(!shipped.proxy.forward_client_host_headers);
+        assert_eq!(shipped.proxy.request_content_encoding, RequestContentEncoding::Refuse);
+    }
+
+    /// Both opt-outs parse, spelled as `configs/default.toml` documents them.
+    #[test]
+    fn the_opt_outs_parse() {
+        let opted: ProxyConfig = toml::from_str(&format!(
+            "{MINIMAL}forward_client_host_headers = true\nrequest_content_encoding = \"passthrough\"\n"
+        ))
+        .expect("the opt-outs parse");
+        assert!(opted.forward_client_host_headers);
+        assert_eq!(opted.request_content_encoding, RequestContentEncoding::Passthrough);
+
+        let explicit: ProxyConfig = toml::from_str(&format!("{MINIMAL}request_content_encoding = \"refuse\"\n"))
+            .expect("the default spelled out parses");
+        assert_eq!(explicit.request_content_encoding, RequestContentEncoding::Refuse);
+    }
+
+    /// A value the gateway has no behaviour for fails the load and names the
+    /// accepted ones; it is never read as one of them.
+    #[test]
+    fn an_unknown_request_content_encoding_is_a_load_error() {
+        for value in ["decode", "Refuse", "", "gzip"] {
+            let err = toml::from_str::<ProxyConfig>(&format!("{MINIMAL}request_content_encoding = \"{value}\"\n"))
+                .expect_err("an unknown value is refused");
+            let text = err.to_string();
+            assert!(
+                text.contains("refuse") && text.contains("passthrough"),
+                "{value:?}: {text}"
+            );
+        }
+        assert!(
+            toml::from_str::<ProxyConfig>(&format!("{MINIMAL}forward_client_host_headers = \"yes\"\n")).is_err(),
+            "a non-boolean is refused"
+        );
     }
 }

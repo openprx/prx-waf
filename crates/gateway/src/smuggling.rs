@@ -190,11 +190,12 @@ pub fn log_findings(findings: &[SmugglingIndicator], client_ip: IpAddr, host: &s
         }
         indicators.push_str(f.as_str());
     }
+    // Both are the client's: bounded and escaped (`crate::log_excerpt`).
     warn!(
         target: "waf.smuggling",
         %client_ip,
-        host = %host,
-        path = %path,
+        host = %crate::log_excerpt::excerpt(host),
+        path = %crate::log_excerpt::excerpt(path),
         indicators = %indicators,
         "HTTP request-smuggling structure detected (shadow / log-only)"
     );

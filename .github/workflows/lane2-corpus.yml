@@ -10,9 +10,10 @@
 # runner is noise and a noisy gate becomes a `continue-on-error` ornament. This
 # measurement has no such property: the corpus is static, the config is derived
 # from a committed file, the detectors are pure functions of their input, and the
-# only two time-dependent components in the engine (the restart shadow latch and
-# the anomaly-rate breaker) are neutralised deterministically by run.sh. Same
-# inputs, same verdict, on any machine. That is the same argument that makes
+# time-dependent components in the engine are neutralised deterministically by
+# run.sh: the two Lane 2 wall-clock deadlines (raised to 60000 ms in both modes)
+# and, in enforce mode, the restart shadow latch and the anomaly-rate breaker.
+# Same inputs, same verdict, on any machine. That is the same argument that makes
 # crs-regression a gate, so this follows crs-regression.
 #
 # ── Why both modes run ───────────────────────────────────────────────────────

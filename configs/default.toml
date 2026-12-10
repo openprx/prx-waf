@@ -101,6 +101,50 @@ drain_timeout_secs = 30
 #
 # upgrade_sock = "/run/prx-waf/upgrade.sock"
 
+# ── What the origin receives besides the inspected request ────────────────────
+# The detectors inspect the request line, Host, the headers and the body as the
+# client sent them. These two keys close the ways an origin could act on
+# something else. Both ship on the safe answer, and each is a startup WARN when
+# turned off. The same rules apply on HTTP/1.1, HTTP/2 and HTTP/3.
+#
+# Forwarding headers are always the WAF's own, whatever is set here:
+# X-Forwarded-For is replaced with the connection's peer address, or, with
+# trust_proxy_headers = true and the peer inside trusted_proxies, the peer is
+# appended to that proxy's chain; X-Real-IP is the client address the WAF acted
+# on; X-Forwarded-Proto is this hop's scheme, or a trusted proxy's single
+# `http`/`https`. The client-IP aliases True-Client-IP, Client-IP, X-Client-IP
+# and X-Cluster-Client-IP are never forwarded, from any peer. Configure the
+# origin to trust these from the WAF's address.
+#
+# forward_client_host_headers = false (default) drops the client's
+# X-Original-URL, X-Rewrite-URL, X-Forwarded-Host, Forwarded, X-Forwarded-Port,
+# X-Forwarded-Prefix, X-Forwarded-Ssl, X-Forwarded-Scheme, X-Forwarded-Server,
+# X-Host, X-Original-Host, X-HTTP-Host-Override, Front-End-Https and
+# X-Url-Scheme headers. Frameworks and servers read them as the request's real
+# path, host, port or scheme (IIS URL Rewrite; Symfony, Laravel, Spring and
+# Rails once they trust the WAF as a proxy; URL builders that honour
+# X-Forwarded-Host), so forwarding them lets a client have `/public` inspected
+# and `/admin` served, claim https, or poison absolute URLs and redirects. Set
+# it to true only for an origin that needs one of them and knows it comes from
+# the client; such requests then bypass the response cache, whose key does not
+# cover them.
+#
+# Every managed name is matched as CGI-style servers read it, in any case and
+# with every byte other than a letter or digit read as `-`: X_Forwarded_For is
+# X-Forwarded-For to Rack, CGI and FastCGI origins, and X.Forwarded.For is too
+# to PHP and Apache 2.2, so each is replaced or dropped the same way.
+forward_client_host_headers = false
+#
+# request_content_encoding = "refuse" (default) answers a request whose body
+# declares a content coding (Content-Encoding other than `identity`: gzip,
+# deflate, br, ...) with 415 and `Accept-Encoding: identity`, before any of it
+# reaches the origin. The detectors would read the encoded bytes, while an
+# origin that decodes request bodies acts on the plain text. "passthrough"
+# forwards such bodies as earlier releases did; use it only for an origin that
+# needs compressed uploads and accept that their content is not inspected. Any
+# other value is a startup error.
+request_content_encoding = "refuse"
+
 # ── HTTP/2 frame-layer limits (TLS listener, ALPN h2) ─────────────────────────
 # These bound the HTTP/2 denial-of-service surface — Rapid Reset
 # (CVE-2023-44487), the CONTINUATION flood (CVE-2024-27316), and control-frame
@@ -364,11 +408,15 @@ retention_prune_batch_size = 5000       # rows per DELETE; clamped to 1..=100000
 #
 # WARNING: the key covers the method, the URL, the canonical Host and the
 # encoding bucket, nothing else. An origin that builds a `public` response from
-# another request header, such as reflecting X-Forwarded-Host or
-# X-Forwarded-Proto into links, without naming that header in Vary, can still
+# another request header the client controls, such as Accept-Language, a custom
+# X- header or a method override, without naming that header in Vary, can still
 # be poisoned through this cache: one request carrying the header fills the
 # entry every visitor gets. List a site only if its origin ignores such headers
-# or sends Vary for them.
+# or sends Vary for them. The forwarding and routing headers are not among them:
+# X-Forwarded-For, X-Real-IP and X-Forwarded-Proto are the WAF's own, the
+# routing headers (X-Forwarded-Host and the rest of the [proxy] list) are
+# dropped, and with [proxy] forward_client_host_headers = true a request that
+# carries one bypasses the cache.
 #
 # `max_size_mb` is a real byte budget for resident response bodies, not an entry
 # count: each entry is charged its body + headers + cache key + a fixed 256 B of

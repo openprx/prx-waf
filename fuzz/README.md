@@ -139,13 +139,48 @@ not expected to find anything new), and for 30 min per target on a weekly cron.
 `workflow_dispatch` takes a `seconds` input for an ad-hoc soak.
 Crash reproducers upload as build artifacts; they are deliberately **not**
 committed, because a committed reproducer for an unfixed parser bug is a
-published exploit.
+published exploit. They are not public either: the repository's logs and
+artifacts are readable by anyone, so the workflow writes all fuzzer output to a
+file on the runner and uploads only one `age`-encrypted tarball of that log and the crash inputs,
+`fuzz-crash-<target>-<run id>.tar.age`, sealed to the public keys in
+`.github/fuzz-recipients.txt` by `.github/scripts/fuzz-seal.sh`. The public log
+shows only the build, the `stat::` counters and one word (`crash`, `oom`,
+`timeout`, `leak` or `other`) when a target fails. The soak's grown corpus is
+sealed the same way (`fuzz-corpus-<target>-<run id>.tar.age`, 14 days). If the
+recipients file is empty or sealing fails, nothing is uploaded and the job is
+red. Every job runs `fuzz-seal.sh self-test`, which seals a fixture to a
+throwaway post-quantum key and checks it round-trips and leaks nothing.
+
+To retrieve a reproducer you need an age identity whose public key is listed in
+`.github/fuzz-recipients.txt` (the recipients are post-quantum `age1pq1...`
+keys, so use age 1.4 or later):
+
+```bash
+gh run download <run id> -n fuzz-crash-<target>-<run id>
+age -d -i <identity file> -o crash.tar fuzz-crash-<target>-<run id>.tar.age
+tar -tvf crash.tar    # list first: expect only artifacts/<target>/crash-* and fuzz-<target>.log
+mkdir /path/to/new-empty-dir     # outside the checkout
+tar -xf crash.tar -C /path/to/new-empty-dir --no-same-owner
+cargo +nightly-2026-07-23 fuzz run <target> /path/to/new-empty-dir/artifacts/<target>/<file>
+```
+
+(`nightly-2026-07-23` is `FUZZ_NIGHTLY` in the workflow; use whatever it is
+pinned to now.)
+
+age gives confidentiality, not sender authenticity: anyone can encrypt to the
+public recipients, so the decrypted tarball is untrusted input. Never extract it
+into the checkout, and always list it first. Artifacts from fork pull-request
+runs are attacker-controlled: do not open them on a maintainer machine, or only
+inside a throwaway VM or container.
+
+Rotating a key is a pull request that edits the recipients file; older
+artifacts stay readable with the old identity until they expire.
 
 The soak's corpus persists across runs through a per-target `actions/cache`
 entry (schedule and `workflow_dispatch` only — a 60 s regression run stays
 seeded and deterministic). Each run minimizes its corpus with `cargo fuzz
 cmin` before saving, so the cache stays bounded instead of growing forever
-against the shared 10 GB/repo cache cap. A copy of the (already minimized)
+against the shared 10 GB/repo cache cap. A sealed copy of the (already minimized)
 corpus is also uploaded as a build artifact on the weekly cron for manual
 inspection; the cache, not that artifact, is what actually feeds the next
 run.
