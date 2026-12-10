@@ -14,16 +14,18 @@
   Log script that fails on every request never matched, and would now match
   every request of its host. The load therefore runs each script once on a
   plain `GET /` request and skips, with a warning that names the rule and its
-  action, a script that calls a function name that no function has, such as
-  `path.startswith(..)` or `query.contain(..)`, and one that returns something
-  other than a boolean or `()` there, such as a bare `path`. Other failing
-  scripts still load and fail closed on the requests they fail on: failures
-  that depend on the request (a function called on a missing value, an index
-  past the end, a number that does not parse, a sandbox limit), a misspelt
-  function name in a branch that the plain request does not reach, and scripts
-  that fail on every request in another way, such as a known function called
-  with the wrong arguments, an unknown property (`path.lenght`) or a closure
-  that captures the variable it iterates (`Data race detected`). Before
+  action, a script that there calls a function name that no function has,
+  such as `path.startswith(..)` or `query.contain(..)`; calls a function with
+  a number of arguments that no function of that name takes, a method's
+  receiver counted, such as `path.contains()` or `type_of(path, 1)`; reads a
+  property that no type has, such as `path.lenght`; or returns something
+  other than a boolean or `()`, such as a bare `path`. Other failing scripts
+  still load and fail closed on the requests they fail on: failures that
+  depend on the request (a function called on a missing value, a property
+  read from a missing value, an index past the end, a number that does not
+  parse, a sandbox limit), a misspelling in a branch that the plain request
+  does not reach, and a closure that captures the variable it iterates
+  (`Data race detected`), which fails on every request. Before
   upgrading, search the logs for `Rhai script error`: each such line is a
   script that failed, so its rule did not match; a Block, Challenge or Log
   rule whose script still fails after the upgrade matches instead. After

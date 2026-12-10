@@ -47,11 +47,13 @@
 //! fields.
 //!
 //! When a rule is validated or loaded, its script also runs once on a plain
-//! `GET /` request. A script that calls a function name no function has (a
-//! misspelling such as `path.startswith`, which Rhai looks up only when it
-//! makes the call) or whose result there is neither a boolean nor `()` is
-//! refused, since it would fail on every request. Other failures of that run
-//! may depend on the request and are accepted.
+//! `GET /` request. Rhai looks a call or a property up only when it makes it,
+//! so a misspelling compiles. A script is refused when that run calls a
+//! function name no function has (`path.startswith`), calls a function with
+//! a number of arguments no function of that name takes (`path.contains()`),
+//! reads a property no type has (`path.lenght`), or returns something other
+//! than a boolean or `()`, since it would fail on every request. Other
+//! failures of that run may depend on the request and are accepted.
 //!
 //! A script that fails at run time (a sandbox limit, an error the request data
 //! causes, or a result that is neither a boolean nor `()`) makes a Block,
@@ -61,9 +63,10 @@
 
 use std::borrow::Cow;
 use std::cell::OnceCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr};
+use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Instant;
@@ -299,31 +302,55 @@ static SANDBOX: LazyLock<rhai::Engine> = LazyLock::new(|| {
     engine
 });
 
-/// The name of every function the sandbox has, under any signature: Rhai's
-/// standard packages and the `sleep` overloads above. Operators such as `-`
-/// are among them.
-static SANDBOX_FUNCTIONS: LazyLock<HashSet<String>> = LazyLock::new(|| {
-    SANDBOX
-        .gen_fn_signatures(true)
-        .into_iter()
-        .filter_map(|signature| signature.split_once('(').map(|(name, _)| name.trim().to_owned()))
-        .collect()
+/// Every function the sandbox has, by name, with the numbers of arguments
+/// its signatures take: Rhai's standard packages and the `sleep` overloads
+/// above. Operators such as `-` and property getters such as `get$len` are
+/// among them.
+static SANDBOX_FUNCTIONS: LazyLock<HashMap<String, Vec<usize>>> = LazyLock::new(|| {
+    let mut functions: HashMap<String, Vec<usize>> = HashMap::new();
+    for signature in SANDBOX.gen_fn_signatures(true) {
+        if let Some((name, arguments)) = parse_call(&signature) {
+            functions.entry(name.to_owned()).or_default().push(arguments);
+        }
+    }
+    functions
 });
 
-/// The functions Rhai evaluates itself, which are not among the sandbox's
-/// registered functions.
-const KEYWORD_FUNCTIONS: [&str; 10] = [
-    "Fn",
-    "call",
-    "curry",
-    "type_of",
-    "print",
-    "debug",
-    "eval",
-    "is_def_var",
-    "is_def_fn",
-    "is_shared",
-];
+/// The numbers of arguments (a method's receiver counted) with which Rhai
+/// evaluates the keyword function `name` itself; `None` for another name.
+/// These are not among the sandbox's registered functions.
+fn keyword_arguments(name: &str) -> Option<RangeInclusive<usize>> {
+    match name {
+        "call" | "curry" => Some(1..=usize::MAX),
+        "Fn" | "type_of" | "print" | "debug" | "eval" | "is_def_var" | "is_shared" => Some(1..=1),
+        "is_def_fn" => Some(2..=3),
+        _ => None,
+    }
+}
+
+/// The name and the number of arguments in a function signature, as
+/// `gen_fn_signatures` writes it (`name(a: T, b: U) -> R`) or as a
+/// "function not found" error does (`name (T, U)`). A type may itself hold
+/// `()`, `<..>` or `[..]`. `None` for a bare name.
+fn parse_call(signature: &str) -> Option<(&str, usize)> {
+    let (name, rest) = signature.split_once('(')?;
+    let mut depth = 0usize;
+    let mut commas = 0usize;
+    let mut empty = true;
+    for c in rest.chars() {
+        match c {
+            ')' if depth == 0 => return Some((name.trim(), if empty { 0 } else { commas + 1 })),
+            '(' | '<' | '[' => depth += 1,
+            ')' | '>' | ']' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => commas += 1,
+            _ => {}
+        }
+        if !c.is_whitespace() {
+            empty = false;
+        }
+    }
+    None
+}
 
 /// `text` made safe for one log line: every character other than printable
 /// ASCII and the space is escaped (`\n`, `\u{1b}`, `\u{4e2d}`), so request
@@ -471,52 +498,86 @@ impl RuleScript {
     }
 
     /// Run the script once on [`dry_run_request`], a plain `GET /`, and refuse
-    /// it when it fails there in a way no request can change:
-    ///
-    /// * it calls a function by a name, written in `source`, that no function
-    ///   has under any signature (a misspelling such as `path.startswith`;
-    ///   Rhai looks a call up only when it makes it);
-    /// * its result is neither a boolean nor `()`.
+    /// it when it fails there in a way no request can change ([`Self::always_fails`])
+    /// or when its result is neither a boolean nor `()`.
     ///
     /// Any other failure may depend on the request and is accepted: a known
-    /// function called with arguments of other types (a method on the `()` a
-    /// missing value gives), an index out of range, a sandbox limit. Such a
-    /// script fails, closed for a detecting rule, on the requests that make
-    /// it fail. The run is bounded like every evaluation, and it is not
-    /// counted or logged as a script failure.
+    /// function called with as many arguments as it takes but of other types
+    /// (a method on the `()` a missing value gives), an index out of range, a
+    /// sandbox limit. Such a script fails, closed for a detecting rule, on the
+    /// requests that make it fail. The run is bounded like every evaluation,
+    /// and it is not counted or logged as a script failure.
     fn dry_run(&self, source: &str) -> Result<(), CustomRuleError> {
         match self.run(&dry_run_request()) {
             Ok(value) if value.is_unit() || value.is_bool() => Ok(()),
             Ok(value) => Err(CustomRuleError::ScriptResult(value.type_name())),
-            Err(error) => self
-                .unknown_function(&error, source)
-                .map_or(Ok(()), |name| Err(CustomRuleError::ScriptFunction(name.to_owned()))),
+            Err(error) => self.always_fails(&error, source).map_or(Ok(()), Err),
         }
     }
 
-    /// The function name `error` reports as not found, when no function has
-    /// that name: neither the sandbox (under any signature), nor Rhai's
-    /// keyword functions, nor the script. The name must be written in
-    /// `source`, so it is not one request data built through `Fn`.
-    fn unknown_function<'e>(&self, error: &'e rhai::EvalAltResult, source: &str) -> Option<&'e str> {
+    /// Why `error` would recur on every request that reaches the same call,
+    /// if it would: Rhai looks a call or a property up only when it makes it,
+    /// so a misspelling compiles. The name must be a plain identifier written
+    /// in `source`, so it is neither an operator, nor a closure's generated
+    /// name, nor one request data built through `Fn`.
+    ///
+    /// * A function that no function of that name takes with that many
+    ///   arguments, a method's receiver counted: not the sandbox (any
+    ///   signature), not Rhai's keyword functions, not the script's own.
+    ///   `path.startswith(..)`, `path.contains()`.
+    /// * A property that no type has a getter for, read from a value that is
+    ///   not `()`: `path.lenght`. A property of `()` (a missing value; another
+    ///   request may supply a map that has it) and a map's missing key (which
+    ///   is `()`, not an error) may depend on the request.
+    fn always_fails(&self, error: &rhai::EvalAltResult, source: &str) -> Option<CustomRuleError> {
         let mut error = error;
         // A failure in a closure arrives wrapped once per call it is in.
         while let rhai::EvalAltResult::ErrorInFunctionCall(_, _, inner, _) = error {
             error = inner.as_ref();
         }
-        let rhai::EvalAltResult::ErrorFunctionNotFound(signature, _) = error else {
-            return None;
-        };
-        // `name (argument types)`; an invalid name handed to `Fn` comes bare.
-        let (name, _) = signature.split_once(" (")?;
-        // An expression defines no named function; its closures are the
-        // script's functions, under generated names.
-        let unknown = is_identifier(name)
-            && !KEYWORD_FUNCTIONS.contains(&name)
-            && !SANDBOX_FUNCTIONS.contains(name)
-            && !self.ast.iter_functions().any(|f| f.name == name)
-            && names_word(source, name);
-        unknown.then_some(name)
+        let written = |name: &str| is_identifier(name) && names_word(source, name);
+        match error {
+            rhai::EvalAltResult::ErrorFunctionNotFound(signature, _) => {
+                // `name (argument types)`; an invalid name handed to `Fn` comes
+                // bare. An expression defines no named function; its closures
+                // are the script's functions, under generated names.
+                let (name, arguments) = parse_call(signature)?;
+                let arities = SANDBOX_FUNCTIONS.get(name);
+                let keyword = keyword_arguments(name);
+                let callable = keyword.as_ref().is_some_and(|k| k.contains(&arguments))
+                    || arities.is_some_and(|a| a.contains(&arguments))
+                    || self
+                        .ast
+                        .iter_functions()
+                        .any(|f| f.name == name && f.params.len() == arguments);
+                if callable || !written(name) {
+                    return None;
+                }
+                Some(if arities.is_some() || keyword.is_some() {
+                    CustomRuleError::ScriptArity {
+                        name: name.to_owned(),
+                        arguments,
+                    }
+                } else {
+                    CustomRuleError::ScriptFunction(name.to_owned())
+                })
+            }
+            rhai::EvalAltResult::ErrorDotExpr(message, _) => {
+                let (property, of) = message
+                    .strip_prefix("Unknown property '")?
+                    .split_once("' - a getter is not registered for type '")?;
+                let of = of.strip_suffix('\'')?;
+                let getter = format!("get${property}");
+                if of == "()" || SANDBOX_FUNCTIONS.contains_key(&getter) || !written(property) {
+                    return None;
+                }
+                Some(CustomRuleError::ScriptProperty {
+                    name: property.to_owned(),
+                    of: of.to_owned(),
+                })
+            }
+            _ => None,
+        }
     }
 }
 
@@ -1031,6 +1092,12 @@ pub enum CustomRuleError {
     /// The script calls a function by a name no function has, so it fails
     /// on every request that reaches the call.
     ScriptFunction(String),
+    /// The script calls a function with a number of arguments (a method's
+    /// receiver counted) that no function of that name takes.
+    ScriptArity { name: String, arguments: usize },
+    /// The script reads a property that no type has, from a value of type
+    /// `of`.
+    ScriptProperty { name: String, of: String },
     /// On a plain `GET /` request the script's result is of this type,
     /// neither a boolean nor `()`.
     ScriptResult(&'static str),
@@ -1068,6 +1135,18 @@ impl fmt::Display for CustomRuleError {
                 f,
                 "script calls `{name}`, but no function has that name, so the script would fail on every \
                  request that reaches the call"
+            ),
+            Self::ScriptArity { name, arguments } => write!(
+                f,
+                "script calls `{name}` with {arguments} argument{} (a method's receiver counts as \
+                 one), but no function of that name takes that many, so the script would fail on \
+                 every request that reaches the call",
+                if *arguments == 1 { "" } else { "s" }
+            ),
+            Self::ScriptProperty { name, of } => write!(
+                f,
+                "script reads the property `{name}` of a {of} value, but no type has that property, \
+                 so the script would fail on every request that reaches it"
             ),
             Self::ScriptResult(type_name) => write!(
                 f,
@@ -1383,9 +1462,10 @@ fn check_condition(index: usize, cond: &Condition) -> Result<(), CustomRuleError
 /// * a non-blank `script` is at most [`MAX_SCRIPT_BYTES`], compiles as a
 ///   sandboxed Rhai expression, and does not name `sleep` (a name built at run
 ///   time cannot be seen here; such a call fails when the script runs); run
-///   once on a plain `GET /` request, it neither calls a function name that
-///   no function has nor returns something other than a boolean or `()`
-///   (either would fail on every request);
+///   once on a plain `GET /` request, it does not call a function name that
+///   no function has, call a function with a number of arguments no function
+///   of that name takes, read a property no type has, or return something
+///   other than a boolean or `()` (each would fail on every request);
 /// * there is at least one condition or a script;
 /// * `action_status`, when given, is 100-599 (the gateway cannot answer with
 ///   another code).
@@ -2671,10 +2751,12 @@ mod tests {
         engine.check(&ctx_with(path, query)).map(|m| m.result.detail)
     }
 
-    /// A script that calls a function name no function has, or whose result
-    /// is neither a boolean nor `()`, fails on every request. Such a rule
-    /// never matched on 8a97424; failing closed, it would block its whole
-    /// host. Validation refuses it and the load skips it.
+    /// A script that calls a function name no function has, calls a function
+    /// with a number of arguments no function of that name takes, reads a
+    /// property no type has, or whose result is neither a boolean nor `()`,
+    /// fails on every request. Such a rule never matched on 8a97424; failing
+    /// closed, it would block its whole host. Validation refuses it and the
+    /// load skips it.
     #[test]
     fn scripts_that_fail_on_every_request_are_refused() {
         for (script, reason) in [
@@ -2683,6 +2765,15 @@ mod tests {
             // In a closure, and through a function pointer.
             (r#"query.split("&").some(|p| p.startswith("id="))"#, "`startswith`"),
             (r#"Fn("startswith").call(path, "/admin")"#, "`startswith`"),
+            // Arity: a method's receiver counts as an argument.
+            ("path.contains()", "`contains` with 1 argument"),
+            ("type_of(path, 1)", "`type_of` with 2 arguments"),
+            (
+                r#"query.split("&").some(|p| p.contains())"#,
+                "`contains` with 1 argument",
+            ),
+            // A property no type has.
+            ("path.lenght > 3", "`lenght`"),
             ("path", "string"),
             ("content_length", "i64"),
         ] {
@@ -2882,18 +2973,12 @@ mod tests {
         }
     }
 
-    /// A known function called with the wrong number or types of arguments
-    /// is not refused, nor is a name request data builds: the dry run
-    /// refuses only a name, written in the script, that no function has.
+    /// The dry run refuses only a plain name written in the script: not an
+    /// operator applied to other types, not a closure (its name is
+    /// generated), not a name request data builds.
     #[test]
-    fn only_names_no_function_has_are_refused() {
-        for script in [
-            "type_of(path, 1)",
-            "path.contains()",
-            "path - 1",
-            r#"(|p| p == "/").call()"#,
-            "Fn(method).call(path)",
-        ] {
+    fn only_names_written_in_the_script_are_refused() {
+        for script in ["path - 1", r#"(|p| p == "/").call()"#, "Fn(method).call(path)"] {
             assert_eq!(
                 validate_custom_rule(&create(serde_json::Value::Null, Some(script))),
                 Ok(()),
@@ -2901,6 +2986,36 @@ mod tests {
             );
             assert!(from_db_rule(&script_row("block", script)).is_ok(), "{script}");
         }
+    }
+
+    /// A property some type has loads, and works; so does a property read
+    /// from a value the request did not supply (`()`), which another request
+    /// may supply as a map that has it.
+    #[test]
+    fn known_properties_and_missing_values_load() {
+        let length = reload(&[script_row("block", "path.len > 3")]);
+        assert_eq!(
+            detail(&length, "/index.html", "page=1").as_deref(),
+            Some("Custom rule 'r' matched")
+        );
+        assert_eq!(detail(&length, "/", ""), None);
+
+        for script in [
+            r#"path.split("/").get(2).len > 3"#,
+            r#"#{"/admin": #{flag: true}}[path].flag"#,
+        ] {
+            assert_eq!(
+                validate_custom_rule(&create(serde_json::Value::Null, Some(script))),
+                Ok(()),
+                "{script}"
+            );
+            let engine = reload(&[script_row("allow", script)]);
+            assert_eq!(detail(&engine, "/", ""), None, "{script}");
+        }
+        let segment = reload(&[script_row("allow", r#"path.split("/").get(2).len > 3"#)]);
+        assert!(segment.check(&ctx_with("/x/admin", "")).is_some());
+        let map = reload(&[script_row("allow", r#"#{"/admin": #{flag: true}}[path].flag"#)]);
+        assert!(map.check(&ctx_with("/admin", "")).is_some());
     }
 
     /// R2-2: a rule skipped at load is named in the warning by id, name and

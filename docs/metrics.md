@@ -317,15 +317,17 @@ evaluation error. A failing Block, Challenge or Log rule **matches** (it fails
 closed, so a large request cannot switch it off); a failing Allow rule does
 not. Each failure is also logged at WARN, at most once a minute per rule, with
 the rule id, the failures since the last line and an escaped excerpt of the
-error. A name other than the request fields is a compile error, and a script
-that calls a function name no function has, or whose result on a plain
-`GET /` request is neither a boolean nor `()`, is refused when the rule is
-loaded, so neither reaches this counter; a `()` result (an `if` without
-`else`) counts as no match. A steady rate from one rule usually means its
-script fails on most requests in a way that check does not see: a result
-that is not a boolean on other requests, a known function called with the
-wrong arguments, or a misspelt function in a branch a plain `GET /` does not
-reach. For a detecting rule that means it matches those requests.
+error. A name other than the request fields is a compile error. A script
+that, on a plain `GET /` request, calls a function name no function has,
+calls a function with a number of arguments no function of that name takes,
+reads a property no type has, or returns neither a boolean nor `()`, is
+refused when the rule is loaded. None of these reach this counter; a `()`
+result (an `if` without `else`) counts as no match. A steady rate from one
+rule usually means its script fails on most requests in a way that check
+does not see: a result that is not a boolean on other requests, a function
+called on a missing value, a closure that captures the variable it iterates,
+or a misspelling in a branch a plain `GET /` does not reach. For a detecting
+rule that means it matches those requests.
 
 ### The write path behind the detection
 

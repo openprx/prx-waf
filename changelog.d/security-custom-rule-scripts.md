@@ -15,7 +15,9 @@
   is checked or loaded, and a `()` result (an `if` without `else`) counts as
   no match. When the rule is checked or loaded, its script also runs once on
   a plain `GET /` request and is refused if it calls a function name that no
-  function has, such as `path.startswith`, or returns something other than a
+  function has (`path.startswith`), calls a function with a number of
+  arguments no function of that name takes (`path.contains()`), reads a
+  property no type has (`path.lenght`), or returns something other than a
   boolean or `()` there, since such a script fails on every request. When a
   script fails at run time, for example because a large request pushed it past
   one of these limits or its data made an index miss, or when it returns
