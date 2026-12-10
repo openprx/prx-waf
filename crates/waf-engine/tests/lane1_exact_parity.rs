@@ -733,10 +733,14 @@ mod oracle {
     /// RCE-001 shape 12 (B111) is [`plain::separator_matches`]: behind shape
     /// 4's pipe and shape 5's line break, each behind the head its pattern
     /// above asks, at least one prefix, then, behind the pipe, what shape 11
-    /// asks behind (h1) and (h2)'s separators, and behind the line break,
-    /// shape 5's command, or, behind a subshell `(`, one of its names
-    /// followed by the `)` (and any further `)`, spaces and tabs) and the end
-    /// of the value or of the line, or a separator.
+    /// asks behind (h1) and (h2)'s separators, or a command of shape 4 or
+    /// branch (a): with no subshell among the prefixes, with their shared
+    /// guard; behind a subshell, followed by a space, tab, `<` or `>`, or by
+    /// the `)` (and any further `)`, spaces and tabs) and the end, a
+    /// separator, quote, backslash, line break or redirection. Behind the
+    /// line break, shape 5's command, or, behind a subshell `(`, one of its
+    /// names followed by the `)` (and any further `)`, spaces and tabs) and
+    /// the end of the value or of the line, or a separator.
     pub mod plain {
         use regex::Regex;
 
@@ -787,6 +791,8 @@ mod oracle {
             h4: Regex,
             h4_opens: Regex,
             h5: Regex,
+            pipe_command: Regex,
+            subshell_pipe_command: Regex,
             line_command: Regex,
             subshell_line_command: Regex,
         }
@@ -815,6 +821,11 @@ mod oracle {
                     h4: Regex::new(H4).expect("h4 head"),
                     h4_opens: Regex::new(H4_OPENS).expect("h4 opening"),
                     h5: Regex::new(H5).expect("h5 head"),
+                    pipe_command: Regex::new(&format!(r"\A{NAMES}(?:$|[^\w=.|-])")).expect("pipe command"),
+                    subshell_pipe_command: Regex::new(&format!(
+                        r#"\A{NAMES}(?:[ \t<>]|\)[ \t)]*(?:$|[;&`"'\\\r\n<>]|[0-9]{{1,2}}[<>]))"#
+                    ))
+                    .expect("subshell pipe command"),
                     line_command: Regex::new(concat!(
                         r"\A(?:(?:whoami|uname|passthru|popen|mkfifo|chmod|nmap|ncat|wget|curl|bash|zsh)(?:$|[\s;|&`])",
                         r"|(?:cat|ls|dir|sh|fish|nc|netcat|python[23]?|perl|ruby|php|exec|system|id|rm|echo|base64",
@@ -865,16 +876,10 @@ mod oracle {
                 let head = &value[..end];
                 let rest = &value[end..];
                 let pipe = c == '|'
-                    && ((re.h4.is_match(head)
-                        && behind(
-                            rest.trim_start_matches([' ', '\t']),
-                            &re.tail,
-                            &re.subshell_tail,
-                            prefixes,
-                        ))
+                    && ((re.h4.is_match(head) && behind_pipe(rest.trim_start_matches([' ', '\t']), re, prefixes))
                         || (re.h4_opens.is_match(head)
                             && !rest.starts_with([' ', '\t'])
-                            && behind(rest, &re.tail, &re.subshell_tail, prefixes)));
+                            && behind_pipe(rest, re, prefixes)));
                 let line = matches!(c, '\r' | '\n')
                     && re.h5.is_match(head)
                     && behind(
@@ -885,6 +890,23 @@ mod oracle {
                     );
                 pipe || line
             })
+        }
+
+        /// At least one prefix starts `text`, and behind them shape 11's tail
+        /// matches (or its subshell tail behind a `(` among them), or a
+        /// command of shape 4 or branch (a) does, as above.
+        fn behind_pipe(text: &str, re: &Regexes, prefixes: &hidden::Regexes) -> bool {
+            let (word_at, in_subshell, count) = hidden::prefixes(text, true, prefixes);
+            let rest = &text[word_at..];
+            let command = if in_subshell {
+                &re.subshell_pipe_command
+            } else {
+                &re.pipe_command
+            };
+            count > 0
+                && (re.tail.is_match(rest)
+                    || (in_subshell && re.subshell_tail.is_match(rest))
+                    || command.is_match(rest))
         }
 
         /// At least one prefix starts `text`, and `tail` matches behind them,
@@ -1574,8 +1596,8 @@ const RCE_001_SEPARATOR_PREFIXED_SAMPLE: &str = concat!(
     r"|[0-9]?(?:>|>>|<|>&|<<<|<>|>\|)[ \t]?[a-z0-9&]{1,2}[ \t]",
     r"|(?:time|exec|env|nohup|command|builtin)[ \t]{1,2}(?:-[a-zA-Z-]{1,2}[ \t])?(?:-[auCPSfo][ \t][a-z]{1,2}[ \t])?){1,4}",
     r"(?:id|ls|cat|curl|whoami|uname|nc|netcat|dd|chown|shred|nmap|echo|rm|sh|php|wget|time|env|ids|cats|idx|netcats)",
-    r#"(?:$|[ \t]{1,2}(?:-[a-z]{1,2}|/[a-z]{0,3}|[a-z./:0-9]{1,6}|[0-9])?|[ \t]?[;&|`"'\\<>=.-]|\r?\n"#,
-    r#"|[ \t]?\)[ \t)]{0,2}(?:[;&|`"'\\<a-z\r\n]|$)?)"#,
+    r#"(?:$|[ \t]{1,2}(?:-[a-z]{1,2}|/[a-z]{0,3}|[a-z./:0-9]{1,6}|[0-9])?|[ \t]?[;&|`"'\\<>=.,-]|\r?\n"#,
+    r#"|[ \t]?\)[ \t)]{0,2}(?:[;&|`"'\\<>a-z,.=\r\n]|[0-9]{1,2}[<>]|$)?)"#,
 );
 
 #[test]
