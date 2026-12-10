@@ -41,14 +41,16 @@ sha256_of() {
   fi
 }
 
-# Number of non-blank, non-comment lines; each must look like an age recipient.
+# Same line rules as age's recipients parser: a line is skipped only if it is
+# empty or starts with `#` in column 0; every other line must be a recipient.
+# An indented comment or a whitespace-only line is a recipient to age, and a
+# malformed one, so it is rejected here as well.
 validate_recipients() {
   [ -f "$recipients" ] || die "recipients file is missing"
-  local n
-  n="$(grep -c -E '^[[:space:]]*[^#[:space:]]' "$recipients" || true)"
-  [ "$n" -ge 1 ] || die "recipients file has no recipient"
-  local bad
-  bad="$(grep -E '^[[:space:]]*[^#[:space:]]' "$recipients" | grep -v -E '^[[:space:]]*age1[0-9a-z]+[[:space:]]*$' || true)"
+  local lines bad
+  lines="$(grep -v -E '^(#.*)?$' "$recipients" || true)"
+  [ -n "$lines" ] || die "recipients file has no recipient"
+  bad="$(printf '%s\n' "$lines" | grep -v -E '^age1[0-9a-z]+$' || true)"
   [ -z "$bad" ] || die "recipients file has a line that is not an age1 recipient"
 }
 
@@ -119,7 +121,7 @@ cmd_seal() {
       [ "${#args[@]}" -gt 0 ] || { echo "nothing to seal for ${TARGET}"; return 0; }
       seal_tar "$out" "${args[@]}" || { rm -rf "$OUT_DIR"; die "sealing failed; nothing was written"; }
       # Plaintext leaves the runner only as ciphertext; drop it now.
-      rm -rf "$art" "${log_dir:?}/$log" "$marker"
+      rm -rf "$art" "${log_dir:?}/$log" "$marker" 2>/dev/null || true
       ;;
     corpus)
       local corpus="${FUZZ_CORPUS_DIR:-$root/fuzz/corpus/$TARGET}"
@@ -160,7 +162,7 @@ cmd_self_test() {
   age-keygen -pq -o "$work/id.txt" 2>/dev/null
   age-keygen -y "$work/id.txt" > "$work/throwaway.pub"
   grep -q '^age1pq1' "$work/throwaway.pub" || die "self-test: throwaway key is not post-quantum"
-  cat "$recipients" "$work/throwaway.pub" > "$work/recipients.txt"
+  { cat "$recipients"; echo; cat "$work/throwaway.pub"; } > "$work/recipients.txt"
 
   local target=selftest run=1234567890
   mkdir -p "$work/fuzz/artifacts/$target" "$work/fuzz/corpus/$target" "$work/logs"
@@ -208,6 +210,16 @@ cmd_self_test() {
     fi
     [ -z "$(find "$work/out-bad" -name '*.age' 2>/dev/null)" ] || die "self-test: output exists without recipients"
   done
+
+  # age itself fails: a line that passes the validator but is not a valid key.
+  # The seal must exit non-zero and leave nothing to upload.
+  printf '# malformed\nage1qqqqqqqqqqqqqqqqqqqq\n' > "$work/malformed.txt"
+  if FUZZ_RECIPIENTS="$work/malformed.txt" FUZZ_ROOT="$work" FUZZ_LOG_DIR="$work/logs" TARGET="$target" \
+      RUN_ID="$run" OUT_DIR="$work/out-age-fail" "${BASH_SOURCE[0]}" seal crash >/dev/null 2>&1; then
+    die "self-test: seal succeeded although age failed"
+  fi
+  [ ! -e "$work/out-age-fail" ] || die "self-test: output left behind after an age failure"
+  [ -f "$work/fuzz/artifacts/$target/crash-0123456789abcdef" ] || die "self-test: plaintext removed although sealing failed"
 
   # Classifier: fixed vocabulary, never the matched line.
   local c

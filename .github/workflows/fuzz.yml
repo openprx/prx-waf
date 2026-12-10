@@ -13,6 +13,8 @@ on:
       - "crates/gateway/src/smuggling.rs"
       - "crates/waf-common/src/url_validator.rs"
       - ".github/workflows/fuzz.yml"
+      - ".github/scripts/fuzz-seal.sh"
+      - ".github/fuzz-recipients.txt"
   pull_request:
     branches: [main, next]
     paths:
@@ -23,6 +25,8 @@ on:
       - "crates/gateway/src/smuggling.rs"
       - "crates/waf-common/src/url_validator.rs"
       - ".github/workflows/fuzz.yml"
+      - ".github/scripts/fuzz-seal.sh"
+      - ".github/fuzz-recipients.txt"
   schedule:
     # Mondays 04:00 UTC — before the 06:00 sec-audit slot so the two long jobs
     # do not contend for runners.
@@ -49,8 +53,9 @@ concurrency:
 # reproducer for an unfixed parser bug is a published exploit. They are also
 # never public: this repository's logs and artifacts are readable by anyone, so
 # fuzzer output goes to a file on the runner, and the only thing that is
-# uploaded is that file and the crash inputs sealed with age to the public keys
-# in `.github/fuzz-recipients.txt` (`.github/scripts/fuzz-seal.sh`). The one job
+# uploaded is one age-encrypted tarball of that log and the crash inputs,
+# sealed to the public keys in `.github/fuzz-recipients.txt`
+# (`.github/scripts/fuzz-seal.sh`). The one job
 # that needs more (`notify-soak-failure`) asks for `issues: write` itself.
 permissions:
   contents: read
@@ -159,12 +164,12 @@ jobs:
           set -euo pipefail
           dl="$RUNNER_TEMP/age-dl"
           mkdir -p "$dl" "$RUNNER_TEMP/age-bin"
-          curl --proto '=https' --tlsv1.2 -fsSL -o "$dl/age.tar.gz" \
+          curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL -o "$dl/age.tar.gz" \
             "https://github.com/FiloSottile/age/releases/download/${AGE_VERSION}/age-${AGE_VERSION}-linux-amd64.tar.gz"
           # Verify before extracting; a mismatch fails the job.
           echo "${AGE_SHA256}  $dl/age.tar.gz" | sha256sum --check --strict -
           tar -xzf "$dl/age.tar.gz" -C "$dl"
-          install -m 0755 "$dl/age/age" "$dl/age/age-keygen" "$dl/age/age-plugin-pq" "$RUNNER_TEMP/age-bin/"
+          install -m 0755 "$dl/age/age" "$dl/age/age-keygen" "$RUNNER_TEMP/age-bin/"
           echo "$RUNNER_TEMP/age-bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/age-bin/age" --version
 
@@ -370,11 +375,19 @@ jobs:
       # uploads nothing and the job is red. On a clean run there is nothing to
       # seal and the step is a no-op.
       #
-      # Retrieval (a maintainer holding an identity listed in the recipients):
+      # Retrieval (a maintainer holding an identity listed in the recipients).
+      # age gives confidentiality, not sender authenticity: anyone can encrypt
+      # to the public recipients, and a fork pull request's run can upload any
+      # artifact under this name. Treat the tarball as untrusted input:
       #   gh run download <run id> -n fuzz-crash-<target>-<run id>
       #   age -d -i <identity file> -o crash.tar fuzz-crash-<target>-<run id>.tar.age
-      #   tar -xf crash.tar     # artifacts/<target>/crash-*, fuzz-<target>.log
-      #   cargo +nightly fuzz run <target> artifacts/<target>/<file>
+      #   tar -tvf crash.tar    # list first: only artifacts/<target>/crash-*
+      #                         # and fuzz-<target>.log are expected
+      #   mkdir /new/empty/dir && tar -xf crash.tar -C /new/empty/dir --no-same-owner
+      #   cargo +$FUZZ_NIGHTLY fuzz run <target> /new/empty/dir/artifacts/<target>/<file>
+      # Never extract into the checkout. Artifacts from fork pull-request runs
+      # are attacker-controlled: do not open them on a maintainer machine, or
+      # only inside a throwaway VM or container.
       - name: Seal crash output
         id: seal_crash
         if: always()
@@ -491,7 +504,14 @@ jobs:
 
           - \`gh run download ${RUN_ID} -n fuzz-crash-<target>-${RUN_ID}\`
           - \`age -d -i <identity> -o crash.tar fuzz-crash-<target>-${RUN_ID}.tar.age\`
-          - \`tar -xf crash.tar\`"
+          - \`tar -tvf crash.tar\` to list it first
+          - \`mkdir <new empty dir outside the checkout> && tar -xf crash.tar -C <that dir> --no-same-owner\`
+          - run the fuzzer on the crash file by absolute path
+
+          Treat the tarball as untrusted input and never extract it into the
+          checkout. Artifacts from fork pull-request runs are attacker-controlled
+          and must not be opened on a maintainer machine, only inside a
+          throwaway VM or container."
 
           existing=$(gh issue list --repo "$REPO" --state open --label fuzz-soak \
             --limit 1 --json number --jq '.[0].number // empty')
