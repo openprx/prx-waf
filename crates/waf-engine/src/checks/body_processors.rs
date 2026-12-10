@@ -213,6 +213,11 @@ const REPLACEMENT: &str = "\u{FFFD}";
 /// `application/soap+xml` and, deliberately, nothing else: `application/xhtml+xml`
 /// and `application/atom+xml` do **not** activate the XML processor upstream, so
 /// a rule reading `XML:/*` sees nothing for them here either.
+///
+/// Routing departs from the rule for `multipart/` media types only (B61):
+/// [`classify`] reads those as multipart whatever the parameters name, and
+/// for one that meets this predicate the scanner's XML mirror keeps the XML
+/// reading this route gave it.
 pub fn is_xml_content_type(content_type: Option<&str>) -> bool {
     let Some(raw) = content_type else {
         return false;
@@ -424,7 +429,8 @@ enum ContentClass {
     /// [`is_envelope_stream`]): sniffed as JSON, where a root string opens
     /// the document too, as Json.NET reads `\0"…"`.
     EnvelopeStream,
-    /// `multipart/*`: the multipart scanner, never JSON or XML.
+    /// `multipart/*`, whatever the parameters name: the multipart scanner,
+    /// never the JSON or XML route (XML only through the XML mirror).
     Multipart,
     /// Not classified yet.
     #[default]
@@ -444,6 +450,9 @@ pub fn media_type(raw: &str) -> String {
 /// also by its `charset` and first byte. This is the one place the routing
 /// predicates live, so widening or narrowing a route is a one-line change.
 /// An absent or empty header is "missing".
+///
+/// A `multipart/` media type is `Multipart` before rule 200000's predicate
+/// ([`is_xml_content_type`]) is tested: the one departure from that rule.
 fn classify(content_type: Option<&str>, charset: &Charset, first: &[u8]) -> ContentClass {
     let Some(raw) = content_type else {
         return ContentClass::Sniff { xml: true };
@@ -465,11 +474,20 @@ fn classify(content_type: Option<&str>, charset: &Charset, first: &[u8]) -> Cont
     {
         return ContentClass::Json;
     }
-    if is_xml_content_type(content_type) {
-        return ContentClass::Xml;
-    }
+    // A `multipart/` media type is read as multipart whatever its parameters
+    // name, before rule 200000's predicate, which matches anywhere in the
+    // header: a `type`, `start-info` or boundary that spells an XML type
+    // would otherwise route a form to the XML scanner, while the origins,
+    // the charset floor and the CRS phase read the media type and parse the
+    // body as multipart. Only the multipart scanner reads its fields in
+    // their `charset` or mark, and only its envelope carries the parse
+    // across windows. The XML mirror keeps the XML route's reading for such
+    // a header (see `StructuredBodyScanner::xml_mirror`).
     if media.starts_with("multipart/") {
         return ContentClass::Multipart;
+    }
+    if is_xml_content_type(content_type) {
+        return ContentClass::Xml;
     }
     // An HTML document is not read as XML: its markup is not data.
     ContentClass::Sniff {
@@ -1609,6 +1627,19 @@ pub struct StructuredBodyScanner {
     mirror: Option<Box<JsonScanner>>,
     /// NUL-stripped bytes fed to the mirror: its positions.
     mirrored: u64,
+    /// The XML route's reading of a `multipart/` body whose `Content-Type`
+    /// meets rule 200000's predicate ([`is_xml_content_type`]), beside the
+    /// multipart lexer (B61). Such a request went to the XML scanner before
+    /// a `multipart/` media type was read as multipart first, and an MTOM
+    /// or SOAP-with-attachments root part, which has no
+    /// `Content-Disposition` and so is no member, is read as XML only here:
+    /// its members for Lane 1 and the CRS `XML:` view. It reads the window
+    /// bytes as they are; its findings are dropped and its text is not
+    /// counted as a reading, since an XML reading of a MIME envelope loses
+    /// bytes at part headers and binary parts that no origin's XML parser
+    /// reads, and the envelope's strict decision is the request's only
+    /// structural refusal.
+    xml_mirror: Option<Box<XmlScanner>>,
     findings: Findings,
     /// Render [`StructuredWindow::lane1_members`] for the next window only.
     lane1_requested: bool,
@@ -1630,6 +1661,7 @@ impl StructuredBodyScanner {
             lexer: Lexer::Inactive,
             mirror: None,
             mirrored: 0,
+            xml_mirror: None,
             findings: Findings::new(),
             lane1_requested: false,
             crs_reads: true,
@@ -1708,6 +1740,9 @@ impl StructuredBodyScanner {
             ContentClass::Multipart => {
                 if let Some(Boundary::Declared(boundary)) = content_type.map(multipart::boundary) {
                     self.lexer = Lexer::Multipart(Box::new(MultipartScanner::new(boundary, content_type)));
+                }
+                if is_xml_content_type(content_type) {
+                    self.xml_mirror = Some(Box::new(XmlScanner::new()));
                 }
                 return;
             }
@@ -1807,6 +1842,21 @@ impl StructuredBodyScanner {
                 }
                 out.multipart = Some(window);
             }
+        }
+        if let Some(xml) = &mut self.xml_mirror {
+            // Its findings are thrown away: it never refuses, tolerates or
+            // counts a fallback for the request.
+            let mut scratch = Findings::new();
+            if gap {
+                xml.desync(abs, &mut scratch);
+            }
+            out.xml = Some(if new.is_empty() {
+                XmlBody::default()
+            } else {
+                let (body, rendered) = xml.feed(new, abs, self.crs_reads, lane1, &mut scratch);
+                xml_lane1 = rendered;
+                body
+            });
         }
         if let Some(from) = handoff {
             // The body is XML from here: sniffed unless its type routed it.
@@ -1971,7 +2021,14 @@ impl StructuredBodyScanner {
             Lexer::Multipart(scanner) => scanner.retained_bytes(),
         };
         let mirror = self.mirror.as_ref().map_or(0, |mirror| mirror.retained_bytes());
-        transcoder.saturating_add(lexer).saturating_add(mirror)
+        let xml_mirror = self
+            .xml_mirror
+            .as_ref()
+            .map_or(0, |xml| xml.carry.len().saturating_add(xml.tail.len()));
+        transcoder
+            .saturating_add(lexer)
+            .saturating_add(mirror)
+            .saturating_add(xml_mirror)
     }
 }
 
@@ -1993,6 +2050,11 @@ pub fn lane1_members_whole(content_type: Option<&str>, body: &[u8]) -> Option<(B
     scanner.request_lane1_members();
     let window = scanner.feed(content_type, body, 0);
     let rendered = window.lane1_members?;
+    if scanner.xml_mirror.is_some() {
+        // The XML mirror of a `multipart/` body: the members the XML route
+        // rendered, as stateless callers read them before.
+        return Some((BodyRoute::Xml, rendered));
+    }
     matches!(window.route, BodyRoute::Json { .. } | BodyRoute::Xml).then_some((window.route, rendered))
 }
 
@@ -4467,6 +4529,108 @@ mod tests {
         assert!(!is_xml_content_type(Some("application/atom+xml")));
         assert!(!is_xml_content_type(Some("application/json")));
         assert!(!is_xml_content_type(None));
+    }
+
+    #[test]
+    fn a_multipart_media_type_is_read_as_multipart_whatever_its_parameters_name() {
+        for (content_type, boundary) in [
+            ("multipart/form-data; boundary=b; type=application/xml", "b"),
+            ("multipart/form-data; boundary=b; type=\"text/xml\"", "b"),
+            (
+                "multipart/form-data; boundary=b; start-info=\"application/soap+xml\"",
+                "b",
+            ),
+            (
+                "multipart/related; type=\"application/xop+xml\"; boundary=b; start-info=\"application/soap+xml\"",
+                "b",
+            ),
+            ("multipart/form-data; boundary=\"x-text/xml-y\"", "x-text/xml-y"),
+            ("Multipart/Form-Data; boundary=b; TYPE=APPLICATION/XML", "b"),
+        ] {
+            let ct = Some(content_type);
+            assert_eq!(
+                classify(ct, &charset(ct), &[]),
+                ContentClass::Multipart,
+                "{content_type}"
+            );
+            // Rule 200000's predicate still holds; only the route departs.
+            assert!(is_xml_content_type(ct), "{content_type}");
+            assert!(!routed_by_type(ct), "{content_type}");
+            let mut body = format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"q\"\r\n\
+                 Content-Type: text/plain; charset=utf-16le\r\n\r\n"
+            )
+            .into_bytes();
+            body.extend("a;b".encode_utf16().flat_map(u16::to_le_bytes));
+            body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+            let mut scanner = StructuredBodyScanner::new();
+            let out = scanner.feed(ct, &body, 0);
+            // The charset floor takes this scanner's envelope, and the CRS
+            // phase its window, with the field's reading counted and the XML
+            // mirror's text not.
+            assert!(scanner.is_multipart(), "{content_type}");
+            assert_eq!(out.route, BodyRoute::None, "{content_type}");
+            assert!(out.xml.is_some_and(|xml| !xml.text.is_empty()), "{content_type}");
+            assert_eq!(out.reading_bytes, 3, "{content_type}");
+            let args = out.multipart.map(|window| window.args).unwrap_or_default();
+            assert!(
+                args.iter().any(|(name, value)| name == "q" && value == "a;b"),
+                "{content_type}: {args:?}"
+            );
+        }
+        // The media type alone decides: a parameter naming `multipart/` does
+        // not take an XML body from the XML scanner.
+        let xml = Some("application/xml; type=multipart/form-data; boundary=b");
+        assert_eq!(classify(xml, &charset(xml), &[]), ContentClass::Xml);
+    }
+
+    #[test]
+    fn the_xml_mirror_reads_a_soap_root_part_beside_the_envelope() {
+        let joined = "-1 UNION SELECT 1";
+        let body = "--b\r\nContent-Type: application/xop+xml; charset=UTF-8; type=\"application/soap+xml\"\r\n\r\n\
+                    <e><t>-1 UNI&#79;N SEL<![CDATA[ECT]]> 1</t></e>\r\n\
+                    --b\r\nContent-Type: application/octet-stream\r\n\r\n\u{1}<&\u{2}\r\n--b--\r\n";
+        let mtom = "multipart/related; type=\"application/xop+xml\"; boundary=b; start-info=\"application/soap+xml\"";
+        let mut scanner = StructuredBodyScanner::new();
+        scanner.request_lane1_members();
+        let out = scanner.feed(Some(mtom), body.as_bytes(), 0);
+        // The envelope still decides the request; the mirror only reads.
+        assert!(scanner.is_multipart());
+        assert_eq!(out.route, BodyRoute::None);
+        assert_eq!(out.reading_bytes, 0, "the mirror's text is not a counted reading");
+        assert!(scanner.take_unreported().is_none(), "the mirror's findings are dropped");
+        let text = out.xml.map(|xml| xml.text).unwrap_or_default();
+        assert!(text.contains(joined), "{text:?}");
+        let members = out.lane1_members.unwrap_or_default();
+        assert!(members.contains(joined), "{members}");
+        // Stateless callers get the XML route's members, as before.
+        let whole = lane1_members_whole(Some(mtom), body.as_bytes());
+        assert!(
+            whole
+                .as_ref()
+                .is_some_and(|(route, rendered)| *route == BodyRoute::Xml && rendered.contains(joined)),
+            "{whole:?}"
+        );
+        // A gap desyncs the mirror without a finding, and it reads on.
+        let mut scanner = StructuredBodyScanner::new();
+        scanner.feed(Some(mtom), body.as_bytes().get(..40).unwrap_or_default(), 0);
+        let out = scanner.feed(Some(mtom), b"<e><t>after the gap</t></e>", 1000);
+        assert!(scanner.take_unreported().is_none());
+        assert!(out.xml.is_some_and(|xml| xml.text.contains("after the gap")));
+
+        // Controls: no XML type in the header, so no mirror: no `XML:` view
+        // and no members but the fields (this body has none).
+        for control in [
+            "multipart/related; type=\"application/xop+xml\"; boundary=b",
+            "multipart/form-data; boundary=b",
+        ] {
+            let mut scanner = StructuredBodyScanner::new();
+            scanner.request_lane1_members();
+            let out = scanner.feed(Some(control), body.as_bytes(), 0);
+            assert!(out.xml.is_none(), "{control}");
+            assert_eq!(out.lane1_members, None, "{control}");
+            assert_eq!(lane1_members_whole(Some(control), body.as_bytes()), None, "{control}");
+        }
     }
 
     #[test]

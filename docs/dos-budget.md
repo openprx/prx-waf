@@ -354,7 +354,10 @@ streaming RPC types `application/connect+json`, `application/grpc+json` and
 byte `00` or `01`), which is sniffed, a root string opening it too (R11);
 `text/xml`, `application/xml` and `application/soap+xml` go to the XML scanner
 (upstream rule 200000), unless the body's first significant byte is `{` or `[`,
-in which case it is read as sniffed JSON. Any other type no processor claims
+in which case it is read as sniffed JSON. A `multipart/*` media type is read
+as multipart whatever its parameters name; when the header also names one of
+those XML types, the body is also read as XML beside the envelope, and that
+reading refuses nothing. Any other type no processor claims
 (missing, `text/plain`, `application/octet-stream`, and urlencoded, which then
 gets both processors) is *sniffed*: it is read as JSON when its first
 significant byte is `{` or `[` (whitespace, including NUL bytes and Unicode
@@ -1369,7 +1372,10 @@ refused there and read on every host with a Lane 1 detector.
   parser from its own bytes: a byte-order mark, a zero-byte pattern, an XML
   declaration. The WAF reads a field's mark and declared `charset` but not its
   pattern or XML declaration, and reads a file part's content only as its raw
-  bytes. A field part's `Content-Transfer-Encoding` (`base64`, which Django
+  bytes. The root part of a `multipart/related` request is read as XML only
+  through the whole-body reading of a request whose `Content-Type` names an
+  XML type; its XML conditions are not decided inside the envelope. A field
+  part's `Content-Transfer-Encoding` (`base64`, which Django
   decodes; `quoted-printable`, which Go decodes) is not decoded. CRS hosts
   refuse it through CRS-922120 at paranoia level 1; Lane-1-only hosts, and CRS
   hosts with that rule off, read it encoded. Rows for these residuals follow

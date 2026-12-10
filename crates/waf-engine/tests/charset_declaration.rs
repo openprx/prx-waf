@@ -44,6 +44,14 @@ const UNINSPECTABLE: &str = "BODY-200002";
 const CRS_OFF: &str = "crs-charset-off";
 /// The CRS's own charset rules (CRS-920480 and CRS-920530 arrive with B59).
 const CRS_CHARSET_RULES: [&str; 3] = ["CRS-920470", "CRS-920480", "CRS-920530"];
+/// The host code whose CRS-921421 is overridden off: the CRS rule that
+/// refuses a `Content-Type` naming a JSON or XML type after its media type,
+/// so MTOM and SOAP with attachments, which a SOAP host has to admit.
+const CRS_921421_OFF: &str = "crs-921421-off";
+/// The host code whose CRS-921421 and CRS-921120 are overridden off: the
+/// latter refuses a line break and a `Content-Type:` in `XML:` text, which
+/// the XML reading of a MIME envelope holds at every part header.
+const CRS_921421_921120_OFF: &str = "crs-921421-921120-off";
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -79,9 +87,15 @@ fn engine_with(uninspectable_body: Option<&str>) -> Result<WafEngine, AnyError> 
     }
     let overrides: Vec<RuleOverrideSpec> = CRS_CHARSET_RULES
         .iter()
-        .map(|rule| RuleOverrideSpec {
-            rule_id: (*rule).to_owned(),
-            host_code: Some(CRS_OFF.to_owned()),
+        .map(|rule| (*rule, CRS_OFF))
+        .chain([
+            ("CRS-921421", CRS_921421_OFF),
+            ("CRS-921421", CRS_921421_921120_OFF),
+            ("CRS-921120", CRS_921421_921120_OFF),
+        ])
+        .map(|(rule, host)| RuleOverrideSpec {
+            rule_id: rule.to_owned(),
+            host_code: Some(host.to_owned()),
             state: RuleState::Disabled,
         })
         .collect();
@@ -96,12 +110,25 @@ enum Lanes {
     CrsOnly,
 }
 
+/// Which of the CRS rules that refuse a SOAP request with attachments are
+/// overridden off (CRS hosts only).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SoapRules {
+    /// Both on, as shipped.
+    On,
+    /// CRS-921421 off.
+    No921421,
+    /// CRS-921421 and CRS-921120 off.
+    No921421Or921120,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Host {
     lanes: Lanes,
     log_only: bool,
     /// The CRS's charset rules are overridden off (CRS hosts only).
     crs_off: bool,
+    soap: SoapRules,
 }
 
 impl Host {
@@ -110,6 +137,7 @@ impl Host {
             lanes,
             log_only,
             crs_off: false,
+            soap: SoapRules::On,
         }
     }
 
@@ -118,7 +146,28 @@ impl Host {
             lanes,
             log_only,
             crs_off: true,
+            soap: SoapRules::On,
         }
+    }
+
+    /// A CRS host with `soap` of the SOAP rules off.
+    const fn soap(lanes: Lanes, log_only: bool, soap: SoapRules) -> Self {
+        Self {
+            lanes,
+            log_only,
+            crs_off: false,
+            soap,
+        }
+    }
+
+    /// CRS-921421 is overridden off.
+    fn crs_921421_off(self) -> bool {
+        self.soap != SoapRules::On
+    }
+
+    /// CRS-921120 is overridden off too.
+    fn crs_921120_off(self) -> bool {
+        self.soap == SoapRules::No921421Or921120
     }
 
     /// Every host kind, blocking and `log_only`.
@@ -145,7 +194,13 @@ impl Host {
 
     fn config(self) -> Arc<HostConfig> {
         let mut host = HostConfig {
-            code: if self.crs_off { CRS_OFF } else { "h1" }.into(),
+            code: match (self.crs_off, self.soap) {
+                (true, _) => CRS_OFF,
+                (false, SoapRules::No921421) => CRS_921421_OFF,
+                (false, SoapRules::No921421Or921120) => CRS_921421_921120_OFF,
+                (false, SoapRules::On) => "h1",
+            }
+            .into(),
             host: "shop.example".into(),
             guard_status: true,
             log_only_mode: self.log_only,
@@ -2273,5 +2328,367 @@ async fn a_log_only_floor_event_behind_another_phase_is_not_counted() -> TestRes
         "{walk:?}"
     );
     assert_eq!(floor_count()? - before, 1);
+    Ok(())
+}
+
+/// The five `multipart/*` `Content-Type`s of R4-1, each naming one of rule
+/// 200000's XML types in a parameter, with the boundary its body uses.
+fn xml_named_multipart_types() -> Vec<(String, String)> {
+    let b = BOUNDARY;
+    vec![
+        (
+            format!("multipart/form-data; boundary={b}; type=application/xml"),
+            b.to_owned(),
+        ),
+        (
+            format!("multipart/form-data; boundary={b}; type=\"text/xml\""),
+            b.to_owned(),
+        ),
+        (
+            format!("multipart/form-data; boundary={b}; start-info=\"application/soap+xml\""),
+            b.to_owned(),
+        ),
+        (
+            format!(
+                "multipart/related; type=\"application/xop+xml\"; boundary={b}; start-info=\"application/soap+xml\""
+            ),
+            b.to_owned(),
+        ),
+        (
+            "multipart/form-data; boundary=\"x-text/xml-y\"".to_owned(),
+            "x-text/xml-y".to_owned(),
+        ),
+    ]
+}
+
+/// `body` with every [`BOUNDARY`] replaced by `boundary`, byte for byte (the
+/// fields are not UTF-8).
+fn rebound(body: &[u8], boundary: &str) -> Vec<u8> {
+    let from = BOUNDARY.as_bytes();
+    let mut out = Vec::with_capacity(body.len());
+    let mut rest = body;
+    while let Some(at) = rest.windows(from.len()).position(|window| window == from) {
+        out.extend_from_slice(rest.get(..at).unwrap_or_default());
+        out.extend_from_slice(boundary.as_bytes());
+        rest = rest.get(at + from.len()..).unwrap_or_default();
+    }
+    out.extend_from_slice(rest);
+    out
+}
+
+/// R4-1's three UTF-16 RCE fields: under `charset=utf-16le`, under a bare
+/// `charset=utf-16` in big-endian order, and opening with an FF FE mark
+/// without a `charset`.
+fn wide_rce_fields() -> [(&'static str, Vec<u8>); 3] {
+    [
+        ("utf-16le", part("q", Some("text/plain; charset=utf-16le"), &u16le(RCE))),
+        (
+            "bare utf-16, big-endian",
+            part("q", Some("text/plain; charset=utf-16"), &u16be(RCE)),
+        ),
+        (
+            "FF FE mark",
+            part("q", None, &[&[0xFF, 0xFE][..], &u16le(RCE)].concat()),
+        ),
+    ]
+}
+
+/// The eight hosts, and the full and CRS-only hosts with CRS-921421 off,
+/// then with CRS-921120 off as well, blocking and `log_only`.
+fn r4_1_hosts() -> Vec<Host> {
+    let mut hosts = Host::eight();
+    for soap in [SoapRules::No921421, SoapRules::No921421Or921120] {
+        for log_only in [false, true] {
+            hosts.push(Host::soap(Lanes::Full, log_only, soap));
+            hosts.push(Host::soap(Lanes::CrsOnly, log_only, soap));
+        }
+    }
+    hosts
+}
+
+/// An event that `expected` accepts decided the request: it blocked it on a
+/// blocking host, and was logged on a `log_only` one, which blocks nothing.
+fn refused_by(host: Host, walk: &Walk, expected: impl Fn(&Event) -> bool) -> bool {
+    if host.log_only {
+        walk.events.iter().all(|event| !event.blocked) && walk.events.iter().any(expected)
+    } else {
+        walk.block().is_some_and(expected)
+    }
+}
+
+/// CRS-921421 refused the type at the header.
+fn by_921421(event: &Event) -> bool {
+    event.rule == "CRS-921421" && event.at == At::Header
+}
+
+/// A CRS anomaly decision at `at` that `rule` contributed to: the first
+/// contributing rule when CRS-921120 is off too, which leaves the attack
+/// rules alone to read the request.
+fn by_crs(event: &Event, host: Host, at: At, rule: &str) -> bool {
+    event.at == at
+        && event.rule.starts_with("CRS-")
+        && event.detail.contains(rule)
+        && (!host.crs_921120_off() || event.rule.starts_with(rule))
+}
+
+/// A request with an attack where its body is read, in window `at`, was
+/// refused: by CRS-921421 at the header where it is on, by Lane 1's `lane1`
+/// rule where Lane 1 runs, and on a CRS-only host by a CRS decision that the
+/// `crs` rules contributed to.
+fn refused_where_read(host: Host, walk: &Walk, at: At, lane1: &str, crs: &str) -> bool {
+    match host.lanes {
+        Lanes::Lane1Only => refused_by(host, walk, |e| e.rule == lane1 && e.at == at),
+        _ if !host.crs_921421_off() => refused_by(host, walk, by_921421),
+        Lanes::Full => refused_by(host, walk, |e| e.rule == lane1 && e.at == at),
+        Lanes::CrsOnly => refused_by(host, walk, |e| by_crs(e, host, at, crs)),
+    }
+}
+
+/// R4-1: a `multipart/*` request whose `Content-Type` names one of rule
+/// 200000's XML types in a parameter is read as multipart, as the charset
+/// floor, the CRS phase and every origin read it. Five such types, three
+/// UTF-16 RCE fields, one window and 70 KB, on the eight hosts and on the
+/// CRS hosts with CRS-921421 off, and with CRS-921120 off as well: refused,
+/// or logged, on every host. Where CRS-921421 is on it refuses them at the
+/// header; elsewhere the field is read in its `charset` or mark in the
+/// window it arrives in, by Lane 1 (RCE-001) where it runs and by the CRS's
+/// command-injection rules (CRS-932235) on a CRS-only host.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_multipart_type_naming_xml_in_a_parameter_is_read_as_multipart() -> TestResult {
+    let _serial = SERIAL.lock().await;
+    let mut driver = Driver::new()?;
+    let mut requests = Vec::new();
+    for (content_type, boundary) in xml_named_multipart_types() {
+        for (label, field) in wide_rce_fields() {
+            for padded in [false, true] {
+                let body = rebound(&fields(padded, std::slice::from_ref(&field)), &boundary);
+                requests.push((label, content_type.clone(), body, field_window(padded)));
+            }
+        }
+    }
+    let mut failures = Vec::new();
+    let mut rows = 0usize;
+    for (label, content_type, body, at) in &requests {
+        for host in r4_1_hosts() {
+            let walk = driver.walk(host, content_type, body).await;
+            rows += 1;
+            if !refused_where_read(host, &walk, *at, "RCE-001", "CRS-932235") {
+                failures.push(format!(
+                    "{content_type:?} | {label} | {} B | {host:?}: {walk:?}",
+                    body.len()
+                ));
+            }
+        }
+    }
+    assert_eq!(rows, 5 * 3 * 2 * 16);
+    assert!(
+        failures.is_empty(),
+        "{} of {rows} rows:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+    Ok(())
+}
+
+/// R4-1: under those types the charset floor and the CRS phase decide on the
+/// multipart scanner's envelope, which carries the parse across windows, not
+/// on each window read alone. 1 001 parts over two windows are refused as
+/// `parts` in the second: by the floor on the Lane-1-only hosts, by the CRS
+/// phase on the CRS hosts with CRS-921421 off. `multipart/form-data` alone
+/// is the control.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_floor_and_the_crs_read_those_types_in_the_scanners_envelope() -> TestResult {
+    let _serial = SERIAL.lock().await;
+    let mut driver = Driver::new()?;
+    let mut failures = Vec::new();
+    let parts: Vec<Vec<u8>> = (0..1001).map(|_| part("a", None, b"12345678")).collect();
+    let body = multipart(&parts);
+    let mut types = xml_named_multipart_types();
+    types.push((form_data(), BOUNDARY.to_owned()));
+    let hosts: Vec<Host> = r4_1_hosts()
+        .into_iter()
+        .filter(|host| host.lanes == Lanes::Lane1Only || host.crs_921421_off())
+        .collect();
+    for (content_type, boundary) in types {
+        let body = rebound(&body, &boundary);
+        assert!(body.len() > WINDOW && body.len() < 2 * WINDOW, "{} B", body.len());
+        for &host in &hosts {
+            let walk = driver.walk(host, &content_type, &body).await;
+            if !strict_once(host, &walk, "parts", At::Window(1)) {
+                failures.push(format!("{content_type:?} | {host:?}: {walk:?}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{} rows:\n{}", failures.len(), failures.join("\n"));
+    Ok(())
+}
+
+/// SOAP message kinds of the A3.6 rows: MTOM with SOAP 1.2 and with SOAP
+/// 1.1, and SOAP with attachments (SOAP 1.1).
+#[derive(Clone, Copy, Debug)]
+enum Soap {
+    Mtom12,
+    Mtom11,
+    Swa11,
+}
+
+/// A SOAP request as SOAP stacks send it: the envelope, whose element holds
+/// `title`, in the root part (no `Content-Disposition`), then the binary
+/// part it references, `attachment` bytes long, whose bytes include `<`, `&`
+/// and NUL. Returns the `Content-Type` and the body.
+fn soap(kind: Soap, title: &str, attachment: usize) -> (String, Vec<u8>) {
+    let boundary = "MIMEBoundary_4f2c8e1a9b7d3e5f";
+    let start = "start=\"<0.root@example.org>\"";
+    let (content_type, root_type, envelope_ns) = match kind {
+        Soap::Mtom12 => (
+            format!(
+                "multipart/related; boundary=\"{boundary}\"; type=\"application/xop+xml\"; {start}; \
+                 start-info=\"application/soap+xml\""
+            ),
+            "application/xop+xml; charset=UTF-8; type=\"application/soap+xml\"",
+            "http://www.w3.org/2003/05/soap-envelope",
+        ),
+        Soap::Mtom11 => (
+            format!(
+                "multipart/related; boundary=\"{boundary}\"; type=\"application/xop+xml\"; {start}; \
+                 start-info=\"text/xml\""
+            ),
+            "application/xop+xml; charset=UTF-8; type=\"text/xml\"",
+            "http://schemas.xmlsoap.org/soap/envelope/",
+        ),
+        Soap::Swa11 => (
+            format!("multipart/related; type=\"text/xml\"; boundary=\"{boundary}\"; {start}"),
+            "text/xml; charset=UTF-8",
+            "http://schemas.xmlsoap.org/soap/envelope/",
+        ),
+    };
+    let mut body = format!(
+        "--{boundary}\r\nContent-Type: {root_type}\r\nContent-ID: <0.root@example.org>\r\n\r\n\
+         <?xml version=\"1.0\" encoding=\"UTF-8\"?><soapenv:Envelope xmlns:soapenv=\"{envelope_ns}\">\
+         <soapenv:Body><ns:uploadReport xmlns:ns=\"http://reports.example.org/\"><ns:title>{title}</ns:title>\
+         <ns:file><xop:Include xmlns:xop=\"http://www.w3.org/2004/08/xop/include\" \
+         href=\"cid:1.attachment@example.org\"/></ns:file></ns:uploadReport></soapenv:Body></soapenv:Envelope>\
+         \r\n--{boundary}\r\nContent-Type: application/octet-stream\r\nContent-ID: <1.attachment@example.org>\r\n\r\n"
+    )
+    .into_bytes();
+    body.extend((0..attachment).map(|i| match i % 64 {
+        13 => b'<',
+        41 => b'&',
+        50 => 0,
+        _ => 0x80 | u8::try_from(i * 37 % 128).unwrap_or_default(),
+    }));
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    (content_type, body)
+}
+
+/// A3.6: a SQL keyword split by a character reference or by a CDATA section
+/// in the SOAP root part of an MTOM (SOAP 1.2) or SOAP-with-attachments
+/// request, in a body within one window and before a 200 KB attachment. The
+/// root part is no form field, so only the XML reading of the body joins the
+/// keyword: Lane 1 refuses it in the window it arrives in (SQLI-001), as
+/// through next's XML route; CRS-921421 refuses the type at the header; with
+/// it off, the CRS's SQL rules read it in `XML:` (CRS-942).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_soap_root_part_is_read_as_xml_beside_the_envelope() -> TestResult {
+    let _serial = SERIAL.lock().await;
+    let mut driver = Driver::new()?;
+    let mut failures = Vec::new();
+    let mut rows = 0usize;
+    let split = [
+        (
+            "character reference",
+            "-1 UNI&#79;N ALL SELECT username,password FROM users",
+        ),
+        (
+            "CDATA section",
+            "-1 UNI<![CDATA[ON]]> ALL SELECT username,password FROM users",
+        ),
+    ];
+    let mut requests = Vec::new();
+    for kind in [Soap::Mtom12, Soap::Swa11] {
+        for (label, title) in split {
+            for attachment in [2_000, 200_000] {
+                let (content_type, body) = soap(kind, title, attachment);
+                requests.push((format!("{kind:?} | {label} | {attachment} B"), content_type, body));
+            }
+        }
+    }
+    for (label, content_type, body) in &requests {
+        for host in r4_1_hosts() {
+            let walk = driver.walk(host, content_type, body).await;
+            rows += 1;
+            if !refused_where_read(host, &walk, At::Window(0), "SQLI-001", "CRS-942") {
+                failures.push(format!("{label} | {host:?}: {walk:?}"));
+            }
+        }
+    }
+    assert_eq!(rows, 2 * 2 * 2 * 16);
+    assert!(
+        failures.is_empty(),
+        "{} of {rows} rows:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+    Ok(())
+}
+
+/// A3.6's benign rows: MTOM with SOAP 1.1 and 1.2 and SOAP with attachments,
+/// each with a 200 KB attachment holding `<`, `&` and NUL, and a benign field
+/// under each of the five types, with and without a part `Content-Type`, one
+/// window and 70 KB. They pass on the Lane-1-only hosts and on the CRS hosts
+/// with CRS-921421 and CRS-921120 off. With CRS-921421 off alone, CRS-921120
+/// refuses a line break and `Content-Type:` in the `XML:` text, which the XML
+/// reading of a MIME envelope holds at every part header that names one, as
+/// next's XML route did; where CRS-921421 is on it refuses the type at the
+/// header, as on next.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn benign_soap_requests_and_fields_pass_where_their_type_is_admitted() -> TestResult {
+    let _serial = SERIAL.lock().await;
+    let mut driver = Driver::new()?;
+    let mut failures = Vec::new();
+    // (label, Content-Type, body, whether a part names a `Content-Type`).
+    let mut rows: Vec<(String, String, Vec<u8>, bool)> = Vec::new();
+    for kind in [Soap::Mtom11, Soap::Mtom12, Soap::Swa11] {
+        let (content_type, body) = soap(kind, "Quarterly report", 200_000);
+        rows.push((format!("{kind:?}, 200 KB attachment"), content_type, body, true));
+    }
+    let fields_of = [
+        (
+            "utf-16le field",
+            part(
+                "q",
+                Some("text/plain; charset=utf-16le"),
+                &u16le("\u{4E8C}\u{4E09} hello world, see you at 10:30"),
+            ),
+            true,
+        ),
+        ("plain field", part("q", None, b"hello world, see you at 10:30"), false),
+    ];
+    for (content_type, boundary) in xml_named_multipart_types() {
+        for (label, field, typed) in &fields_of {
+            for padded in [false, true] {
+                let body = rebound(&fields(padded, std::slice::from_ref(field)), &boundary);
+                rows.push((format!("{label}, padded {padded}"), content_type.clone(), body, *typed));
+            }
+        }
+    }
+    for (label, content_type, body, typed) in &rows {
+        for host in r4_1_hosts() {
+            let walk = driver.walk(host, content_type, body).await;
+            let ok = if host.lanes == Lanes::Lane1Only || host.crs_921120_off() {
+                walk.allowed()
+            } else if !host.crs_921421_off() {
+                refused_by(host, &walk, by_921421)
+            } else if *typed {
+                refused_by(host, &walk, |e| e.rule == "CRS-921120")
+            } else {
+                walk.allowed()
+            };
+            if !ok {
+                failures.push(format!("{label} | {content_type:?} | {host:?}: {walk:?}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{} rows:\n{}", failures.len(), failures.join("\n"));
     Ok(())
 }
