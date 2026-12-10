@@ -36,14 +36,48 @@ cargo machete
 cargo audit
 cargo deny check
 cargo test --workspace --all-features
+cargo build --workspace --release
+(cd web/admin-ui && npm run typecheck)
 
-# DB-gated content-security parity suite (#[ignore]d, skipped by the line above).
-# The database comes from the loopback-only test compose file:
+# DB-gated suites (#[ignore]d, skipped by the cargo test line above). CI runs
+# both in its `db-parity` job. The database comes from the loopback-only test
+# compose file:
 #   docker compose -f docker-compose.test.yml up -d
 #   (afterwards: docker compose -f docker-compose.test.yml down -v)
 DATABASE_URL=postgresql://prx_waf:prx_waf@127.0.0.1:15432/prx_waf \
   cargo test -p waf-engine --test content_security_engine_parity -- --ignored
+DATABASE_URL=postgresql://prx_waf:prx_waf@127.0.0.1:15432/prx_waf \
+  cargo test -p waf-storage -- --ignored --test-threads=1
+
+# Lane 2 corpus gate, both modes, against the recorded baseline. Linux only:
+# tests/lane2/send.py binds a per-case 127.x source address, which fails on
+# macOS. It needs podman or docker (it starts its own throwaway Postgres on
+# 127.0.0.1:15477) and python3, and builds the release binary itself unless
+# PRXWAF_BIN is set. It exits non-zero when fewer attacks are detected or more
+# benign requests are flagged than tests/lane2/baseline.json allows.
+MODE=shadow,enforce BASELINE="$PWD/tests/lane2/baseline.json" tests/lane2/run.sh
 ```
+
+Every line above is mandatory, and none may be skipped because it is slow or
+because the tool is not installed: install the tool. A skipped line is how 0.3.1
+needed two extra fix commits after the release commit, one for `cargo machete`
+and one for the Lane 2 corpus gate, both of which went red on GitHub only.
+
+The same workflows run more on GitHub than the block above covers. For each,
+this is why it stays there:
+
+| Workflow or job | Local command | Why GitHub only |
+| --- | --- | --- |
+| `Sec Audit` (`cargo audit`, `cargo deny check`, ignore-expiry review) | `cargo audit`, `cargo deny check` above | The action pins its own `cargo-deny`, usually newer than a locally installed one, and a green local run can hide a failure there. The header of `.github/workflows/sec-audit.yml` shows how to reproduce with the pinned binary. The ignore-expiry review is a script embedded in that workflow. |
+| `CI` / `ACME issuance (Pebble)` | `tests/e2e-acme-pebble.sh` | Needs a container runtime for the Pebble test CA and the test database; run it by hand when the ACME code changed. |
+| `crs-regression` | `tests/ftw/run.sh` | Needs the pinned OWASP CRS corpus and go-ftw (downloaded on first run), four jobs (2 modes x 2 paranoia levels), and is slow. Path-filtered: it runs when detection code, rules or `Cargo.lock` changed. |
+| `Fuzz` (regression on pull and push, scheduled soak) | none | Needs a pinned nightly toolchain and `cargo-fuzz`; the soak is a long scheduled run. Path-filtered to `fuzz/**` and the parser code it covers. |
+
+Path-filtered workflows (`lane2-corpus`, `crs-regression`, `Sec Audit`, `Fuzz`)
+may not run on a given commit, but the push to `main` in section 4 diffs the
+whole release range, so one can run there that did not run on `next`. That is
+why the Lane 2 line is in the block above even for a release that touches no
+detection code.
 
 All green, or you do not tag.
 
@@ -157,9 +191,23 @@ gh run list --commit "$REL" --branch next --event push \
 `CI` must be in the list, and every run in it must be `completed` with
 conclusion `success` (`Scorecard` aside: it scores, it does not gate). Wait
 out anything queued or in progress; re-run anything cancelled. Anything else
-means you do not promote: run `git revert "$REL"` on `next`, which puts the
+means you do not promote: revert the release commit on `next`, which puts the
 fragments and the old version back, land the fix there, and start again from
 section 1.
+
+`git revert "$REL"` is right only while `$REL` is the `chore: release X.Y.Z`
+commit itself. When fix commits were added on top and `REL` was moved to the
+newest one (section 7), revert the release commit, not `$REL`:
+
+```bash
+git revert "$(git log -1 --format=%H --grep='^chore: release 0.2.28$' origin/next)"
+```
+
+The revert can conflict in `Cargo.lock` when later commits changed it. Resolve
+it by restoring the version lines (the `prx-waf*` workspace crates go back to
+the old version) and letting cargo regenerate the lockfile with
+`cargo update --workspace`, as in section 2, or a plain `cargo check`. Then
+check that `git diff` shows only version lines before you continue the revert.
 
 ---
 
@@ -340,15 +388,66 @@ This proves which workflow, which commit, and which runner produced the file.
 
 **d. Smoke test the binary and the embedded UI**
 
+The shipped `configs/default.toml` cannot start as it is. Its `database_url`
+names the host `postgres`, which exists only inside compose, and startup runs the
+migrations, so a reachable PostgreSQL is required. `JWT_SECRET` is mandatory
+(unset, shorter than 32 characters, fewer than 8 distinct characters, or a known
+placeholder: the server refuses to start). `MASTER_KEY` (at least 32 characters,
+placeholders refused) is read only when a secret is written at runtime, such as
+a CrowdSec key or a notification channel, but set it anyway. `ADMIN_PASSWORD`
+is optional: if unset, a random admin password is generated and printed once to
+stdout. The proxy listens on port 80, which needs root on Linux, and no
+environment variable moves the listen addresses (`DATABASE_URL` does override
+`storage.database_url`), so the run below uses a temporary copy of the config
+with the proxy on a high port. Run it as a normal user on a Linux host, from
+the directory the tarball was downloaded to; `REPO` is your `prx-waf` checkout,
+which supplies `docker-compose.test.yml`:
+
 ```bash
+REPO=/path/to/your/prx-waf-checkout
 tar -xzf "prx-waf-${VERSION}-${TARGET}.tar.gz"
 cd "prx-waf-${VERSION}-${TARGET}"
 ./prx-waf --version          # must print ${VERSION}
-./prx-waf --config configs/default.toml run &
-curl -fsS http://127.0.0.1:9527/health
-curl -fsS http://127.0.0.1:9527/ui/ | head -c 200   # real UI, not a 404
-kill %1
+
+# Throwaway database on 127.0.0.1:15432 (user, password, database: prx_waf).
+docker compose -f "$REPO/docker-compose.test.yml" up -d
+until docker compose -f "$REPO/docker-compose.test.yml" exec -T postgres \
+  pg_isready -U prx_waf -d prx_waf >/dev/null 2>&1; do sleep 1; done
+
+# Secrets live in shell variables only: never in a file, never echoed.
+export JWT_SECRET="$(openssl rand -hex 32)"
+export MASTER_KEY="$(openssl rand -hex 32)"
+export ADMIN_PASSWORD="$(openssl rand -hex 16)"
+export DATABASE_URL=postgresql://prx_waf:prx_waf@127.0.0.1:15432/prx_waf
+
+# Temporary config copy with the proxy moved off port 80. The management API
+# stays on 9527. There is no TLS listener to move: it binds only once a
+# certificate exists, and a fresh database has none.
+SMOKE_DIR="$(mktemp -d)"
+sed 's|^listen_addr = "0.0.0.0:80"$|listen_addr = "127.0.0.1:8080"|' \
+  configs/default.toml > "$SMOKE_DIR/config.toml"
+grep -q '^listen_addr = "127.0.0.1:8080"$' "$SMOKE_DIR/config.toml"
+
+./prx-waf --config "$SMOKE_DIR/config.toml" run >"$SMOKE_DIR/run.log" 2>&1 &
+WAF_PID=$!
+for _ in $(seq 1 60); do
+  curl -fsS http://127.0.0.1:9527/health >"$SMOKE_DIR/health.json" 2>/dev/null && break
+  sleep 1
+done
+
+grep -q "\"version\":\"${VERSION}\"" "$SMOKE_DIR/health.json"   # /health is 200 and reports this version
+curl -fsS http://127.0.0.1:9527/ui/ | head -c 200                 # real UI, not a 404
+curl -fsS http://127.0.0.1:9527/ui/ | grep -qi '<!doctype html'
+
+# Tear down. SIGINT stops it promptly; SIGTERM is a graceful stop that waits.
+kill -INT "$WAF_PID"; wait "$WAF_PID" || true
+docker compose -f "$REPO/docker-compose.test.yml" down -v
+rm -rf "$SMOKE_DIR"
+unset JWT_SECRET MASTER_KEY ADMIN_PASSWORD DATABASE_URL
 ```
+
+If the health check never succeeds, read `$SMOKE_DIR/run.log` before tearing
+down. Use `podman compose` in place of `docker compose` on a host without Docker.
 
 Step (d) is not optional. The embedded admin UI is the one thing that can be
 silently empty in a release — if `frontend` produced a stale or partial `dist/`,
@@ -367,6 +466,7 @@ signature can be pinned to.
 ```bash
 docker pull "ghcr.io/openprx/prx-waf:v${VERSION}"
 
+# cosign v2.x as shown. On cosign v3 add --new-bundle-format=false (see below).
 cosign verify "ghcr.io/openprx/prx-waf:v${VERSION}" \
   --certificate-identity-regexp '^https://github\.com/openprx/prx-waf/\.github/workflows/release\.yml@refs/tags/v.*$' \
   --certificate-oidc-issuer 'https://token.actions.githubusercontent.com'
@@ -386,6 +486,31 @@ docker buildx imagetools inspect "ghcr.io/openprx/prx-waf:v${VERSION}"
 docker run --rm "ghcr.io/openprx/prx-waf:v${VERSION}" /usr/local/bin/prx-waf --version
 docker buildx imagetools inspect ghcr.io/openprx/prx-waf:latest --format '{{.Manifest.Digest}}'
 ```
+
+**cosign version.** The release images are signed with cosign v2.x
+(`sigstore/cosign-installer@v3` installs v2.5.2), which writes the legacy
+`.sig` / `.att` tag layout. With cosign v2.x the two commands above need no
+extra flag. With cosign v3, both fail by default (`no matching signatures
+exist`, and `none of the attestations matched the predicate type: cyclonedx`)
+even though nothing is wrong with the image. Add `--new-bundle-format=false` to
+each; cosign v3 prints a deprecation notice for the flag, which is expected:
+
+```bash
+cosign verify "ghcr.io/openprx/prx-waf:v${VERSION}" --new-bundle-format=false \
+  --certificate-identity-regexp '^https://github\.com/openprx/prx-waf/\.github/workflows/release\.yml@refs/tags/v.*$' \
+  --certificate-oidc-issuer 'https://token.actions.githubusercontent.com'
+
+cosign verify-attestation --type cyclonedx --new-bundle-format=false \
+  "ghcr.io/openprx/prx-waf:v${VERSION}" \
+  --certificate-identity-regexp '^https://github\.com/openprx/prx-waf/\.github/workflows/release\.yml@refs/tags/v.*$' \
+  --certificate-oidc-issuer 'https://token.actions.githubusercontent.com'
+```
+
+The release-asset check in step b (`cosign verify-blob`) works on both majors as
+documented. `gh attestation verify` does not use cosign.
+
+If the image smoke test below goes beyond `--version` (it starts the server), it
+needs the same database and secrets as step d.
 
 The manifest must be an image *index* with both platforms under it, and the
 config must contain no healthcheck — see [the container image](#the-container-image)
