@@ -202,38 +202,85 @@ resumable scanner `crates/waf-engine/src/checks/multipart/stream.rs`
 | `MAX_PART_HEADER_LINES` | 32 lines per part header block | `BODY-200003` (`part_header_lines`) |
 | `MAX_PART_HEADER_LINE_BYTES` | 4096 bytes per part header line | `BODY-200003` (`part_header_line_bytes`) |
 | `MAX_FORM_ARGS` (`waf-common`) | members per window | the window's further members are folded into one more member |
-| field part `charset` (`stream.rs`) | ASCII-compatible or none: read as bytes; UTF-16 or UTF-32, declared or by byte-order mark: also transcoded, at most two readings per part | any other `charset`, two of them, UTF-16 or UTF-32 text that is not well-formed, or a `_charset_` field naming a charset that is not ASCII-compatible: `BODY-200003` (`part_charset`), counted under `multipart` / `part_charset` |
+| field part and request `charset` (`stream.rs`) | ASCII-compatible or none: read as bytes; UTF-16 or UTF-32, declared on the part, on the request for a part without its own, or by byte-order mark: also transcoded, at most two readings per part | any other `charset`, two of them, a `Content-Type` mentioning `charset` other than as the one parameter read or with no media type before it, a part `charset` other than a UTF-16 or UTF-32 request `charset`, UTF-16 or UTF-32 text that is not well-formed, or a `_charset_` field naming a charset that is not ASCII-compatible: `BODY-200003` (`part_charset`), counted under `multipart` / `part_charset` |
 
 No part is dropped. A limit exceeded is a strict error, refused like
 ModSecurity's rule 200003, and the scanner reads the rest of the body raw from
-there, so a host in `log_only_mode` still has CRS inspect every byte. The
-scanner carries one envelope across all inspection windows and holds at most
-about 12.5 KiB between them, or about 20.5 KiB while a transcoded field is
-open.
+there, so a host in `log_only_mode` still has CRS inspect every byte. On such a
+host the window that holds the error is read by the rules too, as ModSecurity
+goes on after 200003 in `DetectionOnly`: the rule-hit audit log gets a 200003
+line for the refusal and the rules' own lines, and the window's result stays
+the refusal. A blocking host refuses before the rules read the window. The
+scanner carries one envelope across all inspection windows. Between them it
+holds, in heap (buffer capacity, which a flush does not shrink), about 128 KiB
+for the open field, whose fragment buffer grows once to twice the 64 KiB
+fragment; about 192 KiB with one transcoded reading and 256 KiB with two. One
+field is open at a time, whatever the part count.
 
 **Multipart part charsets.** A field's value is always shown as its bytes,
-which is how PHP, Werkzeug and the Java servlet containers read it. A part
-whose `Content-Type` names `utf-16`, `utf-16le`, `utf-16be`, `utf-32`,
-`utf-32le` or `utf-32be`, or whose value opens with a UTF-16 or UTF-32
-byte-order mark, is also transcoded per part with the structured-body
-scanner's transcoder, as ASP.NET Core and busboy decode it: in the mark's
-form, and in the declared byte order where that differs (a bare `utf-16` or
-`utf-32` without a mark in both orders). Bounds per reading are the
-transcoder's: under 4 bytes of a cut code unit and one surrogate carried
-between windows, text at most twice the bytes plus one character, fragmented
-at 64 KiB with a 4 KiB overlap like every field value. So the readings add at
-most about four times a field's bytes in text to what its bytes reading costs,
-and nothing for an ASCII-compatible field. A `charset` is ASCII-compatible
-when every byte below 0x80 that stands alone is its ASCII character and no
-escape or shift sequence turns ASCII bytes into other text: UTF-8, ISO-8859,
-windows-125x, Shift_JIS and code page 932, EUC-JP, EUC-KR and code page 949,
-GBK, GB18030, Big5, KOI8 and TIS-620, under their WHATWG labels. A trail byte
-below 0x80 shows an ASCII character the origin does not read, so the bytes
-can only over-detect. Every other `charset` is refused rather than read: an
-origin that decodes UTF-7, an EBCDIC code page, ISO-2022 or HZ reads ASCII
-the bytes do not show (an ISO-2022 escape between `SEL` and `ECT` decodes to
-`SELECT`). The CRS's own part-charset rules, 922100 and 922110, were never converted, so
-nothing else flags a part's charset. A file part's charset is not read.
+which is how PHP and Werkzeug read it. Other origins decode it: ASP.NET Core
+and busboy by the part `charset`, ASP.NET Core by a byte-order mark first;
+Jetty by the part `charset`, else the `_charset_` field, else the request's
+`charset`; Tomcat and Django by the request's `charset` alone; Spring and
+commons-fileupload by the part `charset` through their own parameter readers.
+A field is also transcoded, per part, when its `Content-Type` names `utf-16`,
+`utf-16le`, `utf-16be`, `utf-32`, `utf-32le` or `utf-32be`, when it has no
+`charset` and the request's `Content-Type` names one of them, or when its
+value opens with a UTF-16 or UTF-32 byte-order mark; it is read with the
+structured-body scanner's transcoder: in the mark's form, and in the declared
+byte order where that differs (a bare `utf-16` or `utf-32` without a mark in
+both orders). A part that names another `charset` than such a request's is
+refused, since Tomcat and Django read it in the request's and Jetty in its
+own; so is a request `charset` the scanner cannot read, at offset 0. The
+parameter readers of Jetty, Spring and commons-fileupload treat a backslash, a
+quote and a missing media type each their own way, and can find a `charset`
+the RFC 9110 reader does not; rather than follow each of them, a
+`Content-Type` in which the word `charset` appears more or fewer times than
+the reader found the parameter, or whose `charset` has no media type before
+it, is refused. Bounds per reading are the transcoder's: under 4 bytes of a
+cut code unit and one surrogate carried between windows, text at most twice
+the bytes plus one character, fragmented at 64 KiB with a 4 KiB overlap like
+every field value. So the readings add at most about four times a field's
+bytes in text to what its bytes reading costs, and nothing for an
+ASCII-compatible field.
+
+The CPU cost follows the text. Measured with a release build on a CRS-only
+host, one field per request (minimum of three runs, one at 10 MiB), base being
+the engine before part charsets were read:
+
+| Field | Base | With readings | Ratio |
+|---|---|---|---|
+| 64 KiB of bytes `0x80 0x80`, the costliest bytes, no `charset` | 231 ms | 226 ms | 1.0 |
+| the same, `charset=utf-16le` (one reading) | 229 ms | 342 ms | 1.5 |
+| the same, bare `charset=utf-16` (two readings) | 225 ms | 461 ms | 2.0 |
+| 64 KiB of ASCII, bare `charset=utf-16` | 5.7 ms | 224.5 ms | 39 |
+| 1 MiB of `0x80 0x80`, no `charset` | 3,875 ms | 3,841 ms | 1.0 |
+| the same, `charset=utf-16le` | 3,818 ms | 5,938 ms | 1.6 |
+| the same, bare `charset=utf-16` | 3,980 ms | 8,061 ms | 2.0 |
+| 1 MiB of ASCII, bare `charset=utf-16` | 112.6 ms | 3,877 ms | 34 |
+| 10 MiB (the gateway ceiling) of `0x80 0x80`, no `charset` | 45,227 ms | 39,274 ms | 0.9 |
+| the same, bare `charset=utf-16` | about the same as raw | 116,763 ms | 2.6 to 3.0 |
+| 10 MiB of ASCII, bare `charset=utf-16` | about 1,100 ms | 44,662 ms | about 40 |
+
+The worst case per body byte about doubles (2.6 times at 10 MiB), and ASCII
+declared as `utf-16` costs about 35 times what plain ASCII does, as much as the
+costliest bytes did before. A UTF-16LE field of CJK text, whose bytes are all
+at or above 0x80, costs about 5.9 s/MiB, and 8.1 s/MiB under a bare `utf-16`.
+The CRS time budget for request bodies bounds this; its default is set by a
+release calibration step after all body-coverage changes are merged, with
+these shapes, benign UTF-16 uploads among them, in its harness.
+
+A `charset` is ASCII-compatible when every byte below 0x80 that stands alone
+is its ASCII character and no escape or shift sequence turns ASCII bytes into
+other text: UTF-8, ISO-8859, windows-125x, Shift_JIS and code page 932,
+EUC-JP, EUC-KR and code page 949, GBK, GB18030, Big5, KOI8, TIS-620, IBM866,
+Mac Roman and Mac Cyrillic, under their WHATWG labels. A trail byte below 0x80
+shows an ASCII character the origin does not read, so the bytes can only
+over-detect. Every other `charset` is refused rather than read: an origin that
+decodes UTF-7, an EBCDIC code page, ISO-2022 or HZ reads ASCII the bytes do
+not show (an escape inside a keyword is dropped on decoding). The CRS's own
+part-charset rules, 922100 and 922110, were never converted, so nothing else
+flags a part's charset. A file part's charset is not read.
 
 **Multipart residual: a file part without a part `Content-Type`.** formidable
 3.x (and koa-body and the frameworks built on it) reads a part that has a
