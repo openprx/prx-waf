@@ -504,6 +504,7 @@ const SHELL_EXPANSION_SPLIT: &str = include_str!("fixtures/lane1/shell_expansion
 const BENIGN_NEAR_MISSES: &str = include_str!("fixtures/lane1/benign_near_misses.tsv");
 const COMMAND_BEHIND_A_BLANK_HEAD: &str = include_str!("fixtures/lane1/command_behind_a_blank_head.tsv");
 const COMMAND_BEHIND_A_PREFIX: &str = include_str!("fixtures/lane1/command_behind_a_prefix.tsv");
+const COMMAND_PLAIN_BEHIND_A_PREFIX: &str = include_str!("fixtures/lane1/command_plain_behind_a_prefix.tsv");
 
 /// Where a fixture row's input goes.
 #[derive(Debug, Clone, Copy)]
@@ -762,6 +763,22 @@ async fn command_behind_a_prefix_rows_block() -> TestResult {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn command_behind_a_prefix_rows_block_in_lane1() -> TestResult {
     check_fixture_in_lane1("command_behind_a_prefix", COMMAND_BEHIND_A_PREFIX).await
+}
+
+/// B111: shape 8's command written plainly behind a subshell, a brace group,
+/// `!`, assignments, redirections or a prefix word (`127.0.0.1;(curl …)`,
+/// `x;time id`, `x;x=1 id -u`), behind each of shape 8's separators and
+/// heads, in every scope.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn command_plain_behind_a_prefix_rows_block() -> TestResult {
+    check_fixture("command_plain_behind_a_prefix", COMMAND_PLAIN_BEHIND_A_PREFIX).await
+}
+
+/// The same rows with CRS off for the host: Lane 1 blocks each of them on
+/// its own, the query string and the JSON member included.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn command_plain_behind_a_prefix_rows_block_in_lane1() -> TestResult {
+    check_fixture_in_lane1("command_plain_behind_a_prefix", COMMAND_PLAIN_BEHIND_A_PREFIX).await
 }
 
 /// The review's benign rows (quoted CSV, contractions, prose that names a

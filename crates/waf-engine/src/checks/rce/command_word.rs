@@ -1,6 +1,6 @@
-//! The command word of RCE-001 shape 10 (B109): what a shell runs behind a
-//! separator once it has read past the prefixes in front of a command, and
-//! how that word was written.
+//! The command word of RCE-001 shapes 10 (B109) and 11 (B111): what a shell
+//! runs behind a separator once it has read past the prefixes in front of a
+//! command, and how that word was written.
 //!
 //! A shell does not need the command name right behind the separator. It
 //! first reads any number of these:
@@ -12,6 +12,12 @@
 //! * the prefix words `time`, `exec`, `env`, `nohup`, `command` and
 //!   `builtin`, with their options (`env -i`, `exec -a name`, `time -p`).
 //!
+//! `command` with a `-v` or `-V` option describes the command behind it and
+//! runs nothing (`command -v curl >/dev/null` in a CI script), so the
+//! prefixes end in front of that option and no command is read there.
+//!
+//! For shape 11, [`behind_prefixes`] skips them, and shape 8's tail is asked
+//! of the command written plainly behind them. For shape 10,
 //! [`after_separator`] skips them, then reads the command word the way a
 //! shell removes its quotes: single and double quotes, ANSI-C quotes
 //! (`$'\x77'`, octal, `\u` and `\U` escapes), backslash escapes, line
@@ -26,7 +32,11 @@
 //! [`MAX_PREFIX_SEPARATORS`] separator bytes (a quoted or escaped `;`, the `&`
 //! of `2>&1`). A byte is read as a prefix only from a separator with no more
 //! than that many separators between them, so each byte is read as a prefix
-//! from at most `MAX_PREFIX_SEPARATORS + 1` separators. The command word holds
+//! from at most `MAX_PREFIX_SEPARATORS + 1` separators. Shape 11 starts the
+//! prefixes behind a separator run of shape 8 and its spaces and tabs, or
+//! behind a run of line blanks that holds a line break; each such run holds
+//! a separator, so the same bound holds for each of the shapes that read
+//! them. The command word holds
 //! no separator but a line continuation's line feed, which is no separator
 //! here, and a backtick pair, which needs a word character on both sides; a
 //! word that does not start where another starts therefore reads none of its
@@ -127,16 +137,48 @@ pub(super) fn continues_a_line(bytes: &[u8], at: usize) -> bool {
 /// what stands there cannot be a command name.
 pub(super) fn after_separator(bytes: &[u8], separator: usize) -> Option<CommandWord> {
     let start = separator + 1 + blanks(bytes, separator + 1);
-    let prefixes = skip_prefixes(bytes, start);
+    let prefixes = skip_prefixes(bytes, start, Words::AsAShell);
     let mut word = read_command_word(bytes, prefixes.end)?;
     word.in_subshell = prefixes.in_subshell;
     Some(word)
 }
 
+/// The command behind the prefixes that start at `start` (the first byte
+/// behind a separator and its spaces and tabs), for shape 11, which asks
+/// shape 8's tail there: where the prefixes end, and whether a subshell `(`
+/// was among them. `None` when no prefix starts at `start`: shape 8 reads the
+/// command there itself. The words among the prefixes are read
+/// [`Words::NotThroughCode`].
+pub(super) fn behind_prefixes(bytes: &[u8], start: usize) -> Option<Prefixes> {
+    let prefixes = skip_prefixes(bytes, start, Words::NotThroughCode);
+    (prefixes.end > start).then_some(prefixes)
+}
+
 /// Where the prefixes in front of a command end.
-struct Prefixes {
-    end: usize,
-    in_subshell: bool,
+pub(super) struct Prefixes {
+    /// The offset of the command word.
+    pub(super) end: usize,
+    /// A subshell `(` was among the prefixes, so its `)` may end the command.
+    pub(super) in_subshell: bool,
+}
+
+/// How far a shell word among the prefixes (an assignment value, a
+/// redirection target, an option) is read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Words {
+    /// As far as a shell reads it. Shape 10 reads them so: ordinary text
+    /// seldom holds the disguised command word it asks for behind them.
+    AsAShell,
+    /// As far as a shell reads it while the text reads as a shell command
+    /// line (B111). Shape 11 reads them so: its command is written plainly,
+    /// and ordinary text holds such a command more often. A line break of a
+    /// JSON string read undecoded (a run of backslashes outside quotes in
+    /// front of an `n` or `r`: `charset=utf-8\r\nContent-…`) and the
+    /// boundary between two strings of a list in code (a quoted part of
+    /// punctuation and blanks with more of the word behind it:
+    /// `"a; b=c", "d"`) mark text that is no shell command line, and the
+    /// prefixes end there.
+    NotThroughCode,
 }
 
 /// What kind of prefix a token is.
@@ -145,14 +187,19 @@ enum Prefix {
     Subshell,
     /// A brace group, `!`, an assignment or a redirection.
     Other,
-    /// A prefix word or one of its options: options may follow.
+    /// A prefix word other than `command`: options may follow.
     Word,
+    /// The prefix word `command`: options may follow, and one that holds a
+    /// `v` or `V` makes it describe the command instead of running it.
+    Command,
+    /// An option of the prefix word in front: more options may follow.
+    Option,
 }
 
 /// Skip the prefixes from `start`: at most [`MAX_PREFIX_TOKENS`], read within
 /// [`MAX_PREFIX_BYTES`] of `start`, holding at most [`MAX_PREFIX_SEPARATORS`]
 /// separator bytes together.
-fn skip_prefixes(bytes: &[u8], start: usize) -> Prefixes {
+fn skip_prefixes(bytes: &[u8], start: usize, words: Words) -> Prefixes {
     let window = bytes
         .get(..start.saturating_add(MAX_PREFIX_BYTES).min(bytes.len()))
         .unwrap_or_default();
@@ -160,31 +207,56 @@ fn skip_prefixes(bytes: &[u8], start: usize) -> Prefixes {
         end: start,
         in_subshell: false,
     };
-    let mut options_may_follow = false;
+    // The prefix word whose options may follow.
+    let mut options_of = None;
     let mut separators = MAX_PREFIX_SEPARATORS;
     for _ in 0..MAX_PREFIX_TOKENS {
         let mut left = separators;
-        let Some((end, kind)) = prefix_token(window, prefixes.end, options_may_follow, &mut left) else {
+        let Some((end, kind)) = prefix_token(window, prefixes.end, options_of, words, &mut left) else {
             break;
         };
         separators = left;
         prefixes.end = end;
         prefixes.in_subshell |= kind == Prefix::Subshell;
-        options_may_follow = kind == Prefix::Word;
+        options_of = match kind {
+            Prefix::Word | Prefix::Command => Some(kind),
+            Prefix::Option => options_of,
+            Prefix::Subshell | Prefix::Other => None,
+        };
     }
     prefixes
 }
 
 /// The prefix that starts at `at` in `window`, with the blanks behind it:
 /// where it ends and what it is. Every prefix but `(` needs a space or tab
-/// behind it. `separators` is how many separator bytes it may still hold.
-fn prefix_token(window: &[u8], at: usize, options_may_follow: bool, separators: &mut usize) -> Option<(usize, Prefix)> {
+/// behind it. `options_of` is the prefix word whose options may follow, if
+/// any. `separators` is how many separator bytes it may still hold. `None`
+/// at an option that makes `command` describe the command behind it.
+fn prefix_token(
+    window: &[u8],
+    at: usize,
+    options_of: Option<Prefix>,
+    words: Words,
+    separators: &mut usize,
+) -> Option<(usize, Prefix)> {
     let (end, kind) = match *window.get(at)? {
         b'(' => return Some((at + 1 + blanks(window, at + 1), Prefix::Subshell)),
         b'{' | b'!' => (at + 1, Prefix::Other),
-        b'0'..=b'9' | b'<' | b'>' => (redirection_end(window, at, separators)?, Prefix::Other),
-        b'-' if options_may_follow => (option_end(window, at, separators)?, Prefix::Word),
-        b'A'..=b'Z' | b'a'..=b'z' | b'_' => name_token_end(window, at, separators)?,
+        b'0'..=b'9' | b'<' | b'>' => (redirection_end(window, at, words, separators)?, Prefix::Other),
+        b'-' if options_of.is_some() => {
+            let end = option_end(window, at, words, separators)?;
+            let describes = window
+                .get(at..end)
+                .unwrap_or_default()
+                .iter()
+                .take_while(|&&b| !matches!(b, b' ' | b'\t'))
+                .any(|&b| matches!(b, b'v' | b'V'));
+            if options_of == Some(Prefix::Command) && describes {
+                return None;
+            }
+            (end, Prefix::Option)
+        }
+        b'A'..=b'Z' | b'a'..=b'z' | b'_' => name_token_end(window, at, words, separators)?,
         _ => return None,
     };
     let blank = blanks(window, end);
@@ -193,7 +265,7 @@ fn prefix_token(window: &[u8], at: usize, options_may_follow: bool, separators: 
 
 /// An assignment word (`NAME=value`, `NAME+=value`) or a prefix word that
 /// starts at `at`: where it ends and what it is.
-fn name_token_end(window: &[u8], at: usize, separators: &mut usize) -> Option<(usize, Prefix)> {
+fn name_token_end(window: &[u8], at: usize, words: Words, separators: &mut usize) -> Option<(usize, Prefix)> {
     let name_end = at
         + window
             .get(at..)
@@ -202,18 +274,19 @@ fn name_token_end(window: &[u8], at: usize, separators: &mut usize) -> Option<(u
             .take_while(|&&b| is_word(b))
             .count();
     match (window.get(name_end), window.get(name_end + 1)) {
-        (Some(b'='), _) => Some((shell_word_end(window, name_end + 1, separators)?, Prefix::Other)),
-        (Some(b'+'), Some(b'=')) => Some((shell_word_end(window, name_end + 2, separators)?, Prefix::Other)),
-        _ => window
-            .get(at..name_end)
-            .is_some_and(|name| PREFIX_WORDS.contains(&name))
-            .then_some((name_end, Prefix::Word)),
+        (Some(b'='), _) => Some((shell_word_end(window, name_end + 1, words, separators)?, Prefix::Other)),
+        (Some(b'+'), Some(b'=')) => Some((shell_word_end(window, name_end + 2, words, separators)?, Prefix::Other)),
+        _ => match window.get(at..name_end) {
+            Some(b"command") => Some((name_end, Prefix::Command)),
+            Some(name) if PREFIX_WORDS.contains(&name) => Some((name_end, Prefix::Word)),
+            _ => None,
+        },
     }
 }
 
 /// A redirection that starts at `at`: an optional descriptor number, an
 /// operator, optional spaces and tabs, and a target word. Where it ends.
-fn redirection_end(window: &[u8], at: usize, separators: &mut usize) -> Option<usize> {
+fn redirection_end(window: &[u8], at: usize, words: Words, separators: &mut usize) -> Option<usize> {
     let op = at
         + window
             .get(at..)
@@ -226,13 +299,13 @@ fn redirection_end(window: &[u8], at: usize, separators: &mut usize) -> Option<u
     let held = operator.iter().filter(|&&b| is_separator(b)).count();
     *separators = separators.checked_sub(held)?;
     let target = op + operator.len() + blanks(window, op + operator.len());
-    shell_word_end(window, target, separators).filter(|&end| end > target)
+    shell_word_end(window, target, words, separators).filter(|&end| end > target)
 }
 
 /// An option of a prefix word that starts at `at` (a word that starts with
 /// `-`), with its argument if it takes one. Where it ends.
-fn option_end(window: &[u8], at: usize, separators: &mut usize) -> Option<usize> {
-    let end = shell_word_end(window, at, separators)?;
+fn option_end(window: &[u8], at: usize, words: Words, separators: &mut usize) -> Option<usize> {
+    let end = shell_word_end(window, at, words, separators)?;
     if !window
         .get(at..end)
         .is_some_and(|option| OPTIONS_WITH_AN_ARGUMENT.contains(&option))
@@ -240,35 +313,83 @@ fn option_end(window: &[u8], at: usize, separators: &mut usize) -> Option<usize>
         return Some(end);
     }
     let argument = end + blanks(window, end);
-    shell_word_end(window, argument, separators).filter(|&arg_end| argument > end && arg_end > argument)
+    shell_word_end(window, argument, words, separators).filter(|&arg_end| argument > end && arg_end > argument)
 }
 
 /// The end of the shell word (an assignment value, a redirection target, an
 /// option) that starts at `at`: unquoted bytes up to a blank or an operator
 /// byte, with quoted parts and escapes read whole. The word may be empty.
 /// `None` when a quote does not close, or an escape does not end, within
-/// `window`, or when the word holds more separator bytes than `separators`
-/// (which it uses up).
-fn shell_word_end(window: &[u8], mut at: usize, separators: &mut usize) -> Option<usize> {
+/// `window`, when the word holds more separator bytes than `separators`
+/// (which it uses up), or where `words` finds text that is no shell command
+/// line.
+fn shell_word_end(window: &[u8], mut at: usize, words: Words, separators: &mut usize) -> Option<usize> {
     loop {
         match window.get(at) {
             None | Some(b' ' | b'\t' | b'\n' | b'\r' | b';' | b'&' | b'|' | b'(' | b')' | b'<' | b'>' | b'`') => {
                 return Some(at);
             }
             Some(b'\\') => {
-                if is_separator(*window.get(at + 1)?) {
-                    *separators = separators.checked_sub(1)?;
+                let run = window
+                    .get(at..)
+                    .unwrap_or_default()
+                    .iter()
+                    .take_while(|&&b| b == b'\\')
+                    .count();
+                let behind = window.get(at + run);
+                if words == Words::NotThroughCode && matches!(behind, Some(b'n' | b'r')) {
+                    return None;
                 }
-                at += 2;
+                // Backslashes escape one another in pairs; an odd one left
+                // over escapes the byte behind the run.
+                at += run;
+                if run % 2 == 1 {
+                    if is_separator(*behind?) {
+                        *separators = separators.checked_sub(1)?;
+                    }
+                    at += 1;
+                }
             }
-            Some(b'\'') => at = closing_quote(window, at + 1, b'\'', false, separators)? + 1,
-            Some(b'"') => at = closing_quote(window, at + 1, b'"', true, separators)? + 1,
+            Some(b'\'') => at = quoted_part_end(window, at + 1, b'\'', false, words, separators)?,
+            Some(b'"') => at = quoted_part_end(window, at + 1, b'"', true, words, separators)?,
             Some(b'$') if window.get(at + 1) == Some(&b'\'') => {
-                at = closing_quote(window, at + 2, b'\'', true, separators)? + 1;
+                at = quoted_part_end(window, at + 2, b'\'', true, words, separators)?;
             }
             Some(_) => at += 1,
         }
     }
+}
+
+/// The offset behind the quoted part of a shell word whose text starts at
+/// `from` and that `quote` closes. `None` when it does not close within
+/// `window`, holds more separator bytes than `separators` (which it uses up),
+/// or, read [`Words::NotThroughCode`], is the boundary between two strings of
+/// a list: it holds bytes but no word character, and more of the word follows
+/// it, not the word's end or another quoted part (`'`, `"`, `$'`, `$"`).
+fn quoted_part_end(
+    window: &[u8],
+    from: usize,
+    quote: u8,
+    escapes: bool,
+    words: Words,
+    separators: &mut usize,
+) -> Option<usize> {
+    let close = closing_quote(window, from, quote, escapes, separators)?;
+    let end = close + 1;
+    if words == Words::AsAShell {
+        return Some(end);
+    }
+    let text = window.get(from..close).unwrap_or_default();
+    let code = !text.is_empty() && !text.iter().copied().any(is_word);
+    let runs_on = match window.get(end) {
+        None
+        | Some(b' ' | b'\t' | b'\n' | b'\r' | b';' | b'&' | b'|' | b'(' | b')' | b'<' | b'>' | b'`' | b'\'' | b'"') => {
+            false
+        }
+        Some(b'$') => !matches!(window.get(end + 1), Some(b'\'' | b'"')),
+        Some(_) => true,
+    };
+    (!(code && runs_on)).then_some(end)
 }
 
 /// The offset of the `quote` that closes a quoted part whose text starts at
@@ -578,7 +699,8 @@ fn blanks(bytes: &[u8], from: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::{
-        Disguise, MAX_PREFIX_BYTES, MAX_PREFIX_SEPARATORS, MAX_PREFIX_TOKENS, after_separator, continues_a_line,
+        Disguise, MAX_PREFIX_BYTES, MAX_PREFIX_SEPARATORS, MAX_PREFIX_TOKENS, after_separator, behind_prefixes,
+        continues_a_line,
     };
 
     /// The command word behind the first byte of `value` (its separator).
@@ -596,6 +718,63 @@ mod tests {
 
     fn written(value: &str, disguise: Disguise) -> Option<String> {
         word(value).filter(|(_, d, _)| *d == disguise).map(|(n, _, _)| n)
+    }
+
+    #[test]
+    fn the_command_behind_prefixes_is_found() {
+        let behind = |value: &str| behind_prefixes(value.as_bytes(), 0).map(|p| (p.end, p.in_subshell));
+        assert_eq!(behind("x=1 id"), Some((4, false)));
+        assert_eq!(behind("(id)"), Some((1, true)));
+        assert_eq!(behind("( ( id"), Some((4, true)));
+        assert_eq!(behind("time -p env -i id"), Some((15, false)));
+        assert_eq!(behind("{ ! >x id"), Some((7, false)));
+        // No prefix: shape 8 reads the command there itself.
+        assert_eq!(behind("id"), None);
+        assert_eq!(behind("time"), None);
+        assert_eq!(behind("x=1"), None);
+        assert_eq!(behind("!id"), None);
+        assert_eq!(behind(""), None);
+        // The words among them are read as a shell reads them; a JSON line
+        // break read undecoded and the boundary between two strings of a list
+        // end the prefixes.
+        assert_eq!(behind("x='a;b c' id"), Some((10, false)));
+        assert_eq!(behind("x='a'\"b\"$'c' id"), Some((13, false)));
+        assert_eq!(behind("x=\"a\"b id"), Some((7, false)));
+        assert_eq!(behind("x=a\", \"$'b' id"), Some((12, false)));
+        assert_eq!(behind("x=a\"\"b id"), Some((7, false)));
+        assert_eq!(behind("x=a\", \" id"), Some((8, false)));
+        assert_eq!(behind("x=a\", \"b id"), None);
+        assert_eq!(behind("x=a', 'b id"), None);
+        assert_eq!(behind("x=a$'-'b id"), None);
+        assert_eq!(behind("x=a\\; id"), Some((6, false)));
+        assert_eq!(behind("x=a\\\\b\\\\\\t id"), Some((11, false)));
+        assert_eq!(behind("x=utf-8\\r\\nb id"), None);
+        assert_eq!(behind("x=utf-8\\\\r\\\\nb id"), None);
+        assert_eq!(behind("x=\\\\\\n id"), None);
+        assert_eq!(behind("x=\"a\\nb\" id"), Some((9, false)));
+        // `command -v` and `command -V` describe the command and run none.
+        assert_eq!(behind("command -v id"), Some((8, false)));
+        assert_eq!(behind("command -p -V id"), Some((11, false)));
+        assert_eq!(behind("command -pv id"), Some((8, false)));
+        assert_eq!(behind("command -p id"), Some((11, false)));
+        assert_eq!(behind("env -v id"), Some((7, false)));
+        assert_eq!(behind("command env -v id"), Some((15, false)));
+        assert_eq!(behind("command x=1 -v id"), Some((12, false)));
+        assert_eq!(word(";command -v c'ur'l"), None);
+        assert_eq!(word(";command -V c'ur'l"), None);
+        assert_eq!(
+            word(";command -p c'ur'l"),
+            Some(("curl".to_owned(), Disguise::Hidden, false))
+        );
+        // Shape 10 reads them as far as a shell does.
+        assert_eq!(
+            word(";x=a\", \"b c'ur'l"),
+            Some(("curl".to_owned(), Disguise::Hidden, false))
+        );
+        assert_eq!(
+            word(";x=utf-8\\r\\nb c'ur'l"),
+            Some(("curl".to_owned(), Disguise::Hidden, false))
+        );
     }
 
     #[test]
