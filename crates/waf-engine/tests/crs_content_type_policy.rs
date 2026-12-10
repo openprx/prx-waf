@@ -684,6 +684,48 @@ async fn rfc2231_and_padded_charset_values_are_refused_by_crs_920480() -> TestRe
     Ok(())
 }
 
+/// Review R3-1: the parameter name folds ASCII case only, so a `charſet`
+/// (U+017F) decoy in front of the real parameter cannot stand in for it:
+/// CRS-920480 reads the `charset` an origin reads and refuses a UTF-16 or
+/// UTF-32 name there, with CRS-920470 off as with it on.
+#[tokio::test]
+async fn a_long_s_decoy_does_not_hide_the_charset_from_crs_920480() -> TestResult {
+    let engine = shipped_engine_without(&["CRS-920470"])?;
+    let shipped = shipped_engine()?;
+    let host = host("h1", None);
+    let mut wrong = Vec::new();
+    for (content_type, body) in [
+        (
+            "application/x-www-form-urlencoded; charſet=utf-8; charset=utf-16le",
+            b"note=hello".to_vec(),
+        ),
+        (
+            "multipart/form-data; boundary=b59; charſet=utf-8; charset=utf-16le",
+            multipart_field(b"hello"),
+        ),
+        ("text/plain; charſet=utf-8; charset=utf-32le", b"hello".to_vec()),
+    ] {
+        let verdict = post(&engine, &host, Some(content_type), &body).await;
+        if !verdict.refused_by("CRS-920480") {
+            wrong.push(format!("without CRS-920470, {content_type}: {verdict:?}"));
+        }
+        let verdict = post(&shipped, &host, Some(content_type), &body).await;
+        if !verdict.refused_with("CRS-920480") {
+            wrong.push(format!("shipped, {content_type}: {verdict:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "the decoy hid the charset: {wrong:#?}");
+
+    // A lone `charſet` is not a charset parameter, so CRS-920480 reads none;
+    // CRS-920470 refuses the non-ASCII header in the shipped set.
+    let lone = "application/x-www-form-urlencoded; charſet=utf-7";
+    let verdict = post(&engine, &host, Some(lone), b"note=hello").await;
+    assert!(verdict.allowed(), "without CRS-920470: {verdict:?}");
+    let verdict = post(&shipped, &host, Some(lone), b"note=hello").await;
+    assert!(verdict.refused_by("CRS-920470"), "shipped: {verdict:?}");
+    Ok(())
+}
+
 /// Review F2: ordinary traffic that is not a serialization format the WAF
 /// cannot read into passes the shipped policy: git smart HTTP, `CalDAV` and
 /// `CardDAV`, the archive types `opaque_types` forwards, office and text

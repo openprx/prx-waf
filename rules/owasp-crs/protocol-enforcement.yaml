@@ -209,9 +209,12 @@ rules:
   # reads those bodies as bytes and an origin may decode them.
   #
   # Three deliberate differences from upstream's head:
-  # - the parameter name is matched without regard to case (`(?i)`):
-  #   upstream's head runs under `t:none`, so `CHARSET=utf-7` escapes it,
-  #   while RFC 9110 parameter names are case-insensitive;
+  # - the parameter name is matched without regard to ASCII case
+  #   (`(?i-u:charset)`): upstream's head runs under `t:none`, so
+  #   `CHARSET=utf-7` escapes it, while RFC 9110 parameter names are
+  #   case-insensitive. The folding is ASCII only, so a `charſet` (U+017F)
+  #   decoy is not read as the parameter and cannot hide the real one behind
+  #   it;
   # - an RFC 2231 `charset*` parameter (`charset*=`, `charset*0=`) captures
   #   nothing, which is on no list, so it is refused: origins that read
   #   RFC 2231 take its charset, which upstream's head never sees;
@@ -224,7 +227,7 @@ rules:
     paranoia: 1
     field: content_type
     operator: regex
-    value: (?i)charset\s*(?:\*|=\s*["']?\s*([^;"'\s]+))
+    value: (?i-u:charset)\s*(?:\*|=\s*["']?\s*([^;"'\s]+))
     capture: true
     chain:
       - field: tx:1
