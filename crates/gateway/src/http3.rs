@@ -200,7 +200,11 @@ pub fn build_tls_config(cert_pem: &str, key_pem: &str) -> anyhow::Result<rustls:
         .with_single_cert(certs, key)
         .context("invalid TLS certificate / key")?;
 
-    tls_config.max_early_data_size = u32::MAX;
+    // 0-RTT is off. A replayed early-data request would reach the origin with
+    // nothing in the WAF to detect the replay. QUIC allows only 0 or `u32::MAX`
+    // here; 0 is also rustls' default, and quinn's `QuicServerConfig::try_from`
+    // keeps whatever value it is given, so this line is what holds it off.
+    tls_config.max_early_data_size = 0;
     tls_config.alpn_protocols = vec![b"h3".to_vec()];
 
     Ok(tls_config)
@@ -1190,6 +1194,22 @@ mod tests {
             start_status: true,
             ..HostConfig::default()
         })
+    }
+
+    #[test]
+    fn tls_config_refuses_zero_rtt_early_data() {
+        // `install_default` errors only when a provider is already set.
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let key_pair = rcgen::KeyPair::generate().expect("test key pair");
+        let params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).expect("test cert params");
+        let cert = params.self_signed(&key_pair).expect("test self-signed cert");
+
+        let config = build_tls_config(&cert.pem(), &key_pair.serialize_pem()).expect("tls config builds");
+
+        assert_eq!(config.max_early_data_size, 0, "0-RTT early data must stay off");
+        assert_eq!(config.alpn_protocols, vec![b"h3".to_vec()]);
+        // quinn must accept the config as built (0 is a legal QUIC value).
+        assert!(quinn::crypto::rustls::QuicServerConfig::try_from(config).is_ok());
     }
 
     #[test]

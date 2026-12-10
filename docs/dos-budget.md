@@ -1981,9 +1981,10 @@ There is likewise **no configurable connection-concurrency limit** for the proxy
 listener, and no `quinn::TransportConfig` for HTTP/3 — no `max_idle_timeout`,
 no `max_concurrent_bidi_streams`, no `receive_window`. The HTTP/3 frames h3
 holds are bounded by the request head limit (§1.1); the number of streams per
-connection and the flow-control windows are still quinn's defaults. HTTP/3 does
-set `max_early_data_size = u32::MAX` (`crates/gateway/src/http3.rs:106`), which
-is permissive 0-RTT and carries the usual replay surface.
+connection and the flow-control windows are still quinn's defaults. HTTP/3 sets
+`max_early_data_size = 0` (`build_tls_config` in `crates/gateway/src/http3.rs`),
+so 0-RTT early data is off: a client always completes the handshake before its
+first request, and no early-data request can be replayed to the origin.
 
 Database pool: `storage.max_connections = 20`
 (`configs/default.toml:10`).
