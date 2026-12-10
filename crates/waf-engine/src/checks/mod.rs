@@ -787,8 +787,9 @@ fn collect_raw_body(ctx: &RequestCtx, text: RawText, body: &mut Vec<Lane1Target>
     // nothing; an origin that decodes it reads this text. A window is read
     // in the encoding decided at the body's first window, on its code-unit
     // grid (B58): its own first bytes show no mark, and may show the other
-    // byte order's pattern. A bare `utf-16` or `utf-32` charset without a
-    // mark is read big-endian too, one more copy (`TextEncoding`).
+    // byte order's pattern. A body whose byte order no `charset` fixes is
+    // read in every form an origin may read, one more copy each, named by
+    // its encoding (`TextEncoding`).
     let (encoding, offset) = match text {
         RawText::Whole => (
             body_processors::TextEncoding::of_body(
@@ -806,9 +807,21 @@ fn collect_raw_body(ctx: &RequestCtx, text: RawText, body: &mut Vec<Lane1Target>
             body.push(("body(transcoded-json-unescaped)", unescaped));
         }
         body.push(("body(transcoded)", text));
-        if let Some(big_endian) = encoding.big_endian_text(offset, &ctx.body_preview) {
-            body.push(("body(transcoded-big-endian)", big_endian));
+        for (form, text) in encoding.other_texts(offset, &ctx.body_preview) {
+            body.push((transcoded_label(form), text));
         }
+    }
+}
+
+/// The Lane 1 target name of a body read in the UTF-16 or UTF-32 form
+/// `form` besides its first (`body(transcoded)`).
+const fn transcoded_label(form: body_processors::Encoding) -> &'static str {
+    match form {
+        body_processors::Encoding::Utf16Le => "body(transcoded-utf-16le)",
+        body_processors::Encoding::Utf16Be => "body(transcoded-utf-16be)",
+        body_processors::Encoding::Utf32Le => "body(transcoded-utf-32le)",
+        body_processors::Encoding::Utf32Be => "body(transcoded-utf-32be)",
+        body_processors::Encoding::Utf8 | body_processors::Encoding::Latin1 => "body(transcoded)",
     }
 }
 

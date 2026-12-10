@@ -92,12 +92,12 @@
 //! bytes, and besides that transcoded wherever an origin decodes it to other
 //! characters:
 //!
-//! * a `charset` of `utf-16`, `utf-16le`, `utf-16be`, `utf-32`, `utf-32le`
-//!   or `utf-32be` (parameter grammar of RFC 9110, as the whole-body scanner
-//!   reads it) is read in its byte order; a bare `utf-16` or `utf-32` in
-//!   little-endian order (ASP.NET Core, Python on x86, `TextDecoder`) and,
-//!   without a byte-order mark, in big-endian order as well (Java's
-//!   decoders, which Spring uses for a `@RequestPart` string);
+//! * a UTF-16 or UTF-32 `charset` (parameter grammar of RFC 9110, as the
+//!   whole-body scanner reads it; any name of the table whole bodies share,
+//!   [`WideCharset::named`]) is read in the byte order it fixes; one that
+//!   fixes none (a bare `utf-16`, little-endian to ASP.NET Core, Python on
+//!   x86 and `TextDecoder` and big-endian to Java's decoders, which Spring
+//!   uses for a `@RequestPart` string; `unicode`; `ucs-2`) in both orders;
 //! * the request's UTF-16 or UTF-32 `charset` is the `charset` of every
 //!   field without one of its own; a field that names another `charset`
 //!   than such a request's is [`StrictError::PartCharset`], as Tomcat and
@@ -147,12 +147,13 @@
 //! fragment overlap. In heap, which is what the buffers' capacity holds (a
 //! flush drains a fragment buffer without shrinking it), an open field
 //! takes about 128 KiB: its fragment buffer grows once to twice the 64 KiB
-//! fragment. A transcoded field adds about 64 KiB per reading (at most two),
-//! with a code unit cut short (under 4 bytes) and up to 3 bytes of a
+//! fragment. A transcoded field adds about 64 KiB per reading (at most two,
+//! three for a mark of the other width than a `charset` that fixes no
+//! order), with a code unit cut short (under 4 bytes) and up to 3 bytes of a
 //! possible byte-order mark: about 192 KiB with one reading, 256 KiB with
-//! two. One field is open at a time, whatever the part count. Each
-//! reading's text is at most twice the bytes it reads plus one character,
-//! and is fragmented like the bytes.
+//! two and 320 KiB with three. One field is open at a time, whatever the
+//! part count. Each reading's text is at most twice the bytes it reads plus
+//! one character, and is fragmented like the bytes.
 //! Nothing can panic: all indexing goes through `get`.
 
 use std::mem;
@@ -166,8 +167,8 @@ use super::{
     StrictError, content_type_value, disposition_params, is_disposition, text,
 };
 use crate::checks::body_processors::{
-    Charset, Encoding, FOLD_SEPARATOR, FRAGMENT_BYTES, FRAGMENT_OVERLAP_BYTES, Transcoder, charset,
-    incomplete_utf8_tail,
+    Charset, Encoding, FOLD_SEPARATOR, FRAGMENT_BYTES, FRAGMENT_OVERLAP_BYTES, TextForms, Transcoder, WideCharset,
+    charset, incomplete_utf8_tail,
 };
 
 /// Parts one request may carry before it is refused.
@@ -555,10 +556,14 @@ enum Decode {
     /// The value's first bytes, until there are [`MARK_BYTES`] of them or it
     /// ends: whether they open with a byte-order mark decides the readings.
     /// `declared` is the UTF-16 or UTF-32 charset the part names, if any.
-    Sniff { declared: Option<Declared>, head: Vec<u8> },
-    /// Transcoded readings, at most two; the first is the one a byte-order
-    /// mark, or without one the `charset`, selects, and the one the value
-    /// must be well-formed in.
+    Sniff {
+        declared: Option<WideCharset>,
+        head: Vec<u8>,
+    },
+    /// Transcoded readings, at most two, or three when a mark of the other
+    /// width opens a value whose `charset` fixes no byte order; the first is
+    /// the one a byte-order mark, or without one the `charset`, selects, and
+    /// the one the value must be well-formed in.
     Wide(Vec<Reading>),
 }
 
@@ -589,32 +594,23 @@ impl Decode {
 
     /// The readings of a value that opens with `head` (all of it, when it
     /// is shorter than [`MARK_BYTES`]), in a part whose `charset` is
-    /// `declared`: the form a UTF-16 or UTF-32 byte-order mark names, then
-    /// the forms the `charset` names ([`Declared::forms`]) that are not that
-    /// one. A mark's reading drops the mark; the others read it as a
-    /// character, as an origin that ignores it does.
-    fn readings(declared: Option<Declared>, head: &[u8]) -> Self {
-        let mark = byte_order_mark(head);
-        let mut forms: Vec<(Encoding, usize)> = Vec::with_capacity(2);
-        forms.extend(mark);
-        let named = declared.map_or([None, None], |declared| declared.forms(mark.is_some()));
-        for encoding in named.into_iter().flatten() {
-            if forms.iter().all(|&(form, _)| form != encoding) {
-                forms.push((encoding, 0));
-            }
+    /// `declared`: the forms [`TextForms::of`] gives, the one a UTF-16 or
+    /// UTF-32 byte-order mark names first. A mark's reading drops the mark;
+    /// the others read it as a character, as an origin that ignores it does.
+    fn readings(declared: Option<WideCharset>, head: &[u8]) -> Self {
+        let forms = TextForms::of(byte_order_mark(head), declared.as_slice(), true);
+        let readings: Vec<Reading> = forms
+            .iter()
+            .map(|(encoding, mark)| Reading {
+                transcoder: Transcoder::new(encoding, mark),
+                text: Fragment::default(),
+            })
+            .collect();
+        if readings.is_empty() {
+            Self::Raw
+        } else {
+            Self::Wide(readings)
         }
-        if forms.is_empty() {
-            return Self::Raw;
-        }
-        Self::Wide(
-            forms
-                .into_iter()
-                .map(|(encoding, mark)| Reading {
-                    transcoder: Transcoder::new(encoding, mark),
-                    text: Fragment::default(),
-                })
-                .collect(),
-        )
     }
 
     fn transcode(&mut self, bytes: &[u8], sink: Sink<'_>, out: &mut Out) {
@@ -703,50 +699,6 @@ const fn byte_order_mark(head: &[u8]) -> Option<(Encoding, usize)> {
     }
 }
 
-/// A UTF-16 or UTF-32 `charset` a part names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Declared {
-    /// `utf-16`, no byte order named.
-    Utf16,
-    Utf16Le,
-    Utf16Be,
-    /// `utf-32`, no byte order named.
-    Utf32,
-    Utf32Le,
-    Utf32Be,
-}
-
-impl Declared {
-    fn named(name: &str) -> Option<Self> {
-        Some(match name {
-            "utf-16" => Self::Utf16,
-            "utf-16le" => Self::Utf16Le,
-            "utf-16be" => Self::Utf16Be,
-            "utf-32" => Self::Utf32,
-            "utf-32le" => Self::Utf32Le,
-            "utf-32be" => Self::Utf32Be,
-            _ => return None,
-        })
-    }
-
-    /// The forms an origin that does not let a byte-order mark win reads
-    /// the value in: the byte order named; for a bare name little-endian
-    /// (ASP.NET Core's `Encoding.Unicode`, Python on x86, `TextDecoder`),
-    /// and big-endian too when the value has no mark (Java's decoders).
-    const fn forms(self, marked: bool) -> [Option<Encoding>; 2] {
-        match self {
-            Self::Utf16Le => [Some(Encoding::Utf16Le), None],
-            Self::Utf16Be => [Some(Encoding::Utf16Be), None],
-            Self::Utf32Le => [Some(Encoding::Utf32Le), None],
-            Self::Utf32Be => [Some(Encoding::Utf32Be), None],
-            Self::Utf16 if marked => [Some(Encoding::Utf16Le), None],
-            Self::Utf32 if marked => [Some(Encoding::Utf32Le), None],
-            Self::Utf16 => [Some(Encoding::Utf16Le), Some(Encoding::Utf16Be)],
-            Self::Utf32 => [Some(Encoding::Utf32Le), Some(Encoding::Utf32Be)],
-        }
-    }
-}
-
 /// What a `Content-Type` value says about the charset of the text it types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Declaration {
@@ -755,7 +707,7 @@ enum Declaration {
     /// An ASCII-compatible `charset` ([`ascii_compatible`]).
     Bytes,
     /// A UTF-16 or UTF-32 `charset`.
-    Wide(Declared),
+    Wide(WideCharset),
 }
 
 /// The parameter name, compared ASCII case-insensitively.
@@ -782,7 +734,7 @@ fn declaration(value: &[u8]) -> Result<Declaration, StrictError> {
     let media_type = value.split(';').next().is_some_and(|media| !media.trim().is_empty());
     match charset(Some(&value)) {
         Charset::Absent if mentions == 0 => Ok(Declaration::Absent),
-        Charset::One(name) if mentions == 1 && media_type => match Declared::named(&name) {
+        Charset::One(name) if mentions == 1 && media_type => match WideCharset::named(&name) {
             Some(declared) => Ok(Declaration::Wide(declared)),
             None if ascii_compatible(&name) => Ok(Declaration::Bytes),
             None => Err(StrictError::PartCharset),
@@ -798,7 +750,7 @@ fn declaration(value: &[u8]) -> Result<Declaration, StrictError> {
 /// one without a `charset` of its own: such a field is read in the
 /// request's. A field that names another `charset` than a UTF-16 or UTF-32
 /// request's is read differently by the two families, and is refused.
-fn field_decode(content_type: Option<&[u8]>, request: Option<Declared>) -> Result<Decode, StrictError> {
+fn field_decode(content_type: Option<&[u8]>, request: Option<WideCharset>) -> Result<Decode, StrictError> {
     let own = content_type.map_or(Ok(Declaration::Absent), declaration)?;
     let declared = match (own, request) {
         (Declaration::Absent, request) => request,
@@ -828,7 +780,7 @@ fn field_decode(content_type: Option<&[u8]>, request: Option<Declared>) -> Resul
 ///
 /// The names are the WHATWG Encoding Standard labels of the passing
 /// encodings, with the IANA and vendor aliases origins also accept.
-fn ascii_compatible(name: &str) -> bool {
+pub(in crate::checks) fn ascii_compatible(name: &str) -> bool {
     PASS_THROUGH.contains(&name)
         || ["iso-8859-", "iso_8859-", "iso8859-", "iso8859"]
             .iter()
@@ -1062,7 +1014,7 @@ pub struct MultipartScanner {
     pos: u64,
     /// The request's `charset`, when it is UTF-16 or UTF-32: the charset of
     /// every field without one of its own.
-    request: Option<Declared>,
+    request: Option<WideCharset>,
     /// The request's `charset` is one the scanner cannot read: the first
     /// feed refuses the body at offset 0.
     request_refused: bool,
@@ -3350,10 +3302,11 @@ mod tests {
         }
     }
 
-    /// A bare `utf-16` without a byte-order mark is read in both byte
-    /// orders; with one, in the mark's and, for an origin that ignores it,
-    /// in little-endian. A mark that names another order than an explicit
-    /// `charset` adds its reading to the charset's. Only the reading the
+    /// A `charset` that fixes no byte order (a bare `utf-16`, or an alias
+    /// origins read in different orders) is read in both byte orders, with a
+    /// byte-order mark or without; a mark that names another order than a
+    /// `charset` that fixes one adds its reading to the charset's (B58 review
+    /// D1, the shared table of [`WideCharset::named`]). Only the reading the
     /// mark (or without one the charset) selects must be well-formed.
     #[test]
     fn origins_that_disagree_on_the_byte_order_get_both_readings() {
@@ -3361,9 +3314,52 @@ mod tests {
         let le = utf16le(text);
         let be = utf16be(text);
         let mark_be = [&[0xFE, 0xFF][..], &be].concat();
+        let little_marked = [&[0xFF, 0xFE][..], &le].concat();
         let mark_be_raw = String::from_utf8_lossy(&mark_be).into_owned();
+        let little_marked_raw = String::from_utf8_lossy(&little_marked).into_owned();
         let le_raw = String::from_utf8_lossy(&le).into_owned();
+        let be_raw = String::from_utf8_lossy(&be).into_owned();
         for (label, content_type, value, want) in [
+            (
+                "bare utf-16, little-endian mark",
+                "text/plain; charset=utf-16",
+                little_marked.clone(),
+                vec![
+                    little_marked_raw.clone(),
+                    text.to_owned(),
+                    read_utf16(&little_marked, true),
+                ],
+            ),
+            (
+                "unicode (Java big-endian, .NET little-endian), no mark",
+                "text/plain; charset=unicode",
+                le.clone(),
+                vec![le_raw.clone(), text.to_owned(), read_utf16(&le, true)],
+            ),
+            (
+                "ucs-2, no mark",
+                "text/plain; charset=ucs-2",
+                le.clone(),
+                vec![le_raw.clone(), text.to_owned(), read_utf16(&le, true)],
+            ),
+            (
+                "ISO-10646-UCS-2, little-endian mark",
+                "text/plain; charset=ISO-10646-UCS-2",
+                little_marked.clone(),
+                vec![little_marked_raw, text.to_owned(), read_utf16(&little_marked, true)],
+            ),
+            (
+                "UnicodeBigUnmarked, no mark",
+                "text/plain; charset=UnicodeBigUnmarked",
+                be,
+                vec![be_raw, text.to_owned()],
+            ),
+            (
+                "utf-16-le, big-endian mark",
+                "text/plain; charset=utf-16-le",
+                mark_be.clone(),
+                vec![mark_be_raw.clone(), text.to_owned(), read_utf16(&mark_be, false)],
+            ),
             // `ß` read big-endian is a lone low surrogate: shown as U+FFFD,
             // and not refused, as only the little-endian reading is held.
             (
@@ -3459,8 +3455,8 @@ mod tests {
             "text/plain; charset=\"csISO2022JP\"",
             "text/plain; charset=hz-gb-2312",
             "text/plain; charset=ibm1047",
-            "text/plain; charset=ucs-2",
-            "text/plain; charset=utf-16-le",
+            "text/plain; charset=ucs-2-internal",
+            "text/plain; charset=utf-16-x",
             "text/plain; charset=x-unknown",
             "text/plain; charset=",
             "text/plain; charset=utf-8; charset=utf-7",
@@ -3514,6 +3510,9 @@ mod tests {
             ("utf-16be", utf16be(text)),
             ("utf-32le", utf32le(text)),
             ("UTF-32BE", utf32be(text)),
+            ("utf16", utf16be(text)),
+            ("unicode", utf16le(text)),
+            ("UnicodeLittleUnmarked", utf16le(text)),
         ] {
             let content_type = format!("{REQUEST}; charset={charset}");
             let own = format!("text/plain; charset={charset}");
@@ -3548,6 +3547,7 @@ mod tests {
             ("utf-16le", "text/plain; charset=utf-16be"),
             ("utf-16", "text/plain; charset=utf-16le"),
             ("utf-32le", "text/plain; charset=utf-16le"),
+            ("unicode", "text/plain; charset=UnicodeBigUnmarked"),
         ] {
             let content_type = format!("{REQUEST}; charset={request}");
             let body = envelope(&[&first, &typed("q", Some(part_type), &utf16le("v"))]);
@@ -3557,6 +3557,17 @@ mod tests {
                 assert_eq!(run.strict, [(StrictError::PartCharset, at)], "{context}");
                 assert!(run.body().contains("SECRET"), "{context}: read raw");
             }
+        }
+        // Another name of the same charset agrees.
+        for (request, part_type) in [
+            ("utf-16", "text/plain; charset=UTF_16"),
+            ("utf-16le", "text/plain; charset=x-utf-16le"),
+        ] {
+            let content_type = format!("{REQUEST}; charset={request}");
+            let body = envelope(&[&first, &typed("q", Some(part_type), &utf16le("v"))]);
+            let run = request_step(&content_type, &body, 0);
+            assert_eq!(run.strict, NO_STRICT, "{request} / {part_type}");
+            assert!(values(&run, "q").iter().any(|v| v == "v"), "{request} / {part_type}");
         }
     }
 
@@ -3826,7 +3837,7 @@ mod tests {
             assert!(!name.is_empty() && name.len() <= MAX_CHARSET_NAME_BYTES, "{name}");
             assert_eq!(*name, name.to_ascii_lowercase(), "{name}");
             assert_eq!(*name, name.trim(), "{name}");
-            assert!(Declared::named(name).is_none(), "{name}");
+            assert!(WideCharset::named(name).is_none(), "{name}");
             assert!(
                 !PASS_THROUGH.get(i + 1..).unwrap_or_default().contains(name),
                 "{name} twice"
@@ -3862,11 +3873,15 @@ mod tests {
         let filler = "v\u{e9}\u{1f600}".repeat(1 << 16);
         let word = "127.0.0.1;whoami";
         let value = utf16le(&format!("{filler}{word}{filler}"));
-        for (content_type, cap) in [
-            ("text/plain; charset=utf-16le", 196 * 1024),
-            ("text/plain; charset=utf-16", 260 * 1024),
+        let marked = [&[0xFF, 0xFE][..], &value].concat();
+        for (content_type, value, cap) in [
+            ("text/plain; charset=utf-16le", &value, 196 * 1024),
+            ("text/plain; charset=utf-16", &value, 260 * 1024),
+            // A UTF-16 mark under a UTF-32 charset that fixes no order: the
+            // mark's reading and both UTF-32 ones.
+            ("text/plain; charset=utf-32", &marked, 324 * 1024),
         ] {
-            let body = envelope(&[&typed(&"n".repeat(4000), Some(content_type), &value)]);
+            let body = envelope(&[&typed(&"n".repeat(4000), Some(content_type), value)]);
             let edge = body.len() / 2;
             for step in [64 * 1024, 7919, 509, edge] {
                 let context = format!("{content_type} step {step}");

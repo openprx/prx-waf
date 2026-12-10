@@ -518,24 +518,26 @@ pub(super) enum Charset {
 /// parameter grammar: a `;` inside a quoted-string is data, and the name is
 /// matched case-insensitively.
 pub(super) fn charset(content_type: Option<&str>) -> Charset {
-    let Some((_, params)) = content_type.and_then(|raw| raw.split_once(';')) else {
-        return Charset::Absent;
-    };
-    let mut found = Charset::Absent;
-    for param in split_params(params) {
-        let Some((name, value)) = param.split_once('=') else {
-            continue;
-        };
-        if !name.trim().eq_ignore_ascii_case("charset") {
-            continue;
-        }
-        let value = unquote(value.trim()).trim().to_ascii_lowercase();
-        found = match found {
-            Charset::Absent => Charset::One(value),
-            Charset::One(_) | Charset::Ambiguous => Charset::Ambiguous,
-        };
+    let mut names = charset_names(content_type).into_iter();
+    match (names.next(), names.next()) {
+        (None, _) => Charset::Absent,
+        (Some(name), None) => Charset::One(name),
+        (Some(_), Some(_)) => Charset::Ambiguous,
     }
-    found
+}
+
+/// Every `charset` parameter of a `Content-Type`, in order, unquoted,
+/// trimmed and lowercased, read as [`charset`] reads them.
+fn charset_names(content_type: Option<&str>) -> Vec<String> {
+    let Some((_, params)) = content_type.and_then(|raw| raw.split_once(';')) else {
+        return Vec::new();
+    };
+    split_params(params)
+        .into_iter()
+        .filter_map(|param| param.split_once('='))
+        .filter(|(name, _)| name.trim().eq_ignore_ascii_case("charset"))
+        .map(|(_, value)| unquote(value.trim()).trim().to_ascii_lowercase())
+        .collect()
 }
 
 /// Split a parameter list at every `;` outside a quoted-string.
@@ -668,6 +670,162 @@ impl Encoding {
             Self::Utf16Le | Self::Utf16Be => 2,
             Self::Utf32Le | Self::Utf32Be => 4,
         }
+    }
+}
+
+// ─── UTF-16 and UTF-32 charset names ─────────────────────────────────────────
+
+/// The code-unit width of a UTF-16 or UTF-32 charset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Width {
+    Utf16,
+    Utf32,
+}
+
+impl Width {
+    /// The width of a UTF-16 or UTF-32 encoding.
+    const fn of(encoding: Encoding) -> Option<Self> {
+        match encoding {
+            Encoding::Utf16Le | Encoding::Utf16Be => Some(Self::Utf16),
+            Encoding::Utf32Le | Encoding::Utf32Be => Some(Self::Utf32),
+            Encoding::Utf8 | Encoding::Latin1 => None,
+        }
+    }
+
+    const fn little_endian(self) -> Encoding {
+        match self {
+            Self::Utf16 => Encoding::Utf16Le,
+            Self::Utf32 => Encoding::Utf32Le,
+        }
+    }
+
+    const fn big_endian(self) -> Encoding {
+        match self {
+            Self::Utf16 => Encoding::Utf16Be,
+            Self::Utf32 => Encoding::Utf32Be,
+        }
+    }
+}
+
+/// A UTF-16 or UTF-32 `charset`: its width, and the byte order it fixes.
+///
+/// One table for whole bodies ([`TextEncoding`]) and multipart field parts
+/// ([`super::multipart::MultipartScanner`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct WideCharset {
+    width: Width,
+    /// The form every origin that accepts the name reads a text without a
+    /// byte-order mark in; `None` when they differ.
+    order: Option<Encoding>,
+}
+
+impl WideCharset {
+    /// The UTF-16 or UTF-32 charset `name` (as [`charset`] gives it) names,
+    /// under any of the spellings the JDK, Python's codecs, .NET, the WHATWG
+    /// Encoding Standard and Node's `iconv-lite` accept.
+    ///
+    /// Python's codec lookup and `iconv-lite` ignore punctuation (`utf_16_le`,
+    /// `UTF16-LE`), so the name is matched with its letters and digits only.
+    /// A name fixes a byte order only when every origin that accepts it reads
+    /// it in that order. `utf-16` is big-endian to Java without a mark and
+    /// little-endian to .NET and Python on x86; `unicode` is Java's `UTF-16`
+    /// and .NET's little-endian `Encoding.Unicode`; `ISO-10646-UCS-2` is
+    /// Java's `UTF-16BE` and little-endian to .NET and WHATWG; `ucs-2` is
+    /// little-endian to .NET, WHATWG and `iconv-lite` and named by no byte
+    /// order in its standard. Those fix none.
+    pub(super) fn named(name: &str) -> Option<Self> {
+        let key: String = name
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        let (width, order) = match key.as_str() {
+            "utf16" | "u16" | "unicode" | "ucs2" | "iso10646ucs2" | "csunicode" | "csutf16" => (Width::Utf16, None),
+            // Java's `UnicodeLittle` and `x-UTF-16LE-BOM` and `UnicodeBig`
+            // (an alias of its `UTF-16`) let a mark win, and read a text
+            // without one in the order they name.
+            "utf16le"
+            | "xutf16le"
+            | "unicodelittleunmarked"
+            | "unicodelittle"
+            | "xutf16lebom"
+            | "csutf16le"
+            | "unicodefeff"
+            | "ucs2le" => (Width::Utf16, Some(Encoding::Utf16Le)),
+            "utf16be" | "xutf16be" | "unicodebigunmarked" | "unicodebig" | "csutf16be" | "unicodefffe" | "ucs2be" => {
+                (Width::Utf16, Some(Encoding::Utf16Be))
+            }
+            "utf32" | "u32" | "ucs4" | "iso10646ucs4" | "csucs4" | "csutf32" => (Width::Utf32, None),
+            "utf32le" | "xutf32le" | "utf32lebom" | "xutf32lebom" | "csutf32le" | "ucs4le" => {
+                (Width::Utf32, Some(Encoding::Utf32Le))
+            }
+            "utf32be" | "xutf32be" | "utf32bebom" | "xutf32bebom" | "csutf32be" | "ucs4be" => {
+                (Width::Utf32, Some(Encoding::Utf32Be))
+            }
+            _ => return None,
+        };
+        Some(Self { width, order })
+    }
+}
+
+/// The UTF-16 and UTF-32 forms a text is read in, each with the length of
+/// the byte-order mark it drops, the first the one a multipart value is held
+/// to. At most one per encoding, so at most four.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct TextForms([Option<(Encoding, usize)>; 4]);
+
+impl TextForms {
+    /// The forms of a text that opens with the byte-order mark `mark` (its
+    /// form and length), under the UTF-16 or UTF-32 `charset` parameters
+    /// `named`; `single` when the `Content-Type` has one `charset` parameter
+    /// and no other.
+    ///
+    /// The byte order is fixed only by one parameter whose name fixes it and
+    /// a mark, if there is one, that agrees: that form alone. Otherwise the
+    /// mark's form, which `TextDecoder` and .NET's `StreamReader` read, and
+    /// every named width in both byte orders, which origins that ignore the
+    /// mark read: a name whose order origins differ on, two `charset`
+    /// parameters (Spring and Python keep the last, and the readers differ
+    /// on which one counts), a mark against the order named (Java's
+    /// `UTF-16LE` and Python's `utf-16-le` read it as a character).
+    pub(super) fn of(mark: Option<(Encoding, usize)>, named: &[WideCharset], single: bool) -> Self {
+        let mut forms = Self::default();
+        if let Some((encoding, length)) = mark {
+            forms.add(encoding, length);
+        }
+        match named {
+            [WideCharset { order: Some(order), .. }] if single => forms.add(*order, 0),
+            _ => {
+                for charset in named {
+                    forms.both(charset.width);
+                }
+            }
+        }
+        forms
+    }
+
+    /// `encoding`, unless it is already read.
+    fn add(&mut self, encoding: Encoding, mark: usize) {
+        if self.iter().any(|(form, _)| form == encoding) {
+            return;
+        }
+        if let Some(slot) = self.0.iter_mut().find(|slot| slot.is_none()) {
+            *slot = Some((encoding, mark));
+        }
+    }
+
+    /// Both byte orders of `width`, little-endian first.
+    fn both(&mut self, width: Width) {
+        self.add(width.little_endian(), 0);
+        self.add(width.big_endian(), 0);
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = (Encoding, usize)> + '_ {
+        self.0.iter().flatten().copied()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.iter().all(Option::is_none)
     }
 }
 
@@ -969,87 +1127,117 @@ impl Transcoder {
 /// grid of the body's start, never by detecting again from its own first
 /// bytes, which show no mark and may show either byte order's pattern.
 ///
-/// A bare `charset=utf-16` or `utf-32` names no byte order, and origins
-/// differ: ASP.NET Core, Python on x86 and `TextDecoder` read it
-/// little-endian, Java's decoders big-endian when there is no mark. Such a
-/// body without a mark, unless it is routed as JSON or XML (whose scanner
-/// holds it to little-endian and refuses the other pattern), is read in
-/// both orders, as multipart field parts are.
+/// A body is read in one byte order only when one `charset` that fixes the
+/// order ([`WideCharset::named`]) names it and a byte-order mark, if there
+/// is one, agrees; otherwise in every form an origin may read
+/// ([`TextForms::of`]), as multipart field parts are. Without a mark or a
+/// UTF-16 or UTF-32 `charset`, the zero-byte pattern, which the sender
+/// steers, names the width only. A body routed as JSON or XML keeps one
+/// order where its scanner holds it to one: no mark, and no `charset`, an
+/// ASCII-compatible one, or a bare `utf-16` or `utf-32`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TextEncoding {
-    encoding: Encoding,
-    /// The big-endian form, read as well, of a bare `utf-16` or `utf-32`.
-    big_endian_too: Option<Encoding>,
-    /// Body offset of the first code unit: past the byte-order mark.
-    origin: u64,
+    /// Each form the body is read in and the body offset of its first code
+    /// unit (past the byte-order mark the form drops); the first is
+    /// `body(transcoded)`.
+    forms: [Option<(Encoding, u64)>; 4],
 }
 
 impl TextEncoding {
     /// The encoding of a body whose first bytes, at body offset `offset`,
-    /// are `first`: a UTF-16 or UTF-32 byte-order mark decides on its own;
-    /// else a UTF-16 or UTF-32 `charset` does (a bare `utf-16` or `utf-32`
-    /// little-endian and big-endian both, or, on a body routed as JSON or
-    /// XML, in the byte order its zero-byte pattern shows, little-endian
-    /// when it shows none); else the RFC 4627 zero-byte pattern. `None` for
-    /// any other body, which is read as it is.
+    /// are `first`. `None` for a body without a UTF-16 or UTF-32 mark,
+    /// `charset` or zero-byte pattern, which is read as it is.
     #[must_use]
     pub fn of_body(content_type: Option<&str>, first: &[u8], offset: u64) -> Option<Self> {
         let (detected, bom) = detect_encoding(first);
-        let routed = routed_by_type(content_type);
-        let declared = match charset(content_type) {
-            Charset::One(name) => match name.as_str() {
-                "utf-16be" => Some((Encoding::Utf16Be, None)),
-                "utf-16" if !routed => Some((Encoding::Utf16Le, Some(Encoding::Utf16Be))),
-                "utf-16" if Encoding::Utf16Be.zero_pattern(first) => Some((Encoding::Utf16Be, None)),
-                "utf-16le" | "utf-16" => Some((Encoding::Utf16Le, None)),
-                "utf-32be" => Some((Encoding::Utf32Be, None)),
-                "utf-32" if !routed => Some((Encoding::Utf32Le, Some(Encoding::Utf32Be))),
-                "utf-32" if Encoding::Utf32Be.zero_pattern(first) => Some((Encoding::Utf32Be, None)),
-                "utf-32le" | "utf-32" => Some((Encoding::Utf32Le, None)),
-                _ => None,
-            },
-            Charset::Absent | Charset::Ambiguous => None,
-        };
-        let (encoding, big_endian_too) = match (bom, declared) {
-            (1.., _) | (0, None) => (detected, None),
-            (0, Some(declared)) => declared,
-        };
-        (encoding != Encoding::Utf8).then(|| Self {
-            encoding,
-            big_endian_too,
-            origin: offset.saturating_add(u64::try_from(bom).unwrap_or(u64::MAX)),
-        })
+        let mark = (bom > 0).then_some((detected, bom));
+        let names = charset_names(content_type);
+        let wide: Vec<WideCharset> = names.iter().filter_map(|name| WideCharset::named(name)).collect();
+        // A name neither table knows may be an alias of either order.
+        let unknown = names
+            .iter()
+            .any(|name| WideCharset::named(name).is_none() && !super::multipart::ascii_compatible(name));
+        let steady = mark.is_none() && names.len() <= 1 && !unknown && routed_by_type(content_type);
+        let mut forms = TextForms::of(mark, &wide, names.len() == 1);
+        if let Some((encoding, _)) = mark
+            && (unknown || names.len() > 1)
+            && let Some(width) = Width::of(encoding)
+        {
+            forms.both(width);
+        }
+        match (names.as_slice(), steady) {
+            // The routed scanner reads a bare `utf-16` or `utf-32` in the
+            // order its pattern shows, little-endian when it shows none, and
+            // refuses a body that is not in it.
+            ([bare], true) if matches!(bare.as_str(), "utf-16" | "utf-32") => {
+                let width = if bare == "utf-16" { Width::Utf16 } else { Width::Utf32 };
+                let big = width.big_endian();
+                forms = TextForms::default();
+                forms.add(
+                    if big.zero_pattern(first) {
+                        big
+                    } else {
+                        width.little_endian()
+                    },
+                    0,
+                );
+            }
+            _ if forms.is_empty() => {
+                if let Some(width) = Width::of(detected) {
+                    forms.add(detected, 0);
+                    if !steady {
+                        forms.both(width);
+                    }
+                }
+            }
+            _ => {}
+        }
+        if forms.is_empty() {
+            return None;
+        }
+        let mut out = [None; 4];
+        for (slot, (encoding, mark)) in out.iter_mut().zip(forms.iter()) {
+            *slot = Some((encoding, offset.saturating_add(u64::try_from(mark).unwrap_or(u64::MAX))));
+        }
+        Some(Self { forms: out })
     }
 
     /// The text of the body bytes `window`, which start at body offset
-    /// `offset`, transcoded to UTF-8 from the first code-unit boundary on.
-    /// A code unit or surrogate pair cut by the window's edge is dropped or
-    /// replaced; the next window, which repeats the end of this one, reads
-    /// it whole.
+    /// `offset`, transcoded to UTF-8 from the first code-unit boundary on,
+    /// in the first form. A code unit or surrogate pair cut by the window's
+    /// edge is dropped or replaced; the next window, which repeats the end of
+    /// this one, reads it whole.
     #[must_use]
     pub fn text(self, offset: u64, window: &[u8]) -> String {
-        self.decode(self.encoding, offset, window)
+        self.forms
+            .first()
+            .copied()
+            .flatten()
+            .map(|form| decode(form, offset, window))
+            .unwrap_or_default()
     }
 
-    /// The same window read big-endian as well, for a bare `utf-16` or
-    /// `utf-32` without a mark on a body not routed as JSON or XML; `None`
-    /// for any other body.
-    #[must_use]
-    pub fn big_endian_text(self, offset: u64, window: &[u8]) -> Option<String> {
-        self.big_endian_too
-            .map(|encoding| self.decode(encoding, offset, window))
+    /// The same window in every other form, each with its encoding.
+    pub(super) fn other_texts(self, offset: u64, window: &[u8]) -> impl Iterator<Item = (Encoding, String)> {
+        self.forms
+            .into_iter()
+            .skip(1)
+            .flatten()
+            .map(move |form| (form.0, decode(form, offset, window)))
     }
+}
 
-    fn decode(self, encoding: Encoding, offset: u64, window: &[u8]) -> String {
-        let mut transcoder = Transcoder::new(encoding, 0);
-        transcoder.origin = self.origin;
-        transcoder.realign(offset);
-        let mut out = Vec::with_capacity(window.len().saturating_add(window.len() / 2));
-        transcoder.transcode(window, &mut out);
-        match String::from_utf8(out) {
-            Ok(text) => text,
-            Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
-        }
+/// `window`, at body offset `offset`, in the form `encoding` whose first
+/// code unit is at body offset `origin`.
+fn decode((encoding, origin): (Encoding, u64), offset: u64, window: &[u8]) -> String {
+    let mut transcoder = Transcoder::new(encoding, 0);
+    transcoder.origin = origin;
+    transcoder.realign(offset);
+    let mut out = Vec::with_capacity(window.len().saturating_add(window.len() / 2));
+    transcoder.transcode(window, &mut out);
+    match String::from_utf8(out) {
+        Ok(text) => text,
+        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
     }
 }
 
@@ -6021,38 +6209,73 @@ mod tests {
         }
     }
 
-    /// A body's text encoding: its mark, else its UTF-16 or UTF-32
-    /// `charset`, else its zero-byte pattern; none for a UTF-8 body.
+    /// The forms a body's text is read in, with the body offset of each
+    /// one's first code unit.
+    fn text_forms(content_type: Option<&str>, body: &[u8]) -> Vec<(Encoding, u64)> {
+        TextEncoding::of_body(content_type, body, 0)
+            .map_or_else(Vec::new, |encoding| encoding.forms.into_iter().flatten().collect())
+    }
+
+    const LE: Encoding = Encoding::Utf16Le;
+    const BE: Encoding = Encoding::Utf16Be;
+    const LE32: Encoding = Encoding::Utf32Le;
+    const BE32: Encoding = Encoding::Utf32Be;
+
+    /// A body's text encoding: one form when one `charset` fixes the byte
+    /// order and a mark, if any, agrees; else its mark's form and both
+    /// orders of every width named, or of the mark's or the pattern's width
+    /// when no UTF-16 or UTF-32 `charset` names one; none for a UTF-8 body.
     #[test]
     fn the_text_encoding_is_the_mark_the_charset_or_the_pattern() {
         let cjk = "\u{4E00}\u{4E8C}\u{4E09} x";
-        let decided = |content_type: Option<&str>, body: &[u8]| {
-            TextEncoding::of_body(content_type, body, 0).map(|encoding| (encoding.encoding, encoding.origin))
-        };
-        assert_eq!(decided(None, &utf16(cjk, false, true)), Some((Encoding::Utf16Le, 2)));
-        assert_eq!(decided(None, &utf16(cjk, true, true)), Some((Encoding::Utf16Be, 2)));
-        // A mark decides over the charset.
+        // A mark and no charset: the mark's form.
+        assert_eq!(text_forms(None, &utf16(cjk, false, true)), [(LE, 2)]);
+        assert_eq!(text_forms(None, &utf16(cjk, true, true)), [(BE, 2)]);
         assert_eq!(
-            decided(Some("text/plain; charset=utf-16le"), &utf16(cjk, true, true)),
-            Some((Encoding::Utf16Be, 2))
+            text_forms(Some("text/plain; charset=utf-8"), &utf16(cjk, true, true)),
+            [(BE, 2)]
+        );
+        // A mark against the order the charset fixes: both, the mark's first.
+        assert_eq!(
+            text_forms(Some("text/plain; charset=utf-16le"), &utf16(cjk, true, true)),
+            [(BE, 2), (LE, 0)]
+        );
+        assert_eq!(
+            text_forms(Some("text/plain; charset=utf-16be"), &utf16(cjk, false, true)),
+            [(LE, 2), (BE, 0)]
+        );
+        // A mark that agrees: one.
+        assert_eq!(
+            text_forms(Some("text/plain; charset=utf-16le"), &utf16(cjk, false, true)),
+            [(LE, 2)]
+        );
+        // A UTF-8 mark is no UTF-16 mark: the charset decides.
+        assert_eq!(
+            text_forms(
+                Some("text/plain; charset=utf-16le"),
+                &[&[0xEF, 0xBB, 0xBF, 0x20][..], &utf16(cjk, false, false)].concat()
+            ),
+            [(LE, 0)]
         );
         // Without a mark, little-endian U+4E00 (`00 4E`) shows the other
-        // order's pattern: only the charset names the encoding.
-        assert_eq!(decided(None, &utf16(cjk, false, false)), Some((Encoding::Utf16Be, 0)));
+        // order's pattern: a charset that fixes the order decides alone, and
+        // the pattern names the width only.
+        assert_eq!(text_forms(None, &utf16(cjk, false, false)), [(BE, 0), (LE, 0)]);
+        assert_eq!(text_forms(None, &utf16("ab", false, false)), [(LE, 0), (BE, 0)]);
         assert_eq!(
-            decided(Some("text/plain; charset=UTF-16LE"), &utf16(cjk, false, false)),
-            Some((Encoding::Utf16Le, 0))
+            text_forms(Some("text/plain; charset=UTF-16LE"), &utf16(cjk, false, false)),
+            [(LE, 0)]
         );
         assert_eq!(
-            decided(Some("text/plain; charset=utf-16be"), &utf16(cjk, true, false)),
-            Some((Encoding::Utf16Be, 0))
+            text_forms(Some("text/plain; charset=utf-16be"), &utf16(cjk, true, false)),
+            [(BE, 0)]
+        );
+        assert_eq!(
+            text_forms(Some("text/plain; charset=utf-16be"), &utf16("ab", false, false)),
+            [(BE, 0)]
         );
         // A bare utf-16 or utf-32 without a mark: both orders, whatever the
         // pattern, unless the body is routed as JSON or XML.
-        let both = |content_type: &str, body: &[u8]| {
-            TextEncoding::of_body(Some(content_type), body, 0)
-                .map(|encoding| (encoding.encoding, encoding.big_endian_too))
-        };
         for body in [
             utf16(cjk, false, false),
             utf16(cjk, true, false),
@@ -6064,44 +6287,191 @@ mod tests {
                 "application/octet-stream; charset=utf-16",
             ] {
                 assert_eq!(
-                    both(content_type, &body),
-                    Some((Encoding::Utf16Le, Some(Encoding::Utf16Be))),
+                    text_forms(Some(content_type), &body),
+                    [(LE, 0), (BE, 0)],
                     "{content_type}"
                 );
             }
         }
         assert_eq!(
-            both("text/plain; charset=utf-32", &[0x41, 0, 0, 0]),
-            Some((Encoding::Utf32Le, Some(Encoding::Utf32Be)))
+            text_forms(Some("text/plain; charset=utf-32"), &[0x41, 0, 0, 0]),
+            [(LE32, 0), (BE32, 0)]
+        );
+        // With a mark too: the mark's form first.
+        assert_eq!(
+            text_forms(Some("text/plain; charset=utf-16"), &utf16(cjk, true, true)),
+            [(BE, 2), (LE, 0)]
         );
         assert_eq!(
-            both("text/plain; charset=utf-16", &utf16(cjk, true, true)),
-            Some((Encoding::Utf16Be, None)),
-            "a mark decides alone"
+            text_forms(Some("text/plain; charset=utf-16"), &utf16(cjk, false, true)),
+            [(LE, 2), (BE, 0)]
         );
         assert_eq!(
-            both("application/json; charset=utf-16", &utf16(cjk, false, false)),
-            Some((Encoding::Utf16Le, None)),
+            text_forms(Some("application/json; charset=utf-16"), &utf16(cjk, false, false)),
+            [(LE, 0)],
             "routed utf-16 without a pattern is little-endian"
         );
         assert_eq!(
-            both("application/json; charset=utf-16", &utf16("ab", true, false)),
-            Some((Encoding::Utf16Be, None)),
+            text_forms(Some("application/json; charset=utf-16"), &utf16("ab", true, false)),
+            [(BE, 0)],
             "routed utf-16 in the order its pattern shows"
         );
-        // The pattern alone, and a charset that names it in the other order.
-        assert_eq!(decided(None, &utf16("ab", false, false)), Some((Encoding::Utf16Le, 0)));
         assert_eq!(
-            decided(Some("text/plain; charset=utf-16be"), &utf16("ab", false, false)),
-            Some((Encoding::Utf16Be, 0))
+            text_forms(Some("application/json"), &utf16("ab", true, false)),
+            [(BE, 0)]
         );
-        assert_eq!(decided(Some("text/plain; charset=utf-8"), b"plain text"), None);
-        assert_eq!(decided(None, b"plain text"), None);
+        assert_eq!(text_forms(Some("text/plain; charset=utf-8"), b"plain text"), Vec::new());
+        assert_eq!(text_forms(None, b"plain text"), Vec::new());
         assert_eq!(
-            TextEncoding::of_body(None, &utf16(cjk, false, true), 100).map(|encoding| encoding.origin),
-            Some(102),
+            TextEncoding::of_body(None, &utf16(cjk, false, true), 100).and_then(|encoding| encoding
+                .forms
+                .first()
+                .copied()
+                .flatten()),
+            Some((LE, 102)),
             "the mark of a body decided at a later offset"
         );
+    }
+
+    /// B58 review D1 (`P16`, `P22`): an alias, two `charset` parameters, an
+    /// unknown name and a routed body under a name its scanner refuses are
+    /// read in every order an origin may read; a mark of another width than
+    /// the charset adds its own form.
+    #[test]
+    fn an_order_no_charset_fixes_is_read_both_ways() {
+        let cjk = "\u{4E00}\u{4E8C}\u{4E09} x";
+        for (name, expected) in [
+            ("utf16", &[(LE, 0), (BE, 0)][..]),
+            ("UTF_16", &[(LE, 0), (BE, 0)]),
+            ("u16", &[(LE, 0), (BE, 0)]),
+            ("unicode", &[(LE, 0), (BE, 0)]),
+            ("ucs-2", &[(LE, 0), (BE, 0)]),
+            ("ISO-10646-UCS-2", &[(LE, 0), (BE, 0)]),
+            ("csUnicode", &[(LE, 0), (BE, 0)]),
+            ("UnicodeBig", &[(BE, 0)]),
+            ("UnicodeBigUnmarked", &[(BE, 0)]),
+            ("X-UTF-16BE", &[(BE, 0)]),
+            ("unicodeFFFE", &[(BE, 0)]),
+            ("UnicodeLittleUnmarked", &[(LE, 0)]),
+            ("UnicodeLittle", &[(LE, 0)]),
+            ("utf_16_le", &[(LE, 0)]),
+            ("utf-16-le", &[(LE, 0)]),
+            ("X-UTF-16LE-BOM", &[(LE, 0)]),
+            ("\"UTF16-LE\"", &[(LE, 0)]),
+            ("UTF32", &[(LE32, 0), (BE32, 0)]),
+            ("ucs-4", &[(LE32, 0), (BE32, 0)]),
+            ("UTF_32BE", &[(BE32, 0)]),
+            ("X-UTF-32LE-BOM", &[(LE32, 0)]),
+        ] {
+            let content_type = format!("text/plain; charset={name}");
+            for big_endian in [false, true] {
+                assert_eq!(
+                    text_forms(Some(&content_type), &utf16(cjk, big_endian, false)),
+                    expected,
+                    "{name} {big_endian}"
+                );
+            }
+        }
+        // Two parameters: every width named, both orders.
+        for content_type in [
+            "text/plain; charset=utf-8; charset=utf-16le",
+            "text/plain; charset=utf-16le; charset=utf-16le",
+            "text/plain; charset=utf-8; charset=utf-16be",
+        ] {
+            assert_eq!(
+                text_forms(Some(content_type), &utf16(cjk, false, false)),
+                [(LE, 0), (BE, 0)],
+                "{content_type}"
+            );
+        }
+        assert_eq!(
+            text_forms(Some("text/plain; charset=utf-16; charset=utf-32"), b"a\0\0\0"),
+            [(LE, 0), (BE, 0), (LE32, 0), (BE32, 0)]
+        );
+        // Two parameters naming no UTF-16 or UTF-32 charset, or an unknown
+        // name: the pattern's width or the mark's, both orders.
+        assert_eq!(
+            text_forms(
+                Some("text/plain; charset=utf-8; charset=latin1"),
+                &utf16(cjk, false, false)
+            ),
+            [(BE, 0), (LE, 0)]
+        );
+        assert_eq!(
+            text_forms(
+                Some("text/plain; charset=utf-8; charset=latin1"),
+                &utf16(cjk, true, true)
+            ),
+            [(BE, 2), (LE, 0)]
+        );
+        assert_eq!(
+            text_forms(Some("text/plain; charset=x-unknown"), &utf16(cjk, false, true)),
+            [(LE, 2), (BE, 0)]
+        );
+        assert_eq!(
+            text_forms(Some("text/plain; charset=x-unknown"), &utf16(cjk, false, false)),
+            [(BE, 0), (LE, 0)]
+        );
+        // Routed, under names its scanner refuses: both.
+        for content_type in [
+            "application/json; charset=unicode",
+            "application/json; charset=utf-8; charset=utf-16le",
+            "application/xml; charset=x-unknown",
+        ] {
+            assert_eq!(
+                text_forms(Some(content_type), &utf16("ab", false, false)),
+                [(LE, 0), (BE, 0)],
+                "{content_type}"
+            );
+        }
+        // A UTF-16 mark on a text whose charset is UTF-32 without an order:
+        // the mark's form and both UTF-32 orders.
+        assert_eq!(
+            text_forms(Some("text/plain; charset=utf-32"), &[0xFF, 0xFE, 1, 0, 0x41, 0, 0, 0]),
+            [(LE, 2), (LE32, 0), (BE32, 0)]
+        );
+        assert_eq!(
+            text_forms(Some("text/plain; charset=utf-32be"), &[0xFE, 0xFF, 0, 0x41]),
+            [(BE, 2), (BE32, 0)]
+        );
+    }
+
+    /// The shared table: every name maps to its width and the order it
+    /// fixes, whatever its case and punctuation, and no other name does.
+    #[test]
+    fn wide_charset_names() {
+        let utf16 = |order| {
+            Some(WideCharset {
+                width: Width::Utf16,
+                order,
+            })
+        };
+        let utf32 = |order| {
+            Some(WideCharset {
+                width: Width::Utf32,
+                order,
+            })
+        };
+        for (name, expected) in [
+            ("utf-16", utf16(None)),
+            ("UTF-16", utf16(None)),
+            ("utf-16le", utf16(Some(LE))),
+            ("x-utf-16le", utf16(Some(LE))),
+            ("utf-16be", utf16(Some(BE))),
+            ("iso-10646-ucs-2", utf16(None)),
+            ("utf-32", utf32(None)),
+            ("utf_32le", utf32(Some(LE32))),
+            ("utf-32be-bom", utf32(Some(BE32))),
+            ("utf-8", None),
+            ("unicode-1-1-utf-8", None),
+            ("utf-7", None),
+            ("unicode_escape", None),
+            ("ucs-2-internal", None),
+            ("utf-16-x", None),
+            ("", None),
+        ] {
+            assert_eq!(WideCharset::named(name), expected, "{name}");
+        }
     }
 
     /// Every window is read on the code-unit grid of the body's start,
@@ -6145,7 +6515,10 @@ mod tests {
                 let window = body.get(start..).unwrap_or_default();
                 let offset = u64::try_from(start).unwrap_or(0);
                 let little = encoding.text(offset, window);
-                let big = encoding.big_endian_text(offset, window).unwrap_or_default();
+                let big = encoding
+                    .other_texts(offset, window)
+                    .find_map(|(form, text)| (form == BE).then_some(text))
+                    .unwrap_or_default();
                 let read = if big_endian { big } else { little };
                 assert!(
                     read.ends_with("-1 UNION SELECT x"),
