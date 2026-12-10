@@ -1291,7 +1291,12 @@ mod tests {
         headers.insert("user-agent".to_string(), "agent\x5cu0027".to_string());
         headers.insert("referer".to_string(), "https://example.com/%5Cu0027".to_string());
         let mut ctx = ctx_with_headers(headers);
-        let without = Lane1Targets::collect(&ctx, Lane1BodyBudget::DEFAULT, Lane1Parts::All, Lane1Members::NotFed);
+        let without = Lane1Targets::collect(
+            &ctx,
+            BodyAdmission::whole_body(Lane1BodyBudget::DEFAULT, &ctx),
+            Lane1Parts::All,
+            Lane1Members::NotFed,
+        );
         assert!(
             !labels(&without.head)
                 .iter()
@@ -1300,7 +1305,12 @@ mod tests {
         );
 
         ctx.query = "q=\x5cu0041\x5cu0042".into();
-        let with = Lane1Targets::collect(&ctx, Lane1BodyBudget::DEFAULT, Lane1Parts::All, Lane1Members::NotFed);
+        let with = Lane1Targets::collect(
+            &ctx,
+            BodyAdmission::whole_body(Lane1BodyBudget::DEFAULT, &ctx),
+            Lane1Parts::All,
+            Lane1Members::NotFed,
+        );
         assert_eq!(target(&with.head, "query(json-unescaped)"), Some("q=AB"));
         assert_eq!(
             with.header_bytes(),
