@@ -37,16 +37,15 @@
 //! evaluated per request in a sandbox that limits operations, call and
 //! expression depth, and the size of strings, arrays and maps; `eval` is
 //! disabled, `sleep` does nothing, `pad` with an empty padding string leaves
-//! the string as it is, and `print` / `debug` output is discarded. The
+//! the string as it is, `parse_json` reads strict JSON and never evaluates
+//! its input, and `print` / `debug` output is discarded. The
 //! operation limit does not count the calls a closure makes for each element
 //! (`filter`, `some`, `map`, ...), so such a script's time grows with the
 //! arrays it builds, each at most [`MAX_SCRIPT_ARRAY_LEN`] elements. A new
 //! rule's script is at most [`MAX_SCRIPT_BYTES`] ([`validate_custom_rule`]); a
 //! stored one loads up to [`MAX_STORED_SCRIPT_BYTES`]. Scripts read the raw
-//! fields. A `///` or `/**` comment, which Rhai's `metadata` feature reads as
-//! a doc comment that an expression cannot hold, compiles as the plain comment
-//! it was without that feature, where Rhai reports the error it causes (see
-//! `doc_comment_at` for the positions Rhai miscounts, where it does not).
+//! fields. Comments of every form, `///` and `/**` included, are plain
+//! comments; the script text reaches Rhai unchanged.
 //!
 //! One evaluation ends in one of these ways:
 //!
@@ -64,7 +63,9 @@
 //!   cause: a number that does not parse, an index past the end, a method of
 //!   a missing value, `parse_json` on text that is not JSON) makes a Block,
 //!   Challenge or Log rule match, so a request cannot switch a detecting
-//!   rule off; it does not make an Allow rule match.
+//!   rule off; it does not make an Allow rule match. A panic inside the
+//!   scripting library is caught and is such a failure: it can depend on the
+//!   request data.
 //!
 //! Every outcome other than a boolean or `()` is counted (`custom_rule` /
 //! `script_failure` in `prxwaf_budget_events_total`) and logged at most once
@@ -316,6 +317,19 @@ fn sandbox(strict_variables: bool) -> rhai::Engine {
     engine.register_fn("sleep", |_: rhai::INT| ());
     engine.register_fn("sleep", |_: rhai::FLOAT| ());
     engine.register_fn("pad", pad_with_string);
+    // Rhai's own `parse_json`, without its `metadata` feature, evaluates the
+    // text as Rhai; `to_json` would write Rhai's own map format. These
+    // overloads sit in the engine's global namespace, which Rhai searches
+    // before every package, so every spelling reaches them: a call, a method,
+    // `Fn("parse_json")`, a name built at run time.
+    //
+    // Every native function registered here follows one rule: one whose first
+    // parameter is not `&mut` neither panics (it catches its own panics) nor
+    // calls back into the interpreter, and a `&mut` method does not call back
+    // into the interpreter. Rhai 1.26 aborts the process when a panic unwinds
+    // through a by-value call (rhai #1188).
+    engine.register_fn("parse_json", parse_json_strict);
+    engine.register_fn("to_json", to_json_standard);
     // `print` and `debug` write to stdout by default: one line per request,
     // outside the log pipeline and its rate limits.
     engine.on_print(|_| {});
@@ -324,10 +338,11 @@ fn sandbox(strict_variables: bool) -> rhai::Engine {
 }
 
 /// Rhai's `pad(string, len, padding)`, except that an empty `padding` leaves
-/// the string as it is. Rhai 1.27's own loop never ends on an empty padding,
-/// inside one native call that no limit can interrupt. Otherwise as Rhai's:
-/// pad with whole copies of `padding`, then a prefix of it, to `len`
-/// characters, refusing a length over the string limit before it allocates.
+/// the string as it is. Rhai's own loop (1.26 and 1.27) never ends on an
+/// empty padding, inside one native call that no limit can interrupt.
+/// Otherwise as Rhai's: pad with whole copies of `padding`, then a prefix of
+/// it, to `len` characters, refusing a length over the string limit before it
+/// allocates.
 fn pad_with_string(
     string: &mut rhai::ImmutableString,
     len: rhai::INT,
@@ -368,6 +383,46 @@ fn pad_with_string(
     Ok(())
 }
 
+/// The error a script evaluation ends in when the scripting library panics.
+/// Constant: it carries no request data.
+const SCRIPT_PANICKED: &str = "the scripting library stopped with an internal error";
+
+/// A panic inside the scripting library, caught by [`contain_panic`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ScriptPanic;
+
+/// `f()`, or [`ScriptPanic`] if it panics. It relies on two facts: the
+/// release profile unwinds on a panic (it does not set `panic = "abort"`), and
+/// Rhai's shared state outlives a panic, since under its `sync` feature a
+/// poisoned lock reads as absent instead of panicking again.
+fn contain_panic<T>(f: impl FnOnce() -> T) -> Result<T, ScriptPanic> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|_| ScriptPanic)
+}
+
+/// The sandbox's `parse_json`: strict JSON through `serde_json`, as Rhai's
+/// own under its `metadata` feature, which never evaluates its input. A parse
+/// error is the script's runtime error, as in Rhai; a panic is caught here,
+/// since this function takes its argument by value.
+fn parse_json_strict(json: &str) -> Result<rhai::Dynamic, Box<rhai::EvalAltResult>> {
+    match contain_panic(|| serde_json::from_str::<rhai::Dynamic>(json)) {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(error)) => Err(error.to_string().into()),
+        Err(ScriptPanic) => Err(SCRIPT_PANICKED.into()),
+    }
+}
+
+/// The sandbox's `to_json` for a map: standard JSON with the keys in order,
+/// or `ERROR` if it cannot be written, as Rhai's own under its `metadata`
+/// feature.
+fn to_json_standard(map: &mut rhai::Map) -> String {
+    serde_json::to_string(
+        &map.iter()
+            .map(|(key, value)| (key.as_str(), value))
+            .collect::<std::collections::BTreeMap<_, _>>(),
+    )
+    .unwrap_or_else(|_| "ERROR".into())
+}
+
 /// The one Rhai engine that compiles new rules' scripts and evaluates every
 /// rule script, so the limits a script was validated under are the limits it
 /// runs under.
@@ -393,16 +448,23 @@ fn bounded_sandbox() -> rhai::Engine {
     engine
 }
 
-/// Every function the sandbox has, by name, with the numbers of arguments
-/// its signatures take: Rhai's standard packages and the `sleep` overloads
-/// above. Operators such as `-` and property getters such as `get$len` are
-/// among them.
+/// Every function the sandbox has, by name, with the number of arguments
+/// each of its public functions of that name takes, from Rhai's own registry
+/// (`Engine::collect_fn_metadata`): the functions [`sandbox`] registers and
+/// Rhai's standard packages. Operators such as `-` and property getters such
+/// as `get$len` are among them.
 static SANDBOX_FUNCTIONS: LazyLock<HashMap<String, Vec<usize>>> = LazyLock::new(|| {
     let mut functions: HashMap<String, Vec<usize>> = HashMap::new();
-    for signature in SANDBOX.gen_fn_signatures(true) {
-        if let Some((name, arguments)) = parse_call(&signature) {
-            functions.entry(name.to_owned()).or_default().push(arguments);
-        }
+    let public = SANDBOX.collect_fn_metadata(
+        None,
+        |info| {
+            matches!(info.metadata.access, rhai::FnAccess::Public)
+                .then(|| (info.metadata.name.to_string(), info.metadata.num_params))
+        },
+        true,
+    );
+    for (name, arguments) in public {
+        functions.entry(name).or_default().push(arguments);
     }
     functions
 });
@@ -419,10 +481,9 @@ fn keyword_arguments(name: &str) -> Option<RangeInclusive<usize>> {
     }
 }
 
-/// The name and the number of arguments in a function signature, as
-/// `gen_fn_signatures` writes it (`name(a: T, b: U) -> R`) or as a
-/// "function not found" error does (`name (T, U)`). A type may itself hold
-/// `()`, `<..>` or `[..]`. `None` for a bare name.
+/// The name and the number of arguments in a "function not found" error's
+/// text (`name (T, U)`). A type may itself hold `()`, `<..>` or `[..]`.
+/// `None` for a bare name.
 fn parse_call(signature: &str) -> Option<(&str, usize)> {
     let (name, rest) = signature.split_once('(')?;
     let mut depth = 0usize;
@@ -479,18 +540,6 @@ thread_local! {
 #[cfg(test)]
 fn parse_count() -> u64 {
     PARSES.with(std::cell::Cell::get)
-}
-
-#[cfg(test)]
-thread_local! {
-    /// The doc-comment rewrites of the last compile on this thread: the byte
-    /// offset each character went in at, in the text as it was then.
-    static REWRITES: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-#[cfg(test)]
-fn last_rewrites() -> Vec<usize> {
-    REWRITES.with(|log| log.borrow().clone())
 }
 
 /// Rate limit for one rule's script-failure warnings.
@@ -585,43 +634,24 @@ impl RuleScript {
     fn parse(source: &str, lenient: bool) -> Result<Self, CustomRuleError> {
         #[cfg(test)]
         PARSES.with(|c| c.set(c.get() + 1));
-        #[cfg(test)]
-        REWRITES.with(|log| log.borrow_mut().clear());
         // The request fields are declared as variables, not constants, so the
         // optimizer does not fold these placeholder values into the script.
         let mut fields = rhai::Scope::new();
         for name in SCRIPT_VARIABLES {
             fields.push_dynamic(name, rhai::Dynamic::UNIT);
         }
-        let mut text = Cow::Borrowed(source);
-        let mut strict = true;
-        let mut rewrites = 0usize;
-        let ast = loop {
-            let engine: &rhai::Engine = if strict { &SANDBOX } else { &SANDBOX_LENIENT };
-            let error = match engine.compile_expression_with_scope(&fields, &text) {
-                Ok(ast) => break ast,
-                Err(error) => error,
-            };
-            // An error a doc comment produces, at a doc comment: read it as the
-            // plain comment it was before the `metadata` feature, then compile
-            // again. Each rewrite turns one opener into a plain one, so none
-            // is rewritten twice.
-            if rewrites < MAX_DOC_COMMENT_REWRITES
-                && let Some((at, plain)) = doc_comment_at(&text, &error)
-            {
-                text.to_mut().insert(at, plain);
-                rewrites = rewrites.saturating_add(1);
-                #[cfg(test)]
-                REWRITES.with(|log| log.borrow_mut().push(at));
-                continue;
-            }
+        let compile = |engine: &rhai::Engine| {
+            contain_panic(|| engine.compile_expression_with_scope(&fields, source))
+                .map_err(|ScriptPanic| CustomRuleError::ScriptPanicked)
+        };
+        let ast = match compile(&SANDBOX)? {
+            Ok(ast) => ast,
             // Strict variables are checked when parsing only; the AST runs the
             // same on `SANDBOX`, where the name is a missing name.
-            if lenient && strict && matches!(error.err_type(), rhai::ParseErrorType::VariableUndefined(_)) {
-                strict = false;
-                continue;
+            Err(error) if lenient && matches!(error.err_type(), rhai::ParseErrorType::VariableUndefined(_)) => {
+                compile(&SANDBOX_LENIENT)?.map_err(|error| CustomRuleError::Script(error.to_string()))?
             }
-            return Err(CustomRuleError::Script(error.to_string()));
+            Err(error) => return Err(CustomRuleError::Script(error.to_string())),
         };
         let words = identifiers(source);
         let map_capable = source.contains("#{")
@@ -636,10 +666,19 @@ impl RuleScript {
         })
     }
 
-    /// Run the compiled expression against the raw request fields.
+    /// Run the compiled expression against the raw request fields. A panic
+    /// inside the scripting library ends the run in a runtime error
+    /// ([`SCRIPT_PANICKED`]), which is not a missing name.
     fn run(&self, ctx: &RequestCtx) -> Result<rhai::Dynamic, Box<rhai::EvalAltResult>> {
         let mut scope = request_scope(ctx);
-        SANDBOX.eval_ast_with_scope::<rhai::Dynamic>(&mut scope, &self.ast)
+        contain_panic(|| SANDBOX.eval_ast_with_scope::<rhai::Dynamic>(&mut scope, &self.ast)).unwrap_or_else(
+            |ScriptPanic| {
+                Err(Box::new(rhai::EvalAltResult::ErrorRuntime(
+                    SCRIPT_PANICKED.into(),
+                    rhai::Position::NONE,
+                )))
+            },
+        )
     }
 
     /// Evaluate the compiled expression against the raw request fields.
@@ -665,10 +704,12 @@ impl RuleScript {
     /// returns something other than a boolean or `()`, exceeds the bound, or,
     /// for a rule other than Allow, fails in any other way: a failing Block,
     /// Challenge or Log script matches, so the rule would match every request
-    /// like this one. The run is not counted or logged as a script failure.
+    /// like this one. A panic inside the scripting library refuses it for
+    /// every action. The run is not counted or logged as a script failure.
     fn dry_run(&self, action: &RuleAction) -> Result<(), CustomRuleError> {
         let mut scope = request_scope(&dry_run_request());
-        let result = bounded_sandbox().eval_ast_with_scope::<rhai::Dynamic>(&mut scope, &self.ast);
+        let result = contain_panic(|| bounded_sandbox().eval_ast_with_scope::<rhai::Dynamic>(&mut scope, &self.ast))
+            .map_err(|ScriptPanic| CustomRuleError::ScriptPanicked)?;
         match self.classify(result) {
             Outcome::Verdict(_) => Ok(()),
             Outcome::NotBoolean(type_name) => Err(CustomRuleError::ScriptResult(type_name)),
@@ -765,84 +806,6 @@ fn innermost(error: &rhai::EvalAltResult) -> &rhai::EvalAltResult {
         error = inner.as_ref();
     }
     error
-}
-
-/// The most doc comments one compile reads as plain comments. Each one costs
-/// a compile up to its position, so the bound keeps a stored script full of
-/// them from taking a quadratic load time; a script with more is refused.
-const MAX_DOC_COMMENT_REWRITES: usize = 256;
-
-/// Where `error` stands on a doc comment Rhai refuses in an expression: the
-/// byte offset in `source` to insert the returned character at, which makes
-/// the opener a plain comment (`///` becomes `////`, `/**` becomes `/***`),
-/// as Rhai read it without its `metadata` feature.
-///
-/// Only an error a doc comment produces is taken: the comment quoted as
-/// unexpected input, a missing token, a misplaced doc comment, or a property
-/// or a switch case expected where the comment stands. The offset comes from
-/// the position Rhai's lexer reports and is used only when the source there
-/// is a doc-comment opener and, when the error quotes the comment, that
-/// comment. Rhai counts lines at `\n` and columns in characters from 1, at
-/// most `u16::MAX` each, except that:
-///
-/// - it counts a `\${` escape as two characters, so the column is short on a
-///   line with one before the comment, and nothing is rewritten there;
-/// - it counts a new line at a lone CR that ends a line comment or follows a
-///   back-tick, and none at a newline after a quote in a raw string. These
-///   are not mirrored: after one, the position points at a neighbouring line,
-///   so a doc comment further on is not found and the script is refused.
-fn doc_comment_at(source: &str, error: &rhai::ParseError) -> Option<(usize, char)> {
-    // Each error taken here comes from the kind of token at a position, never
-    // from what a string literal holds, and the lenient retry does not clear
-    // it. A rewrite that a miscounted line puts into a literal or a comment
-    // therefore leaves the comment that caused the error in place: the next
-    // compile fails on it at the same position, the source there now reads
-    // `////` or `/***`, and the script is refused. It never loads changed.
-    // Errors that a literal's text or the lenient retry can clear (a misspelt
-    // variable, a duplicated map property or switch case) are never taken.
-    let quoted = match error.err_type() {
-        rhai::ParseErrorType::BadInput(rhai::LexError::UnexpectedInput(token))
-            if token.starts_with("///") || token.starts_with("/**") =>
-        {
-            Some(token.as_str())
-        }
-        rhai::ParseErrorType::MissingToken(..)
-        | rhai::ParseErrorType::WrongDocComment
-        | rhai::ParseErrorType::PropertyExpected
-        | rhai::ParseErrorType::ExprExpected(_) => None,
-        _ => return None,
-    };
-    let position = error.position();
-    let (line, column) = (position.line()?, position.position()?);
-    if line >= usize::from(u16::MAX) || column >= usize::from(u16::MAX) {
-        return None;
-    }
-    let mut start = 0usize;
-    for _ in 1..line {
-        let end = source.get(start..)?.find('\n')?;
-        start = start.checked_add(end)?.checked_add(1)?;
-    }
-    let (in_line, _) = source
-        .get(start..)?
-        .char_indices()
-        .take_while(|&(_, c)| c != '\n')
-        .nth(column.checked_sub(1)?)?;
-    let offset = start.checked_add(in_line)?;
-    if source.get(start..offset)?.contains("\\${") {
-        return None;
-    }
-    let rest = source.get(offset..)?;
-    let plain = if rest.starts_with("///") && !rest.starts_with("////") {
-        '/'
-    } else if rest.starts_with("/**") && !rest.starts_with("/***") {
-        '*'
-    } else {
-        return None;
-    };
-    if quoted.is_some_and(|token| !rest.starts_with(token)) {
-        return None;
-    }
-    Some((offset.checked_add(2)?, plain))
 }
 
 /// The identifiers in `source`: every maximal run of ASCII letters, digits
@@ -1209,15 +1172,20 @@ impl CustomRulesEngine {
         None
     }
 
-    /// Evaluate `rule`'s script. Every outcome other than a boolean or `()`
-    /// is counted and warned about at most once a minute per rule. A
-    /// non-boolean result or a missing name does not match; any other failure
-    /// makes a Block, Challenge or Log rule match, and an Allow rule not.
+    /// Evaluate `rule`'s script and settle its outcome ([`Self::settle`]).
     fn eval_script(ctx: &RequestCtx, rule: &CustomRule, script: &RuleScript) -> Verdict {
+        Self::settle(rule, script, &script.outcome(ctx))
+    }
+
+    /// The verdict for one outcome of `rule`'s script. Every outcome other
+    /// than a boolean or `()` is counted and warned about at most once a
+    /// minute per rule. A non-boolean result or a missing name does not match;
+    /// any other failure makes a Block, Challenge or Log rule match, and an
+    /// Allow rule not.
+    fn settle(rule: &CustomRule, script: &RuleScript, outcome: &Outcome) -> Verdict {
         let detecting = !matches!(rule.action, RuleAction::Allow);
-        let outcome = script.outcome(ctx);
         // The error, or the type name of a result that is not a boolean.
-        let (class, verdict, message, cause) = match &outcome {
+        let (class, verdict, message, cause) = match outcome {
             Outcome::Verdict(matched) => return Verdict::from_match(*matched),
             Outcome::NotBoolean(type_name) => (
                 "result_type",
@@ -1396,6 +1364,9 @@ pub enum CustomRuleError {
     /// The script did not finish its validation run within
     /// [`DRY_RUN_MAX_STEPS`] steps and [`DRY_RUN_MAX_TIME`].
     ScriptBudget,
+    /// The scripting library panicked while compiling the script or during
+    /// its validation run.
+    ScriptPanicked,
     /// Neither a condition nor a script: the rule could never match.
     Empty,
     /// `action_status` is outside 100-599.
@@ -1441,6 +1412,10 @@ impl fmt::Display for CustomRuleError {
                 f,
                 "script did not finish within the validation budget on a plain GET / request, and \
                  would take at least as long on every request"
+            ),
+            Self::ScriptPanicked => write!(
+                f,
+                "the scripting library stopped with an internal error on this script; rewrite it"
             ),
             Self::ScriptFunction(name) => write!(
                 f,
@@ -3924,75 +3899,6 @@ mod tests {
         assert!(logged.contains(r#"rule_name="Block admin\nFAKE line""#), "{logged}");
     }
 
-    /// Rhai's own function metadata for the sandbox.
-    fn sandbox_metadata() -> Vec<serde_json::Value> {
-        let json = SANDBOX.gen_fn_metadata_to_json(true).expect("metadata");
-        let doc: serde_json::Value = serde_json::from_str(&json).expect("JSON");
-        doc.get("functions")
-            .and_then(serde_json::Value::as_array)
-            .cloned()
-            .expect("a function list")
-    }
-
-    /// T-17: the table of function names and argument counts is exactly what
-    /// Rhai reports for the sandbox, so a change in Rhai's signature text
-    /// cannot go unnoticed.
-    #[test]
-    fn the_function_table_matches_rhai_metadata() {
-        let mut from_rhai: Vec<(String, usize)> = sandbox_metadata()
-            .iter()
-            .map(|f| {
-                let name = f
-                    .get("name")
-                    .and_then(serde_json::Value::as_str)
-                    .expect("a name")
-                    .to_owned();
-                let params = usize::try_from(
-                    f.get("numParams")
-                        .and_then(serde_json::Value::as_u64)
-                        .expect("numParams"),
-                )
-                .expect("small");
-                (name, params)
-            })
-            .collect();
-        let mut table: Vec<(String, usize)> = SANDBOX_FUNCTIONS
-            .iter()
-            .flat_map(|(name, arities)| arities.iter().map(move |n| (name.clone(), *n)))
-            .collect();
-        from_rhai.sort();
-        table.sort();
-        assert!(from_rhai.len() > 500, "{}", from_rhai.len());
-        assert_eq!(table, from_rhai);
-    }
-
-    /// T-18 (the signature half): a sandbox function that returns a map takes
-    /// a map, so only the names `map_capable` looks for make a map from
-    /// nothing.
-    #[test]
-    fn only_map_arguments_give_maps() {
-        let mut map_returning = 0;
-        for f in sandbox_metadata() {
-            if f.get("returnType").and_then(serde_json::Value::as_str) != Some("Map") {
-                continue;
-            }
-            map_returning += 1;
-            let params = f
-                .get("params")
-                .and_then(serde_json::Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            assert!(
-                params.iter().any(|p| p
-                    .get("type")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(|t| t.contains("Map"))),
-                "{f}"
-            );
-        }
-        assert!(map_returning > 0);
-    }
-
     /// T-18 (the script half): the names that can make a map from nothing,
     /// and a map literal, make a script map-capable; nothing else does.
     #[test]
@@ -4119,11 +4025,10 @@ mod tests {
         }
     }
 
-    /// The rewrite happens where Rhai's lexer reports the comment, so text in
-    /// a string literal is never changed, before or after the comment, in
-    /// any quoting.
+    /// Text in a string literal is never read as a comment, before or after a
+    /// doc comment, in any quoting.
     #[test]
-    fn doc_comment_rewrites_leave_string_literals_unchanged() {
+    fn doc_comments_leave_string_literals_unchanged() {
         let engine = stored(
             "block",
             "path == \"///\" || /** note */ query == \"/**\" || /// note\n user_agent == #\"///\"# || \
@@ -4151,10 +4056,10 @@ mod tests {
         }
     }
 
-    /// Positions Rhai reports after CRLF line ends, characters of several
-    /// bytes, escapes and a closure: the comment is found and rewritten.
+    /// Doc comments after CRLF line ends, characters of several bytes,
+    /// escapes and a closure are comments.
     #[test]
-    fn doc_comments_are_found_after_any_text_on_their_line() {
+    fn doc_comments_after_any_text_on_their_line_are_comments() {
         for script in [
             "path.contains(\"admin\")\r\n/// crlf\r\n|| path == \"\\u4e2d\"",
             "path == \"\u{4e2d}\u{6587}\" || path.contains(\"admin\") /// after wide characters",
@@ -4170,44 +4075,9 @@ mod tests {
         }
     }
 
-    /// Rhai's column is one short per `\${` escape before the comment on its
-    /// line, so the opener is not where the error points and the script is
-    /// refused as before; nothing is rewritten, not even a string literal that
-    /// the short column points at. A `\$` without `{` does not shift it.
-    #[test]
-    fn doc_comments_are_not_rewritten_where_the_column_is_short() {
-        for script in [
-            r#"`a\${b}` == path || path.contains("admin") /// note"#,
-            r#"`\${\${\${\${\${` + "///" /// note"#,
-        ] {
-            assert!(from_db_rule(&script_row("block", script)).is_err(), "{script}");
-        }
-        let escaped = stored("block", r#"path == "///" || `\$` == path /// note"#);
-        assert!(escaped.check(&ctx_with("///", "")).is_some());
-        assert!(escaped.check(&ctx_with("////", "")).is_none());
-        // The same comment after a back-tick string on an earlier line.
-        let engine = stored("block", "`a\\${b}` == path ||\npath.contains(\"admin\") /// note");
-        assert!(engine.check(&ctx_with("/admin", "")).is_some());
-    }
-
-    /// One compile rewrites at most [`MAX_DOC_COMMENT_REWRITES`] doc comments,
-    /// each once, so a stored script full of them cannot make the load
-    /// quadratic; a script with more is refused.
-    #[test]
-    fn doc_comment_rewrites_are_bounded() {
-        let script = |n: usize| format!("{}path.contains(\"admin\")", "/// note\n".repeat(n));
-        let engine = stored("block", &script(MAX_DOC_COMMENT_REWRITES));
-        assert!(engine.check(&ctx_with("/admin", "")).is_some());
-        let refused = from_db_rule(&script_row("block", &script(MAX_DOC_COMMENT_REWRITES + 1)))
-            .map(|_| ())
-            .map_err(|e| format!("{e:#}"));
-        assert!(refused.as_ref().is_err_and(|e| e.contains("/// note")), "{refused:?}");
-    }
-
     /// Doc comments where Rhai expects a map property, a property name after
-    /// `.` or `?.`, or a switch case: Rhai reports `PropertyExpected` or
-    /// `ExprExpected` there, not the comment. Each loads as the plain comment
-    /// it was on 8a97424 and gives the verdicts the plain comment gives.
+    /// `.` or `?.`, or a switch case: each loads as the plain comment it was
+    /// on 8a97424 and gives the verdicts the plain comment gives.
     #[test]
     fn doc_comments_where_a_property_or_a_case_is_expected_compile_as_plain_comments() {
         for (script, matched) in [
@@ -4255,16 +4125,14 @@ mod tests {
         }
     }
 
-    /// R5-1: after a lone CR, a back-tick string opened before a lone CR, or a
-    /// raw string with a quote at a line end, Rhai 1.27's line count is off by
-    /// one, so the error of a misspelt variable or a duplicate key can point at
-    /// a `///` or `/**` in a string literal on the line before or after it.
-    /// Those errors are not ones a doc comment produces, so nothing is
-    /// rewritten: the round-5 review's five aligned scripts load unchanged,
-    /// with the 8a97424 verdicts (`targeted_base_verdicts.tsv`), or, like the
-    /// duplicate key that 8a97424 never compiled either, are refused. An
-    /// Allow rule still does not match a path the Allow path gate refuses,
-    /// such as `///` with its empty segments, whatever the rule says.
+    /// R5-1: the round-5 review's five aligned scripts put a misspelt
+    /// variable or a duplicate key next to a `///` or `/**` in a string
+    /// literal, after a lone CR, a back-tick string opened before a lone CR, or
+    /// a raw string with a quote at a line end. They load unchanged, with the
+    /// 8a97424 verdicts (`targeted_base_verdicts.tsv`), or, like the duplicate
+    /// key that 8a97424 never compiled either, are refused. An Allow rule
+    /// still does not match a path the Allow path gate refuses, such as `///`
+    /// with its empty segments, whatever the rule says.
     #[test]
     fn errors_a_doc_comment_does_not_produce_change_no_string_literal() {
         let paths = ["///", "////", "/**", "/***", "k///", "k////", "q", "/"];
@@ -4300,7 +4168,6 @@ mod tests {
             ),
         ] {
             assert!(RuleScript::compile_stored(&script).is_ok(), "{script:?}");
-            assert_eq!(last_rewrites(), Vec::<usize>::new(), "{script:?}");
             for action in ["block", "allow"] {
                 let engine = stored(action, &script);
                 for (path, base) in paths.iter().zip(matched) {
@@ -4324,7 +4191,221 @@ mod tests {
             refused.as_ref().is_err_and(|e| e.contains("Duplicated property")),
             "{refused:?}"
         );
-        assert_eq!(last_rewrites(), Vec::<usize>::new());
+    }
+
+    /// R6-1: a map literal with a key written twice, used as a switch case,
+    /// after a lone CR or a raw string with a quote at a line end, as the
+    /// round-6 review aligned them: the raw-string script, the two lone-CR
+    /// scripts (with and without a third key that differs from the named one
+    /// by one character), and the switch clauses of the five generated
+    /// scripts that loaded changed. Rhai reads such a case as not a literal,
+    /// so each script is refused at load and at validation, as 8a97424
+    /// refused it, and never loads changed.
+    #[test]
+    fn switch_case_duplicate_keys_never_load() {
+        let scripts = [
+            format!(
+                "user_agent == #\"x\"\n\"# || switch parse_json(query) {{ #{{\"k///\": 1,\n{}\"k///\": 2}} => true, \
+                 _ => path == \"/x\" }}",
+                " ".repeat(37)
+            ),
+            "path == \"a\" // c\r|| switch parse_json(query) { #{`k\n///x`: 1, `k\nzzzx`: 2,\n`k\n///x`: 3} => true, \
+             _ => false }"
+                .to_owned(),
+            "path == \"a\" // c\r|| switch parse_json(query) { #{`k\n///x`: 1, `k\n@//x`: 2,\n`k\n///x`: 3} => true, \
+             _ => false }"
+                .to_owned(),
+            "switch user_agent { #{\"x\\\"///\": 1, // c\r\"x\\\"\\\n///\": 2} => true, _ => user_agent == `\r中///文` }"
+                .to_owned(),
+            " // plain /// and /** 中\nswitch path { #{#\"é/**\"#: 1, // crlf ///\r\n // plain /// and /** 中\n /// c\r\
+             \"é\\\n/**\": 2} => true, _ => path == \"${///}\" }"
+                .to_owned(),
+            " /* a /** nested */ /// b */  // c\rswitch user_agent { #{\"é\\x2F**\": 1,\n\"é\\\n/**\": 2} => true, _ => \
+             user_agent == \"a/\\\n//b\" }"
+                .to_owned(),
+            " /// doc 中文\n /**/  /** multi\r\n line 😀 */ switch path { #{##\"/**/\"##: 1, // c\r // crlf ///\r\n\r\n`\n\
+             /**/`: 2} => true, _ => path == #\"/**/\"# }"
+                .to_owned(),
+            "  // c\r\r\nswitch path { #{`\r\n/**`: 1, /*** long */  //// long\n\n`\r\n/**`: 2} => true, _ => path == \
+             \"x\\\"///\" }"
+                .to_owned(),
+        ];
+        for script in &scripts {
+            let loaded = from_db_rule(&script_row("block", script))
+                .map(|_| ())
+                .map_err(|e| format!("{e:#}"));
+            assert!(
+                loaded.as_ref().is_err_and(|e| e.contains("literal expression")),
+                "{script:?}: {loaded:?}"
+            );
+            let validated = validate_custom_rule(&create_as("block", script));
+            assert!(
+                matches!(&validated, Err(CustomRuleError::Script(e)) if e.contains("literal expression")),
+                "{script:?}: {validated:?}"
+            );
+        }
+    }
+
+    /// Doc comments load wherever they stand and however many there are, as
+    /// on 8a97424, and give the verdicts of their plain-comment twin: after a
+    /// `\${` escape on their line, after a lone CR that ends a line comment or
+    /// follows a back-tick, after a raw string with a quote at a line end,
+    /// and 257 or 1,000 of them in one script.
+    #[test]
+    fn doc_comments_anywhere_and_in_any_number_are_comments() {
+        let many = |n: usize| format!("{}path.contains(\"admin\")", "/// note\n".repeat(n));
+        let scripts = [
+            r#"`a\${b}` == path || path.contains("admin") /// note"#.to_owned(),
+            "path == \"q\" // c\r/// after lone CR\n|| path.contains(\"admin\")".to_owned(),
+            "user_agent == `\rx` || path.contains(\"admin\") /// note".to_owned(),
+            "user_agent == #\"x\"\n\"# || path.contains(\"admin\") /// note".to_owned(),
+            many(257),
+            many(1_000),
+        ];
+        for script in &scripts {
+            let twin = script.replace("///", "////");
+            for action in ["block", "allow"] {
+                let (engine, plain) = (stored(action, script), stored(action, &twin));
+                for (path, expected) in [("/admin", true), ("/", false)] {
+                    let ctx = ctx_with(path, "");
+                    assert_eq!(engine.check(&ctx).is_some(), expected, "{action} {script:?} on {path}");
+                    assert_eq!(
+                        plain.check(&ctx).is_some(),
+                        expected,
+                        "twin: {action} {script:?} on {path}"
+                    );
+                }
+            }
+        }
+        // A string result (class R): it loads and never matches.
+        let string = r#"`\${\${\${\${\${` + "///" /// note"#;
+        for action in ["block", "allow"] {
+            let engine = stored(action, string);
+            for path in ["/admin", "/", "///"] {
+                assert!(engine.check(&ctx_with(path, "")).is_none(), "{action} on {path}");
+            }
+        }
+        let row = script_row("block", &many(1_000));
+        let started = Instant::now();
+        assert!(from_db_rule(&row).is_ok());
+        let elapsed = started.elapsed();
+        assert!(elapsed < std::time::Duration::from_millis(100), "{elapsed:?}");
+    }
+
+    /// Rhai reads `///` and `/**` as plain comments: its `metadata` feature,
+    /// which makes them doc comments that an expression refuses, is off. The
+    /// engines are called directly, not through [`RuleScript`]. Any build of
+    /// the test graph that turns `metadata` on (a dev-dependency, a member's
+    /// feature, `--all-features`) fails here, and the release graph is a
+    /// subset of the test graph; `deny.toml` bans the feature as well.
+    #[test]
+    fn rhai_reads_doc_comments_as_plain_comments() {
+        let (bounded, bare) = (bounded_sandbox(), rhai::Engine::new());
+        for engine in [&*SANDBOX, &*SANDBOX_LENIENT, &bounded, &bare] {
+            for script in ["/// x\ntrue", "/** x */ true", "true /**/", "#{a: /// k\n 1}.a == 1"] {
+                let compiled = engine.compile_expression(script).map(|_| ());
+                assert!(compiled.is_ok(), "{script:?}: {compiled:?}");
+            }
+        }
+    }
+
+    /// The sandbox's function table is Rhai's own registry
+    /// (`Engine::collect_fn_metadata`): one `name/arguments` line per
+    /// registered function, sorted bytewise, equal to `sandbox_functions.txt`.
+    /// The sandbox's `parse_json` and `to_json` stand beside Rhai's.
+    ///
+    /// A Rhai upgrade that changes the table changes this file. For each line
+    /// that changes, read the function's signature in the Rhai source, then:
+    ///
+    /// 1. if it can return a map from arguments that are not maps, add its
+    ///    name to the names that make a script map-capable
+    ///    ([`RuleScript::parse`]);
+    /// 2. if it is a by-value native function that can panic, sleep or call
+    ///    back into the interpreter, shadow it in [`sandbox`];
+    /// 3. run the missing-name tests again.
+    ///
+    /// The failure message holds the table as the new build sees it, ready to
+    /// replace the file. Typed signatures come from a scratch crate outside
+    /// this workspace that builds the same sandbox with Rhai's `metadata`
+    /// feature, which stays out of this workspace's graph.
+    #[test]
+    fn the_function_table_is_rhai_s_own() {
+        let mut table: Vec<String> = SANDBOX_FUNCTIONS
+            .iter()
+            .flat_map(|(name, arities)| arities.iter().map(move |n| format!("{name}/{n}")))
+            .collect();
+        table.sort();
+        let expected: Vec<&str> = include_str!("sandbox_functions.txt").lines().collect();
+        assert_eq!(table, expected, "the table this build sees:\n{}\n", table.join("\n"));
+        for entry in ["parse_json/1", "to_json/1"] {
+            assert_eq!(table.iter().filter(|e| *e == entry).count(), 2, "{entry}");
+        }
+        assert!(table.len() > 800, "{}", table.len());
+    }
+
+    /// The table from Rhai's registry still tells a missing name (no match)
+    /// from an error the data causes (a detecting rule fails closed).
+    #[test]
+    fn the_table_still_separates_missing_names_from_type_errors() {
+        let misspelt = stored("block", r#"path.startswith("/a")"#);
+        assert_eq!(verdict(&misspelt, &ctx_with("/a", "")), None);
+        // `contains` takes two arguments, only not an integer and a string.
+        let wrong_type = stored(
+            "block",
+            r#"parse_json(query).a.contains("x") || query.contains("union")"#,
+        );
+        assert_eq!(
+            verdict(&wrong_type, &ctx_with("/", r#"{"a":1,"u":"union"}"#)).as_deref(),
+            Some(FAILED_CLOSED)
+        );
+        let script = r#"to_jsn(#{}) == "" || path == "/x""#;
+        assert_eq!(verdict(&stored("block", script), &ctx_with("/x", "")), None);
+        assert_eq!(
+            validate_custom_rule(&create_as("block", script)),
+            Err(CustomRuleError::ScriptFunction("to_jsn".into()))
+        );
+    }
+
+    /// `parse_json` reads strict JSON and never evaluates its input, and
+    /// `to_json` writes standard JSON, by every spelling a script can call
+    /// them with: the sandbox registers both, so the results do not depend on
+    /// Rhai's features. Each line is the result with Rhai's `metadata`
+    /// feature (`parse-json-m126.txt` of the round-7 probes, equal to
+    /// `parse-json-n126.txt`).
+    #[test]
+    fn parse_json_is_strict_in_every_spelling() {
+        const EXPECTED: &str = include_str!("parse_json_cases.txt");
+        let mut lines = Vec::new();
+        for spelling in [
+            "parse_json(query)",
+            "query.parse_json()",
+            "Fn(\"parse_json\").call(query)",
+            "call(Fn(\"parse_\" + \"json\"), query)",
+            "[query].map(\"parse_json\")[0]",
+            "[query].map(\"parse_\" + \"json\")[0]",
+            "query.parse_json().to_json()",
+            "to_json(parse_json(query))",
+        ] {
+            let script = RuleScript::compile(spelling).expect("compiles");
+            for input in [
+                r#"{"a": type_of(1)}"#,
+                r#"{"a": 1 + 1}"#,
+                r#"{"a": sleep(1e300)}"#,
+                r#"{"a":1,"b":[1,2.5,"x",null,true],"c":{"d":"\u001b\/"}}"#,
+                r#"{"a":1,"a":2}"#,
+                "[1,2]",
+                "18446744073709551615",
+                "{'a': 1}",
+            ] {
+                let result = match script.run(&ctx_with("/", input)) {
+                    Ok(value) => format!("ok {}:{value:?}", value.type_name()),
+                    Err(error) => format!("err {}", error.to_string().replace('\n', " | ")),
+                };
+                lines.push(format!("{spelling} <- {input}: {result}"));
+            }
+        }
+        let got = lines.join("\n") + "\n";
+        assert_eq!(got, EXPECTED);
     }
 
     /// Xorshift: one seed, the same scripts on every run.
@@ -4340,22 +4421,22 @@ mod tests {
             usize::try_from(x % u64::try_from(n.max(1)).unwrap()).unwrap()
         }
 
-        fn choose(&mut self, items: &[&'static str]) -> &'static str {
+        fn choose<T: Copy + Default>(&mut self, items: &[T]) -> T {
             items.get(self.pick(items.len())).copied().unwrap_or_default()
         }
     }
 
-    /// A generated script (the round-5 review's generator), with the byte
-    /// offset of every doc-comment opener written into it.
+    /// A generated script (the round-5 and round-6 reviews' generator), with
+    /// the byte offset of every doc-comment opener written into it.
     #[derive(Default)]
     struct Generated {
         src: String,
         openers: Vec<usize>,
-        /// Holds a lone CR or a raw string with a quote at a line end, after
-        /// which Rhai's line count is off.
-        drift: bool,
-        /// Holds a `\${` escape, after which Rhai's column is short.
-        short_column: bool,
+        /// The decoded keys of its switch cases' maps.
+        keys: Vec<String>,
+        /// Holds a switch case Rhai may refuse: a case or a map key written
+        /// twice, or a case that is not a constant.
+        refusable: bool,
     }
 
     impl Generated {
@@ -4386,8 +4467,8 @@ mod tests {
                     g.sep(rng, drift);
                 }
                 g.clause(rng, drift);
-                // A misspelt variable on a line of its own: where the line
-                // count is off, its error points at the line before or after.
+                // A misspelt variable on a line of its own: where Rhai's line
+                // count drifts, an error points at the line before or after.
                 if drift && rng.pick(3) == 0 {
                     g.push(" ||\n");
                     g.push(&" ".repeat(rng.pick(24)));
@@ -4401,6 +4482,22 @@ mod tests {
                 g.sep(rng, drift);
             }
             g
+        }
+
+        /// The source with every opener the generator wrote made plain
+        /// (`///` to `////`, `/**` to `/***`): the script as Rhai without its
+        /// `metadata` feature, and 8a97424, read it whatever the features.
+        fn twin(&self) -> String {
+            let mut twin = self.src.clone();
+            for &at in self.openers.iter().rev() {
+                let plain = if self.src.get(at..).is_some_and(|rest| rest.starts_with("///")) {
+                    '/'
+                } else {
+                    '*'
+                };
+                twin.insert(at + 2, plain);
+            }
+            twin
         }
 
         fn push(&mut self, s: &str) {
@@ -4433,19 +4530,15 @@ mod tests {
                     13 => self.push(" //// long\n"),
                     14 => self.push(" /*** long */ "),
                     15 => self.opener("\t", "///", "\n"),
-                    16 => {
-                        self.drift = true;
-                        self.push(" // c\r");
-                    }
-                    _ => {
-                        self.drift = true;
-                        self.opener(" ", "/// c", "\r");
-                    }
+                    16 => self.push(" // c\r"),
+                    _ => self.opener(" ", "/// c", "\r"),
                 }
             }
         }
 
-        fn lit(&mut self, rng: &mut Rng, drift: bool, value: &str) {
+        /// Write `value` as a string literal; `false` when the literal is not
+        /// a constant (it interpolates).
+        fn lit(&mut self, rng: &mut Rng, drift: bool, value: &str) -> bool {
             let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
             let raw = !value.contains("\"#");
             let tick = !value.contains('`');
@@ -4478,7 +4571,6 @@ mod tests {
                 3 if raw => self.push(&format!("#\"{value}\"#")),
                 4 if raw => self.push(&format!("##\"{value}\"##")),
                 5 if tick => {
-                    self.short_column |= value.contains("${");
                     let lead = rng.choose(&["\n", "\r\n", ""]);
                     self.push(&format!("`{lead}{}`", value.replace("${", "\\${")));
                 }
@@ -4488,28 +4580,41 @@ mod tests {
                     self.push(&format!("\"{escaped}\""));
                     self.sep(rng, drift);
                     self.push("}`");
+                    return false;
                 }
                 7 if tick && !value.contains("${") && value.starts_with('/') => {
                     self.push("`/${");
                     self.sep(rng, drift);
                     self.push(&format!("\"{}\"}}`", escaped.get(1..).unwrap_or_default()));
+                    return false;
                 }
-                8 if raw => {
-                    self.drift = true;
+                8 if raw => self.push(&format!("#\"{value}\"\n\"#")),
+                9 if tick && !value.contains("${") => self.push(&format!("`\r{value}`")),
+                _ => self.push(&format!("\"{escaped}\"")),
+            }
+            true
+        }
+
+        /// A map key: a plain, escaped or raw string literal.
+        fn key(&mut self, rng: &mut Rng, drift: bool, value: &str) {
+            let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+            match rng.pick(if drift { 4 } else { 3 }) {
+                1 if !value.contains("\"#") => self.push(&format!("#\"{value}\"#")),
+                2 => self.push(&format!("\"{}\"", escaped.replacen('/', "\\x2F", 1))),
+                3 if !value.contains("\"#") => {
                     self.push(&format!("#\"{value}\"\n\"#"));
-                }
-                9 if tick && !value.contains("${") => {
-                    self.drift = true;
-                    self.push(&format!("`\r{value}`"));
+                    self.keys.push(format!("{value}\"\n"));
+                    return;
                 }
                 _ => self.push(&format!("\"{escaped}\"")),
             }
+            self.keys.push(value.to_owned());
         }
 
         fn clause(&mut self, rng: &mut Rng, drift: bool) {
             let value = rng.choose(&Self::VALUES);
             let field = rng.choose(&["path", "query", "user_agent"]);
-            match rng.pick(5) {
+            match rng.pick(7) {
                 0 | 1 => {
                     self.push(field);
                     self.sep(rng, drift);
@@ -4533,7 +4638,7 @@ mod tests {
                     self.sep(rng, drift);
                     self.push(&format!("}}.k == {field}"));
                 }
-                _ => {
+                4 => {
                     self.push("(");
                     self.sep(rng, drift);
                     self.push(&format!("{field} == "));
@@ -4541,56 +4646,198 @@ mod tests {
                     self.sep(rng, drift);
                     self.push(")");
                 }
+                5 => self.switch_on_string(rng, drift, field),
+                _ => self.switch_on_map(rng, drift),
             }
         }
 
-        /// The rewrites in `log` (as [`last_rewrites`] gives them) that did
-        /// not go in right after the first two characters of an opener the
-        /// generator wrote: the byte offset in the generated source, or `None`
-        /// in a character an earlier rewrite inserted.
-        fn misplaced(&self, log: &[usize]) -> Vec<Option<usize>> {
-            let mut origin: Vec<Option<usize>> = (0..self.src.len()).map(Some).collect();
-            let mut misplaced = Vec::new();
-            for &at in log {
-                let opener = at.checked_sub(2).and_then(|i| origin.get(i).copied().flatten());
-                if !opener.is_some_and(|o| self.openers.contains(&o)) {
-                    misplaced.push(opener);
+        /// `switch field { case | case => true, ..., _ => false }`, with
+        /// comments at the case positions and around `|`.
+        fn switch_on_string(&mut self, rng: &mut Rng, drift: bool, field: &str) {
+            self.push(&format!("switch {field} {{"));
+            let mut used = Vec::new();
+            for arm in 0..=rng.pick(2) {
+                if arm > 0 {
+                    self.push(",");
                 }
-                origin.insert(at.min(origin.len()), None);
+                for alternative in 0..=rng.pick(1) {
+                    self.sep(rng, drift);
+                    if alternative > 0 {
+                        self.push("|");
+                        self.sep(rng, drift);
+                    }
+                    let value = rng.choose(&Self::VALUES);
+                    self.refusable |= used.contains(&value);
+                    used.push(value);
+                    self.refusable |= !self.lit(rng, drift, value);
+                }
+                self.sep(rng, drift);
+                self.push("=> true");
             }
-            misplaced
+            self.push(",");
+            self.sep(rng, drift);
+            self.push("_ => false }");
+        }
+
+        /// `switch parse_json(query) { #{key: 1, ...} => true, _ => false }`,
+        /// with comments around the keys.
+        fn switch_on_map(&mut self, rng: &mut Rng, drift: bool) {
+            self.push("switch parse_json(query) {");
+            self.sep(rng, drift);
+            self.push("#{");
+            let mut used = Vec::new();
+            for entry in 0..=rng.pick(2) {
+                if entry > 0 {
+                    self.push(",");
+                }
+                self.sep(rng, drift);
+                let value = rng.choose(&Self::VALUES);
+                self.refusable |= used.contains(&value);
+                used.push(value);
+                self.key(rng, drift, value);
+                self.push(": 1");
+            }
+            self.sep(rng, drift);
+            self.push("}");
+            self.sep(rng, drift);
+            self.push("=> true,");
+            self.sep(rng, drift);
+            self.push("_ => false }");
+        }
+
+        /// The requests the script and its twin are compared on: every value
+        /// and its plain-opener spelling as the path, `/`, and for the map
+        /// cases, a JSON query that names each key or its plain spelling, and
+        /// one that names every key.
+        fn requests(&self) -> Vec<RequestCtx> {
+            let plain = |s: &str| s.replace("///", "////").replace("/**", "/***");
+            let mut requests: Vec<RequestCtx> = Self::VALUES
+                .iter()
+                .flat_map(|value| [ctx_with(value, ""), ctx_with(&plain(value), "")])
+                .chain([ctx_with("/", "")])
+                .collect();
+            let json = |keys: &[String]| {
+                let entries: Vec<String> = keys
+                    .iter()
+                    .map(|k| format!("{}:1", serde_json::to_string(k).unwrap()))
+                    .collect();
+                format!("{{{}}}", entries.join(","))
+            };
+            for key in &self.keys {
+                requests.push(ctx_with("/", &json(std::slice::from_ref(key))));
+                requests.push(ctx_with("/", &json(&[plain(key)])));
+            }
+            if !self.keys.is_empty() {
+                requests.push(ctx_with("/", &json(&self.keys)));
+            }
+            requests
         }
     }
 
-    /// R5-1, generated: the round-5 review's generator writes scripts that mix
-    /// doc comments with look-alikes in strings of every quoting, comments,
-    /// escapes, CRLF, characters of several bytes and misspelt variables;
-    /// every other script also holds the line-count drift sources. Whatever a
-    /// script holds, a load never keeps a rewrite that is not on an opener the
-    /// generator wrote; a compile with one is refused. A script without a
-    /// drift source or a `\${` escape loads. With this seed, the compile loop
-    /// of round 5 loaded script 2,367 with a rewrite in a plain comment, made
-    /// on a misspelt variable's error.
+    /// A Block rule's verdict: a match, or a failure other than a missing
+    /// name (fail closed).
+    fn blocks(script: &RuleScript, ctx: &RequestCtx) -> bool {
+        matches!(script.outcome(ctx), Outcome::Verdict(true) | Outcome::Failed(_))
+    }
+
+    /// R5-1 and R6-1, generated: scripts that mix doc comments with
+    /// look-alikes in strings of every quoting, plain and nested comments,
+    /// escapes, CRLF, characters of several bytes, misspelt variables and
+    /// switch cases (strings, and maps with their keys), where every other
+    /// script also holds the line-count drift sources (a lone CR, a raw
+    /// string with a quote at a line end) and some a `\${` escape. Each is
+    /// compared with its twin, the same source with every doc-comment opener
+    /// made plain, as 8a97424 read it: it loads if and only if its twin loads,
+    /// with the same Block verdicts; and it loads unless it has a switch case
+    /// written twice, a map key written twice, or a case that is not a
+    /// constant.
     #[test]
-    fn generated_scripts_load_only_with_their_doc_comments_rewritten() {
-        const SCRIPTS: usize = 4_000;
+    fn generated_scripts_read_doc_comments_as_plain_comments() {
+        const SCRIPTS: usize = 2_000;
         let mut rng = Rng(7);
-        let (mut rewrites, mut misplaced_refused) = (0usize, 0usize);
+        let mut both_loaded = 0usize;
         for n in 0..SCRIPTS {
             let g = Generated::new(&mut rng, n % 2 == 1);
-            let loaded = RuleScript::compile_stored(&g.src).is_ok();
-            let log = last_rewrites();
-            let misplaced = g.misplaced(&log);
-            assert!(
-                !loaded || misplaced.is_empty(),
-                "loaded with a rewrite off its openers at {misplaced:?}: {:?}",
-                g.src
-            );
-            assert!(loaded || g.drift || g.short_column, "refused: {:?}", g.src);
-            rewrites += log.len();
-            misplaced_refused += usize::from(!misplaced.is_empty());
+            let twin = g.twin();
+            let (script, plain) = (RuleScript::compile_stored(&g.src), RuleScript::compile_stored(&twin));
+            assert_eq!(script.is_ok(), plain.is_ok(), "{:?}: {script:?}", g.src);
+            assert!(script.is_ok() || g.refusable, "refused: {:?}: {script:?}", g.src);
+            if let (Ok(script), Ok(plain)) = (script, plain) {
+                both_loaded += 1;
+                for ctx in g.requests() {
+                    assert_eq!(
+                        blocks(&script, &ctx),
+                        blocks(&plain, &ctx),
+                        "{:?} on {:?} {:?}",
+                        g.src,
+                        ctx.path,
+                        ctx.query
+                    );
+                }
+            }
         }
-        assert!(rewrites > SCRIPTS, "{rewrites} rewrites");
-        assert!(misplaced_refused > 0, "no misplaced rewrite was tried");
+        assert!(both_loaded > SCRIPTS / 2, "{both_loaded}");
+    }
+
+    /// A panic inside the scripting library is contained: [`contain_panic`]
+    /// catches it, the runtime error it becomes is a failure (class D), and a
+    /// Block rule fails closed on it while an Allow rule does not match; both
+    /// count it (the warning's rate limit records it). The test function
+    /// takes no argument, which keeps it out of the frame Rhai 1.26 aborts in.
+    #[test]
+    fn panics_in_the_scripting_library_are_contained() {
+        let mut engine = sandbox(true);
+        engine.register_fn("boom", || -> bool { panic!("boom") });
+        let caught = contain_panic(|| engine.eval_expression::<bool>("boom() || true"));
+        assert!(matches!(caught, Err(ScriptPanic)), "{caught:?}");
+
+        let panicked = || {
+            Err(Box::new(rhai::EvalAltResult::ErrorRuntime(
+                SCRIPT_PANICKED.into(),
+                rhai::Position::NONE,
+            )))
+        };
+        for (action, expected) in [
+            ("block", Verdict::FailedClosed),
+            ("challenge", Verdict::FailedClosed),
+            ("log", Verdict::FailedClosed),
+            ("allow", Verdict::NoMatch),
+        ] {
+            let rule = from_db_rule(&script_row(action, r#"path == "/""#)).expect("loads");
+            let script = rule.script.as_ref().expect("a script");
+            let outcome = script.classify(panicked());
+            assert!(matches!(outcome, Outcome::Failed(_)), "{outcome:?}");
+            assert_eq!(CustomRulesEngine::settle(&rule, script, &outcome), expected, "{action}");
+            assert_ne!(
+                script.failures.last_ms.load(Ordering::Relaxed),
+                FailureLog::NEVER,
+                "{action}: not counted"
+            );
+        }
+    }
+
+    /// Rhai issue #1190: a closure that reads the request field its array was
+    /// built from. Rhai 1.27 reports a data race; Rhai 1.26 panics, and the
+    /// panic is caught. A new rule is refused for every action either way,
+    /// and a stored Block rule returns: no match (a missing name) on 1.27,
+    /// fail closed (a failure) on 1.26.
+    #[test]
+    fn a_closure_over_its_own_field_is_refused_or_contained() {
+        for action in ["block", "challenge", "log", "allow"] {
+            let result = validate_custom_rule(&create_as(
+                action,
+                r#"path.split("/").dedup(|x| path.contains(x)) == ()"#,
+            ));
+            assert!(
+                matches!(
+                    result,
+                    Err(CustomRuleError::ScriptDataRace | CustomRuleError::ScriptPanicked)
+                ),
+                "{action}: {result:?}"
+            );
+        }
+        let engine = stored("block", r#"query.split("&").dedup(|x| query.contains(x)) == ()"#);
+        let got = verdict(&engine, &ctx_with("/", "a&b"));
+        assert!(got.is_none() || got.as_deref() == Some(FAILED_CLOSED), "{got:?}");
     }
 }

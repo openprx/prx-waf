@@ -96,7 +96,12 @@ http = "1"
 nix = { version = "0.31", features = ["user"] }
 
 # Phase 3 additions
-rhai = { version = "1", features = ["sync", "metadata"] }
+# `metadata` must stay off: it makes `///` and `/**` doc comments, which a
+# custom-rule script (an expression) refuses (`deny.toml` bans it).
+# `internals` gives the sandbox its function table
+# (`Engine::collect_fn_metadata`); `serde` lets the sandbox's own `parse_json`
+# and `to_json` use serde_json.
+rhai = { version = "1", features = ["sync", "internals", "serde"] }
 aho-corasick = "1"
 serde_yaml = { package = "serde_yaml_ng", version = "0.10" }
 instant-acme = "0.8"

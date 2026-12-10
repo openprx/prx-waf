@@ -20,21 +20,25 @@
   property still fails closed when the script can build a map (`#{`,
   `parse_json`, `Fn`) or reads it from a missing value, because there the
   request may decide whether it exists; a `()` result (an `if` without `else`)
-  counts as no match. An Allow rule never matches when its script fails.
-  `parse_json` in scripts now reads only standard JSON and never evaluates its
-  input: Rhai-only forms now fail to parse (single-quoted characters, `1_000`,
-  hexadecimal numbers, expressions, comments, trailing commas, numbers beyond
-  `f64`), and a detecting rule fails closed on them; top-level arrays, scalars
-  and `null`, `\/`, and duplicate keys (the last one wins) now parse; and
-  `to_json` output uses standard JSON formatting. A new rule's script may be at
-  most 4 KiB and read only the request fields (`ip`, `path`, `method`, `query`,
-  `host`, `user_agent`, `referer`, `content_type`, `content_length`); it is also
-  run once on a plain `GET /` request and refused if there it misspells a
-  function, variable or property, returns something other than a boolean or
-  `()`, fails as a Block, Challenge or Log rule, or exceeds the validation
-  budget of 100,000 steps or 50 ms. Stored rules load unless they are malformed,
-  over 64 KiB, use `eval`, or do not compile; a stored script that reads a
-  misspelt variable still loads. Every failing evaluation is counted in
+  counts as no match. An Allow rule never matches when its script fails. A
+  script on which the scripting library stops with an internal error is now a
+  failing script like any other: it is counted and logged, a Block, Challenge or
+  Log rule matches, and an Allow rule does not. `parse_json` in scripts now
+  reads only standard JSON and never evaluates its input: Rhai-only forms now
+  fail to parse (single-quoted characters, `1_000`, hexadecimal numbers,
+  expressions, comments, trailing commas, numbers beyond `f64`), and a detecting
+  rule fails closed on them; top-level arrays, scalars and `null`, `\/`, and
+  duplicate keys (the last one wins) now parse; and `to_json` output uses
+  standard JSON formatting. A new rule's script may be at most 4 KiB and read
+  only the request fields (`ip`, `path`, `method`, `query`, `host`,
+  `user_agent`, `referer`, `content_type`, `content_length`); it is also run
+  once on a plain `GET /` request and refused if there it misspells a function,
+  variable or property, returns something other than a boolean or `()`, fails as
+  a Block, Challenge or Log rule, exceeds the validation budget of 100,000 steps
+  or 50 ms, or stops the scripting library with an internal error. Stored rules
+  load unless they are malformed, over 64 KiB, use `eval`, or do not compile; a
+  stored script that reads a misspelt variable still loads. Every failing
+  evaluation is counted in
   `prxwaf_budget_events_total{subsystem="custom_rule",limit="script_failure"}`
   and logged at most once a minute per rule, with its class, the number of
   failures since the last warning and an escaped excerpt of the error. An empty
