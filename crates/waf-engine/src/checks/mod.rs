@@ -459,8 +459,8 @@ pub(crate) type Lane1Target = (&'static str, String);
 /// [`request_targets`] order byte for byte:
 ///
 /// * `head`: path, query and cookie, each raw, then decoded, then
-///   recursively decoded, then JSON-unescaped; then the cookie's quoted
-///   values unquoted, and that JSON-unescaped (B107);
+///   recursively decoded, then JSON-unescaped; then the cookie as Python
+///   frameworks read it (B107, [`push_python_cookie`]);
 /// * `body`: the body copies, subject to the Lane 1 body budget;
 /// * `tail`: the curated headers ([`SCANNED_HEADERS`]), raw then decoded.
 ///
@@ -615,25 +615,64 @@ fn push_json_unescaped(out: &mut Vec<Lane1Target>, first: usize, label: &'static
     }
 }
 
-/// Push, under `labels`, the `Cookie` header as a Python framework reads it
-/// (B107): every quoted value that holds a backslash unquoted
-/// ([`cookie_unquote::unquote_header`]), then the JSON-unescaped copy of
-/// that, taken from it decoded once as [`push_json_unescaped`] takes its
-/// source. Nothing for a header without such a value. Neither copy is longer
-/// than the header, and both are header-scope bytes.
-fn push_unquoted_cookie(out: &mut Vec<Lane1Target>, labels: [&'static str; 2], value: &str) {
-    let [unquoted_label, unescaped_label] = labels;
-    let Some(unquoted) = cookie_unquote::unquote_header(value) else {
+/// Push, under `labels`, the `Cookie` header as Python frameworks read it
+/// (B107, [`cookie_unquote`]), in this order:
+///
+/// 1. `cookie(unquoted)`: every quoted value that holds a backslash
+///    unquoted, as Django and the other `;`-split parsers read it
+///    ([`cookie_unquote::unquote_header`]);
+/// 2. `cookie(unquoted-decoded)`: that percent-decoded once, when that
+///    differs, as Litestar reads it;
+/// 3. `cookie(unquoted-json-unescaped)`: the JSON-unescaped copy of the
+///    decoded copy, or of the unquoted one, as [`push_json_unescaped`] takes
+///    its source;
+/// 4. `cookie(escapes-decoded)`: the header with every escape decoded once,
+///    globally ([`cookie_unquote::decode_header`]), when that differs from the
+///    first (or, without it, from the header). It holds the quoted strings
+///    Werkzeug, `SimpleCookie` and aiohttp read wherever they start or end,
+///    and `WebOb`'s values, quoted or not, each as a substring;
+/// 5. `cookie(escapes-decoded-utf8)`: the escaped bytes of that read as
+///    UTF-8, as Werkzeug and `WebOb` read them, when that differs.
+///
+/// Nothing for a header without a backslash. No copy is longer than the
+/// header, and all are header-scope bytes.
+fn push_python_cookie(out: &mut Vec<Lane1Target>, labels: [&'static str; 5], value: &str) {
+    if !value.contains('\\') {
         return;
-    };
-    let decoded = unquoted
-        .contains(['%', '+'])
-        .then(|| url_decode(&unquoted))
-        .filter(|decoded| *decoded != unquoted);
-    let unescaped = body_processors::json_unescape_once(decoded.as_deref().unwrap_or(&unquoted));
-    out.push((unquoted_label, unquoted));
-    if let Some(unescaped) = unescaped {
-        out.push((unescaped_label, unescaped));
+    }
+    let [
+        unquoted_label,
+        decoded_label,
+        unescaped_label,
+        escapes_label,
+        utf8_label,
+    ] = labels;
+    let unquoted = cookie_unquote::unquote_header(value);
+    let escapes = cookie_unquote::decode_header(value).map(|readings| {
+        let differs = readings.latin1 != unquoted.as_deref().unwrap_or(value);
+        (differs.then_some(readings.latin1), readings.utf8)
+    });
+    if let Some(unquoted) = unquoted {
+        let decoded = unquoted
+            .contains(['%', '+'])
+            .then(|| url_decode(&unquoted))
+            .filter(|decoded| *decoded != unquoted);
+        let unescaped = body_processors::json_unescape_once(decoded.as_deref().unwrap_or(&unquoted));
+        out.push((unquoted_label, unquoted));
+        if let Some(decoded) = decoded {
+            out.push((decoded_label, decoded));
+        }
+        if let Some(unescaped) = unescaped {
+            out.push((unescaped_label, unescaped));
+        }
+    }
+    if let Some((latin1, utf8)) = escapes {
+        if let Some(latin1) = latin1 {
+            out.push((escapes_label, latin1));
+        }
+        if let Some(utf8) = utf8 {
+            out.push((utf8_label, utf8));
+        }
     }
 }
 
@@ -641,10 +680,10 @@ fn push_unquoted_cookie(out: &mut Vec<Lane1Target>, labels: [&'static str; 2], v
 /// request carries one.
 enum HeaderScopeField<'a> {
     /// Path, query or cookie, scanned raw, decoded, recursively decoded and
-    /// JSON-unescaped under the four labels, into `head`; the cookie also
-    /// unquoted and that JSON-unescaped under the two labels
-    /// ([`push_unquoted_cookie`]).
-    Head([&'static str; 4], Option<[&'static str; 2]>, Option<&'a str>),
+    /// JSON-unescaped under the four labels, into `head`; the cookie also as
+    /// Python frameworks read it, under the five labels
+    /// ([`push_python_cookie`]).
+    Head([&'static str; 4], Option<[&'static str; 5]>, Option<&'a str>),
     /// A curated header ([`SCANNED_HEADERS`]), scanned raw and decoded, into
     /// `tail`.
     Tail(&'static str, Option<&'a str>),
@@ -692,7 +731,13 @@ fn header_scope_fields(ctx: &RequestCtx) -> impl Iterator<Item = HeaderScopeFiel
                 "cookie(decoded-recursive)",
                 "cookie(json-unescaped)",
             ],
-            Some(["cookie(unquoted)", "cookie(unquoted-json-unescaped)"]),
+            Some([
+                "cookie(unquoted)",
+                "cookie(unquoted-decoded)",
+                "cookie(unquoted-json-unescaped)",
+                "cookie(escapes-decoded)",
+                "cookie(escapes-decoded-utf8)",
+            ]),
             ctx.headers.get("cookie").map(String::as_str),
         ),
     ]
@@ -705,18 +750,18 @@ fn header_scope_fields(ctx: &RequestCtx) -> impl Iterator<Item = HeaderScopeFiel
 }
 
 /// The header scope: path, query and cookie, each raw, decoded, recursively
-/// decoded and JSON-unescaped, and the cookie's quoted values unquoted
+/// decoded and JSON-unescaped, and the cookie as Python frameworks read it
 /// (B107), into `head`; the curated headers, raw and single decoded (H-5),
 /// into `tail`. Header values are not JSON-unescaped (lead decision L7).
 fn collect_header_scope(ctx: &RequestCtx, head: &mut Vec<Lane1Target>, tail: &mut Vec<Lane1Target>) {
     for field in header_scope_fields(ctx) {
         match field {
-            HeaderScopeField::Head([raw, decoded, recursive, unescaped], unquoted, Some(value)) => {
+            HeaderScopeField::Head([raw, decoded, recursive, unescaped], python, Some(value)) => {
                 let first = head.len();
                 push_decoded_three(head, [raw, decoded, recursive], value);
                 push_json_unescaped(head, first, unescaped);
-                if let Some(labels) = unquoted {
-                    push_unquoted_cookie(head, labels, value);
+                if let Some(labels) = python {
+                    push_python_cookie(head, labels, value);
                 }
             }
             HeaderScopeField::Tail(name, Some(value)) if !value.is_empty() => {
@@ -855,8 +900,8 @@ fn collect_raw_body(ctx: &RequestCtx, text: RawText, body: &mut Vec<Lane1Target>
 /// double/triple-encoded evasion attempts are caught alongside the plain
 /// variants, and each is also JSON-unescaped once where its decoded form
 /// (an urlencoded body's only) holds a backslash escape. The cookie is also
-/// read with its quoted values unquoted, as a Python framework reads them
-/// (B107).  A curated set of request headers
+/// read as Python frameworks read it: quoted values unquoted, and every
+/// escape decoded (B107).  A curated set of request headers
 /// ([`SCANNED_HEADERS`]) is additionally scanned in raw + single-decoded
 /// form. The list is
 /// [`Lane1Targets`] in its scan order.
@@ -1382,13 +1427,14 @@ mod tests {
         );
     }
 
-    /// The cookie is also read with its quoted values unquoted as a Python
-    /// framework reads them, then that decoded once and JSON-unescaped
-    /// (B107), after its other copies. Neither copy is made without a quoted
-    /// value that holds a backslash, neither is longer than the header, and
-    /// both are header-scope bytes.
+    /// The cookie is also read as Python frameworks read it (B107), after its
+    /// other copies: quoted values unquoted, that percent-decoded and
+    /// JSON-unescaped, then every escape decoded globally, and that read as
+    /// UTF-8. No copy is made without a backslash or where it would repeat
+    /// another, none is longer than the header, and all are header-scope
+    /// bytes.
     #[test]
-    fn the_cookie_gets_unquoted_copies_of_its_quoted_values() {
+    fn the_cookie_gets_python_framework_copies() {
         let cookie = "sid=abc123; prefs=\"1\x5c047 \x5c125NION\"; j=\"x\x5c\x5cu0027y%2B\"; raw=1\x5c047";
         let ctx = ctx_with_headers(HashMap::from([("cookie".to_string(), cookie.to_string())]));
         let targets = Lane1Targets::collect(
@@ -1399,14 +1445,21 @@ mod tests {
             Lane1Members::NotFed,
         );
         let unquoted = "sid=abc123; prefs=1' UNION; j=x\x5cu0027y%2B; raw=1\x5c047";
+        let decoded = "sid=abc123; prefs=1' UNION; j=x\x5cu0027y+; raw=1\x5c047";
         // The JSON copy reads the whole header, as `cookie(json-unescaped)`
         // does: the unquoted pair's `\0` is an unknown escape there too.
         let unescaped = "sid=abc123; prefs=1' UNION; j=x'y+; raw=1047";
-        assert_eq!(target(&targets.head, "cookie(unquoted)"), Some(unquoted));
-        assert_eq!(
-            target(&targets.head, "cookie(unquoted-json-unescaped)"),
-            Some(unescaped)
-        );
+        // WebOb decodes the unquoted `raw` too.
+        let escapes = "sid=abc123; prefs=\"1' UNION\"; j=\"x\x5cu0027y%2B\"; raw=1'";
+        let copies = [
+            ("cookie(unquoted)", unquoted),
+            ("cookie(unquoted-decoded)", decoded),
+            ("cookie(unquoted-json-unescaped)", unescaped),
+            ("cookie(escapes-decoded)", escapes),
+        ];
+        for (label, copy) in copies {
+            assert_eq!(target(&targets.head, label), Some(copy), "{label}");
+        }
         assert_eq!(
             labels(&targets.head),
             [
@@ -1416,16 +1469,14 @@ mod tests {
                 "cookie(decoded-recursive)",
                 "cookie(json-unescaped)",
                 "cookie(unquoted)",
+                "cookie(unquoted-decoded)",
                 "cookie(unquoted-json-unescaped)",
+                "cookie(escapes-decoded)",
             ],
-            "the unquoted copies follow the cookie's other copies"
+            "the Python copies follow the cookie's other copies"
         );
         assert!(
-            targets
-                .head
-                .iter()
-                .filter(|(label, _)| label.starts_with("cookie(unquoted"))
-                .all(|(_, value)| value.len() < cookie.len()),
+            copies.iter().all(|(_, copy)| copy.len() < cookie.len()),
             "each copy is shorter than the header"
         );
         assert_eq!(
@@ -1433,27 +1484,53 @@ mod tests {
             targets
                 .head
                 .iter()
-                .filter(|(label, _)| !label.starts_with("cookie(unquoted"))
+                .filter(|(label, _)| !copies.iter().any(|(copy, _)| copy == label))
                 .map(|(_, value)| value.len())
                 .sum::<usize>()
-                + unquoted.len()
-                + unescaped.len(),
-            "both copies are header-scope bytes"
+                + copies.iter().map(|(_, copy)| copy.len()).sum::<usize>(),
+            "the copies are header-scope bytes"
         );
 
-        // An unquoted value, a quoted one without a backslash, and a quote
-        // that is not closed get no copy.
-        for cookie in [
-            "raw=1\x5c047\x5c125NION; sid=abc123",
-            "plain=\"no escape\"; sid=abc123",
-            "open=\"1\x5c047; close=x\x5c047\"",
+        // Escaped UTF-8 bytes: the UTF-8 reading follows, and the decoded
+        // copy is not repeated where it equals the unquoted one.
+        let ctx = ctx_with_headers(HashMap::from([(
+            "cookie".to_string(),
+            "p=\"UNION\x5c302\x5c240SELECT\"".to_string(),
+        )]));
+        let head = header_scope(&ctx);
+        assert_eq!(target(&head, "cookie(unquoted)"), Some("p=UNION\u{c2}\u{a0}SELECT"));
+        assert_eq!(
+            target(&head, "cookie(escapes-decoded)"),
+            Some("p=\"UNION\u{c2}\u{a0}SELECT\"")
+        );
+        assert_eq!(
+            target(&head, "cookie(escapes-decoded-utf8)"),
+            Some("p=\"UNION\u{a0}SELECT\"")
+        );
+
+        // Per cookie: (has `cookie(unquoted)`, has `cookie(escapes-decoded)`).
+        for (cookie, unquoted, escapes) in [
+            // Unquoted escapes: WebOb's reading only.
+            ("raw=1\x5c047\x5c125NION; sid=abc123", false, true),
+            // No backslash: nothing.
+            ("plain=\"no escape\"; sid=abc123", false, false),
+            // A quote that does not close at the `;`: Werkzeug's reading.
+            ("open=\"1\x5c047; close=x\x5c047\"", false, true),
+            // Every escape inside the one quoted value: the decoded header
+            // keeps the quotes, so both.
+            ("p=\"\x5c047\"", true, true),
+            // A backslash before a line feed decodes to itself: nothing.
+            ("p=a\x5c\n", false, false),
         ] {
             let ctx = ctx_with_headers(HashMap::from([("cookie".to_string(), cookie.to_string())]));
-            assert!(
-                !labels(&header_scope(&ctx))
-                    .iter()
-                    .any(|label| label.starts_with("cookie(unquoted")),
-                "{cookie}"
+            let labels = labels(&header_scope(&ctx));
+            assert_eq!(
+                (
+                    labels.contains(&"cookie(unquoted)"),
+                    labels.contains(&"cookie(escapes-decoded)")
+                ),
+                (unquoted, escapes),
+                "{cookie:?}: {labels:?}"
             );
         }
     }

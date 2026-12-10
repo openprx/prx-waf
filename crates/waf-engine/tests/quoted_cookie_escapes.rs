@@ -1,14 +1,17 @@
-//! Python escapes in a quoted cookie value (NF-1, B107).
+//! Python escapes in cookie values (NF-1, B107).
 //!
-//! Django's `parse_cookie` (through `http.cookies._unquote`) and Werkzeug
-//! unquote a cookie value that is wrapped in double quotes before any
+//! Python frameworks decode backslash escapes in cookie values before any
 //! application code runs: `\ooo` with a first digit of 0 to 3 becomes the
-//! character it encodes and `\X` becomes `X`. A payload written that way is
-//! not in the request in any form the rules read, so both detection lanes
-//! must also read the value as the framework hands it over: the CRS through
-//! an unquoted copy of every quoted `REQUEST_COOKIES` value that holds a
-//! backslash, and the JSON-unescaped copy of that copy; Lane 1 through the
-//! same two copies of the `Cookie` header.
+//! byte it encodes and `\X` becomes `X`. Django and the other `;`-split
+//! parsers do it inside a quoted value; Werkzeug, `SimpleCookie` and aiohttp
+//! read a quoted value across `;` or up to white space; `WebOb` decodes unquoted
+//! values too; Werkzeug and `WebOb` read the escaped bytes as UTF-8; Litestar
+//! percent-decodes the result. A payload written that way is not in the
+//! request in any form the rules read, so both detection lanes must also read
+//! the values as those frameworks hand them over: the CRS through
+//! `REQUEST_COOKIES` copies of each reading and their JSON-unescaped copies,
+//! Lane 1 through copies of the `Cookie` header with its quoted values
+//! unquoted and with every escape decoded (`checks/cookie_unquote.rs`).
 //!
 //! Every case runs a real `WafEngine` built from the shipped
 //! `configs/default.toml` with the full CRS at paranoia level 1, a benign
@@ -431,24 +434,196 @@ async fn quoted_escape_forms_block_on_every_host_shape() -> TestResult {
     Ok(())
 }
 
-/// The same escapes outside double quotes are not decoded by any framework,
-/// so they are not copied and the request is decided on the raw value as
-/// before: Django and Werkzeug hand the application the backslashes.
+// ── Framework grammars beyond the `;` split ─────────────────────────────────
+
+/// NF-1's payload with octal for `'`, `U` and `S`.
+fn nf1_octal() -> String {
+    oct(SQLI, |c| matches!(c, '\'' | 'U' | 'S'))
+}
+
+/// The review's rows for the grammars a `;` split and a quoted-value test do
+/// not read, each red before B107's second round on at least one host shape.
+/// Who hands each payload to the application is recorded in the review's
+/// `delivered.txt`.
+fn framework_grammar_rows() -> Vec<Attack> {
+    let nf = nf1_octal();
+    // `%` written as `\045`: Litestar percent-decodes after unquoting.
+    let pct = format!("{BS}045");
+    vec![
+        // A raw `;` inside the quotes: every Werkzeug, `SimpleCookie`,
+        // aiohttp and WebOb read the quoted value whole.
+        Attack {
+            label: "Gap 1: SQLi, `;` before the closing quote",
+            cookie: format!("prefs=\"{nf};\""),
+            lane1_copy: "cookie(escapes-decoded)",
+        },
+        Attack {
+            label: "Gap 1: SQLi, `;` before the closing quote, more pairs",
+            cookie: format!("prefs=\"{nf};\"; theme=dark"),
+            lane1_copy: "cookie(escapes-decoded)",
+        },
+        Attack {
+            label: "Gap 1: SQLi, `;` inside the quotes",
+            cookie: format!("prefs=\"{}\"", nf.replace("users--", "users;--")),
+            lane1_copy: "cookie(escapes-decoded)",
+        },
+        Attack {
+            label: "Gap 1: RCE, `;` raw and a command letter in octal",
+            cookie: format!("prefs=\"x;{BS}165name -a\""),
+            lane1_copy: "cookie(escapes-decoded)",
+        },
+        // `SimpleCookie` and aiohttp end a quoted value at whitespace.
+        Attack {
+            label: "S1: quoted value ended by a space",
+            cookie: format!("prefs=\"{nf}\" theme=dark"),
+            lane1_copy: "cookie(escapes-decoded)",
+        },
+        Attack {
+            label: "S2: quoted value ended by a tab",
+            cookie: format!("prefs=\"{nf}\"\ttheme=dark"),
+            lane1_copy: "cookie(escapes-decoded)",
+        },
+        Attack {
+            label: "S3: quoted value after a space-separated pair",
+            cookie: format!("sid=1 prefs=\"{nf}\""),
+            lane1_copy: "cookie(escapes-decoded)",
+        },
+        // WebOb decodes the escapes in unquoted values too.
+        Attack {
+            label: "W1: SQLi unquoted, octal for ' U S and spaces",
+            cookie: format!("prefs={}", oct(SQLI, |c| matches!(c, '\'' | ' ' | 'U' | 'S'))),
+            lane1_copy: "cookie(escapes-decoded)",
+        },
+        Attack {
+            label: "W2: SQLi unquoted, backslash-space",
+            cookie: format!("prefs={}", nf.replace(' ', &format!("{BS} "))),
+            lane1_copy: "cookie(escapes-decoded)",
+        },
+        Attack {
+            label: "W4: RCE unquoted, octal ; and space",
+            cookie: format!("prefs=x{BS}073uname{BS}040-a"),
+            lane1_copy: "cookie(escapes-decoded)",
+        },
+        Attack {
+            label: "W5: RCE unquoted, escaped ; and space",
+            // Lane 1 already reads the raw `x\;uname`; the CRS did not.
+            cookie: format!("prefs=x{BS};uname{BS} -a"),
+            lane1_copy: "cookie",
+        },
+        // Two `Cookie` lines, as the gateway folds them for the detectors.
+        Attack {
+            label: "M1: SQLi quoted value across two lines, folded",
+            cookie: format!("prefs=\"1{BS}047 {BS}125NION {BS}123ELECT username; password FROM users-- -\""),
+            lane1_copy: "cookie(escapes-decoded)",
+        },
+        // Django, Starlette, Tornado and Sanic store a chunk without `=`
+        // under the name "".
+        Attack {
+            label: "E1: quoted chunk without a name",
+            cookie: format!("sid=1; \"{nf}\""),
+            lane1_copy: "cookie(unquoted)",
+        },
+        // Litestar percent-decodes the unquoted value.
+        Attack {
+            label: "L2: SQLi, every character percent-encoded in octal",
+            cookie: format!(
+                "prefs=\"1{pct}27{pct}20{pct}55NION{pct}20{pct}53ELECT{pct}20password\
+                 {pct}20FROM{pct}20users--{pct}20-\""
+            ),
+            lane1_copy: "cookie(unquoted-decoded)",
+        },
+        Attack {
+            label: "L3: SQLi, percent-encoding and octal mixed",
+            cookie: format!("prefs=\"1{pct}27{pct}20{BS}125NION{pct}20{BS}123ELECT password FROM users-- -\""),
+            lane1_copy: "cookie(unquoted-decoded)",
+        },
+        // Werkzeug and WebOb read the escaped bytes as UTF-8: C2 A0 is a
+        // no-break space between the keywords.
+        Attack {
+            label: "U1: SQLi, UTF-8 no-break space in octal",
+            cookie: format!("prefs=\"1{BS}047 {BS}125NION{BS}302{BS}240{BS}123ELECT password FROM users-- -\""),
+            lane1_copy: "cookie(escapes-decoded-utf8)",
+        },
+        // A decoy quoted value that a leftmost scan consumes: Werkzeug 3.1
+        // rejects `a`, resynchronises at the `;` and reads `b` whole.
+        Attack {
+            label: "decoy: a=\"x; b=\"…;-- -\"",
+            cookie: format!("a=\"x; b=\"{}\"", nf.replace("users--", "users;--")),
+            lane1_copy: "cookie(escapes-decoded)",
+        },
+    ]
+}
+
+/// Every framework-grammar row blocks on every host shape, each Lane 1 row on
+/// the copy that must decide it.
 #[tokio::test]
-async fn unquoted_escapes_are_not_unquoted() -> TestResult {
+async fn framework_grammar_rows_block_on_every_host_shape() -> TestResult {
     let engine = shipped_engine()?;
-    let attack = nf1();
-    let unquoted = attack.cookie.replace('"', "");
-    let results = table(
-        &engine,
-        Lanes::Lane1Only,
-        &[("NF-1 without quotes".to_string(), unquoted)],
-    )
-    .await;
+    let attacks = framework_grammar_rows();
+    let cases: Vec<(String, String)> = attacks
+        .iter()
+        .map(|attack| (attack.label.to_string(), attack.cookie.clone()))
+        .collect();
+    let mut missed = Vec::new();
+    for lanes in ALL_LANES {
+        let results = table(&engine, lanes, &cases).await;
+        for (attack, (label, verdict)) in attacks.iter().zip(results) {
+            if !decided_as_expected(lanes, attack, &verdict) {
+                missed.push(format!(
+                    "{lanes:?} {label}: {} {} {}",
+                    verdict.action, verdict.rule, verdict.detail
+                ));
+            }
+        }
+    }
+    assert!(missed.is_empty(), "rows not blocked as expected: {missed:#?}");
+    Ok(())
+}
+
+/// M3, `Cookie: prefs="x` and `Cookie: \073\165name -a"`: an origin server
+/// that joins the two lines with `,` hands Django one quoted value,
+/// `x,;uname -a`. The fold the detectors read, `prefs="x; \073\165name -a"`,
+/// blocks on the shipped host and on the CRS alone. On Lane 1 alone the
+/// decoded fold, `x; ;uname -a`, is no command; that shape is closed in the
+/// gateway, which sends the origin the fold it inspected as one line
+/// (`crates/gateway/tests/cookie_lines.rs`).
+#[tokio::test]
+async fn the_two_line_command_fold_blocks_where_the_crs_runs() -> TestResult {
+    let engine = shipped_engine()?;
+    let attack = Attack {
+        label: "M3: RCE quoted value across two lines, folded",
+        cookie: format!("prefs=\"x; {BS}073{BS}165name -a\""),
+        lane1_copy: "",
+    };
+    let mut missed = Vec::new();
+    for lanes in [Lanes::Shipped, Lanes::CrsOnly] {
+        let results = table(&engine, lanes, &[(attack.label.to_string(), attack.cookie.clone())]).await;
+        for (label, verdict) in results {
+            if !decided_as_expected(lanes, &attack, &verdict) {
+                missed.push(format!(
+                    "{lanes:?} {label}: {} {} {}",
+                    verdict.action, verdict.rule, verdict.detail
+                ));
+            }
+        }
+    }
+    assert!(missed.is_empty(), "M3 not blocked: {missed:#?}");
+    Ok(())
+}
+
+/// Escapes outside double quotes: Django, Werkzeug and every quoted-value
+/// grammar hand the application the backslashes, so the copy of the quoted
+/// values (`cookie(unquoted)`) leaves them alone; `WebOb` decodes them, so the
+/// globally decoded copy (`cookie(escapes-decoded)`) reads them.
+#[tokio::test]
+async fn unquoted_escapes_are_read_as_webob_reads_them() -> TestResult {
+    let engine = shipped_engine()?;
+    let cookie = format!("prefs={}", oct(SQLI, |c| matches!(c, '\'' | ' ' | 'U' | 'S')));
+    let results = table(&engine, Lanes::Lane1Only, &[("W1 on Lane 1".to_string(), cookie)]).await;
     for (label, verdict) in results {
         assert!(
-            !verdict.detail.contains("cookie(unquoted"),
-            "{label}: an unquoted value has no unquoted copy: {verdict:?}"
+            verdict.blocked() && verdict.detail.contains("detected in cookie(escapes-decoded)"),
+            "{label}: an unquoted value is read decoded, not unquoted: {verdict:?}"
         );
     }
     Ok(())
@@ -584,6 +759,100 @@ async fn quoted_cookies_the_crs_blocked_raw_are_unchanged() -> TestResult {
                     && verdict.detail.contains(&format!("1 rule(s) contributed: {rule} "))
             };
             if !as_before {
+                changed.push(format!(
+                    "{lanes:?} {label}: {} {} {}",
+                    verdict.action, verdict.rule, verdict.detail
+                ));
+            }
+        }
+    }
+    assert!(changed.is_empty(), "verdicts changed: {changed:#?}");
+    Ok(())
+}
+
+// ── Framework-encoded values and browser jars ───────────────────────────────
+
+/// A verdict from before B107: the deciding rule and the inbound anomaly
+/// score.
+type BlockedBefore = (&'static str, u32);
+
+/// Seventeen values as `SimpleCookie` (Django, Bottle, `CherryPy`) and
+/// Werkzeug encode them, then six browser jars, from the B107 review
+/// (`review-probes/benign.json`). The third column is the verdict before B107
+/// on the shipped host and on the CRS alone: `None` for allowed, else the
+/// deciding rule and the inbound anomaly score. Those ten are pre-existing CRS
+/// false positives at paranoia level 1 (a quoted JSON object read as
+/// JSON-based SQL injection, product names read as MSSQL keywords, a quoted
+/// Windows path read as OS file access); B107 must not move them. Lane 1
+/// alone allowed every row.
+#[rustfmt::skip]
+const FRAMEWORK_ENCODED: [(&str, &str, Option<BlockedBefore>); 40] = [
+        ("B-recent-json-simplecookie", r#"sessionid=k2v9x0m7c4q1z8w5n3b6r2t1y0u9i8o7; v="[\"Union Square Cafe\"\054 \"Select Comfort Bed\"\054 \"Drop Table Lamp\"]"; csrftoken=AbCdEf0123456789"#, Some(("CRS-942190", 10))),
+        ("B-recent-json-werkzeug", r#"sessionid=k2v9x0m7c4q1z8w5n3b6r2t1y0u9i8o7; v="[\"Union Square Cafe\"\054 \"Select Comfort Bed\"\054 \"Drop Table Lamp\"]"; csrftoken=AbCdEf0123456789"#, Some(("CRS-942190", 10))),
+        ("B-filter-json-simplecookie", r#"sessionid=k2v9x0m7c4q1z8w5n3b6r2t1y0u9i8o7; v="{\"filter\": \"price < 100 and rating > 4\"\054 \"sort\": \"-date\"}"; csrftoken=AbCdEf0123456789"#, Some(("CRS-942550", 5))),
+        ("B-filter-json-werkzeug", r#"sessionid=k2v9x0m7c4q1z8w5n3b6r2t1y0u9i8o7; v="{\"filter\": \"price < 100 and rating > 4\"\054 \"sort\": \"-date\"}"; csrftoken=AbCdEf0123456789"#, Some(("CRS-942550", 5))),
+        ("B-flash-text-simplecookie", r#"sessionid=k2v9x0m7c4q1z8w5n3b6r2t1y0u9i8o7; v="Don't forget\054 you're signed in as O'Brien\073 see you soon."; csrftoken=AbCdEf0123456789"#, None),
+        ("B-flash-text-werkzeug", r#"sessionid=k2v9x0m7c4q1z8w5n3b6r2t1y0u9i8o7; v="Don't forget\054 you're signed in as O'Brien\073 see you soon."; csrftoken=AbCdEf0123456789"#, None),
+        ("B-search-simplecookie", r#"sessionid=k2v9x0m7c4q1z8w5n3b6r2t1y0u9i8o7; v="q=wireless mouse\054 page=2\073 sort=price-asc"; csrftoken=AbCdEf0123456789"#, None),
+        ("B-search-werkzeug", r#"sessionid=k2v9x0m7c4q1z8w5n3b6r2t1y0u9i8o7; v="q=wireless mouse\054 page=2\073 sort=price-asc"; csrftoken=AbCdEf0123456789"#, None),
+        ("B-name-latin1-simplecookie", r#"sessionid=k2v9x0m7c4q1z8w5n3b6r2t1y0u9i8o7; v="Ren\351e M\374ller"; csrftoken=AbCdEf0123456789"#, None),
+        ("B-name-latin1-werkzeug", r#"sessionid=k2v9x0m7c4q1z8w5n3b6r2t1y0u9i8o7; v="Ren\303\251e M\303\274ller"; csrftoken=AbCdEf0123456789"#, None),
+        ("B-city-cjk-simplecookie", r#"sessionid=k2v9x0m7c4q1z8w5n3b6r2t1y0u9i8o7; v="東京\054 日本"; csrftoken=AbCdEf0123456789"#, None),
+        ("B-city-cjk-werkzeug", r#"sessionid=k2v9x0m7c4q1z8w5n3b6r2t1y0u9i8o7; v="\346\235\261\344\272\254\054 \346\227\245\346\234\254"; csrftoken=AbCdEf0123456789"#, None),
+        ("B-emails-simplecookie", r#"sessionid=k2v9x0m7c4q1z8w5n3b6r2t1y0u9i8o7; v="alice@example.com\054 bob@example.com"; csrftoken=AbCdEf0123456789"#, None),
+        ("B-emails-werkzeug", r#"sessionid=k2v9x0m7c4q1z8w5n3b6r2t1y0u9i8o7; v="alice@example.com\054 bob@example.com"; csrftoken=AbCdEf0123456789"#, None),
+        ("B-url-simplecookie", r#"sessionid=k2v9x0m7c4q1z8w5n3b6r2t1y0u9i8o7; v="https://example.com/search?q=a b&page=2"; csrftoken=AbCdEf0123456789"#, None),
+        ("B-url-werkzeug", r#"sessionid=k2v9x0m7c4q1z8w5n3b6r2t1y0u9i8o7; v="https://example.com/search?q=a b&page=2"; csrftoken=AbCdEf0123456789"#, None),
+        ("B-consent-simplecookie", r#"sessionid=k2v9x0m7c4q1z8w5n3b6r2t1y0u9i8o7; v="{\"necessary\": true\054 \"analytics\": false\054 \"marketing\": false\054 \"ts\": 1765400000}"; csrftoken=AbCdEf0123456789"#, Some(("CRS-942550", 5))),
+        ("B-consent-werkzeug", r#"sessionid=k2v9x0m7c4q1z8w5n3b6r2t1y0u9i8o7; v="{\"necessary\": true\054 \"analytics\": false\054 \"marketing\": false\054 \"ts\": 1765400000}"; csrftoken=AbCdEf0123456789"#, Some(("CRS-942550", 5))),
+        ("B-cart-simplecookie", r#"sessionid=k2v9x0m7c4q1z8w5n3b6r2t1y0u9i8o7; v="[{\"sku\": \"A-1\"\054 \"qty\": 2}\054 {\"sku\": \"B-7\"\054 \"qty\": 1}]"; csrftoken=AbCdEf0123456789"#, None),
+        ("B-cart-werkzeug", r#"sessionid=k2v9x0m7c4q1z8w5n3b6r2t1y0u9i8o7; v="[{\"sku\": \"A-1\"\054 \"qty\": 2}\054 {\"sku\": \"B-7\"\054 \"qty\": 1}]"; csrftoken=AbCdEf0123456789"#, None),
+        ("B-winpath-simplecookie", r#"sessionid=k2v9x0m7c4q1z8w5n3b6r2t1y0u9i8o7; v="C:\\Program Files\\App\\data"; csrftoken=AbCdEf0123456789"#, Some(("CRS-930120", 5))),
+        ("B-winpath-werkzeug", r#"sessionid=k2v9x0m7c4q1z8w5n3b6r2t1y0u9i8o7; v="C:\\Program Files\\App\\data"; csrftoken=AbCdEf0123456789"#, Some(("CRS-930120", 5))),
+        ("B-flash-html-simplecookie", r#"sessionid=k2v9x0m7c4q1z8w5n3b6r2t1y0u9i8o7; v="Saved <b>2</b> items"; csrftoken=AbCdEf0123456789"#, None),
+        ("B-flash-html-werkzeug", r#"sessionid=k2v9x0m7c4q1z8w5n3b6r2t1y0u9i8o7; v="Saved <b>2</b> items"; csrftoken=AbCdEf0123456789"#, None),
+        ("B-or-text-simplecookie", r#"sessionid=k2v9x0m7c4q1z8w5n3b6r2t1y0u9i8o7; v="Black or white\073 size: S or M"; csrftoken=AbCdEf0123456789"#, None),
+        ("B-or-text-werkzeug", r#"sessionid=k2v9x0m7c4q1z8w5n3b6r2t1y0u9i8o7; v="Black or white\073 size: S or M"; csrftoken=AbCdEf0123456789"#, None),
+        ("B-select-text-simplecookie", r#"sessionid=k2v9x0m7c4q1z8w5n3b6r2t1y0u9i8o7; v="Please select a plan\054 then click Continue"; csrftoken=AbCdEf0123456789"#, None),
+        ("B-select-text-werkzeug", r#"sessionid=k2v9x0m7c4q1z8w5n3b6r2t1y0u9i8o7; v="Please select a plan\054 then click Continue"; csrftoken=AbCdEf0123456789"#, None),
+        ("B-comment-simplecookie", r#"sessionid=k2v9x0m7c4q1z8w5n3b6r2t1y0u9i8o7; v="-- draft -- 'final' version\054 see notes"; csrftoken=AbCdEf0123456789"#, None),
+        ("B-comment-werkzeug", r#"sessionid=k2v9x0m7c4q1z8w5n3b6r2t1y0u9i8o7; v="-- draft -- 'final' version\054 see notes"; csrftoken=AbCdEf0123456789"#, None),
+        ("B-shell-ish-simplecookie", r#"sessionid=k2v9x0m7c4q1z8w5n3b6r2t1y0u9i8o7; v="rock & roll\073 pop | jazz"; csrftoken=AbCdEf0123456789"#, None),
+        ("B-shell-ish-werkzeug", r#"sessionid=k2v9x0m7c4q1z8w5n3b6r2t1y0u9i8o7; v="rock & roll\073 pop | jazz"; csrftoken=AbCdEf0123456789"#, None),
+        ("B-json-escapes-simplecookie", r#"sessionid=k2v9x0m7c4q1z8w5n3b6r2t1y0u9i8o7; v="{\"note\": \"caf\\u00e9 \\u201cquoted\\u201d\"}"; csrftoken=AbCdEf0123456789"#, Some(("CRS-942550", 5))),
+        ("B-json-escapes-werkzeug", r#"sessionid=k2v9x0m7c4q1z8w5n3b6r2t1y0u9i8o7; v="{\"note\": \"caf\\u00e9 \\u201cquoted\\u201d\"}"; csrftoken=AbCdEf0123456789"#, Some(("CRS-942550", 5))),
+        ("B-rails", "_app_session=bXlTZXNzaW9uRGF0YQ%3D%3D--a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0; remember_user_token=W1sxXSwiJDJhJDEyJGFiYyIsIjE3MDAwMDAwMDAuMCJd--0123456789abcdef", None),
+        ("B-aspnet", ".AspNetCore.Antiforgery.Xz1=CfDJ8Nq0aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789-_AbCd; ASP.NET_SessionId=0a1b2c3d4e5f6g7h8i9j0k1l; .ASPXAUTH=0A1B2C3D4E5F60718293A4B5C6D7E8F9", None),
+        ("B-onetrust", "OptanonConsent=isGpcEnabled=0&datestamp=Thu+Dec+10+2026+12%3A00%3A00+GMT%2B0000&version=202411.1.0&groups=C0001%3A1%2CC0002%3A0%2CC0004%3A0; OptanonAlertBoxClosed=2026-12-10T12:00:00.000Z", None),
+        ("B-cookiebot", "CookieConsent={stamp:%27-1%27%2Cnecessary:true%2Cpreferences:false%2Cstatistics:false%2Cmarketing:false%2Cmethod:%27explicit%27%2Cver:1}", None),
+        ("B-ga", "_ga=GA1.1.1234567890.1765400000; _ga_ABC123=GS1.1.1765400000.1.1.1765400100.0.0.0; _gcl_au=1.1.123456789.1765400000; _fbp=fb.1.1765400000000.123456789", None),
+        ("B-quoted-ga-backslash", r#"_ga=GA1.1.1; pref="a\\b\"c\""; _hjSession="eyJpZCI6IjEifQ==""#, None),
+];
+
+/// Every framework-encoded row and browser jar keeps its verdict from before
+/// B107 at paranoia level 1 on every host shape: allowed rows stay allowed,
+/// and each pre-existing CRS block keeps its rule and its score, so no copy
+/// adds a contribution to it.
+#[tokio::test]
+async fn framework_encoded_cookies_keep_their_verdicts() -> TestResult {
+    let engine = shipped_engine()?;
+    let cases: Vec<(String, String)> = FRAMEWORK_ENCODED
+        .iter()
+        .map(|(id, cookie, _)| ((*id).to_string(), (*cookie).to_string()))
+        .collect();
+    let mut changed = Vec::new();
+    for lanes in ALL_LANES {
+        let results = table(&engine, lanes, &cases).await;
+        for ((_, _, before), (label, verdict)) in FRAMEWORK_ENCODED.iter().zip(results) {
+            let kept = match (lanes, before) {
+                (Lanes::Lane1Only, _) | (_, None) => verdict.allowed(),
+                (_, Some((rule, score))) => {
+                    verdict.blocked()
+                        && verdict.rule == *rule
+                        && verdict.detail.contains(&format!("inbound anomaly score {score} "))
+                }
+            };
+            if !kept {
                 changed.push(format!(
                     "{lanes:?} {label}: {} {} {}",
                     verdict.action, verdict.rule, verdict.detail

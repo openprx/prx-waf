@@ -1535,19 +1535,6 @@ fn cookie_json_unescaped(value: &str) -> Option<String> {
     body_processors::json_unescape_once(&percent_decode(value, Plus::IsSpace))
 }
 
-/// The copies of one `REQUEST_COOKIES` value: its JSON-unescaped copy (B60),
-/// then, for a quoted value that holds a backslash, the value as a Python
-/// framework unquotes it and the JSON-unescaped copy of that (B107,
-/// [`super::cookie_unquote`]). At most three, none longer than the value.
-fn cookie_copies_of(value: &str) -> impl Iterator<Item = String> {
-    let unquoted = super::cookie_unquote::unquote(value);
-    let unquoted_unescaped = unquoted.as_deref().and_then(cookie_json_unescaped);
-    cookie_json_unescaped(value)
-        .into_iter()
-        .chain(unquoted)
-        .chain(unquoted_unescaped)
-}
-
 /// `(chain id, value address, value length)` → that chain's output for that
 /// value, or `None` when the chain left it alone.
 type TransformMemo = HashMap<(u32, usize, usize), Option<Rc<str>>>;
@@ -1640,10 +1627,10 @@ struct RequestView<'a> {
     /// members are moved in when the view is built.
     args_post: OnceCell<ArgList>,
     /// The JSON-unescaped copies of the `REQUEST_COOKIES` values that hold a
-    /// backslash escape, and the unquoted copies of the quoted ones
-    /// ([`cookie_copies_of`]), read after the cookie values themselves
-    /// ([`Self::request_cookies`]). Owned here so each copy keeps one
-    /// address for the view's life, as [`Self::memo`] requires.
+    /// backslash escape (B60), and the values as Python frameworks read them
+    /// (B107, [`super::cookie_unquote::cookie_copies`]), read after the cookie
+    /// values themselves ([`Self::request_cookies`]). Owned here so each copy
+    /// keeps one address for the view's life, as [`Self::memo`] requires.
     cookie_copies: OnceCell<Vec<String>>,
     /// The `multipart/form-data` envelope of this buffer, backing `FILES` /
     /// `FILES_NAMES` / `MULTIPART_PART_HEADERS`; its `REQUEST_BODY` text and
@@ -1842,15 +1829,17 @@ impl<'a> RequestView<'a> {
     }
 
     /// `REQUEST_COOKIES`: every cookie value, raw, then the JSON-unescaped
-    /// copies of those that hold an escape and the unquoted copies of the
-    /// quoted ones ([`cookie_copies_of`]).
+    /// copies of those that hold an escape and the values as Python
+    /// frameworks read them ([`super::cookie_unquote::cookie_copies`]).
     ///
     /// A head surface, read once per request under the head memo like
     /// [`Self::args_get`].
     fn request_cookies(&self) -> impl Iterator<Item = &str> {
-        let copies = self
-            .cookie_copies
-            .get_or_init(|| cookie_values(self.ctx).flat_map(cookie_copies_of).collect());
+        let copies = self.cookie_copies.get_or_init(|| {
+            self.ctx.headers.get("cookie").map_or_else(Vec::new, |header| {
+                super::cookie_unquote::cookie_copies(header, cookie_json_unescaped)
+            })
+        });
         cookie_values(self.ctx).chain(copies.iter().map(String::as_str))
     }
 
@@ -12729,12 +12718,13 @@ rules:
         );
     }
 
-    /// A quoted cookie value that holds a backslash is also read as a Python
-    /// framework unquotes it, then that JSON-unescaped (B107), after every
-    /// original. An unquoted value, or a quoted one without a backslash, gets
-    /// no such copy, and no copy is longer than its value.
+    /// A cookie value that holds a backslash is also read as Python
+    /// frameworks read it, then that JSON-unescaped (B107), after every
+    /// original: unquoted when it is quoted, decoded as `WebOb` decodes it when
+    /// it is not. A quoted value without a backslash gets no such copy, and no
+    /// copy is longer than the header.
     #[test]
-    fn quoted_cookie_values_get_unquoted_copies() {
+    fn cookie_values_get_python_framework_copies() {
         let plain = "abc123".to_string();
         let bare = format!("1{BS}047{BS}125NION");
         let no_backslash = "\"no escape\"".to_string();
@@ -12761,20 +12751,14 @@ rules:
         assert!(copies.contains(&format!("x{BS}u0027y;%2B").as_str()), "{copies:?}");
         assert!(copies.contains(&"x'y;+"), "{copies:?}");
         assert!(!copies.contains(&"no escape"), "a quoted value without a backslash");
-        assert!(
-            !copies.iter().any(|copy| copy.contains("1'UNION")),
-            "an unquoted value is read as sent: {copies:?}"
-        );
-        for original in originals {
-            let unquoted = crate::checks::cookie_unquote::unquote(original);
-            assert_eq!(
-                cookie_copies_of(original).count(),
-                usize::from(cookie_json_unescaped(original).is_some())
-                    + usize::from(unquoted.is_some())
-                    + usize::from(unquoted.as_deref().and_then(cookie_json_unescaped).is_some()),
-            );
-            assert!(cookie_copies_of(original).all(|copy| copy.len() <= original.len()));
-        }
+        // WebOb decodes the escapes of an unquoted value too.
+        assert!(copies.contains(&"1'UNION"), "{copies:?}");
+        // No copy repeats another or a raw value, and none is longer than
+        // the header.
+        let header = ctx.headers.get("cookie").map_or("", String::as_str);
+        let distinct: std::collections::HashSet<&str> = copies.iter().copied().collect();
+        assert_eq!(distinct.len(), copies.len(), "{copies:?}");
+        assert!(copies.iter().all(|copy| copy.len() <= header.len()));
         for value in [&plain, &bare, &no_backslash] {
             assert_eq!(crate::checks::cookie_unquote::unquote(value), None, "{value}");
         }
