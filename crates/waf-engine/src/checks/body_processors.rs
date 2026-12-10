@@ -685,11 +685,15 @@ const CHARSET_PARAM: &[u8] = b"charset";
 /// 8. a UTF-16 or UTF-32 name is [`Declaration::Wide`];
 /// 9. anything else is refused: UTF-7, EBCDIC, ISO-2022, HZ, Python text
 ///    transforms, `iconv-lite` `:dddd` year suffixes, comments, lists,
-///    single-quoted values, typos and any alias not yet in a table.
+///    a quote on one side only, typos and any alias not yet in a table.
 ///
-/// No suffix is stripped and no parser's normalisation is emulated: a name
-/// that is not on a table is refused rather than read the way one origin
-/// reads it.
+/// The value is unquoted once: a double-quoted value per RFC 9110, a
+/// single-quoted one the same way, as CRS-920480 reads both. An origin that
+/// keeps the single quotes sees an unknown name and falls back to its
+/// ASCII-compatible default, which the raw copy covers, so unquoting only
+/// adds a reading. No suffix is stripped and no parser's normalisation is
+/// emulated: a name that is not on a table is refused rather than read the
+/// way one origin reads it.
 pub fn declaration(value: &[u8]) -> Declaration {
     if value.iter().any(|&b| b != b'\t' && !(0x20..=0x7E).contains(&b)) {
         return Declaration::Refused(DeclarationFault::NotPrintable);
@@ -717,7 +721,13 @@ pub fn declaration(value: &[u8]) -> Declaration {
     if raw.contains('\\') {
         return Declaration::Refused(DeclarationFault::Escaped);
     }
-    let name = unquote(raw.trim()).trim().to_ascii_lowercase();
+    let raw = raw.trim();
+    let name = raw
+        .strip_prefix('\'')
+        .and_then(|rest| rest.strip_suffix('\''))
+        .map_or_else(|| unquote(raw), Cow::Borrowed)
+        .trim()
+        .to_ascii_lowercase();
     if name.is_empty() {
         Declaration::Undeclared
     } else if multipart::ascii_compatible(&name) {
@@ -6671,11 +6681,14 @@ mod tests {
             (b"text/plain; charset=", Undeclared),
             (b"text/plain; charset=\"\"", Undeclared),
             (b"text/plain; charset=\" \"", Undeclared),
+            (b"text/plain; charset=''", Undeclared),
             (b"multipart/form-data; boundary=abc", Undeclared),
             // 7: the ASCII-compatible allowlist, exactly, as clients spell it.
             (b"text/plain; charset=utf-8", Bytes),
             (b"text/plain; charset=UTF-8", Bytes),
             (b"text/plain; charset=\"utf-8\"", Bytes),
+            (b"text/plain; charset='utf-8'", Bytes),
+            (b"text/plain; charset=' utf-8 '", Bytes),
             (b"text/plain;charset=utf8", Bytes),
             (b"text/plain;\tcharset=utf-8", Bytes),
             (b"text/plain; charset=latin1", Bytes),
@@ -6696,6 +6709,8 @@ mod tests {
             // 8: UTF-16 and UTF-32 names, any case and punctuation.
             (b"text/plain; charset=utf-16le", LE16_FIXED),
             (b"text/plain; charset=\" utf-16le \"", LE16_FIXED),
+            (b"text/plain; charset='utf-16le'", LE16_FIXED),
+            (b"application/json; charset='UTF-16'", OPEN16),
             (b"text/plain; charset=UTF_16LE", LE16_FIXED),
             (b"text/plain; charset=\"UTF 16 LE\"", LE16_FIXED),
             (b"text/plain; charset=UnicodeBigUnmarked", BE16_FIXED),
@@ -6742,8 +6757,11 @@ mod tests {
             (b"text/plain; charset=\"utf-16le:2024\"", Refused(Unknown)),
             (b"text/plain; charset=utf-16le:1999", Refused(Unknown)),
             (b"text/plain; charset=\"utf-8:2024\"", Refused(Unknown)),
-            (b"text/plain; charset='utf-16le'", Refused(Unknown)),
-            (b"text/plain; charset='utf-8'", Refused(Unknown)),
+            (b"text/plain; charset='utf-16le", Refused(Unknown)),
+            (b"text/plain; charset=utf-8'", Refused(Unknown)),
+            (b"text/plain; charset='", Refused(Unknown)),
+            (b"text/plain; charset=\"'utf-8'\"", Refused(Unknown)),
+            (b"text/plain; charset='\"utf-8\"'", Refused(Unknown)),
             (b"text/plain; charset=\"utf-16le (comment)\"", Refused(Unknown)),
             (b"text/plain; charset=\"utf-16le, utf-8\"", Refused(Unknown)),
             (b"text/plain; charset=utf8mb4", Refused(Unknown)),
@@ -6920,7 +6938,8 @@ mod tests {
     }
 
     /// Every parameter value and `Content-Type` shape of one spelling: the
-    /// value bare, quoted, quoted with a backslash, single-quoted and padded,
+    /// value bare, quoted, quoted with a backslash, single-quoted, with one
+    /// single quote, single-quoted inside double quotes and padded,
     /// with and without an `iconv-lite` year suffix; then alone, beside a
     /// second `charset`, hidden from the RFC 9110 reader, or without a media
     /// type. Each with `true` when the shape is one the rule must refuse
@@ -6943,7 +6962,9 @@ mod tests {
                 (name.clone(), false),
                 (format!("\"{name}\""), false),
                 (format!("\"{escaped}\""), true),
-                (format!("'{name}'"), true),
+                (format!("'{name}'"), false),
+                (format!("'{name}"), true),
+                (format!("\"'{name}'\""), true),
                 (format!("\" {name} \""), false),
             ] {
                 let refused = refused || !suffix.is_empty();

@@ -1248,12 +1248,16 @@ that matches decides:
 | no media type before the first `;` | refused | `no_media_type` |
 | a backslash in the parameter's raw value | refused | `escaped` |
 | no `charset`, or an empty one (`charset=`, `charset=""`) | undeclared | |
-| a name, unquoted, trimmed and lowercased, in the ASCII-compatible table (§1.3, with `binary`) | bytes | |
+| a name, unquoted once (double or single quotes), trimmed and lowercased, in the ASCII-compatible table (§1.3, with `binary`) | bytes | |
 | a name in the UTF-16 and UTF-32 table | UTF-16 or UTF-32 | |
 | any other name | refused | `unknown` |
 
-No suffix is stripped and a single quote is kept, so `"utf-16le:2024"`,
-`'utf-8'` and `utf8mb4` are unknown. The UTF-16 and UTF-32 table is every
+A single-quoted value is unquoted like a double-quoted one, as CRS-920480
+reads it: `'utf-8'` is bytes and `'utf-16le'` is UTF-16LE. An origin that
+keeps the quotes sees an unknown name and falls back to its ASCII-compatible
+default, which the raw copy covers. No suffix is stripped and a quote on one
+side only is kept, so `"utf-16le:2024"`, `'utf-8` and `utf8mb4` are unknown.
+The UTF-16 and UTF-32 table is every
 spelling the JDK, Python's codecs, .NET, WHATWG and `iconv-lite` accept,
 matched without punctuation, with the byte order it fixes when every origin
 that accepts it reads it in one (`utf-16le`, `UnicodeLittleUnmarked`,

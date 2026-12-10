@@ -1210,3 +1210,174 @@ async fn a_body_less_request_is_refused_on_a_blocking_host() -> TestResult {
     assert_eq!(floor_count()? - before, 1);
     Ok(())
 }
+
+/// The names the agreement sweep spells out: the reviews' UTF-16 and UTF-32
+/// names, the ASCII-compatible names clients send, B59's charset list, and
+/// names no table holds.
+const SWEEP_NAMES: &[&str] = &[
+    "utf-16",
+    "utf16",
+    "unicode",
+    "unicodebig",
+    "utf-16be",
+    "iso-10646-ucs-2",
+    "x-utf-16be",
+    "unicodebigunmarked",
+    "utf-16le",
+    "x-utf-16le",
+    "unicodelittleunmarked",
+    "x-utf-16le-bom",
+    "unicodelittle",
+    "u16",
+    "utf-16-le",
+    "csutf16le",
+    "csutf16be",
+    "csutf16",
+    "ucs-2",
+    "ucs2",
+    "unicodefffe",
+    "csunicode",
+    "unicodefeff",
+    "utf-32",
+    "utf32",
+    "u32",
+    "utf-32le",
+    "utf-32be",
+    "x-utf-32le",
+    "x-utf-32be",
+    "utf-32le-bom",
+    "utf-32be-bom",
+    "ucs-4",
+    "ucs4le",
+    "csucs4",
+    "utf-8",
+    "utf8",
+    "us-ascii",
+    "ascii",
+    "iso-8859-1",
+    "iso-8859-15",
+    "iso_8859-1:1987",
+    "latin1",
+    "latin2",
+    "windows-1252",
+    "cp1252",
+    "x-cp1251",
+    "windows-1250",
+    "shift_jis",
+    "windows-31j",
+    "cp932",
+    "euc-jp",
+    "euc-kr",
+    "ks_c_5601-1987",
+    "gbk",
+    "gb2312",
+    "gb18030",
+    "big5",
+    "koi8-r",
+    "koi8-u",
+    "tis-620",
+    "ibm866",
+    "macintosh",
+    "x-mac-cyrillic",
+    "binary",
+    "utf-7",
+    "unicode-1-1-utf-7",
+    "cp037",
+    "ibm037",
+    "ebcdic-cp-us",
+    "cp500",
+    "cp1026",
+    "cp1140",
+    "iso-2022-jp",
+    "hz-gb-2312",
+    "unicode_escape",
+    "rot13",
+    "utf8mb4",
+    "x-unknown",
+];
+
+/// Four spellings of `name`: as listed, upper case, with `_` for `-`, and
+/// without `-`.
+fn sweep_spellings(name: &str) -> [String; 4] {
+    [
+        name.to_owned(),
+        name.to_ascii_uppercase(),
+        name.replace('-', "_"),
+        name.replace('-', ""),
+    ]
+}
+
+/// Every `Content-Type` shape of one spelling the sweep sends: the value
+/// bare, quoted, quoted with a backslash, single-quoted and padded, with and
+/// without a year suffix; alone, beside a second `charset`, hidden from the
+/// RFC 9110 reader, or without a media type; on text and on routed JSON and
+/// XML.
+fn sweep_shapes(spelling: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for suffix in ["", ":2024"] {
+        let name = format!("{spelling}{suffix}");
+        let escaped = format!(
+            "{}\\{}",
+            name.get(..1).unwrap_or_default(),
+            name.get(1..).unwrap_or_default()
+        );
+        for value in [
+            name.clone(),
+            format!("\"{name}\""),
+            format!("\"{escaped}\""),
+            format!("'{name}'"),
+            format!("\" {name} \""),
+        ] {
+            for media in ["text/plain", "application/json", "application/xml"] {
+                out.push(format!("{media}; charset={value}"));
+            }
+            out.push(format!("text/plain; charset=utf-8; charset={value}"));
+            out.push(format!("text/plain; charset={value}; charset=utf-8"));
+            out.push(format!("text/plain; charset*={value}"));
+            out.push(format!("text/plain; x=\"charset={name}\""));
+            out.push(format!("text/plain; char\u{17f}et={value}"));
+            out.push(format!("; charset={value}"));
+        }
+        out.push(format!("text/plain; charset*=utf-8''{name}"));
+    }
+    out
+}
+
+/// C7 against B59's rules: on a full host with the CRS's charset rules on,
+/// the floor (which runs after the CRS) refuses nothing the CRS admits.
+/// Every refusal there by `BODY-CHARSET-001` is a declaration the floor
+/// refuses and CRS-920420, 920470, 920480 and 920530 admit; the full host
+/// never refuses as `uncovered`, so that label cannot show. Header phase
+/// only, without a body; every disagreeing declaration is printed.
+///
+/// Two quoting shapes are left out because they disagree by design: a
+/// quote on one side only (`'utf-8`), which CRS-920480 reads past and the
+/// floor refuses as unknown, and a quote inside quotes (`"'utf-7'"`), in
+/// which CRS-920480 finds no name to check and the floor, unquoting once,
+/// finds an unknown one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_floor_refuses_nothing_the_crs_admits() -> TestResult {
+    let _serial = SERIAL.lock().await;
+    let mut driver = Driver::new()?;
+    let declarations: std::collections::BTreeSet<String> = SWEEP_NAMES
+        .iter()
+        .flat_map(|name| sweep_spellings(name))
+        .flat_map(|spelling| sweep_shapes(&spelling))
+        .collect();
+    let mut disagreements = Vec::new();
+    for content_type in &declarations {
+        let walk = driver.walk(Host::new(Lanes::Full, false), content_type, &[]).await;
+        if walk.block().is_some_and(|block| block.rule == FLOOR) {
+            disagreements.push(format!("{content_type:?}: {walk:?}"));
+        }
+    }
+    assert!(declarations.len() > 5_000, "{} declarations", declarations.len());
+    assert!(
+        disagreements.is_empty(),
+        "{} of {} declarations refused by the floor and admitted by the CRS:\n{}",
+        disagreements.len(),
+        declarations.len(),
+        disagreements.join("\n")
+    );
+    Ok(())
+}
