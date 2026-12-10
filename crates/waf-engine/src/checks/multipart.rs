@@ -128,8 +128,11 @@ use waf_common::metrics::{self, BudgetEvent};
 
 mod stream;
 
+pub(super) use stream::ascii_compatible;
+pub use stream::refuse_request_charset;
 pub use stream::{MultipartScanner, MultipartWindow};
-pub(super) use stream::{ascii_compatible, refuse_request_charset};
+#[cfg(test)]
+pub(super) use stream::{pass_through_names, refuses_charset};
 
 /// Longest `boundary=` value accepted, from RFC 2046 §5.1.1 (`1*70 bchars`).
 ///

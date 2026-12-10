@@ -2053,7 +2053,7 @@ fn multipart_envelope(
 
 /// The security-event record of a strict multipart refusal; `at` is the body
 /// byte that decided it, when the body did.
-fn multipart_strict_detection(ctx: &RequestCtx, (error, at): (StrictError, Option<u64>)) -> DetectionResult {
+pub(crate) fn multipart_strict_detection(ctx: &RequestCtx, (error, at): (StrictError, Option<u64>)) -> DetectionResult {
     debug!(
         req_id = %ctx.req_id,
         reason = error.label(),

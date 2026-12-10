@@ -341,6 +341,17 @@ pub struct ContentInspectionState {
     /// The body's class, data bytes against `body.max_data_bytes`, the bytes
     /// Lane 1 admitted, and the current window's admission (B58).
     body: BodyAccount,
+    /// The engine's charset floor (B61): whether it has decided this
+    /// request, and the body offset of a multipart `part_charset` refusal
+    /// the scanner handed over and the floor has not taken yet.
+    charset_floor: CharsetFloor,
+}
+
+/// What the engine's charset floor knows of one request (B61).
+#[derive(Debug, Clone, Copy, Default)]
+struct CharsetFloor {
+    decided: bool,
+    part_charset: Option<u64>,
 }
 
 impl Default for ContentInspectionState {
@@ -374,6 +385,10 @@ impl ContentInspectionState {
                 members: Lane1Members::NotFed,
             },
             body: BodyAccount::new(),
+            charset_floor: CharsetFloor {
+                decided: false,
+                part_charset: None,
+            },
             semantic_evaluations: 0,
             xss_js_contexts: Vec::new(),
             structured: StructuredBodyScanner::new(),
@@ -1088,6 +1103,31 @@ impl ContentInspectionState {
     #[must_use]
     pub const fn crs_body_budget_expired(&self) -> bool {
         self.crs_budget.expired
+    }
+
+    /// Whether the engine's charset floor has decided this request (B61).
+    pub(crate) const fn charset_floor_decided(&self) -> bool {
+        self.charset_floor.decided
+    }
+
+    /// Record that the charset floor decided this request, so it is refused,
+    /// logged and counted once.
+    pub(crate) const fn decide_charset_floor(&mut self) {
+        self.charset_floor.decided = true;
+    }
+
+    /// Keep a multipart `part_charset` refusal at body offset `at` for the
+    /// charset floor, which may not run in the window that found it (an
+    /// earlier detector of a `log_only` host decided that window).
+    pub(crate) const fn hold_part_charset(&mut self, at: u64) {
+        if self.charset_floor.part_charset.is_none() {
+            self.charset_floor.part_charset = Some(at);
+        }
+    }
+
+    /// The multipart `part_charset` refusal held for the charset floor.
+    pub(crate) const fn take_part_charset(&mut self) -> Option<u64> {
+        self.charset_floor.part_charset.take()
     }
 
     /// CRS body time charged to this request so far (B56).

@@ -93,10 +93,11 @@
 //! character, and a header line with a NUL is
 //! [`StrictError::InvalidPartHeader`], so no header is read in it. A
 //! field's value is therefore always shown as its bytes, and besides that
-//! transcoded wherever an origin decodes it to other characters:
+//! transcoded wherever an origin decodes it to other characters. A part's
+//! and the request's `Content-Type` are read by the rule whole bodies use
+//! ([`declaration`]), by positive match:
 //!
-//! * a UTF-16 or UTF-32 `charset` (parameter grammar of RFC 9110, as the
-//!   whole-body scanner reads it; any name of the table whole bodies share,
+//! * a UTF-16 or UTF-32 `charset` (any name of the table whole bodies share,
 //!   [`WideCharset::named`]) is read in the byte order it fixes; one that
 //!   fixes none (a bare `utf-16`, little-endian to ASP.NET Core, Python on
 //!   x86 and `TextDecoder` and big-endian to Java's decoders, which Spring
@@ -110,18 +111,19 @@
 //!   win); where the `charset` names another form, the value is read in that
 //!   form too, mark included, as origins that ignore the mark read it;
 //! * an ASCII-compatible `charset` ([`ascii_compatible`]) without such a
-//!   mark, or none, is read as the bytes only: an origin cannot decode ASCII
-//!   out of bytes that are not ASCII, so the bytes show every ASCII
-//!   character it reads;
-//! * any other `charset` (UTF-7, the EBCDIC family, ISO-2022, HZ, Python's
-//!   text transforms such as `unicode_escape`, an unknown name) or two of
-//!   them is [`StrictError::PartCharset`], on a part or on the request, the
-//!   request's at offset 0; and so is a `Content-Type` that mentions the
-//!   word `charset` other than as the one parameter the reader found,
-//!   names one without a media type, or holds a byte above 0x7F, where the
-//!   Java readers or one folding case beyond ASCII may find another (see
-//!   [`declaration`]). Two `Content-Type` lines are
-//!   [`StrictError::InvalidPartHeader`];
+//!   mark, none, or an empty one (`charset=`, `charset=""`) is read as the
+//!   bytes only: an origin cannot decode ASCII out of bytes that are not
+//!   ASCII, so the bytes show every ASCII character it reads;
+//! * a `Content-Type` the rule refuses is [`StrictError::PartCharset`], on a
+//!   part or on the request, the request's at offset 0: any other name
+//!   (UTF-7, the EBCDIC family, ISO-2022, HZ, Python's text transforms such
+//!   as `unicode_escape`, a name with a suffix such as `utf-16le:2024`), two
+//!   `charset` parameters, the word `charset` other than as the one
+//!   parameter the reader found, no media type, a backslash in the value, or
+//!   a byte outside printable ASCII, where the Java readers or one folding
+//!   case beyond ASCII may find another. A CRS host refuses it in the CRS
+//!   phase, a Lane-1-only host in the engine's charset floor. Two
+//!   `Content-Type` lines are [`StrictError::InvalidPartHeader`];
 //! * so is ([`StrictError::PartCharset`]) a value that is not well-formed
 //!   text in the one reading it is held to, the mark's or, without a mark,
 //!   the `charset`'s (little-endian for a bare name): a lone surrogate, a
@@ -171,8 +173,8 @@ use super::{
     StrictError, content_type_value, disposition_params, is_disposition, text,
 };
 use crate::checks::body_processors::{
-    Charset, Encoding, FOLD_SEPARATOR, FRAGMENT_BYTES, FRAGMENT_OVERLAP_BYTES, TextForms, Transcoder, WideCharset,
-    charset, incomplete_utf8_tail,
+    Declaration, Encoding, FOLD_SEPARATOR, FRAGMENT_BYTES, FRAGMENT_OVERLAP_BYTES, TextForms, Transcoder, WideCharset,
+    declaration, incomplete_utf8_tail,
 };
 
 /// Parts one request may carry before it is refused.
@@ -602,7 +604,7 @@ impl Decode {
     /// UTF-32 byte-order mark names first. A mark's reading drops the mark;
     /// the others read it as a character, as an origin that ignores it does.
     fn readings(declared: Option<WideCharset>, head: &[u8]) -> Self {
-        let forms = TextForms::of(byte_order_mark(head), declared.as_slice(), true);
+        let forms = TextForms::of(byte_order_mark(head), declared);
         let readings: Vec<Reading> = forms
             .iter()
             .map(|(encoding, mark)| Reading {
@@ -708,61 +710,11 @@ const fn byte_order_mark(head: &[u8]) -> Option<(Encoding, usize)> {
 /// with no body bytes yet: a blocking host refuses it in the header phase,
 /// before the body is sent. [`MultipartScanner::feed`] refuses it with the
 /// first body bytes otherwise.
-pub(in crate::checks) fn refuse_request_charset(content_type: &str) -> Option<(StrictError, u64)> {
-    declaration(content_type.as_bytes()).is_err().then(|| {
+pub fn refuse_request_charset(content_type: &str) -> Option<(StrictError, u64)> {
+    matches!(declaration(content_type.as_bytes()), Declaration::Refused(_)).then(|| {
         metrics::record_budget_event(BudgetEvent::MultipartPartCharset);
         (StrictError::PartCharset, 0)
     })
-}
-
-/// What a `Content-Type` value says about the charset of the text it types.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Declaration {
-    /// No `charset`.
-    Absent,
-    /// An ASCII-compatible `charset` ([`ascii_compatible`]).
-    Bytes,
-    /// A UTF-16 or UTF-32 `charset`.
-    Wide(WideCharset),
-}
-
-/// The parameter name, compared ASCII case-insensitively.
-const CHARSET_PARAM: &[u8] = b"charset";
-
-/// What the `Content-Type` value `value` (the bytes after the colon, a
-/// part's or the request's) declares, or [`StrictError::PartCharset`] for a
-/// `charset` neither the bytes nor a transcoder read, two of them, or one
-/// the parameter reader and the Java readers may not agree on.
-///
-/// The reader is RFC 9110's ([`charset`]); Jetty's, Spring's and
-/// commons-fileupload's treat a backslash, a quote and a missing media type
-/// each their own way, and read a `charset` it does not see. Rather than
-/// follow each of them, a value is refused when the word `charset` appears
-/// in it, in any case, more or fewer times than the reader found the
-/// parameter, or when the parameter has no media type before it. A value
-/// with a byte above 0x7F is refused too: a reader that folds case beyond
-/// ASCII reads `charſet` (U+017F) as `charset`, which neither this reader
-/// nor the count sees.
-fn declaration(value: &[u8]) -> Result<Declaration, StrictError> {
-    if !value.is_ascii() {
-        return Err(StrictError::PartCharset);
-    }
-    let value = text(value);
-    let mentions = value
-        .as_bytes()
-        .windows(CHARSET_PARAM.len())
-        .filter(|word| word.eq_ignore_ascii_case(CHARSET_PARAM))
-        .count();
-    let media_type = value.split(';').next().is_some_and(|media| !media.trim().is_empty());
-    match charset(Some(&value)) {
-        Charset::Absent if mentions == 0 => Ok(Declaration::Absent),
-        Charset::One(name) if mentions == 1 && media_type => match WideCharset::named(&name) {
-            Some(declared) => Ok(Declaration::Wide(declared)),
-            None if ascii_compatible(&name) => Ok(Declaration::Bytes),
-            None => Err(StrictError::PartCharset),
-        },
-        Charset::Absent | Charset::One(_) | Charset::Ambiguous => Err(StrictError::PartCharset),
-    }
 }
 
 /// How a field part's value is read, from the value of its `Content-Type`
@@ -771,15 +723,18 @@ fn declaration(value: &[u8]) -> Result<Declaration, StrictError> {
 /// Tomcat and Django decode every field by the request's `charset`, Jetty
 /// one without a `charset` of its own: such a field is read in the
 /// request's. A field that names another `charset` than a UTF-16 or UTF-32
-/// request's is read differently by the two families, and is refused.
+/// request's is read differently by the two families, and is refused, as is
+/// a value the shared [`declaration`] rule refuses.
 fn field_decode(content_type: Option<&[u8]>, request: Option<WideCharset>) -> Result<Decode, StrictError> {
-    let own = content_type.map_or(Ok(Declaration::Absent), declaration)?;
+    let own = content_type.map_or(Declaration::Undeclared, declaration);
     let declared = match (own, request) {
-        (Declaration::Absent, request) => request,
+        (Declaration::Undeclared, request) => request,
         (Declaration::Bytes, None) => None,
         (Declaration::Wide(own), None) => Some(own),
         (Declaration::Wide(own), Some(request)) if own == request => Some(own),
-        (Declaration::Bytes | Declaration::Wide(_), Some(_)) => return Err(StrictError::PartCharset),
+        (Declaration::Refused(_), _) | (Declaration::Bytes | Declaration::Wide(_), Some(_)) => {
+            return Err(StrictError::PartCharset);
+        }
     };
     Ok(Decode::Sniff {
         declared,
@@ -816,6 +771,9 @@ pub(in crate::checks) fn ascii_compatible(name: &str) -> bool {
 /// The charset names [`ascii_compatible`] passes besides the numbered
 /// ISO-8859, `latin` and windows-125x families, by encoding.
 const PASS_THROUGH: &[&str] = &[
+    // `iconv-lite`'s name for ISO-8859-1 (unknown to the other origins,
+    // which then read their ASCII-compatible default).
+    "binary",
     // UTF-8.
     "utf-8",
     "utf8",
@@ -956,6 +914,33 @@ const PASS_THROUGH: &[&str] = &[
     "x-x-big5",
 ];
 
+/// Whether a part whose `Content-Type` value is `value` is refused as
+/// `part_charset`, and whether a request whose `Content-Type` is
+/// `request` is: the alias sweep's check that both follow the shared rule.
+#[cfg(test)]
+pub(in crate::checks) fn refuses_charset(value: &[u8], request: &str) -> (bool, bool) {
+    (
+        field_decode(Some(value), None).is_err(),
+        MultipartScanner::new("b", Some(request)).request_refused,
+    )
+}
+
+/// Every name of [`PASS_THROUGH`] and of the numbered families
+/// [`ascii_compatible`] passes, for the alias sweep.
+#[cfg(test)]
+pub(in crate::checks) fn pass_through_names() -> impl Iterator<Item = String> {
+    let numbered = ["iso-8859-", "iso_8859-", "iso8859-", "iso8859"]
+        .iter()
+        .flat_map(|prefix| (1..=16).map(move |n| format!("{prefix}{n}")))
+        .chain((1..=10).map(|n| format!("latin{n}")))
+        .chain(
+            ["windows-", "cp", "x-cp"]
+                .iter()
+                .flat_map(|prefix| (1250..=1258).map(move |n| format!("{prefix}{n}"))),
+        );
+    PASS_THROUGH.iter().map(|name| (*name).to_owned()).chain(numbered)
+}
+
 /// Whether `name` is `prefix` and a number in `range`, written in decimal
 /// digits without a leading zero.
 fn numbered(name: &str, prefix: &str, range: std::ops::RangeInclusive<u16>) -> bool {
@@ -1052,7 +1037,7 @@ impl MultipartScanner {
     /// `Content-Type`: its `charset` is read as a field part's is (see
     /// [`field_decode`]), and one the scanner cannot read refuses the body.
     pub fn new(boundary: &str, content_type: Option<&str>) -> Self {
-        let request = content_type.map_or(Ok(Declaration::Absent), |value| declaration(value.as_bytes()));
+        let request = content_type.map_or(Declaration::Undeclared, |value| declaration(value.as_bytes()));
         let usable = !boundary.is_empty() && boundary.len() <= MAX_BOUNDARY_LEN && !boundary.contains(['\r', '\n']);
         let mut delimiter = Vec::with_capacity(boundary.len().saturating_add(2));
         delimiter.extend_from_slice(b"--");
@@ -1084,10 +1069,10 @@ impl MultipartScanner {
             gap: None,
             pos: 0,
             request: match request {
-                Ok(Declaration::Wide(declared)) => Some(declared),
-                Ok(Declaration::Absent | Declaration::Bytes) | Err(_) => None,
+                Declaration::Wide(declared) => Some(declared),
+                Declaration::Undeclared | Declaration::Bytes | Declaration::Refused(_) => None,
             },
-            request_refused: request.is_err(),
+            request_refused: matches!(request, Declaration::Refused(_)),
         }
     }
 
@@ -3507,6 +3492,8 @@ mod tests {
             "text/plain; charset=cp037",
             "text/plain; charset=IBM037",
             "text/plain; charset=cp500",
+            "text/plain; charset=cp1026",
+            "text/plain; charset=x-cp037",
             "text/plain; charset=cp1140",
             "text/plain; charset=iso-2022-jp",
             "text/plain; charset=ISO-2022-KR",
@@ -3516,7 +3503,6 @@ mod tests {
             "text/plain; charset=ucs-2-internal",
             "text/plain; charset=utf-16-x",
             "text/plain; charset=x-unknown",
-            "text/plain; charset=",
             "text/plain; charset=utf-8; charset=utf-7",
             "text/plain; charset=utf-8; CHARSET=utf-8",
             // Where the Java readers find a `charset` this reader does not:
@@ -3648,7 +3634,10 @@ mod tests {
             "charset=punycode",
             "charset=cp037",
             "charset=x-unknown",
-            "charset=",
+            "charset=cp037",
+            "charset=cp500",
+            "charset=cp1026",
+            "charset=\"utf-16le:2024\"",
             "charset=utf-8; charset=utf-16le",
             "x=\"\\\"; charset=utf-16le; y=\"z\"",
             "x=charset",
@@ -3700,10 +3689,20 @@ mod tests {
             format!("{REQUEST}; charset=ISO-8859-1"),
             format!("{REQUEST}; charset=\"windows-31j\""),
             "multipart/form-data; charset=utf-8; boundary=b".to_owned(),
+            // B61 L5: an empty `charset` is no declaration.
+            format!("{REQUEST}; charset="),
+            format!("{REQUEST}; charset=\"\""),
         ] {
             for (part_type, value, readings) in [
                 (None, text.as_bytes().to_vec(), 1),
                 (Some("text/plain; charset=utf-8"), text.as_bytes().to_vec(), 1),
+                (Some("text/plain; charset=\"\""), text.as_bytes().to_vec(), 1),
+                (Some("text/plain; charset="), text.as_bytes().to_vec(), 1),
+                (
+                    Some("application/octet-stream; charset=binary"),
+                    text.as_bytes().to_vec(),
+                    1,
+                ),
                 (Some("text/plain; charset=utf-16le"), utf16le(text), 2),
             ] {
                 let body = envelope(&[&typed("q", part_type, &value)]);

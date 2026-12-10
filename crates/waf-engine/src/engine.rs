@@ -23,12 +23,14 @@ use crate::checks::body_policy::{
     body_limit_result, is_post, record_data_limit,
 };
 use crate::checks::body_processors::{
-    self, BodyRoute, StructuredSignals, StructuredWindow, Uninspectable, UninspectableReason,
+    self, BodyRoute, Declaration, StructuredSignals, StructuredWindow, Uninspectable, UninspectableReason,
 };
 use crate::checks::content_security::budget::{
     CRS_BODY_LIMIT_STATUS, CrsBodyDeadline, CrsBodyLimits, crs_body_load_warnings, warn_crs_body_deadline,
 };
 use crate::checks::content_security::config::UninspectableBodyPolicy;
+use crate::checks::multipart::{self, MultipartWindow, StrictError};
+use crate::checks::owasp::multipart_strict_detection;
 use crate::checks::{
     AntiHotlinkCheck, BotAction, BotCheck, CcCheck, Check, ContentInspectionState, ContentSecuritySubsystem,
     ContentVerdict, GeoCheck, InspectionScope, OWASPCheck, OverrideLoadReport, RuleOverrideSpec, RuleState,
@@ -51,6 +53,29 @@ use crate::semantic_sink::{
 /// Rule id of the structured-body fail-closed decision. It echoes
 /// `ModSecurity` rule 200002 (`REQBODY_ERROR`), whose role it takes.
 const UNINSPECTABLE_BODY_RULE_ID: &str = "BODY-200002";
+
+/// Rule id of the charset floor's refusal (B61): a request whose
+/// `Content-Type` `charset` cannot be read as every origin may read it.
+const CHARSET_RULE_ID: &str = "BODY-CHARSET-001";
+
+/// Rule name of [`CHARSET_RULE_ID`].
+const CHARSET_RULE_NAME: &str = "Request body charset not inspectable";
+
+/// Status of [`CHARSET_RULE_ID`].
+const CHARSET_STATUS: u16 = 403;
+
+/// The `uncovered` label: a UTF-16 or UTF-32 body that no chain on its host
+/// reads in every byte order an origin may (a CRS-only host).
+const CHARSET_UNCOVERED: &str = "uncovered";
+
+/// How often the charset floor's WARN is repeated.
+const CHARSET_WARN_INTERVAL_SECS: u64 = 30;
+
+/// Seconds since [`OPT_OUT_EPOCH`] at the last charset floor WARN.
+static CHARSET_LAST_WARN: AtomicU64 = AtomicU64::new(OPT_OUT_NEVER_WARNED);
+
+/// Charset floor refusals since process start, for its WARN.
+static CHARSET_REFUSALS: AtomicU64 = AtomicU64::new(0);
 
 /// Sentinel for "the opt-out WARN has not been emitted yet".
 const OPT_OUT_NEVER_WARNED: u64 = u64::MAX;
@@ -850,6 +875,19 @@ impl WafEngine {
             return Some(decision);
         }
 
+        // ── Phase 13c: charset floor (B61) ─────────────────────────────────────
+        // A `charset` the WAF cannot read as every origin may is refused on
+        // every host that reads bodies, Lane-1-only hosts included (like
+        // `BODY-LIMIT-001`, an exception to "Lane 1 adds no refusal"). After
+        // the CRS, so a request it refuses keeps its CRS attribution. A
+        // `log_only` host logs it once, at the first window with body bytes,
+        // and the phase runs on.
+        let floor_logged = match self.charset_floor(ctx, state, body_window) {
+            Some(decision) if matches!(decision.action, WafAction::LogOnly) => Some(decision),
+            Some(decision) => return Some(decision),
+            None => None,
+        };
+
         // ── Phase 14: Sensitive data ───────────────────────────────────────────
         if let Some(result) = self.sensitive.check(ctx) {
             return Some(self.record_block(ctx, result, true));
@@ -860,9 +898,9 @@ impl WafEngine {
             return Some(self.record_block(ctx, result, true));
         }
 
-        // A `log_only` host's data-limit decision, logged at admission, when
-        // nothing after it decided.
-        logged
+        // A `log_only` host's data-limit or charset decision, logged already,
+        // when nothing after it decided.
+        logged.or(floor_logged)
     }
 
     /// Dispatch a Lane 2 semantic verdict (plan §3.1 / §13.4, E0 enforce wiring).
@@ -1555,6 +1593,77 @@ impl WafEngine {
         }
     }
 
+    /// Phase 13c: the charset floor (B61). A request whose `Content-Type`
+    /// declaration ([`body_processors::declaration`]) is refused, or a UTF-16
+    /// or UTF-32 one no chain on the host reads in every order an origin may,
+    /// is refused with `BODY-CHARSET-001` on every host that reads bodies. On
+    /// a host without the CRS, a multipart request or field part the
+    /// multipart scanner refuses as `part_charset` is refused with
+    /// `BODY-200003`, as a CRS host refuses it in its phase.
+    ///
+    /// A blocking host refuses a request-level declaration in the header
+    /// phase, before the body is sent; a `log_only` host logs it once, at the
+    /// first window that brings body bytes (a body-less request logs
+    /// nothing). Decided, logged and counted once per request.
+    fn charset_floor(
+        &self,
+        ctx: &RequestCtx,
+        state: &mut ContentInspectionState,
+        body_window: Option<BodyWindow>,
+    ) -> Option<WafDecision> {
+        let defense = &ctx.host_config.defense_config;
+        let lane1 = defense.sqli || defense.xss || defense.rce || defense.dir_traversal;
+        let crs = defense.owasp_set;
+        if (!lane1 && !crs) || state.charset_floor_decided() {
+            return None;
+        }
+        let content_type = ctx.headers.get("content-type").map(String::as_str)?;
+        let blocking = !ctx.host_config.log_only_mode;
+        let first_bytes = body_window.is_some() && !ctx.body_preview.is_empty();
+        if body_processors::media_type(content_type).starts_with("multipart/") {
+            // A CRS host refuses it in the CRS phase, with the same record.
+            if crs {
+                return None;
+            }
+            let at = match state.take_part_charset() {
+                // Counted by the scanner that refused it.
+                Some(at) => at,
+                None if (blocking && body_window.is_none())
+                    || (first_bytes && !state.structured_mut().is_multipart()) =>
+                {
+                    multipart::refuse_request_charset(content_type)?.1
+                }
+                None => return None,
+            };
+            state.decide_charset_floor();
+            let result = multipart_strict_detection(ctx, (StrictError::PartCharset, Some(at)));
+            return Some(self.record_block_status(ctx, result, CHARSET_STATUS, None, false));
+        }
+        if !blocking && !first_bytes {
+            return None;
+        }
+        let label = match body_processors::declaration(content_type.as_bytes()) {
+            Declaration::Refused(fault) => fault.label(),
+            // Only the structured scanner reads a body as text on a CRS-only
+            // host, and only a routed body in the one order its `charset`
+            // fixes.
+            Declaration::Wide(wide)
+                if !lane1 && (!body_processors::routed_by_type(Some(content_type)) || !wide.fixes_order()) =>
+            {
+                CHARSET_UNCOVERED
+            }
+            // Decided by the header alone: no later window changes it.
+            Declaration::Undeclared | Declaration::Bytes | Declaration::Wide(_) => {
+                state.decide_charset_floor();
+                return None;
+            }
+        };
+        state.decide_charset_floor();
+        metrics::record_budget_event(metrics::BudgetEvent::RequestBodyCharset);
+        warn_charset_floor(ctx, label);
+        Some(self.record_block_status(ctx, charset_detection(label), CHARSET_STATUS, None, false))
+    }
+
     /// Phase 13: the OWASP CRS, with a body window under the request's CRS
     /// body budget (B56).
     ///
@@ -1762,6 +1871,15 @@ fn feed_structured_body(
     }
     let mut members = scanner.feed(content_type, &ctx.body_preview, window.offset);
     let signals = scanner.take_signals();
+    // Handed over once, in the window that found it: kept for the charset
+    // floor of a host without the CRS (B61).
+    if let Some(MultipartWindow {
+        strict: Some((StrictError::PartCharset, at)),
+        ..
+    }) = &members.multipart
+    {
+        state.hold_part_charset(*at);
+    }
     if lane1 {
         let rendered = members.lane1_members.take();
         state.set_lane1_members(members.route, rendered);
@@ -1775,6 +1893,43 @@ fn feed_structured_body(
         crs: Some(members),
         file_bytes,
     }
+}
+
+/// The security-event record of a charset floor refusal. The header value is
+/// never echoed.
+fn charset_detection(label: &str) -> DetectionResult {
+    DetectionResult {
+        rule_id: Some(CHARSET_RULE_ID.to_owned()),
+        rule_name: CHARSET_RULE_NAME.to_owned(),
+        phase: Phase::Owasp,
+        detail: format!("request Content-Type charset cannot be read as an origin may read it ({label})"),
+    }
+}
+
+/// At most once every [`CHARSET_WARN_INTERVAL_SECS`], say that the charset
+/// floor refused requests, with the latest one's host and path.
+#[cold]
+fn warn_charset_floor(ctx: &RequestCtx, label: &str) {
+    let refused = CHARSET_REFUSALS.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+    let now = OPT_OUT_EPOCH.elapsed().as_secs();
+    let previous = CHARSET_LAST_WARN.load(Ordering::Relaxed);
+    if previous != OPT_OUT_NEVER_WARNED && now.saturating_sub(previous) < CHARSET_WARN_INTERVAL_SECS {
+        return;
+    }
+    if CHARSET_LAST_WARN
+        .compare_exchange(previous, now, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    warn!(
+        refused_requests = refused,
+        host = %ctx.host,
+        path = %ctx.path,
+        reason = label,
+        "request body charset cannot be read as every origin may read it: refused with 403 \
+         (BODY-CHARSET-001), or logged on a log_only host. See docs/dos-budget.md §2.2."
+    );
 }
 
 /// The security-event record of a structured-body fail-closed block.

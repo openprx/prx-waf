@@ -1542,13 +1542,17 @@ async fn utf16_text_bodies_are_decoded_in_every_window() -> TestResult {
 /// - A byte-order mark against the order the `charset` names: Java's
 ///   `UTF-16LE` and Python's `utf-16-le` read the declared order and the
 ///   mark as a character, `TextDecoder` and .NET's `StreamReader` the mark's.
-/// - Two `charset` parameters: Spring and Python keep the last.
+/// - Two `charset` parameters: Spring and Python keep the last. Since B61
+///   such a declaration is refused (`BODY-CHARSET-001`, `several`) in the
+///   header phase on every host, before a body byte is read, rather than
+///   read in every width named.
 ///
 /// CJK padding shows the other byte order's zero-byte pattern, which the
 /// decision followed before. Every row is blocked, when small and at 900 KB,
-/// by `SQLI-001` on Lane 1 alone and by any rule with the CRS on; the
-/// controls (a `charset` that fixes the order, no mark) and a UTF-8 mark,
-/// which is no UTF-16 mark, were blocked before too.
+/// by `SQLI-001` on Lane 1 alone and by any rule with the CRS on, and every
+/// two-parameter row by the charset floor; the controls (a `charset` that
+/// fixes the order, no mark) and a UTF-8 mark, which is no UTF-16 mark, were
+/// blocked before too.
 #[tokio::test]
 async fn an_order_no_charset_fixes_is_read_both_ways() -> TestResult {
     let engine = shipped_engine()?;
@@ -1667,7 +1671,15 @@ async fn an_order_no_charset_fixes_is_read_both_ways() -> TestResult {
                 let walk = walk(&engine, &host, &req).await;
                 let line = format!("{label}, {size}, {host_label}");
                 println!("{line}: {}", walk.describe());
-                if !walk.blocked() || (lane1_alone && !sqli(&walk)) {
+                let floor = walk.block().is_some_and(|step| {
+                    matches!(step.at, At::Header) && rule_id(&step.decision) == Some("BODY-CHARSET-001")
+                });
+                let expected = if label.starts_with("P22") {
+                    floor
+                } else {
+                    walk.blocked() && (!lane1_alone || sqli(&walk))
+                };
+                if !expected {
                     passed.push(format!("{line}: {}", walk.describe()));
                 }
             }

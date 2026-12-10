@@ -1041,17 +1041,22 @@ async fn r1_1_a_dual_view_body_is_refused_or_read_both_ways() -> TestResult {
     expect_refused(&engine, &routed, None).await;
     expect_refused(&engine, &benign, Some("charset")).await;
     expect_detected(&engine, &sniffed).await;
-    // A `charset` that names UTF-16 is what an origin honouring it reads: the
-    // CRS reads that and passes it. Lane 1 reads the raw bytes, which hold
-    // the payload as ASCII, and blocks it at any size since B58, as it
-    // always blocked the small body.
+    // A `charset` that names UTF-16 is what an origin honouring it reads,
+    // in either byte order for a bare `utf-16`. A CRS-only host, whose
+    // scanner reads one order, refuses it in the header phase (B61, the
+    // charset floor's `uncovered`); it passed before. Lane 1 reads the raw
+    // bytes, which hold the payload as ASCII, and blocks it at any size since
+    // B58, as it always blocked the small body.
     let declared = drive_body_crs(
         &engine,
         Some("application/json; charset=utf-16"),
         &dual_view(SQLI, 66_000),
     )
     .await;
-    assert!(declared.allowed(), "J15 charset=utf-16, CRS: {declared:?}");
+    assert!(
+        declared.blocked() && declared.rule == "BODY-CHARSET-001" && declared.detail.ends_with("(uncovered)"),
+        "J15 charset=utf-16, CRS: {declared:?}"
+    );
     let lane1 = drive_body(
         &engine,
         Some("application/json; charset=utf-16"),
@@ -1742,7 +1747,9 @@ async fn r4_2_a_declared_wide_charset_must_match_the_zero_bytes() -> TestResult 
 /// B58: a body that names its byte order (`charset=utf-16le`) is read by
 /// Lane 1 in that order whatever its first bytes show, so Lane 1 may refuse
 /// its injection (in `body(transcoded)`) before the scanner refuses its
-/// charset. Either refusal holds the request.
+/// charset. Either refusal holds the request. B61: a bare `utf-16` is read
+/// by Lane 1 in both orders on every route, little-endian first, so the same
+/// holds for it.
 #[tokio::test]
 async fn r5_1_an_orderless_utf16_charset_is_little_endian() -> TestResult {
     let engine = shipped_engine()?;
@@ -1765,10 +1772,8 @@ async fn r5_1_an_orderless_utf16_charset_is_little_endian() -> TestResult {
                 let mut body = lead.to_vec();
                 body.extend_from_slice(&utf16(document, false, false));
                 let verdict = drive_body(&engine, Some(content_type), &body).await;
-                let read_in_its_order = content_type.ends_with("utf-16le")
-                    && verdict.blocked()
-                    && verdict.rule == "SQLI-001"
-                    && verdict.detail.contains("body(transcoded");
+                let read_in_its_order =
+                    verdict.blocked() && verdict.rule == "SQLI-001" && verdict.detail.contains("body(transcoded");
                 if !verdict.failed_closed("charset") && !read_in_its_order {
                     wrong.push(format!("{content_type} document {n} lead {lead:02X?}: {verdict:?}"));
                 }
