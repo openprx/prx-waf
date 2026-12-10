@@ -593,7 +593,7 @@ except `host` is a compile-time enumeration; `host` is the configured host a
 request routed to, bounded by `max_host_labels` and folded into `__other__` past
 it, with the fixed values `__unrouted__` (no route matched) and `__invalid__`
 beside it. Client IP, rule id, path and user agent are never labels. Total
-series is `28 × max_host_labels + 312` — 3 896 at the default, whatever the
+series is `28 × max_host_labels + 313` — 3 897 at the default, whatever the
 traffic does.
 
 The endpoint is **unauthenticated by design** and its own listener, not a route

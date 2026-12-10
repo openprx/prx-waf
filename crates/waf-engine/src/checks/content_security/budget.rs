@@ -46,15 +46,19 @@
 //! ([`super::scoring::score`]).
 
 use std::mem;
-use std::time::Duration;
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use waf_common::content_security_config::{DEFAULT_LANE1_DEADLINE_MS, SemanticBudgetConfig};
 use waf_common::metrics::{self, BudgetEvent};
+use waf_common::{DetectionResult, OwaspConfig, Phase, RequestCtx};
 
 use crate::checks::body_policy::{BodyAccount, BodyAdmission, RawText};
 use crate::checks::body_processors::{BodyRoute, StructuredBodyScanner};
 use crate::checks::owasp::CrsHeadMemo;
 
+use super::config::{InspectionSegment, Lane1CpuClock, Lane2Clock};
 use super::types::InspectionScope;
 
 /// Immutable work-budget caps for one request (compiled from
@@ -332,6 +336,8 @@ pub struct ContentInspectionState {
     /// The CRS head memo: each request rule's head part, computed once per
     /// request and reused by every later body window.
     crs_head: CrsHeadMemo,
+    /// The CRS body budget's accounting for this request (B56).
+    crs_budget: CrsBudget,
     /// The body's class, data bytes against `body.max_data_bytes`, the bytes
     /// Lane 1 admitted, and the current window's admission (B58).
     body: BodyAccount,
@@ -372,6 +378,11 @@ impl ContentInspectionState {
             xss_js_contexts: Vec::new(),
             structured: StructuredBodyScanner::new(),
             crs_head: CrsHeadMemo::new(),
+            crs_budget: CrsBudget {
+                spent: Duration::ZERO,
+                bytes: 0,
+                expired: false,
+            },
         }
     }
 
@@ -819,6 +830,329 @@ impl ContentInspectionState {
     }
 }
 
+// ── The CRS body budget (B56) ────────────────────────────────────────────────
+
+/// Body bytes the CRS must have been given on a request before its body
+/// budget may refuse it (B56). A request whose CRS has read less is never
+/// refused for time, whatever the clock; the time is still charged. Not a
+/// configuration key.
+pub(crate) const CRS_BODY_FLOOR_BYTES: u64 = 64 * 1024;
+
+/// Rule id of the CRS body budget refusal. The non-numeric suffix gives it no
+/// upstream CRS id.
+pub(crate) const CRS_BODY_LIMIT_RULE_ID: &str = "CRS-LIMIT-001";
+
+/// 403, like every other refusal of a request the CRS could not clear.
+pub(crate) const CRS_BODY_LIMIT_STATUS: u16 = 403;
+
+/// One MiB: the unit of `body_deadline_ms_per_mib`.
+const CRS_MIB: u64 = 1024 * 1024;
+
+/// CRS body budget refusals since the process started (requests). Never
+/// reset; the throttled WARN prints it.
+static CRS_BODY_REFUSALS: AtomicU64 = AtomicU64::new(0);
+
+/// Seconds since [`CRS_BODY_WARN_EPOCH`] at the last refusal WARN, or
+/// `u64::MAX` before the first one.
+static CRS_BODY_LAST_WARN: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Monotonic anchor for the refusal WARN throttle.
+static CRS_BODY_WARN_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+/// How often the refusal WARN may repeat, in seconds: the cadence of the
+/// Lane 1 deadline WARN.
+const CRS_BODY_WARN_INTERVAL_SECS: u64 = 30;
+
+/// What the CRS body budget is multiplied by at paranoia levels 1 to 4, in
+/// tenths (B56).
+///
+/// A higher level evaluates more rules over the same body, so the same
+/// benign body costs more CRS time. Each factor is the CRS CPU time per MiB of
+/// the costliest benign body shape at that level over the same at level 1,
+/// measured on the performance cores of the reference host by
+/// `crates/waf-engine/tests/crs_body_cost_timing.rs` and rounded up to a
+/// tenth (`docs/dos-budget.md` §2.3): 2.0, 2.4 and 2.2 at levels 2 to 4 over
+/// five runs, and 2.5 at level 3 in a single later run. Levels 3 and 4 take
+/// 2.5 for margin against that run-to-run noise, and no level takes less
+/// than the one below it, whose every rule it also evaluates. A larger
+/// factor never creates a refusal. Fixed in code, not configuration: the
+/// keys set the level 1 budget, and these keep its margin at every level.
+pub const CRS_BODY_PARANOIA_FACTOR_TENTHS: [u32; 4] = [10, 20, 25, 25];
+
+/// The paranoia factor of a host at paranoia level `level`, in tenths. A
+/// level below 1 counts as 1, and one above 4 as 4, which evaluates the same
+/// rules.
+#[must_use]
+pub(crate) fn crs_body_paranoia_factor_tenths(level: u8) -> u32 {
+    let index = usize::from(level.clamp(1, 4)).saturating_sub(1);
+    CRS_BODY_PARANOIA_FACTOR_TENTHS.get(index).copied().unwrap_or(10)
+}
+
+/// The CRS body budget of one host, compiled (B56): the two keys
+/// (`[owasp] body_deadline_ms` and `body_deadline_ms_per_mib`) and the
+/// host's paranoia factor. The CRS CPU time one request's body may cost is
+/// the factor times `base` plus `per_mib` for every MiB of body the CRS
+/// inspected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CrsBodyLimits {
+    base: Duration,
+    per_mib: Duration,
+    /// The paranoia level the factor is for, 1 to 4.
+    paranoia: u8,
+    /// [`crs_body_paranoia_factor_tenths`] of `paranoia`.
+    factor_tenths: u32,
+}
+
+impl CrsBodyLimits {
+    /// The two keys of `cfg`, at paranoia level 1 (factor 1.0).
+    #[must_use]
+    pub(crate) const fn from_config(cfg: &OwaspConfig) -> Self {
+        Self {
+            base: Duration::from_millis(cfg.body_deadline_ms),
+            per_mib: Duration::from_millis(cfg.body_deadline_ms_per_mib),
+            paranoia: 1,
+            factor_tenths: 10,
+        }
+    }
+
+    /// These keys for a host at paranoia level `level`, the level the CRS
+    /// evaluates its request at (`defense_config.owasp_paranoia`).
+    #[must_use]
+    pub(crate) fn at_paranoia(self, level: u8) -> Self {
+        Self {
+            paranoia: level.clamp(1, 4),
+            factor_tenths: crs_body_paranoia_factor_tenths(level),
+            ..self
+        }
+    }
+
+    /// Whether the budget is switched off: either key is `0`.
+    #[must_use]
+    pub(crate) const fn is_off(self) -> bool {
+        self.base.is_zero() || self.per_mib.is_zero()
+    }
+
+    /// The budget of a request whose CRS has inspected `bytes` of body: the
+    /// paranoia factor times `base` plus `per_mib` for every MiB, in
+    /// proportion.
+    #[must_use]
+    pub(crate) fn allowance(self, bytes: u64) -> Duration {
+        let per_mib = self.per_mib.as_nanos().saturating_mul(u128::from(bytes)) / u128::from(CRS_MIB);
+        let level1 = self.base.as_nanos().saturating_add(per_mib);
+        let scaled = level1.saturating_mul(u128::from(self.factor_tenths)) / 10;
+        Duration::from_nanos(u64::try_from(scaled).unwrap_or(u64::MAX))
+    }
+}
+
+/// The CRS body budget's per-request accounting (B56), kept in
+/// [`ContentInspectionState`] beside the CRS head memo.
+#[derive(Debug, Clone)]
+pub(crate) struct CrsBudget {
+    /// CRS body time already charged to this request, every body window's.
+    spent: Duration,
+    /// Body bytes the CRS was given on this request, every window's, the
+    /// gateway's overlap between windows included, since the CRS reads it
+    /// again.
+    bytes: u64,
+    /// Set once the budget has refused the request.
+    expired: bool,
+}
+
+/// One body window's CRS evaluation under the request's body budget (B56):
+/// the deadline hook `OWASPCheck::check_with_body_deadline` checks before the
+/// window and before every rule.
+///
+/// The window is one [`InspectionSegment`] on the inspection clocks: the check
+/// reads wall time first and the CPU clock only once the wall time has
+/// reached the budget, and only CPU time refuses. [`Self::finish`] charges the
+/// segment's CPU time to the request.
+pub(crate) struct CrsBodyDeadline<'a> {
+    budget: &'a mut CrsBudget,
+    limits: CrsBodyLimits,
+    segment: InspectionSegment<'a>,
+    /// The budget was found reached in this window. Sticky: every later
+    /// check in the window answers the same.
+    reached: bool,
+    /// The evaluation returned the refusal.
+    refused: bool,
+}
+
+impl<'a> CrsBodyDeadline<'a> {
+    /// Start a body window of `window` bytes: they are added to the
+    /// request's count first, so the allowance covers this window before any
+    /// rule reads it, and the window's segment starts.
+    pub(crate) fn start(
+        budget: &'a mut CrsBudget,
+        limits: CrsBodyLimits,
+        wall: &'a Lane2Clock,
+        cpu: &'a Lane1CpuClock,
+        window: usize,
+    ) -> Self {
+        budget.bytes = budget.bytes.saturating_add(u64::try_from(window).unwrap_or(u64::MAX));
+        Self {
+            budget,
+            limits,
+            segment: InspectionSegment::start(wall, cpu),
+            reached: false,
+            refused: false,
+        }
+    }
+
+    /// Whether the request's CRS body time, this window's on top of what
+    /// earlier windows charged, has reached the budget for the bytes given so
+    /// far. Never before [`CRS_BODY_FLOOR_BYTES`]. Checked on wall time
+    /// first, which over any interval is never below the thread's CPU time;
+    /// only past the budget on wall time is the CPU clock read, and only CPU
+    /// time refuses (wall time when the CPU clock cannot be read).
+    pub(crate) fn reached(&mut self) -> bool {
+        if self.reached {
+            return true;
+        }
+        if self.budget.bytes < CRS_BODY_FLOOR_BYTES {
+            return false;
+        }
+        let allowance = self.limits.allowance(self.budget.bytes);
+        if self.budget.spent.saturating_add(self.segment.wall_elapsed()) < allowance
+            || self.budget.spent.saturating_add(self.segment.elapsed()) < allowance
+        {
+            return false;
+        }
+        self.reached = true;
+        true
+    }
+
+    /// Whether [`Self::reached`] found the budget reached in this window.
+    pub(crate) const fn is_reached(&self) -> bool {
+        self.reached
+    }
+
+    /// The `CRS-LIMIT-001` refusal, when the budget was reached in this
+    /// window: the evaluation stopped before its verdict was settled and must
+    /// not allow the request. `None` otherwise.
+    pub(crate) fn refusal(&mut self) -> Option<DetectionResult> {
+        if !self.reached {
+            return None;
+        }
+        self.refused = true;
+        let allowance = self.limits.allowance(self.budget.bytes);
+        let spent = self.budget.spent.saturating_add(self.segment.elapsed());
+        let milli_mib = u128::from(self.budget.bytes).saturating_mul(1000) / u128::from(CRS_MIB);
+        Some(DetectionResult {
+            rule_id: Some(CRS_BODY_LIMIT_RULE_ID.to_string()),
+            rule_name: "CRS inspection limit: body time exceeded".to_string(),
+            phase: Phase::Owasp,
+            detail: format!(
+                "owasp.body_deadline_ms + body_deadline_ms_per_mib: {spent} ms of CRS body time reached the \
+                 {allowance} ms budget (({base} ms + {per_mib} ms/MiB) x {whole}.{tenth} at paranoia level \
+                 {level}) after {mib}.{frac:03} MiB of body inspected",
+                spent = spent.as_millis(),
+                allowance = allowance.as_millis(),
+                base = self.limits.base.as_millis(),
+                per_mib = self.limits.per_mib.as_millis(),
+                whole = self.limits.factor_tenths / 10,
+                tenth = self.limits.factor_tenths % 10,
+                level = self.limits.paranoia,
+                mib = milli_mib / 1000,
+                frac = milli_mib % 1000,
+            ),
+        })
+    }
+
+    /// End the window: charge its time to the request. Returns whether the
+    /// evaluation returned the refusal.
+    pub(crate) fn finish(self) -> bool {
+        self.budget.spent = self.budget.spent.saturating_add(self.segment.elapsed());
+        self.refused
+    }
+}
+
+impl ContentInspectionState {
+    /// The request's CRS head memo and CRS body budget, for one evaluation
+    /// that needs both (B56).
+    pub(crate) const fn crs_mut(&mut self) -> (&mut CrsHeadMemo, &mut CrsBudget) {
+        (&mut self.crs_head, &mut self.crs_budget)
+    }
+
+    /// Record that the CRS body budget refused the request: it is degraded,
+    /// and every later window skips the CRS instead of refusing again (only
+    /// a `log_only` host gets that far). Returns `true` the first time only,
+    /// so the refusal is counted once per request.
+    pub(crate) const fn expire_crs_body_budget(&mut self) -> bool {
+        self.degraded = true;
+        let first = !self.crs_budget.expired;
+        self.crs_budget.expired = true;
+        first
+    }
+
+    /// Whether the CRS body budget refused this request.
+    #[must_use]
+    pub const fn crs_body_budget_expired(&self) -> bool {
+        self.crs_budget.expired
+    }
+
+    /// CRS body time charged to this request so far (B56).
+    #[must_use]
+    pub const fn crs_body_spent(&self) -> Duration {
+        self.crs_budget.spent
+    }
+
+    /// **Test only.** Body bytes the CRS was given on this request, the
+    /// budget's per-MiB allowance is computed from (B56).
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn crs_body_bytes(&self) -> u64 {
+        self.crs_budget.bytes
+    }
+}
+
+/// Count a CRS body budget refusal and say so, at most once per
+/// [`CRS_BODY_WARN_INTERVAL_SECS`] (B56). Host and path only, no values.
+pub(crate) fn warn_crs_body_deadline(ctx: &RequestCtx, limits: CrsBodyLimits) {
+    metrics::record_budget_event(BudgetEvent::CrsBodyDeadline);
+    let refused = CRS_BODY_REFUSALS.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+    let now = CRS_BODY_WARN_EPOCH.elapsed().as_secs();
+    let last = CRS_BODY_LAST_WARN.load(Ordering::Relaxed);
+    if last != u64::MAX && now.saturating_sub(last) < CRS_BODY_WARN_INTERVAL_SECS {
+        return;
+    }
+    if CRS_BODY_LAST_WARN
+        .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    tracing::warn!(
+        refused_requests = refused,
+        body_deadline_ms = limits.base.as_millis(),
+        body_deadline_ms_per_mib = limits.per_mib.as_millis(),
+        paranoia_level = limits.paranoia,
+        paranoia_factor_tenths = limits.factor_tenths,
+        host = %ctx.host,
+        path = %ctx.path,
+        "CRS body budget reached (owasp.body_deadline_ms + body_deadline_ms_per_mib): the OWASP CRS rules \
+         could not finish this request's body within its CPU budget, so it was refused with 403 \
+         (CRS-LIMIT-001), or logged in a log_only host, where the CRS stops for the rest of the request. \
+         See docs/dos-budget.md §2.3."
+    );
+}
+
+/// What a configuration load says about the CRS body budget (B56): that it
+/// is off, or that it charges wall time on this host.
+#[must_use]
+pub(crate) fn crs_body_load_warnings(limits: CrsBodyLimits, cpu: &Lane1CpuClock) -> Option<&'static str> {
+    if limits.is_off() {
+        return Some(
+            "CRS body budget DISABLED (owasp.body_deadline_ms or body_deadline_ms_per_mib = 0): nothing bounds \
+             the CPU time the OWASP CRS rules spend on one request's body. See docs/dos-budget.md §2.3.",
+        );
+    }
+    cpu.is_wall().then_some(
+        "CRS body budget on WALL time (owasp.body_deadline_ms): this host's thread CPU clock cannot be read, \
+         so time a request waits for a core or is throttled by a CPU quota counts too, and a loaded host can \
+         refuse legitimate requests with 403 (CRS-LIMIT-001). See docs/dos-budget.md §2.3.",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1142,5 +1476,310 @@ mod tests {
             ..Budget::default()
         };
         assert_eq!(equal.ineffective_header_caps(), Vec::new());
+    }
+}
+
+#[cfg(test)]
+mod crs_body_budget_tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use bytes::Bytes;
+    use waf_common::HostConfig;
+
+    use super::*;
+    use crate::checks::OWASPCheck;
+    use crate::engine::BodyWindow;
+
+    const KIB: usize = 1024;
+
+    /// 100 ms + 2000 ms/MiB: 225 ms at 64 KiB.
+    fn limits() -> CrsBodyLimits {
+        CrsBodyLimits::from_config(&OwaspConfig {
+            body_deadline_ms: 100,
+            body_deadline_ms_per_mib: 2000,
+            ..OwaspConfig::default()
+        })
+    }
+
+    fn budget() -> CrsBudget {
+        CrsBudget {
+            spent: Duration::ZERO,
+            bytes: 0,
+            expired: false,
+        }
+    }
+
+    /// A wall clock `step` further on at every read, and a CPU clock reading
+    /// the same time without moving it; the counter is the wall reads.
+    fn stepping(step: Duration) -> (Lane2Clock, Lane1CpuClock, Arc<AtomicU64>) {
+        let nanos = Arc::new(AtomicU64::new(0));
+        let reads = Arc::new(AtomicU64::new(0));
+        let base = Instant::now();
+        let step = u64::try_from(step.as_nanos()).unwrap_or(u64::MAX);
+        let (wall_nanos, wall_reads) = (Arc::clone(&nanos), Arc::clone(&reads));
+        let wall = Lane2Clock::from_fn(move || {
+            wall_reads.fetch_add(1, Ordering::SeqCst);
+            base + Duration::from_nanos(wall_nanos.fetch_add(step, Ordering::SeqCst).saturating_add(step))
+        });
+        let cpu = Lane1CpuClock::from_fn(move || Duration::from_nanos(nanos.load(Ordering::SeqCst)));
+        (wall, cpu, reads)
+    }
+
+    #[test]
+    fn the_allowance_is_the_base_plus_the_rate_per_mib() {
+        let limits = limits();
+        assert_eq!(limits.allowance(0), Duration::from_millis(100));
+        assert_eq!(limits.allowance(64 * 1024), Duration::from_millis(225));
+        assert_eq!(limits.allowance(1024 * 1024), Duration::from_millis(2100));
+        assert!(
+            limits.allowance(u64::MAX) > Duration::from_secs(1 << 33),
+            "saturates, never wraps"
+        );
+        assert!(!limits.is_off());
+        for (base, per_mib) in [(0, 2000), (100, 0), (0, 0)] {
+            let cfg = OwaspConfig {
+                body_deadline_ms: base,
+                body_deadline_ms_per_mib: per_mib,
+                ..OwaspConfig::default()
+            };
+            assert!(CrsBodyLimits::from_config(&cfg).is_off(), "{base}/{per_mib}");
+        }
+    }
+
+    /// The budget of a host is its paranoia factor times the level 1 budget,
+    /// base and rate alike; a level outside 1 to 4 takes the nearest factor.
+    #[test]
+    fn the_paranoia_factor_scales_the_whole_budget() {
+        assert_eq!(CRS_BODY_PARANOIA_FACTOR_TENTHS, [10, 20, 25, 25]);
+        let mut previous = 10;
+        for tenths in CRS_BODY_PARANOIA_FACTOR_TENTHS {
+            assert!(tenths >= previous, "a higher level never gets a smaller budget");
+            previous = tenths;
+        }
+        for (level, tenths) in [(0, 10), (1, 10), (2, 20), (3, 25), (4, 25), (5, 25), (u8::MAX, 25)] {
+            assert_eq!(crs_body_paranoia_factor_tenths(level), tenths, "level {level}");
+        }
+        let limits = limits();
+        assert_eq!(limits.at_paranoia(1), limits, "the keys are the level 1 budget");
+        for level in 0..=5 {
+            let tenths = crs_body_paranoia_factor_tenths(level);
+            for bytes in [0, 64 * 1024, 1024 * 1024, 10 * 1024 * 1024] {
+                assert_eq!(
+                    limits.at_paranoia(level).allowance(bytes),
+                    limits.allowance(bytes) * tenths / 10,
+                    "level {level}, {bytes} bytes"
+                );
+            }
+        }
+        assert_eq!(limits.at_paranoia(2).allowance(64 * 1024), Duration::from_millis(450));
+        assert_eq!(
+            limits.at_paranoia(4).allowance(1024 * 1024),
+            Duration::from_millis(5250)
+        );
+        assert!(
+            limits.at_paranoia(4).allowance(u64::MAX) > Duration::from_secs(1 << 33),
+            "saturates"
+        );
+    }
+
+    /// Below the floor nothing is refused, however far over the budget, and
+    /// the time is charged; the window that reaches the floor is refused at
+    /// its first check.
+    #[test]
+    fn below_the_floor_the_time_is_charged_and_nothing_refuses() {
+        let (wall, cpu, _) = stepping(Duration::from_secs(1));
+        let mut budget = budget();
+        let mut deadline = CrsBodyDeadline::start(&mut budget, limits(), &wall, &cpu, 60 * KIB);
+        assert!(!deadline.reached());
+        assert!(!deadline.reached(), "however many checks");
+        assert!(deadline.refusal().is_none());
+        assert!(!deadline.finish());
+        assert_eq!(budget.bytes, 60 * 1024);
+        assert!(budget.spent >= Duration::from_secs(1), "charged: {:?}", budget.spent);
+
+        let mut deadline = CrsBodyDeadline::start(&mut budget, limits(), &wall, &cpu, 4 * KIB);
+        assert!(deadline.reached(), "64 KiB in, 1 s spent against 225 ms");
+        assert!(deadline.is_reached());
+        let refusal = deadline.refusal().expect("reached");
+        assert!(deadline.finish(), "the refusal was returned");
+        assert_eq!(refusal.rule_id.as_deref(), Some(CRS_BODY_LIMIT_RULE_ID));
+        assert_eq!(refusal.phase, Phase::Owasp);
+        assert!(
+            refusal
+                .detail
+                .contains("owasp.body_deadline_ms + body_deadline_ms_per_mib")
+                && refusal
+                    .detail
+                    .contains("225 ms budget ((100 ms + 2000 ms/MiB) x 1.0 at paranoia level 1)")
+                && refusal.detail.contains("after 0.062 MiB of body inspected"),
+            "{}",
+            refusal.detail
+        );
+    }
+
+    /// The check reads wall time first and the CPU clock only past the budget
+    /// on it; only CPU time refuses, so time a thread spends waiting does not.
+    #[test]
+    fn wall_time_is_read_first_and_only_cpu_time_refuses() {
+        let cpu_reads = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&cpu_reads);
+        let cpu = Lane1CpuClock::from_fn(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Duration::from_millis(1)
+        });
+        let (wall, _, _) = stepping(Duration::from_millis(50));
+        let mut budget = budget();
+        let mut deadline = CrsBodyDeadline::start(&mut budget, limits(), &wall, &cpu, 64 * KIB);
+        let after_start = cpu_reads.load(Ordering::SeqCst);
+        // 50, 100, 150 and 200 ms of wall time: under 225 ms, no CPU read.
+        for _ in 0..4 {
+            assert!(!deadline.reached());
+        }
+        assert_eq!(
+            cpu_reads.load(Ordering::SeqCst),
+            after_start,
+            "the CPU clock is not read"
+        );
+        // Past the budget on wall time; the thread ran for no CPU time.
+        for _ in 0..4 {
+            assert!(!deadline.reached(), "waiting is not charged");
+        }
+        assert!(
+            cpu_reads.load(Ordering::SeqCst) > after_start,
+            "the CPU clock is read past it"
+        );
+        assert!(!deadline.finish(), "not refused");
+        assert_eq!(budget.spent, Duration::ZERO, "no CPU time ran");
+    }
+
+    /// Where the thread CPU clock cannot be read, wall time is charged, which
+    /// refuses earlier, never later.
+    #[test]
+    fn wall_mode_charges_wall_time() {
+        let (wall, _, _) = stepping(Duration::from_millis(100));
+        let cpu = Lane1CpuClock::wall();
+        let mut budget = budget();
+        let mut deadline = CrsBodyDeadline::start(&mut budget, limits(), &wall, &cpu, 64 * KIB);
+        assert!(!deadline.reached(), "100 ms");
+        assert!(!deadline.reached(), "200 ms");
+        assert!(deadline.reached(), "300 ms against 225 ms");
+    }
+
+    #[test]
+    fn a_refusal_expires_the_budget_once_and_degrades() {
+        let mut state = ContentInspectionState::default();
+        assert!(!state.crs_body_budget_expired());
+        assert!(state.expire_crs_body_budget());
+        assert!(!state.expire_crs_body_budget(), "counted once per request");
+        assert!(state.crs_body_budget_expired());
+        assert!(state.is_degraded());
+        let (_, budget) = state.crs_mut();
+        budget.spent = Duration::from_millis(7);
+        budget.bytes = 9;
+        assert_eq!(
+            (state.crs_body_spent(), state.crs_body_bytes()),
+            (Duration::from_millis(7), 9)
+        );
+    }
+
+    #[test]
+    fn the_load_says_when_the_budget_is_off_or_on_wall_time() {
+        assert_eq!(crs_body_load_warnings(limits(), &Lane1CpuClock::thread()), None);
+        let wall = crs_body_load_warnings(limits(), &Lane1CpuClock::wall()).expect("wall mode");
+        assert!(wall.contains("WALL time") && wall.contains("CRS-LIMIT-001"), "{wall}");
+        let off = OwaspConfig {
+            body_deadline_ms_per_mib: 0,
+            ..OwaspConfig::default()
+        };
+        let off = crs_body_load_warnings(CrsBodyLimits::from_config(&off), &Lane1CpuClock::thread()).expect("off");
+        assert!(off.contains("DISABLED"), "{off}");
+    }
+
+    /// Two rules over the path, `first` then a critical one: with a clock of
+    /// 80 ms a read, the budget of a 64 KiB window (225 ms) passes after the
+    /// first rule and before the second.
+    fn two_rules(first_severity: &str, first_action: &str) -> OWASPCheck {
+        let rule = |id: &str, severity: &str, action: &str| {
+            format!(
+                "  - id: {id}\n    name: {id}\n    category: probe\n    severity: {severity}\n    paranoia: 1\n    \
+                 field: path\n    operator: contains\n    value: \"/\"\n    action: {action}\n"
+            )
+        };
+        let yaml = format!(
+            "version: \"1.0\"\nrules:\n{}{}",
+            rule("FIRST-001", first_severity, first_action),
+            rule("SECOND-001", "critical", "block")
+        );
+        OWASPCheck::from_yaml(&yaml)
+    }
+
+    fn window_ctx() -> RequestCtx {
+        RequestCtx {
+            req_id: "b56-unit".into(),
+            client_ip: std::net::IpAddr::from([192, 0, 2, 1]),
+            client_port: 0,
+            method: "POST".into(),
+            host: "example.com".into(),
+            port: 80,
+            path: "/upload".into(),
+            query: String::new(),
+            headers: HashMap::from([("content-type".to_owned(), "text/plain".to_owned())]),
+            body_preview: Bytes::from(vec![b'a'; 64 * KIB]),
+            content_length: 64 * 1024,
+            is_tls: false,
+            host_config: Arc::new(HostConfig::default()),
+            geo: None,
+        }
+    }
+
+    /// What one 64 KiB window decides when the budget passes between the
+    /// first rule and the second, and whether the refusal was returned.
+    fn decide(check: &OWASPCheck) -> (Option<String>, bool) {
+        let (wall, cpu, _) = stepping(Duration::from_millis(80));
+        let mut budget = budget();
+        let mut deadline = CrsBodyDeadline::start(&mut budget, limits(), &wall, &cpu, 64 * KIB);
+        let result = check.check_with_body_deadline(
+            &window_ctx(),
+            None,
+            Some(BodyWindow { offset: 0 }),
+            None,
+            Some(&mut deadline),
+        );
+        (result.and_then(|r| r.rule_id), deadline.finish())
+    }
+
+    /// An evaluation the budget stops is refused unless what it evaluated
+    /// already settled the verdict: a score at the threshold or a `deny`
+    /// keeps its attribution, a score below it, or no hit at all, is refused.
+    #[test]
+    fn a_settled_verdict_keeps_its_rule_and_an_unsettled_one_is_refused() {
+        let scoring = OwaspConfig::default();
+        let first_match = OwaspConfig {
+            anomaly_scoring: false,
+            ..OwaspConfig::default()
+        };
+        assert!(HostConfig::default().defense_config.owasp_set);
+        for (severity, action, config, expected) in [
+            ("critical", "block", &scoring, (Some("FIRST-001"), false)),
+            ("warning", "deny", &scoring, (Some("FIRST-001"), false)),
+            ("warning", "block", &scoring, (Some(CRS_BODY_LIMIT_RULE_ID), true)),
+            ("warning", "log", &scoring, (Some(CRS_BODY_LIMIT_RULE_ID), true)),
+            ("warning", "block", &first_match, (Some("FIRST-001"), false)),
+            ("warning", "log", &first_match, (Some(CRS_BODY_LIMIT_RULE_ID), true)),
+        ] {
+            let check = two_rules(severity, action).with_config(config);
+            let (rule, refused) = decide(&check);
+            assert_eq!(
+                (rule.as_deref(), refused),
+                expected,
+                "{severity} {action}, scoring {}",
+                config.anomaly_scoring
+            );
+        }
+        // Without a deadline the same check evaluates both rules.
+        let check = two_rules("warning", "block").with_config(&scoring);
+        let full = check.check_with_body(&window_ctx(), None, Some(BodyWindow { offset: 0 }), None);
+        assert_eq!(full.and_then(|r| r.rule_id).as_deref(), Some("SECOND-001"));
     }
 }
