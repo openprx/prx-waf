@@ -38,6 +38,10 @@ rustls-pki-types = { workspace = true }
 x509-parser = { workspace = true }
 parking_lot = { workspace = true }
 ipnet = { workspace = true }
+# The WebSocket handshake check (`src/upgrade.rs`): SHA-1 and base64 for
+# `Sec-WebSocket-Accept`. Both are already in the tree (rustls and the cluster).
+ring = { workspace = true }
+base64 = { workspace = true }
 
 [dev-dependencies]
 # Test-only: the high-water marks of what h3's frame streams hold, read by
@@ -46,6 +50,8 @@ ipnet = { workspace = true }
 h3 = { workspace = true, features = ["held-bytes-probe"] }
 # Test-only: the never-connecting `Database` for end-to-end gateway tests.
 waf-storage = { path = "../waf-storage", features = ["test-support"] }
+# Test-only: `tests/log_bounds.rs` reads the WARN lines the gateway writes.
+tracing-subscriber = { workspace = true }
 
 [lints]
 workspace = true

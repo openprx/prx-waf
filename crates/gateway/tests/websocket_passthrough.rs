@@ -6,12 +6,19 @@
 //! inspector: a client's first WebSocket message was held back until 64 KiB
 //! had accumulated, the connection was cut once 10 MiB had passed, and the
 //! "inspected" bytes were masked frames the detectors cannot read. Upgraded
-//! bytes now pass untouched and uninspected; only bytes the client sent as an
-//! HTTP body before the switch are still inspected, as the body's last window,
-//! before anything after them is relayed.
+//! bytes now pass untouched and uninspected.
+//!
+//! That makes the switch itself the thing to guard. A tunnel opens only for a
+//! WebSocket handshake the origin completed: a `101` without `Upgrade:
+//! websocket` and the `Sec-WebSocket-Accept` answer to the client's key is
+//! answered `502` and nothing is relayed, so an origin that reflects a status
+//! cannot turn the connection into an uninspected HTTP channel. An upgrade
+//! request that declares a body is refused `400`, since the bytes of that body
+//! would follow the switch uninspected while the origin reads them as HTTP.
 //!
 //! Each case drives the real Pingora proxy with a raw client in front of an
-//! origin that accepts the upgrade and echoes every byte back.
+//! origin that accepts the upgrade and echoes every byte back, or forges a
+//! `101` and answers whatever follows as HTTP.
 
 mod common;
 
@@ -20,7 +27,9 @@ use std::net::TcpStream;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{BROWSER_UA, Fallible, HOST, Origin, TestResult, find, plain_engine, shipped_engine, start_proxy};
+use common::{
+    BROWSER_UA, Fallible, HOST, Origin, TUNNEL_TARGET, TestResult, find, plain_engine, shipped_engine, start_proxy,
+};
 use waf_engine::WafEngine;
 
 /// How long the client waits for an echo. A frame held for a 64 KiB window
@@ -36,16 +45,37 @@ fn text_frame(payload: &[u8]) -> Vec<u8> {
     frame
 }
 
-/// Open a connection, send an upgrade request (plus `head_extra` header lines
-/// and `body` right behind it), and read up to the end of the `101` head.
-/// Returns the stream and the head as received.
+/// The upgrade lines of a WebSocket handshake (RFC 6455 section 1.3's key).
+const WEBSOCKET: &str = "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                         Sec-WebSocket-Version: 13\r\n";
+
+/// The upgrade lines of a cleartext HTTP/2 upgrade (RFC 7540 section 3.2).
+const H2C: &str = "Upgrade: h2c\r\nConnection: Upgrade, HTTP2-Settings\r\nHTTP2-Settings: AAMAAABkAARAAAAAAAIAAAAA\r\n";
+
+/// An HTTP request a client would send through a tunnel it should not have:
+/// the origin answers it, and nothing on the way inspects it.
+const SMUGGLED: &[u8] = b"GET /internal/report HTTP/1.1\r\nHost: internal\r\n\r\n";
+
+/// Open a connection, send a WebSocket upgrade request for `/ws` (plus
+/// `head_extra` header lines and `body` right behind it), and read up to the
+/// end of the response head. Returns the stream and the head as received.
 fn upgrade(port: u16, method: &str, head_extra: &str, body: &[u8]) -> Fallible<(TcpStream, String)> {
+    upgrade_to(port, method, "/ws", WEBSOCKET, head_extra, body)
+}
+
+/// [`upgrade`] for any `target`, with the upgrade lines given.
+fn upgrade_to(
+    port: u16,
+    method: &str,
+    target: &str,
+    upgrade_lines: &str,
+    head_extra: &str,
+    body: &[u8],
+) -> Fallible<(TcpStream, String)> {
     let mut stream = TcpStream::connect(("127.0.0.1", port))?;
     stream.set_read_timeout(Some(ECHO_TIMEOUT))?;
     let head = format!(
-        "{method} /ws HTTP/1.1\r\nHost: {HOST}\r\nUser-Agent: {BROWSER_UA}\r\nUpgrade: websocket\r\n\
-         Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\
-         {head_extra}\r\n"
+        "{method} {target} HTTP/1.1\r\nHost: {HOST}\r\nUser-Agent: {BROWSER_UA}\r\n{upgrade_lines}{head_extra}\r\n"
     );
     stream.write_all(head.as_bytes())?;
     stream.write_all(body)?;
@@ -121,46 +151,106 @@ fn a_long_lived_connection_outlasts_the_body_ceiling() -> TestResult {
     Ok(())
 }
 
-/// Bytes a client sent as an HTTP body before the switch are body bytes: they
-/// were held for their inspection window when the `101` arrived, and are
-/// inspected and released, in order, ahead of the first bytes after it.
-#[test]
-fn body_bytes_held_at_the_switch_are_released_in_order() -> TestResult {
-    let (_origin, gateway) = start(&plain_engine()?)?;
-    let (mut stream, head) = upgrade(gateway.port, "GET", "Content-Length: 64\r\n", b"early")?;
-    assert!(head.starts_with("HTTP/1.1 101"), "the upgrade is accepted: {head}");
-    let frame = text_frame(b"hello");
-    stream.write_all(&frame)?;
-    let echoed = read_exactly(&mut stream, 5 + frame.len())?;
-    assert_eq!(echoed.get(..5), Some(&b"early"[..]), "the held body comes first");
-    assert_eq!(echoed.get(5..), Some(frame.as_slice()));
-    Ok(())
-}
-
-/// The same held body carrying an attack: it is inspected before release, and
-/// since the `101` has already gone out the connection is cut instead of
-/// answered.
-#[test]
-fn an_attack_in_body_bytes_held_at_the_switch_is_not_relayed() -> TestResult {
-    let (origin, gateway) = start(&shipped_engine()?)?;
-    let attack = b"q=1' UNION SELECT password FROM users-- -";
-    let extra = format!(
-        "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n",
-        attack.len() + 64
+/// A forged `101` must not open a tunnel: the client gets `502`, and a
+/// request it sends behind the upgrade never reaches the origin.
+fn assert_no_tunnel(origin: &Origin, port: u16, target: &str, upgrade_lines: &str) -> TestResult {
+    let (mut stream, head) = upgrade_to(port, "GET", target, upgrade_lines, "", b"")?;
+    assert!(
+        head.starts_with("HTTP/1.1 502"),
+        "{target}: the forged switch is refused: {head}"
     );
-    let (mut stream, head) = upgrade(gateway.port, "POST", &extra, attack)?;
-    assert!(head.starts_with("HTTP/1.1 101"), "the upgrade is accepted: {head}");
-    let _ = stream.write_all(&text_frame(b"hello"));
+    // The gateway closes the connection after the 502; whatever the client
+    // still manages to write must go nowhere.
+    let _ = stream.write_all(SMUGGLED);
     let mut rest = Vec::new();
     let _ = stream.read_to_end(&mut rest);
     assert!(
-        find(&rest, b"UNION").is_none(),
-        "the held attack was relayed: {:?}",
+        find(&rest, b"secret").is_none(),
+        "{target}: the origin answered through the tunnel: {:?}",
         String::from_utf8_lossy(&rest)
     );
     std::thread::sleep(Duration::from_millis(200));
-    let received = origin.received("/ws");
-    assert_eq!(received.len(), 1, "the origin saw the upgrade request");
-    assert!(received.iter().all(|r| find(&r.body, b"UNION").is_none()));
+    assert_eq!(
+        origin.received(target).len(),
+        1,
+        "{target}: the origin saw the upgrade request"
+    );
+    let tunnelled = origin.received(TUNNEL_TARGET);
+    assert!(
+        tunnelled.is_empty(),
+        "{target}: bytes reached the origin after its forged 101: {:?}",
+        tunnelled
+            .iter()
+            .map(|r| String::from_utf8_lossy(&r.head).into_owned())
+            .collect::<Vec<_>>()
+    );
+    Ok(())
+}
+
+/// What a status-reflecting endpoint answers: `101` and no handshake header.
+/// The probe behind it is one the shipped rules would block, which shows what
+/// an uninspected tunnel would have let through.
+#[test]
+fn a_forged_101_without_the_handshake_headers_gets_502_and_tunnels_nothing() -> TestResult {
+    let (origin, gateway) = start(&shipped_engine()?)?;
+    assert_no_tunnel(&origin, gateway.port, "/forged/bare", WEBSOCKET)
+}
+
+/// The handshake headers are there but answer another key: not the switch
+/// this client asked for.
+#[test]
+fn a_101_with_the_wrong_accept_value_gets_502() -> TestResult {
+    let (origin, gateway) = start(&plain_engine()?)?;
+    assert_no_tunnel(&origin, gateway.port, "/forged/wrong-accept", WEBSOCKET)?;
+    assert_no_tunnel(&origin, gateway.port, "/forged/no-upgrade", WEBSOCKET)
+}
+
+/// `Upgrade: h2c` is never a tunnel: Pingora strips the token before the
+/// origin, and a `101` for it is refused. Pinned because upgraded bytes are
+/// uninspected: a Pingora default that changed would otherwise reopen
+/// cleartext HTTP/2 tunnels without a test noticing.
+#[test]
+fn an_h2c_upgrade_answered_101_gets_502() -> TestResult {
+    let (origin, gateway) = start(&plain_engine()?)?;
+    assert_no_tunnel(&origin, gateway.port, "/forged/h2c", H2C)?;
+    let received = origin.received("/forged/h2c");
+    let first = received.first().ok_or("the origin saw no request")?;
+    assert!(
+        first.header_lines("upgrade").is_empty(),
+        "the h2c token reached the origin: {}",
+        String::from_utf8_lossy(&first.head)
+    );
+    Ok(())
+}
+
+/// A WebSocket upgrade that declares a body is refused before anything reaches
+/// the origin. After the switch the rest of that body would be relayed as
+/// upgraded bytes, uninspected, while an origin that follows the declared
+/// length reads it as HTTP.
+#[test]
+fn an_upgrade_request_that_declares_a_body_is_refused() -> TestResult {
+    let (origin, gateway) = start(&plain_engine()?)?;
+    let cases: [(&str, &str, &[u8]); 3] = [
+        ("GET", "Content-Length: 64\r\n", b"early"),
+        (
+            "POST",
+            "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: 3\r\n",
+            b"q=1",
+        ),
+        ("POST", "Transfer-Encoding: chunked\r\n", b"3\r\nq=1\r\n0\r\n\r\n"),
+    ];
+    for (method, extra, body) in cases {
+        let (_stream, head) = upgrade(gateway.port, method, extra, body)?;
+        assert!(head.starts_with("HTTP/1.1 400"), "{method} {extra:?}: {head}");
+    }
+    // `Content-Length: 0` declares no body: still a WebSocket handshake.
+    let (_stream, head) = upgrade(gateway.port, "GET", "Content-Length: 0\r\n", b"")?;
+    assert!(head.starts_with("HTTP/1.1 101"), "an empty body is no body: {head}");
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        origin.received("/ws").len(),
+        1,
+        "only the bodyless upgrade reached the origin"
+    );
     Ok(())
 }

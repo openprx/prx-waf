@@ -33,6 +33,7 @@ use crate::authority::{RouteAuthority, route_authority};
 use crate::context::{
     BodyInspectionPolicy, BodyOverflowAction, BodyWindows, body_inspection_policy, fold_request_headers,
 };
+use crate::log_excerpt::excerpt;
 use crate::proxy::request_action_of;
 use crate::request_hygiene::{ForwardingHeaders, RequestHygiene, X_FORWARDED_FOR, X_FORWARDED_PROTO, X_REAL_IP};
 use crate::router::HostRouter;
@@ -665,7 +666,8 @@ where
     if let Some(name) = &folded.overflow {
         outcome.action = Some(RequestAction::Block);
         warn!(
-            "Rejecting H3 request: header '{name}' exceeds the fold limits: ip={}",
+            "Rejecting H3 request: header '{}' exceeds the fold limits: ip={}",
+            excerpt(name),
             client_ip
         );
         return respond_simple(
@@ -735,7 +737,7 @@ where
         // bounded host slots.
         outcome.host = HostSlot::UNROUTED;
         outcome.action = Some(RequestAction::Block);
-        warn!("No H3 route found for authority: {authority}");
+        warn!("No H3 route found for authority: {}", excerpt(authority));
         return respond_simple(
             &mut stream,
             http::StatusCode::NOT_FOUND,
@@ -769,7 +771,7 @@ where
     // Administratively closed site → 503.
     if !host_config.start_status {
         outcome.action = Some(RequestAction::Block);
-        warn!("H3 site closed for authority: {authority}");
+        warn!("H3 site closed for authority: {}", excerpt(authority));
         return respond_simple(
             &mut stream,
             http::StatusCode::SERVICE_UNAVAILABLE,
@@ -830,8 +832,11 @@ where
     if settings.request_hygiene.refuses_body_coding(&parts.headers) {
         outcome.action = Some(RequestAction::Block);
         warn!(
+            action = RequestAction::Block.label(),
             "Refusing an H3 request body in a content coding the detectors cannot read: ip={} path={} host={}",
-            request_ctx.client_ip, request_ctx.path, request_ctx.host,
+            request_ctx.client_ip,
+            excerpt(&request_ctx.path),
+            request_ctx.host,
         );
         return respond_with_headers(
             &mut stream,
@@ -987,7 +992,10 @@ where
             // Unreachable for anything h3 decoded — an authority holds no
             // character a header value forbids. Record it instead of letting
             // reqwest quietly substitute the backend address.
-            Err(e) => warn!("H3 authority '{authority}' is not a representable Host value: {e}"),
+            Err(e) => warn!(
+                "H3 authority '{}' is not a representable Host value: {e}",
+                excerpt(authority)
+            ),
         }
     }
     if !body_buf.is_empty() {
@@ -1067,6 +1075,8 @@ where
 /// every expiry regardless of which protocol the client spoke. `phase` names
 /// where it bit ("request" covers connect + send, "response body" the relay).
 fn log_upstream_failure(err: &reqwest::Error, host: &str, target: &str, phase: &str) {
+    // The target carries the client's path and query.
+    let target = excerpt(target);
     if err.is_timeout() {
         warn!(
             target: "waf.upstream_timeout",
@@ -1123,7 +1133,9 @@ where
         WafAction::Block { status, body } => {
             warn!(
                 "WAF blocked HTTP/3 request: ip={} path={} host={}",
-                ctx.client_ip, ctx.path, ctx.host,
+                ctx.client_ip,
+                excerpt(&ctx.path),
+                ctx.host,
             );
             let status_code = http::StatusCode::from_u16(*status).unwrap_or(http::StatusCode::FORBIDDEN);
             let body_str = body.clone().unwrap_or_else(|| "Access Denied".to_string());

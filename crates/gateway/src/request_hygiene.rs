@@ -6,13 +6,21 @@
 //! else:
 //!
 //! - **Forwarding headers.** An origin learns the client address and scheme
-//!   from `X-Forwarded-For`, `X-Real-IP` and `X-Forwarded-Proto`, and several
-//!   frameworks take the request's real path or host from `X-Original-URL`,
-//!   `X-Rewrite-URL`, `X-Forwarded-Host` or `Forwarded`. Forwarded as the
-//!   client wrote them, they let a client choose its own address for the
-//!   origin's allowlists and rate limits, or have `/public` inspected and
-//!   `/admin` served. The gateway therefore writes the first three itself and
-//!   drops the other four unless `[proxy] forward_client_host_headers` is on.
+//!   from `X-Forwarded-For`, `X-Real-IP` and `X-Forwarded-Proto` (some read
+//!   `True-Client-IP`, `Client-IP` or `X-Client-IP` first), and several
+//!   frameworks take the request's real path, host, port or scheme from
+//!   [`CLIENT_ROUTING_HEADERS`]. Forwarded as the client wrote them, they let
+//!   a client choose its own address for the origin's allowlists and rate
+//!   limits, or have `/public` inspected and `/admin` served. The gateway
+//!   therefore writes the first three itself, never forwards the client-IP
+//!   aliases, and drops the routing headers unless `[proxy]
+//!   forward_client_host_headers` is on.
+//!
+//!   Names are compared the way CGI-style servers read them: ASCII
+//!   case-insensitively and with `_` read as `-`. Rack, CGI and `FastCGI`
+//!   gateways turn both `X-Forwarded-For` and `X_Forwarded_For` into
+//!   `HTTP_X_FORWARDED_FOR`, so a client's underscore spelling would merge
+//!   with, or override, the gateway's own header.
 //! - **Content codings.** A body declared `Content-Encoding: gzip` is inspected
 //!   as compressed bytes, which no detector can read, while an origin that
 //!   decodes request bodies acts on the plain text. Such a request is refused
@@ -37,9 +45,47 @@ pub const X_FORWARDED_PROTO: &str = "X-Forwarded-Proto";
 /// copy is never forwarded; [`ForwardingHeaders`] replaces it.
 pub const WAF_WRITTEN_HEADERS: [&str; 3] = ["x-forwarded-for", "x-real-ip", "x-forwarded-proto"];
 
-/// Client headers that origins read as the request's real path, host or
-/// client, lower-cased; dropped unless `[proxy] forward_client_host_headers`.
-pub const CLIENT_ROUTING_HEADERS: [&str; 4] = ["x-original-url", "x-rewrite-url", "x-forwarded-host", "forwarded"];
+/// Client-IP aliases some origins read ahead of `X-Real-IP`, lower-cased. Never
+/// forwarded, whoever sent them: the gateway's `X-Forwarded-For` and
+/// `X-Real-IP` are the client address the origin is told.
+pub const CLIENT_IP_ALIASES: [&str; 3] = ["true-client-ip", "client-ip", "x-client-ip"];
+
+/// Client headers that origins read as the request's real path, host, port or
+/// scheme, lower-cased; dropped unless `[proxy] forward_client_host_headers`.
+///
+/// Frameworks that trust the WAF as a proxy honour the whole `X-Forwarded-*`
+/// family, not only the headers the WAF writes: Symfony and Laravel read
+/// `-Port` and `-Prefix`, Spring reads `-Prefix`, `-Port` and `-Ssl`, Rails
+/// reads `-Port`, `-Ssl` and `-Scheme`.
+pub const CLIENT_ROUTING_HEADERS: [&str; 10] = [
+    "x-original-url",
+    "x-rewrite-url",
+    "x-forwarded-host",
+    "forwarded",
+    "x-forwarded-port",
+    "x-forwarded-prefix",
+    "x-forwarded-ssl",
+    "x-forwarded-scheme",
+    "x-forwarded-server",
+    "x-host",
+];
+
+/// Whether header `name` is the managed header `managed` (lower case, `-`
+/// separated) as a CGI-style server reads it: ASCII case-insensitively, with
+/// `_` read as `-`.
+#[must_use]
+pub fn same_header(name: &str, managed: &str) -> bool {
+    name.len() == managed.len()
+        && name.bytes().zip(managed.bytes()).all(|(byte, want)| {
+            let byte = if byte == b'_' { b'-' } else { byte.to_ascii_lowercase() };
+            byte == want
+        })
+}
+
+/// Whether header `name` is one of `list`, read as [`same_header`] reads it.
+fn listed(name: &str, list: &[&str]) -> bool {
+    list.iter().any(|managed| same_header(name, managed))
+}
 
 /// The `[proxy]` settings that decide what reaches the origin.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -67,12 +113,30 @@ impl RequestHygiene {
         self.request_content_encoding == RequestContentEncoding::Refuse && declares_content_coding(headers)
     }
 
-    /// Whether the client's header `name` (lower-case, as `http` stores it)
-    /// is left out of the upstream request.
+    /// Whether the client's header `name` is left out of the upstream request,
+    /// in any spelling a CGI-style origin would read as the same header
+    /// ([`same_header`]).
     #[must_use]
     pub fn drops(&self, name: &str) -> bool {
-        WAF_WRITTEN_HEADERS.contains(&name)
-            || (!self.forward_client_host_headers && CLIENT_ROUTING_HEADERS.contains(&name))
+        listed(name, &WAF_WRITTEN_HEADERS)
+            || listed(name, &CLIENT_IP_ALIASES)
+            || (!self.forward_client_host_headers && listed(name, &CLIENT_ROUTING_HEADERS))
+    }
+
+    /// Whether this request hands the origin a routing header the client
+    /// chose: `forward_client_host_headers` is on and the request carries one
+    /// of [`CLIENT_ROUTING_HEADERS`], in any spelling.
+    ///
+    /// The response cache keys on the URL and the canonical `Host` only, so an
+    /// origin that reflects such a header into a shared page would have the
+    /// client's page served to every later visitor. Such a request bypasses
+    /// the cache.
+    #[must_use]
+    pub fn forwards_routing_header(&self, headers: &HeaderMap) -> bool {
+        self.forward_client_host_headers
+            && headers
+                .keys()
+                .any(|name| listed(name.as_str(), &CLIENT_ROUTING_HEADERS))
     }
 }
 
@@ -345,14 +409,64 @@ mod tests {
             assert!(default.drops(name), "{name}");
             assert!(!forwarding.drops(name), "{name}");
         }
-        // The gateway's own headers are never the client's, opt-in or not.
-        for name in WAF_WRITTEN_HEADERS {
+        // The gateway's own headers and the client-IP aliases are never the
+        // client's, opt-in or not.
+        for name in WAF_WRITTEN_HEADERS.into_iter().chain(CLIENT_IP_ALIASES) {
             assert!(default.drops(name), "{name}");
             assert!(forwarding.drops(name), "{name}");
         }
-        for name in ["host", "cookie", "x-forwarded-port", "user-agent"] {
+        for name in [
+            "host",
+            "cookie",
+            "user-agent",
+            "x-forwarded",
+            "x-forwarded-for2",
+            "x-real-ip-",
+        ] {
             assert!(!default.drops(name), "{name}");
         }
+    }
+
+    /// `X_Forwarded_For` is `HTTP_X_FORWARDED_FOR` to a CGI-style origin, the
+    /// same as `X-Forwarded-For`; every spelling of a managed name is managed.
+    #[test]
+    fn every_spelling_a_cgi_origin_merges_is_the_same_header() {
+        let default = RequestHygiene::default();
+        for name in [
+            "x_forwarded_for",
+            "X_Forwarded_For",
+            "x-FORWARDED_for",
+            "x_real_ip",
+            "X_FORWARDED_PROTO",
+            "true_client_ip",
+            "Client_IP",
+            "x-forwarded_host",
+            "X_Original_URL",
+            "x_forwarded_prefix",
+            "X_HOST",
+        ] {
+            assert!(default.drops(name), "{name}");
+        }
+        assert!(same_header("X_Forwarded_For", "x-forwarded-for"));
+        assert!(!same_header("x-forwarded-fo", "x-forwarded-for"));
+        assert!(!same_header("x.forwarded.for", "x-forwarded-for"));
+        // `-` in a name is never read as `_`: the managed names have none.
+        assert!(!same_header("x-forwarded-for", "x_forwarded_for"));
+    }
+
+    #[test]
+    fn a_routing_header_is_forwarded_only_with_the_opt_in() {
+        let forwarding = RequestHygiene {
+            forward_client_host_headers: true,
+            ..RequestHygiene::default()
+        };
+        for name in CLIENT_ROUTING_HEADERS.into_iter().chain(["x_forwarded_host", "X-HOST"]) {
+            let request = headers(&[(name, b"attacker.example")]);
+            assert!(forwarding.forwards_routing_header(&request), "{name}");
+            assert!(!RequestHygiene::default().forwards_routing_header(&request), "{name}");
+        }
+        let plain = headers(&[("x-forwarded-for", b"10.0.0.1"), ("true-client-ip", b"10.0.0.1")]);
+        assert!(!forwarding.forwards_routing_header(&plain));
     }
 
     #[test]

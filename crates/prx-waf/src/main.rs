@@ -2462,8 +2462,9 @@ fn run_server(config: &AppConfig, taking_over: bool) -> anyhow::Result<()> {
     if config.proxy.forward_client_host_headers {
         tracing::warn!(
             "[proxy] forward_client_host_headers = true: the client's X-Original-URL, X-Rewrite-URL, \
-             X-Forwarded-Host and Forwarded headers reach the origin, which may read them as the request's \
-             real path or host"
+             X-Forwarded-Host, Forwarded, X-Forwarded-Port, -Prefix, -Ssl, -Scheme, -Server and X-Host headers \
+             reach the origin, which may read them as the request's real path, host, port or scheme; requests \
+             carrying one bypass the response cache"
         );
     }
     if config.proxy.request_content_encoding == waf_common::config::RequestContentEncoding::Passthrough {

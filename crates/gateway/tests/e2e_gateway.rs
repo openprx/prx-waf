@@ -208,6 +208,59 @@ fn a_forwarded_host_cannot_poison_a_page_for_the_next_visitor() -> TestResult {
     Ok(())
 }
 
+/// With `[proxy] forward_client_host_headers = true` the routing headers reach
+/// the origin, and an origin that reflects one into a `public` page without
+/// naming it in `Vary` would hand the next visitor the poisoner's page. Such a
+/// request therefore bypasses the cache: neither served from it nor stored.
+/// Every spelling counts, the underscore one included.
+#[test]
+fn with_the_opt_in_a_routing_header_request_bypasses_the_cache() -> TestResult {
+    let origin = Origin::start()?;
+    let cache = CacheConfig {
+        enabled: true,
+        hosts: vec![HOST.to_owned()],
+        ..CacheConfig::default()
+    };
+    let gateway = start_proxy(&engine()?, origin.port, |proxy| {
+        proxy.cache = ResponseCache::from_config(&cache);
+        proxy.request_hygiene.forward_client_host_headers = true;
+    })?;
+    for (round, poison) in [
+        &b"X-Forwarded-Host: attacker.example\r\n"[..],
+        b"X_Forwarded_Host: attacker.example\r\n",
+        b"X-Forwarded-Prefix: //attacker.example\r\nX-Forwarded-Host: attacker.example\r\n",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let target = format!("/reflect/{round}");
+        let poisoner = send(gateway.port, &get(&target, poison))?;
+        assert!(
+            text(&poisoner).contains("attacker.example"),
+            "the opt-in forwards it: {}",
+            text(&poisoner)
+        );
+        settle();
+        let visitor = send(gateway.port, &get(&target, b""))?;
+        assert_eq!(visitor.header("x-cache"), None, "round {round}: {}", text(&visitor));
+        assert!(
+            !text(&visitor).contains("attacker.example"),
+            "round {round}: {}",
+            text(&visitor)
+        );
+        settle();
+        // The visitor's own clean page was stored: the cache still works here.
+        let next = send(gateway.port, &get(&target, b""))?;
+        assert_eq!(next.header("x-cache").as_deref(), Some("HIT"), "round {round}");
+        assert!(text(&next).contains(HOST), "round {round}: {}", text(&next));
+        // ...and a routing header still gets its own answer, not the stored one.
+        let again = send(gateway.port, &get(&target, poison))?;
+        assert_eq!(again.header("x-cache"), None, "round {round}");
+        assert_eq!(origin.received(&target).len(), 3, "round {round}");
+    }
+    Ok(())
+}
+
 // ─── Request content codings (MF-21) ────────────────────────────────────────
 
 /// `q=1' UNION SELECT password FROM users-- -`, gzip-compressed: compressed,

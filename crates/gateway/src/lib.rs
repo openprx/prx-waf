@@ -3,6 +3,7 @@ pub mod cache;
 pub mod context;
 pub mod http3;
 pub mod lb;
+pub mod log_excerpt;
 pub mod proxy;
 pub mod request_hygiene;
 pub mod response;
@@ -11,6 +12,7 @@ pub mod smuggling;
 pub mod ssl;
 pub mod tls_listener;
 pub mod tunnel;
+pub mod upgrade;
 pub mod upstream_timeout;
 
 pub use cache::{CacheStatsSnapshot, ResponseCache};

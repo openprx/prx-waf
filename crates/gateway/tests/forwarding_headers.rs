@@ -4,10 +4,17 @@
 //! forwarding headers the WAF sends, so those must be the WAF's own and never
 //! the client's: `X-Forwarded-For` is replaced unless the peer is a trusted
 //! proxy (then the peer is appended to its chain), `X-Real-IP` and
-//! `X-Forwarded-Proto` are set. The headers some origins take as the request's
-//! real path or host (`X-Original-URL`, `X-Rewrite-URL`, `X-Forwarded-Host`,
-//! `Forwarded`) are dropped unless `[proxy] forward_client_host_headers` is
-//! on, because the detectors inspected the request line and `Host`, not them.
+//! `X-Forwarded-Proto` are set, and the client-IP aliases (`True-Client-IP`,
+//! `Client-IP`, `X-Client-IP`) are never forwarded. The headers some origins
+//! take as the request's real path, host, port or scheme (`X-Original-URL`,
+//! `X-Rewrite-URL`, `X-Forwarded-Host`, `Forwarded`, `X-Forwarded-Port`,
+//! `-Prefix`, `-Ssl`, `-Scheme`, `-Server`, `X-Host`) are dropped unless
+//! `[proxy] forward_client_host_headers` is on, because the detectors
+//! inspected the request line and `Host`, not them.
+//!
+//! Names are matched the way CGI-style servers read them: case-insensitively
+//! and with `_` read as `-`, so `X_Forwarded_For` is the same header as
+//! `X-Forwarded-For` (both become `HTTP_X_FORWARDED_FOR`).
 //!
 //! Every case runs through the real Pingora proxy (HTTP/1.1) or the real QUIC
 //! listener (HTTP/3) to a recording origin, and reads what that origin received.
@@ -24,9 +31,76 @@ const SPOOFED: &[u8] = b"X-Forwarded-For: 10.0.0.1\r\nX-Forwarded-For: 192.0.2.6
 /// The headers some origins read as the request's real path or host.
 const ROUTING: &[u8] = b"X-Original-URL: /admin\r\nX-Rewrite-URL: /admin\r\n\
                          X-Forwarded-Host: attacker.example\r\n\
-                         Forwarded: for=198.51.100.7;host=attacker.example;proto=https\r\n";
+                         Forwarded: for=198.51.100.7;host=attacker.example;proto=https\r\n\
+                         X-Forwarded-Port: 1337\r\nX-Forwarded-Prefix: //attacker.example\r\n\
+                         X-Forwarded-Ssl: on\r\nX-Forwarded-Scheme: https\r\n\
+                         X-Forwarded-Server: attacker.example\r\nX-Host: attacker.example\r\n";
 
-const ROUTING_NAMES: [&str; 4] = ["x-original-url", "x-rewrite-url", "x-forwarded-host", "forwarded"];
+const ROUTING_NAMES: [&str; 10] = [
+    "x-original-url",
+    "x-rewrite-url",
+    "x-forwarded-host",
+    "forwarded",
+    "x-forwarded-port",
+    "x-forwarded-prefix",
+    "x-forwarded-ssl",
+    "x-forwarded-scheme",
+    "x-forwarded-server",
+    "x-host",
+];
+
+/// Client-IP aliases some origins read ahead of `X-Real-IP`.
+const ALIASES: &[u8] = b"True-Client-IP: 6.6.6.6\r\nClient-IP: 6.6.6.6\r\nX-Client-IP: 6.6.6.6\r\n\
+                         True_Client_IP: 6.6.6.6\r\n";
+
+/// The managed headers in the spellings a CGI-style origin merges with the
+/// WAF's own: underscores for dashes, any case.
+const UNDERSCORED: &[u8] = b"X_Forwarded_For: 6.6.6.6\r\nX_Real_IP: 6.6.6.6\r\n\
+                             X-Forwarded_Host: attacker.example\r\nX_Original_URL: /admin\r\n\
+                             x-FORWARDED-for: 7.7.7.7\r\nX_FORWARDED_PROTO: https\r\n";
+
+/// Every name the WAF manages, in the form the tests compare names in.
+const MANAGED: [&str; 16] = [
+    "x-forwarded-for",
+    "x-real-ip",
+    "x-forwarded-proto",
+    "true-client-ip",
+    "client-ip",
+    "x-client-ip",
+    "x-original-url",
+    "x-rewrite-url",
+    "x-forwarded-host",
+    "forwarded",
+    "x-forwarded-port",
+    "x-forwarded-prefix",
+    "x-forwarded-ssl",
+    "x-forwarded-scheme",
+    "x-forwarded-server",
+    "x-host",
+];
+
+/// Every header line of the head the origin received whose name, read the
+/// CGI way (lower case, `_` as `-`), is `managed`; as `name: value` text.
+fn spelled_as(received: &Received, managed: &str) -> Vec<String> {
+    String::from_utf8_lossy(&received.head)
+        .split("\r\n")
+        .skip(1)
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(name, _)| name.trim().to_ascii_lowercase().replace('_', "-") == managed)
+        .map(|(name, value)| format!("{name}:{value}"))
+        .collect()
+}
+
+/// The origin received no client-IP alias, in any spelling.
+fn assert_no_aliases(received: &Received) {
+    for name in ["true-client-ip", "client-ip", "x-client-ip"] {
+        assert!(
+            spelled_as(received, name).is_empty(),
+            "{name} reached the origin: {}",
+            String::from_utf8_lossy(&received.head)
+        );
+    }
+}
 
 /// The single request the origin received for `target`.
 fn only(origin: &Origin, target: &str) -> Result<Received, String> {
@@ -50,7 +124,7 @@ fn assert_set_by_the_waf(received: &Received, xff: &str, proto: &str) {
 fn assert_no_routing_headers(received: &Received) {
     for name in ROUTING_NAMES {
         assert!(
-            received.header_lines(name).is_empty(),
+            spelled_as(received, name).is_empty(),
             "{name} reached the origin: {}",
             String::from_utf8_lossy(&received.head)
         );
@@ -132,7 +206,78 @@ fn the_routing_headers_reach_the_origin_when_forwarded_on_purpose() -> TestResul
         received.header("forwarded").as_deref(),
         Some("for=198.51.100.7;host=attacker.example;proto=https")
     );
+    assert_eq!(received.header("x-forwarded-port").as_deref(), Some("1337"));
+    assert_eq!(
+        received.header("x-forwarded-prefix").as_deref(),
+        Some("//attacker.example")
+    );
+    assert_eq!(received.header("x-forwarded-ssl").as_deref(), Some("on"));
+    assert_eq!(received.header("x-forwarded-scheme").as_deref(), Some("https"));
+    assert_eq!(
+        received.header("x-forwarded-server").as_deref(),
+        Some("attacker.example")
+    );
+    assert_eq!(received.header("x-host").as_deref(), Some("attacker.example"));
     assert_set_by_the_waf(&received, "127.0.0.1", "http");
+    Ok(())
+}
+
+/// A CGI-style origin (Rack, CGI and `FastCGI` gateways) reads `X_Forwarded_For`
+/// as the same `HTTP_X_FORWARDED_FOR` as the WAF's `X-Forwarded-For` and
+/// merges or overrides it, so every spelling of a managed name is the managed
+/// header: replaced or dropped like the dashed one.
+#[test]
+fn underscore_spellings_of_the_managed_headers_are_dropped() -> TestResult {
+    let origin = Origin::start()?;
+    let gateway = start_proxy(&plain_engine()?, origin.port, |_| {})?;
+    assert_eq!(send(gateway.port, &get("/underscore", UNDERSCORED))?.status, 200);
+    let received = only(&origin, "/underscore")?;
+    assert_eq!(
+        spelled_as(&received, "x-forwarded-for"),
+        vec!["X-Forwarded-For: 127.0.0.1".to_owned()],
+        "{}",
+        String::from_utf8_lossy(&received.head)
+    );
+    assert_eq!(
+        spelled_as(&received, "x-real-ip"),
+        vec!["X-Real-IP: 127.0.0.1".to_owned()]
+    );
+    assert_eq!(
+        spelled_as(&received, "x-forwarded-proto"),
+        vec!["X-Forwarded-Proto: http".to_owned()]
+    );
+    assert_no_routing_headers(&received);
+    Ok(())
+}
+
+/// How a case configures its gateway, given the loopback network.
+type Setup = fn(&mut gateway::proxy::WafProxy, ipnet::IpNet);
+
+/// The client-IP aliases are never the client's to send: not by default, not
+/// with the routing opt-in, and not from a trusted proxy, whose address
+/// claims the WAF already carries in `X-Forwarded-For` and `X-Real-IP`.
+#[test]
+fn client_ip_aliases_are_never_forwarded() -> TestResult {
+    let loopback: ipnet::IpNet = "127.0.0.0/8".parse()?;
+    let setups: [(&str, Setup); 3] = [
+        ("default", |_, _| {}),
+        ("opt-in", |proxy, _| {
+            proxy.request_hygiene.forward_client_host_headers = true;
+        }),
+        ("trusted", |proxy, net| {
+            proxy.trust_proxy_headers = true;
+            proxy.trusted_proxies = vec![net];
+        }),
+    ];
+    for (label, setup) in setups {
+        let origin = Origin::start()?;
+        let gateway = start_proxy(&plain_engine()?, origin.port, |proxy| setup(proxy, loopback))?;
+        let target = format!("/aliases/{label}");
+        assert_eq!(send(gateway.port, &get(&target, ALIASES))?.status, 200, "{label}");
+        let received = only(&origin, &target)?;
+        assert_no_aliases(&received);
+        assert_eq!(received.header("x-real-ip").as_deref(), Some("127.0.0.1"), "{label}");
+    }
     Ok(())
 }
 
@@ -152,12 +297,53 @@ fn the_http3_forwarder_applies_the_same_rules() -> TestResult {
             ("x-rewrite-url", "/admin"),
             ("x-forwarded-host", "attacker.example"),
             ("forwarded", "for=198.51.100.7;host=attacker.example"),
+            ("x-forwarded-port", "1337"),
+            ("x-forwarded-prefix", "//attacker.example"),
+            ("x-forwarded-ssl", "on"),
+            ("x-forwarded-scheme", "http"),
+            ("x-forwarded-server", "attacker.example"),
+            ("x-host", "attacker.example"),
+            ("true-client-ip", "6.6.6.6"),
+            ("client-ip", "6.6.6.6"),
+            ("x-client-ip", "6.6.6.6"),
         ];
         let (status, _, _) = common::h3::request(&mut send, "GET", "/h3/public", &extra, b"").await?;
         assert_eq!(status, 200);
         let received = only(&origin, "/h3/public")?;
         assert_set_by_the_waf(&received, "127.0.0.1", "https");
         assert_no_routing_headers(&received);
+        assert_no_aliases(&received);
+        Ok(())
+    })
+}
+
+#[test]
+fn underscore_spellings_are_dropped_over_http3_too() -> TestResult {
+    let origin = Origin::start()?;
+    let engine = plain_engine()?;
+    runtime()?.block_on(async {
+        let mut send = common::h3::start(engine, origin.port, RequestHygiene::default()).await?;
+        let extra = [
+            ("x_forwarded_for", "6.6.6.6"),
+            ("x_real_ip", "6.6.6.6"),
+            ("x-forwarded_host", "attacker.example"),
+            ("x_original_url", "/admin"),
+            ("x_forwarded_proto", "http"),
+            ("true_client_ip", "6.6.6.6"),
+        ];
+        let (status, _, _) = common::h3::request(&mut send, "GET", "/h3/underscore", &extra, b"").await?;
+        assert_eq!(status, 200);
+        let received = only(&origin, "/h3/underscore")?;
+        for name in MANAGED {
+            let lines = spelled_as(&received, name);
+            assert!(
+                lines
+                    .iter()
+                    .all(|line| !line.contains('_') && !line.contains("6.6.6.6")),
+                "{name}: {lines:?}"
+            );
+        }
+        assert_set_by_the_waf(&received, "127.0.0.1", "https");
         Ok(())
     })
 }

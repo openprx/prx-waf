@@ -235,13 +235,18 @@ pub fn head_value(head: &[u8], name: &str) -> Option<String> {
 
 /// An origin that records every request and answers by path:
 ///
-/// - an `Upgrade: websocket` request: `101`, then every byte it reads is
-///   echoed back until the client closes;
+/// - an `Upgrade: websocket` request: `101` with the RFC 6455 handshake
+///   answer, then every byte it reads is echoed back until the client closes;
+/// - `/forged/…`, whatever the request: a `101` that does not complete a
+///   WebSocket handshake (see [`forged_switch`]), then each later read is
+///   recorded under [`TUNNEL_TARGET`] and answered as if it were HTTP;
 /// - `/static/…`: 26 bytes, `public, max-age=60`; with `Range`, a `206` of
 ///   the first byte (the V1 poisoning sequence);
 /// - `/api/…`: the caller's `X-Api-Key` echoed as JSON, `max-age=60` only;
 /// - `/page…`: a script URL built from `X-Forwarded-Host` (else `Host`),
 ///   `Vary: X-Forwarded-Host`, `public, max-age=60`;
+/// - `/reflect…`: the same page without the `Vary`, the origin a shared cache
+///   can be poisoned through;
 /// - anything else: `200 ok`.
 pub struct Origin {
     pub port: u16,
@@ -303,6 +308,10 @@ fn serve_one(mut stream: TcpStream, log: &Mutex<Vec<Received>>) {
     let received = Received { head, body };
     log.lock().push(received.clone());
 
+    if received.target().starts_with("/forged/") {
+        forge_a_switch(stream, &received, log);
+        return;
+    }
     if upgrade {
         echo_websocket(stream, &received.body);
         return;
@@ -310,6 +319,56 @@ fn serve_one(mut stream: TcpStream, log: &Mutex<Vec<Received>>) {
     let reply = reply_for(&received);
     let _ = stream.write_all(&reply);
     let _ = stream.shutdown(Shutdown::Both);
+}
+
+/// The target under which [`Origin::received`] lists the bytes that reached a
+/// `/forged/…` connection after its `101`: anything there went through a
+/// tunnel the gateway should never have opened.
+pub const TUNNEL_TARGET: &str = "/tunnelled-bytes";
+
+/// The `101` a `/forged/<kind>` target is answered with. None of them
+/// completes the handshake of the request the tests send (the RFC 6455 key
+/// `dGhlIHNhbXBsZSBub25jZQ==`):
+///
+/// - `bare`: no header at all, what a status-reflecting endpoint sends;
+/// - `wrong-accept`: the right headers, the answer to another key;
+/// - `no-upgrade`: the right answer without `Upgrade: websocket`;
+/// - anything else: `bare`.
+fn forged_switch(target: &str) -> &'static [u8] {
+    match target.strip_prefix("/forged/") {
+        Some(kind) if kind.starts_with("wrong-accept") => {
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+              Sec-WebSocket-Accept: HSmrc0sMlYUkAGmm5OPpG2HaGWk=\r\n\r\n"
+        }
+        Some(kind) if kind.starts_with("no-upgrade") => {
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n\
+              Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
+        }
+        _ => b"HTTP/1.1 101 Switching Protocols\r\n\r\n",
+    }
+}
+
+/// Answer `101` without completing the handshake, then treat every later read
+/// as an HTTP request: record it under [`TUNNEL_TARGET`] and answer it.
+fn forge_a_switch(mut stream: TcpStream, request: &Received, log: &Mutex<Vec<Received>>) {
+    if stream.write_all(forged_switch(&request.target())).is_err() {
+        return;
+    }
+    let mut chunk = [0_u8; 16 * 1024];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => {
+                let mut head = format!("TUNNEL {TUNNEL_TARGET} HTTP/1.1\r\n").into_bytes();
+                head.extend_from_slice(chunk.get(..n).unwrap_or_default());
+                log.lock().push(Received { head, body: Vec::new() });
+                let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecret";
+                if stream.write_all(answer).is_err() {
+                    return;
+                }
+            }
+        }
+    }
 }
 
 /// Accept the upgrade, then echo every byte read (and any read before the
@@ -356,14 +415,20 @@ fn reply_for(request: &Received) -> Vec<u8> {
             "Content-Type: application/json\r\nCache-Control: max-age=60\r\n".into(),
             format!("{{\"user\":\"{who}\"}}"),
         )
-    } else if target.starts_with("/page") {
+    } else if target.starts_with("/page") || target.starts_with("/reflect") {
         let host = request
             .header("x-forwarded-host")
+            .or_else(|| request.header("x_forwarded_host"))
             .or_else(|| request.header("host"))
             .unwrap_or_default();
+        let vary = if target.starts_with("/page") {
+            "Vary: X-Forwarded-Host\r\n"
+        } else {
+            ""
+        };
         (
             "200 OK",
-            "Vary: X-Forwarded-Host\r\nCache-Control: public, max-age=60\r\nContent-Type: text/html\r\n".into(),
+            format!("{vary}Cache-Control: public, max-age=60\r\nContent-Type: text/html\r\n"),
             format!("<script src=\"https://{host}/app.js\"></script>"),
         )
     } else {
