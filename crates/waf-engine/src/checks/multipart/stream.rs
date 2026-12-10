@@ -699,6 +699,18 @@ const fn byte_order_mark(head: &[u8]) -> Option<(Encoding, usize)> {
     }
 }
 
+/// The refusal, counted, of a request whose `Content-Type` value
+/// `content_type` declares a `charset` the scanner refuses, for a caller
+/// with no body bytes yet: a blocking host refuses it in the header phase,
+/// before the body is sent. [`MultipartScanner::feed`] refuses it with the
+/// first body bytes otherwise.
+pub(in crate::checks) fn refuse_request_charset(content_type: &str) -> Option<(StrictError, u64)> {
+    declaration(content_type.as_bytes()).is_err().then(|| {
+        metrics::record_budget_event(BudgetEvent::MultipartPartCharset);
+        (StrictError::PartCharset, 0)
+    })
+}
+
 /// What a `Content-Type` value says about the charset of the text it types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Declaration {
@@ -1071,9 +1083,14 @@ impl MultipartScanner {
 
     /// Feed the body bytes not fed before, `new[0]` sitting at absolute
     /// offset `abs`, and return what this window shows the rules.
+    ///
+    /// A request `charset` the scanner refuses is refused at offset 0 with
+    /// the first body bytes, like every other body-level error, so a request
+    /// is counted once: a call without any (the header phase) leaves it to
+    /// [`refuse_request_charset`].
     pub fn feed(&mut self, new: &[u8], abs: u64) -> MultipartWindow {
         let mut out = Out::default();
-        if mem::take(&mut self.request_refused) {
+        if !new.is_empty() && mem::take(&mut self.request_refused) {
             self.refuse_charset(0, &mut out);
         }
         if let Some(at) = self.gap.take() {
@@ -3600,6 +3617,28 @@ mod tests {
                 assert!(values(&run, "q").is_empty(), "{context}: no field is read");
                 assert!(run.body().contains("SECRET"), "{context}: read raw");
             }
+        }
+    }
+
+    /// A call without body bytes (the header phase) leaves the request
+    /// `charset` refusal to the first bytes, so a request is refused, and
+    /// counted, once; a blocking caller refuses it with
+    /// [`refuse_request_charset`] before the body is sent.
+    #[test]
+    fn a_request_charset_is_refused_with_the_first_body_bytes() {
+        let content_type = format!("{REQUEST}; charset=utf-7");
+        let mut scanner = MultipartScanner::new(B, Some(&content_type));
+        assert_eq!(scanner.feed(b"", 0).strict, None, "no body bytes");
+        let body = envelope(&[&typed("q", None, b"value")]);
+        assert_eq!(scanner.feed(&body, 0).strict, Some((StrictError::PartCharset, 0)));
+        assert_eq!(scanner.feed(b"", 0).strict, None, "handed over once");
+
+        assert_eq!(
+            refuse_request_charset(&content_type),
+            Some((StrictError::PartCharset, 0))
+        );
+        for readable in [REQUEST.to_owned(), format!("{REQUEST}; charset=utf-16le")] {
+            assert_eq!(refuse_request_charset(&readable), None, "{readable}");
         }
     }
 

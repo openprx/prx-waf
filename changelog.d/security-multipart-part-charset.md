@@ -22,7 +22,9 @@
   could disagree on, or that has none before a `charset`; a part `charset`
   other than a UTF-16 or UTF-32 request `charset`; UTF-16 or UTF-32 text that
   is not well-formed; and a `_charset_` field naming any charset that is not
-  ASCII-compatible (UTF-16 and UTF-32 included). File parts are unaffected.
+  ASCII-compatible (UTF-16 and UTF-32 included). A refused request `charset`
+  is refused before the body is sent, and in `log_only_mode` logged once, with
+  the first body window. File parts are unaffected.
   The CRS part-charset rules 922100 and 922110 were never converted; the
   multipart scanner now covers what they check. Reading a declared field
   twice or three times costs CRS time in proportion; the CRS request-body time

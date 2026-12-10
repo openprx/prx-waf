@@ -2019,8 +2019,14 @@ fn multipart_envelope(
             let envelope = scanned.unwrap_or_else(|| {
                 let mut envelope = multipart::parse(&ctx.body_preview, boundary, content_type);
                 // Read on its own, a later window is a slice: its first byte
-                // is not the body's, and neither is its first 64 KiB.
-                if !starts_body && matches!(envelope.strict, Some((StrictError::NoParts, _))) {
+                // is not the body's, and neither is its first 64 KiB, nor
+                // the offset 0 a request `charset` is refused at.
+                if !starts_body
+                    && matches!(
+                        envelope.strict,
+                        Some((StrictError::NoParts, _) | (StrictError::PartCharset, 0))
+                    )
+                {
                     envelope.strict = None;
                 }
                 envelope
@@ -2028,6 +2034,16 @@ fn multipart_envelope(
             let error = envelope.strict.map(|(error, at)| (error, Some(at))).or_else(|| {
                 let end = u64::try_from(ctx.body_preview.len()).unwrap_or(u64::MAX);
                 (has_body && starts_body && envelope.partless).then_some((StrictError::NoParts, Some(end)))
+            });
+            // The header phase: a blocking host refuses a request `charset`
+            // the scanner refuses before the body is sent; a `log_only` one
+            // logs it once, with the first body bytes, as the scanner
+            // refuses it there.
+            let error = error.or_else(|| {
+                (!has_body && window.is_none() && !ctx.host_config.log_only_mode)
+                    .then(|| content_type.and_then(multipart::refuse_request_charset))
+                    .flatten()
+                    .map(|(error, at)| (error, Some(at)))
             });
             (Some(envelope), error)
         }
