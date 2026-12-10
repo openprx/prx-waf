@@ -3,7 +3,8 @@
 //!
 //! The oracle is the four detectors' patterns as they were once B55b merged
 //! (`9a7584d`), copied below verbatim and compiled with plain `RegexSet::new`
-//! and `Regex::new`. For every input, each detector's full set of matched rules
+//! and `Regex::new`, plus RCE-001 shapes 8 and 9 (B57) as one regex and a
+//! plain loop over every separator. For every input, each detector's full set of matched rules
 //! (`matched_rules`) must equal the oracle's, and the verdict `Check::check`
 //! returns for the input as a request body (rule id, and the "after shell quote
 //! removal" detail of the command-injection copy) must equal the oracle's first
@@ -41,6 +42,38 @@ use waf_common::{DefenseConfig, DetectionResult, HostConfig, RequestCtx};
 use waf_engine::checks::{Check, DirTraversalCheck, RceCheck, SqlInjectionCheck, XssCheck};
 
 use lane1_corpus::{Generator, dfa_corpus, fixture_inputs, literal_tokens};
+
+/// RCE-001 shape 8's tail behind a separator, without its anchor (B57).
+macro_rules! RCE_001_HEAD_TAIL {
+    () => {
+        concat!(
+            r"(?:whoami|uname|passthru|popen|mkfifo|chmod|nmap|ncat|wget|curl|bash|zsh",
+            r"|cat|ls|dir|sh|fish|nc|python[23]?|perl|ruby|php|exec|system|id|rm|echo|base64)",
+            r#"[ \t]*(?:$|[;&`"'\\\r\n<])"#,
+            r"|",
+            r"(?:rm|chmod|chown|mkfifo|dd|shred|nc|ncat|netcat|wget|curl|base64|bash|sh|zsh|python[23]?|perl|ruby|php|cat",
+            r"|whoami|uname|passthru|popen|nmap)",
+            r"[ \t]+(?:[^\s;|&]{1,40}[ \t]+){0,1}(?:[-+]{1,2}[a-z0-9]|[^\s;|&]{0,40}/)",
+            r"|",
+            r"(?:ls|dir|fish|exec|system|id|echo)[ \t]+(?:[-+]{1,2}[a-z0-9]|/)",
+            r"|",
+            RCE_001_QUOTED_TAIL!(),
+        )
+    };
+}
+
+/// RCE-001 shape 6's quoted command word and what follows it, as shape 8
+/// reuses it (B57).
+macro_rules! RCE_001_QUOTED_TAIL {
+    () => {
+        concat!(
+            r#"(?:'(?:whoami|uname)'|\\?"(?:whoami|uname)\\?")[ \t]*(?:$|[;|&`\r\n"\\])"#,
+            r"|(?:'(?:whoami|uname|curl|wget|nc|ncat|netcat|nmap|bash|zsh|sh|python[23]?|perl|ruby|php|cat|rm|chmod|base64|mkfifo)'",
+            r#"|\\?"(?:whoami|uname|curl|wget|nc|ncat|netcat|nmap|bash|zsh|sh|python[23]?|perl|ruby|php|cat|rm|chmod|base64|mkfifo)\\?")"#,
+            r#"[ \t]+(?:[-+]{1,2}[a-z0-9]|[^\s;,'"|&]{0,40}[/.:0-9])"#,
+        )
+    };
+}
 
 /// The Lane 1 patterns and the command-injection quote-removal copy as at
 /// `9a7584d` (B55b merged into `embargo`), before the linear-time rewrite.
@@ -189,13 +222,72 @@ mod oracle {
         r"(?:$|[^\w=.|-])",
         r"|",
         // (g) a value-like head, a run holding a blank other than a space, tab or
-        //     line feed, then any separator and blanks
+        //     line feed, then any separator and blanks; since B57 the run also
+        //     takes an invisible non-blank (a control or a default-ignorable
+        //     code point), and holding one is enough
         r#"(?:^|[=?:,"'\[{(])(?:[^\s|;&`]{0,63}[0-9]|[^\s|;&`]{0,64}[./][A-Za-z0-9_-][^\s|;&`]{0,64})"#,
-        r"[^\S\n]*[^\S \t\n][^\S\n]*(?:[;&`]{1,2}|\|\|?)[ \t]*",
+        r"(?:[^\S\n]|[\x00-\x08\x0e-\x1f\x7f-\x84\x86-\x9f\u{ad}\u{34f}\u{61c}\u{115f}\u{1160}\u{17b4}\u{17b5}\u{180b}-\u{180f}\u{200b}-\u{200f}\u{202a}-\u{202e}\u{2060}-\u{206f}\u{3164}\u{fe00}-\u{fe0f}\u{feff}\u{ffa0}\u{fff0}-\u{fff8}\u{1bca0}-\u{1bca3}\u{1d173}-\u{1d17a}\u{e0000}-\u{e0fff}])*",
+        r"(?:[^\S \t\n]|[\x00-\x08\x0e-\x1f\x7f-\x84\x86-\x9f\u{ad}\u{34f}\u{61c}\u{115f}\u{1160}\u{17b4}\u{17b5}\u{180b}-\u{180f}\u{200b}-\u{200f}\u{202a}-\u{202e}\u{2060}-\u{206f}\u{3164}\u{fe00}-\u{fe0f}\u{feff}\u{ffa0}\u{fff0}-\u{fff8}\u{1bca0}-\u{1bca3}\u{1d173}-\u{1d17a}\u{e0000}-\u{e0fff}])",
+        r"(?:[^\S\n]|[\x00-\x08\x0e-\x1f\x7f-\x84\x86-\x9f\u{ad}\u{34f}\u{61c}\u{115f}\u{1160}\u{17b4}\u{17b5}\u{180b}-\u{180f}\u{200b}-\u{200f}\u{202a}-\u{202e}\u{2060}-\u{206f}\u{3164}\u{fe00}-\u{fe0f}\u{feff}\u{ffa0}\u{fff0}-\u{fff8}\u{1bca0}-\u{1bca3}\u{1d173}-\u{1d17a}\u{e0000}-\u{e0fff}])*(?:[;&`]{1,2}|\|\|?)[ \t]*",
         r"(?:whoami|uname|passthru|popen|mkfifo|chmod|nmap|ncat|wget|curl|bash|zsh",
         r"|cat|ls|dir|sh|fish|nc|python[23]?|perl|ruby|php|exec|system|id|rm|echo|base64)",
         r"(?:$|[^\w=.|-])",
     );
+
+    /// RCE-001 shape 8 (B57): a command behind a head of any length, one regex
+    /// with branches (h1) (a `;`, `&`, backtick or `||` separator glued to the
+    /// head, a `;` that closes a character reference excepted), (h2) (a lone
+    /// pipe behind two or more words from a value boundary) and (h3) (a line
+    /// break behind such a head). Added by B57's own commit.
+    pub const RCE_001_HEAD: &str = concat!(
+        r"(?:[^\s;&|`#A-Za-z0-9]|(?:^|[^&#A-Za-z0-9])[#A-Za-z0-9]+)(?:[;&`]{1,2}|\|\|)[ \t]*(?:",
+        RCE_001_HEAD_TAIL!(),
+        r")|&[#A-Za-z0-9]+(?:[&`][;&`]?|\|\|)[ \t]*(?:",
+        RCE_001_HEAD_TAIL!(),
+        r#")|(?:^|["'=])[^"'=;|&`\r\n]*[^\s"'=;|&`][^\S\r\n]+[^"'=;|&`\r\n]*[^\s"'=;|&`]\|[ \t]*(?:"#,
+        RCE_001_HEAD_TAIL!(),
+        r#")|(?:^|["'=])[^"'=;|&`\r\n]*[^\s"'=;|&`][^\S\r\n]+[^"'=;|&`\r\n]*[^\s"'=;|&`][^\S\r\n]*[\r\n][\r\n \t\x0b\x0c]*(?:"#,
+        r"(?:whoami|uname|passthru|popen|mkfifo|chmod|nmap|ncat|wget|curl|bash|zsh",
+        r"|cat|ls|dir|sh|fish|nc|python[23]?|perl|ruby|php|exec|system|id|rm|echo|base64)",
+        r#"(?:[ \t\r\n\x0b\x0c]*$|[ \t]*[;&`"'\\<])"#,
+        r"|",
+        RCE_001_QUOTED_TAIL!(),
+        r")",
+    );
+
+    /// RCE-001 shape 9 (B57): the command name a split command word joins
+    /// into, then the end or any char but a word char or a `.` behind the
+    /// word.
+    pub const RCE_001_SPLIT_WORD: &str = concat!(
+        r"\A(?:whoami|uname|passthru|popen|mkfifo|chmod|nmap|ncat|wget|curl|bash|zsh",
+        r"|cat|ls|dir|sh|fish|nc|python[23]?|perl|ruby|php|exec|system|id|rm|echo|base64",
+        r"|chown|dd|shred|netcat)",
+        r"(?:$|[^\w.])",
+    );
+
+    /// Shape 9's command word right behind a separator and its spaces and tabs.
+    pub const RCE_001_COMMAND_WORD: &str = r#"\A[ \t]*([A-Za-z0-9_'"\\^$@*!{}()]+)"#;
+
+    /// RCE-001 shape 9 on `value`: at every `;`, `&`, `|`, backtick, CR or LF,
+    /// the word behind it joins, under [`without_shell_quoting`], into a
+    /// command name.
+    pub fn split_word(value: &str, word: &regex::Regex, name: &regex::Regex) -> bool {
+        value.char_indices().any(|(at, c)| {
+            if !matches!(c, ';' | '&' | '|' | '`' | '\r' | '\n') {
+                return false;
+            }
+            let rest = &value[at + 1..];
+            let Some(found) = word.captures(rest).and_then(|caps| caps.get(1)) else {
+                return false;
+            };
+            without_shell_quoting(found.as_str()).is_some_and(|mut joined| {
+                if let Some(next) = rest[found.end()..].chars().next() {
+                    joined.push(next);
+                }
+                name.is_match(&joined)
+            })
+        })
+    }
 
     pub const RCE: &[&str] = &[
         RCE_001,
@@ -455,6 +547,9 @@ struct Oracle {
     line: Regex,
     quoted: Regex,
     pad: Regex,
+    head: Regex,
+    word: Regex,
+    split: Regex,
     trav: RegexSet,
 }
 
@@ -470,6 +565,9 @@ impl Oracle {
             line: Regex::new(oracle::RCE_001_LINE).expect("oracle RCE-001 line"),
             quoted: Regex::new(oracle::RCE_001_QUOTED).expect("oracle RCE-001 quoted"),
             pad: Regex::new(oracle::RCE_001_PAD).expect("oracle RCE-001 padded separator"),
+            head: Regex::new(oracle::RCE_001_HEAD).expect("oracle RCE-001 multi-token head"),
+            word: Regex::new(oracle::RCE_001_COMMAND_WORD).expect("oracle RCE-001 command word"),
+            split: Regex::new(oracle::RCE_001_SPLIT_WORD).expect("oracle RCE-001 split command word"),
             trav: RegexSet::new(oracle::TRAV).expect("oracle traversal set"),
         }
     }
@@ -485,7 +583,9 @@ impl Oracle {
             shapes: self.pipe.is_match(value)
                 || self.line.is_match(value)
                 || self.quoted.is_match(value)
-                || self.pad.is_match(value),
+                || self.pad.is_match(value)
+                || self.head.is_match(value)
+                || oracle::split_word(value, &self.word, &self.split),
             trav: set(&self.trav),
         }
     }
@@ -498,16 +598,21 @@ impl Oracle {
         })
     }
 
-    /// The four scoped RCE-001 shapes as `check` ran them, on `value`.
+    /// The scoped RCE-001 shapes as `check` runs them, on `value`: the four
+    /// as they were, and shapes 8 and 9 (B57).
     fn eval_rce_001(&self, value: &str) -> bool {
         (value.contains('|') && self.pipe.is_match(value))
             || (value.contains(['\r', '\n']) && self.line.is_match(value))
             || (value.contains(['\'', '"'])
                 && value.contains([';', '&', '|', '`', '\r', '\n'])
                 && self.quoted.is_match(value))
-            || (value.bytes().any(|b| matches!(b, b'\r' | 0x0b | 0x0c) || b >= 0x80)
+            || (value
+                .bytes()
+                .any(|b| matches!(b, 0x00..=0x08 | 0x0b..=0x1f | 0x7f) || b >= 0x80)
                 && value.contains([';', '&', '|', '`'])
                 && self.pad.is_match(value))
+            || self.head.is_match(value)
+            || oracle::split_word(value, &self.word, &self.split)
     }
 }
 
@@ -517,8 +622,8 @@ struct OracleView {
     xss: Vec<usize>,
     xss_017: bool,
     rce: Vec<usize>,
-    /// Any of the four scoped RCE-001 shapes (pipe, line, quoted, padded
-    /// separator).
+    /// Any of the scoped RCE-001 shapes (pipe, line, quoted, padded
+    /// separator, multi-token head, split command word).
     shapes: bool,
     trav: Vec<usize>,
 }
@@ -788,6 +893,7 @@ fn oracle_patterns() -> Vec<&'static str> {
             oracle::RCE_001_LINE,
             oracle::RCE_001_QUOTED,
             oracle::RCE_001_PAD,
+            oracle::RCE_001_HEAD,
         ])
         .collect()
 }
@@ -798,7 +904,9 @@ fn oracle_patterns() -> Vec<&'static str> {
 /// P3-1).
 const RCE_001_PAD_G: &str = concat!(
     r#"(?:^|[=?:,"'\[{(])(?:[^\s|;&`]{0,63}[0-9]|[^\s|;&`]{0,64}[./][A-Za-z0-9_-][^\s|;&`]{0,64})"#,
-    r"[^\S\n]*[^\S \t\n][^\S\n]*(?:[;&`]{1,2}|\|\|?)[ \t]*",
+    r"(?:[^\S\n]|[\x00-\x08\x0e-\x1f\x7f-\x84\x86-\x9f\u{ad}\u{34f}\u{61c}\u{115f}\u{1160}\u{17b4}\u{17b5}\u{180b}-\u{180f}\u{200b}-\u{200f}\u{202a}-\u{202e}\u{2060}-\u{206f}\u{3164}\u{fe00}-\u{fe0f}\u{feff}\u{ffa0}\u{fff0}-\u{fff8}\u{1bca0}-\u{1bca3}\u{1d173}-\u{1d17a}\u{e0000}-\u{e0fff}])*",
+    r"(?:[^\S \t\n]|[\x00-\x08\x0e-\x1f\x7f-\x84\x86-\x9f\u{ad}\u{34f}\u{61c}\u{115f}\u{1160}\u{17b4}\u{17b5}\u{180b}-\u{180f}\u{200b}-\u{200f}\u{202a}-\u{202e}\u{2060}-\u{206f}\u{3164}\u{fe00}-\u{fe0f}\u{feff}\u{ffa0}\u{fff0}-\u{fff8}\u{1bca0}-\u{1bca3}\u{1d173}-\u{1d17a}\u{e0000}-\u{e0fff}])",
+    r"(?:[^\S\n]|[\x00-\x08\x0e-\x1f\x7f-\x84\x86-\x9f\u{ad}\u{34f}\u{61c}\u{115f}\u{1160}\u{17b4}\u{17b5}\u{180b}-\u{180f}\u{200b}-\u{200f}\u{202a}-\u{202e}\u{2060}-\u{206f}\u{3164}\u{fe00}-\u{fe0f}\u{feff}\u{ffa0}\u{fff0}-\u{fff8}\u{1bca0}-\u{1bca3}\u{1d173}-\u{1d17a}\u{e0000}-\u{e0fff}])*(?:[;&`]{1,2}|\|\|?)[ \t]*",
     r"(?:whoami|uname|passthru|popen|mkfifo|chmod|nmap|ncat|wget|curl|bash|zsh",
     r"|cat|ls|dir|sh|fish|nc|python[23]?|perl|ruby|php|exec|system|id|rm|echo|base64)",
     r"(?:$|[^\w=.|-])",
@@ -815,10 +923,27 @@ struct Shape7 {
     /// The (g) branch, and no other RCE-001 shape: base, pipe, line or
     /// quoted.
     g_only: u64,
+    /// RCE-001 shape 8 (B57) and no shape that existed before it.
+    head_only: u64,
+    /// RCE-001 shape 9 (B57) and no shape that existed before it.
+    split_only: u64,
 }
 
 impl Shape7 {
     fn note(&mut self, oracle: &Oracle, g: &Regex, value: &str) {
+        let before_b57 = || {
+            oracle.rce_001.is_match(value)
+                || oracle.pipe.is_match(value)
+                || oracle.line.is_match(value)
+                || oracle.quoted.is_match(value)
+                || oracle.pad.is_match(value)
+        };
+        if oracle.head.is_match(value) && !before_b57() {
+            self.head_only += 1;
+        }
+        if oracle::split_word(value, &oracle.word, &oracle.split) && !before_b57() {
+            self.split_only += 1;
+        }
         if !oracle.pad.is_match(value) {
             return;
         }
@@ -839,6 +964,8 @@ impl Shape7 {
         self.any += other.any;
         self.g += other.g;
         self.g_only += other.g_only;
+        self.head_only += other.head_only;
+        self.split_only += other.split_only;
     }
 }
 
@@ -963,6 +1090,12 @@ fn assert_generated_parity(inputs: u64, label: &str) {
     let missing = missing_rules(&coverage);
     assert!(missing.is_empty(), "rules the generator never reaches: {missing:?}");
     assert!(shape7.g_only > 0, "no input reaches shape 7 (g) on its own");
+    println!(
+        "{label}: RCE-001 shape 8 alone reached by {} inputs, shape 9 alone by {}",
+        shape7.head_only, shape7.split_only
+    );
+    assert!(shape7.head_only > 0, "no input reaches shape 8 on its own");
+    assert!(shape7.split_only > 0, "no input reaches shape 9 on its own");
 }
 
 #[test]
