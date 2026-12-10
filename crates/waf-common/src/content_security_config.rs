@@ -296,9 +296,11 @@ const MIN_LANE1_DEADLINE_MS: u64 = 10;
 /// request's pattern work, so a larger value is a typo, not a choice.
 const MAX_LANE1_DEADLINE_MS: u64 = 10_000;
 
-/// Lane 1 work budget for the four frozen legacy regex detectors (`SQLi` /
-/// XSS / RCE / traversal): the header scope, the deadline and its per-MiB
-/// allowance, and the whole-body cap on raw copies of non-data bodies.
+/// Lane 1 work budget for the four frozen legacy regex detectors.
+///
+/// The detectors are `SQLi` / XSS / RCE / traversal; the budget covers the
+/// header scope, the deadline and its per-MiB allowance, and the whole-body
+/// cap on raw copies of non-data bodies.
 ///
 /// Lane 2 has [`SemanticBudgetConfig`] and the CRS body scanner is linear per
 /// window with constant state. Lane 1's cost is linear in the bytes it reads:

@@ -427,7 +427,7 @@ enum ContentClass {
 
 /// The media type of a `Content-Type`: the value before the first `;`,
 /// trimmed of ASCII whitespace and lowercased.
-pub(crate) fn media_type(raw: &str) -> String {
+pub fn media_type(raw: &str) -> String {
     raw.split_once(';')
         .map_or(raw, |(media, _)| media)
         .trim_matches(|c: char| c.is_ascii_whitespace())
@@ -474,7 +474,7 @@ fn classify(content_type: Option<&str>, charset: &Charset, first: &[u8]) -> Cont
 /// Whether the `Content-Type` alone routes a body to the JSON or XML scanner
 /// (B58's header-phase class: such a body is `parsed` before a byte of it
 /// arrives).
-pub(crate) fn routed_by_type(content_type: Option<&str>) -> bool {
+pub fn routed_by_type(content_type: Option<&str>) -> bool {
     matches!(
         classify(content_type, &charset(content_type), &[]),
         ContentClass::Json | ContentClass::Xml

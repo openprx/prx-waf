@@ -912,8 +912,8 @@ impl Armed {
 /// on the shipped deadline with `patch`: where it is refused, if it is.
 async fn refused_at(patch: &serde_json::Value, cost: Duration) -> Result<Option<At>, AnyError> {
     let armed = Arc::new(Armed::default());
-    let (wall, cpu) = armed.clocks();
-    let engine = engine_on(patch, wall, cpu)?;
+    let (wall_clock, cpu_clock) = armed.clocks();
+    let engine = engine_on(patch, wall_clock, cpu_clock)?;
     let req = Req::new("application/json", benign_json(DATA_LIMIT), Length::Declared);
     let walk = walk_armed(&engine, &host(false), &req, |window| {
         armed.arm(if window.is_some() { cost } else { Duration::ZERO });

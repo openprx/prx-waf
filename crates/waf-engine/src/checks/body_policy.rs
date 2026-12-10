@@ -145,13 +145,15 @@ impl BodyPolicy {
                 self.max_data_bytes
             }
         };
-        let policy = match defense.over_data_limit.as_deref() {
-            None => self.over_data_limit,
-            Some(value) => OverDataLimit::parse(value).unwrap_or_else(|_| {
-                warn_invalid_host_setting(ctx, "over_data_limit", "refuse or allow");
-                self.over_data_limit
-            }),
-        };
+        let policy = defense
+            .over_data_limit
+            .as_deref()
+            .map_or(self.over_data_limit, |value| {
+                OverDataLimit::parse(value).unwrap_or_else(|_| {
+                    warn_invalid_host_setting(ctx, "over_data_limit", "refuse or allow");
+                    self.over_data_limit
+                })
+            });
         (limit, policy)
     }
 }

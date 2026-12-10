@@ -433,7 +433,7 @@ fn large_body_timings() -> TestResult {
     }
     let load = match (load_average(&before), load_average(&after)) {
         (Some(a), Some(b)) => Some(a.max(b)),
-        (one, other) => one.or(other),
+        (first, second) => first.or(second),
     };
     match load {
         Some(load) if load <= ACCEPTANCE_LOAD => {
