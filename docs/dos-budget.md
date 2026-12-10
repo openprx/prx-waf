@@ -1095,7 +1095,8 @@ Entries are `type/subtype`, `type/*`, or `type/prefix*`, which matches the
 prefix itself and every subtype that starts with it. A subtype with a `+json`
 or `+xml` structured-syntax suffix is data and matches no entry, the
 operator's included: `application/grpc+json` and `application/grpc-web+json`
-are gRPC's JSON codec, read and counted as `text`. A body that opens a JSON
+are gRPC's JSON codec, read and counted as `text`, and `image/svg+xml` is XML
+data, not matched by `image/*`. A body that opens a JSON
 or XML document is never opaque, whatever its `Content-Type` says, and one
 whose first window leaves that open (nothing but whitespace yet) is counted as
 `text`.
@@ -1128,7 +1129,13 @@ skipped such a body past 64 KiB. The same body sent as a `PUT`, or with any
 order mark, else a UTF-16 or UTF-32 `charset`, else its zero-byte pattern.
 Every later window is decoded in that encoding on the code-unit grid of the
 body's start, whatever its own first bytes show and whatever offset it starts
-at.
+at. A bare `charset=utf-16` or `utf-32` names no byte order, and origins read
+it either way (ASP.NET Core, Python on x86 and `TextDecoder` little-endian,
+Java's decoders big-endian when there is no mark), so such a body without a
+mark is decoded in both, little-endian as `body(transcoded)` and big-endian as
+`body(transcoded-big-endian)`, as multipart field parts are. A body routed as
+JSON or XML keeps one order: its scanner reads a bare `utf-16` little-endian
+and refuses the big-endian pattern (§1.3).
 
 A window's counted bytes are its new bytes: the 4 KiB it repeats from the
 previous window are not counted twice. The window that takes the request over
@@ -1595,6 +1602,14 @@ the code revert.
 | Lane 1 path, query, cookie | `<field>(json-unescaped)`, from the field decoded once (raw when decoding changes nothing) | one more header-scope target per field, no longer than its source, counted by `max_header_scan_bytes` (§2.2) |
 | Lane 1 body window, `application/x-www-form-urlencoded` only | `body(decoded-json-unescaped)`, from the body decoded once, when decoding changed it | one more target per admitted window, no longer than the window |
 | Lane 1 multipart members (§2.2) | `body(multipart-members-json-unescaped)`, from the window's `body(multipart-members)` | one more target per admitted window, no longer than the members copy |
+
+One more Lane 1 body copy that is not JSON-unescaped sits beside these. A body
+with a bare `charset=utf-16` or `utf-32`, no byte order mark, and a type not
+routed as JSON or XML is decoded in both byte orders (§2.2):
+`body(transcoded-big-endian)` besides `body(transcoded)`, one more target per
+admitted window, at most 1.5 times the window (three UTF-8 bytes per UTF-16
+code unit), and only for those bodies. It has no JSON-unescaped copy of its
+own.
 
 **Cost.** A value without a backslash costs one byte search and nothing else.
 CRS `ARGS` and cookie work grows at most twofold per evaluation, and only for

@@ -15,9 +15,13 @@
   clients should send a `Content-Type` with binary uploads. A body typed as
   text, a form, JSON, XML or multipart is never treated as binary, nor is a
   body that opens a JSON or XML document, nor one whose subtype ends in `+json`
-  or `+xml` (`application/grpc+json` is read as text). `opaque_types` entries
-  are `type/subtype`, `type/*` or `type/prefix*`. A body with more data than
-  `max_data_bytes` is refused with 413 (rule `BODY-LIMIT-001`): in the header
+  or `+xml` (`application/grpc+json` is read as text). **Behaviour change:** no
+  `opaque_types` entry matches a `+json` or `+xml` subtype, neither the
+  shipped `image/*` nor an operator's `image/svg+xml`, so SVG is no longer
+  opaque: SVG bodies are counted against `max_data_bytes` and read by these
+  detectors in every window. `opaque_types` entries are `type/subtype`,
+  `type/*` or `type/prefix*`. A body with more data than `max_data_bytes` is
+  refused with 413 (rule `BODY-LIMIT-001`): in the header
   phase when its declared length is already over and its `Content-Type` (or,
   untyped, its `POST` method) fixes it as data, otherwise at the window that
   crosses the limit. It is counted under
@@ -34,6 +38,8 @@
   opaque bodies and the raw copies of multipart bodies, whose fields are read in
   every window, together with a copy of them with JSON escapes decoded. A
   UTF-16 or UTF-32 body, marked or declared by its `charset`, is decoded in
-  every window in the encoding its first window decides. The
+  every window in the encoding its first window decides; a bare
+  `charset=utf-16` or `utf-32` without a byte order mark, on a body not routed
+  as JSON or XML, is decoded in both byte orders. The
   `configs/default.toml` comment that said the CRS body processors stop at
   64 KiB was wrong and is corrected.

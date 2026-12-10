@@ -932,9 +932,18 @@ impl Transcoder {
 /// window that starts mid-body, or on an odd byte, is read on the code-unit
 /// grid of the body's start, never by detecting again from its own first
 /// bytes, which show no mark and may show either byte order's pattern.
+///
+/// A bare `charset=utf-16` or `utf-32` names no byte order, and origins
+/// differ: ASP.NET Core, Python on x86 and `TextDecoder` read it
+/// little-endian, Java's decoders big-endian when there is no mark. Such a
+/// body without a mark, unless it is routed as JSON or XML (whose scanner
+/// holds it to little-endian and refuses the other pattern), is read in
+/// both orders, as multipart field parts are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TextEncoding {
     encoding: Encoding,
+    /// The big-endian form, read as well, of a bare `utf-16` or `utf-32`.
+    big_endian_too: Option<Encoding>,
     /// Body offset of the first code unit: past the byte-order mark.
     origin: u64,
 }
@@ -942,31 +951,36 @@ pub struct TextEncoding {
 impl TextEncoding {
     /// The encoding of a body whose first bytes, at body offset `offset`,
     /// are `first`: a UTF-16 or UTF-32 byte-order mark decides on its own;
-    /// else a UTF-16 or UTF-32 `charset` does (`utf-16` and `utf-32` in the
-    /// byte order their zero-byte pattern shows, little-endian when it shows
-    /// none, as ASP.NET Core reads `utf-16`); else the RFC 4627 zero-byte
-    /// pattern. `None` for any other body, which is read as it is.
+    /// else a UTF-16 or UTF-32 `charset` does (a bare `utf-16` or `utf-32`
+    /// little-endian and big-endian both, or, on a body routed as JSON or
+    /// XML, in the byte order its zero-byte pattern shows, little-endian
+    /// when it shows none); else the RFC 4627 zero-byte pattern. `None` for
+    /// any other body, which is read as it is.
     #[must_use]
     pub fn of_body(content_type: Option<&str>, first: &[u8], offset: u64) -> Option<Self> {
         let (detected, bom) = detect_encoding(first);
+        let routed = routed_by_type(content_type);
         let declared = match charset(content_type) {
             Charset::One(name) => match name.as_str() {
-                "utf-16be" => Some(Encoding::Utf16Be),
-                "utf-16" if Encoding::Utf16Be.zero_pattern(first) => Some(Encoding::Utf16Be),
-                "utf-16le" | "utf-16" => Some(Encoding::Utf16Le),
-                "utf-32be" => Some(Encoding::Utf32Be),
-                "utf-32" if Encoding::Utf32Be.zero_pattern(first) => Some(Encoding::Utf32Be),
-                "utf-32le" | "utf-32" => Some(Encoding::Utf32Le),
+                "utf-16be" => Some((Encoding::Utf16Be, None)),
+                "utf-16" if !routed => Some((Encoding::Utf16Le, Some(Encoding::Utf16Be))),
+                "utf-16" if Encoding::Utf16Be.zero_pattern(first) => Some((Encoding::Utf16Be, None)),
+                "utf-16le" | "utf-16" => Some((Encoding::Utf16Le, None)),
+                "utf-32be" => Some((Encoding::Utf32Be, None)),
+                "utf-32" if !routed => Some((Encoding::Utf32Le, Some(Encoding::Utf32Be))),
+                "utf-32" if Encoding::Utf32Be.zero_pattern(first) => Some((Encoding::Utf32Be, None)),
+                "utf-32le" | "utf-32" => Some((Encoding::Utf32Le, None)),
                 _ => None,
             },
             Charset::Absent | Charset::Ambiguous => None,
         };
-        let encoding = match (bom, declared) {
-            (1.., _) | (0, None) => detected,
+        let (encoding, big_endian_too) = match (bom, declared) {
+            (1.., _) | (0, None) => (detected, None),
             (0, Some(declared)) => declared,
         };
         (encoding != Encoding::Utf8).then(|| Self {
             encoding,
+            big_endian_too,
             origin: offset.saturating_add(u64::try_from(bom).unwrap_or(u64::MAX)),
         })
     }
@@ -978,7 +992,20 @@ impl TextEncoding {
     /// it whole.
     #[must_use]
     pub fn text(self, offset: u64, window: &[u8]) -> String {
-        let mut transcoder = Transcoder::new(self.encoding, 0);
+        self.decode(self.encoding, offset, window)
+    }
+
+    /// The same window read big-endian as well, for a bare `utf-16` or
+    /// `utf-32` without a mark on a body not routed as JSON or XML; `None`
+    /// for any other body.
+    #[must_use]
+    pub fn big_endian_text(self, offset: u64, window: &[u8]) -> Option<String> {
+        self.big_endian_too
+            .map(|encoding| self.decode(encoding, offset, window))
+    }
+
+    fn decode(self, encoding: Encoding, offset: u64, window: &[u8]) -> String {
+        let mut transcoder = Transcoder::new(encoding, 0);
         transcoder.origin = self.origin;
         transcoder.realign(offset);
         let mut out = Vec::with_capacity(window.len().saturating_add(window.len() / 2));
@@ -5984,15 +6011,47 @@ mod tests {
             decided(Some("text/plain; charset=utf-16be"), &utf16(cjk, true, false)),
             Some((Encoding::Utf16Be, 0))
         );
+        // A bare utf-16 or utf-32 without a mark: both orders, whatever the
+        // pattern, unless the body is routed as JSON or XML.
+        let both = |content_type: &str, body: &[u8]| {
+            TextEncoding::of_body(Some(content_type), body, 0)
+                .map(|encoding| (encoding.encoding, encoding.big_endian_too))
+        };
+        for body in [
+            utf16(cjk, false, false),
+            utf16(cjk, true, false),
+            utf16("ab", true, false),
+        ] {
+            for content_type in [
+                "text/plain; charset=utf-16",
+                "application/x-www-form-urlencoded; charset=UTF-16",
+                "application/octet-stream; charset=utf-16",
+            ] {
+                assert_eq!(
+                    both(content_type, &body),
+                    Some((Encoding::Utf16Le, Some(Encoding::Utf16Be))),
+                    "{content_type}"
+                );
+            }
+        }
         assert_eq!(
-            decided(Some("text/plain; charset=utf-16"), &utf16(cjk, false, false)),
-            Some((Encoding::Utf16Le, 0)),
-            "utf-16 without a pattern is little-endian"
+            both("text/plain; charset=utf-32", &[0x41, 0, 0, 0]),
+            Some((Encoding::Utf32Le, Some(Encoding::Utf32Be)))
         );
         assert_eq!(
-            decided(Some("text/plain; charset=utf-16"), &utf16("ab", true, false)),
-            Some((Encoding::Utf16Be, 0)),
-            "utf-16 in the order its pattern shows"
+            both("text/plain; charset=utf-16", &utf16(cjk, true, true)),
+            Some((Encoding::Utf16Be, None)),
+            "a mark decides alone"
+        );
+        assert_eq!(
+            both("application/json; charset=utf-16", &utf16(cjk, false, false)),
+            Some((Encoding::Utf16Le, None)),
+            "routed utf-16 without a pattern is little-endian"
+        );
+        assert_eq!(
+            both("application/json; charset=utf-16", &utf16("ab", true, false)),
+            Some((Encoding::Utf16Be, None)),
+            "routed utf-16 in the order its pattern shows"
         );
         // The pattern alone, and a charset that names it in the other order.
         assert_eq!(decided(None, &utf16("ab", false, false)), Some((Encoding::Utf16Le, 0)));
@@ -6035,6 +6094,26 @@ mod tests {
                 assert!(
                     read.chars().all(|c| c == '\u{4E00}' || c.is_ascii()),
                     "{big_endian} {bom} at {start}: {read:?}"
+                );
+            }
+        }
+
+        // A bare utf-16: one of the two readings is the text, in either
+        // order, at any window offset.
+        for big_endian in [false, true] {
+            let body = utf16(&text, big_endian, false);
+            let Some(encoding) = TextEncoding::of_body(Some("text/plain; charset=utf-16"), &body, 0) else {
+                panic!("decided: bare utf-16, {big_endian}");
+            };
+            for start in [0_usize, 101, 102, 201] {
+                let window = body.get(start..).unwrap_or_default();
+                let offset = u64::try_from(start).unwrap_or(0);
+                let little = encoding.text(offset, window);
+                let big = encoding.big_endian_text(offset, window).unwrap_or_default();
+                let read = if big_endian { big } else { little };
+                assert!(
+                    read.ends_with("-1 UNION SELECT x"),
+                    "bare utf-16, {big_endian} at {start}: {read:?}"
                 );
             }
         }

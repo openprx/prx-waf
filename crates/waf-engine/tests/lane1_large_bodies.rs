@@ -1475,6 +1475,11 @@ fn windows_after(body: &[u8], first: usize) -> Vec<(usize, &[u8])> {
 /// its own first bytes was decoded wrongly. Each body is blocked by
 /// `SQLI-001` at 900 KB with the gateway's windows and with every later
 /// window on an odd offset, and when small, on Lane 1 alone.
+///
+/// A bare `charset=utf-16` names no byte order and origins read it either
+/// way, so a body without a mark is read in both: little-endian CJK padding
+/// shows the big-endian pattern, big-endian CJK the little-endian one, and
+/// neither steers the reading, as text or as a form.
 #[tokio::test]
 async fn utf16_text_bodies_are_decoded_in_every_window() -> TestResult {
     let engine = shipped_engine()?;
@@ -1488,6 +1493,20 @@ async fn utf16_text_bodies_are_decoded_in_every_window() -> TestResult {
         ("BOM, charset=utf-16be", "text/plain; charset=utf-16be", true, true),
         ("no BOM, charset=utf-16le", "text/plain; charset=utf-16le", false, false),
         ("no BOM, charset=utf-16be", "text/plain; charset=utf-16be", true, false),
+        ("no BOM, bare utf-16, LE", "text/plain; charset=utf-16", false, false),
+        ("no BOM, bare utf-16, BE", "text/plain; charset=utf-16", true, false),
+        (
+            "no BOM, bare utf-16, LE form",
+            "application/x-www-form-urlencoded; charset=utf-16",
+            false,
+            false,
+        ),
+        (
+            "no BOM, bare utf-16, BE form",
+            "application/x-www-form-urlencoded; charset=utf-16",
+            true,
+            false,
+        ),
     ] {
         for (size, chars) in [("900 KB", 450_000), ("small", 100)] {
             let text = std::iter::repeat_n('\u{4E00}', chars).collect::<String>() + "\n" + payload + "\n";

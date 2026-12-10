@@ -787,21 +787,28 @@ fn collect_raw_body(ctx: &RequestCtx, text: RawText, body: &mut Vec<Lane1Target>
     // nothing; an origin that decodes it reads this text. A window is read
     // in the encoding decided at the body's first window, on its code-unit
     // grid (B58): its own first bytes show no mark, and may show the other
-    // byte order's pattern.
-    let transcoded = match text {
-        RawText::Whole => body_processors::TextEncoding::of_body(
-            ctx.headers.get("content-type").map(String::as_str),
-            &ctx.body_preview,
+    // byte order's pattern. A bare `utf-16` or `utf-32` charset without a
+    // mark is read big-endian too, one more copy (`TextEncoding`).
+    let (encoding, offset) = match text {
+        RawText::Whole => (
+            body_processors::TextEncoding::of_body(
+                ctx.headers.get("content-type").map(String::as_str),
+                &ctx.body_preview,
+                0,
+            ),
             0,
-        )
-        .map(|encoding| encoding.text(0, &ctx.body_preview)),
-        RawText::Window { encoding, offset } => encoding.map(|encoding| encoding.text(offset, &ctx.body_preview)),
+        ),
+        RawText::Window { encoding, offset } => (encoding, offset),
     };
-    if let Some(text) = transcoded {
+    if let Some(encoding) = encoding {
+        let text = encoding.text(offset, &ctx.body_preview);
         if let Some(unescaped) = body_processors::json_unescape_once(&text) {
             body.push(("body(transcoded-json-unescaped)", unescaped));
         }
         body.push(("body(transcoded)", text));
+        if let Some(big_endian) = encoding.big_endian_text(offset, &ctx.body_preview) {
+            body.push(("body(transcoded-big-endian)", big_endian));
+        }
     }
 }
 

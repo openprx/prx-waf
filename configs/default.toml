@@ -1088,9 +1088,9 @@ over_data_limit = "refuse"            # "refuse" | "allow"
 # REQUEST_BODY, none of them an SQLi, XSS, RCE or LFI rule. Entries are
 # type/subtype, type/* or type/prefix* (the prefix itself and every subtype
 # after it); a subtype with a +json or +xml suffix, such as
-# application/grpc+json, is data and matches no entry. A body typed text, form,
-# JSON, XML or multipart is never opaque, nor is one that opens a JSON or XML
-# document.
+# application/grpc+json or image/svg+xml, is data and matches no entry, image/*
+# included. A body typed text, form, JSON, XML or multipart is never opaque,
+# nor is one that opens a JSON or XML document.
 # A body with no or an empty Content-Type is opaque when the request is not a
 # POST and its first window holds a NUL byte. An untyped POST is a form to Rack
 # and WebOb, so it is text whatever it holds: an untyped binary POST over
