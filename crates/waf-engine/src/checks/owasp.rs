@@ -12760,19 +12760,19 @@ rules:
     #[test]
     fn not_in_policy_reads_the_configured_and_the_host_lists() {
         let types = single_rule_yaml("content_type", "not_in_policy", "allowed_request_content_types");
-        let png = make_ctx_with_header("content-type", "image/png");
+        let yaml = make_ctx_with_header("content-type", "application/x-yaml");
         let json = make_ctx_with_header("content-type", "application/json");
 
         let shipped = OWASPCheck::from_yaml(&types);
-        assert!(shipped.check(&png).is_some(), "off the default list");
+        assert!(shipped.check(&yaml).is_some(), "off the default list");
         assert!(shipped.check(&json).is_none(), "on the default list");
 
-        let images_only = OWASPCheck::from_yaml(&types).with_config(&OwaspConfig {
-            allowed_request_content_types: vec!["image/*".into()],
+        let yaml_only = OWASPCheck::from_yaml(&types).with_config(&OwaspConfig {
+            allowed_request_content_types: vec!["application/x-yaml".into()],
             ..OwaspConfig::default()
         });
-        assert!(images_only.check(&png).is_none(), "the configured list");
-        assert!(images_only.check(&json).is_some(), "replaces the default");
+        assert!(yaml_only.check(&yaml).is_none(), "the configured list");
+        assert!(yaml_only.check(&json).is_some(), "replaces the default");
 
         let mut host = HostConfig::clone(&json.host_config);
         host.defense_config.allowed_request_content_types = Some(vec!["application/json".into()]);
@@ -12780,16 +12780,13 @@ rules:
             host_config: Arc::new(host.clone()),
             ..json.clone()
         };
-        assert!(images_only.check(&host_json).is_none(), "the host list replaces it");
+        assert!(yaml_only.check(&host_json).is_none(), "the host list replaces it");
         host.defense_config.allowed_request_content_types = Some(vec!["Application/JSON".into()]);
         let invalid = RequestCtx {
             host_config: Arc::new(host),
             ..json
         };
-        assert!(
-            images_only.check(&invalid).is_some(),
-            "an invalid host list is not used"
-        );
+        assert!(yaml_only.check(&invalid).is_some(), "an invalid host list is not used");
 
         let charsets = single_rule_yaml("content_type", "not_in_policy", "allowed_request_content_type_charsets");
         let check = OWASPCheck::from_yaml(&charsets);

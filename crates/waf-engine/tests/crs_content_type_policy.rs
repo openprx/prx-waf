@@ -40,15 +40,19 @@ const BROWSER_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleW
                           (KHTML, like Gecko) Chrome/120.0 Safari/537.36";
 
 /// The benign rows of the Lane 2 corpus (`tests/lane2/corpus/`) the
-/// content-type policy refuses at its shipped default (design option B) on a
-/// CRS host, and that nothing refused before it. Each names a media type
-/// prx-waf has no reader for; a host that takes them lists them in
-/// `defense_config.allowed_request_content_types`.
-const POLICY_REFUSED_BENIGN_ROWS: [&str; 4] = [
-    "content-060", // application/x-sentry-envelope
-    "content-082", // image/svg+xml
+/// content-type policy refuses at its shipped default on a CRS host, and
+/// that nothing refused before it. Each is a serialization format the WAF
+/// cannot read into, which the default refuses on purpose; a host that
+/// takes one lists it in `defense_config.allowed_request_content_types`.
+const POLICY_REFUSED_BENIGN_ROWS: [&str; 2] = [
     "content-084", // application/x-plist
     "content-098", // application/yaml
+];
+
+/// Benign corpus rows whose media type the default list allows: they pass.
+const POLICY_ALLOWED_BENIGN_ROWS: [&str; 2] = [
+    "content-060", // application/x-sentry-envelope
+    "content-082", // image/svg+xml, through image/*
 ];
 
 fn repo_root() -> PathBuf {
@@ -205,8 +209,10 @@ async fn post(engine: &WafEngine, host: &Arc<HostConfig>, content_type: Option<&
 const JSON_BODY: &[u8] = br#"{"name":"keyboard","qty":2}"#;
 
 /// Design §5.3: an `application/x-amf` body is refused by CRS-920420, and so
-/// is every other media type off the list, whatever the method; upstream's
-/// own positives (920420-2..-8, -11) are among them.
+/// is every other media type off the list, whatever the method: the
+/// serialization formats the WAF cannot read into (YAML, plist, AMF, Java
+/// serialization, msgpack, CBOR, BSON) and unlisted types. Upstream's own
+/// positives (920420-2..-8, -11) are among them.
 #[tokio::test]
 async fn an_off_list_media_type_is_refused_by_crs_920420() -> TestResult {
     let engine = shipped_engine()?;
@@ -217,8 +223,13 @@ async fn an_off_list_media_type_is_refused_by_crs_920420() -> TestResult {
         ("GET", "application/x-amf"),
         ("POST", "application/x-java-serialized-object"),
         ("POST", "application/msgpack"),
-        ("POST", "image/png"),
-        ("PUT", "image/png"),
+        ("POST", "application/x-msgpack"),
+        ("POST", "application/x-yaml"),
+        ("PUT", "application/yaml"),
+        ("POST", "text/yaml"),
+        ("POST", "application/x-plist"),
+        ("POST", "application/cbor"),
+        ("POST", "application/bson"),
         ("POST", "my-new-content-type"),
         ("PROPFIND", "my-new-content-type"),
         ("POST", "multipart/; boundary=0000"),
@@ -250,23 +261,48 @@ fn body_for(media: &str) -> (String, Vec<u8>) {
         let body = b"--b59\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nhello\r\n--b59--\r\n".to_vec();
         return (format!("{media}; boundary=b59"), body);
     }
-    let body: &[u8] = if media.contains("json") || media == "application/csp-report" {
+    let body: &[u8] = if media == "application/x-ndjson" {
+        b"{\"sku\":\"A-1\",\"qty\":2}\n{\"sku\":\"B-7\",\"qty\":1}\n"
+    } else if media == "application/x-sentry-envelope" {
+        b"{\"event_id\":\"9ec79c33ec9942ab8353589fcb2e04dc\"}\n{\"type\":\"event\"}\n{\"message\":\"checkout failed\"}\n"
+    } else if media.contains("json") || media == "application/csp-report" {
         JSON_BODY
+    } else if media == "image/svg+xml" {
+        b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"8\"><rect width=\"8\" height=\"8\"/></svg>"
     } else if media.contains("xml") {
         b"<item><name>keyboard</name></item>"
     } else if media == "application/x-www-form-urlencoded" {
         b"name=keyboard&qty=2"
     } else if media.starts_with("application/grpc") || media == "application/x-protobuf" {
         b"\x00\x00\x00\x00\x0a\x0a\x08keyboard"
+    } else if let Some(magic) = binary_magic(media) {
+        magic
     } else {
         b"a short note about the order"
     };
     (media.to_owned(), body.to_vec())
 }
 
-/// Design §5.3: every media type on the default list passes, gRPC and
-/// protobuf included, with and without parameters and in any case; each
-/// wildcard entry is exercised through concrete types it covers.
+/// The opening bytes of an upload of `media`, for the binary types on the
+/// default list.
+fn binary_magic(media: &str) -> Option<&'static [u8]> {
+    Some(match media {
+        "image/png" => b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x08\x00\x00\x00\x08\x08\x02",
+        "audio/mpeg" => b"ID3\x03\x00\x00\x00\x00\x00\x0f\xff\xfb\x90\x64\x00",
+        "video/mp4" => b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom\x00\x00\x00\x08free",
+        "font/woff2" => b"wOF2\x00\x01\x00\x00\x00\x00\x0c\x80\x00\x0d\x00\x00\x00",
+        "application/wasm" => b"\x00asm\x01\x00\x00\x00\x01\x05\x01\x60\x00\x01\x7f",
+        "application/pdf" => b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n1 0 obj\n<< /Type /Catalog >>\nendobj\n",
+        "application/zip" => b"PK\x03\x04\x14\x00\x00\x00\x08\x00\x00\x00!\x00",
+        "application/gzip" => b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\xcbH\xcd\xc9\xc9\x07\x00",
+        _ => return None,
+    })
+}
+
+/// Design §5.3 and the lead's B59 decision: every media type on the default
+/// list passes, gRPC and protobuf, media, fonts, documents and archives
+/// included, with and without parameters and in any case; each wildcard
+/// entry is exercised through concrete types it covers.
 #[tokio::test]
 async fn every_media_type_on_the_default_list_passes() -> TestResult {
     let engine = shipped_engine()?;
@@ -287,10 +323,15 @@ async fn every_media_type_on_the_default_list_passes() -> TestResult {
             "application/grpc-web",
             "application/grpc-web+proto",
             "application/grpc-web-text",
+            "image/png",
+            "image/svg+xml",
+            "audio/mpeg",
+            "video/mp4",
+            "font/woff2",
         ]
         .map(ToString::to_string),
     );
-    assert_eq!(media_types.len(), 22, "13 exact entries and 9 wildcard cases");
+    assert_eq!(media_types.len(), 33, "19 exact entries and 14 wildcard cases");
     let mut wrong = Vec::new();
     for media in &media_types {
         let (content_type, body) = body_for(media);
@@ -330,26 +371,29 @@ async fn a_request_without_a_media_type_is_not_policy_checked() -> TestResult {
     Ok(())
 }
 
-/// Design §5.3: a host override that adds `image/png` allows it for that
-/// host only, and an override replaces the global list rather than adding
-/// to it.
+/// Design §5.3: a host override that adds `application/x-yaml` allows it
+/// for that host only, and an override replaces the global list rather
+/// than adding to it.
 #[tokio::test]
 async fn a_host_list_replaces_the_global_list_for_that_host_only() -> TestResult {
     let engine = shipped_engine()?;
-    let mut with_png: Vec<&str> = DEFAULT_ALLOWED_REQUEST_CONTENT_TYPES.to_vec();
-    with_png.push("image/png");
-    let uploads = host("uploads", Some(&with_png));
+    let mut with_yaml: Vec<&str> = DEFAULT_ALLOWED_REQUEST_CONTENT_TYPES.to_vec();
+    with_yaml.push("application/x-yaml");
+    let config_host = host("config", Some(&with_yaml));
     let other = host("other", None);
-    let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+    let yaml = b"name: keyboard\nqty: 2\n";
 
-    let allowed = drive(&engine, &request(&uploads, "PUT", Some("image/png"), png), png).await;
-    assert!(allowed.allowed(), "the uploads host lists image/png: {allowed:?}");
-    let refused = drive(&engine, &request(&other, "PUT", Some("image/png"), png), png).await;
+    let allowed = post(&engine, &config_host, Some("application/x-yaml"), yaml).await;
+    assert!(
+        allowed.allowed(),
+        "the config host lists application/x-yaml: {allowed:?}"
+    );
+    let refused = post(&engine, &other, Some("application/x-yaml"), yaml).await;
     assert!(refused.refused_by("CRS-920420"), "other hosts do not: {refused:?}");
-    let refused = drive(&engine, &request(&uploads, "PUT", Some("image/gif"), png), png).await;
+    let refused = post(&engine, &config_host, Some("application/x-msgpack"), yaml).await;
     assert!(
         refused.refused_by("CRS-920420"),
-        "only image/png was added: {refused:?}"
+        "only application/x-yaml was added: {refused:?}"
     );
 
     let json_only = host("json-only", Some(&["application/json"]));
@@ -396,13 +440,13 @@ async fn any_media_type_switches_the_policy_off() -> TestResult {
 async fn an_invalid_host_list_falls_back_to_the_global_list() -> TestResult {
     let engine = shipped_engine()?;
     for (label, list) in [
-        ("uppercase", &["Image/PNG"][..]),
+        ("uppercase", &["Application/X-YAML"][..]),
         ("empty", &[][..]),
-        ("parameters", &["image/png; q=1"][..]),
+        ("parameters", &["application/x-yaml; q=1"][..]),
     ] {
         let host = host(label, Some(list));
-        let png = b"\x89PNG\r\n\x1a\n";
-        let refused = drive(&engine, &request(&host, "PUT", Some("image/png"), png), png).await;
+        let yaml = b"name: keyboard\n";
+        let refused = post(&engine, &host, Some("application/x-yaml"), yaml).await;
         assert!(refused.refused_by("CRS-920420"), "{label}: {refused:?}");
         let allowed = post(&engine, &host, Some("application/json"), JSON_BODY).await;
         assert!(allowed.allowed(), "{label}: the global list applies: {allowed:?}");
@@ -560,8 +604,8 @@ async fn the_policy_rules_are_scored_crs_rules() -> TestResult {
 /// The Lane 2 benign corpus (`tests/lane2/corpus/benign-*.jsonl`) on a
 /// shipped CRS host: the three policy rules refuse no request that was
 /// allowed without them, apart from the named rows of
-/// [`POLICY_REFUSED_BENIGN_ROWS`], each of which names a media type off the
-/// default list.
+/// [`POLICY_REFUSED_BENIGN_ROWS`], each a serialization format off the
+/// default list; the rows of [`POLICY_ALLOWED_BENIGN_ROWS`] pass.
 #[tokio::test]
 async fn the_benign_corpus_gains_no_unnamed_refusal() -> TestResult {
     let with_policy = shipped_engine()?;
@@ -577,6 +621,7 @@ async fn the_benign_corpus_gains_no_unnamed_refusal() -> TestResult {
     let host = host("h1", None);
     let mut replayed = 0;
     let mut newly_refused = BTreeSet::new();
+    let mut allowed_rows = BTreeSet::new();
     for file in ["benign-app.jsonl", "benign-content.jsonl"] {
         let corpus = std::fs::read_to_string(repo_root().join("tests/lane2/corpus").join(file))?;
         for line in corpus.lines().filter(|line| !line.trim().is_empty()) {
@@ -610,11 +655,17 @@ async fn the_benign_corpus_gains_no_unnamed_refusal() -> TestResult {
             if before.allowed() && !after.allowed() {
                 newly_refused.insert(text("id"));
             }
+            if after.allowed() {
+                allowed_rows.insert(text("id"));
+            }
             replayed += 1;
         }
     }
     assert_eq!(replayed, 220);
     let named: BTreeSet<String> = POLICY_REFUSED_BENIGN_ROWS.iter().map(ToString::to_string).collect();
     assert_eq!(newly_refused, named, "benign rows the policy refuses");
+    for id in POLICY_ALLOWED_BENIGN_ROWS {
+        assert!(allowed_rows.contains(id), "{id} passes with the policy on");
+    }
     Ok(())
 }

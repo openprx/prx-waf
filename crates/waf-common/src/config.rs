@@ -449,7 +449,10 @@ pub struct OwaspConfig {
     /// least one ([`crate::content_type_policy`]). A host's
     /// `defense_config.allowed_request_content_types` replaces this list for
     /// that host. Default
-    /// [`crate::content_type_policy::DEFAULT_ALLOWED_REQUEST_CONTENT_TYPES`].
+    /// [`crate::content_type_policy::DEFAULT_ALLOWED_REQUEST_CONTENT_TYPES`]:
+    /// the serialization formats the WAF cannot read into (YAML, plist, AMF,
+    /// Java serialization, msgpack, CBOR, BSON, any unlisted type) are
+    /// refused, ordinary uploads are not.
     #[serde(default = "default_allowed_request_content_types")]
     pub allowed_request_content_types: Vec<String>,
     /// The `charset` parameter values the CRS accepts in a request

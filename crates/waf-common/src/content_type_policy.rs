@@ -30,8 +30,14 @@ use std::fmt;
 /// The entry that switches the content-type policy off.
 pub const ANY_MEDIA_TYPE: &str = "*/*";
 
-/// Shipped default for `[owasp] allowed_request_content_types` (design option
-/// B, plus the gRPC and protobuf types B58 reads as opaque).
+/// Shipped default for `[owasp] allowed_request_content_types`.
+///
+/// The principle: the policy refuses the serialization formats the WAF
+/// cannot read into — YAML, plist, AMF, Java serialization, msgpack, CBOR,
+/// BSON and other unlisted types, where a payload would travel uninspected
+/// to a deserializer — and lets ordinary uploads through. Media and archive
+/// uploads are not what the policy is for, and their bodies are still read
+/// as far as prx-waf can read them.
 ///
 /// - Upstream CRS v4.25.0's six: urlencoded and multipart forms, `text/xml`,
 ///   `application/xml`, `application/soap+xml`, `application/json`.
@@ -43,7 +49,11 @@ pub const ANY_MEDIA_TYPE: &str = "*/*";
 /// - gRPC, gRPC-Web and protobuf, so the policy does not refuse traffic the
 ///   body data limit forwards as opaque: `application/grpc`,
 ///   `application/grpc+*`, `application/grpc-web*`, `application/x-protobuf`.
-pub const DEFAULT_ALLOWED_REQUEST_CONTENT_TYPES: [&str; 17] = [
+/// - Media, fonts, documents, archives and line-delimited JSON:
+///   `image/*`, `audio/*`, `video/*`, `font/*`, `application/wasm`,
+///   `application/pdf`, `application/zip`, `application/gzip`,
+///   `application/x-ndjson`, `application/x-sentry-envelope`.
+pub const DEFAULT_ALLOWED_REQUEST_CONTENT_TYPES: [&str; 27] = [
     "application/x-www-form-urlencoded",
     "multipart/form-data",
     "multipart/related",
@@ -61,6 +71,16 @@ pub const DEFAULT_ALLOWED_REQUEST_CONTENT_TYPES: [&str; 17] = [
     "application/grpc+*",
     "application/grpc-web*",
     "application/x-protobuf",
+    "image/*",
+    "audio/*",
+    "video/*",
+    "font/*",
+    "application/wasm",
+    "application/pdf",
+    "application/zip",
+    "application/gzip",
+    "application/x-ndjson",
+    "application/x-sentry-envelope",
 ];
 
 /// Shipped default for `[owasp] allowed_request_content_type_charsets`:
@@ -299,14 +319,32 @@ mod tests {
             "application/grpc-web-text",
             "application/grpc-web+proto",
             "application/x-protobuf",
+            "image/png",
+            "image/svg+xml",
+            "audio/mpeg",
+            "video/mp4",
+            "font/woff2",
+            "application/wasm",
+            "application/pdf",
+            "application/zip",
+            "application/gzip",
+            "application/x-ndjson",
+            "application/x-sentry-envelope",
         ] {
             assert!(allowed(media), "{media} must be allowed");
         }
+        // The serialization formats the WAF cannot read into stay refused.
         for media in [
             "application/x-amf",
             "application/x-java-serialized-object",
+            "application/yaml",
+            "application/x-yaml",
+            "text/yaml",
+            "application/x-plist",
             "application/msgpack",
-            "image/png",
+            "application/x-msgpack",
+            "application/cbor",
+            "application/bson",
             "multipart/mixed",
             "multipart/",
             "application",

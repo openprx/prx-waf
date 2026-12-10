@@ -867,16 +867,26 @@ body_deadline_ms_per_mib = 4700      # 3x the costliest benign body measured (do
 # threshold); a request without a Content-Type does not. Entries:
 # "type/subtype", "type/*", "type/prefix*", "type/*suffix"; ["*/*"] switches the
 # policy off. A host's defense_config.allowed_request_content_types replaces
-# the list for that host (add image/png there for an upload host, for example).
-# Upstream's six, the families prx-waf parses, text/plain, octet-stream and
-# CSP reports, plus gRPC, gRPC-Web and protobuf, which the body data limit
-# reads as opaque.
+# the list for that host.
+# The principle: refuse the serialization formats the WAF cannot read into,
+# where a payload would reach a deserializer uninspected, and let ordinary
+# uploads through. So YAML (application/yaml, application/x-yaml, text/yaml),
+# plist, application/x-amf, application/x-java-serialized-object, msgpack, CBOR,
+# BSON and every other unlisted type are refused by default; a host that needs
+# one lists it in its own allowed_request_content_types.
+# The list: upstream's six; the families prx-waf parses (*+json, *+xml,
+# text/json, multipart/related); text/plain, octet-stream and CSP reports;
+# gRPC, gRPC-Web and protobuf, which the body data limit reads as opaque; and
+# media, fonts, documents, archives and line-delimited JSON.
 allowed_request_content_types = [
   "application/x-www-form-urlencoded", "multipart/form-data", "multipart/related",
   "text/xml", "application/xml", "application/soap+xml", "application/*+xml",
   "application/json", "application/*+json", "text/json",
   "text/plain", "application/octet-stream", "application/csp-report",
   "application/grpc", "application/grpc+*", "application/grpc-web*", "application/x-protobuf",
+  "image/*", "audio/*", "video/*", "font/*",
+  "application/wasm", "application/pdf", "application/zip", "application/gzip",
+  "application/x-ndjson", "application/x-sentry-envelope",
 ]
 # The charset= values a request Content-Type may name (CRS-920480, every host):
 # upstream's four, us-ascii, and the UTF-16 and UTF-32 names the JSON and XML

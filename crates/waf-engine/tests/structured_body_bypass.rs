@@ -126,17 +126,6 @@ fn engine_without_the_charset_rules() -> Result<WafEngine, Box<dyn std::error::E
     Ok(engine)
 }
 
-/// The shipped engine with the request content-type policy off
-/// (`allowed_request_content_types = ["*/*"]`): the shipped list refuses
-/// image, video, font and WebAssembly uploads by media type (CRS-920420,
-/// B59), and a host that takes them lists them; these cases are about how
-/// such a body is read once it is let in.
-fn engine_without_the_media_type_policy() -> Result<WafEngine, Box<dyn std::error::Error>> {
-    let mut cfg = shipped_config()?;
-    cfg.owasp.allowed_request_content_types = vec!["*/*".to_owned()];
-    build_engine(&cfg)
-}
-
 fn host() -> Arc<HostConfig> {
     Arc::new(HostConfig {
         code: "h1".into(),
@@ -1302,7 +1291,7 @@ fn binary_corpus() -> Vec<Sample> {
 /// guard.
 #[tokio::test]
 async fn r2_1_benign_binary_bodies_pass() -> TestResult {
-    let engine = engine_without_the_media_type_policy()?;
+    let engine = shipped_engine()?;
     let mut wrong = Vec::new();
     for paranoia in [1, 2] {
         let host = host_at_paranoia(paranoia);

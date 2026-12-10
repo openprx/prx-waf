@@ -63,14 +63,19 @@ request is being inspected. The whole-head limits further down act earlier.
 The content-type policy is a policy, not a size limit, but it is listed here
 because it refuses requests on CRS hosts that passed before it (B59). It reads
 only the request's `Content-Type` header, once per request: a request without
-one is not refused by it. The shipped media-type list is upstream's six types,
-the families prx-waf's body readers parse (`application/*+json`, `text/json`,
-`application/*+xml`, `multipart/related`), `text/plain`,
-`application/octet-stream`, `application/csp-report`, and gRPC, gRPC-Web and
-protobuf (`application/grpc`, `application/grpc+*`, `application/grpc-web*`,
-`application/x-protobuf`), which the body data limit reads as opaque. Images,
-YAML and vendor formats need a per-host addition. Its rules carry no budget
-event; their hits show in the per-rule CRS detection metric.
+one is not refused by it. The list refuses the serialization formats the WAF
+cannot read into and lets ordinary uploads through. The shipped media-type
+list is upstream's six types, the families prx-waf's body readers parse
+(`application/*+json`, `text/json`, `application/*+xml`, `multipart/related`),
+`text/plain`, `application/octet-stream`, `application/csp-report`, gRPC,
+gRPC-Web and protobuf (`application/grpc`, `application/grpc+*`,
+`application/grpc-web*`, `application/x-protobuf`), which the body data limit
+reads as opaque, and `image/*`, `audio/*`, `video/*`, `font/*`,
+`application/wasm`, `application/pdf`, `application/zip`, `application/gzip`,
+`application/x-ndjson` and `application/x-sentry-envelope`. YAML, plist, AMF,
+Java serialization, msgpack, CBOR, BSON and other unlisted types need a
+per-host addition. Its rules carry no budget event; their hits show in the
+per-rule CRS detection metric.
 
 Whole-head limits sit in front of these. They are enforced by the transport,
 not by the gateway's own checks, and a head over the limit is refused before any

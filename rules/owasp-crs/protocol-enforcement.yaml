@@ -166,10 +166,14 @@ rules:
   # literal, and `*/*` switches the policy off.
   #
   # A request with no Content-Type yields no value and cannot match, as
-  # upstream. The shipped list is wider than upstream's six (design option
-  # B): the families prx-waf parses, text/plain, application/octet-stream,
-  # application/csp-report, gRPC and protobuf. Upstream's regression tests
-  # 920420-12..-15 and -17..-22 expect those types refused; here they pass.
+  # upstream. The shipped list is wider than upstream's six: it refuses the
+  # serialization formats the WAF cannot read into (YAML, plist, AMF, Java
+  # serialization, msgpack, CBOR, BSON, unlisted types) and lets ordinary
+  # uploads through, adding the families prx-waf parses, text/plain,
+  # application/octet-stream, application/csp-report, gRPC and protobuf,
+  # media, fonts, PDF, archives and line-delimited JSON. Upstream's
+  # regression tests 920420-12..-15 and -17..-22 expect some of those types
+  # refused; here they pass.
   - id: CRS-920420
     name: Request content type is not allowed by policy
     category: protocol-attack
