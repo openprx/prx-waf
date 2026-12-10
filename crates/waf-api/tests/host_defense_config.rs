@@ -44,6 +44,10 @@ impl CapturedLogs {
     fn text(&self) -> String {
         String::from_utf8_lossy(&self.0.lock()).into_owned()
     }
+
+    fn clear(&self) {
+        self.0.lock().clear();
+    }
 }
 
 impl std::io::Write for CapturedLogs {
@@ -75,6 +79,18 @@ fn logged<R>(f: impl FnOnce() -> R) -> (R, String) {
         .finish();
     let result = tracing::subscriber::with_default(subscriber, f);
     (result, logs.text())
+}
+
+/// WARN and above logged on this thread until the guard drops: the
+/// handlers of a `#[tokio::test]` run on its one thread.
+fn capture_warnings() -> (tracing::subscriber::DefaultGuard, CapturedLogs) {
+    let logs = CapturedLogs::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(logs.clone())
+        .with_max_level(tracing::Level::WARN)
+        .with_ansi(false)
+        .finish();
+    (tracing::subscriber::set_default(subscriber), logs)
 }
 
 /// A persisted host row carrying `defense_json`.
@@ -197,12 +213,6 @@ fn a_stored_config_missing_fields_keeps_the_fields_it_has() {
     let (array, log) = logged(|| host_runtime_config(&stored_host(Some(json!(["SECRET"])))));
     assert!(array.defense_config.sqli, "not an object: the defaults");
     assert!(log.contains("not a JSON object") && !log.contains("SECRET"), "{log}");
-
-    // A key DefenseConfig does not know is ignored, as before.
-    let row = stored_defense_with("from_a_newer_node", json!("SECRET"));
-    let (config, log) = logged(|| host_runtime_config(&stored_host(Some(row))));
-    assert_kept(&config.defense_config, "-");
-    assert!(log.is_empty(), "{log}");
 }
 
 /// Application state over `db`, with nothing else configured.
@@ -349,14 +359,11 @@ async fn a_valid_defense_config_passes_the_check() -> TestResult {
     Ok(())
 }
 
-/// Every per-host override (a field that `DefenseConfig::default()` leaves
-/// unset and that is read leniently) is checked strictly on a write: a value
-/// of the wrong type is refused, not stored and read back as absent. The
-/// struct literal names every field, so a new field does not compile here
-/// until it is added, and, if it is an override, to the API check.
-#[tokio::test]
-async fn every_host_override_is_checked() -> TestResult {
-    let every_field = DefenseConfig {
+/// A `DefenseConfig` that sets every field, the per-host overrides
+/// included. The struct literal names every field, so a new field does not
+/// compile here until it is added.
+fn every_field() -> DefenseConfig {
+    DefenseConfig {
         bot: true,
         sqli: true,
         xss: true,
@@ -372,8 +379,17 @@ async fn every_host_override_is_checked() -> TestResult {
         cc_ban_duration_secs: 300,
         owasp_paranoia: 1,
         allowed_request_content_types: Some(vec!["application/json".to_owned()]),
-    };
-    let Value::Object(every) = serde_json::to_value(&every_field)? else {
+    }
+}
+
+/// Every per-host override (a field that `DefenseConfig::default()` leaves
+/// unset and that is read leniently) is checked strictly on a write: a value
+/// of the wrong type is refused, not stored and read back as absent. A new
+/// field must be added to [`every_field`], and, if it is an override, to the
+/// API check.
+#[tokio::test]
+async fn every_host_override_is_checked() -> TestResult {
+    let Value::Object(every) = serde_json::to_value(every_field())? else {
         return Err("not an object".into());
     };
     let Value::Object(defaults) = serde_json::to_value(DefenseConfig::default())? else {
@@ -392,6 +408,59 @@ async fn every_host_override_is_checked() -> TestResult {
             assert!(body.contains(&format!("defense_config.{field}")), "{body}");
         }
     }
+    Ok(())
+}
+
+/// Keys `DefenseConfig` does not know are ignored on a stored row and on an
+/// admin API write, as before, and named at WARN, never with their value.
+/// The WARN is throttled per source: a second one straight after is held
+/// back. Every known field, the per-host overrides included, is not
+/// reported. This is the only test in this file that uses an unknown key,
+/// so both throttles start fresh here.
+#[tokio::test]
+async fn unknown_keys_are_ignored_and_named_at_warn() -> TestResult {
+    const UNKNOWN: &str = "does not know";
+    let (_guard, logs) = capture_warnings();
+
+    let every = serde_json::to_value(every_field())?;
+    let config = host_runtime_config(&stored_host(Some(every)));
+    assert_eq!(config.defense_config.cc_rps, every_field().cc_rps);
+    assert!(!logs.text().contains(UNKNOWN), "every field is known: {}", logs.text());
+
+    let mut row = stored_defense_with("from_a_newer_node", json!("SECRET-1"));
+    if let Value::Object(fields) = &mut row {
+        fields.insert("x-vendor-flag".to_owned(), json!({"SECRET": 2}));
+    }
+    let config = host_runtime_config(&stored_host(Some(row.clone())));
+    assert_kept(&config.defense_config, "-");
+    let log = logs.text();
+    assert!(log.contains("WARN") && log.contains(UNKNOWN), "{log}");
+    assert!(log.contains("a stored host row") && log.contains("h-defense"), "{log}");
+    assert!(
+        log.contains("from_a_newer_node") && log.contains("x-vendor-flag"),
+        "{log}"
+    );
+    assert!(!log.contains("SECRET"), "no value is logged: {log}");
+    let config = host_runtime_config(&stored_host(Some(row.clone())));
+    assert_kept(&config.defense_config, "-");
+    assert_eq!(logs.text().matches(UNKNOWN).count(), 1, "held back: {}", logs.text());
+
+    logs.clear();
+    let app = app(state(Arc::new(Database::connect_lazy_for_tests()?)));
+    let update = format!("/api/hosts/{}", Uuid::new_v4());
+    for attempt in 1..=2 {
+        let (status, body) = send(&app, "PUT", &update, &json!({ "defense_config": row })).await?;
+        // Past the check, on to the database, which is unreachable here.
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "attempt {attempt}: {body}");
+    }
+    let log = logs.text();
+    assert_eq!(log.matches(UNKNOWN).count(), 1, "the second is held back: {log}");
+    assert!(log.contains("an admin API host write"), "{log}");
+    assert!(
+        log.contains("from_a_newer_node") && log.contains("x-vendor-flag"),
+        "{log}"
+    );
+    assert!(!log.contains("SECRET"), "no value is logged: {log}");
     Ok(())
 }
 

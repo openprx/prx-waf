@@ -5,7 +5,9 @@ use axum::{
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
+use std::time::Instant;
 use uuid::Uuid;
 
 use waf_storage::models::{
@@ -85,12 +87,16 @@ pub fn host_runtime_config(host: &Host) -> HostConfig {
 /// sets is kept, missing fields taking their defaults. Before this, one bad
 /// field replaced the whole config with the default and switched every
 /// toggle of the host back on without a word. Keys `DefenseConfig` does not
-/// know are ignored, as a whole-row read ignores them.
+/// know are ignored, as a whole-row read ignores them, and reported at WARN
+/// by name ([`report_unknown_defense_keys`]).
 ///
 /// Runs in a span naming the host, so the ERROR a per-host override reports
 /// when it reads a value of the wrong type names the host too.
 fn defense_config_from_stored(host_code: &str, stored: &Value) -> DefenseConfig {
     let _host = tracing::error_span!("defense_json", host_code).entered();
+    if let (Value::Object(fields), Some(defaults)) = (stored, default_defense_fields()) {
+        report_unknown_defense_keys(&UNKNOWN_KEYS_IN_STORED_ROWS, &defaults, fields, "a stored host row");
+    }
     if let Ok(config) = serde_json::from_value::<DefenseConfig>(stored.clone()) {
         return config;
     }
@@ -128,6 +134,101 @@ fn defense_config_from_stored(host_code: &str, stored: &Value) -> DefenseConfig 
     })
 }
 
+/// The per-host overrides of `DefenseConfig`: optional fields that
+/// `DefenseConfig::default()` leaves unset, so its serialization omits them.
+/// `every_host_override_is_checked` in `tests/host_defense_config.rs` names
+/// every override, and `unknown_keys_are_ignored_and_named_at_warn` there
+/// fails when one is missing here.
+const HOST_OVERRIDE_FIELDS: [&str; 1] = ["allowed_request_content_types"];
+
+/// At most this many unknown key names in one WARN, each cut to
+/// [`UNKNOWN_KEY_LOG_CHARS`] characters.
+const UNKNOWN_KEYS_PER_REPORT: usize = 8;
+const UNKNOWN_KEY_LOG_CHARS: usize = 64;
+
+/// At most one WARN about unknown `defense_config` keys per source per this
+/// many seconds; the next one counts those it held back.
+const UNKNOWN_KEY_REPORT_INTERVAL_SECS: u64 = 30;
+
+/// No report yet.
+const NEVER_REPORTED: u64 = u64::MAX;
+
+/// Monotonic anchor for [`ReportThrottle`].
+static REPORT_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+/// A once-per-interval gate for a repeated WARN.
+struct ReportThrottle {
+    /// Seconds since [`REPORT_EPOCH`] of the last report, or [`NEVER_REPORTED`].
+    last: AtomicU64,
+    /// Reports held back since the last one.
+    held_back: AtomicU64,
+}
+
+impl ReportThrottle {
+    const fn new() -> Self {
+        Self {
+            last: AtomicU64::new(NEVER_REPORTED),
+            held_back: AtomicU64::new(0),
+        }
+    }
+
+    /// `Some(held back since the last report)` when a report may be written
+    /// now, `None` (and one more held back) otherwise.
+    fn ready(&self) -> Option<u64> {
+        let now = REPORT_EPOCH.elapsed().as_secs();
+        let last = self.last.load(Ordering::Relaxed);
+        let due = last == NEVER_REPORTED || now.saturating_sub(last) >= UNKNOWN_KEY_REPORT_INTERVAL_SECS;
+        if due
+            && self
+                .last
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            return Some(self.held_back.swap(0, Ordering::Relaxed));
+        }
+        self.held_back.fetch_add(1, Ordering::Relaxed);
+        None
+    }
+}
+
+/// Unknown keys in admin API host writes.
+static UNKNOWN_KEYS_IN_WRITES: ReportThrottle = ReportThrottle::new();
+/// Unknown keys in stored host rows.
+static UNKNOWN_KEYS_IN_STORED_ROWS: ReportThrottle = ReportThrottle::new();
+
+/// Whether `key` is a `DefenseConfig` field.
+fn is_defense_field(defaults: &Map<String, Value>, key: &str) -> bool {
+    defaults.contains_key(key) || HOST_OVERRIDE_FIELDS.contains(&key)
+}
+
+/// Report the keys of `fields` that are not `DefenseConfig` fields at WARN,
+/// by name only and never by value, through `throttle`. They are ignored:
+/// a key written by a newer node or by third-party automation must not
+/// fail a host on a patch release.
+fn report_unknown_defense_keys(
+    throttle: &ReportThrottle,
+    defaults: &Map<String, Value>,
+    fields: &Map<String, Value>,
+    source: &str,
+) {
+    let mut unknown = fields.keys().filter(|key| !is_defense_field(defaults, key)).peekable();
+    if unknown.peek().is_none() {
+        return;
+    }
+    let Some(held_back) = throttle.ready() else {
+        return;
+    };
+    let keys: Vec<String> = unknown
+        .take(UNKNOWN_KEYS_PER_REPORT)
+        .map(|key| key.chars().take(UNKNOWN_KEY_LOG_CHARS).collect())
+        .collect();
+    tracing::warn!(
+        keys = ?keys,
+        held_back,
+        "defense_config in {source} has keys this version does not know; they are ignored"
+    );
+}
+
 /// `DefenseConfig::default()` as a JSON object: the base a stored or
 /// written field is read over. The per-host overrides, `None` by default,
 /// are not in it.
@@ -150,7 +251,7 @@ fn default_defense_fields() -> Option<Map<String, Value>> {
 /// used, so each is checked here explicitly; `every_host_override_is_checked`
 /// in `tests/host_defense_config.rs` fails when one is added without it. Keys
 /// `DefenseConfig` does not know are ignored, as the stored row ignores
-/// them.
+/// them, and reported at WARN by name ([`report_unknown_defense_keys`]).
 fn check_defense_config(body: &Value) -> ApiResult<()> {
     let Some(value) = body.get("defense_config").filter(|value| !value.is_null()) else {
         return Ok(());
@@ -165,6 +266,7 @@ fn check_defense_config(body: &Value) -> ApiResult<()> {
             return Err(ApiError::BadRequest(format!("defense_config.{field}: {problem}")));
         }
     }
+    report_unknown_defense_keys(&UNKNOWN_KEYS_IN_WRITES, &defaults, fields, "an admin API host write");
     Ok(())
 }
 
