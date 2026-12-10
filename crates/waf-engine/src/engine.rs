@@ -377,7 +377,7 @@ impl WafEngine {
                     Ok(rule) => {
                         by_host.entry(row.host_code.clone()).or_default().push(rule);
                     }
-                    Err(e) => warn!("Failed to parse custom rule {}: {}", row.id, e),
+                    Err(e) => warn!("Failed to parse custom rule {}: {:#}", row.id, e),
                 }
             }
             for (host_code, rules) in by_host {

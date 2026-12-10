@@ -1,12 +1,21 @@
-- **Custom-rule scripts are compiled once and run in a size-limited sandbox.**
-  A script was parsed again on every request, could allocate memory without a
-  limit, and logged a warning for every request on which it failed. Scripts are
-  now compiled when the rule is loaded and are limited to 4 KiB of source and
-  10,000 operations per evaluation (was 100,000); they cannot build a string
-  over 1 MiB, an array over 65,536 elements or a map over 1,024 entries, `eval`
-  is unavailable, and `print` and `debug` output is discarded. A script that
-  fails still does not match, and its warning is logged at most once a minute
-  per rule with the number of failures since the last one. A stored rule whose
-  script does not compile is skipped with one warning at load instead of failing
-  on every request, an empty script field now means that the rule has no
-  script, and a stored `action_status` outside 100-599 now blocks with 403.
+- **Custom-rule scripts are compiled once and run in a bounded sandbox, and a
+  Block, Challenge or Log rule whose script fails now matches.** A script was
+  parsed again on every request, could allocate memory without a limit, could
+  hold a worker thread with `sleep`, and logged a warning for every request on
+  which it failed. Scripts are now compiled when the rule is loaded and run
+  under a limit of 10,000 interpreter operations per evaluation (was 100,000);
+  the calls a closure makes for each element of an array (`filter`, `some`,
+  `map` and similar) are not counted, so such a script's time grows with the
+  arrays it builds. Scripts cannot build a string over 1 MiB, an array over
+  65,536 elements or a map over 1,024 entries, `eval` is unavailable, `sleep`
+  fails at once, and `print` and `debug` output is discarded. A new rule's
+  script may be at most 4 KiB. When a script fails at run time, for example
+  because a large request pushed it past one of these limits, a Block,
+  Challenge or Log rule now matches instead of letting the request through, and
+  an Allow rule still does not match. Each failure is counted in
+  `prxwaf_budget_events_total{subsystem="custom_rule",limit="script_failure"}`
+  and logged at most once a minute per rule, with the number of failures since
+  the last warning and an escaped excerpt of the error. A stored rule whose
+  script does not compile is skipped with one warning at load instead of
+  failing on every request, an empty script field now means that the rule has
+  no script, and a stored `action_status` outside 100-599 now blocks with 403.

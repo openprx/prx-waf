@@ -495,7 +495,7 @@ impl SyncedRuleStore {
                     match serde_json::from_str::<DbCustomRule>(payload) {
                         Ok(row) => match from_db_rule(&row) {
                             Ok(custom) => custom_by_host.entry(row.host_code.clone()).or_default().push(custom),
-                            Err(e) => warn!("failed to rebuild synced custom rule {}: {e}", rule.id),
+                            Err(e) => warn!("failed to rebuild synced custom rule {}: {e:#}", rule.id),
                         },
                         Err(e) => warn!("failed to decode synced custom rule {}: {e}", rule.id),
                     }

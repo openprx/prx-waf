@@ -95,7 +95,7 @@ pub struct MetricsConfig {
     ///
     /// This is the only number in the file that decides how many time series
     /// this process can produce, so it is worth setting deliberately: at most
-    /// `28 x max_host_labels + 303` series (`docs/metrics.md`). The default of
+    /// `28 x max_host_labels + 304` series (`docs/metrics.md`). The default of
     /// 128 fits every deployment that fits in one node's routing table with
     /// room to spare.
     pub max_host_labels: usize,
@@ -597,13 +597,20 @@ pub enum BudgetEvent {
     /// `[content_security.lane1] deadline_ms` refused a request: its Lane 1
     /// time passed the deadline (403, `LANE1-002`). **Unit: requests.**
     Lane1Deadline,
+
+    // ── §1.3 custom-rule scripts ─────────────────────────────────────────────
+    /// A custom rule's Rhai script failed: a sandbox limit (string, array or
+    /// map size, operations) or any other evaluation error. A Block, Challenge
+    /// or Log rule then matches (fails closed); an Allow rule does not.
+    /// **Unit: script evaluations.**
+    CustomRuleScriptFailure,
 }
 
 impl BudgetEvent {
     /// Every variant, in declaration order. The exposition walks this, so a new
     /// variant appears in `/metrics` (at zero) the moment it is added — a
     /// counter an operator has never seen fire still has to be graphable.
-    const ALL: [Self; 70] = [
+    const ALL: [Self; 71] = [
         Self::HeaderValueCountExceeded,
         Self::HeaderFoldBytesExceeded,
         Self::DuplicateHost,
@@ -674,6 +681,7 @@ impl BudgetEvent {
         Self::Lane2HeaderDeadline,
         Self::Lane1HeaderScanBytes,
         Self::Lane1Deadline,
+        Self::CustomRuleScriptFailure,
     ];
 
     const fn index(self) -> usize {
@@ -769,6 +777,7 @@ impl BudgetEvent {
             Self::Lane2HeaderDeadline => ("lane2_budget", "header_deadline_ms"),
             Self::Lane1HeaderScanBytes => ("lane1_header", "max_header_scan_bytes"),
             Self::Lane1Deadline => ("lane1", "deadline_ms"),
+            Self::CustomRuleScriptFailure => ("custom_rule", "script_failure"),
         }
     }
 }
@@ -2351,15 +2360,15 @@ mod tests {
         assert_eq!(distinct, 19, "16 bounded hosts plus the three fixed slots");
     }
 
-    /// `docs/metrics.md` gives the worst case as `28H + 303` series, `H` being
+    /// `docs/metrics.md` gives the worst case as `28H + 304` series, `H` being
     /// `max_host_labels`: 28 per host label value (4 request actions, 5 status
     /// classes, 19 duration samples) for `H` hosts plus the fixed `__other__`,
-    /// `__unrouted__` and `__invalid__`, and 219 without a host label. Counted
+    /// `__unrouted__` and `__invalid__`, and 220 without a host label. Counted
     /// here on the real exposition, with more hostnames than the bound admits,
     /// so the documented figures and the code cannot drift apart.
     #[test]
     fn the_documented_series_count_is_the_exposition() {
-        for (bound, documented) in [(0, 303), (4, 415), (16, 751), (128, 3_887)] {
+        for (bound, documented) in [(0, 304), (4, 416), (16, 752), (128, 3_888)] {
             let m = Metrics::new(bound);
             for i in 0..bound + 3 {
                 m.state.hosts.resolve(&format!("host-{i}.example"));
@@ -2369,7 +2378,7 @@ mod tests {
                 .lines()
                 .filter(|line| !line.is_empty() && !line.starts_with('#'))
                 .count();
-            assert_eq!(series, 28 * bound + 303, "max_host_labels = {bound}");
+            assert_eq!(series, 28 * bound + 304, "max_host_labels = {bound}");
             assert_eq!(series, documented, "the docs/metrics.md row for {bound}");
         }
     }

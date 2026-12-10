@@ -2,7 +2,8 @@
 //!
 //! A condition script is evaluated on every request, so a script that asks the
 //! interpreter for a huge value must fail with the sandbox's size-limit error
-//! before the allocation happens, not after a gigabyte has been reserved. This
+//! before the allocation happens, not after a gigabyte has been reserved. The
+//! rule is a Block rule, so the failure makes it match (fail closed). This
 //! binary installs a counting global allocator that records the largest single
 //! allocation made while such a script is evaluated. While armed it also refuses
 //! any single allocation above `HARD_CAP`, so a regression aborts the binary
@@ -154,7 +155,7 @@ fn huge_script_values_fail_before_allocating() {
         ARMED.store(false, Ordering::Relaxed);
         let largest = LARGEST.load(Ordering::Relaxed);
 
-        assert!(!matched, "{script}: a script stopped by the sandbox must not match");
+        assert!(matched, "{script}: a Block script stopped by the sandbox fails closed");
         assert!(
             largest < ALLOCATION_BOUND,
             "{script}: largest allocation {largest} bytes, bound {ALLOCATION_BOUND}"

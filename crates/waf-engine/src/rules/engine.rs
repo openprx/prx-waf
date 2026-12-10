@@ -33,12 +33,22 @@
 //!
 //! # Scripts (ENG-11)
 //!
-//! A script is a Rhai *expression* of at most [`MAX_SCRIPT_BYTES`], compiled
-//! once when the rule is loaded and evaluated per request in a sandbox that
-//! limits operations, call and expression depth, and the size of strings,
-//! arrays and maps; `eval` is disabled and `print` / `debug` output is
-//! discarded. A script that fails at run time does not match, and the failure
-//! is logged at most once a minute per rule. Scripts read the raw fields.
+//! A script is a Rhai *expression*, compiled once when the rule is loaded and
+//! evaluated per request in a sandbox that limits operations, call and
+//! expression depth, and the size of strings, arrays and maps; `eval` is
+//! disabled, `sleep` fails, and `print` / `debug` output is discarded. The
+//! operation limit does not count the calls a closure makes for each element
+//! (`filter`, `some`, `map`, ...), so such a script's time grows with the
+//! arrays it builds, each at most [`MAX_SCRIPT_ARRAY_LEN`] elements. A new
+//! rule's script is at most [`MAX_SCRIPT_BYTES`] ([`validate_custom_rule`]); a
+//! stored one loads up to [`MAX_STORED_SCRIPT_BYTES`]. Scripts read the raw
+//! fields.
+//!
+//! A script that fails at run time (a sandbox limit or any other error) makes
+//! a Block, Challenge or Log rule match, so a request cannot switch a
+//! detecting rule off by being large; an Allow rule whose script fails does
+//! not match. Every failure is counted (`custom_rule` / `script_failure` in
+//! `prxwaf_budget_events_total`) and logged at most once a minute per rule.
 
 use std::borrow::Cow;
 use std::cell::OnceCell;
@@ -53,6 +63,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
+use waf_common::metrics::{self, BudgetEvent};
 use waf_common::{DetectionResult, Phase, RequestCtx};
 use waf_storage::models::{CreateCustomRule, CustomRule as DbCustomRule};
 
@@ -206,10 +217,20 @@ impl RuleAction {
 
 // ── Script sandbox ────────────────────────────────────────────────────────────
 
-/// Longest accepted script source, in bytes.
+/// Longest script source a new rule may have, in bytes
+/// ([`validate_custom_rule`]).
 pub const MAX_SCRIPT_BYTES: usize = 4 * 1024;
 
-/// Interpreter operations one script evaluation may perform.
+/// Longest stored script that still loads, in bytes.
+///
+/// Stored rules may predate [`MAX_SCRIPT_BYTES`]; a script is compiled once at
+/// load, so a longer stored source costs load time only. A longer one is
+/// refused at load.
+pub const MAX_STORED_SCRIPT_BYTES: usize = 64 * 1024;
+
+/// Interpreter operations one script evaluation may perform. The calls a
+/// closure makes for each element (`filter`, `some`, `map`, ...) are not
+/// counted.
 const MAX_SCRIPT_OPERATIONS: u64 = 10_000;
 
 /// Longest string a script may produce, in bytes. Above the largest request
@@ -228,6 +249,12 @@ const MAX_SCRIPT_MAP_LEN: usize = 1024;
 /// One script-failure warning per rule per this interval.
 const SCRIPT_WARN_INTERVAL_MS: u64 = 60_000;
 
+/// Longest excerpt of a script error a warning carries, in bytes.
+const ERROR_EXCERPT_BYTES: usize = 256;
+
+/// The error a script gets from `sleep`.
+const SLEEP_UNAVAILABLE: &str = "sleep is not available in custom-rule scripts";
+
 /// The one Rhai engine that compiles and evaluates every rule script, so the
 /// limits a script was validated under are the limits it runs under.
 static SANDBOX: LazyLock<rhai::Engine> = LazyLock::new(|| {
@@ -240,12 +267,43 @@ static SANDBOX: LazyLock<rhai::Engine> = LazyLock::new(|| {
     engine.set_max_map_size(MAX_SCRIPT_MAP_LEN);
     // `eval` would parse request data as code on every request.
     engine.disable_symbol("eval");
+    // `sleep` from Rhai's core package holds the worker thread for as long as
+    // the script asks, outside the operation limit, and `sleep(1e300)` panics.
+    // These overloads shadow both forms however they are reached, by name or
+    // through `Fn("sleep")`; `disable_symbol` does not apply to a function.
+    engine.register_fn("sleep", |_: rhai::INT| -> Result<(), Box<rhai::EvalAltResult>> {
+        Err(SLEEP_UNAVAILABLE.into())
+    });
+    engine.register_fn("sleep", |_: rhai::FLOAT| -> Result<(), Box<rhai::EvalAltResult>> {
+        Err(SLEEP_UNAVAILABLE.into())
+    });
     // `print` and `debug` write to stdout by default: one line per request,
     // outside the log pipeline and its rate limits.
     engine.on_print(|_| {});
     engine.on_debug(|_, _, _| {});
     engine
 });
+
+/// `text` made safe for one log line: every character other than printable
+/// ASCII and the space is escaped (`\n`, `\u{1b}`, `\u{4e2d}`), so request
+/// data quoted in a script error cannot start a forged line, and the result is
+/// cut to at most [`ERROR_EXCERPT_BYTES`].
+fn log_excerpt(text: &str) -> String {
+    let mut out = String::with_capacity(text.len().min(ERROR_EXCERPT_BYTES));
+    for c in text.chars() {
+        let mark = out.len();
+        if c.is_ascii_graphic() || c == ' ' {
+            out.push(c);
+        } else {
+            out.extend(c.escape_default());
+        }
+        if out.len() > ERROR_EXCERPT_BYTES {
+            out.truncate(mark);
+            break;
+        }
+    }
+    out
+}
 
 /// Milliseconds since the first call; monotonic.
 fn monotonic_ms() -> u64 {
@@ -309,13 +367,26 @@ pub struct RuleScript {
 }
 
 impl RuleScript {
-    /// Compile `source` as a sandboxed Rhai expression.
+    /// Compile a new rule's script as a sandboxed Rhai expression.
     ///
     /// Refuses a source longer than [`MAX_SCRIPT_BYTES`] before parsing it.
     pub fn compile(source: &str) -> Result<Self, CustomRuleError> {
         if source.len() > MAX_SCRIPT_BYTES {
             return Err(CustomRuleError::ScriptTooLong { len: source.len() });
         }
+        Self::parse(source)
+    }
+
+    /// Compile a stored rule's script at load. Refuses a source longer than
+    /// [`MAX_STORED_SCRIPT_BYTES`] before parsing it.
+    fn compile_stored(source: &str) -> Result<Self, CustomRuleError> {
+        if source.len() > MAX_STORED_SCRIPT_BYTES {
+            return Err(CustomRuleError::StoredScriptTooLong { len: source.len() });
+        }
+        Self::parse(source)
+    }
+
+    fn parse(source: &str) -> Result<Self, CustomRuleError> {
         #[cfg(test)]
         PARSES.with(|c| c.set(c.get() + 1));
         let ast = SANDBOX
@@ -511,6 +582,21 @@ impl<'a> RequestReadings<'a> {
     }
 }
 
+/// What one rule decided for a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    NoMatch,
+    Match,
+    /// A detecting rule's script failed, and the rule counts as matching.
+    FailedClosed,
+}
+
+impl Verdict {
+    const fn from_match(matched: bool) -> Self {
+        if matched { Self::Match } else { Self::NoMatch }
+    }
+}
+
 // ── Custom rules engine ───────────────────────────────────────────────────────
 
 /// Thread-safe custom rules engine.
@@ -596,39 +682,69 @@ impl CustomRulesEngine {
                 continue;
             }
 
-            let matched = rule.script.as_ref().map_or_else(
-                || Self::eval_conditions(readings, rule),
+            let verdict = rule.script.as_ref().map_or_else(
+                || Verdict::from_match(Self::eval_conditions(readings, rule)),
                 |script| Self::eval_script(readings.ctx, rule, script),
             );
-
-            if matched {
-                return Some(CustomRuleMatch {
-                    result: DetectionResult {
-                        rule_id: Some(rule.id.clone()),
-                        rule_name: rule.name.clone(),
-                        phase: Phase::CustomRule,
-                        detail: format!("Custom rule '{}' matched", rule.name),
-                    },
-                    action: rule.action.clone(),
-                    action_status: rule.action_status,
-                    action_msg: rule.action_msg.clone(),
-                });
-            }
+            let detail = match verdict {
+                Verdict::NoMatch => continue,
+                Verdict::Match => format!("Custom rule '{}' matched", rule.name),
+                Verdict::FailedClosed => {
+                    format!(
+                        "Custom rule '{}' matched: its script failed, so the rule fails closed",
+                        rule.name
+                    )
+                }
+            };
+            return Some(CustomRuleMatch {
+                result: DetectionResult {
+                    rule_id: Some(rule.id.clone()),
+                    rule_name: rule.name.clone(),
+                    phase: Phase::CustomRule,
+                    detail,
+                },
+                action: rule.action.clone(),
+                action_status: rule.action_status,
+                action_msg: rule.action_msg.clone(),
+            });
         }
         None
     }
 
-    fn eval_script(ctx: &RequestCtx, rule: &CustomRule, script: &RuleScript) -> bool {
-        script.eval(ctx).unwrap_or_else(|e| {
-            if let Some(suppressed) = script.failures.record(monotonic_ms()) {
-                warn!(
-                    rule_id = %rule.id,
-                    suppressed,
-                    "Custom rule script failed and was treated as no match: {e}"
-                );
+    /// Evaluate `rule`'s script. A failure (a sandbox limit or any other
+    /// error) is counted, warned about at most once a minute per rule, and
+    /// makes a Block, Challenge or Log rule match; an Allow rule does not.
+    fn eval_script(ctx: &RequestCtx, rule: &CustomRule, script: &RuleScript) -> Verdict {
+        match script.eval(ctx) {
+            Ok(true) => Verdict::Match,
+            Ok(false) => Verdict::NoMatch,
+            Err(e) => {
+                metrics::record_budget_event(BudgetEvent::CustomRuleScriptFailure);
+                let fails_closed = !matches!(rule.action, RuleAction::Allow);
+                if let Some(suppressed) = script.failures.record(monotonic_ms()) {
+                    // The error may quote request data: log an escaped,
+                    // bounded excerpt and the full length.
+                    let error = e.to_string();
+                    let outcome = if fails_closed {
+                        "the rule matches (fail closed)"
+                    } else {
+                        "the Allow rule does not match"
+                    };
+                    warn!(
+                        rule_id = %rule.id,
+                        suppressed,
+                        error = %log_excerpt(&error),
+                        error_bytes = error.len(),
+                        "Custom rule script failed; {outcome}"
+                    );
+                }
+                if fails_closed {
+                    Verdict::FailedClosed
+                } else {
+                    Verdict::NoMatch
+                }
             }
-            false
-        })
+        }
     }
 
     fn eval_conditions(readings: &RequestReadings<'_>, rule: &CustomRule) -> bool {
@@ -733,8 +849,12 @@ pub enum CustomRuleError {
     HeaderName { index: usize },
     /// The script is longer than [`MAX_SCRIPT_BYTES`].
     ScriptTooLong { len: usize },
+    /// A stored script is longer than [`MAX_STORED_SCRIPT_BYTES`].
+    StoredScriptTooLong { len: usize },
     /// The script is not a valid Rhai expression.
     Script(String),
+    /// The script names `sleep`, which always fails in the sandbox.
+    ScriptSleeps,
     /// Neither a condition nor a script: the rule could never match.
     Empty,
     /// `action_status` is outside 100-599.
@@ -759,7 +879,12 @@ impl fmt::Display for CustomRuleError {
             Self::ScriptTooLong { len } => {
                 write!(f, "script is {len} bytes; the limit is {MAX_SCRIPT_BYTES}")
             }
+            Self::StoredScriptTooLong { len } => write!(
+                f,
+                "stored script is {len} bytes; the limit for a stored script is {MAX_STORED_SCRIPT_BYTES}"
+            ),
             Self::Script(e) => write!(f, "script is not a valid expression: {e}"),
+            Self::ScriptSleeps => write!(f, "script calls sleep, which custom-rule scripts cannot use"),
             Self::Empty => write!(f, "a rule needs at least one condition or a script"),
             Self::ActionStatus(s) => write!(f, "action_status {s} is outside 100-599"),
         }
@@ -797,6 +922,222 @@ fn compile_regexes(conditions: &[Condition]) -> Result<Vec<Option<Arc<Regex>>>, 
 /// default) means "no script".
 fn non_blank(script: Option<&str>) -> Option<&str> {
     script.filter(|s| !s.trim().is_empty())
+}
+
+/// Whether a script names `sleep` in its code: a call (`sleep(1)`), a method
+/// call (`(1).sleep()`), or the literal name handed to `Fn` (`Fn("sleep")`).
+/// Text in strings and comments is data, so `query.contains("sleep(")` does
+/// not count. A name built at run time (`Fn("sl" + "eep")`) cannot be seen
+/// here; the sandbox's `sleep` overloads make that call fail when it runs.
+fn names_sleep(source: &str) -> bool {
+    ScriptScan {
+        src: source.as_bytes(),
+        at: 0,
+    }
+    .code(false)
+}
+
+/// Tells Rhai code from string literals and comments, following the Rhai
+/// tokenizer: `\` escapes in `"..."` and `'...'`; a doubled delimiter stands
+/// for itself in every quoted form; raw strings `#"..."#` with any number of
+/// `#`; back-tick strings, whose `${...}` interpolations are code; `//` and
+/// nested `/* */` comments. Only ASCII bytes delimit anything, so scanning the
+/// UTF-8 bytes is exact.
+struct ScriptScan<'a> {
+    src: &'a [u8],
+    at: usize,
+}
+
+/// Progress through a `Fn ( "name"` sequence.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FnCall {
+    None,
+    AfterFn,
+    AfterParen,
+}
+
+impl<'a> ScriptScan<'a> {
+    fn byte(&self, ahead: usize) -> Option<u8> {
+        self.src.get(self.at.saturating_add(ahead)).copied()
+    }
+
+    const fn skip(&mut self, n: usize) {
+        self.at = self.at.saturating_add(n);
+    }
+
+    /// Scan code to the end of the source or, inside an interpolation, past
+    /// its closing `}`; `true` as soon as the code names `sleep`.
+    fn code(&mut self, interpolation: bool) -> bool {
+        let mut depth = 0usize;
+        let mut fn_call = FnCall::None;
+        while let Some(b) = self.byte(0) {
+            match b {
+                b'/' if self.byte(1) == Some(b'/') => self.line_comment(),
+                b'/' if self.byte(1) == Some(b'*') => self.block_comment(),
+                b' ' | b'\t' | b'\r' | b'\n' => self.skip(1),
+                b'"' | b'\'' => {
+                    self.skip(1);
+                    let text = self.quoted(b);
+                    if fn_call == FnCall::AfterParen && text == b"sleep" {
+                        return true;
+                    }
+                    fn_call = FnCall::None;
+                }
+                b'`' => {
+                    self.skip(1);
+                    if self.back_tick() {
+                        return true;
+                    }
+                    fn_call = FnCall::None;
+                }
+                b'#' => {
+                    match self.raw_string() {
+                        Some(text) if fn_call == FnCall::AfterParen && text == b"sleep" => return true,
+                        Some(_) => {}
+                        None => self.skip(1),
+                    }
+                    fn_call = FnCall::None;
+                }
+                b'(' => {
+                    self.skip(1);
+                    fn_call = if fn_call == FnCall::AfterFn {
+                        FnCall::AfterParen
+                    } else {
+                        FnCall::None
+                    };
+                }
+                b'{' => {
+                    self.skip(1);
+                    depth = depth.saturating_add(1);
+                    fn_call = FnCall::None;
+                }
+                b'}' => {
+                    self.skip(1);
+                    if depth == 0 && interpolation {
+                        return false;
+                    }
+                    depth = depth.saturating_sub(1);
+                    fn_call = FnCall::None;
+                }
+                b'_' | b'a'..=b'z' | b'A'..=b'Z' => {
+                    let word = self.word();
+                    if word == b"sleep" {
+                        return true;
+                    }
+                    fn_call = if word == b"Fn" { FnCall::AfterFn } else { FnCall::None };
+                }
+                b'0'..=b'9' => {
+                    self.word();
+                    fn_call = FnCall::None;
+                }
+                _ => {
+                    self.skip(1);
+                    fn_call = FnCall::None;
+                }
+            }
+        }
+        false
+    }
+
+    /// An identifier or number: the run of ASCII letters, digits and `_`.
+    fn word(&mut self) -> &'a [u8] {
+        let src = self.src;
+        let start = self.at;
+        while self.byte(0).is_some_and(|b| b == b'_' || b.is_ascii_alphanumeric()) {
+            self.skip(1);
+        }
+        src.get(start..self.at).unwrap_or_default()
+    }
+
+    fn line_comment(&mut self) {
+        while self.byte(0).is_some_and(|b| b != b'\n') {
+            self.skip(1);
+        }
+    }
+
+    fn block_comment(&mut self) {
+        let mut depth = 0usize;
+        while let Some(b) = self.byte(0) {
+            match (b, self.byte(1)) {
+                (b'/', Some(b'*')) => {
+                    self.skip(2);
+                    depth = depth.saturating_add(1);
+                }
+                (b'*', Some(b'/')) => {
+                    self.skip(2);
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return;
+                    }
+                }
+                _ => self.skip(1),
+            }
+        }
+    }
+
+    /// Skip a `"..."` or `'...'` literal whose opening `delim` is consumed;
+    /// its text as written (escapes not decoded).
+    fn quoted(&mut self, delim: u8) -> &'a [u8] {
+        let src = self.src;
+        let start = self.at;
+        while let Some(b) = self.byte(0) {
+            // An escape, or a doubled delimiter standing for itself.
+            if b == b'\\' || (b == delim && self.byte(1) == Some(delim)) {
+                self.skip(2);
+            } else if b == delim {
+                let text = src.get(start..self.at).unwrap_or_default();
+                self.skip(1);
+                return text;
+            } else {
+                self.skip(1);
+            }
+        }
+        src.get(start..).unwrap_or_default()
+    }
+
+    /// Skip a back-tick string whose opening back-tick is consumed, scanning
+    /// its interpolations as code; `true` when one names `sleep`.
+    fn back_tick(&mut self) -> bool {
+        while let Some(b) = self.byte(0) {
+            match (b, self.byte(1)) {
+                // `\${` is a literal `${`, and `` `` `` a literal back-tick.
+                (b'\\', Some(b'$')) | (b'`', Some(b'`')) => self.skip(2),
+                (b'$', Some(b'{')) => {
+                    self.skip(2);
+                    if self.code(true) {
+                        return true;
+                    }
+                }
+                (b'`', _) => {
+                    self.skip(1);
+                    return false;
+                }
+                _ => self.skip(1),
+            }
+        }
+        false
+    }
+
+    /// At a `#` that opens a raw string (`#"..."#`, any number of `#`), skip
+    /// it and return its text; at any other `#`, `None` and no progress.
+    fn raw_string(&mut self) -> Option<&'a [u8]> {
+        let rest = self.src.get(self.at..)?;
+        let hashes = rest.iter().take_while(|&&b| b == b'#').count();
+        if rest.get(hashes) != Some(&b'"') {
+            return None;
+        }
+        let body_start = hashes.saturating_add(1);
+        let body = rest.get(body_start..)?;
+        let close = body
+            .windows(body_start)
+            .position(|w| w.first() == Some(&b'"') && w.iter().skip(1).all(|&b| b == b'#'));
+        let Some(end) = close else {
+            self.at = self.src.len();
+            return Some(body);
+        };
+        self.skip(body_start.saturating_add(end).saturating_add(body_start));
+        body.get(..end)
+    }
 }
 
 /// Check that condition `index` can match as written.
@@ -850,15 +1191,16 @@ fn check_condition(index: usize, cond: &Condition) -> Result<(), CustomRuleError
 ///   variants a list, `gt` / `lt` / `gte` / `lte` a number); every `regex`
 ///   compiles; every `cidr_match` value is a CIDR; every header name is
 ///   non-empty;
-/// * a non-blank `script` is at most [`MAX_SCRIPT_BYTES`] and compiles as a
-///   sandboxed Rhai expression;
+/// * a non-blank `script` is at most [`MAX_SCRIPT_BYTES`], compiles as a
+///   sandboxed Rhai expression, and does not name `sleep` (a name built at run
+///   time cannot be seen here; such a call fails when the script runs);
 /// * there is at least one condition or a script;
 /// * `action_status`, when given, is 100-599 (the gateway cannot answer with
 ///   another code).
 ///
-/// The admin API calls this before storing a rule and answers `400` with the
-/// error's text. [`from_db_rule`] stays lenient towards rows stored before this
-/// check existed, apart from what it has always refused.
+/// Meant for the admin API's create handler, to answer `400` with the error's
+/// text; the handler does not call it yet. [`from_db_rule`] stays lenient
+/// towards stored rows, apart from what it has always refused.
 pub fn validate_custom_rule(rule: &CreateCustomRule) -> Result<(), CustomRuleError> {
     if let Some(status) = rule.action_status
         && !(100..=599).contains(&status)
@@ -873,6 +1215,9 @@ pub fn validate_custom_rule(rule: &CreateCustomRule) -> Result<(), CustomRuleErr
     let script = non_blank(rule.script.as_deref());
     if let Some(source) = script {
         RuleScript::compile(source)?;
+        if names_sleep(source) {
+            return Err(CustomRuleError::ScriptSleeps);
+        }
     }
     if conditions.is_empty() && script.is_none() {
         return Err(CustomRuleError::Empty);
@@ -883,11 +1228,12 @@ pub fn validate_custom_rule(rule: &CreateCustomRule) -> Result<(), CustomRuleErr
 /// Build the engine form of a stored rule.
 ///
 /// Refuses (the caller warns and skips the rule) malformed conditions JSON, a
-/// regex that does not compile, and a non-blank script that is too long or
-/// does not compile: none of those could ever match as written. Other checks of
-/// [`validate_custom_rule`] are not applied here, so a row stored before that
-/// check existed keeps loading as it did; an `action_status` outside 100-599
-/// becomes 403.
+/// regex that does not compile, a non-blank script over
+/// [`MAX_STORED_SCRIPT_BYTES`] or that does not compile, and an Allow rule
+/// stored with a blank script. Other checks of [`validate_custom_rule`] are
+/// not applied here, so a row stored before that check existed keeps loading
+/// as it did: a stored script over [`MAX_SCRIPT_BYTES`] loads with a warning,
+/// and an `action_status` outside 100-599 becomes 403.
 pub fn from_db_rule(row: &DbCustomRule) -> anyhow::Result<CustomRule> {
     // M-8: parse conditions strictly. Malformed JSON is a load-time error (the
     // caller warns and skips the rule) rather than a silent fail-open to an
@@ -900,10 +1246,36 @@ pub fn from_db_rule(row: &DbCustomRule) -> anyhow::Result<CustomRule> {
     // a load-time error (skip + warn) instead of a per-request silent no-match.
     let regex_cache = compile_regexes(&conditions).with_context(|| format!("custom rule {}", row.id))?;
 
+    let action = RuleAction::parse_str(&row.action);
+    let source = non_blank(row.script.as_deref());
+
+    // A blank stored script failed to parse on every request, so the rule
+    // never matched. An Allow rule stored that way stays inactive: taking
+    // effect now would exempt from CRS requests that were inspected until
+    // now. A detecting rule falls back to its conditions (it can only widen).
+    if row.script.is_some() && source.is_none() && matches!(action, RuleAction::Allow) {
+        anyhow::bail!(
+            "custom rule {} is an Allow rule stored with an empty script, which never matched; \
+             it stays inactive until it is saved again without the script",
+            row.id
+        );
+    }
+
     // ENG-11: compile the script once, here. A script that does not compile
     // could never match; refusing it here warns once instead of per request.
-    let script = non_blank(row.script.as_deref())
-        .map(RuleScript::compile)
+    // The 4 KiB limit is for new rules; a longer stored script still loads.
+    if let Some(source) = source
+        && source.len() > MAX_SCRIPT_BYTES
+    {
+        warn!(
+            rule_id = %row.id,
+            script_bytes = source.len(),
+            "Custom rule script is over the {MAX_SCRIPT_BYTES}-byte limit for new rules; \
+             loading it as stored (a stored script may have up to {MAX_STORED_SCRIPT_BYTES} bytes)"
+        );
+    }
+    let script = source
+        .map(RuleScript::compile_stored)
         .transpose()
         .with_context(|| format!("custom rule {} has an invalid script", row.id))?;
 
@@ -928,7 +1300,7 @@ pub fn from_db_rule(row: &DbCustomRule) -> anyhow::Result<CustomRule> {
         enabled: row.enabled,
         condition_op: ConditionOp::parse_str(&row.condition_op),
         conditions,
-        action: RuleAction::parse_str(&row.action),
+        action,
         action_status,
         action_msg: row.action_msg.clone(),
         script,
@@ -1784,5 +2156,216 @@ mod tests {
             row.action_status = stored;
             assert_eq!(from_db_rule(&row).expect("valid rule").action_status, used, "{stored}");
         }
+    }
+
+    // ── Fix round 2 (review findings 1-4) ────────────────────────────────────
+
+    /// Finding 1: `sleep` from Rhai's core package held the worker thread, and
+    /// `sleep(1e300)` panicked. Every way of reaching it now fails at once.
+    #[test]
+    fn scripts_cannot_sleep() {
+        let ctx = make_ctx("/", "GET", "1.2.3.4");
+        for source in [
+            "sleep(1) == ()",
+            "sleep(1e300) == ()",
+            "(1).sleep() == ()",
+            r#"Fn("sleep").call(1) == ()"#,
+            r#"call(Fn("sleep"), 1.0) == ()"#,
+        ] {
+            let script = RuleScript::compile(source).expect("valid script");
+            let started = Instant::now();
+            let outcome = script.eval(&ctx);
+            let elapsed = started.elapsed();
+            assert!(outcome.is_err(), "{source}: {outcome:?}");
+            assert!(
+                elapsed < std::time::Duration::from_millis(500),
+                "{source} took {elapsed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_refuses_scripts_that_call_sleep() {
+        for source in [
+            "sleep(1) == ()",
+            "(1).sleep() == ()",
+            r#"Fn("sleep").call(1) == ()"#,
+            r#"call(Fn ( "sleep" ), 1) == ()"#,
+            r#"path == "/" || sleep(1) == ()"#,
+            r#"path == "a""b" || sleep(1) == ()"#,
+            r#"path == "a\"" || sleep(1) == ()"#,
+            r##"path == #"""# || sleep(1) == ()"##,
+            "`x${sleep(1)}` == path",
+        ] {
+            let err = validate_custom_rule(&create(serde_json::Value::Null, Some(source))).expect_err(source);
+            assert!(err.to_string().contains("sleep"), "{source}: {err}");
+        }
+        // The word as data is not a call: a time-based SQL injection rule.
+        for source in [
+            r#"query.contains("sleep(")"#,
+            r#"query.contains("a\"sleep(")"#,
+            r#"query.contains("a""sleep(")"#,
+            r##"query.contains(#"sleep("#)"##,
+            "query.contains(`sleep(`)",
+            r#"query == "sleep""#,
+        ] {
+            assert_eq!(
+                validate_custom_rule(&create(serde_json::Value::Null, Some(source))),
+                Ok(()),
+                "{source}"
+            );
+        }
+    }
+
+    /// Finding 2: request size could push a detecting script past a sandbox
+    /// limit, and a failing script did not match. A failing Block, Challenge
+    /// or Log script now matches; a failing Allow script still does not.
+    #[test]
+    fn detecting_scripts_fail_closed_and_allow_scripts_do_not() {
+        let long_path = format!("/admin{}", "/a".repeat(66_000));
+        let long_query = format!("{}class.module.classLoader=x", "x=1&".repeat(66_000));
+        let cases = [
+            (r#"path.split("/").contains("admin")"#, ctx_with(&long_path, "")),
+            (
+                r#"query.split("&").some(|p| p.starts_with("class.module"))"#,
+                ctx_with("/", &long_query),
+            ),
+            (r#"paht == "/""#, ctx_with("/", "")),
+        ];
+        for (source, ctx) in &cases {
+            for (action, fails_closed) in [
+                (RuleAction::Block, true),
+                (RuleAction::Challenge, true),
+                (RuleAction::Log, true),
+                (RuleAction::Allow, false),
+            ] {
+                let engine = CustomRulesEngine::new();
+                engine.add_rule(CustomRule {
+                    script: Some(RuleScript::compile(source).expect("valid script")),
+                    conditions: Vec::new(),
+                    ..one_condition_rule("scripted", action.clone(), ConditionField::Ip, Operator::Eq, "")
+                });
+                let detail = engine.check(ctx).map(|m| m.result.detail);
+                assert_eq!(detail.is_some(), fails_closed, "{source} as {action:?}: {detail:?}");
+                if let Some(detail) = detail {
+                    assert!(detail.contains("fails closed"), "{detail}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn names_sleep_reads_code_not_data() {
+        for (source, named) in [
+            ("sleep(1)", true),
+            ("x.sleep()", true),
+            ("x == 1 || sleep(1)", true),
+            (r#"Fn("sleep")"#, true),
+            (r#"call(Fn ( /* name */ "sleep" ), 1)"#, true),
+            (r##"Fn(#"sleep"#)"##, true),
+            ("`${ #{a: sleep(1)}.a }`", true),
+            ("`a${`b${sleep(1)}`}`", true),
+            (r#"path == "a""b" || sleep(1)"#, true),
+            (r#"path == "a\"" || sleep(1)"#, true),
+            // A two-hash raw string whose text holds `"#`.
+            ("path == ##\"a\"#\"## || sleep(1)", true),
+            ("asleep(1) || sleep_x || x.sleepy", false),
+            (r#""sleep(1)""#, false),
+            (r#""a\"sleep(1)""#, false),
+            (r#""a""sleep(1)""#, false),
+            (r##"#"sleep(1)"#"##, false),
+            ("`sleep(1)`", false),
+            ("`a``sleep(1)`", false),
+            (r"`\${sleep(1)}`", false),
+            ("// sleep(1)", false),
+            ("/* /* sleep(1) */ sleep */ 1", false),
+            (r#"Fn("sleepy")"#, false),
+            (r#"Fn(x, "sleep")"#, false),
+            (r#"'s' == "sleep""#, false),
+        ] {
+            assert_eq!(names_sleep(source), named, "{source}");
+        }
+    }
+
+    /// Review P3: a script error can quote request data, so the warning
+    /// carries an escaped excerpt of at most 256 bytes, never a raw line break.
+    #[test]
+    fn script_errors_are_logged_as_bounded_escaped_excerpts() {
+        let forged = "Error parsing integer number '1\nFAKE level=ERROR \u{1b}[31m\u{2028}\u{4e2d}'";
+        let excerpt = log_excerpt(forged);
+        assert!(excerpt.chars().all(|c| c.is_ascii_graphic() || c == ' '), "{excerpt}");
+        for escaped in [r"\n", r"\u{1b}", r"\u{2028}", r"\u{4e2d}"] {
+            assert!(excerpt.contains(escaped), "{escaped} missing from {excerpt}");
+        }
+        let long = "x\n".repeat(1_000);
+        let excerpt = log_excerpt(&long);
+        assert!(excerpt.len() <= ERROR_EXCERPT_BYTES, "{}", excerpt.len());
+        assert!(excerpt.len() >= ERROR_EXCERPT_BYTES - 2, "{}", excerpt.len());
+        assert_eq!(log_excerpt("plain text"), "plain text");
+    }
+
+    /// Finding 3: a blank stored script failed to parse on every request, so
+    /// the rule never matched. An Allow row stored that way stays inactive
+    /// (it would skip CRS); a detecting row takes effect.
+    #[test]
+    fn blank_stored_scripts_keep_allow_rows_dormant() {
+        for blank in ["", "   ", "\n"] {
+            let mut row = db_rule(serde_json::json!([
+                {"field": "path", "operator": "starts_with", "value": "/public/"}
+            ]));
+            row.script = Some(blank.to_string());
+            row.action = "allow".into();
+            let err = from_db_rule(&row)
+                .map(|_| ())
+                .expect_err("a blank-script Allow row stays inactive");
+            assert!(format!("{err:#}").contains(&row.id.to_string()), "{err:#}");
+            for action in ["block", "challenge", "log"] {
+                row.action = action.into();
+                let rule = from_db_rule(&row).expect("a blank-script detecting row loads");
+                assert!(rule.script.is_none());
+                let engine = CustomRulesEngine::new();
+                engine.add_rule(rule);
+                let hit = engine.check(&make_ctx("/public/report", "GET", "1.2.3.4"));
+                assert!(hit.is_some(), "{action} with script {blank:?}");
+            }
+        }
+        // Without a script, an Allow row is active as before.
+        let mut row = db_rule(serde_json::json!([
+            {"field": "path", "operator": "starts_with", "value": "/public/"}
+        ]));
+        row.action = "allow".into();
+        let engine = CustomRulesEngine::new();
+        engine.add_rule(from_db_rule(&row).expect("an Allow row without a script loads"));
+        assert!(engine.check(&make_ctx("/public/report", "GET", "1.2.3.4")).is_some());
+    }
+
+    /// Finding 4: the 4 KiB source cap is for new rules. A stored script loads
+    /// up to 64 KiB, so a long legacy Block script keeps blocking; a longer
+    /// one is refused, naming the rule.
+    #[test]
+    fn long_stored_scripts_still_load() {
+        let names = (0..400)
+            .map(|i| format!("\"bad-bot-{i:03}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let source = format!("user_agent in [{names}]");
+        assert_eq!(source.len(), 6_014);
+        let mut row = db_rule(serde_json::Value::Null);
+        row.script = Some(source.clone());
+        let engine = CustomRulesEngine::new();
+        engine.add_rule(from_db_rule(&row).expect("a 6,014-byte stored script loads"));
+        let mut ctx = make_ctx("/", "GET", "1.2.3.4");
+        ctx.headers.insert("user-agent".into(), "bad-bot-399".into());
+        assert!(engine.check(&ctx).is_some(), "the legacy Block rule still blocks");
+        ctx.headers.insert("user-agent".into(), "curl/8".into());
+        assert!(engine.check(&ctx).is_none());
+
+        assert!(
+            validate_custom_rule(&create(serde_json::Value::Null, Some(&source))).is_err(),
+            "a new rule keeps the 4 KiB cap"
+        );
+        row.script = Some(format!("user_agent == \"{}\"", "a".repeat(64 * 1024)));
+        let err = from_db_rule(&row).map(|_| ()).expect_err("over 64 KiB");
+        assert!(format!("{err:#}").contains(&row.id.to_string()), "{err:#}");
     }
 }

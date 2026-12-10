@@ -123,27 +123,27 @@ Two known properties of the bound, both by design for now:
 | `prxwaf_detections_total` | 26 phases × 3 actions | 1 | 78 |
 | `prxwaf_degraded_requests_total` | — | 1 | 1 |
 | `prxwaf_inspection_duration_seconds` | 3 lanes | 21 (18 buckets + `+Inf` + sum + count) | 63 |
-| `prxwaf_budget_events_total` | 70 `(subsystem, limit)` pairs | 1 | 70 |
+| `prxwaf_budget_events_total` | 71 `(subsystem, limit)` pairs | 1 | 71 |
 | `prxwaf_queue_depth` | 5 queues | 1 | 5 |
 | `prxwaf_db_pool` | 2 states | 1 | 2 |
 
-Total = **`28H + 303`**, where `H` = `max_host_labels`: 28 series for each of
+Total = **`28H + 304`**, where `H` = `max_host_labels`: 28 series for each of
 the `H` host slots and for each of the three fixed values `__other__`,
-`__unrouted__` and `__invalid__`, plus 219 without a host label.
+`__unrouted__` and `__invalid__`, plus 220 without a host label.
 
 | `max_host_labels` | Series |
 |--:|--:|
-| 0 (fold everything) | 303 |
-| 4 | 415 |
-| 16 | 751 |
-| **128 (default)** | **3 887** |
-| 4096 (the clamp) | 114 991 |
+| 0 (fold everything) | 304 |
+| 4 | 416 |
+| 16 | 752 |
+| **128 (default)** | **3 888** |
+| 4096 (the clamp) | 114 992 |
 
 The rows up to 128 are measured, not only calculated: the `waf-common` unit
 test `the_documented_series_count_is_the_exposition` builds the registry in
 process with each bound, resolves three more hostnames than the bound admits,
-and counts the sample lines of the exposition — **exactly 303, 415, 751 and
-3 887 series**, the host label values plus the three fixed values, with the
+and counts the sample lines of the exposition — **exactly 304, 416, 752 and
+3 888 series**, the host label values plus the three fixed values, with the
 extra hostnames folded into `__other__`. A family, label value or bucket added
 without updating the formula there fails that test.
 
@@ -267,8 +267,8 @@ prxwaf_budget_events_total{subsystem, limit}
 ```
 
 `degraded` means part of a request was never inspected. `budget_events` says
-which bound was responsible. One family with 70 `(subsystem, limit)` pairs
-rather than 70 metric names, because the question is always the same shape.
+which bound was responsible. One family with 71 `(subsystem, limit)` pairs
+rather than 71 metric names, because the question is always the same shape.
 
 The full mapping — every bounded resource, its exceed behaviour and its counter
 — is in [`docs/dos-budget.md`](dos-budget.md), §8.
@@ -306,6 +306,19 @@ WARN (role and Main changes always; refusals rate-limited per peer).
 Outside a planned failover, any growth of `main_change`, `vote_denied`,
 `election_result_rejected` or `join_response_refused` deserves a look; see
 [`docs/cluster-security-defaults.md`](cluster-security-defaults.md) §4.
+
+### Custom-rule scripts
+
+`{subsystem="custom_rule", limit="script_failure"}` counts custom-rule script
+evaluations that failed: a sandbox limit (a string over 1 MiB, an array over
+65,536 elements, a map over 1,024 entries, the operation limit) or any other
+evaluation error. A failing Block, Challenge or Log rule **matches** (it fails
+closed, so a large request cannot switch it off); a failing Allow rule does
+not. Each failure is also logged at WARN, at most once a minute per rule, with
+the rule id, the failures since the last line and an escaped excerpt of the
+error. A steady rate from one rule usually means its script fails on every
+request (an unknown variable, a non-boolean result), which for a detecting rule
+means it matches every request of its host.
 
 ### The write path behind the detection
 
