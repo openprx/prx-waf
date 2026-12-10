@@ -256,6 +256,59 @@ pub struct EmailChannel {
     pub to: Vec<String>,
 }
 
+/// Reject any control character (CR, LF, NUL, tab, ...) in a value that will be
+/// written to an SMTP command or a mail header.
+///
+/// lettre validates most of these itself; this is the application-side second
+/// layer so a value carrying a line break never reaches the library at all.
+fn reject_control_chars(field: &str, value: &str) -> anyhow::Result<()> {
+    if value.chars().any(char::is_control) {
+        anyhow::bail!("{field} must not contain control characters (CR, LF, NUL, ...)");
+    }
+    Ok(())
+}
+
+/// Validate every SMTP-bound member of an email channel's `config_json`.
+///
+/// Covers the SMTP host, credentials, sender, recipients, an optional
+/// `hello_name` and any `headers` member (names and values). Non-string
+/// members are ignored here; type errors are reported when the channel is built.
+pub fn validate_email_config(config: &Value) -> anyhow::Result<()> {
+    for key in ["smtp_host", "username", "password", "from", "hello_name", "subject"] {
+        if let Some(v) = config.get(key).and_then(Value::as_str) {
+            reject_control_chars(key, v)?;
+        }
+    }
+    if let Some(to) = config.get("to").and_then(Value::as_array) {
+        for v in to.iter().filter_map(Value::as_str) {
+            reject_control_chars("to", v)?;
+        }
+    }
+    if let Some(headers) = config.get("headers").and_then(Value::as_object) {
+        for (name, value) in headers {
+            reject_control_chars("header name", name)?;
+            if let Some(v) = value.as_str() {
+                reject_control_chars("header value", v)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+impl EmailChannel {
+    /// Refuse control characters in every value that reaches lettre.
+    fn validate(&self, subject: &str) -> anyhow::Result<()> {
+        reject_control_chars("smtp_host", &self.smtp_host)?;
+        reject_control_chars("username", &self.username)?;
+        reject_control_chars("password", &self.password)?;
+        reject_control_chars("from", &self.from)?;
+        for to in &self.to {
+            reject_control_chars("to", to)?;
+        }
+        reject_control_chars("subject", subject)
+    }
+}
+
 #[async_trait::async_trait]
 impl NotificationChannel for EmailChannel {
     fn channel_type(&self) -> &'static str {
@@ -267,6 +320,8 @@ impl NotificationChannel for EmailChannel {
             AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor, message::header::ContentType,
             transport::smtp::authentication::Credentials,
         };
+
+        self.validate(&payload.title)?;
 
         let from_addr: lettre::message::Mailbox = self.from.parse()?;
         let mut builder = Message::builder()
@@ -616,6 +671,7 @@ pub fn build_channel(channel_type: &str, config: &serde_json::Value) -> anyhow::
             Ok(Box::new(TelegramChannel::new(token, chat_id)?))
         }
         "email" => {
+            validate_email_config(config)?;
             let smtp_host = config["smtp_host"].as_str().unwrap_or("127.0.0.1").to_string();
             #[allow(clippy::cast_possible_truncation)]
             let smtp_port = config["smtp_port"].as_u64().unwrap_or(25) as u16;
@@ -794,6 +850,10 @@ pub async fn create_notification(
     if !req.config_json.is_object() {
         return Err(ApiError::BadRequest("config_json must be a JSON object".to_owned()));
     }
+    if req.channel_type == "email" {
+        validate_email_config(&req.config_json)
+            .map_err(|e| ApiError::BadRequest(format!("invalid email config: {e}")))?;
+    }
     // Encrypt credentials before they touch the database. A missing/short
     // MASTER_KEY surfaces as a logged 500 rather than a plaintext write.
     req.config_json =
@@ -835,6 +895,10 @@ pub async fn update_notification(
         Some(incoming) => {
             if !incoming.is_object() {
                 return Err(ApiError::BadRequest("config_json must be a JSON object".to_owned()));
+            }
+            if existing.channel_type == "email" {
+                validate_email_config(incoming)
+                    .map_err(|e| ApiError::BadRequest(format!("invalid email config: {e}")))?;
             }
             Some(
                 prepare_config_for_storage(&existing.channel_type, incoming, Some(&existing.config_json))
@@ -921,8 +985,9 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
     use super::{
-        MAX_RATE_LIMIT_ENTRIES, NotifRateLimitKey, NotificationConfigView, SECRET_MASK, decrypt_config_with_key,
-        is_rate_limited, mark_sent, new_rate_limiter, prepare_config_with_key, redact_config, transport_failure,
+        EmailChannel, MAX_RATE_LIMIT_ENTRIES, NotifRateLimitKey, NotificationChannel, NotificationConfigView,
+        NotificationPayload, SECRET_MASK, decrypt_config_with_key, is_rate_limited, mark_sent, new_rate_limiter,
+        prepare_config_with_key, redact_config, transport_failure, validate_email_config,
     };
     use crate::notifications::LazyMasterKey;
     use chrono::Utc;
@@ -953,6 +1018,95 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
+    }
+
+    // ── SMTP injection defence in depth ───────────────────────────────────────
+
+    fn email_cfg() -> Value {
+        json!({
+            "smtp_host": "smtp.example.com",
+            "username": "alerts",
+            "password": "pw",
+            "from": "waf@example.com",
+            "to": ["ops@example.com"],
+        })
+    }
+
+    #[test]
+    fn email_config_with_clean_values_passes() {
+        validate_email_config(&email_cfg()).unwrap();
+    }
+
+    #[test]
+    fn email_config_rejects_line_breaks_and_control_chars() {
+        for (key, bad) in [
+            ("from", json!("waf@example.com\r\nBcc: x@evil.example")),
+            ("smtp_host", json!("smtp.example.com\nQUIT")),
+            ("username", json!("alerts\r")),
+            ("hello_name", json!("host\r\nRSET")),
+            ("to", json!(["ops@example.com\r\nRCPT TO:<x@evil.example>"])),
+            ("headers", json!({"X-A\r\nX-B": "v"})),
+            ("headers", json!({"X-A": "v\nX-B: w"})),
+            ("from", json!("waf@example.com\0")),
+        ] {
+            let mut cfg = email_cfg();
+            cfg[key] = bad;
+            assert!(validate_email_config(&cfg).is_err(), "{key} must be refused");
+        }
+    }
+
+    fn channel(from: &str, to: &str) -> EmailChannel {
+        EmailChannel {
+            smtp_host: "127.0.0.1".to_owned(),
+            smtp_port: 1,
+            username: String::new(),
+            password: String::new(),
+            from: from.to_owned(),
+            to: vec![to.to_owned()],
+        }
+    }
+
+    fn payload(title: &str) -> NotificationPayload {
+        NotificationPayload {
+            event_type: "test".to_owned(),
+            host_code: None,
+            title: title.to_owned(),
+            message: "body".to_owned(),
+            timestamp: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn email_channel_refuses_control_chars_before_lettre() {
+        assert!(
+            channel("waf@example.com", "ops@example.com")
+                .validate("subject")
+                .is_ok()
+        );
+        assert!(
+            channel("waf@example.com\r\nBcc: x@evil.example", "ops@example.com")
+                .validate("s")
+                .is_err()
+        );
+        assert!(
+            channel("waf@example.com", "ops@example.com\r\nX: y")
+                .validate("s")
+                .is_err()
+        );
+        assert!(
+            channel("waf@example.com", "ops@example.com")
+                .validate("a\nBcc: x")
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn email_send_fails_without_connecting_on_bad_subject() {
+        let err = channel("waf@example.com", "ops@example.com")
+            .send(&payload("hi\nBcc: x@evil.example"))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("control characters"), "{err}");
     }
 
     // ── ① Secrets never reach the wire ────────────────────────────────────────
