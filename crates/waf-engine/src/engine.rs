@@ -34,7 +34,7 @@ use crate::detection_sink::{
 };
 use crate::geoip::GeoIpService;
 use crate::rules::cluster_sync::{SyncedRuleStore, SyncedSemanticConfig};
-use crate::rules::engine::{CustomRuleMatch, CustomRulesEngine, RuleAction, from_db_rule};
+use crate::rules::engine::{CustomRuleMatch, CustomRulesEngine, RuleAction, from_db_rule, warn_not_loaded};
 use crate::rules::registry::RuleRegistry;
 use crate::semantic_sink::{
     EVENT_CHANNEL_CAPACITY, OBSERVATION_CHANNEL_CAPACITY, SemanticObservationSink, spawn_worker_if_runtime,
@@ -377,7 +377,7 @@ impl WafEngine {
                     Ok(rule) => {
                         by_host.entry(row.host_code.clone()).or_default().push(rule);
                     }
-                    Err(e) => warn!("Failed to parse custom rule {}: {:#}", row.id, e),
+                    Err(e) => warn_not_loaded(row, &e),
                 }
             }
             for (host_code, rules) in by_host {

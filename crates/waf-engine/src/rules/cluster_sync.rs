@@ -57,7 +57,7 @@ use waf_common::content_security_config::ContentSecurityConfig;
 use waf_storage::models::{AllowIp, AllowUrl, BlockIp, BlockUrl, CustomRule as DbCustomRule, SensitivePattern};
 
 use crate::checks::{RuntimeContentSecurityConfig, SensitiveCheck};
-use crate::rules::engine::{CustomRulesEngine, from_db_rule};
+use crate::rules::engine::{CustomRulesEngine, from_db_rule, warn_not_loaded};
 use crate::rules::registry::{Rule, RuleRegistry};
 use crate::rules::{IpRuleSet, UrlMatchType, UrlRule, UrlRuleSet};
 
@@ -495,7 +495,7 @@ impl SyncedRuleStore {
                     match serde_json::from_str::<DbCustomRule>(payload) {
                         Ok(row) => match from_db_rule(&row) {
                             Ok(custom) => custom_by_host.entry(row.host_code.clone()).or_default().push(custom),
-                            Err(e) => warn!("failed to rebuild synced custom rule {}: {e:#}", rule.id),
+                            Err(e) => warn_not_loaded(&row, &e),
                         },
                         Err(e) => warn!("failed to decode synced custom rule {}: {e}", rule.id),
                     }

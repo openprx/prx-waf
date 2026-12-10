@@ -96,7 +96,7 @@ http = "1"
 nix = { version = "0.31", features = ["user"] }
 
 # Phase 3 additions
-rhai = { version = "1", features = ["sync"] }
+rhai = { version = "1", features = ["sync", "metadata"] }
 aho-corasick = "1"
 serde_yaml = { package = "serde_yaml_ng", version = "0.10" }
 instant-acme = "0.8"

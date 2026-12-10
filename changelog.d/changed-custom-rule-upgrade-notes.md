@@ -11,6 +11,22 @@
   A stored script that names anything other than a request field, such as a
   misspelt `paht`, failed whenever its evaluation reached that name; it is now
   skipped at load with a warning naming the rule. A stored Block, Challenge or
-  Log rule whose script returns something other than a boolean or `()`, such
-  as a string, used to never match and now matches every request of its host:
-  look for the `Custom rule script failed` warning after upgrading.
+  Log script that fails on every request never matched, and would now match
+  every request of its host. The load therefore runs each script once on a
+  plain `GET /` request and skips, with a warning that names the rule and its
+  action, a script that calls a function name that no function has, such as
+  `path.startswith(..)` or `query.contain(..)`, and one that returns something
+  other than a boolean or `()` there, such as a bare `path`. Other failing
+  scripts still load and fail closed on the requests they fail on: failures
+  that depend on the request (a function called on a missing value, an index
+  past the end, a number that does not parse, a sandbox limit), a misspelt
+  function name in a branch that the plain request does not reach, and scripts
+  that fail on every request in another way, such as a known function called
+  with the wrong arguments, an unknown property (`path.lenght`) or a closure
+  that captures the variable it iterates (`Data race detected`). Before
+  upgrading, search the logs for `Rhai script error`: each such line is a
+  script that failed, so its rule did not match; a Block, Challenge or Log
+  rule whose script still fails after the upgrade matches instead. After
+  upgrading, look for the warnings `Custom rule skipped at load` and
+  `Custom rule script failed` and for the `custom_rule/script_failure`
+  counter, and fix or disable those rules.

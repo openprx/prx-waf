@@ -13,14 +13,19 @@
   (`ip`, `path`, `method`, `query`, `host`, `user_agent`, `referer`,
   `content_type`, `content_length`); any other name is refused when the rule
   is checked or loaded, and a `()` result (an `if` without `else`) counts as
-  no match. When a script fails at run time, for example because a large
-  request pushed it past one of these limits or its data made an index miss,
-  or when it returns something other than a boolean, a Block, Challenge or Log
-  rule now matches instead of letting the request through, and an Allow rule
-  still does not match. Each failure is counted in
+  no match. When the rule is checked or loaded, its script also runs once on
+  a plain `GET /` request and is refused if it calls a function name that no
+  function has, such as `path.startswith`, or returns something other than a
+  boolean or `()` there, since such a script fails on every request. When a
+  script fails at run time, for example because a large request pushed it past
+  one of these limits or its data made an index miss, or when it returns
+  something other than a boolean, a Block, Challenge or Log rule now matches
+  instead of letting the request through, and an Allow rule still does not
+  match. Each failure is counted in
   `prxwaf_budget_events_total{subsystem="custom_rule",limit="script_failure"}`
   and logged at most once a minute per rule, with the number of failures since
   the last warning and an escaped excerpt of the error. A stored rule whose
   script does not compile is skipped with one warning at load instead of
   failing on every request, an empty script field now means that the rule has
-  no script, and a stored `action_status` outside 100-599 now blocks with 403.
+  no script (Allow rules excepted; see the upgrade notes), and a stored
+  `action_status` outside 100-599 now blocks with 403.
