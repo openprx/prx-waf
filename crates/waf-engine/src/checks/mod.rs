@@ -578,12 +578,19 @@ impl Lane1Targets {
 /// Push `value` raw, then decoded and recursively decoded where those
 /// differ, under the three labels given.
 fn push_decoded_three(out: &mut Vec<Lane1Target>, labels: [&'static str; 3], value: &str) {
+    push_decoded_owned(out, labels, value.to_owned());
+}
+
+/// [`push_decoded_three`] for a value the caller owns, moved rather than
+/// copied.
+fn push_decoded_owned(out: &mut Vec<Lane1Target>, labels: [&'static str; 3], value: String) {
     let [raw, decoded_label, recursive_label] = labels;
-    out.push((raw, value.to_owned()));
-    let decoded = url_decode(value);
-    let recursive = url_decode_recursive(value);
+    let decoded = url_decode(&value);
+    let recursive = url_decode_recursive(&value);
     let recursive_differs = recursive != decoded;
-    if decoded != value {
+    let decoded_differs = decoded != value;
+    out.push((raw, value));
+    if decoded_differs {
         out.push((decoded_label, decoded));
     }
     if recursive_differs {
@@ -789,7 +796,11 @@ fn collect_raw_body(ctx: &RequestCtx, text: RawText, body: &mut Vec<Lane1Target>
     // grid (B58): its own first bytes show no mark, and may show the other
     // byte order's pattern. A body whose byte order no `charset` fixes is
     // read in every form an origin may read, one more copy each, named by
-    // its encoding (`TextEncoding`).
+    // its encoding (`TextEncoding`). Each form gets the copies the raw body
+    // gets (B61): decoded once and recursively, and JSON-unescaped, of its
+    // decoded-once copy for a form, as an origin that decodes the text and
+    // then the form or the JSON reads it.
+    let form = is_form_urlencoded(ctx.headers.get("content-type").map(String::as_str));
     let (encoding, offset) = match text {
         RawText::Whole => (
             body_processors::TextEncoding::of_body(
@@ -802,26 +813,65 @@ fn collect_raw_body(ctx: &RequestCtx, text: RawText, body: &mut Vec<Lane1Target>
         RawText::Window { encoding, offset } => (encoding, offset),
     };
     if let Some(encoding) = encoding {
-        let text = encoding.text(offset, &ctx.body_preview);
-        if let Some(unescaped) = body_processors::json_unescape_once(&text) {
-            body.push(("body(transcoded-json-unescaped)", unescaped));
-        }
-        body.push(("body(transcoded)", text));
-        for (form, text) in encoding.other_texts(offset, &ctx.body_preview) {
-            body.push((transcoded_label(form), text));
+        push_transcoded(body, TRANSCODED, encoding.text(offset, &ctx.body_preview), form);
+        for (encoding, text) in encoding.other_texts(offset, &ctx.body_preview) {
+            push_transcoded(body, transcoded_labels(encoding), text, form);
         }
     }
 }
 
-/// The Lane 1 target name of a body read in the UTF-16 or UTF-32 form
-/// `form` besides its first (`body(transcoded)`).
-const fn transcoded_label(form: body_processors::Encoding) -> &'static str {
+/// Push one transcoded form of the body under `labels` (the form, decoded
+/// once, recursively decoded, JSON-unescaped), with the copies the raw body
+/// gets: JSON-unescaped of its decoded-once copy when the body is a `form`.
+fn push_transcoded(body: &mut Vec<Lane1Target>, labels: [&'static str; 4], text: String, form: bool) {
+    let [raw, decoded, recursive, unescaped] = labels;
+    let first = body.len();
+    let plain = (!form).then(|| body_processors::json_unescape_once(&text)).flatten();
+    push_decoded_owned(body, [raw, decoded, recursive], text);
+    if form {
+        push_json_unescaped(body, first, unescaped);
+    } else if let Some(plain) = plain {
+        body.push((unescaped, plain));
+    }
+}
+
+/// The Lane 1 target names of a body's first transcoded form.
+const TRANSCODED: [&str; 4] = [
+    "body(transcoded)",
+    "body(transcoded-decoded)",
+    "body(transcoded-decoded-recursive)",
+    "body(transcoded-json-unescaped)",
+];
+
+/// The Lane 1 target names of a body read in the UTF-16 or UTF-32 form
+/// `form` besides its first ([`TRANSCODED`]).
+const fn transcoded_labels(form: body_processors::Encoding) -> [&'static str; 4] {
     match form {
-        body_processors::Encoding::Utf16Le => "body(transcoded-utf-16le)",
-        body_processors::Encoding::Utf16Be => "body(transcoded-utf-16be)",
-        body_processors::Encoding::Utf32Le => "body(transcoded-utf-32le)",
-        body_processors::Encoding::Utf32Be => "body(transcoded-utf-32be)",
-        body_processors::Encoding::Utf8 | body_processors::Encoding::Latin1 => "body(transcoded)",
+        body_processors::Encoding::Utf16Le => [
+            "body(transcoded-utf-16le)",
+            "body(transcoded-utf-16le-decoded)",
+            "body(transcoded-utf-16le-decoded-recursive)",
+            "body(transcoded-utf-16le-json-unescaped)",
+        ],
+        body_processors::Encoding::Utf16Be => [
+            "body(transcoded-utf-16be)",
+            "body(transcoded-utf-16be-decoded)",
+            "body(transcoded-utf-16be-decoded-recursive)",
+            "body(transcoded-utf-16be-json-unescaped)",
+        ],
+        body_processors::Encoding::Utf32Le => [
+            "body(transcoded-utf-32le)",
+            "body(transcoded-utf-32le-decoded)",
+            "body(transcoded-utf-32le-decoded-recursive)",
+            "body(transcoded-utf-32le-json-unescaped)",
+        ],
+        body_processors::Encoding::Utf32Be => [
+            "body(transcoded-utf-32be)",
+            "body(transcoded-utf-32be-decoded)",
+            "body(transcoded-utf-32be-decoded-recursive)",
+            "body(transcoded-utf-32be-json-unescaped)",
+        ],
+        body_processors::Encoding::Utf8 | body_processors::Encoding::Latin1 => TRANSCODED,
     }
 }
 
