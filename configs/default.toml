@@ -862,7 +862,7 @@ outbound_anomaly_score_threshold = 4  # tx.outbound_anomaly_score_threshold — 
 # body. 0 = off (each key). Watch prxwaf_budget_events_total{subsystem="crs",
 # limit="body_deadline_ms"}. Sizing and hardware: docs/dos-budget.md §2.3.
 body_deadline_ms = 100
-body_deadline_ms_per_mib = 8900      # 1.5x the costliest benign body at paranoia 1 on efficiency cores
+body_deadline_ms_per_mib = 9100      # 1.5x the costliest benign body at paranoia 1 on efficiency cores
 
 # ── Rule-hit audit log ────────────────────────────────────────────────────────
 # One line per CRS rule that matched, plus one line for the anomaly-score verdict,

@@ -36,13 +36,16 @@
 //! What the figures size:
 //!
 //! * The paranoia factor of level n: the costliest benign shape's median at
-//!   level n over the same at level 1, fast column, rounded up to a tenth.
+//!   level n over the same at level 1, fast column, rounded up to a tenth,
+//!   and never below the factor of level n - 1: a level evaluates every rule
+//!   of the levels below it, so a lower figure is noise.
 //! * The rate: 1.5 times the costliest benign shape's slowest run at level 1,
 //!   efficiency column, rounded up to 100 ms.
 //!
 //! The crafted shapes look for bodies that cost more per byte than benign
-//! traffic. Several do, about twice the benign worst at level 1; they match
-//! no rule, so refusing them is acceptable, and they do not size the budget.
+//! traffic. Several do, up to about twice the benign worst at level 1 and
+//! about 1.5 times at levels 2 to 4; they match no rule, so refusing them is
+//! acceptable, and they do not size the budget.
 //!
 //! `CRS_COST_RUNS` (default 5) and `CRS_COST_EFFICIENCY_RUNS` (default 3)
 //! set the runs per shape and level; `CRS_COST_EFFICIENCY=0` skips the
@@ -382,11 +385,14 @@ fn repo_root() -> PathBuf {
 }
 
 /// An engine from the shipped `configs/default.toml`, Lane 2 off, with the
-/// CRS body budget at `owasp`, on the real inspection clocks.
+/// CRS body budget at `owasp`, on the real inspection clocks. The request
+/// body data limit (`[content_security.body] max_data_bytes`) is off: it is a
+/// bound of its own, and the CRS is measured over whole bodies of any size.
 fn engine(owasp: OwaspConfig) -> Result<WafEngine, AnyError> {
     std::env::set_current_dir(repo_root())?;
     let mut cfg = load_config("configs/default.toml")?;
     cfg.content_security.enabled = false;
+    cfg.content_security.body.max_data_bytes = 0;
     let content_security = RuntimeContentSecurityConfig::compile(&cfg.content_security)?;
     assert!(
         !content_security.lane1_cpu_clock.is_wall(),
@@ -633,11 +639,16 @@ fn spawn_efficiency_child(level: u8) -> Option<(Child, std::thread::JoinHandle<S
     Some((child, reader))
 }
 
-/// The child's rows: `(level, shape index) -> cell`.
+/// The child's rows: `(level, shape index) -> cell`. A row may start part
+/// way through a line: the test harness prints `test <name> ... ` without a
+/// newline before the test's own first line.
 fn parse_rows(text: &str) -> HashMap<(u8, usize), Cell> {
     let mut rows = HashMap::new();
     for line in text.lines() {
-        let fields: Vec<&str> = line.split('\t').collect();
+        let Some(start) = line.find(ROW) else {
+            continue;
+        };
+        let fields: Vec<&str> = line.get(start..).unwrap_or_default().split('\t').collect();
         if let [ROW, level, index, median, max, sub_floor, refused, runs] = fields.as_slice()
             && let (Ok(level), Ok(index), Ok(median), Ok(max), Ok(sub_floor_ms), Ok(refused), Ok(runs)) = (
                 level.parse(),
@@ -766,7 +777,8 @@ async fn crs_cpu_time_per_mib_of_body() -> TestResult {
             .filter(|&(at, index, _)| at == level && shapes.get(index).is_some_and(|shape| !shape.benign))
             .map(|(_, index, cell)| (cell.median, shapes.get(index).map_or("?", |shape| shape.name)))
             .fold((0.0, "none"), |worst, next| if next.0 > worst.0 { next } else { worst });
-        let factor = ceil_to(benign / fast_base * 10.0, 1.0);
+        let measured = ceil_to(benign / fast_base * 10.0, 1.0);
+        let factor = factors.last().map_or(measured, |&below: &u64| measured.max(below));
         factors.push(factor);
         let (slow_benign, _) = benign_worst(&shapes, slow_cells(), level, |c| c.median);
         let slow_ratio = if efficiency.is_empty() {
@@ -776,12 +788,14 @@ async fn crs_cpu_time_per_mib_of_body() -> TestResult {
         };
         println!(
             "  PL{level}: benign worst {benign:.0} ({benign_shape}), {:.2}x PL1; crafted worst {:.0} ({}), {:.1}x \
-             benign; factor {:.1} (efficiency column {slow_ratio}x PL1); shipped {:.1}",
+             benign; factor {:.1}, at least the level below's (measured {:.1}; efficiency column {slow_ratio}x \
+             PL1); shipped {:.1}",
             benign / fast_base,
             crafted.0,
             crafted.1,
             crafted.0 / benign,
             f64::from(u32::try_from(factor).unwrap_or(u32::MAX)) / 10.0,
+            f64::from(u32::try_from(measured).unwrap_or(u32::MAX)) / 10.0,
             f64::from(SHIPPED_FACTOR_TENTHS.get(usize::from(level) - 1).copied().unwrap_or(0)) / 10.0,
         );
     }
@@ -819,4 +833,21 @@ async fn crs_cpu_time_per_mib_of_body() -> TestResult {
         }
     );
     Ok(())
+}
+
+/// A child's first row follows the test harness's `test <name> ... ` on the
+/// same line; it must count like the others, or the first shape's
+/// efficiency cell goes missing.
+#[test]
+fn a_row_after_the_harness_prefix_is_parsed() {
+    let text = format!(
+        "running 1 test\ntest {TEST_NAME} ... {ROW}\t1\t0\t800.0\t812.5\t40.0\t0\t3\n{ROW}\t1\t1\t4444.0\t5042.0\t342.0\t1\t3\nok\n"
+    );
+    let rows = parse_rows(&text);
+    assert_eq!(rows.len(), 2);
+    let first = rows
+        .get(&(1, 0))
+        .map(|cell| (cell.median, cell.max, cell.sub_floor_ms, cell.refused, cell.runs));
+    assert_eq!(first, Some((800.0, 812.5, 40.0, 0, 3)));
+    assert_eq!(rows.get(&(1, 1)).map(|cell| cell.refused), Some(1));
 }

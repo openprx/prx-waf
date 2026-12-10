@@ -340,7 +340,7 @@ async fn the_budget_refuses_in_the_predicted_window() -> TestResult {
 }
 
 /// A host at paranoia level 2 gets the level 1 budget times its factor
-/// (2.2) for the same body: the refusal names the scaled budget, and a body
+/// (2.0) for the same body: the refusal names the scaled budget, and a body
 /// window a level 1 host is refused for passes at level 2, although level 2
 /// evaluates more rules over it.
 #[tokio::test]
@@ -362,7 +362,7 @@ async fn a_paranoia_level_2_host_gets_a_larger_budget_for_the_same_body() -> Tes
         (
             &level2,
             12,
-            "the 495 ms budget ((100 ms + 2000 ms/MiB) x 2.2 at paranoia level 2)",
+            "the 450 ms budget ((100 ms + 2000 ms/MiB) x 2.0 at paranoia level 2)",
         ),
     ] {
         let mut flight = Flight::start(&engine, request(host, n, WINDOW)).await?;
@@ -372,17 +372,17 @@ async fn a_paranoia_level_2_host_gets_a_larger_budget_for_the_same_body() -> Tes
         assert!(detail.contains(budget), "{detail}");
     }
 
-    // One window that costs 260 ms at level 1, past its 225 ms. Level 2
+    // One window that costs 250 ms at level 1, past its 225 ms. Level 2
     // reads the clock once more for every rule it adds, and stays inside its
-    // 495 ms as long as it evaluates less than 1.8x the rules (about 1.6x
+    // 450 ms as long as it evaluates less than 1.75x the rules (about 1.6x
     // with the shipped CRS).
     let reads1 = calibrate(&engine, &clock, &level1).await?;
     let reads2 = calibrate(&engine, &clock, &level2).await?;
     assert!(
-        reads2 > reads1 && reads2 * 5 < reads1 * 9,
-        "level 2 must evaluate more rules than level 1, and less than 1.8x: {reads1} vs {reads2} clock reads"
+        reads2 > reads1 && reads2 * 4 < reads1 * 7,
+        "level 2 must evaluate more rules than level 1, and less than 1.75x: {reads1} vs {reads2} clock reads"
     );
-    let step = Duration::from_millis(260).as_nanos() / u128::from(reads1);
+    let step = Duration::from_millis(250).as_nanos() / u128::from(reads1);
     clock.set_step(Duration::from_nanos(u64::try_from(step)?));
     let mut flight = Flight::start(&engine, request(&level1, 13, WINDOW)).await?;
     let decision = flight.window(prose(WINDOW)).await;

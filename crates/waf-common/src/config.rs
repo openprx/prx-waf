@@ -451,7 +451,7 @@ pub const DEFAULT_CRS_BODY_DEADLINE_MS: u64 = 100;
 /// paranoia level 1 on efficiency cores, measured by
 /// `crates/waf-engine/tests/crs_body_cost_timing.rs` and rounded up to 100 ms
 /// (`docs/dos-budget.md` §2.3).
-pub const DEFAULT_CRS_BODY_DEADLINE_MS_PER_MIB: u64 = 8900;
+pub const DEFAULT_CRS_BODY_DEADLINE_MS_PER_MIB: u64 = 9100;
 
 /// Smallest non-zero [`OwaspConfig::body_deadline_ms`]: a base that a busy
 /// host's cache misses alone can exceed would refuse ordinary requests.
