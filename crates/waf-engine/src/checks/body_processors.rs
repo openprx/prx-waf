@@ -353,6 +353,12 @@ pub struct StructuredWindow {
     /// with the same 4 KiB overlap as a fragment, so the rendering stays
     /// within about 1.5 times the window plus that overlap.
     pub lane1_members: Option<String>,
+    /// Bytes of text the window's readings other than its own bytes produced
+    /// (B61): the UTF-8 text of a UTF-16 or UTF-32 body, the NUL-stripped
+    /// bytes its mirror reads, and a multipart window's
+    /// [`MultipartWindow::reading_bytes`]. The CRS body budget counts it
+    /// with the window's bytes (`docs/dos-budget.md` §2.3).
+    pub reading_bytes: u64,
 }
 
 /// Append one `name=value` entry to a Lane 1 rendering (B53 D8). A member
@@ -1748,6 +1754,7 @@ impl StructuredBodyScanner {
                 transcoder.transcode(new, &mut buf);
                 let at = self.decoded;
                 self.decoded = self.decoded.saturating_add(len_u64(&buf));
+                out.reading_bytes = out.reading_bytes.saturating_add(len_u64(&buf));
                 decoded = buf;
                 (decoded.as_slice(), at)
             }
@@ -1788,6 +1795,7 @@ impl StructuredBodyScanner {
                     scanner.desync(abs);
                 }
                 let window = scanner.feed(text, at);
+                out.reading_bytes = out.reading_bytes.saturating_add(window.reading_bytes);
                 if lane1 {
                     // B58: the fields as a form shows them, the shape Lane 1
                     // is tuned for (D8's rendering), one entry per member.
@@ -1828,6 +1836,7 @@ impl StructuredBodyScanner {
                 // Its opening never hands the body to the XML scanner.
                 mirror.feed(&stripped, self.mirrored, &mut emitter, &mut scratch);
                 self.mirrored = self.mirrored.saturating_add(len_u64(&stripped));
+                out.reading_bytes = out.reading_bytes.saturating_add(len_u64(&stripped));
             }
             if mirror.is_off() {
                 self.mirror = None;

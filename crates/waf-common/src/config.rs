@@ -417,7 +417,9 @@ pub struct OwaspConfig {
     /// time one request's body may cost, before the per-MiB allowance.
     ///
     /// The budget is `body_deadline_ms` plus [`Self::body_deadline_ms_per_mib`]
-    /// for every MiB of body the CRS has inspected, times a factor fixed in
+    /// for every MiB of body text the CRS has been handed (the body's bytes,
+    /// and the text of every UTF-16 or UTF-32 reading of them, each reading
+    /// counted), times a factor fixed in
     /// code for the host's paranoia level (1.0 at level 1, more at the levels
     /// that evaluate more rules), charged over the body windows of the
     /// request; the header phase is not charged. It is checked
@@ -431,9 +433,11 @@ pub struct OwaspConfig {
     /// 10 000 is rejected. Default [`DEFAULT_CRS_BODY_DEADLINE_MS`].
     #[serde(default = "default_body_deadline_ms")]
     pub body_deadline_ms: u64,
-    /// What the CRS body budget grows by for every MiB of body the CRS
-    /// inspects, in milliseconds (B56): the CRS CPU time one MiB of body may
-    /// cost, so a large benign body is not refused for its size.
+    /// What the CRS body budget grows by for every MiB of body text the CRS
+    /// is handed, in milliseconds (B56): the CRS CPU time one MiB of text may
+    /// cost, so a large benign body is not refused for its size. A body read
+    /// only as its bytes is that many MiB of text; each UTF-16 or UTF-32
+    /// reading of a body or a field value adds its own text (B61).
     ///
     /// `0` switches the budget off, as does a zero [`Self::body_deadline_ms`];
     /// above 60 000 is rejected. Default
@@ -505,9 +509,9 @@ pub const DEFAULT_CRS_BODY_DEADLINE_MS: u64 = 100;
 /// Shipped default for [`OwaspConfig::body_deadline_ms_per_mib`].
 ///
 /// 1.5 times the CRS CPU time per MiB of the costliest benign body shape at
-/// paranoia level 1 on efficiency cores, measured by
-/// `crates/waf-engine/tests/crs_body_cost_timing.rs` and rounded up to 100 ms
-/// (`docs/dos-budget.md` §2.3).
+/// paranoia level 1 on efficiency cores when it was set, measured by
+/// `crates/waf-engine/tests/crs_body_cost_timing.rs` and rounded up to 100 ms;
+/// `docs/dos-budget.md` §2.3 has the figures since, per MiB of text.
 pub const DEFAULT_CRS_BODY_DEADLINE_MS_PER_MIB: u64 = 2700;
 
 /// Smallest non-zero [`OwaspConfig::body_deadline_ms`]: a base that a busy

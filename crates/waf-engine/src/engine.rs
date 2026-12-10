@@ -1754,6 +1754,9 @@ impl WafEngine {
         }
         let content_security = self.content_security.load();
         let clocks = content_security.config();
+        // The window's bytes and the text of its other readings (B61): the
+        // text the CRS is handed, which the allowance counts.
+        let readings = structured.as_ref().map_or(0, |window| window.reading_bytes);
         let (memo, budget) = state.crs_mut();
         let mut deadline = CrsBodyDeadline::start(
             budget,
@@ -1761,6 +1764,7 @@ impl WafEngine {
             &clocks.lane1_clock,
             &clocks.lane1_cpu_clock,
             ctx.body_preview.len(),
+            readings,
         );
         let result = self
             .owasp

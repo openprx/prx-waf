@@ -227,6 +227,11 @@ pub struct MultipartWindow {
     /// `content_security.body.max_data_bytes` does not count. The line break
     /// before a delimiter line is counted with the payload it ends.
     pub file_bytes: u64,
+    /// Bytes of UTF-8 text the transcoded readings of field values produced
+    /// in this window (B61), every reading counted: text the rules read
+    /// besides the window's own bytes, which the CRS body budget counts with
+    /// them (`docs/dos-budget.md` §2.3).
+    pub reading_bytes: u64,
 }
 
 /// Where the scanner is in the envelope.
@@ -423,7 +428,12 @@ impl Fragment {
                 .saturating_sub(MAX_CHAR_BYTES / 2)
                 .max(1);
             let (head, tail) = bytes.split_at_checked(room.min(bytes.len())).unwrap_or((bytes, &[]));
+            let before = self.buf.len();
             transcoder.transcode(head, &mut self.buf);
+            out.window.reading_bytes = out
+                .window
+                .reading_bytes
+                .saturating_add(len_u64(self.buf.len().saturating_sub(before)));
             bytes = tail;
             if self.buf.len().saturating_add(2 * MAX_CHAR_BYTES) >= FRAGMENT_BYTES {
                 self.flush(sink, out);

@@ -299,9 +299,11 @@ The worst case per body byte about doubles (2.6 times at 10 MiB), and ASCII
 declared as `utf-16` costs about 35 times what plain ASCII does, as much as the
 costliest bytes did before. A UTF-16LE field of CJK text, whose bytes are all
 at or above 0x80, costs about 5.9 s/MiB, and 8.1 s/MiB under a bare `utf-16`.
-The CRS time budget for request bodies bounds this; its default is set by a
-release calibration step after all body-coverage changes are merged, with
-these shapes, benign UTF-16 uploads among them, in its harness.
+The CRS body budget (§2.3) bounds this, and counts what causes it: each
+reading's text is added to the text the budget allows for, so a field read
+in two or three forms gets the allowance of the text it is read as, and
+benign UTF-16 uploads, which the calibration harness measures, are not
+refused for being read more than once.
 
 A `charset` is ASCII-compatible when every byte below 0x80 that stands alone
 is its ASCII character and no escape or shift sequence turns ASCII bytes into
@@ -1787,7 +1789,7 @@ config that omits the keys and one that spells them out behave identically.
 
 | Key | Default | Applies to | Exceed |
 |---|---|---|---|
-| `owasp.body_deadline_ms` + `body_deadline_ms_per_mib` | (100 ms + 2700 ms per MiB) x the host's paranoia factor: 1.0 / 2.0 / 2.5 / 2.5 at levels 1 / 2 / 3 / 4 (`0` = off, each key) | CRS CPU over body windows per request | **reject** — `403`, rule `CRS-LIMIT-001`, once the CRS has read 64 KiB of body |
+| `owasp.body_deadline_ms` + `body_deadline_ms_per_mib` | (100 ms + 2700 ms per MiB of body text the CRS reads: the bytes and each further reading of them) x the host's paranoia factor: 1.0 / 2.0 / 2.5 / 2.5 at levels 1 / 2 / 3 / 4 (`0` = off, each key) | CRS CPU over body windows per request | **reject** — `403`, rule `CRS-LIMIT-001`, once the CRS has read 64 KiB of body |
 
 **What it bounds.** The CRS reads every body window (§1.2) with linear-time
 engines, so its cost per request grows with the body, and the rate depends on
@@ -1806,9 +1808,34 @@ prose cost six to eight times what ASCII JSON does.
 
 **How the budget is sized.** Each request gets a CRS allowance of the host's
 paranoia factor times `body_deadline_ms` plus `body_deadline_ms_per_mib` for
-every MiB of body the CRS has been given, the 4 KiB overlap each window
-replays included; the bytes are added when a window is fed, so the allowance
-grows with the body. Over it the request is refused.
+every MiB of body text the CRS has been handed; it is added when a window is
+fed, so the allowance grows with the body. Over it the request is refused.
+
+* **The text** of a window is its bytes, the 4 KiB overlap each window
+  replays included, plus the text of every other reading the WAF gives the
+  CRS of them, each reading counted (B61): a UTF-16 or UTF-32 body
+  transcoded to UTF-8 (§2.2), and the NUL-stripped bytes its mirror reads;
+  and each UTF-16 or UTF-32 reading of a multipart field value (§1.3). A body read only as its bytes counts its bytes, as
+  before. The bytes count at their size; their text is the same, or larger
+  where U+FFFD replaces bytes that are not UTF-8, which is the costliest
+  benign shape the rate is sized on. A reading counts the UTF-8 it produced:
+  at most 1.5 bytes per byte read for UTF-16 (a CJK character, or a U+FFFD
+  for a lone surrogate), at most one for UTF-32.
+* **How many readings.** The specification caps them (§1.3, §2.2): a whole
+  body is read as its bytes, in one transcoded form, and, when its zero
+  bytes alone name that form (a sniffed body), as its mirror, at most 3.5
+  times its bytes in text; a field value is read as its bytes and in at
+  most three transcoded forms, three only when a byte-order mark of the
+  other width opens a value whose `charset` fixes no byte order. The
+  readings read a window's new bytes, never the overlap. So the text of a
+  body is at most about five times its bytes (a field value: its bytes, two
+  UTF-16 forms at 1.5 and one UTF-32 at 1), and the bound stays linear in
+  the body: a UTF-16 field whose `charset` names the byte order is read
+  twice (about 2.5 times its bytes for CJK, 1.5-2 for Latin prose), one
+  whose `charset` does not, three times (about 4 times for CJK).
+* **The floor** (below) counts the body's bytes, never the text of their
+  readings: a small body is never refused because it is read more than
+  once.
 
 * **The level** is the one the CRS evaluates the request at: the host's
   `defense_json.owasp_paranoia`, or 1 when the host sets none (there is no
@@ -1835,7 +1862,14 @@ grows with the body. Over it the request is refused.
   load average 18-26). A second run, at the new keys and a load of 18-71,
   measured 1440 ms per MiB (`json-unicode-prose`), which would give 2200; the
   rate keeps the higher figure. Before the CRS read its class escapes as
-  ASCII the same method gave 9100.
+  ASCII the same method gave 9100. Since the budget counts the text of every
+  reading (B61), the harness also measures UTF-16 and UTF-32 bodies and form
+  fields: the costliest of them, a UTF-16 CJK field whose `charset` names no
+  byte order, read as its bytes and in two forms, costs 1929 ms per MiB of
+  text at its slowest on the efficiency cores (load 9-29), above every body
+  read only as its bytes (1430, `json-cjk-no-blanks`). The rule would give
+  2900; the rate stays 2700, 1.4 times that shape, and no run of it was
+  refused.
 * **The reference host** is the development machine the figures below were
   taken on: an Apple M2 Max, 8 performance and 4 efficiency cores, macOS. The
   efficiency cores stand in for slower server hardware: the same body costs
@@ -1847,10 +1881,14 @@ What that leaves, per level, for the costliest benign body:
 
 | Level | Budget per MiB | Benign worst, performance cores | Benign worst, efficiency cores (slowest run) | Headroom on efficiency cores |
 |---|---|---|---|---|
-| 1 | 2.7 s | 0.34 s | 1.8 s | 1.5x |
-| 2 | 5.4 s | 0.54 s | 2.2 s | 2.5x |
-| 3 | 6.75 s | 0.52 s | 2.3 s | 3.0x |
-| 4 | 6.75 s | 0.57 s | 2.3 s | 2.9x |
+| 1 | 2.7 s | 0.34 s (0.59 s) | 1.8 s (1.93 s) | 1.5x (1.4x) |
+| 2 | 5.4 s | 0.54 s (0.78 s) | 2.2 s (2.53 s) | 2.5x (2.1x) |
+| 3 | 6.75 s | 0.52 s (0.78 s) | 2.3 s (2.60 s) | 3.0x (2.6x) |
+| 4 | 6.75 s | 0.57 s (0.78 s) | 2.3 s (2.62 s) | 2.9x (2.6x) |
+
+In brackets: per MiB of text, with the UTF-16 multipart fields, in the
+run of the text count (below), where they are the benign worst at every
+level.
 
 **A backstop, not a fix.** The budget does not make the CRS cheaper; the
 ASCII class escapes (below) did, and the rate was measured after them. It is
@@ -1885,7 +1923,7 @@ is the inspection clock Lane 1's deadline uses (§2.2).
 
 **A request under 64 KiB of body is never refused for time.** The budget
 refuses only once the CRS has been given at least 64 KiB of body, the window
-being read included. Below that the time is still charged, so a request that
+being read included, whatever its readings. Below that the time is still charged, so a request that
 reaches 64 KiB with its allowance already spent is refused at the first check
 of the window that reaches it. The 64 KiB is fixed, not a configuration key.
 What that leaves unbounded is one window's worth: a body just under 64 KiB
@@ -1897,8 +1935,8 @@ at levels 1 to 4 for the costliest crafted ones (122 ms benign and 394 ms,
 **What a refusal does.**
 
 * The request is refused with `403`, rule `CRS-LIMIT-001`, `phase = owasp`,
-  with a detail naming the keys, the allowance, the time spent and the MiB
-  read. It is not reported to the community feed: the client went over a limit,
+  with a detail naming the keys, the allowance, the time spent, the MiB of
+  body read and the MiB of text read. It is not reported to the community feed: the client went over a limit,
   it was not seen attacking.
 * A window whose evaluation had already settled the verdict before the budget
   ran out keeps that verdict and its rule: a `deny` rule that matched, or an
@@ -1924,20 +1962,29 @@ with no time limit, as before, and the load logs a WARN saying the budget is
 or 10 to 10000, `body_deadline_ms_per_mib` is at most 60000.
 
 **Bound at the defaults.** CRS body work is at most the factor times (100 ms
-plus 2700 ms per MiB of body read), plus one rule and one window's view. The
+plus 2700 ms per MiB of text read), plus one rule and one window's view. The
 body data limit (§2.2) comes first: a body whose counted data passes 1 MiB is
 refused with 413 at the window that crosses it, so the CRS reads at most 1 MiB
 of a parsed or text body, 1.06 MiB with the overlap: about 3.0 s at level 1,
-5.9 s at level 2 and 7.4 s at levels 3 and 4. The data limit does not count
-multipart file payloads or `opaque_types` bodies, and it does not stop the CRS
-with `over_data_limit = "allow"`, with `max_data_bytes = 0` or in a `log_only`
+5.9 s at level 2 and 7.4 s at levels 3 and 4 for a body read only as its
+bytes. Every reading beside the bytes is of counted data (a UTF-16 or
+UTF-32 body or field value; file payloads are read only as their bytes),
+so its text adds at most four times that 1 MiB: at most about 5.1 MiB of
+text, 13.8 s at level 1, 27.5 s at level 2 and 34.4 s at levels 3 and 4,
+for a crafted body. The data limit does not count multipart file payloads or
+`opaque_types` bodies, and it does not stop the CRS with
+`over_data_limit = "allow"`, with `max_data_bytes = 0` or in a `log_only`
 host. There the budget is the only bound on the 10 MiB the gateway inspects by
 default (§1.2): about 29 s at level 1, 58 s at level 2 and 72 s at levels 3
-and 4, the overlap included. That ceiling is loose because it sits above the
-benign cost of slow cores; what it rules out is a body that costs more per
-byte than 1.5 times the benign worst there.
+and 4, the overlap included, for a body read only as its bytes, and, for a
+crafted one whose every byte is a field value read in three forms, about
+50.7 MiB of text: 137 s, 274 s and 342 s. That ceiling is loose because it
+sits above the benign cost of slow cores; what it rules out is a body that
+costs more per MiB of text than 1.4 times the benign worst there. The
+crafted multipart shapes the harness measures (below) cost at most 3.3 s per
+MiB of text on the efficiency cores, and none was refused.
 
-**Measured: CRS CPU time per MiB of body.** One command prints the table
+**Measured: CRS CPU time per MiB of text.** One command prints the table
 below and the factors and rate derived from it:
 
 ```text
@@ -1949,7 +1996,8 @@ CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
 inspects 1 MiB bodies as the gateway inspects them, 64 KiB windows with the
 4 KiB overlap, with the shipped CRS at paranoia levels 1 to 4 and Lane 1,
 Lane 2 and the body data limit off. The figure is the budget's own charge
-divided by the bytes the CRS read. The performance-core column runs in the
+divided by the text the CRS read, the unit the allowance counts; for a body
+read only as its bytes that is its bytes. The performance-core column runs in the
 test process at the default scheduling class, 5 runs per shape and level;
 the efficiency-core column runs in one child per level started under
 `taskpolicy -b`, which macOS confines to the efficiency cores, 3 runs each
@@ -1994,6 +2042,42 @@ in either column. Medians, CPU ms per MiB:
 | crafted: json-records-unicode-spaces | 335 | 493 | 468 | 478 | 836 | 2080 | 2163 | 2190 |
 | crafted: xml-nbsp-text | 633 | 714 | 715 | 717 | 1354 | 3149 | 3140 | 3142 |
 | crafted: json-records-unicode-digits | 410 | 536 | 551 | 556 | 1767 | 2464 | 2553 | 2575 |
+
+The bodies and fields with more than one reading (B61) were measured in a
+later run, per MiB of text, the unit the budget counts since: release build
+with LTO off and 16 codegen units, 5 runs and 3 on the efficiency cores,
+1-minute load average 9-29 (5-minute 14-18). On the performance cores the
+shapes above measured within 15 % of the table; no benign run was refused at
+any level in either column, and the three costliest crafted JSON shapes were
+refused on the efficiency cores at level 1, as before. Medians, CPU ms per MiB of text:
+
+| Shape | PL1 | PL2 | PL3 | PL4 | PL1 eff. | PL2 eff. | PL3 eff. | PL4 eff. |
+|---|---|---|---|---|---|---|---|---|
+| json-cjk-no-blanks | 319 | 438 | 465 | 472 | 1351 | 1423 | 1490 | 1506 |
+| u16-json-ascii | 106 | 172 | 171 | 237 | 441 | 509 | 577 | 600 |
+| u16-json-unicode-prose | 155 | 212 | 226 | 233 | 527 | 712 | 739 | 733 |
+| u16-json-cjk-prose | 167 | 229 | 241 | 245 | 448 | 731 | 799 | 785 |
+| u16-json-cjk-no-blanks | 167 | 228 | 242 | 240 | 567 | 771 | 777 | 804 |
+| u16le-json-cjk-prose | 167 | 228 | 242 | 239 | 576 | 756 | 826 | 874 |
+| u16-json-cjk-prose-two-forms | 167 | 229 | 237 | 242 | 580 | 828 | 824 | 819 |
+| u16-json-ascii-two-forms | 102 | 153 | 166 | 170 | 362 | 529 | 626 | 620 |
+| u16-xml-unicode | 91 | 119 | 127 | 126 | 278 | 382 | 418 | 440 |
+| u16le-xml-unicode | 93 | 119 | 127 | 127 | 298 | 394 | 423 | 420 |
+| u16-mp-le-cjk | 586 | 748 | 775 | 774 | 1826 | 2442 | 2474 | 2487 |
+| u16-mp-bare-cjk-le | 547 | 693 | 701 | 701 | 1847 | 1904 | 1676 | 1706 |
+| u16-mp-bare-cjk-be | 543 | 666 | 684 | 673 | 1819 | 1448 | 1624 | 1702 |
+| u16-mp-le-prose | 233 | 302 | 316 | 382 | 606 | 612 | 862 | 956 |
+| u16-mp-bare-prose-be | 202 | 283 | 328 | 297 | 642 | 758 | 902 | 893 |
+| u16-mp-bare-ascii-be | 284 | 351 | 364 | 365 | 758 | 1112 | 1191 | 1197 |
+| crafted: u32-mp-utf16-mark-cjk | 569 | 687 | 707 | 703 | 1267 | 2294 | 2332 | 2389 |
+| crafted: u16-mp-bare-80-80 | 716 | 808 | 930 | 820 | 2166 | 2729 | 3310 | 3322 |
+
+A UTF-16 field costs more per MiB of text than a UTF-16 body: the CRS reads
+its bytes, U+FFFD for every byte at or above 0x80, as an argument and in
+the body, besides its UTF-16 text. A body whose `charset` names no byte
+order (`-two-forms`, .NET's `Encoding.Unicode`) is refused on a host
+without Lane 1 (`BODY-CHARSET-001`, §2.2); the harness measures its CRS
+cost all the same.
 
 JSON of Unicode prose now costs about 1.5 times ASCII JSON at level 1 and
 1.4 times at level 4 on the performance cores, where it cost six to eight
