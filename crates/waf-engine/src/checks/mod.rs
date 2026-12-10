@@ -1,4 +1,5 @@
 pub mod anti_hotlink;
+pub mod body_policy;
 pub(crate) mod body_processors;
 pub mod bot;
 pub mod cc;
@@ -44,6 +45,7 @@ use std::time::Instant;
 use waf_common::metrics::{self, BudgetEvent};
 use waf_common::{DetectionResult, RequestCtx, ResponseCtx};
 
+use self::body_policy::{BodyAdmission, Withheld};
 use self::body_processors::BodyRoute;
 use self::content_security::budget::Lane1Members;
 
@@ -252,18 +254,20 @@ fn header_decoded_label(name: &str) -> &'static str {
 
 // ─── Lane 1 body budget ───────────────────────────────────────────────────────
 
-/// How large a request body the four frozen Lane 1 detectors (`SQLi` → XSS →
-/// RCE → traversal) are willing to read.
+/// How large a **whole** body the four frozen Lane 1 detectors (`SQLi` → XSS
+/// → RCE → traversal) read raw when the body is not data
+/// (`[content_security.lane1] max_body_bytes`).
 ///
-/// # Why Lane 1 needs one
+/// # Scope since B58
 ///
-/// Lane 2 bounds its own work with `[content_security.budget]` and the CRS body
-/// scanner is linear per window with constant state carried between windows.
-/// Lane 1 had no equivalent, so its cost
-/// tracked body size all the way to the 10 MiB inspection ceiling: measured at
-/// **+21.5 ms of CPU on a 64 KiB upload and +102 ms on a 1 MiB body**, against
-/// Lane 2's +74 µs and +20 µs on the same requests (`tests/perf/RESULTS.md`).
-/// The proxy is single-threaded, so that is the throughput of the whole process.
+/// A data body (JSON, XML, a form, text) is no longer gated here: the engine
+/// admits it window by window up to `[content_security.body] max_data_bytes`
+/// and refuses a larger one ([`body_policy`]), and the Lane 1 deadline grows
+/// with the bytes admitted. This budget now gates only the raw copies of an
+/// **opaque** body (`opaque_types`) and of a **multipart** body, whose field
+/// members Lane 1 reads in every window whatever its size. A caller that
+/// evaluates without request state (the stateless parity entry point and the
+/// detectors' own `Check::check`) keeps the whole-body rule below.
 ///
 /// # One budget, not one per detector
 ///
@@ -278,26 +282,16 @@ fn header_decoded_label(name: &str) -> &'static str {
 ///
 /// # Skip, not truncate
 ///
-/// Over budget, the body contributes **no** targets at all; it is not scanned as
-/// a prefix. That is strictly worse for detection than truncation and is chosen
-/// anyway, for two reasons. First, truncation cannot be made to bound the work:
-/// the gateway feeds the body as a sequence of ≤68 KiB windows
-/// (`BODY_PREVIEW_LIMIT` + `BODY_WINDOW_OVERLAP`), each in its own `RequestCtx`,
-/// so "scan the first N bytes of each window" would still cost N × window-count
-/// on a large body — the exact term the budget exists to remove. Bounding the
-/// *request* instead of the window needs cumulative cross-window state, which
-/// the frozen `Check::check(&RequestCtx)` signature cannot carry. Second, a
-/// body over budget is not left uninspected: the CRS structured-body scanner
-/// reads JSON and XML bodies of any size window by window, and the CRS raw-body
-/// rules read every window.
+/// Over budget, the raw copies contribute **no** targets at all; they are not
+/// scanned as a prefix. The miss is counted, logged and marks the verdict
+/// degraded. The CRS raw-body rules still read every window, and a multipart
+/// body's fields are still read by Lane 1 as members.
 ///
 /// # Default
 ///
-/// [`Self::DEFAULT`] — 64 KiB, one gateway inspection window. An unbounded
-/// Lane 1 is not a tuning preference an operator can be left
-/// to discover: it is a denial of service reachable by posting a large body, no
-/// detector evasion required. [`Self::UNLIMITED`] stays available for an operator
-/// who deliberately chooses the coverage over the bound.
+/// [`Self::DEFAULT`] — 64 KiB, one gateway inspection window. `0`
+/// ([`Self::UNLIMITED`]) lets Lane 1 read opaque bodies and multipart raw
+/// copies too, under the deadline and its per-MiB allowance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Lane1BodyBudget {
     /// Largest body Lane 1 will read, in bytes. `0` = unlimited.
@@ -363,19 +357,6 @@ impl Lane1BodyBudget {
             return false;
         }
         usize::try_from(ctx.content_length).is_ok_and(|declared| declared <= self.max_body_bytes)
-    }
-
-    /// Whether this request **carries** a body that the budget will withhold from
-    /// the Lane 1 detectors.
-    ///
-    /// [`Self::admits_body`] answers a detector's question ("may I read this?")
-    /// and says `true` for a request with no body at all. This answers the
-    /// subsystem's question ("was something withheld?"), which is what
-    /// [`super::content_security::ContentSecuritySubsystem::evaluate_scoped`]
-    /// needs to mark the verdict `degraded`: a body that does not exist was not
-    /// missed.
-    pub(crate) fn withholds_body(self, ctx: &RequestCtx) -> bool {
-        !ctx.body_preview.is_empty() && !self.admits_body(ctx)
     }
 }
 
@@ -450,9 +431,10 @@ pub(crate) fn record_lane1_body_skip(ctx: &RequestCtx, budget: Lane1BodyBudget) 
         content_length = ctx.content_length,
         host = %ctx.host,
         path = %ctx.path,
-        "Lane 1 body budget exceeded: the request body was NOT inspected by the sqli/xss/rce/traversal \
-         detectors (content_security.lane1.max_body_bytes, default 65536). The verdict is marked \
-         degraded. Path, query, cookies and headers were still inspected, as were CRS and Lane 2."
+        "Lane 1 body budget exceeded: an opaque request body, or the raw copies of a multipart one, \
+         were NOT inspected by the sqli/xss/rce/traversal detectors (content_security.lane1.max_body_bytes, \
+         default 65536); multipart fields were still read. The verdict is marked degraded. Path, query, \
+         cookies and headers were still inspected, as were CRS and Lane 2."
     );
 }
 
@@ -487,25 +469,27 @@ pub(crate) struct Lane1Targets {
     head: Vec<Lane1Target>,
     body: Vec<Lane1Target>,
     tail: Vec<Lane1Target>,
-    /// The request carries a body and the Lane 1 body budget withheld it.
-    body_withheld: bool,
+    /// The request carries a body and Lane 1 reads none of it, or not its
+    /// raw copies, and why.
+    body_withheld: Option<Withheld>,
 }
 
 impl Lane1Targets {
-    /// Collect `parts` of the request's targets. `body_budget` gates only
-    /// the body copies; [`Lane1BodyBudget::UNLIMITED`] reproduces the
-    /// pre-budget target set.
+    /// Collect `parts` of the request's targets. `admission` gates only
+    /// the body copies (B58): [`BodyAdmission::Whole`] under
+    /// [`Lane1BodyBudget::UNLIMITED`] reproduces the pre-budget target set.
     ///
-    /// `members` is the body window's JSON or XML members as the engine's
-    /// structured-body feed rendered them (B53 D8);
-    /// [`Lane1Members::NotFed`] renders an admitted body here instead.
+    /// `members` is the body window's JSON, XML or multipart members as the
+    /// engine's structured-body feed rendered them (B53 D8);
+    /// [`Lane1Members::NotFed`] renders an admitted JSON or XML body here
+    /// instead.
     ///
-    /// Recording an over-budget body is left to the caller, because the
+    /// Recording a withheld body is left to the caller, because the skip
     /// counter's unit is detector invocations
     /// ([`record_lane1_body_skip`]).
     pub(crate) fn collect(
         ctx: &RequestCtx,
-        body_budget: Lane1BodyBudget,
+        admission: BodyAdmission,
         parts: Lane1Parts,
         members: Lane1Members,
     ) -> Self {
@@ -513,17 +497,18 @@ impl Lane1Targets {
             head: Vec::new(),
             body: Vec::new(),
             tail: Vec::new(),
-            body_withheld: false,
+            body_withheld: None,
         };
         if parts == Lane1Parts::All {
             collect_header_scope(ctx, &mut targets.head, &mut targets.tail);
         }
-        targets.body_withheld = !collect_body(ctx, body_budget, members, &mut targets.body);
+        targets.body_withheld = collect_body(ctx, admission, members, &mut targets.body);
         targets
     }
 
-    /// Whether the request carries a body the Lane 1 body budget withheld.
-    pub(crate) const fn body_withheld(&self) -> bool {
+    /// Whether the request carries a body Lane 1 reads none of, or not the
+    /// raw copies of, and why.
+    pub(crate) const fn body_withheld(&self) -> Option<Withheld> {
         self.body_withheld
     }
 
@@ -671,24 +656,61 @@ fn collect_header_scope(ctx: &RequestCtx, head: &mut Vec<Lane1Target>, tail: &mu
     }
 }
 
-/// The request body preview (best-effort UTF-8) and its derived copies,
-/// subject to the Lane 1 body budget. Returns `false` when the request
-/// carries a body the budget withheld.
+/// The request body preview (best-effort UTF-8) and its derived copies, as
+/// far as `admission` lets Lane 1 read them (B58). Returns why a body the
+/// request carries was withheld, in whole or its raw copies.
 ///
-/// The admission test comes first so an over-budget body costs one
-/// comparison instead of a lossy-UTF-8 copy plus up to five decode passes.
+/// The admission test comes first so a withheld body costs one comparison
+/// instead of a lossy-UTF-8 copy plus up to five decode passes.
 fn collect_body(
     ctx: &RequestCtx,
-    body_budget: Lane1BodyBudget,
+    admission: BodyAdmission,
     members: Lane1Members,
     body: &mut Vec<Lane1Target>,
-) -> bool {
+) -> Option<Withheld> {
     if ctx.body_preview.is_empty() {
-        return true;
+        return None;
     }
-    if !body_budget.admits_body(ctx) {
-        return false;
+    match admission {
+        BodyAdmission::Withheld(reason) => Some(reason),
+        BodyAdmission::MultipartMembers { raw } => {
+            if raw {
+                collect_raw_body(ctx, body);
+            }
+            // What a form handler binds: each field as `name=value`, after
+            // every raw copy so those keep their attribution.
+            if let Lane1Members::Fed(Some((_, rendered))) = members {
+                body.push(("body(multipart-members)", rendered));
+            }
+            (!raw).then_some(Withheld::BodyBudget)
+        }
+        BodyAdmission::Whole | BodyAdmission::Window => {
+            collect_raw_body(ctx, body);
+            // What an origin's JSON or XML parser hands the application: each
+            // member as a delimited value, the shape a form gives (B53 D8).
+            // Last, so every earlier copy keeps its attribution.
+            let rendered = match members {
+                Lane1Members::Fed(rendered) => rendered,
+                Lane1Members::NotFed => body_processors::lane1_members_whole(
+                    ctx.headers.get("content-type").map(String::as_str),
+                    &ctx.body_preview,
+                ),
+            };
+            if let Some((route, rendered)) = rendered {
+                match route {
+                    BodyRoute::Json { .. } => body.push(("body(json-members)", rendered)),
+                    BodyRoute::Xml => body.push(("body(xml-members)", rendered)),
+                    BodyRoute::None => {}
+                }
+            }
+            None
+        }
     }
+}
+
+/// The body window's raw copies: raw, decoded and recursively decoded, JSON
+/// unescaped, and its UTF-16 or UTF-32 text.
+fn collect_raw_body(ctx: &RequestCtx, body: &mut Vec<Lane1Target>) {
     let body_str = String::from_utf8_lossy(&ctx.body_preview);
     push_decoded_three(body, ["body", "body(decoded)", "body(decoded-recursive)"], &body_str);
     // What a JSON origin reads: every backslash escape decoded once.
@@ -706,23 +728,6 @@ fn collect_body(
         }
         body.push(("body(transcoded)", text));
     }
-    // What an origin's JSON or XML parser hands the application: each member
-    // as a delimited value, the shape a form gives (B53 D8). Last, so every
-    // earlier copy keeps its attribution.
-    let rendered = match members {
-        Lane1Members::Fed(rendered) => rendered,
-        Lane1Members::NotFed => {
-            body_processors::lane1_members_whole(ctx.headers.get("content-type").map(String::as_str), &ctx.body_preview)
-        }
-    };
-    if let Some((route, rendered)) = rendered {
-        match route {
-            BodyRoute::Json { .. } => body.push(("body(json-members)", rendered)),
-            BodyRoute::Xml => body.push(("body(xml-members)", rendered)),
-            BodyRoute::None => {}
-        }
-    }
-    true
 }
 
 /// Collect all strings to inspect from the request context.
@@ -743,8 +748,9 @@ fn collect_body(
 /// reproduces the pre-budget target set byte for byte; the shipped default
 /// ([`Lane1BodyBudget::DEFAULT`], 64 KiB) drops them for a larger body.
 pub(crate) fn request_targets(ctx: &RequestCtx, body_budget: Lane1BodyBudget) -> Vec<Lane1Target> {
-    let targets = Lane1Targets::collect(ctx, body_budget, Lane1Parts::All, Lane1Members::NotFed);
-    if targets.body_withheld() {
+    let admission = BodyAdmission::whole_body(body_budget, ctx);
+    let targets = Lane1Targets::collect(ctx, admission, Lane1Parts::All, Lane1Members::NotFed);
+    if targets.body_withheld().is_some() {
         record_lane1_body_skip(ctx, body_budget);
     }
     targets.into_vec()
@@ -1022,7 +1028,8 @@ mod tests {
     type Mutation = Box<dyn Fn(&mut RequestCtx)>;
 
     fn header_scope(ctx: &RequestCtx) -> Vec<Lane1Target> {
-        let targets = Lane1Targets::collect(ctx, Lane1BodyBudget::DEFAULT, Lane1Parts::All, Lane1Members::NotFed);
+        let admission = BodyAdmission::whole_body(Lane1BodyBudget::DEFAULT, ctx);
+        let targets = Lane1Targets::collect(ctx, admission, Lane1Parts::All, Lane1Members::NotFed);
         targets.head.into_iter().chain(targets.tail).collect()
     }
 

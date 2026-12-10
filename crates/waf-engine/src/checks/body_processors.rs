@@ -343,6 +343,10 @@ pub struct StructuredWindow {
     ///   tag before it; a whitespace-only run is skipped, and CDATA, comments
     ///   and processing instructions do not split a run. Each attribute is
     ///   `local-name=value`. References are decoded as for `XML:/*`.
+    /// - A multipart field is its [`MultipartWindow::args`] member,
+    ///   `name=value` (B58): fragments of a long value, the fold entry and
+    ///   the raw members after a strict error included. File payloads are
+    ///   not members and are never rendered.
     ///
     /// Every name is read from the window's own bytes just before its value
     /// (a key, a tag), and an open value or run is flushed at the window end
@@ -423,7 +427,7 @@ enum ContentClass {
 
 /// The media type of a `Content-Type`: the value before the first `;`,
 /// trimmed of ASCII whitespace and lowercased.
-fn media_type(raw: &str) -> String {
+pub(crate) fn media_type(raw: &str) -> String {
     raw.split_once(';')
         .map_or(raw, |(media, _)| media)
         .trim_matches(|c: char| c.is_ascii_whitespace())
@@ -465,6 +469,16 @@ fn classify(content_type: Option<&str>, charset: &Charset, first: &[u8]) -> Cont
     ContentClass::Sniff {
         xml: !matches!(media.as_str(), "text/html" | "application/xhtml+xml"),
     }
+}
+
+/// Whether the `Content-Type` alone routes a body to the JSON or XML scanner
+/// (B58's header-phase class: such a body is `parsed` before a byte of it
+/// arrives).
+pub(crate) fn routed_by_type(content_type: Option<&str>) -> bool {
+    matches!(
+        classify(content_type, &charset(content_type), &[]),
+        ContentClass::Json | ContentClass::Xml
+    )
 }
 
 /// Streaming RPC types (Connect, gRPC and gRPC-Web with JSON messages). A
@@ -1205,6 +1219,7 @@ impl StructuredBodyScanner {
             ..Emitter::default()
         };
         let mut xml_lane1 = None;
+        let mut multipart_lane1 = None;
         match &mut self.lexer {
             Lexer::Inactive => {}
             Lexer::Json(json) => {
@@ -1231,7 +1246,17 @@ impl StructuredBodyScanner {
                 if gap {
                     scanner.desync(abs);
                 }
-                out.multipart = Some(scanner.feed(text, at));
+                let window = scanner.feed(text, at);
+                if lane1 {
+                    // B58: the fields as a form shows them, the shape Lane 1
+                    // is tuned for (D8's rendering), one entry per member.
+                    let mut rendered = String::new();
+                    for (name, value) in &window.args {
+                        push_lane1_entry(&mut rendered, name, value);
+                    }
+                    multipart_lane1 = Some(rendered);
+                }
+                out.multipart = Some(window);
             }
         }
         if let Some(from) = handoff {
@@ -1270,13 +1295,17 @@ impl StructuredBodyScanner {
         let json_lane1 = emitter.lane1.take();
         out.args = emitter.finish();
         if lane1 {
-            // A sniffed body that turned out to be XML can bring both.
+            // A sniffed body that turned out to be XML can bring both; a
+            // multipart body brings its fields alone.
             let mut rendered = json_lane1.unwrap_or_default();
-            if let Some(xml) = xml_lane1.filter(|xml| !xml.is_empty()) {
+            for other in [xml_lane1, multipart_lane1].into_iter().flatten() {
+                if other.is_empty() {
+                    continue;
+                }
                 if !rendered.is_empty() {
                     rendered.push('&');
                 }
-                rendered.push_str(&xml);
+                rendered.push_str(&other);
             }
             out.lane1_members = (!rendered.is_empty()).then_some(rendered);
         }
@@ -1300,6 +1329,29 @@ impl StructuredBodyScanner {
                 | ContentClass::Other => BodyRoute::None,
             },
         }
+    }
+
+    /// Whether the body opened a JSON or XML document (B58): `Some(true)`
+    /// when it did, routed or sniffed; `Some(false)` when it cannot any
+    /// more (the sniff failed, or no JSON or XML scanner reads it); `None`
+    /// while that is still open, as before the first significant byte.
+    pub(crate) fn opened_document(&self) -> Option<bool> {
+        if self.route() != BodyRoute::None {
+            return Some(true);
+        }
+        match &self.lexer {
+            Lexer::Xml(_) => Some(true),
+            // The UTF-8 reading of a zero-byte transcoded body may still open
+            // one while its mirror runs.
+            Lexer::Json(json) => (json.is_off() && self.mirror.is_none()).then_some(false),
+            Lexer::Inactive | Lexer::Multipart(_) => self.started.then_some(false),
+        }
+    }
+
+    /// Whether the multipart scanner reads this body: a `multipart/*` type
+    /// with a declared boundary.
+    pub(crate) const fn is_multipart(&self) -> bool {
+        matches!(self.lexer, Lexer::Multipart(_))
     }
 
     /// First uninspectable condition of a routed body that has not been
