@@ -168,6 +168,9 @@ rustls = { version = ">=0.23.47, <0.23.48", default-features = false, features =
 # patch or drop it (see `vendor/h3/README.md`) before bumping.
 h3 = "0.0.8"
 h3-quinn = "0.0.10"
+# Test-only (gateway): an HTTP/2 client for the h2c end-to-end tests. Already
+# in Cargo.lock as Pingora's HTTP/2 implementation.
+h2 = "0.4"
 rustls-pki-types = { version = "1", features = ["std"] }
 futures-util = "0.3"
 

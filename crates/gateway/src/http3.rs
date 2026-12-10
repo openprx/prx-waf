@@ -32,6 +32,7 @@ use waf_engine::{ContentInspectionState, WafEngine};
 use crate::authority::{RouteAuthority, route_authority};
 use crate::context::{
     BodyInspectionPolicy, BodyOverflowAction, BodyWindows, body_inspection_policy, fold_request_headers,
+    joined_cookie_lines,
 };
 use crate::log_excerpt::excerpt;
 use crate::proxy::request_action_of;
@@ -958,21 +959,29 @@ where
 
     let method = reqwest::Method::from_bytes(parts.method.as_str().as_bytes()).context("invalid H3 method")?;
     let mut req_builder = clients.select(&parts.headers).request(method, &target);
+    // Several `Cookie` fields reach the origin as the one line the detectors
+    // inspected (`joined_cookie_lines`).
+    let cookie = joined_cookie_lines(&parts.headers);
     for (name, value) in &parts.headers {
         let key = name.as_str();
         // Skip hop-by-hop headers and content-length (reqwest sets it from the
         // body). `host` is re-derived below from the routed authority. The
         // client's forwarding headers are replaced below, and its routing
         // headers are dropped unless `[proxy] forward_client_host_headers`
-        // (MF-17, D-8; `crate::request_hygiene`).
+        // (MF-17, D-8; `crate::request_hygiene`). Joined `Cookie` lines are
+        // sent once, below.
         if is_hop_by_hop(key)
             || key.eq_ignore_ascii_case("content-length")
             || key.eq_ignore_ascii_case("host")
             || settings.request_hygiene.drops(key)
+            || (cookie.is_some() && *name == http::header::COOKIE)
         {
             continue;
         }
         req_builder = req_builder.header(key, value.as_bytes());
+    }
+    if let Some(cookie) = cookie {
+        req_builder = req_builder.header(http::header::COOKIE, cookie);
     }
     // HTTP/3 takes the client address from the QUIC peer alone and honours
     // no `X-Forwarded-For`, so the peer is never a trusted proxy here and

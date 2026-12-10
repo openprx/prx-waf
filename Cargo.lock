@@ -1808,6 +1808,7 @@ dependencies = [
  "bytes",
  "chrono",
  "dashmap 6.2.1",
+ "h2",
  "h3",
  "h3-quinn",
  "hex",
