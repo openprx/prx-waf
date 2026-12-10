@@ -1840,6 +1840,8 @@ the code revert.
 | Lane 1 path, query, cookie | `<field>(json-unescaped)`, from the field decoded once (raw when decoding changes nothing) | one more header-scope target per field, no longer than its source, counted by `max_header_scan_bytes` (§2.2) |
 | Lane 1 body window, `application/x-www-form-urlencoded` only | `body(decoded-json-unescaped)`, from the body decoded once, when decoding changed it | one more target per admitted window, no longer than the window |
 | Lane 1 multipart members (§2.2) | `body(multipart-members-json-unescaped)`, from the window's `body(multipart-members)` | one more target per admitted window, no longer than the members copy |
+| CRS `REQUEST_COOKIES`, a value in double quotes that holds a backslash | the value as Python's cookie parsers (Django, Werkzeug) unquote it: quotes dropped, `\ooo` octal and `\X` escapes decoded; then that percent-decoded once and JSON-unescaped once | two more members per such value at most, each shorter than the value |
+| Lane 1 cookie, when a value is in double quotes and holds a backslash | `cookie(unquoted)`: the header with each such value unquoted; `cookie(unquoted-json-unescaped)`: that decoded once and JSON-unescaped | two more header-scope targets, each shorter than the header, counted by `max_header_scan_bytes` (§2.2) |
 
 One more Lane 1 body copy that is not JSON-unescaped sits beside these. A body
 with a bare `charset=utf-16` or `utf-32`, no byte order mark, and a type not
@@ -1851,7 +1853,11 @@ own.
 
 **Cost.** A value without a backslash costs one byte search and nothing else.
 CRS `ARGS` and cookie work grows at most twofold per evaluation, and only for
-values that hold a backslash. The `ARGS_GET` and cookie copies are head values,
+values that hold a backslash; a quoted cookie value that holds one has up to
+three copies, so `REQUEST_COOKIES` holds at most four times the members and
+bytes. An octal escape of `\200` or more unquotes to a character outside ASCII,
+which costs the CRS transforms more per byte, bounded by the same text sent
+raw. The `ARGS_GET` and cookie copies are head values,
 so the head memo (§2.3) has the rules read them once per request, not once per
 window. A query or cookie stuffed with escapes reaches the Lane 1 header scan
 budget sooner and is refused with 431 `LANE1-001`, which is the intended
