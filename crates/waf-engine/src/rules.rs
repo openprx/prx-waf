@@ -270,6 +270,21 @@ fn contains_case(haystack: &[u8], needle: &[u8], case: UrlCase) -> bool {
     }
 }
 
+/// `haystack` contains `needle`, ASCII letters compared regardless of case.
+pub(crate) fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    contains_case(haystack.as_bytes(), needle.as_bytes(), UrlCase::Insensitive)
+}
+
+/// `haystack` starts with `needle`, ASCII letters compared regardless of case.
+pub(crate) fn starts_with_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    starts_with_case(haystack.as_bytes(), needle.as_bytes(), UrlCase::Insensitive)
+}
+
+/// `haystack` ends with `needle`, ASCII letters compared regardless of case.
+pub(crate) fn ends_with_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    ends_with_case(haystack.as_bytes(), needle.as_bytes(), UrlCase::Insensitive)
+}
+
 /// In-memory URL rule store
 #[derive(Default)]
 pub struct UrlRuleSet {

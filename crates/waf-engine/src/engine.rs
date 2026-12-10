@@ -1050,7 +1050,11 @@ impl WafEngine {
     /// rule engines so both behave identically.
     fn dispatch_custom_match(&self, ctx: &RequestCtx, m: CustomRuleMatch) -> Option<WafDecision> {
         match m.action {
-            // Allow acts as an explicit exception: short-circuit and allow.
+            // Allow acts as an explicit exception: short-circuit and allow,
+            // which skips CRS and the sensitive-data check. The rules engine
+            // only reports an Allow match on an unambiguous path, with every
+            // condition holding for every reading of its field (ENG-08), so
+            // the exception cannot reach a request the origin reads otherwise.
             RuleAction::Allow => Some(WafDecision::allow()),
             // Log records the hit but lets the request continue the pipeline.
             RuleAction::Log => {
