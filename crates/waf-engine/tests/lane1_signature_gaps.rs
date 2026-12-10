@@ -768,7 +768,8 @@ async fn command_behind_a_prefix_rows_block_in_lane1() -> TestResult {
 /// B111: shape 8's command written plainly behind a subshell, a brace group,
 /// `!`, assignments, redirections or a prefix word (`127.0.0.1;(curl …)`,
 /// `x;time id`, `x;x=1 id -u`), behind each of shape 8's separators and
-/// heads, in every scope.
+/// heads, and shapes 4 and 5's command behind their own heads
+/// (`127.0.0.1|(id -u)`, `127.0.0.1\n(cat …)`), in every scope.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn command_plain_behind_a_prefix_rows_block() -> TestResult {
     check_fixture("command_plain_behind_a_prefix", COMMAND_PLAIN_BEHIND_A_PREFIX).await

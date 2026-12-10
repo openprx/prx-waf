@@ -1,4 +1,4 @@
-//! The command word of RCE-001 shapes 10 (B109) and 11 (B111): what a shell
+//! The command word of RCE-001 shapes 10 (B109), 11 and 12 (B111): what a shell
 //! runs behind a separator once it has read past the prefixes in front of a
 //! command, and how that word was written.
 //!
@@ -16,8 +16,9 @@
 //! runs nothing (`command -v curl >/dev/null` in a CI script), so the
 //! prefixes end in front of that option and no command is read there.
 //!
-//! For shape 11, [`behind_prefixes`] skips them, and shape 8's tail is asked
-//! of the command written plainly behind them. For shape 10,
+//! For shapes 11 and 12, [`behind_prefixes`] skips them, and shape 8's tail,
+//! or the command of shape 4 or 5, is asked of the command written plainly
+//! behind them. For shape 10,
 //! [`after_separator`] skips them, then reads the command word the way a
 //! shell removes its quotes: single and double quotes, ANSI-C quotes
 //! (`$'\x77'`, octal, `\u` and `\U` escapes), backslash escapes, line
@@ -32,11 +33,11 @@
 //! [`MAX_PREFIX_SEPARATORS`] separator bytes (a quoted or escaped `;`, the `&`
 //! of `2>&1`). A byte is read as a prefix only from a separator with no more
 //! than that many separators between them, so each byte is read as a prefix
-//! from at most `MAX_PREFIX_SEPARATORS + 1` separators. Shape 11 starts the
-//! prefixes behind a separator run of shape 8 and its spaces and tabs, or
-//! behind a run of line blanks that holds a line break; each such run holds
-//! a separator, so the same bound holds for each of the shapes that read
-//! them. The command word holds
+//! from at most `MAX_PREFIX_SEPARATORS + 1` separators. Shapes 11 and 12
+//! start the prefixes behind a separator run of shape 8 or shape 4's pipe and
+//! its spaces and tabs, or behind a run of line blanks that holds a line
+//! break; each such run holds a separator, so the same bound holds for each
+//! of the shapes that read them. The command word holds
 //! no separator but a line continuation's line feed, which is no separator
 //! here, and a backtick pair, which needs a word character on both sides; a
 //! word that does not start where another starts therefore reads none of its
@@ -144,22 +145,23 @@ pub(super) fn after_separator(bytes: &[u8], separator: usize) -> Option<CommandW
 }
 
 /// The command behind the prefixes that start at `start` (the first byte
-/// behind a separator and its spaces and tabs), for shape 11, which asks
-/// shape 8's tail there: where the prefixes end, and whether a subshell `(`
-/// was among them. `None` when no prefix starts at `start`: shape 8 reads the
-/// command there itself. The words among the prefixes are read
+/// behind a separator and its spaces and tabs), for shapes 11 and 12, which
+/// ask the command of shapes 8, 4 and 5 there: where the prefixes end, and
+/// whether a subshell `(` was among them. `None` when no prefix starts at
+/// `start`: those shapes read the command there themselves. The words among
+/// the prefixes are read
 /// [`Words::NotThroughCode`].
-pub(super) fn behind_prefixes(bytes: &[u8], start: usize) -> Option<Prefixes> {
+pub(in crate::checks) fn behind_prefixes(bytes: &[u8], start: usize) -> Option<Prefixes> {
     let prefixes = skip_prefixes(bytes, start, Words::NotThroughCode);
     (prefixes.end > start).then_some(prefixes)
 }
 
 /// Where the prefixes in front of a command end.
-pub(super) struct Prefixes {
+pub(in crate::checks) struct Prefixes {
     /// The offset of the command word.
-    pub(super) end: usize,
+    pub(in crate::checks) end: usize,
     /// A subshell `(` was among the prefixes, so its `)` may end the command.
-    pub(super) in_subshell: bool,
+    pub(in crate::checks) in_subshell: bool,
 }
 
 /// How far a shell word among the prefixes (an assignment value, a
@@ -170,11 +172,11 @@ enum Words {
     /// seldom holds the disguised command word it asks for behind them.
     AsAShell,
     /// As far as a shell reads it while the text reads as a shell command
-    /// line (B111). Shape 11 reads them so: its command is written plainly,
-    /// and ordinary text holds such a command more often. A line break of a
-    /// JSON string read undecoded (a run of backslashes outside quotes in
-    /// front of an `n` or `r`: `charset=utf-8\r\nContent-…`) and the
-    /// boundary between two strings of a list in code (a quoted part of
+    /// line (B111). Shapes 11 and 12 read them so: their command is written
+    /// plainly, and ordinary text holds such a command more often. A line
+    /// break of a JSON string read undecoded (a run of backslashes outside
+    /// quotes in front of an `n` or `r`: `charset=utf-8\r\nContent-…`) and
+    /// the boundary between two strings of a list in code (a quoted part of
     /// punctuation and blanks with more of the word behind it:
     /// `"a; b=c", "d"`) mark text that is no shell command line, and the
     /// prefixes end there.

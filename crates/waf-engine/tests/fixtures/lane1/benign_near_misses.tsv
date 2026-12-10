@@ -279,7 +279,9 @@ text/plain	pass	"{\"s\":\"x;\\rm\"}"
 # an ordinary word behind them, Makefiles and CI scripts that put a prefix in front of a command
 # no RCE-001 name covers or check for a tool with command -v, code with parentheses behind a
 # semicolon, and MIME headers in a JSON body read undecoded or in strings of code, where an
-# assignment runs into the next string.
+# assignment runs into the next string. Behind a pipe or a line break that follows a single
+# word (shape 12): closures in code whose parameter list starts with a command name, tables and
+# lists with a group behind a number, and lines of text or code behind a number or a path.
 text/plain	pass	"x=1 then time it"
 text/plain	pass	"Set x=1; then time it"
 text/plain	pass	"We met at noon; time flies"
@@ -304,3 +306,19 @@ text/plain	pass	"SELECT a FROM t;(SELECT b FROM u)"
 text/plain	pass	"{\"raw\":\"Content-Type: text/plain; charset=utf-8\\r\\nContent-Transfer-Encoding: base64\\r\\n\"}"
 text/plain	pass	"[\"Content-Type: text/plain; charset=utf-8\", \"Content-Transfer-Encoding: base64\"]"
 text/plain	pass	"['text/plain; charset=utf-8', 'Content-Transfer-Encoding: base64']"
+text/plain	pass	"        .filter(|(cat, _)| *cat == Category::LocalBranch)?;"
+text/plain	pass	"            .map(|(id, rule_data)| Rule {"
+text/plain	pass	"rows.iter().map(|(id, name)| format!(\"{id}: {name}\"))"
+text/plain	pass	"items.sort_by_key(|(ls, _)| ls.len());"
+text/plain	pass	"| 1 | (id) | name |"
+text/plain	pass	"1|(cats)|2"
+text/plain	pass	"v1.2|(echoes) notes"
+text/plain	pass	"1|time is money"
+text/plain	pass	"sort=name|(id)"
+text/plain	pass	"Version 1.2\n(see notes)"
+text/plain	pass	"count=5\n(id est) a case"
+text/plain	pass	"x=1\ntime is money"
+text/plain	pass	"price=1.5\n(cat food is on sale)"
+text/plain	pass	"x=1\n(async () => { await run(); })();"
+query	pass	"fields=id|name|(email)"
+json	pass	"{\"note\":\"v1.2\\n(see notes)\"}"
