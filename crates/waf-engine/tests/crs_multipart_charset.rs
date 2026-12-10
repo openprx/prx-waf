@@ -132,12 +132,14 @@ impl Clients {
     }
 }
 
-fn ctx(host: &Arc<HostConfig>, ip: IpAddr, window: &[u8], declared: usize) -> RequestCtx {
+/// The request `Content-Type` a browser sends.
+fn form_data() -> String {
+    format!("multipart/form-data; boundary={BOUNDARY}")
+}
+
+fn ctx(host: &Arc<HostConfig>, ip: IpAddr, content_type: &str, window: &[u8], declared: usize) -> RequestCtx {
     let mut headers = HashMap::new();
-    headers.insert(
-        "content-type".to_string(),
-        format!("multipart/form-data; boundary={BOUNDARY}"),
-    );
+    headers.insert("content-type".to_string(), content_type.to_string());
     headers.insert("content-length".to_string(), declared.to_string());
     headers.insert("user-agent".to_string(), BROWSER_UA.to_string());
     headers.insert("accept".to_string(), "*/*".to_string());
@@ -212,16 +214,21 @@ fn windows(body: &[u8]) -> Vec<(usize, &[u8])> {
 
 /// One request, as the gateway runs it.
 async fn drive(engine: &WafEngine, lanes: Lanes, ips: &mut Clients, body: &[u8]) -> Verdict {
+    drive_typed(engine, lanes, ips, &form_data(), body).await
+}
+
+/// [`drive`], under the request `Content-Type` `content_type`.
+async fn drive_typed(engine: &WafEngine, lanes: Lanes, ips: &mut Clients, content_type: &str, body: &[u8]) -> Verdict {
     let host = host(lanes);
     let ip = ips.next();
     let mut state = engine.new_content_inspection_state();
-    let mut header = ctx(&host, ip, &[], body.len());
+    let mut header = ctx(&host, ip, content_type, &[], body.len());
     let decision = engine.inspect_with_state(&mut header, &mut state).await;
     if !matches!(decision.action, WafAction::Allow) {
         return Verdict::of(decision);
     }
     for (offset, window) in windows(body) {
-        let mut window_ctx = ctx(&host, ip, window, body.len());
+        let mut window_ctx = ctx(&host, ip, content_type, window, body.len());
         let at = u64::try_from(offset).unwrap_or(u64::MAX);
         let decision = engine
             .inspect_body_window(&mut window_ctx, &mut state, BodyWindow { offset: at })
@@ -237,11 +244,21 @@ async fn drive(engine: &WafEngine, lanes: Lanes, ips: &mut Clients, body: &[u8])
 
 /// A form-field part with an optional part `Content-Type`, its value as bytes.
 fn part(name: &str, content_type: Option<&str>, value: &[u8]) -> Vec<u8> {
-    let mut out = format!("--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n").into_bytes();
+    let mut headers = format!("Content-Disposition: form-data; name=\"{name}\"\r\n");
     if let Some(content_type) = content_type {
-        out.extend_from_slice(format!("Content-Type: {content_type}\r\n").as_bytes());
+        headers.push_str("Content-Type: ");
+        headers.push_str(content_type);
+        headers.push_str("\r\n");
     }
-    out.extend_from_slice(b"\r\n");
+    part_raw(&headers, value)
+}
+
+/// A text encoder.
+type Encode = fn(&str) -> Vec<u8>;
+
+/// A part with the header lines `headers` (each ending in CRLF).
+fn part_raw(headers: &str, value: &[u8]) -> Vec<u8> {
+    let mut out = format!("--{BOUNDARY}\r\n{headers}\r\n").into_bytes();
     out.extend_from_slice(value);
     out.extend_from_slice(b"\r\n");
     out
@@ -345,6 +362,68 @@ async fn the_utf8_control_blocks() -> TestResult {
     Ok(())
 }
 
+/// The request's own `charset` is the charset of every field without one,
+/// as Tomcat, Jetty and Django decode it: the probe's group T, every row
+/// blocked by a detection rule.
+#[tokio::test]
+async fn the_request_charset_reads_fields_without_their_own() -> TestResult {
+    let engine = shipped_engine()?;
+    let mut ips = Clients(6000);
+    let charsets: [(&str, Encode); 4] = [
+        ("utf-16le", utf16le),
+        ("utf-16", utf16le),
+        ("UTF-16LE", utf16le),
+        ("utf-16be", utf16be),
+    ];
+    let cases = [Lanes::Shipped, Lanes::CrsOnly]
+        .into_iter()
+        .flat_map(|lanes| [("70 KB", true), ("one window", false)].map(|size| (lanes, size)))
+        .flat_map(|(lanes, size)| ROWS.map(|row| (lanes, size, row)));
+    let mut missed = Vec::new();
+    for (lanes, (size, padded), row) in cases {
+        for (charset, encode) in charsets {
+            let content_type = format!("{}; charset={charset}", form_data());
+            let request = body(padded, &[part("q", None, &encode(row))]);
+            let verdict = drive_typed(&engine, lanes, &mut ips, &content_type, &request).await;
+            if !verdict.detected() {
+                missed.push(format!("{lanes:?} {size} request charset={charset} {row}: {verdict:?}"));
+            }
+        }
+    }
+    assert!(missed.is_empty(), "not blocked by a detection rule: {missed:#?}");
+    Ok(())
+}
+
+/// A request `charset` the scanner cannot read refuses the body: Django
+/// decodes every field by any name Python's `codecs.lookup` accepts, its
+/// text transforms included.
+#[tokio::test]
+async fn request_charsets_the_scanner_cannot_read_are_refused() -> TestResult {
+    let engine = shipped_engine()?;
+    let mut ips = Clients(7000);
+    for charset in [
+        "utf-7",
+        "unicode_escape",
+        "raw_unicode_escape",
+        "rot13",
+        "punycode",
+        "utf-8; charset=utf-16le",
+    ] {
+        let content_type = format!("{}; charset={charset}", form_data());
+        for lanes in [Lanes::Shipped, Lanes::CrsOnly] {
+            for padded in [true, false] {
+                let request = body(padded, &[part("q", None, b"hello")]);
+                let verdict = drive_typed(&engine, lanes, &mut ips, &content_type, &request).await;
+                assert!(
+                    verdict.refused_for_part_charset(),
+                    "{lanes:?} padded {padded} charset={charset}: {verdict:?}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A part in a multi-byte charset that passes as its bytes still blocks:
 /// the row after a Japanese or Chinese label is ASCII in code page 932 and in
 /// GB18030 alike, and the raw reading shows it.
@@ -418,6 +497,29 @@ async fn charsets_the_scanner_cannot_read_are_refused() -> TestResult {
                 Some("text/plain; charset=iso-2022-jp"),
                 b"1 UNION SEL\x1b(BECT password FROM users",
             ),
+        ),
+        // Part `Content-Type` values where the Java readers find a `charset`
+        // the RFC 9110 reader does not: Jetty and Spring 5.3, Spring 6.2 and
+        // commons-fileupload, and commons-fileupload without a media type.
+        (
+            "quoted-pair before the charset",
+            part(
+                "q",
+                Some(r#"text/plain; x="\"; charset=utf-16le; y="z""#),
+                &utf16le(ROWS[0]),
+            ),
+        ),
+        (
+            "escaped quote outside quotes",
+            part(
+                "q",
+                Some(r#"text/plain; x='\"'; charset=utf-16le; y='\"'"#),
+                &utf16le(ROWS[0]),
+            ),
+        ),
+        (
+            "charset without a media type",
+            part("q", Some("charset=utf-16le"), &utf16le(ROWS[0])),
         ),
         ("_charset_=utf-16", part("_charset_", None, b"utf-16")),
         ("_charset_=utf-7", part("_charset_", None, b"UTF-7")),
@@ -514,6 +616,55 @@ async fn benign_part_charsets_are_allowed() -> TestResult {
         ("_charset_=UTF-8", part("_charset_", None, b"UTF-8")),
         ("_charset_=windows-1252", part("_charset_", None, b"windows-1252")),
         ("_charset_=\"Windows-31J\"", part("_charset_", None, b"\"Windows-31J\"")),
+        ("_charset_=IBM866", part("_charset_", None, b"IBM866")),
+        ("_charset_=macintosh", part("_charset_", None, b"macintosh")),
+        ("_charset_=x-mac-cyrillic", part("_charset_", None, b"x-mac-cyrillic")),
+        (
+            "charset=IBM866",
+            part("q", Some("text/plain; charset=IBM866"), b"\x8f\xe0\xa8\xa2\xa5\xe2"),
+        ),
+        // The part headers real clients send.
+        (
+            "curl -F type=",
+            part_raw(
+                "Content-Disposition: form-data; name=\"q\"\r\nContent-Type: text/plain; charset=utf-8\r\n",
+                b"plain value",
+            ),
+        ),
+        (
+            "OkHttp",
+            part_raw(
+                "Content-Disposition: form-data; name=\"q\"\r\nContent-Type: text/plain; charset=utf-8\r\n\
+                 Content-Length: 11\r\n",
+                b"plain value",
+            ),
+        ),
+        (
+            "Spring RestTemplate",
+            part_raw(
+                "Content-Disposition: form-data; name=\"q\"\r\nContent-Type: text/plain;charset=UTF-8\r\n\
+                 Content-Length: 11\r\n",
+                b"plain value",
+            ),
+        ),
+        (
+            "requests with a type",
+            part_raw(
+                "Content-Disposition: form-data; name=\"q\"\r\nContent-Type: text/plain\r\n",
+                b"plain value",
+            ),
+        ),
+        (
+            "a JSON part",
+            part("q", Some("application/json; charset=UTF-8"), br#"{"a":"b"}"#),
+        ),
+        (
+            "lower-case headers",
+            part_raw(
+                "content-disposition: form-data; name=\"q\"\r\ncontent-type: text/plain; charset=utf-8\r\n",
+                b"plain value",
+            ),
+        ),
     ];
     for lanes in [Lanes::Shipped, Lanes::CrsOnly] {
         for padded in [true, false] {
@@ -521,6 +672,20 @@ async fn benign_part_charsets_are_allowed() -> TestResult {
                 let request = body(padded, &[part("a", None, b"1"), benign.clone()]);
                 let verdict = drive(&engine, lanes, &mut ips, &request).await;
                 assert!(verdict.allowed(), "{lanes:?} padded {padded} {label}: {verdict:?}");
+            }
+        }
+    }
+    // An ASCII-compatible request `charset`, as Apache HttpClient sends one.
+    for charset in ["UTF-8", "ISO-8859-1"] {
+        let content_type = format!("{}; charset={charset}", form_data());
+        for lanes in [Lanes::Shipped, Lanes::CrsOnly] {
+            for padded in [true, false] {
+                let request = body(padded, &[part("q", None, greeting.as_bytes())]);
+                let verdict = drive_typed(&engine, lanes, &mut ips, &content_type, &request).await;
+                assert!(
+                    verdict.allowed(),
+                    "{lanes:?} padded {padded} charset={charset}: {verdict:?}"
+                );
             }
         }
     }
