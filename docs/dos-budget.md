@@ -202,7 +202,7 @@ resumable scanner `crates/waf-engine/src/checks/multipart/stream.rs`
 | `MAX_PART_HEADER_LINES` | 32 lines per part header block | `BODY-200003` (`part_header_lines`) |
 | `MAX_PART_HEADER_LINE_BYTES` | 4096 bytes per part header line | `BODY-200003` (`part_header_line_bytes`) |
 | `MAX_FORM_ARGS` (`waf-common`) | members per window | the window's further members are folded into one more member |
-| field part and request `charset` (`stream.rs`) | ASCII-compatible or none: read as bytes; UTF-16 or UTF-32, declared on the part, on the request for a part without its own, or by byte-order mark: also transcoded, two readings at most, three when a mark of the other width opens a value whose `charset` fixes no byte order | any other `charset`, two of them, a `Content-Type` mentioning `charset` other than as the one parameter read, with no media type before it or with a byte above 0x7F, a part `charset` other than a UTF-16 or UTF-32 request `charset`, UTF-16 or UTF-32 text that is not well-formed, or a `_charset_` field naming a charset that is not ASCII-compatible: `BODY-200003` (`part_charset`), counted under `multipart` / `part_charset` |
+| field part and request `charset` (`stream.rs`) | ASCII-compatible or none: read as bytes; UTF-16 or UTF-32, declared on the part, on the request for a part without its own, or by byte-order mark: also transcoded, two readings at most, three when a mark of the other width opens a value whose `charset` fixes no byte order | a `Content-Type` the `charset` declaration rule refuses (§2.2: another name, two `charset` parameters, the word `charset` other than as the one parameter read, no media type, a backslash, a byte outside printable ASCII), a part `charset` other than a UTF-16 or UTF-32 request `charset`, UTF-16 or UTF-32 text that is not well-formed, or a `_charset_` field naming a charset that is not ASCII-compatible: `BODY-200003` (`part_charset`) on every host that reads bodies, counted under `multipart` / `part_charset` |
 
 No part is dropped. A limit exceeded is a strict error, refused like
 ModSecurity's rule 200003, and the scanner reads the rest of the body raw from
@@ -228,25 +228,27 @@ or UTF-32 header block holds a NUL in every ASCII character, and the rule that
 refuses a header line with a NUL (`invalid_part_header`) refuses it.
 A field is also transcoded, per part, when its `Content-Type` names UTF-16
 or UTF-32, when it has no `charset` and the request's `Content-Type` names
-one, or when its value opens with a UTF-16 or UTF-32 byte-order mark. The
-names are one table shared with whole bodies (§2.2, "Text encodings"): every
-spelling the JDK, Python's codecs, .NET, WHATWG and `iconv-lite` accept
+one, or when its value opens with a UTF-16 or UTF-32 byte-order mark. A
+part's and a request's `Content-Type` are read by the declaration rule whole
+bodies use (§2.2, "The `charset` declaration"), and the names are one table:
+every spelling the JDK, Python's codecs, .NET, WHATWG and `iconv-lite` accept
 (`utf16`, `UTF_16`, `unicode`, `ucs-2`, `UnicodeBigUnmarked`, `utf_16_le`,
 `X-UTF-16LE-BOM` and the rest), matched without punctuation, each with the
-byte order it fixes when every origin that accepts it reads it in one. The
+byte order it fixes when every origin that accepts it reads it in one. An
+empty `charset` (`charset=`, `charset=""`) declares nothing. The
 field is read with the structured-body scanner's transcoder, in the mark's
 form first, and in the declared byte order where that differs; a `charset`
 that fixes no order (`utf-16`, `unicode`, `ucs-2`) is read in both orders,
 with a mark or without. A part that names another `charset` than such a request's is
 refused, since Tomcat and Django read it in the request's and Jetty in its
-own; so is a request `charset` the scanner cannot read, at offset 0. The
-parameter readers of Jetty, Spring and commons-fileupload treat a backslash, a
-quote and a missing media type each their own way, and can find a `charset`
-the RFC 9110 reader does not; rather than follow each of them, a
-`Content-Type` in which the word `charset` appears more or fewer times than
-the reader found the parameter, or whose `charset` has no media type before
-it, is refused, and so is one with a byte above 0x7F, which a reader that
-folds case beyond ASCII may read as `charset` (`charſet`, U+017F). Bounds per reading are the transcoder's: under 4 bytes of a
+own; so is a request `charset` the rule refuses, at offset 0. The parameter
+readers of Jetty, Spring and commons-fileupload treat a backslash, a quote and
+a missing media type each their own way, and can find a `charset` the RFC 9110
+reader does not; rather than follow each of them, the rule refuses every such
+shape. A CRS host refuses a part or request `charset` in its CRS phase; a
+Lane-1-only host refuses it in the charset floor (§2.2), from the scanner's
+signal, at the same offset, and a blocking one refuses a request `charset` in
+the header phase. Bounds per reading are the transcoder's: under 4 bytes of a
 cut code unit and one surrogate carried between windows, text at most twice
 the bytes plus one character, fragmented at 64 KiB with a 4 KiB overlap like
 every field value. So the readings add at most about four times a field's
@@ -371,10 +373,13 @@ readings. A routed XML body has no second reading: XML processors reject a NUL.
 type (`text/plain`, `application/octet-stream`, none) is read by its bytes
 alone, so `text/plain; charset=utf-7` with a UTF-7 JSON document is read as the
 raw UTF-7 bytes. There is no UTF-7 decoder, and a sniffed body never fails
-closed. An origin that decodes UTF-7 under a type no processor claims is
-outside what sniffing follows. The same holds for a declared UTF-16 or UTF-32
-`charset`: `text/plain; charset=utf-16le` is read by its bytes, so a UTF-16LE
-document that opens with U+3000 (`00 30 …`) is read as UTF-16BE. The JSON
+closed; the charset floor (§2.2) refuses `charset=utf-7` and every other name
+no table holds on every host that reads bodies, so this is a `log_only`
+host's reading. The same holds for a declared UTF-16 or UTF-32 `charset`:
+`text/plain; charset=utf-16le` is read by its bytes, so a UTF-16LE document
+that opens with U+3000 (`00 30 …`) is read as UTF-16BE by the scanner; Lane 1
+reads it in the declared order (§2.2), and a CRS-only host refuses it
+(`uncovered`). The JSON
 readers of Spring and ASP.NET Core do not accept these types, and `JSON.parse`,
 Python's `json` and Gson skip only JSON whitespace, so no known origin reads
 the other document. Under a JSON or XML type the same `charset` is refused
@@ -1209,30 +1214,101 @@ skipped such a body past 64 KiB. The same body sent as a `PUT`, or with any
 **Text encodings.** A UTF-16 or UTF-32 body is decoded for Lane 1 in the
 forms its first window decides, the first as `body(transcoded)` and each other
 one as `body(transcoded-utf-16le)`, `-utf-16be`, `-utf-32le` or `-utf-32be`.
-Every later window is decoded in those forms on the code-unit grid of the
-body's start, whatever its own first bytes show and whatever offset it starts
-at. The `charset` names are the table multipart fields use (§1.3): every
+Each form also gets the copies the raw body gets, under its label with
+`-decoded` (URL-decoded once), `-decoded-recursive` and `-json-unescaped` (of
+the decoded-once copy for an urlencoded form), as an origin that decodes the
+text and then the form or the JSON reads it. Every later window is decoded in
+those forms on the code-unit grid of the body's start, whatever its own first
+bytes show and whatever offset it starts at.
+
+**The `charset` declaration.** One rule reads the `Content-Type` of a whole
+body, of a multipart request and of a part, by positive match; the first row
+that matches decides:
+
+| Value | Read as | Label |
+|---|---|---|
+| a byte outside printable ASCII other than a tab (`charſet`, a Latin-1 byte, a control byte) | refused | `not_printable` |
+| the word `charset`, in any case, more or fewer times than the RFC 9110 parameters named `charset` (`charset*=`, `charset*0=`, a `charset` inside a quoted value, `xcharset=`, the word in a boundary) | refused | `mentions` |
+| two `charset` parameters | refused | `several` |
+| no media type before the first `;` | refused | `no_media_type` |
+| a backslash in the parameter's raw value | refused | `escaped` |
+| no `charset`, or an empty one (`charset=`, `charset=""`) | undeclared | |
+| a name, unquoted, trimmed and lowercased, in the ASCII-compatible table (§1.3, with `binary`) | bytes | |
+| a name in the UTF-16 and UTF-32 table | UTF-16 or UTF-32 | |
+| any other name | refused | `unknown` |
+
+No suffix is stripped and a single quote is kept, so `"utf-16le:2024"`,
+`'utf-8'` and `utf8mb4` are unknown. The UTF-16 and UTF-32 table is every
 spelling the JDK, Python's codecs, .NET, WHATWG and `iconv-lite` accept,
 matched without punctuation, with the byte order it fixes when every origin
 that accepts it reads it in one (`utf-16le`, `UnicodeLittleUnmarked`,
 `utf_16_le`), and none when they differ: a bare `utf-16` is little-endian to
 ASP.NET Core, Python on x86 and `TextDecoder` and big-endian to Java without a
 mark, `unicode` is big-endian to Java and little-endian to .NET, `ucs-2` names
-no order in its standard. A body is read in one order only when one `charset`
-fixes it and a byte-order mark, if there is one, agrees. Otherwise it is read
-in the mark's form, which `TextDecoder` and .NET's `StreamReader` read, and in
-both orders of the width the `charset` names: an alias without a fixed order,
-two `charset` parameters (Spring and Python keep the last), a mark against
-the order named (Java's `UTF-16LE` and Python's `utf-16-le` read the declared
-order and the mark as a character), or a name in neither table. With no mark
-and no UTF-16 or UTF-32 `charset`, the zero-byte pattern, which the sender
-steers (CJK text shows the other order's pattern), names the width and both
-orders are read. A body routed as JSON or XML without a mark keeps one order
-when its `charset` is absent, ASCII-compatible or a bare `utf-16` or `utf-32`:
-its scanner holds it to the order its pattern shows, little-endian for a bare
-`utf-16` without one, and refuses any other (§1.3). Four forms is the most,
-one per UTF-16 and UTF-32 order, and more than two needs a crafted header
-(`utf-16` and `utf-32` both named, or a mark of the other width).
+no order in its standard.
+
+**The forms.** A body is read in one order only when its `charset` fixes it
+and a byte-order mark, if there is one, agrees. Otherwise it is read in the
+mark's form, which `TextDecoder` and .NET's `StreamReader` read, and in both
+orders of the width its `charset` names, routed as JSON or XML or not: Java's
+`String` readers decode a bare `utf-16` JSON body big-endian without looking
+at it, ASP.NET Core little-endian. A mark against the order the `charset`
+fixes is read in both forms too (Java's `UTF-16LE` and Python's `utf-16-le`
+read the declared order and the mark as a character). Without a UTF-16 or
+UTF-32 `charset` the mark decides; with no mark either, the zero-byte pattern,
+which the sender steers (CJK text shows the other order's pattern), names the
+width, read in both orders, or in the order it shows when the body is routed
+as JSON or XML, as its scanner holds it. A mark or a pattern adds forms and
+never removes one the `charset` implies, and a pattern is not consulted under
+a UTF-16 or UTF-32 name. Three forms is the most: the mark's and both orders
+of the width named, and more than two needs a mark of the other width. The
+JSON and XML scanner keeps one order (one document is lexed once), and a
+routed body whose mark contradicts the order its `charset` fixes is
+uninspectable (`charset`), refused as `BODY-200002` on CRS hosts (§1.3).
+
+**The charset floor.** A request whose declaration is refused is refused on
+every host that reads bodies, Lane-1-only hosts included, after the CRS, so a
+request the CRS refuses first (CRS-920470 for a parameter it does not allow,
+for example) keeps the CRS's attribution. A multipart request is refused as
+`BODY-200003` (`part_charset`) instead, as a part is (§1.3). On a CRS-only
+host, where only the JSON and XML scanner reads a body as text and in one
+order, a UTF-16 or UTF-32 `charset` is refused as `uncovered` unless the body
+is routed as JSON or XML and the `charset` fixes the order: an unrouted body,
+or a bare `utf-16` JSON body, which .NET's `Encoding.Unicode` sends, is
+refused there and read on every host with a Lane 1 detector.
+
+| | `BODY-CHARSET-001` |
+|---|---|
+| Rule name | `Request body charset not inspectable` |
+| Status | `403` |
+| `phase` | `owasp` |
+| Detail | `request Content-Type charset cannot be read as an origin may read it (<label>)`, the label from the table above or `uncovered`, never the header value |
+| Community report | no |
+| Counter | `{subsystem="request_body",limit="charset"}`, once per request |
+| WARN | at most one line per 30 s, with a process total, the host and the path |
+
+* **When.** A blocking host refuses the request in the header phase, before a
+  body byte is forwarded or a `100-continue` is answered. A `log_only` host
+  logs and counts it once, at the first window that brings body bytes, and
+  the phase runs on; a body-less request logs nothing. A window in which an
+  earlier phase logs a decision of its own returns that decision, and the
+  floor logs at the next window.
+* **No key.** `log_only` is the escape; a name that should be read is added
+  to a table, with the origins that accept it and how each reads it.
+* **What it does not cover.** An origin configured with a default charset
+  that is not ASCII-compatible (Django `DEFAULT_CHARSET`, a servlet's default
+  encoding) reads an undeclared body otherwise, and an application that takes
+  its charset from elsewhere (a hardcoded one, the query string) is not seen;
+  the multipart `_charset_` field is. A `log_only` host reads a refused
+  declaration as undeclared. `uninspectable_body = "allow"` forwards a mark
+  against the order a routed `charset` fixes, and `over_data_limit = "allow"`
+  stops Lane 1 at the limit, so later forms go unread. An opaque-typed body
+  over `lane1.max_body_bytes` is not read by Lane 1, whatever its charset
+  (R-B58-1). A future origin that gives a listed name another meaning, or a
+  JDK-only fixed name (`UnicodeBig`, `X-UTF-32BE-BOM`, `UTF-32LE-BOM`) another
+  default, reopens that name. Lane-1-only hosts refuse unusual names they
+  did not refuse before (`utf8mb4`, `ISO8859_1`, vendor labels). Rows for
+  these residuals follow at release preparation.
 
 A window's counted bytes are its new bytes: the 4 KiB it repeats from the
 previous window are not counted twice. The window that takes the request over
@@ -2550,6 +2626,7 @@ coverage boundary, not a threshold, so there is no moment at which it "binds".
 | `[content_security.lane1] max_header_scan_bytes` | `lane1_header` | `max_header_scan_bytes` |
 | `[content_security.lane1] deadline_ms` (+ `deadline_ms_per_mib`) | `lane1` | `deadline_ms` |
 | `[owasp] body_deadline_ms` + `body_deadline_ms_per_mib` | `crs` | `body_deadline_ms` |
+| the `charset` floor (§2.2, `BODY-CHARSET-001`), no key | `request_body` | `charset` |
 
 The three loop-enforced `lane2_budget` rows count **events**, not requests:
 `tokens_per_view` counts views truncated, so a field whose four views each lose

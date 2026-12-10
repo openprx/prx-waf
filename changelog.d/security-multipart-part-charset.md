@@ -13,8 +13,9 @@
   character, with no escape or shift sequences (UTF-8, ISO-8859, windows-125x,
   Shift_JIS and code page 932, EUC-JP, EUC-KR and code page 949, GBK, GB18030,
   Big5, KOI8, TIS-620, IBM866, Mac Roman, Mac Cyrillic, under their WHATWG
-  labels), are read as their bytes as before. Refused with `403`
-  (`BODY-200003`, reason `part_charset`) on hosts with the CRS, and counted as
+  labels), are read as their bytes as before, and so is a field under an
+  empty `charset`. Refused with `403` (`BODY-200003`, reason `part_charset`)
+  on every host that reads bodies, Lane-1-only hosts included, and counted as
   `prxwaf_budget_events_total{subsystem="multipart",limit="part_charset"}`:
   a part or request `charset` that is none of these nor UTF-16 or UTF-32
   (UTF-7, EBCDIC code pages, ISO-2022, HZ, Python text transforms, unknown
