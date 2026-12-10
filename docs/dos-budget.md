@@ -1990,7 +1990,7 @@ cardinality budget and the rest of what is exported.
 | Duplicate `Host` (400) | reject | `request_headers` | `duplicate_host` |
 | Authority contradicts `Host` (400) | reject | `request_headers` | `contradicted_authority` |
 | Request target neither origin-form nor absolute-form (400) | reject | `request_headers` | `unsupported_request_target` |
-| Upstream `101` that does not complete the client's WebSocket handshake (502) | reject | `upstream_response` | `unverified_upgrade` |
+| Upstream `101` that does not complete the client's WebSocket handshake, or is not HTTP/1.1 answering HTTP/1.1 (502) | reject | `upstream_response` | `unverified_upgrade` |
 
 Since Pingora 0.9 parses absolute-form request targets (`GET http://host/x
 HTTP/1.1`), the two rows above are the refusals of one rule set that also

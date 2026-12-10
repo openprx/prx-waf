@@ -23,6 +23,7 @@ use pingora_core::server::configuration::ServerConf;
 use pingora_core::services::Service as _;
 use waf_common::HostConfig;
 use waf_common::config::load_config;
+use waf_common::metrics::{self, MetricsConfig};
 use waf_engine::checks::content_security::Lane2Clock;
 use waf_engine::{RuntimeContentSecurityConfig, WafEngine, WafEngineConfig};
 use waf_storage::Database;
@@ -333,9 +334,21 @@ pub const TUNNEL_TARGET: &str = "/tunnelled-bytes";
 /// - `bare`: no header at all, what a status-reflecting endpoint sends;
 /// - `wrong-accept`: the right headers, the answer to another key;
 /// - `no-upgrade`: the right answer without `Upgrade: websocket`;
+/// - `http10`: the right headers and answer on an `HTTP/1.0` status line,
+///   where no protocol switch exists;
+/// - `valid`: the complete handshake, sent whatever the request was, so a
+///   request that is not an HTTP/1.1 upgrade can be answered with one;
 /// - anything else: `bare`.
 fn forged_switch(target: &str) -> &'static [u8] {
     match target.strip_prefix("/forged/") {
+        Some(kind) if kind.starts_with("http10") => {
+            b"HTTP/1.0 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+              Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
+        }
+        Some(kind) if kind.starts_with("valid") => {
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+              Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
+        }
         Some(kind) if kind.starts_with("wrong-accept") => {
             b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
               Sec-WebSocket-Accept: HSmrc0sMlYUkAGmm5OPpG2HaGWk=\r\n\r\n"
@@ -439,6 +452,24 @@ fn reply_for(request: &Received) -> Vec<u8> {
         body.len()
     )
     .into_bytes()
+}
+
+// ─── Counters ───────────────────────────────────────────────────────────────
+
+/// The current value of `prxwaf_budget_events_total{subsystem, limit}`.
+///
+/// The registry is process-global and comes up on the first call, so a test
+/// reads its baseline before it acts. Tests in one binary run in parallel and
+/// may move the same counter, so compare a difference with `>=`.
+pub fn budget_events(subsystem: &str, limit: &str) -> Fallible<u64> {
+    let _ = metrics::init(&MetricsConfig::default());
+    let text = metrics::encode().ok_or("metrics are disabled")??;
+    let series = format!("prxwaf_budget_events_total{{subsystem=\"{subsystem}\",limit=\"{limit}\"}} ");
+    let value = text
+        .lines()
+        .find_map(|line| line.strip_prefix(series.as_str()))
+        .ok_or_else(|| format!("no {series}in the exposition"))?;
+    Ok(value.trim().parse()?)
 }
 
 // ─── The client ─────────────────────────────────────────────────────────────

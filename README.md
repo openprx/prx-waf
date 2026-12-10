@@ -242,7 +242,7 @@ worker_threads  = 4          # optional; unset or 0 = the CPUs this process may 
 # the WAF's own (with trust_proxy_headers = true, a trusted proxy's
 # X-Forwarded-For chain is kept, with the proxy appended); True-Client-IP,
 # Client-IP, X-Client-IP and X-Cluster-Client-IP are never forwarded. Names
-# match in any case, `_` read as `-`.
+# match in any case, any byte but a letter or digit read as `-`.
 forward_client_host_headers = false  # true forwards the client's X-Original-URL,
                                      # X-Rewrite-URL, X-Forwarded-Host, Forwarded,
                                      # X-Forwarded-Port/-Prefix/-Ssl/-Scheme/-Server,

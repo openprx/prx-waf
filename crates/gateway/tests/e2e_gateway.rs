@@ -21,7 +21,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use common::{
-    Fallible, Gateway, HOST, Origin, Reply, TestResult, find, get, request, runtime, send, shipped_engine, start_proxy,
+    Fallible, Gateway, HOST, Origin, Reply, TestResult, budget_events, find, get, request, runtime, send,
+    shipped_engine, start_proxy,
 };
 use gateway::{RequestHygiene, ResponseCache};
 use waf_common::config::RequestContentEncoding;
@@ -212,9 +213,11 @@ fn a_forwarded_host_cannot_poison_a_page_for_the_next_visitor() -> TestResult {
 /// the origin, and an origin that reflects one into a `public` page without
 /// naming it in `Vary` would hand the next visitor the poisoner's page. Such a
 /// request therefore bypasses the cache: neither served from it nor stored.
-/// Every spelling counts, the underscore one included.
+/// Every spelling counts, the underscore one included, and every bypass is
+/// counted as `response_cache/routing_header_bypass`.
 #[test]
 fn with_the_opt_in_a_routing_header_request_bypasses_the_cache() -> TestResult {
+    let bypassed_before = budget_events("response_cache", "routing_header_bypass")?;
     let origin = Origin::start()?;
     let cache = CacheConfig {
         enabled: true,
@@ -258,6 +261,12 @@ fn with_the_opt_in_a_routing_header_request_bypasses_the_cache() -> TestResult {
         assert_eq!(again.header("x-cache"), None, "round {round}");
         assert_eq!(origin.received(&target).len(), 3, "round {round}");
     }
+    // Two routing-header requests a round, three rounds.
+    let bypassed_after = budget_events("response_cache", "routing_header_bypass")?;
+    assert!(
+        bypassed_after >= bypassed_before + 6,
+        "every bypass is counted ({bypassed_before} -> {bypassed_after})"
+    );
     Ok(())
 }
 

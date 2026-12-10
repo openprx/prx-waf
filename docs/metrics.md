@@ -142,7 +142,7 @@ the `H` host slots and for each of the three fixed values `__other__`,
 The rows up to 128 are measured, not only calculated: the `waf-common` unit
 test `the_documented_series_count_is_the_exposition` builds the registry in
 process with each bound, resolves three more hostnames than the bound admits,
-and counts the sample lines of the exposition — **exactly 303, 415, 751 and
+and counts the sample lines of the exposition — **exactly 305, 417, 753 and
 3 889 series**, the host label values plus the three fixed values, with the
 extra hostnames folded into `__other__`. A family, label value or bucket added
 without updating the formula there fails that test.
@@ -283,7 +283,7 @@ Worth alerting on from day one:
 | `{subsystem="lane2_budget", limit="deadline_ms"}` | requests whose Lane 2 deadline expired before the lane finished. Lane 1 and CRS still decided them, but in `enforce` mode each one is a request Lane 2 could not block. `limit="header_deadline_ms"` is the header phase running out of its slice, which leaves the body its share |
 | `{subsystem="queue", limit="attack_log"}` and `{limit="security_event"}` | the WAF blocked a request and could not write the row proving it. Detection is unaffected; your evidence of it is not — this is the one drop an attacker benefits from |
 | `{subsystem="queue", ...}` (the rest) | audit records, Lane 2 observations or notifications are being dropped |
-| `{subsystem="upstream_response", limit="unverified_upgrade"}` | an origin answered `101` without completing the client's WebSocket handshake, and the gateway answered `502` instead of opening a tunnel. An origin that reflects a status code was made to switch protocols; past the switch the bytes would have been uninspected |
+| `{subsystem="upstream_response", limit="unverified_upgrade"}` | an origin answered `101` without completing the client's WebSocket handshake, or with the request or its response not on HTTP/1.1, and the gateway answered `502` instead of opening a tunnel. An origin that reflects a status code was made to switch protocols; past the switch the bytes would have been uninspected |
 | `{subsystem="request_headers", limit="non_utf8_value"}` | request header lines whose value is not valid UTF-8. They are inspected (decoded byte for byte as Latin-1), not dropped, so this is not coverage loss. Almost every client sends ASCII, so a burst from one client is worth a look; a low background rate is legacy clients sending Latin-1. `{subsystem="response_headers", limit="non_utf8_value"}` is the same count for inspected responses |
 
 ### Cluster election and sync

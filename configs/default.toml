@@ -130,8 +130,9 @@ drain_timeout_secs = 30
 # cover them.
 #
 # Every managed name is matched as CGI-style servers read it, in any case and
-# with `_` read as `-`: X_Forwarded_For is X-Forwarded-For to Rack, CGI and
-# FastCGI origins, so it is replaced or dropped the same way.
+# with every byte other than a letter or digit read as `-`: X_Forwarded_For is
+# X-Forwarded-For to Rack, CGI and FastCGI origins, and X.Forwarded.For is too
+# to PHP and Apache 2.2, so each is replaced or dropped the same way.
 forward_client_host_headers = false
 #
 # request_content_encoding = "refuse" (default) answers a request whose body

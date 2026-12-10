@@ -17,9 +17,10 @@
 //!   forward_client_host_headers` is on.
 //!
 //!   Names are compared the way CGI-style servers read them: ASCII
-//!   case-insensitively and with `_` read as `-`. Rack, CGI and `FastCGI`
-//!   gateways turn both `X-Forwarded-For` and `X_Forwarded_For` into
-//!   `HTTP_X_FORWARDED_FOR`, so a client's underscore spelling would merge
+//!   case-insensitively, with every byte that is not a letter or digit read
+//!   as `-`. Rack, CGI and `FastCGI` gateways turn both `X-Forwarded-For` and
+//!   `X_Forwarded_For` into `HTTP_X_FORWARDED_FOR`, and PHP and Apache 2.2
+//!   fold `X.Forwarded.For` into it as well, so such a spelling would merge
 //!   with, or override, the gateway's own header.
 //! - **Content codings.** A body declared `Content-Encoding: gzip` is inspected
 //!   as compressed bytes, which no detector can read, while an origin that
@@ -75,14 +76,21 @@ pub const CLIENT_ROUTING_HEADERS: [&str; 14] = [
     "x-url-scheme",
 ];
 
-/// Whether header `name` is the managed header `managed` (lower case, `-`
-/// separated) as a CGI-style server reads it: ASCII case-insensitively, with
-/// `_` read as `-`.
+/// Whether header `name` is the managed header `managed`, as a CGI-style
+/// server reads it.
+///
+/// `managed` is lower-case letters and digits, `-` separated. `name` is read
+/// ASCII case-insensitively, with every byte that is not a letter or digit
+/// (`_`, `.`, `~` and the rest a header name may hold) read as `-`.
 #[must_use]
 pub fn same_header(name: &str, managed: &str) -> bool {
     name.len() == managed.len()
         && name.bytes().zip(managed.bytes()).all(|(byte, want)| {
-            let byte = if byte == b'_' { b'-' } else { byte.to_ascii_lowercase() };
+            let byte = if byte.is_ascii_alphanumeric() {
+                byte.to_ascii_lowercase()
+            } else {
+                b'-'
+            };
             byte == want
         })
 }
@@ -452,13 +460,21 @@ mod tests {
             "x_cluster_client_ip",
             "Front_End_Https",
             "X_URL_SCHEME",
+            "X.Forwarded.For",
+            "x.real.ip",
+            "X.Forwarded.Host",
+            "true.client.ip",
+            "x~original~url",
+            "x_forwarded.proto",
         ] {
             assert!(default.drops(name), "{name}");
         }
         assert!(same_header("X_Forwarded_For", "x-forwarded-for"));
+        assert!(same_header("x.forwarded.for", "x-forwarded-for"));
         assert!(!same_header("x-forwarded-fo", "x-forwarded-for"));
-        assert!(!same_header("x.forwarded.for", "x-forwarded-for"));
-        // `-` in a name is never read as `_`: the managed names have none.
+        assert!(!same_header("x-forwarded-for2", "x-forwarded-for"));
+        assert!(!same_header("x-forwardedXfor", "x-forwarded-for"));
+        // A managed name is letters, digits and `-`: nothing reads as `_`.
         assert!(!same_header("x-forwarded-for", "x_forwarded_for"));
     }
 

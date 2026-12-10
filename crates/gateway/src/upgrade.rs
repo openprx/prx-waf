@@ -14,7 +14,15 @@
 //!   request's `Sec-WebSocket-Key`, which a reflected status does not carry.
 //!   Pingora already forwards no upgrade token but `websocket`
 //!   (`H1UpgradePolicy::WebSocketOnly`); this check holds even if that
-//!   default changes.
+//!   default changes. The switch must also be one HTTP/1.1 defines (RFC 9110
+//!   section 7.8): the request and the origin's status line are both
+//!   HTTP/1.1, or there is nothing to switch and the `101` is refused too.
+//!
+//!   What this cannot tell apart: an origin endpoint that copies
+//!   attacker-chosen request values into its response headers can be made to
+//!   send the right `Upgrade` and `Sec-WebSocket-Accept`, because the client
+//!   picks the key the accept value is derived from. Such an endpoint still
+//!   completes the handshake, and the bytes after it pass uninspected.
 //! - **A body declared before the switch.** Pingora reads the rest of the
 //!   client's bytes as upgraded the moment the `101` is written, so the
 //!   remainder of a declared body would follow uninspected, while an origin
@@ -23,8 +31,8 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use http::HeaderMap;
 use http::header::{CONTENT_LENGTH, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY, TRANSFER_ENCODING, UPGRADE};
+use http::{HeaderMap, Version};
 
 /// The GUID RFC 6455 section 1.3 appends to the client's key.
 const WEBSOCKET_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -91,6 +99,23 @@ pub fn completes_websocket_handshake(request: &HeaderMap, response: &HeaderMap) 
     let upgrade_ok = only_value(response, &UPGRADE).is_some_and(|value| value.eq_ignore_ascii_case(b"websocket"));
     upgrade_ok
         && only_value(response, &SEC_WEBSOCKET_ACCEPT).is_some_and(|accept| accept == websocket_accept(key).as_bytes())
+}
+
+/// Whether a `101` from the origin is a protocol switch this gateway relays.
+///
+/// The request and the response must both be HTTP/1.1, where a switch exists,
+/// and the response must [complete the WebSocket
+/// handshake](completes_websocket_handshake) the request started.
+#[must_use]
+pub fn relays_switch(
+    request_version: Version,
+    request: &HeaderMap,
+    response_version: Version,
+    response: &HeaderMap,
+) -> bool {
+    request_version == Version::HTTP_11
+        && response_version == Version::HTTP_11
+        && completes_websocket_handshake(request, response)
 }
 
 #[cfg(test)]
@@ -163,6 +188,37 @@ mod tests {
         for lines in cases {
             assert!(!completes_websocket_handshake(&request(), &headers(lines)), "{lines:?}");
         }
+    }
+
+    #[test]
+    fn a_switch_is_relayed_only_between_http_1_1_peers() {
+        let response = headers(&[
+            ("upgrade", "websocket"),
+            ("connection", "Upgrade"),
+            ("sec-websocket-accept", ACCEPT),
+        ]);
+        let request = request();
+        assert!(relays_switch(Version::HTTP_11, &request, Version::HTTP_11, &response));
+        for (asked, answered) in [
+            (Version::HTTP_10, Version::HTTP_11),
+            (Version::HTTP_11, Version::HTTP_10),
+            (Version::HTTP_10, Version::HTTP_10),
+            (Version::HTTP_2, Version::HTTP_11),
+            (Version::HTTP_11, Version::HTTP_2),
+            (Version::HTTP_09, Version::HTTP_11),
+        ] {
+            assert!(
+                !relays_switch(asked, &request, answered, &response),
+                "{asked:?} answered {answered:?}"
+            );
+        }
+        // The versions are not enough on their own.
+        assert!(!relays_switch(
+            Version::HTTP_11,
+            &request,
+            Version::HTTP_11,
+            &HeaderMap::new()
+        ));
     }
 
     #[test]

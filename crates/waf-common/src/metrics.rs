@@ -601,7 +601,8 @@ pub enum BudgetEvent {
     // ── request hygiene (MF-07, MF-18) ───────────────────────────────────────
     /// The upstream answered `101` without completing the client's WebSocket
     /// handshake (`Upgrade: websocket` and the matching
-    /// `Sec-WebSocket-Accept`) — 502, nothing relayed. **Any non-zero value is
+    /// `Sec-WebSocket-Accept`), or with the request or the response not on
+    /// HTTP/1.1 — 502, nothing relayed. **Any non-zero value is
     /// worth a look**: an origin that reflects a status code was made to
     /// answer `101`, which would have opened an uninspected channel to it.
     UnverifiedUpgradeResponse,

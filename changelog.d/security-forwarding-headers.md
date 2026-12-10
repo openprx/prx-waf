@@ -19,6 +19,7 @@
   request carrying one of them bypasses the response cache, whose key does not cover them
   (`prxwaf_budget_events_total{subsystem="response_cache",
   limit="routing_header_bypass"}`). Every name is matched in any case and with
-  `_` read as `-`, since CGI-style origins read `X_Forwarded_For` as the same
-  header as `X-Forwarded-For`. The same rules apply on HTTP/1.1, HTTP/2 and
-  HTTP/3. See Breaking Changes for what to check on the origin.
+  every byte other than a letter or digit read as `-`, since CGI-style origins
+  read `X_Forwarded_For` as the same header as `X-Forwarded-For`, and PHP and
+  Apache 2.2 read `X.Forwarded.For` so too. The same rules apply on HTTP/1.1,
+  HTTP/2 and HTTP/3. See Breaking Changes for what to check on the origin.

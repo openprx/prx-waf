@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -29,7 +30,7 @@ use crate::response::{
 };
 use crate::router::HostRouter;
 use crate::ssl::ChallengeStore;
-use crate::upgrade::{completes_websocket_handshake, declares_body, is_websocket_upgrade};
+use crate::upgrade::{declares_body, is_websocket_upgrade, relays_switch};
 use crate::upstream_timeout::{UpstreamTimeouts, is_streaming_request};
 
 /// Pingora-based reverse proxy with WAF integration
@@ -644,6 +645,25 @@ impl ProxyHttp for WafProxy {
 
     fn new_ctx(&self) -> Self::CTX {
         GatewayCtx::default()
+    }
+
+    /// The `METHOD target, Host: host` summary Pingora writes into its own
+    /// lines, `Fail to proxy` among them. Pingora's default copies the
+    /// client's request target and `Host` whole; each part is written here as
+    /// a bounded excerpt ([`crate::log_excerpt`]) instead, so a client cannot
+    /// make one failed request a line of tens of kilobytes.
+    fn request_summary(&self, session: &Session, _ctx: &Self::CTX) -> String {
+        let request = session.req_header();
+        let host = request
+            .headers
+            .get(http::header::HOST)
+            .map_or(Cow::Borrowed(""), |host| String::from_utf8_lossy(host.as_bytes()));
+        format!(
+            "{} {}, Host: {}",
+            excerpt(request.method.as_str()),
+            excerpt(&String::from_utf8_lossy(request.raw_path())),
+            excerpt(&host),
+        )
     }
 
     /// Select the upstream peer.
@@ -1304,17 +1324,24 @@ impl ProxyHttp for WafProxy {
         // ── Protocol switch (MF-18) ───────────────────────────────────────────
         // Past a `101` the client's bytes reach the origin uninspected, so the
         // switch must be one the origin really made: the completed WebSocket
-        // handshake of this request. A status-reflecting endpoint answers
-        // `101` and keeps reading HTTP. Refused here, before Pingora writes
-        // the `101` downstream, so the session never turns upgraded and the
-        // client gets a `502` on a connection that is then closed.
+        // handshake of this request, between two HTTP/1.1 peers. A
+        // status-reflecting endpoint answers `101` and keeps reading HTTP.
+        // Refused here, before Pingora writes the `101` downstream, so the
+        // session never turns upgraded and the client gets a `502` on a
+        // connection that is then closed.
+        let request = session.req_header();
         if upstream_response.status == http::StatusCode::SWITCHING_PROTOCOLS
-            && !completes_websocket_handshake(&session.req_header().headers, &upstream_response.headers)
+            && !relays_switch(
+                request.version,
+                &request.headers,
+                upstream_response.version,
+                &upstream_response.headers,
+            )
         {
             metrics::record_budget_event(BudgetEvent::UnverifiedUpgradeResponse);
             warn!(
-                "Refusing a 101 from the upstream that does not complete the client's WebSocket handshake: ip={} \
-                 path={} host={} upstream={}",
+                "Refusing a 101 from the upstream that is not an HTTP/1.1 switch completing the client's WebSocket \
+                 handshake: ip={} path={} host={} upstream={}",
                 ctx.request_ctx
                     .as_ref()
                     .map_or_else(|| "unknown".to_owned(), |c| c.client_ip.to_string()),
@@ -1324,7 +1351,7 @@ impl ProxyHttp for WafProxy {
             );
             return Err(pingora_core::Error::explain(
                 pingora_core::ErrorType::HTTPStatus(502),
-                "upstream 101 does not complete the WebSocket handshake",
+                "upstream 101 is not an HTTP/1.1 switch completing the WebSocket handshake",
             ));
         }
 

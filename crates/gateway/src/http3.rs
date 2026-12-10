@@ -1008,7 +1008,7 @@ where
             // The decision stands as an allow: the WAF let this through and the
             // upstream failed. `prxwaf_responses_total{status="5xx"}` carries
             // the 502, and the pair of series is what tells the two apart.
-            log_upstream_failure(&e, &request_ctx.host, &target, "request");
+            log_upstream_failure(e, &request_ctx.host, &target, "request");
             return respond_simple(
                 &mut stream,
                 http::StatusCode::BAD_GATEWAY,
@@ -1029,7 +1029,7 @@ where
     let body_bytes = match resp.bytes().await {
         Ok(b) => b,
         Err(e) => {
-            log_upstream_failure(&e, &request_ctx.host, &target, "response body");
+            log_upstream_failure(e, &request_ctx.host, &target, "response body");
             return respond_simple(
                 &mut stream,
                 http::StatusCode::BAD_GATEWAY,
@@ -1074,9 +1074,13 @@ where
 /// the same target the Pingora path uses (`crate::proxy`) — so one query finds
 /// every expiry regardless of which protocol the client spoke. `phase` names
 /// where it bit ("request" covers connect + send, "response body" the relay).
-fn log_upstream_failure(err: &reqwest::Error, host: &str, target: &str, phase: &str) {
-    // The target carries the client's path and query.
+///
+/// The target carries the client's path and query, so it is written as an
+/// excerpt ([`crate::log_excerpt`]), and the error without the URL reqwest
+/// would otherwise append to its text: that is the same target again, whole.
+fn log_upstream_failure(err: reqwest::Error, host: &str, target: &str, phase: &str) {
     let target = excerpt(target);
+    let err = err.without_url();
     if err.is_timeout() {
         warn!(
             target: "waf.upstream_timeout",

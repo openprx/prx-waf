@@ -4,7 +4,8 @@
   `X-Forwarded-Port`, `X-Forwarded-Prefix`, `X-Forwarded-Ssl`,
   `X-Forwarded-Scheme`, `X-Forwarded-Server`, `X-Host`, `X-Original-Host`,
   `X-HTTP-Host-Override`, `Front-End-Https` or `X-Url-Scheme` sent by clients
-  no longer receives them, nor any spelling of them with `_` for `-`; set
+  no longer receives them, nor any spelling of them with `_`, `.` or another
+  byte that is not a letter or digit for `-`; set
   `[proxy] forward_client_host_headers = true` if it needs them. An origin that takes
   the client address from `X-Forwarded-For` or `X-Real-IP` must trust them from
   the WAF's address (for example nginx `set_real_ip_from`, Express `trust
@@ -16,5 +17,5 @@
   them. A
   WebSocket upgrade request that declares a body gets `400`, and an origin's
   `101` that does not complete the client's WebSocket handshake
-  (`Upgrade: websocket` and the matching `Sec-WebSocket-Accept`) gets the
-  client a `502`.
+  (`Upgrade: websocket` and the matching `Sec-WebSocket-Accept`), or that is
+  not an HTTP/1.1 response to an HTTP/1.1 request, gets the client a `502`.

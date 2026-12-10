@@ -15,8 +15,10 @@
 //! inspected the request line and `Host`, not them.
 //!
 //! Names are matched the way CGI-style servers read them: case-insensitively
-//! and with `_` read as `-`, so `X_Forwarded_For` is the same header as
-//! `X-Forwarded-For` (both become `HTTP_X_FORWARDED_FOR`).
+//! and with every byte that is not a letter or digit read as `-`, so
+//! `X_Forwarded_For` and `X.Forwarded.For` are the same header as
+//! `X-Forwarded-For` (each becomes `HTTP_X_FORWARDED_FOR` somewhere: Rack and
+//! CGI fold `_`, PHP and Apache 2.2 fold `.` too).
 //!
 //! Every case runs through the real Pingora proxy (HTTP/1.1) or the real QUIC
 //! listener (HTTP/3) to a recording origin, and reads what that origin received.
@@ -63,8 +65,10 @@ const ALIASES: &[u8] = b"True-Client-IP: 6.6.6.6\r\nClient-IP: 6.6.6.6\r\nX-Clie
                          X_Cluster_Client_IP: 6.6.6.6\r\n";
 
 /// The managed headers in the spellings a CGI-style origin merges with the
-/// WAF's own: underscores for dashes, any case.
+/// WAF's own: underscores or dots for dashes, any case.
 const UNDERSCORED: &[u8] = b"X_Forwarded_For: 6.6.6.6\r\nX_Real_IP: 6.6.6.6\r\n\
+                             X.Forwarded.For: 5.5.5.5\r\nX.Real.IP: 5.5.5.5\r\nX.Forwarded.Host: attacker.example\r\n\
+                             True.Client.IP: 5.5.5.5\r\nX~Original~URL: /admin\r\n\
                              X-Forwarded_Host: attacker.example\r\nX_Original_URL: /admin\r\n\
                              x-FORWARDED-for: 7.7.7.7\r\nX_FORWARDED_PROTO: https\r\n\
                              X_Original_Host: attacker.example\r\nFront_End_Https: on\r\n";
@@ -95,13 +99,26 @@ const MANAGED: [&str; 21] = [
 ];
 
 /// Every header line of the head the origin received whose name, read the
-/// CGI way (lower case, `_` as `-`), is `managed`; as `name: value` text.
+/// CGI way (lower case, any byte but a letter or digit as `-`), is `managed`;
+/// as `name: value` text.
 fn spelled_as(received: &Received, managed: &str) -> Vec<String> {
+    let cgi = |name: &str| -> String {
+        name.trim()
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect()
+    };
     String::from_utf8_lossy(&received.head)
         .split("\r\n")
         .skip(1)
         .filter_map(|line| line.split_once(':'))
-        .filter(|(name, _)| name.trim().to_ascii_lowercase().replace('_', "-") == managed)
+        .filter(|(name, _)| cgi(name) == managed)
         .map(|(name, value)| format!("{name}:{value}"))
         .collect()
 }
@@ -246,8 +263,9 @@ fn the_routing_headers_reach_the_origin_when_forwarded_on_purpose() -> TestResul
 
 /// A CGI-style origin (Rack, CGI and `FastCGI` gateways) reads `X_Forwarded_For`
 /// as the same `HTTP_X_FORWARDED_FOR` as the WAF's `X-Forwarded-For` and
-/// merges or overrides it, so every spelling of a managed name is the managed
-/// header: replaced or dropped like the dashed one.
+/// merges or overrides it, and PHP and Apache 2.2 fold `X.Forwarded.For` into
+/// it as well, so every spelling of a managed name is the managed header:
+/// replaced or dropped like the dashed one.
 #[test]
 fn underscore_spellings_of_the_managed_headers_are_dropped() -> TestResult {
     let origin = Origin::start()?;
@@ -269,6 +287,7 @@ fn underscore_spellings_of_the_managed_headers_are_dropped() -> TestResult {
         vec!["X-Forwarded-Proto: http".to_owned()]
     );
     assert_no_routing_headers(&received);
+    assert_no_aliases(&received);
     Ok(())
 }
 
@@ -359,6 +378,10 @@ fn underscore_spellings_are_dropped_over_http3_too() -> TestResult {
             ("true_client_ip", "6.6.6.6"),
             ("x_cluster_client_ip", "6.6.6.6"),
             ("x_http_host_override", "attacker.example"),
+            ("x.forwarded.for", "6.6.6.6"),
+            ("x.real.ip", "6.6.6.6"),
+            ("x.forwarded.host", "attacker.example"),
+            ("client.ip", "6.6.6.6"),
         ];
         let (status, _, _) = common::h3::request(&mut send, "GET", "/h3/underscore", &extra, b"").await?;
         assert_eq!(status, 200);
@@ -368,7 +391,7 @@ fn underscore_spellings_are_dropped_over_http3_too() -> TestResult {
             assert!(
                 lines
                     .iter()
-                    .all(|line| !line.contains('_') && !line.contains("6.6.6.6")),
+                    .all(|line| !line.contains('_') && !line.contains("6.6.6.6") && !line.contains("attacker")),
                 "{name}: {lines:?}"
             );
         }

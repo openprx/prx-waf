@@ -28,7 +28,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::{
-    BROWSER_UA, Fallible, HOST, Origin, TUNNEL_TARGET, TestResult, find, plain_engine, shipped_engine, start_proxy,
+    BROWSER_UA, Fallible, HOST, Origin, TUNNEL_TARGET, TestResult, budget_events, find, plain_engine, shipped_engine,
+    start_proxy,
 };
 use waf_engine::WafEngine;
 
@@ -72,10 +73,23 @@ fn upgrade_to(
     head_extra: &str,
     body: &[u8],
 ) -> Fallible<(TcpStream, String)> {
+    upgrade_over(port, "HTTP/1.1", method, target, upgrade_lines, head_extra, body)
+}
+
+/// [`upgrade_to`] with the request line's HTTP `version`.
+fn upgrade_over(
+    port: u16,
+    version: &str,
+    method: &str,
+    target: &str,
+    upgrade_lines: &str,
+    head_extra: &str,
+    body: &[u8],
+) -> Fallible<(TcpStream, String)> {
     let mut stream = TcpStream::connect(("127.0.0.1", port))?;
     stream.set_read_timeout(Some(ECHO_TIMEOUT))?;
     let head = format!(
-        "{method} {target} HTTP/1.1\r\nHost: {HOST}\r\nUser-Agent: {BROWSER_UA}\r\n{upgrade_lines}{head_extra}\r\n"
+        "{method} {target} {version}\r\nHost: {HOST}\r\nUser-Agent: {BROWSER_UA}\r\n{upgrade_lines}{head_extra}\r\n"
     );
     stream.write_all(head.as_bytes())?;
     stream.write_all(body)?;
@@ -142,21 +156,38 @@ fn a_long_lived_connection_outlasts_the_body_ceiling() -> TestResult {
         }
         Ok(seen)
     });
+    // Bounded, so a stalled tunnel fails the test instead of leaving this
+    // write blocked behind an echo nobody reads any more.
+    stream.set_write_timeout(Some(ECHO_TIMEOUT))?;
     let chunk = vec![0x5a_u8; CHUNK];
+    let mut written = Ok(());
     for _ in 0..TOTAL / CHUNK {
-        stream.write_all(&chunk)?;
+        written = stream.write_all(&chunk);
+        if written.is_err() {
+            break;
+        }
     }
     let seen = echo.join().map_err(|_| "the echo reader panicked")??;
+    written?;
     assert_eq!(seen, TOTAL, "every byte came back");
     Ok(())
 }
 
 /// A forged `101` must not open a tunnel: the client gets `502`, and a
 /// request it sends behind the upgrade never reaches the origin.
+///
+/// Each refusal is counted as `upstream_response/unverified_upgrade`.
 fn assert_no_tunnel(origin: &Origin, port: u16, target: &str, upgrade_lines: &str) -> TestResult {
-    let (mut stream, head) = upgrade_to(port, "GET", target, upgrade_lines, "", b"")?;
-    assert!(
-        head.starts_with("HTTP/1.1 502"),
+    assert_no_tunnel_over(origin, port, "HTTP/1.1", target, upgrade_lines)
+}
+
+/// [`assert_no_tunnel`] for a request on HTTP `version`.
+fn assert_no_tunnel_over(origin: &Origin, port: u16, version: &str, target: &str, upgrade_lines: &str) -> TestResult {
+    let refused_before = budget_events("upstream_response", "unverified_upgrade")?;
+    let (mut stream, head) = upgrade_over(port, version, "GET", target, upgrade_lines, "", b"")?;
+    assert_eq!(
+        head.split_whitespace().nth(1),
+        Some("502"),
         "{target}: the forged switch is refused: {head}"
     );
     // The gateway closes the connection after the 502; whatever the client
@@ -183,6 +214,11 @@ fn assert_no_tunnel(origin: &Origin, port: u16, target: &str, upgrade_lines: &st
             .iter()
             .map(|r| String::from_utf8_lossy(&r.head).into_owned())
             .collect::<Vec<_>>()
+    );
+    let refused_after = budget_events("upstream_response", "unverified_upgrade")?;
+    assert!(
+        refused_after > refused_before,
+        "{target}: the refusal is counted ({refused_before} -> {refused_after})"
     );
     Ok(())
 }
@@ -220,6 +256,24 @@ fn an_h2c_upgrade_answered_101_gets_502() -> TestResult {
         "the h2c token reached the origin: {}",
         String::from_utf8_lossy(&first.head)
     );
+    Ok(())
+}
+
+/// A protocol switch exists only on HTTP/1.1 (RFC 9110 section 7.8): a `101`
+/// is relayed only when the request and the origin's status line are both
+/// HTTP/1.1, even when it carries the right handshake answer. Pingora strips
+/// `Upgrade` from an HTTP/1.0 request and does not switch on an `HTTP/1.0 101`,
+/// so either one would hand the client a `101` for a switch that never happens.
+#[test]
+fn a_101_is_relayed_only_between_http_1_1_peers() -> TestResult {
+    let (origin, gateway) = start(&plain_engine()?)?;
+    // An HTTP/1.0 request answered with a complete handshake.
+    assert_no_tunnel_over(&origin, gateway.port, "HTTP/1.0", "/forged/valid-to-http10", WEBSOCKET)?;
+    // An HTTP/1.1 request answered with the handshake on an HTTP/1.0 line.
+    assert_no_tunnel(&origin, gateway.port, "/forged/http10", WEBSOCKET)?;
+    // The control: the same complete handshake to an HTTP/1.1 request.
+    let (_stream, head) = upgrade_to(gateway.port, "GET", "/forged/valid", WEBSOCKET, "", b"")?;
+    assert!(head.starts_with("HTTP/1.1 101"), "{head}");
     Ok(())
 }
 
