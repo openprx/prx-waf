@@ -2,8 +2,9 @@ use axum::{
     Json,
     extract::{Path, Query, State},
 };
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -12,6 +13,7 @@ use waf_storage::models::{
     CreateSensitivePattern, CreateUrlRule, Host, SecurityEventQuery, UpdateHost, UpsertHotlinkConfig,
 };
 
+use waf_common::content_type_policy;
 use waf_common::{DefenseConfig, HostConfig};
 
 use crate::error::{ApiError, ApiResult};
@@ -43,17 +45,19 @@ impl<T: Serialize> ApiResponse<T> {
 /// surface into the runtime (load-balancing, `exclude_url_log`, block page
 /// template, backends) keep their `HostConfig::default()` values.
 ///
-/// `defense_config` is projected from the persisted `defense_json` JSONB column:
-/// a stored config drives the per-host Lane1 detector toggles, while `NULL` (or
-/// a value that fails to deserialise) falls back to `DefenseConfig::default()`
-/// — every detector on, the historical behaviour.
+/// `defense_config` is projected from the persisted `defense_json` JSONB column,
+/// field by field ([`defense_config_from_stored`]): a stored config drives the
+/// per-host detector toggles and overrides, a field that cannot be read takes
+/// its default alone, and `NULL` falls back to `DefenseConfig::default()` —
+/// every detector on, the historical behaviour.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 pub fn host_runtime_config(host: &Host) -> HostConfig {
     let defense_config = host
         .defense_json
         .as_ref()
-        .and_then(|v| serde_json::from_value::<DefenseConfig>(v.clone()).ok())
-        .unwrap_or_default();
+        .map_or_else(DefenseConfig::default, |stored| {
+            defense_config_from_stored(&host.code, stored)
+        });
     HostConfig {
         code: host.code.clone(),
         host: host.host.clone(),
@@ -72,6 +76,143 @@ pub fn host_runtime_config(host: &Host) -> HostConfig {
     }
 }
 
+/// Read a stored `defense_json` field by field.
+///
+/// A row that reads whole is used as it is. Otherwise every field the row
+/// sets is tried on its own over the defaults: a field whose value cannot be
+/// read (the wrong type, out of the type's range) takes its default and is
+/// reported at ERROR by name, never by value, and every other field the row
+/// sets is kept, missing fields taking their defaults. Before this, one bad
+/// field replaced the whole config with the default and switched every
+/// toggle of the host back on without a word. Keys `DefenseConfig` does not
+/// know are ignored, as a whole-row read ignores them.
+///
+/// Runs in a span naming the host, so the ERROR a per-host override reports
+/// when it reads a value of the wrong type names the host too.
+fn defense_config_from_stored(host_code: &str, stored: &Value) -> DefenseConfig {
+    let _host = tracing::error_span!("defense_json", host_code).entered();
+    if let Ok(config) = serde_json::from_value::<DefenseConfig>(stored.clone()) {
+        return config;
+    }
+    let Value::Object(fields) = stored else {
+        if !stored.is_null() {
+            tracing::error!(
+                "defense_json of this host is not a JSON object; every defense setting of the host \
+                 takes its default"
+            );
+        }
+        return DefenseConfig::default();
+    };
+    let Some(mut merged) = default_defense_fields() else {
+        return DefenseConfig::default();
+    };
+    for (field, value) in fields {
+        let mut candidate = merged.clone();
+        candidate.insert(field.clone(), value.clone());
+        if serde_json::from_value::<DefenseConfig>(Value::Object(candidate)).is_ok() {
+            merged.insert(field.clone(), value.clone());
+        } else {
+            tracing::error!(
+                field = %field,
+                "defense_json.{field} of this host cannot be read; that field takes its default and \
+                 the host's other defense settings are kept"
+            );
+        }
+    }
+    serde_json::from_value(Value::Object(merged)).unwrap_or_else(|_| {
+        tracing::error!(
+            "defense_json of this host cannot be read even field by field; every defense setting of \
+             the host takes its default"
+        );
+        DefenseConfig::default()
+    })
+}
+
+/// `DefenseConfig::default()` as a JSON object: the base a stored or
+/// written field is read over. The per-host overrides, `None` by default,
+/// are not in it.
+fn default_defense_fields() -> Option<Map<String, Value>> {
+    if let Ok(Value::Object(fields)) = serde_json::to_value(DefenseConfig::default()) {
+        Some(fields)
+    } else {
+        tracing::error!("DefenseConfig::default() does not serialize to a JSON object");
+        None
+    }
+}
+
+/// Refuse a host write whose `defense_config` sets a field to a value the
+/// runtime could not use, naming the field and not echoing the value.
+///
+/// Each field is read on its own over the defaults, so a value of the wrong
+/// type is refused here instead of being stored and later read back as the
+/// default. The per-host overrides read a value of the wrong type as absent
+/// rather than failing, and their values are only checked where they are
+/// used, so each is checked here explicitly; `every_host_override_is_checked`
+/// in `tests/host_defense_config.rs` fails when one is added without it. Keys
+/// `DefenseConfig` does not know are ignored, as the stored row ignores
+/// them.
+fn check_defense_config(body: &Value) -> ApiResult<()> {
+    let Some(value) = body.get("defense_config").filter(|value| !value.is_null()) else {
+        return Ok(());
+    };
+    let Value::Object(fields) = value else {
+        return Err(ApiError::BadRequest("defense_config must be a JSON object".to_owned()));
+    };
+    let defaults =
+        default_defense_fields().ok_or_else(|| ApiError::Internal(anyhow::anyhow!("no default defense_config")))?;
+    for (field, value) in fields {
+        if let Some(problem) = defense_field_problem(&defaults, field, value) {
+            return Err(ApiError::BadRequest(format!("defense_config.{field}: {problem}")));
+        }
+    }
+    Ok(())
+}
+
+/// Why `value` cannot be `defense_config.<field>`, if it cannot.
+fn defense_field_problem(defaults: &Map<String, Value>, field: &str, value: &Value) -> Option<String> {
+    if field == "allowed_request_content_types" {
+        return media_ranges_problem(value);
+    }
+    let mut candidate = defaults.clone();
+    candidate.insert(field.to_owned(), value.clone());
+    serde_json::from_value::<DefenseConfig>(Value::Object(candidate))
+        .err()
+        .map(|_| {
+            match defaults.get(field) {
+                Some(Value::Bool(_)) => "must be true or false",
+                Some(Value::Number(number)) if number.is_f64() => "must be a number",
+                Some(Value::Number(_)) => "must be a whole number within this field's range",
+                _ => "has a value of the wrong type",
+            }
+            .to_owned()
+        })
+}
+
+/// Why `value` cannot be `defense_config.allowed_request_content_types`:
+/// `null` (the global list) or a list of valid media ranges.
+fn media_ranges_problem(value: &Value) -> Option<String> {
+    if value.is_null() {
+        return None;
+    }
+    let Some(entries) = value
+        .as_array()
+        .and_then(|entries| entries.iter().map(Value::as_str).collect::<Option<Vec<&str>>>())
+    else {
+        return Some("must be a list of media types, or null for the global list".to_owned());
+    };
+    content_type_policy::check_media_ranges(&entries)
+        .err()
+        .map(|error| error.to_string())
+}
+
+/// Read the body of a host create or update: `defense_config` checked field
+/// by field first ([`check_defense_config`]), then the whole request. Either
+/// way an invalid body is refused with 400 before the database is touched.
+fn host_write<T: DeserializeOwned>(body: Value) -> ApiResult<T> {
+    check_defense_config(&body)?;
+    serde_json::from_value(body).map_err(|error| ApiError::BadRequest(format!("invalid host request: {error}")))
+}
+
 pub async fn list_hosts(State(state): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
     let hosts = state.db.list_hosts().await?;
     Ok(Json(json!({ "success": true, "data": hosts })))
@@ -86,7 +227,8 @@ pub async fn get_host(State(state): State<Arc<AppState>>, Path(id): Path<Uuid>) 
     Ok(Json(json!({ "success": true, "data": host })))
 }
 
-pub async fn create_host(State(state): State<Arc<AppState>>, Json(req): Json<CreateHost>) -> ApiResult<Json<Value>> {
+pub async fn create_host(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> ApiResult<Json<Value>> {
+    let req: CreateHost = host_write(body)?;
     // Validate port ranges before DB write to prevent i32→u16 truncation
     if !(1..=65535).contains(&req.port) {
         return Err(ApiError::BadRequest("port must be between 1 and 65535".into()));
@@ -107,8 +249,9 @@ pub async fn create_host(State(state): State<Arc<AppState>>, Json(req): Json<Cre
 pub async fn update_host(
     State(state): State<Arc<AppState>>,
     Path(id): Path<Uuid>,
-    Json(req): Json<UpdateHost>,
+    Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
+    let req: UpdateHost = host_write(body)?;
     // Validate port ranges before DB write to prevent i32→u16 truncation
     if let Some(port) = req.port
         && !(1..=65535).contains(&port)
