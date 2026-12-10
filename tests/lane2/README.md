@@ -183,10 +183,12 @@ actually ships. Each override is a single-line substitution that
 must match exactly once; `run.sh` dies if `default.toml` stops carrying the line
 being replaced, so config drift cannot silently change what is measured.
 
-### The two enforce-mode overrides, and why they are not cheating
+### The enforce-mode overrides, and why they are not cheating
 
-Enforce mode needs two departures from the shipped config, both recorded in the
-report:
+Enforce mode substitutes six lines of the shipped config (the mode, the rollout
+and four breaker values); none of them is recorded in the classify.py report,
+and each is marked `OVERRIDDEN by tests/lane2/run.sh` in the generated
+`$WORK/prx-waf-enforce.toml`. Two of them need explaining:
 
 * `breaker.window_secs` 300 → 1. The restart shadow latch holds enforcement at
   `Log` until one breaker window has elapsed since process start
