@@ -25,6 +25,9 @@ use crate::checks::body_policy::{
 use crate::checks::body_processors::{
     self, BodyRoute, StructuredSignals, StructuredWindow, Uninspectable, UninspectableReason,
 };
+use crate::checks::content_security::budget::{
+    CRS_BODY_LIMIT_STATUS, CrsBodyDeadline, CrsBodyLimits, crs_body_load_warnings, warn_crs_body_deadline,
+};
 use crate::checks::content_security::config::UninspectableBodyPolicy;
 use crate::checks::{
     AntiHotlinkCheck, BotAction, BotCheck, CcCheck, Check, ContentInspectionState, ContentSecuritySubsystem,
@@ -65,6 +68,16 @@ static OPT_OUT_LAST_WARN: AtomicU64 = AtomicU64::new(OPT_OUT_NEVER_WARNED);
 
 /// Monotonic anchor for the opt-out WARN throttle.
 static OPT_OUT_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+/// What the OWASP CRS phase decided for one evaluation (B56).
+enum CrsVerdict {
+    /// Nothing to act on.
+    Pass,
+    /// A rule, the anomaly score or the strict multipart check decided.
+    Detected(DetectionResult),
+    /// The request's CRS body budget refused it (`CRS-LIMIT-001`).
+    OverBudget(DetectionResult),
+}
 
 /// Where one inspected body buffer sits in the request body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -276,6 +289,13 @@ impl WafEngine {
         // Lane 2 semantic config is compiled at startup and threaded in here
         // (default = lane off).
         let content_security = ContentSecuritySubsystem::with_config(config.content_security.clone());
+        // B56: the CRS body budget reads the inspection clocks of that config.
+        if let Some(line) = crs_body_load_warnings(
+            CrsBodyLimits::from_config(&config.owasp),
+            &config.content_security.lane1_cpu_clock,
+        ) {
+            warn!("{line}");
+        }
 
         // Bounded observation sink (codex A-1). Start its single drain worker on
         // the current runtime; when constructed outside a runtime (never on the
@@ -798,16 +818,23 @@ impl WafEngine {
         // phase, `ARGS_POST` and `XML:` come from the structured-body scanner,
         // and the window's offset tells the strict multipart rule whether the
         // buffer starts the body. Its refusal stays out of the community feed.
+        // A body window runs under the request's CRS body budget (B56), whose
+        // refusal stays out of the feed too: the client exceeded a limit, it
+        // was not seen attacking.
         let crs_started = metrics::enabled().then(Instant::now);
-        let crs_result = self
-            .owasp
-            .check_with_body(ctx, structured, body_window, Some(state.crs_head_mut()));
+        let crs_verdict = self.check_crs(ctx, state, structured, body_window);
         if let Some(started) = crs_started {
             metrics::record_lane_duration(metrics::Lane::Crs, started.elapsed());
         }
-        if let Some(result) = crs_result {
-            let report_community = OWASPCheck::reports_to_community(&result);
-            return Some(self.record_block(ctx, result, report_community));
+        match crs_verdict {
+            CrsVerdict::Pass => {}
+            CrsVerdict::Detected(result) => {
+                let report_community = OWASPCheck::reports_to_community(&result);
+                return Some(self.record_block(ctx, result, report_community));
+            }
+            CrsVerdict::OverBudget(result) => {
+                return Some(self.record_block_status(ctx, result, CRS_BODY_LIMIT_STATUS, None, false));
+            }
         }
 
         // ── Phase 13b: structured-body integrity (fail-closed) ─────────────────
@@ -1525,6 +1552,62 @@ impl WafEngine {
                 record_opt_out_allow(ctx, route, lost);
                 None
             }
+        }
+    }
+
+    /// Phase 13: the OWASP CRS, with a body window under the request's CRS
+    /// body budget (B56).
+    ///
+    /// The header phase, a host without the CRS and a budget switched off
+    /// evaluate as before. Otherwise the window's bytes are added to the
+    /// request's count, the evaluation runs as one segment on the inspection
+    /// clocks, and its time is charged to the request. The budget is scaled
+    /// by the host's paranoia level, the level the CRS evaluates the request
+    /// at (`defense_config.owasp_paranoia`). A refusal is counted and logged
+    /// once per request, and the request degraded; a later window of it,
+    /// which only a `log_only` host evaluates, skips the CRS.
+    fn check_crs(
+        &self,
+        ctx: &RequestCtx,
+        state: &mut ContentInspectionState,
+        structured: Option<StructuredWindow>,
+        body_window: Option<BodyWindow>,
+    ) -> CrsVerdict {
+        let limits =
+            CrsBodyLimits::from_config(&self.config.owasp).at_paranoia(ctx.host_config.defense_config.owasp_paranoia);
+        if body_window.is_none() || limits.is_off() || !ctx.host_config.defense_config.owasp_set {
+            return self
+                .owasp
+                .check_with_body(ctx, structured, body_window, Some(state.crs_head_mut()))
+                .map_or(CrsVerdict::Pass, CrsVerdict::Detected);
+        }
+        if state.crs_body_budget_expired() {
+            state.mark_degraded();
+            return CrsVerdict::Pass;
+        }
+        let content_security = self.content_security.load();
+        let clocks = content_security.config();
+        let (memo, budget) = state.crs_mut();
+        let mut deadline = CrsBodyDeadline::start(
+            budget,
+            limits,
+            &clocks.lane1_clock,
+            &clocks.lane1_cpu_clock,
+            ctx.body_preview.len(),
+        );
+        let result = self
+            .owasp
+            .check_with_body_deadline(ctx, structured, body_window, Some(memo), Some(&mut deadline));
+        let refused = deadline.finish();
+        match result {
+            Some(result) if refused => {
+                if state.expire_crs_body_budget() {
+                    warn_crs_body_deadline(ctx, limits);
+                }
+                CrsVerdict::OverBudget(result)
+            }
+            Some(result) => CrsVerdict::Detected(result),
+            None => CrsVerdict::Pass,
         }
     }
 
