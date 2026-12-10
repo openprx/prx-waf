@@ -66,7 +66,9 @@ pub fn runtime() -> Fallible<&'static tokio::runtime::Runtime> {
 /// a debug build's CPU on a fast core and in about 45 ms on a slow one, so a
 /// long-URL test would otherwise be refused against the shipped 50 ms
 /// deadline whenever the test host is slow or loaded. Detections are
-/// unchanged; the deadline has its own tests in `waf-engine`.
+/// unchanged; the deadline has its own tests in `waf-engine`. The CRS body
+/// budget (`CRS-LIMIT-001`, B56) reads the same clock, so it is kept out of
+/// these tests too.
 pub fn plain_engine() -> Fallible<Arc<WafEngine>> {
     let frozen = Instant::now();
     let _guard = runtime()?.enter();
