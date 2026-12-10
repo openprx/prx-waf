@@ -465,6 +465,48 @@ async fn the_header_scan_budget_counts_decoded_copies() -> TestResult {
     Ok(())
 }
 
+/// The unquoted cookie copy counts (B107): `p="\a\a…"` is scanned raw, as
+/// `p="aa…"` (JSON-unescaped) and as `p=aa…` (unquoted), so it costs about
+/// twice its length, a third more than the same bytes unquoted, and the
+/// budget charges that.
+#[tokio::test]
+async fn the_header_scan_budget_counts_the_unquoted_cookie_copy() -> TestResult {
+    let _serial = SERIAL.lock().await;
+    let engine = engine_with(|cs| cs.lane1.max_header_scan_bytes = SMALL_BUDGET, frozen_clock())?;
+    let rest = plain_header_bytes("/search", "");
+    // Unquoted, `p=` + k x `\a` + `xx` is scanned as 2k + 4 and k + 4
+    // bytes; quoted, as 2k + 4, k + 4 and k + 2.
+    let k = (SMALL_BUDGET - rest - 8) / 3;
+    let escapes = "\x5ca".repeat(k);
+    let bare = format!("p={escapes}xx");
+    let quoted = format!("p=\"{escapes}\"");
+    assert_eq!(bare.len(), quoted.len());
+    assert!(rest + 3 * k + 8 <= SMALL_BUDGET);
+    assert!(rest + 4 * k + 10 > SMALL_BUDGET);
+
+    let mut ctx = request(host(false), "/search", "", &[("cookie", &bare)], b"");
+    let mut state = engine.new_content_inspection_state();
+    let decision = engine.inspect_with_state(&mut ctx, &mut state).await;
+    assert!(
+        matches!(decision.action, WafAction::Allow),
+        "unquoted, no unquoted copy: {decision:?}"
+    );
+    assert_eq!(state.lane1_scanned_bytes(), (u(4 * (rest + 3 * k + 8)), 0));
+
+    let mut ctx = request(host(false), "/search", "", &[("cookie", &quoted)], b"");
+    let mut state = engine.new_content_inspection_state();
+    let decision = engine.inspect_with_state(&mut ctx, &mut state).await;
+    assert_eq!(status(&decision), Some(431), "{decision:?}");
+    assert_eq!(rule_id(&decision), Some("LANE1-001"));
+    let detail = &decision.result.as_ref().ok_or("result")?.detail;
+    assert!(
+        detail.contains(&format!("{} bytes of path", rest + 4 * k + 10))
+            && detail.contains(&format!("cookie(unquoted) {}", k + 2)),
+        "{detail}"
+    );
+    Ok(())
+}
+
 /// In a `log_only` host the refusal is logged, not enforced, and a later
 /// body window scans the body only, without logging the refusal again.
 #[tokio::test]
