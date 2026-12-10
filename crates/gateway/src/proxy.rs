@@ -1,9 +1,10 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 use uuid::Uuid;
 
 use pingora_core::upstreams::peer::HttpPeer;
@@ -22,11 +23,14 @@ use crate::context::{
     fold_request_headers, rightmost_forwarded_for,
 };
 use crate::lb::LoadBalancerRegistry;
+use crate::log_excerpt::excerpt;
+use crate::request_hygiene::{ForwardingHeaders, RequestHygiene, X_FORWARDED_FOR, X_FORWARDED_PROTO, X_REAL_IP};
 use crate::response::{
     ResponseInspectMode, ResponseInspector, fold_response_headers, gate as response_gate, response_inspection_policy,
 };
 use crate::router::HostRouter;
 use crate::ssl::ChallengeStore;
+use crate::upgrade::{declares_body, is_websocket_upgrade, relays_switch};
 use crate::upstream_timeout::{UpstreamTimeouts, is_streaming_request};
 
 /// Pingora-based reverse proxy with WAF integration
@@ -75,6 +79,12 @@ pub struct WafProxy {
     /// without writing to the peer and no timer is armed. See
     /// [`crate::upstream_timeout`] and `[proxy.upstream_timeouts]`.
     pub upstream_timeouts: UpstreamTimeouts,
+    /// What reaches the origin besides the inspected request: the forwarding
+    /// headers the gateway writes, the client routing headers it drops, and
+    /// whether a request body in a content coding is refused. The default is
+    /// the safe answer to each (`[proxy] forward_client_host_headers = false`,
+    /// `request_content_encoding = "refuse"`); see [`crate::request_hygiene`].
+    pub request_hygiene: RequestHygiene,
 }
 
 /// Which authority `request_filter` routes on, or which refusal it owes.
@@ -111,7 +121,30 @@ impl WafProxy {
             smuggling_detection: true,
             response_checks: Arc::new(ResponseCheckSet::new()),
             upstream_timeouts: UpstreamTimeouts::default(),
+            request_hygiene: RequestHygiene::default(),
         }
+    }
+
+    /// The connection's peer address, IPv4-mapped IPv6 folded to IPv4; `None`
+    /// for a peer that has no IP address.
+    fn peer_ip(session: &Session) -> Option<std::net::IpAddr> {
+        session
+            .client_addr()
+            .and_then(|a| a.as_inet())
+            .map(|a| waf_common::net::canonicalize_client_ip(a.ip()))
+    }
+
+    /// Whether `peer` is a proxy whose `X-Forwarded-For` this gateway honours:
+    /// `trust_proxy_headers` is on and the peer is inside `trusted_proxies`
+    /// (or the list is empty, which `main.rs` refuses at startup).
+    fn peer_is_trusted(&self, peer: std::net::IpAddr) -> bool {
+        self.trust_proxy_headers
+            && (self.trusted_proxies.is_empty() || self.trusted_proxies.iter().any(|net| net.contains(&peer)))
+    }
+
+    /// Whether the client reached this gateway over TLS.
+    fn is_tls(session: &Session) -> bool {
+        session.digest().and_then(|d| d.ssl_digest.as_ref()).is_some()
     }
 
     /// Extract client IP from session.
@@ -138,17 +171,11 @@ impl WafProxy {
     /// trusting a correctly configured IPv4 front proxy.
     fn extract_client_ip(&self, session: &Session) -> std::net::IpAddr {
         // Always resolve peer address first
-        let peer_ip = waf_common::net::canonicalize_client_ip(session.client_addr().and_then(|a| a.as_inet()).map_or(
-            std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
-            std::net::SocketAddr::ip,
-        ));
+        let peer_ip = Self::peer_ip(session).unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
 
-        if self.trust_proxy_headers {
-            // When a trusted_proxies list is configured, only honour XFF from
-            // connections that originate within those CIDR ranges.
-            let peer_trusted =
-                self.trusted_proxies.is_empty() || self.trusted_proxies.iter().any(|net| net.contains(&peer_ip));
-
+        // When a trusted_proxies list is configured, only honour XFF from
+        // connections that originate within those CIDR ranges.
+        if self.peer_is_trusted(peer_ip) {
             // Take the *right-most* non-empty entry rather than the left-most
             // one. The left-most value is fully client-controlled and can be
             // spoofed to bypass IP blocklists / rate limits; the right-most
@@ -158,8 +185,7 @@ impl WafProxy {
             // returns only the first one, so a client that prepends its own
             // `X-Forwarded-For` line would otherwise have its spoofed value
             // read as the right-most entry.
-            if peer_trusted
-                && let Some(rightmost) = rightmost_forwarded_for(&session.req_header().headers)
+            if let Some(rightmost) = rightmost_forwarded_for(&session.req_header().headers)
                 && let Ok(ip) = rightmost.parse()
             {
                 // A dual-stack front proxy may write the mapped form into XFF
@@ -227,21 +253,36 @@ impl WafProxy {
     /// [`ResponseCache::admits_host`]) and the request must pass
     /// [`request_key`]: `GET`/`HEAD` with no body, credentials, `Upgrade`,
     /// range or conditional headers, the site's own authority, a UTF-8 target
-    /// and an `Accept-Encoding` that fits a bucket. Anything else returns
+    /// and an `Accept-Encoding` that fits a bucket. With `[proxy]
+    /// forward_client_host_headers` on, it must also carry no client routing
+    /// header ([`RequestHygiene::forwards_routing_header`]). Anything else returns
     /// `None`, so it is never served from — nor stored in — the shared cache.
     /// Returns `None` unless a host is resolved.
-    fn cacheable_request_key(session: &mut Session, ctx: &GatewayCtx, cache: &ResponseCache) -> Option<CacheKey> {
+    fn cacheable_request_key(
+        &self,
+        session: &mut Session,
+        ctx: &GatewayCtx,
+        cache: &ResponseCache,
+    ) -> Option<CacheKey> {
         let host_config = ctx.host_config.as_ref()?;
         if !cache.admits_host(&host_config.host) {
             return None;
         }
+        // The key does not cover the client routing headers. With `[proxy]
+        // forward_client_host_headers` on they reach the origin, and one it
+        // reflects into a `public` page would be the page every later visitor
+        // gets; such a request is neither served from the cache nor stored.
+        if self
+            .request_hygiene
+            .forwards_routing_header(&session.req_header().headers)
+        {
+            metrics::record_budget_event(BudgetEvent::CacheBypassRoutingHeader);
+            debug!("Response cache bypassed: the request forwards a client routing header");
+            return None;
+        }
         let authority = ctx.routed_authority.as_deref()?;
 
-        let scheme = if session.digest().and_then(|d| d.ssl_digest.as_ref()).is_some() {
-            "https"
-        } else {
-            "http"
-        };
+        let scheme = if Self::is_tls(session) { "https" } else { "http" };
         let key = match request_key(scheme, authority, host_config, session.req_header()) {
             Ok(key) => key,
             Err(reason) => {
@@ -304,7 +345,7 @@ impl WafProxy {
                  host={} path={}",
                 policy.max_total_bytes,
                 request_ctx.as_ref().map_or("", |c| c.host.as_str()),
-                request_ctx.as_ref().map_or("", |c| c.path.as_str()),
+                excerpt(request_ctx.as_ref().map_or("", |c| c.path.as_str())),
             );
         }
 
@@ -333,7 +374,7 @@ impl WafProxy {
                 response_ctx.status,
                 request.client_ip,
                 request.host,
-                request.path,
+                excerpt(&request.path),
                 result.detail,
             );
             return Ok(());
@@ -346,7 +387,7 @@ impl WafProxy {
             response_ctx.status,
             request.client_ip,
             request.host,
-            request.path,
+            excerpt(&request.path),
             result.detail,
         );
 
@@ -374,6 +415,82 @@ impl WafProxy {
             pingora_core::ErrorType::HTTPStatus(403),
             "WAF blocked upstream response",
         ))
+    }
+
+    /// Write the gateway's forwarding headers onto the upstream request and
+    /// drop the client's routing headers (see [`crate::request_hygiene`]).
+    ///
+    /// The client's own `X-Forwarded-For`, `X-Real-IP` and `X-Forwarded-Proto`
+    /// and its client-IP aliases are always removed, in every spelling a
+    /// CGI-style origin reads as the same header (`X_Forwarded_For` too). The
+    /// three are written again from the connection, which every request that
+    /// reaches an upstream has a peer address and a request context for;
+    /// without those nothing is invented in their place.
+    fn rewrite_forwarding_headers(
+        &self,
+        session: &Session,
+        upstream_request: &mut RequestHeader,
+        ctx: &GatewayCtx,
+    ) -> pingora_core::Result<()> {
+        let forwarding = Self::peer_ip(session)
+            .zip(ctx.request_ctx.as_ref())
+            .map(|(peer, request)| {
+                ForwardingHeaders::new(
+                    &session.req_header().headers,
+                    peer,
+                    request.client_ip,
+                    self.peer_is_trusted(peer),
+                    Self::is_tls(session),
+                )
+            });
+        // Collected first: removing while walking the map would invalidate the
+        // walk. Empty, and so free, for a request that sent none of them.
+        let dropped: Vec<http::HeaderName> = upstream_request
+            .headers
+            .keys()
+            .filter(|name| self.request_hygiene.drops(name.as_str()))
+            .cloned()
+            .collect();
+        for name in &dropped {
+            upstream_request.remove_header(name);
+        }
+        if let Some(set) = forwarding {
+            upstream_request.insert_header(X_FORWARDED_FOR, set.x_forwarded_for)?;
+            upstream_request.insert_header(X_REAL_IP, set.x_real_ip)?;
+            upstream_request.insert_header(X_FORWARDED_PROTO, set.x_forwarded_proto)?;
+        }
+        Ok(())
+    }
+
+    /// Relay the client's bytes after an upgrade (`101 Switching Protocols`).
+    ///
+    /// They belong to the upgraded protocol, not to an HTTP body (MF-18).
+    /// WebSocket frames from a client are masked (RFC 6455 section 5.3), so
+    /// the body detectors would read noise, and holding them for a 64 KiB
+    /// window stalls every interactive protocol until the client happens to
+    /// send that much; counting them against the body ceiling cut long-lived
+    /// connections at 10 MiB. They now pass as they arrive, untouched and
+    /// uninspected, and are counted in [`GatewayCtx::upgraded_bytes`], which
+    /// `logging` reports when the connection ends.
+    ///
+    /// A switch happens only for a bodyless WebSocket upgrade whose handshake
+    /// the origin completed (`request_filter` refuses an upgrade that declares
+    /// a body, `upstream_response_filter` any other `101`; see
+    /// [`crate::upgrade`]), so no HTTP body byte can still be held for
+    /// inspection here. Should one ever be, the connection is cut rather than
+    /// the byte relayed uninspected or dropped from the stream.
+    fn relay_upgraded(body: Option<&Bytes>, ctx: &mut GatewayCtx) -> pingora_core::Result<()> {
+        if ctx.body_inspector.push(None, true).window().is_some() {
+            return Err(pingora_core::Error::explain(
+                pingora_core::ErrorType::InternalError,
+                "request body bytes were still held for inspection at a protocol switch",
+            ));
+        }
+        let len = body.map_or(0, Bytes::len);
+        ctx.upgraded_bytes = ctx
+            .upgraded_bytes
+            .saturating_add(u64::try_from(len).unwrap_or(u64::MAX));
+        Ok(())
     }
 }
 
@@ -407,6 +524,14 @@ fn block_response_header(status: u16) -> pingora_core::Result<Box<ResponseHeader
 /// or body).
 fn refusal_response_header(status: u16) -> pingora_core::Result<Box<ResponseHeader>> {
     waf_response_header(status, REFUSAL_CONTENT_TYPE)
+}
+
+/// Header of the `415` for a request body in a content coding: a plain-text
+/// refusal that also names the one coding accepted (RFC 9110 section 15.5.16).
+fn unsupported_coding_response_header() -> pingora_core::Result<Box<ResponseHeader>> {
+    let mut response = refusal_response_header(415)?;
+    response.insert_header(http::header::ACCEPT_ENCODING, "identity")?;
+    Ok(response)
 }
 
 /// Header of the `302` written for a WAF `Redirect` verdict, in the header or
@@ -522,6 +647,25 @@ impl ProxyHttp for WafProxy {
         GatewayCtx::default()
     }
 
+    /// The `METHOD target, Host: host` summary Pingora writes into its own
+    /// lines, `Fail to proxy` among them. Pingora's default copies the
+    /// client's request target and `Host` whole; each part is written here as
+    /// a bounded excerpt ([`crate::log_excerpt`]) instead, so a client cannot
+    /// make one failed request a line of tens of kilobytes.
+    fn request_summary(&self, session: &Session, _ctx: &Self::CTX) -> String {
+        let request = session.req_header();
+        let host = request
+            .headers
+            .get(http::header::HOST)
+            .map_or(Cow::Borrowed(""), |host| String::from_utf8_lossy(host.as_bytes()));
+        format!(
+            "{} {}, Host: {}",
+            excerpt(request.method.as_str()),
+            excerpt(&String::from_utf8_lossy(request.raw_path())),
+            excerpt(&host),
+        )
+    }
+
     /// Select the upstream peer.
     ///
     /// Host routing, site-status checks and WAF header inspection all happen in
@@ -568,7 +712,9 @@ impl ProxyHttp for WafProxy {
                 let sni = backend.host.clone();
                 ctx.selected_backend = Some(backend);
 
-                info!("Proxying {} → {} (load-balanced)", host_config.host, upstream_addr);
+                // Per request, so `debug`: at `info` (what the shipped unit
+                // runs) a request flood becomes a log flood as well.
+                debug!("Proxying {} → {} (load-balanced)", host_config.host, upstream_addr);
                 let mut peer = HttpPeer::new(&upstream_addr, use_tls, sni);
                 self.upstream_timeouts.apply(&mut peer, streaming);
                 return Ok(Box::new(peer));
@@ -582,7 +728,7 @@ impl ProxyHttp for WafProxy {
 
         // Single-backend path (unchanged, backward compatible).
         let upstream_addr = format!("{}:{}", host_config.remote_host, host_config.remote_port);
-        info!("Proxying {} → {}", host_config.host, upstream_addr);
+        debug!("Proxying {} → {}", host_config.host, upstream_addr);
         let mut peer = HttpPeer::new(&upstream_addr, use_tls, host_config.remote_host.clone());
         self.upstream_timeouts.apply(&mut peer, streaming);
         Ok(Box::new(peer))
@@ -668,7 +814,8 @@ impl ProxyHttp for WafProxy {
             ctx.metric_action = Some(RequestAction::Block);
             warn!(
                 action = RequestAction::Block.label(),
-                "Rejecting request: header '{name}' exceeds the fold limits: ip={}",
+                "Rejecting request: header '{}' exceeds the fold limits: ip={}",
+                excerpt(name),
                 self.extract_client_ip(session)
             );
             session
@@ -750,7 +897,8 @@ impl ProxyHttp for WafProxy {
             ctx.metric_host = HostSlot::UNROUTED;
             warn!(
                 action = RequestAction::Block.label(),
-                "No route found for host: {host_header}"
+                "No route found for host: {}",
+                excerpt(&host_header)
             );
             // Counted as a Block: the WAF refused it and nothing reached an
             // upstream. `prxwaf_responses_total{status="4xx"}` carries the 404
@@ -776,7 +924,8 @@ impl ProxyHttp for WafProxy {
         if !host_config.start_status {
             warn!(
                 action = RequestAction::Block.label(),
-                "Site closed for host: {host_header}"
+                "Site closed for host: {}",
+                excerpt(&host_header)
             );
             ctx.metric_action = Some(RequestAction::Block);
             session
@@ -810,7 +959,9 @@ impl ProxyHttp for WafProxy {
         // ── WAF header-phase inspection ───────────────────────────────────────
         let mut request_ctx = self.build_request_ctx(session, host_config, headers);
         let client_ip = request_ctx.client_ip;
-        let path = request_ctx.path.clone();
+        // Logged only, and the client's choice: bounded and escaped.
+        let path_text = request_ctx.path.clone();
+        let path = excerpt(&path_text);
         let host = request_ctx.host.clone();
 
         // Initialise the Lane 2 budget from the engine's compiled config so the
@@ -883,11 +1034,56 @@ impl ProxyHttp for WafProxy {
             }
         }
 
+        // ── WebSocket upgrade with a body (MF-18) ─────────────────────────────
+        // Pingora reads every client byte after a `101` as upgraded, so the
+        // rest of a declared body would follow the switch uninspected while an
+        // origin that honours the declared length reads it as HTTP. Real
+        // WebSocket clients send a bodyless `GET`; refuse anything else before
+        // a byte of it is read or forwarded. Other upgrade tokens never switch
+        // (`crate::upgrade`), so they are left to the body inspector.
+        let request_headers = &session.req_header().headers;
+        if is_websocket_upgrade(request_headers) && declares_body(request_headers) {
+            ctx.metric_action = Some(RequestAction::Block);
+            warn!(
+                action = RequestAction::Block.label(),
+                "Refusing a WebSocket upgrade request that declares a body: ip={client_ip} path={path} host={host}"
+            );
+            session
+                .write_response_header(refusal_response_header(400)?, false)
+                .await?;
+            session
+                .write_response_body(Some(Bytes::from_static(b"Bad Request")), true)
+                .await?;
+            return Ok(true);
+        }
+
+        // ── Request body content coding (MF-21) ───────────────────────────────
+        // A body in a content coding is inspected as the encoded bytes, which
+        // no detector can read, while an origin that decodes request bodies
+        // acts on the plain text. Refused here, after the header phase has run
+        // (so blocklists, rate limits and header detections still apply and
+        // still win), and before a byte of the body is read or forwarded.
+        if self.request_hygiene.refuses_body_coding(&session.req_header().headers) {
+            ctx.metric_action = Some(RequestAction::Block);
+            warn!(
+                action = RequestAction::Block.label(),
+                "Refusing a request body in a content coding the detectors cannot read: ip={client_ip} path={path} \
+                 host={host}"
+            );
+            session
+                .write_response_header(unsupported_coding_response_header()?, false)
+                .await?;
+            session
+                .write_response_body(Some(Bytes::from_static(b"Unsupported Media Type")), true)
+                .await?;
+            return Ok(true);
+        }
+
         // ── Response cache lookup ─────────────────────────────────────────────
         // Runs only after the WAF has cleared the request (a cache hit still
         // must pass every detection above; it only lets us skip the upstream).
         if let Some(cache) = &self.cache
-            && let Some(key) = Self::cacheable_request_key(session, ctx, cache)
+            && let Some(key) = self.cacheable_request_key(session, ctx, cache)
         {
             if let Some(hit) = cache.get(&key).await {
                 let mut response = ResponseHeader::build(hit.status, None)?;
@@ -910,6 +1106,36 @@ impl ProxyHttp for WafProxy {
         Ok(false)
     }
 
+    /// Make the origin's request the request the detectors inspected.
+    ///
+    /// An absolute-form HTTP/1.1 target is rewritten to origin-form here and,
+    /// when the client sent no `Host`, the upstream request is given the
+    /// routed authority as its `Host` — see
+    /// [`crate::authority::rewrite_absolute_form_to_origin`].
+    ///
+    /// The forwarding headers are the gateway's own (MF-17, D-8):
+    /// `X-Forwarded-For`, `X-Real-IP` and `X-Forwarded-Proto` are written by
+    /// [`ForwardingHeaders`], the client-IP aliases are dropped, and the
+    /// client routing headers
+    /// ([`crate::request_hygiene::CLIENT_ROUTING_HEADERS`]) are dropped unless
+    /// `[proxy] forward_client_host_headers` is on, each in every spelling a
+    /// CGI-style origin reads as the same header. Pingora runs this for every upstream
+    /// attempt on a fresh copy of the client's request, so a retry gets the
+    /// same answer.
+    async fn upstream_request_filter(
+        &self,
+        session: &mut Session,
+        upstream_request: &mut RequestHeader,
+        ctx: &mut GatewayCtx,
+    ) -> pingora_core::Result<()> {
+        if let Some(authority) = ctx.routed_authority.as_deref()
+            && rewrite_absolute_form_to_origin(upstream_request, authority)?
+        {
+            debug!("Rewrote an absolute-form request target to origin-form for the upstream: host={authority}");
+        }
+        self.rewrite_forwarding_headers(session, upstream_request, ctx)
+    }
+
     /// Inspect the request body window by window and release each window to the
     /// upstream only after it has been scanned.
     ///
@@ -924,27 +1150,10 @@ impl ProxyHttp for WafProxy {
     /// its payload no longer bypasses body detection. Bodies larger than the
     /// policy's inspected-byte ceiling are refused with `413` by default (see
     /// [`crate::context::BodyInspectionPolicy`]).
-    /// Make the origin's request the request the detectors inspected.
     ///
-    /// An absolute-form HTTP/1.1 target is rewritten to origin-form here and,
-    /// when the client sent no `Host`, the upstream request is given the
-    /// routed authority as its `Host` — see
-    /// [`crate::authority::rewrite_absolute_form_to_origin`]. Every other
-    /// request passes through unchanged.
-    async fn upstream_request_filter(
-        &self,
-        _session: &mut Session,
-        upstream_request: &mut RequestHeader,
-        ctx: &mut GatewayCtx,
-    ) -> pingora_core::Result<()> {
-        if let Some(authority) = ctx.routed_authority.as_deref()
-            && rewrite_absolute_form_to_origin(upstream_request, authority)?
-        {
-            debug!("Rewrote an absolute-form request target to origin-form for the upstream: host={authority}");
-        }
-        Ok(())
-    }
-
+    /// After a `101 Switching Protocols` Pingora keeps calling this for the
+    /// client's bytes, which then belong to another protocol: they are relayed
+    /// as they arrive, untouched and uninspected ([`Self::relay_upgraded`]).
     async fn request_body_filter(
         &self,
         session: &mut Session,
@@ -952,6 +1161,10 @@ impl ProxyHttp for WafProxy {
         end_of_stream: bool,
         ctx: &mut GatewayCtx,
     ) -> pingora_core::Result<()> {
+        if session.was_upgraded() {
+            return Self::relay_upgraded(body.as_ref(), ctx);
+        }
+
         let step = ctx.body_inspector.push(body.take(), end_of_stream);
 
         // Nothing may leave the WAF until its window has been scanned; the
@@ -972,8 +1185,9 @@ impl ProxyHttp for WafProxy {
             );
             warn!(
                 action = RequestAction::Block.label(),
-                "WAF rejected request body over the {} byte inspection ceiling: ip={ip} path={path} host={host}",
+                "WAF rejected request body over the {} byte inspection ceiling: ip={ip} path={} host={host}",
                 policy.max_total_bytes,
+                excerpt(&path),
             );
             session
                 .write_response_header(refusal_response_header(413)?, false)
@@ -1001,7 +1215,7 @@ impl ProxyHttp for WafProxy {
                 ctx.request_ctx
                     .as_ref()
                     .map_or_else(String::new, |c| c.client_ip.to_string()),
-                ctx.request_ctx.as_ref().map_or("", |c| c.path.as_str()),
+                excerpt(ctx.request_ctx.as_ref().map_or("", |c| c.path.as_str())),
             );
         }
 
@@ -1042,7 +1256,7 @@ impl ProxyHttp for WafProxy {
                         phase = detected_phase,
                         "WAF blocked request (body): ip={} path={} host={}",
                         request_ctx.client_ip,
-                        request_ctx.path,
+                        excerpt(&request_ctx.path),
                         request_ctx.host,
                     );
                     let status_code = *status;
@@ -1065,7 +1279,7 @@ impl ProxyHttp for WafProxy {
                         phase = detected_phase,
                         "WAF redirected request (body): ip={} path={} host={} to={url}",
                         request_ctx.client_ip,
-                        request_ctx.path,
+                        excerpt(&request_ctx.path),
                         request_ctx.host,
                     );
                     session
@@ -1087,7 +1301,8 @@ impl ProxyHttp for WafProxy {
         Ok(())
     }
 
-    /// Arm the response-phase WAF for this response, then capture the upstream
+    /// Refuse a `101` that is not this request's WebSocket handshake, arm the
+    /// response-phase WAF for this response, then capture the upstream
     /// response headers and decide whether the body is worth buffering for a
     /// cache store. The cache half runs only when the request was a cache-store
     /// candidate (`ctx.cache_key` set in `request_filter`).
@@ -1099,13 +1314,47 @@ impl ProxyHttp for WafProxy {
     /// that constraint is structural and what the response phase does instead.
     async fn upstream_response_filter(
         &self,
-        _session: &mut Session,
+        session: &mut Session,
         upstream_response: &mut pingora_http::ResponseHeader,
         ctx: &mut GatewayCtx,
     ) -> pingora_core::Result<()>
     where
         Self::CTX: Send + Sync,
     {
+        // ── Protocol switch (MF-18) ───────────────────────────────────────────
+        // Past a `101` the client's bytes reach the origin uninspected, so the
+        // switch must be one the origin really made: the completed WebSocket
+        // handshake of this request, between two HTTP/1.1 peers. A
+        // status-reflecting endpoint answers `101` and keeps reading HTTP.
+        // Refused here, before Pingora writes the `101` downstream, so the
+        // session never turns upgraded and the client gets a `502` on a
+        // connection that is then closed.
+        let request = session.req_header();
+        if upstream_response.status == http::StatusCode::SWITCHING_PROTOCOLS
+            && !relays_switch(
+                request.version,
+                &request.headers,
+                upstream_response.version,
+                &upstream_response.headers,
+            )
+        {
+            metrics::record_budget_event(BudgetEvent::UnverifiedUpgradeResponse);
+            warn!(
+                "Refusing a 101 from the upstream that is not an HTTP/1.1 switch completing the client's WebSocket \
+                 handshake: ip={} path={} host={} upstream={}",
+                ctx.request_ctx
+                    .as_ref()
+                    .map_or_else(|| "unknown".to_owned(), |c| c.client_ip.to_string()),
+                excerpt(ctx.request_ctx.as_ref().map_or("", |c| c.path.as_str())),
+                ctx.request_ctx.as_ref().map_or("", |c| c.host.as_str()),
+                ctx.upstream_addr.as_deref().unwrap_or("unknown"),
+            );
+            return Err(pingora_core::Error::explain(
+                pingora_core::ErrorType::HTTPStatus(502),
+                "upstream 101 is not an HTTP/1.1 switch completing the WebSocket handshake",
+            ));
+        }
+
         // ── Response-phase WAF arming ─────────────────────────────────────────
         // The `is_empty` test comes first and short-circuits everything: with no
         // registered response detector not a single header is folded and no
@@ -1347,9 +1596,17 @@ impl ProxyHttp for WafProxy {
                     self.upstream_timeouts.summary(),
                     ctx.upstream_addr.as_deref().unwrap_or("unknown"),
                     ctx.request_ctx.as_ref().map_or("unknown", |c| c.host.as_str()),
-                    ctx.request_ctx.as_ref().map_or("unknown", |c| c.path.as_str()),
+                    excerpt(ctx.request_ctx.as_ref().map_or("unknown", |c| c.path.as_str())),
                 );
             }
+        }
+
+        if session.was_upgraded() {
+            debug!(
+                "Upgraded connection closed: {} client bytes relayed uninspected → upstream={}",
+                ctx.upgraded_bytes,
+                ctx.upstream_addr.as_deref().unwrap_or("unknown"),
+            );
         }
 
         if let Some(req_ctx) = &ctx.request_ctx {

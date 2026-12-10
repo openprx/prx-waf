@@ -269,6 +269,7 @@ async fn start_listener(origin_port: u16, head_limit: u32) -> AnyResult<(SocketA
             Arc::clone(&router),
             UpstreamTimeouts::default(),
             head_limit,
+            gateway::RequestHygiene::default(),
         ));
         match listener_answers(addr, cert.clone(), &mut server).await {
             Ok(()) => return Ok((addr, cert)),

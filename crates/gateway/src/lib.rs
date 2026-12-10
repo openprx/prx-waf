@@ -3,19 +3,23 @@ pub mod cache;
 pub mod context;
 pub mod http3;
 pub mod lb;
+pub mod log_excerpt;
 pub mod proxy;
+pub mod request_hygiene;
 pub mod response;
 pub mod router;
 pub mod smuggling;
 pub mod ssl;
 pub mod tls_listener;
 pub mod tunnel;
+pub mod upgrade;
 pub mod upstream_timeout;
 
 pub use cache::{CacheStatsSnapshot, ResponseCache};
 pub use http3::alt_svc_header;
 pub use lb::{Backend, LoadBalancer, LoadBalancerRegistry, spawn_health_checker};
 pub use proxy::WafProxy;
+pub use request_hygiene::RequestHygiene;
 pub use response::{
     ResponseGate, ResponseInspectMode, ResponseInspectionPolicy, ResponseInspector, response_inspection_policy,
 };
