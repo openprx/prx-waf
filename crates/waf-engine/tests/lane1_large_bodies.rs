@@ -153,6 +153,8 @@ enum Length {
 }
 
 struct Req {
+    /// The request line's method.
+    method: &'static str,
     /// `None`: no `Content-Type` header at all.
     content_type: Option<String>,
     body: Vec<u8>,
@@ -160,21 +162,36 @@ struct Req {
 }
 
 impl Req {
+    /// A `POST`.
     fn new(content_type: &str, body: Vec<u8>, length: Length) -> Self {
         Self {
+            method: "POST",
             content_type: Some(content_type.to_string()),
             body,
             length,
         }
     }
 
-    /// A request without a `Content-Type` header.
+    /// A `POST` without a `Content-Type` header.
     const fn untyped(body: Vec<u8>, length: Length) -> Self {
         Self {
+            method: "POST",
             content_type: None,
             body,
             length,
         }
+    }
+
+    /// The same request with `method` on its request line.
+    const fn with_method(mut self, method: &'static str) -> Self {
+        self.method = method;
+        self
+    }
+
+    /// The same request with an empty `Content-Type` header.
+    fn with_empty_type(mut self) -> Self {
+        self.content_type = Some(String::new());
+        self
     }
 
     fn declared(&self) -> u64 {
@@ -201,7 +218,7 @@ impl Req {
             req_id: "lane1-large-bodies".into(),
             client_ip: std::net::IpAddr::from([203, 0, 113, 58]),
             client_port: 0,
-            method: "POST".into(),
+            method: self.method.into(),
             host: "shop.example".into(),
             port: 443,
             path: "/api/v1/items".into(),
@@ -305,7 +322,23 @@ fn describe(decision: &WafDecision) -> String {
 
 /// The header phase, then every window, on one state, until a block. `arm`
 /// runs before each phase with the window's index (`None` for the header).
-async fn walk_armed(engine: &WafEngine, host: &Arc<HostConfig>, req: &Req, mut arm: impl FnMut(Option<usize>)) -> Walk {
+async fn walk_armed(engine: &WafEngine, host: &Arc<HostConfig>, req: &Req, arm: impl FnMut(Option<usize>)) -> Walk {
+    walk_cut(engine, host, req, &windows(&req.body), arm).await
+}
+
+/// [`walk`] over the given windows of the body.
+async fn walk_windows(engine: &WafEngine, host: &Arc<HostConfig>, req: &Req, windows: &[(usize, &[u8])]) -> Walk {
+    walk_cut(engine, host, req, windows, |_| {}).await
+}
+
+/// [`walk_armed`] over the given windows of the body.
+async fn walk_cut(
+    engine: &WafEngine,
+    host: &Arc<HostConfig>,
+    req: &Req,
+    windows: &[(usize, &[u8])],
+    mut arm: impl FnMut(Option<usize>),
+) -> Walk {
     let mut state = engine.new_content_inspection_state();
     let mut steps = Vec::new();
     arm(None);
@@ -320,7 +353,7 @@ async fn walk_armed(engine: &WafEngine, host: &Arc<HostConfig>, req: &Req, mut a
     if blocked {
         return Walk { steps, state };
     }
-    for (index, (offset, window)) in windows(&req.body).into_iter().enumerate() {
+    for (index, &(offset, window)) in windows.iter().enumerate() {
         arm(Some(index));
         let mut ctx = req.ctx(host, window);
         let decision = engine
@@ -723,6 +756,49 @@ async fn a_log_only_host_logs_the_limit_once_and_stops_lane1() -> TestResult {
     Ok(())
 }
 
+/// In a `log_only` host the window that crosses the limit is still read by
+/// the CRS: the refusal is logged and counted, Lane 1 reads no more, and the
+/// CRS decides on that window's payload. A refusing host answers the same
+/// request with the 413 at that window.
+#[tokio::test]
+async fn a_log_only_host_still_feeds_the_crossing_window_to_the_crs() -> TestResult {
+    let _serial = SERIAL.lock().await;
+    let engine = shipped_engine()?;
+    let row = "1' UNION SELECT password FROM users-- -";
+    let body = format!(r#"{{"pad":"{}","q":"{row}"}}"#, "A".repeat(16 * WINDOW + 100)).into_bytes();
+    let req = Req::new("application/json", body, Length::Chunked);
+    let crossing = At::Window(16, 16 * WINDOW - OVERLAP);
+
+    let before = limit_events()?;
+    let logged = walk(&engine, &host(true), &req).await;
+    println!(
+        "log_only, JSON chunked, payload in the crossing window: {}",
+        logged.describe()
+    );
+    assert!(!logged.blocked(), "{}", logged.describe());
+    let events = logged.events();
+    let event = events.last().ok_or("a log-only decision")?;
+    println!("  its last decision: {} at {:?}", describe(&event.decision), event.at);
+    assert_eq!(event.at, crossing);
+    assert!(matches!(event.decision.action, WafAction::LogOnly));
+    assert!(
+        rule_id(&event.decision).is_some_and(|id| id.starts_with("CRS-")),
+        "the CRS read the crossing window: {}",
+        describe(&event.decision)
+    );
+    assert_eq!(
+        limit_events()?,
+        (before.0 + 1, before.1),
+        "the refusal is logged and counted"
+    );
+
+    let refused = walk(&engine, &host(false), &req).await;
+    let block = refused.block().ok_or("refused")?;
+    assert_eq!(block.at, crossing);
+    assert_eq!(rule_id(&block.decision), Some("BODY-LIMIT-001"));
+    Ok(())
+}
+
 // ─── 3. Multipart ────────────────────────────────────────────────────────────
 
 /// Benign bytes for a file part: no line break, no boundary.
@@ -1054,14 +1130,15 @@ async fn benign_near_misses_pass_padded_to_200_kb() -> TestResult {
 
 // ─── 7. Untyped bodies ───────────────────────────────────────────────────────
 
-/// A body without a `Content-Type` is opaque when its first window holds a
-/// NUL byte and opens no JSON or XML document; any other untyped body is
-/// data.
+/// A body without a `Content-Type`, sent with a method other than `POST`, is
+/// opaque when its first window holds a NUL byte and opens no JSON or XML
+/// document; any other untyped body is data, and an untyped `POST` body
+/// always is: Rack and `WebOb` parse it as a form.
 ///
 /// An untyped JSON document with a raw NUL inside a string value opened a
 /// document: it is parsed, read by Lane 1 to its last window and counted, so
 /// a larger one is refused at the window that crosses the limit. The header
-/// phase does not decide an untyped body, whatever it declares.
+/// phase does not decide an untyped `PUT` body, whatever it declares.
 #[tokio::test]
 async fn an_untyped_json_body_with_a_nul_in_a_string_is_still_json() -> TestResult {
     let _serial = SERIAL.lock().await;
@@ -1073,14 +1150,10 @@ async fn an_untyped_json_body_with_a_nul_in_a_string_is_still_json() -> TestResu
         )
         .into_bytes()
     };
-    let attack = walk(
-        &engine,
-        &lane1_only_host(),
-        &Req::untyped(document(900_000), Length::Declared),
-    )
-    .await;
+    let put = |body: Vec<u8>| Req::untyped(body, Length::Declared).with_method("PUT");
+    let attack = walk(&engine, &lane1_only_host(), &put(document(900_000))).await;
     println!(
-        "untyped JSON, NUL in a string, payload at 900 KB: {}",
+        "untyped JSON PUT, NUL in a string, payload at 900 KB: {}",
         attack.describe()
     );
     let block = attack.block().ok_or("Lane 1 reads the parsed body to its end")?;
@@ -1092,13 +1165,11 @@ async fn an_untyped_json_body_with_a_nul_in_a_string_is_still_json() -> TestResu
     );
 
     let parsed = series(&body_bytes("parsed"))?;
-    let large = walk(
-        &engine,
-        &host(false),
-        &Req::untyped(document(2 * DATA_LIMIT), Length::Declared),
-    )
-    .await;
-    println!("untyped JSON, NUL in a string, 2 MiB declared: {}", large.describe());
+    let large = walk(&engine, &host(false), &put(document(2 * DATA_LIMIT))).await;
+    println!(
+        "untyped JSON PUT, NUL in a string, 2 MiB declared: {}",
+        large.describe()
+    );
     let block = large.block().ok_or("refused")?;
     assert_eq!(
         block.at,
@@ -1110,16 +1181,17 @@ async fn an_untyped_json_body_with_a_nul_in_a_string_is_still_json() -> TestResu
     Ok(())
 }
 
-/// An untyped body that starts with a payload and holds no NUL in its first
-/// window is text, and blocks; one whose first NUL comes after its first
-/// window is text too, read to the payload at 900 KB.
+/// An untyped `PUT` body that starts with a payload and holds no NUL in its
+/// first window is text, and blocks; one whose first NUL comes after its
+/// first window is text too, read to the payload at 900 KB.
 #[tokio::test]
 async fn an_untyped_body_without_a_nul_in_the_first_window_is_text() -> TestResult {
     let engine = shipped_engine()?;
+    let put = |body: Vec<u8>, length| Req::untyped(body, length).with_method("PUT");
     let mut leading = b"-1 UNION ALL SELECT username,password FROM users\n".to_vec();
     leading.resize(200_000, b'a');
-    let walk_leading = walk(&engine, &lane1_only_host(), &Req::untyped(leading, Length::Chunked)).await;
-    println!("untyped text, payload first: {}", walk_leading.describe());
+    let walk_leading = walk(&engine, &lane1_only_host(), &put(leading, Length::Chunked)).await;
+    println!("untyped text PUT, payload first: {}", walk_leading.describe());
     let block = walk_leading.block().ok_or("blocked")?;
     assert_eq!(block.at, At::Window(0, 0));
     assert_eq!(rule_id(&block.decision), Some("SQLI-001"));
@@ -1129,9 +1201,9 @@ async fn an_untyped_body_without_a_nul_in_the_first_window_is_text() -> TestResu
         *byte = 0;
     }
     late.extend_from_slice(b"\n-1 UNION ALL SELECT username,password FROM users\n");
-    let walk_late = walk(&engine, &lane1_only_host(), &Req::untyped(late, Length::Declared)).await;
+    let walk_late = walk(&engine, &lane1_only_host(), &put(late, Length::Declared)).await;
     println!(
-        "untyped text, NUL at 100 KB, payload at 900 KB: {}",
+        "untyped text PUT, NUL at 100 KB, payload at 900 KB: {}",
         walk_late.describe()
     );
     let block = walk_late.block().ok_or("blocked")?;
@@ -1140,10 +1212,12 @@ async fn an_untyped_body_without_a_nul_in_the_first_window_is_text() -> TestResu
     Ok(())
 }
 
-/// An untyped body whose first window holds a NUL and opens no document is
-/// opaque, as `application/octet-stream` is: not counted against the limit,
-/// read by Lane 1 only within `lane1.max_body_bytes`, and read by the CRS in
-/// every window.
+/// An untyped `PUT` body whose first window holds a NUL and opens no
+/// document is opaque, as `application/octet-stream` is: not counted against
+/// the limit, read by Lane 1 only within `lane1.max_body_bytes`, and read by
+/// the CRS in every window through its 13 `REQUEST_BODY` rules (here
+/// CRS-944100). The same body sent as a `POST` is text: counted, and refused
+/// over the limit, the false-positive risk an untyped binary upload takes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_untyped_binary_body_is_not_counted_against_the_limit() -> TestResult {
     let _serial = SERIAL.lock().await;
@@ -1157,11 +1231,12 @@ async fn an_untyped_binary_body_is_not_counted_against_the_limit() -> TestResult
         body.extend_from_slice(&file_payload(rest));
         body
     };
+    let put = |body: Vec<u8>, length| Req::untyped(body, length).with_method("PUT");
 
     let opaque = series(&body_bytes("opaque"))?;
     let rejected = series(REJECT)?;
-    let crs = walk(&engine, &host(false), &Req::untyped(binary(900_000), Length::Declared)).await;
-    println!("untyped binary, 2 MiB, payload at 900 KB: {}", crs.describe());
+    let crs = walk(&engine, &host(false), &put(binary(900_000), Length::Declared)).await;
+    println!("untyped binary PUT, 2 MiB, payload at 900 KB: {}", crs.describe());
     let block = crs.block().ok_or("the CRS reads every window")?;
     assert!(matches!(block.at, At::Window(13, _)), "{:?}", block.at);
     assert_eq!(rule_id(&block.decision), Some("CRS-944100"));
@@ -1169,25 +1244,231 @@ async fn an_untyped_binary_body_is_not_counted_against_the_limit() -> TestResult
     let past = walk(
         &engine,
         &host(false),
-        &Req::untyped(binary(DATA_LIMIT + DATA_LIMIT / 2), Length::Chunked),
+        &put(binary(DATA_LIMIT + DATA_LIMIT / 2), Length::Chunked),
     )
     .await;
-    println!("untyped binary, 2 MiB chunked, payload at 1.5 MiB: {}", past.describe());
+    println!(
+        "untyped binary PUT, 2 MiB chunked, payload at 1.5 MiB: {}",
+        past.describe()
+    );
     let block = past.block().ok_or("the CRS reads past the limit")?;
     assert_eq!(rule_id(&block.decision), Some("CRS-944100"), "not BODY-LIMIT-001");
     assert!(matches!(block.at, At::Window(index, _) if index > 16), "{:?}", block.at);
     assert_eq!(series(REJECT)?, rejected, "not refused for the limit");
     assert!(series(&body_bytes("opaque"))? > opaque, "counted as opaque bytes");
 
-    let lane1 = walk(
-        &engine,
-        &lane1_only_host(),
-        &Req::untyped(binary(900_000), Length::Declared),
-    )
-    .await;
-    println!("untyped binary, Lane 1 alone: {}", lane1.describe());
+    let skips = series(LANE1_BODY_SKIP)?;
+    let lane1 = walk(&engine, &lane1_only_host(), &put(binary(900_000), Length::Declared)).await;
+    println!("untyped binary PUT, Lane 1 alone: {}", lane1.describe());
     assert!(!lane1.blocked(), "{}", lane1.describe());
-    assert!(lane1.state.is_degraded(), "Lane 1 did not read it: degraded");
+    assert!(
+        series(LANE1_BODY_SKIP)? > skips,
+        "Lane 1 did not read it: the body skip is counted"
+    );
+
+    // As a POST a benign binary body is text: counted, so 2 MiB is refused,
+    // in the header phase when declared and at the crossing window when
+    // chunked.
+    let mut benign = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00".to_vec();
+    benign.extend_from_slice(&file_payload(2 * DATA_LIMIT - benign.len()));
+    for (length, at) in [
+        (Length::Declared, At::Header),
+        (Length::Chunked, At::Window(16, 16 * WINDOW - OVERLAP)),
+    ] {
+        let posted = walk(&engine, &host(false), &Req::untyped(benign.clone(), length)).await;
+        println!("untyped binary POST, 2 MiB {length:?}: {}", posted.describe());
+        let block = posted.block().ok_or("refused")?;
+        assert_eq!(block.at, at, "{length:?}");
+        assert_eq!(rule_id(&block.decision), Some("BODY-LIMIT-001"), "{length:?}");
+        assert!(
+            block
+                .decision
+                .result
+                .as_ref()
+                .is_some_and(|r| r.detail.ends_with("(text)")),
+            "{}",
+            describe(&block.decision)
+        );
+    }
+    Ok(())
+}
+
+/// One row per Lane 1 detector family (the review's probe rows).
+const FAMILY_ROWS: [&str; 4] = [
+    "-1 UNION ALL SELECT username,password FROM users",
+    "<details open ontoggle=alert(1)>",
+    "127.0.0.1;w'h'oami",
+    "..;/..;/WEB-INF/web.xml",
+];
+
+/// Whether `walk` was blocked by a Lane 1 detector.
+fn blocked_by_lane1(walk: &Walk) -> bool {
+    walk.block().and_then(|step| rule_id(&step.decision)).is_some_and(|id| {
+        ["SQLI-", "XSS-", "RCE-", "TRAV-"]
+            .iter()
+            .any(|family| id.starts_with(family))
+    })
+}
+
+/// An untyped `POST` whose first window holds a NUL is a form to Rack and
+/// `WebOb`, so it is text: every detector family blocks its payload at byte 5
+/// of a 70 KB body and past 900 KB, without a `Content-Type` and with an
+/// empty one, with the CRS on and on Lane 1 alone (where Lane 1 decides).
+#[tokio::test]
+async fn an_untyped_post_with_a_nul_is_read_as_a_form() -> TestResult {
+    let engine = shipped_engine()?;
+    let form = |row: &str, first: bool, pad: usize| {
+        let fill = "A".repeat(pad);
+        if first {
+            format!("x=\u{0}&q={}&pad={fill}", pct(row)).into_bytes()
+        } else {
+            format!("x=\u{0}&pad={fill}&q={}", pct(row)).into_bytes()
+        }
+    };
+    let shapes = &[("byte 5, 70 KB", true, 70_000), ("past 900 KB", false, 900_000)];
+    let types = &[("no Content-Type", false), ("empty Content-Type", true)];
+    let hosts = [("full", host(false), false), ("Lane 1 alone", lane1_only_host(), true)];
+    let cases = FAMILY_ROWS.iter().flat_map(|row| {
+        shapes
+            .iter()
+            .flat_map(move |shape| types.iter().map(move |kind| (*row, *shape, *kind)))
+    });
+    let mut passed = Vec::new();
+    for (row, (position, first, pad), (type_label, empty)) in cases {
+        let shown = row.escape_debug();
+        for (host_label, host, lane1_alone) in &hosts {
+            let mut req = Req::untyped(form(row, first, pad), Length::Declared);
+            if empty {
+                req = req.with_empty_type();
+            }
+            let walk = walk(&engine, host, &req).await;
+            let line = format!("untyped POST, NUL, {type_label}, {position}, {host_label} [{shown}]");
+            println!("{line}: {}", walk.describe());
+            if !walk.blocked() || (*lane1_alone && !blocked_by_lane1(&walk)) {
+                passed.push(format!("{line}: {}", walk.describe()));
+            }
+        }
+    }
+    assert!(passed.is_empty(), "untyped POST rows not blocked: {passed:#?}");
+    Ok(())
+}
+
+// ─── 7b. JSON gRPC codecs ────────────────────────────────────────────────────
+
+/// `application/grpc+json` and `application/grpc-web+json` are JSON codecs
+/// behind a 5-byte envelope the document sniff cannot open. No opaque entry
+/// matches a `+json` subtype, so a 70 KB envelope is text and every detector
+/// family blocks its payload, with the CRS on and on Lane 1 alone, also when
+/// every character of it is a `\uXXXX` escape: the raw body's JSON-unescaped
+/// copy decodes those, though no JSON members are read.
+#[tokio::test]
+async fn json_grpc_envelopes_are_read() -> TestResult {
+    let engine = shipped_engine()?;
+    let mut passed = Vec::new();
+    let escaped = |row: &str| {
+        row.chars().fold(String::new(), |mut out, c| {
+            let _ = write!(out, "\\u{:04x}", u32::from(c));
+            out
+        })
+    };
+    let values = FAMILY_ROWS
+        .iter()
+        .map(|row| json_string(row))
+        .chain(FAMILY_ROWS.iter().map(|row| escaped(row)));
+    for value in values {
+        let shown = value.escape_debug();
+        let message = format!(r#"{{"pad":"{}","host":"{value}"}}"#, "A".repeat(70_000));
+        let mut envelope = vec![0];
+        envelope.extend_from_slice(&u32::try_from(message.len())?.to_be_bytes());
+        envelope.extend_from_slice(message.as_bytes());
+        for content_type in ["application/grpc+json", "application/grpc-web+json"] {
+            for (host_label, host, lane1_alone) in
+                [("full", host(false), false), ("Lane 1 alone", lane1_only_host(), true)]
+            {
+                let req = Req::new(content_type, envelope.clone(), Length::Declared);
+                let walk = walk(&engine, &host, &req).await;
+                let line = format!("{content_type} 70 KB envelope, {host_label} [{shown}]");
+                println!("{line}: {}", walk.describe());
+                if !walk.blocked() || (lane1_alone && !blocked_by_lane1(&walk)) {
+                    passed.push(format!("{line}: {}", walk.describe()));
+                }
+            }
+        }
+    }
+    assert!(passed.is_empty(), "JSON gRPC rows not blocked: {passed:#?}");
+    Ok(())
+}
+
+// ─── 7c. UTF-16 text bodies ──────────────────────────────────────────────────
+
+/// `text` as UTF-16, big- or little-endian, with or without a mark.
+fn utf16(text: &str, big_endian: bool, bom: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len() * 2 + 2);
+    for unit in bom.then_some(0xFEFF_u16).into_iter().chain(text.encode_utf16()) {
+        out.extend_from_slice(&if big_endian {
+            unit.to_be_bytes()
+        } else {
+            unit.to_le_bytes()
+        });
+    }
+    out
+}
+
+/// The windows of `body` after a first window of `first` bytes: every later
+/// window starts on an odd body offset when `first` is odd.
+fn windows_after(body: &[u8], first: usize) -> Vec<(usize, &[u8])> {
+    let mut out = vec![(0, body.get(..first).unwrap_or(body))];
+    let mut pos = first;
+    while pos < body.len() {
+        let start = pos.saturating_sub(OVERLAP);
+        let end = (pos + WINDOW).min(body.len());
+        out.push((start, body.get(start..end).unwrap_or_default()));
+        pos = end;
+    }
+    out
+}
+
+/// A UTF-16 `text/plain` body is decoded in the encoding its first window
+/// shows or declares, in every window. With CJK padding every later window
+/// starts with the other byte order's zero-byte pattern, and one read from
+/// its own first bytes was decoded wrongly. Each body is blocked by
+/// `SQLI-001` at 900 KB with the gateway's windows and with every later
+/// window on an odd offset, and when small, on Lane 1 alone.
+#[tokio::test]
+async fn utf16_text_bodies_are_decoded_in_every_window() -> TestResult {
+    let engine = shipped_engine()?;
+    let payload = "-1 UNION ALL SELECT username,password FROM users";
+    let host = lane1_only_host();
+    let sqli = |walk: &Walk| walk.block().and_then(|step| rule_id(&step.decision)) == Some("SQLI-001");
+    let mut passed = Vec::new();
+    for (label, content_type, big_endian, bom) in [
+        ("BOM, charset=utf-16le", "text/plain; charset=utf-16le", false, true),
+        ("BOM, no charset", "text/plain", false, true),
+        ("BOM, charset=utf-16be", "text/plain; charset=utf-16be", true, true),
+        ("no BOM, charset=utf-16le", "text/plain; charset=utf-16le", false, false),
+        ("no BOM, charset=utf-16be", "text/plain; charset=utf-16be", true, false),
+    ] {
+        for (size, chars) in [("900 KB", 450_000), ("small", 100)] {
+            let text = std::iter::repeat_n('\u{4E00}', chars).collect::<String>() + "\n" + payload + "\n";
+            let req = Req::new(content_type, utf16(&text, big_endian, bom), Length::Declared);
+            let gateway = walk(&engine, &host, &req).await;
+            println!("UTF-16 {label}, CJK padding, {size}: {}", gateway.describe());
+            if !sqli(&gateway) {
+                passed.push(format!("{label}, {size}: {}", gateway.describe()));
+            }
+            if chars > 100 {
+                let odd = walk_windows(&engine, &host, &req, &windows_after(&req.body, 40_001)).await;
+                println!(
+                    "UTF-16 {label}, CJK padding, {size}, odd window offsets: {}",
+                    odd.describe()
+                );
+                if !sqli(&odd) {
+                    passed.push(format!("{label}, {size}, odd offsets: {}", odd.describe()));
+                }
+            }
+        }
+    }
+    assert!(passed.is_empty(), "UTF-16 rows not blocked by SQLI-001: {passed:#?}");
     Ok(())
 }
 

@@ -67,7 +67,7 @@ use waf_common::content_security_config::BODY_INSPECTION_CEILING_BYTES;
 use waf_common::metrics;
 use waf_common::{DetectionResult, Phase, RequestCtx};
 
-use crate::checks::body_policy::{BodyAdmission, BodyPolicy, OverDataLimit, Withheld};
+use crate::checks::body_policy::{BodyAdmission, BodyPolicy, OverDataLimit, RawText, Withheld};
 use crate::checks::{
     DirTraversalCheck, Lane1Detector, Lane1Parts, Lane1Targets, RceCheck, SqlInjectionCheck, XssCheck,
     record_lane1_body_skip,
@@ -789,10 +789,15 @@ impl ContentSecuritySubsystem {
         let members = state
             .as_deref_mut()
             .map_or(Lane1Members::NotFed, ContentInspectionState::take_lane1_members);
-        let admission = state
+        let (admission, text) = state
             .as_deref_mut()
             .and_then(ContentInspectionState::take_body_admission)
-            .unwrap_or_else(|| BodyAdmission::whole_body(self.config.lane1_body_budget, ctx));
+            .unwrap_or_else(|| {
+                (
+                    BodyAdmission::whole_body(self.config.lane1_body_budget, ctx),
+                    RawText::Whole,
+                )
+            });
         let enabled: Vec<&dyn Lane1Detector> = self
             .lane1
             .iter()
@@ -825,7 +830,7 @@ impl ContentSecuritySubsystem {
             }
             _ => Lane1Parts::All,
         };
-        let targets = Lane1Targets::collect(ctx, admission, parts, members);
+        let targets = Lane1Targets::collect(ctx, admission, text, parts, members);
         if let Some(withheld) = targets.body_withheld() {
             if withheld == Withheld::BodyBudget {
                 // One per enabled detector: the counter's unit is detector

@@ -51,7 +51,7 @@ use std::time::Duration;
 use waf_common::content_security_config::{DEFAULT_LANE1_DEADLINE_MS, SemanticBudgetConfig};
 use waf_common::metrics::{self, BudgetEvent};
 
-use crate::checks::body_policy::{BodyAccount, BodyAdmission};
+use crate::checks::body_policy::{BodyAccount, BodyAdmission, RawText};
 use crate::checks::body_processors::{BodyRoute, StructuredBodyScanner};
 use crate::checks::owasp::CrsHeadMemo;
 
@@ -576,10 +576,11 @@ impl ContentInspectionState {
         &mut self.body
     }
 
-    /// Take the current body window's Lane 1 admission, leaving none for
-    /// the next evaluation. `None` when the engine set none: the caller
-    /// then applies the whole-body rule.
-    pub(crate) const fn take_body_admission(&mut self) -> Option<BodyAdmission> {
+    /// Take the current body window's Lane 1 admission, and how its raw
+    /// bytes are read as text, leaving none for the next evaluation. `None`
+    /// when the engine set none: the caller then applies the whole-body
+    /// rule.
+    pub(crate) const fn take_body_admission(&mut self) -> Option<(BodyAdmission, RawText)> {
         self.body.take_admission()
     }
 

@@ -921,21 +921,73 @@ impl Transcoder {
     }
 }
 
-/// The text of a UTF-16 or UTF-32 body transcoded to UTF-8, for the surfaces
-/// that read the whole body as text; `None` for any other body. Read as
-/// bytes, such a body is NUL-interleaved and matches nothing, while an origin
-/// that detects the encoding (Python's `json.loads`) reads the text.
-pub fn utf16_or_utf32_text(body: &[u8]) -> Option<String> {
-    let (encoding, bom) = detect_encoding(body);
-    if encoding == Encoding::Utf8 {
-        return None;
+/// The UTF-16 or UTF-32 encoding of a body read as text, for the surfaces
+/// that read its raw bytes (Lane 1's `body(transcoded)`). Read as bytes,
+/// such a body is NUL-interleaved and matches nothing, while an origin that
+/// decodes it (Servlet `getReader()` with the declared `charset`, Python's
+/// `json.loads`) reads the text.
+///
+/// Decided once per request, from the body's first bytes and its
+/// `Content-Type`, and applied to every window at its body offset (B58): a
+/// window that starts mid-body, or on an odd byte, is read on the code-unit
+/// grid of the body's start, never by detecting again from its own first
+/// bytes, which show no mark and may show either byte order's pattern.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextEncoding {
+    encoding: Encoding,
+    /// Body offset of the first code unit: past the byte-order mark.
+    origin: u64,
+}
+
+impl TextEncoding {
+    /// The encoding of a body whose first bytes, at body offset `offset`,
+    /// are `first`: a UTF-16 or UTF-32 byte-order mark decides on its own;
+    /// else a UTF-16 or UTF-32 `charset` does (`utf-16` and `utf-32` in the
+    /// byte order their zero-byte pattern shows, little-endian when it shows
+    /// none, as ASP.NET Core reads `utf-16`); else the RFC 4627 zero-byte
+    /// pattern. `None` for any other body, which is read as it is.
+    #[must_use]
+    pub fn of_body(content_type: Option<&str>, first: &[u8], offset: u64) -> Option<Self> {
+        let (detected, bom) = detect_encoding(first);
+        let declared = match charset(content_type) {
+            Charset::One(name) => match name.as_str() {
+                "utf-16be" => Some(Encoding::Utf16Be),
+                "utf-16" if Encoding::Utf16Be.zero_pattern(first) => Some(Encoding::Utf16Be),
+                "utf-16le" | "utf-16" => Some(Encoding::Utf16Le),
+                "utf-32be" => Some(Encoding::Utf32Be),
+                "utf-32" if Encoding::Utf32Be.zero_pattern(first) => Some(Encoding::Utf32Be),
+                "utf-32le" | "utf-32" => Some(Encoding::Utf32Le),
+                _ => None,
+            },
+            Charset::Absent | Charset::Ambiguous => None,
+        };
+        let encoding = match (bom, declared) {
+            (1.., _) | (0, None) => detected,
+            (0, Some(declared)) => declared,
+        };
+        (encoding != Encoding::Utf8).then(|| Self {
+            encoding,
+            origin: offset.saturating_add(u64::try_from(bom).unwrap_or(u64::MAX)),
+        })
     }
-    let mut out = Vec::with_capacity(body.len().saturating_add(body.len() / 2));
-    Transcoder::new(encoding, bom).transcode(body, &mut out);
-    Some(match String::from_utf8(out) {
-        Ok(text) => text,
-        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
-    })
+
+    /// The text of the body bytes `window`, which start at body offset
+    /// `offset`, transcoded to UTF-8 from the first code-unit boundary on.
+    /// A code unit or surrogate pair cut by the window's edge is dropped or
+    /// replaced; the next window, which repeats the end of this one, reads
+    /// it whole.
+    #[must_use]
+    pub fn text(self, offset: u64, window: &[u8]) -> String {
+        let mut transcoder = Transcoder::new(self.encoding, 0);
+        transcoder.origin = self.origin;
+        transcoder.realign(offset);
+        let mut out = Vec::with_capacity(window.len().saturating_add(window.len() / 2));
+        transcoder.transcode(window, &mut out);
+        match String::from_utf8(out) {
+            Ok(text) => text,
+            Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+        }
+    }
 }
 
 // ─── The per-request scanner ──────────────────────────────────────────────────
@@ -5903,6 +5955,88 @@ mod tests {
             };
             let whole = lane1_members_whole(content_type, body.as_bytes());
             assert_eq!(whole, window.filter(|(route, _)| *route != BodyRoute::None), "{body}");
+        }
+    }
+
+    /// A body's text encoding: its mark, else its UTF-16 or UTF-32
+    /// `charset`, else its zero-byte pattern; none for a UTF-8 body.
+    #[test]
+    fn the_text_encoding_is_the_mark_the_charset_or_the_pattern() {
+        let cjk = "\u{4E00}\u{4E8C}\u{4E09} x";
+        let decided = |content_type: Option<&str>, body: &[u8]| {
+            TextEncoding::of_body(content_type, body, 0).map(|encoding| (encoding.encoding, encoding.origin))
+        };
+        assert_eq!(decided(None, &utf16(cjk, false, true)), Some((Encoding::Utf16Le, 2)));
+        assert_eq!(decided(None, &utf16(cjk, true, true)), Some((Encoding::Utf16Be, 2)));
+        // A mark decides over the charset.
+        assert_eq!(
+            decided(Some("text/plain; charset=utf-16le"), &utf16(cjk, true, true)),
+            Some((Encoding::Utf16Be, 2))
+        );
+        // Without a mark, little-endian U+4E00 (`00 4E`) shows the other
+        // order's pattern: only the charset names the encoding.
+        assert_eq!(decided(None, &utf16(cjk, false, false)), Some((Encoding::Utf16Be, 0)));
+        assert_eq!(
+            decided(Some("text/plain; charset=UTF-16LE"), &utf16(cjk, false, false)),
+            Some((Encoding::Utf16Le, 0))
+        );
+        assert_eq!(
+            decided(Some("text/plain; charset=utf-16be"), &utf16(cjk, true, false)),
+            Some((Encoding::Utf16Be, 0))
+        );
+        assert_eq!(
+            decided(Some("text/plain; charset=utf-16"), &utf16(cjk, false, false)),
+            Some((Encoding::Utf16Le, 0)),
+            "utf-16 without a pattern is little-endian"
+        );
+        assert_eq!(
+            decided(Some("text/plain; charset=utf-16"), &utf16("ab", true, false)),
+            Some((Encoding::Utf16Be, 0)),
+            "utf-16 in the order its pattern shows"
+        );
+        // The pattern alone, and a charset that names it in the other order.
+        assert_eq!(decided(None, &utf16("ab", false, false)), Some((Encoding::Utf16Le, 0)));
+        assert_eq!(
+            decided(Some("text/plain; charset=utf-16be"), &utf16("ab", false, false)),
+            Some((Encoding::Utf16Be, 0))
+        );
+        assert_eq!(decided(Some("text/plain; charset=utf-8"), b"plain text"), None);
+        assert_eq!(decided(None, b"plain text"), None);
+        assert_eq!(
+            TextEncoding::of_body(None, &utf16(cjk, false, true), 100).map(|encoding| encoding.origin),
+            Some(102),
+            "the mark of a body decided at a later offset"
+        );
+    }
+
+    /// Every window is read on the code-unit grid of the body's start,
+    /// whatever byte it starts on and whatever its own first bytes show.
+    #[test]
+    fn a_window_is_read_on_the_grid_of_the_body_start() {
+        let text: String = std::iter::repeat_n('\u{4E00}', 300).collect::<String>() + "-1 UNION SELECT x";
+        for (big_endian, bom, content_type) in [
+            (false, true, None),
+            (true, true, None),
+            (false, false, Some("text/plain; charset=utf-16le")),
+            (true, false, Some("text/plain; charset=utf-16be")),
+        ] {
+            let body = utf16(&text, big_endian, bom);
+            let Some(encoding) = TextEncoding::of_body(content_type, &body, 0) else {
+                panic!("decided: {big_endian} {bom} {content_type:?}");
+            };
+            assert_eq!(encoding.text(0, &body), text, "{big_endian} {bom}");
+            for start in [101_usize, 102, 103, 200, 201] {
+                let window = body.get(start..).unwrap_or_default();
+                let read = encoding.text(u64::try_from(start).unwrap_or(0), window);
+                assert!(
+                    read.ends_with("-1 UNION SELECT x"),
+                    "{big_endian} {bom} at {start}: {read:?}"
+                );
+                assert!(
+                    read.chars().all(|c| c == '\u{4E00}' || c.is_ascii()),
+                    "{big_endian} {bom} at {start}: {read:?}"
+                );
+            }
         }
     }
 }

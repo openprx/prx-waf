@@ -45,7 +45,7 @@ use std::time::Instant;
 use waf_common::metrics::{self, BudgetEvent};
 use waf_common::{DetectionResult, RequestCtx, ResponseCtx, is_form_urlencoded};
 
-use self::body_policy::{BodyAdmission, Withheld};
+use self::body_policy::{BodyAdmission, RawText, Withheld};
 use self::body_processors::BodyRoute;
 use self::content_security::budget::Lane1Members;
 
@@ -490,6 +490,7 @@ impl Lane1Targets {
     pub(crate) fn collect(
         ctx: &RequestCtx,
         admission: BodyAdmission,
+        text: RawText,
         parts: Lane1Parts,
         members: Lane1Members,
     ) -> Self {
@@ -502,7 +503,7 @@ impl Lane1Targets {
         if parts == Lane1Parts::All {
             collect_header_scope(ctx, &mut targets.head, &mut targets.tail);
         }
-        targets.body_withheld = collect_body(ctx, admission, members, &mut targets.body);
+        targets.body_withheld = collect_body(ctx, admission, text, members, &mut targets.body);
         targets
     }
 
@@ -707,6 +708,7 @@ fn collect_header_scope(ctx: &RequestCtx, head: &mut Vec<Lane1Target>, tail: &mu
 fn collect_body(
     ctx: &RequestCtx,
     admission: BodyAdmission,
+    text: RawText,
     members: Lane1Members,
     body: &mut Vec<Lane1Target>,
 ) -> Option<Withheld> {
@@ -717,7 +719,7 @@ fn collect_body(
         BodyAdmission::Withheld(reason) => Some(reason),
         BodyAdmission::MultipartMembers { raw } => {
             if raw {
-                collect_raw_body(ctx, body);
+                collect_raw_body(ctx, text, body);
             }
             // What a form handler binds: each field as `name=value`, after
             // every raw copy so those keep their attribution. Then what an
@@ -733,7 +735,7 @@ fn collect_body(
             (!raw).then_some(Withheld::BodyBudget)
         }
         BodyAdmission::Whole | BodyAdmission::Window => {
-            collect_raw_body(ctx, body);
+            collect_raw_body(ctx, text, body);
             // What an origin's JSON or XML parser hands the application: each
             // member as a delimited value, the shape a form gives (B53 D8).
             // Last, so every earlier copy keeps its attribution.
@@ -757,8 +759,8 @@ fn collect_body(
 }
 
 /// The body window's raw copies: raw, decoded and recursively decoded, JSON
-/// unescaped, and its UTF-16 or UTF-32 text.
-fn collect_raw_body(ctx: &RequestCtx, body: &mut Vec<Lane1Target>) {
+/// unescaped, and its UTF-16 or UTF-32 text in the encoding `text` names.
+fn collect_raw_body(ctx: &RequestCtx, text: RawText, body: &mut Vec<Lane1Target>) {
     let body_str = String::from_utf8_lossy(&ctx.body_preview);
     let raw_at = body.len();
     push_decoded_three(body, ["body", "body(decoded)", "body(decoded-recursive)"], &body_str);
@@ -782,8 +784,20 @@ fn collect_raw_body(ctx: &RequestCtx, body: &mut Vec<Lane1Target>) {
         body.push(("body(decoded-json-unescaped)", unescaped));
     }
     // A UTF-16 / UTF-32 body is NUL-interleaved as bytes and matches
-    // nothing; an origin that detects the encoding reads this text.
-    if let Some(text) = body_processors::utf16_or_utf32_text(&ctx.body_preview) {
+    // nothing; an origin that decodes it reads this text. A window is read
+    // in the encoding decided at the body's first window, on its code-unit
+    // grid (B58): its own first bytes show no mark, and may show the other
+    // byte order's pattern.
+    let transcoded = match text {
+        RawText::Whole => body_processors::TextEncoding::of_body(
+            ctx.headers.get("content-type").map(String::as_str),
+            &ctx.body_preview,
+            0,
+        )
+        .map(|encoding| encoding.text(0, &ctx.body_preview)),
+        RawText::Window { encoding, offset } => encoding.map(|encoding| encoding.text(offset, &ctx.body_preview)),
+    };
+    if let Some(text) = transcoded {
         if let Some(unescaped) = body_processors::json_unescape_once(&text) {
             body.push(("body(transcoded-json-unescaped)", unescaped));
         }
@@ -812,7 +826,7 @@ fn collect_raw_body(ctx: &RequestCtx, body: &mut Vec<Lane1Target>) {
 /// ([`Lane1BodyBudget::DEFAULT`], 64 KiB) drops them for a larger body.
 pub(crate) fn request_targets(ctx: &RequestCtx, body_budget: Lane1BodyBudget) -> Vec<Lane1Target> {
     let admission = BodyAdmission::whole_body(body_budget, ctx);
-    let targets = Lane1Targets::collect(ctx, admission, Lane1Parts::All, Lane1Members::NotFed);
+    let targets = Lane1Targets::collect(ctx, admission, RawText::Whole, Lane1Parts::All, Lane1Members::NotFed);
     if targets.body_withheld().is_some() {
         record_lane1_body_skip(ctx, body_budget);
     }
@@ -1092,7 +1106,7 @@ mod tests {
 
     fn header_scope(ctx: &RequestCtx) -> Vec<Lane1Target> {
         let admission = BodyAdmission::whole_body(Lane1BodyBudget::DEFAULT, ctx);
-        let targets = Lane1Targets::collect(ctx, admission, Lane1Parts::All, Lane1Members::NotFed);
+        let targets = Lane1Targets::collect(ctx, admission, RawText::Whole, Lane1Parts::All, Lane1Members::NotFed);
         targets.head.into_iter().chain(targets.tail).collect()
     }
 
@@ -1300,6 +1314,7 @@ mod tests {
         let without = Lane1Targets::collect(
             &ctx,
             BodyAdmission::whole_body(Lane1BodyBudget::DEFAULT, &ctx),
+            RawText::Whole,
             Lane1Parts::All,
             Lane1Members::NotFed,
         );
@@ -1314,6 +1329,7 @@ mod tests {
         let with = Lane1Targets::collect(
             &ctx,
             BodyAdmission::whole_body(Lane1BodyBudget::DEFAULT, &ctx),
+            RawText::Whole,
             Lane1Parts::All,
             Lane1Members::NotFed,
         );
@@ -1381,8 +1397,9 @@ mod tests {
     fn the_multipart_members_get_a_json_unescaped_copy() {
         let ctx = ctx_with_body(b"--b\r\n...".to_vec(), Some(200_000));
         let members = |rendered: &str| Lane1Members::Fed(Some((BodyRoute::None, rendered.to_string())));
-        let body_of =
-            |admission, rendered: &str| Lane1Targets::collect(&ctx, admission, Lane1Parts::All, members(rendered)).body;
+        let body_of = |admission, rendered: &str| {
+            Lane1Targets::collect(&ctx, admission, RawText::Whole, Lane1Parts::All, members(rendered)).body
+        };
 
         let escaped = r#"meta={"id":"1\u0027 \u0055NION"}&note=hi"#;
         let body = body_of(BodyAdmission::MultipartMembers { raw: false }, escaped);

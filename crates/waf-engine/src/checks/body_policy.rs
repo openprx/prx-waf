@@ -10,7 +10,7 @@
 //! | `parsed` | a JSON or XML document opened (routed or sniffed), or a urlencoded form | every byte | the raw copies and the members |
 //! | `multipart` | `multipart/*` with a declared boundary | every byte but file payloads | the field members, form style; the raw copies too while the whole body is within `lane1.max_body_bytes` |
 //! | `text` | anything else not opaque | every byte | the raw copies |
-//! | `opaque` | one of `opaque_types`, and no JSON or XML document opened | none | the raw copies while the whole body is within `lane1.max_body_bytes`, otherwise nothing |
+//! | `opaque` | one of `opaque_types` (never a `+json` or `+xml` subtype), or untyped, not a `POST`, with a NUL byte in the first window; and no JSON or XML document opened | none | the raw copies while the whole body is within `lane1.max_body_bytes`, otherwise nothing |
 //!
 //! A body of an opaque type whose first window leaves the sniff open (no
 //! significant byte yet) is `text`: it may still open a document, so its
@@ -18,9 +18,16 @@
 //! stay within the limit. The window that takes it over is refused with
 //! 413 `BODY-LIMIT-001` before it is scanned, or, under
 //! `over_data_limit = "allow"`, forwarded with Lane 1 stopped for the rest of
-//! the request. Either way the request is degraded and counted once. A
-//! declared `Content-Length` over the limit is refused in the header phase
-//! when the media type alone fixes the class as `parsed` or `text`.
+//! the request. Either way the request is degraded and counted once; in a
+//! `log_only` host the rest of that window's inspection, the CRS among it,
+//! runs on. A declared `Content-Length` over the limit is refused in the
+//! header phase when the media type (and for an untyped body the method)
+//! alone fixes the class as `parsed` or `text`; any other body is refused at
+//! the window that crosses the limit.
+//!
+//! The UTF-16 or UTF-32 encoding of a text body is also decided at its first
+//! window, and every later window is read for Lane 1 in it
+//! ([`RawText`]).
 //!
 //! The bytes Lane 1 admits also extend its deadline
 //! (`lane1.deadline_ms_per_mib`, see
@@ -34,6 +41,8 @@ use std::time::Instant;
 use waf_common::content_security_config::{BodyInspectionConfig, DEFAULT_BODY_MAX_DATA_BYTES, DEFAULT_OPAQUE_TYPES};
 use waf_common::metrics::{self, BodyBytesClass, BudgetEvent};
 use waf_common::{DetectionResult, Phase, RequestCtx};
+
+use super::body_processors::TextEncoding;
 
 use super::Lane1BodyBudget;
 
@@ -94,10 +103,20 @@ impl OpaqueTypes {
     /// Whether `media`, a lowercase media type without parameters, is
     /// opaque. A family matches a media type with a subtype only: `type/*`
     /// is not `type/`, while `type/prefix*` is `type/prefix` too.
+    ///
+    /// No entry matches a subtype with a `+json` or `+xml` structured-syntax
+    /// suffix (RFC 6839): such a body is JSON or XML to the origin, framed or
+    /// not (`application/grpc+json` is a JSON codec behind a binary envelope
+    /// the document sniff cannot open), so it stays data.
     pub(crate) fn matches(&self, media: &str) -> bool {
+        let Some((_, subtype)) = media.split_once('/') else {
+            return false;
+        };
+        if subtype.is_empty() || subtype.ends_with("+json") || subtype.ends_with("+xml") {
+            return false;
+        }
         self.exact.iter().any(|exact| exact == media)
-            || (media.split_once('/').is_some_and(|(_, subtype)| !subtype.is_empty())
-                && self.families.iter().any(|family| media.starts_with(family.as_str())))
+            || self.families.iter().any(|family| media.starts_with(family.as_str()))
     }
 }
 
@@ -183,12 +202,13 @@ impl BodyClass {
 
     /// The class of a body whose media type alone decides it, before any
     /// byte arrives: `None` for `multipart/*` (file payloads do not count),
-    /// for an opaque type (the body may open a document, or not) and for a
-    /// body with no or an empty media type (its first window decides
-    /// whether it is binary).
-    pub(crate) fn by_type(content_type: Option<&str>, opaque: &OpaqueTypes) -> Option<Self> {
+    /// for an opaque type (the body may open a document, or not) and for an
+    /// untyped body of a request whose `method` is not `POST` (its first
+    /// window decides whether it is binary). An untyped `POST` body is
+    /// `text`, as [`classify`] classes it.
+    pub(crate) fn by_type(content_type: Option<&str>, method: &str, opaque: &OpaqueTypes) -> Option<Self> {
         let media = content_type.map(super::body_processors::media_type).unwrap_or_default();
-        if media.is_empty() || media.starts_with("multipart/") || opaque.matches(&media) {
+        if (media.is_empty() && !is_post(method)) || media.starts_with("multipart/") || opaque.matches(&media) {
             return None;
         }
         Some(
@@ -242,22 +262,41 @@ impl BodyAdmission {
     }
 }
 
+/// How Lane 1 reads a body window's raw bytes as UTF-16 or UTF-32 text
+/// (`body(transcoded)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RawText {
+    /// A caller holding the whole body in one buffer: decided from it, as
+    /// at a first window.
+    Whole,
+    /// A window of a request whose encoding was decided at its first window
+    /// (`None`: read as it is), at body offset `offset`.
+    Window {
+        encoding: Option<TextEncoding>,
+        offset: u64,
+    },
+}
+
 /// What the engine knows of one body window once the structured-body
 /// scanner has read it.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct BodyWindowFacts<'a> {
     /// Absolute offset of the window's first byte.
     pub offset: u64,
-    /// The window's length.
-    pub len: u64,
+    /// The window's bytes.
+    pub bytes: &'a [u8],
     /// The declared `Content-Length`, `0` when chunked.
     pub declared: u64,
+    /// The request's `Content-Type`, for its `charset`.
+    pub content_type: Option<&'a str>,
     /// The lowercase media type, without parameters; empty when the request
     /// has no `Content-Type` or an empty one.
     pub media: &'a str,
-    /// The window holds a NUL byte. Looked for in an untyped body only
-    /// (`media` empty), `false` for any other.
-    pub nul: bool,
+    /// The request line's method is `POST`: Rack and `WebOb` parse an untyped
+    /// `POST` body as a form, so it is never sniffed as binary. The wire
+    /// method, because method-override middleware rewrites only a wire
+    /// `POST`.
+    pub post: bool,
     /// [`super::body_processors::StructuredBodyScanner::opened_document`].
     pub document: Option<bool>,
     /// The multipart scanner reads the body.
@@ -291,6 +330,10 @@ pub(crate) struct BodyAccount {
     /// The request passed the limit (or was refused for it in the header
     /// phase): Lane 1 reads no more of it, and it is not reported again.
     passed: bool,
+    /// The body's text encoding, decided with its class.
+    encoding: Option<TextEncoding>,
+    /// Absolute offset of the current window.
+    offset: u64,
     /// The current window's admission, taken by its Lane 1 evaluation.
     admission: Option<BodyAdmission>,
 }
@@ -304,6 +347,8 @@ impl BodyAccount {
             data: 0,
             admitted: 0,
             passed: false,
+            encoding: None,
+            offset: 0,
             admission: None,
         }
     }
@@ -323,10 +368,20 @@ impl BodyAccount {
         self.admission = Some(admission);
     }
 
-    /// Take the current window's admission; `None` when the engine decided
-    /// none (a caller that evaluates without it).
-    pub(crate) const fn take_admission(&mut self) -> Option<BodyAdmission> {
-        self.admission.take()
+    /// Take the current window's admission, with how its raw bytes are
+    /// read as text; `None` when the engine decided none (a caller that
+    /// evaluates without it).
+    pub(crate) const fn take_admission(&mut self) -> Option<(BodyAdmission, RawText)> {
+        match self.admission.take() {
+            Some(admission) => Some((
+                admission,
+                RawText::Window {
+                    encoding: self.encoding,
+                    offset: self.offset,
+                },
+            )),
+            None => None,
+        }
     }
 
     /// The header phase: a declared `Content-Length` over `limit`, for a
@@ -356,19 +411,23 @@ impl BodyAccount {
     ) -> WindowOutcome {
         if facts.offset == 0 && self.consumed > 0 {
             self.class = None;
+            self.encoding = None;
             self.consumed = 0;
             self.data = 0;
         }
-        let end = facts.offset.saturating_add(facts.len);
+        self.offset = facts.offset;
+        let len = u64::try_from(facts.bytes.len()).unwrap_or(u64::MAX);
+        let end = facts.offset.saturating_add(len);
         // A window past the bytes counted leaves a gap; all of it is new.
         let new = if facts.offset > self.consumed {
-            facts.len
+            len
         } else {
             end.saturating_sub(self.consumed)
         };
         self.consumed = self.consumed.max(end);
         if self.class.is_none() && new > 0 {
             self.class = Some(classify(facts, opaque));
+            self.encoding = TextEncoding::of_body(facts.content_type, facts.bytes, facts.offset);
         }
         let Some(class) = self.class else {
             return WindowOutcome::Admitted(BodyAdmission::Window);
@@ -407,15 +466,16 @@ impl BodyAccount {
 /// The class of a body at its first window that brings bytes. A document
 /// that opened makes it `parsed` whatever its type; a multipart body with a
 /// boundary is `multipart` even when listed as opaque, because its fields
-/// are data. An untyped body whose first window holds a NUL byte sniffs as
-/// binary and is treated as an opaque type; a typed body is never sniffed
-/// into one.
+/// are data. An untyped body of a request other than a `POST` whose first
+/// window holds a NUL byte sniffs as binary and is treated as an opaque
+/// type; an untyped `POST` body, which Rack and `WebOb` parse as a form, and a
+/// typed body are never sniffed into one.
 fn classify(facts: &BodyWindowFacts<'_>, opaque: &OpaqueTypes) -> BodyClass {
     if facts.document == Some(true) {
         BodyClass::Parsed
     } else if facts.multipart {
         BodyClass::Multipart
-    } else if opaque.matches(facts.media) || (facts.media.is_empty() && facts.nul) {
+    } else if opaque.matches(facts.media) || sniffs_binary(facts) {
         // Not opaque while a document may still open: its bytes count.
         if facts.document == Some(false) {
             BodyClass::Opaque
@@ -427,6 +487,18 @@ fn classify(facts: &BodyWindowFacts<'_>, opaque: &OpaqueTypes) -> BodyClass {
     } else {
         BodyClass::Text
     }
+}
+
+/// An untyped body, sent with a method other than `POST`, whose window holds
+/// a NUL byte.
+fn sniffs_binary(facts: &BodyWindowFacts<'_>) -> bool {
+    facts.media.is_empty() && !facts.post && facts.bytes.contains(&0)
+}
+
+/// Whether `method`, the request line's, is `POST`. Case-insensitively, so
+/// a lowercase spelling some servers pass through is not sniffed either.
+pub(crate) const fn is_post(method: &str) -> bool {
+    method.eq_ignore_ascii_case("POST")
 }
 
 /// Whether the whole body is within `lane1.max_body_bytes`: the bytes up to
@@ -578,13 +650,25 @@ mod tests {
     const WINDOW: u64 = 64 * 1024;
     const OVERLAP: u64 = 4 * 1024;
 
+    /// The longest window the tests build: one with the overlap before it.
+    const FILL: usize = 68 * 1024;
+    /// A window's worth of text bytes, and of NUL bytes.
+    static TEXT: [u8; FILL] = [b'x'; FILL];
+    static NULS: [u8; FILL] = [0; FILL];
+
+    fn bytes(fill: &'static [u8; FILL], len: u64) -> &'static [u8] {
+        fill.get(..usize::try_from(len).unwrap_or(usize::MAX)).unwrap_or(fill)
+    }
+
+    /// A `PUT` window of `len` text bytes.
     fn facts(offset: u64, len: u64, media: &str) -> BodyWindowFacts<'_> {
         BodyWindowFacts {
             offset,
-            len,
+            bytes: bytes(&TEXT, len),
             declared: 0,
+            content_type: None,
             media,
-            nul: false,
+            post: false,
             document: Some(false),
             multipart: false,
             file_bytes: 0,
@@ -632,7 +716,6 @@ mod tests {
         for shipped in [
             "application/grpc",
             "application/grpc+proto",
-            "application/grpc+json",
             "application/grpc-web",
             "application/grpc-web+proto",
             "application/grpc-web-text",
@@ -641,6 +724,22 @@ mod tests {
             assert!(opaque().matches(shipped), "{shipped}");
         }
         assert!(!opaque().matches("application/protobuf+json"));
+
+        // A `+json` or `+xml` subtype is data whatever the entries say: the
+        // JSON gRPC codecs, and an operator's family or exact entry alike.
+        for structured in [
+            "application/grpc+json",
+            "application/grpc-web+json",
+            "application/grpc-web-text+json",
+            "application/grpc+xml",
+        ] {
+            assert!(!opaque().matches(structured), "{structured}");
+        }
+        let operator = OpaqueTypes::compile(&["application/*", "application/vnd.acme+json", "image/svg+xml"]);
+        assert!(operator.matches("application/vnd.acme"));
+        assert!(!operator.matches("application/vnd.acme+json"));
+        assert!(!operator.matches("application/soap+xml"));
+        assert!(!operator.matches("image/svg+xml"));
     }
 
     #[test]
@@ -718,7 +817,7 @@ mod tests {
         );
         for k in 1..100 {
             window.offset = k * WINDOW - OVERLAP;
-            window.len = WINDOW + OVERLAP;
+            window.bytes = bytes(&TEXT, WINDOW + OVERLAP);
             window.file_bytes = WINDOW;
             assert_eq!(
                 account.window(&window, LIMIT, &opaque(), Lane1BodyBudget::DEFAULT),
@@ -801,23 +900,27 @@ mod tests {
         assert_eq!(classify(&window, &listed), BodyClass::Multipart);
     }
 
-    /// An untyped body whose first window holds a NUL byte is opaque once
-    /// no document can open, parsed when one did, and text while one may;
-    /// one without a NUL is text. A typed body is never sniffed into opaque,
-    /// whatever `nul` says.
+    /// An untyped body of a request other than a `POST` whose first window
+    /// holds a NUL byte is opaque once no document can open, parsed when one
+    /// did, and text while one may; one without a NUL is text. An untyped
+    /// `POST` body, which Rack and `WebOb` parse as a form, and a typed body are
+    /// never sniffed into opaque.
     #[test]
-    fn an_untyped_body_with_a_nul_is_opaque() {
+    fn an_untyped_body_with_a_nul_is_opaque_unless_posted() {
         let types = opaque();
-        let class = |media: &str, nul: bool, document: Option<bool>| {
+        let class = |media: &str, post: bool, nul: bool, document: Option<bool>| {
             let mut window = facts(0, WINDOW, media);
-            window.nul = nul;
+            window.post = post;
+            window.bytes = bytes(if nul { &NULS } else { &TEXT }, WINDOW);
             window.document = document;
             classify(&window, &types)
         };
-        assert_eq!(class("", true, Some(false)), BodyClass::Opaque);
-        assert_eq!(class("", true, Some(true)), BodyClass::Parsed);
-        assert_eq!(class("", true, None), BodyClass::Text);
-        assert_eq!(class("", false, Some(false)), BodyClass::Text);
+        assert_eq!(class("", false, true, Some(false)), BodyClass::Opaque);
+        assert_eq!(class("", false, true, Some(true)), BodyClass::Parsed);
+        assert_eq!(class("", false, true, None), BodyClass::Text);
+        assert_eq!(class("", false, false, Some(false)), BodyClass::Text);
+        assert_eq!(class("", true, true, Some(false)), BodyClass::Text, "an untyped POST");
+        assert_eq!(class("", true, true, Some(true)), BodyClass::Parsed);
         for typed in [
             "text/plain",
             "application/x-www-form-urlencoded",
@@ -825,7 +928,16 @@ mod tests {
             "application/xml",
             "application/x-custom",
         ] {
-            assert_ne!(class(typed, true, Some(false)), BodyClass::Opaque, "{typed}");
+            assert_ne!(class(typed, false, true, Some(false)), BodyClass::Opaque, "{typed}");
+        }
+        for (method, post) in [
+            ("POST", true),
+            ("post", true),
+            ("PUT", false),
+            ("PATCH", false),
+            ("POSTX", false),
+        ] {
+            assert_eq!(is_post(method), post, "{method}");
         }
 
         // Classed at the first window: a NUL in a later one changes nothing,
@@ -837,7 +949,7 @@ mod tests {
             WindowOutcome::Admitted(BodyAdmission::Window)
         );
         text = facts(WINDOW - OVERLAP, WINDOW, "");
-        text.nul = true;
+        text.bytes = bytes(&NULS, WINDOW);
         assert_eq!(
             account.window(&text, LIMIT, &types, Lane1BodyBudget::DEFAULT),
             WindowOutcome::Admitted(BodyAdmission::Window),
@@ -846,7 +958,9 @@ mod tests {
         let mut binary = BodyAccount::new();
         for (offset, len) in windows(3 * LIMIT_BYTES) {
             let mut window = facts(offset, len, "");
-            window.nul = offset == 0;
+            if offset == 0 {
+                window.bytes = bytes(&NULS, len);
+            }
             assert!(
                 matches!(
                     binary.window(&window, LIMIT, &types, Lane1BodyBudget::DEFAULT),
@@ -870,6 +984,78 @@ mod tests {
             );
         }
         assert_eq!(account.admitted(), 20 * WINDOW, "every replay was read");
+    }
+
+    /// The text encoding is decided at the first window, kept for every
+    /// later one whatever its bytes, and decided again by a restart.
+    #[test]
+    fn the_text_encoding_is_kept_from_the_first_window() {
+        static MARKED: [u8; 6] = [0xFF, 0xFE, b'a', 0, b'b', 0];
+        let mut account = BodyAccount::new();
+        let window = |offset: u64, bytes: &'static [u8], content_type: Option<&'static str>| BodyWindowFacts {
+            bytes,
+            content_type,
+            ..facts(offset, 0, "text/plain")
+        };
+        let raw_text = |account: &mut BodyAccount| account.take_admission().map(|(_, text)| text);
+        let budget = Lane1BodyBudget::DEFAULT;
+        let outcome = account.window(&window(0, &MARKED, None), LIMIT, &opaque(), budget);
+        let WindowOutcome::Admitted(admission) = outcome else {
+            panic!("{outcome:?}");
+        };
+        account.set_admission(admission);
+        let Some(RawText::Window {
+            encoding: Some(first),
+            offset: 0,
+        }) = raw_text(&mut account)
+        else {
+            panic!("decided at the first window");
+        };
+        // A later window of plain bytes, at an odd offset, keeps it.
+        let outcome = account.window(&window(1001, bytes(&TEXT, 100), None), LIMIT, &opaque(), budget);
+        let WindowOutcome::Admitted(admission) = outcome else {
+            panic!("{outcome:?}");
+        };
+        account.set_admission(admission);
+        assert_eq!(
+            raw_text(&mut account),
+            Some(RawText::Window {
+                encoding: Some(first),
+                offset: 1001
+            })
+        );
+        // A restart with UTF-8 bytes decides again: none.
+        let outcome = account.window(&window(0, bytes(&TEXT, 100), None), LIMIT, &opaque(), budget);
+        let WindowOutcome::Admitted(admission) = outcome else {
+            panic!("{outcome:?}");
+        };
+        account.set_admission(admission);
+        assert_eq!(
+            raw_text(&mut account),
+            Some(RawText::Window {
+                encoding: None,
+                offset: 0
+            })
+        );
+        // A declared charset decides when the bytes show no mark.
+        let mut declared = BodyAccount::new();
+        let outcome = declared.window(
+            &window(0, bytes(&TEXT, 100), Some("text/plain; charset=utf-16le")),
+            LIMIT,
+            &opaque(),
+            budget,
+        );
+        let WindowOutcome::Admitted(admission) = outcome else {
+            panic!("{outcome:?}");
+        };
+        declared.set_admission(admission);
+        assert!(matches!(
+            raw_text(&mut declared),
+            Some(RawText::Window {
+                encoding: Some(_),
+                offset: 0
+            })
+        ));
     }
 
     /// The header phase decides a declared length over the limit once.
@@ -900,32 +1086,31 @@ mod tests {
     #[test]
     fn the_class_by_type_leaves_multipart_and_opaque_types_to_the_body() {
         let types = opaque();
+        let by_type = |content_type: Option<&str>| BodyClass::by_type(content_type, "PUT", &types);
         assert_eq!(
-            BodyClass::by_type(Some("application/json; charset=utf-8"), &types),
+            by_type(Some("application/json; charset=utf-8")),
             Some(BodyClass::Parsed)
         );
+        assert_eq!(by_type(Some("application/soap+xml")), Some(BodyClass::Parsed));
         assert_eq!(
-            BodyClass::by_type(Some("application/soap+xml"), &types),
+            by_type(Some("Application/X-WWW-Form-Urlencoded")),
             Some(BodyClass::Parsed)
         );
-        assert_eq!(
-            BodyClass::by_type(Some("Application/X-WWW-Form-Urlencoded"), &types),
-            Some(BodyClass::Parsed)
-        );
-        assert_eq!(BodyClass::by_type(Some("text/plain"), &types), Some(BodyClass::Text));
-        assert_eq!(
-            BodyClass::by_type(None, &types),
-            None,
-            "untyped: the first window decides"
-        );
-        assert_eq!(BodyClass::by_type(Some(""), &types), None);
-        assert_eq!(BodyClass::by_type(Some(" ; charset=utf-8"), &types), None);
-        assert_eq!(BodyClass::by_type(Some("application/grpc+proto"), &types), None);
-        assert_eq!(
-            BodyClass::by_type(Some("multipart/form-data; boundary=x"), &types),
-            None
-        );
-        assert_eq!(BodyClass::by_type(Some("image/png"), &types), None);
+        assert_eq!(by_type(Some("text/plain")), Some(BodyClass::Text));
+        assert_eq!(by_type(None), None, "untyped, not a POST: the first window decides");
+        assert_eq!(by_type(Some("")), None);
+        assert_eq!(by_type(Some(" ; charset=utf-8")), None);
+        for untyped in [None, Some(""), Some(" ; charset=utf-8")] {
+            assert_eq!(
+                BodyClass::by_type(untyped, "POST", &types),
+                Some(BodyClass::Text),
+                "an untyped POST is text: {untyped:?}"
+            );
+        }
+        assert_eq!(by_type(Some("application/grpc+proto")), None);
+        assert_eq!(by_type(Some("application/grpc+json")), Some(BodyClass::Parsed));
+        assert_eq!(by_type(Some("multipart/form-data; boundary=x")), None);
+        assert_eq!(by_type(Some("image/png")), None);
     }
 
     fn host_ctx(max: Option<usize>, over: Option<&str>) -> RequestCtx {

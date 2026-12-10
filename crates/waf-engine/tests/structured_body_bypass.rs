@@ -118,7 +118,13 @@ fn host() -> Arc<HostConfig> {
     })
 }
 
-fn body_ctx(host: &Arc<HostConfig>, content_type: Option<&str>, window: &[u8], declared: usize) -> RequestCtx {
+fn body_ctx(
+    host: &Arc<HostConfig>,
+    method: &str,
+    content_type: Option<&str>,
+    window: &[u8],
+    declared: usize,
+) -> RequestCtx {
     let mut headers = HashMap::new();
     if let Some(content_type) = content_type {
         headers.insert("content-type".to_string(), content_type.to_string());
@@ -129,7 +135,7 @@ fn body_ctx(host: &Arc<HostConfig>, content_type: Option<&str>, window: &[u8], d
         req_id: "structured-body".into(),
         client_ip: std::net::IpAddr::from([203, 0, 113, 9]),
         client_port: 0,
-        method: "POST".into(),
+        method: method.into(),
         host: "example.com".into(),
         port: 80,
         path: "/api/v1/items".into(),
@@ -210,9 +216,21 @@ async fn drive_windows(
     declared: usize,
     windows: &[(usize, &[u8])],
 ) -> Verdict {
+    drive_windows_as(engine, host, "POST", content_type, declared, windows).await
+}
+
+/// [`drive_windows`] for a request with `method` on its request line.
+async fn drive_windows_as(
+    engine: &WafEngine,
+    host: &Arc<HostConfig>,
+    method: &str,
+    content_type: Option<&str>,
+    declared: usize,
+    windows: &[(usize, &[u8])],
+) -> Verdict {
     let mut state = engine.new_content_inspection_state();
     for (offset, window) in windows {
-        let mut ctx = body_ctx(host, content_type, window, declared);
+        let mut ctx = body_ctx(host, method, content_type, window, declared);
         let offset = u64::try_from(*offset).unwrap_or(u64::MAX);
         let decision = engine
             .inspect_body_window(&mut ctx, &mut state, BodyWindow { offset })
@@ -1303,6 +1321,11 @@ fn binary_corpus() -> Vec<Sample> {
 /// pass at paranoia 1 and 2. At `1e1ac4b` that reading was CRS text, and
 /// every case but the ICO one blocked at both levels; the ICO case is a
 /// guard.
+///
+/// B58: Lane 1 reads a data body in every window, so a binary body passes
+/// as opaque: by its type, or, sent untyped, by the NUL in its first window.
+/// The untyped rows are `PUT`s: an untyped `POST` body is a form to Rack and
+/// `WebOb`, so it is text whatever it holds (`lane1_large_bodies.rs`).
 #[tokio::test]
 async fn r2_1_benign_binary_bodies_pass() -> TestResult {
     let engine = shipped_engine()?;
@@ -1311,9 +1334,18 @@ async fn r2_1_benign_binary_bodies_pass() -> TestResult {
         let host = host_at_paranoia(paranoia);
         for (format, body, content_types) in binary_corpus() {
             for content_type in content_types {
-                let verdict = drive_body_on(&engine, &host, content_type, &body).await;
+                let method = if content_type.is_none() { "PUT" } else { "POST" };
+                let verdict = drive_windows_as(
+                    &engine,
+                    &host,
+                    method,
+                    content_type,
+                    body.len(),
+                    &gateway_windows(&body),
+                )
+                .await;
                 if !verdict.allowed() {
-                    wrong.push(format!("PL{paranoia} {format} {content_type:?}: {verdict:?}"));
+                    wrong.push(format!("PL{paranoia} {format} {method} {content_type:?}: {verdict:?}"));
                 }
             }
         }
