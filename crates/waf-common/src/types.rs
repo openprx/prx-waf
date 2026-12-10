@@ -770,8 +770,9 @@ pub struct DefenseConfig {
     /// This host's request media types for CRS-920420 (B59): replaces
     /// `[owasp] allowed_request_content_types` for this host when set, with
     /// the same entries (`type/subtype`, `type/*`, `type/prefix*`,
-    /// `type/*suffix`, or `*/*` to switch the policy off; lowercase, at least
-    /// one). `None` takes the global list.
+    /// `type/*suffix`, or `*/*` for every type; lowercase, at least one).
+    /// `None` takes the global list. `[owasp] refused_request_content_types`
+    /// applies whatever this list says.
     ///
     /// Read leniently: a value that is not a list of strings is reported at
     /// ERROR and read as absent, and a list with an invalid entry is reported
