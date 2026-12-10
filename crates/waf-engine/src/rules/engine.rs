@@ -43,7 +43,9 @@
 //! arrays it builds, each at most [`MAX_SCRIPT_ARRAY_LEN`] elements. A new
 //! rule's script is at most [`MAX_SCRIPT_BYTES`] ([`validate_custom_rule`]); a
 //! stored one loads up to [`MAX_STORED_SCRIPT_BYTES`]. Scripts read the raw
-//! fields.
+//! fields. A `///` or `/**` comment, which Rhai's `metadata` feature reads as
+//! a doc comment that an expression cannot hold, compiles as the plain comment
+//! it was without that feature.
 //!
 //! One evaluation ends in one of these ways:
 //!
@@ -576,14 +578,33 @@ impl RuleScript {
         for name in SCRIPT_VARIABLES {
             fields.push_dynamic(name, rhai::Dynamic::UNIT);
         }
-        let ast = match SANDBOX.compile_expression_with_scope(&fields, source) {
-            Ok(ast) => ast,
+        let mut text = Cow::Borrowed(source);
+        let mut strict = true;
+        let mut rewrites = 0usize;
+        let ast = loop {
+            let engine: &rhai::Engine = if strict { &SANDBOX } else { &SANDBOX_LENIENT };
+            let error = match engine.compile_expression_with_scope(&fields, &text) {
+                Ok(ast) => break ast,
+                Err(error) => error,
+            };
+            // A doc comment where the error is: read it as the plain comment
+            // it was before the `metadata` feature, then compile again. Each
+            // rewrite turns one opener into a plain one, so none is rewritten
+            // twice.
+            if rewrites < MAX_DOC_COMMENT_REWRITES
+                && let Some((at, plain)) = doc_comment_at(&text, &error)
+            {
+                text.to_mut().insert(at, plain);
+                rewrites = rewrites.saturating_add(1);
+                continue;
+            }
             // Strict variables are checked when parsing only; the AST runs the
             // same on `SANDBOX`, where the name is a missing name.
-            Err(e) if lenient && matches!(e.err_type(), rhai::ParseErrorType::VariableUndefined(_)) => SANDBOX_LENIENT
-                .compile_expression_with_scope(&fields, source)
-                .map_err(|e| CustomRuleError::Script(e.to_string()))?,
-            Err(e) => return Err(CustomRuleError::Script(e.to_string())),
+            if lenient && strict && matches!(error.err_type(), rhai::ParseErrorType::VariableUndefined(_)) {
+                strict = false;
+                continue;
+            }
+            return Err(CustomRuleError::Script(error.to_string()));
         };
         let words = identifiers(source);
         let map_capable = source.contains("#{")
@@ -727,6 +748,59 @@ fn innermost(error: &rhai::EvalAltResult) -> &rhai::EvalAltResult {
         error = inner.as_ref();
     }
     error
+}
+
+/// The most doc comments one compile reads as plain comments. Each one costs
+/// a compile up to its position, so the bound keeps a stored script full of
+/// them from taking a quadratic load time; a script with more is refused.
+const MAX_DOC_COMMENT_REWRITES: usize = 256;
+
+/// Where `error` stands on a doc comment Rhai refuses in an expression: the
+/// byte offset in `source` to insert the returned character at, which makes
+/// the opener a plain comment (`///` becomes `////`, `/**` becomes `/***`),
+/// as Rhai read it without its `metadata` feature.
+///
+/// The offset comes from the position Rhai's lexer reports, so text in a
+/// string literal is never taken for a comment. It is used only when the
+/// source there is a doc-comment opener and, when the error quotes the
+/// token, that token. Rhai counts lines at `\n` and columns in characters
+/// from 1, at most `u16::MAX` each, except that it counts a `\${` escape
+/// in a back-tick string as two characters: on a line with one before the
+/// comment the column is short, so nothing is rewritten there.
+fn doc_comment_at(source: &str, error: &rhai::ParseError) -> Option<(usize, char)> {
+    let position = error.position();
+    let (line, column) = (position.line()?, position.position()?);
+    if line >= usize::from(u16::MAX) || column >= usize::from(u16::MAX) {
+        return None;
+    }
+    let mut start = 0usize;
+    for _ in 1..line {
+        let end = source.get(start..)?.find('\n')?;
+        start = start.checked_add(end)?.checked_add(1)?;
+    }
+    let (in_line, _) = source
+        .get(start..)?
+        .char_indices()
+        .take_while(|&(_, c)| c != '\n')
+        .nth(column.checked_sub(1)?)?;
+    let offset = start.checked_add(in_line)?;
+    if source.get(start..offset)?.contains("\\${") {
+        return None;
+    }
+    let rest = source.get(offset..)?;
+    let plain = if rest.starts_with("///") && !rest.starts_with("////") {
+        '/'
+    } else if rest.starts_with("/**") && !rest.starts_with("/***") {
+        '*'
+    } else {
+        return None;
+    };
+    if let rhai::ParseErrorType::BadInput(rhai::LexError::UnexpectedInput(token)) = error.err_type()
+        && !rest.starts_with(token.as_str())
+    {
+        return None;
+    }
+    Some((offset.checked_add(2)?, plain))
 }
 
 /// The identifiers in `source`: every maximal run of ASCII letters, digits
@@ -3940,5 +4014,151 @@ mod tests {
         ] {
             assert!(from_db_rule(&script_row("block", script)).is_ok(), "{script}");
         }
+    }
+
+    // ── Round 5: doc comments in stored scripts (R4-1) ───────────────────────
+
+    /// The requests of the round-4 doc-comment probe.
+    fn doc_comment_requests() -> [RequestCtx; 4] {
+        [
+            ctx_with("/", ""),
+            ctx_with("/wp-login.php", ""),
+            request("GET", "/", "", "", "sqlmap/1.7"),
+            ctx_with("/admin", ""),
+        ]
+    }
+
+    /// R4-1: Rhai's `metadata` feature lexes `///` and `/**` as doc comments,
+    /// which an expression refuses. Each spelling the round-4 review found
+    /// loads, as on 8a97424, and gives the 8a97424 verdicts on the probe's
+    /// requests (`doc_base_verdicts.tsv`), for Block and Allow alike.
+    #[test]
+    fn doc_comments_in_scripts_compile_as_plain_comments() {
+        for (script, matched) in [
+            (
+                "/// Block admin probes\npath.contains(\"admin\")",
+                [false, false, false, true],
+            ),
+            (
+                "/** Block admin probes */ path.contains(\"admin\")",
+                [false, false, false, true],
+            ),
+            ("/**/ path.contains(\"admin\")", [false, false, false, true]),
+            (
+                "path.contains(\"admin\") /// trailing note",
+                [false, false, false, true],
+            ),
+            (
+                "path.contains(\"admin\") ||\n/// second check\npath.contains(\"wp-login\")",
+                [false, true, false, true],
+            ),
+            (
+                "path.contains(\"admin\") || /** scanners */ user_agent.contains(\"sqlmap\")",
+                [false, false, true, true],
+            ),
+            (
+                "query.split(\"&\").some(|p| /** each */ p == \"admin\") || path.contains(\"admin\")",
+                [false, false, false, true],
+            ),
+        ] {
+            for action in ["block", "allow"] {
+                let engine = stored(action, script);
+                for (ctx, expected) in doc_comment_requests().iter().zip(matched) {
+                    assert_eq!(
+                        engine.check(ctx).is_some(),
+                        expected,
+                        "{action} {script:?} on {} {:?}",
+                        ctx.path,
+                        ctx.headers.get("user-agent")
+                    );
+                }
+            }
+            assert_eq!(validate_settled(&create_as("block", script)), Ok(()), "{script:?}");
+        }
+    }
+
+    /// The rewrite happens where Rhai's lexer reports the comment, so text in
+    /// a string literal is never changed, before or after the comment, in
+    /// any quoting.
+    #[test]
+    fn doc_comment_rewrites_leave_string_literals_unchanged() {
+        let engine = stored(
+            "block",
+            "path == \"///\" || /** note */ query == \"/**\" || /// note\n user_agent == #\"///\"# || \
+             content_type == `/** ${\"///\"}`",
+        );
+        for (ctx, expected) in [
+            (ctx_with("///", ""), true),
+            (ctx_with("////", ""), false),
+            (ctx_with("/x", "/**"), true),
+            (ctx_with("/x", "/***"), false),
+            (request("GET", "/x", "", "", "///"), true),
+            (request("GET", "/x", "", "", "////"), false),
+            (request("GET", "/x", "", "/** ///", ""), true),
+            (request("GET", "/x", "", "/*** ///", ""), false),
+            (ctx_with("/x", ""), false),
+        ] {
+            assert_eq!(
+                engine.check(&ctx).is_some(),
+                expected,
+                "{} {} {:?}",
+                ctx.path,
+                ctx.query,
+                ctx.headers
+            );
+        }
+    }
+
+    /// Positions Rhai reports after CRLF line ends, characters of several
+    /// bytes, escapes and a closure: the comment is found and rewritten.
+    #[test]
+    fn doc_comments_are_found_after_any_text_on_their_line() {
+        for script in [
+            "path.contains(\"admin\")\r\n/// crlf\r\n|| path == \"\\u4e2d\"",
+            "path == \"\u{4e2d}\u{6587}\" || path.contains(\"admin\") /// after wide characters",
+            "path == \"a\\\"///\" || path.contains(\"admin\") /** after an escaped quote */",
+            "path == 'x' || path.contains(\"admin\") /// after a character literal",
+            "[1, 2].len() == 2 && path.contains(\"admin\") /** after numbers */",
+            "query.split(\"&\").some(|p| p == \"x\" /** in a closure, after code */) || path.contains(\"admin\")",
+            "path.contains(\"admin\") /// one\n/// two\n/** three */ /** four */",
+        ] {
+            let engine = stored("block", script);
+            assert!(engine.check(&ctx_with("/admin", "")).is_some(), "{script:?}");
+            assert!(engine.check(&ctx_with("/", "")).is_none(), "{script:?}");
+        }
+    }
+
+    /// Rhai's column is one short per `\${` escape before the comment on its
+    /// line, so the opener is not where the error points and the script is
+    /// refused as before; nothing is rewritten, not even a string literal that
+    /// the short column points at. A `\$` without `{` does not shift it.
+    #[test]
+    fn doc_comments_are_not_rewritten_where_the_column_is_short() {
+        for script in [
+            r#"`a\${b}` == path || path.contains("admin") /// note"#,
+            r#"`\${\${\${\${\${` + "///" /// note"#,
+        ] {
+            assert!(from_db_rule(&script_row("block", script)).is_err(), "{script}");
+        }
+        let escaped = stored("block", r#"path == "///" || `\$` == path /// note"#);
+        assert!(escaped.check(&ctx_with("///", "")).is_some());
+        assert!(escaped.check(&ctx_with("////", "")).is_none());
+        // The same comment after a back-tick string on an earlier line.
+        let engine = stored("block", "`a\\${b}` == path ||\npath.contains(\"admin\") /// note");
+        assert!(engine.check(&ctx_with("/admin", "")).is_some());
+    }
+
+    /// One compile rewrites at most [`MAX_DOC_COMMENT_REWRITES`] doc comments,
+    /// each once, so a stored script full of them cannot make the load
+    /// quadratic; a script with more is refused.
+    #[test]
+    fn doc_comment_rewrites_are_bounded() {
+        let script = |n: usize| format!("{}path.contains(\"admin\")", "/// note\n".repeat(n));
+        let engine = stored("block", &script(MAX_DOC_COMMENT_REWRITES));
+        assert!(engine.check(&ctx_with("/admin", "")).is_some());
+        let refused = from_db_rule(&script_row("block", &script(MAX_DOC_COMMENT_REWRITES + 1)))
+            .map(|_| ())
+            .map_err(|e| format!("{e:#}"));
+        assert!(refused.as_ref().is_err_and(|e| e.contains("/// note")), "{refused:?}");
     }
 }
