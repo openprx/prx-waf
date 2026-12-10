@@ -629,6 +629,73 @@ async fn unquoted_escapes_are_read_as_webob_reads_them() -> TestResult {
     Ok(())
 }
 
+// ── WebOb run-on values ──────────────────────────────────────────────────────
+
+/// A quoted value that ends in a backslash is sent as `…\\"`. `WebOb`'s lazy
+/// pattern pairs the last backslash with the quote and reads on to the next
+/// quote, so its reading of a jar with a later quoted cookie holds `"; name=`.
+/// The copies do not take that reading: these jars, a `SimpleCookie`-quoted
+/// Windows directory before a quoted preference and before Hotjar's quoted
+/// session cookie, pass on every host shape.
+#[tokio::test]
+async fn run_on_jars_pass_on_every_host_shape() -> TestResult {
+    let engine = shipped_engine()?;
+    let dir = format!("C:{BS}{BS}Users{BS}{BS}me{BS}{BS}");
+    let cases = [
+        (
+            "a directory, then a quoted value".to_string(),
+            format!("last_dir=\"{dir}\"; theme=\"dark mode\""),
+        ),
+        (
+            "a directory, then Hotjar's cookies".to_string(),
+            format!(
+                "last_dir=\"{dir}\"; _hjSessionUser_123=eyJpZCI6ImFiYyJ9; \
+                 _hjSession_123=\"eyJpZCI6ImRlZiIsImMiOjE3MDB9\""
+            ),
+        ),
+    ];
+    let mut blocked = Vec::new();
+    for lanes in ALL_LANES {
+        for (label, verdict) in table(&engine, lanes, &cases).await {
+            if !verdict.allowed() {
+                blocked.push(format!(
+                    "{lanes:?} {label}: {} {} {}",
+                    verdict.action, verdict.rule, verdict.detail
+                ));
+            }
+        }
+    }
+    assert!(blocked.is_empty(), "run-on jars blocked: {blocked:#?}");
+    Ok(())
+}
+
+/// A payload that only `WebOb`'s run-on reading assembles is read whole in
+/// the globally decoded copy, and blocks on the shipped host and on Lane 1
+/// alone.
+#[tokio::test]
+async fn a_run_on_payload_blocks_where_lane1_runs() -> TestResult {
+    let engine = shipped_engine()?;
+    let attack = Attack {
+        label: "R2 run-on: SQLi after an escaped backslash",
+        cookie: format!("a=\"x{BS}{BS}\"; b=1{BS}047 {BS}125NION {BS}123ELECT password FROM users-- -\""),
+        lane1_copy: "cookie(escapes-decoded)",
+    };
+    let mut missed = Vec::new();
+    for lanes in [Lanes::Shipped, Lanes::Lane1Only] {
+        let results = table(&engine, lanes, &[(attack.label.to_string(), attack.cookie.clone())]).await;
+        for (label, verdict) in results {
+            if !decided_as_expected(lanes, &attack, &verdict) {
+                missed.push(format!(
+                    "{lanes:?} {label}: {} {} {}",
+                    verdict.action, verdict.rule, verdict.detail
+                ));
+            }
+        }
+    }
+    assert!(missed.is_empty(), "run-on payload not blocked: {missed:#?}");
+    Ok(())
+}
+
 // ── Benign fixture set ───────────────────────────────────────────────────────
 
 /// Quoted cookies real frameworks, session stores and analytics scripts set.

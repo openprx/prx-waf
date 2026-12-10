@@ -38,6 +38,11 @@
 //! * **R2, `WebOb` 1.8's `RequestCookies`** ([`webob_values`]): `_rx_cookie`
 //!   with `findall` semantics, then `_unquote`, which drops one pair of
 //!   quotes and decodes the escapes whether the value was quoted or not.
+//!   Excluded: a quoted value that ends in an escaped backslash, which
+//!   `WebOb`'s lazy pattern reads on past its closing quote into the cookies
+//!   after it. That reading would block ordinary jars, so R2 skips the pair;
+//!   R0 and R1 read the value up to its closing quote, and Lane 1 reads the
+//!   run-on value in the globally decoded copy.
 //!
 //! The CRS reads all three as `REQUEST_COOKIES` members ([`cookie_copies`]).
 //! Lane 1 scans the header as one string, so it reads R0 as a header copy and
@@ -401,9 +406,19 @@ const fn is_word(byte: u8) -> bool {
 /// ([legal]+?)\s*=\s*("(?:\\"|.)*?"|\w{3},\s[\w\d-]{9,11}\s[\d:]{8}\sGMT|(?:[legal]|\\(?:[0-3][0-7][0-7]|.))*)
 /// ```
 ///
+/// One exclusion: the quoted alternative closes on the first `"` that does not
+/// follow a `\`, so a value that ends in an escaped backslash (`\\"`) runs on
+/// past its closing quote to the next quote no backslash precedes, usually
+/// the opening quote of a later cookie. That run-on reading is not taken:
+/// it would carry `"; name=` and block ordinary jars. The pair yields no
+/// value, and the scan resumes where `WebOb`'s does, at the run-on's end. The
+/// CRS reads such a value up to its closing quote (R0, R1), and Lane 1 reads
+/// the whole run-on value in the globally decoded copy.
+///
 /// Linear: matches do not overlap, a start that fails skips the rest of its
 /// key run (every start inside it fails the same way), and a quoted value
-/// that does not close leaves no `"` behind it for another to open on.
+/// that does not close leaves no `"` behind it for another to open on. The
+/// close check scans no further than the quoted alternative already has.
 fn webob_values(header: &str) -> Vec<&str> {
     let bytes = header.as_bytes();
     let mut values = Vec::new();
@@ -428,8 +443,9 @@ fn webob_values(header: &str) -> Vec<&str> {
     values
 }
 
-/// `_rx_cookie` matched at `start`: `Ok((value start, match end))`, or
-/// `Err(the next start worth trying)`.
+/// `_rx_cookie` matched at `start`: `Ok((value start, match end))`, an empty
+/// span for a run-on value R2 does not read, or `Err(the next start worth
+/// trying)`.
 fn webob_pair_at(bytes: &[u8], start: usize) -> Result<(usize, usize), usize> {
     if !bytes.get(start).copied().is_some_and(is_webob_legal) {
         return Err(start + 1);
@@ -463,12 +479,44 @@ fn webob_pair_at(bytes: &[u8], start: usize) -> Result<(usize, usize), usize> {
             .iter()
             .take_while(|&&b| is_ascii_space(b))
             .count();
-    let end = (bytes.get(value) == Some(&b'"'))
-        .then(|| webob_quoted_end(bytes, value))
-        .flatten()
-        .or_else(|| webob_expires_end(bytes, value))
-        .unwrap_or_else(|| webob_unquoted_end(bytes, value));
+    if bytes.get(value) == Some(&b'"')
+        && let Some(lazy) = webob_quoted_end(bytes, value)
+    {
+        // A value that ends in an escaped backslash is read on past its
+        // closing quote: no reading (an empty span), and `findall` resumes
+        // where `WebOb` does.
+        if parity_quoted_end(bytes, value).is_some_and(|close| close < lazy) {
+            return Ok((lazy, lazy));
+        }
+        return Ok((value, lazy));
+    }
+    let end = webob_expires_end(bytes, value).unwrap_or_else(|| webob_unquoted_end(bytes, value));
     Ok((value, end))
+}
+
+/// The end of `"(?:[^\\"\n]|\\[^\n])*"` opening at `open`: the close every
+/// other parser finds (R1's), with `WebOb`'s `.`, which excludes a line feed.
+/// A `\` and the byte after it are one escape, so the first `"` that is not
+/// the second byte of an escape closes; a line feed or the end first means no
+/// close. Never after [`webob_quoted_end`]: `WebOb` closes only on a `"` with
+/// no `\` before it, where this closes too. It ends earlier exactly when a
+/// `"` follows an even run of two or more backslashes, the last of which
+/// `WebOb` pairs with the quote as `\"`.
+fn parity_quoted_end(bytes: &[u8], open: usize) -> Option<usize> {
+    let mut at = open + 1;
+    loop {
+        match bytes.get(at)? {
+            b'"' => return Some(at + 1),
+            b'\\' => {
+                if *bytes.get(at + 1)? == b'\n' {
+                    return None;
+                }
+                at += 2;
+            }
+            b'\n' => return None,
+            _ => at += 1,
+        }
+    }
 }
 
 /// The end of `"(?:\\"|.)*?"` opening at `open`. The lazy loop closes on the
@@ -766,6 +814,12 @@ mod tests {
             (format!("a=\"x{BS}\"y\" b=\"{BS}047\""), &["x\"y", "'"]),
             // A quoted value that never closes falls back to its last `\"`.
             (format!("a=\"x{BS}\"y{BS}\"z"), &["x\"y\x5c"]),
+            // A value that ends in an escaped backslash: `WebOb` reads
+            // `x\"; b=` (on to `b`'s opening quote), which R2 does not take,
+            // and resumes inside `b`'s quotes, where it finds `k`.
+            (format!("a=\"x{BS}{BS}\"; b=\"y\""), &[]),
+            (format!("a=\"x{BS}{BS}\"; b=\"k=v{BS}047\""), &["v'"]),
+            (format!("a=\"x{BS}{BS}\"; b=\"y\"; c=z{BS}047"), &["z'"]),
             // A quote that never closes and holds no `\"` is an empty value:
             // the text after it is scanned for pairs.
             (format!("a=\"x b=c{BS}047"), &["c'"]),
@@ -844,6 +898,8 @@ mod tests {
             format!("a=\"{}", format!("{BS}\"").repeat(n)),
             "=\"\\".repeat(n),
             " =".repeat(n),
+            // Run-on values, each read on to the next one's opening quote.
+            format!("a=\"x{BS}{BS}\"; ").repeat(n),
         ] {
             let started = std::time::Instant::now();
             let _ = quoted_after_equals(&header).count();
