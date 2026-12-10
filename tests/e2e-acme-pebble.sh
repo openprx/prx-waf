@@ -115,7 +115,7 @@ if [ -n "${DATABASE_URL:-}" ]; then
 else
     $RUNTIME run -d --name "${PREFIX}-postgres" \
         -e POSTGRES_USER=prx_waf -e POSTGRES_PASSWORD=prx_waf -e POSTGRES_DB=prx_waf \
-        -p "${PG_PORT}:5432" "$POSTGRES_IMAGE" >/dev/null
+        -p "127.0.0.1:${PG_PORT}:5432" "$POSTGRES_IMAGE" >/dev/null
     export DATABASE_URL="postgresql://prx_waf:prx_waf@127.0.0.1:${PG_PORT}/prx_waf"
     STARTED_POSTGRES=1
 fi

@@ -46,7 +46,9 @@ cargo build --workspace --release
 # ACME issuance against a Pebble test CA (CI job `acme-e2e`). CI runs it on every
 # push, and a Cargo.lock change can break it without touching the ACME code. It
 # needs podman (the default) or docker, curl, openssl and cargo, and starts its
-# own throwaway Postgres on 127.0.0.1:15942. On a Docker-only host:
+# own throwaway Postgres on 127.0.0.1:15942. Linux only: Pebble runs on the host
+# network, which on macOS is the container VM's, so on a macOS release host run
+# this line in a Linux VM or container. On a Docker-only host:
 #   RUNTIME=docker tests/e2e-acme-pebble.sh
 tests/e2e-acme-pebble.sh
 
@@ -83,7 +85,7 @@ this is why it stays there:
 
 | Workflow or job | Local command | Why GitHub only |
 | --- | --- | --- |
-| `Sec Audit` (`cargo audit`, `cargo deny check`, ignore-expiry review) | `cargo audit`, `cargo deny check` above | The action pins its own `cargo-deny`, usually newer than a locally installed one, and a green local run can hide a failure there. The header of `.github/workflows/sec-audit.yml` shows how to reproduce with the pinned binary. The ignore-expiry review is a script embedded in that workflow. |
+| `Sec Audit` (`cargo audit`, `cargo deny check`, ignore-expiry review) | `cargo audit`, `cargo deny --all-features check` above | The action pins its own `cargo-deny`, usually newer than a locally installed one, and a green local run can hide a failure there. The header of `.github/workflows/sec-audit.yml` shows how to reproduce with the pinned binary. The ignore-expiry review is a script embedded in that workflow. |
 | `crs-regression` | `MODE=log PL=1,2 BASELINE="$PWD/tests/ftw/baseline.json" tests/ftw/run.sh`, then again with `MODE=cloud` | Needs the pinned OWASP CRS corpus and go-ftw (downloaded on first run), four jobs (2 modes x 2 paranoia levels), and is slow. Path-filtered: it runs when detection code, rules or `Cargo.lock` changed. |
 | `Fuzz` (regression on pull and push, scheduled soak) | none | Needs a pinned nightly toolchain and `cargo-fuzz`; the soak is a long scheduled run. Path-filtered to `fuzz/**` and the parser code it covers. |
 
@@ -443,12 +445,22 @@ cd "prx-waf-${VERSION}-${TARGET}"
   WAF_PID=""
   cleanup() {
     status=$?
+    trap '' INT TERM   # a second Ctrl-C must not abort the teardown
     trap - EXIT
+    set +e
     if [ -n "$WAF_PID" ] && kill -0 "$WAF_PID" 2>/dev/null; then
-      kill -INT "$WAF_PID"      # SIGTERM is a graceful stop that waits; SIGINT is prompt
-      wait "$WAF_PID" 2>/dev/null || true
+      # A background job of a subshell starts with SIGINT ignored, and prx-waf
+      # installs no handler until startup (database connect, migrations) is
+      # done, so the signal can be discarded: poll, then SIGKILL.
+      kill -INT "$WAF_PID" 2>/dev/null
+      for _ in $(seq 1 20); do
+        kill -0 "$WAF_PID" 2>/dev/null || break
+        sleep 0.5
+      done
+      kill -KILL "$WAF_PID" 2>/dev/null
+      wait "$WAF_PID" 2>/dev/null
     fi
-    "${COMPOSE[@]}" down -v >/dev/null 2>&1 || true
+    "${COMPOSE[@]}" down -v >/dev/null 2>&1 || echo "WARNING: down -v failed; remove the prx-waf-test containers and volume by hand"
     rm -rf "$SMOKE_DIR"
     if [ "$status" -eq 0 ]; then echo "SMOKE PASS"; else echo "SMOKE FAIL"; fi
     exit "$status"
@@ -494,6 +506,7 @@ cd "prx-waf-${VERSION}-${TARGET}"
 
   # Migrations plus start took about 55 s on a slow host: allow 180 s, and stop
   # waiting the moment the process has exited.
+  echo "waiting for /health (up to 180 s)"
   up=0
   for _ in $(seq 1 180); do
     kill -0 "$WAF_PID" 2>/dev/null || break

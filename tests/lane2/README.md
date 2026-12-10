@@ -183,7 +183,7 @@ actually ships. Each override is a single-line substitution that
 must match exactly once; `run.sh` dies if `default.toml` stops carrying the line
 being replaced, so config drift cannot silently change what is measured.
 
-### The two enforce-mode overrides, and why they are not cheating
+### The enforce-mode overrides, and why they are not cheating
 
 Enforce mode substitutes six lines of the shipped config (the mode, the rollout
 and four breaker values); none of them is recorded in the classify.py report,
