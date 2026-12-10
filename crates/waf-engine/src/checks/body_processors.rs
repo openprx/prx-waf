@@ -343,6 +343,10 @@ pub struct StructuredWindow {
     ///   tag before it; a whitespace-only run is skipped, and CDATA, comments
     ///   and processing instructions do not split a run. Each attribute is
     ///   `local-name=value`. References are decoded as for `XML:/*`.
+    /// - A multipart field is its [`MultipartWindow::args`] member,
+    ///   `name=value` (B58): fragments of a long value, the fold entry and
+    ///   the raw members after a strict error included. File payloads are
+    ///   not members and are never rendered.
     ///
     /// Every name is read from the window's own bytes just before its value
     /// (a key, a tag), and an open value or run is flushed at the window end
@@ -423,7 +427,7 @@ enum ContentClass {
 
 /// The media type of a `Content-Type`: the value before the first `;`,
 /// trimmed of ASCII whitespace and lowercased.
-fn media_type(raw: &str) -> String {
+pub fn media_type(raw: &str) -> String {
     raw.split_once(';')
         .map_or(raw, |(media, _)| media)
         .trim_matches(|c: char| c.is_ascii_whitespace())
@@ -465,6 +469,16 @@ fn classify(content_type: Option<&str>, charset: &Charset, first: &[u8]) -> Cont
     ContentClass::Sniff {
         xml: !matches!(media.as_str(), "text/html" | "application/xhtml+xml"),
     }
+}
+
+/// Whether the `Content-Type` alone routes a body to the JSON or XML scanner
+/// (B58's header-phase class: such a body is `parsed` before a byte of it
+/// arrives).
+pub fn routed_by_type(content_type: Option<&str>) -> bool {
+    matches!(
+        classify(content_type, &charset(content_type), &[]),
+        ContentClass::Json | ContentClass::Xml
+    )
 }
 
 /// Streaming RPC types (Connect, gRPC and gRPC-Web with JSON messages). A
@@ -943,21 +957,100 @@ impl Transcoder {
     }
 }
 
-/// The text of a UTF-16 or UTF-32 body transcoded to UTF-8, for the surfaces
-/// that read the whole body as text; `None` for any other body. Read as
-/// bytes, such a body is NUL-interleaved and matches nothing, while an origin
-/// that detects the encoding (Python's `json.loads`) reads the text.
-pub fn utf16_or_utf32_text(body: &[u8]) -> Option<String> {
-    let (encoding, bom) = detect_encoding(body);
-    if encoding == Encoding::Utf8 {
-        return None;
+/// The UTF-16 or UTF-32 encoding of a body read as text, for the surfaces
+/// that read its raw bytes (Lane 1's `body(transcoded)`). Read as bytes,
+/// such a body is NUL-interleaved and matches nothing, while an origin that
+/// decodes it (Servlet `getReader()` with the declared `charset`, Python's
+/// `json.loads`) reads the text.
+///
+/// Decided once per request, from the body's first bytes and its
+/// `Content-Type`, and applied to every window at its body offset (B58): a
+/// window that starts mid-body, or on an odd byte, is read on the code-unit
+/// grid of the body's start, never by detecting again from its own first
+/// bytes, which show no mark and may show either byte order's pattern.
+///
+/// A bare `charset=utf-16` or `utf-32` names no byte order, and origins
+/// differ: ASP.NET Core, Python on x86 and `TextDecoder` read it
+/// little-endian, Java's decoders big-endian when there is no mark. Such a
+/// body without a mark, unless it is routed as JSON or XML (whose scanner
+/// holds it to little-endian and refuses the other pattern), is read in
+/// both orders, as multipart field parts are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextEncoding {
+    encoding: Encoding,
+    /// The big-endian form, read as well, of a bare `utf-16` or `utf-32`.
+    big_endian_too: Option<Encoding>,
+    /// Body offset of the first code unit: past the byte-order mark.
+    origin: u64,
+}
+
+impl TextEncoding {
+    /// The encoding of a body whose first bytes, at body offset `offset`,
+    /// are `first`: a UTF-16 or UTF-32 byte-order mark decides on its own;
+    /// else a UTF-16 or UTF-32 `charset` does (a bare `utf-16` or `utf-32`
+    /// little-endian and big-endian both, or, on a body routed as JSON or
+    /// XML, in the byte order its zero-byte pattern shows, little-endian
+    /// when it shows none); else the RFC 4627 zero-byte pattern. `None` for
+    /// any other body, which is read as it is.
+    #[must_use]
+    pub fn of_body(content_type: Option<&str>, first: &[u8], offset: u64) -> Option<Self> {
+        let (detected, bom) = detect_encoding(first);
+        let routed = routed_by_type(content_type);
+        let declared = match charset(content_type) {
+            Charset::One(name) => match name.as_str() {
+                "utf-16be" => Some((Encoding::Utf16Be, None)),
+                "utf-16" if !routed => Some((Encoding::Utf16Le, Some(Encoding::Utf16Be))),
+                "utf-16" if Encoding::Utf16Be.zero_pattern(first) => Some((Encoding::Utf16Be, None)),
+                "utf-16le" | "utf-16" => Some((Encoding::Utf16Le, None)),
+                "utf-32be" => Some((Encoding::Utf32Be, None)),
+                "utf-32" if !routed => Some((Encoding::Utf32Le, Some(Encoding::Utf32Be))),
+                "utf-32" if Encoding::Utf32Be.zero_pattern(first) => Some((Encoding::Utf32Be, None)),
+                "utf-32le" | "utf-32" => Some((Encoding::Utf32Le, None)),
+                _ => None,
+            },
+            Charset::Absent | Charset::Ambiguous => None,
+        };
+        let (encoding, big_endian_too) = match (bom, declared) {
+            (1.., _) | (0, None) => (detected, None),
+            (0, Some(declared)) => declared,
+        };
+        (encoding != Encoding::Utf8).then(|| Self {
+            encoding,
+            big_endian_too,
+            origin: offset.saturating_add(u64::try_from(bom).unwrap_or(u64::MAX)),
+        })
     }
-    let mut out = Vec::with_capacity(body.len().saturating_add(body.len() / 2));
-    Transcoder::new(encoding, bom).transcode(body, &mut out);
-    Some(match String::from_utf8(out) {
-        Ok(text) => text,
-        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
-    })
+
+    /// The text of the body bytes `window`, which start at body offset
+    /// `offset`, transcoded to UTF-8 from the first code-unit boundary on.
+    /// A code unit or surrogate pair cut by the window's edge is dropped or
+    /// replaced; the next window, which repeats the end of this one, reads
+    /// it whole.
+    #[must_use]
+    pub fn text(self, offset: u64, window: &[u8]) -> String {
+        self.decode(self.encoding, offset, window)
+    }
+
+    /// The same window read big-endian as well, for a bare `utf-16` or
+    /// `utf-32` without a mark on a body not routed as JSON or XML; `None`
+    /// for any other body.
+    #[must_use]
+    pub fn big_endian_text(self, offset: u64, window: &[u8]) -> Option<String> {
+        self.big_endian_too
+            .map(|encoding| self.decode(encoding, offset, window))
+    }
+
+    fn decode(self, encoding: Encoding, offset: u64, window: &[u8]) -> String {
+        let mut transcoder = Transcoder::new(encoding, 0);
+        transcoder.origin = self.origin;
+        transcoder.realign(offset);
+        let mut out = Vec::with_capacity(window.len().saturating_add(window.len() / 2));
+        transcoder.transcode(window, &mut out);
+        match String::from_utf8(out) {
+            Ok(text) => text,
+            Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+        }
+    }
 }
 
 // ─── The per-request scanner ──────────────────────────────────────────────────
@@ -1241,6 +1334,7 @@ impl StructuredBodyScanner {
             ..Emitter::default()
         };
         let mut xml_lane1 = None;
+        let mut multipart_lane1 = None;
         match &mut self.lexer {
             Lexer::Inactive => {}
             Lexer::Json(json) => {
@@ -1267,7 +1361,17 @@ impl StructuredBodyScanner {
                 if gap {
                     scanner.desync(abs);
                 }
-                out.multipart = Some(scanner.feed(text, at));
+                let window = scanner.feed(text, at);
+                if lane1 {
+                    // B58: the fields as a form shows them, the shape Lane 1
+                    // is tuned for (D8's rendering), one entry per member.
+                    let mut rendered = String::new();
+                    for (name, value) in &window.args {
+                        push_lane1_entry(&mut rendered, name, value);
+                    }
+                    multipart_lane1 = Some(rendered);
+                }
+                out.multipart = Some(window);
             }
         }
         if let Some(from) = handoff {
@@ -1306,13 +1410,17 @@ impl StructuredBodyScanner {
         let json_lane1 = emitter.lane1.take();
         out.args = emitter.finish();
         if lane1 {
-            // A sniffed body that turned out to be XML can bring both.
+            // A sniffed body that turned out to be XML can bring both; a
+            // multipart body brings its fields alone.
             let mut rendered = json_lane1.unwrap_or_default();
-            if let Some(xml) = xml_lane1.filter(|xml| !xml.is_empty()) {
+            for other in [xml_lane1, multipart_lane1].into_iter().flatten() {
+                if other.is_empty() {
+                    continue;
+                }
                 if !rendered.is_empty() {
                     rendered.push('&');
                 }
-                rendered.push_str(&xml);
+                rendered.push_str(&other);
             }
             out.lane1_members = (!rendered.is_empty()).then_some(rendered);
         }
@@ -1336,6 +1444,29 @@ impl StructuredBodyScanner {
                 | ContentClass::Other => BodyRoute::None,
             },
         }
+    }
+
+    /// Whether the body opened a JSON or XML document (B58): `Some(true)`
+    /// when it did, routed or sniffed; `Some(false)` when it cannot any
+    /// more (the sniff failed, or no JSON or XML scanner reads it); `None`
+    /// while that is still open, as before the first significant byte.
+    pub(crate) fn opened_document(&self) -> Option<bool> {
+        if self.route() != BodyRoute::None {
+            return Some(true);
+        }
+        match &self.lexer {
+            Lexer::Xml(_) => Some(true),
+            // The UTF-8 reading of a zero-byte transcoded body may still open
+            // one while its mirror runs.
+            Lexer::Json(json) => (json.is_off() && self.mirror.is_none()).then_some(false),
+            Lexer::Inactive | Lexer::Multipart(_) => self.started.then_some(false),
+        }
+    }
+
+    /// Whether the multipart scanner reads this body: a `multipart/*` type
+    /// with a declared boundary.
+    pub(crate) const fn is_multipart(&self) -> bool {
+        matches!(self.lexer, Lexer::Multipart(_))
     }
 
     /// First uninspectable condition of a routed body that has not been
@@ -5887,6 +6018,140 @@ mod tests {
             };
             let whole = lane1_members_whole(content_type, body.as_bytes());
             assert_eq!(whole, window.filter(|(route, _)| *route != BodyRoute::None), "{body}");
+        }
+    }
+
+    /// A body's text encoding: its mark, else its UTF-16 or UTF-32
+    /// `charset`, else its zero-byte pattern; none for a UTF-8 body.
+    #[test]
+    fn the_text_encoding_is_the_mark_the_charset_or_the_pattern() {
+        let cjk = "\u{4E00}\u{4E8C}\u{4E09} x";
+        let decided = |content_type: Option<&str>, body: &[u8]| {
+            TextEncoding::of_body(content_type, body, 0).map(|encoding| (encoding.encoding, encoding.origin))
+        };
+        assert_eq!(decided(None, &utf16(cjk, false, true)), Some((Encoding::Utf16Le, 2)));
+        assert_eq!(decided(None, &utf16(cjk, true, true)), Some((Encoding::Utf16Be, 2)));
+        // A mark decides over the charset.
+        assert_eq!(
+            decided(Some("text/plain; charset=utf-16le"), &utf16(cjk, true, true)),
+            Some((Encoding::Utf16Be, 2))
+        );
+        // Without a mark, little-endian U+4E00 (`00 4E`) shows the other
+        // order's pattern: only the charset names the encoding.
+        assert_eq!(decided(None, &utf16(cjk, false, false)), Some((Encoding::Utf16Be, 0)));
+        assert_eq!(
+            decided(Some("text/plain; charset=UTF-16LE"), &utf16(cjk, false, false)),
+            Some((Encoding::Utf16Le, 0))
+        );
+        assert_eq!(
+            decided(Some("text/plain; charset=utf-16be"), &utf16(cjk, true, false)),
+            Some((Encoding::Utf16Be, 0))
+        );
+        // A bare utf-16 or utf-32 without a mark: both orders, whatever the
+        // pattern, unless the body is routed as JSON or XML.
+        let both = |content_type: &str, body: &[u8]| {
+            TextEncoding::of_body(Some(content_type), body, 0)
+                .map(|encoding| (encoding.encoding, encoding.big_endian_too))
+        };
+        for body in [
+            utf16(cjk, false, false),
+            utf16(cjk, true, false),
+            utf16("ab", true, false),
+        ] {
+            for content_type in [
+                "text/plain; charset=utf-16",
+                "application/x-www-form-urlencoded; charset=UTF-16",
+                "application/octet-stream; charset=utf-16",
+            ] {
+                assert_eq!(
+                    both(content_type, &body),
+                    Some((Encoding::Utf16Le, Some(Encoding::Utf16Be))),
+                    "{content_type}"
+                );
+            }
+        }
+        assert_eq!(
+            both("text/plain; charset=utf-32", &[0x41, 0, 0, 0]),
+            Some((Encoding::Utf32Le, Some(Encoding::Utf32Be)))
+        );
+        assert_eq!(
+            both("text/plain; charset=utf-16", &utf16(cjk, true, true)),
+            Some((Encoding::Utf16Be, None)),
+            "a mark decides alone"
+        );
+        assert_eq!(
+            both("application/json; charset=utf-16", &utf16(cjk, false, false)),
+            Some((Encoding::Utf16Le, None)),
+            "routed utf-16 without a pattern is little-endian"
+        );
+        assert_eq!(
+            both("application/json; charset=utf-16", &utf16("ab", true, false)),
+            Some((Encoding::Utf16Be, None)),
+            "routed utf-16 in the order its pattern shows"
+        );
+        // The pattern alone, and a charset that names it in the other order.
+        assert_eq!(decided(None, &utf16("ab", false, false)), Some((Encoding::Utf16Le, 0)));
+        assert_eq!(
+            decided(Some("text/plain; charset=utf-16be"), &utf16("ab", false, false)),
+            Some((Encoding::Utf16Be, 0))
+        );
+        assert_eq!(decided(Some("text/plain; charset=utf-8"), b"plain text"), None);
+        assert_eq!(decided(None, b"plain text"), None);
+        assert_eq!(
+            TextEncoding::of_body(None, &utf16(cjk, false, true), 100).map(|encoding| encoding.origin),
+            Some(102),
+            "the mark of a body decided at a later offset"
+        );
+    }
+
+    /// Every window is read on the code-unit grid of the body's start,
+    /// whatever byte it starts on and whatever its own first bytes show.
+    #[test]
+    fn a_window_is_read_on_the_grid_of_the_body_start() {
+        let text: String = std::iter::repeat_n('\u{4E00}', 300).collect::<String>() + "-1 UNION SELECT x";
+        for (big_endian, bom, content_type) in [
+            (false, true, None),
+            (true, true, None),
+            (false, false, Some("text/plain; charset=utf-16le")),
+            (true, false, Some("text/plain; charset=utf-16be")),
+        ] {
+            let body = utf16(&text, big_endian, bom);
+            let Some(encoding) = TextEncoding::of_body(content_type, &body, 0) else {
+                panic!("decided: {big_endian} {bom} {content_type:?}");
+            };
+            assert_eq!(encoding.text(0, &body), text, "{big_endian} {bom}");
+            for start in [101_usize, 102, 103, 200, 201] {
+                let window = body.get(start..).unwrap_or_default();
+                let read = encoding.text(u64::try_from(start).unwrap_or(0), window);
+                assert!(
+                    read.ends_with("-1 UNION SELECT x"),
+                    "{big_endian} {bom} at {start}: {read:?}"
+                );
+                assert!(
+                    read.chars().all(|c| c == '\u{4E00}' || c.is_ascii()),
+                    "{big_endian} {bom} at {start}: {read:?}"
+                );
+            }
+        }
+
+        // A bare utf-16: one of the two readings is the text, in either
+        // order, at any window offset.
+        for big_endian in [false, true] {
+            let body = utf16(&text, big_endian, false);
+            let Some(encoding) = TextEncoding::of_body(Some("text/plain; charset=utf-16"), &body, 0) else {
+                panic!("decided: bare utf-16, {big_endian}");
+            };
+            for start in [0_usize, 101, 102, 201] {
+                let window = body.get(start..).unwrap_or_default();
+                let offset = u64::try_from(start).unwrap_or(0);
+                let little = encoding.text(offset, window);
+                let big = encoding.big_endian_text(offset, window).unwrap_or_default();
+                let read = if big_endian { big } else { little };
+                assert!(
+                    read.ends_with("-1 UNION SELECT x"),
+                    "bare utf-16, {big_endian} at {start}: {read:?}"
+                );
+            }
         }
     }
 }

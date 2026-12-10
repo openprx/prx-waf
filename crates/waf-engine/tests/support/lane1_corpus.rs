@@ -1549,6 +1549,10 @@ const FIXTURES: &[(&str, &str)] = &[
         include_str!("../fixtures/lane1/benign_near_misses.tsv"),
     ),
     (
+        "command_behind_a_blank_head",
+        include_str!("../fixtures/lane1/command_behind_a_blank_head.tsv"),
+    ),
+    (
         "line_break_padding",
         include_str!("../fixtures/lane1/line_break_padding.tsv"),
     ),

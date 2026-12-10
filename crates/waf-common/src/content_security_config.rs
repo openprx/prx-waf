@@ -54,6 +54,9 @@ pub struct ContentSecurityConfig {
     /// Lane 1 (frozen legacy regex detectors) work budget. **64 KiB by
     /// default** — see [`Lane1BudgetConfig`].
     pub lane1: Lane1BudgetConfig,
+    /// `[content_security.body]`: how much of a request body is inspected, and
+    /// what happens to a larger one (B58). See [`BodyInspectionConfig`].
+    pub body: BodyInspectionConfig,
     /// Anomaly-rate circuit-breaker parameters (plan §13.3).
     pub breaker: SemanticBreakerConfig,
     /// Per-attack-family scoring configuration, keyed by attack family
@@ -268,10 +271,9 @@ impl Default for SemanticBudgetConfig {
 
 /// Shipped default for [`Lane1BudgetConfig::max_body_bytes`]: 64 KiB.
 ///
-/// The size of one gateway inspection window. Lane 1 reads the whole body up
-/// to this many bytes; the CRS structured-body scanner
-/// (`waf-engine/src/checks/body_processors.rs`) carries its state from window
-/// to window and has no such cap.
+/// The size of one gateway inspection window. It bounds only the raw copies
+/// of opaque and multipart bodies (B58); data bodies are bounded by
+/// [`BodyInspectionConfig::max_data_bytes`].
 pub const DEFAULT_LANE1_MAX_BODY_BYTES: usize = 64 * 1024;
 
 /// Shipped default for [`Lane1BudgetConfig::max_header_scan_bytes`]: 256 KiB.
@@ -294,37 +296,36 @@ const MIN_LANE1_DEADLINE_MS: u64 = 10;
 /// request's pattern work, so a larger value is a typo, not a choice.
 const MAX_LANE1_DEADLINE_MS: u64 = 10_000;
 
-/// Lane 1 work budget — the **request-body** admission cap for the four frozen
-/// legacy regex detectors (`SQLi` / XSS / RCE / traversal).
+/// Lane 1 work budget for the four frozen legacy regex detectors.
+///
+/// The detectors are `SQLi` / XSS / RCE / traversal; the budget covers the
+/// header scope, the deadline and its per-MiB allowance, and the whole-body
+/// cap on raw copies of non-data bodies.
 ///
 /// Lane 2 has [`SemanticBudgetConfig`] and the CRS body scanner is linear per
-/// window with constant state; Lane 1 had neither bound, and its cost
-/// therefore tracked body size all the way to the 10 MiB inspection ceiling —
-/// 102 ms of CPU on a 1 MiB body, which at one proxy worker thread is ~9 rps
-/// per process, reachable by any unauthenticated client that can POST. This is
-/// the knob that bounds it.
-///
-/// **Default: [`DEFAULT_LANE1_MAX_BODY_BYTES`] (64 KiB).** An install that never
-/// mentions the key gets the bound, because the unbounded posture is a denial of
-/// service an attacker reaches without evading a single detector.
+/// window with constant state. Lane 1's cost is linear in the bytes it reads:
+/// a data body is bounded by [`BodyInspectionConfig::max_data_bytes`] and the
+/// deadline grows with the bytes admitted ([`Self::deadline_ms_per_mib`]), so
+/// the time a client can buy is proportional to what it sends and refused
+/// past the deadline.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Lane1BudgetConfig {
-    /// Largest request body, in bytes, that the four Lane 1 detectors will read.
+    /// Largest whole body, in bytes, whose raw copies the four Lane 1
+    /// detectors read when the body is not data: an opaque body
+    /// ([`BodyInspectionConfig::opaque_types`]) or a multipart body.
     ///
-    /// A request whose body exceeds it has its body **skipped entirely** by
-    /// Lane 1 — not truncated: zero body bytes are examined by `SQLi` / XSS /
-    /// RCE / traversal. Path, query string, cookies and the scanned request
-    /// headers are unaffected, and CRS + Lane 2 still see the body under their
-    /// own budgets. The miss is counted, logged at `WARN` and recorded on the
-    /// verdict as `degraded`; it is never silent.
+    /// Data bodies (JSON, XML, forms, text) are read window by window up to
+    /// [`BodyInspectionConfig::max_data_bytes`] instead, and a multipart body's
+    /// field members are read in every window whatever this is. An opaque body
+    /// over it, and the raw copies of a multipart body over it, are **skipped**
+    /// by Lane 1: counted, logged at `WARN` and recorded on the verdict as
+    /// `degraded`. The CRS and Lane 2 still read the body under their own
+    /// budgets.
     ///
-    /// `0` means **unlimited** and remains available for an operator who
-    /// deliberately wants every byte inspected. It is a `DoS` surface: per-request
-    /// CPU then tracks body size to the 10 MiB ceiling with nothing bounding it.
-    ///
-    /// The default trades a real reduction in detection coverage for a bound on
-    /// per-request CPU. See `docs/dos-budget.md` §2.2.
+    /// `0` means **unlimited**: Lane 1 then reads opaque bodies and the raw
+    /// copies of multipart bodies too, bounded by the deadline and its per-MiB
+    /// allowance. See `docs/dos-budget.md` §2.2.
     pub max_body_bytes: usize,
     /// Most bytes the four Lane 1 detectors may read from the header scope of
     /// one request: the path, query string, cookie and curated headers,
@@ -346,6 +347,13 @@ pub struct Lane1BudgetConfig {
     /// switches it off; a non-zero value below 10 or above 10 000 is
     /// rejected. Default [`DEFAULT_LANE1_DEADLINE_MS`].
     pub deadline_ms: u64,
+    /// Milliseconds added to [`Self::deadline_ms`] for every MiB of request
+    /// body Lane 1 admits, so a large body is bounded per byte rather than
+    /// refused for its size (B58). Added as each body window is admitted,
+    /// before it is scanned. `0` keeps the deadline absolute; at most 10 000.
+    /// No effect while `deadline_ms` is `0`. Default
+    /// [`DEFAULT_LANE1_DEADLINE_MS_PER_MIB`].
+    pub deadline_ms_per_mib: u64,
 }
 
 impl Default for Lane1BudgetConfig {
@@ -354,6 +362,7 @@ impl Default for Lane1BudgetConfig {
             max_body_bytes: DEFAULT_LANE1_MAX_BODY_BYTES,
             max_header_scan_bytes: DEFAULT_LANE1_MAX_HEADER_SCAN_BYTES,
             deadline_ms: DEFAULT_LANE1_DEADLINE_MS,
+            deadline_ms_per_mib: DEFAULT_LANE1_DEADLINE_MS_PER_MIB,
         }
     }
 }
@@ -374,8 +383,152 @@ impl Lane1BudgetConfig {
                 self.deadline_ms
             ));
         }
+        if self.deadline_ms_per_mib > MAX_LANE1_DEADLINE_MS_PER_MIB {
+            return Err(format!(
+                "content_security.lane1.deadline_ms_per_mib must be 0..={MAX_LANE1_DEADLINE_MS_PER_MIB}, got {}",
+                self.deadline_ms_per_mib
+            ));
+        }
         Ok(())
     }
+}
+
+/// Shipped default for [`BodyInspectionConfig::max_data_bytes`]: 1 MiB.
+pub const DEFAULT_BODY_MAX_DATA_BYTES: usize = 1024 * 1024;
+
+/// Smallest non-zero [`BodyInspectionConfig::max_data_bytes`]: one gateway
+/// inspection window. A smaller limit would refuse bodies Lane 1 always
+/// read whole.
+pub const MIN_BODY_MAX_DATA_BYTES: usize = 64 * 1024;
+
+/// The gateway's inspection ceiling (`MAX_INSPECTED_BODY_BYTES` in
+/// `gateway/src/context.rs`), which bounds every body, files included, and
+/// wins over a larger [`BodyInspectionConfig::max_data_bytes`].
+pub const BODY_INSPECTION_CEILING_BYTES: usize = 10 * 1024 * 1024;
+
+/// Shipped default for [`BodyInspectionConfig::opaque_types`]: file content
+/// and binary RPC framing no origin reads as a form, JSON or XML.
+pub const DEFAULT_OPAQUE_TYPES: [&str; 18] = [
+    "application/octet-stream",
+    "image/*",
+    "audio/*",
+    "video/*",
+    "font/*",
+    "application/pdf",
+    "application/zip",
+    "application/gzip",
+    "application/x-gzip",
+    "application/zstd",
+    "application/x-tar",
+    "application/x-7z-compressed",
+    "application/vnd.rar",
+    "application/wasm",
+    "application/grpc",
+    "application/grpc+*",
+    "application/grpc-web*",
+    "application/x-protobuf",
+];
+
+/// Shipped default for [`Lane1BudgetConfig::deadline_ms_per_mib`]: 240 ms per
+/// MiB, 15 ms per 64 KiB window.
+pub const DEFAULT_LANE1_DEADLINE_MS_PER_MIB: u64 = 240;
+
+/// Largest [`Lane1BudgetConfig::deadline_ms_per_mib`].
+const MAX_LANE1_DEADLINE_MS_PER_MIB: u64 = 10_000;
+
+/// `[content_security.body]`: how much of a request body the WAF inspects
+/// (B58).
+///
+/// A **data** body (JSON, XML, a form, text, anything not opaque) is read by
+/// Lane 1 window by window, and by the CRS, up to [`Self::max_data_bytes`];
+/// multipart file payloads and opaque bodies are not data and do not count.
+/// A body with more data than that is refused with 413 (rule
+/// `BODY-LIMIT-001`), or, with `over_data_limit = "allow"`, forwarded with
+/// Lane 1 stopped at the limit. The CRS keeps reading every window either
+/// way, up to the gateway's 10 MiB inspection ceiling.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BodyInspectionConfig {
+    /// Most data bytes of one request body: every body byte except
+    /// multipart file payloads and opaque bodies. `0` = no limit below the
+    /// gateway ceiling; otherwise at least [`MIN_BODY_MAX_DATA_BYTES`].
+    /// Default [`DEFAULT_BODY_MAX_DATA_BYTES`]. A host may set its own in
+    /// `defense_config.max_data_body_bytes`.
+    pub max_data_bytes: usize,
+    /// What a body over [`Self::max_data_bytes`] gets: `"refuse"` (the
+    /// default) answers 413 with rule `BODY-LIMIT-001`, logged instead in a
+    /// `log_only` host; `"allow"` forwards it, counted, logged and marked
+    /// `degraded`, with Lane 1 stopped at the limit. Anything else fails
+    /// startup. A host may set its own in `defense_config.over_data_limit`.
+    pub over_data_limit: String,
+    /// Media types whose bodies are file content, `type/subtype`, `type/*`
+    /// or `type/prefix*` (every subtype that starts with `prefix`, `prefix`
+    /// itself included), matched case-insensitively. Such a body is not
+    /// counted against [`Self::max_data_bytes`] and Lane 1 reads it only
+    /// while the whole body is within `lane1.max_body_bytes`. A subtype with
+    /// a `+json` or `+xml` suffix matches no entry. A body with no or an
+    /// empty `Content-Type` whose first window holds a NUL byte is opaque too,
+    /// unless the request is a `POST`, which origins parse as a form. A body
+    /// that opens a JSON or XML document is never opaque, whatever its type,
+    /// and neither is a multipart body with a boundary. Default
+    /// [`DEFAULT_OPAQUE_TYPES`].
+    pub opaque_types: Vec<String>,
+}
+
+impl Default for BodyInspectionConfig {
+    fn default() -> Self {
+        Self {
+            max_data_bytes: DEFAULT_BODY_MAX_DATA_BYTES,
+            over_data_limit: "refuse".to_string(),
+            opaque_types: DEFAULT_OPAQUE_TYPES.iter().map(ToString::to_string).collect(),
+        }
+    }
+}
+
+impl BodyInspectionConfig {
+    fn validate(&self) -> Result<(), String> {
+        if (1..MIN_BODY_MAX_DATA_BYTES).contains(&self.max_data_bytes) {
+            return Err(format!(
+                "content_security.body.max_data_bytes must be 0 (no limit) or at least \
+                 {MIN_BODY_MAX_DATA_BYTES}, got {}",
+                self.max_data_bytes
+            ));
+        }
+        match self.over_data_limit.as_str() {
+            "refuse" | "allow" => {}
+            other => {
+                return Err(format!(
+                    "content_security.body.over_data_limit must be one of refuse/allow, got '{other}'"
+                ));
+            }
+        }
+        for entry in &self.opaque_types {
+            if !is_media_range(entry) {
+                return Err(format!(
+                    "content_security.body.opaque_types entries must be type/subtype, type/* or \
+                     type/prefix*, got '{entry}'"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `type/subtype`, `type/*` or `type/prefix*`: each part an RFC 9110 token
+/// without `*` but for the one that may end the subtype, the type not `*`,
+/// with no parameters or blanks.
+fn is_media_range(entry: &str) -> bool {
+    let Some((kind, subtype)) = entry.split_once('/') else {
+        return false;
+    };
+    let token = |part: &str| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|b| b != b'*' && (b.is_ascii_alphanumeric() || b"!#$%&'+-.^_`|~".contains(&b)))
+    };
+    let prefix = subtype.strip_suffix('*');
+    token(kind) && (prefix == Some("") || token(prefix.unwrap_or(subtype)))
 }
 
 /// Anomaly-rate circuit-breaker parameters (plan §13.3). Values are calibrated
@@ -415,6 +568,7 @@ impl Default for ContentSecurityConfig {
             rollout_salt: String::new(),
             budget: SemanticBudgetConfig::default(),
             lane1: Lane1BudgetConfig::default(),
+            body: BodyInspectionConfig::default(),
             breaker: SemanticBreakerConfig::default(),
             attacks: BTreeMap::new(),
             enforcement_overrides: BTreeMap::new(),
@@ -472,6 +626,7 @@ impl ContentSecurityConfig {
 
         self.budget.validate()?;
         self.lane1.validate()?;
+        self.body.validate()?;
         self.breaker.validate()?;
 
         for (name, family) in &self.attacks {
@@ -1067,6 +1222,100 @@ mod tests {
                 )),
             );
         }
+    }
+
+    /// B58: the data limit defaults to 1 MiB with `refuse`, the shipped
+    /// opaque types and 240 ms per MiB, an older payload without the keys
+    /// gets the same, and each key is validated on its own.
+    #[test]
+    fn body_data_limit_defaults_and_validates() {
+        let absent: ContentSecurityConfig = toml::from_str("enabled = true").expect("parses");
+        assert_eq!(absent.body.max_data_bytes, 1_048_576);
+        assert_eq!(absent.body.over_data_limit, "refuse");
+        assert_eq!(absent.body.opaque_types, DEFAULT_OPAQUE_TYPES.to_vec());
+        assert_eq!(absent.lane1.deadline_ms_per_mib, 240);
+        assert!(absent.validate().is_ok());
+
+        let set: ContentSecurityConfig = toml::from_str(
+            "[body]\nmax_data_bytes = 0\nover_data_limit = \"allow\"\nopaque_types = [\"Image/*\", \"application/x-custom\"]\n\
+             [lane1]\ndeadline_ms_per_mib = 0\n",
+        )
+        .expect("parses");
+        assert_eq!(set.body.max_data_bytes, 0);
+        assert_eq!(set.body.over_data_limit, "allow");
+        assert_eq!(set.lane1.deadline_ms_per_mib, 0);
+        assert!(
+            set.validate().is_ok(),
+            "0, allow, mixed case and no allowance are valid"
+        );
+
+        let body = |max_data_bytes: usize, over: &str, types: &[&str]| ContentSecurityConfig {
+            body: BodyInspectionConfig {
+                max_data_bytes,
+                over_data_limit: over.to_string(),
+                opaque_types: types.iter().map(ToString::to_string).collect(),
+            },
+            ..ContentSecurityConfig::default()
+        };
+        assert!(body(65_536, "refuse", &[]).validate().is_ok());
+        assert_eq!(
+            body(65_535, "refuse", &[]).validate(),
+            Err("content_security.body.max_data_bytes must be 0 (no limit) or at least 65536, got 65535".to_string())
+        );
+        assert!(body(1, "refuse", &[]).validate().is_err());
+        for over in ["Refuse", "block", "reject", ""] {
+            assert_eq!(
+                body(1 << 20, over, &[]).validate(),
+                Err(format!(
+                    "content_security.body.over_data_limit must be one of refuse/allow, got '{over}'"
+                )),
+            );
+        }
+        for bad in [
+            "*/*",
+            "*/png",
+            "image",
+            "image/",
+            "/png",
+            "image/png; q=1",
+            "image /png",
+            "a/b/c",
+            "image/p*g",
+            "image/**",
+            "image/*png",
+            "ima*/png",
+        ] {
+            assert_eq!(
+                body(1 << 20, "refuse", &[bad]).validate(),
+                Err(format!(
+                    "content_security.body.opaque_types entries must be type/subtype, type/* or \
+                     type/prefix*, got '{bad}'"
+                )),
+            );
+        }
+        for good in [
+            "image/*",
+            "application/vnd.rar",
+            "application/x-7z-compressed",
+            "font/woff2",
+            "application/grpc+*",
+            "application/grpc-web*",
+        ] {
+            assert!(body(1 << 20, "refuse", &[good]).validate().is_ok(), "{good}");
+        }
+
+        let allowance = |ms: u64| ContentSecurityConfig {
+            lane1: Lane1BudgetConfig {
+                deadline_ms_per_mib: ms,
+                ..Lane1BudgetConfig::default()
+            },
+            ..ContentSecurityConfig::default()
+        };
+        assert!(allowance(10_000).validate().is_ok());
+        assert_eq!(
+            allowance(10_001).validate(),
+            Err("content_security.lane1.deadline_ms_per_mib must be 0..=10000, got 10001".to_string())
+        );
     }
 
     #[test]
