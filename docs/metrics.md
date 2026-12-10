@@ -316,9 +316,11 @@ evaluation error. A failing Block, Challenge or Log rule **matches** (it fails
 closed, so a large request cannot switch it off); a failing Allow rule does
 not. Each failure is also logged at WARN, at most once a minute per rule, with
 the rule id, the failures since the last line and an escaped excerpt of the
-error. A steady rate from one rule usually means its script fails on every
-request (an unknown variable, a non-boolean result), which for a detecting rule
-means it matches every request of its host.
+error. A name other than the request fields is a compile error, so a typo
+never reaches this counter, and a `()` result (an `if` without `else`) counts
+as no match. A steady rate from one rule usually means its script returns
+something other than a boolean (a string or a number), which for a detecting
+rule means it matches every request of its host.
 
 ### The write path behind the detection
 

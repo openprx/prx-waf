@@ -36,7 +36,9 @@
 //! A script is a Rhai *expression*, compiled once when the rule is loaded and
 //! evaluated per request in a sandbox that limits operations, call and
 //! expression depth, and the size of strings, arrays and maps; `eval` is
-//! disabled, `sleep` fails, and `print` / `debug` output is discarded. The
+//! disabled, `sleep` fails, and `print` / `debug` output is discarded. Strict
+//! variables are on: a name other than the request fields is a compile error.
+//! A `()` result (an `if` without `else`) is `false`. The
 //! operation limit does not count the calls a closure makes for each element
 //! (`filter`, `some`, `map`, ...), so such a script's time grows with the
 //! arrays it builds, each at most [`MAX_SCRIPT_ARRAY_LEN`] elements. A new
@@ -44,10 +46,10 @@
 //! stored one loads up to [`MAX_STORED_SCRIPT_BYTES`]. Scripts read the raw
 //! fields.
 //!
-//! A script that fails at run time (a sandbox limit or any other error) makes
-//! a Block, Challenge or Log rule match, so a request cannot switch a
-//! detecting rule off by being large; an Allow rule whose script fails does
-//! not match. Every failure is counted (`custom_rule` / `script_failure` in
+//! A script that fails at run time (a sandbox limit, an error the request data
+//! causes, or a result that is neither a boolean nor `()`) makes a Block,
+//! Challenge or Log rule match, so a request cannot switch a detecting rule
+//! off; an Allow rule whose script fails does not match. Every failure is counted (`custom_rule` / `script_failure` in
 //! `prxwaf_budget_events_total`) and logged at most once a minute per rule.
 
 use std::borrow::Cow;
@@ -265,6 +267,10 @@ static SANDBOX: LazyLock<rhai::Engine> = LazyLock::new(|| {
     engine.set_max_string_size(MAX_SCRIPT_STRING_BYTES);
     engine.set_max_array_size(MAX_SCRIPT_ARRAY_LEN);
     engine.set_max_map_size(MAX_SCRIPT_MAP_LEN);
+    // A name that is not a request field (a typo such as `paht`) is a compile
+    // error, refused by validation and at load, instead of a run-time error on
+    // every request that would make a detecting rule match everything.
+    engine.set_strict_variables(true);
     // `eval` would parse request data as code on every request.
     engine.disable_symbol("eval");
     // `sleep` from Rhai's core package holds the worker thread for as long as
@@ -389,8 +395,15 @@ impl RuleScript {
     fn parse(source: &str) -> Result<Self, CustomRuleError> {
         #[cfg(test)]
         PARSES.with(|c| c.set(c.get() + 1));
+        // Strict variables: the request fields are the only names a script may
+        // read. They are declared as variables, not constants, so the
+        // optimizer does not fold these placeholder values into the script.
+        let mut fields = rhai::Scope::new();
+        for name in SCRIPT_VARIABLES {
+            fields.push_dynamic(name, rhai::Dynamic::UNIT);
+        }
         let ast = SANDBOX
-            .compile_expression(source)
+            .compile_expression_with_scope(&fields, source)
             .map_err(|e| CustomRuleError::Script(e.to_string()))?;
         Ok(Self {
             ast: Arc::new(ast),
@@ -399,20 +412,52 @@ impl RuleScript {
     }
 
     /// Evaluate the compiled expression against the raw request fields.
+    ///
+    /// `()` (an `if` without `else` whose condition is false) is `false`;
+    /// any other result that is not a boolean is an error.
     fn eval(&self, ctx: &RequestCtx) -> Result<bool, Box<rhai::EvalAltResult>> {
-        let header = |name: &str| ctx.headers.get(name).cloned().unwrap_or_default();
-        let mut scope = rhai::Scope::new();
-        scope.push("ip", ctx.client_ip.to_string());
-        scope.push("path", ctx.path.clone());
-        scope.push("method", ctx.method.clone());
-        scope.push("query", ctx.query.clone());
-        scope.push("host", ctx.host.clone());
-        scope.push("user_agent", header("user-agent"));
-        scope.push("referer", header("referer"));
-        scope.push("content_type", header("content-type"));
-        scope.push("content_length", i64::try_from(ctx.content_length).unwrap_or(i64::MAX));
-        SANDBOX.eval_ast_with_scope::<bool>(&mut scope, &self.ast)
+        let mut scope = request_scope(ctx);
+        let value = SANDBOX.eval_ast_with_scope::<rhai::Dynamic>(&mut scope, &self.ast)?;
+        if value.is_unit() {
+            return Ok(false);
+        }
+        value.as_bool().map_err(|actual| {
+            Box::new(rhai::EvalAltResult::ErrorMismatchOutputType(
+                "bool".into(),
+                actual.into(),
+                rhai::Position::NONE,
+            ))
+        })
     }
+}
+
+/// The request fields a script reads, by name: what [`request_scope`] pushes.
+const SCRIPT_VARIABLES: [&str; 9] = [
+    "ip",
+    "path",
+    "method",
+    "query",
+    "host",
+    "user_agent",
+    "referer",
+    "content_type",
+    "content_length",
+];
+
+/// The scope one evaluation runs in: the raw request fields.
+fn request_scope(ctx: &RequestCtx) -> rhai::Scope<'static> {
+    let header = |name: &str| ctx.headers.get(name).cloned().unwrap_or_default();
+    let mut scope = rhai::Scope::new();
+    scope.push("ip", ctx.client_ip.to_string());
+    scope.push("path", ctx.path.clone());
+    scope.push("method", ctx.method.clone());
+    scope.push("query", ctx.query.clone());
+    scope.push("host", ctx.host.clone());
+    scope.push("user_agent", header("user-agent"));
+    scope.push("referer", header("referer"));
+    scope.push("content_type", header("content-type"));
+    scope.push("content_length", i64::try_from(ctx.content_length).unwrap_or(i64::MAX));
+    scope
 }
 
 // ── A single custom WAF rule ──────────────────────────────────────────────────
@@ -2230,7 +2275,9 @@ mod tests {
                 r#"query.split("&").some(|p| p.starts_with("class.module"))"#,
                 ctx_with("/", &long_query),
             ),
-            (r#"paht == "/""#, ctx_with("/", "")),
+            // A run-time error the request data causes: an index past the
+            // segments this path has.
+            (r#"path.split("/")[3] == "admin""#, ctx_with("/", "")),
         ];
         for (source, ctx) in &cases {
             for (action, fails_closed) in [
@@ -2252,6 +2299,69 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Lead decision on round 2: a name that is not a request field is a
+    /// compile error, so a stored detecting rule with a typo is refused at
+    /// load (it never matched before) instead of failing closed on every
+    /// request.
+    #[test]
+    fn unknown_variables_are_refused_at_compile_time() {
+        let typo = r#"paht == "/admin""#;
+        assert!(matches!(RuleScript::compile(typo), Err(CustomRuleError::Script(_))));
+        let err = validate_custom_rule(&create(serde_json::Value::Null, Some(typo))).expect_err("a typo");
+        assert!(err.to_string().contains("paht"), "{err}");
+        let mut row = db_rule(serde_json::Value::Null);
+        row.script = Some(typo.to_string());
+        let err = from_db_rule(&row)
+            .map(|_| ())
+            .expect_err("a stored typo is refused at load");
+        assert!(format!("{err:#}").contains(&row.id.to_string()), "{err:#}");
+        // Captured by a closure, too.
+        assert!(RuleScript::compile(r#"query.split("&").some(|p| p == paht)"#).is_err());
+
+        // Every request field is a known name, and the names match the scope
+        // a script runs in.
+        for name in SCRIPT_VARIABLES {
+            assert!(RuleScript::compile(&format!("{name} == {name}")).is_ok(), "{name}");
+        }
+        let scope = request_scope(&make_ctx("/", "GET", "1.2.3.4"));
+        let names: Vec<&str> = scope.iter().map(|(name, ..)| name).collect();
+        assert_eq!(names, SCRIPT_VARIABLES);
+    }
+
+    /// Lead decision on round 2: `()` (an `if` without `else`) is `false`;
+    /// any other non-boolean result is an error and fails closed.
+    #[test]
+    fn a_unit_result_is_false_and_other_results_fail_closed() {
+        let scripted = |id: &str, source: &str| CustomRule {
+            script: Some(RuleScript::compile(source).expect("valid script")),
+            conditions: Vec::new(),
+            ..one_condition_rule(id, RuleAction::Block, ConditionField::Ip, Operator::Eq, "")
+        };
+        let engine = CustomRulesEngine::new();
+        engine.add_rule(scripted("if-without-else", r#"if path.contains("x") { true }"#));
+        assert_eq!(
+            engine.check(&ctx_with("/x", "")).map(|m| m.result.detail).as_deref(),
+            Some("Custom rule 'if-without-else' matched")
+        );
+        assert!(engine.check(&ctx_with("/y", "")).is_none());
+
+        let string_result = RuleScript::compile("path").expect("valid script");
+        let err = string_result
+            .eval(&ctx_with("/y", ""))
+            .expect_err("a string is not a verdict");
+        assert!(
+            matches!(*err, rhai::EvalAltResult::ErrorMismatchOutputType(..)),
+            "{err}"
+        );
+        let engine = CustomRulesEngine::new();
+        engine.add_rule(scripted("string-result", "path"));
+        let detail = engine.check(&ctx_with("/y", "")).map(|m| m.result.detail);
+        assert!(
+            detail.as_deref().is_some_and(|d| d.contains("fails closed")),
+            "{detail:?}"
+        );
     }
 
     #[test]

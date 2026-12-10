@@ -9,10 +9,15 @@
   arrays it builds. Scripts cannot build a string over 1 MiB, an array over
   65,536 elements or a map over 1,024 entries, `eval` is unavailable, `sleep`
   fails at once, and `print` and `debug` output is discarded. A new rule's
-  script may be at most 4 KiB. When a script fails at run time, for example
-  because a large request pushed it past one of these limits, a Block,
-  Challenge or Log rule now matches instead of letting the request through, and
-  an Allow rule still does not match. Each failure is counted in
+  script may be at most 4 KiB. A script may read only the request fields
+  (`ip`, `path`, `method`, `query`, `host`, `user_agent`, `referer`,
+  `content_type`, `content_length`); any other name is refused when the rule
+  is checked or loaded, and a `()` result (an `if` without `else`) counts as
+  no match. When a script fails at run time, for example because a large
+  request pushed it past one of these limits or its data made an index miss,
+  or when it returns something other than a boolean, a Block, Challenge or Log
+  rule now matches instead of letting the request through, and an Allow rule
+  still does not match. Each failure is counted in
   `prxwaf_budget_events_total{subsystem="custom_rule",limit="script_failure"}`
   and logged at most once a minute per rule, with the number of failures since
   the last warning and an escaped excerpt of the error. A stored rule whose
