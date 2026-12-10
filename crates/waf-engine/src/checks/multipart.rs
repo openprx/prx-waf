@@ -108,6 +108,11 @@
 //! refused rather than guessed. So is every other way a body
 //! can hide bytes an origin parses (see [`MultipartScanner`]).
 //!
+//! A field's value is read in its charset as well: a part that declares
+//! UTF-16 or UTF-32, or whose value opens with their byte-order mark, is
+//! shown transcoded besides its bytes, and a charset neither the bytes nor a
+//! transcoder read is a [`StrictError`] (see [`MultipartScanner`]).
+//!
 //! # Bounds
 //!
 //! Every input here is attacker-chosen, so nothing in this module allocates in
@@ -253,6 +258,15 @@ pub enum StrictError {
     PartHeaderLineBytes,
     /// The caller skipped bytes between two windows.
     WindowDesync,
+    /// A field part whose `Content-Type` names a charset that is neither
+    /// ASCII-compatible nor UTF-16 or UTF-32 (UTF-7, the EBCDIC family,
+    /// ISO-2022, an unknown name), names one twice, or whose value is not
+    /// well-formed UTF-16 or UTF-32 text (a lone surrogate, a unit that is no
+    /// Unicode scalar value, a code unit cut short at the end); or a
+    /// `_charset_` field whose value is not ASCII-compatible. An origin that
+    /// decodes the part by its charset reads other characters than the
+    /// rules (see [`MultipartScanner`]).
+    PartCharset,
 }
 
 impl StrictError {
@@ -274,6 +288,7 @@ impl StrictError {
             Self::PartHeaderLines => "part_header_lines",
             Self::PartHeaderLineBytes => "part_header_line_bytes",
             Self::WindowDesync => "window_desync",
+            Self::PartCharset => "part_charset",
         }
     }
 }
@@ -547,22 +562,48 @@ fn is_disposition(line: &[u8]) -> Result<bool, StrictError> {
     if line.contains(&0) || line.contains(&b'\r') || line.first().copied().is_some_and(is_c_space) {
         return Err(StrictError::InvalidPartHeader);
     }
-    let Some(colon) = line.iter().position(|&b| b == b':') else {
+    let Some((name, exact, _)) = header_name(line) else {
         return Err(StrictError::InvalidPartHeader);
     };
+    if !name.eq_ignore_ascii_case(b"content-disposition") {
+        return Ok(false);
+    }
+    if !exact {
+        return Err(StrictError::InvalidPartHeader);
+    }
+    Ok(true)
+}
+
+/// The value of the part header `line`, one [`is_disposition`] accepted as
+/// another header, when it is a `Content-Type`; `None` for any other header.
+/// Whitespace before the colon is [`StrictError::InvalidPartHeader`], as for
+/// the `Content-Disposition`: PHP matches the name exactly, a trimming parser
+/// reads a `Content-Type` there.
+fn content_type_value(line: &[u8]) -> Option<Result<&[u8], StrictError>> {
+    let (name, exact, value) = header_name(line)?;
+    if !name.eq_ignore_ascii_case(b"content-type") {
+        return None;
+    }
+    Some(if exact {
+        Ok(value)
+    } else {
+        Err(StrictError::InvalidPartHeader)
+    })
+}
+
+/// The name of a part header line, trimmed of C whitespace before its colon,
+/// whether nothing was trimmed, and the value after the colon; `None` without
+/// a colon.
+fn header_name(line: &[u8]) -> Option<(&[u8], bool, &[u8])> {
+    let colon = line.iter().position(|&b| b == b':')?;
     let written = line.get(..colon).unwrap_or_default();
     let name_end = written
         .iter()
         .rposition(|&b| !is_c_space(b))
         .map_or(0, |at| at.saturating_add(1));
     let name = written.get(..name_end).unwrap_or_default();
-    if !name.eq_ignore_ascii_case(b"content-disposition") {
-        return Ok(false);
-    }
-    if name_end != colon {
-        return Err(StrictError::InvalidPartHeader);
-    }
-    Ok(true)
+    let value = line.get(colon.saturating_add(1)..).unwrap_or_default();
+    Some((name, name_end == colon, value))
 }
 
 /// C's `isspace` in the C locale.
@@ -1616,6 +1657,7 @@ mod tests {
             StrictError::PartHeaderBytes,
             StrictError::PartHeaderLines,
             StrictError::WindowDesync,
+            StrictError::PartCharset,
         ]
         .map(StrictError::label);
         for (i, label) in labels.iter().enumerate() {

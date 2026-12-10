@@ -488,9 +488,10 @@ const fn is_envelope_stream(charset: &Charset, first: &[u8]) -> bool {
     matches!(charset, Charset::Absent) && matches!(first.first(), Some(0 | 1))
 }
 
-/// What a `Content-Type` says about the body's character set.
+/// What a `Content-Type` says about the body's character set. Also read for
+/// a multipart part's `Content-Type` by [`super::multipart::MultipartScanner`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Charset {
+pub(super) enum Charset {
     Absent,
     /// One `charset` parameter, unquoted, trimmed and lowercased.
     One(String),
@@ -502,7 +503,7 @@ enum Charset {
 /// The `charset` parameter of a `Content-Type`, read with the RFC 9110
 /// parameter grammar: a `;` inside a quoted-string is data, and the name is
 /// matched case-insensitively.
-fn charset(content_type: Option<&str>) -> Charset {
+pub(super) fn charset(content_type: Option<&str>) -> Charset {
     let Some((_, params)) = content_type.and_then(|raw| raw.split_once(';')) else {
         return Charset::Absent;
     };
@@ -619,7 +620,7 @@ impl HttpCharset {
 
 /// How a body's bytes become the UTF-8 the lexers read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum Encoding {
+pub(super) enum Encoding {
     /// Read as they are: UTF-8, or ASCII-compatible bytes read lossily.
     #[default]
     Utf8,
@@ -809,8 +810,11 @@ impl Plan {
 /// Streaming conversion of a UTF-16, UTF-32 or ISO-8859-1 body to UTF-8. A
 /// code unit cut by a window end, and a UTF-16 high surrogate whose low half
 /// has not arrived, wait for the next window; an invalid unit becomes U+FFFD.
+/// Also the per-part decoder of [`super::multipart::MultipartScanner`], which
+/// refuses a part whose text [`Self::malformed`] or [`Self::unfinished`] says
+/// is not well-formed.
 #[derive(Debug, Clone)]
-struct Transcoder {
+pub(super) struct Transcoder {
     encoding: Encoding,
     /// Body offset of the first code unit (the byte-order mark's length).
     origin: u64,
@@ -820,22 +824,43 @@ struct Transcoder {
     /// The bytes of a code unit cut by the window end (fewer than a unit).
     partial: Vec<u8>,
     high: Option<u16>,
+    /// A lone UTF-16 surrogate, or a UTF-32 unit that is no Unicode scalar
+    /// value, was read (and became U+FFFD).
+    malformed: bool,
 }
 
 impl Transcoder {
-    fn new(encoding: Encoding, bom: usize) -> Self {
+    pub(super) fn new(encoding: Encoding, bom: usize) -> Self {
         Self {
             encoding,
             origin: u64::try_from(bom).unwrap_or(u64::MAX),
             skip: bom,
             partial: Vec::new(),
             high: None,
+            malformed: false,
         }
+    }
+
+    /// Whether a lone surrogate or an invalid UTF-32 unit has been read.
+    pub(super) const fn malformed(&self) -> bool {
+        self.malformed
+    }
+
+    /// Whether the bytes read so far end inside a code unit or after a high
+    /// surrogate: text that ends here is cut short.
+    pub(super) const fn unfinished(&self) -> bool {
+        !self.partial.is_empty() || self.high.is_some()
+    }
+
+    /// Bytes held between calls: a code unit cut short.
+    #[cfg(test)]
+    pub(super) const fn retained_bytes(&self) -> usize {
+        self.partial.len()
     }
 
     /// Transcode the next bytes of the body. The output is at most twice the
     /// input plus one character.
-    fn transcode(&mut self, input: &[u8], out: &mut Vec<u8>) {
+    pub(super) fn transcode(&mut self, input: &[u8], out: &mut Vec<u8>) {
         let drop = self.skip.min(input.len());
         self.skip -= drop;
         let mut input = input.get(drop..).unwrap_or_default();
@@ -862,18 +887,24 @@ impl Transcoder {
         match (self.encoding, bytes) {
             (Encoding::Utf16Le, &[a, b]) => self.utf16(u16::from_le_bytes([a, b]), out),
             (Encoding::Utf16Be, &[a, b]) => self.utf16(u16::from_be_bytes([a, b]), out),
-            (Encoding::Utf32Le, &[a, b, c, d]) => push_char(out, char::from_u32(u32::from_le_bytes([a, b, c, d]))),
-            (Encoding::Utf32Be, &[a, b, c, d]) => push_char(out, char::from_u32(u32::from_be_bytes([a, b, c, d]))),
+            (Encoding::Utf32Le, &[a, b, c, d]) => self.utf32(u32::from_le_bytes([a, b, c, d]), out),
+            (Encoding::Utf32Be, &[a, b, c, d]) => self.utf32(u32::from_be_bytes([a, b, c, d]), out),
             (Encoding::Latin1, &[a]) => push_char(out, Some(char::from(a))),
             _ => out.extend_from_slice(bytes),
         }
+    }
+
+    fn utf32(&mut self, unit: u32, out: &mut Vec<u8>) {
+        let c = char::from_u32(unit);
+        self.malformed |= c.is_none();
+        push_char(out, c);
     }
 
     fn utf16(&mut self, unit: u16, out: &mut Vec<u8>) {
         match unit {
             0xD800..=0xDBFF => {
                 if self.high.replace(unit).is_some() {
-                    out.extend_from_slice(REPLACEMENT.as_bytes());
+                    self.lone_surrogate(out);
                 }
             }
             0xDC00..=0xDFFF => match self.high.take() {
@@ -881,15 +912,20 @@ impl Transcoder {
                     let code = 0x1_0000 + ((u32::from(high) - 0xD800) << 10) + (u32::from(unit) - 0xDC00);
                     push_char(out, char::from_u32(code));
                 }
-                None => out.extend_from_slice(REPLACEMENT.as_bytes()),
+                None => self.lone_surrogate(out),
             },
             _ => {
                 if self.high.take().is_some() {
-                    out.extend_from_slice(REPLACEMENT.as_bytes());
+                    self.lone_surrogate(out);
                 }
                 push_char(out, char::from_u32(u32::from(unit)));
             }
         }
+    }
+
+    fn lone_surrogate(&mut self, out: &mut Vec<u8>) {
+        self.malformed = true;
+        out.extend_from_slice(REPLACEMENT.as_bytes());
     }
 
     /// The caller skipped bytes and the next window starts at body offset
