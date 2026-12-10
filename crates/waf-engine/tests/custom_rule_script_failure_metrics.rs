@@ -1,5 +1,7 @@
-//! A custom-rule script that fails is counted, and a failing Block script
-//! still blocks (fail closed); a failing Allow script exempts nothing.
+//! A custom-rule script that fails is counted, whatever its class: a failing
+//! Block script still blocks (fail closed) unless the failure is a missing
+//! name or a non-boolean result, which do not match; a failing Allow script
+//! exempts nothing.
 //!
 //! One test, alone in its binary: `waf_common::metrics` is a process-global
 //! registry, so a second test recording into it at the same time would change
@@ -100,5 +102,35 @@ fn script_failures_are_counted_and_detecting_rules_fail_closed() -> TestResult {
         "a failing Allow script must not exempt the request"
     );
     assert_eq!(failures()?, 2);
+
+    // A missing name the request reaches does not match, and is counted.
+    let typo = CustomRulesEngine::new();
+    typo.add_rule(from_db_rule(&script_row(
+        "block",
+        r#"query.contains("union") || query.contain("select")"#,
+    ))?);
+    let mut attack = ctx("/search");
+    attack.query = "q=1 union select 2".into();
+    assert!(
+        typo.check(&attack).is_some(),
+        "the clause before the typo still matches"
+    );
+    assert_eq!(failures()?, 2, "a script that ran is not a failure");
+    assert!(typo.check(&ctx("/")).is_none(), "the typo does not match");
+    assert_eq!(failures()?, 3);
+
+    // A non-boolean result does not match, for every action, and is counted.
+    for action in ["block", "allow"] {
+        let result = CustomRulesEngine::new();
+        result.add_rule(from_db_rule(&script_row(action, "path"))?);
+        assert!(result.check(&ctx("/public")).is_none(), "{action}");
+    }
+    assert_eq!(failures()?, 5);
+
+    // An error the request data may cause still fails closed.
+    let data = CustomRulesEngine::new();
+    data.add_rule(from_db_rule(&script_row("block", "query.parse_int() > 5"))?);
+    assert!(data.check(&ctx("/")).is_some(), "an empty query does not parse");
+    assert_eq!(failures()?, 6);
     Ok(())
 }

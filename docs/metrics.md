@@ -311,23 +311,25 @@ Outside a planned failover, any growth of `main_change`, `vote_denied`,
 ### Custom-rule scripts
 
 `{subsystem="custom_rule", limit="script_failure"}` counts custom-rule script
-evaluations that failed: a sandbox limit (a string over 1 MiB, an array over
-65,536 elements, a map over 1,024 entries, the operation limit) or any other
-evaluation error. A failing Block, Challenge or Log rule **matches** (it fails
-closed, so a large request cannot switch it off); a failing Allow rule does
-not. Each failure is also logged at WARN, at most once a minute per rule, with
-the rule id, the failures since the last line and an escaped excerpt of the
-error. A name other than the request fields is a compile error. A script
-that, on a plain `GET /` request, calls a function name no function has,
-calls a function with a number of arguments no function of that name takes,
-reads a property no type has, or returns neither a boolean nor `()`, is
-refused when the rule is loaded. None of these reach this counter; a `()`
-result (an `if` without `else`) counts as no match. A steady rate from one
-rule usually means its script fails on most requests in a way that check
-does not see: a result that is not a boolean on other requests, a function
-called on a missing value, a closure that captures the variable it iterates,
-or a misspelling in a branch a plain `GET /` does not reach. For a detecting
-rule that means it matches those requests.
+evaluations that ended in anything other than a boolean or `()` (an `if`
+without `else`, which counts as no match). Each is also logged at WARN, at most
+once a minute per rule, with the rule id, name and action, a `class` field,
+the failures since the last line and an escaped excerpt of the error:
+
+| `class` | What failed | Block, Challenge, Log | Allow |
+|---|---|---|---|
+| `failure` | a sandbox limit (a string over 1 MiB, an array or map over 65,536 entries, the operation limit) or an error the request data may cause: a number that does not parse, an index past the end, a method or property of a missing value, a function given arguments of the wrong type, `parse_json` on text that is not standard JSON | **matches** (fails closed, so a request cannot switch the rule off) | does not match |
+| `missing_name` | a function name no function has, a number of arguments no function of that name takes, a variable other than the request fields, a property no type has (in a script that cannot build a map), or a closure that uses a variable it captured while that variable is in use | does not match, as before | does not match |
+| `result_type` | a result that is neither a boolean nor `()` | does not match | does not match |
+
+A new rule is refused when its script, run once on a plain `GET /`, hits a
+missing name, returns a non-boolean, exceeds the validation budget, or (for a
+detecting rule) fails; that run is not counted. A stored script is only
+compiled at load, never run. A steady rate of `class=failure` from one
+detecting rule means it matches the requests its script fails on: often an
+unguarded call such as `query.parse_int()` on an empty query. A steady rate of
+`class=missing_name` or `class=result_type` means part of the script never
+takes effect.
 
 ### The write path behind the detection
 

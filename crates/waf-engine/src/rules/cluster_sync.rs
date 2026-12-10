@@ -686,6 +686,25 @@ mod tests {
         );
     }
 
+    /// A synced script with a misspelt function after `||` loads on a worker
+    /// and matches its attack request, as it did before the misspelling was
+    /// a load error.
+    #[test]
+    fn a_synced_script_with_a_short_circuited_typo_matches_its_attack() {
+        let mut row = custom_row(Uuid::new_v4(), "h1", "/");
+        row.conditions = serde_json::Value::Null;
+        row.script = Some(r#"query.contains("union") || query.contain("select")"#.to_string());
+        let mut registry = RuleRegistry::new();
+        registry.insert(custom_rule_to_rule(&row));
+
+        let store = SyncedRuleStore::from_registry(&registry);
+        assert_eq!(store.custom_rules.len(), 1, "the synced script rule must be loaded");
+        let mut attack = ctx("/search");
+        attack.query = "q=1 union select 2".into();
+        assert!(store.custom_rules.check(&attack).is_some());
+        assert!(store.custom_rules.check(&ctx("/")).is_none());
+    }
+
     #[test]
     fn deleting_a_rule_from_the_registry_prunes_it_from_the_store() {
         let id = Uuid::new_v4();

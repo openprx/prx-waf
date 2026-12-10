@@ -36,9 +36,8 @@
 //! A script is a Rhai *expression*, compiled once when the rule is loaded and
 //! evaluated per request in a sandbox that limits operations, call and
 //! expression depth, and the size of strings, arrays and maps; `eval` is
-//! disabled, `sleep` fails, and `print` / `debug` output is discarded. Strict
-//! variables are on: a name other than the request fields is a compile error.
-//! A `()` result (an `if` without `else`) is `false`. The
+//! disabled, `sleep` does nothing, `pad` with an empty padding string leaves
+//! the string as it is, and `print` / `debug` output is discarded. The
 //! operation limit does not count the calls a closure makes for each element
 //! (`filter`, `some`, `map`, ...), so such a script's time grows with the
 //! arrays it builds, each at most [`MAX_SCRIPT_ARRAY_LEN`] elements. A new
@@ -46,24 +45,38 @@
 //! stored one loads up to [`MAX_STORED_SCRIPT_BYTES`]. Scripts read the raw
 //! fields.
 //!
-//! When a rule is validated or loaded, its script also runs once on a plain
-//! `GET /` request. Rhai looks a call or a property up only when it makes it,
-//! so a misspelling compiles. A script is refused when that run calls a
-//! function name no function has (`path.startswith`), calls a function with
-//! a number of arguments no function of that name takes (`path.contains()`),
-//! reads a property no type has (`path.lenght`), or returns something other
-//! than a boolean or `()`, since it would fail on every request. Other
-//! failures of that run may depend on the request and are accepted.
+//! One evaluation ends in one of these ways:
 //!
-//! A script that fails at run time (a sandbox limit, an error the request data
-//! causes, or a result that is neither a boolean nor `()`) makes a Block,
-//! Challenge or Log rule match, so a request cannot switch a detecting rule
-//! off; an Allow rule whose script fails does not match. Every failure is counted (`custom_rule` / `script_failure` in
-//! `prxwaf_budget_events_total`) and logged at most once a minute per rule.
+//! * `true` matches; `false` and `()` (an `if` without `else`) do not.
+//! * A result of another type does not match. Nothing was skipped, so the
+//!   request cannot have hidden a match.
+//! * A *missing name* does not match, as before: a call of a function name
+//!   no function has (`path.startswith`), a call with a number of arguments
+//!   no function of that name takes (`path.contains()`), a variable that is
+//!   not a request field, a data race, or, in a script that cannot produce a
+//!   map, a property no type has (`path.lenght`). Whether such an error
+//!   occurs depends only on whether the request reaches it, which a request
+//!   could always steer.
+//! * Any other failure (a sandbox limit, or an error the request data may
+//!   cause: a number that does not parse, an index past the end, a method of
+//!   a missing value, `parse_json` on text that is not JSON) makes a Block,
+//!   Challenge or Log rule match, so a request cannot switch a detecting
+//!   rule off; it does not make an Allow rule match.
+//!
+//! Every outcome other than a boolean or `()` is counted (`custom_rule` /
+//! `script_failure` in `prxwaf_budget_events_total`) and logged at most once
+//! a minute per rule.
+//!
+//! [`validate_custom_rule`] also runs a new rule's script once, under a step
+//! and time bound, on a plain `GET /` request, and refuses it when that run
+//! hits a missing name, returns a non-boolean, exceeds the bound, or (for a
+//! detecting rule) fails in any other way. A stored script is never run at
+//! load: [`from_db_rule`] only compiles it, and a stored script that names a
+//! variable other than the request fields still loads.
 
 use std::borrow::Cow;
 use std::cell::OnceCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr};
 use std::ops::RangeInclusive;
@@ -257,8 +270,9 @@ const MAX_SCRIPT_STRING_BYTES: usize = 1 << 20;
 /// Longest array (or blob) a script may produce.
 const MAX_SCRIPT_ARRAY_LEN: usize = 64 * 1024;
 
-/// Largest object map a script may produce.
-const MAX_SCRIPT_MAP_LEN: usize = 1024;
+/// Largest object map a script may produce: as many entries as an array, so
+/// no map literal a stored script can hold is refused at compile.
+const MAX_SCRIPT_MAP_LEN: usize = 64 * 1024;
 
 /// One script-failure warning per rule per this interval.
 const SCRIPT_WARN_INTERVAL_MS: u64 = 60_000;
@@ -266,12 +280,21 @@ const SCRIPT_WARN_INTERVAL_MS: u64 = 60_000;
 /// Longest excerpt of a script error a warning carries, in bytes.
 const ERROR_EXCERPT_BYTES: usize = 256;
 
-/// The error a script gets from `sleep`.
-const SLEEP_UNAVAILABLE: &str = "sleep is not available in custom-rule scripts";
+/// Longest reason a load warning carries, in bytes.
+const LOAD_REASON_BYTES: usize = 1024;
 
-/// The one Rhai engine that compiles and evaluates every rule script, so the
-/// limits a script was validated under are the limits it runs under.
-static SANDBOX: LazyLock<rhai::Engine> = LazyLock::new(|| {
+/// Progress callbacks (interpreter steps, closure bodies included) the
+/// validation run of a new rule's script may take.
+const DRY_RUN_MAX_STEPS: u64 = 100_000;
+
+/// Wall time the validation run of a new rule's script may take.
+const DRY_RUN_MAX_TIME: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// A Rhai engine with the sandbox's limits and functions. `strict_variables`
+/// makes a name other than the request fields a compile error; it is a
+/// parse-time check only, so an expression compiled either way evaluates the
+/// same.
+fn sandbox(strict_variables: bool) -> rhai::Engine {
     let mut engine = rhai::Engine::new();
     engine.set_max_operations(MAX_SCRIPT_OPERATIONS);
     engine.set_max_call_levels(16);
@@ -279,28 +302,93 @@ static SANDBOX: LazyLock<rhai::Engine> = LazyLock::new(|| {
     engine.set_max_string_size(MAX_SCRIPT_STRING_BYTES);
     engine.set_max_array_size(MAX_SCRIPT_ARRAY_LEN);
     engine.set_max_map_size(MAX_SCRIPT_MAP_LEN);
-    // A name that is not a request field (a typo such as `paht`) is a compile
-    // error, refused by validation and at load, instead of a run-time error on
-    // every request that would make a detecting rule match everything.
-    engine.set_strict_variables(true);
+    engine.set_strict_variables(strict_variables);
     // `eval` would parse request data as code on every request.
     engine.disable_symbol("eval");
     // `sleep` from Rhai's core package holds the worker thread for as long as
     // the script asks, outside the operation limit, and `sleep(1e300)` panics.
     // These overloads shadow both forms however they are reached, by name or
-    // through `Fn("sleep")`; `disable_symbol` does not apply to a function.
-    engine.register_fn("sleep", |_: rhai::INT| -> Result<(), Box<rhai::EvalAltResult>> {
-        Err(SLEEP_UNAVAILABLE.into())
-    });
-    engine.register_fn("sleep", |_: rhai::FLOAT| -> Result<(), Box<rhai::EvalAltResult>> {
-        Err(SLEEP_UNAVAILABLE.into())
-    });
+    // through `Fn("sleep")` (`disable_symbol` does not apply to a function),
+    // and return at once, so the script goes on as it did when it slept.
+    engine.register_fn("sleep", |_: rhai::INT| ());
+    engine.register_fn("sleep", |_: rhai::FLOAT| ());
+    engine.register_fn("pad", pad_with_string);
     // `print` and `debug` write to stdout by default: one line per request,
     // outside the log pipeline and its rate limits.
     engine.on_print(|_| {});
     engine.on_debug(|_, _, _| {});
     engine
-});
+}
+
+/// Rhai's `pad(string, len, padding)`, except that an empty `padding` leaves
+/// the string as it is. Rhai 1.27's own loop never ends on an empty padding,
+/// inside one native call that no limit can interrupt. Otherwise as Rhai's:
+/// pad with whole copies of `padding`, then a prefix of it, to `len`
+/// characters, refusing a length over the string limit before it allocates.
+fn pad_with_string(
+    string: &mut rhai::ImmutableString,
+    len: rhai::INT,
+    padding: &str,
+) -> Result<(), Box<rhai::EvalAltResult>> {
+    let too_large = || {
+        Box::new(rhai::EvalAltResult::ErrorDataTooLarge(
+            "Length of string".to_owned(),
+            rhai::Position::NONE,
+        ))
+    };
+    if len <= 0 || padding.is_empty() {
+        return Ok(());
+    }
+    let len = usize::try_from(len).map_err(|_| too_large())?;
+    if len > MAX_SCRIPT_STRING_BYTES {
+        return Err(too_large());
+    }
+    let mut chars = string.chars().count();
+    let padding_chars = padding.chars().count();
+    if len <= chars {
+        return Ok(());
+    }
+    let padded = string.make_mut();
+    while chars < len {
+        let missing = len.saturating_sub(chars);
+        if padding_chars <= missing {
+            padded.push_str(padding);
+            chars = chars.saturating_add(padding_chars);
+        } else {
+            padded.extend(padding.chars().take(missing));
+            chars = len;
+        }
+    }
+    if string.len() > MAX_SCRIPT_STRING_BYTES {
+        return Err(too_large());
+    }
+    Ok(())
+}
+
+/// The one Rhai engine that compiles new rules' scripts and evaluates every
+/// rule script, so the limits a script was validated under are the limits it
+/// runs under.
+static SANDBOX: LazyLock<rhai::Engine> = LazyLock::new(|| sandbox(true));
+
+/// Compiles a stored script that names a variable other than the request
+/// fields, which [`SANDBOX`] refuses. Such a script loads as before; the
+/// variable is a missing name when a request reaches it.
+static SANDBOX_LENIENT: LazyLock<rhai::Engine> = LazyLock::new(|| sandbox(false));
+
+/// The sandbox for one validation run: [`SANDBOX`]'s limits and functions,
+/// and a bound of [`DRY_RUN_MAX_STEPS`] steps and [`DRY_RUN_MAX_TIME`] from
+/// now, which ends the run with `ErrorTerminated`. The progress callback sees
+/// the steps inside closures, which the operation limit does not count.
+fn bounded_sandbox() -> rhai::Engine {
+    let mut engine = sandbox(true);
+    let started = Instant::now();
+    let steps = AtomicU64::new(0);
+    engine.on_progress(move |_| {
+        let taken = steps.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+        (taken > DRY_RUN_MAX_STEPS || started.elapsed() > DRY_RUN_MAX_TIME).then_some(rhai::Dynamic::UNIT)
+    });
+    engine
+}
 
 /// Every function the sandbox has, by name, with the numbers of arguments
 /// its signatures take: Rhai's standard packages and the `sleep` overloads
@@ -354,10 +442,10 @@ fn parse_call(signature: &str) -> Option<(&str, usize)> {
 
 /// `text` made safe for one log line: every character other than printable
 /// ASCII and the space is escaped (`\n`, `\u{1b}`, `\u{4e2d}`), so request
-/// data quoted in a script error cannot start a forged line, and the result is
-/// cut to at most [`ERROR_EXCERPT_BYTES`].
-fn log_excerpt(text: &str) -> String {
-    let mut out = String::with_capacity(text.len().min(ERROR_EXCERPT_BYTES));
+/// data quoted in a script error, or stored text quoted in a load error,
+/// cannot start a forged line, and the result is cut to at most `max_bytes`.
+fn log_excerpt(text: &str, max_bytes: usize) -> String {
+    let mut out = String::with_capacity(text.len().min(max_bytes));
     for c in text.chars() {
         let mark = out.len();
         if c.is_ascii_graphic() || c == ' ' {
@@ -365,7 +453,7 @@ fn log_excerpt(text: &str) -> String {
         } else {
             out.extend(c.escape_default());
         }
-        if out.len() > ERROR_EXCERPT_BYTES {
+        if out.len() > max_bytes {
             out.truncate(mark);
             break;
         }
@@ -427,48 +515,85 @@ impl FailureLog {
     }
 }
 
+/// How one evaluation of a script ended.
+#[derive(Debug)]
+enum Outcome {
+    /// A boolean, or `()` (an `if` without `else`), which is `false`.
+    Verdict(bool),
+    /// A result of another type, by its type name. No match: the evaluation
+    /// completed, so the request cannot have hidden a match.
+    NotBoolean(&'static str),
+    /// An error that only reaching it causes ([`RuleScript::missing_name`]),
+    /// with the reason validation gives for it. No match, as before.
+    MissingName(Box<rhai::EvalAltResult>, CustomRuleError),
+    /// Any other error: a sandbox limit, or one the request data may cause.
+    /// A detecting rule fails closed.
+    Failed(Box<rhai::EvalAltResult>),
+}
+
 /// A rule's Rhai condition expression, compiled once when the rule is loaded.
 #[derive(Debug, Clone)]
 pub struct RuleScript {
     ast: Arc<rhai::AST>,
+    /// The identifiers written in the source, strings and comments included:
+    /// the names a missing-name error may cite.
+    words: Arc<HashSet<Box<str>>>,
+    /// Whether the script can produce a map (it has a map literal, or names
+    /// `parse_json`, `get_fn_metadata_list` or `Fn`). A property error in such
+    /// a script may depend on the data, so it is not a missing name.
+    map_capable: bool,
     failures: Arc<FailureLog>,
 }
 
 impl RuleScript {
-    /// Compile a new rule's script as a sandboxed Rhai expression.
+    /// Compile a new rule's script as a sandboxed Rhai expression. A name
+    /// other than the request fields is a compile error.
     ///
     /// Refuses a source longer than [`MAX_SCRIPT_BYTES`] before parsing it.
     pub fn compile(source: &str) -> Result<Self, CustomRuleError> {
         if source.len() > MAX_SCRIPT_BYTES {
             return Err(CustomRuleError::ScriptTooLong { len: source.len() });
         }
-        Self::parse(source)
+        Self::parse(source, false)
     }
 
     /// Compile a stored rule's script at load. Refuses a source longer than
-    /// [`MAX_STORED_SCRIPT_BYTES`] before parsing it.
+    /// [`MAX_STORED_SCRIPT_BYTES`] before parsing it. A script that names a
+    /// variable other than the request fields compiles, as it did before.
     fn compile_stored(source: &str) -> Result<Self, CustomRuleError> {
         if source.len() > MAX_STORED_SCRIPT_BYTES {
             return Err(CustomRuleError::StoredScriptTooLong { len: source.len() });
         }
-        Self::parse(source)
+        Self::parse(source, true)
     }
 
-    fn parse(source: &str) -> Result<Self, CustomRuleError> {
+    fn parse(source: &str, lenient: bool) -> Result<Self, CustomRuleError> {
         #[cfg(test)]
         PARSES.with(|c| c.set(c.get() + 1));
-        // Strict variables: the request fields are the only names a script may
-        // read. They are declared as variables, not constants, so the
+        // The request fields are declared as variables, not constants, so the
         // optimizer does not fold these placeholder values into the script.
         let mut fields = rhai::Scope::new();
         for name in SCRIPT_VARIABLES {
             fields.push_dynamic(name, rhai::Dynamic::UNIT);
         }
-        let ast = SANDBOX
-            .compile_expression_with_scope(&fields, source)
-            .map_err(|e| CustomRuleError::Script(e.to_string()))?;
+        let ast = match SANDBOX.compile_expression_with_scope(&fields, source) {
+            Ok(ast) => ast,
+            // Strict variables are checked when parsing only; the AST runs the
+            // same on `SANDBOX`, where the name is a missing name.
+            Err(e) if lenient && matches!(e.err_type(), rhai::ParseErrorType::VariableUndefined(_)) => SANDBOX_LENIENT
+                .compile_expression_with_scope(&fields, source)
+                .map_err(|e| CustomRuleError::Script(e.to_string()))?,
+            Err(e) => return Err(CustomRuleError::Script(e.to_string())),
+        };
+        let words = identifiers(source);
+        let map_capable = source.contains("#{")
+            || ["parse_json", "get_fn_metadata_list", "Fn"]
+                .iter()
+                .any(|word| words.contains(*word));
         Ok(Self {
             ast: Arc::new(ast),
+            words: Arc::new(words),
+            map_capable,
             failures: Arc::new(FailureLog::new()),
         })
     }
@@ -480,63 +605,69 @@ impl RuleScript {
     }
 
     /// Evaluate the compiled expression against the raw request fields.
-    ///
-    /// `()` (an `if` without `else` whose condition is false) is `false`;
-    /// any other result that is not a boolean is an error.
-    fn eval(&self, ctx: &RequestCtx) -> Result<bool, Box<rhai::EvalAltResult>> {
-        let value = self.run(ctx)?;
-        if value.is_unit() {
-            return Ok(false);
-        }
-        value.as_bool().map_err(|actual| {
-            Box::new(rhai::EvalAltResult::ErrorMismatchOutputType(
-                "bool".into(),
-                actual.into(),
-                rhai::Position::NONE,
-            ))
-        })
+    fn outcome(&self, ctx: &RequestCtx) -> Outcome {
+        self.classify(self.run(ctx))
     }
 
-    /// Run the script once on [`dry_run_request`], a plain `GET /`, and refuse
-    /// it when it fails there in a way no request can change ([`Self::always_fails`])
-    /// or when its result is neither a boolean nor `()`.
-    ///
-    /// Any other failure may depend on the request and is accepted: a known
-    /// function called with as many arguments as it takes but of other types
-    /// (a method on the `()` a missing value gives), an index out of range, a
-    /// sandbox limit. Such a script fails, closed for a detecting rule, on the
-    /// requests that make it fail. The run is bounded like every evaluation,
-    /// and it is not counted or logged as a script failure.
-    fn dry_run(&self, source: &str) -> Result<(), CustomRuleError> {
-        match self.run(&dry_run_request()) {
-            Ok(value) if value.is_unit() || value.is_bool() => Ok(()),
-            Ok(value) => Err(CustomRuleError::ScriptResult(value.type_name())),
-            Err(error) => self.always_fails(&error, source).map_or(Ok(()), Err),
+    fn classify(&self, result: Result<rhai::Dynamic, Box<rhai::EvalAltResult>>) -> Outcome {
+        match result {
+            Ok(value) if value.is_unit() => Outcome::Verdict(false),
+            Ok(value) => value
+                .as_bool()
+                .map_or_else(|_| Outcome::NotBoolean(value.type_name()), Outcome::Verdict),
+            Err(error) => match self.missing_name(&error) {
+                Some(reason) => Outcome::MissingName(error, reason),
+                None => Outcome::Failed(error),
+            },
         }
     }
 
-    /// Why `error` would recur on every request that reaches the same call,
-    /// if it would: Rhai looks a call or a property up only when it makes it,
-    /// so a misspelling compiles. The name must be a plain identifier written
-    /// in `source`, so it is neither an operator, nor a closure's generated
-    /// name, nor one request data built through `Fn`.
+    /// Run the script once on [`dry_run_request`], a plain `GET /`, under
+    /// [`bounded_sandbox`], and refuse it when the run hits a missing name,
+    /// returns something other than a boolean or `()`, exceeds the bound, or,
+    /// for a rule other than Allow, fails in any other way: a failing Block,
+    /// Challenge or Log script matches, so the rule would match every request
+    /// like this one. The run is not counted or logged as a script failure.
+    fn dry_run(&self, action: &RuleAction) -> Result<(), CustomRuleError> {
+        let mut scope = request_scope(&dry_run_request());
+        let result = bounded_sandbox().eval_ast_with_scope::<rhai::Dynamic>(&mut scope, &self.ast);
+        match self.classify(result) {
+            Outcome::Verdict(_) => Ok(()),
+            Outcome::NotBoolean(type_name) => Err(CustomRuleError::ScriptResult(type_name)),
+            Outcome::MissingName(_, reason) => Err(reason),
+            Outcome::Failed(error) if matches!(innermost(&error), rhai::EvalAltResult::ErrorTerminated(..)) => {
+                Err(CustomRuleError::ScriptBudget)
+            }
+            Outcome::Failed(_) if matches!(action, RuleAction::Allow) => Ok(()),
+            Outcome::Failed(error) => Err(CustomRuleError::ScriptFailsOnPlainRequest {
+                excerpt: log_excerpt(&error.to_string(), ERROR_EXCERPT_BYTES),
+            }),
+        }
+    }
+
+    /// Why `error` would recur on every request that reaches the same place,
+    /// if it would: a missing name. Rhai looks a call, a property or a
+    /// variable up only when it reaches it, so a misspelling compiles. The
+    /// answer reads the code and the error, never the request.
     ///
     /// * A function that no function of that name takes with that many
     ///   arguments, a method's receiver counted: not the sandbox (any
-    ///   signature), not Rhai's keyword functions, not the script's own.
-    ///   `path.startswith(..)`, `path.contains()`.
-    /// * A property that no type has a getter for, read from a value that is
-    ///   not `()`: `path.lenght`. A property of `()` (a missing value; another
-    ///   request may supply a map that has it) and a map's missing key (which
-    ///   is `()`, not an error) may depend on the request.
-    fn always_fails(&self, error: &rhai::EvalAltResult, source: &str) -> Option<CustomRuleError> {
-        let mut error = error;
-        // A failure in a closure arrives wrapped once per call it is in.
-        while let rhai::EvalAltResult::ErrorInFunctionCall(_, _, inner, _) = error {
-            error = inner.as_ref();
-        }
-        let written = |name: &str| is_identifier(name) && names_word(source, name);
-        match error {
+    ///   signature), not Rhai's keyword functions, not the script's own
+    ///   closures. `path.startswith(..)`, `path.contains()`. The name must be
+    ///   a plain identifier written in the source, so it is neither an
+    ///   operator, nor a closure's generated name, nor one request data built
+    ///   through `Fn`.
+    /// * A property that no type has a getter for, written in the source and
+    ///   read from a value that is not `()`, in a script that cannot produce a
+    ///   map: `path.lenght`. A property of `()` (a missing value), or any
+    ///   property in a script that can produce a map, may depend on the data.
+    /// * A variable that is not a request field (only a stored script, compiled
+    ///   leniently, can reach one).
+    /// * A data race: a closure using a variable it has captured while the
+    ///   variable is in use. The captures come from the code, not the data.
+    fn missing_name(&self, error: &rhai::EvalAltResult) -> Option<CustomRuleError> {
+        let written = |name: &str| self.words.contains(name);
+        match innermost(error) {
             rhai::EvalAltResult::ErrorFunctionNotFound(signature, _) => {
                 // `name (argument types)`; an invalid name handed to `Fn` comes
                 // bare. An expression defines no named function; its closures
@@ -563,6 +694,9 @@ impl RuleScript {
                 })
             }
             rhai::EvalAltResult::ErrorDotExpr(message, _) => {
+                if self.map_capable {
+                    return None;
+                }
                 let (property, of) = message
                     .strip_prefix("Unknown property '")?
                     .split_once("' - a getter is not registered for type '")?;
@@ -576,9 +710,33 @@ impl RuleScript {
                     of: of.to_owned(),
                 })
             }
+            rhai::EvalAltResult::ErrorVariableNotFound(name, _) => {
+                Some(CustomRuleError::Script(format!("undefined variable: {name}")))
+            }
+            rhai::EvalAltResult::ErrorDataRace(..) => Some(CustomRuleError::ScriptDataRace),
             _ => None,
         }
     }
+}
+
+/// `error` without the `ErrorInFunctionCall` wrappers a failure in a closure
+/// arrives in, one per call it is in.
+fn innermost(error: &rhai::EvalAltResult) -> &rhai::EvalAltResult {
+    let mut error = error;
+    while let rhai::EvalAltResult::ErrorInFunctionCall(_, _, inner, _) = error {
+        error = inner.as_ref();
+    }
+    error
+}
+
+/// The identifiers in `source`: every maximal run of ASCII letters, digits
+/// and `_` that is a plain Rhai identifier ([`is_identifier`]).
+fn identifiers(source: &str) -> HashSet<Box<str>> {
+    source
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|word| is_identifier(word))
+        .map(Box::from)
+        .collect()
 }
 
 /// The request a script's dry run reads: `GET /` for `example.com` from a
@@ -608,16 +766,6 @@ fn is_identifier(name: &str) -> bool {
     let mut chars = name.chars();
     chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
-/// Whether `source` contains `word` as a whole word: not preceded or followed
-/// by a character an identifier may contain.
-fn names_word(source: &str, word: &str) -> bool {
-    let bytes = source.as_bytes();
-    let in_name = |b: Option<&u8>| b.is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
-    source.match_indices(word).any(|(at, _)| {
-        !in_name(at.checked_sub(1).and_then(|i| bytes.get(i))) && !in_name(bytes.get(at.saturating_add(word.len())))
-    })
 }
 
 /// The request fields a script reads, by name: what [`request_scope`] pushes.
@@ -945,40 +1093,61 @@ impl CustomRulesEngine {
         None
     }
 
-    /// Evaluate `rule`'s script. A failure (a sandbox limit or any other
-    /// error) is counted, warned about at most once a minute per rule, and
-    /// makes a Block, Challenge or Log rule match; an Allow rule does not.
+    /// Evaluate `rule`'s script. Every outcome other than a boolean or `()`
+    /// is counted and warned about at most once a minute per rule. A
+    /// non-boolean result or a missing name does not match; any other failure
+    /// makes a Block, Challenge or Log rule match, and an Allow rule not.
     fn eval_script(ctx: &RequestCtx, rule: &CustomRule, script: &RuleScript) -> Verdict {
-        match script.eval(ctx) {
-            Ok(true) => Verdict::Match,
-            Ok(false) => Verdict::NoMatch,
-            Err(e) => {
-                metrics::record_budget_event(BudgetEvent::CustomRuleScriptFailure);
-                let fails_closed = !matches!(rule.action, RuleAction::Allow);
-                if let Some(suppressed) = script.failures.record(monotonic_ms()) {
-                    // The error may quote request data: log an escaped,
-                    // bounded excerpt and the full length.
-                    let error = e.to_string();
-                    let outcome = if fails_closed {
-                        "the rule matches (fail closed)"
-                    } else {
-                        "the Allow rule does not match"
-                    };
-                    warn!(
-                        rule_id = %rule.id,
-                        suppressed,
-                        error = %log_excerpt(&error),
-                        error_bytes = error.len(),
-                        "Custom rule script failed; {outcome}"
-                    );
-                }
-                if fails_closed {
-                    Verdict::FailedClosed
-                } else {
-                    Verdict::NoMatch
-                }
-            }
+        let detecting = !matches!(rule.action, RuleAction::Allow);
+        let outcome = script.outcome(ctx);
+        // The error, or the type name of a result that is not a boolean.
+        let (class, verdict, message, cause) = match &outcome {
+            Outcome::Verdict(matched) => return Verdict::from_match(*matched),
+            Outcome::NotBoolean(type_name) => (
+                "result_type",
+                Verdict::NoMatch,
+                "Custom rule script failed; the rule does not match: the result is not a boolean",
+                Err(*type_name),
+            ),
+            Outcome::MissingName(error, _) => (
+                "missing_name",
+                Verdict::NoMatch,
+                "Custom rule script failed; the rule does not match, as in v0.3.1",
+                Ok(error),
+            ),
+            Outcome::Failed(error) if detecting => (
+                "failure",
+                Verdict::FailedClosed,
+                "Custom rule script failed; the rule matches (fail closed)",
+                Ok(error),
+            ),
+            Outcome::Failed(error) => (
+                "failure",
+                Verdict::NoMatch,
+                "Custom rule script failed; the Allow rule does not match",
+                Ok(error),
+            ),
+        };
+        metrics::record_budget_event(BudgetEvent::CustomRuleScriptFailure);
+        if let Some(suppressed) = script.failures.record(monotonic_ms()) {
+            // The error may quote request data: log an escaped, bounded
+            // excerpt and the full length.
+            let error = cause.map_or_else(
+                |type_name| format!("the result is of type {type_name}"),
+                ToString::to_string,
+            );
+            warn!(
+                rule_id = %rule.id,
+                rule_name = ?rule.name,
+                action = ?rule.action,
+                class,
+                suppressed,
+                error = %log_excerpt(&error, ERROR_EXCERPT_BYTES),
+                error_bytes = error.len(),
+                "{message}"
+            );
         }
+        verdict
     }
 
     fn eval_conditions(readings: &RequestReadings<'_>, rule: &CustomRule) -> bool {
@@ -1087,7 +1256,7 @@ pub enum CustomRuleError {
     StoredScriptTooLong { len: usize },
     /// The script is not a valid Rhai expression.
     Script(String),
-    /// The script names `sleep`, which always fails in the sandbox.
+    /// The script names `sleep`, which does nothing in the sandbox.
     ScriptSleeps,
     /// The script calls a function by a name no function has, so it fails
     /// on every request that reaches the call.
@@ -1101,6 +1270,16 @@ pub enum CustomRuleError {
     /// On a plain `GET /` request the script's result is of this type,
     /// neither a boolean nor `()`.
     ScriptResult(&'static str),
+    /// The script uses a variable inside a closure while that variable is
+    /// in use, so it fails on every request that reaches it.
+    ScriptDataRace,
+    /// A Block, Challenge or Log script fails on a plain `GET /` request, so
+    /// the rule would match every request like it. `excerpt` is the error,
+    /// escaped and bounded.
+    ScriptFailsOnPlainRequest { excerpt: String },
+    /// The script did not finish its validation run within
+    /// [`DRY_RUN_MAX_STEPS`] steps and [`DRY_RUN_MAX_TIME`].
+    ScriptBudget,
     /// Neither a condition nor a script: the rule could never match.
     Empty,
     /// `action_status` is outside 100-599.
@@ -1131,6 +1310,22 @@ impl fmt::Display for CustomRuleError {
             ),
             Self::Script(e) => write!(f, "script is not a valid expression: {e}"),
             Self::ScriptSleeps => write!(f, "script calls sleep, which custom-rule scripts cannot use"),
+            Self::ScriptDataRace => write!(
+                f,
+                "script uses a variable inside a closure while that variable is in use (a data race), so \
+                 the script would fail on every request that reaches it"
+            ),
+            Self::ScriptFailsOnPlainRequest { excerpt } => write!(
+                f,
+                "script fails on a plain GET / request (`{excerpt}`); a failing script makes a Block, \
+                 Challenge or Log rule match, so this rule would block requests like it. Guard the \
+                 failing call, for example `query != \"\" && query.parse_int() > 5`."
+            ),
+            Self::ScriptBudget => write!(
+                f,
+                "script did not finish within the validation budget on a plain GET / request, and \
+                 would take at least as long on every request"
+            ),
             Self::ScriptFunction(name) => write!(
                 f,
                 "script calls `{name}`, but no function has that name, so the script would fail on every \
@@ -1460,12 +1655,15 @@ fn check_condition(index: usize, cond: &Condition) -> Result<(), CustomRuleError
 ///   compiles; every `cidr_match` value is a CIDR; every header name is
 ///   non-empty;
 /// * a non-blank `script` is at most [`MAX_SCRIPT_BYTES`], compiles as a
-///   sandboxed Rhai expression, and does not name `sleep` (a name built at run
-///   time cannot be seen here; such a call fails when the script runs); run
-///   once on a plain `GET /` request, it does not call a function name that
-///   no function has, call a function with a number of arguments no function
-///   of that name takes, read a property no type has, or return something
-///   other than a boolean or `()` (each would fail on every request);
+///   sandboxed Rhai expression that reads no variable other than the request
+///   fields, and does not name `sleep` (a name built at run time cannot be
+///   seen here; such a call does nothing when the script runs); run once on a
+///   plain `GET /` request, within [`DRY_RUN_MAX_STEPS`] steps and
+///   [`DRY_RUN_MAX_TIME`], it hits no missing name (a function name no
+///   function has, a number of arguments no function of that name takes, a
+///   property no type has, a data race), returns a boolean or `()`, and, for
+///   a rule other than Allow (the default action is Block), does not fail:
+///   a failing Block, Challenge or Log script matches;
 /// * there is at least one condition or a script;
 /// * `action_status`, when given, is 100-599 (the gateway cannot answer with
 ///   another code).
@@ -1490,7 +1688,8 @@ pub fn validate_custom_rule(rule: &CreateCustomRule) -> Result<(), CustomRuleErr
         if names_sleep(source) {
             return Err(CustomRuleError::ScriptSleeps);
         }
-        compiled.dry_run(source)?;
+        let action = rule.action.as_deref().map_or(RuleAction::Block, RuleAction::parse_str);
+        compiled.dry_run(&action)?;
     }
     if conditions.is_empty() && script.is_none() {
         return Err(CustomRuleError::Empty);
@@ -1500,14 +1699,15 @@ pub fn validate_custom_rule(rule: &CreateCustomRule) -> Result<(), CustomRuleErr
 
 /// Log that the stored rule `row` was not loaded, with the reason, naming it
 /// by id, name and action, so an operator can tell which rule (a Block rule,
-/// say) is no longer enforced. The name is quoted with its control
-/// characters escaped.
+/// say) is no longer enforced. The name is quoted and the reason escaped, so
+/// stored text cannot break the line.
 pub(crate) fn warn_not_loaded(row: &DbCustomRule, error: &anyhow::Error) {
     warn!(
         rule_id = %row.id,
         rule_name = ?row.name,
         action = ?row.action,
-        "Custom rule skipped at load, so it is not enforced: {error:#}"
+        reason = %log_excerpt(&format!("{error:#}"), LOAD_REASON_BYTES),
+        "Custom rule skipped at load, so it is not enforced"
     );
 }
 
@@ -1515,12 +1715,13 @@ pub(crate) fn warn_not_loaded(row: &DbCustomRule, error: &anyhow::Error) {
 ///
 /// Refuses (the caller warns and skips the rule) malformed conditions JSON, a
 /// regex that does not compile, a non-blank script over
-/// [`MAX_STORED_SCRIPT_BYTES`], that does not compile, or that fails the
-/// plain-`GET /` run [`validate_custom_rule`] describes, and an Allow rule
-/// stored with a blank script. Other checks of [`validate_custom_rule`] are
-/// not applied here, so a row stored before that check existed keeps loading
-/// as it did: a stored script over [`MAX_SCRIPT_BYTES`] loads with a warning,
-/// and an `action_status` outside 100-599 becomes 403.
+/// [`MAX_STORED_SCRIPT_BYTES`] or that does not compile, and an Allow rule
+/// stored with a blank script. The script is compiled, never run. Other
+/// checks of [`validate_custom_rule`] are not applied here, so a row stored
+/// before that check existed keeps loading as it did: a stored script over
+/// [`MAX_SCRIPT_BYTES`] loads with a warning, a script that reads a variable
+/// other than the request fields loads (that read is a missing name), and an
+/// `action_status` outside 100-599 becomes 403.
 pub fn from_db_rule(row: &DbCustomRule) -> anyhow::Result<CustomRule> {
     // M-8: parse conditions strictly. Malformed JSON is a load-time error (the
     // caller warns and skips the rule) rather than a silent fail-open to an
@@ -1548,11 +1749,11 @@ pub fn from_db_rule(row: &DbCustomRule) -> anyhow::Result<CustomRule> {
         );
     }
 
-    // ENG-11: compile the script once, here. A script that does not compile,
-    // or that the dry run shows fails on every request, never matched before;
-    // a detecting rule would now fail closed on every request of its host.
-    // Refusing it here warns once instead. The 4 KiB limit is for new rules;
-    // a longer stored script still loads.
+    // ENG-11: compile the script once, here. A script that does not compile
+    // never matched before; refusing it here warns once. It is not run: a
+    // reload, and a cluster worker's rebuild every few seconds, cost compile
+    // time only. The 4 KiB limit is for new rules; a longer stored script
+    // still loads.
     if let Some(source) = source
         && source.len() > MAX_SCRIPT_BYTES
     {
@@ -1564,11 +1765,7 @@ pub fn from_db_rule(row: &DbCustomRule) -> anyhow::Result<CustomRule> {
         );
     }
     let script = source
-        .map(|source| {
-            let script = RuleScript::compile_stored(source)?;
-            script.dry_run(source)?;
-            Ok::<_, CustomRuleError>(script)
-        })
+        .map(RuleScript::compile_stored)
         .transpose()
         .with_context(|| format!("custom rule {} has an invalid script", row.id))?;
 
@@ -2241,6 +2438,24 @@ mod tests {
         assert!(block.check(&ctx_with("/public/admin", "")).is_none());
     }
 
+    impl RuleScript {
+        /// The script's result as a boolean, `()` being `false`; another
+        /// result is an error.
+        fn eval(&self, ctx: &RequestCtx) -> Result<bool, Box<rhai::EvalAltResult>> {
+            let value = self.run(ctx)?;
+            if value.is_unit() {
+                return Ok(false);
+            }
+            value.as_bool().map_err(|actual| {
+                Box::new(rhai::EvalAltResult::ErrorMismatchOutputType(
+                    "bool".into(),
+                    actual.into(),
+                    rhai::Position::NONE,
+                ))
+            })
+        }
+    }
+
     fn script_error(source: &str, ctx: &RequestCtx) -> rhai::EvalAltResult {
         match RuleScript::compile(source).expect("valid script").eval(ctx) {
             Ok(v) => panic!("{source}: expected an error, got {v}"),
@@ -2362,12 +2577,12 @@ mod tests {
             create(serde_json::json!([]), Some("path.starts_with(\"/api\")")),
         ];
         for rule in &ok {
-            assert_eq!(validate_custom_rule(rule), Ok(()));
+            assert_eq!(validate_settled(rule), Ok(()));
         }
         let mut with_status = create(serde_json::Value::Null, Some("true"));
         for status in [100, 403, 599] {
             with_status.action_status = Some(status);
-            assert_eq!(validate_custom_rule(&with_status), Ok(()));
+            assert_eq!(validate_settled(&with_status), Ok(()));
         }
     }
 
@@ -2454,7 +2669,8 @@ mod tests {
     // ── Fix round 2 (review findings 1-4) ────────────────────────────────────
 
     /// Finding 1: `sleep` from Rhai's core package held the worker thread, and
-    /// `sleep(1e300)` panicked. Every way of reaching it now fails at once.
+    /// `sleep(1e300)` panicked. Every way of reaching it now returns `()` at
+    /// once (round 4: it no longer fails, so the script goes on as before).
     #[test]
     fn scripts_cannot_sleep() {
         let ctx = make_ctx("/", "GET", "1.2.3.4");
@@ -2469,7 +2685,7 @@ mod tests {
             let started = Instant::now();
             let outcome = script.eval(&ctx);
             let elapsed = started.elapsed();
-            assert!(outcome.is_err(), "{source}: {outcome:?}");
+            assert!(matches!(outcome, Ok(true)), "{source}: {outcome:?}");
             assert!(
                 elapsed < std::time::Duration::from_millis(500),
                 "{source} took {elapsed:?}"
@@ -2503,7 +2719,7 @@ mod tests {
             r#"query == "sleep""#,
         ] {
             assert_eq!(
-                validate_custom_rule(&create(serde_json::Value::Null, Some(source))),
+                validate_settled(&create(serde_json::Value::Null, Some(source))),
                 Ok(()),
                 "{source}"
             );
@@ -2550,9 +2766,8 @@ mod tests {
     }
 
     /// Lead decision on round 2: a name that is not a request field is a
-    /// compile error, so a stored detecting rule with a typo is refused at
-    /// load (it never matched before) instead of failing closed on every
-    /// request.
+    /// compile error for a new rule. Round 4: a stored rule with such a typo
+    /// loads, and the typo is a missing name that does not match, as before.
     #[test]
     fn unknown_variables_are_refused_at_compile_time() {
         let typo = r#"paht == "/admin""#;
@@ -2561,10 +2776,9 @@ mod tests {
         assert!(err.to_string().contains("paht"), "{err}");
         let mut row = db_rule(serde_json::Value::Null);
         row.script = Some(typo.to_string());
-        let err = from_db_rule(&row)
-            .map(|_| ())
-            .expect_err("a stored typo is refused at load");
-        assert!(format!("{err:#}").contains(&row.id.to_string()), "{err:#}");
+        let engine = CustomRulesEngine::new();
+        engine.add_rule(from_db_rule(&row).expect("a stored typo loads"));
+        assert!(engine.check(&make_ctx("/admin", "GET", "1.2.3.4")).is_none());
         // Captured by a closure, too.
         assert!(RuleScript::compile(r#"query.split("&").some(|p| p == paht)"#).is_err());
 
@@ -2578,10 +2792,11 @@ mod tests {
         assert_eq!(names, SCRIPT_VARIABLES);
     }
 
-    /// Lead decision on round 2: `()` (an `if` without `else`) is `false`;
-    /// any other non-boolean result is an error and fails closed.
+    /// Lead decision on round 2: `()` (an `if` without `else`) is `false`.
+    /// Round 4: any other non-boolean result does not match, for every
+    /// action (it was an error that failed closed).
     #[test]
-    fn a_unit_result_is_false_and_other_results_fail_closed() {
+    fn a_unit_result_is_false_and_other_results_do_not_match() {
         let scripted = |id: &str, source: &str| CustomRule {
             script: Some(RuleScript::compile(source).expect("valid script")),
             conditions: Vec::new(),
@@ -2605,11 +2820,7 @@ mod tests {
         );
         let engine = CustomRulesEngine::new();
         engine.add_rule(scripted("string-result", "path"));
-        let detail = engine.check(&ctx_with("/y", "")).map(|m| m.result.detail);
-        assert!(
-            detail.as_deref().is_some_and(|d| d.contains("fails closed")),
-            "{detail:?}"
-        );
+        assert!(engine.check(&ctx_with("/y", "")).is_none());
     }
 
     #[test]
@@ -2650,16 +2861,18 @@ mod tests {
     #[test]
     fn script_errors_are_logged_as_bounded_escaped_excerpts() {
         let forged = "Error parsing integer number '1\nFAKE level=ERROR \u{1b}[31m\u{2028}\u{4e2d}'";
-        let excerpt = log_excerpt(forged);
+        let excerpt = log_excerpt(forged, ERROR_EXCERPT_BYTES);
         assert!(excerpt.chars().all(|c| c.is_ascii_graphic() || c == ' '), "{excerpt}");
         for escaped in [r"\n", r"\u{1b}", r"\u{2028}", r"\u{4e2d}"] {
             assert!(excerpt.contains(escaped), "{escaped} missing from {excerpt}");
         }
         let long = "x\n".repeat(1_000);
-        let excerpt = log_excerpt(&long);
-        assert!(excerpt.len() <= ERROR_EXCERPT_BYTES, "{}", excerpt.len());
-        assert!(excerpt.len() >= ERROR_EXCERPT_BYTES - 2, "{}", excerpt.len());
-        assert_eq!(log_excerpt("plain text"), "plain text");
+        for bound in [ERROR_EXCERPT_BYTES, LOAD_REASON_BYTES] {
+            let excerpt = log_excerpt(&long, bound);
+            assert!(excerpt.len() <= bound, "{}", excerpt.len());
+            assert!(excerpt.len() >= bound - 2, "{}", excerpt.len());
+        }
+        assert_eq!(log_excerpt("plain text", ERROR_EXCERPT_BYTES), "plain text");
     }
 
     /// Finding 3: a blank stored script failed to parse on every request, so
@@ -2727,7 +2940,7 @@ mod tests {
         assert!(format!("{err:#}").contains(&row.id.to_string()), "{err:#}");
     }
 
-    // ── The dry run at validation and load (R2-1) ────────────────────────────
+    // ── The dry run at validation (R2-1; round 4: not at load) ───────────────
 
     fn script_row(action: &str, script: &str) -> DbCustomRule {
         let mut row = db_rule(serde_json::Value::Null);
@@ -2754,11 +2967,11 @@ mod tests {
     /// A script that calls a function name no function has, calls a function
     /// with a number of arguments no function of that name takes, reads a
     /// property no type has, or whose result is neither a boolean nor `()`,
-    /// fails on every request. Such a rule never matched on 8a97424; failing
-    /// closed, it would block its whole host. Validation refuses it and the
-    /// load skips it.
+    /// fails on every request that reaches the failing place; such a rule did
+    /// not match there on 8a97424. Validation refuses it for every action; a
+    /// stored one loads (round 4) and does not match those requests.
     #[test]
-    fn scripts_that_fail_on_every_request_are_refused() {
+    fn misspellings_are_refused_at_validation_and_load_without_matching() {
         for (script, reason) in [
             (r#"path.startswith("/admin")"#, "`startswith`"),
             (r#"query.contain("union")"#, "`contain`"),
@@ -2777,25 +2990,15 @@ mod tests {
             ("path", "string"),
             ("content_length", "i64"),
         ] {
-            let refused = validate_custom_rule(&create(serde_json::Value::Null, Some(script)));
-            assert!(
-                refused.as_ref().is_err_and(|e| e.to_string().contains(reason)),
-                "{script}: {refused:?}"
-            );
             for action in ["block", "challenge", "log", "allow"] {
-                let row = script_row(action, script);
-                let skipped = from_db_rule(&row).map(|_| ()).map_err(|e| format!("{e:#}"));
+                let refused = validate_custom_rule(&create_as(action, script));
                 assert!(
-                    skipped
-                        .as_ref()
-                        .is_err_and(|e| e.contains(&row.id.to_string()) && e.contains(reason)),
-                    "{action} {script}: {skipped:?}"
+                    refused.as_ref().is_err_and(|e| e.to_string().contains(reason)),
+                    "{action} {script}: {refused:?}"
                 );
-                assert_eq!(
-                    detail(&reload(&[row]), "/index.html", "page=1"),
-                    None,
-                    "{action} {script}"
-                );
+                let engine = reload(&[script_row(action, script)]);
+                assert_eq!(engine.len(), 1, "{action} {script} loads");
+                assert_eq!(detail(&engine, "/index.html", "page=1"), None, "{action} {script}");
             }
         }
     }
@@ -2808,10 +3011,12 @@ mod tests {
     #[test]
     fn known_functions_on_missing_values_load() {
         let script = r#"path.split("/").get(2).contains("a")"#;
-        assert_eq!(
-            validate_custom_rule(&create(serde_json::Value::Null, Some(script))),
-            Ok(())
-        );
+        assert_eq!(validate_settled(&create_as("allow", script)), Ok(()));
+        // It fails on a plain `GET /`, where a Block rule would match.
+        assert!(matches!(
+            validate_custom_rule(&create_as("block", script)),
+            Err(CustomRuleError::ScriptFailsOnPlainRequest { .. })
+        ));
         let block = reload(&[script_row("block", script)]);
         assert_eq!(
             detail(&block, "/x/admin", "").as_deref(),
@@ -2842,8 +3047,9 @@ mod tests {
     }
 
     /// Errors that depend on the request (an index past the end, a number that
-    /// does not parse) are not refused: such a rule loads and fails closed on
-    /// the requests that cause them.
+    /// does not parse) are not missing names: such a rule loads and fails
+    /// closed on the requests that cause them. Validation refuses a detecting
+    /// rule whose script fails that way on a plain `GET /` (round 4).
     #[test]
     fn request_dependent_errors_load_and_fail_closed() {
         for (script, hit, miss, failing) in [
@@ -2855,9 +3061,12 @@ mod tests {
             ),
             ("query.parse_int() > 5", ("/", "9"), ("/", "1"), ("/", "abc")),
         ] {
-            assert_eq!(
-                validate_custom_rule(&create(serde_json::Value::Null, Some(script))),
-                Ok(()),
+            assert_eq!(validate_settled(&create_as("allow", script)), Ok(()), "{script}");
+            assert!(
+                matches!(
+                    validate_custom_rule(&create_as("block", script)),
+                    Err(CustomRuleError::ScriptFailsOnPlainRequest { .. })
+                ),
                 "{script}"
             );
             let engine = reload(&[script_row("block", script)]);
@@ -2886,7 +3095,7 @@ mod tests {
             r#"Fn("contains").call(path, "api")"#,
         ] {
             assert_eq!(
-                validate_custom_rule(&create(serde_json::Value::Null, Some(script))),
+                validate_settled(&create(serde_json::Value::Null, Some(script))),
                 Ok(()),
                 "{script}"
             );
@@ -2904,9 +3113,10 @@ mod tests {
     }
 
     /// The 23 scripts the round-2 review found to compile and to agree with
-    /// 8a97424 still validate, load and give the same results.
+    /// 8a97424 still validate, for every action, load and give the same
+    /// results.
     #[test]
-    fn legitimate_scripts_pass_the_dry_run() {
+    fn legitimate_scripts_validate_and_load() {
         let mut ctx = ctx_with("/api/users", "id=1&q=x");
         ctx.method = "POST".into();
         ctx.headers.insert("user-agent".into(), "Mozilla".into());
@@ -2938,53 +3148,67 @@ mod tests {
             (r#"Fn("contains").call(path, "api")"#, true),
             (r#"query.split("&").filter(|p| p.contains(method)).len() == 0"#, true),
         ] {
-            assert_eq!(
-                validate_custom_rule(&create(serde_json::Value::Null, Some(script))),
-                Ok(()),
-                "{script}"
-            );
+            for action in ["block", "challenge", "log", "allow"] {
+                assert_eq!(
+                    validate_settled(&create_as(action, script)),
+                    Ok(()),
+                    "{action} {script}"
+                );
+            }
             let rule = from_db_rule(&script_row("block", script)).expect(script);
             let verdict = rule.script.as_ref().map(|s| s.eval(&ctx).map_err(|e| e.to_string()));
             assert_eq!(verdict, Some(Ok(expected)), "{script}");
         }
     }
 
-    /// The dry run is an evaluation like any other, under the sandbox's limits
-    /// and its `sleep`. Neither failure is refused: a limit or a run-time
-    /// error may depend on the request, so the rule loads and fails closed.
+    /// The validation run is an evaluation like any other, under the
+    /// sandbox's limits and its `sleep`. A sandbox limit there is a failure
+    /// like any other: a detecting rule is refused, an Allow rule accepted,
+    /// and a stored Block rule fails closed.
     #[test]
     fn the_dry_run_runs_in_the_sandbox() {
-        for script in [
-            r#"Fn("sl" + "eep").call(30) == ()"#,
-            r"path.pad(2_000_000, 'x').len() > 0",
-        ] {
-            let started = Instant::now();
-            let engine = reload(&[script_row("block", script)]);
+        let built = r#"Fn("sl" + "eep").call(30) == ()"#;
+        let started = Instant::now();
+        assert_eq!(validate_settled(&create_as("block", built)), Ok(()));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+
+        let limit = r"path.pad(2_000_000, 'x').len() > 0";
+        assert!(matches!(
+            validate_custom_rule(&create_as("block", limit)),
+            Err(CustomRuleError::ScriptFailsOnPlainRequest { .. })
+        ));
+        assert_eq!(validate_settled(&create_as("allow", limit)), Ok(()));
+        let failed = detail(&reload(&[script_row("block", limit)]), "/", "");
+        assert!(
+            failed.as_deref().is_some_and(|d| d.contains("fails closed")),
+            "{failed:?}"
+        );
+    }
+
+    /// Only a plain name written in the script is a missing name: not an
+    /// operator applied to other types, not a closure (its name is
+    /// generated), not a name request data builds. Those failures may depend
+    /// on the request, so a detecting rule fails closed on them.
+    #[test]
+    fn only_names_written_in_the_script_are_refused() {
+        for script in ["path - 1", r#"(|p| p == "/").call()"#, "Fn(method).call(path)"] {
+            assert_eq!(validate_settled(&create_as("allow", script)), Ok(()), "{script}");
             assert!(
-                started.elapsed() < std::time::Duration::from_secs(10),
-                "{script}: {:?}",
-                started.elapsed()
+                matches!(
+                    validate_custom_rule(&create_as("block", script)),
+                    Err(CustomRuleError::ScriptFailsOnPlainRequest { .. })
+                ),
+                "{script}"
             );
-            let failed = detail(&engine, "/", "");
+            let failed = detail(&reload(&[script_row("block", script)]), "/", "");
             assert!(
                 failed.as_deref().is_some_and(|d| d.contains("fails closed")),
                 "{script}: {failed:?}"
             );
-        }
-    }
-
-    /// The dry run refuses only a plain name written in the script: not an
-    /// operator applied to other types, not a closure (its name is
-    /// generated), not a name request data builds.
-    #[test]
-    fn only_names_written_in_the_script_are_refused() {
-        for script in ["path - 1", r#"(|p| p == "/").call()"#, "Fn(method).call(path)"] {
-            assert_eq!(
-                validate_custom_rule(&create(serde_json::Value::Null, Some(script))),
-                Ok(()),
-                "{script}"
-            );
-            assert!(from_db_rule(&script_row("block", script)).is_ok(), "{script}");
         }
     }
 
@@ -3004,11 +3228,7 @@ mod tests {
             r#"path.split("/").get(2).len > 3"#,
             r#"#{"/admin": #{flag: true}}[path].flag"#,
         ] {
-            assert_eq!(
-                validate_custom_rule(&create(serde_json::Value::Null, Some(script))),
-                Ok(()),
-                "{script}"
-            );
+            assert_eq!(validate_settled(&create_as("allow", script)), Ok(()), "{script}");
             let engine = reload(&[script_row("allow", script)]);
             assert_eq!(detail(&engine, "/", ""), None, "{script}");
         }
@@ -3019,9 +3239,31 @@ mod tests {
     }
 
     /// R2-2: a rule skipped at load is named in the warning by id, name and
-    /// action, with the reason, and its name cannot break the line.
+    /// action, with the reason in its own escaped field (R3-4), and its name
+    /// cannot break the line.
     #[test]
     fn a_skipped_rule_is_named_in_the_warning() {
+        let mut row = script_row("block", "path ==");
+        row.name = "Block admin\nFAKE line".into();
+        let error = from_db_rule(&row).map(|_| ()).expect_err("a syntax error");
+        let logged = warnings(|| warn_not_loaded(&row, &error));
+        assert_eq!(logged.lines().count(), 1, "{logged}");
+        for part in [
+            "Custom rule skipped at load, so it is not enforced ",
+            "rule_id=00000000-0000-0000-0000-000000000000",
+            r#"rule_name="Block admin\nFAKE line""#,
+            r#"action="block""#,
+            "reason=custom rule 00000000-0000-0000-0000-000000000000 has an invalid script: script is not a \
+             valid expression",
+        ] {
+            assert!(logged.contains(part), "{part}: {logged}");
+        }
+    }
+
+    // ── Round 4: failure classes (design 2026-12-10) ─────────────────────────
+
+    /// Lines a `tracing` subscriber wrote while `f` ran on this thread.
+    fn warnings(f: impl FnOnce()) -> String {
         #[derive(Clone, Default)]
         struct Lines(Arc<parking_lot::Mutex<Vec<u8>>>);
         impl std::io::Write for Lines {
@@ -3039,20 +3281,664 @@ mod tests {
             .with_writer(move || writer.clone())
             .with_ansi(false)
             .finish();
-        let mut row = script_row("block", r#"path.startswith("/admin")"#);
-        row.name = "Block admin\nFAKE line".into();
-        let error = from_db_rule(&row).map(|_| ()).expect_err("an unknown function");
-        tracing::subscriber::with_default(subscriber, || warn_not_loaded(&row, &error));
-        let logged = String::from_utf8(lines.0.lock().clone()).expect("UTF-8");
-        assert_eq!(logged.lines().count(), 1, "{logged}");
-        for part in [
-            "Custom rule skipped at load, so it is not enforced",
-            "rule_id=00000000-0000-0000-0000-000000000000",
-            r#"rule_name="Block admin\nFAKE line""#,
-            r#"action="block""#,
-            "`startswith`",
+        tracing::subscriber::with_default(subscriber, f);
+        String::from_utf8(lines.0.lock().clone()).expect("UTF-8")
+    }
+
+    fn request(method: &str, path: &str, query: &str, content_type: &str, user_agent: &str) -> RequestCtx {
+        let mut ctx = ctx_with(path, query);
+        ctx.method = method.into();
+        if !content_type.is_empty() {
+            ctx.headers.insert("content-type".into(), content_type.into());
+        }
+        if !user_agent.is_empty() {
+            ctx.headers.insert("user-agent".into(), user_agent.into());
+        }
+        ctx
+    }
+
+    fn create_as(action: &str, script: &str) -> CreateCustomRule {
+        let mut rule = create(serde_json::Value::Null, Some(script));
+        rule.action = Some(action.into());
+        rule
+    }
+
+    /// [`validate_custom_rule`] for a script that takes far fewer steps than
+    /// the validation bound: a `ScriptBudget` refusal can then only be the
+    /// 50 ms wall bound hit while the test thread was descheduled, so it is
+    /// retried (twice at most) instead of failing a loaded test run.
+    fn validate_settled(rule: &CreateCustomRule) -> Result<(), CustomRuleError> {
+        let mut result = validate_custom_rule(rule);
+        for _ in 0..2 {
+            if result != Err(CustomRuleError::ScriptBudget) {
+                break;
+            }
+            result = validate_custom_rule(rule);
+        }
+        result
+    }
+
+    /// A stored rule, loaded as a reload loads it; panics if it is skipped.
+    fn stored(action: &str, script: &str) -> CustomRulesEngine {
+        let engine = CustomRulesEngine::new();
+        let rule = from_db_rule(&script_row(action, script)).unwrap_or_else(|e| panic!("{script}: {e:#}"));
+        engine.add_rule(rule);
+        engine
+    }
+
+    fn verdict(engine: &CustomRulesEngine, ctx: &RequestCtx) -> Option<String> {
+        engine.check(ctx).map(|m| m.result.detail)
+    }
+
+    const MATCHED: &str = "Custom rule 'r' matched";
+    const FAILED_CLOSED: &str = "Custom rule 'r' matched: its script failed, so the rule fails closed";
+
+    /// `f` run on another thread, or `None` if it does not finish within
+    /// `limit` (a hung native call cannot be interrupted).
+    fn within<T: Send + 'static>(limit: std::time::Duration, f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(limit).ok()
+    }
+
+    /// The fastest of three runs of `f`, so a test thread descheduled once
+    /// does not fail a timing bound.
+    fn fastest(mut f: impl FnMut()) -> std::time::Duration {
+        (0..3)
+            .map(|_| {
+                let started = Instant::now();
+                f();
+                started.elapsed()
+            })
+            .min()
+            .unwrap_or_default()
+    }
+
+    /// `script` on `ctx` returns `Ok(true)` (checked on another thread first,
+    /// so a hang or a panic fails the test instead of stalling it) in under
+    /// 50 ms.
+    fn true_at_once(script: &str, ctx: &RequestCtx) {
+        let compiled = RuleScript::compile(script).expect("valid script");
+        let (first, request) = (compiled.clone(), ctx.clone());
+        let outcome = within(std::time::Duration::from_secs(5), move || {
+            first.eval(&request).map_err(|e| e.to_string())
+        });
+        assert_eq!(outcome, Some(Ok(true)), "{script}");
+        let elapsed = fastest(|| assert!(matches!(compiled.eval(ctx), Ok(true)), "{script}"));
+        assert!(elapsed < std::time::Duration::from_millis(50), "{script}: {elapsed:?}");
+    }
+
+    /// The nine Block scripts of the round-3 review (R3-1) and the request
+    /// each one matched on v0.3.1.
+    fn short_circuit_cases() -> Vec<(&'static str, RequestCtx)> {
+        vec![
+            (
+                r#"query.contains("union") || query.contain("select")"#,
+                request("GET", "/search", "q=1 union select 2", "", ""),
+            ),
+            (
+                r#"path.ends_with(".php") || query.contain("cmd=")"#,
+                request("GET", "/wp-login.php", "", "", ""),
+            ),
+            (
+                r#"user_agent.contains("sqlmap") || user_agent.contain("nikto")"#,
+                request("GET", "/", "", "", "sqlmap/1.7"),
+            ),
+            (
+                r#"(method == "GET" && query.contain("debug")) || (method == "POST" && content_type.contains("xml"))"#,
+                request("POST", "/api", "", "application/xml", ""),
+            ),
+            (
+                r#"path.starts_with("/admin") || path.lenght > 2000"#,
+                request("GET", "/admin/users", "", "", ""),
+            ),
+            (
+                r#"path.contains("/.git/") || user_agent.contains()"#,
+                request("GET", "/.git/config", "", "", ""),
+            ),
+            (
+                r#"if path == "/" { query.contain("x") } else { path.contains("admin") }"#,
+                request("GET", "/admin", "", "", ""),
+            ),
+            (
+                r#"if path == "/" { 0 } else { path.contains("admin") }"#,
+                request("GET", "/admin", "", "", ""),
+            ),
+            (
+                r#"#{"/": "home", "/admin": #{locked: true}}[path].locked == true"#,
+                request("GET", "/admin", "", "", ""),
+            ),
+        ]
+    }
+
+    /// T-1: a misspelt name that a request skips (`||`, a branch) does not
+    /// cost the rule the requests it matched on v0.3.1: the rule loads and
+    /// matches its attack request.
+    #[test]
+    fn short_circuited_misspellings_keep_matching_their_attacks() {
+        for (script, attack) in short_circuit_cases() {
+            let engine = stored("block", script);
+            assert_eq!(verdict(&engine, &attack).as_deref(), Some(MATCHED), "{script}");
+        }
+    }
+
+    /// T-2: on a request that reaches the misspelling (or gets a non-boolean
+    /// result) the rule does not match, as on v0.3.1. The map lookup of the
+    /// ninth script may depend on the request, so it fails closed (design
+    /// 1.4, the first I2 residual).
+    #[test]
+    fn short_circuited_misspellings_do_not_match_plain_requests() {
+        let cases = short_circuit_cases();
+        let (map_lookup, plain) = cases.split_last().expect("nine cases");
+        for (script, _) in plain {
+            let engine = stored("block", script);
+            for ctx in [ctx_with("/", ""), ctx_with("/index.html", "page=1")] {
+                assert_eq!(verdict(&engine, &ctx), None, "{script} on {}?{}", ctx.path, ctx.query);
+            }
+        }
+        let engine = stored("block", map_lookup.0);
+        assert_eq!(verdict(&engine, &ctx_with("/", "")).as_deref(), Some(FAILED_CLOSED));
+    }
+
+    /// The unconditional misspellings of the round-3 review (`r3_typos_refused`).
+    const TYPOS: [&str; 22] = [
+        r#"path.startswith("/admin")"#,
+        r#"query.contain("union")"#,
+        "path.contains()",
+        r#"type_of(path, 1) == "string""#,
+        r#"path.starts_with("/a", 1)"#,
+        "path.len(1) > 3",
+        "path.lenght > 3",
+        "query.length > 100",
+        r#"method.to_upper == "GET""#,
+        "path.Len > 3",
+        r#"query.split("&").some(|p| p.lenght > 3)"#,
+        r#"query.split("&").some(|p| p.contains())"#,
+        r#"Fn("startswith").call(path, "/a")"#,
+        r#"call(Fn("contains"), path)"#,
+        r#"Fn("contains").curry(path).call()"#,
+        r#"path.split("/").get() == "x""#,
+        "content_length.len > 3",
+        "is_def_var() ",
+        "Fn() == ()",
+        "path",
+        "content_length",
+        r#"query.split("&")"#,
+    ];
+
+    /// T-3: stored, the unconditional misspellings load and never match, as
+    /// on v0.3.1. `content_length.len` is a type error (some type has `len`),
+    /// so it fails closed (design 1.4).
+    #[test]
+    fn stored_misspellings_load_and_do_not_match() {
+        let requests = [
+            ctx_with("/", ""),
+            request("GET", "/admin/x", "id=1&cmd=ls", "", "sqlmap"),
+            request("POST", "/api/v1", "a=1", "application/json", "Mozilla"),
+        ];
+        for script in TYPOS {
+            let engine = stored("block", script);
+            let expected = (script == "content_length.len > 3").then_some(FAILED_CLOSED);
+            for ctx in &requests {
+                assert_eq!(verdict(&engine, ctx).as_deref(), expected, "{script} on {}", ctx.path);
+            }
+        }
+    }
+
+    /// T-4: a misspelt variable in a branch requests skip no longer costs a
+    /// stored rule its working clause; validation still refuses it.
+    #[test]
+    fn stored_misspelt_variables_load_leniently() {
+        let script = r#"path.contains("/admin") || paht == "x""#;
+        let engine = stored("block", script);
+        assert_eq!(verdict(&engine, &ctx_with("/admin", "")).as_deref(), Some(MATCHED));
+        let logged = warnings(|| assert_eq!(verdict(&engine, &ctx_with("/", "")), None));
+        assert!(logged.contains("class=\"missing_name\""), "{logged}");
+        assert!(logged.contains("paht"), "{logged}");
+        let refused = validate_custom_rule(&create(serde_json::Value::Null, Some(script)));
+        assert!(matches!(refused, Err(CustomRuleError::Script(_))), "{refused:?}");
+    }
+
+    /// T-5: a closure that captures the variable it iterates fails whatever
+    /// the request holds; it does not match, as on v0.3.1.
+    #[test]
+    fn data_races_do_not_match() {
+        let engine = stored(
+            "block",
+            r#"query.split("&").filter(|x| query.split("&").filter(|y| y == x).len() > 1).len() > 0"#,
+        );
+        for query in ["", "a", "a&b&a"] {
+            assert_eq!(verdict(&engine, &ctx_with("/", query)), None, "{query}");
+        }
+    }
+
+    /// T-6: in a script that can produce a map, a property error may depend
+    /// on the request, so it fails closed; a client cannot use one to skip a
+    /// later clause.
+    #[test]
+    fn property_errors_in_map_capable_scripts_fail_closed() {
+        let json = stored(
+            "block",
+            r#"parse_json(query).user.role == "admin" || query.contains("union")"#,
+        );
+        assert_eq!(
+            verdict(&json, &ctx_with("/", r#"{"user":"x","p":"union"}"#)).as_deref(),
+            Some(FAILED_CLOSED)
+        );
+        assert_eq!(
+            verdict(&json, &ctx_with("/", r#"{"user":{"role":"admin"}}"#)).as_deref(),
+            Some(MATCHED)
+        );
+        assert_eq!(verdict(&json, &ctx_with("/", r#"{"user":{"role":"x"}}"#)), None);
+
+        let literal = stored(
+            "block",
+            r#"#{"/": "home", "/admin": #{locked: true}}[path].locked == true || query.contains("union")"#,
+        );
+        assert_eq!(
+            verdict(&literal, &ctx_with("/", "union")).as_deref(),
+            Some(FAILED_CLOSED)
+        );
+    }
+
+    /// T-7: a result that is neither a boolean nor `()` is no match, for
+    /// every action.
+    #[test]
+    fn non_boolean_results_do_not_match() {
+        let block = stored("block", "path");
+        assert_eq!(verdict(&block, &ctx_with("/", "")), None);
+        assert_eq!(verdict(&block, &ctx_with("/admin", "")), None);
+        let branch = stored("block", r#"if path == "/" { 0 } else { path.contains("admin") }"#);
+        assert_eq!(verdict(&branch, &ctx_with("/", "")), None);
+        assert_eq!(verdict(&branch, &ctx_with("/admin", "")).as_deref(), Some(MATCHED));
+        let allow = stored("allow", "path");
+        assert_eq!(verdict(&allow, &ctx_with("/", "")), None);
+    }
+
+    /// T-8: errors that request data causes still fail closed for detecting
+    /// rules, and never make an Allow rule match.
+    #[test]
+    fn data_dependent_errors_still_fail_closed() {
+        for (script, path, query) in [
+            ("query.parse_int() > 5", "/", "abc"),
+            (r#"path.split("/")[5] == "x""#, "/a", ""),
+            ("parse_json(query).a.b == 1", "/", "{}"),
         ] {
-            assert!(logged.contains(part), "{part}: {logged}");
+            let ctx = ctx_with(path, query);
+            assert_eq!(
+                verdict(&stored("block", script), &ctx).as_deref(),
+                Some(FAILED_CLOSED),
+                "{script}"
+            );
+            assert_eq!(verdict(&stored("allow", script), &ctx), None, "{script}");
+        }
+    }
+
+    /// T-10: `sleep` does nothing, however it is reached, so a script that
+    /// calls it behaves as on v0.3.1 without holding the worker.
+    #[test]
+    fn sleep_does_nothing() {
+        let engine = stored("block", r#"sleep(2) == () && path.contains("/admin")"#);
+        for (path, expected) in [("/admin", Some(MATCHED)), ("/", None)] {
+            let elapsed = fastest(|| assert_eq!(verdict(&engine, &ctx_with(path, "")).as_deref(), expected, "{path}"));
+            assert!(elapsed < std::time::Duration::from_millis(50), "{path}: {elapsed:?}");
+        }
+        for script in [
+            "sleep(1e300) == ()",
+            "sleep(9223372036854775807) == ()",
+            r#"Fn("sl" + "eep").call(30) == ()"#,
+            r#"call(Fn("sleep"), 1e300) == ()"#,
+            "(2).sleep() == ()",
+            "2.sleep() == ()",
+        ] {
+            true_at_once(script, &ctx_with("/", ""));
+        }
+    }
+
+    /// T-11: `pad` with an empty padding string returns, leaving the string as
+    /// it is (on Rhai 1.27 it never returned); other padding is unchanged.
+    #[test]
+    fn padding_with_an_empty_string_returns() {
+        for (script, query, path) in [
+            (r#"path.pad(10, "") == () && path == "/""#, "", "/"),
+            (r#"path.pad(10, query) == () && path == "/""#, "", "/"),
+            (r#"path.pad(4, "ab") == () && path == "/aba""#, "", "/"),
+            (r#"path.pad(3, "ab") == () && path == "/ab""#, "", "/"),
+        ] {
+            true_at_once(script, &ctx_with(path, query));
+        }
+        let err = script_error(r#"path.pad(2_000_000, "x") == ()"#, &ctx_with("/", ""));
+        assert!(matches!(err, rhai::EvalAltResult::ErrorDataTooLarge(..)), "{err}");
+    }
+
+    /// T-12: a map literal as large as an array literal compiles, so a stored
+    /// rule with a long map (v0.3.1 had no map limit) still loads; a map a
+    /// request makes larger than that fails closed.
+    #[test]
+    fn large_map_literals_load() {
+        let entries = (0..1_100)
+            .map(|i| format!("\"/p{i}\": true"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let engine = stored("block", &format!("#{{{entries}}}[path] == true"));
+        assert_eq!(verdict(&engine, &ctx_with("/p7", "")).as_deref(), Some(MATCHED));
+        assert_eq!(verdict(&engine, &ctx_with("/x", "")), None);
+
+        let keys = (0..70_000).map(|i| format!("\"k{i}\":0")).collect::<Vec<_>>().join(",");
+        let json = stored("block", "parse_json(query).k1 == 1");
+        assert_eq!(
+            verdict(&json, &ctx_with("/", &format!("{{{keys}}}"))).as_deref(),
+            Some(FAILED_CLOSED)
+        );
+        assert_eq!(MAX_SCRIPT_MAP_LEN, 65_536);
+        assert_eq!(SANDBOX.max_map_size(), 65_536);
+    }
+
+    /// T-13: a new detecting rule whose script fails on a plain `GET /` would
+    /// block requests like it, so validation refuses it; an Allow rule's
+    /// failure is no match, so it is accepted. Misspellings and non-boolean
+    /// results are refused for every action.
+    #[test]
+    fn validation_refuses_detecting_scripts_that_fail_on_a_plain_request() {
+        for script in [
+            "query.parse_int() > 5",
+            "path.chars().filter(|c| c == 'a').len() > 0",
+            "content_length.len > 3",
+        ] {
+            for action in ["block", "challenge", "log"] {
+                let refused = validate_custom_rule(&create_as(action, script)).map_err(|e| e.to_string());
+                assert!(
+                    refused
+                        .as_ref()
+                        .is_err_and(|e| e.contains("plain GET / request") && e.contains("Guard the failing call")),
+                    "{action} {script}: {refused:?}"
+                );
+            }
+            assert_eq!(validate_settled(&create_as("allow", script)), Ok(()), "{script}");
+        }
+        for script in TYPOS.iter().filter(|s| **s != "content_length.len > 3") {
+            for action in ["block", "challenge", "log", "allow"] {
+                assert!(
+                    validate_custom_rule(&create_as(action, script)).is_err(),
+                    "{action} {script}"
+                );
+            }
+        }
+    }
+
+    /// The round-3 review's nested closures: about a million closure calls on
+    /// any request, independent of its data.
+    fn nested_closures(n: usize) -> String {
+        format!(
+            r#"blob({n}, 120).as_string().split("").map(|a| blob({n}, 120).as_string().split("").some(|b| false)).len() < 0"#
+        )
+    }
+
+    /// The 51 further legitimate scripts of the round-3 review.
+    const LEGITIMATE_EXTRA: [&str; 51] = [
+        "path.len > 3",
+        "path.len() > 3",
+        "len(path) > 3",
+        "path.is_empty()",
+        "query.is_empty",
+        r#"path.ends_with(".php") || path.ends_with(".bak")"#,
+        r#"path.index_of("..") >= 0"#,
+        r#"query.sub_string(0, 3) == "id=""#,
+        r#"query.to_upper().contains("CMD")"#,
+        r#"user_agent.to_lower().contains("sqlmap")"#,
+        r#"path.split("/").len() > 3"#,
+        r#"path.split("/").get(1) == "api""#,
+        r#"path.split("/")[1] == "api""#,
+        r#"content_type.split(";")[0] == "application/json""#,
+        r#"method in ["POST", "PUT"]"#,
+        r#"["POST", "PUT"].contains(method)"#,
+        r#"ip.starts_with("198.51.") || ip.starts_with("10.")"#,
+        r#"ip.split(".")[0].parse_int() == 198"#,
+        "content_length >= 1_000",
+        "content_length.to_string().len() > 3",
+        r#"query.split("&").map(|p| p.split("=")[0]).contains("cmd")"#,
+        r#"query.split("&").all(|p| p.len() < 100)"#,
+        r#"query.split("&").reduce(|s, p| s + p.len(), 0) > 10"#,
+        r#"query.split("&").index_of(|p| p.starts_with("cmd")) >= 0"#,
+        r#"query.split("&").find(|p| p.starts_with("cmd")) != ()"#,
+        "path.chars().filter(|c| c == '/').len() > 2",
+        "path.contains('/')",
+        r#"(path + "?" + query).contains("cmd")"#,
+        "`${path}?${query}`.len() > 20",
+        r#"Fn("starts_with").call(path, "/api")"#,
+        r#"call(Fn("contains"), path, "api")"#,
+        r#"Fn("contains").curry(path).call("api")"#,
+        r#"type_of(path) == "string""#,
+        r#"is_def_fn("x", 1) == false && content_length >= 0"#,
+        r#"#{"/admin": true}[path] == true"#,
+        "#{a: 1}.b == ()",
+        r#"path.split("/").get(5) == ()"#,
+        r#"switch method { "GET" | "HEAD" => false, _ => query.contains("cmd") }"#,
+        r#"!path.starts_with("/static") && method != "GET""#,
+        r#"query.split("&").some(|p| p in ["cmd=ls", "cmd=id"])"#,
+        "query.parse_int() > 5",
+        r#"parse_json(query).cmd == "x""#,
+        r#"user_agent.split(" ").some(|t| t.starts_with("sqlmap"))"#,
+        r#"referer.len() == 0 || referer.starts_with("https://example.com")"#,
+        r#"host.ends_with(".internal")"#,
+        "timestamp().elapsed >= 0.0",
+        "max(content_length, 10) > 100",
+        "abs(content_length - 2048) < 10",
+        r#"query.split("&").filter(|p| p.len() > 0).map(|p| p.to_upper()).contains("CMD=LS")"#,
+        "path.trim() == ()",
+        r#"path.split("/").retain(|s| s != "") == () || true"#,
+    ];
+
+    /// T-14: the dry run at validation is bounded in steps (closure bodies
+    /// included) and time; the legitimate scripts of rounds 2 and 3 validate.
+    /// Three of them fail on a plain `GET /` and are refused as detecting
+    /// rules (T-13); all of them validate as Allow rules.
+    #[test]
+    fn validation_is_bounded_and_accepts_legitimate_scripts() {
+        let script = nested_closures(1024);
+        let started = Instant::now();
+        let refused = validate_custom_rule(&create(serde_json::Value::Null, Some(&script))).map_err(|e| e.to_string());
+        let elapsed = started.elapsed();
+        assert!(
+            refused.as_ref().is_err_and(|e| e.contains("validation budget")),
+            "{refused:?}"
+        );
+        assert!(elapsed < std::time::Duration::from_secs(2), "{elapsed:?}");
+
+        let fails_on_a_plain_request = [
+            "path.chars().filter(|c| c == '/').len() > 2",
+            "query.parse_int() > 5",
+            r#"parse_json(query).cmd == "x""#,
+        ];
+        for script in LEGITIMATE_EXTRA {
+            assert_eq!(validate_settled(&create_as("allow", script)), Ok(()), "{script}");
+            let as_block = validate_settled(&create_as("block", script));
+            if fails_on_a_plain_request.contains(&script) {
+                assert!(as_block.is_err(), "{script}");
+            } else {
+                assert_eq!(as_block, Ok(()), "{script}");
+            }
+        }
+    }
+
+    /// T-15: `parse_json` reads standard JSON only and never evaluates its
+    /// input; a Block rule fails closed on input it cannot parse.
+    #[test]
+    fn parse_json_reads_json_only() {
+        let script = RuleScript::compile("parse_json(query)").expect("valid script");
+        for input in [r#"{"a": type_of(1)}"#, r#"{"a": sleep(1)}"#, r#"{"a": "x".pad(9, "")}"#] {
+            let (compiled, ctx) = (script.clone(), ctx_with("/", input));
+            let outcome = within(std::time::Duration::from_secs(5), move || {
+                compiled.run(&ctx).map(|_| ()).map_err(|e| e.to_string())
+            });
+            assert!(outcome.as_ref().is_some_and(Result::is_err), "{input}: {outcome:?}");
+            let ctx = ctx_with("/", input);
+            let elapsed = fastest(|| assert!(script.run(&ctx).is_err(), "{input}"));
+            assert!(elapsed < std::time::Duration::from_millis(50), "{input}: {elapsed:?}");
+            let engine = stored("block", r#"parse_json(query).a == "x""#);
+            assert_eq!(
+                verdict(&engine, &ctx_with("/", input)).as_deref(),
+                Some(FAILED_CLOSED),
+                "{input}"
+            );
+        }
+        let map = script.run(&ctx_with("/", r#"{"a":1}"#)).expect("JSON");
+        assert!(map.is_map(), "{map:?}");
+    }
+
+    /// T-16: stored and client text cannot break a warning line.
+    #[test]
+    fn warnings_escape_stored_and_request_text() {
+        let row = db_rule(serde_json::json!([
+            {"field": "path\n2026-12-10T00:00:00Z ERROR forged line", "operator": "eq", "value": "x"}
+        ]));
+        let error = from_db_rule(&row).map(|_| ()).expect_err("an unknown field");
+        let logged = warnings(|| warn_not_loaded(&row, &error));
+        assert_eq!(logged.lines().count(), 1, "{logged}");
+        assert!(logged.contains(r"path\n2026-12-10"), "{logged}");
+
+        let mut row = script_row("block", r#"query.contains("union") || query.contain("select")"#);
+        row.name = "Block admin\nFAKE line".into();
+        let engine = CustomRulesEngine::new();
+        engine.add_rule(from_db_rule(&row).expect("loads"));
+        let logged = warnings(|| assert_eq!(engine.check(&ctx_with("/", "")).map(|_| ()), None));
+        assert_eq!(logged.lines().count(), 1, "{logged}");
+        assert!(logged.contains(r#"rule_name="Block admin\nFAKE line""#), "{logged}");
+    }
+
+    /// Rhai's own function metadata for the sandbox.
+    fn sandbox_metadata() -> Vec<serde_json::Value> {
+        let json = SANDBOX.gen_fn_metadata_to_json(true).expect("metadata");
+        let doc: serde_json::Value = serde_json::from_str(&json).expect("JSON");
+        doc.get("functions")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .expect("a function list")
+    }
+
+    /// T-17: the table of function names and argument counts is exactly what
+    /// Rhai reports for the sandbox, so a change in Rhai's signature text
+    /// cannot go unnoticed.
+    #[test]
+    fn the_function_table_matches_rhai_metadata() {
+        let mut from_rhai: Vec<(String, usize)> = sandbox_metadata()
+            .iter()
+            .map(|f| {
+                let name = f
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .expect("a name")
+                    .to_owned();
+                let params = usize::try_from(
+                    f.get("numParams")
+                        .and_then(serde_json::Value::as_u64)
+                        .expect("numParams"),
+                )
+                .expect("small");
+                (name, params)
+            })
+            .collect();
+        let mut table: Vec<(String, usize)> = SANDBOX_FUNCTIONS
+            .iter()
+            .flat_map(|(name, arities)| arities.iter().map(move |n| (name.clone(), *n)))
+            .collect();
+        from_rhai.sort();
+        table.sort();
+        assert!(from_rhai.len() > 500, "{}", from_rhai.len());
+        assert_eq!(table, from_rhai);
+    }
+
+    /// T-18 (the signature half): a sandbox function that returns a map takes
+    /// a map, so only the names `map_capable` looks for make a map from
+    /// nothing.
+    #[test]
+    fn only_map_arguments_give_maps() {
+        let mut map_returning = 0;
+        for f in sandbox_metadata() {
+            if f.get("returnType").and_then(serde_json::Value::as_str) != Some("Map") {
+                continue;
+            }
+            map_returning += 1;
+            let params = f
+                .get("params")
+                .and_then(serde_json::Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            assert!(
+                params.iter().any(|p| p
+                    .get("type")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|t| t.contains("Map"))),
+                "{f}"
+            );
+        }
+        assert!(map_returning > 0);
+    }
+
+    /// T-18 (the script half): the names that can make a map from nothing,
+    /// and a map literal, make a script map-capable; nothing else does.
+    #[test]
+    fn map_capable_scripts_are_recognised() {
+        for (script, capable) in [
+            (r"parse_json(query).a == 1", true),
+            ("get_fn_metadata_list().len() > 0", true),
+            (r#"Fn("contains").call(path, "a")"#, true),
+            ("#{a: 1}.a == 1", true),
+            (r#"path.lenght > 3 && query.contains("x")"#, false),
+            ("my_parse_json_x == 1 || Fnx == 1 || path.len > 3", false),
+            (r#"query.split("&").some(|p| p.lenght > 3)"#, false),
+        ] {
+            let compiled = RuleScript::compile_stored(script).expect("compiles");
+            assert_eq!(compiled.map_capable, capable, "{script}");
+        }
+        let words = identifiers(r#"path.lenght>3||"a b".contains(x_1)//Fn(""#);
+        let mut sorted: Vec<&str> = words.iter().map(AsRef::as_ref).collect();
+        sorted.sort_unstable();
+        assert_eq!(sorted, ["Fn", "a", "b", "contains", "lenght", "path", "x_1"]);
+    }
+
+    /// T-19: loading never runs a script, so a slow script costs no load time.
+    #[test]
+    fn loading_does_not_run_the_script() {
+        let row = script_row("block", &nested_closures(1024));
+        let started = Instant::now();
+        assert!(from_db_rule(&row).is_ok());
+        let elapsed = started.elapsed();
+        assert!(elapsed < std::time::Duration::from_millis(100), "{elapsed:?}");
+    }
+
+    /// T-20: the load skips a stored row only when it cannot be run as
+    /// written; every other stored script loads.
+    #[test]
+    fn load_refusals_are_limited_to_rows_that_cannot_run() {
+        let mut refused = vec![
+            db_rule(serde_json::json!({"not": "a list"})),
+            db_rule(serde_json::json!([{"field": "path", "operator": "regex", "value": "([unclosed"}])),
+            script_row("block", &format!("user_agent == \"{}\"", "a".repeat(64 * 1024))),
+            script_row("block", "path =="),
+            script_row("block", r#"eval("true") || path == "/x""#),
+        ];
+        let mut blank_allow = script_row("allow", " ");
+        blank_allow.conditions = serde_json::json!([{"field": "path", "operator": "eq", "value": "/x"}]);
+        refused.push(blank_allow);
+        for row in &refused {
+            let error = from_db_rule(row).map(|_| ()).expect_err("refused");
+            let logged = warnings(|| warn_not_loaded(row, &error));
+            assert_eq!(logged.lines().count(), 1, "{logged}");
+            assert!(
+                logged.contains("Custom rule skipped at load, so it is not enforced"),
+                "{logged}"
+            );
+        }
+        for script in [
+            r#"path.startswith("/admin")"#,
+            r#"paht == "/admin""#,
+            "path",
+            r#"query.split("&").filter(|x| query.split("&").filter(|y| y == x).len() > 1).len() > 0"#,
+        ] {
+            assert!(from_db_rule(&script_row("block", script)).is_ok(), "{script}");
         }
     }
 }
