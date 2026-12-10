@@ -1738,6 +1738,11 @@ async fn r4_2_a_declared_wide_charset_must_match_the_zero_bytes() -> TestResult 
 /// (`00 20` is U+2000, `00 30` is U+3000), followed by a UTF-16LE document,
 /// was read by its bytes as UTF-16BE noise while Json.NET skips the
 /// whitespace and reads the document. At `1e882eb` every row was `Allow`.
+///
+/// B58: a body that names its byte order (`charset=utf-16le`) is read by
+/// Lane 1 in that order whatever its first bytes show, so Lane 1 may refuse
+/// its injection (in `body(transcoded)`) before the scanner refuses its
+/// charset. Either refusal holds the request.
 #[tokio::test]
 async fn r5_1_an_orderless_utf16_charset_is_little_endian() -> TestResult {
     let engine = shipped_engine()?;
@@ -1760,7 +1765,11 @@ async fn r5_1_an_orderless_utf16_charset_is_little_endian() -> TestResult {
                 let mut body = lead.to_vec();
                 body.extend_from_slice(&utf16(document, false, false));
                 let verdict = drive_body(&engine, Some(content_type), &body).await;
-                if !verdict.failed_closed("charset") {
+                let read_in_its_order = content_type.ends_with("utf-16le")
+                    && verdict.blocked()
+                    && verdict.rule == "SQLI-001"
+                    && verdict.detail.contains("body(transcoded");
+                if !verdict.failed_closed("charset") && !read_in_its_order {
                     wrong.push(format!("{content_type} document {n} lead {lead:02X?}: {verdict:?}"));
                 }
             }
