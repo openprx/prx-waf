@@ -1543,16 +1543,18 @@ async fn utf16_text_bodies_are_decoded_in_every_window() -> TestResult {
 ///   `UTF-16LE` and Python's `utf-16-le` read the declared order and the
 ///   mark as a character, `TextDecoder` and .NET's `StreamReader` the mark's.
 /// - Two `charset` parameters: Spring and Python keep the last. Since B61
-///   such a declaration is refused (`BODY-CHARSET-001`, `several`) in the
-///   header phase on every host, before a body byte is read, rather than
-///   read in every width named.
+///   such a declaration is refused in the header phase on every host, before
+///   a body byte is read, rather than read in every width named: by the
+///   charset floor (`BODY-CHARSET-001`, `several`) on Lane 1 alone, and by
+///   CRS-920530 or CRS-920480 (B59), which run before the floor, with the
+///   CRS on.
 ///
 /// CJK padding shows the other byte order's zero-byte pattern, which the
 /// decision followed before. Every row is blocked, when small and at 900 KB,
 /// by `SQLI-001` on Lane 1 alone and by any rule with the CRS on, and every
-/// two-parameter row by the charset floor; the controls (a `charset` that
-/// fixes the order, no mark) and a UTF-8 mark, which is no UTF-16 mark, were
-/// blocked before too.
+/// two-parameter row at the header; the controls (a `charset` that fixes the
+/// order, no mark) and a UTF-8 mark, which is no UTF-16 mark, were blocked
+/// before too.
 #[tokio::test]
 async fn an_order_no_charset_fixes_is_read_both_ways() -> TestResult {
     let engine = shipped_engine()?;
@@ -1671,11 +1673,14 @@ async fn an_order_no_charset_fixes_is_read_both_ways() -> TestResult {
                 let walk = walk(&engine, &host, &req).await;
                 let line = format!("{label}, {size}, {host_label}");
                 println!("{line}: {}", walk.describe());
-                let floor = walk.block().is_some_and(|step| {
-                    matches!(step.at, At::Header) && rule_id(&step.decision) == Some("BODY-CHARSET-001")
+                let at_header = walk.block().is_some_and(|step| {
+                    let rule = rule_id(&step.decision);
+                    matches!(step.at, At::Header)
+                        && (rule == Some("BODY-CHARSET-001")
+                            || (!lane1_alone && matches!(rule, Some("CRS-920530" | "CRS-920480"))))
                 });
                 let expected = if label.starts_with("P22") {
-                    floor
+                    at_header
                 } else {
                     walk.blocked() && (!lane1_alone || sqli(&walk))
                 };
