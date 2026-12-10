@@ -46,8 +46,12 @@ concurrency:
 
 # Read-only by default: this workflow never writes to the repository. Crash
 # reproducers leave as build artifacts, not commits, because a committed
-# reproducer for an unfixed parser bug is a published exploit. The one job that
-# needs more (`notify-soak-failure`) asks for `issues: write` itself.
+# reproducer for an unfixed parser bug is a published exploit. They are also
+# never public: this repository's logs and artifacts are readable by anyone, so
+# fuzzer output goes to a file on the runner, and the only thing that is
+# uploaded is that file and the crash inputs sealed with age to the public keys
+# in `.github/fuzz-recipients.txt` (`.github/scripts/fuzz-seal.sh`). The one job
+# that needs more (`notify-soak-failure`) asks for `issues: write` itself.
 permissions:
   contents: read
 
@@ -88,6 +92,15 @@ env:
   # the run summary the moment the pin becomes unnecessary.
   # ---------------------------------------------------------------------------
   FUZZ_NIGHTLY: nightly-2026-07-23
+
+  # age, from the official release tarball, not apt: the recipients are
+  # post-quantum hybrid keys (`age1pq1...`), which Ubuntu's packaged age 1.1.x
+  # cannot encrypt to, and apt versions drift with the runner image.
+  # Checksum source: the `digest` field of the linux-amd64 asset in the GitHub
+  # release API for FiloSottile/age v1.4.0, confirmed against a locally
+  # downloaded copy of the tarball. To bump, change both lines together.
+  AGE_VERSION: v1.4.0
+  AGE_SHA256: 63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd
 
 jobs:
   fuzz:
@@ -140,6 +153,28 @@ jobs:
         env:
           RUSTUP_TOOLCHAIN: ${{ env.FUZZ_NIGHTLY }}
         run: cargo install cargo-fuzz --locked --version ^0.13
+
+      - name: Install age
+        run: |
+          set -euo pipefail
+          dl="$RUNNER_TEMP/age-dl"
+          mkdir -p "$dl" "$RUNNER_TEMP/age-bin"
+          curl --proto '=https' --tlsv1.2 -fsSL -o "$dl/age.tar.gz" \
+            "https://github.com/FiloSottile/age/releases/download/${AGE_VERSION}/age-${AGE_VERSION}-linux-amd64.tar.gz"
+          # Verify before extracting; a mismatch fails the job.
+          echo "${AGE_SHA256}  $dl/age.tar.gz" | sha256sum --check --strict -
+          tar -xzf "$dl/age.tar.gz" -C "$dl"
+          install -m 0755 "$dl/age/age" "$dl/age/age-keygen" "$dl/age/age-plugin-pq" "$RUNNER_TEMP/age-bin/"
+          echo "$RUNNER_TEMP/age-bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/age-bin/age" --version
+
+      # Proves, on every job, that sealing works: a fixture crash file with a
+      # marker string is sealed to the committed recipients plus a throwaway
+      # post-quantum key made on this runner, must not show in the ciphertext or
+      # the step output, and must decrypt with the throwaway identity. A broken
+      # sealing path is caught on the next push, not on the next crash.
+      - name: Self-test crash sealing
+        run: .github/scripts/fuzz-seal.sh self-test
 
       - name: Determine run length
         id: budget
@@ -208,6 +243,19 @@ jobs:
           restore-keys: |
             fuzz-corpus-${{ matrix.target }}-
 
+      # Fuzzer output never reaches the public log: on a crash libFuzzer prints
+      # the input as hex, ASCII and Base64, its file name is the input's SHA-1,
+      # and the panic text and stack trace point at the bug. It goes to a file
+      # that `Seal crash output` encrypts. The public log gets the build output,
+      # the `stat::` counters on success, and one word from a fixed vocabulary
+      # on failure.
+      - name: Build ${{ matrix.target }}
+        working-directory: fuzz
+        env:
+          RUSTUP_TOOLCHAIN: ${{ env.FUZZ_NIGHTLY }}
+          TARGET: ${{ matrix.target }}
+        run: cargo fuzz build "${TARGET}"
+
       # Corpus arguments: libFuzzer writes new units only into the FIRST
       # directory, so `corpus/` is the throwaway working set and `seeds/` is
       # mounted read-only alongside it. That keeps the committed seeds curated.
@@ -241,12 +289,15 @@ jobs:
           # rather than relative to the fuzz working directory.
           PRX_WAF_FUZZ_RULES_DIR: ${{ github.workspace }}/rules/owasp-crs
         run: |
-          set -euo pipefail
+          set -uo pipefail
           mkdir -p "corpus/${TARGET}"
           dict_arg=()
           if [ -f "dictionaries/${TARGET}.dict" ]; then
             dict_arg=("-dict=dictionaries/${TARGET}.dict")
           fi
+          log="${RUNNER_TEMP}/fuzz-${TARGET}.log"
+          : > "$log"
+          status=0
           cargo fuzz run "${TARGET}" \
             "corpus/${TARGET}" "seeds/${TARGET}" \
             -- \
@@ -256,7 +307,16 @@ jobs:
             -len_control=0 \
             -timeout=25 \
             -rss_limit_mb=4096 \
-            -print_final_stats=1
+            -print_final_stats=1 \
+            >> "$log" 2>&1 || status=$?
+          if [ "$status" -eq 0 ]; then
+            grep -a '^stat::' "$log" || true
+            exit 0
+          fi
+          : > "${RUNNER_TEMP}/fuzz-${TARGET}.failed"
+          class="$("${GITHUB_WORKSPACE}/.github/scripts/fuzz-seal.sh" classify "$log")"
+          echo "::error::Fuzz target ${TARGET} failed (${class}); details are in the encrypted artifact"
+          exit "$status"
 
       # Bound what the cache above saves: a soak's corpus grows without limit
       # (tens of thousands of units), and the cache has a 10GB/repo cap shared
@@ -277,54 +337,87 @@ jobs:
           RUSTUP_TOOLCHAIN: ${{ env.FUZZ_NIGHTLY }}
           TARGET: ${{ matrix.target }}
           PRX_WAF_FUZZ_RULES_DIR: ${{ github.workspace }}/rules/owasp-crs
-        run: cargo fuzz cmin "${TARGET}" "corpus/${TARGET}"
+        run: |
+          set -uo pipefail
+          log="${RUNNER_TEMP}/fuzz-${TARGET}.log"
+          status=0
+          # Output goes to the same sealed log as the fuzz step: a corpus unit
+          # that crashes here prints the input just like a fuzz run does.
+          cargo fuzz cmin "${TARGET}" "corpus/${TARGET}" >> "$log" 2>&1 || status=$?
+          if [ "$status" -ne 0 ]; then
+            : > "${RUNNER_TEMP}/fuzz-${TARGET}.failed"
+            echo "::error::cmin for ${TARGET} failed; details are in the encrypted artifact"
+            exit "$status"
+          fi
 
       # `always()`, not `failure()`.
       #
       # A crash reproducer is the only artefact of a fuzz run that cannot be
       # regenerated: libFuzzer found that input by chance and the next run will
-      # not find it again. So the upload must survive every way this job can
-      # end, and `failure()` does not — it is false while the job is being
-      # cancelled, which is exactly what a `timeout-minutes: 60` overrun and a
-      # `cancel-in-progress` concurrency cancel both are. Those two are the runs
-      # most likely to be holding a reproducer nobody has seen: a target that
-      # crashes late in a 1800s soak, or one that has already written
-      # `crash-*` and then hung on the next input until the clock ran out.
-      # Only `always()` (or an explicit `cancelled()`) runs a step during
-      # cancellation.
+      # not find it again. So sealing must survive every way this job can end,
+      # and `failure()` does not: it is false while the job is being cancelled,
+      # which is exactly what a `timeout-minutes: 60` overrun and a
+      # `cancel-in-progress` concurrency cancel both are. Those are the runs
+      # most likely to be holding a reproducer nobody has seen. Only `always()`
+      # (or an explicit `cancelled()`) runs a step during cancellation.
       #
-      # On a clean run this step still executes and finds nothing; the existing
-      # `if-no-files-found: ignore` makes that a no-op rather than a red X, so
-      # the cost of the wider condition is one skipped upload per green run.
+      # Nothing is uploaded in the clear. The step tars `fuzz/artifacts/<target>/`
+      # and the fuzzer log and encrypts the stream with
+      # `age -R .github/fuzz-recipients.txt`, into
+      # `fuzz-crash-<target>-<run id>.tar.age` (no part of the name comes from
+      # the input). It prints only that name and the ciphertext SHA-256. If the
+      # recipients file is missing or empty, or age or tar fails, it writes and
+      # uploads nothing and the job is red. On a clean run there is nothing to
+      # seal and the step is a no-op.
       #
+      # Retrieval (a maintainer holding an identity listed in the recipients):
+      #   gh run download <run id> -n fuzz-crash-<target>-<run id>
+      #   age -d -i <identity file> -o crash.tar fuzz-crash-<target>-<run id>.tar.age
+      #   tar -xf crash.tar     # artifacts/<target>/crash-*, fuzz-<target>.log
+      #   cargo +nightly fuzz run <target> artifacts/<target>/<file>
+      - name: Seal crash output
+        id: seal_crash
+        if: always()
+        env:
+          TARGET: ${{ matrix.target }}
+          RUN_ID: ${{ github.run_id }}
+          OUT_DIR: ${{ runner.temp }}/sealed-crash
+        run: .github/scripts/fuzz-seal.sh seal crash
+
       # 90 days rather than 30 because 30 nearly lost the 2026-07-27 soak crash:
       # a scheduled run reports to no pull request, and that one sat unread for
       # over a day before anyone looked. A reproducer for a remotely reachable
       # panic has to outlive a holiday, not a weekend. 90 is GitHub's ceiling
       # for public repositories; a repository configured lower simply clamps.
-      - name: Upload crash reproducers
-        if: always()
+      # Only the sealed directory is uploaded, and only if sealing succeeded.
+      - name: Upload sealed crash output
+        if: always() && steps.seal_crash.outcome == 'success'
         uses: actions/upload-artifact@v7
         with:
-          name: fuzz-artifacts-${{ matrix.target }}-${{ github.run_id }}
-          path: |
-            fuzz/artifacts/${{ matrix.target }}/
+          name: fuzz-crash-${{ matrix.target }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/sealed-crash/*.tar.age
           if-no-files-found: ignore
           retention-days: 90
 
-      # The corpus the soak grew (already minimized above) is worth a
-      # human-inspectable copy alongside the cache: an artifact can be
-      # browsed/downloaded from the run summary without `gh cache`, and it
-      # survives even if the cache entry above is later evicted. The cache
-      # step, not this artifact, is what actually carries the corpus into the
-      # *next* run — nothing reads this artifact back in. Not committed — it
-      # is tens of thousands of files, and `seeds/` is the curated set instead.
-      - name: Upload grown corpus
+      # The corpus the soak grew (already minimized above) is kept as a copy
+      # next to the cache, sealed too: the corpus holds the inputs that lead
+      # towards a crash. The cache step, not this artifact, is what carries the
+      # corpus into the *next* run; nothing reads this artifact back in.
+      - name: Seal grown corpus
+        id: seal_corpus
         if: github.event_name == 'schedule' && always()
+        env:
+          TARGET: ${{ matrix.target }}
+          RUN_ID: ${{ github.run_id }}
+          OUT_DIR: ${{ runner.temp }}/sealed-corpus
+        run: .github/scripts/fuzz-seal.sh seal corpus
+
+      - name: Upload sealed corpus
+        if: github.event_name == 'schedule' && always() && steps.seal_corpus.outcome == 'success'
         uses: actions/upload-artifact@v7
         with:
           name: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
-          path: fuzz/corpus/${{ matrix.target }}/
+          path: ${{ runner.temp }}/sealed-corpus/*.tar.age
           if-no-files-found: ignore
           retention-days: 14
 
@@ -358,24 +451,47 @@ jobs:
     permissions:
       contents: read
       issues: write
+      # Read the run's job list to name the failing targets.
+      actions: read
     steps:
       - name: File or update the soak-failure issue
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
 
+          # The body is fixed text plus target names and the run id. It never
+          # carries an input, a hash of one, a stack frame or panic text: this
+          # issue is public, and the crash stays sealed. Target names come from
+          # the job names ("Soak — <target>"), kept only if they look like one.
+          targets=$(gh api "repos/${REPO}/actions/runs/${RUN_ID}/jobs" --paginate \
+            --jq '.jobs[] | select(.conclusion == "failure" and (.name | startswith("Soak"))) | .name' \
+            | sed 's/^Soak[^A-Za-z0-9_]*//' | grep -E '^[a-z0-9_]+$' || true)
+          list=""
+          for t in $targets; do
+            list="${list}
+          - \`${t}\`: sealed artifact \`fuzz-crash-${t}-${RUN_ID}\`, if the fuzzer produced one"
+          done
+          [ -n "$list" ] || list="
+          - see the run for the failing targets"
+
           body="The scheduled fuzz soak failed: ${RUN_URL}
+
+          Failing targets:${list}
 
           Treat a soak crash as a remote denial of service until the reachability
           question is answered: the fuzz targets drive the production request
           path, so an input that kills the target is an input a request can
-          carry. The crash reproducer is attached to the run as
-          \`fuzz-artifacts-<target>-<run id>\` and expires in 90 days; download
-          it before then and reproduce with
-          \`cargo +nightly fuzz run <target> <file>\`."
+          carry. The reproducer and the fuzzer log are not public: they are in the
+          encrypted run artifact, which expires in 90 days. A maintainer with an
+          age identity listed in \`.github/fuzz-recipients.txt\` retrieves it with:
+
+          - \`gh run download ${RUN_ID} -n fuzz-crash-<target>-${RUN_ID}\`
+          - \`age -d -i <identity> -o crash.tar fuzz-crash-<target>-${RUN_ID}.tar.age\`
+          - \`tar -xf crash.tar\`"
 
           existing=$(gh issue list --repo "$REPO" --state open --label fuzz-soak \
             --limit 1 --json number --jq '.[0].number // empty')
