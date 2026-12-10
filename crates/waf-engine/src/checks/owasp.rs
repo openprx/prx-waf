@@ -1987,15 +1987,15 @@ const MULTIPART_STRICT_RULE_NAME: &str = "Multipart request body failed strict v
 ///
 /// `scanned` is the body-phase scanner's output for this window, which
 /// carried the parse across the windows before it; without it the buffer is
-/// read whole, as the body from its first byte.
+/// read on its own ([`multipart::parse_buffer`]).
 ///
-/// Only a buffer that carries body bytes can fail: `ModSecurity`'s multipart
-/// processor never runs without a body, and the header phase, which has none,
-/// must not refuse what the body phase has not seen. A header-level error
-/// fails any window that shows body bytes (see [`OWASPCheck::check_with_body`]
-/// for `log_only_mode`). A body-level error (see
+/// Whether the buffer fails is [`multipart::strict_refusal`]'s decision,
+/// the one a host without the CRS takes in the engine's charset floor (B61
+/// I6): only a buffer that carries body bytes can fail; a header-level
+/// error fails any window that shows body bytes; a body-level error (see
 /// [`multipart::MultipartScanner`]) is reported once, by the window that
-/// found it, and the scanner reads the rest of the body raw.
+/// found it, and the scanner reads the rest of the body raw; and a `log_only`
+/// host logs each error once per request.
 ///
 /// [`StrictError::NoParts`] has one more source: a buffer that starts the
 /// body and ends before any part opened. `window` is `None` (not a window, so
@@ -2015,44 +2015,26 @@ fn multipart_envelope(
     scanned: Option<MultipartWindow>,
     window: Option<BodyWindow>,
 ) -> (Option<MultipartWindow>, Option<(StrictError, Option<u64>)>) {
-    let has_body = !ctx.body_preview.is_empty();
-    match content_type.map_or(Boundary::NotMultipart, multipart::boundary) {
-        Boundary::NotMultipart => (None, None),
-        Boundary::Strict(error) => (None, has_body.then_some((error, None))),
+    let Some(content_type) = content_type else {
+        return (None, None);
+    };
+    let buffer = multipart::StrictBuffer {
+        len: u64::try_from(ctx.body_preview.len()).unwrap_or(u64::MAX),
+        window: window.map(|window| window.offset),
+        log_only: ctx.host_config.log_only_mode,
+    };
+    let (envelope, scan) = match multipart::boundary(content_type) {
+        Boundary::NotMultipart => return (None, None),
+        Boundary::Strict(error) => (None, multipart::EnvelopeScan::Refused(error)),
         Boundary::Declared(boundary) => {
-            let starts_body = window.is_none_or(|window| window.offset == 0);
             let envelope = scanned.unwrap_or_else(|| {
-                let mut envelope = multipart::parse(&ctx.body_preview, boundary, content_type);
-                // Read on its own, a later window is a slice: its first byte
-                // is not the body's, and neither is its first 64 KiB, nor
-                // the offset 0 a request `charset` is refused at.
-                if !starts_body
-                    && matches!(
-                        envelope.strict,
-                        Some((StrictError::NoParts, _) | (StrictError::PartCharset, 0))
-                    )
-                {
-                    envelope.strict = None;
-                }
-                envelope
+                multipart::parse_buffer(&ctx.body_preview, boundary, content_type, buffer.starts_body())
             });
-            let error = envelope.strict.map(|(error, at)| (error, Some(at))).or_else(|| {
-                let end = u64::try_from(ctx.body_preview.len()).unwrap_or(u64::MAX);
-                (has_body && starts_body && envelope.partless).then_some((StrictError::NoParts, Some(end)))
-            });
-            // The header phase: a blocking host refuses a request `charset`
-            // the scanner refuses before the body is sent; a `log_only` one
-            // logs it once, with the first body bytes, as the scanner
-            // refuses it there.
-            let error = error.or_else(|| {
-                (!has_body && window.is_none() && !ctx.host_config.log_only_mode)
-                    .then(|| content_type.and_then(multipart::refuse_request_charset))
-                    .flatten()
-                    .map(|(error, at)| (error, Some(at)))
-            });
-            (Some(envelope), error)
+            let scan = multipart::EnvelopeScan::of(&envelope);
+            (Some(envelope), scan)
         }
-    }
+    };
+    (envelope, multipart::strict_refusal(content_type, scan, buffer))
 }
 
 /// The security-event record of a strict multipart refusal; `at` is the body
@@ -5578,16 +5560,14 @@ impl OWASPCheck {
         // each error is logged once per request and the rules read every
         // window after it: the scanner hands a body-level error over once,
         // and a header-level one, which every window shows, is logged by the
-        // buffer that starts the body. Blocking, every window refuses it.
+        // buffer that starts the body ([`multipart::strict_refusal`] decides
+        // both). Blocking, every window refuses it.
         //
         // Logging, the window that holds the error is read by the rules too,
         // as `ModSecurity` in `DetectionOnly` goes on with the phase after
         // 200003: its audit lines are written, 200003's first, and the
         // refusal stays the window's result.
-        let starts_body = window.is_none_or(|window| window.offset == 0);
-        if let Some(error) = view.multipart_error
-            && (starts_body || error.1.is_some() || !ctx.host_config.log_only_mode)
-        {
+        if let Some(error) = view.multipart_error {
             let refusal = multipart_strict_detection(ctx, error);
             if !ctx.host_config.log_only_mode {
                 return Some(refusal);

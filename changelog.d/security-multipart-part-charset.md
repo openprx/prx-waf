@@ -5,7 +5,7 @@
   rules read such a field as its raw bytes while origins that decode a field
   by one of them (ASP.NET Core, busboy, Jetty, Tomcat, Django, Spring,
   commons-fileupload) read the text. A field that declares UTF-16 or UTF-32
-  (under any name the JDK, Python, .NET, WHATWG or `iconv-lite` accept), has
+  (under any name on the WAF's UTF-16 and UTF-32 table), has
   no `charset` of its own in a request that declares one, or opens with their
   byte-order mark, is now also read transcoded, beside its bytes, in both byte
   orders where its `charset` fixes none or a mark contradicts it.

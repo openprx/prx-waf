@@ -178,6 +178,127 @@ pub fn parse(body: &[u8], boundary: &str, content_type: Option<&str>) -> Multipa
     MultipartScanner::new(boundary, content_type).feed(body, 0)
 }
 
+/// Read one buffer of a request on its own: the whole body, or one gateway
+/// window the multipart scanner did not read (a `multipart/*` type the
+/// structured-body scanner routes elsewhere).
+///
+/// Read on its own, a later window is a slice: its first byte is not the
+/// body's, and neither is its first 64 KiB, nor the offset 0 a request
+/// `charset` is refused at, so [`StrictError::NoParts`] and that refusal are
+/// dropped from a buffer that does not start the body.
+pub fn parse_buffer(body: &[u8], boundary: &str, content_type: &str, starts_body: bool) -> MultipartWindow {
+    let mut envelope = parse(body, boundary, Some(content_type));
+    if !starts_body
+        && matches!(
+            envelope.strict,
+            Some((StrictError::NoParts, _) | (StrictError::PartCharset, 0))
+        )
+    {
+        envelope.strict = None;
+    }
+    envelope
+}
+
+// ── The strict decision ───────────────────────────────────────────────────────
+
+/// What the strict decision reads of a `multipart/*` request's envelope in
+/// one buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnvelopeScan {
+    /// The `Content-Type` pins no boundary down ([`Boundary::Strict`]).
+    Refused(StrictError),
+    /// The envelope as read up to the end of the buffer.
+    Read {
+        /// The first strict error, handed over once, by the buffer that
+        /// found it, with its body offset.
+        strict: Option<(StrictError, u64)>,
+        /// No part had opened by the end of the buffer.
+        partless: bool,
+    },
+}
+
+impl EnvelopeScan {
+    /// The scan of one [`MultipartWindow`].
+    #[must_use]
+    pub const fn of(window: &MultipartWindow) -> Self {
+        Self::Read {
+            strict: window.strict,
+            partless: window.partless,
+        }
+    }
+}
+
+/// Where one buffer of a request sits, for the strict decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StrictBuffer {
+    /// The buffer's length; zero in the header phase.
+    pub len: u64,
+    /// The body offset of a gateway window; `None` for the header phase or a
+    /// whole-body buffer.
+    pub window: Option<u64>,
+    /// The host logs instead of refusing (`log_only_mode`).
+    pub log_only: bool,
+}
+
+impl StrictBuffer {
+    /// Whether the buffer starts the body: a whole body, or the window at
+    /// offset 0.
+    #[must_use]
+    pub const fn starts_body(self) -> bool {
+        match self.window {
+            None => true,
+            Some(offset) => offset == 0,
+        }
+    }
+}
+
+/// The strict multipart refusal of one buffer of a `multipart/*` request,
+/// and the body offset that decided it when the body did: the one decision
+/// (B61 I6) the CRS phase and, on a host without the CRS, the charset floor
+/// both take, so the host type decides only which phase refuses.
+///
+/// Only a buffer that carries body bytes can fail: `ModSecurity`'s multipart
+/// processor never runs without a body, and the header phase, which has
+/// none, must not refuse what the body phase has not seen. So:
+///
+/// * a `Content-Type` that pins no boundary down fails every buffer with
+///   body bytes;
+/// * the first error the scanner latched fails the buffer that found it, at
+///   its offset;
+/// * [`StrictError::NoParts`] fails a buffer that starts the body and ends
+///   before any part opened, at its end: a later window legitimately holds
+///   no delimiter line, the middle of a large upload;
+/// * in the header phase a blocking host refuses a request `charset` the
+///   scanner refuses ([`refuse_request_charset`], counted), before the body
+///   is sent; a `log_only` host logs it with the first body bytes, where the
+///   scanner refuses it at offset 0.
+///
+/// A `log_only` host logs each error once per request: an error without an
+/// offset, which every buffer shows, only in the buffer that starts the
+/// body.
+#[must_use]
+pub fn strict_refusal(
+    content_type: &str,
+    scan: EnvelopeScan,
+    buffer: StrictBuffer,
+) -> Option<(StrictError, Option<u64>)> {
+    let has_body = buffer.len > 0;
+    let starts_body = buffer.starts_body();
+    let error = match scan {
+        EnvelopeScan::Refused(error) => has_body.then_some((error, None)),
+        EnvelopeScan::Read { strict, partless } => strict
+            .map(|(error, at)| (error, Some(at)))
+            .or_else(|| (has_body && starts_body && partless).then_some((StrictError::NoParts, Some(buffer.len))))
+            .or_else(|| {
+                (!has_body && buffer.window.is_none() && !buffer.log_only)
+                    .then(|| refuse_request_charset(content_type))
+                    .flatten()
+                    .map(|(error, at)| (error, Some(at)))
+            }),
+    };
+    error.filter(|(_, at)| starts_body || at.is_some() || !buffer.log_only)
+}
+
 /// Lossy UTF-8 view of a slice, borrowing whenever it already is UTF-8.
 fn text(bytes: &[u8]) -> Cow<'_, str> {
     String::from_utf8_lossy(bytes)
@@ -2185,5 +2306,102 @@ mod tests {
         ] {
             let _ = boundary(content_type);
         }
+    }
+
+    /// B61 I6: the one strict decision both the CRS phase and the charset
+    /// floor take, per buffer: what fails, at which offset, and on a
+    /// `log_only` host only once.
+    #[test]
+    fn the_strict_decision() {
+        const PLAIN: &str = "multipart/form-data; boundary=b";
+        let buffer = |len: u64, window: Option<u64>, log_only: bool| StrictBuffer { len, window, log_only };
+        let refused = EnvelopeScan::Refused(StrictError::DuplicateBoundary);
+        let read = |strict, partless| EnvelopeScan::Read { strict, partless };
+        for log_only in [false, true] {
+            // The header phase has no body and refuses no boundary error.
+            assert_eq!(strict_refusal(PLAIN, refused, buffer(0, None, log_only)), None);
+            // A boundary error fails the buffer that starts the body...
+            for window in [None, Some(0)] {
+                assert_eq!(
+                    strict_refusal(PLAIN, refused, buffer(10, window, log_only)),
+                    Some((StrictError::DuplicateBoundary, None))
+                );
+            }
+            // ...and every later one on a blocking host only.
+            assert_eq!(
+                strict_refusal(PLAIN, refused, buffer(10, Some(61_440), log_only)),
+                (!log_only).then_some((StrictError::DuplicateBoundary, None))
+            );
+            // A latched error fails the buffer that found it, at its offset,
+            // whatever the host.
+            for window in [None, Some(0), Some(61_440)] {
+                assert_eq!(
+                    strict_refusal(
+                        PLAIN,
+                        read(Some((StrictError::Parts, 70_000)), false),
+                        buffer(10, window, log_only)
+                    ),
+                    Some((StrictError::Parts, Some(70_000)))
+                );
+            }
+            // No part: only a buffer with bytes that starts the body, at its end.
+            assert_eq!(
+                strict_refusal(PLAIN, read(None, true), buffer(65_536, Some(0), log_only)),
+                Some((StrictError::NoParts, Some(65_536)))
+            );
+            assert_eq!(
+                strict_refusal(PLAIN, read(None, true), buffer(65_536, Some(61_440), log_only)),
+                None
+            );
+            assert_eq!(strict_refusal(PLAIN, read(None, true), buffer(0, None, log_only)), None);
+            assert_eq!(
+                strict_refusal(PLAIN, read(None, false), buffer(10, Some(0), log_only)),
+                None
+            );
+            // A refused request `charset`: in the header phase on a blocking
+            // host only; a `log_only` one logs the scanner's refusal at
+            // offset 0 with the first bytes.
+            let utf7 = "multipart/form-data; boundary=b; charset=utf-7";
+            assert_eq!(
+                strict_refusal(utf7, read(None, false), buffer(0, None, log_only)),
+                (!log_only).then_some((StrictError::PartCharset, Some(0)))
+            );
+            assert_eq!(
+                strict_refusal(utf7, read(None, false), buffer(0, Some(0), log_only)),
+                None
+            );
+            assert_eq!(
+                strict_refusal(PLAIN, read(None, false), buffer(0, None, log_only)),
+                None
+            );
+        }
+    }
+
+    /// B61 A2.6 N2: the gateway folds repeated `Content-Type` lines with
+    /// `, `; a folded multipart type pins no boundary down.
+    #[test]
+    fn a_folded_content_type_is_a_strict_error() {
+        assert_eq!(
+            boundary("multipart/form-data; boundary=b, multipart/form-data; boundary=c"),
+            Boundary::Strict(StrictError::DuplicateBoundary)
+        );
+        assert_eq!(
+            boundary("multipart/form-data; boundary=b, text/plain; charset=utf-16"),
+            Boundary::Strict(StrictError::InvalidBoundary)
+        );
+    }
+
+    /// A later window read on its own drops `no_parts` and the request
+    /// `charset` refusal at offset 0, which only the body's start shows.
+    #[test]
+    fn a_later_buffer_read_on_its_own_starts_nothing() {
+        let utf7 = "multipart/form-data; boundary=b; charset=utf-7";
+        let field = b"--b\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nx\r\n--b--\r\n";
+        assert_eq!(
+            parse_buffer(field, "b", utf7, true).strict,
+            Some((StrictError::PartCharset, 0))
+        );
+        assert_eq!(parse_buffer(field, "b", utf7, false).strict, None);
+        assert!(parse_buffer(b"hello world", "b", "multipart/form-data; boundary=b", true).partless);
     }
 }

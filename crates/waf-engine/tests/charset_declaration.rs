@@ -14,6 +14,7 @@
 //! registry, and the counter deltas asserted below must be this request's.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -47,9 +48,18 @@ const CRS_CHARSET_RULES: [&str; 3] = ["CRS-920470", "CRS-920480", "CRS-920530"];
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn engine() -> Result<WafEngine, AnyError> {
+    engine_with(None)
+}
+
+/// The engine, with `content_security.uninspectable_body` set to
+/// `uninspectable_body` when given.
+fn engine_with(uninspectable_body: Option<&str>) -> Result<WafEngine, AnyError> {
     let _ = metrics::init(&MetricsConfig::default());
     std::env::set_current_dir(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."))?;
-    let config = load_config("configs/default.toml")?;
+    let mut config = load_config("configs/default.toml")?;
+    if let Some(policy) = uninspectable_body {
+        policy.clone_into(&mut config.content_security.uninspectable_body);
+    }
     let mut content_security = RuntimeContentSecurityConfig::compile(&config.content_security)?;
     let t = Instant::now();
     content_security.lane2_clock = Lane2Clock::from_fn(move || t);
@@ -1311,7 +1321,9 @@ fn sweep_spellings(name: &str) -> [String; 4] {
 /// bare, quoted, quoted with a backslash, single-quoted and padded, with and
 /// without a year suffix; alone, beside a second `charset`, hidden from the
 /// RFC 9110 reader, or without a media type; on text and on routed JSON and
-/// XML.
+/// XML. Then, on text and JSON, the quote shapes CRS-920480 reads past (a
+/// quote on one side only, a quote inside quotes) and a space or a tab
+/// inside the name (R3-1).
 fn sweep_shapes(spelling: &str) -> Vec<String> {
     let mut out = Vec::new();
     for suffix in ["", ":2024"] {
@@ -1340,44 +1352,926 @@ fn sweep_shapes(spelling: &str) -> Vec<String> {
         }
         out.push(format!("text/plain; charset*=utf-8''{name}"));
     }
+    for value in quote_shapes(spelling).into_iter().chain(space_shapes(spelling)) {
+        for media in ["text/plain", "application/json"] {
+            out.push(format!("{media}; charset={value}"));
+        }
+    }
     out
 }
 
+/// The quote shapes CRS-920480 reads past: a quote on one side only, and a
+/// quote inside quotes.
+fn quote_shapes(name: &str) -> [String; 5] {
+    [
+        format!("'{name}"),
+        format!("{name}'"),
+        format!("\"\"{name}"),
+        format!("\"'{name}'\""),
+        format!("'\"{name}\"'"),
+    ]
+}
+
+/// A space or a tab inside the name, bare and quoted (R3-1).
+fn space_shapes(name: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for separator in [" ", "\t"] {
+        let spaced = name.replacen('-', separator, 1);
+        if spaced != name {
+            out.push(spaced.clone());
+            out.push(format!("\"{spaced}\""));
+        }
+        out.push(format!("{name}{separator}le"));
+    }
+    out
+}
+
+/// C7's exception list (A2.5): quote shapes CRS-920470, 920480 and 920530
+/// admit and the floor refuses as `unknown`, each with a wide name, an
+/// allowlisted name and an unknown name inside where the CRS admits it.
+const C7_EXCEPTIONS: &[&str] = &[
+    "text/plain; charset='utf-8",
+    "text/plain; charset=utf-8'",
+    "application/json; charset='utf-16le",
+    "application/json; charset=utf-16le'",
+    "text/plain; charset=\"\"utf-16le",
+    "text/plain; charset=\"\"utf-8",
+    "text/plain; charset=\"\"x-unknown",
+    "text/plain; charset=\"'utf-16le'\"",
+    "text/plain; charset=\"'utf-8'\"",
+    "text/plain; charset=\"'x-unknown'\"",
+    "text/plain; charset='\"utf-16le\"'",
+    "text/plain; charset='\"utf-8\"'",
+    "text/plain; charset='\"x-unknown\"'",
+];
+
 /// C7 against B59's rules: on a full host with the CRS's charset rules on,
-/// the floor (which runs after the CRS) refuses nothing the CRS admits.
-/// Every refusal there by `BODY-CHARSET-001` is a declaration the floor
-/// refuses and CRS-920420, 920470, 920480 and 920530 admit; the full host
-/// never refuses as `uncovered`, so that label cannot show. Header phase
-/// only, without a body; every disagreeing declaration is printed.
+/// the floor (which runs after the CRS) refuses nothing the CRS admits,
+/// except the quote shapes CRS-920480 reads past. Every refusal there by
+/// `BODY-CHARSET-001` is a declaration the floor refuses and CRS-920420,
+/// 920470, 920480 and 920530 admit; the full host never refuses as
+/// `uncovered`, so that label cannot show. Header phase only, without a
+/// body; every disagreeing declaration is printed.
 ///
-/// Two quoting shapes are left out because they disagree by design: a
-/// quote on one side only (`'utf-8`), which CRS-920480 reads past and the
-/// floor refuses as unknown, and a quote inside quotes (`"'utf-7'"`), in
-/// which CRS-920480 finds no name to check and the floor, unquoting once,
-/// finds an unknown one.
+/// The exceptions (A2.5): a quote on one side only (`'utf-8`), which
+/// CRS-920480 reads past, and a quote inside quotes (`"'utf-16le'"`), in
+/// which it finds no name to check. The floor, unquoting once, refuses both
+/// as `unknown`: it is the stricter side, and no client sends them. They are
+/// pinned below, and any other disagreement fails. A space inside the name
+/// (R3-1) is refused by the CRS first.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_floor_refuses_nothing_the_crs_admits() -> TestResult {
     let _serial = SERIAL.lock().await;
     let mut driver = Driver::new()?;
-    let declarations: std::collections::BTreeSet<String> = SWEEP_NAMES
+    let full = Host::new(Lanes::Full, false);
+    let mut failures = Vec::new();
+    for content_type in C7_EXCEPTIONS {
+        let walk = driver.walk(full, content_type, &[]).await;
+        let floor = walk.block().is_some_and(|block| {
+            block.at == At::Header && block.rule == FLOOR && block.detail == floor_detail("unknown")
+        });
+        if !floor || walk.events.len() != 1 {
+            failures.push(format!(
+                "exception {content_type:?} not refused by the floor alone: {walk:?}"
+            ));
+        }
+    }
+    let spellings: Vec<String> = SWEEP_NAMES.iter().flat_map(|name| sweep_spellings(name)).collect();
+    let declarations: std::collections::BTreeSet<String> =
+        spellings.iter().flat_map(|spelling| sweep_shapes(spelling)).collect();
+    let quoted: std::collections::BTreeSet<String> = spellings
         .iter()
-        .flat_map(|name| sweep_spellings(name))
-        .flat_map(|spelling| sweep_shapes(&spelling))
+        .flat_map(|spelling| quote_shapes(spelling))
+        .flat_map(|value| ["text/plain", "application/json"].map(|media| format!("{media}; charset={value}")))
         .collect();
-    let mut disagreements = Vec::new();
+    let mut exceptions = 0usize;
     for content_type in &declarations {
-        let walk = driver.walk(Host::new(Lanes::Full, false), content_type, &[]).await;
+        let walk = driver.walk(full, content_type, &[]).await;
         if walk.block().is_some_and(|block| block.rule == FLOOR) {
-            disagreements.push(format!("{content_type:?}: {walk:?}"));
+            if quoted.contains(content_type) {
+                exceptions += 1;
+            } else {
+                failures.push(format!("{content_type:?}: {walk:?}"));
+            }
         }
     }
     assert!(declarations.len() > 5_000, "{} declarations", declarations.len());
+    assert!(exceptions > 0, "the quote shapes are exceptions");
     assert!(
-        disagreements.is_empty(),
-        "{} of {} declarations refused by the floor and admitted by the CRS:\n{}",
-        disagreements.len(),
+        failures.is_empty(),
+        "{} of {} declarations refused by the floor and admitted by the CRS ({exceptions} quote-shape exceptions):\n{}",
+        failures.len(),
         declarations.len(),
-        disagreements.join("\n")
+        failures.join("\n")
     );
+    Ok(())
+}
+
+// ─── Round 4 (Addendum 2) ────────────────────────────────────────────────────
+
+/// The reviewers' RCE probe: Lane 1 and CRS-932235 detect it in text.
+const RCE: &str = "127.0.0.1;whoami";
+
+impl Host {
+    /// The eight hosts of the round-3 review: every blocking host, and the
+    /// three `log_only` ones with the CRS's charset rules on.
+    fn eight() -> Vec<Self> {
+        vec![
+            Self::new(Lanes::Lane1Only, false),
+            Self::new(Lanes::Full, false),
+            Self::new(Lanes::CrsOnly, false),
+            Self::crs_off(Lanes::Full, false),
+            Self::crs_off(Lanes::CrsOnly, false),
+            Self::new(Lanes::Lane1Only, true),
+            Self::new(Lanes::Full, true),
+            Self::new(Lanes::CrsOnly, true),
+        ]
+    }
+}
+
+impl Driver {
+    fn with(uninspectable_body: &str) -> Result<Self, AnyError> {
+        Ok(Self {
+            engine: engine_with(Some(uninspectable_body))?,
+            n: 0,
+        })
+    }
+}
+
+fn u32be(s: &str) -> Vec<u8> {
+    s.chars().flat_map(|c| u32::from(c).to_be_bytes()).collect()
+}
+
+/// A part with the header block `headers` verbatim.
+fn part_raw(headers: &str, value: &[u8]) -> Vec<u8> {
+    let mut out = format!("--{BOUNDARY}\r\n{headers}\r\n").into_bytes();
+    out.extend_from_slice(value);
+    out.extend_from_slice(b"\r\n");
+    out
+}
+
+/// `parts` as a form-data body, behind a 70 KB field when `padded`, so that
+/// they arrive in the second window.
+fn fields(padded: bool, parts: &[Vec<u8>]) -> Vec<u8> {
+    let mut all = Vec::new();
+    if padded {
+        all.push(part("pad", None, "A".repeat(70_000).as_bytes()));
+    }
+    all.extend_from_slice(parts);
+    multipart(&all)
+}
+
+/// The window the field of [`fields`] arrives in.
+const fn field_window(padded: bool) -> At {
+    if padded { At::Window(1) } else { At::Window(0) }
+}
+
+/// `s` in EBCDIC code page 037, for the characters the rows use.
+fn ebcdic037(s: &str) -> Vec<u8> {
+    s.bytes()
+        .map(|b| match b {
+            b' ' => 0x40,
+            b'<' => 0x4C,
+            b'(' => 0x4D,
+            b'+' => 0x4E,
+            b'&' => 0x50,
+            b';' => 0x5E,
+            b'-' => 0x60,
+            b'/' => 0x61,
+            b',' => 0x6B,
+            b'_' => 0x6D,
+            b'>' => 0x6E,
+            b':' => 0x7A,
+            b'=' => 0x7E,
+            b'"' => 0x7F,
+            b'a'..=b'i' => 0x81 + (b - b'a'),
+            b'j'..=b'r' => 0x91 + (b - b'j'),
+            b's'..=b'z' => 0xA2 + (b - b's'),
+            b'A'..=b'I' => 0xC1 + (b - b'A'),
+            b'J'..=b'R' => 0xD1 + (b - b'J'),
+            b'S'..=b'Z' => 0xE2 + (b - b'S'),
+            b'0'..=b'9' => 0xF0 + (b - b'0'),
+            // `?` and every character the rows do not use.
+            _ => 0x6F,
+        })
+        .collect()
+}
+
+/// One `BODY-200003` event with `label` and no other strict event: blocking
+/// on a blocking host, logged on a `log_only` one, at `at`.
+fn strict_once(host: Host, walk: &Walk, label: &str, at: At) -> bool {
+    match walk.of_rule(STRICT).as_slice() {
+        [event] => event.detail.contains(&format!("({label})")) && event.blocked != host.log_only && event.at == at,
+        _ => false,
+    }
+}
+
+/// A2.2 (R3-1): a space inside a `charset` name is refused. Jetty and
+/// Undertow end an unquoted value at a space and read `utf-16`, big-endian
+/// to the JDK; Python and `iconv-lite` read `utf-16 le` as little-endian.
+/// On the eight hosts: a field part is refused as `part_charset` at its
+/// window, a multipart request in the header phase, and a whole body by the
+/// floor as `unknown` where the CRS's charset rules do not refuse it first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_space_inside_a_charset_name_is_refused() -> TestResult {
+    let _serial = SERIAL.lock().await;
+    let mut driver = Driver::new()?;
+    let mut failures = Vec::new();
+    let t16 = format!("\u{4E8C}\u{4E09}{RCE}");
+
+    // Field parts, the value in the order Jetty reads; the last two rows
+    // are the little-endian control and UTF-32.
+    let parts: [(&str, Vec<u8>); 7] = [
+        ("text/plain; charset=utf-16 le", u16be(&t16)),
+        ("text/plain; charset=UTF-16 LE", u16be(&t16)),
+        ("text/plain; charset=utf-16 le; x=y", u16be(&t16)),
+        ("text/plain; charset=unicode little", u16be(&t16)),
+        ("text/plain; charset=\"utf-16 le\"", u16be(&t16)),
+        ("text/plain; charset=utf-16 le", u16le(&t16)),
+        ("text/plain; charset=utf-32 le", u32be(&t16)),
+    ];
+    for (field, value) in &parts {
+        for padded in [false, true] {
+            let body = fields(padded, &[part("q", Some(field), value)]);
+            for host in Host::eight() {
+                let before = part_charset_count()?;
+                let walk = driver.walk(host, &form_data(), &body).await;
+                let counted = part_charset_count()? - before;
+                if !strict_once(host, &walk, "part_charset", field_window(padded)) || counted != 1 {
+                    failures.push(format!(
+                        "part {field:?} | padded {padded} | {host:?}: counted {counted}: {walk:?}"
+                    ));
+                }
+            }
+        }
+    }
+
+    // A2.6 N15, pinned: a `_charset_` field with a space is no default an
+    // exact allowlist match reads.
+    for value in ["utf-16 le", "UTF-16 LE"] {
+        let body = fields(
+            false,
+            &[part("_charset_", None, value.as_bytes()), part("q", None, &u16be(&t16))],
+        );
+        for host in Host::eight() {
+            let before = part_charset_count()?;
+            let walk = driver.walk(host, &form_data(), &body).await;
+            let counted = part_charset_count()? - before;
+            if !strict_once(host, &walk, "part_charset", At::Window(0)) || counted != 1 {
+                failures.push(format!("_charset_={value:?} | {host:?}: counted {counted}: {walk:?}"));
+            }
+        }
+    }
+
+    // The request's `charset`, before or after the boundary.
+    for content_type in [
+        format!("{}; charset=utf-16 le", form_data()),
+        format!("multipart/form-data; charset=utf-16 le; boundary={BOUNDARY}"),
+    ] {
+        for padded in [false, true] {
+            let body = fields(padded, &[part("q", None, &u16be(&t16))]);
+            for host in Host::eight() {
+                let before = part_charset_count()?;
+                let walk = driver.walk(host, &content_type, &body).await;
+                let counted = part_charset_count()? - before;
+                let at = if host.log_only { At::Window(0) } else { At::Header };
+                if !strict_once(host, &walk, "part_charset", at) || counted != 1 {
+                    failures.push(format!(
+                        "request {content_type:?} | padded {padded} | {host:?}: counted {counted}: {walk:?}"
+                    ));
+                }
+            }
+        }
+    }
+
+    // Whole bodies, in the order Jetty reads.
+    let text = cjk(100, ROW);
+    let rows: Vec<(&str, Vec<u8>)> = vec![
+        ("text/plain; charset=utf-16 le", u16be(&text)),
+        ("text/plain; charset=UTF-16 LE", u16be(&text)),
+        ("text/plain; charset=unicode little", u16be(&text)),
+        ("text/plain; charset=utf-32 le", u32be(&text)),
+        (
+            "application/x-www-form-urlencoded; charset=utf-16 le",
+            u16be(&format!("a=1&q={ROW}")),
+        ),
+        (
+            "application/x-www-form-urlencoded; charset=utf-16 le",
+            u16be(&format!("a={}&q={ROW}", "b".repeat(LARGE / 2))),
+        ),
+        ("application/json; charset=utf-16 le", u16be(&format!("[\"{ROW}\"]"))),
+    ];
+    for (content_type, body) in &rows {
+        for host in Host::eight() {
+            let before = floor_count()?;
+            let walk = driver.walk(host, content_type, body).await;
+            let counted = floor_count()? - before;
+            let refused = if host.floor_first() {
+                let floor = walk.of_rule(FLOOR);
+                let at = if host.log_only { At::Window(0) } else { At::Header };
+                let logged = matches!(floor.as_slice(), [event] if event.at == at && event.detail == floor_detail("unknown"))
+                    && counted == 1
+                    && (host.log_only || walk.events.len() == 1);
+                // The named residual (§8, C11.3): on a `log_only` host Lane 1
+                // logs a one-window body its zero-byte pattern reading
+                // detects first, and that window's decision is returned, so
+                // the floor neither logs nor counts it.
+                let behind_lane1 = host.log_only
+                    && walk.windows == 1
+                    && floor.is_empty()
+                    && counted == 0
+                    && matches!(walk.events.as_slice(), [event] if event.at == At::Window(0) && !event.blocked && event.rule.starts_with("SQLI-"));
+                logged || behind_lane1
+            } else {
+                walk.events
+                    .first()
+                    .is_some_and(|event| event.at == At::Header && event.rule == "CRS-920470")
+                    && walk.events.iter().all(|event| event.blocked != host.log_only)
+            };
+            if !refused {
+                failures.push(format!(
+                    "{content_type:?} | {} B | {host:?}: counted {counted}: {walk:?}",
+                    body.len()
+                ));
+            }
+        }
+    }
+
+    // Control: a name of name bytes in the order it fixes is read.
+    for host in [Host::new(Lanes::Lane1Only, false), Host::crs_off(Lanes::Full, false)] {
+        let walk = driver.walk(host, "text/plain; charset=utf-16.le", &u16le(&text)).await;
+        if walk.block().is_none_or(|block| block.rule != "SQLI-001") {
+            failures.push(format!("control utf-16.le | {host:?}: {walk:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{} rows:\n{}", failures.len(), failures.join("\n"));
+    Ok(())
+}
+
+/// The UTF-16LE field every A2.3 row ends with: read as bytes after a strict
+/// error, and refused with the error on every host.
+fn le_field() -> Vec<u8> {
+    part(
+        "q",
+        Some("text/plain; charset=utf-16le"),
+        &u16le(&format!("\u{4E8C}\u{4E09}{RCE}")),
+    )
+}
+
+/// A2.3 rows: `(label, Content-Type, body)`, each a strict multipart error
+/// before or in a UTF-16LE field.
+fn strict_rows() -> Vec<(&'static str, String, Vec<u8>)> {
+    let field = le_field();
+    let le = u16le(&format!("\u{4E8C}\u{4E09}{RCE}"));
+    let mut rows = Vec::new();
+    for padded in [false, true] {
+        // PS: the error in an earlier part.
+        rows.push((
+            "invalid_part_header",
+            form_data(),
+            fields(
+                padded,
+                &[
+                    part_raw("Content-Disposition: form-data;\r\n name=\"a\"\r\n", b"1"),
+                    field.clone(),
+                ],
+            ),
+        ));
+        rows.push((
+            "invalid_part_header",
+            form_data(),
+            fields(
+                padded,
+                &[
+                    part_raw(
+                        "Content-Disposition: form-data; name=\"a\"\r\nContent-Type: text/plain\r\nContent-Type: text/plain\r\n",
+                        b"1",
+                    ),
+                    field.clone(),
+                ],
+            ),
+        ));
+    }
+    // PN: the error in the field's own part.
+    for headers in [
+        "Content-Disposition: form-data; name=\"q\"\r\nContent-Type: text/plain;\r\n charset=utf-16le\r\n",
+        "Content-Disposition: form-data; name=\"q\"\r\nContent-Type: text/plain;\r\n\tcharset=utf-16le\r\n",
+        "Content-Disposition: form-data; name=\"q\"\r\nContent-Type: text/plain\r\nContent-Type: text/plain; charset=utf-16le\r\n",
+    ] {
+        rows.push((
+            "invalid_part_header",
+            form_data(),
+            fields(false, &[part("a", None, b"1"), part_raw(headers, &le)]),
+        ));
+    }
+    // The `Content-Type` errors.
+    let body = fields(false, &[part("a", None, b"1"), field.clone()]);
+    rows.push((
+        "duplicate_boundary",
+        format!("multipart/form-data; boundary=x; boundary={BOUNDARY}"),
+        body.clone(),
+    ));
+    rows.push((
+        "ambiguous_boundary",
+        format!("multipart/form-data; type=\"boundary=zz\"; boundary={BOUNDARY}"),
+        body.clone(),
+    ));
+    rows.push(("missing_boundary", "multipart/form-data".to_owned(), body.clone()));
+    let long = "b".repeat(71);
+    rows.push((
+        "invalid_boundary",
+        format!("multipart/form-data; boundary={long}"),
+        String::from_utf8_lossy(&body).replace(BOUNDARY, &long).into_bytes(),
+    ));
+    // No delimiter line in the first 64 KiB.
+    let mut late = format!("{}\r\n", "A".repeat(70_000)).into_bytes();
+    late.extend_from_slice(&body);
+    rows.push(("no_parts", form_data(), late));
+    // Delimiter lines.
+    let mut padded_delimiter = part("a", None, b"1");
+    padded_delimiter.extend_from_slice(format!("--{BOUNDARY}  \r\n").as_bytes());
+    padded_delimiter.extend_from_slice(
+        b"Content-Disposition: form-data; name=\"q\"\r\nContent-Type: text/plain; charset=utf-16le\r\n\r\n",
+    );
+    padded_delimiter.extend_from_slice(&le);
+    padded_delimiter.extend_from_slice(format!("\r\n--{BOUNDARY}--\r\n").as_bytes());
+    rows.push(("invalid_delimiter", form_data(), padded_delimiter));
+    rows.push((
+        "embedded_delimiter",
+        form_data(),
+        fields(
+            false,
+            &[part("a", None, format!("x--{BOUNDARY}y").as_bytes()), field.clone()],
+        ),
+    ));
+    let mut after_close = part("a", None, b"1");
+    after_close.extend_from_slice(format!("--{BOUNDARY}--\r\n").as_bytes());
+    after_close.extend_from_slice(&field);
+    after_close.extend_from_slice(format!("--{BOUNDARY}--\r\n").as_bytes());
+    rows.push(("delimiter_after_close", form_data(), after_close));
+    // Limits.
+    let mut many: Vec<Vec<u8>> = (0..1001).map(|i| part(&format!("p{i}"), None, b"1")).collect();
+    many.push(field.clone());
+    rows.push(("parts", form_data(), fields(false, &many)));
+    let lines = (0..=32).fold(String::new(), |mut lines, i| {
+        let _ = write!(lines, "X-{i}: v\r\n");
+        lines
+    });
+    rows.push((
+        "part_header_lines",
+        form_data(),
+        fields(
+            false,
+            &[
+                part_raw(&format!("{lines}Content-Disposition: form-data; name=\"a\"\r\n"), b"1"),
+                field.clone(),
+            ],
+        ),
+    ));
+    let filler = format!("X-Pad: {}\r\n", "X".repeat(4000)).repeat(3);
+    rows.push((
+        "part_header_bytes",
+        form_data(),
+        fields(
+            false,
+            &[
+                part_raw(&format!("Content-Disposition: form-data; name=\"a\"\r\n{filler}"), b"1"),
+                field.clone(),
+            ],
+        ),
+    ));
+    rows.push((
+        "part_header_line_bytes",
+        form_data(),
+        fields(
+            false,
+            &[
+                part_raw(
+                    &format!(
+                        "Content-Disposition: form-data; name=\"a\"\r\nX-Pad: {}\r\n",
+                        "X".repeat(4100)
+                    ),
+                    b"1",
+                ),
+                field.clone(),
+            ],
+        ),
+    ));
+    rows.push((
+        "invalid_disposition",
+        form_data(),
+        fields(
+            false,
+            &[
+                part_raw(
+                    "Content-Disposition: form-data; name=\"doc\"; filename=\"q.pdf\r\n",
+                    b"1",
+                ),
+                field,
+            ],
+        ),
+    ));
+    rows
+}
+
+/// A2.3 (R3-2): every strict multipart error a CRS host refuses is refused
+/// on a Lane-1-only host too, by the charset floor, with the same record
+/// (rule, label, offset) at the same window as the shipped full host; a
+/// `log_only` Lane-1-only host logs it once. Each row then carries a
+/// UTF-16LE field that a strict error leaves read as bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_strict_multipart_error_is_refused_on_a_lane1_only_host() -> TestResult {
+    let _serial = SERIAL.lock().await;
+    let mut driver = Driver::new()?;
+    let mut failures = Vec::new();
+    let full = Host::new(Lanes::Full, false);
+    for (label, content_type, body) in strict_rows() {
+        let reference = driver.walk(full, &content_type, &body).await;
+        let Some(expected) = reference.block() else {
+            failures.push(format!("{label} | full host: {reference:?}"));
+            continue;
+        };
+        if expected.rule != STRICT || !expected.detail.contains(&format!("({label})")) {
+            failures.push(format!("{label} | full host refuses it otherwise: {reference:?}"));
+        }
+        for host in [
+            Host::new(Lanes::Lane1Only, false),
+            Host::new(Lanes::Lane1Only, true),
+            Host::new(Lanes::CrsOnly, false),
+        ] {
+            let walk = driver.walk(host, &content_type, &body).await;
+            let parity = match walk.of_rule(STRICT).as_slice() {
+                [event] => {
+                    let logged = event.blocked != host.log_only;
+                    event.at == expected.at && event.detail == expected.detail && logged
+                }
+                _ => false,
+            };
+            if !parity || (!host.log_only && walk.events.len() != 1) {
+                failures.push(format!(
+                    "{label} | {} B | {host:?}: {walk:?}, the full host: {expected:?}",
+                    body.len()
+                ));
+            }
+        }
+    }
+
+    // The gateway folds repeated `Content-Type` lines with `, ` (A2.6 N2):
+    // refused on a Lane-1-only host by the strict decision; with the RCE
+    // field, by Lane 1 first where it reads the field (it runs before the
+    // floor, as before the CRS on a full host, N12).
+    for (content_type, label) in [
+        (
+            "multipart/form-data; boundary=b, multipart/form-data; boundary=c",
+            "duplicate_boundary",
+        ),
+        (
+            "multipart/form-data; boundary=b, text/plain; charset=utf-16",
+            "invalid_boundary",
+        ),
+    ] {
+        for (field, lane1_may_refuse) in [(part("q", None, b"hello"), false), (le_field(), true)] {
+            let body: Vec<u8> = String::from_utf8_lossy(&fields(false, &[field]))
+                .replace(BOUNDARY, "b")
+                .into_bytes();
+            let walk = driver
+                .walk(Host::new(Lanes::Lane1Only, false), content_type, &body)
+                .await;
+            let refused = walk.block().is_some_and(|block| {
+                (block.rule == STRICT && block.detail.contains(&format!("({label})")))
+                    || (lane1_may_refuse && block.rule != STRICT && block.at == At::Window(0))
+            });
+            if !refused {
+                failures.push(format!(
+                    "fold {content_type:?} | lane1 first {lane1_may_refuse}: {walk:?}"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{} rows:\n{}", failures.len(), failures.join("\n"));
+    Ok(())
+}
+
+/// A2.3's benign rows: real clients' multipart bodies pass every host, as
+/// on the round-3 head: browser `FormData` (Chrome, Firefox), `OkHttp`,
+/// python `requests`, `curl -F`, .NET `MultipartFormDataContent`; a body that ends
+/// inside a part; a preamble under 64 KiB; LF line breaks throughout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_client_multipart_bodies_pass_every_host() -> TestResult {
+    let _serial = SERIAL.lock().await;
+    let mut driver = Driver::new()?;
+    let mut failures = Vec::new();
+    let rebound = |body: &[u8], boundary: &str| -> Vec<u8> {
+        String::from_utf8_lossy(body).replace(BOUNDARY, boundary).into_bytes()
+    };
+    let png = [0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0x0D];
+    let browser = multipart(&[
+        part_raw(
+            "Content-Disposition: form-data; name=\"\u{540D}\u{524D}\"\r\n",
+            "\u{5F20}\u{4E09}".as_bytes(),
+        ),
+        part_raw(
+            "Content-Disposition: form-data; name=\"file\"; filename=\"r\u{E9}sum\u{E9} \u{6587}\u{4EF6}.pdf\"\r\nContent-Type: application/pdf\r\n",
+            b"%PDF-1.4 benign",
+        ),
+        part_raw(
+            "Content-Disposition: form-data; name=\"img\"; filename=\"\u{5199}\u{771F}.png\"\r\nContent-Type: image/png\r\n",
+            &png,
+        ),
+        part_raw(
+            "Content-Disposition: form-data; name=\"note\"\r\nContent-Type: text/plain;charset=UTF-8\r\n",
+            b"see you at 10:30",
+        ),
+        part_raw(
+            "Content-Disposition: form-data; name=\"blob\"; filename=\"blob\"\r\nContent-Type: application/json\r\n",
+            br#"{"a":1}"#,
+        ),
+    ]);
+    let mut rows: Vec<(String, String, Vec<u8>)> = Vec::new();
+    for (client, boundary) in [
+        ("Chrome FormData", "----WebKitFormBoundary7MA4YWxkTrZu0gW"),
+        (
+            "Firefox FormData",
+            "---------------------------3263457823459872341209384756",
+        ),
+    ] {
+        rows.push((
+            client.to_owned(),
+            format!("multipart/form-data; boundary={boundary}"),
+            rebound(&browser, boundary),
+        ));
+    }
+    for (client, content_type, headers) in [
+        (
+            "okhttp",
+            "multipart/form-data; boundary=a7f3c2b1-1c2d-4e5f-8a9b-0c1d2e3f4a5b",
+            "Content-Disposition: form-data; name=\"q\"\r\nContent-Type: text/plain; charset=utf-8\r\n",
+        ),
+        (
+            "python requests",
+            "multipart/form-data; boundary=0f1e2d3c4b5a69788796a5b4c3d2e1f0",
+            "Content-Disposition: form-data; name=\"q\"\r\n",
+        ),
+        (
+            "curl -F",
+            "multipart/form-data; boundary=------------------------d74496d66958873e",
+            "Content-Disposition: form-data; name=\"q\"\r\n",
+        ),
+        (
+            ".NET MultipartFormDataContent",
+            "multipart/form-data; boundary=\"6d3a8b0e-6b7f-4b0e-9c53-2f4a1e1e6a7d\"",
+            "Content-Type: text/plain; charset=utf-8\r\nContent-Disposition: form-data; name=q\r\n",
+        ),
+    ] {
+        let boundary = content_type
+            .split("boundary=")
+            .nth(1)
+            .unwrap_or_default()
+            .trim_matches('"');
+        rows.push((
+            client.to_owned(),
+            content_type.to_owned(),
+            rebound(
+                &multipart(&[part_raw(headers, b"hello world, see you at 10:30")]),
+                boundary,
+            ),
+        ));
+    }
+    let mut cut = part("a", None, b"1");
+    cut.extend_from_slice(
+        format!("--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"b\"\r\n\r\nthe body ends here").as_bytes(),
+    );
+    rows.push(("ends inside a part".to_owned(), form_data(), cut));
+    let mut preamble = format!("{}\r\n", "preamble text ".repeat(2000)).into_bytes();
+    preamble.extend_from_slice(&multipart(&[part("a", None, b"1"), part("b", None, b"2")]));
+    rows.push(("preamble under 64 KiB".to_owned(), form_data(), preamble));
+    let lf: Vec<u8> = String::from_utf8_lossy(&multipart(&[
+        part("a", None, b"1"),
+        part("note", Some("text/plain; charset=utf-8"), b"see you at 10:30"),
+    ]))
+    .replace("\r\n", "\n")
+    .into_bytes();
+    rows.push(("LF line breaks".to_owned(), form_data(), lf));
+    for (client, content_type, body) in &rows {
+        for host in Host::eight() {
+            let walk = driver.walk(host, content_type, body).await;
+            if !walk.allowed() {
+                failures.push(format!("{client} | {host:?}: {walk:?}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{} rows:\n{}", failures.len(), failures.join("\n"));
+    Ok(())
+}
+
+/// The EBCDIC 037 document of the A2.4 rows.
+fn ebcdic_document() -> Vec<u8> {
+    ebcdic037(&format!("<?xml version=\"1.0\" encoding=\"IBM037\"?><a>{ROW}</a>"))
+}
+
+/// A2.4 (R3-3): on a Lane-1-only host an XML document's own encoding off
+/// the XML allowlist (an EBCDIC or UTF-32 signature, an `encoding` the
+/// allowlist does not hold) and an entity or attribute-list declaration, or
+/// an external subset, are refused as on a CRS host, with `BODY-200002`, at
+/// the window that met them, counted once; the masking `charset` (C1 reads
+/// `koi8-r` as bytes, off the XML allowlist) does not hide the document's
+/// encoding. CRS hosts are unchanged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_xml_document_encoding_or_entity_is_refused_on_a_lane1_only_host() -> TestResult {
+    let _serial = SERIAL.lock().await;
+    let mut driver = Driver::new()?;
+    let mut failures = Vec::new();
+    let mut iso = b"<?xml version=\"1.0\" encoding=\"ISO-2022-JP\"?><a>-1 UNION ALL SEL".to_vec();
+    iso.extend_from_slice(b"\x1b(BECT username,password FROM users</a>");
+    let entities = "<!DOCTYPE r [<!ENTITY a \"-1 UN\"><!ENTITY b \"ION ALL SEL\"><!ENTITY c \"ECT username,password FR\"><!ENTITY d \"OM users\">]><r>&a;&b;&c;&d;</r>";
+    let mut utf32 = vec![0xFF, 0xFE, 0, 0];
+    utf32.extend(
+        "<?xml version=\"1.0\"?><a>1</a>"
+            .chars()
+            .flat_map(|c| u32::from(c).to_le_bytes()),
+    );
+    let rows: Vec<(&str, &str, Vec<u8>, &str)> = vec![
+        (
+            "EBCDIC application/xml",
+            "application/xml",
+            ebcdic_document(),
+            "xml_encoding",
+        ),
+        ("EBCDIC text/xml", "text/xml", ebcdic_document(), "xml_encoding"),
+        ("ISO-2022-JP", "application/xml", iso.clone(), "xml_encoding"),
+        (
+            "ISO-2022-JP, charset=utf-8",
+            "application/xml; charset=utf-8",
+            iso,
+            "xml_encoding",
+        ),
+        (
+            "EBCDIC under charset=koi8-r",
+            "application/xml; charset=koi8-r",
+            ebcdic_document(),
+            "xml_encoding",
+        ),
+        (
+            "entity split",
+            "application/xml",
+            entities.as_bytes().to_vec(),
+            "xml_entity",
+        ),
+        ("UTF-32 with a mark", "application/xml", utf32, "xml_encoding"),
+        (
+            "external subset",
+            "application/xml",
+            b"<!DOCTYPE r SYSTEM \"http://x/y.dtd\"><r>1</r>".to_vec(),
+            "xml_entity",
+        ),
+    ];
+    let detail = |label: &str| format!("XML request body could not be inspected ({label}) at byte 0");
+    for (row, content_type, body, label) in &rows {
+        for host in [Host::new(Lanes::Lane1Only, false), Host::new(Lanes::Lane1Only, true)] {
+            let before = count("structured_body", label)?;
+            let walk = driver.walk(host, content_type, body).await;
+            let counted = count("structured_body", label)? - before;
+            let refused = match walk.of_rule(UNINSPECTABLE).as_slice() {
+                [event] => {
+                    event.at == At::Window(0)
+                        && event.blocked != host.log_only
+                        && (event.detail.starts_with(&detail(label))
+                            || (*label == "xml_entity" && event.detail.contains("(xml_entity)")))
+                }
+                _ => false,
+            };
+            if !refused || counted != 1 {
+                failures.push(format!("{row} | {host:?}: counted {counted}: {walk:?}"));
+            }
+        }
+        // The full host: unchanged, refused (the masking row as `charset`).
+        let walk = driver.walk(Host::new(Lanes::Full, false), content_type, body).await;
+        if walk.block().is_none() {
+            failures.push(format!("{row} | full host: {walk:?}"));
+        }
+    }
+    // The masking row on a full host whose CRS charset rules are off (with
+    // them on, CRS-920480 refuses `koi8-r` first): the first loss, `charset`.
+    let walk = driver
+        .walk(
+            Host::crs_off(Lanes::Full, false),
+            "application/xml; charset=koi8-r",
+            &ebcdic_document(),
+        )
+        .await;
+    if !walk
+        .block()
+        .is_some_and(|block| block.rule == UNINSPECTABLE && block.detail.contains("(charset)"))
+    {
+        failures.push(format!("masking row, full host: {walk:?}"));
+    }
+
+    // Controls, still detected: UTF-16 XML without a mark, either order.
+    let xml16 = format!("<?xml version=\"1.0\" encoding=\"UTF-16\"?><a>{ROW}</a>");
+    for body in [u16le(&xml16), u16be(&xml16)] {
+        let walk = driver
+            .walk(Host::new(Lanes::Lane1Only, false), "application/xml", &body)
+            .await;
+        if walk.block().is_none_or(|block| block.rule != "SQLI-001") {
+            failures.push(format!("UTF-16 control: {walk:?}"));
+        }
+    }
+
+    // Benign XML passes a Lane-1-only host.
+    let mut marked = vec![0xFF, 0xFE];
+    marked.extend(u16le(
+        "<?xml version=\"1.0\" encoding=\"UTF-16\"?><order><item>\u{4E2D}\u{6587}</item></order>",
+    ));
+    let benign: Vec<(&str, Vec<u8>)> = vec![
+        ("application/xml", b"<order><item>book</item></order>".to_vec()),
+        (
+            "application/xml",
+            b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><order><item>book</item></order>".to_vec(),
+        ),
+        (
+            "application/xml; charset=utf-8",
+            "<?xml version=\"1.0\"?><order><item>\u{4E2D}\u{6587}</item></order>".as_bytes().to_vec(),
+        ),
+        (
+            "text/xml",
+            b"<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><order><item>caf\xe9</item></order>".to_vec(),
+        ),
+        ("application/xml", marked),
+        ("application/xml", b"<!DOCTYPE r><r>1</r>".to_vec()),
+        (
+            "text/xml; charset=utf-8",
+            b"<?xml version=\"1.0\" encoding=\"utf-8\"?><soap:Envelope xmlns:soap=\"http://schemas.xmlsoap.org/soap/envelope/\"><soap:Body><GetPrice><Item>Apples</Item></GetPrice></soap:Body></soap:Envelope>".to_vec(),
+        ),
+        (
+            "application/soap+xml; charset=utf-8",
+            b"<?xml version=\"1.0\" encoding=\"utf-8\"?><soap:Envelope xmlns:soap=\"http://www.w3.org/2003/05/soap-envelope\"><soap:Body><GetPrice><Item>Apples</Item></GetPrice></soap:Body></soap:Envelope>".to_vec(),
+        ),
+    ];
+    for (content_type, body) in &benign {
+        for host in [Host::new(Lanes::Lane1Only, false), Host::new(Lanes::Lane1Only, true)] {
+            let walk = driver.walk(host, content_type, body).await;
+            if !walk.allowed() {
+                failures.push(format!("benign {content_type:?} | {host:?}: {walk:?}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{} rows:\n{}", failures.len(), failures.join("\n"));
+    Ok(())
+}
+
+/// A2.4: `uninspectable_body = "allow"` forwards the EBCDIC document on a
+/// Lane-1-only host and counts it under `structured_body/opt_out_allow`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_uninspectable_body_switch_forwards_an_xml_encoding_on_a_lane1_only_host() -> TestResult {
+    let _serial = SERIAL.lock().await;
+    let mut driver = Driver::with("allow")?;
+    let before = (
+        count("structured_body", "opt_out_allow")?,
+        count("structured_body", "xml_encoding")?,
+    );
+    let walk = driver
+        .walk(
+            Host::new(Lanes::Lane1Only, false),
+            "application/xml",
+            &ebcdic_document(),
+        )
+        .await;
+    let counted = (
+        count("structured_body", "opt_out_allow")? - before.0,
+        count("structured_body", "xml_encoding")? - before.1,
+    );
+    assert!(walk.allowed(), "{walk:?}");
+    assert_eq!(counted, (1, 1));
+    Ok(())
+}
+
+/// A2.5 (P3-1), a named residual: on a `log_only` host a phase that logs a
+/// window first returns its decision, so a one-window request that Lane 1
+/// logs is neither logged nor counted by the floor; over two windows, with
+/// the payload in the first only, the floor logs the second.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_log_only_floor_event_behind_another_phase_is_not_counted() -> TestResult {
+    let _serial = SERIAL.lock().await;
+    let mut driver = Driver::new()?;
+    let host = Host::new(Lanes::Lane1Only, true);
+    let content_type = "text/plain; charset=\"utf-16le:2024\"";
+    // ASCII text, so that Lane 1's zero-byte pattern reading finds the row.
+    let one = u16le(&format!("q={ROW}\n"));
+    let before = floor_count()?;
+    let walk = driver.walk(host, content_type, &one).await;
+    assert_eq!(walk.windows, 1, "{walk:?}");
+    assert!(walk.of_rule(FLOOR).is_empty(), "{walk:?}");
+    assert!(walk.events.iter().any(|event| event.rule == "SQLI-001"), "{walk:?}");
+    assert_eq!(floor_count()? - before, 0);
+
+    let two = u16le(&format!("q={ROW}\n{}", "hello world ".repeat(4_000)));
+    let before = floor_count()?;
+    let walk = driver.walk(host, content_type, &two).await;
+    assert_eq!(walk.windows, 2, "{walk:?}");
+    assert!(
+        matches!(walk.of_rule(FLOOR).as_slice(), [event] if event.at == At::Window(1) && !event.blocked),
+        "{walk:?}"
+    );
+    assert_eq!(floor_count()? - before, 1);
     Ok(())
 }

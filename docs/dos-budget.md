@@ -220,8 +220,12 @@ resumable scanner `crates/waf-engine/src/checks/multipart/stream.rs`
 | field part and request `charset` (`stream.rs`) | ASCII-compatible or none: read as bytes; UTF-16 or UTF-32, declared on the part, on the request for a part without its own, or by byte-order mark: also transcoded, two readings at most, three when a mark of the other width opens a value whose `charset` fixes no byte order | a `Content-Type` the `charset` declaration rule refuses (§2.2: another name, two `charset` parameters, the word `charset` other than as the one parameter read, no media type, a backslash, a byte outside printable ASCII), a part `charset` other than a UTF-16 or UTF-32 request `charset`, UTF-16 or UTF-32 text that is not well-formed, or a `_charset_` field naming a charset that is not ASCII-compatible: `BODY-200003` (`part_charset`) on every host that reads bodies, counted under `multipart` / `part_charset` |
 
 No part is dropped. A limit exceeded is a strict error, refused like
-ModSecurity's rule 200003, and the scanner reads the rest of the body raw from
-there, so a host in `log_only_mode` still has CRS inspect every byte. On such a
+ModSecurity's rule 200003 on every host that reads bodies; a Lane-1-only host
+refuses it in the charset floor (§2.2) with the same record, at the same
+window, as every other strict error a CRS host refuses (the `Content-Type`
+boundary errors, `no_parts` and every error the scanner finds in the body).
+The scanner reads the rest of the body raw from there, so a host in
+`log_only_mode` still has CRS inspect every byte; Lane 1 reads it as bytes. On such a
 host the window that holds the error is read by the rules too, as ModSecurity
 goes on after 200003 in `DetectionOnly`: the rule-hit audit log gets a 200003
 line for the refusal and the rules' own lines, and the window's result stays
@@ -246,10 +250,13 @@ or UTF-32, when it has no `charset` and the request's `Content-Type` names
 one, or when its value opens with a UTF-16 or UTF-32 byte-order mark. A
 part's and a request's `Content-Type` are read by the declaration rule whole
 bodies use (§2.2, "The `charset` declaration"), and the names are one table:
-every spelling the JDK, Python's codecs, .NET, WHATWG and `iconv-lite` accept
-(`utf16`, `UTF_16`, `unicode`, `ucs-2`, `UnicodeBigUnmarked`, `utf_16_le`,
-`X-UTF-16LE-BOM` and the rest), matched without punctuation, each with the
-byte order it fixes when every origin that accepts it reads it in one. An
+the UTF-16 and UTF-32 names on the table (`utf16`, `UTF_16`, `unicode`,
+`ucs-2`, `UnicodeBigUnmarked`, `utf_16_le`, `X-UTF-16LE-BOM` and the rest),
+matched on their letters and digits when the name holds no byte but letters,
+digits, `-`, `_` and `.`; a space, a tab or any other byte inside a name is
+refused (`unknown`), since Jetty and Undertow end an unquoted value at a space
+and read the name before it. Each fixes a byte order when every origin that
+accepts it reads it in one. An
 empty `charset` (`charset=`, `charset=""`) declares nothing. The
 field is read with the structured-body scanner's transcoder, in the mark's
 form first, and in the declared byte order where that differs; a `charset`
@@ -262,8 +269,8 @@ a missing media type each their own way, and can find a `charset` the RFC 9110
 reader does not; rather than follow each of them, the rule refuses every such
 shape. A CRS host refuses a part or request `charset` in its CRS phase; a
 Lane-1-only host refuses it in the charset floor (§2.2), from the scanner's
-signal, at the same offset, and a blocking one refuses a request `charset` in
-the header phase. Bounds per reading are the transcoder's: under 4 bytes of a
+signal, with the same record at the same window, and a blocking one refuses a
+request `charset` in the header phase. Bounds per reading are the transcoder's: under 4 bytes of a
 cut code unit and one surrogate carried between windows, text at most twice
 the bytes plus one character, fragmented at 64 KiB with a 4 KiB overlap like
 every field value. So the readings add at most about four times a field's
@@ -520,8 +527,9 @@ byte-order mark or a `charset` naming its encoding (it is transcoded), and
 every sniffed body. Once the JSON dialect fails, CRS is handed
 the rest of the body as text, JSON-unescaped once and fragmented like a long
 value, besides every quoted literal. The decision runs after CRS, so a body
-that also carries an attack keeps its CRS attribution, and it applies only
-where the host's CRS is on. A host in `log_only_mode` logs instead of
+that also carries an attack keeps its CRS attribution, and it applies where
+the host's CRS is on; `xml_encoding` and `xml_entity` apply on every host that
+reads bodies (§2.2, "Hosts without the CRS"). A host in `log_only_mode` logs instead of
 refusing. `uninspectable_body = "allow"` (default `"block"`) forwards such
 bodies, counted (`structured_body/opt_out_allow`) and WARNed at most every
 30 s, while CRS keeps reading their text. The key is global and is
@@ -1249,19 +1257,27 @@ that matches decides:
 | a backslash in the parameter's raw value | refused | `escaped` |
 | no `charset`, or an empty one (`charset=`, `charset=""`) | undeclared | |
 | a name, unquoted once (double or single quotes), trimmed and lowercased, in the ASCII-compatible table (§1.3, with `binary`) | bytes | |
-| a name in the UTF-16 and UTF-32 table | UTF-16 or UTF-32 | |
-| any other name | refused | `unknown` |
+| a name whose every byte is a letter, a digit, `-`, `_` or `.`, in the UTF-16 and UTF-32 table, matched on its letters and digits | UTF-16 or UTF-32 | |
+| any other name, a space, a tab or any other byte inside the name included | refused | `unknown` |
 
 A single-quoted value is unquoted like a double-quoted one, as CRS-920480
 reads it: `'utf-8'` is bytes and `'utf-16le'` is UTF-16LE. An origin that
 keeps the quotes sees an unknown name and falls back to its ASCII-compatible
 default, which the raw copy covers. No suffix is stripped and a quote on one
 side only is kept, so `"utf-16le:2024"`, `'utf-8` and `utf8mb4` are unknown.
-The UTF-16 and UTF-32 table is every
-spelling the JDK, Python's codecs, .NET, WHATWG and `iconv-lite` accept,
-matched without punctuation, with the byte order it fixes when every origin
-that accepts it reads it in one (`utf-16le`, `UnicodeLittleUnmarked`,
-`utf_16_le`), and none when they differ: a bare `utf-16` is little-endian to
+The UTF-16 and UTF-32 table holds
+the UTF-16 and UTF-32 names on the table, matched on their letters and digits
+when the name holds no byte but letters, digits, `-`, `_` and `.`; a space, a
+tab or any other byte inside a name is refused (`unknown`), since Jetty and
+Undertow end an unquoted value at a space and read the name before it
+(`utf-16 le` is `utf-16`, big-endian, to them). No family ends a value at
+`-`, `_` or `.`. A name joins the ASCII-compatible table only if its bytes are
+letters, digits, `-`, `_`, `.` or `:` and every prefix before a `:` is
+ASCII-compatible or unknown to every origin (Python's `multipart` and
+Werkzeug end a value at `:`), and the UTF-16 and UTF-32 table only if its
+bytes are letters, digits, `-`, `_` or `.`. Each name has the byte order it
+fixes when every origin that accepts it reads it in one (`utf-16le`,
+`UnicodeLittleUnmarked`, `utf_16_le`), and none when they differ: a bare `utf-16` is little-endian to
 ASP.NET Core, Python on x86 and `TextDecoder` and big-endian to Java without a
 mark, `unicode` is big-endian to Java and little-endian to .NET, `ucs-2` names
 no order in its standard.
@@ -1289,7 +1305,16 @@ uninspectable (`charset`), refused as `BODY-200002` on CRS hosts (§1.3).
 every host that reads bodies, Lane-1-only hosts included, after the CRS, so a
 request the CRS refuses first (CRS-920470 for a parameter it does not allow,
 for example) keeps the CRS's attribution. A multipart request is refused as
-`BODY-200003` (`part_charset`) instead, as a part is (§1.3). On a CRS-only
+`BODY-200003` (`part_charset`) instead, as a part is (§1.3); on a host
+without the CRS the floor also refuses every other strict multipart error a
+CRS host refuses (§1.3), through the same decision, with the same record at
+the same window. Every request the floor refuses is already refused by the
+CRS on a default CRS host, except quote shapes that CRS-920480 reads past: a
+quote on one side only (`'utf-8`) and a quote inside quotes
+(`charset=""utf-16le`, `charset="'utf-16le'"`, `charset='"utf-16le"'`), with
+any name inside. CRS-920470, 920480 and 920530 admit these and the floor
+refuses them as `unknown`; the floor is the stricter side, and no client sends
+them. On a CRS-only
 host, where only the JSON and XML scanner reads a body as text and in one
 order, a UTF-16 or UTF-32 `charset` is refused as `uncovered` unless the body
 is routed as JSON or XML and the `charset` fixes the order: an unrouted body,
@@ -1311,7 +1336,9 @@ refused there and read on every host with a Lane 1 detector.
   logs and counts it once, at the first window that brings body bytes, and
   the phase runs on; a body-less request logs nothing. A window in which an
   earlier phase logs a decision of its own returns that decision, and the
-  floor logs at the next window.
+  floor logs at the next window. On a `log_only` host a phase that logs a
+  window first returns its decision, so a one-window request that another
+  rule logs is neither logged nor counted by the floor.
 * **No key.** `log_only` is the escape; a name that should be read is added
   to a table, with the origins that accept it and how each reads it.
 * **What it does not cover.** An origin configured with a default charset
@@ -1319,15 +1346,32 @@ refused there and read on every host with a Lane 1 detector.
   encoding) reads an undeclared body otherwise, and an application that takes
   its charset from elsewhere (a hardcoded one, the query string) is not seen;
   the multipart `_charset_` field is. A `log_only` host reads a refused
-  declaration as undeclared. `uninspectable_body = "allow"` forwards a mark
-  against the order a routed `charset` fixes, and `over_data_limit = "allow"`
-  stops Lane 1 at the limit, so later forms go unread. An opaque-typed body
-  over `lane1.max_body_bytes` is not read by Lane 1, whatever its charset
-  (R-B58-1). A future origin that gives a listed name another meaning, or a
-  JDK-only fixed name (`UnicodeBig`, `X-UTF-32BE-BOM`, `UTF-32LE-BOM`) another
-  default, reopens that name. Lane-1-only hosts refuse unusual names they
-  did not refuse before (`utf8mb4`, `ISO8859_1`, vendor labels). Rows for
-  these residuals follow at release preparation.
+  declaration as undeclared. A field after a strict multipart error, on every
+  host type, is read as bytes. A floor refusal that another phase logs first,
+  in a one-window request, is neither logged nor counted by the floor (§8).
+  `uninspectable_body = "allow"` forwards a mark against the order a routed
+  `charset` fixes, and, on Lane-1-only hosts too, an XML document's own
+  encoding off the XML allowlist (`xml_encoding`) and its entity declarations
+  (`xml_entity`); `over_data_limit = "allow"` stops Lane 1 at the limit, so
+  later forms go unread. An opaque-typed body over `lane1.max_body_bytes` is
+  not read by Lane 1, whatever its charset (R-B58-1). A future origin that
+  gives a listed name another meaning, or a JDK-only fixed name (`UnicodeBig`,
+  `X-UTF-32BE-BOM`, `UTF-32LE-BOM`) another default, reopens that name.
+  Lane-1-only hosts refuse unusual names they did not refuse before
+  (`utf8mb4`, `ISO8859_1`, vendor labels), and, as CRS hosts do, every strict
+  multipart error, XML that declares an encoding off the XML allowlist
+  (`windows-1252`, `Shift_JIS`), UTF-32 or EBCDIC XML, and XML whose DOCTYPE
+  has an entity or attribute-list declaration or an external subset. A
+  multipart part that an application binds through a typed converter (Spring
+  `@RequestPart`, Jersey `@FormDataParam`) is decoded by Jackson or an XML
+  parser from its own bytes: a byte-order mark, a zero-byte pattern, an XML
+  declaration. The WAF reads a field's mark and declared `charset` but not its
+  pattern or XML declaration, and reads a file part's content only as its raw
+  bytes. A field part's `Content-Transfer-Encoding` (`base64`, which Django
+  decodes; `quoted-printable`, which Go decodes) is not decoded. CRS hosts
+  refuse it through CRS-922120 at paranoia level 1; Lane-1-only hosts, and CRS
+  hosts with that rule off, read it encoded. Rows for these residuals follow
+  at release preparation.
 
 A window's counted bytes are its new bytes: the 4 KiB it repeats from the
 previous window are not counted twice. The window that takes the request over
@@ -1711,8 +1755,23 @@ without the percent-encoding.
   scanned.
 * **Hosts without the CRS.** The scanner also runs there, on every window of a
   body, so that the data limit can class and count it and Lane 1 gets its
-  members copy. It refuses nothing there and counts no structured-body signal;
-  a JSON or XML body it cannot read simply renders nothing.
+  members copy. A JSON or XML body it cannot read renders nothing, and is not
+  refused for that, with two exceptions on a host where a Lane 1 detector is
+  on. A routed XML body whose own encoding is off the XML allowlist (a UTF-32
+  or EBCDIC signature, or an XML declaration whose `encoding` is off the
+  allowlist or disagrees with the bytes), or whose DOCTYPE declares an entity
+  or an attribute list or names an external subset, is decided by
+  `content_security.uninspectable_body` as on a CRS host: `block` refuses it
+  with `BODY-200002` and the condition's label (`xml_encoding` first when both
+  are met), `allow` forwards it, counted under `structured_body/opt_out_allow`.
+  Lane 1 cannot read such a body as an origin does: an EBCDIC or ISO-2022
+  document decodes to other text than its bytes show, and the scanner never
+  expands an entity reference that a parser joins into other text. Each is
+  decided at the window that met it, whatever the scanner met first (a
+  `charset` off the XML allowlist does not mask it), once per request, counted
+  once under `structured_body/xml_encoding` or `xml_entity`; a `log_only` host
+  logs it once. Every other structured-body condition counts nothing there:
+  Lane 1 reads those bodies itself.
 
 ### 2.3 The CRS body budget
 
@@ -2577,8 +2636,8 @@ counters and need none: they bound peak memory, not coverage, and cannot be
 | `charset` off the allowlist, given twice, or disagreeing with the bytes, or a JSON zero-byte pattern without a BOM or a UTF-16/32 `charset` (routed) | fail-closed | `structured_body` | `charset` |
 | XML error | fail-closed | `structured_body` | `xml_syntax` |
 | `XML_CARRY_MAX_BYTES` | fail-closed | `structured_body` | `xml_markup_bytes` |
-| UTF-32 or EBCDIC XML, or a declared `encoding` off the allowlist | fail-closed | `structured_body` | `xml_encoding` |
-| DOCTYPE declaring an entity or an attribute list, or naming an external subset | fail-closed | `structured_body` | `xml_entity` |
+| UTF-32 or EBCDIC XML, or a declared `encoding` off the allowlist, on every host that reads bodies | fail-closed | `structured_body` | `xml_encoding` |
+| DOCTYPE declaring an entity or an attribute list, or naming an external subset, on every host that reads bodies | fail-closed | `structured_body` | `xml_entity` |
 | bytes skipped between windows | fail-closed (routed) | `structured_body` | `window_desync` |
 | any of the above with `uninspectable_body = "allow"` | forwarded | `structured_body` | `opt_out_allow` |
 | syntax error or `JSON_MAX_DEPTH` in a sniffed JSON body, or any of the XML conditions in a sniffed XML body | text and literal extraction | `structured_body` | `sniffed_fallback` |
@@ -2645,7 +2704,7 @@ coverage boundary, not a threshold, so there is no moment at which it "binds".
 | `[content_security.lane1] max_header_scan_bytes` | `lane1_header` | `max_header_scan_bytes` |
 | `[content_security.lane1] deadline_ms` (+ `deadline_ms_per_mib`) | `lane1` | `deadline_ms` |
 | `[owasp] body_deadline_ms` + `body_deadline_ms_per_mib` | `crs` | `body_deadline_ms` |
-| the `charset` floor (§2.2, `BODY-CHARSET-001`), no key | `request_body` | `charset` |
+| the `charset` floor (§2.2, `BODY-CHARSET-001`), no key; on a `log_only` host a phase that logs a window first returns its decision, so a one-window request that another rule logs is neither logged nor counted by the floor | `request_body` | `charset` |
 
 The three loop-enforced `lane2_budget` rows count **events**, not requests:
 `tokens_per_view` counts views truncated, so a field whose four views each lose

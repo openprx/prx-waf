@@ -136,8 +136,11 @@ pub struct ContentSecurityConfig {
     /// JSON or XML by their first bytes only are never blocked.
     ///
     /// It governs CRS body inspection, not this lane, so it applies whether or
-    /// not `enabled` is set. Anything other than `"block"` or `"allow"` fails
-    /// startup.
+    /// not `enabled` is set. On a host without the CRS where a Lane 1
+    /// detector is on, it governs an XML document's own encoding off the
+    /// allowlist and its entity declarations the same way (B61), the only
+    /// conditions it decides there. Anything other than `"block"` or
+    /// `"allow"` fails startup.
     pub uninspectable_body: String,
 }
 

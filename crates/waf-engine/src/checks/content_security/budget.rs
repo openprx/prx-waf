@@ -56,6 +56,7 @@ use waf_common::{DetectionResult, OwaspConfig, Phase, RequestCtx};
 
 use crate::checks::body_policy::{BodyAccount, BodyAdmission, RawText};
 use crate::checks::body_processors::{BodyRoute, StructuredBodyScanner};
+use crate::checks::multipart::{self, Boundary, EnvelopeScan, MultipartWindow, StrictError};
 use crate::checks::owasp::CrsHeadMemo;
 
 use super::config::{InspectionSegment, Lane1CpuClock, Lane2Clock};
@@ -342,8 +343,8 @@ pub struct ContentInspectionState {
     /// Lane 1 admitted, and the current window's admission (B58).
     body: BodyAccount,
     /// The engine's charset floor (B61): whether it has decided this
-    /// request, and the body offset of a multipart `part_charset` refusal
-    /// the scanner handed over and the floor has not taken yet.
+    /// request, and what it reads of a multipart envelope on a host without
+    /// the CRS.
     charset_floor: CharsetFloor,
 }
 
@@ -351,7 +352,25 @@ pub struct ContentInspectionState {
 #[derive(Debug, Clone, Copy, Default)]
 struct CharsetFloor {
     decided: bool,
-    part_charset: Option<u64>,
+    /// The first strict multipart error the scanner handed over, with its
+    /// body offset, that the floor has not taken yet.
+    strict: Option<(StrictError, u64)>,
+    /// No part had opened by the end of the last window the multipart
+    /// scanner read.
+    partless: bool,
+    /// What the floor read of the `Content-Type`'s boundary.
+    boundary: FloorBoundary,
+}
+
+/// The charset floor's reading of a multipart `Content-Type`'s boundary,
+/// kept so that it reads it once per request.
+#[derive(Debug, Clone, Copy, Default)]
+enum FloorBoundary {
+    #[default]
+    Unread,
+    /// No boundary error.
+    Sound,
+    Refused(StrictError),
 }
 
 impl Default for ContentInspectionState {
@@ -387,7 +406,9 @@ impl ContentInspectionState {
             body: BodyAccount::new(),
             charset_floor: CharsetFloor {
                 decided: false,
-                part_charset: None,
+                strict: None,
+                partless: false,
+                boundary: FloorBoundary::Unread,
             },
             semantic_evaluations: 0,
             xss_js_contexts: Vec::new(),
@@ -1116,18 +1137,41 @@ impl ContentInspectionState {
         self.charset_floor.decided = true;
     }
 
-    /// Keep a multipart `part_charset` refusal at body offset `at` for the
-    /// charset floor, which may not run in the window that found it (an
-    /// earlier detector of a `log_only` host decided that window).
-    pub(crate) const fn hold_part_charset(&mut self, at: u64) {
-        if self.charset_floor.part_charset.is_none() {
-            self.charset_floor.part_charset = Some(at);
+    /// Keep what the multipart scanner made of one window for the charset
+    /// floor of a host without the CRS (B61 I6): the first strict error it
+    /// handed over, which the floor may take in a later window (an earlier
+    /// detector of a `log_only` host decided the window that found it), and
+    /// whether the window ended before any part opened.
+    pub(crate) const fn hold_multipart(&mut self, window: &MultipartWindow) {
+        if self.charset_floor.strict.is_none() {
+            self.charset_floor.strict = window.strict;
+        }
+        self.charset_floor.partless = window.partless;
+    }
+
+    /// The multipart envelope held for the charset floor, its strict error
+    /// taken.
+    pub(crate) const fn take_multipart_scan(&mut self) -> EnvelopeScan {
+        EnvelopeScan::Read {
+            strict: self.charset_floor.strict.take(),
+            partless: self.charset_floor.partless,
         }
     }
 
-    /// The multipart `part_charset` refusal held for the charset floor.
-    pub(crate) const fn take_part_charset(&mut self) -> Option<u64> {
-        self.charset_floor.part_charset.take()
+    /// The boundary error of the `multipart/*` `Content-Type`
+    /// `content_type`, read once per request: [`multipart::boundary`] counts
+    /// an over-long boundary each time it reads one.
+    pub(crate) fn charset_floor_boundary_error(&mut self, content_type: &str) -> Option<StrictError> {
+        if matches!(self.charset_floor.boundary, FloorBoundary::Unread) {
+            self.charset_floor.boundary = match multipart::boundary(content_type) {
+                Boundary::Strict(error) => FloorBoundary::Refused(error),
+                Boundary::NotMultipart | Boundary::Declared(_) => FloorBoundary::Sound,
+            };
+        }
+        match self.charset_floor.boundary {
+            FloorBoundary::Refused(error) => Some(error),
+            FloorBoundary::Unread | FloorBoundary::Sound => None,
+        }
     }
 
     /// CRS body time charged to this request so far (B56).

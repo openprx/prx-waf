@@ -97,8 +97,9 @@
 //! and the request's `Content-Type` are read by the rule whole bodies use
 //! ([`declaration`]), by positive match:
 //!
-//! * a UTF-16 or UTF-32 `charset` (any name of the table whole bodies share,
-//!   [`WideCharset::named`]) is read in the byte order it fixes; one that
+//! * a UTF-16 or UTF-32 `charset` (a name of the table whole bodies share,
+//!   [`WideCharset::named`], whose bytes are only letters, digits, `-`, `_`
+//!   and `.`) is read in the byte order it fixes; one that
 //!   fixes none (a bare `utf-16`, little-endian to ASP.NET Core, Python on
 //!   x86 and `TextDecoder` and big-endian to Java's decoders, which Spring
 //!   uses for a `@RequestPart` string; `unicode`; `ucs-2`) in both orders;
@@ -117,13 +118,16 @@
 //! * a `Content-Type` the rule refuses is [`StrictError::PartCharset`], on a
 //!   part or on the request, the request's at offset 0: any other name
 //!   (UTF-7, the EBCDIC family, ISO-2022, HZ, Python's text transforms such
-//!   as `unicode_escape`, a name with a suffix such as `utf-16le:2024`), two
+//!   as `unicode_escape`, a name with a suffix such as `utf-16le:2024`, a
+//!   name with a space, a tab or any other byte inside it, such as
+//!   `utf-16 le`, whose prefix Jetty and Undertow read), two
 //!   `charset` parameters, the word `charset` other than as the one
 //!   parameter the reader found, no media type, a backslash in the value, or
 //!   a byte outside printable ASCII, where the Java readers or one folding
-//!   case beyond ASCII may find another. A CRS host refuses it in the CRS
-//!   phase, a Lane-1-only host in the engine's charset floor. Two
-//!   `Content-Type` lines are [`StrictError::InvalidPartHeader`];
+//!   case beyond ASCII may find another. Two `Content-Type` lines are
+//!   [`StrictError::InvalidPartHeader`]. A CRS host refuses every strict
+//!   error in the CRS phase; a Lane-1-only host refuses it in the engine's
+//!   charset floor, with the same record at the same window;
 //! * so is ([`StrictError::PartCharset`]) a value that is not well-formed
 //!   text in the one reading it is held to, the mark's or, without a mark,
 //!   the `charset`'s (little-endian for a bare name): a lone surrogate, a
@@ -3799,6 +3803,8 @@ mod tests {
             ("cp932", false),
             ("", false),
             ("utf-16", true),
+            ("utf-16 le", true),
+            ("UTF-16 LE", true),
             ("UTF-32LE", true),
             ("utf-7", true),
             ("cp037", true),
