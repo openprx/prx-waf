@@ -1159,9 +1159,10 @@ body (§1.2) counts it again from byte 0.
   `degraded`. The load logs a WARN when it is set.
 * **In a `log_only` host** the refusal is logged once as a `LogOnly` decision;
   Lane 1 then stops reading the body and the request is `degraded`, as after
-  `LANE1-002`. The rest of the inspection runs on, from the window that
-  crossed the limit: the CRS and the custom rules read that window and every
-  later one, and a decision of theirs in that window is logged and returned in
+  `LANE1-002`. The rest of the phase that logged it runs on: in the header
+  phase Lane 1 still reads the header fields, and from the window that
+  crossed the limit the CRS and the custom rules read that window and every
+  later one. A decision of theirs in that phase is logged and returned in
   place of the refusal.
 * **On every host that reads bodies.** The limit applies whenever any Lane 1
   detector or the CRS is on for the host, CRS-only hosts included.

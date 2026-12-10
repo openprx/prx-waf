@@ -1064,8 +1064,8 @@ lane2_header_deadline_ms = 2
 # an untyped POST. A chunked body, and a multipart, opaque-typed or other
 # untyped body, whose class depends on its bytes, is refused at the window that
 # crosses it, after the bytes before it were forwarded. In log_only hosts the
-# refusal is logged once and Lane 1 stops for that request; the CRS still reads
-# that window and the rest. With `over_data_limit = "allow"` the request is
+# refusal is logged once and Lane 1 stops reading that body; the rest of the
+# phase runs on, and the CRS still reads that window and the rest. With `over_data_limit = "allow"` the request is
 # forwarded instead: Lane 1 stops at the limit, the CRS reads on, and the
 # request is counted (limit="data_limit_forward"), WARNed and marked `degraded`.
 #

@@ -155,6 +155,8 @@ enum Length {
 struct Req {
     /// The request line's method.
     method: &'static str,
+    /// The query string.
+    query: String,
     /// `None`: no `Content-Type` header at all.
     content_type: Option<String>,
     body: Vec<u8>,
@@ -166,6 +168,7 @@ impl Req {
     fn new(content_type: &str, body: Vec<u8>, length: Length) -> Self {
         Self {
             method: "POST",
+            query: String::new(),
             content_type: Some(content_type.to_string()),
             body,
             length,
@@ -176,10 +179,17 @@ impl Req {
     const fn untyped(body: Vec<u8>, length: Length) -> Self {
         Self {
             method: "POST",
+            query: String::new(),
             content_type: None,
             body,
             length,
         }
+    }
+
+    /// The same request with `query` as its query string.
+    fn with_query(mut self, query: String) -> Self {
+        self.query = query;
+        self
     }
 
     /// The same request with `method` on its request line.
@@ -222,7 +232,7 @@ impl Req {
             host: "shop.example".into(),
             port: 443,
             path: "/api/v1/items".into(),
-            query: String::new(),
+            query: self.query.clone(),
             headers,
             body_preview: Bytes::copy_from_slice(preview),
             content_length: self.declared(),
@@ -796,6 +806,37 @@ async fn a_log_only_host_still_feeds_the_crossing_window_to_the_crs() -> TestRes
     let block = refused.block().ok_or("refused")?;
     assert_eq!(block.at, crossing);
     assert_eq!(rule_id(&block.decision), Some("BODY-LIMIT-001"));
+    Ok(())
+}
+
+/// In a `log_only` host a declared length over the limit is logged in the
+/// header phase, which runs on: Lane 1 still reads the query, and its hit is
+/// the phase's decision.
+#[tokio::test]
+async fn a_log_only_host_reads_the_header_phase_on_past_a_declared_length() -> TestResult {
+    let _serial = SERIAL.lock().await;
+    let engine = shipped_engine()?;
+    let before = limit_events()?;
+    let declared = Req::new("application/json", benign_json(2 * DATA_LIMIT), Length::Declared)
+        .with_query(format!("q={}", pct("-1 UNION ALL SELECT username,password FROM users")));
+    let header = walk(&engine, &host(true), &declared).await;
+    let event = header.events().first().copied().ok_or("a log-only decision")?;
+    println!(
+        "log_only, 2 MiB JSON declared, SQLi in the query: {} at {:?}",
+        describe(&event.decision),
+        event.at
+    );
+    assert_eq!(event.at, At::Header);
+    assert!(
+        rule_id(&event.decision).is_some_and(|id| id.starts_with("SQLI-")),
+        "Lane 1 read the query: {}",
+        describe(&event.decision)
+    );
+    assert_eq!(
+        limit_events()?,
+        (before.0 + 1, before.1),
+        "the refusal is logged and counted"
+    );
     Ok(())
 }
 
