@@ -48,9 +48,11 @@
 #   is the blocking decision: a benign request that returns 403 here is an outage
 #   that the shipped posture is hiding.
 #
-#   Two further overrides are needed for enforce mode to measure anything, and
-#   both are recorded in the report because they are departures from the shipped
-#   config:
+#   Further overrides are needed for enforce mode to measure anything, and
+#   they are departures from the shipped config. Like every override, they are
+#   visible in the generated $WORK/prx-waf-<mode>.toml, where each overridden
+#   line carries an `OVERRIDDEN by tests/lane2/run.sh` marker, not in the
+#   classify.py report. The two that matter most:
 #     * `breaker.window_secs` 300 -> 1. The restart shadow latch holds
 #       enforcement at `Log` until one breaker window has elapsed since process
 #       start (mod.rs `enforcement_warmed_up`). At the shipped 300 s the harness
@@ -63,7 +65,8 @@
 #
 # ── Both modes: the Lane 2 wall-clock deadlines ──────────────────────────────
 # `budget.lane2_deadline_ms` 5 -> 60000 and `budget.lane2_header_deadline_ms`
-# 2 -> 60000, in shadow and enforce alike, recorded in the generated config.
+# 2 -> 60000, in shadow and enforce alike, visible in the generated config
+# ($WORK/prx-waf-<mode>.toml, marked `OVERRIDDEN by tests/lane2/run.sh`).
 # They are wall-clock limits: whether a request reaches them depends on the
 # machine and on how warm the process is, not on the request. A cold first
 # request can spend more than the 2 ms header-phase slice on a CI runner and
@@ -295,6 +298,8 @@ block = lines[start:end]
 # Both modes: the Lane 2 wall-clock deadlines, raised so that no corpus row
 # can reach them. See the run.sh header. Every work cap in
 # [content_security.budget] stays exactly as shipped.
+# Whoever retunes the shipped 5/2 ms defaults must update these two patterns in
+# the same commit: the exactly-once guard below fails the run otherwise.
 subs = [
     (r'^lane2_deadline_ms\s*=\s*5\b', "lane2_deadline_ms = 60000"),
     (r'^lane2_header_deadline_ms\s*=\s*2\b', "lane2_header_deadline_ms = 60000"),
