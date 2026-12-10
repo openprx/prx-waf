@@ -448,7 +448,7 @@ pub const DEFAULT_CRS_BODY_DEADLINE_MS: u64 = 100;
 /// Three times the CRS CPU time per MiB of the costliest benign body shape
 /// measured by `crates/waf-engine/tests/crs_body_cost_timing.rs`, rounded up
 /// to 100 ms (`docs/dos-budget.md` §2.3).
-pub const DEFAULT_CRS_BODY_DEADLINE_MS_PER_MIB: u64 = 2000;
+pub const DEFAULT_CRS_BODY_DEADLINE_MS_PER_MIB: u64 = 4700;
 
 /// Smallest non-zero [`OwaspConfig::body_deadline_ms`]: a base that a busy
 /// host's cache misses alone can exceed would refuse ordinary requests.

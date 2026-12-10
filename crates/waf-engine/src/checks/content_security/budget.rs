@@ -1412,9 +1412,13 @@ mod crs_body_budget_tests {
 
     const KIB: usize = 1024;
 
-    /// The shipped keys.
-    fn shipped() -> CrsBodyLimits {
-        CrsBodyLimits::from_config(&OwaspConfig::default())
+    /// 100 ms + 2000 ms/MiB: 225 ms at 64 KiB.
+    fn limits() -> CrsBodyLimits {
+        CrsBodyLimits::from_config(&OwaspConfig {
+            body_deadline_ms: 100,
+            body_deadline_ms_per_mib: 2000,
+            ..OwaspConfig::default()
+        })
     }
 
     fn budget() -> CrsBudget {
@@ -1443,7 +1447,7 @@ mod crs_body_budget_tests {
 
     #[test]
     fn the_allowance_is_the_base_plus_the_rate_per_mib() {
-        let limits = shipped();
+        let limits = limits();
         assert_eq!(limits.allowance(0), Duration::from_millis(100));
         assert_eq!(limits.allowance(64 * 1024), Duration::from_millis(225));
         assert_eq!(limits.allowance(1024 * 1024), Duration::from_millis(2100));
@@ -1469,7 +1473,7 @@ mod crs_body_budget_tests {
     fn below_the_floor_the_time_is_charged_and_nothing_refuses() {
         let (wall, cpu, _) = stepping(Duration::from_secs(1));
         let mut budget = budget();
-        let mut deadline = CrsBodyDeadline::start(&mut budget, shipped(), &wall, &cpu, 60 * KIB);
+        let mut deadline = CrsBodyDeadline::start(&mut budget, limits(), &wall, &cpu, 60 * KIB);
         assert!(!deadline.reached());
         assert!(!deadline.reached(), "however many checks");
         assert!(deadline.refusal().is_none());
@@ -1477,7 +1481,7 @@ mod crs_body_budget_tests {
         assert_eq!(budget.bytes, 60 * 1024);
         assert!(budget.spent >= Duration::from_secs(1), "charged: {:?}", budget.spent);
 
-        let mut deadline = CrsBodyDeadline::start(&mut budget, shipped(), &wall, &cpu, 4 * KIB);
+        let mut deadline = CrsBodyDeadline::start(&mut budget, limits(), &wall, &cpu, 4 * KIB);
         assert!(deadline.reached(), "64 KiB in, 1 s spent against 225 ms");
         assert!(deadline.is_reached());
         let refusal = deadline.refusal().expect("reached");
@@ -1507,7 +1511,7 @@ mod crs_body_budget_tests {
         });
         let (wall, _, _) = stepping(Duration::from_millis(50));
         let mut budget = budget();
-        let mut deadline = CrsBodyDeadline::start(&mut budget, shipped(), &wall, &cpu, 64 * KIB);
+        let mut deadline = CrsBodyDeadline::start(&mut budget, limits(), &wall, &cpu, 64 * KIB);
         let after_start = cpu_reads.load(Ordering::SeqCst);
         // 50, 100, 150 and 200 ms of wall time: under 225 ms, no CPU read.
         for _ in 0..4 {
@@ -1537,7 +1541,7 @@ mod crs_body_budget_tests {
         let (wall, _, _) = stepping(Duration::from_millis(100));
         let cpu = Lane1CpuClock::wall();
         let mut budget = budget();
-        let mut deadline = CrsBodyDeadline::start(&mut budget, shipped(), &wall, &cpu, 64 * KIB);
+        let mut deadline = CrsBodyDeadline::start(&mut budget, limits(), &wall, &cpu, 64 * KIB);
         assert!(!deadline.reached(), "100 ms");
         assert!(!deadline.reached(), "200 ms");
         assert!(deadline.reached(), "300 ms against 225 ms");
@@ -1562,8 +1566,8 @@ mod crs_body_budget_tests {
 
     #[test]
     fn the_load_says_when_the_budget_is_off_or_on_wall_time() {
-        assert_eq!(crs_body_load_warnings(shipped(), &Lane1CpuClock::thread()), None);
-        let wall = crs_body_load_warnings(shipped(), &Lane1CpuClock::wall()).expect("wall mode");
+        assert_eq!(crs_body_load_warnings(limits(), &Lane1CpuClock::thread()), None);
+        let wall = crs_body_load_warnings(limits(), &Lane1CpuClock::wall()).expect("wall mode");
         assert!(wall.contains("WALL time") && wall.contains("CRS-LIMIT-001"), "{wall}");
         let off = OwaspConfig {
             body_deadline_ms_per_mib: 0,
@@ -1615,7 +1619,7 @@ mod crs_body_budget_tests {
     fn decide(check: &OWASPCheck) -> (Option<String>, bool) {
         let (wall, cpu, _) = stepping(Duration::from_millis(80));
         let mut budget = budget();
-        let mut deadline = CrsBodyDeadline::start(&mut budget, shipped(), &wall, &cpu, 64 * KIB);
+        let mut deadline = CrsBodyDeadline::start(&mut budget, limits(), &wall, &cpu, 64 * KIB);
         let result = check.check_with_body_deadline(
             &window_ctx(),
             None,

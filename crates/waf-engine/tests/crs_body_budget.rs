@@ -52,7 +52,7 @@ const LIMIT_RULE: &str = "CRS-LIMIT-001";
 const LIMIT_SERIES: &str = r#"prxwaf_budget_events_total{subsystem="crs",limit="body_deadline_ms"}"#;
 
 /// What one armed window costs on the stepping clock, by calibration. With
-/// the shipped 100 ms + 2000 ms/MiB, a 64 KiB window adds 125 ms to the
+/// 100 ms + 2000 ms/MiB, a 64 KiB window adds 125 ms to the
 /// budget, so the time spent outruns it by 75 ms a window and the second
 /// window is refused, with 25 ms of margin at the end of the first and
 /// 50 ms at the end of the second.
