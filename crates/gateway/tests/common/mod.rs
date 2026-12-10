@@ -60,11 +60,25 @@ pub fn runtime() -> Fallible<&'static tokio::runtime::Runtime> {
 
 /// An engine with no rule files and the compiled defaults: enough for tests
 /// about what the proxy forwards, where detections are beside the point.
+///
+/// The Lane 1 deadline (`LANE1-002`) runs on a clock that never moves, as in
+/// [`shipped_engine`]: the four detectors scan a 16 KiB path in about 6 ms of
+/// a debug build's CPU on a fast core and in about 45 ms on a slow one, so a
+/// long-URL test would otherwise be refused against the shipped 50 ms
+/// deadline whenever the test host is slow or loaded. Detections are
+/// unchanged; the deadline has its own tests in `waf-engine`.
 pub fn plain_engine() -> Fallible<Arc<WafEngine>> {
+    let frozen = Instant::now();
     let _guard = runtime()?.enter();
     Ok(Arc::new(WafEngine::new(
         Arc::new(Database::connect_lazy_for_tests()?),
-        WafEngineConfig::default(),
+        WafEngineConfig {
+            content_security: RuntimeContentSecurityConfig {
+                lane1_clock: Lane2Clock::from_fn(move || frozen),
+                ..RuntimeContentSecurityConfig::default()
+            },
+            ..WafEngineConfig::default()
+        },
     )))
 }
 
