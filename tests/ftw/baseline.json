@@ -2,6 +2,17 @@
   "_comment": [
     "Recorded result of the OWASP CRS regression suite against prx-waf.",
     "",
+    "RECORDED FOR THE CRS CLASS ESCAPES READ AS ASCII (B62, 2026-12-10), CLOUD PL2",
+    "ONLY. The CRS now reads `\\b`, `\\w`, `\\d` and `\\s` and their negations as",
+    "ASCII, as upstream's PCRE without UCP does. The builds before (c0c7eb4) and",
+    "after (663f62a) ran in four jobs (log and cloud, PL1, PL2 and PL4),",
+    "set-diffed per test id. Log mode changes no test at any level. Cloud mode",
+    "changes one: 942151-12 at PL2, pass -> over-block, failed 904 -> 905. Its",
+    "German text ends in `Haßelt (1599)`; with an ASCII word boundary after `ß`,",
+    "CRS-942410 reads `elt (` as a SQL function call, exactly as PCRE2 without",
+    "UCP does. The test only forbids 942151, which does not fire, so log mode",
+    "passes it. Every other figure is unchanged from the B59 recording below.",
+    "",
     "RECORDED FOR THE REQUEST CONTENT-TYPE POLICY (B59, 2026-12-10), PL1 AND PL2,",
     "BOTH MODES, after review round 2 and with next (B57, B58) merged in.",
     "CRS-920420, CRS-920480 and CRS-920530 are enforced natively at PL1 (declared",
@@ -390,7 +401,7 @@
   "crs_version": "v4.25.0",
   "go_ftw_version": "v1.3.0",
   "recorded_at": "2026-12-10",
-  "recorded_from": "3a696c8 - the B59 content-type policy branch after review round 2, with next (B57, B58) merged in. Two full runs in four jobs (log and cloud, PL1 and PL2), identical per test id, set-diffed per test id against the B58 CI run of e340907. PL4 is carried over from the 2026-07-26 recording.",
+  "recorded_from": "3a32d13 - the B62 CRS ASCII class branch, for cloud PL2 (942151-12, see _comment); every other figure from 3a696c8 - the B59 content-type policy branch after review round 2, with next (B57, B58) merged in. Two full runs in four jobs (log and cloud, PL1 and PL2), identical per test id, set-diffed per test id against the B58 CI run of e340907. PL4 is carried over from the 2026-07-26 recording.",
   "tolerance": 5,
   "modes": {
     "log": {
@@ -455,13 +466,13 @@
         },
         "PL2": {
           "run": 4674,
-          "passed": 3770,
-          "failed": 904,
-          "pass_rate": 80.66,
+          "passed": 3769,
+          "failed": 905,
+          "pass_rate": 80.64,
           "buckets": {
             "not-implemented": 160,
             "paranoia-scope": 384,
-            "over-block": 240,
+            "over-block": 241,
             "missed-detection": 119,
             "harness": 1
           }

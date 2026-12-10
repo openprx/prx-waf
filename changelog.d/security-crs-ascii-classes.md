@@ -11,9 +11,8 @@
   that way exactly is refused at startup with a WARN rather than compiled
   with Unicode classes. ASCII text matches exactly as before. **Behaviour
   change:** on non-ASCII text the CRS now matches as upstream does, a little
-  more in some SQL injection rules and a little less in others. A letter
-  outside ASCII counts as a non-word character, so at paranoia level 2 and
-  above a SQL function name that follows one and precedes a parenthesis can
-  match (`Köln (` reads as `ln(`); a host that sees such matches treats them
-  as any other CRS false positive at that level. Measurements and the rules
-  that change: `docs/dos-budget.md` §2.3.
+  more in some SQL injection rules and a little less in others. At paranoia
+  level 2 and above, Latin text with diacritics directly before a parenthesis
+  can now match the same SQL function rules it matches upstream; a host that
+  sees such matches treats them as any other CRS false positive at that
+  level. Measurements and the rules that change: `docs/dos-budget.md` §2.3.
