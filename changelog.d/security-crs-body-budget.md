@@ -3,14 +3,22 @@
   of a request body with no time limit, so a large body cost CPU in proportion
   to its size with nothing to stop it. The new `[owasp]` keys
   `body_deadline_ms` (default 100) and `body_deadline_ms_per_mib` (default
-  4700) give each request a CRS budget of the base plus the rate for every MiB
+  9100) give each request a CRS budget of the base plus the rate for every MiB
   of body the CRS inspects, measured as the CPU time of the thread doing the
-  work. **Behaviour change:** a request whose CRS body work passes its budget
-  is refused with 403 (rule `CRS-LIMIT-001`) and counted under
+  work and multiplied by a factor for the host's paranoia level, which runs
+  more rules: 1.0, 2.0, 2.4 and 2.4 at levels 1 to 4. **Behaviour change:** a
+  request whose CRS body work passes its budget is refused with 403 (rule
+  `CRS-LIMIT-001`) and counted under
   `prxwaf_budget_events_total{subsystem="crs",limit="body_deadline_ms"}`; in a
   `log_only` host it is logged and the CRS stops reading that request. A
   request whose CRS has read less than 64 KiB of body is never refused for
-  time. The default rate is three times the costliest benign body measured, so
-  ordinary traffic stays well inside it. If legitimate requests are refused,
-  raise `body_deadline_ms_per_mib`, or set either key to `0` to switch the
-  budget off; startup warns while it is off.
+  time. The budget is a backstop, not a speed-up: the default rate is 1.5
+  times the costliest ordinary body measured on the slower (efficiency) cores
+  of the reference machine, and the factors keep that margin at every level.
+  Some unusual bodies cost up to about twice as much per byte as the costliest
+  ordinary one and can be refused on slow cores; on hardware slower than the
+  reference machine the margin for ordinary traffic narrows too. A later
+  change that lowers the CRS cost itself lowers the budget with it. If
+  legitimate requests are refused, raise `body_deadline_ms_per_mib`, or set
+  either key to `0` to switch the budget off; startup warns while it is off.
+  Measurements and hardware: `docs/dos-budget.md` §2.3.
