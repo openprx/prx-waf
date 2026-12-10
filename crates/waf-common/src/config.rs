@@ -508,11 +508,12 @@ pub const DEFAULT_CRS_BODY_DEADLINE_MS: u64 = 100;
 
 /// Shipped default for [`OwaspConfig::body_deadline_ms_per_mib`].
 ///
-/// 1.5 times the CRS CPU time per MiB of the costliest benign body shape at
-/// paranoia level 1 on efficiency cores when it was set, measured by
-/// `crates/waf-engine/tests/crs_body_cost_timing.rs` and rounded up to 100 ms;
-/// `docs/dos-budget.md` §2.3 has the figures since, per MiB of text.
-pub const DEFAULT_CRS_BODY_DEADLINE_MS_PER_MIB: u64 = 2700;
+/// 1.5 times the CRS CPU time per MiB of text of the costliest benign body
+/// shape at paranoia level 1 on efficiency cores, its slowest run, measured
+/// by `crates/waf-engine/tests/crs_body_cost_timing.rs` and rounded up to
+/// 100 ms: a UTF-16 CJK form field read as its bytes and in two forms, about
+/// 1929 ms per MiB of text (`docs/dos-budget.md` §2.3).
+pub const DEFAULT_CRS_BODY_DEADLINE_MS_PER_MIB: u64 = 2900;
 
 /// Smallest non-zero [`OwaspConfig::body_deadline_ms`]: a base that a busy
 /// host's cache misses alone can exceed would refuse ordinary requests.

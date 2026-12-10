@@ -3,13 +3,14 @@
   of a request body with no time limit, so a large body cost CPU in proportion
   to its size with nothing to stop it. The new `[owasp]` keys
   `body_deadline_ms` (default 100) and `body_deadline_ms_per_mib` (default
-  2700) give each request a CRS budget of the base plus the rate for every MiB
+  2900) give each request a CRS budget of the base plus the rate for every MiB
   of body text the CRS reads: the body's bytes, and the text of every further
   reading of them (a body or form field in a UTF-16 or UTF-32 charset, read
   once per form the WAF reads it in), measured as the CPU time of the thread
-  doing the
-  work and multiplied by a factor for the host's paranoia level, which runs
-  more rules: 1.0, 2.0, 2.5 and 2.5 at levels 1 to 4. **Behaviour change:** a
+  doing the work and multiplied by a factor for the host's paranoia level,
+  which runs more rules: 1.0, 2.0, 2.5 and 2.5 at levels 1 to 4. The budget grows with
+  the text the CRS reads, which is at most a fixed small multiple of the body
+  size, so the bound stays proportional to the body. **Behaviour change:** a
   request whose CRS body work passes its budget is refused with 403 (rule
   `CRS-LIMIT-001`) and counted under
   `prxwaf_budget_events_total{subsystem="crs",limit="body_deadline_ms"}`; in a
