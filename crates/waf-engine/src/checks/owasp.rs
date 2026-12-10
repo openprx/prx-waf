@@ -41,6 +41,7 @@ use tracing::{debug, error, info, warn};
 use waf_common::{DetectionResult, OwaspConfig, Phase, RequestCtx, ResponseCtx, is_form_urlencoded, split_form_args};
 
 use super::body_processors;
+use super::content_security::budget::CrsBodyDeadline;
 use super::multipart::{self, Boundary, MultipartWindow, StrictError};
 use super::{Check, ResponseCheck};
 use crate::audit_log::{AuditLogSink, RuleHit, ScorePhase, ScoreVerdict};
@@ -5003,8 +5004,9 @@ impl OWASPCheck {
         paranoia: u8,
         states: Option<&[RuleState]>,
         memo: Option<&mut CrsHeadMemo>,
+        deadline: Option<&mut CrsBodyDeadline<'_>>,
     ) -> Evaluation<'r> {
-        self.evaluate_rules(&self.rules, view, paranoia, states, memo)
+        self.evaluate_rules(&self.rules, view, paranoia, states, memo, deadline)
     }
 
     /// [`Self::evaluate`] over an explicit rule list, so the request and
@@ -5018,6 +5020,11 @@ impl OWASPCheck {
     /// `memo` is the request's [`CrsHeadMemo`] when `rules` is the request
     /// rule list and the caller keeps one across the request's evaluations;
     /// `None` evaluates every rule in full.
+    ///
+    /// `deadline` is the request's CRS body budget in a body window (B56),
+    /// checked before every rule that is evaluated: once it is reached the
+    /// loop stops, and the caller, which owns the deadline, decides what the
+    /// partial result is worth. `None` evaluates every rule.
     fn evaluate_rules<'r>(
         &self,
         rules: &'r [CompiledRule],
@@ -5025,6 +5032,7 @@ impl OWASPCheck {
         paranoia: u8,
         states: Option<&[RuleState]>,
         mut memo: Option<&mut CrsHeadMemo>,
+        mut deadline: Option<&mut CrsBodyDeadline<'_>>,
     ) -> Evaluation<'r> {
         let mut score: u32 = 0;
         let mut contributions = Vec::new();
@@ -5033,10 +5041,13 @@ impl OWASPCheck {
             let state = states.and_then(|s| s.get(position)).copied().unwrap_or_default();
             // Checked before `matches`: a disabled rule must cost a comparison,
             // not a regex.
-            if state == RuleState::Disabled
-                || rule.paranoia > paranoia
-                || !rule.matches_memo(position, view, memo.as_deref_mut())
-            {
+            if state == RuleState::Disabled || rule.paranoia > paranoia {
+                continue;
+            }
+            if deadline.as_deref_mut().is_some_and(CrsBodyDeadline::reached) {
+                break;
+            }
+            if !rule.matches_memo(position, view, memo.as_deref_mut()) {
                 continue;
             }
             // An override to log-only outranks the declared action, `deny`
@@ -5099,6 +5110,9 @@ impl OWASPCheck {
     /// Shared by both phases' `anomaly_scoring = false` escape hatch. Records
     /// the audit block itself — including the record-only matches walked past on
     /// the way — so the caller only has to render a verdict.
+    ///
+    /// `deadline` is checked before every rule, as in [`Self::evaluate_rules`];
+    /// a walk it stops records no audit block, because it decided nothing.
     #[allow(clippy::too_many_arguments)]
     fn first_match<'r>(
         &self,
@@ -5107,6 +5121,7 @@ impl OWASPCheck {
         paranoia: u8,
         states: Option<&[RuleState]>,
         mut memo: Option<&mut CrsHeadMemo>,
+        mut deadline: Option<&mut CrsBodyDeadline<'_>>,
         ctx: &RequestCtx,
         phase: ScorePhase,
     ) -> Option<&'r CompiledRule> {
@@ -5114,10 +5129,13 @@ impl OWASPCheck {
         let mut hit = None;
         for (position, rule) in rules.iter().enumerate() {
             let state = states.and_then(|s| s.get(position)).copied().unwrap_or_default();
-            if state == RuleState::Disabled
-                || rule.paranoia > paranoia
-                || !rule.matches_memo(position, view, memo.as_deref_mut())
-            {
+            if state == RuleState::Disabled || rule.paranoia > paranoia {
+                continue;
+            }
+            if deadline.as_deref_mut().is_some_and(CrsBodyDeadline::reached) {
+                break;
+            }
+            if !rule.matches_memo(position, view, memo.as_deref_mut()) {
                 continue;
             }
             // Record-only means record-only in this mode too: without the
@@ -5136,6 +5154,9 @@ impl OWASPCheck {
                 hit = Some(rule);
                 break;
             }
+        }
+        if hit.is_none() && deadline.as_deref().is_some_and(CrsBodyDeadline::is_reached) {
+            return None;
         }
         self.record_audit(
             ctx,
@@ -5327,8 +5348,30 @@ impl OWASPCheck {
         window: Option<BodyWindow>,
         memo: Option<&mut CrsHeadMemo>,
     ) -> Option<DetectionResult> {
+        self.check_with_body_deadline(ctx, body, window, memo, None)
+    }
+
+    /// [`Self::check_with_body`] under the request's CRS body budget (B56):
+    /// `deadline` is checked before the window and before every rule. When
+    /// it is reached the evaluation stops, and the request is refused with
+    /// `CRS-LIMIT-001` unless what was evaluated already settled the verdict
+    /// (a `deny` rule, or a score at the threshold): an unfinished evaluation
+    /// never allows. `None` evaluates without a budget.
+    pub(crate) fn check_with_body_deadline(
+        &self,
+        ctx: &RequestCtx,
+        body: Option<body_processors::StructuredWindow>,
+        window: Option<BodyWindow>,
+        memo: Option<&mut CrsHeadMemo>,
+        mut deadline: Option<&mut CrsBodyDeadline<'_>>,
+    ) -> Option<DetectionResult> {
         if !ctx.host_config.defense_config.owasp_set {
             return None;
+        }
+        if let Some(deadline) = deadline.as_deref_mut()
+            && deadline.reached()
+        {
+            return deadline.refusal();
         }
 
         // Use paranoia level from defense config (default 1)
@@ -5362,10 +5405,10 @@ impl OWASPCheck {
                 return Some(refusal);
             }
             self.record_strict_audit(ctx, paranoia, error.0);
-            let _ = self.rules_verdict(ctx, &view, paranoia, memo);
+            let _ = self.rules_verdict(ctx, &view, paranoia, memo, deadline);
             return Some(refusal);
         }
-        self.rules_verdict(ctx, &view, paranoia, memo)
+        self.rules_verdict(ctx, &view, paranoia, memo, deadline)
     }
 
     /// 200003 in the rule-hit audit log, the line `ModSecurity` writes for a
@@ -5393,13 +5436,15 @@ impl OWASPCheck {
         sink.record_rule_hits(ctx, &[hit], verdict);
     }
 
-    /// The rules' verdict on `view`, with their audit lines.
+    /// The rules' verdict on `view`, with their audit lines, under the CRS
+    /// body budget `deadline` (see [`Self::check_with_body_deadline`]).
     fn rules_verdict(
         &self,
         ctx: &RequestCtx,
         view: &RequestView<'_>,
         paranoia: u8,
         mut memo: Option<&mut CrsHeadMemo>,
+        mut deadline: Option<&mut CrsBodyDeadline<'_>>,
     ) -> Option<DetectionResult> {
         // One wait-free load. `None` — no operator override anywhere, the
         // shipped state — leaves the loops below byte-for-byte what they were.
@@ -5414,7 +5459,18 @@ impl OWASPCheck {
 
         if !self.scoring.enabled {
             // Escape hatch: pre-scoring behaviour, first match wins.
-            let rule = self.first_match(&self.rules, view, paranoia, states, memo, ctx, ScorePhase::Inbound)?;
+            let Some(rule) = self.first_match(
+                &self.rules,
+                view,
+                paranoia,
+                states,
+                memo,
+                deadline.as_deref_mut(),
+                ctx,
+                ScorePhase::Inbound,
+            ) else {
+                return deadline.and_then(CrsBodyDeadline::refusal);
+            };
             return Some(DetectionResult {
                 rule_id: Some(rule.id.clone()),
                 rule_name: rule.name.clone(),
@@ -5423,7 +5479,7 @@ impl OWASPCheck {
             });
         }
 
-        let (score, contributions) = match self.evaluate(view, paranoia, states, memo) {
+        let (score, contributions) = match self.evaluate(view, paranoia, states, memo, deadline.as_deref_mut()) {
             Evaluation::Denied { rule, contributions } => {
                 self.record_audit(
                     ctx,
@@ -5451,6 +5507,13 @@ impl OWASPCheck {
         };
 
         let threshold = self.scoring.inbound_threshold;
+        // An evaluation the body budget stopped below the threshold settled
+        // nothing (B56).
+        if score < threshold
+            && let Some(refusal) = deadline.and_then(CrsBodyDeadline::refusal)
+        {
+            return Some(refusal);
+        }
         self.record_audit(
             ctx,
             &contributions,
@@ -5561,6 +5624,7 @@ impl ResponseCheck for OWASPCheck {
                 paranoia,
                 states,
                 None,
+                None,
                 request,
                 ScorePhase::Outbound,
             )?;
@@ -5572,7 +5636,8 @@ impl ResponseCheck for OWASPCheck {
             });
         }
 
-        let (score, contributions) = match self.evaluate_rules(&self.response_rules, &view, paranoia, states, None) {
+        let evaluation = self.evaluate_rules(&self.response_rules, &view, paranoia, states, None, None);
+        let (score, contributions) = match evaluation {
             Evaluation::Denied { rule, contributions } => {
                 self.record_audit(
                     request,

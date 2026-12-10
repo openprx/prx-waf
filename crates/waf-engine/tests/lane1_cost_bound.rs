@@ -31,7 +31,7 @@ use bytes::Bytes;
 use waf_common::config::{AppConfig, load_config};
 use waf_common::content_security_config::ContentSecurityConfig;
 use waf_common::metrics::{self, MetricsConfig};
-use waf_common::{DetectionResult, HostConfig, Phase, RequestCtx, WafAction, WafDecision};
+use waf_common::{DetectionResult, HostConfig, OwaspConfig, Phase, RequestCtx, WafAction, WafDecision};
 use waf_engine::checks::content_security::{Lane1CpuClock, Lane2Clock};
 use waf_engine::checks::{Check, DirTraversalCheck, RceCheck, SqlInjectionCheck, XssCheck};
 use waf_engine::engine::BodyWindow;
@@ -72,6 +72,16 @@ fn engine_on(
     lane1_clock: Lane2Clock,
     cpu: Lane1CpuClock,
 ) -> Result<WafEngine, AnyError> {
+    engine_on_owasp(edit, lane1_clock, cpu, OwaspConfig::default())
+}
+
+/// [`engine_on`] with `owasp` for the CRS.
+fn engine_on_owasp(
+    edit: impl FnOnce(&mut ContentSecurityConfig),
+    lane1_clock: Lane2Clock,
+    cpu: Lane1CpuClock,
+    owasp: OwaspConfig,
+) -> Result<WafEngine, AnyError> {
     let _ = metrics::init(&MetricsConfig::default());
     let mut source = shipped_config()?.content_security;
     edit(&mut source);
@@ -84,6 +94,7 @@ fn engine_on(
         db,
         WafEngineConfig {
             content_security,
+            owasp,
             ..WafEngineConfig::default()
         },
     ))
@@ -813,7 +824,8 @@ fn block_on<F: std::future::Future>(future: F) -> Result<F::Output, String> {
 /// they may on two tokio workers. Each thread's CPU clock reads that thread's
 /// time, 10 s apart. Each phase is charged only the reads it took on its own
 /// thread; a start carried from one thread to the other would charge about
-/// 10 s and refuse the window.
+/// 10 s and refuse the window. The CRS body budget, which reads the same
+/// clock, is off, so every read counted is Lane 1's.
 #[tokio::test]
 async fn phases_on_two_threads_are_each_charged_their_own_time() -> TestResult {
     let _serial = SERIAL.lock().await;
@@ -825,9 +837,13 @@ async fn phases_on_two_threads_are_each_charged_their_own_time() -> TestResult {
             now
         })
     });
+    let crs_budget_off = OwaspConfig {
+        body_deadline_ms: 0,
+        ..OwaspConfig::default()
+    };
     // Every check is past the deadline on wall time, so every check reads
     // the CPU clock and only CPU time decides.
-    let engine = engine_on(|_| {}, stepping_clock(Duration::from_secs(1)), cpu)?;
+    let engine = engine_on_owasp(|_| {}, stepping_clock(Duration::from_secs(1)), cpu, crs_budget_off)?;
     // Past the scanned-bytes floor, where the deadline is checked on the CPU
     // clock; below it only the start and end of a phase read it.
     let mut ctx = request(host(false), "/api/search", &over_floor_query(), &[], b"");

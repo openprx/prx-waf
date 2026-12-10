@@ -622,6 +622,12 @@ pub enum BudgetEvent {
     /// marked degraded. **Unit: requests.**
     BodyDataLimitForward,
 
+    // ── §2.3 the CRS body budget ─────────────────────────────────────────────
+    /// `[owasp] body_deadline_ms` with `body_deadline_ms_per_mib` refused a
+    /// request: the CRS CPU time of its body passed the budget (403,
+    /// `CRS-LIMIT-001`). **Unit: requests.**
+    CrsBodyDeadline,
+
     // ── §1.3 multipart envelope: part charsets ───────────────────────────────
     // Appended rather than placed beside the other `multipart` rows, so the
     // variants other batches add stay where they are.
@@ -638,7 +644,7 @@ impl BudgetEvent {
     /// Every variant, in declaration order. The exposition walks this, so a new
     /// variant appears in `/metrics` (at zero) the moment it is added — a
     /// counter an operator has never seen fire still has to be graphable.
-    const ALL: [Self; 75] = [
+    const ALL: [Self; 76] = [
         Self::HeaderValueCountExceeded,
         Self::HeaderFoldBytesExceeded,
         Self::DuplicateHost,
@@ -713,6 +719,7 @@ impl BudgetEvent {
         Self::CacheBypassRoutingHeader,
         Self::BodyDataLimitReject,
         Self::BodyDataLimitForward,
+        Self::CrsBodyDeadline,
         Self::MultipartPartCharset,
     ];
 
@@ -813,6 +820,7 @@ impl BudgetEvent {
             Self::CacheBypassRoutingHeader => ("response_cache", "routing_header_bypass"),
             Self::BodyDataLimitReject => ("request_body", "data_limit_reject"),
             Self::BodyDataLimitForward => ("request_body", "data_limit_forward"),
+            Self::CrsBodyDeadline => ("crs", "body_deadline_ms"),
             Self::MultipartPartCharset => ("multipart", "part_charset"),
         }
     }
@@ -2050,6 +2058,26 @@ mod tests {
         assert_eq!(before, labels.len(), "two BudgetEvents share a label pair");
     }
 
+    /// B56: the CRS body budget refusal is the series the configuration and
+    /// `docs/dos-budget.md` name, appended after every older one, and its
+    /// exposition starts at zero and counts each record.
+    #[test]
+    fn the_crs_body_deadline_is_its_own_appended_series() {
+        assert_eq!(BudgetEvent::CrsBodyDeadline.labels(), ("crs", "body_deadline_ms"));
+        let after = BudgetEvent::ALL
+            .iter()
+            .skip_while(|event| **event != BudgetEvent::BodyDataLimitForward)
+            .nth(1);
+        assert_eq!(after, Some(&BudgetEvent::CrsBodyDeadline));
+        let m = Metrics::new(0);
+        let series = r#"prxwaf_budget_events_total{subsystem="crs",limit="body_deadline_ms"}"#;
+        let text = m.encode().expect("encode");
+        assert!(text.contains(&format!("{series} 0")), "{text}");
+        MetricsState::bump(&m.state.budget, BudgetEvent::CrsBodyDeadline.index());
+        let text = m.encode().expect("encode");
+        assert!(text.contains(&format!("{series} 1")), "{text}");
+    }
+
     #[test]
     fn enumerations_index_in_declaration_order() {
         for (i, a) in RequestAction::ALL.iter().enumerate() {
@@ -2524,15 +2552,15 @@ mod tests {
         assert_eq!(distinct, 19, "16 bounded hosts plus the three fixed slots");
     }
 
-    /// `docs/metrics.md` gives the worst case as `28H + 313` series, `H` being
+    /// `docs/metrics.md` gives the worst case as `28H + 314` series, `H` being
     /// `max_host_labels`: 28 per host label value (4 request actions, 5 status
     /// classes, 19 duration samples) for `H` hosts plus the fixed `__other__`,
-    /// `__unrouted__` and `__invalid__`, and 229 without a host label. Counted
+    /// `__unrouted__` and `__invalid__`, and 230 without a host label. Counted
     /// here on the real exposition, with more hostnames than the bound admits,
     /// so the documented figures and the code cannot drift apart.
     #[test]
     fn the_documented_series_count_is_the_exposition() {
-        for (bound, documented) in [(0, 313), (4, 425), (16, 761), (128, 3_897)] {
+        for (bound, documented) in [(0, 314), (4, 426), (16, 762), (128, 3_898)] {
             let m = Metrics::new(bound);
             for i in 0..bound + 3 {
                 m.state.hosts.resolve(&format!("host-{i}.example"));
@@ -2542,7 +2570,7 @@ mod tests {
                 .lines()
                 .filter(|line| !line.is_empty() && !line.starts_with('#'))
                 .count();
-            assert_eq!(series, 28 * bound + 313, "max_host_labels = {bound}");
+            assert_eq!(series, 28 * bound + 314, "max_host_labels = {bound}");
             assert_eq!(series, documented, "the docs/metrics.md row for {bound}");
         }
     }
