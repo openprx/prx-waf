@@ -1515,6 +1515,39 @@ boundaries in the CRS regexes, which roughly halve the Unicode header phase and
 move towards upstream's semantics but change detection, so they need their own
 change gated on the CRS regression suite.
 
+### 2.4 JSON-unescaped copies — no knob
+
+An origin that JSON-decodes a query parameter, a form field, a cookie or a
+multipart part reads a backslash escape as the character it encodes. Both
+detection lanes read one JSON-unescaped copy of such a value: its escapes
+decoded once (JSON's, plus JSON5's `\xHH` and line continuations). No key, no
+refusal and no counter is added; the bound is structural, and the rollback is
+the code revert.
+
+| Where | Copy | Bound |
+|---|---|---|
+| CRS `ARGS_GET`, `ARGS_POST` (urlencoded, JSON members, multipart fields), `REQUEST_COOKIES` | one member per value whose escapes change it, under the same name, after every original; a cookie value is percent-decoded once first | one copy per member at most, none longer than its original, made after the member caps and the fold (`MAX_FORM_ARGS`, the JSON and multipart per-window caps): each collection holds at most twice the members and bytes it held |
+| Lane 1 path, query, cookie | `<field>(json-unescaped)`, from the field decoded once (raw when decoding changes nothing) | one more header-scope target per field, no longer than its source, counted by `max_header_scan_bytes` (§2.2) |
+| Lane 1 body window, `application/x-www-form-urlencoded` only | `body(decoded-json-unescaped)`, from the body decoded once, when decoding changed it | one more target per admitted window, no longer than the window |
+
+**Cost.** A value without a backslash costs one byte search and nothing else.
+CRS `ARGS` and cookie work grows at most twofold per evaluation, and only for
+values that hold a backslash. The `ARGS_GET` and cookie copies are head values,
+so the head memo (§2.3) has the rules read them once per request, not once per
+window. A query or cookie stuffed with escapes reaches the Lane 1 header scan
+budget sooner and is refused with 431 `LANE1-001`, which is the intended
+bound.
+
+**Not copied.** Parameter and cookie names and header values (neither lane),
+`XML:/*`, and the `REQUEST_BODY` of a body no processor parses (Lane 1 reads
+that body's raw copy unescaped). Lane 1 unescapes a value decoded once, as an
+origin decodes it, and decodes no body but a form first: a second decode, or a
+decode of a JSON or text body, reads a `+` as a space, which next to an
+unescaped line break turns ordinary code into a command line. Exactly one
+unescape: an origin that unescapes a value twice reads `\\u0027` as `'`.
+Lane 1 does not yet render multipart members; a multipart body within its body
+budget is read through the raw body's unescaped copy.
+
 ---
 
 ## 3. Queues and background sinks

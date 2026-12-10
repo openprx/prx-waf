@@ -43,7 +43,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use waf_common::metrics::{self, BudgetEvent};
-use waf_common::{DetectionResult, RequestCtx, ResponseCtx};
+use waf_common::{DetectionResult, RequestCtx, ResponseCtx, is_form_urlencoded};
 
 use self::body_policy::{BodyAdmission, Withheld};
 use self::body_processors::BodyRoute;
@@ -458,7 +458,7 @@ pub(crate) type Lane1Target = (&'static str, String);
 /// [`request_targets`] order byte for byte:
 ///
 /// * `head`: path, query and cookie, each raw, then decoded, then
-///   recursively decoded;
+///   recursively decoded, then JSON-unescaped;
 /// * `body`: the body copies, subject to the Lane 1 body budget;
 /// * `tail`: the curated headers ([`SCANNED_HEADERS`]), raw then decoded.
 ///
@@ -590,12 +590,34 @@ fn push_decoded_three(out: &mut Vec<Lane1Target>, labels: [&'static str; 3], val
     }
 }
 
+/// Push, under `label`, the JSON-unescaped copy of the value an origin's
+/// parser hands the application, when that value holds a backslash escape
+/// (B60): what an origin that JSON-decodes the value reads. Called right
+/// after [`push_decoded_three`] pushed its copies from index `first`: the
+/// decoded copy at `first + 1` when decoding changed the value, else the raw
+/// one at `first`. `None` from the decoder (one byte search) for a value
+/// without an escape, and a copy is never longer than its source.
+///
+/// Decoded once, not recursively: an origin decodes a parameter once, and a
+/// second pass turns an encoded plus (`%2B`) into a space, which next to an
+/// unescaped `\n` reads as a command on a line of its own in code no origin
+/// reads that way (`{"code":"int a=1;\nid++;"}`, a benign Lane 1 fixture).
+fn push_json_unescaped(out: &mut Vec<Lane1Target>, first: usize, label: &'static str) {
+    if let Some(unescaped) = out
+        .get(first + 1)
+        .or_else(|| out.get(first))
+        .and_then(|(_, parsed)| body_processors::json_unescape_once(parsed))
+    {
+        out.push((label, unescaped));
+    }
+}
+
 /// One request field of the Lane 1 header scope, with its value when the
 /// request carries one.
 enum HeaderScopeField<'a> {
-    /// Path, query or cookie, scanned raw, decoded and recursively decoded
-    /// under these labels, into `head`.
-    Head([&'static str; 3], Option<&'a str>),
+    /// Path, query or cookie, scanned raw, decoded, recursively decoded and
+    /// JSON-unescaped under these labels, into `head`.
+    Head([&'static str; 4], Option<&'a str>),
     /// A curated header ([`SCANNED_HEADERS`]), scanned raw and decoded, into
     /// `tail`.
     Tail(&'static str, Option<&'a str>),
@@ -617,15 +639,30 @@ impl HeaderScopeField<'_> {
 fn header_scope_fields(ctx: &RequestCtx) -> impl Iterator<Item = HeaderScopeField<'_>> {
     [
         HeaderScopeField::Head(
-            ["path", "path(decoded)", "path(decoded-recursive)"],
+            [
+                "path",
+                "path(decoded)",
+                "path(decoded-recursive)",
+                "path(json-unescaped)",
+            ],
             Some(ctx.path.as_str()),
         ),
         HeaderScopeField::Head(
-            ["query", "query(decoded)", "query(decoded-recursive)"],
+            [
+                "query",
+                "query(decoded)",
+                "query(decoded-recursive)",
+                "query(json-unescaped)",
+            ],
             Some(ctx.query.as_str()).filter(|query| !query.is_empty()),
         ),
         HeaderScopeField::Head(
-            ["cookie", "cookie(decoded)", "cookie(decoded-recursive)"],
+            [
+                "cookie",
+                "cookie(decoded)",
+                "cookie(decoded-recursive)",
+                "cookie(json-unescaped)",
+            ],
             ctx.headers.get("cookie").map(String::as_str),
         ),
     ]
@@ -637,13 +674,18 @@ fn header_scope_fields(ctx: &RequestCtx) -> impl Iterator<Item = HeaderScopeFiel
     )
 }
 
-/// The header scope: path, query and cookie, each raw, decoded and
-/// recursively decoded, into `head`; the curated headers, raw and single
-/// decoded (H-5), into `tail`.
+/// The header scope: path, query and cookie, each raw, decoded, recursively
+/// decoded and JSON-unescaped, into `head`; the curated headers, raw and
+/// single decoded (H-5), into `tail`. Header values are not JSON-unescaped
+/// (lead decision L7).
 fn collect_header_scope(ctx: &RequestCtx, head: &mut Vec<Lane1Target>, tail: &mut Vec<Lane1Target>) {
     for field in header_scope_fields(ctx) {
         match field {
-            HeaderScopeField::Head(labels, Some(value)) => push_decoded_three(head, labels, value),
+            HeaderScopeField::Head([raw, decoded, recursive, unescaped], Some(value)) => {
+                let first = head.len();
+                push_decoded_three(head, [raw, decoded, recursive], value);
+                push_json_unescaped(head, first, unescaped);
+            }
             HeaderScopeField::Tail(name, Some(value)) if !value.is_empty() => {
                 tail.push((name, value.to_owned()));
                 let decoded = url_decode(value);
@@ -712,13 +754,26 @@ fn collect_body(
 /// unescaped, and its UTF-16 or UTF-32 text.
 fn collect_raw_body(ctx: &RequestCtx, body: &mut Vec<Lane1Target>) {
     let body_str = String::from_utf8_lossy(&ctx.body_preview);
+    let raw_at = body.len();
     push_decoded_three(body, ["body", "body(decoded)", "body(decoded-recursive)"], &body_str);
+    // An urlencoded form's fields are what an origin decodes once and then
+    // JSON-decodes, and a field carries `%5Cu0027`, which the raw body's copy
+    // below never sees (B60). Only a form: any other body reaches an origin
+    // undecoded, and decoding it here would read a JSON or text `+` as a
+    // space (see `push_json_unescaped`).
+    let decoded_unescaped = is_form_urlencoded(ctx.headers.get("content-type").map(String::as_str))
+        .then(|| body.get(raw_at + 1))
+        .flatten()
+        .and_then(|(_, decoded)| body_processors::json_unescape_once(decoded));
     // What a JSON origin reads: every backslash escape decoded once.
     // Content-type independent and quoting-agnostic, so a sniffed,
     // single-quoted or broken document is covered too; `None` (one byte
     // search) for a body without an escape.
     if let Some(unescaped) = body_processors::json_unescape_once(&body_str) {
         body.push(("body(json-unescaped)", unescaped));
+    }
+    if let Some(unescaped) = decoded_unescaped {
+        body.push(("body(decoded-json-unescaped)", unescaped));
     }
     // A UTF-16 / UTF-32 body is NUL-interleaved as bytes and matches
     // nothing; an origin that detects the encoding reads this text.
@@ -739,8 +794,10 @@ fn collect_raw_body(ctx: &RequestCtx, body: &mut Vec<Lane1Target>) {
 /// single-decoded, and recursively-decoded (up to [`MAX_DECODE_PASSES`]
 /// passes, currently 5) so that
 /// double/triple-encoded evasion attempts are caught alongside the plain
-/// variants.  A curated set of request headers ([`SCANNED_HEADERS`]) is
-/// additionally scanned in raw + single-decoded form. The list is
+/// variants, and each is also JSON-unescaped once where its decoded form
+/// (an urlencoded body's only) holds a backslash escape.  A curated set of request headers
+/// ([`SCANNED_HEADERS`]) is additionally scanned in raw + single-decoded
+/// form. The list is
 /// [`Lane1Targets`] in its scan order.
 ///
 /// `body_budget` gates **only** the body-derived entries; every other
@@ -1124,5 +1181,213 @@ mod tests {
                 "{label}: outside the fingerprint"
             );
         }
+    }
+
+    // ── JSON escapes in other carriers (B60, RA-01) ─────────────────────────
+
+    /// Labels of `targets`, in scan order.
+    fn labels(targets: &[Lane1Target]) -> Vec<&'static str> {
+        targets.iter().map(|(label, _)| *label).collect()
+    }
+
+    fn target<'t>(targets: &'t [Lane1Target], label: &str) -> Option<&'t str> {
+        targets
+            .iter()
+            .find(|(loc, _)| *loc == label)
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// Path, query and cookie each get one JSON-unescaped copy of their
+    /// decoded form, after their other copies, when that form holds an
+    /// escape.
+    #[test]
+    fn the_head_fields_get_a_json_unescaped_copy_of_their_decoded_form() {
+        let mut headers = HashMap::new();
+        headers.insert(
+            "cookie".to_string(),
+            "prefs=%7B%22id%22%3A%221%5Cu0027%22%7D".to_string(),
+        );
+        let mut ctx = ctx_with_headers(headers);
+        ctx.path = "/a/%5Cu0027b".into();
+        // The query also has a recursively decoded copy (`%2541` is `A`
+        // twice); its unescaped copy is still taken from the decoded one.
+        ctx.query = "variables=%7B%22q%22%3A%22x%5Cu0027y%22%7D&n=%2541".into();
+        let targets = header_scope(&ctx);
+        assert_eq!(target(&targets, "path(json-unescaped)"), Some("/a/'b"));
+        assert_eq!(
+            target(&targets, "query(json-unescaped)"),
+            Some(r#"variables={"q":"x'y"}&n=%41"#)
+        );
+        assert_eq!(target(&targets, "cookie(json-unescaped)"), Some(r#"prefs={"id":"1'"}"#));
+        assert_eq!(
+            labels(&targets)
+                .into_iter()
+                .filter(|label| !SCANNED_HEADERS.iter().any(|name| label.starts_with(name)))
+                .collect::<Vec<_>>(),
+            [
+                "path",
+                "path(decoded)",
+                "path(json-unescaped)",
+                "query",
+                "query(decoded)",
+                "query(decoded-recursive)",
+                "query(json-unescaped)",
+                "cookie",
+                "cookie(decoded)",
+                "cookie(json-unescaped)",
+            ],
+            "each copy follows its field's other copies"
+        );
+    }
+
+    /// An origin decodes a parameter once: an escape encoded twice
+    /// (`%255C`) is not an escape to it, and an encoded plus (`%2B`) stays a
+    /// plus. Recursive decoding would read the benign fixture
+    /// `{"code":"int a=1;\nid++;"}` as a command on a line of its own.
+    #[test]
+    fn the_head_copy_is_taken_from_the_value_decoded_once() {
+        let mut ctx = ctx_with_headers(HashMap::new());
+        ctx.query = "q=%7B%22code%22%3A%22int%20a%3D1%3B%5Cnid%2B%2B%3B%22%7D".into();
+        let targets = header_scope(&ctx);
+        assert_eq!(
+            target(&targets, "query(json-unescaped)"),
+            Some("q={\"code\":\"int a=1;\nid++;\"}")
+        );
+        assert!(
+            RceCheck::new().check(&ctx).is_none(),
+            "the code snippet is not a command line"
+        );
+
+        let mut twice = ctx_with_headers(HashMap::new());
+        twice.query = "q=x%255Cu0027y".into();
+        assert!(target(&header_scope(&twice), "query(json-unescaped)").is_none());
+    }
+
+    /// A raw escape is unescaped too, and a field with no escape, or whose
+    /// escape decodes to itself, gets no copy.
+    #[test]
+    fn the_head_copy_needs_an_escape_that_changes_the_value() {
+        let mut ctx = ctx_with_headers(HashMap::new());
+        ctx.query = "q=a\x5cu0027b".into();
+        let targets = header_scope(&ctx);
+        assert_eq!(target(&targets, "query(json-unescaped)"), Some("q=a'b"));
+
+        let mut plain = ctx_with_headers(HashMap::new());
+        plain.query = "q=%27plain%27".into();
+        plain.path = "/no/escape".into();
+        let targets = header_scope(&plain);
+        assert!(!labels(&targets).iter().any(|label| label.ends_with("(json-unescaped)")));
+
+        let mut trailing = ctx_with_headers(HashMap::new());
+        trailing.query = r"q=ends\".into();
+        assert!(target(&header_scope(&trailing), "query(json-unescaped)").is_none());
+    }
+
+    /// Headers are not unescaped (lead decision L7), and the copies are
+    /// header-scope bytes: they count against the header scan budget.
+    #[test]
+    fn headers_get_no_copy_and_the_copies_count_as_header_bytes() {
+        let mut headers = HashMap::new();
+        headers.insert("user-agent".to_string(), "agent\x5cu0027".to_string());
+        headers.insert("referer".to_string(), "https://example.com/%5Cu0027".to_string());
+        let mut ctx = ctx_with_headers(headers);
+        let without = Lane1Targets::collect(&ctx, Lane1BodyBudget::DEFAULT, Lane1Parts::All, Lane1Members::NotFed);
+        assert!(
+            !labels(&without.head)
+                .iter()
+                .chain(&labels(&without.tail))
+                .any(|l| l.ends_with("(json-unescaped)"))
+        );
+
+        ctx.query = "q=\x5cu0041\x5cu0042".into();
+        let with = Lane1Targets::collect(&ctx, Lane1BodyBudget::DEFAULT, Lane1Parts::All, Lane1Members::NotFed);
+        assert_eq!(target(&with.head, "query(json-unescaped)"), Some("q=AB"));
+        assert_eq!(
+            with.header_bytes(),
+            without.header_bytes() + ctx.query.len() + "q=AB".len(),
+            "the raw query and its copy are both header-scope bytes"
+        );
+    }
+
+    /// A body of `content_type`.
+    fn ctx_with_typed_body(content_type: &str, body: &[u8]) -> RequestCtx {
+        let mut ctx = ctx_with_body(body.to_vec(), None);
+        ctx.headers.insert("content-type".into(), content_type.into());
+        ctx
+    }
+
+    const FORM: &str = "application/x-www-form-urlencoded";
+
+    /// An urlencoded body carries `%5Cu0027`, which the raw body's unescaped
+    /// copy never sees: its decoded form is unescaped as
+    /// `body(decoded-json-unescaped)`, after `body(json-unescaped)`.
+    #[test]
+    fn the_decoded_body_gets_a_json_unescaped_copy() {
+        let form = b"variables=%7B%22id%22%3A%221%5Cu0027%20%5Cu0055NION%22%7D";
+        let targets = request_targets(&ctx_with_typed_body(FORM, form), Lane1BodyBudget::DEFAULT);
+        assert_eq!(
+            target(&targets, "body(decoded-json-unescaped)"),
+            Some(r#"variables={"id":"1' UNION"}"#)
+        );
+        assert!(
+            target(&targets, "body(json-unescaped)").is_none(),
+            "the raw body holds no escape"
+        );
+
+        // Both, raw first, when both the raw and the decoded body hold one.
+        let both = b"a=\x5cu0041&b=%5Cu0042";
+        let targets = request_targets(&ctx_with_typed_body(FORM, both), Lane1BodyBudget::DEFAULT);
+        let body_labels: Vec<_> = labels(&targets).into_iter().filter(|l| l.starts_with("body")).collect();
+        assert_eq!(
+            body_labels,
+            [
+                "body",
+                "body(decoded)",
+                "body(json-unescaped)",
+                "body(decoded-json-unescaped)"
+            ]
+        );
+        assert_eq!(target(&targets, "body(json-unescaped)"), Some("a=A&b=%5Cu0042"));
+        assert_eq!(target(&targets, "body(decoded-json-unescaped)"), Some("a=A&b=B"));
+
+        // A body that decoding leaves as it is gets no decoded copy, so no
+        // second unescaped one either.
+        let raw_only = b"a=\x5cu0041";
+        let targets = request_targets(&ctx_with_typed_body(FORM, raw_only), Lane1BodyBudget::DEFAULT);
+        assert!(target(&targets, "body(decoded-json-unescaped)").is_none());
+        assert_eq!(target(&targets, "body(json-unescaped)"), Some("a=A"));
+    }
+
+    /// Only a form is decoded before it is unescaped: a JSON, text or untyped
+    /// body reaches an origin undecoded, and its raw copy is unescaped
+    /// instead. Decoding one would read a `+` as a space and the benign
+    /// fixture `{"code":"int a=1;\nid++;"}` as a command line.
+    #[test]
+    fn only_a_form_body_gets_the_decoded_copy_unescaped() {
+        let code = b"{\"code\":\"int a=1;\x5cnid++;\"}";
+        for ctx in [
+            ctx_with_body(code.to_vec(), None),
+            ctx_with_typed_body("text/plain", code),
+            ctx_with_typed_body("application/json", code),
+        ] {
+            let targets = request_targets(&ctx, Lane1BodyBudget::DEFAULT);
+            assert!(target(&targets, "body(decoded)").is_some(), "the + decodes");
+            assert!(target(&targets, "body(decoded-json-unescaped)").is_none());
+            assert_eq!(
+                target(&targets, "body(json-unescaped)"),
+                Some("{\"code\":\"int a=1;\nid++;\"}")
+            );
+            assert!(RceCheck::new().check(&ctx).is_none(), "{:?}", ctx.headers);
+        }
+    }
+
+    /// The decoded body's copy is a body copy: the body budget withholds it
+    /// with the rest.
+    #[test]
+    fn the_decoded_body_copy_stays_inside_the_budget() {
+        let mut body = b"q=%5Cu0027".to_vec();
+        body.extend(std::iter::repeat_n(b' ', 4096));
+        let targets = request_targets(&ctx_with_typed_body(FORM, &body), Lane1BodyBudget::from_bytes(1024));
+        assert!(!targets.iter().any(|(loc, _)| loc.starts_with("body")));
     }
 }
