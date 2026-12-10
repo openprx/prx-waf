@@ -10,11 +10,13 @@
 //! drive `request_body_filter` with Pingora's upstream retry hooks: a retried
 //! request is inspected again from byte 0, with a fresh parse.
 //!
-//! The body is a browser-shaped form of about 260 KiB, past Lane 1's 64 KiB
-//! body budget. Its `notes` field opens in the first window and runs on into
-//! the fourth; the payload sits in that continuation, past 192 KiB, and a file
-//! part follows it in the same window, so a parse of that window on its own
-//! reads the payload as a preamble.
+//! The body is a browser-shaped form of about 260 KiB. Its `notes` field opens
+//! in the first window and runs on into the fourth; the payload sits in that
+//! continuation, past 192 KiB, and a file part follows it in the same window,
+//! so a parse of that window on its own reads the payload as a preamble. The
+//! host runs the CRS alone: since B58 Lane 1 reads a multipart body's fields
+//! in every window as well, through the same parse, and blocks the payload
+//! first (the engine's `lane1_large_bodies.rs` tests that path).
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -31,7 +33,7 @@ use pingora_core::{Error, ErrorType, RetryType};
 use pingora_proxy::{ProxyHttp, Session};
 use tokio::io::{AsyncWriteExt, DuplexStream};
 use waf_common::config::load_config;
-use waf_common::{HostConfig, RequestCtx, WafAction, WafDecision};
+use waf_common::{DefenseConfig, HostConfig, RequestCtx, WafAction, WafDecision};
 use waf_engine::checks::content_security::Lane2Clock;
 use waf_engine::{RuntimeContentSecurityConfig, WafEngine, WafEngineConfig};
 use waf_storage::Database;
@@ -112,10 +114,18 @@ fn form(note: &str) -> Vec<u8> {
 }
 
 fn body_ctx(window: Bytes, declared: usize) -> RequestCtx {
+    // The CRS alone, as the module documentation says.
     let host = Arc::new(HostConfig {
         code: "h1".into(),
         host: "example.com".into(),
         guard_status: true,
+        defense_config: DefenseConfig {
+            sqli: false,
+            xss: false,
+            rce: false,
+            dir_traversal: false,
+            ..DefenseConfig::default()
+        },
         ..HostConfig::default()
     });
     let headers = HashMap::from([
