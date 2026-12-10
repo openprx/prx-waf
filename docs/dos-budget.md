@@ -66,12 +66,12 @@ only the request's `Content-Type` header, once per request: a request without
 one is not refused by it. By default it refuses only the serialization formats
 the WAF cannot read into, the shipped `refused_request_content_types`: YAML,
 Java serialization, Hessian, AMF, MessagePack, CBOR, BSON, property lists,
-Thrift, Avro, Python pickle, PHP serialization and Smile. The shipped
-allowlist is `*/*`, so every other type passes; listing the types an
+Thrift, Avro, Python pickle, PHP serialization, Smile and WCF binary XML. The
+shipped allowlist is `*/*`, so every other type passes; listing the types an
 application takes, globally or per host, opts into upstream's parity, which
 refuses the rest. The charset list (`utf-8`, `iso-8859-1`, `iso-8859-15`,
-`windows-1252`, `us-ascii`) applies to every type; UTF-16 and UTF-32 pass
-only for the JSON and XML bodies prx-waf transcodes. Its rules carry no budget
+`windows-1252`, `us-ascii`) applies to every type; UTF-16 and UTF-32 pass only
+for the JSON and XML bodies prx-waf transcodes. Its rules carry no budget
 event; their hits show in the per-rule CRS detection metric.
 
 Whole-head limits sit in front of these. They are enforced by the transport,

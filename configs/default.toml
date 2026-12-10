@@ -911,6 +911,8 @@ refused_request_content_types = [
   "application/vnd.php.serialized",        # PHP serialization: unserialize() (Drupal Services)
   "application/x-php-serialized",          # PHP serialization: unserialize()
   "application/x-jackson-smile",           # Smile: Jackson Smile (Spring)
+  "application/soap+msbin1",               # WCF binary XML: DataContractSerializer, NetDataContractSerializer
+  "application/soap+msbinsession1",        # WCF binary XML: DataContractSerializer, NetDataContractSerializer
 ]
 # The charset= values a request Content-Type may name, for every media type
 # (CRS-920480, every host): upstream's four and us-ascii. CRS-920480 also

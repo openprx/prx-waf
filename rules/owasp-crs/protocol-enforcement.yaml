@@ -171,7 +171,8 @@ rules:
   # upstream. The shipped allowlist is `*/*` and the shipped refused list the
   # serialization formats the WAF cannot read into (YAML, Java serialization,
   # Hessian, AMF, MessagePack, CBOR, BSON, property lists, Thrift, Avro,
-  # Python pickle, PHP serialization, Smile), so ordinary traffic passes.
+  # Python pickle, PHP serialization, Smile, WCF binary XML), so ordinary
+  # traffic passes.
   # Upstream's list of six is opt-in; at the shipped default, upstream's
   # regression tests 920420-12..-15 and -17..-22, which expect types off that
   # list refused, pass instead.

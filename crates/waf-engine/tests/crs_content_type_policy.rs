@@ -238,7 +238,7 @@ async fn the_refused_list_blocks_the_serialization_formats() -> TestResult {
         .filter(|entry| !entry.contains('*'))
         .map(|entry| ("POST", (*entry).to_owned()))
         .collect();
-    assert_eq!(cases.len(), 28, "every exact entry");
+    assert_eq!(cases.len(), 30, "every exact entry");
     for (method, content_type) in [
         ("POST", "application/openapi+yaml"),
         ("POST", "application/cose+cbor"),
@@ -247,6 +247,8 @@ async fn the_refused_list_blocks_the_serialization_formats() -> TestResult {
         ("PATCH", "Application/X-YAML"),
         ("POST", "application/x-java-serialized-object; version=1"),
         ("POST", "APPLICATION/X-MSGPACK"),
+        ("POST", "Application/SOAP+MSBIN1"),
+        ("POST", "application/soap+msbinsession1; action=\"urn:op\""),
     ] {
         cases.push((method, content_type.to_owned()));
     }

@@ -462,8 +462,8 @@ pub struct OwaspConfig {
     /// but not `*/*`; the list may be empty. Default
     /// [`crate::content_type_policy::DEFAULT_REFUSED_REQUEST_CONTENT_TYPES`]
     /// (YAML, Java serialization, Hessian, AMF, `MessagePack`, CBOR, BSON,
-    /// property lists, Thrift, Avro, Python pickle, PHP serialization,
-    /// Smile).
+    /// property lists, Thrift, Avro, Python pickle, PHP serialization, Smile,
+    /// WCF binary XML).
     #[serde(default = "default_refused_request_content_types")]
     pub refused_request_content_types: Vec<String>,
     /// The `charset` parameter values the CRS accepts in a request

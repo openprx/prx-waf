@@ -11,10 +11,11 @@
   `application/*+yaml`), Java serialization
   (`application/x-java-serialized-object`), Hessian, AMF
   (`application/x-amf`), MessagePack, CBOR, BSON, property lists, Thrift,
-  Avro, Python pickle, PHP serialization and Smile. The allowlist,
-  `allowed_request_content_types`, defaults to `["*/*"]`, so every other type
-  passes. Upstream CRS refuses every type off its list of six; that parity is
-  opt-in: list the types an application takes in
+  Avro, Python pickle, PHP serialization, Smile and WCF binary XML
+  (`application/soap+msbin1`, `application/soap+msbinsession1`). The
+  allowlist, `allowed_request_content_types`, defaults to `["*/*"]`, so every
+  other type passes. Upstream CRS refuses every type off its list of six; that
+  parity is opt-in: list the types an application takes in
   `allowed_request_content_types`, or in a host's
   `defense_config.allowed_request_content_types`, which replaces the global
   list for that host. Entries are `type/subtype`, `type/*`, `type/prefix*` or

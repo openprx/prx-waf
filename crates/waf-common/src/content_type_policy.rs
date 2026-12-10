@@ -51,7 +51,7 @@ pub const DEFAULT_ALLOWED_REQUEST_CONTENT_TYPES: [&str; 1] = [ANY_MEDIA_TYPE];
 /// The serialization formats the WAF cannot read into, where a payload
 /// would travel uninspected to a deserializer. No type prx-waf reads, and no
 /// opaque file type, is on it.
-pub const DEFAULT_REFUSED_REQUEST_CONTENT_TYPES: [&str; 30] = [
+pub const DEFAULT_REFUSED_REQUEST_CONTENT_TYPES: [&str; 32] = [
     "application/yaml",                      // YAML: SnakeYAML and Jackson YAML (Spring), PyYAML, Psych
     "application/x-yaml",                    // YAML: Psych (Rails), PyYAML-based parsers
     "text/yaml",                             // YAML: Psych (Rails), PyYAML-based parsers
@@ -82,6 +82,8 @@ pub const DEFAULT_REFUSED_REQUEST_CONTENT_TYPES: [&str; 30] = [
     "application/vnd.php.serialized",        // PHP serialization: unserialize() (Drupal Services)
     "application/x-php-serialized",          // PHP serialization: unserialize()
     "application/x-jackson-smile",           // Smile: Jackson Smile (Spring)
+    "application/soap+msbin1",               // WCF binary XML: DataContractSerializer, NetDataContractSerializer
+    "application/soap+msbinsession1",        // WCF binary XML: DataContractSerializer, NetDataContractSerializer
 ];
 
 /// Shipped default for `[owasp] allowed_request_content_type_charsets`.
@@ -443,6 +445,8 @@ mod tests {
             "application/x-python-serialize",
             "application/vnd.php.serialized",
             "application/x-jackson-smile",
+            "application/soap+msbin1",
+            "Application/SOAP+MSBinSession1",
         ] {
             assert!(!passes(media), "{media} must be refused");
         }
