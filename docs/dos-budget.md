@@ -1441,7 +1441,125 @@ without the percent-encoding.
   refuses nothing there and counts no structured-body signal; a JSON or XML
   body it cannot read simply renders nothing.
 
-### 2.3 The CRS per-window cost — no knob
+### 2.3 The CRS body budget
+
+`[owasp] body_deadline_ms` and `body_deadline_ms_per_mib` in
+`configs/default.toml`, validated in `crates/waf-common/src/config.rs`
+(`OwaspConfig`) and enforced by `CrsBodyDeadline`
+(`crates/waf-engine/src/checks/content_security/budget.rs`), which the CRS
+checks before every rule it evaluates over a body window
+(`crates/waf-engine/src/checks/owasp.rs`, `evaluate_rules` and `first_match`)
+and before each window starts. The serialized defaults are
+`DEFAULT_CRS_BODY_DEADLINE_MS` and `DEFAULT_CRS_BODY_DEADLINE_MS_PER_MIB`, so a
+config that omits the keys and one that spells them out behave identically.
+
+| Key | Default | Applies to | Exceed |
+|---|---|---|---|
+| `owasp.body_deadline_ms` + `body_deadline_ms_per_mib` | 100 ms + 4700 ms per MiB (`0` = off, each key) | CRS CPU over body windows per request | **reject** — `403`, rule `CRS-LIMIT-001`, once the CRS has read 64 KiB of body |
+
+**What it bounds.** The CRS reads every body window (§1.2) with linear-time
+engines, so its cost per request grows with the body, and the rate depends on
+the body's shape: about 0.2 s per MiB of ordinary ASCII JSON, and 0.7-1.3 s per
+MiB of JSON, form, multipart or XML whose values are Unicode prose (the table
+below). Nothing used to stop that, so a large body cost CPU in proportion to
+its size. The budget gives each request a CRS allowance of `body_deadline_ms`
+plus `body_deadline_ms_per_mib` for every MiB of body the CRS has been given,
+the 4 KiB overlap each window replays included; the bytes are added when a
+window is fed, so the allowance grows with the body. Over it the request is
+refused. The rate is set at three times the costliest benign shape measured,
+so the budget does not make benign traffic cheaper: it states a ceiling of CPU
+per byte and refuses what goes over it. Lowering the benign cost itself is a
+separate change (ASCII word boundaries in the CRS regexes, below).
+
+**What is charged.** The CPU time of the thread that runs each body window's
+CRS evaluation, summed over the request's windows. The header phase is not
+charged: it runs once per request, its head part is memoised for the windows
+(below), and the gateway's head limits bound it. The check reads wall time
+first, which over any interval is never below the thread's CPU time; only once
+wall time reaches the allowance is the CPU clock read, and only CPU time
+refuses, so waiting for a core, preemption and CPU quota throttling do not
+refuse a request. A rule that finishes past the allowance completes; the next
+rule's check refuses, so the overrun is at most one rule over one window. If
+the thread CPU clock cannot be read when the configuration loads, the budget
+is wall time, which also counts waiting, and the load logs one WARN saying so
+(`CRS body budget on WALL time`). The clock is the inspection clock Lane 1's
+deadline uses (§2.2).
+
+**A request under 64 KiB of body is never refused for time.** The budget
+refuses only once the CRS has been given at least 64 KiB of body, the window
+being read included. Below that the time is still charged, so a request that
+reaches 64 KiB with its allowance already spent is refused at the first check
+of the window that reaches it. The 64 KiB is fixed, not a configuration key.
+
+**What a refusal does.**
+
+* The request is refused with `403`, rule `CRS-LIMIT-001`, `phase = owasp`,
+  with a detail naming the keys, the allowance, the time spent and the MiB
+  read. It is not reported to the community feed: the client went over a limit,
+  it was not seen attacking.
+* A window whose evaluation had already settled the verdict before the budget
+  ran out keeps that verdict and its rule: a `deny` rule that matched, or an
+  anomaly score at the threshold. Only an evaluation still short of a verdict
+  is refused.
+* It is counted once per request under
+  `prxwaf_budget_events_total{subsystem="crs",limit="body_deadline_ms"}` and
+  under `prxwaf_detections_total{phase="owasp"}` as a block, and logged as
+  `CRS body budget reached`, throttled to one WARN per 30 s that carries the
+  running count of refusals.
+* In a `log_only` host it is logged once, as a `LogOnly` decision with its
+  security event; the request is marked `degraded`, and the CRS stops for the
+  rest of that request.
+
+**Rollback.** If refusals hit legitimate traffic, raise
+`body_deadline_ms_per_mib` (or `body_deadline_ms` for small bodies), or set
+either key to `0` to switch the budget off; the CRS then reads every window
+with no time limit, as before, and the load logs a WARN saying the budget is
+`DISABLED`. A key outside its range fails the load: `body_deadline_ms` is `0`
+or 10 to 10000, `body_deadline_ms_per_mib` is at most 60000.
+
+**Bound at the defaults.** CRS body work is at most 100 ms plus 4700 ms per
+MiB of body read, plus one rule: about 5 s for a 1 MiB body and about 50 s for
+the 10 MiB the gateway inspects by default (§1.2), the overlap included. That
+ceiling is loose because the benign cost it sits above is high; what it rules
+out is a body that costs more per byte than the costliest benign shape by more
+than the factor of three. When the benign cost comes down, the rate is
+measured again and lowered with it.
+
+**Measured: CRS CPU time per MiB of body.** From
+`crates/waf-engine/tests/crs_body_cost_timing.rs` (ignored by default; run it
+with `--release -- --ignored --nocapture`): 1 MiB bodies inspected as the
+gateway inspects them, 64 KiB windows with the 4 KiB overlap, the shipped CRS
+at paranoia level 1 with Lane 1 and Lane 2 off, 15 runs per shape, release
+build with LTO off and 16 codegen units, load 4-12 on 12 cores. The figure is
+the budget's own charge divided by the bytes the CRS read.
+
+| Shape (1 MiB) | CPU ms per MiB, median (max) |
+|---|---|
+| JSON records, ASCII values | 203 (207) |
+| JSON records, 200 B Unicode-prose values | 1205 (1222) |
+| JSON records, 4 KB Unicode-prose values | 1295 (1324) |
+| Form, ASCII values | 154 (159) |
+| Form, percent-encoded Unicode values | 704 (734) |
+| Multipart, 4 KB Unicode-prose fields | 1308 (**1546**) |
+| XML, Unicode-prose elements and attributes | 1113 (1157) |
+| `text/plain`, ASCII or Unicode prose | 5-7 (7) |
+| Crafted: JSON of CJK text without blanks | 1039 (1048) |
+| Crafted: one JSON object of many short members | 118 (121) |
+| Crafted: many short form parameters | 279 (285) |
+| Crafted: many tiny multipart parts | 97 (98) |
+| Crafted: XML of many attributes | 32 (32) |
+| Crafted: `text/plain` of CJK or of punctuation | 3-4 (4) |
+
+The costliest benign shape is Unicode prose in a parsed body, about six times
+the ASCII cost: the CRS regexes give `\b`, `\w`, `\d` and `\s` Unicode
+meaning, and non-ASCII text takes them off their fast path. Nothing crafted
+was found to cost more per byte than that. `text/plain` is cheap because its
+body becomes no arguments: only the few rules that read the raw body see it.
+The default rate is three times the worst benign maximum, 1546 ms, rounded up
+to 100 ms: 4700. No benign run was refused, not even at the provisional
+2000 ms per MiB the harness was first run with.
+
+#### The per-window cost
 
 The CRS runs once in the header phase and once per body window (§1.2), and each
 run scores the whole request from zero: header matches contribute in every
@@ -1496,11 +1614,12 @@ whole-head limits (§1.1): about 1 MiB on HTTP/1.1, and
 `max_header_list_size_bytes` on HTTP/2 and HTTP/3, which defaults to 64 KiB but
 is operator-settable with no upper bound, so the header-phase cost scales with
 whatever it is set to. About 150 ms is computed at the 1 MiB HTTP/1.1 head.
-The JSON body part is the largest CRS cost left: about 0.25 s per MiB on ordinary JSON,
-and about 85 ms per 64 KiB window, about 1.3 s per MiB, measured under load for
-JSON whose string values are Unicode prose. That cost does not depend on the
-head: the memo neither causes nor changes it, and a browser-sized head pays the
-same per window (the table above).
+The body part of JSON, form, multipart and XML bodies is the largest CRS cost
+left, and the body budget above bounds it per request; its rate is the
+measured benign cost, so the cost itself stays: about 0.2 s per MiB on ordinary
+JSON and up to about 1.3 s per MiB when the values are Unicode prose. That cost does not
+depend on the head: the memo neither causes nor changes it, and a browser-sized
+head pays the same per window (the table above).
 Two decisions are open: gateway head caps tighter than today's, and ASCII word
 boundaries in the CRS regexes, which roughly halve the Unicode header phase and
 move towards upstream's semantics but change detection, so they need their own
@@ -2134,6 +2253,7 @@ coverage boundary, not a threshold, so there is no moment at which it "binds".
 | `[content_security.lane1] max_body_bytes` | `lane1_body` | `max_body_bytes` |
 | `[content_security.lane1] max_header_scan_bytes` | `lane1_header` | `max_header_scan_bytes` |
 | `[content_security.lane1] deadline_ms` | `lane1` | `deadline_ms` |
+| `[owasp] body_deadline_ms` + `body_deadline_ms_per_mib` | `crs` | `body_deadline_ms` |
 
 The three loop-enforced `lane2_budget` rows count **events**, not requests:
 `tokens_per_view` counts views truncated, so a field whose four views each lose
@@ -2169,6 +2289,11 @@ request as degraded.
 `lane1_body/max_body_bytes` counts **detector invocations**, not requests: one
 oversized request contributes up to four per body window (four detectors, each
 collecting its own targets). Read it as a rate signal.
+
+`crs/body_deadline_ms` is a refusal as well (§2.3): counted once per request,
+and the request is also counted under `prxwaf_detections_total{phase="owasp"}`
+as a block, or as `log_only` in a `log_only` host, where it is also marked
+degraded because the CRS stops reading its body.
 
 ### Queues and background sinks (§3)
 
