@@ -5756,6 +5756,7 @@ dependencies = [
  "rand 0.8.8",
  "regex",
  "regex-automata",
+ "regex-syntax",
  "reqwest",
  "rhai",
  "rustls",
