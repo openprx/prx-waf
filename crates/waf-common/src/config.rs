@@ -417,8 +417,10 @@ pub struct OwaspConfig {
     /// time one request's body may cost, before the per-MiB allowance.
     ///
     /// The budget is `body_deadline_ms` plus [`Self::body_deadline_ms_per_mib`]
-    /// for every MiB of body the CRS has inspected, summed over the body
-    /// windows of the request; the header phase is not charged. It is checked
+    /// for every MiB of body the CRS has inspected, times a factor fixed in
+    /// code for the host's paranoia level (1.0 at level 1, more at the levels
+    /// that evaluate more rules), charged over the body windows of the
+    /// request; the header phase is not charged. It is checked
     /// before every rule and before every window; past it the request is
     /// **refused** with 403 (rule `CRS-LIMIT-001`), and in a `log_only` host it
     /// is logged and the CRS stops for that request. A request whose CRS has
@@ -501,10 +503,11 @@ pub const DEFAULT_CRS_BODY_DEADLINE_MS: u64 = 100;
 
 /// Shipped default for [`OwaspConfig::body_deadline_ms_per_mib`].
 ///
-/// Three times the CRS CPU time per MiB of the costliest benign body shape
-/// measured by `crates/waf-engine/tests/crs_body_cost_timing.rs`, rounded up
-/// to 100 ms (`docs/dos-budget.md` §2.3).
-pub const DEFAULT_CRS_BODY_DEADLINE_MS_PER_MIB: u64 = 4700;
+/// 1.5 times the CRS CPU time per MiB of the costliest benign body shape at
+/// paranoia level 1 on efficiency cores, measured by
+/// `crates/waf-engine/tests/crs_body_cost_timing.rs` and rounded up to 100 ms
+/// (`docs/dos-budget.md` §2.3).
+pub const DEFAULT_CRS_BODY_DEADLINE_MS_PER_MIB: u64 = 9100;
 
 /// Smallest non-zero [`OwaspConfig::body_deadline_ms`]: a base that a busy
 /// host's cache misses alone can exceed would refuse ordinary requests.

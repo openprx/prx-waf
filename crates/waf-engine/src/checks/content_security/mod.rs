@@ -73,7 +73,7 @@ use crate::checks::{
     record_lane1_body_skip,
 };
 
-pub use budget::{Budget, ContentInspectionState};
+pub use budget::{Budget, CRS_BODY_PARANOIA_FACTOR_TENTHS, ContentInspectionState};
 use budget::{Lane1HeaderMark, Lane1Members};
 pub use canary::{BreakerState, CircuitBreaker, canary_bucket, in_canary};
 use config::InspectionSegment;

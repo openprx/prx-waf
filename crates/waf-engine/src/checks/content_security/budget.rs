@@ -863,22 +863,66 @@ static CRS_BODY_WARN_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
 /// Lane 1 deadline WARN.
 const CRS_BODY_WARN_INTERVAL_SECS: u64 = 30;
 
-/// The CRS body budget's two keys, compiled (`[owasp] body_deadline_ms` and
-/// `body_deadline_ms_per_mib`, B56): the CRS CPU time one request's body may
-/// cost, `base` plus `per_mib` for every MiB of body the CRS inspected.
+/// What the CRS body budget is multiplied by at paranoia levels 1 to 4, in
+/// tenths (B56).
+///
+/// A higher level evaluates more rules over the same body, so the same
+/// benign body costs more CRS time. Each factor is the CRS CPU time per MiB of
+/// the costliest benign body shape at that level over the same at level 1,
+/// measured on the performance cores of the reference host by
+/// `crates/waf-engine/tests/crs_body_cost_timing.rs` and rounded up to a
+/// tenth (`docs/dos-budget.md` §2.3): 2.0, 2.4 and 2.2 at levels 2 to 4 over
+/// five runs, and 2.5 at level 3 in a single later run. Levels 3 and 4 take
+/// 2.5 for margin against that run-to-run noise, and no level takes less
+/// than the one below it, whose every rule it also evaluates. A larger
+/// factor never creates a refusal. Fixed in code, not configuration: the
+/// keys set the level 1 budget, and these keep its margin at every level.
+pub const CRS_BODY_PARANOIA_FACTOR_TENTHS: [u32; 4] = [10, 20, 25, 25];
+
+/// The paranoia factor of a host at paranoia level `level`, in tenths. A
+/// level below 1 counts as 1, and one above 4 as 4, which evaluates the same
+/// rules.
+#[must_use]
+pub(crate) fn crs_body_paranoia_factor_tenths(level: u8) -> u32 {
+    let index = usize::from(level.clamp(1, 4)).saturating_sub(1);
+    CRS_BODY_PARANOIA_FACTOR_TENTHS.get(index).copied().unwrap_or(10)
+}
+
+/// The CRS body budget of one host, compiled (B56): the two keys
+/// (`[owasp] body_deadline_ms` and `body_deadline_ms_per_mib`) and the
+/// host's paranoia factor. The CRS CPU time one request's body may cost is
+/// the factor times `base` plus `per_mib` for every MiB of body the CRS
+/// inspected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CrsBodyLimits {
     base: Duration,
     per_mib: Duration,
+    /// The paranoia level the factor is for, 1 to 4.
+    paranoia: u8,
+    /// [`crs_body_paranoia_factor_tenths`] of `paranoia`.
+    factor_tenths: u32,
 }
 
 impl CrsBodyLimits {
-    /// The two keys of `cfg`.
+    /// The two keys of `cfg`, at paranoia level 1 (factor 1.0).
     #[must_use]
     pub(crate) const fn from_config(cfg: &OwaspConfig) -> Self {
         Self {
             base: Duration::from_millis(cfg.body_deadline_ms),
             per_mib: Duration::from_millis(cfg.body_deadline_ms_per_mib),
+            paranoia: 1,
+            factor_tenths: 10,
+        }
+    }
+
+    /// These keys for a host at paranoia level `level`, the level the CRS
+    /// evaluates its request at (`defense_config.owasp_paranoia`).
+    #[must_use]
+    pub(crate) fn at_paranoia(self, level: u8) -> Self {
+        Self {
+            paranoia: level.clamp(1, 4),
+            factor_tenths: crs_body_paranoia_factor_tenths(level),
+            ..self
         }
     }
 
@@ -888,13 +932,15 @@ impl CrsBodyLimits {
         self.base.is_zero() || self.per_mib.is_zero()
     }
 
-    /// The budget of a request whose CRS has inspected `bytes` of body:
-    /// `base` plus `per_mib` for every MiB, in proportion.
+    /// The budget of a request whose CRS has inspected `bytes` of body: the
+    /// paranoia factor times `base` plus `per_mib` for every MiB, in
+    /// proportion.
     #[must_use]
     pub(crate) fn allowance(self, bytes: u64) -> Duration {
-        let extra = self.per_mib.as_nanos().saturating_mul(u128::from(bytes)) / u128::from(CRS_MIB);
-        self.base
-            .saturating_add(Duration::from_nanos(u64::try_from(extra).unwrap_or(u64::MAX)))
+        let per_mib = self.per_mib.as_nanos().saturating_mul(u128::from(bytes)) / u128::from(CRS_MIB);
+        let level1 = self.base.as_nanos().saturating_add(per_mib);
+        let scaled = level1.saturating_mul(u128::from(self.factor_tenths)) / 10;
+        Duration::from_nanos(u64::try_from(scaled).unwrap_or(u64::MAX))
     }
 }
 
@@ -997,11 +1043,15 @@ impl<'a> CrsBodyDeadline<'a> {
             phase: Phase::Owasp,
             detail: format!(
                 "owasp.body_deadline_ms + body_deadline_ms_per_mib: {spent} ms of CRS body time reached the \
-                 {allowance} ms budget ({base} ms + {per_mib} ms/MiB) after {mib}.{frac:03} MiB of body inspected",
+                 {allowance} ms budget (({base} ms + {per_mib} ms/MiB) x {whole}.{tenth} at paranoia level \
+                 {level}) after {mib}.{frac:03} MiB of body inspected",
                 spent = spent.as_millis(),
                 allowance = allowance.as_millis(),
                 base = self.limits.base.as_millis(),
                 per_mib = self.limits.per_mib.as_millis(),
+                whole = self.limits.factor_tenths / 10,
+                tenth = self.limits.factor_tenths % 10,
+                level = self.limits.paranoia,
                 mib = milli_mib / 1000,
                 frac = milli_mib % 1000,
             ),
@@ -1075,6 +1125,8 @@ pub(crate) fn warn_crs_body_deadline(ctx: &RequestCtx, limits: CrsBodyLimits) {
         refused_requests = refused,
         body_deadline_ms = limits.base.as_millis(),
         body_deadline_ms_per_mib = limits.per_mib.as_millis(),
+        paranoia_level = limits.paranoia,
+        paranoia_factor_tenths = limits.factor_tenths,
         host = %ctx.host,
         path = %ctx.path,
         "CRS body budget reached (owasp.body_deadline_ms + body_deadline_ms_per_mib): the OWASP CRS rules \
@@ -1495,6 +1547,42 @@ mod crs_body_budget_tests {
         }
     }
 
+    /// The budget of a host is its paranoia factor times the level 1 budget,
+    /// base and rate alike; a level outside 1 to 4 takes the nearest factor.
+    #[test]
+    fn the_paranoia_factor_scales_the_whole_budget() {
+        assert_eq!(CRS_BODY_PARANOIA_FACTOR_TENTHS, [10, 20, 25, 25]);
+        let mut previous = 10;
+        for tenths in CRS_BODY_PARANOIA_FACTOR_TENTHS {
+            assert!(tenths >= previous, "a higher level never gets a smaller budget");
+            previous = tenths;
+        }
+        for (level, tenths) in [(0, 10), (1, 10), (2, 20), (3, 25), (4, 25), (5, 25), (u8::MAX, 25)] {
+            assert_eq!(crs_body_paranoia_factor_tenths(level), tenths, "level {level}");
+        }
+        let limits = limits();
+        assert_eq!(limits.at_paranoia(1), limits, "the keys are the level 1 budget");
+        for level in 0..=5 {
+            let tenths = crs_body_paranoia_factor_tenths(level);
+            for bytes in [0, 64 * 1024, 1024 * 1024, 10 * 1024 * 1024] {
+                assert_eq!(
+                    limits.at_paranoia(level).allowance(bytes),
+                    limits.allowance(bytes) * tenths / 10,
+                    "level {level}, {bytes} bytes"
+                );
+            }
+        }
+        assert_eq!(limits.at_paranoia(2).allowance(64 * 1024), Duration::from_millis(450));
+        assert_eq!(
+            limits.at_paranoia(4).allowance(1024 * 1024),
+            Duration::from_millis(5250)
+        );
+        assert!(
+            limits.at_paranoia(4).allowance(u64::MAX) > Duration::from_secs(1 << 33),
+            "saturates"
+        );
+    }
+
     /// Below the floor nothing is refused, however far over the budget, and
     /// the time is charged; the window that reaches the floor is refused at
     /// its first check.
@@ -1521,7 +1609,9 @@ mod crs_body_budget_tests {
             refusal
                 .detail
                 .contains("owasp.body_deadline_ms + body_deadline_ms_per_mib")
-                && refusal.detail.contains("225 ms budget (100 ms + 2000 ms/MiB)")
+                && refusal
+                    .detail
+                    .contains("225 ms budget ((100 ms + 2000 ms/MiB) x 1.0 at paranoia level 1)")
                 && refusal.detail.contains("after 0.062 MiB of body inspected"),
             "{}",
             refusal.detail

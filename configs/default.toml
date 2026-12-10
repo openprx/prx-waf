@@ -856,12 +856,13 @@ notice_anomaly_score = 2              # tx.notice_anomaly_score
 inbound_anomaly_score_threshold = 5   # tx.inbound_anomaly_score_threshold — CRS 949110 denies at >= this
 outbound_anomaly_score_threshold = 4  # tx.outbound_anomaly_score_threshold — CRS 959100 acts at >= this
 # CRS CPU time for the request body, per request: body_deadline_ms plus
-# body_deadline_ms_per_mib for every MiB of body inspected. Over it the request
-# is refused with 403 (rule CRS-LIMIT-001); never before 64 KiB of body.
-# 0 = off (each key). Watch prxwaf_budget_events_total{subsystem="crs",
-# limit="body_deadline_ms"}.
+# body_deadline_ms_per_mib for every MiB of body inspected, times the host's
+# paranoia factor (fixed in code: 1.0 at level 1, more at levels 2-4). Over it
+# the request is refused with 403 (rule CRS-LIMIT-001); never before 64 KiB of
+# body. 0 = off (each key). Watch prxwaf_budget_events_total{subsystem="crs",
+# limit="body_deadline_ms"}. Sizing and hardware: docs/dos-budget.md §2.3.
 body_deadline_ms = 100
-body_deadline_ms_per_mib = 4700      # 3x the costliest benign body measured (docs/dos-budget.md §2.3)
+body_deadline_ms_per_mib = 9100      # 1.5x the costliest benign body at paranoia 1 on efficiency cores
 # Request content-type policy (CRS-920420, PL1, critical: refused at the
 # default threshold). A request whose Content-Type names a media type off
 # allowed_request_content_types, or on refused_request_content_types, matches;

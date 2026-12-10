@@ -1561,9 +1561,11 @@ impl WafEngine {
     /// The header phase, a host without the CRS and a budget switched off
     /// evaluate as before. Otherwise the window's bytes are added to the
     /// request's count, the evaluation runs as one segment on the inspection
-    /// clocks, and its time is charged to the request. A refusal is counted
-    /// and logged once per request, and the request degraded; a later window
-    /// of it, which only a `log_only` host evaluates, skips the CRS.
+    /// clocks, and its time is charged to the request. The budget is scaled
+    /// by the host's paranoia level, the level the CRS evaluates the request
+    /// at (`defense_config.owasp_paranoia`). A refusal is counted and logged
+    /// once per request, and the request degraded; a later window of it,
+    /// which only a `log_only` host evaluates, skips the CRS.
     fn check_crs(
         &self,
         ctx: &RequestCtx,
@@ -1571,7 +1573,8 @@ impl WafEngine {
         structured: Option<StructuredWindow>,
         body_window: Option<BodyWindow>,
     ) -> CrsVerdict {
-        let limits = CrsBodyLimits::from_config(&self.config.owasp);
+        let limits =
+            CrsBodyLimits::from_config(&self.config.owasp).at_paranoia(ctx.host_config.defense_config.owasp_paranoia);
         if body_window.is_none() || limits.is_off() || !ctx.host_config.defense_config.owasp_set {
             return self
                 .owasp

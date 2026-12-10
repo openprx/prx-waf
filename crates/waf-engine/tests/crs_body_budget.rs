@@ -159,6 +159,11 @@ fn owasp(base_ms: u64, per_mib_ms: u64) -> Result<OwaspConfig, AnyError> {
 /// A CRS host with the prx-waf-native detectors off, so the CRS alone reads
 /// the inspection clocks.
 fn host(log_only: bool) -> Arc<HostConfig> {
+    host_at(log_only, 1)
+}
+
+/// [`host`] at CRS paranoia level `paranoia`.
+fn host_at(log_only: bool, paranoia: u8) -> Arc<HostConfig> {
     let mut host = HostConfig {
         code: "h1".into(),
         host: "example.com".into(),
@@ -175,6 +180,7 @@ fn host(log_only: bool) -> Arc<HostConfig> {
     defense.sensitive = false;
     defense.dir_traversal = false;
     defense.owasp_set = true;
+    defense.owasp_paranoia = paranoia;
     Arc::new(host)
 }
 
@@ -296,7 +302,7 @@ fn predicted_window(base_ms: u64, per_mib_ms: u64, cost: Duration) -> u32 {
         .unwrap_or(u32::MAX)
 }
 
-/// §8.5: at the shipped keys the request is refused with 403
+/// §8.5: at 100 ms + 2000 ms/MiB the request is refused with 403
 /// `CRS-LIMIT-001` in the predicted window, counted once and marked degraded.
 #[tokio::test]
 async fn the_budget_refuses_in_the_predicted_window() -> TestResult {
@@ -306,7 +312,10 @@ async fn the_budget_refuses_in_the_predicted_window() -> TestResult {
     let host = host(false);
     calibrate(&engine, &clock, &host).await?;
     let predicted = predicted_window(100, 2000, WINDOW_COST);
-    assert_eq!(predicted, 2, "the shipped keys at this cost refuse the second window");
+    assert_eq!(
+        predicted, 2,
+        "100 ms + 2000 ms/MiB at this cost refuses the second window"
+    );
 
     let before = refusals()?;
     let mut flight = Flight::start(&engine, request(&host, 1, 4 * WINDOW)).await?;
@@ -327,6 +336,61 @@ async fn the_budget_refuses_in_the_predicted_window() -> TestResult {
     assert_eq!(refused_in, Some(predicted));
     assert!(flight.state.is_degraded(), "a refused request is degraded");
     assert_eq!(refusals()? - before, 1, "counted once");
+    Ok(())
+}
+
+/// A host at paranoia level 2 gets the level 1 budget times its factor
+/// (2.0) for the same body: the refusal names the scaled budget, and a body
+/// window a level 1 host is refused for passes at level 2, although level 2
+/// evaluates more rules over it.
+#[tokio::test]
+async fn a_paranoia_level_2_host_gets_a_larger_budget_for_the_same_body() -> TestResult {
+    let _serial = SERIAL.lock().await;
+    let clock = SteppingClock::still();
+    let engine = engine(owasp(100, 2000)?, &clock)?;
+    let (level1, level2) = (host_at(false, 1), host_at(false, 2));
+
+    // Every check is past either budget: the window-start check refuses,
+    // naming the budget of one 64 KiB window at each level.
+    clock.set_step(Duration::from_secs(1));
+    for (host, n, budget) in [
+        (
+            &level1,
+            11,
+            "the 225 ms budget ((100 ms + 2000 ms/MiB) x 1.0 at paranoia level 1)",
+        ),
+        (
+            &level2,
+            12,
+            "the 450 ms budget ((100 ms + 2000 ms/MiB) x 2.0 at paranoia level 2)",
+        ),
+    ] {
+        let mut flight = Flight::start(&engine, request(host, n, WINDOW)).await?;
+        let decision = flight.window(prose(WINDOW)).await;
+        assert!(is_limit_block(&decision), "{decision:?}");
+        let detail = decision.result.as_ref().map(|r| r.detail.as_str()).unwrap_or_default();
+        assert!(detail.contains(budget), "{detail}");
+    }
+
+    // One window that costs 250 ms at level 1, past its 225 ms. Level 2
+    // reads the clock once more for every rule it adds, and stays inside its
+    // 450 ms as long as it evaluates less than 1.75x the rules (about 1.6x
+    // with the shipped CRS).
+    let reads1 = calibrate(&engine, &clock, &level1).await?;
+    let reads2 = calibrate(&engine, &clock, &level2).await?;
+    assert!(
+        reads2 > reads1 && reads2 * 4 < reads1 * 7,
+        "level 2 must evaluate more rules than level 1, and less than 1.75x: {reads1} vs {reads2} clock reads"
+    );
+    let step = Duration::from_millis(250).as_nanos() / u128::from(reads1);
+    clock.set_step(Duration::from_nanos(u64::try_from(step)?));
+    let mut flight = Flight::start(&engine, request(&level1, 13, WINDOW)).await?;
+    let decision = flight.window(prose(WINDOW)).await;
+    assert!(is_limit_block(&decision), "level 1: {decision:?}");
+    let mut flight = Flight::start(&engine, request(&level2, 14, WINDOW)).await?;
+    let decision = flight.window(prose(WINDOW)).await;
+    assert!(decision.is_allowed(), "level 2: {decision:?}");
+    assert!(!flight.state.crs_body_budget_expired());
     Ok(())
 }
 

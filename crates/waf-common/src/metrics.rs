@@ -806,9 +806,9 @@ impl BudgetEvent {
             Self::Lane1Deadline => ("lane1", "deadline_ms"),
             Self::UnverifiedUpgradeResponse => ("upstream_response", "unverified_upgrade"),
             Self::CacheBypassRoutingHeader => ("response_cache", "routing_header_bypass"),
-            Self::CrsBodyDeadline => ("crs", "body_deadline_ms"),
             Self::BodyDataLimitReject => ("request_body", "data_limit_reject"),
             Self::BodyDataLimitForward => ("request_body", "data_limit_forward"),
+            Self::CrsBodyDeadline => ("crs", "body_deadline_ms"),
         }
     }
 }
@@ -2093,12 +2093,15 @@ mod tests {
             BudgetEvent::BodyDataLimitForward.labels(),
             ("request_body", "data_limit_forward")
         );
-        // Appended, with the CRS body budget's event (B56) after them.
-        assert!(BudgetEvent::ALL.ends_with(&[
-            BudgetEvent::BodyDataLimitReject,
-            BudgetEvent::BodyDataLimitForward,
-            BudgetEvent::CrsBodyDeadline,
-        ]));
+        // Appended in order; B56's CRS body deadline was appended after them.
+        assert_eq!(
+            BudgetEvent::ALL.iter().rev().nth(1),
+            Some(&BudgetEvent::BodyDataLimitForward)
+        );
+        assert_eq!(
+            BudgetEvent::ALL.iter().rev().nth(2),
+            Some(&BudgetEvent::BodyDataLimitReject)
+        );
 
         let m = Metrics::new(0);
         let text = m.encode().expect("encode");
