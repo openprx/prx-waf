@@ -2082,7 +2082,19 @@ mod tests {
             BudgetEvent::BodyDataLimitForward.labels(),
             ("request_body", "data_limit_forward")
         );
-        assert_eq!(BudgetEvent::ALL.last(), Some(&BudgetEvent::BodyDataLimitForward));
+        // Appended after the variants that were there before B58; later
+        // batches append after them.
+        let after = BudgetEvent::ALL
+            .iter()
+            .skip_while(|event| **event != BudgetEvent::CacheBypassRoutingHeader)
+            .skip(1)
+            .take(2)
+            .copied()
+            .collect::<Vec<_>>();
+        assert_eq!(
+            after,
+            [BudgetEvent::BodyDataLimitReject, BudgetEvent::BodyDataLimitForward]
+        );
 
         let m = Metrics::new(0);
         let text = m.encode().expect("encode");
