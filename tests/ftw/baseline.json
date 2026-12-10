@@ -388,14 +388,14 @@
       "results": {
         "PL1": {
           "run": 4674,
-          "passed": 3228,
-          "failed": 1446,
-          "pass_rate": 69.06,
+          "passed": 3231,
+          "failed": 1443,
+          "pass_rate": 69.13,
           "buckets": {
             "not-implemented": 194,
-            "paranoia-scope": 1071,
-            "over-block": 90,
-            "missed-detection": 90,
+            "paranoia-scope": 1068,
+            "over-block": 92,
+            "missed-detection": 88,
             "harness": 1
           }
         },
