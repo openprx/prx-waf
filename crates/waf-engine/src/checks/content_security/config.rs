@@ -126,7 +126,8 @@ impl fmt::Debug for Lane2Clock {
     }
 }
 
-/// The CPU clock the Lane 1 deadline charges (B53c, D5.1).
+/// The CPU clock the Lane 1 deadline charges (B53c, D5.1), and the CRS body
+/// budget too (B56).
 ///
 /// Production reads `CLOCK_THREAD_CPUTIME_ID`, the CPU time of the calling
 /// thread: time the thread waits for a core, or is held back by a CPU quota,
@@ -226,24 +227,30 @@ fn thread_cpu_time() -> Option<Duration> {
     clock_gettime(ClockId::CLOCK_THREAD_CPUTIME_ID).ok().map(Duration::from)
 }
 
-/// One Lane 1 segment's clocks (B53c D5.1): the header phase or one body
-/// window, timed from its start to now.
+/// One inspection segment's clocks (B53c D5.1, generalised by B56): a span of
+/// synchronous inspection work, timed from its start to now, on the wall
+/// clock and the CPU clock of the inspection deadlines.
 ///
-/// A segment is one synchronous `run_lane1` call: with no `.await` in it,
-/// tokio cannot move it to another worker thread, and when the OS moves the
-/// thread to another core its CPU clock moves with it. The segments of one
-/// request may run on different threads, so a start reading belongs to its
-/// segment alone and is never carried to the next.
-pub(super) struct Lane1Segment<'a> {
+/// Lane 1 times one segment per `run_lane1` call, the header phase or one
+/// body window; the CRS body budget one per body-window evaluation. Both read
+/// the same clocks, [`RuntimeContentSecurityConfig::lane1_clock`] and
+/// [`RuntimeContentSecurityConfig::lane1_cpu_clock`].
+///
+/// A segment is one synchronous call: with no `.await` in it, tokio cannot
+/// move it to another worker thread, and when the OS moves the thread to
+/// another core its CPU clock moves with it. The segments of one request may
+/// run on different threads, so a start reading belongs to its segment alone
+/// and is never carried to the next.
+pub(crate) struct InspectionSegment<'a> {
     wall: &'a Lane2Clock,
     cpu: &'a Lane1CpuClock,
     wall_started: Instant,
     cpu_started: Option<Duration>,
 }
 
-impl<'a> Lane1Segment<'a> {
+impl<'a> InspectionSegment<'a> {
     /// Start a segment: one read of each clock.
-    pub(super) fn start(wall: &'a Lane2Clock, cpu: &'a Lane1CpuClock) -> Self {
+    pub(crate) fn start(wall: &'a Lane2Clock, cpu: &'a Lane1CpuClock) -> Self {
         Self {
             wall,
             cpu,
@@ -255,7 +262,7 @@ impl<'a> Lane1Segment<'a> {
     /// Wall time since the start. A thread's CPU time over an interval never
     /// exceeds the interval's wall time, so a segment within the deadline on
     /// this is within it on CPU time, and the CPU clock need not be read.
-    pub(super) fn wall_elapsed(&self) -> Duration {
+    pub(crate) fn wall_elapsed(&self) -> Duration {
         self.wall.now().saturating_duration_since(self.wall_started)
     }
 
@@ -263,7 +270,7 @@ impl<'a> Lane1Segment<'a> {
     /// the start, never more than the wall time since the start. Wall time
     /// when a CPU read fails, reads below its start, or the clock is in wall
     /// mode, which charges more, so refuses earlier, never later.
-    pub(super) fn elapsed(&self) -> Duration {
+    pub(crate) fn elapsed(&self) -> Duration {
         let wall = self.wall_elapsed();
         match (self.cpu_started, self.cpu.now()) {
             (Some(started), Some(now)) if now >= started => now.saturating_sub(started).min(wall),
@@ -317,14 +324,15 @@ pub struct RuntimeContentSecurityConfig {
     #[doc(hidden)]
     pub lane2_clock: Lane2Clock,
     /// The wall clock of the Lane 1 deadline (`budget.lane1_deadline`, B53
-    /// D5): the deadline is checked on it first, and the CPU clock is read
-    /// only once it has passed. Always the system clock when compiled from a
-    /// config file; tests replace it, and nothing else should.
+    /// D5) and of the CRS body budget (`[owasp] body_deadline_ms`, B56): each
+    /// is checked on it first, and the CPU clock is read only once it has
+    /// passed. Always the system clock when compiled from a config file;
+    /// tests replace it, and nothing else should.
     #[doc(hidden)]
     pub lane1_clock: Lane2Clock,
-    /// The CPU clock the Lane 1 deadline charges (B53c D5.1). Always
-    /// [`Lane1CpuClock::thread`] when compiled from a config file; tests
-    /// replace it, and nothing else should.
+    /// The CPU clock the Lane 1 deadline (B53c D5.1) and the CRS body budget
+    /// (B56) charge. Always [`Lane1CpuClock::thread`] when compiled from a
+    /// config file; tests replace it, and nothing else should.
     #[doc(hidden)]
     pub lane1_cpu_clock: Lane1CpuClock,
 }

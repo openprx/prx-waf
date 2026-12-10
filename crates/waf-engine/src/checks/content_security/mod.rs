@@ -74,7 +74,7 @@ use crate::checks::{
 pub use budget::{Budget, ContentInspectionState};
 use budget::{Lane1HeaderMark, Lane1Members};
 pub use canary::{BreakerState, CircuitBreaker, canary_bucket, in_canary};
-use config::Lane1Segment;
+use config::InspectionSegment;
 pub use config::{Dialect, EnforcementMode, Lane1CpuClock, Lane2Clock, RuntimeContentSecurityConfig};
 pub use detectors::{
     AstSqlDetector, DeserStructuralDetector, LdapStructuralDetector, NoSqlStructuralDetector, RceAstDetector,
@@ -774,7 +774,7 @@ impl ContentSecuritySubsystem {
         // it runs on one thread from here to its charge, and the thread's CPU
         // clock read here is the one read at the end; the next phase or window
         // starts its own.
-        let segment = Lane1Segment::start(&self.config.lane1_clock, &self.config.lane1_cpu_clock);
+        let segment = InspectionSegment::start(&self.config.lane1_clock, &self.config.lane1_cpu_clock);
         let parts = match state.as_deref().map(ContentInspectionState::lane1_header_mark) {
             Some(Lane1HeaderMark::Clean(fp) | Lane1HeaderMark::Refused(fp))
                 if fp == Lane1Targets::header_fingerprint(ctx) =>
@@ -853,7 +853,7 @@ impl ContentSecuritySubsystem {
         ctx: &RequestCtx,
         scope: InspectionScope,
         state: &mut ContentInspectionState,
-        segment: &Lane1Segment<'_>,
+        segment: &InspectionSegment<'_>,
     ) -> Option<Lane1Refusal> {
         // This phase's configuration, which a reload may have changed since
         // the request started (R.4a INIT-4); the wall and the CPU checks read
