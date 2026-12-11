@@ -74,6 +74,17 @@ jobs:
       - name: Format check
         run: cargo fmt --all -- --check
 
+      # The crates under vendor/ replace their registry releases through
+      # [patch.crates-io], and cargo fails neither when one stops applying nor
+      # when pingora-proxy stays behind a pingora update (see the script). The
+      # fuzz workspace patches them too and has no committed lock file, so
+      # resolve one first.
+      - name: Vendored patches in use
+        run: |
+          set -euo pipefail
+          cargo generate-lockfile --manifest-path fuzz/Cargo.toml
+          python3 -I scripts/check-vendored-patches.py Cargo.lock --unused-only fuzz/Cargo.lock
+
       - name: Clippy
         run: cargo clippy --workspace --all-targets --all-features
 

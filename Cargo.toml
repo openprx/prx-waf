@@ -11,7 +11,7 @@ members = [
 # The patched crates under vendor/ (`[patch.crates-io]` below) are third-party
 # code: kept out of the workspace so that fmt, clippy and `test --workspace`
 # do not cover them.
-exclude = ["vendor/h3", "vendor/string_cache"]
+exclude = ["vendor/h3", "vendor/pingora-proxy", "vendor/string_cache"]
 resolver = "2"
 
 [workspace.package]
@@ -307,6 +307,13 @@ h3 = { path = "vendor/h3" }
 # Keyed bucket index and creation count for the parser's shared name table
 # (B10b design, section 4.1 and Addendum 1). `fuzz/Cargo.toml` repeats it.
 string_cache = { path = "vendor/string_cache" }
+# pingora-proxy 0.9.1 with the fix upstream landed on `main` on 2026-12-07
+# (replicated from cloudflare/pingora#1051): an HTTP/1.1 upgrade no longer
+# closes right after the `101` when the origin's `101` is read before the
+# request's own end of body. Every change is listed in
+# `vendor/pingora-proxy/README.md`; drop this entry once a pingora-proxy
+# release carries the fix. `fuzz/Cargo.toml` repeats it.
+pingora-proxy = { path = "vendor/pingora-proxy" }
 
 [profile.release]
 opt-level = 3
