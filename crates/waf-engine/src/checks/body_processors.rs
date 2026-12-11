@@ -213,6 +213,11 @@ const REPLACEMENT: &str = "\u{FFFD}";
 /// `application/soap+xml` and, deliberately, nothing else: `application/xhtml+xml`
 /// and `application/atom+xml` do **not** activate the XML processor upstream, so
 /// a rule reading `XML:/*` sees nothing for them here either.
+///
+/// Routing departs from the rule for `multipart/` media types only (B61):
+/// [`classify`] reads those as multipart whatever the parameters name, and
+/// for one that meets this predicate the scanner's XML mirror keeps the XML
+/// reading this route gave it.
 pub fn is_xml_content_type(content_type: Option<&str>) -> bool {
     let Some(raw) = content_type else {
         return false;
@@ -353,6 +358,12 @@ pub struct StructuredWindow {
     /// with the same 4 KiB overlap as a fragment, so the rendering stays
     /// within about 1.5 times the window plus that overlap.
     pub lane1_members: Option<String>,
+    /// Bytes of text the window's readings other than its own bytes produced
+    /// (B61): the UTF-8 text of a UTF-16 or UTF-32 body, the NUL-stripped
+    /// bytes its mirror reads, and a multipart window's
+    /// [`MultipartWindow::reading_bytes`]. The CRS body budget counts it
+    /// with the window's bytes (`docs/dos-budget.md` §2.3).
+    pub reading_bytes: u64,
 }
 
 /// Append one `name=value` entry to a Lane 1 rendering (B53 D8). A member
@@ -418,7 +429,8 @@ enum ContentClass {
     /// [`is_envelope_stream`]): sniffed as JSON, where a root string opens
     /// the document too, as Json.NET reads `\0"…"`.
     EnvelopeStream,
-    /// `multipart/*`: the multipart scanner, never JSON or XML.
+    /// `multipart/*`, whatever the parameters name: the multipart scanner,
+    /// never the JSON or XML route (XML only through the XML mirror).
     Multipart,
     /// Not classified yet.
     #[default]
@@ -438,6 +450,9 @@ pub fn media_type(raw: &str) -> String {
 /// also by its `charset` and first byte. This is the one place the routing
 /// predicates live, so widening or narrowing a route is a one-line change.
 /// An absent or empty header is "missing".
+///
+/// A `multipart/` media type is `Multipart` before rule 200000's predicate
+/// ([`is_xml_content_type`]) is tested: the one departure from that rule.
 fn classify(content_type: Option<&str>, charset: &Charset, first: &[u8]) -> ContentClass {
     let Some(raw) = content_type else {
         return ContentClass::Sniff { xml: true };
@@ -459,11 +474,20 @@ fn classify(content_type: Option<&str>, charset: &Charset, first: &[u8]) -> Cont
     {
         return ContentClass::Json;
     }
-    if is_xml_content_type(content_type) {
-        return ContentClass::Xml;
-    }
+    // A `multipart/` media type is read as multipart whatever its parameters
+    // name, before rule 200000's predicate, which matches anywhere in the
+    // header: a `type`, `start-info` or boundary that spells an XML type
+    // would otherwise route a form to the XML scanner, while the origins,
+    // the charset floor and the CRS phase read the media type and parse the
+    // body as multipart. Only the multipart scanner reads its fields in
+    // their `charset` or mark, and only its envelope carries the parse
+    // across windows. The XML mirror keeps the XML route's reading for such
+    // a header (see `StructuredBodyScanner::xml_mirror`).
     if media.starts_with("multipart/") {
         return ContentClass::Multipart;
+    }
+    if is_xml_content_type(content_type) {
+        return ContentClass::Xml;
     }
     // An HTML document is not read as XML: its markup is not data.
     ContentClass::Sniff {
@@ -524,9 +548,10 @@ const fn is_envelope_stream(charset: &Charset, first: &[u8]) -> bool {
     matches!(charset, Charset::Absent) && matches!(first.first(), Some(0 | 1))
 }
 
-/// What a `Content-Type` says about the body's character set.
+/// What a `Content-Type` says about the body's character set. Also read for
+/// a multipart part's `Content-Type` by [`super::multipart::MultipartScanner`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Charset {
+pub(super) enum Charset {
     Absent,
     /// One `charset` parameter, unquoted, trimmed and lowercased.
     One(String),
@@ -538,25 +563,27 @@ enum Charset {
 /// The `charset` parameter of a `Content-Type`, read with the RFC 9110
 /// parameter grammar: a `;` inside a quoted-string is data, and the name is
 /// matched case-insensitively.
-fn charset(content_type: Option<&str>) -> Charset {
-    let Some((_, params)) = content_type.and_then(|raw| raw.split_once(';')) else {
-        return Charset::Absent;
-    };
-    let mut found = Charset::Absent;
-    for param in split_params(params) {
-        let Some((name, value)) = param.split_once('=') else {
-            continue;
-        };
-        if !name.trim().eq_ignore_ascii_case("charset") {
-            continue;
-        }
-        let value = unquote(value.trim()).trim().to_ascii_lowercase();
-        found = match found {
-            Charset::Absent => Charset::One(value),
-            Charset::One(_) | Charset::Ambiguous => Charset::Ambiguous,
-        };
+pub(super) fn charset(content_type: Option<&str>) -> Charset {
+    let mut names = charset_names(content_type).into_iter();
+    match (names.next(), names.next()) {
+        (None, _) => Charset::Absent,
+        (Some(name), None) => Charset::One(name),
+        (Some(_), Some(_)) => Charset::Ambiguous,
     }
-    found
+}
+
+/// Every `charset` parameter of a `Content-Type`, in order, unquoted,
+/// trimmed and lowercased, read as [`charset`] reads them.
+fn charset_names(content_type: Option<&str>) -> Vec<String> {
+    let Some((_, params)) = content_type.and_then(|raw| raw.split_once(';')) else {
+        return Vec::new();
+    };
+    split_params(params)
+        .into_iter()
+        .filter_map(|param| param.split_once('='))
+        .filter(|(name, _)| name.trim().eq_ignore_ascii_case("charset"))
+        .map(|(_, value)| unquote(value.trim()).trim().to_ascii_lowercase())
+        .collect()
 }
 
 /// Split a parameter list at every `;` outside a quoted-string.
@@ -597,6 +624,169 @@ fn unquote(value: &str) -> Cow<'_, str> {
         out.push(c);
     }
     Cow::Owned(out)
+}
+
+// ─── The charset declaration ──────────────────────────────────────────────────
+
+/// What a `Content-Type` value declares about the charset of the text it
+/// types: the one rule whole bodies ([`TextEncoding::of_body`]), the
+/// multipart request and its field parts
+/// ([`super::multipart::MultipartScanner`]) and the engine's charset floor
+/// share ([`declaration`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Declaration {
+    /// No `charset` parameter, or an empty one: origins read the bytes in
+    /// their default, ASCII-compatible, or sniff the same mark and pattern.
+    Undeclared,
+    /// A `charset` on the ASCII-compatible allowlist, spelled exactly as
+    /// listed ([`super::multipart::ascii_compatible`]).
+    Bytes,
+    /// A UTF-16 or UTF-32 `charset` ([`WideCharset::named`]).
+    Wide(WideCharset),
+    /// A `charset` the WAF cannot read as every origin may.
+    Refused(DeclarationFault),
+}
+
+/// Why a declaration is [`Declaration::Refused`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeclarationFault {
+    /// A byte outside the printable ASCII range other than HTAB.
+    NotPrintable,
+    /// The word `charset` appears more or fewer times than the parameters
+    /// the RFC 9110 reader names `charset`.
+    Mentions,
+    /// Two or more `charset` parameters.
+    Several,
+    /// A `charset` parameter with no media type before it.
+    NoMediaType,
+    /// A backslash in the parameter's value.
+    Escaped,
+    /// A name on neither table.
+    Unknown,
+}
+
+impl DeclarationFault {
+    /// The label a refusal is logged and reported under.
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::NotPrintable => "not_printable",
+            Self::Mentions => "mentions",
+            Self::Several => "several",
+            Self::NoMediaType => "no_media_type",
+            Self::Escaped => "escaped",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// The parameter name, compared ASCII case-insensitively.
+const CHARSET_PARAM: &[u8] = b"charset";
+
+/// What the `Content-Type` value `value` declares: a request's header value
+/// as the gateway hands it over, or the value bytes of a part's header line.
+/// The first matching rule decides:
+///
+/// 1. a byte outside `0x20..=0x7E` other than HTAB is refused: a reader that
+///    folds case beyond ASCII reads `charſet` (U+017F) as `charset`, and no
+///    client sends one;
+/// 2. the word `charset`, in any case, appearing more or fewer times than
+///    the RFC 9110 reader ([`charset_names`]) finds the parameter is
+///    refused: RFC 2231 `charset*` (Django), a `charset` inside a quoted
+///    string (Undertow, Jetty, Spring, commons-fileupload), the word in
+///    another name or value;
+/// 3. two `charset` parameters are refused: Spring and Python keep the last,
+///    the others the first;
+/// 4. a `charset` with nothing but whitespace before the first `;` is
+///    refused: commons-fileupload reads the first token as a parameter;
+/// 5. a backslash in the value, quoted or not, is refused: readers disagree
+///    on quoted-pairs, and no client escapes a charset;
+/// 6. no `charset`, or an empty one, is [`Declaration::Undeclared`]: the JDK,
+///    `CPython`, `iconv-lite` and .NET reject an empty name and fall back to
+///    their default;
+/// 7. a name exactly on the ASCII-compatible allowlist is
+///    [`Declaration::Bytes`], with no normalisation beyond ASCII lowercase,
+///    since reading the bytes is the unsafe outcome;
+/// 8. a name whose every byte is an ASCII letter or digit, `-`, `_` or `.`
+///    and that is one of the UTF-16 and UTF-32 names on the table, matched
+///    on its letters and digits ([`WideCharset::named`]), is
+///    [`Declaration::Wide`]: the key drops only `-`, `_` and `.`, at which
+///    no family ends a value, so every family that accepts the name reads
+///    the name that the key names (I7);
+/// 9. anything else is refused: a space, a tab or any other byte inside a
+///    name (Jetty and Undertow end an unquoted value at a space and read
+///    the name before it), UTF-7, EBCDIC, ISO-2022, HZ, Python text
+///    transforms, `iconv-lite` `:dddd` year suffixes, comments, lists,
+///    a quote on one side only, typos and any alias not yet in a table.
+///
+/// A name joins the ASCII-compatible allowlist only if its bytes are
+/// letters, digits, `-`, `_`, `.` or `:`, and every prefix that ends just
+/// before a `:` is ASCII-compatible or unknown to every family (Python's
+/// `multipart` and Werkzeug end a value at `:` and read that prefix); a
+/// name joins the wide table only if its bytes are letters, digits, `-`,
+/// `_` or `.`.
+///
+/// The value is unquoted once: a double-quoted value per RFC 9110, a
+/// single-quoted one the same way, as CRS-920480 reads both. An origin that
+/// keeps the single quotes sees an unknown name and falls back to its
+/// ASCII-compatible default, which the raw copy covers, so unquoting only
+/// adds a reading. No suffix is stripped and no parser's normalisation is
+/// emulated: a name that is not on a table is refused rather than read the
+/// way one origin reads it.
+pub fn declaration(value: &[u8]) -> Declaration {
+    if value.iter().any(|&b| b != b'\t' && !(0x20..=0x7E).contains(&b)) {
+        return Declaration::Refused(DeclarationFault::NotPrintable);
+    }
+    let Ok(value) = std::str::from_utf8(value) else {
+        return Declaration::Refused(DeclarationFault::NotPrintable);
+    };
+    let mentions = value
+        .as_bytes()
+        .windows(CHARSET_PARAM.len())
+        .filter(|word| word.eq_ignore_ascii_case(CHARSET_PARAM))
+        .count();
+    let params = charset_params(value);
+    if mentions != params.len() {
+        return Declaration::Refused(DeclarationFault::Mentions);
+    }
+    let raw = match params.as_slice() {
+        [] => return Declaration::Undeclared,
+        [raw] => *raw,
+        _ => return Declaration::Refused(DeclarationFault::Several),
+    };
+    if value.split(';').next().is_none_or(|media| media.trim().is_empty()) {
+        return Declaration::Refused(DeclarationFault::NoMediaType);
+    }
+    if raw.contains('\\') {
+        return Declaration::Refused(DeclarationFault::Escaped);
+    }
+    let raw = raw.trim();
+    let name = raw
+        .strip_prefix('\'')
+        .and_then(|rest| rest.strip_suffix('\''))
+        .map_or_else(|| unquote(raw), Cow::Borrowed)
+        .trim()
+        .to_ascii_lowercase();
+    if name.is_empty() {
+        Declaration::Undeclared
+    } else if multipart::ascii_compatible(&name) {
+        Declaration::Bytes
+    } else {
+        WideCharset::named(&name).map_or(Declaration::Refused(DeclarationFault::Unknown), Declaration::Wide)
+    }
+}
+
+/// The raw values of every `charset` parameter of a `Content-Type` value,
+/// in order, as [`charset_names`] finds them.
+fn charset_params(content_type: &str) -> Vec<&str> {
+    let Some((_, params)) = content_type.split_once(';') else {
+        return Vec::new();
+    };
+    split_params(params)
+        .into_iter()
+        .filter_map(|param| param.split_once('='))
+        .filter(|(name, _)| name.trim().eq_ignore_ascii_case("charset"))
+        .map(|(_, value)| value)
+        .collect()
 }
 
 /// A character set on a route's allowlist.
@@ -655,7 +845,7 @@ impl HttpCharset {
 
 /// How a body's bytes become the UTF-8 the lexers read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum Encoding {
+pub(super) enum Encoding {
     /// Read as they are: UTF-8, or ASCII-compatible bytes read lossily.
     #[default]
     Utf8,
@@ -689,6 +879,170 @@ impl Encoding {
             Self::Utf16Le | Self::Utf16Be => 2,
             Self::Utf32Le | Self::Utf32Be => 4,
         }
+    }
+}
+
+// ─── UTF-16 and UTF-32 charset names ─────────────────────────────────────────
+
+/// The code-unit width of a UTF-16 or UTF-32 charset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Width {
+    Utf16,
+    Utf32,
+}
+
+impl Width {
+    /// The width of a UTF-16 or UTF-32 encoding.
+    const fn of(encoding: Encoding) -> Option<Self> {
+        match encoding {
+            Encoding::Utf16Le | Encoding::Utf16Be => Some(Self::Utf16),
+            Encoding::Utf32Le | Encoding::Utf32Be => Some(Self::Utf32),
+            Encoding::Utf8 | Encoding::Latin1 => None,
+        }
+    }
+
+    const fn little_endian(self) -> Encoding {
+        match self {
+            Self::Utf16 => Encoding::Utf16Le,
+            Self::Utf32 => Encoding::Utf32Le,
+        }
+    }
+
+    const fn big_endian(self) -> Encoding {
+        match self {
+            Self::Utf16 => Encoding::Utf16Be,
+            Self::Utf32 => Encoding::Utf32Be,
+        }
+    }
+}
+
+/// A UTF-16 or UTF-32 `charset`: its width, and the byte order it fixes.
+///
+/// One table for whole bodies ([`TextEncoding`]) and multipart field parts
+/// ([`super::multipart::MultipartScanner`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WideCharset {
+    width: Width,
+    /// The form every origin that accepts the name reads a text without a
+    /// byte-order mark in; `None` when they differ.
+    order: Option<Encoding>,
+}
+
+impl WideCharset {
+    /// The UTF-16 or UTF-32 charset `name` (as [`charset`] gives it) names:
+    /// the UTF-16 and UTF-32 names on the table, matched on their letters and
+    /// digits when the name holds no byte but letters, digits, `-`, `_` and
+    /// `.`; a space, a tab or any other byte inside a name names none (and
+    /// [`declaration`] refuses it as `unknown`), since Jetty and Undertow end
+    /// an unquoted value at a space and read the name before it (I7). No
+    /// family ends a value at `-`, `_` or `.`, so every family that accepts
+    /// the name reads the name the key names.
+    ///
+    /// A name fixes a byte order only when every origin that accepts it reads
+    /// it in that order. `utf-16` is big-endian to Java without a mark and
+    /// little-endian to .NET and Python on x86; `unicode` is Java's `UTF-16`
+    /// and .NET's little-endian `Encoding.Unicode`; `ISO-10646-UCS-2` is
+    /// Java's `UTF-16BE` and little-endian to .NET and WHATWG; `ucs-2` is
+    /// little-endian to .NET, WHATWG and `iconv-lite` and named by no byte
+    /// order in its standard. Those fix none.
+    pub(crate) fn named(name: &str) -> Option<Self> {
+        if !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            return None;
+        }
+        let key: String = name
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        let (width, order) = match key.as_str() {
+            "utf16" | "u16" | "unicode" | "ucs2" | "iso10646ucs2" | "csunicode" | "csutf16" => (Width::Utf16, None),
+            // Java's `UnicodeLittle` and `x-UTF-16LE-BOM` and `UnicodeBig`
+            // (an alias of its `UTF-16`) let a mark win, and read a text
+            // without one in the order they name.
+            "utf16le"
+            | "xutf16le"
+            | "unicodelittleunmarked"
+            | "unicodelittle"
+            | "xutf16lebom"
+            | "csutf16le"
+            | "unicodefeff"
+            | "ucs2le" => (Width::Utf16, Some(Encoding::Utf16Le)),
+            "utf16be" | "xutf16be" | "unicodebigunmarked" | "unicodebig" | "csutf16be" | "unicodefffe" | "ucs2be" => {
+                (Width::Utf16, Some(Encoding::Utf16Be))
+            }
+            "utf32" | "u32" | "ucs4" | "iso10646ucs4" | "csucs4" | "csutf32" => (Width::Utf32, None),
+            "utf32le" | "xutf32le" | "utf32lebom" | "xutf32lebom" | "csutf32le" | "ucs4le" => {
+                (Width::Utf32, Some(Encoding::Utf32Le))
+            }
+            "utf32be" | "xutf32be" | "utf32bebom" | "xutf32bebom" | "csutf32be" | "ucs4be" => {
+                (Width::Utf32, Some(Encoding::Utf32Be))
+            }
+            _ => return None,
+        };
+        Some(Self { width, order })
+    }
+
+    /// Whether every origin that accepts the name reads a text without a
+    /// mark in one byte order.
+    pub(crate) const fn fixes_order(self) -> bool {
+        self.order.is_some()
+    }
+}
+
+/// The UTF-16 and UTF-32 forms a text is read in, each with the length of
+/// the byte-order mark it drops, the first the one a multipart value is held
+/// to: a mark's form and the declared ones, so at most three (both orders of
+/// one width and a mark of the other).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct TextForms([Option<(Encoding, usize)>; 3]);
+
+impl TextForms {
+    /// The forms of a text that opens with the byte-order mark `mark` (its
+    /// form and length), under the UTF-16 or UTF-32 `charset` `declared`.
+    ///
+    /// The mark's form first, which `TextDecoder` and .NET's `StreamReader`
+    /// read; then the declared one, which origins that ignore a mark read
+    /// (Java's `UTF-16LE` and Python's `utf-16-le` read it as a character):
+    /// the order its name fixes, or both orders of its width where origins
+    /// differ on the order. A mark never removes a declared form.
+    pub(super) fn of(mark: Option<(Encoding, usize)>, declared: Option<WideCharset>) -> Self {
+        let mut forms = Self::default();
+        if let Some((encoding, length)) = mark {
+            forms.add(encoding, length);
+        }
+        match declared {
+            Some(WideCharset { order: Some(order), .. }) => forms.add(order, 0),
+            Some(WideCharset { width, order: None }) => forms.both(width),
+            None => {}
+        }
+        forms
+    }
+
+    /// `encoding`, unless it is already read.
+    fn add(&mut self, encoding: Encoding, mark: usize) {
+        if self.iter().any(|(form, _)| form == encoding) {
+            return;
+        }
+        if let Some(slot) = self.0.iter_mut().find(|slot| slot.is_none()) {
+            *slot = Some((encoding, mark));
+        }
+    }
+
+    /// Both byte orders of `width`, little-endian first.
+    fn both(&mut self, width: Width) {
+        self.add(width.little_endian(), 0);
+        self.add(width.big_endian(), 0);
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = (Encoding, usize)> + '_ {
+        self.0.iter().flatten().copied()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.iter().all(Option::is_none)
     }
 }
 
@@ -744,6 +1098,10 @@ struct Plan {
     bom: usize,
     /// A routed body that cannot be read as its type and bytes say.
     lost: Option<UninspectableReason>,
+    /// An [`UninspectableReason::XmlEncoding`] condition was met, whatever
+    /// was lost first (B61 A2.4: a `charset` off the XML allowlist must not
+    /// mask it).
+    xml_encoding: bool,
     /// A routed JSON body that is not UTF-8.
     tolerated: bool,
     /// The encoding rests on zero bytes alone: no byte-order mark, and no
@@ -759,15 +1117,36 @@ impl Plan {
             encoding,
             bom,
             lost: None,
+            xml_encoding: false,
             tolerated: false,
             mirror: bom == 0 && !matches!(encoding, Encoding::Utf8),
         }
     }
 
-    /// Only the first condition counts, as in [`Findings::lose`].
+    /// Only the first condition counts, as in [`Findings::lose`]; an XML
+    /// encoding condition is also noted on its own.
     const fn lose(&mut self, reason: UninspectableReason) {
+        if matches!(reason, UninspectableReason::XmlEncoding) {
+            self.xml_encoding = true;
+        }
         if self.lost.is_none() {
             self.lost = Some(reason);
+        }
+    }
+
+    /// A routed body whose UTF-16 or UTF-32 byte-order mark contradicts the
+    /// byte order its `charset` fixes (`charset=utf-16le` with `FE FF`): the
+    /// scanner would read the mark's order while Java's `UTF-16LE` and
+    /// Python's `utf-16-le` read the declared one, so the body is refused.
+    /// No client sends a contradicting mark.
+    fn lose_on_contradicting_mark(&mut self, charset: &Charset) {
+        if let Charset::One(name) = charset
+            && self.bom > 0
+            && WideCharset::named(name)
+                .and_then(|declared| declared.order)
+                .is_some_and(|order| order != self.encoding)
+        {
+            self.lose(UninspectableReason::Charset);
         }
     }
 
@@ -797,6 +1176,7 @@ impl Plan {
                 }
             }
         }
+        plan.lose_on_contradicting_mark(charset);
         plan.tolerated = plan.encoding != Encoding::Utf8;
         plan
     }
@@ -814,7 +1194,7 @@ impl Plan {
             plan.lose(UninspectableReason::Charset);
         }
         match plan.encoding {
-            Encoding::Utf16Le | Encoding::Utf16Be => {}
+            Encoding::Utf16Le | Encoding::Utf16Be => plan.lose_on_contradicting_mark(charset),
             Encoding::Utf32Le | Encoding::Utf32Be => plan.lose(UninspectableReason::XmlEncoding),
             Encoding::Utf8 | Encoding::Latin1 => {
                 let (body, bom) = first.strip_prefix(UTF8_BOM).map_or((first, false), |body| (body, true));
@@ -845,8 +1225,11 @@ impl Plan {
 /// Streaming conversion of a UTF-16, UTF-32 or ISO-8859-1 body to UTF-8. A
 /// code unit cut by a window end, and a UTF-16 high surrogate whose low half
 /// has not arrived, wait for the next window; an invalid unit becomes U+FFFD.
+/// Also the per-part decoder of [`super::multipart::MultipartScanner`], which
+/// refuses a part whose text [`Self::malformed`] or [`Self::unfinished`] says
+/// is not well-formed.
 #[derive(Debug, Clone)]
-struct Transcoder {
+pub(super) struct Transcoder {
     encoding: Encoding,
     /// Body offset of the first code unit (the byte-order mark's length).
     origin: u64,
@@ -856,22 +1239,43 @@ struct Transcoder {
     /// The bytes of a code unit cut by the window end (fewer than a unit).
     partial: Vec<u8>,
     high: Option<u16>,
+    /// A lone UTF-16 surrogate, or a UTF-32 unit that is no Unicode scalar
+    /// value, was read (and became U+FFFD).
+    malformed: bool,
 }
 
 impl Transcoder {
-    fn new(encoding: Encoding, bom: usize) -> Self {
+    pub(super) fn new(encoding: Encoding, bom: usize) -> Self {
         Self {
             encoding,
             origin: u64::try_from(bom).unwrap_or(u64::MAX),
             skip: bom,
             partial: Vec::new(),
             high: None,
+            malformed: false,
         }
+    }
+
+    /// Whether a lone surrogate or an invalid UTF-32 unit has been read.
+    pub(super) const fn malformed(&self) -> bool {
+        self.malformed
+    }
+
+    /// Whether the bytes read so far end inside a code unit or after a high
+    /// surrogate: text that ends here is cut short.
+    pub(super) const fn unfinished(&self) -> bool {
+        !self.partial.is_empty() || self.high.is_some()
+    }
+
+    /// Heap held between calls, for a code unit cut short.
+    #[cfg(test)]
+    pub(super) const fn retained_bytes(&self) -> usize {
+        self.partial.capacity()
     }
 
     /// Transcode the next bytes of the body. The output is at most twice the
     /// input plus one character.
-    fn transcode(&mut self, input: &[u8], out: &mut Vec<u8>) {
+    pub(super) fn transcode(&mut self, input: &[u8], out: &mut Vec<u8>) {
         let drop = self.skip.min(input.len());
         self.skip -= drop;
         let mut input = input.get(drop..).unwrap_or_default();
@@ -898,18 +1302,24 @@ impl Transcoder {
         match (self.encoding, bytes) {
             (Encoding::Utf16Le, &[a, b]) => self.utf16(u16::from_le_bytes([a, b]), out),
             (Encoding::Utf16Be, &[a, b]) => self.utf16(u16::from_be_bytes([a, b]), out),
-            (Encoding::Utf32Le, &[a, b, c, d]) => push_char(out, char::from_u32(u32::from_le_bytes([a, b, c, d]))),
-            (Encoding::Utf32Be, &[a, b, c, d]) => push_char(out, char::from_u32(u32::from_be_bytes([a, b, c, d]))),
+            (Encoding::Utf32Le, &[a, b, c, d]) => self.utf32(u32::from_le_bytes([a, b, c, d]), out),
+            (Encoding::Utf32Be, &[a, b, c, d]) => self.utf32(u32::from_be_bytes([a, b, c, d]), out),
             (Encoding::Latin1, &[a]) => push_char(out, Some(char::from(a))),
             _ => out.extend_from_slice(bytes),
         }
+    }
+
+    fn utf32(&mut self, unit: u32, out: &mut Vec<u8>) {
+        let c = char::from_u32(unit);
+        self.malformed |= c.is_none();
+        push_char(out, c);
     }
 
     fn utf16(&mut self, unit: u16, out: &mut Vec<u8>) {
         match unit {
             0xD800..=0xDBFF => {
                 if self.high.replace(unit).is_some() {
-                    out.extend_from_slice(REPLACEMENT.as_bytes());
+                    self.lone_surrogate(out);
                 }
             }
             0xDC00..=0xDFFF => match self.high.take() {
@@ -917,15 +1327,20 @@ impl Transcoder {
                     let code = 0x1_0000 + ((u32::from(high) - 0xD800) << 10) + (u32::from(unit) - 0xDC00);
                     push_char(out, char::from_u32(code));
                 }
-                None => out.extend_from_slice(REPLACEMENT.as_bytes()),
+                None => self.lone_surrogate(out),
             },
             _ => {
                 if self.high.take().is_some() {
-                    out.extend_from_slice(REPLACEMENT.as_bytes());
+                    self.lone_surrogate(out);
                 }
                 push_char(out, char::from_u32(u32::from(unit)));
             }
         }
+    }
+
+    fn lone_surrogate(&mut self, out: &mut Vec<u8>) {
+        self.malformed = true;
+        out.extend_from_slice(REPLACEMENT.as_bytes());
     }
 
     /// The caller skipped bytes and the next window starts at body offset
@@ -955,87 +1370,104 @@ impl Transcoder {
 /// grid of the body's start, never by detecting again from its own first
 /// bytes, which show no mark and may show either byte order's pattern.
 ///
-/// A bare `charset=utf-16` or `utf-32` names no byte order, and origins
-/// differ: ASP.NET Core, Python on x86 and `TextDecoder` read it
-/// little-endian, Java's decoders big-endian when there is no mark. Such a
-/// body without a mark, unless it is routed as JSON or XML (whose scanner
-/// holds it to little-endian and refuses the other pattern), is read in
-/// both orders, as multipart field parts are.
+/// The forms come from the `Content-Type`'s [`declaration`], read on a
+/// positive match only, and a mark or a zero-byte pattern may add a form but
+/// never remove one the declaration implies:
+///
+/// - a UTF-16 or UTF-32 `charset` is read in the order its name fixes, or in
+///   both orders of its width where origins differ on the order
+///   ([`WideCharset::named`]), and in a byte-order mark's form besides
+///   ([`TextForms::of`], as multipart field parts are);
+/// - no `charset`, or an ASCII-compatible one, is read in a mark's form;
+///   without a mark, the zero-byte pattern's width is read in the order it
+///   shows on a body routed as JSON or XML, whose scanner holds it to that
+///   order, and in both orders otherwise;
+/// - a refused `charset` is refused by the engine (its charset floor), and a
+///   `log_only` host reads it as undeclared.
+///
+/// At most three forms: a `charset` whose order origins differ on and a mark
+/// of the other width.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TextEncoding {
-    encoding: Encoding,
-    /// The big-endian form, read as well, of a bare `utf-16` or `utf-32`.
-    big_endian_too: Option<Encoding>,
-    /// Body offset of the first code unit: past the byte-order mark.
-    origin: u64,
+    /// Each form the body is read in and the body offset of its first code
+    /// unit (past the byte-order mark the form drops); the first is
+    /// `body(transcoded)`.
+    forms: [Option<(Encoding, u64)>; 3],
 }
 
 impl TextEncoding {
     /// The encoding of a body whose first bytes, at body offset `offset`,
-    /// are `first`: a UTF-16 or UTF-32 byte-order mark decides on its own;
-    /// else a UTF-16 or UTF-32 `charset` does (a bare `utf-16` or `utf-32`
-    /// little-endian and big-endian both, or, on a body routed as JSON or
-    /// XML, in the byte order its zero-byte pattern shows, little-endian
-    /// when it shows none); else the RFC 4627 zero-byte pattern. `None` for
-    /// any other body, which is read as it is.
+    /// are `first`. `None` for a body without a UTF-16 or UTF-32 mark,
+    /// `charset` or zero-byte pattern, which is read as it is.
     #[must_use]
     pub fn of_body(content_type: Option<&str>, first: &[u8], offset: u64) -> Option<Self> {
         let (detected, bom) = detect_encoding(first);
-        let routed = routed_by_type(content_type);
-        let declared = match charset(content_type) {
-            Charset::One(name) => match name.as_str() {
-                "utf-16be" => Some((Encoding::Utf16Be, None)),
-                "utf-16" if !routed => Some((Encoding::Utf16Le, Some(Encoding::Utf16Be))),
-                "utf-16" if Encoding::Utf16Be.zero_pattern(first) => Some((Encoding::Utf16Be, None)),
-                "utf-16le" | "utf-16" => Some((Encoding::Utf16Le, None)),
-                "utf-32be" => Some((Encoding::Utf32Be, None)),
-                "utf-32" if !routed => Some((Encoding::Utf32Le, Some(Encoding::Utf32Be))),
-                "utf-32" if Encoding::Utf32Be.zero_pattern(first) => Some((Encoding::Utf32Be, None)),
-                "utf-32le" | "utf-32" => Some((Encoding::Utf32Le, None)),
-                _ => None,
-            },
-            Charset::Absent | Charset::Ambiguous => None,
+        let mark = (bom > 0).then_some((detected, bom));
+        let declared = content_type.map_or(Declaration::Undeclared, |value| declaration(value.as_bytes()));
+        let forms = match declared {
+            Declaration::Wide(wide) => TextForms::of(mark, Some(wide)),
+            Declaration::Undeclared | Declaration::Bytes | Declaration::Refused(_) => {
+                let mut forms = TextForms::of(mark, None);
+                // The zero-byte pattern, consulted only without a mark and
+                // without a UTF-16 or UTF-32 name: the routed scanner holds
+                // such a body to the order the pattern shows.
+                if mark.is_none()
+                    && let Some(width) = Width::of(detected)
+                {
+                    forms.add(detected, 0);
+                    if !routed_by_type(content_type) {
+                        forms.both(width);
+                    }
+                }
+                forms
+            }
         };
-        let (encoding, big_endian_too) = match (bom, declared) {
-            (1.., _) | (0, None) => (detected, None),
-            (0, Some(declared)) => declared,
-        };
-        (encoding != Encoding::Utf8).then(|| Self {
-            encoding,
-            big_endian_too,
-            origin: offset.saturating_add(u64::try_from(bom).unwrap_or(u64::MAX)),
-        })
+        if forms.is_empty() {
+            return None;
+        }
+        let mut out = [None; 3];
+        for (slot, (encoding, mark)) in out.iter_mut().zip(forms.iter()) {
+            *slot = Some((encoding, offset.saturating_add(u64::try_from(mark).unwrap_or(u64::MAX))));
+        }
+        Some(Self { forms: out })
     }
 
     /// The text of the body bytes `window`, which start at body offset
-    /// `offset`, transcoded to UTF-8 from the first code-unit boundary on.
-    /// A code unit or surrogate pair cut by the window's edge is dropped or
-    /// replaced; the next window, which repeats the end of this one, reads
-    /// it whole.
+    /// `offset`, transcoded to UTF-8 from the first code-unit boundary on,
+    /// in the first form. A code unit or surrogate pair cut by the window's
+    /// edge is dropped or replaced; the next window, which repeats the end of
+    /// this one, reads it whole.
     #[must_use]
     pub fn text(self, offset: u64, window: &[u8]) -> String {
-        self.decode(self.encoding, offset, window)
+        self.forms
+            .first()
+            .copied()
+            .flatten()
+            .map(|form| decode(form, offset, window))
+            .unwrap_or_default()
     }
 
-    /// The same window read big-endian as well, for a bare `utf-16` or
-    /// `utf-32` without a mark on a body not routed as JSON or XML; `None`
-    /// for any other body.
-    #[must_use]
-    pub fn big_endian_text(self, offset: u64, window: &[u8]) -> Option<String> {
-        self.big_endian_too
-            .map(|encoding| self.decode(encoding, offset, window))
+    /// The same window in every other form, each with its encoding.
+    pub(super) fn other_texts(self, offset: u64, window: &[u8]) -> impl Iterator<Item = (Encoding, String)> {
+        self.forms
+            .into_iter()
+            .skip(1)
+            .flatten()
+            .map(move |form| (form.0, decode(form, offset, window)))
     }
+}
 
-    fn decode(self, encoding: Encoding, offset: u64, window: &[u8]) -> String {
-        let mut transcoder = Transcoder::new(encoding, 0);
-        transcoder.origin = self.origin;
-        transcoder.realign(offset);
-        let mut out = Vec::with_capacity(window.len().saturating_add(window.len() / 2));
-        transcoder.transcode(window, &mut out);
-        match String::from_utf8(out) {
-            Ok(text) => text,
-            Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
-        }
+/// `window`, at body offset `offset`, in the form `encoding` whose first
+/// code unit is at body offset `origin`.
+fn decode((encoding, origin): (Encoding, u64), offset: u64, window: &[u8]) -> String {
+    let mut transcoder = Transcoder::new(encoding, 0);
+    transcoder.origin = origin;
+    transcoder.realign(offset);
+    let mut out = Vec::with_capacity(window.len().saturating_add(window.len() / 2));
+    transcoder.transcode(window, &mut out);
+    match String::from_utf8(out) {
+        Ok(text) => text,
+        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
     }
 }
 
@@ -1051,6 +1483,19 @@ enum Reporting {
     Sniffed,
 }
 
+/// The XML conditions a host with Lane 1 and without the CRS refuses (B61
+/// A2.4): the first offset of each met in a routed XML body, whatever the
+/// scanner lost first.
+#[derive(Debug, Clone, Copy, Default)]
+struct XmlConditions {
+    /// [`UninspectableReason::XmlEncoding`].
+    encoding: Option<u64>,
+    /// [`UninspectableReason::XmlEntity`].
+    entity: Option<u64>,
+    /// The engine has taken one for its decision.
+    decided: bool,
+}
+
 /// What a request's scanner has found so far.
 #[derive(Debug, Clone, Copy, Default)]
 struct Findings {
@@ -1061,6 +1506,7 @@ struct Findings {
     fallback: bool,
     reporting: Reporting,
     pending: StructuredSignals,
+    xml: XmlConditions,
 }
 
 impl Findings {
@@ -1076,15 +1522,28 @@ impl Findings {
                 tolerated: false,
                 sniffed_fallback: false,
             },
+            xml: XmlConditions {
+                encoding: None,
+                entity: None,
+                decided: false,
+            },
         }
     }
 
-    /// Record an uninspectable condition; only the first one counts. For a
+    /// Record an uninspectable condition; only the first one counts, but an
+    /// XML encoding or entity condition is also noted on its own. For a
     /// sniffed XML body it is a fallback instead.
     const fn lose(&mut self, reason: UninspectableReason, offset: u64) {
         if matches!(self.reporting, Reporting::Sniffed) {
             self.fall_back();
-        } else if self.lost.is_none() {
+            return;
+        }
+        match reason {
+            UninspectableReason::XmlEncoding if self.xml.encoding.is_none() => self.xml.encoding = Some(offset),
+            UninspectableReason::XmlEntity if self.xml.entity.is_none() => self.xml.entity = Some(offset),
+            _ => {}
+        }
+        if self.lost.is_none() {
             self.lost = Some(Uninspectable { reason, offset });
             self.pending.uninspectable = Some(reason);
         }
@@ -1168,6 +1627,19 @@ pub struct StructuredBodyScanner {
     mirror: Option<Box<JsonScanner>>,
     /// NUL-stripped bytes fed to the mirror: its positions.
     mirrored: u64,
+    /// The XML route's reading of a `multipart/` body whose `Content-Type`
+    /// meets rule 200000's predicate ([`is_xml_content_type`]), beside the
+    /// multipart lexer (B61). Such a request went to the XML scanner before
+    /// a `multipart/` media type was read as multipart first, and an MTOM
+    /// or SOAP-with-attachments root part, which has no
+    /// `Content-Disposition` and so is no member, is read as XML only here:
+    /// its members for Lane 1 and the CRS `XML:` view. It reads the window
+    /// bytes as they are; its findings are dropped and its text is not
+    /// counted as a reading, since an XML reading of a MIME envelope loses
+    /// bytes at part headers and binary parts that no origin's XML parser
+    /// reads, and the envelope's strict decision is the request's only
+    /// structural refusal.
+    xml_mirror: Option<Box<XmlScanner>>,
     findings: Findings,
     /// Render [`StructuredWindow::lane1_members`] for the next window only.
     lane1_requested: bool,
@@ -1189,6 +1661,7 @@ impl StructuredBodyScanner {
             lexer: Lexer::Inactive,
             mirror: None,
             mirrored: 0,
+            xml_mirror: None,
             findings: Findings::new(),
             lane1_requested: false,
             crs_reads: true,
@@ -1266,7 +1739,10 @@ impl StructuredBodyScanner {
             ContentClass::EnvelopeStream => (Plan::by_bytes(first), Opening::JsonOrString),
             ContentClass::Multipart => {
                 if let Some(Boundary::Declared(boundary)) = content_type.map(multipart::boundary) {
-                    self.lexer = Lexer::Multipart(Box::new(MultipartScanner::new(boundary)));
+                    self.lexer = Lexer::Multipart(Box::new(MultipartScanner::new(boundary, content_type)));
+                }
+                if is_xml_content_type(content_type) {
+                    self.xml_mirror = Some(Box::new(XmlScanner::new()));
                 }
                 return;
             }
@@ -1274,6 +1750,11 @@ impl StructuredBodyScanner {
         };
         if let Some(reason) = plan.lost {
             self.findings.lose(reason, 0);
+        }
+        // Noted even behind another first loss (A2.4 masking); `lost` keeps
+        // the first.
+        if plan.xml_encoding {
+            self.findings.lose(UninspectableReason::XmlEncoding, 0);
         }
         if plan.tolerated {
             self.findings.tolerate();
@@ -1308,6 +1789,7 @@ impl StructuredBodyScanner {
                 transcoder.transcode(new, &mut buf);
                 let at = self.decoded;
                 self.decoded = self.decoded.saturating_add(len_u64(&buf));
+                out.reading_bytes = out.reading_bytes.saturating_add(len_u64(&buf));
                 decoded = buf;
                 (decoded.as_slice(), at)
             }
@@ -1348,6 +1830,7 @@ impl StructuredBodyScanner {
                     scanner.desync(abs);
                 }
                 let window = scanner.feed(text, at);
+                out.reading_bytes = out.reading_bytes.saturating_add(window.reading_bytes);
                 if lane1 {
                     // B58: the fields as a form shows them, the shape Lane 1
                     // is tuned for (D8's rendering), one entry per member.
@@ -1359,6 +1842,21 @@ impl StructuredBodyScanner {
                 }
                 out.multipart = Some(window);
             }
+        }
+        if let Some(xml) = &mut self.xml_mirror {
+            // Its findings are thrown away: it never refuses, tolerates or
+            // counts a fallback for the request.
+            let mut scratch = Findings::new();
+            if gap {
+                xml.desync(abs, &mut scratch);
+            }
+            out.xml = Some(if new.is_empty() {
+                XmlBody::default()
+            } else {
+                let (body, rendered) = xml.feed(new, abs, self.crs_reads, lane1, &mut scratch);
+                xml_lane1 = rendered;
+                body
+            });
         }
         if let Some(from) = handoff {
             // The body is XML from here: sniffed unless its type routed it.
@@ -1388,6 +1886,7 @@ impl StructuredBodyScanner {
                 // Its opening never hands the body to the XML scanner.
                 mirror.feed(&stripped, self.mirrored, &mut emitter, &mut scratch);
                 self.mirrored = self.mirrored.saturating_add(len_u64(&stripped));
+                out.reading_bytes = out.reading_bytes.saturating_add(len_u64(&stripped));
             }
             if mirror.is_off() {
                 self.mirror = None;
@@ -1455,6 +1954,12 @@ impl StructuredBodyScanner {
         matches!(self.lexer, Lexer::Multipart(_))
     }
 
+    /// Whether this body is also read as XML beside its multipart envelope
+    /// (the XML mirror): a `multipart/*` type that names an XML type.
+    pub(crate) const fn reads_xml_mirror(&self) -> bool {
+        self.xml_mirror.is_some()
+    }
+
     /// First uninspectable condition of a routed body that has not been
     /// decided yet. Returns it once per request.
     pub const fn take_unreported(&mut self) -> Option<Uninspectable> {
@@ -1466,6 +1971,32 @@ impl StructuredBodyScanner {
             self.findings.decided = true;
         }
         lost
+    }
+
+    /// The XML condition a host with Lane 1 and without the CRS decides (B61
+    /// A2.4): an [`UninspectableReason::XmlEncoding`] or
+    /// [`UninspectableReason::XmlEntity`] condition met in a routed XML
+    /// body, the encoding first when both are met, whatever the scanner lost
+    /// first. Returns it once per request; the CRS-host path
+    /// ([`Self::take_unreported`]) is unchanged.
+    pub const fn take_xml_condition(&mut self) -> Option<Uninspectable> {
+        let xml = &mut self.findings.xml;
+        if xml.decided {
+            return None;
+        }
+        let met = match (xml.encoding, xml.entity) {
+            (Some(offset), _) => Uninspectable {
+                reason: UninspectableReason::XmlEncoding,
+                offset,
+            },
+            (None, Some(offset)) => Uninspectable {
+                reason: UninspectableReason::XmlEntity,
+                offset,
+            },
+            (None, None) => return None,
+        };
+        xml.decided = true;
+        Some(met)
     }
 
     /// What happened since the last call, for the engine's counters.
@@ -1496,7 +2027,14 @@ impl StructuredBodyScanner {
             Lexer::Multipart(scanner) => scanner.retained_bytes(),
         };
         let mirror = self.mirror.as_ref().map_or(0, |mirror| mirror.retained_bytes());
-        transcoder.saturating_add(lexer).saturating_add(mirror)
+        let xml_mirror = self
+            .xml_mirror
+            .as_ref()
+            .map_or(0, |xml| xml.carry.len().saturating_add(xml.tail.len()));
+        transcoder
+            .saturating_add(lexer)
+            .saturating_add(mirror)
+            .saturating_add(xml_mirror)
     }
 }
 
@@ -1518,6 +2056,11 @@ pub fn lane1_members_whole(content_type: Option<&str>, body: &[u8]) -> Option<(B
     scanner.request_lane1_members();
     let window = scanner.feed(content_type, body, 0);
     let rendered = window.lane1_members?;
+    if scanner.xml_mirror.is_some() {
+        // The XML mirror of a `multipart/` body: the members the XML route
+        // rendered, as stateless callers read them before.
+        return Some((BodyRoute::Xml, rendered));
+    }
     matches!(window.route, BodyRoute::Json { .. } | BodyRoute::Xml).then_some((window.route, rendered))
 }
 
@@ -3868,6 +4411,7 @@ pub fn decode_numeric_char_ref(name: &str) -> Option<char> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::fmt::Write as _;
 
     use super::*;
@@ -3991,6 +4535,111 @@ mod tests {
         assert!(!is_xml_content_type(Some("application/atom+xml")));
         assert!(!is_xml_content_type(Some("application/json")));
         assert!(!is_xml_content_type(None));
+    }
+
+    #[test]
+    fn a_multipart_media_type_is_read_as_multipart_whatever_its_parameters_name() {
+        for (content_type, boundary) in [
+            ("multipart/form-data; boundary=b; type=application/xml", "b"),
+            ("multipart/form-data; boundary=b; type=\"text/xml\"", "b"),
+            (
+                "multipart/form-data; boundary=b; start-info=\"application/soap+xml\"",
+                "b",
+            ),
+            (
+                "multipart/related; type=\"application/xop+xml\"; boundary=b; start-info=\"application/soap+xml\"",
+                "b",
+            ),
+            ("multipart/form-data; boundary=\"x-text/xml-y\"", "x-text/xml-y"),
+            ("Multipart/Form-Data; boundary=b; TYPE=APPLICATION/XML", "b"),
+        ] {
+            let ct = Some(content_type);
+            assert_eq!(
+                classify(ct, &charset(ct), &[]),
+                ContentClass::Multipart,
+                "{content_type}"
+            );
+            // Rule 200000's predicate still holds; only the route departs.
+            assert!(is_xml_content_type(ct), "{content_type}");
+            assert!(!routed_by_type(ct), "{content_type}");
+            let mut body = format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"q\"\r\n\
+                 Content-Type: text/plain; charset=utf-16le\r\n\r\n"
+            )
+            .into_bytes();
+            body.extend("a;b".encode_utf16().flat_map(u16::to_le_bytes));
+            body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+            let mut scanner = StructuredBodyScanner::new();
+            let out = scanner.feed(ct, &body, 0);
+            // The charset floor takes this scanner's envelope, and the CRS
+            // phase its window, with the field's reading counted and the XML
+            // mirror's text not.
+            assert!(scanner.is_multipart(), "{content_type}");
+            assert_eq!(out.route, BodyRoute::None, "{content_type}");
+            assert!(out.xml.is_some_and(|xml| !xml.text.is_empty()), "{content_type}");
+            assert_eq!(out.reading_bytes, 3, "{content_type}");
+            let args = out.multipart.map(|window| window.args).unwrap_or_default();
+            assert!(
+                args.iter().any(|(name, value)| name == "q" && value == "a;b"),
+                "{content_type}: {args:?}"
+            );
+        }
+        // The media type alone decides: a parameter naming `multipart/` does
+        // not take an XML body from the XML scanner.
+        let xml = Some("application/xml; type=multipart/form-data; boundary=b");
+        assert_eq!(classify(xml, &charset(xml), &[]), ContentClass::Xml);
+    }
+
+    #[test]
+    fn the_xml_mirror_reads_a_soap_root_part_beside_the_envelope() {
+        let joined = "-1 UNION SELECT 1";
+        let body = "--b\r\nContent-Type: application/xop+xml; charset=UTF-8; type=\"application/soap+xml\"\r\n\r\n\
+                    <e><t>-1 UNI&#79;N SEL<![CDATA[ECT]]> 1</t></e>\r\n\
+                    --b\r\nContent-Type: application/octet-stream\r\n\r\n\u{1}<&\u{2}\r\n--b--\r\n";
+        let mtom = "multipart/related; type=\"application/xop+xml\"; boundary=b; start-info=\"application/soap+xml\"";
+        let mut scanner = StructuredBodyScanner::new();
+        scanner.request_lane1_members();
+        let out = scanner.feed(Some(mtom), body.as_bytes(), 0);
+        // The envelope still decides the request; the mirror only reads.
+        assert!(scanner.is_multipart());
+        assert!(scanner.reads_xml_mirror());
+        assert_eq!(scanner.opened_document(), Some(false), "no document class");
+        assert_eq!(out.route, BodyRoute::None);
+        assert_eq!(out.reading_bytes, 0, "the mirror's text is not a counted reading");
+        assert!(scanner.take_unreported().is_none(), "the mirror's findings are dropped");
+        let text = out.xml.map(|xml| xml.text).unwrap_or_default();
+        assert!(text.contains(joined), "{text:?}");
+        let members = out.lane1_members.unwrap_or_default();
+        assert!(members.contains(joined), "{members}");
+        // Stateless callers get the XML route's members, as before.
+        let whole = lane1_members_whole(Some(mtom), body.as_bytes());
+        assert!(
+            whole
+                .as_ref()
+                .is_some_and(|(route, rendered)| *route == BodyRoute::Xml && rendered.contains(joined)),
+            "{whole:?}"
+        );
+        // A gap desyncs the mirror without a finding, and it reads on.
+        let mut scanner = StructuredBodyScanner::new();
+        scanner.feed(Some(mtom), body.as_bytes().get(..40).unwrap_or_default(), 0);
+        let out = scanner.feed(Some(mtom), b"<e><t>after the gap</t></e>", 1000);
+        assert!(scanner.take_unreported().is_none());
+        assert!(out.xml.is_some_and(|xml| xml.text.contains("after the gap")));
+
+        // Controls: no XML type in the header, so no mirror: no `XML:` view
+        // and no members but the fields (this body has none).
+        for control in [
+            "multipart/related; type=\"application/xop+xml\"; boundary=b",
+            "multipart/form-data; boundary=b",
+        ] {
+            let mut scanner = StructuredBodyScanner::new();
+            scanner.request_lane1_members();
+            let out = scanner.feed(Some(control), body.as_bytes(), 0);
+            assert!(scanner.is_multipart() && !scanner.reads_xml_mirror(), "{control}");
+            assert!(out.xml.is_none(), "{control}");
+            assert_eq!(out.lane1_members, None, "{control}");
+            assert_eq!(lane1_members_whole(Some(control), body.as_bytes()), None, "{control}");
+        }
     }
 
     #[test]
@@ -5441,6 +6090,55 @@ mod tests {
         );
     }
 
+    /// B61 A2.4: the XML conditions a host without the CRS decides are
+    /// noted whatever the scanner lost first, the encoding before an entity,
+    /// once per request, and only for a routed XML body.
+    #[test]
+    fn the_xml_conditions_are_noted_behind_any_first_loss() {
+        let condition = |content_type: &str, body: &[u8]| {
+            let mut run = whole(Some(content_type), body);
+            let met = run.scanner.take_xml_condition();
+            assert_eq!(run.scanner.take_xml_condition(), None, "{content_type}");
+            (run.reason(), met.map(|met| (met.reason, met.offset)))
+        };
+        let mut ebcdic = EBCDIC_XML.to_vec();
+        ebcdic.extend_from_slice(&[0x40; 32]);
+        // The masking case: `koi8-r` is off the XML allowlist, lost first.
+        assert_eq!(
+            condition("application/xml; charset=koi8-r", &ebcdic),
+            (
+                Some(UninspectableReason::Charset),
+                Some((UninspectableReason::XmlEncoding, 0))
+            )
+        );
+        assert_eq!(
+            condition("application/xml", &ebcdic),
+            (
+                Some(UninspectableReason::XmlEncoding),
+                Some((UninspectableReason::XmlEncoding, 0))
+            )
+        );
+        // An entity declaration, alone and behind an encoding.
+        let entity = br#"<!DOCTYPE r [<!ENTITY a "SEL">]><r>&a;</r>"#;
+        assert_eq!(
+            condition("application/xml", entity),
+            (
+                Some(UninspectableReason::XmlEntity),
+                Some((UninspectableReason::XmlEntity, 0))
+            )
+        );
+        let mut both = br#"<?xml version="1.0" encoding="windows-1252"?>"#.to_vec();
+        both.extend_from_slice(entity);
+        assert_eq!(
+            condition("application/xml", &both).1,
+            Some((UninspectableReason::XmlEncoding, 0))
+        );
+        // Other conditions, benign XML and sniffed XML note none.
+        assert_eq!(condition("application/xml", b"<r><a>1</r>").1, None);
+        assert_eq!(condition("application/xml", b"<!DOCTYPE r><r>1</r>").1, None);
+        assert_eq!(condition("text/plain", entity).1, None);
+    }
+
     /// F-7: a DOCTYPE that declares an entity or names an external subset is
     /// reported for a routed body; every entity value is inspected as text.
     #[test]
@@ -6007,38 +6705,74 @@ mod tests {
         }
     }
 
-    /// A body's text encoding: its mark, else its UTF-16 or UTF-32
-    /// `charset`, else its zero-byte pattern; none for a UTF-8 body.
+    /// The forms a body's text is read in, with the body offset of each
+    /// one's first code unit.
+    fn text_forms(content_type: Option<&str>, body: &[u8]) -> Vec<(Encoding, u64)> {
+        TextEncoding::of_body(content_type, body, 0)
+            .map_or_else(Vec::new, |encoding| encoding.forms.into_iter().flatten().collect())
+    }
+
+    const LE: Encoding = Encoding::Utf16Le;
+    const BE: Encoding = Encoding::Utf16Be;
+    const LE32: Encoding = Encoding::Utf32Le;
+    const BE32: Encoding = Encoding::Utf32Be;
+
+    /// A body's text encoding: one form when its `charset` fixes the byte
+    /// order and a mark, if any, agrees; else its mark's form and both
+    /// orders of the width named; without a UTF-16 or UTF-32 `charset`, the
+    /// mark's form, or the pattern's width in the order it shows on a routed
+    /// body and in both orders otherwise; none for a UTF-8 body.
     #[test]
     fn the_text_encoding_is_the_mark_the_charset_or_the_pattern() {
         let cjk = "\u{4E00}\u{4E8C}\u{4E09} x";
-        let decided = |content_type: Option<&str>, body: &[u8]| {
-            TextEncoding::of_body(content_type, body, 0).map(|encoding| (encoding.encoding, encoding.origin))
-        };
-        assert_eq!(decided(None, &utf16(cjk, false, true)), Some((Encoding::Utf16Le, 2)));
-        assert_eq!(decided(None, &utf16(cjk, true, true)), Some((Encoding::Utf16Be, 2)));
-        // A mark decides over the charset.
+        // A mark and no charset: the mark's form.
+        assert_eq!(text_forms(None, &utf16(cjk, false, true)), [(LE, 2)]);
+        assert_eq!(text_forms(None, &utf16(cjk, true, true)), [(BE, 2)]);
         assert_eq!(
-            decided(Some("text/plain; charset=utf-16le"), &utf16(cjk, true, true)),
-            Some((Encoding::Utf16Be, 2))
+            text_forms(Some("text/plain; charset=utf-8"), &utf16(cjk, true, true)),
+            [(BE, 2)]
+        );
+        // A mark against the order the charset fixes: both, the mark's first.
+        assert_eq!(
+            text_forms(Some("text/plain; charset=utf-16le"), &utf16(cjk, true, true)),
+            [(BE, 2), (LE, 0)]
+        );
+        assert_eq!(
+            text_forms(Some("text/plain; charset=utf-16be"), &utf16(cjk, false, true)),
+            [(LE, 2), (BE, 0)]
+        );
+        // A mark that agrees: one.
+        assert_eq!(
+            text_forms(Some("text/plain; charset=utf-16le"), &utf16(cjk, false, true)),
+            [(LE, 2)]
+        );
+        // A UTF-8 mark is no UTF-16 mark: the charset decides.
+        assert_eq!(
+            text_forms(
+                Some("text/plain; charset=utf-16le"),
+                &[&[0xEF, 0xBB, 0xBF, 0x20][..], &utf16(cjk, false, false)].concat()
+            ),
+            [(LE, 0)]
         );
         // Without a mark, little-endian U+4E00 (`00 4E`) shows the other
-        // order's pattern: only the charset names the encoding.
-        assert_eq!(decided(None, &utf16(cjk, false, false)), Some((Encoding::Utf16Be, 0)));
+        // order's pattern: a charset that fixes the order decides alone, and
+        // the pattern names the width only.
+        assert_eq!(text_forms(None, &utf16(cjk, false, false)), [(BE, 0), (LE, 0)]);
+        assert_eq!(text_forms(None, &utf16("ab", false, false)), [(LE, 0), (BE, 0)]);
         assert_eq!(
-            decided(Some("text/plain; charset=UTF-16LE"), &utf16(cjk, false, false)),
-            Some((Encoding::Utf16Le, 0))
+            text_forms(Some("text/plain; charset=UTF-16LE"), &utf16(cjk, false, false)),
+            [(LE, 0)]
         );
         assert_eq!(
-            decided(Some("text/plain; charset=utf-16be"), &utf16(cjk, true, false)),
-            Some((Encoding::Utf16Be, 0))
+            text_forms(Some("text/plain; charset=utf-16be"), &utf16(cjk, true, false)),
+            [(BE, 0)]
+        );
+        assert_eq!(
+            text_forms(Some("text/plain; charset=utf-16be"), &utf16("ab", false, false)),
+            [(BE, 0)]
         );
         // A bare utf-16 or utf-32 without a mark: both orders, whatever the
         // pattern, unless the body is routed as JSON or XML.
-        let both = |content_type: &str, body: &[u8]| {
-            TextEncoding::of_body(Some(content_type), body, 0)
-                .map(|encoding| (encoding.encoding, encoding.big_endian_too))
-        };
         for body in [
             utf16(cjk, false, false),
             utf16(cjk, true, false),
@@ -6050,44 +6784,980 @@ mod tests {
                 "application/octet-stream; charset=utf-16",
             ] {
                 assert_eq!(
-                    both(content_type, &body),
-                    Some((Encoding::Utf16Le, Some(Encoding::Utf16Be))),
+                    text_forms(Some(content_type), &body),
+                    [(LE, 0), (BE, 0)],
                     "{content_type}"
                 );
             }
         }
         assert_eq!(
-            both("text/plain; charset=utf-32", &[0x41, 0, 0, 0]),
-            Some((Encoding::Utf32Le, Some(Encoding::Utf32Be)))
+            text_forms(Some("text/plain; charset=utf-32"), &[0x41, 0, 0, 0]),
+            [(LE32, 0), (BE32, 0)]
+        );
+        // With a mark too: the mark's form first.
+        assert_eq!(
+            text_forms(Some("text/plain; charset=utf-16"), &utf16(cjk, true, true)),
+            [(BE, 2), (LE, 0)]
         );
         assert_eq!(
-            both("text/plain; charset=utf-16", &utf16(cjk, true, true)),
-            Some((Encoding::Utf16Be, None)),
-            "a mark decides alone"
+            text_forms(Some("text/plain; charset=utf-16"), &utf16(cjk, false, true)),
+            [(LE, 2), (BE, 0)]
         );
+        // B61 R2-2: a routed bare utf-16 is read in both orders too; Java's
+        // string readers decode it big-endian without sniffing.
+        for (content_type, body) in [
+            ("application/json; charset=utf-16", utf16(cjk, false, false)),
+            ("application/json; charset=utf-16", utf16("ab", true, false)),
+            ("application/xml; charset=UTF-16", utf16("<a>", false, false)),
+            ("application/problem+json; charset=utf-16", utf16("ab", false, false)),
+        ] {
+            assert_eq!(
+                text_forms(Some(content_type), &body),
+                [(LE, 0), (BE, 0)],
+                "{content_type}"
+            );
+        }
+        // No UTF-16 or UTF-32 name: a routed body in the order its pattern
+        // shows, as its scanner holds it.
         assert_eq!(
-            both("application/json; charset=utf-16", &utf16(cjk, false, false)),
-            Some((Encoding::Utf16Le, None)),
-            "routed utf-16 without a pattern is little-endian"
+            text_forms(Some("application/json"), &utf16("ab", true, false)),
+            [(BE, 0)]
         );
+        assert_eq!(text_forms(Some("text/plain; charset=utf-8"), b"plain text"), Vec::new());
+        assert_eq!(text_forms(None, b"plain text"), Vec::new());
         assert_eq!(
-            both("application/json; charset=utf-16", &utf16("ab", true, false)),
-            Some((Encoding::Utf16Be, None)),
-            "routed utf-16 in the order its pattern shows"
-        );
-        // The pattern alone, and a charset that names it in the other order.
-        assert_eq!(decided(None, &utf16("ab", false, false)), Some((Encoding::Utf16Le, 0)));
-        assert_eq!(
-            decided(Some("text/plain; charset=utf-16be"), &utf16("ab", false, false)),
-            Some((Encoding::Utf16Be, 0))
-        );
-        assert_eq!(decided(Some("text/plain; charset=utf-8"), b"plain text"), None);
-        assert_eq!(decided(None, b"plain text"), None);
-        assert_eq!(
-            TextEncoding::of_body(None, &utf16(cjk, false, true), 100).map(|encoding| encoding.origin),
-            Some(102),
+            TextEncoding::of_body(None, &utf16(cjk, false, true), 100).and_then(|encoding| encoding
+                .forms
+                .first()
+                .copied()
+                .flatten()),
+            Some((LE, 102)),
             "the mark of a body decided at a later offset"
         );
+    }
+
+    /// B58 review D1 (`P16`, `P22`): an alias, two `charset` parameters, an
+    /// unknown name and a routed body under a name its scanner refuses are
+    /// read in every order an origin may read; a mark of another width than
+    /// the charset adds its own form.
+    #[test]
+    fn an_order_no_charset_fixes_is_read_both_ways() {
+        let cjk = "\u{4E00}\u{4E8C}\u{4E09} x";
+        for (name, expected) in [
+            ("utf16", &[(LE, 0), (BE, 0)][..]),
+            ("UTF_16", &[(LE, 0), (BE, 0)]),
+            ("u16", &[(LE, 0), (BE, 0)]),
+            ("unicode", &[(LE, 0), (BE, 0)]),
+            ("ucs-2", &[(LE, 0), (BE, 0)]),
+            ("ISO-10646-UCS-2", &[(LE, 0), (BE, 0)]),
+            ("csUnicode", &[(LE, 0), (BE, 0)]),
+            ("UnicodeBig", &[(BE, 0)]),
+            ("UnicodeBigUnmarked", &[(BE, 0)]),
+            ("X-UTF-16BE", &[(BE, 0)]),
+            ("unicodeFFFE", &[(BE, 0)]),
+            ("UnicodeLittleUnmarked", &[(LE, 0)]),
+            ("UnicodeLittle", &[(LE, 0)]),
+            ("utf_16_le", &[(LE, 0)]),
+            ("utf-16-le", &[(LE, 0)]),
+            ("X-UTF-16LE-BOM", &[(LE, 0)]),
+            ("\"UTF16-LE\"", &[(LE, 0)]),
+            ("UTF32", &[(LE32, 0), (BE32, 0)]),
+            ("ucs-4", &[(LE32, 0), (BE32, 0)]),
+            ("UTF_32BE", &[(BE32, 0)]),
+            ("X-UTF-32LE-BOM", &[(LE32, 0)]),
+        ] {
+            let content_type = format!("text/plain; charset={name}");
+            for big_endian in [false, true] {
+                assert_eq!(
+                    text_forms(Some(&content_type), &utf16(cjk, big_endian, false)),
+                    expected,
+                    "{name} {big_endian}"
+                );
+            }
+        }
+        // A refused declaration (two parameters, an unknown name) is refused
+        // by the charset floor; a `log_only` host reads it as undeclared: the
+        // mark's form, or the pattern's width (both orders unless routed).
+        for content_type in [
+            "text/plain; charset=utf-8; charset=utf-16le",
+            "text/plain; charset=utf-16le; charset=utf-16le",
+            "text/plain; charset=x-unknown",
+            "text/plain; charset=\"utf-16le:2024\"",
+        ] {
+            assert_eq!(
+                text_forms(Some(content_type), &utf16(cjk, false, false)),
+                [(BE, 0), (LE, 0)],
+                "{content_type}"
+            );
+            assert_eq!(
+                text_forms(Some(content_type), &utf16(cjk, true, true)),
+                [(BE, 2)],
+                "{content_type}"
+            );
+        }
+        assert_eq!(
+            text_forms(Some("text/plain; charset=utf-16; charset=utf-32"), b"a\0\0\0"),
+            [(LE32, 0), (BE32, 0)]
+        );
+        // An alias the scanner does not know on a routed body: both orders;
+        // a refused one: the order the pattern shows.
+        assert_eq!(
+            text_forms(Some("application/json; charset=unicode"), &utf16("ab", false, false)),
+            [(LE, 0), (BE, 0)]
+        );
+        for content_type in [
+            "application/json; charset=utf-8; charset=utf-16le",
+            "application/xml; charset=x-unknown",
+        ] {
+            assert_eq!(
+                text_forms(Some(content_type), &utf16("ab", false, false)),
+                [(LE, 0)],
+                "{content_type}"
+            );
+        }
+        // A UTF-16 mark on a text whose charset is UTF-32 without an order:
+        // the mark's form and both UTF-32 orders.
+        assert_eq!(
+            text_forms(Some("text/plain; charset=utf-32"), &[0xFF, 0xFE, 1, 0, 0x41, 0, 0, 0]),
+            [(LE, 2), (LE32, 0), (BE32, 0)]
+        );
+        assert_eq!(
+            text_forms(Some("text/plain; charset=utf-32be"), &[0xFE, 0xFF, 0, 0x41]),
+            [(BE, 2), (BE32, 0)]
+        );
+    }
+
+    /// The shared table: every name maps to its width and the order it
+    /// fixes, whatever its case and punctuation, and no other name does.
+    #[test]
+    fn wide_charset_names() {
+        let utf16 = |order| {
+            Some(WideCharset {
+                width: Width::Utf16,
+                order,
+            })
+        };
+        let utf32 = |order| {
+            Some(WideCharset {
+                width: Width::Utf32,
+                order,
+            })
+        };
+        for (name, expected) in [
+            ("utf-16", utf16(None)),
+            ("UTF-16", utf16(None)),
+            ("utf-16le", utf16(Some(LE))),
+            ("x-utf-16le", utf16(Some(LE))),
+            ("utf-16be", utf16(Some(BE))),
+            ("iso-10646-ucs-2", utf16(None)),
+            ("utf-32", utf32(None)),
+            ("utf_32le", utf32(Some(LE32))),
+            ("utf-32be-bom", utf32(Some(BE32))),
+            ("utf-8", None),
+            ("unicode-1-1-utf-8", None),
+            ("utf-7", None),
+            ("unicode_escape", None),
+            ("ucs-2-internal", None),
+            ("utf-16-x", None),
+            ("", None),
+        ] {
+            assert_eq!(WideCharset::named(name), expected, "{name}");
+        }
+    }
+
+    const LE16_FIXED: Declaration = Declaration::Wide(WideCharset {
+        width: Width::Utf16,
+        order: Some(Encoding::Utf16Le),
+    });
+    const BE16_FIXED: Declaration = Declaration::Wide(WideCharset {
+        width: Width::Utf16,
+        order: Some(Encoding::Utf16Be),
+    });
+    const OPEN16: Declaration = Declaration::Wide(WideCharset {
+        width: Width::Utf16,
+        order: None,
+    });
+    const OPEN32: Declaration = Declaration::Wide(WideCharset {
+        width: Width::Utf32,
+        order: None,
+    });
+
+    /// B61 C1: the shared declaration rule, one row per condition, the first
+    /// matching one deciding.
+    #[test]
+    fn the_declaration_rule() {
+        use Declaration::{Bytes, Refused, Undeclared};
+        use DeclarationFault::{Escaped, Mentions, NoMediaType, NotPrintable, Several, Unknown};
+        let rows: &[(&[u8], Declaration)] = &[
+            // 6: no `charset`, or an empty one.
+            (b"text/plain", Undeclared),
+            (b"application/json", Undeclared),
+            (b"text/plain; charset=", Undeclared),
+            (b"text/plain; charset=\"\"", Undeclared),
+            (b"text/plain; charset=\" \"", Undeclared),
+            (b"text/plain; charset=''", Undeclared),
+            (b"multipart/form-data; boundary=abc", Undeclared),
+            // 7: the ASCII-compatible allowlist, exactly, as clients spell it.
+            (b"text/plain; charset=utf-8", Bytes),
+            (b"text/plain; charset=UTF-8", Bytes),
+            (b"text/plain; charset=\"utf-8\"", Bytes),
+            (b"text/plain; charset='utf-8'", Bytes),
+            (b"text/plain; charset=' utf-8 '", Bytes),
+            (b"text/plain;charset=utf8", Bytes),
+            (b"text/plain;\tcharset=utf-8", Bytes),
+            (b"text/plain; charset=latin1", Bytes),
+            (b"text/plain; charset=iso-8859-1", Bytes),
+            (b"text/plain; charset=windows-1252", Bytes),
+            (b"text/plain; charset=cp1252", Bytes),
+            (b"text/plain; charset=shift_jis", Bytes),
+            (b"text/plain; charset=euc-jp", Bytes),
+            (b"text/plain; charset=gbk", Bytes),
+            (b"text/plain; charset=gb2312", Bytes),
+            (b"text/plain; charset=gb18030", Bytes),
+            (b"text/plain; charset=big5", Bytes),
+            (b"text/plain; charset=euc-kr", Bytes),
+            (b"text/plain; charset=koi8-r", Bytes),
+            (b"text/plain; charset=us-ascii", Bytes),
+            (b"text/plain; charset=iso_8859-1:1987", Bytes),
+            (b"text/plain; charset=ansi_x3.4-1968", Bytes),
+            (b"application/octet-stream; charset=binary", Bytes),
+            // 8: UTF-16 and UTF-32 names of letters, digits, `-`, `_` and
+            // `.`, in any case (I7).
+            (b"text/plain; charset=utf-16le", LE16_FIXED),
+            (b"text/plain; charset=\" utf-16le \"", LE16_FIXED),
+            (b"text/plain; charset= utf-16le", LE16_FIXED),
+            (b"text/plain; charset='utf-16le'", LE16_FIXED),
+            (b"application/json; charset='UTF-16'", OPEN16),
+            (b"text/plain; charset=UTF_16LE", LE16_FIXED),
+            (b"text/plain; charset=utf_16_le", LE16_FIXED),
+            (b"text/plain; charset=utf-16.le", LE16_FIXED),
+            (b"text/plain; charset=UnicodeBigUnmarked", BE16_FIXED),
+            (b"text/plain; charset=utf-16", OPEN16),
+            (b"application/json; charset=unicode", OPEN16),
+            (b"text/plain; charset=UTF-32", OPEN32),
+            // 1: a byte outside printable ASCII other than HTAB.
+            ("text/plain; char\u{17f}et=utf-16le".as_bytes(), Refused(NotPrintable)),
+            (
+                "text/plain; charset=utf-8; x=caf\u{e9}".as_bytes(),
+                Refused(NotPrintable),
+            ),
+            (b"text/plain; charset=utf-8; x=caf\xe9", Refused(NotPrintable)),
+            (b"text/plain; charset=utf-8\x01", Refused(NotPrintable)),
+            (b"text/plain; charset=utf-8\r\n", Refused(NotPrintable)),
+            // 2: the word `charset` more or fewer times than the parameter.
+            (b"text/plain; charset*=utf-8''utf-16le", Refused(Mentions)),
+            (b"text/plain; charset*0=utf-16le", Refused(Mentions)),
+            (b"text/plain; charset*=utf-16le", Refused(Mentions)),
+            (b"text/plain; x=\"\\\"; charset=utf-16le; y=\"z\"", Refused(Mentions)),
+            (b"text/plain; x=\"charset=utf-16le\"", Refused(Mentions)),
+            (b"text/plain; xcharset=utf-16le", Refused(Mentions)),
+            (b"multipart/form-data; boundary=charset", Refused(Mentions)),
+            (b"text/plain; charset=utf-8; x=charset", Refused(Mentions)),
+            (b"text/x-charset; charset=utf-8", Refused(Mentions)),
+            (b"charset=utf-16le", Refused(Mentions)),
+            // 3: two parameters, either order.
+            (b"text/plain; charset=utf-8; charset=utf-16le", Refused(Several)),
+            (b"text/plain; charset=utf-16le; charset=utf-8", Refused(Several)),
+            (b"text/plain; charset=utf-8; CHARSET=utf-8", Refused(Several)),
+            // 4: no media type.
+            (b"; charset=utf-8", Refused(NoMediaType)),
+            (b"  ; charset=utf-16le", Refused(NoMediaType)),
+            // 5: a backslash, quoted or not.
+            (b"text/plain; charset=\"utf-16\\le\"", Refused(Escaped)),
+            (b"text/plain; charset=utf\\-8", Refused(Escaped)),
+            // 9: everything else.
+            (b"text/plain; charset=utf-7", Refused(Unknown)),
+            (b"text/plain; charset=cp037", Refused(Unknown)),
+            (b"text/plain; charset=cp500", Refused(Unknown)),
+            (b"text/plain; charset=cp1026", Refused(Unknown)),
+            (b"text/plain; charset=x-cp037", Refused(Unknown)),
+            (b"text/plain; charset=cp1140", Refused(Unknown)),
+            (b"text/plain; charset=\"utf-16le:2024\"", Refused(Unknown)),
+            (b"text/plain; charset=utf-16le:1999", Refused(Unknown)),
+            (b"text/plain; charset=\"utf-8:2024\"", Refused(Unknown)),
+            (b"text/plain; charset='utf-16le", Refused(Unknown)),
+            (b"text/plain; charset=utf-8'", Refused(Unknown)),
+            (b"text/plain; charset='", Refused(Unknown)),
+            (b"text/plain; charset=\"'utf-8'\"", Refused(Unknown)),
+            (b"text/plain; charset='\"utf-8\"'", Refused(Unknown)),
+            (b"text/plain; charset=\"utf-16le (comment)\"", Refused(Unknown)),
+            (b"text/plain; charset=\"utf-16le, utf-8\"", Refused(Unknown)),
+            (b"text/plain; charset=utf8mb4", Refused(Unknown)),
+            (b"text/plain; charset=unicode_escape", Refused(Unknown)),
+            (b"text/plain; charset=x-unknown", Refused(Unknown)),
+            // 9 (I7): a space inside the name, at which Jetty and Undertow
+            // end an unquoted value and read the name before it.
+            (b"text/plain; charset=utf-16 le", Refused(Unknown)),
+            (b"text/plain; charset=UTF-16 LE", Refused(Unknown)),
+            (b"text/plain; charset=\"utf-16 le\"", Refused(Unknown)),
+            (b"text/plain; charset=\"UTF 16 LE\"", Refused(Unknown)),
+            (b"text/plain; charset=unicode little", Refused(Unknown)),
+            (b"text/plain; charset=utf-32 le", Refused(Unknown)),
+            (b"text/plain; charset=utf 16le", Refused(Unknown)),
+            (b"text/plain; charset=utf-16le x", Refused(Unknown)),
+            (b"text/plain; charset=utf-8 x", Refused(Unknown)),
+            (b"text/plain; charset=\"utf-16;le\"", Refused(Unknown)),
+            // 9 (I7): every other byte inside the name.
+            (b"text/plain; charset=utf-16\tle", Refused(Unknown)),
+            (b"text/plain; charset=utf-16,le", Refused(Unknown)),
+            (b"text/plain; charset=utf-16/le", Refused(Unknown)),
+            (b"text/plain; charset=utf-16(le", Refused(Unknown)),
+            (b"text/plain; charset=utf-16)le", Refused(Unknown)),
+            (b"text/plain; charset=utf-16+le", Refused(Unknown)),
+            (b"text/plain; charset=utf-16=le", Refused(Unknown)),
+            (b"text/plain; charset=utf-16:le", Refused(Unknown)),
+            (b"text/plain; charset=utf-16'le", Refused(Unknown)),
+        ];
+        let failures: Vec<String> = rows
+            .iter()
+            .filter_map(|(value, expected)| {
+                let got = declaration(value);
+                (got != *expected)
+                    .then(|| format!("{}: {got:?}, expected {expected:?}", String::from_utf8_lossy(value)))
+            })
+            .collect();
+        assert!(failures.is_empty(), "{} rows:\n{}", failures.len(), failures.join("\n"));
+    }
+
+    /// B61 I7: `WideCharset::named` matches a name only when its bytes are
+    /// letters, digits, `-`, `_` and `.`; so does the structured scanner's
+    /// contradicting-mark check, its other caller.
+    #[test]
+    fn a_wide_name_holds_only_name_bytes() {
+        for name in ["utf-16le", "utf_16_le", "utf-16.le", "utf16le", "UTF-16LE"] {
+            assert!(WideCharset::named(name).is_some(), "{name}");
+        }
+        for name in [
+            "utf-16 le",
+            "utf 16le",
+            "unicode little",
+            "utf-32 le",
+            "utf-16\tle",
+            "utf-16:le",
+            "utf-16'le",
+            "utf-16+le",
+        ] {
+            assert_eq!(WideCharset::named(name), None, "{name}");
+        }
+        // `utf-16 le` with a big-endian mark: the scanner no longer reads the
+        // name as a fixed little-endian order the mark contradicts.
+        let mut plan = Plan::by_bytes(&[0xFE, 0xFF, 0, b'{']);
+        plan.lose_on_contradicting_mark(&Charset::One("utf-16 le".to_owned()));
+        assert_eq!(plan.lost, None);
+        let mut plan = Plan::by_bytes(&[0xFE, 0xFF, 0, b'{']);
+        plan.lose_on_contradicting_mark(&Charset::One("utf-16le".to_owned()));
+        assert_eq!(plan.lost, Some(UninspectableReason::Charset));
+    }
+
+    /// B61 A2.2, the allowlist procedure: a table name holds only letters,
+    /// digits, `-`, `_`, `.` and, on the ASCII-compatible allowlist, `:`;
+    /// every prefix of an allowlisted name that ends just before a `:` is
+    /// ASCII-compatible or unknown to every family, since Python's
+    /// `multipart` and Werkzeug end a value at `:` and read that prefix.
+    #[test]
+    fn the_tables_hold_only_name_bytes() {
+        let name_byte = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.');
+        let oracle = wide_oracle();
+        let index = prefix_index(&oracle);
+        let known = |prefix: &str| index.contains_key(&alnum_key(prefix));
+        for name in super::super::multipart::pass_through_names() {
+            assert!(name.bytes().all(|b| name_byte(b) || b == b':'), "{name}");
+            for (at, _) in name.match_indices(':') {
+                let prefix = name.get(..at).unwrap_or_default();
+                assert!(
+                    super::super::multipart::ascii_compatible(prefix) || !known(prefix),
+                    "{name}: {prefix}"
+                );
+            }
+        }
+        for (name, _) in &oracle {
+            assert!(name.bytes().all(name_byte), "{name}");
+        }
+    }
+
+    /// The origin families whose charset readers the alias sweep models.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Family {
+        Jdk,
+        DotNet,
+        Python,
+        Whatwg,
+        Iconv,
+    }
+
+    /// B61 A2.2: SP, HT and every printable byte but letters, digits, `-`,
+    /// `_` and `.`: the bytes at which some family ends a `charset` value.
+    fn terminators() -> Vec<char> {
+        [' ', '\t']
+            .into_iter()
+            .chain((0x21u8..=0x7E).map(char::from))
+            .filter(|c| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_' | '.'))
+            .collect()
+    }
+
+    /// The families that end a `charset` value early and read the name
+    /// before the byte they end at (A2.2).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Prefix {
+        /// Jetty 9.4 and 12, `MimeTypes.getCharsetFromContentType`.
+        Jetty,
+        /// Undertow, `Headers.extractQuotedValueFromHeader`.
+        Undertow,
+        /// Python's `multipart` package, `parse_options_header`.
+        PyMultipart,
+        /// aiohttp's part reader, `parse_mimetype`.
+        AiohttpPart,
+    }
+
+    impl Prefix {
+        const ALL: [Self; 4] = [Self::Jetty, Self::Undertow, Self::PyMultipart, Self::AiohttpPart];
+
+        /// The family whose names table reads the prefix.
+        const fn lookup(self) -> Family {
+            match self {
+                Self::Jetty | Self::Undertow => Family::Jdk,
+                Self::PyMultipart | Self::AiohttpPart => Family::Python,
+            }
+        }
+
+        /// The name this family reads from a `charset` parameter's raw
+        /// value, which runs to the end of the `Content-Type`.
+        fn read(self, raw: &str) -> String {
+            let quoted = raw
+                .strip_prefix('"')
+                .map(|rest| rest.split('"').next().unwrap_or_default());
+            let cut = |ends: &dyn Fn(char) -> bool| raw.split(ends).next().unwrap_or_default().to_owned();
+            match self {
+                Self::Jetty => quoted.map_or_else(|| cut(&|c| c == ' ' || c == ';'), str::to_owned),
+                Self::Undertow => quoted.map_or_else(|| cut(&|c| matches!(c, ' ' | '\t' | ';')), str::to_owned),
+                Self::PyMultipart => quoted.map_or_else(|| cut(&|c| !is_tchar(c)), str::to_owned),
+                Self::AiohttpPart => raw
+                    .split(';')
+                    .next()
+                    .unwrap_or_default()
+                    .trim_matches(|c| c == ' ' || c == '"')
+                    .to_owned(),
+            }
+        }
+    }
+
+    /// An RFC 9110 `tchar`.
+    const fn is_tchar(c: char) -> bool {
+        c.is_ascii_alphanumeric()
+            || matches!(
+                c,
+                '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_' | '`' | '|' | '~'
+            )
+    }
+
+    /// A name's letters and digits, lower case: the key the prefix families
+    /// are matched on (looser than any of their exact lookups).
+    fn alnum_key(name: &str) -> String {
+        name.chars()
+            .filter(char::is_ascii_alphanumeric)
+            .map(|c| c.to_ascii_lowercase())
+            .collect()
+    }
+
+    /// What each family reads for a name, by [`alnum_key`]: every reading
+    /// the oracle gives it for a name with that key, and `Other` for a
+    /// refused name.
+    fn prefix_index(oracle: &[(&str, Vec<(Family, Reads)>)]) -> HashMap<String, Vec<(Family, Reads)>> {
+        let mut index: HashMap<String, Vec<(Family, Reads)>> = HashMap::new();
+        for (base, families) in oracle {
+            index
+                .entry(alnum_key(base))
+                .or_default()
+                .extend(families.iter().copied());
+        }
+        for base in REFUSED_NAMES {
+            let entry = index.entry(alnum_key(base)).or_default();
+            entry.extend([(Family::Jdk, Reads::Other), (Family::Python, Reads::Other)]);
+        }
+        index
+    }
+
+    /// For a spelling whose separators are only `-`, `_` and `.`, every
+    /// prefix family reads the whole name, bare or quoted.
+    fn separator_failures(base: &str, spelling: &str) -> Vec<String> {
+        if !spelling
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            return Vec::new();
+        }
+        [spelling.to_owned(), format!("\"{spelling}\"")]
+            .into_iter()
+            .flat_map(|raw| Prefix::ALL.map(|family| (family, family.read(&raw), raw.clone())))
+            .filter(|(_, read, _)| read != spelling)
+            .map(|(family, read, raw)| format!("{base} | {raw} -> {family:?} reads {read:?}"))
+            .collect()
+    }
+
+    /// A2.2's variants of `base` for one terminator, lower and upper case:
+    /// each separator replaced by it (the others `-`), and the name followed
+    /// by it and `le` or `x`.
+    fn terminator_variants(base: &str, terminator: char) -> Vec<String> {
+        let separators = base
+            .char_indices()
+            .filter(|(_, c)| matches!(c, '-' | '_' | '.'))
+            .map(|(at, _)| at);
+        let replace = |at: usize| -> String {
+            base.char_indices()
+                .map(|(i, c)| match c {
+                    _ if i == at => terminator,
+                    '-' | '_' | '.' => '-',
+                    _ => c,
+                })
+                .collect()
+        };
+        separators
+            .map(replace)
+            .chain([format!("{base}{terminator}le"), format!("{base}{terminator}x")])
+            .flat_map(|name| [name.to_ascii_lowercase(), name.to_ascii_uppercase()])
+            .collect()
+    }
+
+    /// A variant bare and double-quoted, but `;` only inside quotes and `"`
+    /// only bare.
+    fn terminator_shapes(name: &str, terminator: char) -> Vec<String> {
+        let bare = (terminator != ';').then(|| name.to_owned());
+        let quoted = (terminator != '"').then(|| format!("\"{name}\""));
+        bare.into_iter().chain(quoted).collect()
+    }
+
+    /// I7 and the prefix families against one variant's raw value.
+    fn terminator_failures(
+        base: &str,
+        name: &str,
+        raw: &str,
+        index: &HashMap<String, Vec<(Family, Reads)>>,
+    ) -> Vec<String> {
+        let value = format!("text/plain; charset={raw}");
+        let got = declaration(value.as_bytes());
+        let mut failures = Vec::new();
+        if !matches!(got, Declaration::Refused(_))
+            && !super::super::multipart::ascii_compatible(&name.to_ascii_lowercase())
+        {
+            failures.push(format!("{base} | {value:?} -> {got:?}, not refused (I7)"));
+        }
+        for family in Prefix::ALL {
+            let prefix = family.read(raw);
+            let readings = index.get(&alnum_key(&prefix)).into_iter().flatten();
+            for (_, reads) in readings.filter(|(of, reads)| *of == family.lookup() && !covers(got, *reads)) {
+                failures.push(format!(
+                    "{base} | {value:?} -> {got:?}; {family:?} reads {prefix:?} as {reads:?}"
+                ));
+            }
+        }
+        failures
+    }
+
+    /// Whether the WAF's reading `got` covers `reads`: a refusal always
+    /// does; a wide name of the same width in that order, or open, does.
+    fn covers(got: Declaration, reads: Reads) -> bool {
+        match (got, reads) {
+            (Declaration::Refused(_), _) | (_, Reads::Ascii) => true,
+            (Declaration::Wide(wide), Reads::Wide(width, order)) => {
+                wide.width == width && wide.order.is_none_or(|fixed| fixed == order)
+            }
+            _ => false,
+        }
+    }
+
+    /// How one origin family reads a base name.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Reads {
+        /// Every byte below 0x80 as itself.
+        Ascii,
+        /// UTF-16 or UTF-32 of this width, without a mark in this order.
+        Wide(Width, Encoding),
+        /// Anything else: UTF-7, EBCDIC, ISO-2022, a text transform.
+        Other,
+    }
+
+    /// The UTF-16 and UTF-32 names of the B58 and B61 reviews (JDK charset
+    /// table, Python `encodings.aliases`, .NET `EncodingData`, WHATWG labels,
+    /// `iconv-lite`), with what each family that accepts the name reads
+    /// without a mark: Java's `UTF-16` and `UTF-32` big-endian, .NET's and
+    /// Python's (on x86) little-endian.
+    fn wide_oracle() -> Vec<(&'static str, Vec<(Family, Reads)>)> {
+        use Family::{DotNet, Iconv, Jdk, Python, Whatwg};
+        let le16 = Reads::Wide(Width::Utf16, Encoding::Utf16Le);
+        let be16 = Reads::Wide(Width::Utf16, Encoding::Utf16Be);
+        let le32 = Reads::Wide(Width::Utf32, Encoding::Utf32Le);
+        let be32 = Reads::Wide(Width::Utf32, Encoding::Utf32Be);
+        vec![
+            (
+                "utf-16",
+                vec![
+                    (Jdk, be16),
+                    (DotNet, le16),
+                    (Python, le16),
+                    (Whatwg, le16),
+                    (Iconv, le16),
+                ],
+            ),
+            ("utf_16", vec![(Jdk, be16), (Python, le16), (Iconv, le16)]),
+            ("utf16", vec![(Jdk, be16), (Python, le16), (Iconv, le16)]),
+            ("unicode", vec![(Jdk, be16), (DotNet, le16)]),
+            ("unicodebig", vec![(Jdk, be16)]),
+            (
+                "utf-16be",
+                vec![
+                    (Jdk, be16),
+                    (DotNet, be16),
+                    (Python, be16),
+                    (Whatwg, be16),
+                    (Iconv, be16),
+                ],
+            ),
+            ("utf_16be", vec![(Jdk, be16), (Python, be16), (Iconv, be16)]),
+            ("iso-10646-ucs-2", vec![(Jdk, be16), (DotNet, le16), (Whatwg, le16)]),
+            ("x-utf-16be", vec![(Jdk, be16)]),
+            ("unicodebigunmarked", vec![(Jdk, be16)]),
+            (
+                "utf-16le",
+                vec![
+                    (Jdk, le16),
+                    (DotNet, le16),
+                    (Python, le16),
+                    (Whatwg, le16),
+                    (Iconv, le16),
+                ],
+            ),
+            ("utf_16le", vec![(Jdk, le16), (Python, le16), (Iconv, le16)]),
+            ("x-utf-16le", vec![(Jdk, le16)]),
+            ("unicodelittleunmarked", vec![(Jdk, le16)]),
+            ("x-utf-16le-bom", vec![(Jdk, le16)]),
+            ("unicodelittle", vec![(Jdk, le16)]),
+            ("u16", vec![(Python, le16)]),
+            ("utf_16_le", vec![(Python, le16), (Iconv, le16)]),
+            ("utf-16-le", vec![(Python, le16), (Iconv, le16)]),
+            ("utf_16_be", vec![(Python, be16), (Iconv, be16)]),
+            ("csutf16le", vec![(Iconv, le16)]),
+            ("csutf16be", vec![(Iconv, be16)]),
+            ("csutf16", vec![(Iconv, le16)]),
+            ("ucs-2", vec![(DotNet, le16), (Whatwg, le16), (Iconv, le16)]),
+            ("ucs2", vec![(Iconv, le16)]),
+            ("unicodefffe", vec![(DotNet, be16), (Whatwg, be16)]),
+            ("csunicode", vec![(Whatwg, le16)]),
+            ("unicodefeff", vec![(Whatwg, le16)]),
+            (
+                "utf-32",
+                vec![(Jdk, be32), (DotNet, le32), (Python, le32), (Iconv, le32)],
+            ),
+            ("utf32", vec![(Jdk, be32), (Python, le32), (Iconv, le32)]),
+            ("utf_32", vec![(Jdk, be32), (Python, le32)]),
+            ("u32", vec![(Python, le32)]),
+            (
+                "utf-32le",
+                vec![(Jdk, le32), (DotNet, le32), (Python, le32), (Iconv, le32)],
+            ),
+            (
+                "utf-32be",
+                vec![(Jdk, be32), (DotNet, be32), (Python, be32), (Iconv, be32)],
+            ),
+            ("utf_32_le", vec![(Python, le32), (Iconv, le32)]),
+            ("x-utf-32le", vec![(Jdk, le32)]),
+            ("x-utf-32be", vec![(Jdk, be32)]),
+            ("utf-32le-bom", vec![(Jdk, le32)]),
+            ("utf-32be-bom", vec![(Jdk, be32)]),
+            ("x-utf-32be-bom", vec![(Jdk, be32)]),
+            ("utf_32be", vec![(Jdk, be32), (Python, be32), (Iconv, be32)]),
+            ("ucs-4", vec![(Iconv, le32)]),
+            ("ucs4le", vec![(Iconv, le32)]),
+            ("ucs4be", vec![(Iconv, be32)]),
+            ("csucs4", vec![(Iconv, le32)]),
+        ]
+    }
+
+    /// Charsets no table may admit: their readers turn ASCII bytes into
+    /// other text, or bytes at or above 0x80 into ASCII.
+    const REFUSED_NAMES: &[&str] = &[
+        "utf-7",
+        "utf7",
+        "unicode-1-1-utf-7",
+        "cp037",
+        "ibm037",
+        "ebcdic-cp-us",
+        "cp500",
+        "cp1026",
+        "cp1140",
+        "iso-2022-jp",
+        "iso-2022-kr",
+        "hz-gb-2312",
+        "unicode_escape",
+        "raw_unicode_escape",
+        "rot13",
+    ];
+
+    /// Every spelling of `base`: each separator position as `-`, `_`, `.` or
+    /// nothing, in lower, upper and mixed case.
+    fn spellings(base: &str) -> Vec<String> {
+        let mut out = vec![String::new()];
+        for c in base.chars() {
+            let choices: Vec<String> = if matches!(c, '-' | '_' | '.') {
+                ["-", "_", ".", ""].iter().map(|s| (*s).to_owned()).collect()
+            } else {
+                vec![c.to_string()]
+            };
+            out = out
+                .iter()
+                .flat_map(|prefix| choices.iter().map(move |choice| format!("{prefix}{choice}")))
+                .collect();
+        }
+        out.into_iter()
+            .flat_map(|name| {
+                let mixed: String = name
+                    .chars()
+                    .enumerate()
+                    .map(|(i, c)| if i % 2 == 0 { c.to_ascii_uppercase() } else { c })
+                    .collect();
+                [name.to_ascii_lowercase(), name.to_ascii_uppercase(), mixed]
+            })
+            .collect()
+    }
+
+    /// Every parameter value and `Content-Type` shape of one spelling: the
+    /// value bare, quoted, quoted with a backslash, single-quoted, with one
+    /// single quote, single-quoted inside double quotes and padded,
+    /// with and without an `iconv-lite` year suffix; then alone, beside a
+    /// second `charset`, hidden from the RFC 9110 reader, or without a media
+    /// type. Each with `true` when the shape is one the rule must refuse
+    /// whatever the name.
+    fn shapes(spelling: &str) -> Vec<(String, bool)> {
+        let mut out = Vec::new();
+        for suffix in ["", ":2024"] {
+            let name = format!("{spelling}{suffix}");
+            let escaped = name.char_indices().nth(1).map_or_else(
+                || format!("\\{name}"),
+                |(at, _)| {
+                    format!(
+                        "{}\\{}",
+                        name.get(..at).unwrap_or_default(),
+                        name.get(at..).unwrap_or_default()
+                    )
+                },
+            );
+            for (value, refused) in [
+                (name.clone(), false),
+                (format!("\"{name}\""), false),
+                (format!("\"{escaped}\""), true),
+                (format!("'{name}'"), false),
+                (format!("'{name}"), true),
+                (format!("\"'{name}'\""), true),
+                (format!("\" {name} \""), false),
+            ] {
+                let refused = refused || !suffix.is_empty();
+                out.push((format!("text/plain; charset={value}"), refused));
+                out.push((format!("text/plain; charset=utf-8; charset={value}"), true));
+                out.push((format!("text/plain; charset={value}; charset=utf-8"), true));
+                out.push((format!("text/plain; charset*={value}"), true));
+                out.push((format!("text/plain; charset*=utf-8''{name}"), true));
+                out.push((format!("text/plain; x=\"charset={name}\""), true));
+                out.push((format!("text/plain; char\u{17f}et={value}"), true));
+                out.push((format!("; charset={value}"), true));
+            }
+        }
+        out
+    }
+
+    /// B61 C10 (b): every name of the reviews' alias lists and of the
+    /// ASCII-compatible allowlist, in every spelling and shape, against what
+    /// the origin families read. A family is taken to accept every spelling
+    /// of a name it knows (the widest normalisation, `iconv-lite`'s), which
+    /// only makes the check stricter. Every failing cell is printed.
+    #[test]
+    fn the_alias_sweep() {
+        let mut bases: Vec<(String, Vec<Reads>)> = wide_oracle()
+            .into_iter()
+            .map(|(name, families)| (name.to_owned(), families.into_iter().map(|(_, reads)| reads).collect()))
+            .collect();
+        bases.extend(super::super::multipart::pass_through_names().map(|name| (name, vec![Reads::Ascii])));
+        bases.extend(
+            REFUSED_NAMES
+                .iter()
+                .map(|name| ((*name).to_owned(), vec![Reads::Other])),
+        );
+        let mut failures = Vec::new();
+        let mut cells = 0usize;
+        for (base, reads) in &bases {
+            for spelling in spellings(base) {
+                for (value, structural) in shapes(&spelling) {
+                    cells += 1;
+                    let got = declaration(value.as_bytes());
+                    let ok = match got {
+                        Declaration::Refused(_) => true,
+                        _ if structural || reads.contains(&Reads::Other) => false,
+                        Declaration::Undeclared => false,
+                        Declaration::Bytes => reads.iter().all(|reads| *reads == Reads::Ascii),
+                        Declaration::Wide(wide) => reads.iter().all(|reads| match reads {
+                            Reads::Wide(width, order) => {
+                                *width == wide.width && wide.order.is_none_or(|fixed| fixed == *order)
+                            }
+                            Reads::Ascii | Reads::Other => false,
+                        }),
+                    };
+                    if !ok {
+                        failures.push(format!("{base} | {value} -> {got:?}"));
+                    }
+                    // A part value and the multipart request value follow
+                    // the same rule.
+                    let refused = matches!(got, Declaration::Refused(_));
+                    let request = value
+                        .strip_prefix("text/plain")
+                        .map(|params| format!("multipart/form-data; boundary=b{params}"));
+                    let request_refused = request
+                        .as_deref()
+                        .is_none_or(|request| matches!(declaration(request.as_bytes()), Declaration::Refused(_)));
+                    let (part, scanner) = super::super::multipart::refuses_charset(
+                        value.as_bytes(),
+                        request.as_deref().unwrap_or(&value),
+                    );
+                    if part != refused || (request.is_some() && scanner != request_refused) {
+                        failures.push(format!(
+                            "{base} | {value} -> part {part}, request {scanner}, rule {got:?}"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(cells > 100_000, "{cells} cells");
+
+        // B61 A2.2: no prefix family ends a value at `-`, `_` or `.`.
+        let index = prefix_index(&wide_oracle());
+        for (base, _) in &bases {
+            for spelling in spellings(base) {
+                failures.extend(separator_failures(base, &spelling));
+            }
+        }
+
+        // B61 A2.2: each separator replaced by a terminator, or a terminator
+        // and `le` or `x` after the name. A prefix family reads the name
+        // before the terminator; what it reads, wide or other, the WAF must
+        // refuse or read in that width and order. Every such value holds a
+        // byte I7 refuses, so it is refused unless listed verbatim.
+        let mut variants = 0usize;
+        for (base, _) in &bases {
+            for terminator in terminators() {
+                for name in terminator_variants(base, terminator) {
+                    for raw in terminator_shapes(&name, terminator) {
+                        variants += 1;
+                        failures.extend(terminator_failures(base, &name, &raw, &index));
+                    }
+                }
+            }
+        }
+        assert!(variants > 20_000, "{variants} variants");
+        assert!(
+            failures.is_empty(),
+            "{} of {} cells:\n{}",
+            failures.len(),
+            cells + variants,
+            failures.join("\n")
+        );
+    }
+
+    /// Every allowlisted name and every wide name of the oracle, as clients
+    /// spell them, is read by its table, not refused.
+    #[test]
+    fn listed_names_are_read() {
+        for name in super::super::multipart::pass_through_names() {
+            let value = format!("text/plain; charset={name}");
+            assert_eq!(declaration(value.as_bytes()), Declaration::Bytes, "{name}");
+        }
+        for (name, _) in wide_oracle() {
+            let value = format!("text/plain; charset={name}");
+            assert!(matches!(declaration(value.as_bytes()), Declaration::Wide(_)), "{name}");
+        }
+    }
+
+    /// B61 C10 (c): a byte-order mark or a zero-byte pattern adds forms and
+    /// never removes one the declaration implies; the pattern is consulted
+    /// only without a UTF-16 or UTF-32 name; at most three forms.
+    #[test]
+    fn a_mark_or_a_pattern_never_narrows_a_declaration() {
+        let declarations = [
+            "",
+            "; charset=utf-8",
+            "; charset=latin1",
+            "; charset=utf-16le",
+            "; charset=utf-16be",
+            "; charset=utf-16",
+            "; charset=unicode",
+            "; charset=utf-32le",
+            "; charset=utf-32be",
+            "; charset=utf-32",
+            "; charset=utf-7",
+            "; charset=utf-8; charset=utf-16le",
+            "; charset*=utf-8''utf-16le",
+            "; charset=\"utf-16le:2024\"",
+            "; charset=utf-16; charset=utf-32",
+        ];
+        let marks: [&[u8]; 5] = [
+            &[],
+            &[0xFF, 0xFE],
+            &[0xFE, 0xFF],
+            &[0xFF, 0xFE, 0, 0],
+            &[0, 0, 0xFE, 0xFF],
+        ];
+        let texts: [&[u8]; 5] = [b"plain", b"a\0b\0", b"\0a\0b", b"a\0\0\0", b"\0\0\0a"];
+        for media in ["text/plain", "application/json"] {
+            for parameters in declarations {
+                let content_type = format!("{media}{parameters}");
+                let declared = match declaration(content_type.as_bytes()) {
+                    Declaration::Wide(WideCharset { order: Some(order), .. }) => vec![order],
+                    Declaration::Wide(WideCharset { width, order: None }) => {
+                        vec![width.little_endian(), width.big_endian()]
+                    }
+                    Declaration::Undeclared | Declaration::Bytes | Declaration::Refused(_) => Vec::new(),
+                };
+                let wide = !declared.is_empty();
+                for mark in marks {
+                    for text in texts {
+                        let body = [mark, text].concat();
+                        let forms: Vec<Encoding> = text_forms(Some(&content_type), &body)
+                            .into_iter()
+                            .map(|(encoding, _)| encoding)
+                            .collect();
+                        let context = format!("{content_type} {body:02x?} -> {forms:?}");
+                        assert!(forms.len() <= 3, "{context}");
+                        assert!(declared.iter().all(|form| forms.contains(form)), "{context}");
+                        let (detected, bom) = detect_encoding(&body);
+                        let mark = (bom > 0).then_some(detected);
+                        assert!(
+                            mark.is_none_or(|mark| forms.first() == Some(&mark)),
+                            "{context}: the mark first"
+                        );
+                        let marked = mark.filter(|mark| !declared.contains(mark));
+                        let expected = declared.len() + usize::from(marked.is_some());
+                        assert!(!wide || forms.len() == expected, "{context}: no pattern under a name");
+                    }
+                }
+            }
+        }
+    }
+
+    /// B61 C5: a routed body whose mark contradicts the order its `charset`
+    /// fixes is uninspectable; an agreeing mark, no mark, or a `charset`
+    /// that fixes no order is read.
+    #[test]
+    fn a_mark_against_a_routed_charset_order_is_uninspectable() {
+        let json = |name: &str, first: &[u8]| Plan::json(&Charset::One(name.to_owned()), first).lost;
+        let xml = |name: &str, first: &[u8]| Plan::xml(&Charset::One(name.to_owned()), first).lost;
+        let lost = Some(UninspectableReason::Charset);
+        assert_eq!(json("utf-16le", &[0xFE, 0xFF, 0, b'[']), lost);
+        assert_eq!(json("utf-16be", &[0xFF, 0xFE, b'[', 0]), lost);
+        assert_eq!(json("utf-32le", &[0, 0, 0xFE, 0xFF, 0, 0, 0, b'[']), lost);
+        assert_eq!(json("utf-16le", &[0xFF, 0xFE, b'[', 0]), None);
+        assert_eq!(json("utf-16be", &[0xFE, 0xFF, 0, b'[']), None);
+        assert_eq!(json("utf-16le", &[b'[', 0, b'"', 0]), None);
+        assert_eq!(json("utf-16", &[0xFE, 0xFF, 0, b'[']), None);
+        assert_eq!(xml("utf-16le", &[0xFE, 0xFF, 0, b'<']), lost);
+        assert_eq!(xml("utf-16be", &[0xFF, 0xFE, b'<', 0]), lost);
+        assert_eq!(xml("utf-16le", &[0xFF, 0xFE, b'<', 0]), None);
+        assert_eq!(xml("utf-16", &[0xFE, 0xFF, 0, b'<']), None);
     }
 
     /// Every window is read on the code-unit grid of the body's start,
@@ -6131,7 +7801,10 @@ mod tests {
                 let window = body.get(start..).unwrap_or_default();
                 let offset = u64::try_from(start).unwrap_or(0);
                 let little = encoding.text(offset, window);
-                let big = encoding.big_endian_text(offset, window).unwrap_or_default();
+                let big = encoding
+                    .other_texts(offset, window)
+                    .find_map(|(form, text)| (form == BE).then_some(text))
+                    .unwrap_or_default();
                 let read = if big_endian { big } else { little };
                 assert!(
                     read.ends_with("-1 UNION SELECT x"),

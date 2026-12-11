@@ -34,6 +34,7 @@ use waf_common::config::load_config;
 use waf_common::metrics::{self, MetricsConfig};
 use waf_common::{HostConfig, OwaspConfig, RequestCtx, WafAction, WafDecision};
 use waf_engine::checks::content_security::{Lane1CpuClock, Lane2Clock};
+use waf_engine::checks::{RuleOverrideSpec, RuleState};
 use waf_engine::engine::BodyWindow;
 use waf_engine::{ContentInspectionState, RuntimeContentSecurityConfig, WafEngine, WafEngineConfig};
 use waf_storage::Database;
@@ -632,4 +633,180 @@ async fn a_budget_not_reached_changes_no_decision_over_the_corpus() -> TestResul
     );
     assert!(blocked > 100, "the corpus must reach decisions: {blocked}");
     Ok(())
+}
+
+/// A `multipart/form-data` POST of `length` bytes from client `n`.
+fn multipart_request(host: &Arc<HostConfig>, n: u8, length: usize) -> RequestCtx {
+    let mut ctx = request(host, n, length);
+    ctx.headers.insert(
+        "content-type".to_owned(),
+        "multipart/form-data; boundary=b61".to_owned(),
+    );
+    ctx
+}
+
+/// A benign form: a note of CJK prose under 64 KiB, sent as UTF-16LE with
+/// `charset=utf-16le` (.NET's `Encoding.Unicode`), and a plain ASCII field
+/// that takes the body just past the floor. Returns the body and the UTF-8
+/// length of the note, the text its UTF-16 reading hands the CRS.
+fn utf16_form() -> (Bytes, usize) {
+    let note = "会议纪要：团队审阅了路线图，并同意了下一季度的检查清单。".repeat(1040);
+    let mut body = b"--b61\r\nContent-Disposition: form-data; name=\"note\"\r\n\
+        Content-Type: text/plain; charset=utf-16le\r\n\r\n"
+        .to_vec();
+    for unit in note.encode_utf16() {
+        body.extend_from_slice(&unit.to_le_bytes());
+    }
+    body.extend_from_slice(b"\r\n--b61\r\nContent-Disposition: form-data; name=\"summary\"\r\n\r\n");
+    let summary = prose(8 * KIB);
+    body.extend_from_slice(&summary);
+    body.extend_from_slice(b"\r\n--b61--\r\n");
+    (Bytes::from(body), note.len())
+}
+
+/// B61: the budget counts the text the CRS is handed, not the raw body. A
+/// benign UTF-16 field under 64 KiB is read twice, as its bytes and in
+/// UTF-16, so its text is about 2.5 times its bytes. One window whose CRS
+/// time is past what its bytes alone allow, and inside what its text
+/// allows, passes; counting the bytes alone refused it.
+#[tokio::test]
+async fn a_utf16_field_is_charged_against_the_text_it_is_read_as() -> TestResult {
+    let _serial = SERIAL.lock().await;
+    let clock = SteppingClock::still();
+    let engine = engine(owasp(100, 2000)?, &clock)?;
+    let host = host(false);
+    let (body, note_text) = utf16_form();
+    assert!(
+        body.len() > WINDOW && body.len() < WINDOW + 8 * KIB && note_text > 0,
+        "one window just past the floor: {} bytes",
+        body.len()
+    );
+    let field_bytes = note_text / 3 * 2;
+    assert!(field_bytes < WINDOW, "the UTF-16 field is under 64 KiB: {field_bytes}");
+
+    // The window's clock reads, with the clock standing still.
+    clock.set_step(Duration::ZERO);
+    let mut flight = Flight::start(&engine, multipart_request(&host, 20, body.len())).await?;
+    let before = clock.reads();
+    let decision = flight.window(body.clone()).await;
+    let reads = clock.reads().saturating_sub(before);
+    assert!(decision.is_allowed(), "the form is benign: {decision:?}");
+    assert!(reads > 50, "{reads} clock reads");
+    let bytes = u64::try_from(body.len())?;
+    let text = bytes + u64::try_from(note_text)?;
+    assert_eq!(flight.state.crs_body_bytes(), bytes);
+    assert_eq!(
+        flight.state.crs_body_text(),
+        text,
+        "the window's bytes and the UTF-8 text of the field's UTF-16 reading"
+    );
+
+    // Cost the window halfway between the two allowances.
+    let allowance =
+        |counted: u64| Duration::from_millis(100) + Duration::from_millis(2000).mul_f64(u64_f64(counted) / MIB);
+    let (by_bytes, by_text) = (allowance(bytes), allowance(text));
+    let cost = (by_bytes + by_text) / 2;
+    assert!(
+        by_text > by_bytes + Duration::from_millis(150),
+        "{by_bytes:?} vs {by_text:?}"
+    );
+    let step = cost.as_nanos() / u128::from(reads);
+    clock.set_step(Duration::from_nanos(u64::try_from(step)?));
+
+    let before = refusals()?;
+    let mut flight = Flight::start(&engine, multipart_request(&host, 21, body.len())).await?;
+    let decision = flight.window(body).await;
+    assert!(
+        decision.is_allowed(),
+        "about {cost:?} of CRS time against {by_text:?} for its text ({by_bytes:?} for its bytes): {decision:?}"
+    );
+    assert!(!flight.state.crs_body_budget_expired());
+    assert!(
+        flight.state.crs_body_spent() > by_bytes,
+        "past what the bytes alone allow: {:?}",
+        flight.state.crs_body_spent()
+    );
+    assert_eq!(refusals()? - before, 0);
+    Ok(())
+}
+
+/// `body` with every `from` replaced by `to`, byte for byte.
+fn replace_bytes(body: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(body.len());
+    let mut rest = body;
+    while let Some(at) = rest.windows(from.len()).position(|window| window == from) {
+        out.extend_from_slice(rest.get(..at).unwrap_or_default());
+        out.extend_from_slice(to);
+        rest = rest.get(at + from.len()..).unwrap_or_default();
+    }
+    out.extend_from_slice(rest);
+    out
+}
+
+/// B61: a `multipart/*` request whose `Content-Type` names one of rule
+/// 200000's XML types in a parameter is read by the multipart scanner, so
+/// the CRS phase reads its fields in the scanner's envelope, and the budget
+/// counts the field's UTF-16 reading as it does under `multipart/form-data`
+/// alone (the control row). The XML reading the header also asks for is not
+/// counted. CRS-921421, which refuses these types at the header, and
+/// CRS-921120, which refuses the part headers their `XML:` reading holds,
+/// are off on the host, as on a host that serves SOAP attachments.
+#[tokio::test]
+async fn a_multipart_type_naming_xml_is_charged_for_its_field_readings() -> TestResult {
+    let _serial = SERIAL.lock().await;
+    let clock = SteppingClock::still();
+    let engine = engine(owasp(100, 2000)?, &clock)?;
+    let off: Vec<RuleOverrideSpec> = ["CRS-921421", "CRS-921120"]
+        .into_iter()
+        .map(|rule| RuleOverrideSpec {
+            rule_id: rule.to_owned(),
+            host_code: Some("h1".to_owned()),
+            state: RuleState::Disabled,
+        })
+        .collect();
+    engine.owasp_check().load_overrides(&off);
+    let host = host(false);
+    let (form, note_text) = utf16_form();
+    let note_text = u64::try_from(note_text)?;
+    let mut failures = Vec::new();
+    for (n, (content_type, boundary)) in [
+        ("multipart/form-data; boundary=b61; type=application/xml", "b61"),
+        ("multipart/form-data; boundary=b61; type=\"text/xml\"", "b61"),
+        (
+            "multipart/form-data; boundary=b61; start-info=\"application/soap+xml\"",
+            "b61",
+        ),
+        (
+            "multipart/related; type=\"application/xop+xml\"; boundary=b61; start-info=\"application/soap+xml\"",
+            "b61",
+        ),
+        ("multipart/form-data; boundary=\"x-text/xml-y\"", "x-text/xml-y"),
+        ("multipart/form-data; boundary=b61", "b61"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let body = replace_bytes(&form, b"--b61", format!("--{boundary}").as_bytes());
+        let bytes = u64::try_from(body.len())?;
+        let mut ctx = multipart_request(&host, 30 + u8::try_from(n)?, body.len());
+        ctx.headers.insert("content-type".to_owned(), content_type.to_owned());
+        let mut flight = Flight::start(&engine, ctx).await?;
+        let decision = flight.window(Bytes::from(body)).await;
+        let counted = (flight.state.crs_body_bytes(), flight.state.crs_body_text());
+        if !decision.is_allowed() || counted != (bytes, bytes + note_text) {
+            failures.push(format!(
+                "{content_type:?}: (bytes, text) {counted:?}, expected {:?}: {decision:?}",
+                (bytes, bytes + note_text)
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
+/// `u64` as `f64`, for durations.
+const fn u64_f64(value: u64) -> f64 {
+    #[allow(clippy::cast_precision_loss)]
+    let value = value as f64;
+    value
 }
