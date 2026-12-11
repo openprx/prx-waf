@@ -195,6 +195,47 @@ impl UrlMatchType {
     }
 }
 
+/// Which list a URL rule belongs to. The two compare differently, and each
+/// difference errs on its own safe side (ENG-07).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UrlList {
+    /// Allow (whitelist) rules exempt a request from inspection, so they never
+    /// cover more than the operator wrote: letters compare byte-exactly, and a
+    /// `Prefix` pattern ends at a path-segment boundary unless it ends in `/`
+    /// (`/admin` covers `/admin` and `/admin/...`, not `/administrator`).
+    Allow,
+    /// Deny (blacklist) rules never cover less than they used to: ASCII letter
+    /// case is folded, because many origins route case-insensitively (IIS,
+    /// Express by default), and a `Prefix` pattern is a plain character prefix
+    /// (`/admin` also covers `/admin.php` and `/administrator`).
+    Deny,
+}
+
+impl UrlList {
+    const fn case(self) -> UrlCase {
+        match self {
+            Self::Allow => UrlCase::Sensitive,
+            Self::Deny => UrlCase::Insensitive,
+        }
+    }
+}
+
+/// How two byte strings compare letters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UrlCase {
+    /// Byte-exact.
+    Sensitive,
+    /// ASCII letters compare equal regardless of case.
+    Insensitive,
+}
+
+/// Whether `pattern`, already found at the start of `path`, ends at a
+/// path-segment boundary there: the pattern ends in `/`, or the path ends
+/// with it or continues with `/`.
+pub(crate) fn prefix_ends_at_segment(path: &[u8], pattern: &[u8]) -> bool {
+    pattern.ends_with(b"/") || path.len() == pattern.len() || path.get(pattern.len()) == Some(&b'/')
+}
+
 /// URL rule entry
 #[derive(Debug, Clone)]
 pub struct UrlRule {
@@ -204,14 +245,68 @@ pub struct UrlRule {
 }
 
 impl UrlRule {
-    pub fn matches(&self, path: &str) -> bool {
+    /// Whether `path` matches this rule as a rule of `list` (see [`UrlList`]
+    /// for how allow and deny rules compare).
+    pub fn matches(&self, path: &str, list: UrlList) -> bool {
+        let path_bytes = path.as_bytes();
+        let pattern = self.pattern.as_bytes();
+        let case = list.case();
         match self.match_type {
-            UrlMatchType::Exact => self.pattern == path,
-            UrlMatchType::Prefix => path.starts_with(&self.pattern),
-            UrlMatchType::Contains => path.contains(&self.pattern),
-            UrlMatchType::Suffix => path.ends_with(&self.pattern),
+            UrlMatchType::Exact => bytes_eq(path_bytes, pattern, case),
+            UrlMatchType::Prefix => {
+                starts_with_case(path_bytes, pattern, case)
+                    && (list == UrlList::Deny || prefix_ends_at_segment(path_bytes, pattern))
+            }
+            UrlMatchType::Contains => contains_case(path_bytes, pattern, case),
+            UrlMatchType::Suffix => ends_with_case(path_bytes, pattern, case),
         }
     }
+}
+
+fn bytes_eq(a: &[u8], b: &[u8], case: UrlCase) -> bool {
+    match case {
+        UrlCase::Sensitive => a == b,
+        UrlCase::Insensitive => a.eq_ignore_ascii_case(b),
+    }
+}
+
+fn starts_with_case(haystack: &[u8], needle: &[u8], case: UrlCase) -> bool {
+    haystack
+        .get(..needle.len())
+        .is_some_and(|head| bytes_eq(head, needle, case))
+}
+
+fn ends_with_case(haystack: &[u8], needle: &[u8], case: UrlCase) -> bool {
+    haystack
+        .len()
+        .checked_sub(needle.len())
+        .and_then(|start| haystack.get(start..))
+        .is_some_and(|tail| bytes_eq(tail, needle, case))
+}
+
+fn contains_case(haystack: &[u8], needle: &[u8], case: UrlCase) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    match case {
+        UrlCase::Sensitive => memchr::memmem::find(haystack, needle).is_some(),
+        UrlCase::Insensitive => haystack.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle)),
+    }
+}
+
+/// `haystack` contains `needle`, ASCII letters compared regardless of case.
+pub(crate) fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    contains_case(haystack.as_bytes(), needle.as_bytes(), UrlCase::Insensitive)
+}
+
+/// `haystack` starts with `needle`, ASCII letters compared regardless of case.
+pub(crate) fn starts_with_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    starts_with_case(haystack.as_bytes(), needle.as_bytes(), UrlCase::Insensitive)
+}
+
+/// `haystack` ends with `needle`, ASCII letters compared regardless of case.
+pub(crate) fn ends_with_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    ends_with_case(haystack.as_bytes(), needle.as_bytes(), UrlCase::Insensitive)
 }
 
 /// In-memory URL rule store
@@ -230,20 +325,34 @@ impl UrlRuleSet {
         self.entries.insert(host_code.to_string(), rules);
     }
 
+    /// The first rule (host rules, then global `*` rules) that matches `path`
+    /// as an allow (whitelist) rule.
     pub fn matches(&self, host_code: &str, path: &str) -> Option<String> {
-        // Check host-specific rules
+        self.matches_any(host_code, &[path], UrlList::Allow)
+    }
+
+    /// The first rule (host rules, then global `*` rules) that matches any of
+    /// `paths` as a rule of `list`. Deny matching passes every form of the
+    /// request path an origin may resolve.
+    pub fn matches_any(&self, host_code: &str, paths: &[&str], list: UrlList) -> Option<String> {
+        let first_hit = |rules: &[UrlRule]| {
+            rules
+                .iter()
+                .find(|r| paths.iter().any(|p| r.matches(p, list)))
+                .map(|r| r.id.clone())
+        };
         if let Some(rules) = self.entries.get(host_code)
-            && let Some(rule) = rules.iter().find(|r| r.matches(path))
+            && let Some(id) = first_hit(&rules)
         {
-            return Some(rule.id.clone());
+            return Some(id);
         }
-        // Check global rules
-        if let Some(rules) = self.entries.get("*")
-            && let Some(rule) = rules.iter().find(|r| r.matches(path))
-        {
-            return Some(rule.id.clone());
-        }
-        None
+        self.entries.get("*").and_then(|rules| first_hit(&rules))
+    }
+
+    /// Whether any rule could apply to `host_code` (its own or global rules).
+    pub fn has_rules_for(&self, host_code: &str) -> bool {
+        self.entries.get(host_code).is_some_and(|r| !r.is_empty())
+            || self.entries.get("*").is_some_and(|r| !r.is_empty())
     }
 
     pub fn insert(&self, host_code: &str, rule: UrlRule) {
@@ -918,6 +1027,111 @@ mod tests {
         );
         assert_eq!(set.matches("h1", "/index.php"), Some("suffix_rule".to_string()));
         assert_eq!(set.matches("h1", "/index.html"), None);
+    }
+
+    // -------------------------------------------------------------------------
+    // UrlRule allow and deny matching (ENG-07)
+    // -------------------------------------------------------------------------
+
+    fn url_rule(pattern: &str, match_type: UrlMatchType) -> UrlRule {
+        UrlRule {
+            id: "r".to_string(),
+            pattern: pattern.to_string(),
+            match_type,
+        }
+    }
+
+    #[test]
+    fn allow_prefix_ends_at_a_segment_boundary() {
+        let rule = url_rule("/admin", UrlMatchType::Prefix);
+        assert!(rule.matches("/admin", UrlList::Allow));
+        assert!(rule.matches("/admin/", UrlList::Allow));
+        assert!(rule.matches("/admin/users", UrlList::Allow));
+        assert!(!rule.matches("/administrator", UrlList::Allow));
+        assert!(!rule.matches("/admin.php", UrlList::Allow));
+        assert!(!rule.matches("/adm", UrlList::Allow));
+        // A pattern ending in `/` names its own boundary: a plain prefix.
+        let dir = url_rule("/static/", UrlMatchType::Prefix);
+        assert!(dir.matches("/static/app.js", UrlList::Allow));
+        assert!(!dir.matches("/static", UrlList::Allow));
+        // The root and the empty pattern still cover every absolute path.
+        assert!(url_rule("/", UrlMatchType::Prefix).matches("/anything", UrlList::Allow));
+        assert!(url_rule("", UrlMatchType::Prefix).matches("/anything", UrlList::Allow));
+    }
+
+    /// A deny `Prefix` keeps its pre-B17 character-prefix meaning, so no
+    /// existing deny rule covers less than it did.
+    #[test]
+    fn deny_prefix_stays_a_character_prefix() {
+        let rule = url_rule("/admin", UrlMatchType::Prefix);
+        for path in ["/admin", "/admin/users", "/administrator", "/admin.php", "/ADMIN.php"] {
+            assert!(rule.matches(path, UrlList::Deny), "{path} not denied");
+        }
+        assert!(!rule.matches("/adm", UrlList::Deny));
+        assert!(!rule.matches("/public/admin", UrlList::Deny));
+        let login = url_rule("/wp-login", UrlMatchType::Prefix);
+        assert!(login.matches("/wp-login.php", UrlList::Deny));
+        assert!(!login.matches("/wp-login.php", UrlList::Allow));
+    }
+
+    #[test]
+    fn deny_folds_case_and_allow_does_not() {
+        let cases = [
+            (url_rule("/admin", UrlMatchType::Prefix), "/ADMIN/users"),
+            (url_rule("/actuator/env", UrlMatchType::Exact), "/Actuator/Env"),
+            (url_rule("secret", UrlMatchType::Contains), "/a/SeCrEt/b"),
+            (url_rule(".php", UrlMatchType::Suffix), "/index.PHP"),
+        ];
+        for (rule, path) in &cases {
+            assert!(!rule.matches(path, UrlList::Allow), "{path} allowed in another case");
+            assert!(rule.matches(path, UrlList::Deny), "{path} not denied in another case");
+        }
+        // Folding is ASCII only: the Kelvin sign is not `k`.
+        assert!(!url_rule("/k", UrlMatchType::Exact).matches("/\u{212a}", UrlList::Deny));
+        assert!(!url_rule(".php", UrlMatchType::Suffix).matches("php", UrlList::Deny));
+    }
+
+    #[test]
+    fn url_rule_set_matches_any_form_in_rule_order() {
+        let set = UrlRuleSet::new();
+        set.load(
+            "h1",
+            vec![
+                UrlRule {
+                    id: "first".to_string(),
+                    pattern: "/a".to_string(),
+                    match_type: UrlMatchType::Prefix,
+                },
+                UrlRule {
+                    id: "second".to_string(),
+                    pattern: "/b".to_string(),
+                    match_type: UrlMatchType::Prefix,
+                },
+            ],
+        );
+        set.load(
+            "*",
+            vec![UrlRule {
+                id: "global".to_string(),
+                pattern: "/g".to_string(),
+                match_type: UrlMatchType::Exact,
+            }],
+        );
+        assert_eq!(
+            set.matches_any("h1", &["/x", "/B/1"], UrlList::Deny).as_deref(),
+            Some("second")
+        );
+        assert_eq!(set.matches_any("h1", &["/x", "/B/1"], UrlList::Allow), None);
+        assert_eq!(
+            set.matches_any("h1", &["/x", "/G"], UrlList::Deny).as_deref(),
+            Some("global")
+        );
+        assert_eq!(set.matches_any("h1", &[], UrlList::Deny), None);
+        assert!(set.has_rules_for("h1"));
+        assert!(set.has_rules_for("other"), "global rules apply to every host");
+        let empty = UrlRuleSet::new();
+        empty.load("h1", Vec::new());
+        assert!(!empty.has_rules_for("h1"));
     }
 
     // -------------------------------------------------------------------------

@@ -123,28 +123,28 @@ Two known properties of the bound, both by design for now:
 | `prxwaf_detections_total` | 26 phases × 3 actions | 1 | 78 |
 | `prxwaf_degraded_requests_total` | — | 1 | 1 |
 | `prxwaf_inspection_duration_seconds` | 3 lanes | 21 (18 buckets + `+Inf` + sum + count) | 63 |
-| `prxwaf_budget_events_total` | 77 `(subsystem, limit)` pairs | 1 | 77 |
+| `prxwaf_budget_events_total` | 78 `(subsystem, limit)` pairs | 1 | 78 |
 | `prxwaf_request_body_bytes_total` | 5 classes | 1 | 5 |
 | `prxwaf_queue_depth` | 5 queues | 1 | 5 |
 | `prxwaf_db_pool` | 2 states | 1 | 2 |
 
-Total = **`28H + 315`**, where `H` = `max_host_labels`: 28 series for each of
+Total = **`28H + 316`**, where `H` = `max_host_labels`: 28 series for each of
 the `H` host slots and for each of the three fixed values `__other__`,
-`__unrouted__` and `__invalid__`, plus 231 without a host label.
+`__unrouted__` and `__invalid__`, plus 232 without a host label.
 
 | `max_host_labels` | Series |
 |--:|--:|
-| 0 (fold everything) | 315 |
-| 4 | 427 |
-| 16 | 763 |
-| **128 (default)** | **3 899** |
-| 4096 (the clamp) | 115 003 |
+| 0 (fold everything) | 316 |
+| 4 | 428 |
+| 16 | 764 |
+| **128 (default)** | **3 900** |
+| 4096 (the clamp) | 115 004 |
 
 The rows up to 128 are measured, not only calculated: the `waf-common` unit
 test `the_documented_series_count_is_the_exposition` builds the registry in
 process with each bound, resolves three more hostnames than the bound admits,
-and counts the sample lines of the exposition — **exactly 315, 427, 763 and
-3 899 series**, the host label values plus the three fixed values, with the
+and counts the sample lines of the exposition — **exactly 316, 428, 764 and
+3 900 series**, the host label values plus the three fixed values, with the
 extra hostnames folded into `__other__`. A family, label value or bucket added
 without updating the formula there fails that test.
 
@@ -272,8 +272,8 @@ prxwaf_budget_events_total{subsystem, limit}
 ```
 
 `degraded` means part of a request was never inspected. `budget_events` says
-which bound was responsible. One family with 77 `(subsystem, limit)` pairs
-rather than 77 metric names, because the question is always the same shape.
+which bound was responsible. One family with 78 `(subsystem, limit)` pairs
+rather than 78 metric names, because the question is always the same shape.
 
 The full mapping — every bounded resource, its exceed behaviour and its counter
 — is in [`docs/dos-budget.md`](dos-budget.md), §8.
@@ -331,6 +331,29 @@ WARN (role and Main changes always; refusals rate-limited per peer).
 Outside a planned failover, any growth of `main_change`, `vote_denied`,
 `election_result_rejected` or `join_response_refused` deserves a look; see
 [`docs/cluster-security-defaults.md`](cluster-security-defaults.md) §4.
+
+### Custom-rule scripts
+
+`{subsystem="custom_rule", limit="script_failure"}` counts custom-rule script
+evaluations that ended in anything other than a boolean or `()` (an `if`
+without `else`, which counts as no match). Each is also logged at WARN, at most
+once a minute per rule, with the rule id, name and action, a `class` field,
+the failures since the last line and an escaped excerpt of the error:
+
+| `class` | What failed | Block, Challenge, Log | Allow |
+|---|---|---|---|
+| `failure` | a sandbox limit (a string over 1 MiB, an array or map over 65,536 entries, the operation limit) or an error the request data may cause: a number that does not parse, an index past the end, a method or property of a missing value, a function given arguments of the wrong type, `parse_json` on text that is not standard JSON | **matches** (fails closed, so a request cannot switch the rule off) | does not match |
+| `missing_name` | a function name no function has, a number of arguments no function of that name takes, a variable other than the request fields, a property no type has (in a script that cannot build a map), or a closure that uses a variable it captured while that variable is in use | does not match, as before | does not match |
+| `result_type` | a result that is neither a boolean nor `()` | does not match | does not match |
+
+A new rule is refused when its script, run once on a plain `GET /`, hits a
+missing name, returns a non-boolean, exceeds the validation budget, or (for a
+detecting rule) fails; that run is not counted. A stored script is only
+compiled at load, never run. A steady rate of `class=failure` from one
+detecting rule means it matches the requests its script fails on: often an
+unguarded call such as `query.parse_int()` on an empty query. A steady rate of
+`class=missing_name` or `class=result_type` means part of the script never
+takes effect.
 
 ### The write path behind the detection
 

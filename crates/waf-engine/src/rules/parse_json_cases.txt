@@ -1,0 +1,64 @@
+parse_json(query) <- {"a": type_of(1)}: err Runtime error: expected ident at line 1 column 8 (line 1, position 1)
+parse_json(query) <- {"a": 1 + 1}: err Runtime error: expected `,` or `}` at line 1 column 9 (line 1, position 1)
+parse_json(query) <- {"a": sleep(1e300)}: err Runtime error: expected value at line 1 column 7 (line 1, position 1)
+parse_json(query) <- {"a":1,"b":[1,2.5,"x",null,true],"c":{"d":"\u001b\/"}}: ok map:#{"a": 1, "b": [1, 2.5, "x", (), true], "c": #{"d": "\u{1b}/"}}
+parse_json(query) <- {"a":1,"a":2}: ok map:#{"a": 2}
+parse_json(query) <- [1,2]: ok array:[1, 2]
+parse_json(query) <- 18446744073709551615: ok f64:1.8446744073709552e19
+parse_json(query) <- {'a': 1}: err Runtime error: key must be a string at line 1 column 2 (line 1, position 1)
+query.parse_json() <- {"a": type_of(1)}: err Runtime error: expected ident at line 1 column 8 (line 1, position 7)
+query.parse_json() <- {"a": 1 + 1}: err Runtime error: expected `,` or `}` at line 1 column 9 (line 1, position 7)
+query.parse_json() <- {"a": sleep(1e300)}: err Runtime error: expected value at line 1 column 7 (line 1, position 7)
+query.parse_json() <- {"a":1,"b":[1,2.5,"x",null,true],"c":{"d":"\u001b\/"}}: ok map:#{"a": 1, "b": [1, 2.5, "x", (), true], "c": #{"d": "\u{1b}/"}}
+query.parse_json() <- {"a":1,"a":2}: ok map:#{"a": 2}
+query.parse_json() <- [1,2]: ok array:[1, 2]
+query.parse_json() <- 18446744073709551615: ok f64:1.8446744073709552e19
+query.parse_json() <- {'a': 1}: err Runtime error: key must be a string at line 1 column 2 (line 1, position 7)
+Fn("parse_json").call(query) <- {"a": type_of(1)}: err Runtime error: expected ident at line 1 column 8 (line 1, position 18)
+Fn("parse_json").call(query) <- {"a": 1 + 1}: err Runtime error: expected `,` or `}` at line 1 column 9 (line 1, position 18)
+Fn("parse_json").call(query) <- {"a": sleep(1e300)}: err Runtime error: expected value at line 1 column 7 (line 1, position 18)
+Fn("parse_json").call(query) <- {"a":1,"b":[1,2.5,"x",null,true],"c":{"d":"\u001b\/"}}: ok map:#{"a": 1, "b": [1, 2.5, "x", (), true], "c": #{"d": "\u{1b}/"}}
+Fn("parse_json").call(query) <- {"a":1,"a":2}: ok map:#{"a": 2}
+Fn("parse_json").call(query) <- [1,2]: ok array:[1, 2]
+Fn("parse_json").call(query) <- 18446744073709551615: ok f64:1.8446744073709552e19
+Fn("parse_json").call(query) <- {'a': 1}: err Runtime error: key must be a string at line 1 column 2 (line 1, position 18)
+call(Fn("parse_" + "json"), query) <- {"a": type_of(1)}: err Runtime error: expected ident at line 1 column 8 (line 1, position 1)
+call(Fn("parse_" + "json"), query) <- {"a": 1 + 1}: err Runtime error: expected `,` or `}` at line 1 column 9 (line 1, position 1)
+call(Fn("parse_" + "json"), query) <- {"a": sleep(1e300)}: err Runtime error: expected value at line 1 column 7 (line 1, position 1)
+call(Fn("parse_" + "json"), query) <- {"a":1,"b":[1,2.5,"x",null,true],"c":{"d":"\u001b\/"}}: ok map:#{"a": 1, "b": [1, 2.5, "x", (), true], "c": #{"d": "\u{1b}/"}}
+call(Fn("parse_" + "json"), query) <- {"a":1,"a":2}: ok map:#{"a": 2}
+call(Fn("parse_" + "json"), query) <- [1,2]: ok array:[1, 2]
+call(Fn("parse_" + "json"), query) <- 18446744073709551615: ok f64:1.8446744073709552e19
+call(Fn("parse_" + "json"), query) <- {'a': 1}: err Runtime error: key must be a string at line 1 column 2 (line 1, position 1)
+[query].map("parse_json")[0] <- {"a": type_of(1)}: err Runtime error: expected ident at line 1 column 8 (line 1, position 9) | in call to function 'map' (line 1, position 9)
+[query].map("parse_json")[0] <- {"a": 1 + 1}: err Runtime error: expected `,` or `}` at line 1 column 9 (line 1, position 9) | in call to function 'map' (line 1, position 9)
+[query].map("parse_json")[0] <- {"a": sleep(1e300)}: err Runtime error: expected value at line 1 column 7 (line 1, position 9) | in call to function 'map' (line 1, position 9)
+[query].map("parse_json")[0] <- {"a":1,"b":[1,2.5,"x",null,true],"c":{"d":"\u001b\/"}}: ok map:#{"a": 1, "b": [1, 2.5, "x", (), true], "c": #{"d": "\u{1b}/"}}
+[query].map("parse_json")[0] <- {"a":1,"a":2}: ok map:#{"a": 2}
+[query].map("parse_json")[0] <- [1,2]: ok array:[1, 2]
+[query].map("parse_json")[0] <- 18446744073709551615: ok f64:1.8446744073709552e19
+[query].map("parse_json")[0] <- {'a': 1}: err Runtime error: key must be a string at line 1 column 2 (line 1, position 9) | in call to function 'map' (line 1, position 9)
+[query].map("parse_" + "json")[0] <- {"a": type_of(1)}: err Runtime error: expected ident at line 1 column 8 (line 1, position 9) | in call to function 'map' (line 1, position 9)
+[query].map("parse_" + "json")[0] <- {"a": 1 + 1}: err Runtime error: expected `,` or `}` at line 1 column 9 (line 1, position 9) | in call to function 'map' (line 1, position 9)
+[query].map("parse_" + "json")[0] <- {"a": sleep(1e300)}: err Runtime error: expected value at line 1 column 7 (line 1, position 9) | in call to function 'map' (line 1, position 9)
+[query].map("parse_" + "json")[0] <- {"a":1,"b":[1,2.5,"x",null,true],"c":{"d":"\u001b\/"}}: ok map:#{"a": 1, "b": [1, 2.5, "x", (), true], "c": #{"d": "\u{1b}/"}}
+[query].map("parse_" + "json")[0] <- {"a":1,"a":2}: ok map:#{"a": 2}
+[query].map("parse_" + "json")[0] <- [1,2]: ok array:[1, 2]
+[query].map("parse_" + "json")[0] <- 18446744073709551615: ok f64:1.8446744073709552e19
+[query].map("parse_" + "json")[0] <- {'a': 1}: err Runtime error: key must be a string at line 1 column 2 (line 1, position 9) | in call to function 'map' (line 1, position 9)
+query.parse_json().to_json() <- {"a": type_of(1)}: err Runtime error: expected ident at line 1 column 8 (line 1, position 7)
+query.parse_json().to_json() <- {"a": 1 + 1}: err Runtime error: expected `,` or `}` at line 1 column 9 (line 1, position 7)
+query.parse_json().to_json() <- {"a": sleep(1e300)}: err Runtime error: expected value at line 1 column 7 (line 1, position 7)
+query.parse_json().to_json() <- {"a":1,"b":[1,2.5,"x",null,true],"c":{"d":"\u001b\/"}}: ok string:"{\"a\":1,\"b\":[1,2.5,\"x\",null,true],\"c\":{\"d\":\"\\u001b/\"}}"
+query.parse_json().to_json() <- {"a":1,"a":2}: ok string:"{\"a\":2}"
+query.parse_json().to_json() <- [1,2]: err Function not found: to_json (array) (line 1, position 20)
+query.parse_json().to_json() <- 18446744073709551615: err Function not found: to_json (f64) (line 1, position 20)
+query.parse_json().to_json() <- {'a': 1}: err Runtime error: key must be a string at line 1 column 2 (line 1, position 7)
+to_json(parse_json(query)) <- {"a": type_of(1)}: err Runtime error: expected ident at line 1 column 8 (line 1, position 9)
+to_json(parse_json(query)) <- {"a": 1 + 1}: err Runtime error: expected `,` or `}` at line 1 column 9 (line 1, position 9)
+to_json(parse_json(query)) <- {"a": sleep(1e300)}: err Runtime error: expected value at line 1 column 7 (line 1, position 9)
+to_json(parse_json(query)) <- {"a":1,"b":[1,2.5,"x",null,true],"c":{"d":"\u001b\/"}}: ok string:"{\"a\":1,\"b\":[1,2.5,\"x\",null,true],\"c\":{\"d\":\"\\u001b/\"}}"
+to_json(parse_json(query)) <- {"a":1,"a":2}: ok string:"{\"a\":2}"
+to_json(parse_json(query)) <- [1,2]: err Function not found: to_json (array) (line 1, position 1)
+to_json(parse_json(query)) <- 18446744073709551615: err Function not found: to_json (f64) (line 1, position 1)
+to_json(parse_json(query)) <- {'a': 1}: err Runtime error: key must be a string at line 1 column 2 (line 1, position 9)

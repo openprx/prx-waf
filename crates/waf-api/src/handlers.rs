@@ -671,12 +671,24 @@ pub async fn list_custom_rules(
     Ok(Json(json!({ "success": true, "data": rows })))
 }
 
+/// A blank script (the admin UI sends `""`) means "no script": store it as
+/// `NULL`. The engine keeps an Allow rule stored with a blank script inactive,
+/// because such a script never parsed and the rule never matched; storing
+/// `NULL` is what lets a rule created now take effect.
+fn without_blank_script(mut req: CreateCustomRule) -> CreateCustomRule {
+    if req.script.as_deref().is_some_and(|s| s.trim().is_empty()) {
+        req.script = None;
+    }
+    req
+}
+
 pub async fn create_custom_rule(
     State(state): State<Arc<AppState>>,
     Json(req): Json<CreateCustomRule>,
 ) -> ApiResult<Json<Value>> {
     use waf_engine::rules::engine::from_db_rule;
 
+    let req = without_blank_script(req);
     let row = state.db.create_custom_rule(req.clone()).await?;
     // Hot-add to engine
     if let Ok(rule) = from_db_rule(&row) {
@@ -976,6 +988,47 @@ mod tests {
     // part this module owns: that the upload path hands the listener the SAME
     // bytes it will serve (leaf + chain, not the leaf alone), and that a blank
     // field is refused before any of it runs.
+
+    // ── Custom rules ─────────────────────────────────────────────────────────
+
+    fn custom_rule(script: Option<&str>) -> waf_storage::models::CreateCustomRule {
+        waf_storage::models::CreateCustomRule {
+            host_code: "h1".into(),
+            name: "r".into(),
+            description: None,
+            priority: None,
+            enabled: None,
+            condition_op: None,
+            conditions: serde_json::json!([
+                {"field": "path", "operator": "starts_with", "value": "/public/"}
+            ]),
+            action: Some("allow".into()),
+            action_status: None,
+            action_msg: None,
+            script: script.map(str::to_string),
+        }
+    }
+
+    /// A blank script is stored as no script, so a rule created after the
+    /// upgrade is active; the engine keeps a blank-script Allow row inactive.
+    #[test]
+    fn a_blank_custom_rule_script_is_stored_as_none() {
+        for blank in ["", "   ", "\n\t"] {
+            assert_eq!(
+                super::without_blank_script(custom_rule(Some(blank))).script,
+                None,
+                "{blank:?}"
+            );
+        }
+        assert_eq!(super::without_blank_script(custom_rule(None)).script, None);
+        assert_eq!(
+            super::without_blank_script(custom_rule(Some("path == \"/\"")))
+                .script
+                .as_deref(),
+            Some("path == \"/\""),
+            "a real script is kept as written"
+        );
+    }
 
     #[test]
     fn a_missing_pem_field_is_refused_by_name() {

@@ -57,7 +57,7 @@ use waf_common::content_security_config::ContentSecurityConfig;
 use waf_storage::models::{AllowIp, AllowUrl, BlockIp, BlockUrl, CustomRule as DbCustomRule, SensitivePattern};
 
 use crate::checks::{RuntimeContentSecurityConfig, SensitiveCheck};
-use crate::rules::engine::{CustomRulesEngine, from_db_rule};
+use crate::rules::engine::{CustomRulesEngine, from_db_rule, warn_not_loaded};
 use crate::rules::registry::{Rule, RuleRegistry};
 use crate::rules::{IpRuleSet, UrlMatchType, UrlRule, UrlRuleSet};
 
@@ -495,7 +495,7 @@ impl SyncedRuleStore {
                     match serde_json::from_str::<DbCustomRule>(payload) {
                         Ok(row) => match from_db_rule(&row) {
                             Ok(custom) => custom_by_host.entry(row.host_code.clone()).or_default().push(custom),
-                            Err(e) => warn!("failed to rebuild synced custom rule {}: {e}", rule.id),
+                            Err(e) => warn_not_loaded(&row, &e),
                         },
                         Err(e) => warn!("failed to decode synced custom rule {}: {e}", rule.id),
                     }
@@ -684,6 +684,25 @@ mod tests {
             store.custom_rules.check(&ctx("/public")).is_none(),
             "an unrelated request must not match"
         );
+    }
+
+    /// A synced script with a misspelt function after `||` loads on a worker
+    /// and matches its attack request, as it did before the misspelling was
+    /// a load error.
+    #[test]
+    fn a_synced_script_with_a_short_circuited_typo_matches_its_attack() {
+        let mut row = custom_row(Uuid::new_v4(), "h1", "/");
+        row.conditions = serde_json::Value::Null;
+        row.script = Some(r#"query.contains("union") || query.contain("select")"#.to_string());
+        let mut registry = RuleRegistry::new();
+        registry.insert(custom_rule_to_rule(&row));
+
+        let store = SyncedRuleStore::from_registry(&registry);
+        assert_eq!(store.custom_rules.len(), 1, "the synced script rule must be loaded");
+        let mut attack = ctx("/search");
+        attack.query = "q=1 union select 2".into();
+        assert!(store.custom_rules.check(&attack).is_some());
+        assert!(store.custom_rules.check(&ctx("/")).is_none());
     }
 
     #[test]

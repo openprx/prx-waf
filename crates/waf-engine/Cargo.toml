@@ -110,6 +110,9 @@ regex-automata = { version = "0.4", default-features = false, features = ["std",
 # process. Default features off so that test builds unify no feature
 # production lacks.
 phf_shared = { version = "=0.13.1", default-features = false }
+# Test-only, already in Cargo.lock for the gateway and the binary: captures
+# the warning a rule skipped at load logs, to check that it names the rule.
+tracing-subscriber = { workspace = true }
 
 [lints]
 workspace = true

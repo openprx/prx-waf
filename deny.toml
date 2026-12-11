@@ -239,6 +239,12 @@ deny = [
 crate = "reqwest"
 deny = ["native-tls", "native-tls-vendored"]
 
+[[bans.features]]
+crate = "rhai"
+# `metadata` makes `///` and `/**` doc comments, which a custom-rule script
+# (an expression) cannot hold; stored scripts with them would stop loading.
+deny = ["metadata"]
+
 [bans.workspace-dependencies]
 duplicates = "warn"
 unused = "warn"

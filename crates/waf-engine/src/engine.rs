@@ -44,7 +44,7 @@ use crate::detection_sink::{
 };
 use crate::geoip::GeoIpService;
 use crate::rules::cluster_sync::{SyncedRuleStore, SyncedSemanticConfig};
-use crate::rules::engine::{CustomRuleMatch, CustomRulesEngine, RuleAction, from_db_rule};
+use crate::rules::engine::{CustomRuleMatch, CustomRulesEngine, RuleAction, from_db_rule, warn_not_loaded};
 use crate::rules::registry::RuleRegistry;
 use crate::semantic_sink::{
     EVENT_CHANNEL_CAPACITY, OBSERVATION_CHANNEL_CAPACITY, SemanticObservationSink, spawn_worker_if_runtime,
@@ -427,7 +427,7 @@ impl WafEngine {
                     Ok(rule) => {
                         by_host.entry(row.host_code.clone()).or_default().push(rule);
                     }
-                    Err(e) => warn!("Failed to parse custom rule {}: {}", row.id, e),
+                    Err(e) => warn_not_loaded(row, &e),
                 }
             }
             for (host_code, rules) in by_host {
@@ -1132,7 +1132,11 @@ impl WafEngine {
     /// rule engines so both behave identically.
     fn dispatch_custom_match(&self, ctx: &RequestCtx, m: CustomRuleMatch) -> Option<WafDecision> {
         match m.action {
-            // Allow acts as an explicit exception: short-circuit and allow.
+            // Allow acts as an explicit exception: short-circuit and allow,
+            // which skips CRS and the sensitive-data check. The rules engine
+            // only reports an Allow match on an unambiguous path, with every
+            // condition holding for every reading of its field (ENG-08), so
+            // the exception cannot reach a request the origin reads otherwise.
             RuleAction::Allow => Some(WafDecision::allow()),
             // Log records the hit but lets the request continue the pipeline.
             RuleAction::Log => {

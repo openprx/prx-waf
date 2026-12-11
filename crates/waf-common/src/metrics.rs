@@ -95,7 +95,7 @@ pub struct MetricsConfig {
     ///
     /// This is the only number in the file that decides how many time series
     /// this process can produce, so it is worth setting deliberately: at most
-    /// `28 x max_host_labels + 313` series (`docs/metrics.md`). The default of
+    /// `28 x max_host_labels + 314` series (`docs/metrics.md`). The default of
     /// 128 fits every deployment that fits in one node's routing table with
     /// room to spare.
     pub max_host_labels: usize,
@@ -647,13 +647,20 @@ pub enum BudgetEvent {
     /// order an origin may: `403` `BODY-CHARSET-001`, or logged on a
     /// `log_only` host. Counted once per request. **Unit: requests.**
     RequestBodyCharset,
+
+    // ── §1.3 custom-rule scripts ─────────────────────────────────────────────
+    /// A custom rule's Rhai script failed: a sandbox limit (string, array or
+    /// map size, operations) or any other evaluation error. A Block, Challenge
+    /// or Log rule then matches (fails closed); an Allow rule does not.
+    /// **Unit: script evaluations.**
+    CustomRuleScriptFailure,
 }
 
 impl BudgetEvent {
     /// Every variant, in declaration order. The exposition walks this, so a new
     /// variant appears in `/metrics` (at zero) the moment it is added — a
     /// counter an operator has never seen fire still has to be graphable.
-    const ALL: [Self; 77] = [
+    const ALL: [Self; 78] = [
         Self::HeaderValueCountExceeded,
         Self::HeaderFoldBytesExceeded,
         Self::DuplicateHost,
@@ -731,6 +738,7 @@ impl BudgetEvent {
         Self::CrsBodyDeadline,
         Self::MultipartPartCharset,
         Self::RequestBodyCharset,
+        Self::CustomRuleScriptFailure,
     ];
 
     const fn index(self) -> usize {
@@ -828,6 +836,7 @@ impl BudgetEvent {
             Self::Lane1Deadline => ("lane1", "deadline_ms"),
             Self::UnverifiedUpgradeResponse => ("upstream_response", "unverified_upgrade"),
             Self::CacheBypassRoutingHeader => ("response_cache", "routing_header_bypass"),
+            Self::CustomRuleScriptFailure => ("custom_rule", "script_failure"),
             Self::BodyDataLimitReject => ("request_body", "data_limit_reject"),
             Self::BodyDataLimitForward => ("request_body", "data_limit_forward"),
             Self::CrsBodyDeadline => ("crs", "body_deadline_ms"),
@@ -2582,15 +2591,15 @@ mod tests {
         assert_eq!(distinct, 19, "16 bounded hosts plus the three fixed slots");
     }
 
-    /// `docs/metrics.md` gives the worst case as `28H + 315` series, `H` being
+    /// `docs/metrics.md` gives the worst case as `28H + 316` series, `H` being
     /// `max_host_labels`: 28 per host label value (4 request actions, 5 status
     /// classes, 19 duration samples) for `H` hosts plus the fixed `__other__`,
-    /// `__unrouted__` and `__invalid__`, and 231 without a host label. Counted
+    /// `__unrouted__` and `__invalid__`, and 232 without a host label. Counted
     /// here on the real exposition, with more hostnames than the bound admits,
     /// so the documented figures and the code cannot drift apart.
     #[test]
     fn the_documented_series_count_is_the_exposition() {
-        for (bound, documented) in [(0, 315), (4, 427), (16, 763), (128, 3_899)] {
+        for (bound, documented) in [(0, 316), (4, 428), (16, 764), (128, 3_900)] {
             let m = Metrics::new(bound);
             for i in 0..bound + 3 {
                 m.state.hosts.resolve(&format!("host-{i}.example"));
@@ -2600,7 +2609,7 @@ mod tests {
                 .lines()
                 .filter(|line| !line.is_empty() && !line.starts_with('#'))
                 .count();
-            assert_eq!(series, 28 * bound + 315, "max_host_labels = {bound}");
+            assert_eq!(series, 28 * bound + 316, "max_host_labels = {bound}");
             assert_eq!(series, documented, "the docs/metrics.md row for {bound}");
         }
     }
