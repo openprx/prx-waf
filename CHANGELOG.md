@@ -18,6 +18,788 @@ a merge conflict that was committed to `main` with its markers intact. See
 
 ---
 
+## [0.3.2] — 2026-12-11
+
+This is a security release. It fixes five vulnerabilities, each published as a GitHub Security Advisory and listed under Security below. It also hands origins the WAF's own forwarding headers instead of the client's, refuses request bodies it cannot read (bodies in a content coding, serialization formats the OWASP CRS cannot parse, and character sets it cannot read safely), and turns off HTTP/3 early data. Every deployment of 0.3.1 or earlier should upgrade.
+
+Some requests that 0.3.1 forwarded are now refused, and origins receive different request headers. Read "Behaviour changes" before you upgrade. This is a patch release: every new setting ships with its safe value, and each change below names the setting that restores the old behaviour where one exists.
+
+### Behaviour changes
+
+Check these before upgrading. Hosts in `log_only` mode log the new refusals of the inspection engine (`BODY-LIMIT-001`, `CRS-LIMIT-001`, `BODY-CHARSET-001`, `BODY-200003`, `BODY-200002` and the CRS rules) instead of refusing. The gateway's `400`, `415` and `502` below apply in every mode.
+
+- **Request bodies with more than 1 MiB of data are refused with `413`.**
+  The built-in SQL injection, XSS, command-injection and path-traversal
+  detectors now read every window of a request body; 0.3.1 skipped any body
+  over 64 KiB. To bound that work, a request whose body data exceeds
+  `[content_security.body] max_data_bytes` (default `1048576`) is refused with
+  `413`, rule `BODY-LIMIT-001`: before any of the body is forwarded when the
+  declared `Content-Length` is already over the limit and the `Content-Type`
+  (or, without one, the `POST` method) marks the body as data, otherwise at the
+  inspection window that crosses the limit. File content does not count: the
+  file parts of a multipart upload, bodies whose `Content-Type` is in
+  `[content_security.body] opaque_types` (images, audio, video, fonts, PDF,
+  archives, `application/octet-stream`, WebAssembly, gRPC and
+  `application/x-protobuf`), and bodies without a `Content-Type` sent by a
+  method other than `POST` whose first 64 KiB hold a NUL byte. A body without a
+  `Content-Type` sent with `POST` always counts, so clients should send a
+  `Content-Type` with binary uploads. A `+json` or `+xml` type, SVG
+  (`image/svg+xml`) included, always counts, whatever `opaque_types` says. To
+  accept larger data bodies, raise `max_data_bytes`, globally or for one host
+  with `max_data_body_bytes` in the host's defense settings; `0` removes the
+  limit below the 10 MiB inspection ceiling. `[content_security.body]
+  over_data_limit = "allow"` (also per host) forwards larger bodies instead:
+  the built-in detectors stop at the limit, the OWASP CRS reads on, and the
+  request is counted and marked degraded. Counted as
+  `prxwaf_budget_events_total{subsystem="request_body",limit="data_limit_reject"}`
+  (`limit="data_limit_forward"` under `"allow"`). The new counter
+  `prxwaf_request_body_bytes_total{class}` shows the body sizes your traffic
+  has, so you can size the limit before traffic is refused. The detectors' CPU
+  deadline grows with the body: `[content_security.lane1] deadline_ms_per_mib`
+  (default `240`) is added to `deadline_ms` for every MiB read; `0` restores
+  the fixed deadline of 0.3.1. `[content_security.lane1] max_body_bytes` keeps
+  its default and now applies only to opaque bodies and to the raw copy of a
+  multipart body.
+
+- **Serialization formats the WAF cannot read, and request charsets off a
+  list, are refused on hosts with the OWASP CRS.**
+  Three CRS rules missing from the converted set are added at paranoia level 1;
+  each refuses a request with `403` at the default anomaly threshold.
+  CRS-920420 refuses a request whose `Content-Type` names a type on
+  `[owasp] refused_request_content_types`, on every host, whatever its
+  allowlist says. The default list names the serialization formats the WAF
+  cannot read into: YAML, Java serialization, Hessian, AMF, MessagePack, CBOR,
+  BSON, property lists, Thrift, Avro, Python pickle, PHP serialization, Smile
+  and WCF binary XML. A host that must accept one of them disables CRS-920420
+  for that host with a rule override. The allowlist,
+  `[owasp] allowed_request_content_types`, defaults to `["*/*"]`, so every
+  other type passes; to refuse every type outside a list, as upstream CRS
+  does, list the types your applications take, globally or for one host with
+  `allowed_request_content_types` in the host's defense settings, which
+  replaces the global list for that host. CRS-920480 refuses a `charset`
+  outside `[owasp] allowed_request_content_type_charsets` (default `utf-8`,
+  `iso-8859-1`, `iso-8859-15`, `windows-1252` and `us-ascii`), allows the
+  UTF-16 and UTF-32 names for JSON bodies and the UTF-16 names for XML bodies,
+  which the WAF decodes, refuses them for forms, multipart and text, and
+  refuses an RFC 2231 `charset*` parameter. CRS-920530 refuses a
+  `Content-Type` with more than one `charset`. A request without a
+  `Content-Type` is not affected. `prx-waf rules disable CRS-920420` (or
+  `CRS-920480`, `CRS-920530`) turns a rule off.
+
+- **Request bodies in a character set the WAF cannot read safely are refused
+  on every host that inspects bodies.**
+  The WAF reads a `charset` in which every ASCII byte stands for its ASCII
+  character (UTF-8, the ISO-8859 and Windows code pages, Shift_JIS, EUC-JP,
+  EUC-KR, GBK, GB18030, Big5, KOI8 and similar) as bytes, as before, and now
+  decodes UTF-16 and UTF-32, multipart form fields included. A request or multipart part in any other
+  character set (UTF-7, EBCDIC code pages, ISO-2022, unknown names), with a
+  `charset` given twice or written so that parsers could read it differently,
+  or with UTF-16 or UTF-32 text that is not well-formed, is refused with
+  `403`: rule `BODY-CHARSET-001`, counted as
+  `prxwaf_budget_events_total{subsystem="request_body",limit="charset"}`, or
+  for a multipart request rule `BODY-200003` with the reason `part_charset`,
+  counted as `prxwaf_budget_events_total{subsystem="multipart",limit="part_charset"}`.
+  A `_charset_` form field that names a character set outside the first group
+  is refused the same way. A refusal decided by the request's own
+  `Content-Type` comes before the body is sent. This applies on hosts without
+  the OWASP CRS too, and those hosts now also refuse, as hosts with the CRS
+  already did, every multipart body that fails strict validation
+  (`BODY-200003`) and every XML body whose own encoding is off the XML
+  allowlist or whose document type declaration declares an entity or an
+  attribute list or names an external subset (`BODY-200002`, under the
+  existing `uninspectable_body` setting). Unusual charset names that such hosts
+  accepted before, such as `utf8mb4`, `ISO8859_1` or vendor labels, are now
+  refused. On a host that runs the CRS without the built-in detectors, a UTF-16
+  or UTF-32 body that the CRS cannot read in every byte order an origin may
+  use, such as JSON under a bare `charset=utf-16`, is refused too, and on
+  every host with the CRS a JSON or XML body whose byte-order mark contradicts
+  the byte order its `charset` names is refused as uninspectable
+  (`BODY-200002`). There is no setting; `log_only_mode` is the escape.
+
+- **Origins receive the WAF's forwarding headers, and the client's routing
+  headers are dropped.**
+  `X-Forwarded-For` is now the connection's peer address (behind a trusted
+  front proxy, `trust_proxy_headers = true` with the peer in
+  `trusted_proxies`, that proxy's chain with the peer appended), `X-Real-IP` is
+  the client address the WAF acted on, and `X-Forwarded-Proto` is this hop's
+  scheme. An origin that takes the client address from `X-Forwarded-For` or
+  `X-Real-IP` must trust them from the WAF's address (for example nginx
+  `set_real_ip_from`, Express `trust proxy`). `True-Client-IP`, `Client-IP`,
+  `X-Client-IP` and `X-Cluster-Client-IP` are never forwarded. The client's
+  `X-Original-URL`, `X-Rewrite-URL`, `X-Forwarded-Host`, `Forwarded`,
+  `X-Forwarded-Port`, `X-Forwarded-Prefix`, `X-Forwarded-Ssl`,
+  `X-Forwarded-Scheme`, `X-Forwarded-Server`, `X-Host`, `X-Original-Host`,
+  `X-HTTP-Host-Override`, `Front-End-Https` and `X-Url-Scheme` are dropped.
+  Every name is matched in any letter case and with every byte other than a
+  letter or digit read as `-`. If an origin needs one of the routing headers
+  from the client, set `[proxy] forward_client_host_headers = true`; a request
+  that carries one of them then bypasses the response cache, whose key does
+  not cover them
+  (`prxwaf_budget_events_total{subsystem="response_cache",limit="routing_header_bypass"}`).
+  The same rules apply on HTTP/1.1, HTTP/2 and HTTP/3.
+
+- **A request with several `Cookie` lines reaches the origin with one.**
+  The WAF inspected repeated `Cookie` lines joined with `; ` but forwarded them
+  as they came, and some application servers join them with `,`, so the
+  application could read other cookies than those inspected. The origin now
+  receives the inspected join as its only `Cookie` line, on HTTP/1.1, HTTP/2
+  and HTTP/3. A single `Cookie` line is forwarded byte for byte. There is no
+  setting.
+
+- **Request bodies with a content coding are refused with `415`.**
+  A body sent with `Content-Encoding` other than `identity` (`gzip`,
+  `deflate`, `br`, ...) is answered `415 Unsupported Media Type` with
+  `Accept-Encoding: identity`, after the header checks and before any of the
+  body reaches the origin. `[proxy] request_content_encoding = "passthrough"`
+  restores forwarding for an origin that needs compressed uploads; their
+  content is then not inspected, and startup logs a warning while it is set.
+
+- **OWASP CRS inspection of a request body has a CPU budget: `403`
+  `CRS-LIMIT-001`.**
+  The CRS CPU time spent on one request's body is limited to
+  `[owasp] body_deadline_ms` (default `100`) plus
+  `[owasp] body_deadline_ms_per_mib` (default `2900`) for every MiB of body
+  text the CRS reads (the body's bytes, and the text of each UTF-16 or UTF-32
+  reading of them), multiplied by a factor for the host's paranoia level:
+  1.0, 2.0, 2.5 and 2.5 at levels 1 to 4. A request over its budget is refused
+  with `403`, rule `CRS-LIMIT-001`, counted as
+  `prxwaf_budget_events_total{subsystem="crs",limit="body_deadline_ms"}`; no
+  request is refused before the CRS has read 64 KiB of its body. In `log_only`
+  hosts the request is logged and the CRS stops reading it. The default rate is
+  1.5 times the costliest ordinary body measured on the slower cores of the
+  reference machine, per MiB of text read. On slower hardware, or if legitimate traffic is refused,
+  raise `body_deadline_ms_per_mib`; `0` turns either key off, and startup warns
+  while it is off.
+
+- **Only a verified WebSocket handshake opens a WebSocket connection, and an
+  upgrade request that carries a body is refused with `400`.**
+  An origin's `101 Switching Protocols` is relayed only when the request and
+  the response are both HTTP/1.1 and the response carries `Upgrade: websocket`
+  and the `Sec-WebSocket-Accept` answer to the client's key; otherwise the
+  client gets `502` and nothing is relayed
+  (`prxwaf_budget_events_total{subsystem="upstream_response",limit="unverified_upgrade"}`).
+  A WebSocket upgrade request that declares a body gets `400`. After the
+  switch, the connection's bytes are relayed as they arrive and are not
+  inspected; 0.3.1 held small messages until 64 KiB had accumulated and cut a
+  connection after 10 MiB. There is no setting for either refusal.
+
+- **HTTP/3 no longer accepts 0-RTT early data.**
+  A request sent in the first flight of a resumed QUIC connection could be
+  replayed, and the replay reached the origin. A client now completes the
+  handshake before its first HTTP/3 request, which costs one round trip on
+  resumed connections. There is no setting.
+
+- **The admin API refuses an unusable host defense setting with `400`.**
+  Creating or updating a host whose `defense_config` sets a field to an
+  unusable value now answers `400` naming the field, without its value; 0.3.1
+  answered `422` with the value in the message, or stored the value. This
+  covers the per-host overrides `allowed_request_content_types`,
+  `max_data_body_bytes` (`0` or at least `65536`) and `over_data_limit`
+  (`refuse` or `allow`). A stored `defense_config` with one unreadable field
+  now keeps every other field and logs the field's name; 0.3.1 reset every
+  setting of that host to its default, switching all of its detectors back on.
+  Keys that `defense_config` does not know are still ignored, and are now
+  logged at WARN by name.
+
+- **Possible new matches on benign traffic.** The built-in detectors now read
+  bodies over 64 KiB. Query, form, cookie and multipart values that hold JSON
+  escapes are also inspected with the escapes decoded, so escaped regular
+  expressions or escaped code can match where the same text sent unescaped
+  already matched. The command-injection detector reads a command behind a
+  value of several words and behind shell prefixes. Multipart fields in UTF-16
+  and UTF-32 are also inspected decoded, and so are cookie values with
+  backslash escapes. At paranoia level 2 and above,
+  text in which a SQL function name follows a non-ASCII letter and is followed
+  by a parenthesis, such as `Köln (`, `Haßelt (` or Turkish `için (`, now
+  matches the CRS SQL function rules, exactly as it does upstream. The
+  CHANGELOG entries below list the benign text known to match. Where a CRS rule matches
+  legitimate traffic, use the per-rule overrides
+  (`prx-waf rules disable <rule id>`, with `--log-only` to keep auditing it).
+  The built-in detectors can be turned off for one host only as a whole, with
+  the `sqli`, `xss`, `rce` and `dir_traversal` defense settings.
+
+- **Logging.** The per-request "Proxying host → upstream" line is now at
+  `debug`. Client values in refusal WARN lines (an unrouted or closed host, a
+  blocked request, a refused body) are written as their first 256 bytes, with
+  control characters, quotes and backslashes escaped.
+
+Upgrade steps:
+
+1. Restart each node after you change its configuration file: the sections
+   below are read when the node starts. Use a restart, not
+   `systemctl reload`, which this release does not support.
+2. In a cluster, set `[content_security]` keys in every node's configuration
+   file, the Main's included. A node started with `[cluster] role = "main"`
+   sends its `[content_security]` section to the workers when it starts, and a
+   worker then runs the Main's section instead of its own. `[owasp]` and
+   `[proxy]` keys are read by each node from its own file. (The 0.3.0 notes
+   said that every worker takes `[content_security]` from the Main; that holds
+   only when a node is configured with `role = "main"`.)
+3. Review the settings below. Each ships with the safe value; the last column
+   restores the 0.3.1 behaviour. "The host's defense settings" are
+   `defense_config` in a `[[hosts]]` entry of the configuration file, or
+   `defense_json` through the admin API.
+
+| Setting | Default | Effect | 0.3.1 behaviour |
+|---|---|---|---|
+| `[content_security.body] max_data_bytes` | `1048576` | Largest body, file content excluded, that is inspected; a larger one is refused with `413` | `over_data_limit = "allow"` |
+| `[content_security.body] over_data_limit` | `"refuse"` | What happens above `max_data_bytes` | `"allow"` |
+| `[content_security.body] opaque_types` | images, audio, video, fonts, PDF, archives, `application/octet-stream`, WebAssembly, gRPC, `application/x-protobuf` | Types read as file content, not counted against `max_data_bytes` | — |
+| Host defense settings `max_data_body_bytes`, `over_data_limit` | unset (global value) | Per-host override of the two keys above | — |
+| `[content_security.lane1] deadline_ms_per_mib` | `240` | Built-in detectors' CPU allowance per MiB of body | `0` |
+| `[owasp] refused_request_content_types` | serialization formats (list above) | Types refused on every CRS host | `prx-waf rules disable CRS-920420` |
+| `[owasp] allowed_request_content_types` | `["*/*"]` | Types accepted on CRS hosts | default |
+| Host defense setting `allowed_request_content_types` | unset (global list) | Per-host allowlist, replaces the global one | — |
+| `[owasp] allowed_request_content_type_charsets` | `utf-8`, `iso-8859-1`, `iso-8859-15`, `windows-1252`, `us-ascii` | Request charsets accepted on CRS hosts | `prx-waf rules disable CRS-920480` |
+| `[owasp] body_deadline_ms` | `100` | CRS body CPU budget per request | `0` |
+| `[owasp] body_deadline_ms_per_mib` | `2900` | CRS body CPU budget per MiB of body text read | `0` |
+| `[proxy] forward_client_host_headers` | `false` | Client routing headers forwarded to the origin | `true` (such requests then bypass the cache) |
+| `[proxy] request_content_encoding` | `"refuse"` | Request bodies with a content coding | `"passthrough"` |
+
+### Security
+
+In short:
+
+- **High: incomplete fix for GHSA-m23v-3hrx-wjfr
+  ([GHSA-38f4-gh2w-97gp](https://github.com/openprx/prx-waf/security/advisories/GHSA-38f4-gh2w-97gp)).**
+  In 0.3.1 a command chained behind a value that holds an option, a quote or a
+  second word passed the built-in command-injection detector, and the
+  built-in detectors skipped request bodies over 64 KiB, so padding a body
+  reopened the evasions that advisory lists. The detector now recognises
+  commands behind such values, and the built-in detectors read the data of a
+  request body in every window, up to the new data limit.
+- **High: JSON-escaped payloads in query parameters, form fields, cookies and
+  multipart fields bypassed the OWASP CRS and the built-in detectors
+  ([GHSA-pxqx-wh45-v4gq](https://github.com/openprx/prx-waf/security/advisories/GHSA-pxqx-wh45-v4gq)).**
+  An application that JSON-decodes such a value, as GraphQL does with
+  `variables` in a query string, read a payload the rules never saw. Each such
+  value is now also inspected with its JSON escapes decoded.
+- **High: backslash escapes in cookie values, which Python web frameworks
+  decode, bypassed the OWASP CRS and the built-in detectors
+  ([GHSA-2wh9-2gw7-48fg](https://github.com/openprx/prx-waf/security/advisories/GHSA-2wh9-2gw7-48fg)).**
+  Django, Flask and other Python frameworks decode such escapes before the
+  application reads a cookie, and some Python application servers join
+  repeated `Cookie` lines differently from the WAF. Cookie values are now also
+  inspected the ways these parsers read them, and the origin receives one
+  `Cookie` line.
+- **High: multipart form fields in UTF-16 or UTF-32 bypassed the OWASP CRS
+  command-injection rules
+  ([GHSA-hhfc-36w5-54gp](https://github.com/openprx/prx-waf/security/advisories/GHSA-hhfc-36w5-54gp)).**
+  The WAF read every field as its bytes, while common server frameworks decode
+  a field by its declared character set. UTF-16 and UTF-32 fields are now
+  decoded and inspected, and character sets the WAF cannot read safely are
+  refused.
+- **High: OWASP CRS inspection of a request body had no CPU limit
+  ([GHSA-7r5f-8853-pfph](https://github.com/openprx/prx-waf/security/advisories/GHSA-7r5f-8853-pfph)).**
+  One unauthenticated request could cost seconds of CPU time. The CRS now
+  works within a per-request budget and refuses a request that exceeds it, the
+  body data it parses is limited to 1 MiB by default, and its regular
+  expressions read their character classes as ASCII, as upstream CRS does,
+  which removes most of their extra cost on non-ASCII text.
+
+These issues were found by the project's own security audit. So were the
+following, fixed in this release without an advisory of their own: client
+forwarding and routing headers passed to origins, request bodies in a content
+coding, unverified WebSocket protocol switches, HTTP/3 early data that could be
+replayed, serialization formats the WAF cannot read, and the fuzz workflow's
+public crash output.
+
+This release also updates lettre, the library behind email notifications, from
+0.11.25 to 0.11.26, which fixes RUSTSEC-2026-0665 to RUSTSEC-2026-0669, among
+them SMTP command injection through a CR or LF in a command argument. The WAF
+now also refuses control characters in every value it hands to that library:
+the SMTP host, the credentials, the sender and recipient addresses, the subject,
+the HELO name and any extra header, when a channel is saved through the admin
+API and again before a message is sent. In 0.3.1 these values come from the
+administrator's channel settings, and alert subjects were already stripped of
+control characters, so clients of the protected sites could not reach an SMTP
+command. The admin UI's npm lockfile moves past the published advisories
+outside vue-i18n. These are dependency fixes and have no advisory of
+their own.
+
+**Correction to GHSA-m23v-3hrx-wjfr and the 0.3.1 notes.** The 0.3.1 notes
+and that advisory said that the built-in detectors now catch the listed
+command-injection, SQL injection, XSS and path-traversal evasions, and that
+they inspect a `text/plain` body the OWASP CRS does not parse. In 0.3.1 that
+held only for request bodies of up to 64 KiB: the detectors skipped a body
+declared larger than that, and everything after the first 64 KiB of a body
+sent without a declared length. The comment in the shipped
+`configs/default.toml` also said that the CRS body processors stop at 64 KiB;
+they read up to the 10 MiB inspection ceiling. In 0.3.2 the detectors read
+the data of a request body in every window, up to the new data limit
+([GHSA-38f4-gh2w-97gp](https://github.com/openprx/prx-waf/security/advisories/GHSA-38f4-gh2w-97gp));
+0.3.2 also corrects the comment, and the advisory now carries this correction.
+
+In detail:
+
+- **The admin UI's npm lockfile no longer carries known advisories outside vue-i18n.**
+  `npm audit fix` (no `--force`) moved the transitive `follow-redirects` (1.16.3),
+  `picomatch` (2.3.2), `source-map-js` (1.3.0) and `postcss-selector-parser`
+  (6.1.6) packages to fixed releases, and moved `vite` from 8.3.0 to 8.4.2, a
+  minor update within its existing range. `axios` is unchanged at 1.20.0. No
+  direct dependency changed major version. Five `vue-i18n` advisories remain
+  (GHSA-8rc2-428q-7ww3, GHSA-83rm-6c8r-g728, GHSA-786j-gfwp-vhm5,
+  GHSA-9qc3-h48f-7h96, GHSA-mp7h-j8pr-w35w); the `vue-i18n` major upgrade will
+  address them. None is reachable in the admin UI as built: it uses no
+  `escapeParameter`, no `v-html` and no `merge*` calls.
+
+- **The built-in command-injection detector now catches a command chained
+  behind a value that holds spaces, options or quotes.** It recognised a
+  command after a separator only when a single unbroken word stood in front
+  of the separator, so a second word, an option or a quote in front of the
+  separator let the same injection through, in a query string as well as in
+  a body, a form field, a JSON member or a header. Where the separator
+  directly follows the last word of such a value, the detector now
+  recognises a command name that ends the value, a command with an option
+  or path argument, and a command name quoted whole. Right behind any
+  separator, whatever precedes it, it recognises a command name split by
+  shell quoting or empty expansions, also when a pipe, an equals sign or a
+  hyphen follows it directly. It also detects a separator that follows a
+  number or address behind an invisible character (a control character, a
+  zero-width character, a soft hyphen or a byte-order mark), as it already
+  did behind a no-break space.
+  Some benign text is known to match: a value that ends in a command name
+  right behind a separator glued to a word (a semicolon-separated list of tool
+  or language names, which already matched when the list opened the value); a
+  semicolon-separated row with a cell named like a command after
+  its first cell, such as a CSV header (the same row matched before when that
+  cell came second); and a phrase followed by a
+  lone pipe or a line break and a single word named like a command at its
+  end; a shell command line with an option or path behind a semicolon glued
+  to the previous word; and a number or address followed by an invisible
+  formatting character, such as a bidirectional mark, and a separator with
+  spaces around it, then a word named like a command.
+  The command-injection detector costs about 0.3 ms more per 64 KiB on benign
+  JSON and prose, and up to about 3 ms more per 64 KiB on input dense in
+  separators followed by quoted or expanded words.
+
+- **The built-in command-injection detector now recognises a disguised command
+  name behind the prefixes a shell reads in front of a command.** A command
+  name split by shell quoting or empty expansions was recognised only right
+  behind a separator, so a subshell or brace group, a pipeline negation, a
+  variable assignment, a redirection or a command-modifier word (with its
+  options) put in front of it let the same injection through, in a query
+  string as well as in a body, a form field, a JSON member or a header. Behind
+  any separator the detector now reads past these prefixes, nested and
+  combined, before it reads the command word, and it removes the quoting a
+  shell removes, ANSI-C quoting and backslash escapes included. A command name
+  disguised by quoting, ANSI-C escapes or empty expansions matches wherever it
+  stands. A command name quoted whole, or written with a backslash in front of
+  its letters, matches behind a separator glued to the previous word when the
+  value or its JSON string ends there or a background operator, a command
+  substitution, a redirection or an option or path argument follows, so
+  quoted lists, regular expressions and JSON escapes keep passing. The
+  prefixes read behind one separator are bounded, so the detector stays
+  linear in the input.
+  Some benign text is known to match: a value that ends in a command name
+  quoted whole or backslash-escaped right behind a separator glued to a word
+  (a semicolon-separated list whose last item is a quoted tool name; the same
+  list matched before when the name was not quoted), and a quoted command
+  name in parentheses right behind such a separator.
+  The command-injection detector costs about 0.1 to 0.3 ms more per 64 KiB on
+  benign JSON and prose, and up to about 2 ms more per 64 KiB on input dense
+  in separators followed by quoted words.
+
+- **The built-in command-injection detector now recognises a command written
+  plainly behind the prefixes a shell reads in front of a command.** A command
+  written plainly behind a separator was recognised only when nothing stood
+  between the separator and the command: a subshell or brace group, a pipeline
+  negation, a variable assignment, a redirection or a command-modifier word
+  (with its options) in between took it out of detection, in a query string as
+  well as in a body, a form field, a JSON member or a header. Its general
+  command pattern now reads past these prefixes, nested and combined and within
+  the same bounds as for a disguised command name, and asks the same of the
+  command behind them as it asks of a command written plainly right behind the
+  same separator and the same preceding text. A command-modifier word with the option that makes
+  it only describe the command behind it now ends the prefixes, for a disguised
+  command name as well, since nothing runs there and CI scripts write it before
+  tool names. Header blocks, lists of strings in JSON and in code, and the
+  parameter lists of closures and lambdas in code keep passing.
+  Some benign text is known to match, all of it text whose form without the
+  prefixes or the parentheses already matched: a parenthesised phrase or
+  expression that starts with a command name, right behind a separator or a
+  pipe that follows the first word of the value, an assignment, a number or a
+  path; a command name closed by such a parenthesis there; a stream variable in
+  code named after a command with a trailing dollar sign, in parentheses behind
+  such a separator; and a shell command line in a Makefile, CI script or similar
+  with such a prefix in front of its command.
+  The command-injection detector costs about 0.15 to 0.6 ms more per 64 KiB on
+  most input measured, and up to about 1.6 ms more per 64 KiB on input dense in
+  separators followed by a subshell parenthesis or in escaped separators inside
+  assignment words or behind pipes; the costliest input measured costs about 10
+  percent more than before.
+
+- **The OWASP CRS rules now enforce a request content-type policy, and the
+  admin API refuses an invalid host `defense_config` field instead of
+  resetting the host.** Three CRS rules that were missing from the converted
+  set are added at paranoia level 1: CRS-920420 refuses a request by the media
+  type its `Content-Type` names, CRS-920480 refuses a `charset` off the
+  allowed charset list, and CRS-920530 refuses a `Content-Type` with more than
+  one `charset`. CRS-920420 reads two new `[owasp]` lists. The refused list,
+  `refused_request_content_types`, applies to every host and by default names
+  the serialization formats the WAF cannot read into: YAML
+  (`application/yaml`, `application/x-yaml`, `text/yaml`, `text/x-yaml`,
+  `application/*+yaml`), Java serialization
+  (`application/x-java-serialized-object`), Hessian, AMF
+  (`application/x-amf`), MessagePack, CBOR, BSON, property lists, Thrift,
+  Avro, Python pickle, PHP serialization, Smile and WCF binary XML
+  (`application/soap+msbin1`, `application/soap+msbinsession1`). The
+  allowlist, `allowed_request_content_types`, defaults to `["*/*"]`, so every
+  other type passes. Upstream CRS refuses every type off its list of six; that
+  parity is opt-in: list the types an application takes in
+  `allowed_request_content_types`, or in a host's
+  `defense_config.allowed_request_content_types`, which replaces the global
+  list for that host. Entries are `type/subtype`, `type/*`, `type/prefix*` or
+  `type/*suffix`. The charset list, `allowed_request_content_type_charsets`,
+  defaults to `utf-8`, `iso-8859-1`, `iso-8859-15`, `windows-1252` and
+  `us-ascii` for every media type. CRS-920480 also allows the UTF-16 and
+  UTF-32 names for JSON bodies and the UTF-16 names for XML bodies, which
+  prx-waf transcodes, and refuses them for every other type; the list may not
+  name them or an alias of them (such as `utf16`, `ucs-2` or `unicode`).
+  **Behaviour changes:** on a host with the CRS on, three kinds of request are
+  now refused with 403 at the default anomaly threshold. The first is a
+  request whose media type is on the refused list, on every host, whatever its
+  allowlist says; a host that must take one of these types disables CRS-920420
+  for that host with a rule override. The second is a form, multipart or text
+  request that declares a UTF-16 or UTF-32 `charset`, or a `charset` off the
+  list. The third is a request with an RFC 2231 `charset*` parameter.
+  CRS-920480 reads the `charset` parameter name in any ASCII case, where CRS
+  reads only lowercase, and skips blanks inside a quoted value. A request
+  without a `Content-Type` is not affected. `prx-waf rules disable CRS-920420`
+  (or 920480, 920530) switches a rule off. The admin API now answers a host
+  create or update whose `defense_config` sets a field to an unusable value
+  with 400 naming the field, without the value. It used to answer 422 with the
+  value in the message. This includes the per-host overrides
+  `allowed_request_content_types`, `max_data_body_bytes` (0 or at least 65536)
+  and `over_data_limit` (`refuse` or `allow`), which used to be stored and
+  then replaced by the global value at run time. A stored `defense_config`
+  with one unreadable field now keeps every other field and logs the field's
+  name. It used to reset every setting of the host to the default, switching
+  all of its detectors back on. Keys `defense_config` does not know are still
+  ignored, in API writes and stored rows alike, and are now logged at WARN by
+  name.
+
+- **A request with several `Cookie` lines reaches the origin with one.** The
+  WAF inspected the lines joined with `"; "` but forwarded them as they came,
+  and origin servers join repeated lines differently: gunicorn, wsgiref, the
+  Werkzeug development server and Tornado join them with `,`, so the
+  application could read cookie names and values other than those inspected.
+  The origin now receives the inspected join as its only `Cookie` line, over
+  HTTP/1.1, HTTP/2 (whose clients split cookies into separate fields, which
+  RFC 9113 requires to be joined this way for HTTP/1.1) and HTTP/3 alike. A
+  single `Cookie` line is forwarded byte for byte, and the existing bounds on
+  repeated lines and on the folded size still refuse a request with `431`
+  before anything is forwarded. No configuration change.
+
+- **Request bodies of non-ASCII text no longer cost the OWASP CRS rules
+  several times what ASCII text does, because the CRS regexes now read `\b`,
+  `\w`, `\d` and `\s` as ASCII, as upstream's PCRE does.** The converted
+  patterns gave those escapes Unicode meaning, which upstream never does, and
+  a Unicode word boundary keeps the regex engine off its fast path for any
+  value with a non-ASCII byte, so JSON, form, multipart or XML bodies of
+  Unicode prose cost the CRS up to about eight times the same bodies in ASCII.
+  The escapes and their negations are now given their ASCII meaning when the
+  rules load; explicit Unicode classes and literal non-ASCII text are
+  unchanged, the rule files are unchanged, and a pattern that cannot be read
+  that way exactly is refused at startup with a WARN rather than compiled
+  with Unicode classes. ASCII text matches exactly as before. **Behaviour
+  change:** on non-ASCII text the CRS now matches as upstream does, a little
+  more in some SQL injection rules and a little less in others. At paranoia
+  level 2 and above, text in which a SQL function name follows a non-ASCII
+  letter and is followed by a parenthesis, such as `Köln (`, `Haßelt (` or
+  Turkish `için (`, can now match the SQL function rules exactly as it does
+  upstream; a host that sees such matches treats them as any other CRS false
+  positive at that level. Measurements and the rules that change:
+  `docs/dos-budget.md` §2.3.
+
+- **The CPU time the OWASP CRS rules spend on one request body is now bounded,
+  and a request over the bound is refused with 403.** The CRS read every window
+  of a request body with no time limit, so a large body cost CPU in proportion
+  to its size with nothing to stop it. The new `[owasp]` keys
+  `body_deadline_ms` (default 100) and `body_deadline_ms_per_mib` (default
+  2900) give each request a CRS budget of the base plus the rate for every MiB
+  of body text the CRS reads: the body's bytes, and the text of every further
+  reading of them (a body or form field in a UTF-16 or UTF-32 charset, read
+  once per form the WAF reads it in), measured as the CPU time of the thread
+  doing the work and multiplied by a factor for the host's paranoia level,
+  which runs more rules: 1.0, 2.0, 2.5 and 2.5 at levels 1 to 4. The budget grows with
+  the text the CRS reads, which is at most a fixed small multiple of the body
+  size, so the bound stays proportional to the body. **Behaviour change:** a
+  request whose CRS body work passes its budget is refused with 403 (rule
+  `CRS-LIMIT-001`) and counted under
+  `prxwaf_budget_events_total{subsystem="crs",limit="body_deadline_ms"}`; in a
+  `log_only` host it is logged and the CRS stops reading that request. A
+  request whose CRS has read less than 64 KiB of body is never refused for
+  time. The budget is a backstop, not a speed-up: the default rate is 1.5
+  times the costliest ordinary body measured on the slower (efficiency) cores
+  of the reference machine, measured once the CRS regexes read their class
+  escapes as ASCII, and the factors keep at least that margin at every level.
+  Some unusual bodies cost up to about four times as much per byte as the
+  costliest ordinary one and can be refused on slow cores; on hardware slower
+  than the reference machine the margin for ordinary traffic narrows too. If
+  legitimate requests are refused, raise `body_deadline_ms_per_mib`, or set
+  either key to `0` to switch the budget off; startup warns while it is off.
+  Measurements and hardware: `docs/dos-budget.md` §2.3.
+
+- **A request body in a content coding is refused with `415` instead of being
+  forwarded uninspected.** A body sent with `Content-Encoding: gzip`, `deflate`,
+  `br` or any coding other than `identity` was inspected as encoded bytes,
+  which no detector can read, while an origin that decodes request bodies acted
+  on the plain text. Such a request is now answered `415 Unsupported Media
+  Type` with `Accept-Encoding: identity` after the header checks and before any
+  of the body reaches the origin, on HTTP/1.1, HTTP/2 and HTTP/3, and counted
+  as a block. `[proxy] request_content_encoding = "passthrough"` restores the
+  old forwarding for an origin that needs compressed uploads; startup warns
+  while it is set.
+
+- **The forwarding headers an origin receives are now the WAF's own, and the
+  client's path, host, port and scheme override headers are dropped.** The
+  gateway used to forward a client's `X-Forwarded-For`, `X-Real-IP` and
+  `X-Forwarded-Proto` unchanged and add none of its own, so an origin that
+  learns the client address from them (allowlists, rate limits, audit logs)
+  learned whatever the client wrote. It also forwarded headers that frameworks
+  read as the request's real path, host, port or scheme, while the detectors
+  inspected the request line and `Host`. Now `X-Forwarded-For` is the
+  connection's peer address (with `trust_proxy_headers = true`, a peer inside
+  `trusted_proxies` keeps its chain, with itself appended), `X-Real-IP` is the
+  client address the WAF acted on, and `X-Forwarded-Proto` is this hop's
+  scheme (or such a trusted proxy's). The client-IP aliases `True-Client-IP`,
+  `Client-IP`, `X-Client-IP` and `X-Cluster-Client-IP` are never forwarded.
+  `X-Original-URL`, `X-Rewrite-URL`, `X-Forwarded-Host`, `Forwarded`,
+  `X-Forwarded-Port`, `X-Forwarded-Prefix`, `X-Forwarded-Ssl`,
+  `X-Forwarded-Scheme`, `X-Forwarded-Server`, `X-Host`, `X-Original-Host`,
+  `X-HTTP-Host-Override`, `Front-End-Https` and `X-Url-Scheme` are removed
+  unless `[proxy] forward_client_host_headers = true`; with that set, a
+  request carrying one of them bypasses the response cache, whose key does not cover them
+  (`prxwaf_budget_events_total{subsystem="response_cache",
+  limit="routing_header_bypass"}`). Every name is matched in any case and with
+  every byte other than a letter or digit read as `-`, since CGI-style origins
+  read `X_Forwarded_For` as the same header as `X-Forwarded-For`, and PHP and
+  Apache 2.2 read `X.Forwarded.For` so too. The same rules apply on HTTP/1.1,
+  HTTP/2 and HTTP/3. See Behaviour changes for what to check on the origin.
+
+- **The Fuzz workflow no longer publishes crash inputs.** Its logs and
+  artifacts are readable by anyone, and a crash used to print the input (hex,
+  ASCII and Base64) into the run log and upload the raw `crash-*` file, so a
+  reproducer for an unfixed bug was public for as long as the run was kept.
+  Fuzzer output now goes to a file on the runner, and the only thing uploaded is
+  one tarball of that log and the crash inputs, encrypted with age to the
+  maintainers' public keys in `.github/fuzz-recipients.txt`, as
+  `fuzz-crash-<target>-<run id>.tar.age`.
+  The public log shows one word for the failure class, and the soak-failure
+  issue names only the target and run. If no recipient is configured or
+  encryption fails, nothing is uploaded and the job fails. A self-test runs on
+  every job.
+
+- **HTTP/3 no longer accepts 0-RTT early data.** The HTTP/3 listener used to
+  accept TLS 1.3 early data, so a request sent in the first flight of a resumed
+  connection could be replayed, and a replayed copy reached the origin with
+  nothing in the WAF to detect it. Early data is now off. Behaviour change:
+  a client always completes the handshake before its first HTTP/3 request,
+  which costs one round trip on resumed connections. There is no setting for
+  this.
+
+- **JSON escapes in query parameters, form fields, cookies and multipart parts
+  are now decoded for inspection.** An origin that JSON-decodes such a value
+  reads a backslash escape as the character it encodes, but escapes were only
+  decoded for a JSON request body, so the CRS and the native detectors read
+  these values in a form the application does not. Each value that holds an
+  escape now also reaches the CRS (`ARGS`, `REQUEST_COOKIES`) and the native
+  detectors (path, query, cookie and form body) unescaped. A value without a
+  backslash costs one byte search; CRS argument work grows at most twofold,
+  and only for values that hold one. No configuration change.
+
+- **The sqli, xss, rce and traversal detectors now read every window of a
+  request body up to 1 MiB of data, and a larger body is refused with 413.**
+  They used to skip a body over `lane1.max_body_bytes` (64 KiB) and mark the
+  request degraded. The new `[content_security.body]` table bounds the work
+  instead: `max_data_bytes` (default 1048576) counts every byte of a JSON, XML,
+  form or text body, but not the payload of multipart file parts, bodies of an
+  `opaque_types` type such as images, archives, `application/octet-stream`,
+  gRPC (`application/grpc`, `application/grpc+*`, `application/grpc-web*`) or
+  `application/x-protobuf`, or bodies sent without a `Content-Type` by a
+  request other than a `POST` whose first 64 KiB hold a NUL byte (binary
+  content). An untyped `POST` body is always read as text, since Rack and WebOb
+  parse it as a form; a binary upload sent as an untyped `POST` over 64 KiB is
+  therefore read by these detectors in every window and counted, and clients
+  should send a `Content-Type` with binary uploads. A body typed as text, a
+  form, JSON, XML or multipart is never treated as binary, nor is a body that
+  opens a JSON or XML document, nor one whose subtype ends in `+json` or `+xml`
+  (`application/grpc+json` is read as text). **Behaviour change:** no
+  `opaque_types` entry matches a `+json` or `+xml` subtype, neither the shipped
+  `image/*` nor an operator's `image/svg+xml`, so SVG is no longer opaque: SVG
+  bodies are counted against `max_data_bytes` and read by these detectors in
+  every window. `opaque_types` entries are `type/subtype`,
+  `type/*` or `type/prefix*`. A body with more data than `max_data_bytes` is
+  refused with 413 (rule `BODY-LIMIT-001`): in the header
+  phase when its declared length is already over and its `Content-Type` (or,
+  untyped, its `POST` method) fixes it as data, otherwise at the window that
+  crosses the limit. It is counted under
+  `prxwaf_budget_events_total{subsystem="request_body",limit="data_limit_reject"}`;
+  a `log_only` host logs it and still runs the CRS on that window.
+  **Behaviour change:** an application that posts larger data bodies must raise
+  `max_data_bytes`, globally or per host (`defense_config.max_data_body_bytes`),
+  or set `over_data_limit = "allow"`, which forwards such bodies with these
+  detectors stopped at the limit, the CRS reading on, and the request counted
+  and marked degraded. `prxwaf_request_body_bytes_total{class}` shows the body
+  traffic to size the limit from. The Lane 1 deadline now grows by
+  `deadline_ms_per_mib` (default 240 ms) per MiB of body read, so a large benign
+  body is not refused for its size; `lane1.max_body_bytes` now applies only to
+  opaque bodies and the raw copies of multipart bodies, whose fields are read in
+  every window, together with a copy of them with JSON escapes decoded. A
+  UTF-16 or UTF-32 body, marked or declared by its `charset`, is decoded in
+  every window in the encodings its first window decides, and each decoded
+  form also URL-decoded and JSON-unescaped, as the raw body is. A request or
+  part whose `charset` the WAF cannot read as every origin may is refused on
+  every host; a UTF-16 or UTF-32 charset whose byte order origins disagree on
+  is read in both orders. A body is decoded in one byte order only when its
+  `charset` fixes it and a byte order mark, if any, agrees; otherwise, as for
+  a bare `charset=utf-16`, an alias origins read in different orders, or a
+  mark against the order named, it is decoded in every order an origin may
+  read, routed as JSON or XML or not. The
+  `configs/default.toml` comment that said the CRS body processors stop at
+  64 KiB was wrong and is corrected.
+
+- **The SMTP library is updated to a release that fixes five published advisories, and email alerts refuse control characters.**
+  `lettre` moves from 0.11.25 to 0.11.26 (RUSTSEC-2026-0665 to RUSTSEC-2026-0669), with
+  `email-encoding` 0.4.4 alongside it. The email channel now also rejects any
+  control character in the SMTP host, credentials, sender, recipients, subject
+  and optional `hello_name` or header members, both when a channel is saved
+  through the admin API and again just before a message is handed to the library.
+
+- **Multipart form fields in UTF-16 or UTF-32, declared on the part or on the
+  request, are now inspected as the text they carry, and charsets that are not
+  ASCII-compatible are refused.** A field part's `charset`, the request's
+  `charset`, and a byte-order mark at the start of a value were ignored, so the
+  rules read such a field as its raw bytes while origins that decode a field
+  by one of them (ASP.NET Core, busboy, Jetty, Tomcat, Django, Spring,
+  commons-fileupload) read the text. A field that declares UTF-16 or UTF-32
+  (under any name on the WAF's UTF-16 and UTF-32 table), has
+  no `charset` of its own in a request that declares one, or opens with their
+  byte-order mark, is now also read transcoded, beside its bytes, in both byte
+  orders where its `charset` fixes none or a mark contradicts it.
+  Charsets in which every byte below 0x80 standing alone is its ASCII
+  character, with no escape or shift sequences (UTF-8, ISO-8859, windows-125x,
+  Shift_JIS and code page 932, EUC-JP, EUC-KR and code page 949, GBK, GB18030,
+  Big5, KOI8, TIS-620, IBM866, Mac Roman, Mac Cyrillic, under their WHATWG
+  labels), are read as their bytes as before, and so is a field under an
+  empty `charset`. Refused with `403` (`BODY-200003`, reason `part_charset`)
+  on every host that reads bodies, Lane-1-only hosts included, and counted as
+  `prxwaf_budget_events_total{subsystem="multipart",limit="part_charset"}`:
+  a part or request `charset` that is none of these nor UTF-16 or UTF-32
+  (UTF-7, EBCDIC code pages, ISO-2022, HZ, Python text transforms, unknown
+  names) or is given twice; a `Content-Type` whose `charset` parameter readers
+  could disagree on, that has none before a `charset`, or that holds a byte
+  above 0x7F, which a reader folding case beyond ASCII can read as a
+  `charset`; a part `charset` other than a UTF-16 or UTF-32 request
+  `charset`; UTF-16 or UTF-32 text that is not well-formed; and a
+  `_charset_` field naming any charset that is not ASCII-compatible (UTF-16
+  and UTF-32 included). A refused request `charset`
+  is refused before the body is sent, and in `log_only_mode` logged once, with
+  the first body window. File parts are unaffected.
+  The CRS part-charset rules 922100 and 922110 were never converted; the
+  multipart scanner now covers what they check. Reading a declared field
+  twice or three times costs CRS time in proportion; the CRS request-body time
+  budget bounds it. No configuration change.
+
+- **Backslash escapes in cookie values are now decoded for inspection the
+  ways Python frameworks decode them.** Django, Flask (Werkzeug), aiohttp,
+  Bottle and CherryPy (`SimpleCookie`), Pyramid (WebOb) and other Python
+  stacks decode octal and single-character backslash escapes in cookie
+  values before the application reads them, each with its own grammar: a
+  quoted value that holds `;` or ends at white space, an unquoted value, a
+  chunk without a name, the escaped bytes read as UTF-8, or the result
+  percent-decoded again. A value written that way reached the origin in a
+  form neither detection lane inspected. When the `Cookie` header holds a
+  backslash, the CRS (`REQUEST_COOKIES`) now also reads each value as those
+  parsers read it, and that JSON-unescaped, and the native detectors read
+  the header with its quoted values unquoted and with every escape decoded.
+  Headers without a backslash are unchanged. The native detectors' copies
+  count against `content_security.lane1.max_header_scan_bytes`. No
+  configuration change.
+
+- **A request whose `charset` the WAF cannot read as every origin may is now
+  refused on every host that reads bodies.** A `Content-Type`'s `charset` is
+  read by one rule for whole bodies, multipart requests and parts, by positive
+  match: a name in the ASCII-compatible table is read as bytes, a UTF-16 or
+  UTF-32 name as text, an empty `charset` as none. Anything else was read by
+  guesswork that origins do not share: an unknown name (one with a suffix,
+  or with a space or any byte but letters, digits, `-`, `_` and `.` inside
+  it, included), two `charset` parameters, a `charset` the RFC 9110 parameter
+  reader does not see, no media type, a backslash in the value, or a byte
+  outside printable ASCII. These are now refused with `403` (rule
+  `BODY-CHARSET-001`, or `BODY-200003` reason `part_charset` for a multipart
+  request), in the header phase before the body is sent, and counted as
+  `prxwaf_budget_events_total{subsystem="request_body",limit="charset"}`; a
+  `log_only` host logs the request once, with its first body window. A
+  request the CRS refuses first keeps the CRS rule. On a host that runs the
+  CRS without any Lane 1 detector, a UTF-16 or UTF-32 body that the JSON or
+  XML scanner cannot read in every byte order an origin may (a body not
+  routed as JSON or XML, or one under a bare `utf-16`) is refused too
+  (reason `uncovered`). A JSON or XML body whose byte-order mark contradicts
+  the order its `charset` fixes is refused as uninspectable (`BODY-200002`)
+  on hosts with the CRS. **Behaviour change:** hosts with Lane 1 but not the
+  CRS now refuse unusual names they did not refuse before (`utf8mb4`,
+  `ISO8859_1`, vendor labels), and, as hosts with the CRS already do, every
+  multipart request that fails strict validation (`BODY-200003` with its
+  reason) and every XML body whose own encoding is off the XML allowlist
+  (UTF-32, EBCDIC, an `encoding` such as `windows-1252` or `Shift_JIS`) or
+  whose DOCTYPE declares an entity or an attribute list or names an external
+  subset (`BODY-200002`, reasons `xml_encoding` and `xml_entity`, under the
+  existing `uninspectable_body` switch); CRS-only hosts refuse .NET
+  `Encoding.Unicode` JSON (`charset=utf-16`); `log_only_mode` is the escape,
+  and there is no new key. What the rule does not cover is listed in
+  `docs/dos-budget.md` §2.2.
+
+### Changed
+
+- **On a host in `log_only_mode`, the CRS now also reads the body window that
+  holds a strict multipart error, and the rule-hit audit log records the
+  refusal as rule 200003.** The window that found the error was not given to
+  the rules, so an attack in the same window, and rules such as 922120 that
+  read the refused part's headers, left no line in the audit log that
+  `DetectionOnly` tooling reads. The engine now does what ModSecurity does in
+  `DetectionOnly` after 200003: it writes a 200003 line, then lets the rules
+  read the same view (the parts up to the error, the raw bytes after it) and
+  write theirs. The window's result is still the strict refusal, so security
+  events and metrics are unchanged. Blocking hosts are unchanged: they refuse
+  before the rules read the window.
+
+- **Request logging costs less: the per-request "Proxying host → upstream"
+  line is at `debug`, and client values in WARN lines are bounded.** At the
+  shipped `RUST_LOG=info` the proxying line was one line per request, so a
+  request flood was also a log flood; raise the gateway's log level to `debug`
+  to see it again. Refusal WARNs (an unrouted or closed host, a blocked
+  request, a refused body) are written before any rate limit, and used to copy
+  the client's `Host`, `:authority`, path or header name whole, up to the size
+  of a request head. Each such value is now written as its first 256 bytes,
+  with control characters, quotes and backslashes escaped, followed by
+  `...(N bytes)` when it was longer. Ordinary hosts and paths read as before.
+
+### Fixed
+
+- **WebSocket connections are relayed as the bytes arrive, and only a real
+  WebSocket handshake opens one.** After a `101 Switching Protocols` the
+  client's bytes went through the request body inspector, so a small message
+  was held until 64 KiB had accumulated, which stalled chat, subscriptions and
+  other interactive protocols, and a connection was cut once 10 MiB had passed.
+  Bytes after the switch now pass untouched and uninspected, as a tunnel, and
+  are counted in the debug log when the connection ends. Since nothing past
+  the switch is inspected, the switch itself is checked: an origin's `101` is
+  relayed only when the request and the response are both HTTP/1.1 and it
+  carries `Upgrade: websocket` and the `Sec-WebSocket-Accept` answer to the
+  client's key, otherwise the client gets `502` and nothing is relayed
+  (`prxwaf_budget_events_total{subsystem="upstream_response",
+  limit="unverified_upgrade"}`); a WebSocket upgrade request that declares a
+  body is refused with `400`. The check cannot catch an origin endpoint that
+  copies attacker-chosen request values into its response headers: the
+  client picks the key, so such an endpoint can be made to send the right
+  answer and open an uninspected channel, and should not be reachable through
+  the WAF. Only WebSocket upgrades are forwarded; other
+  upgrade tokens such as `h2c` are removed before the origin, as before.
+
+---
+
 ## [0.3.1] — 2026-12-09
 
 This is a security release. It fixes nine vulnerabilities, each published as a GitHub Security Advisory: in the inspection of JSON, XML and multipart request bodies, in the built-in detectors and the converted OWASP CRS rules, in the inspection engine's CPU cost, in the response cache, in the HTTP/3 front end, in the metrics exposition, in cluster mode, and in the shipped Docker Compose files. Every deployment of 0.3.0 or earlier should upgrade. Some requests that used to be forwarded are now refused, the response cache is now off unless it is enabled for listed sites, a cluster must be restarted as a whole, and compose deployments need new settings: read "Before you upgrade" in the Security section first.

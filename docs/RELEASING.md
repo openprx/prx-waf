@@ -123,6 +123,7 @@ Versioning rules (pre-1.0, SemVer-flavoured):
 | ------------------------------------------------------------------- | ----- |
 | Bug fix, detection tuning, dependency bump                          | patch |
 | New feature, new rule set, new config key with a safe default       | minor |
+| Security fix that needs a new key with a safe default or a new refusal | patch — listed under Behaviour changes in the CHANGELOG |
 | Config key removed/renamed, startup now refuses a previously valid config, admin API breaking change | minor (pre-1.0) — and say so loudly in the CHANGELOG |
 
 The release pipeline **fails the build** if the tag does not match
@@ -157,10 +158,12 @@ Then read the result and edit `CHANGELOG.md` directly if the assembled section
 needs a lead paragraph or reordering within a subsection. What the script gives
 you is the raw material, not the finished page. Check that:
 
-- `### Security` comes first and names the advisory or CVE ID and the
-  reporter's credit. This is the section operators grep for when deciding
-  whether to page someone. Order is by category, so this holds automatically as
-  long as the fragments were filed under `security-*`.
+- `### Behaviour changes` comes first when the release has any (a patch
+  release under the security row of the versioning table always has), then
+  `### Security`, which names the advisory or CVE ID and the reporter's
+  credit. This is the section operators grep for when deciding whether to
+  page someone. Order is by category, so this holds automatically as long as
+  the fragments were filed under `security-*`.
 - Every `### Breaking Changes` bullet states what an operator has to *do*, not
   just what changed. "Startup now refuses X — set `y.z = true` to keep the old
   behaviour" is useful; "hardened X" is not.
