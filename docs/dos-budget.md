@@ -1202,6 +1202,11 @@ A body is classed once, at its first window that brings bytes:
 | `text` | any other type not on `opaque_types` (a `+json` or `+xml` subtype never is), or none on a `POST`, or none on another method when the first window holds no NUL byte | every byte | the raw copies |
 | `opaque` | a type on `opaque_types`, or no (or an empty) `Content-Type` on a request other than a `POST` with a NUL byte in the first window, and the body does not open a JSON or XML document | none | the raw copies when the whole body is within `max_body_bytes`; otherwise nothing, counted and `degraded` |
 
+A `multipart` body whose `Content-Type` also names an XML type, which is read
+as XML beside its envelope (§1.3), is data in every byte, file-part payloads
+included, and Lane 1 reads its raw copies in every window, as for an XML body,
+besides `body(multipart-members)`.
+
 `opaque_types` defaults to `application/octet-stream`, `image/*`, `audio/*`,
 `video/*`, `font/*`, `application/pdf`, the archive and compression types,
 `application/wasm`, and the binary RPC framings `application/grpc`,

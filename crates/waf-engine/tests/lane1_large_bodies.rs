@@ -1779,3 +1779,129 @@ async fn a_json_escaped_field_is_read_in_the_multipart_members() -> TestResult {
     }
     Ok(())
 }
+
+// ─── 10. Multipart bodies read as XML (B61) ──────────────────────────────────
+
+/// An MTOM request and a form-data request whose `Content-Type` names an XML
+/// type: the structured-body scanner reads them as XML beside the envelope.
+fn xml_named_multipart_types() -> [String; 2] {
+    [
+        format!(
+            "multipart/related; type=\"application/xop+xml\"; boundary={BOUNDARY}; \
+             start-info=\"application/soap+xml\""
+        ),
+        format!("multipart/form-data; boundary={BOUNDARY}; type=text/xml"),
+    ]
+}
+
+/// A SOAP root part, then a file part holding `file`.
+fn root_and_file(file: &[u8]) -> Vec<u8> {
+    let mut out = format!(
+        "--{BOUNDARY}\r\nContent-Type: application/xop+xml; charset=UTF-8; type=\"application/soap+xml\"\r\n\
+         Content-ID: <root@x>\r\n\r\n<e><q>Apples</q></e>\r\n--{BOUNDARY}\r\n\
+         Content-Disposition: form-data; name=\"f\"; filename=\"a.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+    )
+    .into_bytes();
+    out.extend_from_slice(file);
+    out.extend_from_slice(format!("\r\n--{BOUNDARY}--\r\n").as_bytes());
+    out
+}
+
+/// Binary file content without a line break run that could open a boundary.
+fn binary_file(len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|i| u8::try_from((i * 131 + 7) % 256).unwrap_or_default())
+        .collect()
+}
+
+/// A multipart body read as XML beside its envelope is counted in every
+/// byte, its file payloads included, as an XML body is: a 4 MB file part is
+/// refused with 413 at the window that takes it over 1 MiB, binary or text.
+/// The same body under a multipart type that names no XML type is the
+/// control: its file payload does not count, and it passes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_multipart_body_read_as_xml_counts_its_file_parts() -> TestResult {
+    let _serial = SERIAL.lock().await;
+    let engine = shipped_engine()?;
+    let text: Vec<u8> = b"The quarterly report shows steady growth across all regions. "
+        .iter()
+        .copied()
+        .cycle()
+        .take(4_000_000)
+        .collect();
+    let mut unrefused = Vec::new();
+    for (label, file) in [("binary", binary_file(4_000_000)), ("text", text)] {
+        let body = root_and_file(&file);
+        for content_type in xml_named_multipart_types() {
+            let walk = walk(
+                &engine,
+                &lane1_only_host(),
+                &Req::new(&content_type, body.clone(), Length::Declared),
+            )
+            .await;
+            println!("{content_type:?}, 4 MB {label} file part: {}", walk.describe());
+            match walk.block() {
+                Some(block) => {
+                    assert_eq!(
+                        block.at,
+                        At::Window(16, 16 * WINDOW - OVERLAP),
+                        "{content_type:?} {label}"
+                    );
+                    assert_limit_refusal(&block.decision, 17 * WINDOW, "multipart");
+                }
+                None => unrefused.push(format!("{content_type:?} {label}: {}", walk.describe())),
+            }
+        }
+        let control = format!("multipart/related; type=\"application/xop+xml\"; boundary={BOUNDARY}");
+        let walk = walk(&engine, &lane1_only_host(), &Req::new(&control, body, Length::Declared)).await;
+        println!("{control:?}, 4 MB {label} file part: {}", walk.describe());
+        assert!(!walk.blocked(), "{}", walk.describe());
+    }
+    assert!(
+        unrefused.is_empty(),
+        "{} of 4 rows:\n{}",
+        unrefused.len(),
+        unrefused.join("\n")
+    );
+    Ok(())
+}
+
+/// A multipart body read as XML beside its envelope extends the Lane 1
+/// deadline with every byte, its file payloads included, as an XML body
+/// does: a benign 900 KB binary file part whose every window costs 10 ms of
+/// Lane 1 time is not refused with `LANE1-002` on a Lane-1-only host.
+#[tokio::test]
+async fn a_multipart_body_read_as_xml_extends_the_deadline_with_its_file_parts() -> TestResult {
+    let body = root_and_file(&binary_file(900_000));
+    let mut refused = Vec::new();
+    for content_type in xml_named_multipart_types() {
+        let armed = Arc::new(Armed::default());
+        let (wall_clock, cpu_clock) = armed.clocks();
+        let engine = engine_on(&serde_json::json!({}), wall_clock, cpu_clock)?;
+        let req = Req::new(&content_type, body.clone(), Length::Declared);
+        let walk = walk_armed(&engine, &lane1_only_host(), &req, |window| {
+            armed.arm(if window.is_some() {
+                Duration::from_millis(10)
+            } else {
+                Duration::ZERO
+            });
+        })
+        .await;
+        println!(
+            "{content_type:?}, 900 KB binary file part at 10 ms per window: {}",
+            walk.describe()
+        );
+        if walk.events().is_empty() {
+            assert_eq!(walk.steps.len(), 15, "every window was inspected");
+        } else {
+            refused.push(format!("{content_type:?}: {}", walk.describe()));
+        }
+    }
+    assert!(
+        refused.is_empty(),
+        "{} of 2 rows:\n{}",
+        refused.len(),
+        refused.join("\n")
+    );
+    Ok(())
+}

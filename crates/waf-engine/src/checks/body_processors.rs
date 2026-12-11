@@ -1954,6 +1954,12 @@ impl StructuredBodyScanner {
         matches!(self.lexer, Lexer::Multipart(_))
     }
 
+    /// Whether this body is also read as XML beside its multipart envelope
+    /// (the XML mirror): a `multipart/*` type that names an XML type.
+    pub(crate) const fn reads_xml_mirror(&self) -> bool {
+        self.xml_mirror.is_some()
+    }
+
     /// First uninspectable condition of a routed body that has not been
     /// decided yet. Returns it once per request.
     pub const fn take_unreported(&mut self) -> Option<Uninspectable> {
@@ -4596,6 +4602,8 @@ mod tests {
         let out = scanner.feed(Some(mtom), body.as_bytes(), 0);
         // The envelope still decides the request; the mirror only reads.
         assert!(scanner.is_multipart());
+        assert!(scanner.reads_xml_mirror());
+        assert_eq!(scanner.opened_document(), Some(false), "no document class");
         assert_eq!(out.route, BodyRoute::None);
         assert_eq!(out.reading_bytes, 0, "the mirror's text is not a counted reading");
         assert!(scanner.take_unreported().is_none(), "the mirror's findings are dropped");
@@ -4627,6 +4635,7 @@ mod tests {
             let mut scanner = StructuredBodyScanner::new();
             scanner.request_lane1_members();
             let out = scanner.feed(Some(control), body.as_bytes(), 0);
+            assert!(scanner.is_multipart() && !scanner.reads_xml_mirror(), "{control}");
             assert!(out.xml.is_none(), "{control}");
             assert_eq!(out.lane1_members, None, "{control}");
             assert_eq!(lane1_members_whole(Some(control), body.as_bytes()), None, "{control}");

@@ -12,6 +12,11 @@
 //! | `text` | anything else not opaque | every byte | the raw copies |
 //! | `opaque` | one of `opaque_types` (never a `+json` or `+xml` subtype), or untyped, not a `POST`, with a NUL byte in the first window; and no JSON or XML document opened | none | the raw copies while the whole body is within `lane1.max_body_bytes`, otherwise nothing |
 //!
+//! A `multipart` body whose `Content-Type` also names an XML type, which the
+//! structured-body scanner reads as XML beside its envelope, is data in every
+//! byte, and Lane 1 reads its raw copies in every window, as for an XML body,
+//! besides its members.
+//!
 //! A body of an opaque type whose first window leaves the sniff open (no
 //! significant byte yet) is `text`: it may still open a document, so its
 //! bytes count. A body is admitted window by window while its data bytes
@@ -300,6 +305,9 @@ pub(crate) struct BodyWindowFacts<'a> {
     pub document: Option<bool>,
     /// The multipart scanner reads the body.
     pub multipart: bool,
+    /// [`super::body_processors::StructuredBodyScanner::reads_xml_mirror`]:
+    /// the body is also read as XML beside its multipart envelope.
+    pub xml_mirror: bool,
     /// File-part payload bytes among the window's new bytes.
     pub file_bytes: u64,
 }
@@ -431,7 +439,11 @@ impl BodyAccount {
         let Some(class) = self.class else {
             return WindowOutcome::Admitted(BodyAdmission::Window);
         };
-        let files = if class == BodyClass::Multipart {
+        // A multipart body also read as XML is read as an XML body is: data
+        // in every byte, and its raw copies in every window, besides its
+        // members.
+        let as_xml = class == BodyClass::Multipart && facts.xml_mirror;
+        let files = if class == BodyClass::Multipart && !as_xml {
             facts.file_bytes.min(new)
         } else {
             0
@@ -450,7 +462,7 @@ impl BodyAccount {
             self.passed = true;
             return WindowOutcome::OverLimit { data: self.data, class };
         }
-        let raw = whole_within(raw_budget, end, facts.declared);
+        let raw = as_xml || whole_within(raw_budget, end, facts.declared);
         let (admission, admitted) = match class {
             BodyClass::Parsed | BodyClass::Text => (BodyAdmission::Window, new),
             BodyClass::Multipart => (BodyAdmission::MultipartMembers { raw }, if raw { new } else { data }),
@@ -670,6 +682,7 @@ mod tests {
             post: false,
             document: Some(false),
             multipart: false,
+            xml_mirror: false,
             file_bytes: 0,
         }
     }
@@ -835,6 +848,49 @@ mod tests {
             WindowOutcome::Admitted(BodyAdmission::MultipartMembers { raw: true })
         );
         assert_eq!(small.admitted(), 4096, "the raw copies read every byte");
+    }
+
+    /// A multipart body also read as XML (B61) is read as an XML body is:
+    /// its file bytes are data, its raw copies are read in every window
+    /// besides its members, and the limit refuses the window that takes it
+    /// over. The same windows without the XML reading are the control.
+    #[test]
+    fn a_multipart_body_read_as_xml_counts_every_byte() {
+        for xml_mirror in [true, false] {
+            let mut account = BodyAccount::new();
+            let mut window = facts(0, WINDOW, "multipart/related");
+            window.multipart = true;
+            window.xml_mirror = xml_mirror;
+            window.file_bytes = WINDOW - 100;
+            window.declared = 10 * LIMIT_BYTES;
+            let mut outcomes = vec![account.window(&window, LIMIT, &opaque(), Lane1BodyBudget::DEFAULT)];
+            for k in 1..20 {
+                window.offset = k * WINDOW - OVERLAP;
+                window.bytes = bytes(&TEXT, WINDOW + OVERLAP);
+                window.file_bytes = WINDOW;
+                outcomes.push(account.window(&window, LIMIT, &opaque(), Lane1BodyBudget::DEFAULT));
+            }
+            if xml_mirror {
+                let read = WindowOutcome::Admitted(BodyAdmission::MultipartMembers { raw: true });
+                assert!(outcomes.iter().take(16).all(|outcome| *outcome == read), "{outcomes:?}");
+                assert_eq!(
+                    outcomes.get(16),
+                    Some(&WindowOutcome::OverLimit {
+                        data: 17 * WINDOW,
+                        class: BodyClass::Multipart
+                    })
+                );
+                assert_eq!(
+                    account.admitted(),
+                    16 * WINDOW,
+                    "every byte up to the limit was admitted"
+                );
+            } else {
+                let members = WindowOutcome::Admitted(BodyAdmission::MultipartMembers { raw: false });
+                assert!(outcomes.iter().all(|outcome| *outcome == members), "{outcomes:?}");
+                assert_eq!(account.admitted(), 100, "only the field bytes were admitted");
+            }
+        }
     }
 
     /// Opaque bytes do not count; a small opaque body is read whole, a

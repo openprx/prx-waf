@@ -2692,3 +2692,101 @@ async fn benign_soap_requests_and_fields_pass_where_their_type_is_admitted() -> 
     assert!(failures.is_empty(), "{} rows:\n{}", failures.len(), failures.join("\n"));
     Ok(())
 }
+
+/// R5-1: a `multipart/*` request whose `Content-Type` names an XML type is
+/// read as XML beside its envelope, so it keeps the XML body's reading in
+/// every window: every byte counted, and Lane 1's raw copies in every window
+/// whatever the body's size, besides its members. A SQL keyword that the XML
+/// reading leaves out (in a comment, a processing instruction, a DOCTYPE
+/// literal or a tag name) or that only a decoded raw copy reads, in a
+/// nameless attachment or in a file part, one window and 70 KB, under a
+/// form-data type, MTOM and SOAP with attachments. On the Lane-1-only hosts,
+/// blocking, `log_only` and under both override codes, Lane 1 refuses it in
+/// the window it arrives in (SQLI-001); on the full host with CRS-921421 and
+/// CRS-921120 off it is refused in that window.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_multipart_body_read_as_xml_is_read_raw_in_every_window() -> TestResult {
+    let _serial = SERIAL.lock().await;
+    let mut driver = Driver::new()?;
+    let b = BOUNDARY;
+    let shapes = [
+        format!("multipart/form-data; boundary={b}; type=application/xml"),
+        format!("multipart/related; type=\"application/xop+xml\"; boundary={b}; start-info=\"application/soap+xml\""),
+        format!("multipart/related; type=\"text/xml\"; boundary={b}; start=\"<root@x>\""),
+    ];
+    let attachment = "Content-Type: application/octet-stream\r\nContent-Transfer-Encoding: binary\r\n\
+                      Content-ID: <att1@x>\r\n";
+    let file = "Content-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n";
+    let parts = [
+        (
+            "attachment, comment",
+            part_raw(attachment, format!("<!-- {ROW} -->").as_bytes()),
+        ),
+        (
+            "attachment, PI",
+            part_raw(attachment, format!("<?x {ROW}?>").as_bytes()),
+        ),
+        (
+            "attachment, URL-encoded",
+            part_raw(
+                attachment,
+                b"%2D1%20UNION%20ALL%20SELECT%20username%2Cpassword%20FROM%20users",
+            ),
+        ),
+        (
+            "attachment, tag name",
+            part_raw(attachment, format!("<x{ROW}>").as_bytes()),
+        ),
+        (
+            "attachment, DOCTYPE",
+            part_raw(attachment, format!("<!DOCTYPE x SYSTEM \"{ROW}\">").as_bytes()),
+        ),
+        (
+            "file part, comment",
+            part_raw(file, format!("<!-- {ROW} -->").as_bytes()),
+        ),
+    ];
+    let hosts = [
+        Host::new(Lanes::Lane1Only, false),
+        Host::new(Lanes::Lane1Only, true),
+        Host::soap(Lanes::Lane1Only, false, SoapRules::No921421),
+        Host::soap(Lanes::Lane1Only, false, SoapRules::No921421Or921120),
+        Host::soap(Lanes::Full, false, SoapRules::No921421Or921120),
+    ];
+    let mut requests = Vec::new();
+    for content_type in &shapes {
+        for (label, part) in &parts {
+            for padded in [false, true] {
+                let body = fields(padded, std::slice::from_ref(part));
+                requests.push((content_type, *label, body, field_window(padded)));
+            }
+        }
+    }
+    let mut failures = Vec::new();
+    let mut rows = 0usize;
+    for (content_type, label, body, at) in &requests {
+        for host in hosts {
+            let walk = driver.walk(host, content_type, body).await;
+            rows += 1;
+            let refused = if host.lanes == Lanes::Lane1Only {
+                refused_by(host, &walk, |e| e.rule == "SQLI-001" && e.at == *at)
+            } else {
+                walk.block().is_some_and(|e| e.at == *at)
+            };
+            if !refused {
+                failures.push(format!(
+                    "{content_type:?} | {label} | {} B | {host:?}: {walk:?}",
+                    body.len()
+                ));
+            }
+        }
+    }
+    assert_eq!(rows, 3 * 6 * 2 * 5);
+    assert!(
+        failures.is_empty(),
+        "{} of {rows} rows:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+    Ok(())
+}

@@ -1517,6 +1517,7 @@ impl WafEngine {
             post: is_post(&ctx.method),
             document: scanner.opened_document(),
             multipart: scanner.is_multipart(),
+            xml_mirror: scanner.reads_xml_mirror(),
             file_bytes: fed.file_bytes,
         };
         let outcome =
