@@ -612,13 +612,6 @@ pub enum BudgetEvent {
     /// the cache key does not cover those headers. **Unit: requests.**
     CacheBypassRoutingHeader,
 
-    // ── §1.3 custom-rule scripts ─────────────────────────────────────────────
-    /// A custom rule's Rhai script failed: a sandbox limit (string, array or
-    /// map size, operations) or any other evaluation error. A Block, Challenge
-    /// or Log rule then matches (fails closed); an Allow rule does not.
-    /// **Unit: script evaluations.**
-    CustomRuleScriptFailure,
-
     // ── §2.2 request body data limit (B58) ───────────────────────────────────
     /// `[content_security.body] max_data_bytes` refused a request: its body
     /// carried more data than the limit (413, `BODY-LIMIT-001`), or a
@@ -654,6 +647,13 @@ pub enum BudgetEvent {
     /// order an origin may: `403` `BODY-CHARSET-001`, or logged on a
     /// `log_only` host. Counted once per request. **Unit: requests.**
     RequestBodyCharset,
+
+    // ── §1.3 custom-rule scripts ─────────────────────────────────────────────
+    /// A custom rule's Rhai script failed: a sandbox limit (string, array or
+    /// map size, operations) or any other evaluation error. A Block, Challenge
+    /// or Log rule then matches (fails closed); an Allow rule does not.
+    /// **Unit: script evaluations.**
+    CustomRuleScriptFailure,
 }
 
 impl BudgetEvent {
@@ -733,12 +733,12 @@ impl BudgetEvent {
         Self::Lane1Deadline,
         Self::UnverifiedUpgradeResponse,
         Self::CacheBypassRoutingHeader,
-        Self::CustomRuleScriptFailure,
         Self::BodyDataLimitReject,
         Self::BodyDataLimitForward,
         Self::CrsBodyDeadline,
         Self::MultipartPartCharset,
         Self::RequestBodyCharset,
+        Self::CustomRuleScriptFailure,
     ];
 
     const fn index(self) -> usize {
