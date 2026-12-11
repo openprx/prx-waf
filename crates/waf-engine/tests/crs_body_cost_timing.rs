@@ -16,9 +16,11 @@
 //! one state, with the shipped CRS, and with the Lane 1 detectors and Lane 2
 //! off, at paranoia levels 1 to 4. The CPU time is the budget's own charge:
 //! the thread CPU time of every body window's CRS evaluation, read from the
-//! request's inspection state. It is divided by the bytes the CRS was given,
-//! overlap included, which is the unit the budget's per-MiB allowance
-//! counts. Each run inspects the body under the shipped keys and counts a
+//! request's inspection state. It is divided by the text the CRS was handed,
+//! which is the unit the budget's per-MiB allowance counts: the bytes it was
+//! given, overlap included, and the text of every other reading of them (a
+//! UTF-16 or UTF-32 body or field value transcoded, B61), each reading
+//! counted. For a body read only as its bytes the two are the same. Each run inspects the body under the shipped keys and counts a
 //! refusal; a refused run is measured again under a budget too large to be
 //! reached. One window just below the 64 KiB floor, which the budget never
 //! refuses, is timed too.
@@ -45,9 +47,9 @@
 //!   efficiency column, rounded up to 100 ms.
 //!
 //! The crafted shapes look for bodies that cost more per byte than benign
-//! traffic. Several do, up to about twice the benign worst at level 1 and
-//! about 1.5 times at levels 2 to 4; they match no rule, so refusing them is
-//! acceptable, and they do not size the budget.
+//! traffic. Several do, up to about four times the benign worst at level 1
+//! and about three times at levels 2 to 4; they match no rule, so refusing
+//! them is acceptable, and they do not size the budget.
 //!
 //! `CRS_COST_RUNS` (default 5) and `CRS_COST_EFFICIENCY_RUNS` (default 3)
 //! set the runs per shape and level; `CRS_COST_EFFICIENCY=0` skips the
@@ -182,6 +184,41 @@ fn form_encode(text: &str) -> String {
     out
 }
 
+/// `text` in UTF-16, little-endian or big-endian, after `mark`.
+fn utf16(text: &str, little: bool, mark: &[u8]) -> Vec<u8> {
+    let mut out = mark.to_vec();
+    for unit in text.encode_utf16() {
+        out.extend_from_slice(&if little { unit.to_le_bytes() } else { unit.to_be_bytes() });
+    }
+    out
+}
+
+/// Multipart text fields, each a `part_type` part whose value is
+/// `value(rng)` in the bytes `encode` makes of it, to about `MIB` bytes.
+fn multipart_encoded(
+    rng: &mut Rng,
+    part_type: &str,
+    value: impl Fn(&mut Rng) -> String,
+    encode: impl Fn(&str) -> Vec<u8>,
+) -> Bytes {
+    let mut body: Vec<u8> = Vec::with_capacity(MIB + 8 * KIB);
+    let mut index = 0usize;
+    while body.len() < MIB - 8 * KIB {
+        let value = value(rng);
+        body.extend_from_slice(
+            format!(
+                "------b56\r\nContent-Disposition: form-data; name=\"field{index}\"\r\nContent-Type: {part_type}\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(&encode(&value));
+        body.extend_from_slice(b"\r\n");
+        index += 1;
+    }
+    body.extend_from_slice(b"------b56--\r\n");
+    Bytes::from(body)
+}
+
 /// One measured body shape.
 struct Shape {
     name: &'static str,
@@ -195,6 +232,9 @@ const FORM: &str = "application/x-www-form-urlencoded";
 const MULTIPART: &str = "multipart/form-data; boundary=----b56";
 const XML: &str = "application/xml";
 const TEXT: &str = "text/plain";
+const JSON_UTF16LE: &str = "application/json; charset=utf-16le";
+const JSON_UTF16: &str = "application/json; charset=utf-16";
+const XML_UTF16LE: &str = "application/xml; charset=utf-16le";
 
 /// JSON records whose `note` is `note(rng)`, to about `MIB` bytes.
 fn json_records(rng: &mut Rng, mut note: impl FnMut(&mut Rng) -> String) -> String {
@@ -379,7 +419,85 @@ fn shapes() -> Vec<Shape> {
     add("xml-nbsp-text", false, XML, xml);
     let body = json_records(&mut rng, |_| "١٢٣٤٥٦٧٨٩٠ ۱۲۳ ".repeat(10));
     add("json-records-unicode-digits", false, JSON, body);
+    let body = json_records(&mut rng, |rng| text(rng, &CJK, "", 200));
+    add("json-cjk-no-blanks", true, JSON, body);
+    wide_shapes(&mut rng, &mut out);
     out
+}
+
+/// UTF-16 and UTF-32 bodies and multipart fields (B61): each reading the
+/// CRS gets besides the bytes is text it reads, and the budget counts it.
+fn wide_shapes(rng: &mut Rng, out: &mut Vec<Shape>) {
+    let mut add = |name: &'static str, benign: bool, content_type: &'static str, body: Vec<u8>| {
+        out.push(Shape {
+            name,
+            benign,
+            content_type,
+            body: Bytes::from(body),
+        });
+    };
+    let bom = [0xFF_u8, 0xFE];
+    // Whole bodies: a byte-order mark, or a `charset` that names the order
+    // (one form) or does not (both forms, and the NUL-stripped mirror).
+    let body = json_records(rng, |rng| text(rng, &ASCII_WORDS, " ", 200));
+    add("u16-json-ascii", true, JSON, utf16(&body, true, &bom));
+    let body = json_records(rng, |rng| text(rng, &WORDS, " ", 200));
+    add("u16-json-unicode-prose", true, JSON, utf16(&body, true, &bom));
+    let body = json_records(rng, |rng| text(rng, &CJK, " ", 200));
+    add("u16-json-cjk-prose", true, JSON, utf16(&body, true, &bom));
+    let body = json_records(rng, |rng| text(rng, &CJK, "", 200));
+    add("u16-json-cjk-no-blanks", true, JSON, utf16(&body, true, &bom));
+    let body = json_records(rng, |rng| text(rng, &CJK, " ", 200));
+    add("u16le-json-cjk-prose", true, JSON_UTF16LE, utf16(&body, true, &[]));
+    let body = json_records(rng, |rng| text(rng, &CJK, " ", 200));
+    add(
+        "u16-json-cjk-prose-two-forms",
+        true,
+        JSON_UTF16,
+        utf16(&body, true, &[]),
+    );
+    let body = json_records(rng, |rng| text(rng, &ASCII_WORDS, " ", 200));
+    add("u16-json-ascii-two-forms", true, JSON_UTF16, utf16(&body, true, &[]));
+    let mut xml = String::from("<?xml version=\"1.0\" encoding=\"UTF-16\"?><feed>");
+    let mut index = 0usize;
+    while xml.len() < MIB / 2 {
+        let title = text(rng, &WORDS, " ", 60);
+        let summary = text(rng, &WORDS, " ", 400);
+        let _ = write!(
+            xml,
+            "<entry id=\"{index}\" lang=\"de\"><title>{title}</title><summary>{summary}</summary></entry>"
+        );
+        index += 1;
+    }
+    xml.push_str("</feed>");
+    add("u16-xml-unicode", true, XML, utf16(&xml, true, &bom));
+    add("u16le-xml-unicode", true, XML_UTF16LE, utf16(&xml, true, &[]));
+    // Multipart fields: a `charset` that names the order (one reading
+    // besides the bytes) or does not (two).
+    let le = |value: &str| utf16(value, true, &[]);
+    let be = |value: &str| utf16(value, false, &[]);
+    let cjk = |rng: &mut Rng| text(rng, &CJK, "", 2000);
+    let prose = |rng: &mut Rng| text(rng, &WORDS, " ", 2000);
+    let ascii = |rng: &mut Rng| text(rng, &ASCII_WORDS, " ", 2000);
+    let body = multipart_encoded(rng, "text/plain; charset=utf-16le", cjk, le);
+    add("u16-mp-le-cjk", true, MULTIPART, body.to_vec());
+    let body = multipart_encoded(rng, "text/plain; charset=utf-16", cjk, le);
+    add("u16-mp-bare-cjk-le", true, MULTIPART, body.to_vec());
+    let body = multipart_encoded(rng, "text/plain; charset=utf-16", cjk, be);
+    add("u16-mp-bare-cjk-be", true, MULTIPART, body.to_vec());
+    let body = multipart_encoded(rng, "text/plain; charset=utf-16le", prose, le);
+    add("u16-mp-le-prose", true, MULTIPART, body.to_vec());
+    let body = multipart_encoded(rng, "text/plain; charset=utf-16", prose, be);
+    add("u16-mp-bare-prose-be", true, MULTIPART, body.to_vec());
+    let body = multipart_encoded(rng, "text/plain; charset=utf-16", ascii, be);
+    add("u16-mp-bare-ascii-be", true, MULTIPART, body.to_vec());
+    // Crafted: three readings besides the bytes (a UTF-16 mark on a value
+    // whose `charset` is a bare `utf-32`), and the costliest bytes B61's
+    // review found, U+FFFD in the bytes and CJK in both forms.
+    let body = multipart_encoded(rng, "text/plain; charset=utf-32", cjk, |value| utf16(value, true, &bom));
+    add("u32-mp-utf16-mark-cjk", false, MULTIPART, body.to_vec());
+    let body = multipart_encoded(rng, "text/plain; charset=utf-16", |_| "\u{8080}".repeat(1000), le);
+    add("u16-mp-bare-80-80", false, MULTIPART, body.to_vec());
 }
 
 fn repo_root() -> PathBuf {
@@ -471,7 +589,8 @@ fn request(shape: &Shape, level: u8, n: usize, length: usize) -> RequestCtx {
 struct Inspected {
     /// CRS CPU time charged.
     spent: Duration,
-    /// Bytes the CRS was given, overlap included.
+    /// Text the CRS was handed: the bytes it was given, overlap included,
+    /// and the text of their other readings.
     bytes: u64,
     /// Whether the budget refused the request.
     refused: bool,
@@ -523,7 +642,7 @@ async fn inspect(engine: &WafEngine, shape: &Shape, body: &Bytes, level: u8, n: 
     }
     Inspected {
         spent: state.crs_body_spent(),
-        bytes: state.crs_body_bytes(),
+        bytes: state.crs_body_text(),
         refused,
         blocked_by,
     }
@@ -733,7 +852,8 @@ async fn crs_cpu_time_per_mib_of_body() -> TestResult {
     }
 
     println!(
-        "\nCRS CPU ms per MiB of body read (median / slowest run); ms of one window just under 64 KiB (slowest); \
+        "\nCRS CPU ms per MiB of text read (body bytes and their other readings; median / slowest run); ms of one \
+         window just under 64 KiB (slowest); \
          runs refused at the shipped keys ({DEFAULT_CRS_BODY_DEADLINE_MS} ms + \
          {DEFAULT_CRS_BODY_DEADLINE_MS_PER_MIB} ms/MiB, x {}). Fast: default scheduling. Efficiency: taskpolicy -b.\n",
         SHIPPED_FACTOR_TENTHS

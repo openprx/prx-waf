@@ -217,12 +217,105 @@ resumable scanner `crates/waf-engine/src/checks/multipart/stream.rs`
 | `MAX_PART_HEADER_LINES` | 32 lines per part header block | `BODY-200003` (`part_header_lines`) |
 | `MAX_PART_HEADER_LINE_BYTES` | 4096 bytes per part header line | `BODY-200003` (`part_header_line_bytes`) |
 | `MAX_FORM_ARGS` (`waf-common`) | members per window | the window's further members are folded into one more member |
+| field part and request `charset` (`stream.rs`) | ASCII-compatible or none: read as bytes; UTF-16 or UTF-32, declared on the part, on the request for a part without its own, or by byte-order mark: also transcoded, two readings at most, three when a mark of the other width opens a value whose `charset` fixes no byte order | a `Content-Type` the `charset` declaration rule refuses (§2.2: another name, two `charset` parameters, the word `charset` other than as the one parameter read, no media type, a backslash, a byte outside printable ASCII), a part `charset` other than a UTF-16 or UTF-32 request `charset`, UTF-16 or UTF-32 text that is not well-formed, or a `_charset_` field naming a charset that is not ASCII-compatible: `BODY-200003` (`part_charset`) on every host that reads bodies, counted under `multipart` / `part_charset` |
 
 No part is dropped. A limit exceeded is a strict error, refused like
-ModSecurity's rule 200003, and the scanner reads the rest of the body raw from
-there, so a host in `log_only_mode` still has CRS inspect every byte. The
-scanner carries one envelope across all inspection windows and holds at most
-about 12.5 KiB between them.
+ModSecurity's rule 200003 on every host that reads bodies; a Lane-1-only host
+refuses it in the charset floor (§2.2) with the same record, at the same
+window, as every other strict error a CRS host refuses (the `Content-Type`
+boundary errors, `no_parts` and every error the scanner finds in the body).
+The scanner reads the rest of the body raw from there, so a host in
+`log_only_mode` still has CRS inspect every byte; Lane 1 reads it as bytes. On such a
+host the window that holds the error is read by the rules too, as ModSecurity
+goes on after 200003 in `DetectionOnly`: the rule-hit audit log gets a 200003
+line for the refusal and the rules' own lines, and the window's result stays
+the refusal. A blocking host refuses before the rules read the window. The
+scanner carries one envelope across all inspection windows. Between them it
+holds, in heap (buffer capacity, which a flush does not shrink), about 128 KiB
+for the open field, whose fragment buffer grows once to twice the 64 KiB
+fragment; about 192 KiB with one transcoded reading, 256 KiB with two and 320
+KiB with three. One field is open at a time, whatever the part count.
+
+**Multipart part charsets.** A field's value is always shown as its bytes,
+which is how PHP and Werkzeug read it. Other origins decode it: ASP.NET Core
+and busboy by the part `charset`, ASP.NET Core by a byte-order mark first;
+Jetty by the part `charset`, else the `_charset_` field, else the request's
+`charset`; Tomcat and Django by the request's `charset` alone; Spring and
+commons-fileupload by the part `charset` through their own parameter readers.
+Tomcat decodes the part header block in the request's `charset` too; a UTF-16
+or UTF-32 header block holds a NUL in every ASCII character, and the rule that
+refuses a header line with a NUL (`invalid_part_header`) refuses it.
+A field is also transcoded, per part, when its `Content-Type` names UTF-16
+or UTF-32, when it has no `charset` and the request's `Content-Type` names
+one, or when its value opens with a UTF-16 or UTF-32 byte-order mark. A
+part's and a request's `Content-Type` are read by the declaration rule whole
+bodies use (§2.2, "The `charset` declaration"), and the names are one table:
+the UTF-16 and UTF-32 names on the table (`utf16`, `UTF_16`, `unicode`,
+`ucs-2`, `UnicodeBigUnmarked`, `utf_16_le`, `X-UTF-16LE-BOM` and the rest),
+matched on their letters and digits when the name holds no byte but letters,
+digits, `-`, `_` and `.`; a space, a tab or any other byte inside a name is
+refused (`unknown`), since Jetty and Undertow end an unquoted value at a space
+and read the name before it. Each fixes a byte order when every origin that
+accepts it reads it in one. An
+empty `charset` (`charset=`, `charset=""`) declares nothing. The
+field is read with the structured-body scanner's transcoder, in the mark's
+form first, and in the declared byte order where that differs; a `charset`
+that fixes no order (`utf-16`, `unicode`, `ucs-2`) is read in both orders,
+with a mark or without. A part that names another `charset` than such a request's is
+refused, since Tomcat and Django read it in the request's and Jetty in its
+own; so is a request `charset` the rule refuses, at offset 0. The parameter
+readers of Jetty, Spring and commons-fileupload treat a backslash, a quote and
+a missing media type each their own way, and can find a `charset` the RFC 9110
+reader does not; rather than follow each of them, the rule refuses every such
+shape. A CRS host refuses a part or request `charset` in its CRS phase; a
+Lane-1-only host refuses it in the charset floor (§2.2), from the scanner's
+signal, with the same record at the same window, and a blocking one refuses a
+request `charset` in the header phase. Bounds per reading are the transcoder's: under 4 bytes of a
+cut code unit and one surrogate carried between windows, text at most twice
+the bytes plus one character, fragmented at 64 KiB with a 4 KiB overlap like
+every field value. So the readings add at most about four times a field's
+bytes in text to what its bytes reading costs (six times with three
+readings), and nothing for an ASCII-compatible field.
+
+The CPU cost follows the text. Measured with a release build on a CRS-only
+host, one field per request (minimum of three runs, one at 10 MiB), base being
+the engine before part charsets were read:
+
+| Field | Base | With readings | Ratio |
+|---|---|---|---|
+| 64 KiB of bytes `0x80 0x80`, the costliest bytes, no `charset` | 231 ms | 226 ms | 1.0 |
+| the same, `charset=utf-16le` (one reading) | 229 ms | 342 ms | 1.5 |
+| the same, bare `charset=utf-16` (two readings) | 225 ms | 461 ms | 2.0 |
+| 64 KiB of ASCII, bare `charset=utf-16` | 5.7 ms | 224.5 ms | 39 |
+| 1 MiB of `0x80 0x80`, no `charset` | 3,875 ms | 3,841 ms | 1.0 |
+| the same, `charset=utf-16le` | 3,818 ms | 5,938 ms | 1.6 |
+| the same, bare `charset=utf-16` | 3,980 ms | 8,061 ms | 2.0 |
+| 1 MiB of ASCII, bare `charset=utf-16` | 112.6 ms | 3,877 ms | 34 |
+| 10 MiB (the gateway ceiling) of `0x80 0x80`, no `charset` | 45,227 ms | 39,274 ms | 0.9 |
+| the same, bare `charset=utf-16` | about the same as raw | 116,763 ms | 2.6 to 3.0 |
+| 10 MiB of ASCII, bare `charset=utf-16` | about 1,100 ms | 44,662 ms | about 40 |
+
+The worst case per body byte about doubles (2.6 times at 10 MiB), and ASCII
+declared as `utf-16` costs about 35 times what plain ASCII does, as much as the
+costliest bytes did before. A UTF-16LE field of CJK text, whose bytes are all
+at or above 0x80, costs about 5.9 s/MiB, and 8.1 s/MiB under a bare `utf-16`.
+The CRS body budget (§2.3) bounds this, and counts what causes it: each
+reading's text is added to the text the budget allows for, so a field read
+in two or three forms gets the allowance of the text it is read as, and
+benign UTF-16 uploads, which the calibration harness measures, are not
+refused for being read more than once.
+
+A `charset` is ASCII-compatible when every byte below 0x80 that stands alone
+is its ASCII character and no escape or shift sequence turns ASCII bytes into
+other text: UTF-8, ISO-8859, windows-125x, Shift_JIS and code page 932,
+EUC-JP, EUC-KR and code page 949, GBK, GB18030, Big5, KOI8, TIS-620, IBM866,
+Mac Roman and Mac Cyrillic, under their WHATWG labels. A trail byte below 0x80
+shows an ASCII character the origin does not read, so the bytes can only
+over-detect. Every other `charset` is refused rather than read: an origin that
+decodes UTF-7, an EBCDIC code page, ISO-2022 or HZ reads ASCII the bytes do
+not show (an escape inside a keyword is dropped on decoding). The CRS's own
+part-charset rules, 922100 and 922110, were never converted, so nothing else
+flags a part's charset. A file part's charset is not read.
 
 **Multipart residual: a file part without a part `Content-Type`.** formidable
 3.x (and koa-body and the frameworks built on it) reads a part that has a
@@ -261,7 +354,10 @@ streaming RPC types `application/connect+json`, `application/grpc+json` and
 byte `00` or `01`), which is sniffed, a root string opening it too (R11);
 `text/xml`, `application/xml` and `application/soap+xml` go to the XML scanner
 (upstream rule 200000), unless the body's first significant byte is `{` or `[`,
-in which case it is read as sniffed JSON. Any other type no processor claims
+in which case it is read as sniffed JSON. A `multipart/*` media type is read
+as multipart whatever its parameters name; when the header also names one of
+those XML types, the body is also read as XML beside the envelope, and that
+reading refuses nothing. Any other type no processor claims
 (missing, `text/plain`, `application/octet-stream`, and urlencoded, which then
 gets both processors) is *sniffed*: it is read as JSON when its first
 significant byte is `{` or `[` (whitespace, including NUL bytes and Unicode
@@ -304,10 +400,13 @@ readings. A routed XML body has no second reading: XML processors reject a NUL.
 type (`text/plain`, `application/octet-stream`, none) is read by its bytes
 alone, so `text/plain; charset=utf-7` with a UTF-7 JSON document is read as the
 raw UTF-7 bytes. There is no UTF-7 decoder, and a sniffed body never fails
-closed. An origin that decodes UTF-7 under a type no processor claims is
-outside what sniffing follows. The same holds for a declared UTF-16 or UTF-32
-`charset`: `text/plain; charset=utf-16le` is read by its bytes, so a UTF-16LE
-document that opens with U+3000 (`00 30 …`) is read as UTF-16BE. The JSON
+closed; the charset floor (§2.2) refuses `charset=utf-7` and every other name
+no table holds on every host that reads bodies, so this is a `log_only`
+host's reading. The same holds for a declared UTF-16 or UTF-32 `charset`:
+`text/plain; charset=utf-16le` is read by its bytes, so a UTF-16LE document
+that opens with U+3000 (`00 30 …`) is read as UTF-16BE by the scanner; Lane 1
+reads it in the declared order (§2.2), and a CRS-only host refuses it
+(`uncovered`). The JSON
 readers of Spring and ASP.NET Core do not accept these types, and `JSON.parse`,
 Python's `json` and Gson skip only JSON whitespace, so no known origin reads
 the other document. Under a JSON or XML type the same `charset` is refused
@@ -433,8 +532,9 @@ byte-order mark or a `charset` naming its encoding (it is transcoded), and
 every sniffed body. Once the JSON dialect fails, CRS is handed
 the rest of the body as text, JSON-unescaped once and fragmented like a long
 value, besides every quoted literal. The decision runs after CRS, so a body
-that also carries an attack keeps its CRS attribution, and it applies only
-where the host's CRS is on. A host in `log_only_mode` logs instead of
+that also carries an attack keeps its CRS attribution, and it applies where
+the host's CRS is on; `xml_encoding` and `xml_entity` apply on every host that
+reads bodies (§2.2, "Hosts without the CRS"). A host in `log_only_mode` logs instead of
 refusing. `uninspectable_body = "allow"` (default `"block"`) forwards such
 bodies, counted (`structured_body/opt_out_allow`) and WARNed at most every
 30 s, while CRS keeps reading their text. The key is global and is
@@ -1102,6 +1202,11 @@ A body is classed once, at its first window that brings bytes:
 | `text` | any other type not on `opaque_types` (a `+json` or `+xml` subtype never is), or none on a `POST`, or none on another method when the first window holds no NUL byte | every byte | the raw copies |
 | `opaque` | a type on `opaque_types`, or no (or an empty) `Content-Type` on a request other than a `POST` with a NUL byte in the first window, and the body does not open a JSON or XML document | none | the raw copies when the whole body is within `max_body_bytes`; otherwise nothing, counted and `degraded` |
 
+A `multipart` body whose `Content-Type` also names an XML type, which is read
+as XML beside its envelope (§1.3), is data in every byte, file-part payloads
+included, and Lane 1 reads its raw copies in every window, as for an XML body,
+besides `body(multipart-members)`.
+
 `opaque_types` defaults to `application/octet-stream`, `image/*`, `audio/*`,
 `video/*`, `font/*`, `application/pdf`, the archive and compression types,
 `application/wasm`, and the binary RPC framings `application/grpc`,
@@ -1139,18 +1244,147 @@ skipped such a body past 64 KiB. The same body sent as a `PUT`, or with any
 `opaque_types` type, is opaque. Clients should send a `Content-Type`
 (`application/octet-stream` at least) with binary uploads.
 
-**Text encodings.** A UTF-16 or UTF-32 body is decoded for Lane 1 (the
-`body(transcoded)` copy) in the encoding its first window decides: its byte
-order mark, else a UTF-16 or UTF-32 `charset`, else its zero-byte pattern.
-Every later window is decoded in that encoding on the code-unit grid of the
-body's start, whatever its own first bytes show and whatever offset it starts
-at. A bare `charset=utf-16` or `utf-32` names no byte order, and origins read
-it either way (ASP.NET Core, Python on x86 and `TextDecoder` little-endian,
-Java's decoders big-endian when there is no mark), so such a body without a
-mark is decoded in both, little-endian as `body(transcoded)` and big-endian as
-`body(transcoded-big-endian)`, as multipart field parts are. A body routed as
-JSON or XML keeps one order: its scanner reads a bare `utf-16` little-endian
-and refuses the big-endian pattern (§1.3).
+**Text encodings.** A UTF-16 or UTF-32 body is decoded for Lane 1 in the
+forms its first window decides, the first as `body(transcoded)` and each other
+one as `body(transcoded-utf-16le)`, `-utf-16be`, `-utf-32le` or `-utf-32be`.
+Each form also gets the copies the raw body gets, under its label with
+`-decoded` (URL-decoded once), `-decoded-recursive` and `-json-unescaped` (of
+the decoded-once copy for an urlencoded form), as an origin that decodes the
+text and then the form or the JSON reads it. Every later window is decoded in
+those forms on the code-unit grid of the body's start, whatever its own first
+bytes show and whatever offset it starts at.
+
+**The `charset` declaration.** One rule reads the `Content-Type` of a whole
+body, of a multipart request and of a part, by positive match; the first row
+that matches decides:
+
+| Value | Read as | Label |
+|---|---|---|
+| a byte outside printable ASCII other than a tab (`charſet`, a Latin-1 byte, a control byte) | refused | `not_printable` |
+| the word `charset`, in any case, more or fewer times than the RFC 9110 parameters named `charset` (`charset*=`, `charset*0=`, a `charset` inside a quoted value, `xcharset=`, the word in a boundary) | refused | `mentions` |
+| two `charset` parameters | refused | `several` |
+| no media type before the first `;` | refused | `no_media_type` |
+| a backslash in the parameter's raw value | refused | `escaped` |
+| no `charset`, or an empty one (`charset=`, `charset=""`) | undeclared | |
+| a name, unquoted once (double or single quotes), trimmed and lowercased, in the ASCII-compatible table (§1.3, with `binary`) | bytes | |
+| a name whose every byte is a letter, a digit, `-`, `_` or `.`, in the UTF-16 and UTF-32 table, matched on its letters and digits | UTF-16 or UTF-32 | |
+| any other name, a space, a tab or any other byte inside the name included | refused | `unknown` |
+
+A single-quoted value is unquoted like a double-quoted one, as CRS-920480
+reads it: `'utf-8'` is bytes and `'utf-16le'` is UTF-16LE. An origin that
+keeps the quotes sees an unknown name and falls back to its ASCII-compatible
+default, which the raw copy covers. No suffix is stripped and a quote on one
+side only is kept, so `"utf-16le:2024"`, `'utf-8` and `utf8mb4` are unknown.
+The UTF-16 and UTF-32 table holds
+the UTF-16 and UTF-32 names on the table, matched on their letters and digits
+when the name holds no byte but letters, digits, `-`, `_` and `.`; a space, a
+tab or any other byte inside a name is refused (`unknown`), since Jetty and
+Undertow end an unquoted value at a space and read the name before it
+(`utf-16 le` is `utf-16`, big-endian, to them). No family ends a value at
+`-`, `_` or `.`. A name joins the ASCII-compatible table only if its bytes are
+letters, digits, `-`, `_`, `.` or `:` and every prefix before a `:` is
+ASCII-compatible or unknown to every origin (Python's `multipart` and
+Werkzeug end a value at `:`), and the UTF-16 and UTF-32 table only if its
+bytes are letters, digits, `-`, `_` or `.`. Each name has the byte order it
+fixes when every origin that accepts it reads it in one (`utf-16le`,
+`UnicodeLittleUnmarked`, `utf_16_le`), and none when they differ: a bare `utf-16` is little-endian to
+ASP.NET Core, Python on x86 and `TextDecoder` and big-endian to Java without a
+mark, `unicode` is big-endian to Java and little-endian to .NET, `ucs-2` names
+no order in its standard.
+
+**The forms.** A body is read in one order only when its `charset` fixes it
+and a byte-order mark, if there is one, agrees. Otherwise it is read in the
+mark's form, which `TextDecoder` and .NET's `StreamReader` read, and in both
+orders of the width its `charset` names, routed as JSON or XML or not: Java's
+`String` readers decode a bare `utf-16` JSON body big-endian without looking
+at it, ASP.NET Core little-endian. A mark against the order the `charset`
+fixes is read in both forms too (Java's `UTF-16LE` and Python's `utf-16-le`
+read the declared order and the mark as a character). Without a UTF-16 or
+UTF-32 `charset` the mark decides; with no mark either, the zero-byte pattern,
+which the sender steers (CJK text shows the other order's pattern), names the
+width, read in both orders, or in the order it shows when the body is routed
+as JSON or XML, as its scanner holds it. A mark or a pattern adds forms and
+never removes one the `charset` implies, and a pattern is not consulted under
+a UTF-16 or UTF-32 name. Three forms is the most: the mark's and both orders
+of the width named, and more than two needs a mark of the other width. The
+JSON and XML scanner keeps one order (one document is lexed once), and a
+routed body whose mark contradicts the order its `charset` fixes is
+uninspectable (`charset`), refused as `BODY-200002` on CRS hosts (§1.3).
+
+**The charset floor.** A request whose declaration is refused is refused on
+every host that reads bodies, Lane-1-only hosts included, after the CRS, so a
+request the CRS refuses first (CRS-920470 for a parameter it does not allow,
+for example) keeps the CRS's attribution. A multipart request is refused as
+`BODY-200003` (`part_charset`) instead, as a part is (§1.3); on a host
+without the CRS the floor also refuses every other strict multipart error a
+CRS host refuses (§1.3), through the same decision, with the same record at
+the same window. Every request the floor refuses is already refused by the
+CRS on a default CRS host, except quote shapes that CRS-920480 reads past: a
+quote on one side only (`'utf-8`) and a quote inside quotes
+(`charset=""utf-16le`, `charset="'utf-16le'"`, `charset='"utf-16le"'`), with
+any name inside. CRS-920470, 920480 and 920530 admit these and the floor
+refuses them as `unknown`; the floor is the stricter side, and no client sends
+them. On a CRS-only
+host, where only the JSON and XML scanner reads a body as text and in one
+order, a UTF-16 or UTF-32 `charset` is refused as `uncovered` unless the body
+is routed as JSON or XML and the `charset` fixes the order: an unrouted body,
+or a bare `utf-16` JSON body, which .NET's `Encoding.Unicode` sends, is
+refused there and read on every host with a Lane 1 detector.
+
+| | `BODY-CHARSET-001` |
+|---|---|
+| Rule name | `Request body charset not inspectable` |
+| Status | `403` |
+| `phase` | `owasp` |
+| Detail | `request Content-Type charset cannot be read as an origin may read it (<label>)`, the label from the table above or `uncovered`, never the header value |
+| Community report | no |
+| Counter | `{subsystem="request_body",limit="charset"}`, once per request |
+| WARN | at most one line per 30 s, with a process total, the host and the path |
+
+* **When.** A blocking host refuses the request in the header phase, before a
+  body byte is forwarded or a `100-continue` is answered. A `log_only` host
+  logs and counts it once, at the first window that brings body bytes, and
+  the phase runs on; a body-less request logs nothing. A window in which an
+  earlier phase logs a decision of its own returns that decision, and the
+  floor logs at the next window. On a `log_only` host a phase that logs a
+  window first returns its decision, so a one-window request that another
+  rule logs is neither logged nor counted by the floor.
+* **No key.** `log_only` is the escape; a name that should be read is added
+  to a table, with the origins that accept it and how each reads it.
+* **What it does not cover.** An origin configured with a default charset
+  that is not ASCII-compatible (Django `DEFAULT_CHARSET`, a servlet's default
+  encoding) reads an undeclared body otherwise, and an application that takes
+  its charset from elsewhere (a hardcoded one, the query string) is not seen;
+  the multipart `_charset_` field is. A `log_only` host reads a refused
+  declaration as undeclared. A field after a strict multipart error, on every
+  host type, is read as bytes. A floor refusal that another phase logs first,
+  in a one-window request, is neither logged nor counted by the floor (§8).
+  `uninspectable_body = "allow"` forwards a mark against the order a routed
+  `charset` fixes, and, on Lane-1-only hosts too, an XML document's own
+  encoding off the XML allowlist (`xml_encoding`) and its entity declarations
+  (`xml_entity`); `over_data_limit = "allow"` stops Lane 1 at the limit, so
+  later forms go unread. An opaque-typed body over `lane1.max_body_bytes` is
+  not read by Lane 1, whatever its charset (R-B58-1). A future origin that
+  gives a listed name another meaning, or a JDK-only fixed name (`UnicodeBig`,
+  `X-UTF-32BE-BOM`, `UTF-32LE-BOM`) another default, reopens that name.
+  Lane-1-only hosts refuse unusual names they did not refuse before
+  (`utf8mb4`, `ISO8859_1`, vendor labels), and, as CRS hosts do, every strict
+  multipart error, XML that declares an encoding off the XML allowlist
+  (`windows-1252`, `Shift_JIS`), UTF-32 or EBCDIC XML, and XML whose DOCTYPE
+  has an entity or attribute-list declaration or an external subset. A
+  multipart part that an application binds through a typed converter (Spring
+  `@RequestPart`, Jersey `@FormDataParam`) is decoded by Jackson or an XML
+  parser from its own bytes: a byte-order mark, a zero-byte pattern, an XML
+  declaration. The WAF reads a field's mark and declared `charset` but not its
+  pattern or XML declaration, and reads a file part's content only as its raw
+  bytes. The root part of a `multipart/related` request is read as XML only
+  through the whole-body reading of a request whose `Content-Type` names an
+  XML type; its XML conditions are not decided inside the envelope. A field
+  part's `Content-Transfer-Encoding` (`base64`, which Django
+  decodes; `quoted-printable`, which Go decodes) is not decoded. CRS hosts
+  refuse it through CRS-922120 at paranoia level 1; Lane-1-only hosts, and CRS
+  hosts with that rule off, read it encoded. Rows for these residuals follow
+  at release preparation.
 
 A window's counted bytes are its new bytes: the 4 KiB it repeats from the
 previous window are not counted twice. The window that takes the request over
@@ -1534,8 +1768,23 @@ without the percent-encoding.
   scanned.
 * **Hosts without the CRS.** The scanner also runs there, on every window of a
   body, so that the data limit can class and count it and Lane 1 gets its
-  members copy. It refuses nothing there and counts no structured-body signal;
-  a JSON or XML body it cannot read simply renders nothing.
+  members copy. A JSON or XML body it cannot read renders nothing, and is not
+  refused for that, with two exceptions on a host where a Lane 1 detector is
+  on. A routed XML body whose own encoding is off the XML allowlist (a UTF-32
+  or EBCDIC signature, or an XML declaration whose `encoding` is off the
+  allowlist or disagrees with the bytes), or whose DOCTYPE declares an entity
+  or an attribute list or names an external subset, is decided by
+  `content_security.uninspectable_body` as on a CRS host: `block` refuses it
+  with `BODY-200002` and the condition's label (`xml_encoding` first when both
+  are met), `allow` forwards it, counted under `structured_body/opt_out_allow`.
+  Lane 1 cannot read such a body as an origin does: an EBCDIC or ISO-2022
+  document decodes to other text than its bytes show, and the scanner never
+  expands an entity reference that a parser joins into other text. Each is
+  decided at the window that met it, whatever the scanner met first (a
+  `charset` off the XML allowlist does not mask it), once per request, counted
+  once under `structured_body/xml_encoding` or `xml_entity`; a `log_only` host
+  logs it once. Every other structured-body condition counts nothing there:
+  Lane 1 reads those bodies itself.
 
 ### 2.3 The CRS body budget
 
@@ -1551,27 +1800,56 @@ config that omits the keys and one that spells them out behave identically.
 
 | Key | Default | Applies to | Exceed |
 |---|---|---|---|
-| `owasp.body_deadline_ms` + `body_deadline_ms_per_mib` | (100 ms + 9100 ms per MiB) x the host's paranoia factor: 1.0 / 2.0 / 2.5 / 2.5 at levels 1 / 2 / 3 / 4 (`0` = off, each key) | CRS CPU over body windows per request | **reject** — `403`, rule `CRS-LIMIT-001`, once the CRS has read 64 KiB of body |
+| `owasp.body_deadline_ms` + `body_deadline_ms_per_mib` | (100 ms + 2900 ms per MiB of body text the CRS reads: the bytes and each further reading of them) x the host's paranoia factor: 1.0 / 2.0 / 2.5 / 2.5 at levels 1 / 2 / 3 / 4 (`0` = off, each key) | CRS CPU over body windows per request | **reject** — `403`, rule `CRS-LIMIT-001`, once the CRS has read 64 KiB of body |
 
 **What it bounds.** The CRS reads every body window (§1.2) with linear-time
 engines, so its cost per request grows with the body, and the rate depends on
 the body's shape and on the host's paranoia level. On the reference host
-(below), performance cores: about 0.2 s per MiB of ordinary ASCII JSON at
-level 1; 0.7-1.6 s per MiB of JSON, form, multipart or XML whose values are
-Unicode prose at level 1, and up to about 3.1 s, 3.7 s and 3.4 s at levels 2,
-3 and 4, where more rules run (levels 3 and 4 are within run-to-run noise of
-each other). Crafted bodies cost more: non-ASCII text next to the characters
-the CRS patterns key on (angle brackets, slashes, blanks, digits) in long
-parsed values reaches 2.9 s per MiB at level 1, about 1.8 times the benign
-worst, and 4.6-4.9 s at levels 2 to 4, about 1.3-1.5 times the benign worst
-there, while matching no rule. Nothing used to stop that, so a large body
-cost CPU in proportion to its size.
+(below), performance cores: about 0.25 s per MiB of ordinary ASCII JSON at
+level 1; 0.15-0.35 s per MiB of JSON, form, multipart or XML whose values are
+Unicode prose at level 1, and up to about 0.55 s, 0.5 s and 0.6 s at levels
+2, 3 and 4, where more rules run (levels 2 to 4 are within run-to-run noise
+of each other). Crafted bodies cost more: non-ASCII letters between angle
+brackets in one long parsed value reach 1.3 s per MiB at level 1, about 3.7
+times the benign worst, and 1.3-1.6 s at levels 2 to 4, about 2.4-3.1 times
+the benign worst there, while matching no rule. Nothing used to stop that, so
+a large body cost CPU in proportion to its size. These are the costs since
+the CRS regexes read their class escapes as ASCII (below); before, Unicode
+prose cost six to eight times what ASCII JSON does.
 
 **How the budget is sized.** Each request gets a CRS allowance of the host's
 paranoia factor times `body_deadline_ms` plus `body_deadline_ms_per_mib` for
-every MiB of body the CRS has been given, the 4 KiB overlap each window
-replays included; the bytes are added when a window is fed, so the allowance
-grows with the body. Over it the request is refused.
+every MiB of body text the CRS has been handed; it is added when a window is
+fed, so the allowance grows with the body. Over it the request is refused.
+
+* **The text** of a window is its bytes, the 4 KiB overlap each window
+  replays included, plus the text of every other reading the WAF gives the
+  CRS of them, each reading counted (B61): a UTF-16 or UTF-32 body
+  transcoded to UTF-8 (§2.2), and the NUL-stripped bytes its mirror reads;
+  and each UTF-16 or UTF-32 reading of a multipart field value (§1.3). A
+  body read only as its bytes counts its bytes, as before. The bytes count
+  at their size; their text is the same, or larger where U+FFFD replaces
+  bytes that are not UTF-8, and the harness measures the rate in the same
+  unit, so that cost is in it. A reading counts the UTF-8 it produced:
+  at most 1.5 bytes per byte read for UTF-16 (a CJK character, or a U+FFFD
+  for a lone surrogate), at most one for UTF-32.
+* **How many readings.** The specification caps them (§1.3, §2.2): a whole
+  body is read as its bytes, in one transcoded form, and, when its zero
+  bytes alone name that form (a sniffed body), as its mirror, at most 3.5
+  times its bytes in text; a field value is read as its bytes and in at
+  most three transcoded forms, three only when a byte-order mark of the
+  other width opens a value whose `charset` fixes no byte order. The
+  readings read a window's new bytes, never the overlap. So the text of a
+  body is at most about five times its bytes (a field value: its bytes, two
+  UTF-16 forms at 1.5 and one UTF-32 at 1). The budget grows with the text
+  the CRS reads, which is at most a fixed small multiple of the body size,
+  so the bound stays linear in the body: a UTF-16 field whose `charset`
+  names the byte order is read twice (about 2.5 times its bytes for CJK,
+  1.5-2 for Latin prose), one whose `charset` does not, three times (about
+  4 times for CJK).
+* **The floor** (below) counts the body's bytes, never the text of their
+  readings: a small body is never refused because it is read more than
+  once.
 
 * **The level** is the one the CRS evaluates the request at: the host's
   `defense_json.owasp_paranoia`, or 1 when the host sets none (there is no
@@ -1582,20 +1860,33 @@ grows with the body. Over it the request is refused.
   configuration: each is the costliest benign shape's CRS time at that level
   over the same at level 1, medians on the performance cores, rounded up to a
   tenth, and never below the factor of the level beneath it, since a level
-  evaluates every rule of the levels below. Measured over five runs: 1.99,
-  2.34 and 2.14 at levels 2, 3 and 4, which gives 2.0, 2.4 and 2.4; a single
-  later run measured 2.47 at level 3. Levels 3 and 4 ship 2.5 for margin
-  against that run-to-run noise; a larger factor never creates a refusal.
-  The efficiency cores give 1.98, 2.28 and 2.27 over five runs, inside the
-  same factors. The keys set the level 1 budget.
-* **The rate** (`body_deadline_ms_per_mib`, default 9100) is 1.5 times the
+  evaluates every rule of the levels below. The shipped factors, 2.0, 2.5
+  and 2.5 at levels 2, 3 and 4, were measured before the CRS read its class
+  escapes as ASCII (below): 1.99, 2.34 and 2.14 over five runs, one later run
+  2.47 at level 3, and 2.5 for margin against that noise. Since then the
+  ratios are lower: 1.58, 1.52 and 1.67 in the run tabled below, which gives
+  1.6, 1.6 and 1.7 (1.21, 1.26 and 1.27 on the efficiency cores), and 1.2,
+  1.4 and 1.4 in a second run. The factors are kept: they are above every
+  ratio measured, and a larger factor never creates a refusal. The keys set
+  the level 1 budget.
+* **The rate** (`body_deadline_ms_per_mib`, default 2900) is 1.5 times the
   costliest benign shape at level 1 on the efficiency cores, its slowest run,
-  rounded up to 100 ms: 6002 ms per MiB, JSON records of Unicode prose with
-  no-break spaces (`json-comments-nbsp`).
+  rounded up to 100 ms. Since the budget counts the text of every reading
+  (B61), the harness also measures UTF-16 and UTF-32 bodies and form fields,
+  and the costliest benign shape is one of them: a UTF-16 CJK field whose
+  `charset` names no byte order, read as its bytes and in two forms, 1929 ms
+  per MiB of text at its slowest on the efficiency cores (1-minute load
+  average 9-29), which gives 2900. Every body read only as its bytes costs
+  less in that run (1430, `json-cjk-no-blanks`). Before, B62 sized the rate
+  on the bodies read only as their bytes: 1767 ms per MiB, JSON records of
+  Unicode prose with no-break spaces (`json-comments-nbsp`), in B62's run
+  tabled below (load 18-26), gave 2700; a second B62 run, at a load of
+  18-71, measured 1440 ms per MiB (`json-unicode-prose`). Before the CRS
+  read its class escapes as ASCII the same method gave 9100.
 * **The reference host** is the development machine the figures below were
   taken on: an Apple M2 Max, 8 performance and 4 efficiency cores, macOS. The
   efficiency cores stand in for slower server hardware: the same body costs
-  2.5-4.7 times as much CPU time there at level 1 (2-5 times over every
+  3.8-5.2 times as much CPU time there at level 1 (1.8-5.4 times over every
   shape and level). On hardware slower than that, or where a busy SMT
   sibling slows a core, re-run the harness (below) and raise the rate.
 
@@ -1603,23 +1894,30 @@ What that leaves, per level, for the costliest benign body:
 
 | Level | Budget per MiB | Benign worst, performance cores | Benign worst, efficiency cores (slowest run) | Headroom on efficiency cores |
 |---|---|---|---|---|
-| 1 | 9.1 s | 1.6 s | 6.0 s | 1.5x |
-| 2 | 18.2 s | 3.1 s | 12.4 s | 1.5x |
-| 3 | 22.8 s | 3.7 s | 13.2 s | 1.7x |
-| 4 | 22.8 s | 3.4 s | 13.4 s | 1.7x |
+| 1 | 2.9 s | 0.34 s (0.59 s) | 1.8 s (1.93 s) | 1.6x (1.5x) |
+| 2 | 5.8 s | 0.54 s (0.78 s) | 2.2 s (2.53 s) | 2.6x (2.3x) |
+| 3 | 7.25 s | 0.52 s (0.78 s) | 2.3 s (2.60 s) | 3.2x (2.8x) |
+| 4 | 7.25 s | 0.57 s (0.78 s) | 2.3 s (2.62 s) | 3.2x (2.8x) |
 
-**A backstop, not a fix.** The budget does not make the CRS cheaper. It is
+Outside brackets: B62's run, bodies read only as their bytes. In brackets:
+per MiB of text, with the UTF-16 multipart fields, in the run of the text
+count (below), where they are the benign worst at every level.
+
+**A backstop, not a fix.** The budget does not make the CRS cheaper; the
+ASCII class escapes (below) did, and the rate was measured after them. It is
 sized above the benign cost on slow cores, so on the reference host's
-performance cores it refuses only a body that costs about six times the benign
-worst per byte, and on its efficiency cores one that costs 1.5 times as much.
-The crafted shapes above stay inside it at every level on the performance
-cores; on the efficiency cores the costliest of them pass it at level 1 and
-come within a few percent of it at level 2, and are refused, which is
-acceptable because they match no rule. They cost up to twice the benign worst,
-so on a host slower than the efficiency cores the margin between them and
-benign traffic narrows first. The cost itself is what the change giving the
-CRS regexes ASCII word boundaries (B62, below) lowers; the rate and the
-factors are then measured again and lowered with it.
+performance cores it refuses only a body that costs about five times the
+benign worst per MiB of text at level 1 (eight times the worst of the bodies
+read only as their bytes), and on its efficiency cores one that costs 1.5
+times as much (more at levels 2 to 4, whose factors sit above the measured
+ratios). The crafted shapes above stay inside it at every level on
+the performance cores. On the efficiency cores the costliest of them exceed
+it at level 1: in B62's run at its keys (2700 ms per MiB) five were refused
+there in one to all three of their runs (non-ASCII letters between angle
+brackets, or no-break spaces, in one long value), which is acceptable
+because they match no rule; at levels 2 to 4 none was. They cost up to about four times the benign
+worst, so on a host slower than the efficiency cores the margin between them
+and benign traffic narrows first.
 
 **What is charged.** The CPU time of the thread that runs each body window's
 CRS evaluation, summed over the request's windows. The header phase is not
@@ -1639,21 +1937,21 @@ is the inspection clock Lane 1's deadline uses (§2.2).
 
 **A request under 64 KiB of body is never refused for time.** The budget
 refuses only once the CRS has been given at least 64 KiB of body, the window
-being read included. Below that the time is still charged, so a request that
+being read included, whatever its readings. Below that the time is still charged, so a request that
 reaches 64 KiB with its allowance already spent is refused at the first check
 of the window that reaches it. The 64 KiB is fixed, not a configuration key.
 What that leaves unbounded is one window's worth: a body just under 64 KiB
-costs at most 108 ms of CRS time at level 1 on the reference host's
-performance cores for the benign shapes, and 204 ms, 302 ms, 343 ms and
-332 ms at levels 1 to 4 for the costliest crafted ones (413 ms benign and
-758 ms, 1225 ms, 1339 ms and 1310 ms crafted on its efficiency cores).
+costs at most 23 ms of CRS time at level 1 on the reference host's
+performance cores for the benign shapes, and 82 ms, 87 ms, 106 ms and 87 ms
+at levels 1 to 4 for the costliest crafted ones (122 ms benign and 394 ms,
+350 ms, 346 ms and 327 ms crafted on its efficiency cores).
 
 **What a refusal does.**
 
 * The request is refused with `403`, rule `CRS-LIMIT-001`, `phase = owasp`,
-  with a detail naming the keys, the allowance, the time spent and the MiB
-  read. It is not reported to the community feed: the client went over a limit,
-  it was not seen attacking.
+  with a detail naming the keys, the allowance, the time spent, the MiB of
+  body read and the MiB of text read. It is not reported to the community
+  feed: the client went over a limit, it was not seen attacking.
 * A window whose evaluation had already settled the verdict before the budget
   ran out keeps that verdict and its rule: a `deny` rule that matched, or an
   anomaly score at the threshold. Only an evaluation still short of a verdict
@@ -1678,20 +1976,29 @@ with no time limit, as before, and the load logs a WARN saying the budget is
 or 10 to 10000, `body_deadline_ms_per_mib` is at most 60000.
 
 **Bound at the defaults.** CRS body work is at most the factor times (100 ms
-plus 9100 ms per MiB of body read), plus one rule and one window's view. The
+plus 2900 ms per MiB of text read), plus one rule and one window's view. The
 body data limit (§2.2) comes first: a body whose counted data passes 1 MiB is
 refused with 413 at the window that crosses it, so the CRS reads at most 1 MiB
-of a parsed or text body, 1.06 MiB with the overlap: about 9.8 s at level 1,
-19.5 s at level 2 and 24.4 s at levels 3 and 4. The data limit does not count
-multipart file payloads or `opaque_types` bodies, and it does not stop the CRS
-with `over_data_limit = "allow"`, with `max_data_bytes = 0` or in a `log_only`
+of a parsed or text body, 1.06 MiB with the overlap: about 3.2 s at level 1,
+6.4 s at level 2 and 8.0 s at levels 3 and 4 for a body read only as its
+bytes. Every reading beside the bytes is of counted data (a UTF-16 or
+UTF-32 body or field value; file payloads are read only as their bytes),
+so its text adds at most four times that 1 MiB: at most about 5.1 MiB of
+text, 14.8 s at level 1, 29.6 s at level 2 and 37.0 s at levels 3 and 4,
+for a crafted body. The data limit does not count multipart file payloads or
+`opaque_types` bodies, and it does not stop the CRS with
+`over_data_limit = "allow"`, with `max_data_bytes = 0` or in a `log_only`
 host. There the budget is the only bound on the 10 MiB the gateway inspects by
-default (§1.2): about 97 s at level 1, 194 s at level 2 and 243 s at levels 3
-and 4, the overlap included. That ceiling is loose because it sits above the
-benign cost of slow cores; what it rules out is a body that costs more per
-byte than 1.5 times the benign worst there.
+default (§1.2): about 31 s at level 1, 62 s at level 2 and 78 s at levels 3
+and 4, the overlap included, for a body read only as its bytes, and, for a
+crafted one whose every byte is a field value read in three forms, about
+50.7 MiB of text: 147 s, 294 s and 368 s. That ceiling is loose because it
+sits above the benign cost of slow cores; what it rules out is a body that
+costs more per MiB of text than 1.5 times the benign worst there. The
+crafted multipart shapes the harness measures (below) cost at most 3.3 s per
+MiB of text on the efficiency cores, and none was refused.
 
-**Measured: CRS CPU time per MiB of body.** One command prints the table
+**Measured: CRS CPU time per MiB of text.** One command prints the table
 below and the factors and rate derived from it:
 
 ```text
@@ -1703,7 +2010,8 @@ CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
 inspects 1 MiB bodies as the gateway inspects them, 64 KiB windows with the
 4 KiB overlap, with the shipped CRS at paranoia levels 1 to 4 and Lane 1,
 Lane 2 and the body data limit off. The figure is the budget's own charge
-divided by the bytes the CRS read. The performance-core column runs in the
+divided by the text the CRS read, the unit the allowance counts; for a body
+read only as its bytes that is its bytes. The performance-core column runs in the
 test process at the default scheduling class, 5 runs per shape and level;
 the efficiency-core column runs in one child per level started under
 `taskpolicy -b`, which macOS confines to the efficiency cores, 3 runs each
@@ -1712,51 +2020,204 @@ That the children ran on the efficiency cores was checked two ways: `ps -M`
 showed their threads at priority 4 against the parent's 31, and the same
 shape costs 2-5 times as much CPU time in the efficiency column. Release
 build with LTO off and 16 codegen units, the four children and the parent
-running at once, load 24-54 on 12 cores (8 performance, 4 efficiency). No
-benign run was refused at the shipped keys in either column. Medians, CPU
-ms per MiB:
+running at once, load 18-26 on 12 cores (8 performance, 4 efficiency).
+No benign run was refused at the keys of the time (9100 ms per MiB), nor in
+B62's second run at its keys (2700 ms per MiB, load 18-71, its
+efficiency-core children slowed to 39 minutes by other work on the host),
+in either column. Medians, CPU ms per MiB:
 
 | Shape | PL1 | PL2 | PL3 | PL4 | PL1 eff. | PL2 eff. | PL3 eff. | PL4 eff. |
 |---|---|---|---|---|---|---|---|---|
-| json-ascii | 206 | 326 | 316 | 325 | - | - | - | - |
-| json-unicode-prose | 1190 | 2249 | 2523 | 2549 | 4444 | 8708 | 8757 | 8812 |
-| json-unicode-long-strings | 1577 | 2499 | 2797 | 2865 | 4100 | 6692 | 7298 | 7339 |
-| json-cms-rich-text | 1394 | 2570 | 2888 | 3381 | 3660 | 11059 | 12765 | 12705 |
-| json-one-article | 1379 | 3135 | 3697 | 3060 | 3512 | 10685 | 12014 | 11933 |
-| json-comments-nbsp | 1230 | 2362 | 2988 | 2632 | 5598 | 8728 | 9001 | 9168 |
-| form-ascii | 157 | 230 | 264 | 286 | 642 | 847 | 838 | 824 |
-| form-unicode | 703 | 1388 | 1539 | 1852 | 3324 | 5032 | 6997 | 6972 |
-| multipart-unicode-fields | 1280 | 2482 | 2947 | 3074 | 4495 | 10944 | 7932 | 7690 |
-| xml-unicode | 1155 | 2190 | 2401 | 2405 | 4363 | 6350 | 8830 | 8892 |
-| text-ascii | 5 | 5 | 5 | 5 | 18 | 21 | 24 | 10 |
-| text-unicode-prose | 7 | 7 | 7 | 8 | 29 | 21 | 28 | 17 |
-| crafted: json-many-short-members | 142 | 187 | 201 | 204 | 530 | 698 | 646 | 862 |
-| crafted: json-cjk-no-blanks | 1089 | 1922 | 2441 | 2169 | 4280 | 6915 | 9225 | 9193 |
-| crafted: form-many-short-params | 284 | 349 | 430 | 361 | 709 | 1490 | 1401 | 1043 |
-| crafted: multipart-many-tiny-parts | 100 | 155 | 190 | 165 | 220 | 610 | 484 | 580 |
-| crafted: xml-many-attributes | 32 | 49 | 60 | 53 | 74 | 202 | 176 | 198 |
-| crafted: text-cjk-no-blanks | 4 | 4 | 4 | 4 | 9 | 9 | 16 | 20 |
-| crafted: text-punctuation | 3 | 4 | 5 | 4 | 14 | 10 | 18 | 20 |
-| crafted: json-one-string-lt-slash-e | 2880 | 3921 | 4877 | 4157 | 8637 | 16346 | 19014 | 19166 |
-| crafted: json-one-string-angle-cjk | 2815 | 4308 | 4737 | 4094 | 9953 | 16572 | 15353 | 15391 |
-| crafted: json-one-string-lt-e | 2727 | 4571 | 4576 | 4936 | 7900 | 15870 | 18036 | 18047 |
-| crafted: json-records-lt-slash-e | 1397 | 2552 | 2838 | 2811 | 5696 | 10346 | 11484 | 11494 |
-| crafted: json-one-string-nbsp | 2263 | 3272 | 4374 | 3781 | 8000 | 13927 | 12409 | 12574 |
-| crafted: json-records-a-nbsp | 1771 | 2773 | 3096 | 3162 | 5448 | 10044 | 13745 | 13889 |
-| crafted: json-records-unicode-spaces | 1723 | 2656 | 3208 | 2879 | 5454 | 11241 | 10144 | 10160 |
-| crafted: xml-nbsp-text | 2051 | 2990 | 4215 | 3297 | 7925 | 12884 | 13004 | 13057 |
-| crafted: json-records-unicode-digits | 1399 | 2111 | 2733 | 2356 | 5504 | 5973 | 11689 | 11719 |
+| json-ascii | 242 | 274 | 314 | 376 | 1005 | 1397 | 1552 | 1556 |
+| json-unicode-prose | 309 | 400 | 440 | 519 | 1596 | 2076 | 2157 | 2179 |
+| json-unicode-long-strings | 269 | 337 | 365 | 450 | 1272 | 1600 | 1694 | 1702 |
+| json-cms-rich-text | 257 | 324 | 347 | 412 | 1176 | 1486 | 1531 | 1534 |
+| json-one-article | 263 | 342 | 376 | 413 | 1236 | 1541 | 1558 | 1579 |
+| json-comments-nbsp | 344 | 542 | 522 | 573 | 1716 | 1949 | 1894 | 1884 |
+| form-ascii | 158 | 247 | 250 | 273 | 681 | 900 | 965 | 977 |
+| form-unicode | 155 | 233 | 217 | 237 | 597 | 890 | 894 | 892 |
+| multipart-unicode-fields | 248 | 371 | 329 | 365 | 932 | 1396 | 1434 | 1448 |
+| xml-unicode | 224 | 306 | 351 | 333 | 1003 | 1284 | 1297 | 1296 |
+| text-ascii | 4 | 5 | 5 | 5 | 21 | 23 | 25 | 22 |
+| text-unicode-prose | 7 | 7 | 9 | 7 | 24 | 33 | 32 | 35 |
+| crafted: json-many-short-members | 120 | 202 | 253 | 230 | 628 | 973 | 476 | 546 |
+| crafted: json-cjk-no-blanks | 320 | 450 | 530 | 479 | 1589 | 2014 | 2181 | 2130 |
+| crafted: form-many-short-params | 282 | 353 | 435 | 388 | 1295 | 1077 | 907 | 904 |
+| crafted: multipart-many-tiny-parts | 101 | 149 | 194 | 170 | 443 | 336 | 617 | 665 |
+| crafted: xml-many-attributes | 33 | 51 | 62 | 55 | 143 | 220 | 244 | 250 |
+| crafted: text-cjk-no-blanks | 4 | 4 | 4 | 4 | 14 | 16 | 22 | 23 |
+| crafted: text-punctuation | 3 | 4 | 6 | 4 | 6 | 20 | 16 | 13 |
+| crafted: json-one-string-lt-slash-e | 1263 | 1339 | 1626 | 1351 | 4593 | 4626 | 3515 | 3342 |
+| crafted: json-one-string-angle-cjk | 908 | 960 | 972 | 964 | 3394 | 3135 | 2999 | 2953 |
+| crafted: json-one-string-lt-e | 1079 | 1182 | 1195 | 1181 | 3324 | 3454 | 4994 | 5078 |
+| crafted: json-records-lt-slash-e | 489 | 613 | 621 | 722 | 1387 | 2722 | 1829 | 1611 |
+| crafted: json-one-string-nbsp | 687 | 771 | 775 | 926 | 2987 | 1632 | 1843 | 2008 |
+| crafted: json-records-a-nbsp | 338 | 486 | 478 | 480 | 1732 | 1908 | 2021 | 2051 |
+| crafted: json-records-unicode-spaces | 335 | 493 | 468 | 478 | 836 | 2080 | 2163 | 2190 |
+| crafted: xml-nbsp-text | 633 | 714 | 715 | 717 | 1354 | 3149 | 3140 | 3142 |
+| crafted: json-records-unicode-digits | 410 | 536 | 551 | 556 | 1767 | 2464 | 2553 | 2575 |
 
-`json-ascii`'s efficiency cells were lost to a harness parsing fault fixed
-since; it costs a tenth to an eighth of the benign worst in the other column,
-so it moves neither the rate nor a factor. The costliest benign shape is
-Unicode prose in a parsed body, six to eight times the cost of the same JSON
-in ASCII: the CRS regexes give `\b`, `\w`, `\d` and `\s` Unicode meaning, and
-non-ASCII text takes them off their fast path. The costliest crafted shapes
-put that text next to the characters the patterns anchor on, in long values,
-and cost up to 1.8 times the benign worst at level 1 and 1.3-1.5 times at
-levels 2 to 4. `text/plain` is cheap because its body becomes no arguments:
-only the few rules that read the raw body see it.
+The bodies and fields with more than one reading (B61) were measured in a
+later run, per MiB of text, the unit the budget counts since: release build
+with LTO off and 16 codegen units, 5 runs and 3 on the efficiency cores,
+1-minute load average 9-29 (5-minute 14-18), at the rate of the time (2700
+ms per MiB, before it was raised to 2900 from this run). On the performance
+cores the shapes above measured within 15 % of the table; no benign run was
+refused at any level in either column, and the three costliest crafted JSON shapes were
+refused on the efficiency cores at level 1, as before. Medians, CPU ms per MiB of text:
+
+| Shape | PL1 | PL2 | PL3 | PL4 | PL1 eff. | PL2 eff. | PL3 eff. | PL4 eff. |
+|---|---|---|---|---|---|---|---|---|
+| json-cjk-no-blanks | 319 | 438 | 465 | 472 | 1351 | 1423 | 1490 | 1506 |
+| u16-json-ascii | 106 | 172 | 171 | 237 | 441 | 509 | 577 | 600 |
+| u16-json-unicode-prose | 155 | 212 | 226 | 233 | 527 | 712 | 739 | 733 |
+| u16-json-cjk-prose | 167 | 229 | 241 | 245 | 448 | 731 | 799 | 785 |
+| u16-json-cjk-no-blanks | 167 | 228 | 242 | 240 | 567 | 771 | 777 | 804 |
+| u16le-json-cjk-prose | 167 | 228 | 242 | 239 | 576 | 756 | 826 | 874 |
+| u16-json-cjk-prose-two-forms | 167 | 229 | 237 | 242 | 580 | 828 | 824 | 819 |
+| u16-json-ascii-two-forms | 102 | 153 | 166 | 170 | 362 | 529 | 626 | 620 |
+| u16-xml-unicode | 91 | 119 | 127 | 126 | 278 | 382 | 418 | 440 |
+| u16le-xml-unicode | 93 | 119 | 127 | 127 | 298 | 394 | 423 | 420 |
+| u16-mp-le-cjk | 586 | 748 | 775 | 774 | 1826 | 2442 | 2474 | 2487 |
+| u16-mp-bare-cjk-le | 547 | 693 | 701 | 701 | 1847 | 1904 | 1676 | 1706 |
+| u16-mp-bare-cjk-be | 543 | 666 | 684 | 673 | 1819 | 1448 | 1624 | 1702 |
+| u16-mp-le-prose | 233 | 302 | 316 | 382 | 606 | 612 | 862 | 956 |
+| u16-mp-bare-prose-be | 202 | 283 | 328 | 297 | 642 | 758 | 902 | 893 |
+| u16-mp-bare-ascii-be | 284 | 351 | 364 | 365 | 758 | 1112 | 1191 | 1197 |
+| crafted: u32-mp-utf16-mark-cjk | 569 | 687 | 707 | 703 | 1267 | 2294 | 2332 | 2389 |
+| crafted: u16-mp-bare-80-80 | 716 | 808 | 930 | 820 | 2166 | 2729 | 3310 | 3322 |
+
+A UTF-16 field costs more per MiB of text than a UTF-16 body: the CRS reads
+its bytes, U+FFFD for every byte at or above 0x80, as an argument and in
+the body, besides its UTF-16 text. A body whose `charset` names no byte
+order (`-two-forms`, .NET's `Encoding.Unicode`) is refused on a host
+without Lane 1 (`BODY-CHARSET-001`, §2.2); the harness measures its CRS
+cost all the same.
+
+JSON of Unicode prose now costs about 1.5 times ASCII JSON at level 1 and
+1.4 times at level 4 on the performance cores, where it cost six to eight
+times before (the interleaved measurement below), and the costliest benign
+shape, prose with no-break spaces, up to 2.0 times in this run. `text/plain`
+is cheap because its body becomes no
+arguments: only the few rules that read the raw body see it. The costliest
+crafted shapes put non-ASCII letters between angle brackets in one long
+value. They cost less than before (1.3 s per MiB at level 1, from 3.2 s), but
+more as a share of the benign worst, 3.7 times at level 1 and 2.4-3.1 times
+at levels 2 to 4, because the benign cost fell further.
+
+#### The class escapes read as ASCII
+
+The CRS writes its regexes for PCRE, which ModSecurity runs without `UCP`:
+there `\b`, `\w`, `\d` and `\s` are ASCII (`[0-9A-Za-z_]`, `[0-9]`,
+`[\t\n\x0B\f\r ]`, and the boundary between an ASCII word character and
+anything else), and Coraza, on Go's `regexp`, reads them as ASCII too. The
+`regex` crate gives them Unicode meaning, and a Unicode word boundary keeps
+its lazy DFA off any text with a non-ASCII byte, so every value of Unicode
+prose went to a slower engine. When the CRS rules load, each regex condition is now parsed
+into the `regex` crate's syntax tree, `\b`, `\B`, `\w`, `\W`, `\d`, `\D`,
+`\s` and `\S` are replaced by their ASCII forms, and the tree is printed back
+and compiled (`crates/waf-engine/src/checks/owasp/ascii_classes.rs`).
+Explicit Unicode classes (`\p{L}`), literal non-ASCII text and an escaped
+backslash are untouched, and the YAML stays as converted from upstream. Under
+`(?i)` an ASCII `\w` would also fold to `ſ` and the Kelvin sign, which PCRE's
+`\w` never matches, so it is compiled with case folding off. A pattern that
+cannot be rewritten exactly is not compiled with Unicode classes: its rule is
+refused at load with a WARN (`regex refused`) and the load counts as
+degraded. Of the 282 regex conditions in the shipped CRS, 155 hold one of the
+escapes and are rewritten, and none is refused; the load logs that count at
+INFO.
+
+Cost, level 1, the same harness and method before and after, medians, CPU ms
+per MiB:
+
+| Shape (PL1) | before | after | before eff. | after eff. |
+|---|---|---|---|---|
+| json-ascii | 256 | 242 | 915 | 1005 |
+| json-unicode-prose | 1520 | 309 | 3202 | 1596 |
+| json-unicode-long-strings | 1585 | 269 | 5531 | 1272 |
+| json-cms-rich-text | 1785 | 257 | 4352 | 1176 |
+| json-one-article | 1753 | 263 | 5253 | 1236 |
+| json-comments-nbsp | 1525 | 344 | 5944 | 1716 |
+| form-ascii | 190 | 158 | 465 | 681 |
+| form-unicode | 883 | 155 | 3343 | 597 |
+| multipart-unicode-fields | 1601 | 248 | 6163 | 932 |
+| xml-unicode | 1414 | 224 | 5311 | 1003 |
+| text-ascii | 5 | 4 | 22 | 21 |
+| text-unicode-prose | 10 | 7 | 24 | 24 |
+| crafted: json-many-short-members | 159 | 120 | 612 | 628 |
+| crafted: json-cjk-no-blanks | 1403 | 320 | 4901 | 1589 |
+| crafted: form-many-short-params | 367 | 282 | 1122 | 1295 |
+| crafted: multipart-many-tiny-parts | 124 | 101 | 278 | 443 |
+| crafted: xml-many-attributes | 40 | 33 | 100 | 143 |
+| crafted: text-cjk-no-blanks | 4 | 4 | 9 | 14 |
+| crafted: text-punctuation | 3 | 3 | 13 | 6 |
+| crafted: json-one-string-lt-slash-e | 3209 | 1263 | 11890 | 4593 |
+| crafted: json-one-string-angle-cjk | 3043 | 908 | 5671 | 3394 |
+| crafted: json-one-string-lt-e | 3343 | 1079 | 6294 | 3324 |
+| crafted: json-records-lt-slash-e | 1856 | 489 | 7643 | 1387 |
+| crafted: json-one-string-nbsp | 2372 | 687 | 10203 | 2987 |
+| crafted: json-records-a-nbsp | 1853 | 338 | 7607 | 1732 |
+| crafted: json-records-unicode-spaces | 1810 | 335 | 6084 | 836 |
+| crafted: xml-nbsp-text | 2139 | 633 | 7917 | 1354 |
+| crafted: json-records-unicode-digits | 1290 | 410 | 3232 | 1767 |
+
+Those two columns come from separate runs at different loads (1-minute load
+average 20-55 before, 18-26 after). An interleaved run compares the two
+builds under the same load: the harness's per-level child mode, the build
+before and the build after alternated one run at a time, A then B and B then
+A over three rounds, at levels 1 and 4 on the performance cores, with a
+1-minute load average of 20.7-28.9 recorded before each run. Medians of the
+three, CPU ms per MiB:
+
+| Level | Shape | before | after | after / before |
+|---|---|---|---|---|
+| 1 | json-ascii | 198 | 199 | 1.00 |
+| 1 | json-unicode-prose | 1179 | 303 | 0.26 |
+| 1 | json-comments-nbsp | 1226 | 334 | 0.27 |
+| 4 | json-ascii | 316 | 308 | 0.98 |
+| 4 | json-unicode-prose | 2520 | 430 | 0.17 |
+| 4 | json-comments-nbsp | 2617 | 462 | 0.18 |
+
+JSON of Unicode prose costs 1.52 times ASCII JSON at level 1 (1.51-1.53 in
+each round) and 1.39 times at level 4, where it cost 5.95 and 7.97 times
+before; prose with no-break spaces costs 1.68 and 1.50 times, from 6.19 and
+8.28. ASCII JSON costs the same.
+
+**Detection.** ASCII text matches exactly as before: every shipped regex
+gives the same match and capture spans with either reading over the Lane 1
+fixture corpus (`every_shipped_regex_agrees_with_its_original_on_ascii_text`
+in `checks/owasp.rs`). On non-ASCII text the rules now match where upstream's
+do, and each change below was checked against PCRE2 without `UCP` (ModSecurity's
+mode), which gives the new result, and with `UTF` and `UCP`, which gives the
+old one:
+
+* A non-ASCII letter is a non-word character. CRS-942460 (`\W{4}`, level 3,
+  warning) matches four of them in a row; CRS-942361 (level 2) reads text in
+  another script before `union` as the leading non-word run it looks for;
+  CRS-942130 (level 2) finds a word boundary where a digit follows such a
+  letter.
+* A word boundary falls between a non-ASCII letter and the ASCII letters
+  after it. CRS-942150 and CRS-942410 (level 2, SQL function names followed by
+  `(`) read `Köln (` as `ln(` and `Haßelt (` as `elt(`.
+* A no-break space or an ideographic space is not a blank. CRS-942190,
+  942260, 942360 and 942362 no longer read one as the space between two SQL
+  keywords; other rules (CRS-942270, and libinjection's CRS-942100) still
+  block the same probes.
+
+Over probes of CJK, Cyrillic and Arabic prose, of nine attack payloads spaced
+from and glued to text in each script, and of Unicode digits and spaces, no
+verdict changes at levels 1, 2 and 4. The Latin probes do change: the text of
+upstream's false-positive test 942151-12 (`Haßelt (1599)`) is now blocked at
+level 2, and `Grüße aus Köln (NRW)` at levels 2 and 4, as upstream blocks them
+(`non_ascii_text_changes_only_the_named_rules`). The CRS regression suite
+agrees: in log mode no test changes at levels 1, 2 and 4; in cloud mode one
+does, 942151-12 at level 2, a test that only forbids rule 942151 and that
+942410 now blocks. Lane 2 does not run the CRS, and its corpus gives the same
+status for every request in shadow and enforce mode.
+
+There is no switch back. The Unicode readings were never upstream's, and the
+rules were tuned for the ASCII ones; a host that sees the level 2 match on
+such text treats it as any other CRS false positive at that level.
 
 #### The per-window cost
 
@@ -1805,7 +2266,8 @@ The header-phase rows were measured with the CRS alone (release build, LTO off,
 16 codegen units, load 16-28 on 12 cores); the window rows come from
 `crates/waf-engine/tests/crs_head_memo_timing.rs` on the same build profile at
 load 6-24 on 12 cores, with JSON leaves of Unicode prose. Absolute times are
-inflated by the load; the ratios hold.
+inflated by the load; the ratios hold. All rows were measured before the CRS
+read its class escapes as ASCII (above) and have not been measured again.
 
 **What still bounds it, and what is open.** The header phase is linear in the
 head bytes (the CRS engines are linear-time) and bounded only by the gateway's
@@ -1815,15 +2277,13 @@ is operator-settable with no upper bound, so the header-phase cost scales with
 whatever it is set to. About 150 ms is computed at the 1 MiB HTTP/1.1 head.
 The body part of JSON, form, multipart and XML bodies is the largest CRS cost
 left, and the body budget above bounds it per request; its rate sits above
-the benign cost, so the cost itself stays: about 0.2 s per MiB on ordinary
-JSON and up to about 1.6 s per MiB at level 1, and 3.7 s at level 3, when the
-values are Unicode prose (performance cores). That cost does not
+the benign cost, so the cost itself stays: about 0.25 s per MiB on ordinary
+JSON and up to about 0.35 s per MiB at level 1, and 0.6 s at level 4, when
+the values are Unicode prose (performance cores). That cost does not
 depend on the head: the memo neither causes nor changes it, and a browser-sized
 head pays the same per window (the table above).
-Two decisions are open: gateway head caps tighter than today's, and ASCII word
-boundaries in the CRS regexes (B62), which roughly halve the Unicode header phase and
-move towards upstream's semantics but change detection, so they need their own
-change gated on the CRS regression suite.
+One decision is open: gateway head caps tighter than today's. The ASCII class
+escapes in the CRS regexes are done (above).
 
 ### 2.4 JSON-unescaped copies — no knob
 
@@ -1840,22 +2300,62 @@ the code revert.
 | Lane 1 path, query, cookie | `<field>(json-unescaped)`, from the field decoded once (raw when decoding changes nothing) | one more header-scope target per field, no longer than its source, counted by `max_header_scan_bytes` (§2.2) |
 | Lane 1 body window, `application/x-www-form-urlencoded` only | `body(decoded-json-unescaped)`, from the body decoded once, when decoding changed it | one more target per admitted window, no longer than the window |
 | Lane 1 multipart members (§2.2) | `body(multipart-members-json-unescaped)`, from the window's `body(multipart-members)` | one more target per admitted window, no longer than the members copy |
+| CRS `REQUEST_COOKIES`, when the `Cookie` header holds a backslash | the values as Python frameworks read them, `\ooo` octal and `\X` escapes decoded (`checks/cookie_unquote.rs`): R0, each `;`-split value in double quotes unquoted (Django, Starlette, Tornado, Falcon, Sanic, Litestar; a chunk without `=` is a value); R1, each double-quoted string after an `=` (Werkzeug, `SimpleCookie`, aiohttp); R2, each value WebOb's parser finds, quoted or not, except a quoted value it reads on past its closing quote (see **Cookie residuals**). Each reading also read as UTF-8 where an escape wrote a byte of 0x80 or more and that reads differently, and each followed by its copy percent-decoded once and JSON-unescaped once; R1 and R2 readings only where new | see **Cost** below |
+| Lane 1 cookie, when the header holds a backslash | `cookie(unquoted)` (R0); `cookie(unquoted-decoded)`, that percent-decoded once where it differs (Litestar); `cookie(unquoted-json-unescaped)`; `cookie(escapes-decoded)`, the header with every escape decoded once, globally, which holds each R1 and R2 reading as a substring; `cookie(escapes-decoded-utf8)`, that read as UTF-8 where it differs | at most five more header-scope targets, each no longer than the header, counted by `max_header_scan_bytes` (§2.2) |
 
-One more Lane 1 body copy that is not JSON-unescaped sits beside these. A body
-with a bare `charset=utf-16` or `utf-32`, no byte order mark, and a type not
-routed as JSON or XML is decoded in both byte orders (§2.2):
-`body(transcoded-big-endian)` besides `body(transcoded)`, one more target per
-admitted window, at most 1.5 times the window (three UTF-8 bytes per UTF-16
-code unit), and only for those bodies. It has no JSON-unescaped copy of its
-own.
+More Lane 1 body copies that are not JSON-unescaped sit beside these. A body
+whose byte order no `charset` fixes is decoded in each other form it may be
+read in (§2.2): `body(transcoded-utf-16le)` and the like besides
+`body(transcoded)`, one more target per form per admitted window, each at most
+1.5 times the window (three UTF-8 bytes per UTF-16 code unit), one for an
+alias, a bare `utf-16` or a mark against the order named, at most three for a
+crafted header. They have no JSON-unescaped copy of their own.
 
 **Cost.** A value without a backslash costs one byte search and nothing else.
-CRS `ARGS` and cookie work grows at most twofold per evaluation, and only for
-values that hold a backslash. The `ARGS_GET` and cookie copies are head values,
-so the head memo (§2.3) has the rules read them once per request, not once per
-window. A query or cookie stuffed with escapes reaches the Lane 1 header scan
-budget sooner and is refused with 431 `LANE1-001`, which is the intended
-bound.
+CRS `ARGS` work grows at most twofold per evaluation, and only for values that
+hold a backslash. The cookie readings are bounded in bytes of the folded
+`Cookie` header, *h*, at most 32 KiB (`MAX_FOLDED_HEADER_BYTES`). No reading
+is longer than the text it decodes, the UTF-8 reading is no longer than the
+Latin-1 one, and a JSON copy is no longer than its source. R0 reads the
+values, which total less than *h*; R1 reads the insides of quoted strings,
+which do not overlap (two strings share at most a quote), so at most *h*; R2
+reads WebOb's values, which do not overlap either, so at most *h*. Each R0 value, R1
+string and R2 pair adds at most four members (the Latin-1 and UTF-8 readings
+and a JSON copy of each), so the B107 members of `REQUEST_COOKIES` total at
+most twelve times *h* bytes. In practice they are far fewer: the UTF-8 form
+exists only for high octal escapes, the JSON copy only where an escape or `%`
+is left, and a reading that repeats a raw value or an earlier copy is dropped.
+On Lane 1 the five cookie targets add at most five times *h* header-scope bytes.
+An octal escape of `\200` or more decodes to a character outside ASCII, which
+costs the CRS transforms more per byte, bounded by the same text sent raw.
+Measured at the 32 KiB fold on eleven shapes built to make the readings dear
+(2,000 to 3,000 pairs, or one value, each holding backslashes), release
+build, the least CPU of 18 runs per shape, with the build without the cookie
+readings and the build with them run alternately under the same load (load
+average 11 to 13): the dearest shape costs 100.7 ms on the shipped host,
+where the dearest costs 64.3 ms without the readings. The largest ratio is a
+jar of space-separated unquoted values, 47.2 ms against 7.1 ms. Lane 1 alone
+stays under 7 ms and at most 142,017 bytes of its 256 KiB budget. The `ARGS_GET`
+and cookie copies are head values, so the head memo (§2.3) has the rules read
+them once per request, not once per window. A query or cookie stuffed with
+escapes reaches the Lane 1 header scan budget sooner and is refused with 431
+`LANE1-001`, which is the intended bound.
+
+**Cookie residuals (B107).** Werkzeug 1.0 also unquotes a quoted cookie
+*name*: Lane 1 reads it in `cookie(escapes-decoded)`, the CRS reads names
+raw. Several `Cookie` lines are not a residual: the gateway forwards them as
+the one line it inspected (`gateway::context::joined_cookie_lines`), so no
+origin server joins them with `,`. WebOb's quoted-value pattern,
+`"(?:\\"|.)*?"`, reads a quoted value that ends in an escaped backslash past
+its closing quote, up to the next quote no backslash precedes. R2 does not
+take that reading, because it would block ordinary jars at paranoia level 1.
+The CRS reads such a value up to its closing quote, as the other parsers do,
+and Lane 1 reads WebOb's whole value in `cookie(escapes-decoded)`. On a host
+with the CRS alone, a payload that only that WebOb reading assembles is not
+read decoded. At paranoia level 2 the copies add CRS-942200 contributions on
+`SimpleCookie`-quoted text holding `\054` or `\073` and on quoted JSON
+values, each already blocked at level 2 by the raw value; no level 2 verdict
+changes.
 
 **Not copied.** Parameter and cookie names and header values (neither lane),
 `XML:/*`, and the `REQUEST_BODY` of a body no processor parses (Lane 1 reads
@@ -2402,8 +2902,8 @@ counters and need none: they bound peak memory, not coverage, and cannot be
 | `charset` off the allowlist, given twice, or disagreeing with the bytes, or a JSON zero-byte pattern without a BOM or a UTF-16/32 `charset` (routed) | fail-closed | `structured_body` | `charset` |
 | XML error | fail-closed | `structured_body` | `xml_syntax` |
 | `XML_CARRY_MAX_BYTES` | fail-closed | `structured_body` | `xml_markup_bytes` |
-| UTF-32 or EBCDIC XML, or a declared `encoding` off the allowlist | fail-closed | `structured_body` | `xml_encoding` |
-| DOCTYPE declaring an entity or an attribute list, or naming an external subset | fail-closed | `structured_body` | `xml_entity` |
+| UTF-32 or EBCDIC XML, or a declared `encoding` off the allowlist, on every host that reads bodies | fail-closed | `structured_body` | `xml_encoding` |
+| DOCTYPE declaring an entity or an attribute list, or naming an external subset, on every host that reads bodies | fail-closed | `structured_body` | `xml_entity` |
 | bytes skipped between windows | fail-closed (routed) | `structured_body` | `window_desync` |
 | any of the above with `uninspectable_body = "allow"` | forwarded | `structured_body` | `opt_out_allow` |
 | syntax error or `JSON_MAX_DEPTH` in a sniffed JSON body, or any of the XML conditions in a sniffed XML body | text and literal extraction | `structured_body` | `sniffed_fallback` |
@@ -2470,6 +2970,7 @@ coverage boundary, not a threshold, so there is no moment at which it "binds".
 | `[content_security.lane1] max_header_scan_bytes` | `lane1_header` | `max_header_scan_bytes` |
 | `[content_security.lane1] deadline_ms` (+ `deadline_ms_per_mib`) | `lane1` | `deadline_ms` |
 | `[owasp] body_deadline_ms` + `body_deadline_ms_per_mib` | `crs` | `body_deadline_ms` |
+| the `charset` floor (§2.2, `BODY-CHARSET-001`), no key; on a `log_only` host a phase that logs a window first returns its decision, so a one-window request that another rule logs is neither logged nor counted by the floor | `request_body` | `charset` |
 
 The three loop-enforced `lane2_budget` rows count **events**, not requests:
 `tokens_per_view` counts views truncated, so a field whose four views each lose

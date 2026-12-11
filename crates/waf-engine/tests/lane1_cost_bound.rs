@@ -465,6 +465,67 @@ async fn the_header_scan_budget_counts_decoded_copies() -> TestResult {
     Ok(())
 }
 
+/// The Python cookie copies count (B107). `p="\a\a…"` is scanned raw, as
+/// `p="aa…"` (JSON-unescaped, and with every escape decoded) and as `p=aa…`
+/// (unquoted); `p=\a\a…xx`, which `WebOb` decodes unquoted, raw and twice as
+/// `p=aa…xx`; the same length without a backslash raw alone. Escaped UTF-8
+/// bytes add their UTF-8 reading. The budget charges every copy.
+#[tokio::test]
+async fn the_header_scan_budget_counts_the_python_cookie_copies() -> TestResult {
+    let _serial = SERIAL.lock().await;
+    let engine = engine_with(|cs| cs.lane1.max_header_scan_bytes = SMALL_BUDGET, frozen_clock())?;
+    let rest = plain_header_bytes("/search", "");
+    // `p=` + k x `\a` + `xx`, unquoted, is scanned as 2k + 4, k + 4 and
+    // k + 4 bytes; quoted, as 2k + 4, k + 4, k + 2 and k + 4; the same
+    // length of plain text, as 2k + 4.
+    let k = (SMALL_BUDGET - rest - 8) / 3;
+    let escapes = "\x5ca".repeat(k);
+    let plain = format!("p={}xx", "a".repeat(2 * k));
+    let bare = format!("p={escapes}xx");
+    let quoted = format!("p=\"{escapes}\"");
+    assert_eq!(bare.len(), quoted.len());
+    assert_eq!(bare.len(), plain.len());
+    assert!(rest + 3 * k + 8 <= SMALL_BUDGET);
+    assert!(rest + 4 * k + 10 > SMALL_BUDGET);
+
+    let mut ctx = request(host(false), "/search", "", &[("cookie", &plain)], b"");
+    let mut state = engine.new_content_inspection_state();
+    let decision = engine.inspect_with_state(&mut ctx, &mut state).await;
+    assert!(
+        matches!(decision.action, WafAction::Allow),
+        "no backslash, no copy: {decision:?}"
+    );
+    assert_eq!(state.lane1_scanned_bytes(), (u(4 * (rest + 2 * k + 4)), 0));
+
+    for (cookie, total, copy) in [
+        (&bare, rest + 4 * k + 12, format!("cookie(escapes-decoded) {}", k + 4)),
+        (&quoted, rest + 5 * k + 14, format!("cookie(escapes-decoded) {}", k + 4)),
+    ] {
+        let mut ctx = request(host(false), "/search", "", &[("cookie", cookie)], b"");
+        let mut state = engine.new_content_inspection_state();
+        let decision = engine.inspect_with_state(&mut ctx, &mut state).await;
+        assert_eq!(status(&decision), Some(431), "{decision:?}");
+        assert_eq!(rule_id(&decision), Some("LANE1-001"));
+        let detail = &decision.result.as_ref().ok_or("result")?.detail;
+        assert!(
+            detail.contains(&format!("{total} bytes of path")) && detail.contains(&copy),
+            "{detail}"
+        );
+    }
+
+    // `p="` + j x `\302\240` + `"`: raw 8j + 4, JSON-unescaped 6j + 4,
+    // unquoted 4j + 2, every escape decoded 4j + 4, and that as UTF-8 (a
+    // no-break space per pair) 2j + 4.
+    let j = 100;
+    let nbsp = format!("p=\"{}\"", "\x5c302\x5c240".repeat(j));
+    let mut ctx = request(host(false), "/search", "", &[("cookie", &nbsp)], b"");
+    let mut state = engine.new_content_inspection_state();
+    let decision = engine.inspect_with_state(&mut ctx, &mut state).await;
+    assert!(matches!(decision.action, WafAction::Allow), "{decision:?}");
+    assert_eq!(state.lane1_scanned_bytes(), (u(4 * (rest + 24 * j + 18)), 0));
+    Ok(())
+}
+
 /// In a `log_only` host the refusal is logged, not enforced, and a later
 /// body window scans the body only, without logging the refusal again.
 #[tokio::test]

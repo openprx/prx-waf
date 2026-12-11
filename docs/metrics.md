@@ -123,28 +123,28 @@ Two known properties of the bound, both by design for now:
 | `prxwaf_detections_total` | 26 phases × 3 actions | 1 | 78 |
 | `prxwaf_degraded_requests_total` | — | 1 | 1 |
 | `prxwaf_inspection_duration_seconds` | 3 lanes | 21 (18 buckets + `+Inf` + sum + count) | 63 |
-| `prxwaf_budget_events_total` | 76 `(subsystem, limit)` pairs | 1 | 76 |
+| `prxwaf_budget_events_total` | 78 `(subsystem, limit)` pairs | 1 | 78 |
 | `prxwaf_request_body_bytes_total` | 5 classes | 1 | 5 |
 | `prxwaf_queue_depth` | 5 queues | 1 | 5 |
 | `prxwaf_db_pool` | 2 states | 1 | 2 |
 
-Total = **`28H + 314`**, where `H` = `max_host_labels`: 28 series for each of
+Total = **`28H + 316`**, where `H` = `max_host_labels`: 28 series for each of
 the `H` host slots and for each of the three fixed values `__other__`,
-`__unrouted__` and `__invalid__`, plus 230 without a host label.
+`__unrouted__` and `__invalid__`, plus 232 without a host label.
 
 | `max_host_labels` | Series |
 |--:|--:|
-| 0 (fold everything) | 314 |
-| 4 | 426 |
-| 16 | 762 |
-| **128 (default)** | **3 898** |
-| 4096 (the clamp) | 115 002 |
+| 0 (fold everything) | 316 |
+| 4 | 428 |
+| 16 | 764 |
+| **128 (default)** | **3 900** |
+| 4096 (the clamp) | 115 004 |
 
 The rows up to 128 are measured, not only calculated: the `waf-common` unit
 test `the_documented_series_count_is_the_exposition` builds the registry in
 process with each bound, resolves three more hostnames than the bound admits,
-and counts the sample lines of the exposition — **exactly 314, 426, 762 and
-3 898 series**, the host label values plus the three fixed values, with the
+and counts the sample lines of the exposition — **exactly 316, 428, 764 and
+3 900 series**, the host label values plus the three fixed values, with the
 extra hostnames folded into `__other__`. A family, label value or bucket added
 without updating the formula there fails that test.
 
@@ -272,8 +272,8 @@ prxwaf_budget_events_total{subsystem, limit}
 ```
 
 `degraded` means part of a request was never inspected. `budget_events` says
-which bound was responsible. One family with 76 `(subsystem, limit)` pairs
-rather than 76 metric names, because the question is always the same shape.
+which bound was responsible. One family with 78 `(subsystem, limit)` pairs
+rather than 78 metric names, because the question is always the same shape.
 
 The full mapping — every bounded resource, its exceed behaviour and its counter
 — is in [`docs/dos-budget.md`](dos-budget.md), §8.
@@ -300,6 +300,7 @@ Worth alerting on from day one:
 | Series | Why |
 |---|---|
 | `{subsystem="request_body", limit="data_limit_reject"}` and `{limit="data_limit_forward"}` | request bodies over `[content_security.body] max_data_bytes` (1 MiB of JSON, XML, form or text; multipart file payloads and `opaque_types` bodies do not count): refused with `413` `BODY-LIMIT-001`, or forwarded under `over_data_limit = "allow"` with the four pattern detectors stopped at the limit and the request `degraded`. Each counted once per request. A steady rate means an application whose real bodies exceed the limit (raise it, globally or per host) or someone probing it |
+| `{subsystem="request_body", limit="charset"}` | requests whose `Content-Type` `charset` the WAF cannot read as every origin may (a name on neither charset table, two `charset` parameters, a hidden, escaped or non-ASCII one), or a UTF-16 or UTF-32 body no chain on its host reads in every byte order an origin may (a CRS-only host): refused with `403` `BODY-CHARSET-001` on every host that reads bodies, or logged on a `log_only` host; counted once per request. A steady rate from one client is probing; from many, a client library that spells its charset in a way no table lists (`docs/dos-budget.md` §2.2) |
 | `{subsystem="lane1_body", limit="max_body_bytes"}` | opaque bodies (`opaque_types`), and the raw copies of multipart bodies, over 64 KiB are not scanned raw by `sqli`/`xss`/`rce`/`dir_traversal`; a multipart body's fields still are. Counts detector invocations. A steady rate means uploads larger than the budget, which is expected on a site that takes them |
 | `{subsystem="structured_body"}` | a JSON or XML body routed by its `Content-Type` could not be fully inspected: refused with `403` `BODY-200002` (`limit` names the reason), or forwarded under `uninspectable_body = "allow"` (`opt_out_allow`). A steady rate of a reason means clients whose bodies the scanner cannot read, or someone probing it |
 | `{subsystem="lane1_header", limit="max_header_scan_bytes"}` and `{subsystem="lane1", limit="deadline_ms"}` | requests the four pattern detectors refused rather than read: `431` `LANE1-001`, the path, query, cookie and scanned headers with their decoded copies over `[content_security.lane1] max_header_scan_bytes`; `403` `LANE1-002`, the request's Lane 1 time over `deadline_ms`, which can refuse only a request that has already scanned 64 KiB of Lane 1 targets (a fixed scanned-bytes floor, summed over the four detectors, not a configuration key; a smaller request is never refused for time). Each is counted once per request; in a `log_only` host the request is logged instead. A steady rate of either means real traffic at the bound (raise the key, or set it to `0` to switch the limit off) or someone probing it; `deadline_ms` counts CPU time, so a loaded or CPU-throttled host does not by itself refuse benign requests; where the thread CPU clock cannot be read it is wall time and the load logs a WARN |

@@ -31,6 +31,10 @@ arc-swap = "1"
 # Substring search of the multipart delimiter. Already in the tree through
 # aho-corasick and regex.
 memchr = "2"
+# The syntax tree of a CRS regex, to give its class escapes ASCII meaning at
+# load (B62). Already in the tree through regex, with the features regex
+# enables.
+regex-syntax = "0.8"
 parking_lot = { workspace = true }
 libinjectionrs = "0.1"
 ed25519-dalek = { workspace = true }

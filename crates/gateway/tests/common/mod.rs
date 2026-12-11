@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use gateway::proxy::WafProxy;
 use parking_lot::Mutex;
+use pingora_core::apps::HttpServerOptions;
 use pingora_core::server::configuration::ServerConf;
 use pingora_core::services::Service as _;
 use waf_common::HostConfig;
@@ -152,12 +153,24 @@ pub fn free_port() -> Fallible<u16> {
 /// releasing it, and another socket can take the port in between; when the
 /// service does not come up it is started again on a fresh port.
 pub fn start_gateway(make: impl Fn() -> WafProxy) -> Fallible<Gateway> {
+    start_gateway_with(make, false)
+}
+
+/// [`start_gateway`], also accepting HTTP/2 over cleartext (h2c, prior
+/// knowledge) when `h2c` is set. Production speaks HTTP/2 only through TLS
+/// ALPN; both reach the same `WafProxy` phases.
+pub fn start_gateway_with(make: impl Fn() -> WafProxy, h2c: bool) -> Fallible<Gateway> {
     let rt = runtime()?;
     let conf = Arc::new(ServerConf::default());
     let mut failures = Vec::new();
     for _ in 0..GATEWAY_ATTEMPTS {
         let port = free_port()?;
         let mut service = pingora_proxy::http_proxy_service(&conf, make());
+        if h2c && let Some(app) = service.app_logic_mut() {
+            let mut options = HttpServerOptions::default();
+            options.h2c = true;
+            app.server_options = Some(options);
+        }
         service.add_tcp(&format!("127.0.0.1:{port}"));
         let (shutdown, watch) = tokio::sync::watch::channel(false);
         let task = rt.spawn(async move { service.start_service(None, watch, 1).await });

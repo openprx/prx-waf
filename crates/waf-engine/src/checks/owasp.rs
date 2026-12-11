@@ -49,6 +49,8 @@ use super::{Check, ResponseCheck};
 use crate::audit_log::{AuditLogSink, RuleHit, ScorePhase, ScoreVerdict};
 use crate::engine::BodyWindow;
 
+mod ascii_classes;
+
 /// How many contributing rules are named in the `detail` of a score-triggered
 /// block before the list is elided.
 ///
@@ -309,6 +311,12 @@ pub enum RejectReason {
     },
     /// `value` did not compile as a regular expression.
     InvalidRegex(String),
+    /// `value` could not be given the ASCII meaning of `\b`, `\w`, `\d` and
+    /// `\s` that upstream's PCRE gives it (B62). The rule is refused rather
+    /// than compiled with Unicode classes: it would match other text than
+    /// the rule upstream wrote, at a cost the CRS body budget is not sized
+    /// for.
+    AsciiClasses(String),
     /// The multi-pattern set derived from `value` is empty or would not build.
     PatternSet(String),
     /// A `pm_from_file` wordlist could not be loaded.
@@ -353,7 +361,9 @@ impl RejectReason {
             Self::UnsupportedOperator(_) => RejectCategory::UnsupportedOperator,
             Self::UnsupportedTransformation { .. } => RejectCategory::UnsupportedTransformation,
             Self::NonScalarField { .. } => RejectCategory::FieldOperatorMismatch,
-            Self::InvalidValueType { .. } | Self::InvalidRegex(_) | Self::PatternSet(_) => RejectCategory::InvalidValue,
+            Self::InvalidValueType { .. } | Self::InvalidRegex(_) | Self::AsciiClasses(_) | Self::PatternSet(_) => {
+                RejectCategory::InvalidValue
+            }
             Self::DataFile { .. } => RejectCategory::DataFile,
             Self::Chain { .. } | Self::CaptureWithoutRegex { .. } | Self::UnresolvedCapture { .. } => {
                 RejectCategory::Chain
@@ -384,6 +394,7 @@ impl fmt::Display for RejectReason {
                 write!(f, "operator '{operator}' requires a {expected} value")
             }
             Self::InvalidRegex(err) => write!(f, "invalid regex: {err}"),
+            Self::AsciiClasses(err) => write!(f, "regex refused: {err}"),
             Self::PatternSet(err) => write!(f, "unusable pattern set: {err}"),
             Self::DataFile { file, error } => {
                 write!(f, "wordlist '{file}' unavailable: {error}")
@@ -450,6 +461,9 @@ pub struct LoadSummary {
     /// scoring rules (the CRS `block` semantics), and recorded for the same
     /// reason as [`Self::severity_defaulted`].
     pub action_defaulted: Vec<String>,
+    /// Regex conditions whose `\b`, `\B`, `\w`, `\W`, `\d`, `\D`, `\s` or
+    /// `\S` were given their ASCII meaning at load (B62).
+    pub ascii_class_patterns: usize,
 }
 
 impl LoadSummary {
@@ -529,6 +543,14 @@ impl LoadSummary {
                 "OWASP CRS {} rule(s) declare an unknown action and are treated as scoring rules: {}",
                 self.action_defaulted.len(),
                 self.action_defaulted.join(", ")
+            );
+        }
+
+        if self.ascii_class_patterns > 0 {
+            info!(
+                "OWASP CRS {} regex condition(s) from {origin} read \\b, \\w, \\d and \\s as ASCII, as upstream's \
+                 PCRE does",
+                self.ascii_class_patterns
             );
         }
 
@@ -1627,7 +1649,8 @@ struct RequestView<'a> {
     /// members are moved in when the view is built.
     args_post: OnceCell<ArgList>,
     /// The JSON-unescaped copies of the `REQUEST_COOKIES` values that hold a
-    /// backslash escape ([`cookie_json_unescaped`]), read after the cookie
+    /// backslash escape (B60), and the values as Python frameworks read them
+    /// (B107, [`super::cookie_unquote::cookie_copies`]), read after the cookie
     /// values themselves ([`Self::request_cookies`]). Owned here so each copy
     /// keeps one address for the view's life, as [`Self::memo`] requires.
     cookie_copies: OnceCell<Vec<String>>,
@@ -1828,14 +1851,17 @@ impl<'a> RequestView<'a> {
     }
 
     /// `REQUEST_COOKIES`: every cookie value, raw, then the JSON-unescaped
-    /// copies of those that hold an escape ([`cookie_json_unescaped`]).
+    /// copies of those that hold an escape and the values as Python
+    /// frameworks read them ([`super::cookie_unquote::cookie_copies`]).
     ///
     /// A head surface, read once per request under the head memo like
     /// [`Self::args_get`].
     fn request_cookies(&self) -> impl Iterator<Item = &str> {
-        let copies = self
-            .cookie_copies
-            .get_or_init(|| cookie_values(self.ctx).filter_map(cookie_json_unescaped).collect());
+        let copies = self.cookie_copies.get_or_init(|| {
+            self.ctx.headers.get("cookie").map_or_else(Vec::new, |header| {
+                super::cookie_unquote::cookie_copies(header, cookie_json_unescaped)
+            })
+        });
         cookie_values(self.ctx).chain(copies.iter().map(String::as_str))
     }
 
@@ -1974,21 +2000,28 @@ impl<'a> RequestView<'a> {
 /// structured-body refusal `BODY-200002`.
 const MULTIPART_STRICT_RULE_ID: &str = "BODY-200003";
 
+/// The `ModSecurity` rule id the strict multipart refusal is logged under in
+/// the rule-hit audit log.
+const MULTIPART_STRICT_CRS_ID: u32 = 200_003;
+
+/// Name of the strict multipart refusal.
+const MULTIPART_STRICT_RULE_NAME: &str = "Multipart request body failed strict validation";
+
 /// The request's `multipart/*` envelope, read with the boundary its
 /// `Content-Type` declares, and the strict-validation error it fails, if any,
 /// with the body byte that decided it.
 ///
 /// `scanned` is the body-phase scanner's output for this window, which
 /// carried the parse across the windows before it; without it the buffer is
-/// read whole, as the body from its first byte.
+/// read on its own ([`multipart::parse_buffer`]).
 ///
-/// Only a buffer that carries body bytes can fail: `ModSecurity`'s multipart
-/// processor never runs without a body, and the header phase, which has none,
-/// must not refuse what the body phase has not seen. A header-level error
-/// fails any window that shows body bytes (see [`OWASPCheck::check_with_body`]
-/// for `log_only_mode`). A body-level error (see
+/// Whether the buffer fails is [`multipart::strict_refusal`]'s decision,
+/// the one a host without the CRS takes in the engine's charset floor (B61
+/// I6): only a buffer that carries body bytes can fail; a header-level
+/// error fails any window that shows body bytes; a body-level error (see
 /// [`multipart::MultipartScanner`]) is reported once, by the window that
-/// found it, and the scanner reads the rest of the body raw.
+/// found it, and the scanner reads the rest of the body raw; and a `log_only`
+/// host logs each error once per request.
 ///
 /// [`StrictError::NoParts`] has one more source: a buffer that starts the
 /// body and ends before any part opened. `window` is `None` (not a window, so
@@ -2008,33 +2041,31 @@ fn multipart_envelope(
     scanned: Option<MultipartWindow>,
     window: Option<BodyWindow>,
 ) -> (Option<MultipartWindow>, Option<(StrictError, Option<u64>)>) {
-    let has_body = !ctx.body_preview.is_empty();
-    match content_type.map_or(Boundary::NotMultipart, multipart::boundary) {
-        Boundary::NotMultipart => (None, None),
-        Boundary::Strict(error) => (None, has_body.then_some((error, None))),
+    let Some(content_type) = content_type else {
+        return (None, None);
+    };
+    let buffer = multipart::StrictBuffer {
+        len: u64::try_from(ctx.body_preview.len()).unwrap_or(u64::MAX),
+        window: window.map(|window| window.offset),
+        log_only: ctx.host_config.log_only_mode,
+    };
+    let (envelope, scan) = match multipart::boundary(content_type) {
+        Boundary::NotMultipart => return (None, None),
+        Boundary::Strict(error) => (None, multipart::EnvelopeScan::Refused(error)),
         Boundary::Declared(boundary) => {
-            let starts_body = window.is_none_or(|window| window.offset == 0);
             let envelope = scanned.unwrap_or_else(|| {
-                let mut envelope = multipart::parse(&ctx.body_preview, boundary);
-                // Read on its own, a later window is a slice: its first byte
-                // is not the body's, and neither is its first 64 KiB.
-                if !starts_body && matches!(envelope.strict, Some((StrictError::NoParts, _))) {
-                    envelope.strict = None;
-                }
-                envelope
+                multipart::parse_buffer(&ctx.body_preview, boundary, content_type, buffer.starts_body())
             });
-            let error = envelope.strict.map(|(error, at)| (error, Some(at))).or_else(|| {
-                let end = u64::try_from(ctx.body_preview.len()).unwrap_or(u64::MAX);
-                (has_body && starts_body && envelope.partless).then_some((StrictError::NoParts, Some(end)))
-            });
-            (Some(envelope), error)
+            let scan = multipart::EnvelopeScan::of(&envelope);
+            (Some(envelope), scan)
         }
-    }
+    };
+    (envelope, multipart::strict_refusal(content_type, scan, buffer))
 }
 
 /// The security-event record of a strict multipart refusal; `at` is the body
 /// byte that decided it, when the body did.
-fn multipart_strict_detection(ctx: &RequestCtx, (error, at): (StrictError, Option<u64>)) -> DetectionResult {
+pub(crate) fn multipart_strict_detection(ctx: &RequestCtx, (error, at): (StrictError, Option<u64>)) -> DetectionResult {
     debug!(
         req_id = %ctx.req_id,
         reason = error.label(),
@@ -2044,7 +2075,7 @@ fn multipart_strict_detection(ctx: &RequestCtx, (error, at): (StrictError, Optio
     let at = at.map_or_else(String::new, |at| format!(" at byte {at}"));
     DetectionResult {
         rule_id: Some(MULTIPART_STRICT_RULE_ID.to_owned()),
-        rule_name: "Multipart request body failed strict validation".to_owned(),
+        rule_name: MULTIPART_STRICT_RULE_NAME.to_owned(),
         phase: Phase::Owasp,
         detail: format!(
             "multipart request body failed strict validation ({}){at}: the parts inspected \
@@ -4404,9 +4435,22 @@ impl Loader {
         let matcher = match operator {
             "regex" => {
                 let pattern = str_value(value, operator)?;
-                Regex::new(pattern)
+                let ascii = ascii_classes::rewrite(pattern).map_err(|e| match e {
+                    // The pattern does not parse: report it as `regex` does.
+                    ascii_classes::AsciiClassError::Parse(err) => {
+                        RejectReason::InvalidRegex(Regex::new(pattern).err().map_or(err, |e| e.to_string()))
+                    }
+                    other => RejectReason::AsciiClasses(other.to_string()),
+                })?;
+                if ascii.is_some() {
+                    self.summary.ascii_class_patterns = self.summary.ascii_class_patterns.saturating_add(1);
+                }
+                Regex::new(ascii.as_deref().unwrap_or(pattern))
                     .map(CompiledMatcher::Regex)
-                    .map_err(|e| RejectReason::InvalidRegex(e.to_string()))?
+                    .map_err(|e| match ascii {
+                        Some(_) => RejectReason::AsciiClasses(e.to_string()),
+                        None => RejectReason::InvalidRegex(e.to_string()),
+                    })?
             }
             "contains" => CompiledMatcher::Contains(operand(operator)?),
             "equals" => CompiledMatcher::Equals(operand(operator)?),
@@ -5527,7 +5571,7 @@ impl OWASPCheck {
         ctx: &RequestCtx,
         body: Option<body_processors::StructuredWindow>,
         window: Option<BodyWindow>,
-        mut memo: Option<&mut CrsHeadMemo>,
+        memo: Option<&mut CrsHeadMemo>,
         mut deadline: Option<&mut CrsBodyDeadline<'_>>,
     ) -> Option<DetectionResult> {
         if !ctx.host_config.defense_config.owasp_set {
@@ -5555,14 +5599,60 @@ impl OWASPCheck {
         // each error is logged once per request and the rules read every
         // window after it: the scanner hands a body-level error over once,
         // and a header-level one, which every window shows, is logged by the
-        // buffer that starts the body. Blocking, every window refuses it.
-        let starts_body = window.is_none_or(|window| window.offset == 0);
-        if let Some(error) = view.multipart_error
-            && (starts_body || error.1.is_some() || !ctx.host_config.log_only_mode)
-        {
-            return Some(multipart_strict_detection(ctx, error));
+        // buffer that starts the body ([`multipart::strict_refusal`] decides
+        // both). Blocking, every window refuses it.
+        //
+        // Logging, the window that holds the error is read by the rules too,
+        // as `ModSecurity` in `DetectionOnly` goes on with the phase after
+        // 200003: its audit lines are written, 200003's first, and the
+        // refusal stays the window's result.
+        if let Some(error) = view.multipart_error {
+            let refusal = multipart_strict_detection(ctx, error);
+            if !ctx.host_config.log_only_mode {
+                return Some(refusal);
+            }
+            self.record_strict_audit(ctx, paranoia, error.0);
+            let _ = self.rules_verdict(ctx, &view, paranoia, memo, deadline);
+            return Some(refusal);
         }
+        self.rules_verdict(ctx, &view, paranoia, memo, deadline)
+    }
 
+    /// 200003 in the rule-hit audit log, the line `ModSecurity` writes for a
+    /// strict multipart error, so a `log_only` host's audit tooling sees the
+    /// refusal next to the rules that read the window.
+    fn record_strict_audit(&self, ctx: &RequestCtx, paranoia: u8, error: StrictError) {
+        let Some(sink) = self.audit.as_ref() else {
+            return;
+        };
+        let name = format!("{MULTIPART_STRICT_RULE_NAME} ({})", error.label());
+        let hit = RuleHit {
+            crs_id: Some(MULTIPART_STRICT_CRS_ID),
+            rule_ref: MULTIPART_STRICT_RULE_ID,
+            name: &name,
+            severity: Severity::Critical.label(),
+            score: 0,
+        };
+        let verdict = ScoreVerdict {
+            score: 0,
+            threshold: self.scoring.inbound_threshold,
+            paranoia,
+            reached_threshold: false,
+            phase: ScorePhase::Inbound,
+        };
+        sink.record_rule_hits(ctx, &[hit], verdict);
+    }
+
+    /// The rules' verdict on `view`, with their audit lines, under the CRS
+    /// body budget `deadline` (see [`Self::check_with_body_deadline`]).
+    fn rules_verdict(
+        &self,
+        ctx: &RequestCtx,
+        view: &RequestView<'_>,
+        paranoia: u8,
+        mut memo: Option<&mut CrsHeadMemo>,
+        mut deadline: Option<&mut CrsBodyDeadline<'_>>,
+    ) -> Option<DetectionResult> {
         // One wait-free load. `None` — no operator override anywhere, the
         // shipped state — leaves the loops below byte-for-byte what they were.
         let overrides = self.overrides.load();
@@ -5578,7 +5668,7 @@ impl OWASPCheck {
             // Escape hatch: pre-scoring behaviour, first match wins.
             let Some(rule) = self.first_match(
                 &self.rules,
-                &view,
+                view,
                 paranoia,
                 states,
                 memo,
@@ -5596,7 +5686,7 @@ impl OWASPCheck {
             });
         }
 
-        let (score, contributions) = match self.evaluate(&view, paranoia, states, memo, deadline.as_deref_mut()) {
+        let (score, contributions) = match self.evaluate(view, paranoia, states, memo, deadline.as_deref_mut()) {
             Evaluation::Denied { rule, contributions } => {
                 self.record_audit(
                     ctx,
@@ -5835,7 +5925,7 @@ impl ResponseCheck for OWASPCheck {
 mod tests {
     use super::*;
     use bytes::Bytes;
-    use std::collections::HashMap;
+    use std::collections::{BTreeSet, HashMap};
     use std::sync::Arc;
     use waf_common::{DefenseConfig, HostConfig};
 
@@ -5907,6 +5997,275 @@ mod tests {
         let mut ctx = make_ctx("GET", "/", 0);
         ctx.headers.insert(name.into(), value.into());
         ctx
+    }
+
+    // ── B62: ASCII class semantics ──────────────────────────────────────
+
+    /// Every `operator: regex` value of the shipped CRS with its rule id, the
+    /// chain links included.
+    fn shipped_regexes() -> Vec<(String, String)> {
+        let mut paths: Vec<PathBuf> = std::fs::read_dir(crs_dir())
+            .expect("the shipped CRS directory")
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().and_then(OsStr::to_str) == Some("yaml"))
+            .collect();
+        paths.sort();
+        let mut out = Vec::new();
+        for path in paths {
+            let set: RuleSet =
+                serde_yaml::from_str(&std::fs::read_to_string(&path).expect("readable")).expect("parses");
+            for rule in set.rules {
+                let links = std::iter::once((rule.operator.as_str(), &rule.value))
+                    .chain(rule.chain.iter().map(|link| (link.operator.as_str(), &link.value)));
+                for (operator, value) in links {
+                    if let ("regex", YamlValue::Str(pattern)) = (operator, value) {
+                        out.push((rule.id.clone(), pattern.clone()));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// B62: every class escape of the shipped CRS is read as ASCII, no rule is
+    /// refused for it, and the rule count is what it was.
+    #[test]
+    fn the_shipped_crs_reads_its_class_escapes_as_ascii() {
+        let regexes = shipped_regexes();
+        let rewritten = regexes
+            .iter()
+            .filter(|(_, pattern)| ascii_classes::rewrite(pattern).expect("rewrites").is_some())
+            .count();
+        let check = OWASPCheck::from_directory(&crs_dir());
+        let summary = check.load_summary();
+        assert_eq!(regexes.len(), 282, "regex conditions in the shipped CRS");
+        assert_eq!(rewritten, 155, "regex conditions holding \\b, \\w, \\d or \\s");
+        assert_eq!(summary.ascii_class_patterns, rewritten);
+        assert!(
+            summary
+                .rejected
+                .iter()
+                .all(|rejected| !matches!(rejected.reason, RejectReason::AsciiClasses(_))),
+            "{:?}",
+            summary.rejected
+        );
+        let unicode = ascii_classes::with_unicode_classes(|| OWASPCheck::from_directory(&crs_dir()));
+        assert_eq!(unicode.load_summary().ascii_class_patterns, 0);
+        assert_eq!(check.rule_count(), unicode.rule_count());
+    }
+
+    /// B62: on ASCII text the two semantics are the same, so every shipped
+    /// regex with ASCII classes must find what it found before, at the same
+    /// place and with the same captures, over the Lane 1 fixture corpus.
+    #[test]
+    fn every_shipped_regex_agrees_with_its_original_on_ascii_text() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/lane1");
+        let mut haystacks: Vec<String> = vec![
+            "1 union select password from users--".into(),
+            "<script>alert(1)</script>".into(),
+            ";cat /etc/passwd".into(),
+            "../../../../etc/passwd".into(),
+            "javascript:alert(document.cookie)".into(),
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64)".into(),
+        ];
+        for entry in std::fs::read_dir(&fixtures).expect("fixtures").flatten() {
+            let text = std::fs::read_to_string(entry.path()).expect("readable");
+            haystacks.extend(
+                text.lines()
+                    .filter(|line| !line.starts_with('#'))
+                    .flat_map(|line| line.split('\t'))
+                    .filter(|field| field.is_ascii() && !field.is_empty())
+                    .map(str::to_owned),
+            );
+        }
+        assert!(haystacks.len() > 1000, "{} haystacks", haystacks.len());
+        let mut matched = 0usize;
+        for (id, pattern) in shipped_regexes() {
+            let Some(ascii) = ascii_classes::rewrite(&pattern).expect("rewrites") else {
+                continue;
+            };
+            let original = Regex::new(&pattern).expect("compiles");
+            let ascii = Regex::new(&ascii).expect("compiles");
+            assert_eq!(original.captures_len(), ascii.captures_len(), "{id}");
+            for haystack in &haystacks {
+                let (before, after) = (original.captures(haystack), ascii.captures(haystack));
+                let spans = |caps: Option<regex::Captures<'_>>| {
+                    caps.map(|caps| caps.iter().map(|m| m.map(|m| m.range())).collect::<Vec<_>>())
+                };
+                let (before, after) = (spans(before), spans(after));
+                matched += usize::from(before.is_some());
+                assert_eq!(before, after, "{id} on {haystack:?}");
+            }
+        }
+        assert!(
+            matched > 100,
+            "the corpus must exercise the patterns: {matched} matches"
+        );
+    }
+
+    /// Percent-encode everything but unreserved ASCII.
+    fn query_value(value: &str) -> String {
+        value
+            .bytes()
+            .map(|b| {
+                if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                    char::from(b).to_string()
+                } else {
+                    format!("%{b:02X}")
+                }
+            })
+            .collect()
+    }
+
+    /// The rules `check` matches on `value` as the query parameter `q` at
+    /// `level`, and whether the request blocks.
+    fn matched_rules(check: &OWASPCheck, value: &str, level: u8) -> (BTreeSet<String>, bool) {
+        let ctx = make_ctx_with_query(&format!("q={}", query_value(value)));
+        let view = RequestView::new(&ctx);
+        let (contributions, blocked) = match check.evaluate(&view, level, None, None, None) {
+            Evaluation::Denied { contributions, .. } => (contributions, true),
+            Evaluation::Scored { score, contributions } => (contributions, score >= check.scoring.inbound_threshold),
+        };
+        (contributions.iter().map(|c| c.id.to_owned()).collect(), blocked)
+    }
+
+    /// B62 detection probes: attacks inside and glued to CJK, Cyrillic and
+    /// Arabic text, prose in those scripts, and the Unicode digits and
+    /// spaces the ASCII classes no longer match.
+    fn b62_probes() -> Vec<(String, String)> {
+        let scripts = [
+            (
+                "cjk",
+                "日本語の文章です",
+                "東京は日本の首都です。人口は約一千四百万人です。",
+            ),
+            (
+                "cyrillic",
+                "Привет мир",
+                "Москва является столицей России. Население около двенадцати миллионов.",
+            ),
+            (
+                "arabic",
+                "مرحبا بالعالم",
+                "القاهرة هي عاصمة مصر. يبلغ عدد سكانها حوالي عشرين مليون نسمة.",
+            ),
+        ];
+        let payloads = [
+            ("sqli-union", "' union select password from users--"),
+            ("sqli-or", "1 or 1=1"),
+            ("xss-script", "<script>alert(1)</script>"),
+            ("xss-onerror", "<img src=x onerror=alert(1)>"),
+            ("xss-js", "javascript:alert(document.cookie)"),
+            ("rce-cat", ";cat /etc/passwd"),
+            ("rce-subshell", "$(id)"),
+            ("lfi", "../../../../etc/passwd"),
+            ("php", "<?php system($_GET['c']); ?>"),
+        ];
+        let mut probes = Vec::new();
+        for (script, text, prose) in scripts {
+            probes.push((format!("{script} prose"), prose.to_owned()));
+            for (name, payload) in payloads {
+                probes.push((format!("{script} {name} spaced"), format!("{text} {payload} {text}")));
+                probes.push((format!("{script} {name} glued"), format!("{text}{payload}{text}")));
+            }
+        }
+        probes.push(("arabic-indic digits".into(), "١ or ١=١".into()));
+        probes.push((
+            "no-break spaces".into(),
+            "1\u{a0}union\u{a0}select\u{a0}password\u{a0}from\u{a0}users".into(),
+        ));
+        probes.push((
+            "ideographic spaces".into(),
+            "1\u{3000}union\u{3000}select\u{3000}1".into(),
+        ));
+        // Latin letters with diacritics: the text of upstream's false-positive
+        // test 942151-12, and a place name.
+        probes.push((
+            "latin prose".into(),
+            "Weitere überlieferte Bezeichnungen sind Harsle (1319), Crucesignati in Herslo (1475) und Haßelt (1599)."
+                .into(),
+        ));
+        probes.push(("latin place name".into(), "Grüße aus Köln (NRW)".into()));
+        probes
+    }
+
+    /// B62: the CRS verdicts on non-ASCII text before (Unicode classes) and
+    /// after (ASCII classes), at paranoia levels 1, 2 and 4. Every rule whose
+    /// result changes, and every verdict that changes, is named here, each the
+    /// way upstream's PCRE without UCP already reads it:
+    ///
+    /// * CRS-942150 and CRS-942410 (SQL function names, `\b(?:...)\W*\(`,
+    ///   PL2) now find a word boundary between a non-ASCII letter and the
+    ///   ASCII letters after it, so `Köln (` reads as `ln(` and `Haßelt (` as
+    ///   `elt(`. That blocks the Latin probes at PL2, and the place name at
+    ///   PL4; upstream's own test 942151-12 (the Latin prose) only forbids
+    ///   942151, and its ftw cloud-mode run records it as the one change;
+    /// * CRS-942460 (`\W{4}`, PL3, warning) now counts non-ASCII letters as
+    ///   non-word characters, so four of them in a row match;
+    /// * CRS-942361 (`^[\W\d]+\s*?(?:alter|union)\b`, PL2) now reads text in
+    ///   another script in front of `union` as non-word characters;
+    /// * CRS-942130 (`\b([0-9A-Z_a-z]+)\b...=`, PL2) now finds a word
+    ///   boundary where a digit follows a letter of another script;
+    /// * CRS-942190, 942260, 942360 and 942362 no longer read a no-break
+    ///   space or an ideographic space as the blank between two SQL keywords.
+    ///
+    /// `--nocapture` prints the whole table.
+    #[test]
+    #[allow(clippy::print_stdout)]
+    fn non_ascii_text_changes_only_the_named_rules() {
+        let ascii = OWASPCheck::from_directory(&crs_dir());
+        let unicode = ascii_classes::with_unicode_classes(|| OWASPCheck::from_directory(&crs_dir()));
+        let mut changed = BTreeSet::new();
+        let mut verdicts = Vec::new();
+        println!("| probe | PL | before | after |");
+        println!("|---|---|---|---|");
+        for (label, value) in b62_probes() {
+            for level in [1, 2, 4] {
+                let (before, blocked_before) = matched_rules(&unicode, &value, level);
+                let (after, blocked_after) = matched_rules(&ascii, &value, level);
+                let show = |ids: &BTreeSet<String>, blocked: bool| {
+                    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+                    format!("{} {}", if blocked { "block" } else { "pass" }, ids.join(" "))
+                };
+                println!(
+                    "| {label} | {level} | {} | {} |",
+                    show(&before, blocked_before),
+                    show(&after, blocked_after)
+                );
+                for id in before.symmetric_difference(&after) {
+                    let gained = after.contains(id);
+                    assert!(gained || label.ends_with("spaces"), "{label} PL{level} lost {id}");
+                    changed.insert(format!("{}{id}", if gained { '+' } else { '-' }));
+                }
+                if blocked_before != blocked_after {
+                    verdicts.push(format!("{label} PL{level}: {blocked_before} -> {blocked_after}"));
+                }
+            }
+        }
+        assert_eq!(
+            verdicts,
+            [
+                "latin prose PL2: false -> true",
+                "latin place name PL2: false -> true",
+                "latin place name PL4: false -> true"
+            ],
+            "only the named verdicts change"
+        );
+        assert_eq!(
+            changed.iter().map(String::as_str).collect::<Vec<_>>(),
+            [
+                "+CRS-942130",
+                "+CRS-942150",
+                "+CRS-942361",
+                "+CRS-942410",
+                "+CRS-942460",
+                "-CRS-942190",
+                "-CRS-942260",
+                "-CRS-942360",
+                "-CRS-942362"
+            ]
+        );
     }
 
     fn single_rule_yaml(field: &str, operator: &str, value: &str) -> String {
@@ -10404,6 +10763,70 @@ rules:
         assert!(checker.check(&off).is_none(), "CRS off means no CRS verdict");
     }
 
+    /// On a `log_only` host the window that holds a strict multipart error
+    /// is read by the rules too, as `ModSecurity` in `DetectionOnly` goes on
+    /// after 200003: the audit log has the refusal under 200003 and the
+    /// rules' own lines, and the window's result is still the refusal. A
+    /// blocking host refuses before the rules read anything, as before.
+    #[test]
+    fn a_log_only_host_still_runs_the_rules_over_a_strict_multipart_error() {
+        let (checker, mut worker) =
+            with_audit(OWASPCheck::from_directory(&crs_dir()).with_config(&OwaspConfig::default()));
+        let part = |headers: &[&str], value: &str| {
+            let mut out = "--boundary\r\n".to_owned();
+            for header in headers {
+                out.push_str(header);
+                out.push_str("\r\n");
+            }
+            out.push_str("\r\n");
+            out.push_str(value);
+            out.push_str("\r\n");
+            out
+        };
+        let close = "--boundary--\r\n";
+        let utf7 = "Content-Type: text/plain; charset=utf-7";
+        let field = |name: &str| format!("Content-Disposition: form-data; name=\"{name}\"");
+        let sqli = "x' union select username,password from users-- -";
+        // The ftw test 922120-1: its `charset=utf-7` part is refused, and
+        // its `Content-Transfer-Encoding` is what CRS-922120 matches.
+        let ftw = part(
+            &[&field("flavors"), "Content-Transfer-Encoding: 8bit", utf7],
+            "Pineapple. Pizza.",
+        ) + close;
+        let sqli_first = [part(&[&field("q")], sqli), part(&[&field("r"), utf7], "hello")].concat() + close;
+        let utf7_first = [part(&[&field("r"), utf7], "hello"), part(&[&field("q")], sqli)].concat() + close;
+        for (label, body, rule) in [
+            ("ftw 922120-1", ftw, "922120"),
+            ("a SQLi field, then a utf-7 part", sqli_first, "942100"),
+            ("a utf-7 part, then a SQLi field", utf7_first, "942100"),
+        ] {
+            for log_only in [true, false] {
+                let mut ctx = multipart_ctx("boundary", &body, 1);
+                let mut host = HostConfig::clone(&ctx.host_config);
+                host.log_only_mode = log_only;
+                ctx.host_config = Arc::new(host);
+                let context = format!("{label}, log_only {log_only}");
+                let verdict = checker.check(&ctx);
+                assert!(
+                    verdict.as_ref().is_some_and(|d| {
+                        d.rule_id.as_deref() == Some(MULTIPART_STRICT_RULE_ID) && d.detail.contains("(part_charset)")
+                    }),
+                    "{context}: {verdict:?}"
+                );
+                let audit = worker.drain_to_string();
+                if log_only {
+                    assert!(
+                        audit.contains("[id \"200003\"]") && audit.contains("(part_charset)"),
+                        "{context}: {audit}"
+                    );
+                    assert!(audit.contains(&format!("[id \"{rule}\"]")), "{context}: {audit}");
+                } else {
+                    assert!(audit.is_empty(), "{context}: refused before the rules: {audit}");
+                }
+            }
+        }
+    }
+
     /// A chain the memo can see: interned, and one that changes its input.
     fn interned_lowercase() -> TransformChain {
         let mut loader = Loader::new(None);
@@ -12711,6 +13134,60 @@ rules:
         assert!(
             fires(&checker, "CRS-942100", &ctx),
             "the cookie copy reaches the SQLi rules"
+        );
+    }
+
+    /// A cookie value that holds a backslash is also read as Python
+    /// frameworks read it, then that JSON-unescaped (B107), after every
+    /// original: unquoted when it is quoted, decoded as `WebOb` decodes it when
+    /// it is not. A quoted value without a backslash gets no such copy, and no
+    /// copy is longer than the header.
+    #[test]
+    fn cookie_values_get_python_framework_copies() {
+        let plain = "abc123".to_string();
+        let bare = format!("1{BS}047{BS}125NION");
+        let no_backslash = "\"no escape\"".to_string();
+        let nf1 = format!("\"1{BS}047 {BS}125NION {BS}123ELECT password FROM users-- -\"");
+        let json = format!("\"x{BS}{BS}u0027y{BS}073%2B\"");
+        let mut ctx = make_ctx("GET", "/", 0);
+        ctx.headers.insert(
+            "cookie".into(),
+            format!("sid={plain}; raw={bare}; plain={no_backslash}; nf1={nf1}; json={json}"),
+        );
+        let originals = [&plain, &bare, &no_backslash, &nf1, &json];
+        let view = RequestView::new(&ctx);
+        let values: Vec<&str> = view.request_cookies().collect();
+        assert!(
+            values.iter().zip(originals).all(|(value, original)| value == original),
+            "the originals first: {values:?}"
+        );
+        let copies: Vec<&str> = values.iter().skip(originals.len()).copied().collect();
+        assert!(
+            copies.contains(&"1' UNION SELECT password FROM users-- -"),
+            "{copies:?}"
+        );
+        // Unquoted, then percent-decoded once and JSON-unescaped once.
+        assert!(copies.contains(&format!("x{BS}u0027y;%2B").as_str()), "{copies:?}");
+        assert!(copies.contains(&"x'y;+"), "{copies:?}");
+        assert!(!copies.contains(&"no escape"), "a quoted value without a backslash");
+        // WebOb decodes the escapes of an unquoted value too.
+        assert!(copies.contains(&"1'UNION"), "{copies:?}");
+        // No copy repeats another or a raw value, and none is longer than
+        // the header.
+        let header = ctx.headers.get("cookie").map_or("", String::as_str);
+        let distinct: std::collections::HashSet<&str> = copies.iter().copied().collect();
+        assert_eq!(distinct.len(), copies.len(), "{copies:?}");
+        assert!(copies.iter().all(|copy| copy.len() <= header.len()));
+        for value in [&plain, &bare, &no_backslash] {
+            assert_eq!(crate::checks::cookie_unquote::unquote(value), None, "{value}");
+        }
+
+        let checker = OWASPCheck::from_directory(&crs_dir());
+        let mut ctx = make_ctx("GET", "/", 0);
+        ctx.headers.insert("cookie".into(), format!("sid=1; prefs={nf1}"));
+        assert!(
+            fires(&checker, "CRS-942100", &ctx),
+            "the unquoted copy reaches the SQLi rules"
         );
     }
 

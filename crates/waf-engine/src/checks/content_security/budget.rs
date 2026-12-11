@@ -56,6 +56,7 @@ use waf_common::{DetectionResult, OwaspConfig, Phase, RequestCtx};
 
 use crate::checks::body_policy::{BodyAccount, BodyAdmission, RawText};
 use crate::checks::body_processors::{BodyRoute, StructuredBodyScanner};
+use crate::checks::multipart::{self, Boundary, EnvelopeScan, MultipartWindow, StrictError};
 use crate::checks::owasp::CrsHeadMemo;
 
 use super::config::{InspectionSegment, Lane1CpuClock, Lane2Clock};
@@ -341,6 +342,35 @@ pub struct ContentInspectionState {
     /// The body's class, data bytes against `body.max_data_bytes`, the bytes
     /// Lane 1 admitted, and the current window's admission (B58).
     body: BodyAccount,
+    /// The engine's charset floor (B61): whether it has decided this
+    /// request, and what it reads of a multipart envelope on a host without
+    /// the CRS.
+    charset_floor: CharsetFloor,
+}
+
+/// What the engine's charset floor knows of one request (B61).
+#[derive(Debug, Clone, Copy, Default)]
+struct CharsetFloor {
+    decided: bool,
+    /// The first strict multipart error the scanner handed over, with its
+    /// body offset, that the floor has not taken yet.
+    strict: Option<(StrictError, u64)>,
+    /// No part had opened by the end of the last window the multipart
+    /// scanner read.
+    partless: bool,
+    /// What the floor read of the `Content-Type`'s boundary.
+    boundary: FloorBoundary,
+}
+
+/// The charset floor's reading of a multipart `Content-Type`'s boundary,
+/// kept so that it reads it once per request.
+#[derive(Debug, Clone, Copy, Default)]
+enum FloorBoundary {
+    #[default]
+    Unread,
+    /// No boundary error.
+    Sound,
+    Refused(StrictError),
 }
 
 impl Default for ContentInspectionState {
@@ -374,6 +404,12 @@ impl ContentInspectionState {
                 members: Lane1Members::NotFed,
             },
             body: BodyAccount::new(),
+            charset_floor: CharsetFloor {
+                decided: false,
+                strict: None,
+                partless: false,
+                boundary: FloorBoundary::Unread,
+            },
             semantic_evaluations: 0,
             xss_js_contexts: Vec::new(),
             structured: StructuredBodyScanner::new(),
@@ -381,6 +417,7 @@ impl ContentInspectionState {
             crs_budget: CrsBudget {
                 spent: Duration::ZERO,
                 bytes: 0,
+                text: 0,
                 expired: false,
             },
         }
@@ -868,6 +905,8 @@ const CRS_BODY_WARN_INTERVAL_SECS: u64 = 30;
 ///
 /// A higher level evaluates more rules over the same body, so the same
 /// benign body costs more CRS time. Each factor is the CRS CPU time per MiB of
+/// text read (the unit [`CrsBodyLimits::allowance`] counts: the body's bytes
+/// and the text of its other readings) of
 /// the costliest benign body shape at that level over the same at level 1,
 /// measured on the performance cores of the reference host by
 /// `crates/waf-engine/tests/crs_body_cost_timing.rs` and rounded up to a
@@ -891,8 +930,9 @@ pub(crate) fn crs_body_paranoia_factor_tenths(level: u8) -> u32 {
 /// The CRS body budget of one host, compiled (B56): the two keys
 /// (`[owasp] body_deadline_ms` and `body_deadline_ms_per_mib`) and the
 /// host's paranoia factor. The CRS CPU time one request's body may cost is
-/// the factor times `base` plus `per_mib` for every MiB of body the CRS
-/// inspected.
+/// the factor times `base` plus `per_mib` for every MiB of text the CRS was
+/// handed: every body window's bytes, and the text of every other reading
+/// of them (B61), each reading counted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CrsBodyLimits {
     base: Duration,
@@ -932,12 +972,12 @@ impl CrsBodyLimits {
         self.base.is_zero() || self.per_mib.is_zero()
     }
 
-    /// The budget of a request whose CRS has inspected `bytes` of body: the
-    /// paranoia factor times `base` plus `per_mib` for every MiB, in
-    /// proportion.
+    /// The budget of a request whose CRS has been handed `text` bytes of
+    /// body text: the paranoia factor times `base` plus `per_mib` for every
+    /// MiB, in proportion.
     #[must_use]
-    pub(crate) fn allowance(self, bytes: u64) -> Duration {
-        let per_mib = self.per_mib.as_nanos().saturating_mul(u128::from(bytes)) / u128::from(CRS_MIB);
+    pub(crate) fn allowance(self, text: u64) -> Duration {
+        let per_mib = self.per_mib.as_nanos().saturating_mul(u128::from(text)) / u128::from(CRS_MIB);
         let level1 = self.base.as_nanos().saturating_add(per_mib);
         let scaled = level1.saturating_mul(u128::from(self.factor_tenths)) / 10;
         Duration::from_nanos(u64::try_from(scaled).unwrap_or(u64::MAX))
@@ -952,8 +992,14 @@ pub(crate) struct CrsBudget {
     spent: Duration,
     /// Body bytes the CRS was given on this request, every window's, the
     /// gateway's overlap between windows included, since the CRS reads it
-    /// again.
+    /// again. The floor ([`CRS_BODY_FLOOR_BYTES`]) counts these.
     bytes: u64,
+    /// Body text the CRS was handed on this request (B61): [`Self::bytes`]
+    /// plus the text of every other reading of those windows, each reading
+    /// counted (a UTF-16 or UTF-32 body or field value transcoded, in one
+    /// form or several, and a sniffed body's NUL-stripped mirror). The
+    /// allowance counts these.
+    text: u64,
     /// Set once the budget has refused the request.
     expired: bool,
 }
@@ -978,17 +1024,21 @@ pub(crate) struct CrsBodyDeadline<'a> {
 }
 
 impl<'a> CrsBodyDeadline<'a> {
-    /// Start a body window of `window` bytes: they are added to the
-    /// request's count first, so the allowance covers this window before any
-    /// rule reads it, and the window's segment starts.
+    /// Start a body window of `window` bytes whose other readings produced
+    /// `readings` bytes of text: both are added to the request's counts
+    /// first, so the allowance covers this window before any rule reads it,
+    /// and the window's segment starts.
     pub(crate) fn start(
         budget: &'a mut CrsBudget,
         limits: CrsBodyLimits,
         wall: &'a Lane2Clock,
         cpu: &'a Lane1CpuClock,
         window: usize,
+        readings: u64,
     ) -> Self {
-        budget.bytes = budget.bytes.saturating_add(u64::try_from(window).unwrap_or(u64::MAX));
+        let window = u64::try_from(window).unwrap_or(u64::MAX);
+        budget.bytes = budget.bytes.saturating_add(window);
+        budget.text = budget.text.saturating_add(window).saturating_add(readings);
         Self {
             budget,
             limits,
@@ -999,8 +1049,9 @@ impl<'a> CrsBodyDeadline<'a> {
     }
 
     /// Whether the request's CRS body time, this window's on top of what
-    /// earlier windows charged, has reached the budget for the bytes given so
-    /// far. Never before [`CRS_BODY_FLOOR_BYTES`]. Checked on wall time
+    /// earlier windows charged, has reached the budget for the text handed
+    /// over so far. Never before [`CRS_BODY_FLOOR_BYTES`] of body bytes,
+    /// whatever their readings. Checked on wall time
     /// first, which over any interval is never below the thread's CPU time;
     /// only past the budget on wall time is the CPU clock read, and only CPU
     /// time refuses (wall time when the CPU clock cannot be read).
@@ -1011,7 +1062,7 @@ impl<'a> CrsBodyDeadline<'a> {
         if self.budget.bytes < CRS_BODY_FLOOR_BYTES {
             return false;
         }
-        let allowance = self.limits.allowance(self.budget.bytes);
+        let allowance = self.limits.allowance(self.budget.text);
         if self.budget.spent.saturating_add(self.segment.wall_elapsed()) < allowance
             || self.budget.spent.saturating_add(self.segment.elapsed()) < allowance
         {
@@ -1034,9 +1085,10 @@ impl<'a> CrsBodyDeadline<'a> {
             return None;
         }
         self.refused = true;
-        let allowance = self.limits.allowance(self.budget.bytes);
+        let allowance = self.limits.allowance(self.budget.text);
         let spent = self.budget.spent.saturating_add(self.segment.elapsed());
         let milli_mib = u128::from(self.budget.bytes).saturating_mul(1000) / u128::from(CRS_MIB);
+        let text_milli_mib = u128::from(self.budget.text).saturating_mul(1000) / u128::from(CRS_MIB);
         Some(DetectionResult {
             rule_id: Some(CRS_BODY_LIMIT_RULE_ID.to_string()),
             rule_name: "CRS inspection limit: body time exceeded".to_string(),
@@ -1044,7 +1096,7 @@ impl<'a> CrsBodyDeadline<'a> {
             detail: format!(
                 "owasp.body_deadline_ms + body_deadline_ms_per_mib: {spent} ms of CRS body time reached the \
                  {allowance} ms budget (({base} ms + {per_mib} ms/MiB) x {whole}.{tenth} at paranoia level \
-                 {level}) after {mib}.{frac:03} MiB of body inspected",
+                 {level}) after {mib}.{frac:03} MiB of body inspected, {text_mib}.{text_frac:03} MiB of text read",
                 spent = spent.as_millis(),
                 allowance = allowance.as_millis(),
                 base = self.limits.base.as_millis(),
@@ -1054,6 +1106,8 @@ impl<'a> CrsBodyDeadline<'a> {
                 level = self.limits.paranoia,
                 mib = milli_mib / 1000,
                 frac = milli_mib % 1000,
+                text_mib = text_milli_mib / 1000,
+                text_frac = text_milli_mib % 1000,
             ),
         })
     }
@@ -1090,6 +1144,54 @@ impl ContentInspectionState {
         self.crs_budget.expired
     }
 
+    /// Whether the engine's charset floor has decided this request (B61).
+    pub(crate) const fn charset_floor_decided(&self) -> bool {
+        self.charset_floor.decided
+    }
+
+    /// Record that the charset floor decided this request, so it is refused,
+    /// logged and counted once.
+    pub(crate) const fn decide_charset_floor(&mut self) {
+        self.charset_floor.decided = true;
+    }
+
+    /// Keep what the multipart scanner made of one window for the charset
+    /// floor of a host without the CRS (B61 I6): the first strict error it
+    /// handed over, which the floor may take in a later window (an earlier
+    /// detector of a `log_only` host decided the window that found it), and
+    /// whether the window ended before any part opened.
+    pub(crate) const fn hold_multipart(&mut self, window: &MultipartWindow) {
+        if self.charset_floor.strict.is_none() {
+            self.charset_floor.strict = window.strict;
+        }
+        self.charset_floor.partless = window.partless;
+    }
+
+    /// The multipart envelope held for the charset floor, its strict error
+    /// taken.
+    pub(crate) const fn take_multipart_scan(&mut self) -> EnvelopeScan {
+        EnvelopeScan::Read {
+            strict: self.charset_floor.strict.take(),
+            partless: self.charset_floor.partless,
+        }
+    }
+
+    /// The boundary error of the `multipart/*` `Content-Type`
+    /// `content_type`, read once per request: [`multipart::boundary`] counts
+    /// an over-long boundary each time it reads one.
+    pub(crate) fn charset_floor_boundary_error(&mut self, content_type: &str) -> Option<StrictError> {
+        if matches!(self.charset_floor.boundary, FloorBoundary::Unread) {
+            self.charset_floor.boundary = match multipart::boundary(content_type) {
+                Boundary::Strict(error) => FloorBoundary::Refused(error),
+                Boundary::NotMultipart | Boundary::Declared(_) => FloorBoundary::Sound,
+            };
+        }
+        match self.charset_floor.boundary {
+            FloorBoundary::Refused(error) => Some(error),
+            FloorBoundary::Unread | FloorBoundary::Sound => None,
+        }
+    }
+
     /// CRS body time charged to this request so far (B56).
     #[must_use]
     pub const fn crs_body_spent(&self) -> Duration {
@@ -1097,11 +1199,20 @@ impl ContentInspectionState {
     }
 
     /// **Test only.** Body bytes the CRS was given on this request, the
-    /// budget's per-MiB allowance is computed from (B56).
+    /// budget's floor counts (B56).
     #[doc(hidden)]
     #[must_use]
     pub const fn crs_body_bytes(&self) -> u64 {
         self.crs_budget.bytes
+    }
+
+    /// **Test only.** Body text the CRS was handed on this request, its
+    /// bytes and the text of their other readings: what the budget's per-MiB
+    /// allowance is computed from (B61).
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn crs_body_text(&self) -> u64 {
+        self.crs_budget.text
     }
 }
 
@@ -1506,6 +1617,7 @@ mod crs_body_budget_tests {
         CrsBudget {
             spent: Duration::ZERO,
             bytes: 0,
+            text: 0,
             expired: false,
         }
     }
@@ -1590,7 +1702,7 @@ mod crs_body_budget_tests {
     fn below_the_floor_the_time_is_charged_and_nothing_refuses() {
         let (wall, cpu, _) = stepping(Duration::from_secs(1));
         let mut budget = budget();
-        let mut deadline = CrsBodyDeadline::start(&mut budget, limits(), &wall, &cpu, 60 * KIB);
+        let mut deadline = CrsBodyDeadline::start(&mut budget, limits(), &wall, &cpu, 60 * KIB, 0);
         assert!(!deadline.reached());
         assert!(!deadline.reached(), "however many checks");
         assert!(deadline.refusal().is_none());
@@ -1598,7 +1710,7 @@ mod crs_body_budget_tests {
         assert_eq!(budget.bytes, 60 * 1024);
         assert!(budget.spent >= Duration::from_secs(1), "charged: {:?}", budget.spent);
 
-        let mut deadline = CrsBodyDeadline::start(&mut budget, limits(), &wall, &cpu, 4 * KIB);
+        let mut deadline = CrsBodyDeadline::start(&mut budget, limits(), &wall, &cpu, 4 * KIB, 0);
         assert!(deadline.reached(), "64 KiB in, 1 s spent against 225 ms");
         assert!(deadline.is_reached());
         let refusal = deadline.refusal().expect("reached");
@@ -1612,10 +1724,59 @@ mod crs_body_budget_tests {
                 && refusal
                     .detail
                     .contains("225 ms budget ((100 ms + 2000 ms/MiB) x 1.0 at paranoia level 1)")
-                && refusal.detail.contains("after 0.062 MiB of body inspected"),
+                && refusal
+                    .detail
+                    .contains("after 0.062 MiB of body inspected, 0.062 MiB of text read"),
             "{}",
             refusal.detail
         );
+    }
+
+    /// The allowance counts the text the CRS was handed, a window's bytes
+    /// and the text of their other readings (B61), and the floor the body
+    /// bytes alone: readings never bring a small body under the budget, and
+    /// past the floor they widen it in proportion.
+    #[test]
+    fn the_allowance_counts_the_text_read_and_the_floor_the_body_bytes() {
+        let (wall, cpu, _) = stepping(Duration::from_secs(1));
+        let mut budget = budget();
+        // 32 KiB of body read twice more: 96 KiB of text, under the floor.
+        let mut deadline = CrsBodyDeadline::start(&mut budget, limits(), &wall, &cpu, 32 * KIB, 64 * 1024);
+        for _ in 0..10 {
+            assert!(!deadline.reached(), "under 64 KiB of body, whatever its text");
+        }
+        assert!(!deadline.finish());
+        assert_eq!((budget.bytes, budget.text), (32 * 1024, 96 * 1024));
+        assert!(budget.spent >= Duration::from_secs(1), "charged: {:?}", budget.spent);
+
+        // 64 KiB of body, 160 KiB of text: 412.5 ms where the bytes alone
+        // would allow 225 ms; over 1 s spent already, so refused at once.
+        let mut deadline = CrsBodyDeadline::start(&mut budget, limits(), &wall, &cpu, 32 * KIB, 32 * 1024);
+        assert!(deadline.reached());
+        let refusal = deadline.refusal().expect("reached");
+        assert!(deadline.finish());
+        assert!(
+            refusal
+                .detail
+                .contains("the 412 ms budget ((100 ms + 2000 ms/MiB) x 1.0 at paranoia level 1)")
+                && refusal
+                    .detail
+                    .contains("after 0.062 MiB of body inspected, 0.156 MiB of text read"),
+            "{}",
+            refusal.detail
+        );
+
+        // A fresh request of one such window: 300 ms is past what its bytes
+        // allow and inside what its text allows.
+        let (wall, cpu, _) = stepping(Duration::from_millis(100));
+        let mut fresh = self::budget();
+        let mut deadline = CrsBodyDeadline::start(&mut fresh, limits(), &wall, &cpu, 64 * KIB, 96 * 1024);
+        for spent in [100, 200, 300, 400] {
+            assert!(!deadline.reached(), "{spent} ms against 412.5 ms");
+        }
+        assert!(deadline.reached(), "500 ms against 412.5 ms");
+        assert_eq!(limits().allowance(64 * 1024), Duration::from_millis(225));
+        assert_eq!(limits().allowance(160 * 1024), Duration::from_micros(412_500));
     }
 
     /// The check reads wall time first and the CPU clock only past the budget
@@ -1630,7 +1791,7 @@ mod crs_body_budget_tests {
         });
         let (wall, _, _) = stepping(Duration::from_millis(50));
         let mut budget = budget();
-        let mut deadline = CrsBodyDeadline::start(&mut budget, limits(), &wall, &cpu, 64 * KIB);
+        let mut deadline = CrsBodyDeadline::start(&mut budget, limits(), &wall, &cpu, 64 * KIB, 0);
         let after_start = cpu_reads.load(Ordering::SeqCst);
         // 50, 100, 150 and 200 ms of wall time: under 225 ms, no CPU read.
         for _ in 0..4 {
@@ -1660,7 +1821,7 @@ mod crs_body_budget_tests {
         let (wall, _, _) = stepping(Duration::from_millis(100));
         let cpu = Lane1CpuClock::wall();
         let mut budget = budget();
-        let mut deadline = CrsBodyDeadline::start(&mut budget, limits(), &wall, &cpu, 64 * KIB);
+        let mut deadline = CrsBodyDeadline::start(&mut budget, limits(), &wall, &cpu, 64 * KIB, 0);
         assert!(!deadline.reached(), "100 ms");
         assert!(!deadline.reached(), "200 ms");
         assert!(deadline.reached(), "300 ms against 225 ms");
@@ -1677,9 +1838,10 @@ mod crs_body_budget_tests {
         let (_, budget) = state.crs_mut();
         budget.spent = Duration::from_millis(7);
         budget.bytes = 9;
+        budget.text = 27;
         assert_eq!(
-            (state.crs_body_spent(), state.crs_body_bytes()),
-            (Duration::from_millis(7), 9)
+            (state.crs_body_spent(), state.crs_body_bytes(), state.crs_body_text()),
+            (Duration::from_millis(7), 9, 27)
         );
     }
 
@@ -1738,7 +1900,7 @@ mod crs_body_budget_tests {
     fn decide(check: &OWASPCheck) -> (Option<String>, bool) {
         let (wall, cpu, _) = stepping(Duration::from_millis(80));
         let mut budget = budget();
-        let mut deadline = CrsBodyDeadline::start(&mut budget, limits(), &wall, &cpu, 64 * KIB);
+        let mut deadline = CrsBodyDeadline::start(&mut budget, limits(), &wall, &cpu, 64 * KIB, 0);
         let result = check.check_with_body_deadline(
             &window_ctx(),
             None,
