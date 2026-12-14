@@ -111,6 +111,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/observations", get(list_observations))
         .route("/api/observations/stats", get(observation_stats))
         .route("/api/status", get(get_status))
+        // What the unfinished features really do (A06).
+        .route("/api/system/features", get(crate::feature_status::list_features))
         .route("/api/custom-rules", get(list_custom_rules))
         .route("/api/sensitive-patterns", get(list_sensitive_patterns))
         .route("/api/hotlink-config", get(get_hotlink_config))

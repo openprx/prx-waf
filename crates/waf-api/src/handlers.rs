@@ -793,13 +793,30 @@ fn runtime_json(state: &AppState, row: &waf_storage::models::CustomRule) -> Valu
     }
 }
 
-/// A stored rule with its runtime status.
+/// A stored rule with its runtime status, and `warnings` when what it does
+/// is not what its action says (A06: `challenge` blocks).
 fn custom_rule_json(state: &AppState, row: &waf_storage::models::CustomRule) -> Value {
     let mut value = json!(row);
     if let Some(object) = value.as_object_mut() {
         object.insert("runtime".to_owned(), runtime_json(state, row));
+        let warnings = action_warnings(&row.action);
+        if !warnings.is_empty() {
+            object.insert("warnings".to_owned(), json!(warnings));
+        }
     }
     value
+}
+
+/// What a custom rule's `action` really does, when that differs from its
+/// name. `challenge` is accepted, so existing rules keep loading and
+/// blocking, but there is no challenge page: it blocks like `block`.
+pub fn action_warnings(action: &str) -> Vec<String> {
+    if !action.trim().eq_ignore_ascii_case("challenge") {
+        return Vec::new();
+    }
+    waf_common::features::feature(waf_common::features::CHALLENGE)
+        .map(|f| vec![format!("{} {}", f.summary, f.next_step)])
+        .unwrap_or_default()
 }
 
 /// The one check every custom-rule write runs before anything is stored
@@ -1027,8 +1044,9 @@ pub async fn dry_run_custom_rule(Json(req): Json<CustomRuleDryRun>) -> ApiResult
             "outcome": outcome.outcome,
             "detail": outcome.detail,
             "evaluated": if compiled.script.is_some() { "script" } else { "conditions" },
-            "action": row.action,
             "action_status": row.action_status,
+            "warnings": action_warnings(&row.action),
+            "action": row.action,
         },
     })))
 }

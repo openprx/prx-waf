@@ -360,6 +360,17 @@ export const auditApi = {
 export const systemApi = {
   status: () => api.get('/api/status'),
   reload: () => api.post('/api/reload'),
+  // Features that do not act on traffic yet, with what they really do (A06).
+  features: () => api.get('/api/system/features'),
+}
+
+export interface FeatureStatus {
+  key: string
+  name: string
+  state: 'experimental' | 'not_implemented'
+  applied_to_traffic: boolean
+  summary: string
+  next_step: string
 }
 
 // ─── CrowdSec ─────────────────────────────────────────────────────────────────

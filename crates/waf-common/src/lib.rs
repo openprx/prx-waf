@@ -2,6 +2,7 @@ pub mod config;
 pub mod content_security_config;
 pub mod content_type_policy;
 pub mod crypto;
+pub mod features;
 pub mod metrics;
 pub mod net;
 pub mod notify;

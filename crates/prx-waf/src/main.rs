@@ -699,7 +699,7 @@ async fn run_rules_cmd(cmd: RulesCommands, config: &AppConfig) -> anyhow::Result
                 "`rules reload` is not implemented — nothing was reloaded, and no running process \
                  was contacted.\n\
                  There is nothing here to reload. A serving `prx-waf run` compiles its OWASP CRS \
-                 set once at startup from `rules/owasp-crs/` and never re-reads those files, and \
+                 set once at startup from the `[owasp] rules_dir` pack and never re-reads those files, and \
                  it keeps its operator overrides in its own memory, rebuilt from the database. \
                  This command holds neither.\n\n\
                  To apply `rules enable` / `rules disable` (or any out-of-band edit of \
@@ -708,7 +708,7 @@ async fn run_rules_cmd(cmd: RulesCommands, config: &AppConfig) -> anyhow::Result
                  That endpoint rebuilds the override layer in place, with no dropped connections, \
                  and reports how many rules ended up disabled or log-only. The Admin UI does the \
                  same on every rule change.\n\n\
-                 To pick up an edited file under `rules/owasp-crs/`, restart the process: the CRS \
+                 To pick up an edited file in that pack, restart the process: the CRS \
                  automata are built at startup and are not rebuilt under live traffic.\n\n\
                  {RULE_SOURCES_ARE_CLI_ONLY}"
             );
@@ -740,9 +740,10 @@ async fn run_rules_cmd(cmd: RulesCommands, config: &AppConfig) -> anyhow::Result
                  To check that a rule file parses — which is all this command ever really did:\n\
                  \x20 prx-waf rules validate {source}\n\n\
                  To add a detection this WAF actually enforces:\n\
-                 \x20 * an OWASP CRS rule: put the YAML file under `rules/owasp-crs/` on every \
-                 node and restart. That directory is a hardcoded path compiled once at startup — \
-                 there is no import step for it and no live reload.\n\
+                 \x20 * an OWASP CRS rule: put the YAML file in the `[owasp] rules_dir` pack \
+                 (default `../rules/owasp-crs` from the configuration file's directory; \
+                 `PRXWAF_OWASP_RULES_DIR` overrides it) on every node and restart. The pack is \
+                 compiled once at startup — there is no import step for it and no live reload.\n\
                  \x20 * anything operator-managed (custom rules, IP/URL lists, bot patterns, \
                  sensitive-data patterns): POST it to the admin API, which stores it and applies \
                  it immediately, e.g.\n\
@@ -817,7 +818,7 @@ async fn run_rules_cmd(cmd: RulesCommands, config: &AppConfig) -> anyhow::Result
                  and review-before-apply are not designed yet, so the fetch does not happen at all \
                  rather than happening unchecked.\n\n\
                  To change what this WAF enforces today:\n\
-                 \x20 * OWASP CRS: edit or add YAML under `rules/owasp-crs/` and restart.\n\
+                 \x20 * OWASP CRS: edit or add YAML in the `[owasp] rules_dir` pack and restart.\n\
                  \x20 * operator-managed rules: use the admin API at {api} (or the Admin UI) — \
                  those take effect immediately.\n\
                  \x20 * to switch one CRS rule off or down: `prx-waf rules disable <id>` \
@@ -1074,19 +1075,22 @@ fn run_sources_cmd(cmd: SourcesCommands, config: &AppConfig) -> anyhow::Result<(
         SourcesCommands::Add { name, url, format } => {
             anyhow::bail!(
                 "`sources add` is not implemented — nothing was written.\n\
-                 There is no writable rule-source store; `[[rules.sources]]` lives in the config \
-                 file only. Add the entry yourself and restart:\n\n\
-                 \x20 [[rules.sources]]\n\
-                 \x20 name   = \"{name}\"\n\
-                 \x20 url    = \"{url}\"\n\
-                 \x20 format = \"{format}\"\n\n\
+                 External rule sources are not loaded by anything: an entry for '{name}' \
+                 ({format}, {url}) in `[[rules.sources]]` would be listed by `sources list` and \
+                 otherwise ignored, so adding one to the config file changes nothing either.\n\
+                 {NO_REMOTE_RULE_FETCH}\n\n\
+                 To enforce the rules that source carries: review them, put the CRS YAML files in \
+                 the `[owasp] rules_dir` pack and restart, or turn them into custom rules through \
+                 the admin API (`POST /api/custom-rules`).\n\n\
                  {RULE_SOURCES_ARE_CLI_ONLY}"
             );
         }
         SourcesCommands::Remove { name } => {
             anyhow::bail!(
                 "`sources remove` is not implemented — source '{name}' was not touched.\n\
-                 Delete its `[[rules.sources]]` entry from the config file and restart.\n\n\
+                 Nothing loads `[[rules.sources]]`, so the entry has no effect to remove; delete it \
+                 from the configuration file if you no longer want `sources list` to show it (no \
+                 restart needed).\n\n\
                  {RULE_SOURCES_ARE_CLI_ONLY}"
             );
         }
@@ -1352,7 +1356,7 @@ async fn write_rule_override(
     if !checker.knows_rule(rule_id) {
         anyhow::bail!(
             "unknown rule id {rule_id:?} — nothing was written. It is not in the rule set this \
-             build loads from `rules/owasp-crs/` (run this command from the deployment root). \
+             build loads from the `[owasp] rules_dir` pack (resolved against the configuration file). \
              `prx-waf rules list` shows every enforced rule; ids are accepted as \"CRS-942100\" or \
              as the bare upstream number \"942100\"."
         );
@@ -1439,7 +1443,7 @@ async fn write_rule_override(
 /// without saying so would trade one false promise for another.
 const RULE_SOURCES_ARE_CLI_ONLY: &str = "Note: `[rules]` (dir / sources / builtin toggles) is consulted by `rules validate` and by \
      `sources list` only, and changes nothing about what is enforced. The running proxy compiles \
-     its OWASP CRS set from `rules/owasp-crs/` at startup and takes every operator-managed rule \
+     its OWASP CRS set from the `[owasp] rules_dir` pack at startup and takes every operator-managed rule \
      (hosts, IP/URL lists, custom Rhai rules, sensitive patterns, bot patterns) from the database.";
 
 /// Why no `sources` / `rules` sub-command fetches a remote feed.

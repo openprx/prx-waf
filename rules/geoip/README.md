@@ -8,8 +8,7 @@ and it has been removed. This file records why, so nobody writes another one.
 Four independent reasons, each on its own fatal:
 
 1. **This directory is not loaded.** The engine reads exactly one rule
-   directory, `rules/owasp-crs/`, from a hardcoded path
-   (`crates/waf-engine/src/checks/owasp.rs:53`).
+   directory, the `[owasp] rules_dir` pack (by default `rules/owasp-crs/`).
 2. **`geo_iso` / `geo_isp` are not fields.** `Field::parse`
    (`crates/waf-engine/src/checks/owasp.rs:809-864`) has no geographic
    variant, so both rules were rejected as `UnsupportedField` when loaded

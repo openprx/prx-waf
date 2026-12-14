@@ -1,8 +1,8 @@
 > ## NOT LOADED — audited 2026-07-26
 >
 > The running proxy does not load this directory and never has; it reads only
-> `rules/owasp-crs/` from a hardcoded path
-> (`crates/waf-engine/src/checks/owasp.rs:53`). **Do not point the loader at
+> the `[owasp] rules_dir` pack (by default
+> `rules/owasp-crs/`). **Do not point the loader at
 > it.** 42 rules declared, all 42 compile, and none blocked any of 52 benign
 > requests — but 25 are `action: log`, which cannot block.
 >

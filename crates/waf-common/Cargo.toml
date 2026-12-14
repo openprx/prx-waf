@@ -29,5 +29,8 @@ rand = { workspace = true }
 # type at ERROR when they read it, instead of failing the whole host config.
 tracing = { workspace = true }
 
+[dev-dependencies]
+serde_json = { workspace = true }
+
 [lints]
 workspace = true

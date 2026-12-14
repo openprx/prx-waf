@@ -1,4 +1,8 @@
 //! Tunnel API handlers + WebSocket tunnel server endpoint.
+//!
+//! Tunnels are experimental (A06): a client registers and is kept alive, but no
+//! proxied request is forwarded through a tunnel. Creating tunnels is refused;
+//! stored tunnels stay listed, connectable and deletable.
 
 use std::sync::Arc;
 
@@ -13,11 +17,12 @@ use serde::Deserialize;
 use serde_json::json;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
-use waf_storage::models::CreateTunnel;
 
 use crate::error::{ApiError, ApiResult};
+use crate::feature_status;
 use crate::state::AppState;
-use gateway::{TunnelConfig, TunnelConnection, generate_token, hash_token};
+use gateway::{TunnelConnection, hash_token};
+use waf_common::features::TUNNELS;
 
 // ─── REST handlers ─────────────────────────────────────────────────────────────
 
@@ -39,84 +44,25 @@ pub async fn list_tunnels(State(state): State<Arc<AppState>>) -> ApiResult<Json<
                 "connected": connected,
                 "last_seen": r.last_seen,
                 "created_at": r.created_at,
+                "forwards_traffic": false,
             })
         })
         .collect();
-    Ok(Json(json!({ "tunnels": list })))
+    Ok(Json(json!({
+        "tunnels": list,
+        "applied_to_traffic": false,
+        "feature": feature_status::status_json(TUNNELS),
+    })))
 }
 
-/// POST /api/tunnels — create a new tunnel
+/// POST /api/tunnels — refused (`422`) before anything is stored (A06).
 ///
-/// Request body: `{ "name": "...", "target_host": "...", "target_port": 8080 }`
-/// Response includes the one-time-visible plain-text `token` field.
-pub async fn create_tunnel(
-    State(state): State<Arc<AppState>>,
-    Json(body): Json<serde_json::Value>,
-) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
-    let Some(name) = body
-        .get("name")
-        .and_then(serde_json::Value::as_str)
-        .map(ToString::to_string)
-    else {
-        return Err(ApiError::BadRequest("name is required".to_owned()));
-    };
-    let Some(target_host) = body
-        .get("target_host")
-        .and_then(serde_json::Value::as_str)
-        .map(ToString::to_string)
-    else {
-        return Err(ApiError::BadRequest("target_host is required".to_owned()));
-    };
-    #[allow(clippy::cast_possible_truncation)]
-    let Some(target_port) = body
-        .get("target_port")
-        .and_then(serde_json::Value::as_i64)
-        .filter(|&p| p > 0 && p < 65536)
-        .map(|p| p as i32)
-    else {
-        return Err(ApiError::BadRequest("target_port must be 1-65535".to_owned()));
-    };
-
-    let token = generate_token();
-    let token_hash = hash_token(&token);
-
-    let req = CreateTunnel {
-        name: name.clone(),
-        token: token.clone(),
-        target_host: target_host.clone(),
-        target_port,
-        enabled: body.get("enabled").and_then(serde_json::Value::as_bool),
-    };
-
-    let row = state.db.create_tunnel(&req, &token_hash).await?;
-
-    // Register in the in-memory registry
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let reg_port = row.target_port as u16;
-    state
-        .tunnel_registry
-        .register(TunnelConfig {
-            id: row.id,
-            name: row.name.clone(),
-            token_hash,
-            target_host: row.target_host.clone(),
-            target_port: reg_port,
-            enabled: row.enabled,
-        })
-        .await;
-
-    info!(tunnel = %name, "Tunnel created");
-    Ok((
-        StatusCode::CREATED,
-        Json(json!({
-            "id": row.id,
-            "name": row.name,
-            "target_host": row.target_host,
-            "target_port": row.target_port,
-            "enabled": row.enabled,
-            "token": token,   // shown once — client must save this
-        })),
-    ))
+/// A tunnel client can register and is kept alive, but no proxied request is
+/// forwarded through a tunnel, so a new tunnel would be a credential for a
+/// path that carries no traffic. Tunnels stored by an earlier release stay
+/// listed, their clients can still connect, and they can be deleted.
+pub async fn create_tunnel() -> axum::response::Response {
+    feature_status::refuse(TUNNELS, "Creating a tunnel")
 }
 
 /// DELETE /api/tunnels/:id

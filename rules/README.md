@@ -36,9 +36,10 @@ prx-waf uses a declarative, YAML-based rule format. Each rule describes:
 
 ## What the running WAF actually loads
 
-**Exactly one directory: `rules/owasp-crs/`.** It is a hardcoded path
-(`crates/waf-engine/src/checks/owasp.rs:53`, `DEFAULT_RULES_DIR`), read once by
-`OWASPCheck::new()` during engine startup (`crates/waf-engine/src/engine.rs:141`).
+**Exactly one directory: the `[owasp] rules_dir` pack, by default
+`rules/owasp-crs/`** (`../rules/owasp-crs` from the configuration file's
+directory; `PRXWAF_OWASP_RULES_DIR` overrides it). It is read once, during
+engine startup.
 
 Every other directory below — `advanced/`, `owasp-api/`, `modsecurity/`,
 `cve-patches/`, `bot-detection/`, `custom/` — is **not loaded by the running

@@ -788,10 +788,11 @@ cors_origins = []
 # enforced set instead — the CRS rules this build compiled, with the database
 # overrides layered on. What the request path actually uses is:
 #
-#   * the OWASP CRS set, compiled at startup from `rules/owasp-crs/`, a
-#     hardcoded path (`crates/waf-engine/src/checks/owasp.rs:53`). `rules.dir`
-#     does not move it and `enable_builtin_owasp = false` does not switch it
-#     off. Tune it with `[owasp]` below and with the per-host paranoia level.
+#   * the OWASP CRS set, compiled at startup from the `[owasp] rules_dir` pack
+#     (default `../rules/owasp-crs` from this file's directory, see `[owasp]`
+#     below). `rules.dir` does not move it and `enable_builtin_owasp = false`
+#     does not switch it off. Tune it with `[owasp]` and the per-host paranoia
+#     level.
 #   * every operator-managed rule — hosts, IP and URL lists, custom rules,
 #     sensitive-data patterns — from the database, over the admin API.
 #
@@ -801,7 +802,8 @@ cors_origins = []
 # to a running process with `POST /api/rules/reload`; an edited CRS file needs a
 # restart.
 #
-# `[[rules.sources]]` is likewise inert. `rules import` and `rules update` are
+# `[[rules.sources]]` is likewise inert (feature status "rule_sources" in
+# `GET /api/system/features`: not implemented). `rules import` and `rules update` are
 # not implemented — both used to fetch or parse rules into a registry the
 # command then discarded, and both now refuse and say so. Nothing in this
 # codebase pulls a remote rule feed: a feed URL is a supply chain, and pinning,

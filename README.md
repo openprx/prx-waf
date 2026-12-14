@@ -9,7 +9,7 @@
 ![Rust](https://img.shields.io/badge/rust-2024--edition-orange)
 ![PostgreSQL](https://img.shields.io/badge/postgresql-16%2B-blue)
 
-PRX-WAF is a production-ready Web Application Firewall proxy built on [Pingora](https://github.com/cloudflare/pingora) (Cloudflare's Rust HTTP proxy library). It combines multi-phase attack detection, a Rhai scripting engine, ModSecurity rule support, CrowdSec integration, WASM plugins, and a Vue 3 admin UI into a single deployable binary.
+PRX-WAF is a production-ready Web Application Firewall proxy built on [Pingora](https://github.com/cloudflare/pingora) (Cloudflare's Rust HTTP proxy library). It combines multi-phase attack detection, a Rhai scripting engine, ModSecurity rule support, CrowdSec integration, and a Vue 3 admin UI into a single deployable binary. A few features exist in the code but do not act on traffic yet; [Feature status](#feature-status) lists them.
 
 ---
 
@@ -21,7 +21,6 @@ PRX-WAF is a production-ready Web Application Firewall proxy built on [Pingora](
 - **SSRF protection** — URL validation with public-IP enforcement and scheme-allowlist modes; blocks requests to RFC-1918 / loopback / link-local addresses
 - **DNS rebinding guard** — IP pinning after initial DNS resolution prevents mid-request DNS rebinding attacks
 - **Iterative URL decoding** — up to 5 rounds of percent-decoding before analysis, preventing double/triple-encoding bypass techniques
-- **Remote rule source loading** — async fetch of rule sources with configurable size limits and timeouts; fails safe on unreachable sources
 - **CC/DDoS protection** — sliding-window rate limiting per IP with configurable thresholds
 - **Rhai scripting engine** — write custom detection rules in a sandboxed scripting language
 - **OWASP CRS rule support** — load and manage OWASP Core Rule Set in YAML format
@@ -30,9 +29,7 @@ PRX-WAF is a production-ready Web Application Firewall proxy built on [Pingora](
 - **Sensitive word detection** — Aho-Corasick multi-pattern matching for PII / credential leakage
 - **Anti-hotlinking protection** — Referer-based validation per host
 - **CrowdSec integration** — Bouncer (decision cache from LAPI) + AppSec (remote HTTP inspection) + Log Pusher
-- **WASM plugin system** — sandboxed wasmtime runtime for custom logic
 - **SSL/TLS automation** — Let's Encrypt via instant-acme (ACME v2); auto-renewal
-- **Tunnel / Zero-Trust access** — WebSocket-based reverse tunnel (Cloudflare Tunnel-style)
 - **Response caching** — moka LRU in-memory cache with TTL and size limits
 - **PostgreSQL 16+ storage** — all configuration, rules, logs, and stats persisted
 - **Vue 3 Admin UI** — JWT + TOTP authentication; real-time WebSocket monitoring; embedded in the binary
@@ -167,7 +164,7 @@ Commands:
   seed-admin   Create default admin user (username: admin, password: $ADMIN_PASSWORD if set, else a random 24-char password printed once to stdout)
   crowdsec     CrowdSec integration management
   rules        Rule management (list, load, validate, hot-reload)
-  sources      Rule source management (add, remove, sync)
+  sources      List `[[rules.sources]]` (add/remove/update/sync refuse: not implemented)
   bot          Bot detection management (list, add, test)
 ```
 
@@ -182,10 +179,10 @@ prx-waf crowdsec setup              # Interactive setup wizard
 
 ### Rule Management Commands
 
-Reads report the rule set this build actually enforces (`rules/owasp-crs/`, with the operator
-overrides from the database layered on), so they answer "what is this WAF doing" rather than
-"what is in some file". Run them from the deployment root — the CRS path is relative to the
-working directory.
+Reads report the rule set this build actually enforces (the `[owasp] rules_dir` pack, with the
+operator overrides from the database layered on), so they answer "what is this WAF doing" rather
+than "what is in some file". The pack is found relative to the configuration file, so they work
+from any directory.
 
 ```bash
 # What is enforced, and in what state
@@ -211,14 +208,15 @@ prx-waf rules export [--format yaml] [--host CODE]
 prx-waf rules import <path|url>           # Not implemented; exits non-zero
 prx-waf rules update                      # Withheld pending supply-chain review; exits non-zero
 
-# Source management
-prx-waf sources list                      # Print the configured `[[rules.sources]]`
-# add / remove / update / sync are not implemented: they exit non-zero and tell
-# you to edit the config file instead of pretending to have a writable store.
+# Source management (external rule sources are not implemented)
+prx-waf sources list                      # Print the configured `[[rules.sources]]` (inert)
+# add / remove / update / sync exit non-zero: nothing loads or fetches a rule
+# source, so editing `[[rules.sources]]` changes nothing either. Put CRS files in
+# the `[owasp] rules_dir` pack and restart, or use the admin API for custom rules.
 
 # Bot detection
 prx-waf bot list                          # List known bot signatures
-prx-waf bot add <pattern> [--action block|captcha|log]
+prx-waf bot add <pattern> [--action block|allow]
 prx-waf bot remove <pattern>
 prx-waf bot test <user-agent>             # Test a user-agent against bot rules
 ```
@@ -291,17 +289,9 @@ enable_builtin_owasp   = true       # built-in OWASP CRS subset
 enable_builtin_bot     = true       # built-in bot detection
 enable_builtin_scanner = true       # built-in scanner detection
 
-# Remote rule sources
-[[rules.sources]]
-name   = "custom"
-path   = "rules/custom/"
-format = "yaml"
-
-[[rules.sources]]
-name            = "owasp-crs"
-url             = "https://example.com/rules/owasp.yaml"
-format          = "yaml"
-update_interval = 86400  # 24h in seconds
+# External rule sources are NOT implemented: `[[rules.sources]]` entries are
+# accepted and listed by `prx-waf sources list`, and nothing loads or fetches
+# them. See "Feature status" below.
 
 # --- Cluster ---
 [cluster]
@@ -473,7 +463,7 @@ default and a non-default port takes one `[[hosts]]` entry per port.
 
 ## Rule Management
 
-PRX-WAF supports multiple rule formats and sources. Rules are loaded at startup and can be hot-reloaded without downtime.
+The enforced rules are the OWASP CRS pack (YAML, compiled at startup) and the operator-managed rules in the database (custom rules, IP/URL lists, bot patterns, overrides), which apply without a restart. External rule sources (`[[rules.sources]]`, `rules import`, `rules update`) are not implemented. The formats below are what `prx-waf rules validate` parses.
 
 ### Rule Formats
 
@@ -526,6 +516,17 @@ The Admin UI and `POST /api/rules/overrides` already trigger this on every write
 **The CRS rule pack** is the directory `[owasp] rules_dir` names, resolved against the directory of the configuration file and never against the working directory; unset, it is `../rules/owasp-crs` from there, which is where the release tarball, both container images and every compose file put it (`--config /app/configs/default.toml` reads `/app/rules/owasp-crs`). `PRXWAF_OWASP_RULES_DIR` (an absolute path) overrides it; the systemd unit sets it to `/opt/prx-waf/rules/owasp-crs` because its configuration lives in `/etc/prx-waf`. `rule_pack = "minimal"` selects the three-rule pack compiled into the binary instead (no CRS coverage); nothing else ever selects it. A pack directory that is missing, unreadable or yields no rule is **not** replaced by that pack: the CRS enforces nothing, the startup log has an ERROR naming the path tried, and `GET /ready` answers 503. A pack that loads but is degraded — a source failed to parse, a rule failed for a defect of the pack (an invalid value, a missing wordlist), or fewer rules than the pack's own `pack.toml` states — is logged at ERROR and is not ready either, unless `[owasp] ready_when_degraded = true`. Rules the engine cannot evaluate by design (listed in the load summary) do not degrade the pack. The startup log, `GET /api/rules/registry` (`data.pack`) and `GET /api/system/readiness` report the pack's path, `sha256` digest, compiled request/response and rejected counts, and status.
 
 **The CRS rule files** are parsed and compiled into matchers once, at startup. They are not re-read while the process is serving: restart to pick up an edited rule file. There is no file watcher and no SIGHUP handler — `prx-waf rules reload` is not implemented and says so.
+
+### Feature status
+
+These features exist in the code but do not do what their name suggests yet. `GET /api/system/features` (any signed-in user) returns the same list, and the API refuses writes that would store something that does nothing.
+
+| Feature | Status | What happens | What the API does |
+|---|---|---|---|
+| Custom rule action `challenge` | not implemented | There is no challenge or CAPTCHA page; a matching request is blocked with the rule's status, exactly as `block` | Accepted (existing rules keep working); answers carry a `warnings` entry |
+| WASM plugins | experimental | Stored plugins are compiled and listed at startup, but the request path never calls them | `POST /api/plugins` and `POST /api/plugins/:id/enable` answer `422`; list, disable and delete work |
+| Reverse tunnels | experimental | A client can register over `/ws/tunnel`, but no request is forwarded through a tunnel | `POST /api/tunnels` answers `422`; list, delete and existing tunnels' connections work |
+| External rule sources | not implemented | Nothing loads or fetches `[[rules.sources]]` | CLI `rules import/update/reload` and `sources add/remove/update/sync` exit non-zero with the alternative |
 
 ### Built-in Rules
 
@@ -721,6 +722,7 @@ which also revokes that account's refresh tokens and is audited as
 | GET | `/health` | Liveness (public): 200 while the database answers |
 | GET | `/ready` | Readiness (public): 200 `{"status":"ready"}` when the database answers and the CRS rule pack is complete, 503 `{"status":"not_ready"}` otherwise; no details |
 | GET | `/api/system/readiness` | Readiness with its reasons: database, rule pack path, digest, counts, status, problems (admin) |
+| GET | `/api/system/features` | Features that do not act on traffic yet (challenge action, WASM plugins, tunnels, external rule sources), with what they really do |
 | POST | `/api/auth/login` | Obtain JWT token |
 | POST | `/api/auth/logout` | Invalidate session |
 | POST | `/api/auth/refresh` | Refresh JWT token |
@@ -762,11 +764,11 @@ which also revokes that account's refresh tokens and is audited as
 | DELETE | `/api/notifications/:id` | Delete notification channel |
 | GET | `/api/notifications/log` | Notification delivery log |
 | POST | `/api/notifications/:id/test` | Send test notification |
-| GET/POST | `/api/plugins` | List / upload WASM plugins |
+| GET/POST | `/api/plugins` | List WASM plugins / upload (refused, `422`: plugins do not run on traffic, see Feature status) |
 | DELETE | `/api/plugins/:id` | Delete plugin |
-| POST | `/api/plugins/:id/enable` | Enable plugin |
+| POST | `/api/plugins/:id/enable` | Refused (`422`), see Feature status |
 | POST | `/api/plugins/:id/disable` | Disable plugin |
-| GET/POST | `/api/tunnels` | List / create reverse tunnels |
+| GET/POST | `/api/tunnels` | List tunnels / create (refused, `422`: tunnels forward no traffic, see Feature status) |
 | DELETE | `/api/tunnels/:id` | Delete tunnel |
 | GET | `/api/cache/stats` | Cache statistics |
 | DELETE | `/api/cache` | Flush entire cache |
