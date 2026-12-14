@@ -18,8 +18,9 @@ pub use checks::{
     AntiHotlinkCheck, BUILTIN_BAD_BOTS, BUILTIN_GOOD_BOTS, BotAction, BotCheck, BotMatch, BotPatternError,
     BotPatternLoadReport, BuiltinBotRule, ContentInspectionState, ContentSecuritySubsystem, ContentVerdict,
     EnforcementMode, GeoCheck, GeoRule, GeoRuleMode, InspectionScope, Lane1BodyBudget, MAX_USER_PATTERN_LEN,
-    MAX_USER_PATTERNS, OWASPCheck, OverrideLoadReport, RuleDescriptor, RuleOverrideError, RuleOverrideSpec, RuleState,
-    RuleToggles, RuntimeContentSecurityConfig, SemanticAction, SemanticRuleInfo, SemanticRuleSource, SemanticVerdict,
+    MAX_USER_PATTERNS, OWASPCheck, OverrideLoadReport, PackManifest, RuleDescriptor, RuleOverrideError,
+    RuleOverrideSpec, RulePackInfo, RulePackSource, RulePackStatus, RuleState, RuleToggles,
+    RuntimeContentSecurityConfig, SemanticAction, SemanticRuleInfo, SemanticRuleSource, SemanticVerdict,
     SensitiveCheck, UserBotPattern, lane1_body_skips, semantic_rule_inventory, user_rule_id, validate_user_pattern,
 };
 pub use community::{

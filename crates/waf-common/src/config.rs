@@ -1,3 +1,5 @@
+use std::path::{Component, Path, PathBuf};
+
 use serde::{Deserialize, Serialize};
 
 /// Top-level application configuration
@@ -480,7 +482,56 @@ pub struct OwaspConfig {
     /// [`crate::content_type_policy::DEFAULT_ALLOWED_REQUEST_CONTENT_TYPE_CHARSETS`].
     #[serde(default = "default_allowed_request_content_type_charsets")]
     pub allowed_request_content_type_charsets: Vec<String>,
+    /// Which CRS rule pack the engine loads (A10). `"crs"` (the default) is
+    /// the directory pack at [`Self::rules_dir`]; `"minimal"` is the
+    /// three-rule pack compiled into the binary, and is only ever used when
+    /// selected here. A missing or broken directory pack is never replaced by
+    /// it.
+    #[serde(default)]
+    pub rule_pack: RulePack,
+    /// The directory of the CRS rule pack. A relative value is resolved
+    /// against the directory holding the configuration file, never against
+    /// the working directory; unset means `../rules/owasp-crs` from there,
+    /// which is where the release tarball, both container images and every
+    /// compose file put it. [`load_config`] stores the resolved, absolute
+    /// path back here. `PRXWAF_OWASP_RULES_DIR` (absolute) overrides it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules_dir: Option<PathBuf>,
+    /// Report the process ready (`GET /ready`) while the rule pack is
+    /// degraded — a source failed to load, a rule failed for a defect of the
+    /// pack, or the pack holds fewer rules than its manifest states. Default
+    /// `false`: a degraded pack is not ready. A missing pack is never ready.
+    #[serde(default)]
+    pub ready_when_degraded: bool,
 }
+
+/// The CRS rule pack selection of [`OwaspConfig::rule_pack`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RulePack {
+    /// The rule pack directory at [`OwaspConfig::rules_dir`].
+    #[default]
+    Crs,
+    /// The minimal pack compiled into the binary: three rules, no CRS
+    /// coverage. For tests and for deployments that run without the CRS on
+    /// purpose.
+    Minimal,
+}
+
+impl RulePack {
+    /// The configuration spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Crs => "crs",
+            Self::Minimal => "minimal",
+        }
+    }
+}
+
+/// Where the CRS rule pack lives when `[owasp] rules_dir` is not set,
+/// relative to the directory of the configuration file.
+pub const DEFAULT_OWASP_RULES_DIR: &str = "../rules/owasp-crs";
 
 fn default_allowed_request_content_types() -> Vec<String> {
     crate::content_type_policy::DEFAULT_ALLOWED_REQUEST_CONTENT_TYPES
@@ -568,11 +619,36 @@ impl Default for OwaspConfig {
             allowed_request_content_types: default_allowed_request_content_types(),
             refused_request_content_types: default_refused_request_content_types(),
             allowed_request_content_type_charsets: default_allowed_request_content_type_charsets(),
+            rule_pack: RulePack::Crs,
+            rules_dir: None,
+            ready_when_degraded: false,
         }
     }
 }
 
 impl OwaspConfig {
+    /// Resolve [`Self::rules_dir`] against the configuration file at
+    /// `config_path` and store the absolute result (A10).
+    ///
+    /// A relative `rules_dir`, and the [`DEFAULT_OWASP_RULES_DIR`] used when
+    /// it is unset, are taken from the directory holding the configuration
+    /// file. The working directory only matters for turning a relative
+    /// `config_path` into an absolute one, which is what `--config` means
+    /// anyway; once resolved, no later change of directory moves the pack.
+    pub fn resolve_rules_dir(&mut self, config_path: &Path) {
+        let config_dir = config_dir_of(config_path);
+        let configured = self
+            .rules_dir
+            .take()
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_OWASP_RULES_DIR));
+        let joined = if configured.is_absolute() {
+            configured
+        } else {
+            config_dir.join(configured)
+        };
+        self.rules_dir = Some(normalize_lexically(&joined));
+    }
+
     /// Reject a scoring model that cannot express a decision, a CRS body
     /// budget outside its range, and an invalid content-type policy list.
     ///
@@ -2087,6 +2163,38 @@ impl Default for CommunityConfig {
     }
 }
 
+/// The absolute directory holding the configuration file at `path`.
+///
+/// Symlinks in the directory part are resolved when the directory exists, so
+/// a `..` that follows names the parent on disk; otherwise the path is only
+/// made absolute.
+fn config_dir_of(path: &Path) -> PathBuf {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    std::fs::canonicalize(&parent)
+        .or_else(|_| std::path::absolute(&parent))
+        .unwrap_or(parent)
+}
+
+/// Drop `.` and fold `..` into its parent without touching the filesystem.
+fn normalize_lexically(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(component);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 /// Load and validate configuration from a TOML file.
 ///
 /// Distinguishes three outcomes so the caller can react correctly (plan §14.1):
@@ -2105,8 +2213,9 @@ pub fn load_config(path: &str) -> Result<AppConfig, ConfigError> {
         }
         Err(e) => return Err(ConfigError::Parse(format!("{path}: {e}"))),
     };
-    let config: AppConfig = toml::from_str(&content).map_err(|e| ConfigError::Parse(e.to_string()))?;
+    let mut config: AppConfig = toml::from_str(&content).map_err(|e| ConfigError::Parse(e.to_string()))?;
     config.validate().map_err(ConfigError::Validate)?;
+    config.owasp.resolve_rules_dir(Path::new(path));
     Ok(config)
 }
 
@@ -2185,6 +2294,8 @@ fn parse_env_list(raw: &str) -> Vec<String> {
 /// | `PRXWAF_TRUST_PROXY_HEADERS` | `proxy.trust_proxy_headers` | bool |
 /// | `PRXWAF_TRUSTED_PROXIES` | `proxy.trusted_proxies` | comma-separated CIDRs |
 /// | `PRXWAF_WORKER_THREADS` | `proxy.worker_threads` | integer, `0` = follow available CPUs |
+/// | `PRXWAF_OWASP_RULES_DIR` | `owasp.rules_dir` | absolute path |
+/// | `PRXWAF_OWASP_RULE_PACK` | `owasp.rule_pack` | `crs` or `minimal` |
 /// | `PRXWAF_CLUSTER_JOIN_TOKEN` | `cluster.join_token` | string |
 /// | `PRXWAF_CLUSTER_MEMBERS` | `cluster.members` | comma-separated node ids |
 /// | `PRXWAF_CLUSTER_MAIN_ELIGIBLE` | `cluster.main_eligible` | comma-separated node ids |
@@ -2260,6 +2371,30 @@ where
     }
     if let Some(v) = get("PRXWAF_METRICS_MAX_HOST_LABELS") {
         config.metrics.max_host_labels = parse_env_usize("PRXWAF_METRICS_MAX_HOST_LABELS", &v)?;
+    }
+
+    // Where the rule pack is installed is a property of the deployment (a
+    // package puts it under /opt, an image under /app). The value has to be
+    // absolute: there is no configuration file to resolve it against, and the
+    // working directory is exactly what the location must not depend on.
+    if let Some(v) = get("PRXWAF_OWASP_RULES_DIR") {
+        let dir = PathBuf::from(v.trim());
+        if !dir.is_absolute() {
+            anyhow::bail!(
+                "environment variable PRXWAF_OWASP_RULES_DIR must be an absolute path, got '{}'",
+                dir.display()
+            );
+        }
+        config.owasp.rules_dir = Some(normalize_lexically(&dir));
+    }
+    if let Some(v) = get("PRXWAF_OWASP_RULE_PACK") {
+        config.owasp.rule_pack = match v.trim().to_ascii_lowercase().as_str() {
+            "crs" => RulePack::Crs,
+            "minimal" => RulePack::Minimal,
+            other => anyhow::bail!(
+                "environment variable PRXWAF_OWASP_RULE_PACK has invalid value '{other}' (expected crs or minimal)"
+            ),
+        };
     }
 
     // Cluster overrides only when a [cluster] section is present.
@@ -3038,6 +3173,34 @@ mod env_override_tests {
         assert!(c.validate().is_ok());
     }
 
+    /// A10: the rule pack location and selection come from the environment
+    /// too; the location must be absolute and the selection must be a known
+    /// name, so a typo fails startup instead of loading something else.
+    #[test]
+    fn owasp_rule_pack_env_overrides_apply_and_refuse_bad_values() {
+        let mut cfg = AppConfig::default();
+        apply_env_overrides_from(
+            &mut cfg,
+            getter(&[
+                ("PRXWAF_OWASP_RULES_DIR", "/opt/prx-waf/rules/./owasp-crs"),
+                ("PRXWAF_OWASP_RULE_PACK", "Minimal"),
+            ]),
+        )
+        .expect("override should apply");
+        assert_eq!(cfg.owasp.rules_dir, Some(PathBuf::from("/opt/prx-waf/rules/owasp-crs")));
+        assert_eq!(cfg.owasp.rule_pack, RulePack::Minimal);
+
+        let mut cfg = AppConfig::default();
+        let err = apply_env_overrides_from(&mut cfg, getter(&[("PRXWAF_OWASP_RULES_DIR", "rules/owasp-crs")]))
+            .expect_err("a relative pack directory must be refused");
+        assert!(err.to_string().contains("absolute"), "unhelpful: {err}");
+
+        let mut cfg = AppConfig::default();
+        let err = apply_env_overrides_from(&mut cfg, getter(&[("PRXWAF_OWASP_RULE_PACK", "full")]))
+            .expect_err("an unknown pack name must be refused");
+        assert!(err.to_string().contains("PRXWAF_OWASP_RULE_PACK"), "unhelpful: {err}");
+    }
+
     /// `PRXWAF_WORKER_THREADS` sizes the data plane from the environment, so
     /// one container image can run under different CPU budgets. `0` survives as
     /// `Some(0)` — "follow the CPUs" — and is not confused with "unset".
@@ -3549,5 +3712,67 @@ mod content_type_policy_tests {
         assert_eq!(parsed.refused_request_content_types, Vec::<String>::new());
         assert_eq!(parsed.allowed_request_content_type_charsets, ["utf-8"]);
         assert!(toml::from_str::<OwaspConfig>("allowed_request_content_types = \"*/*\"\n").is_err());
+    }
+}
+
+#[cfg(test)]
+mod rule_pack_location_tests {
+    use super::*;
+
+    fn repo_root() -> PathBuf {
+        normalize_lexically(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+    }
+
+    /// The default pack location is `../rules/owasp-crs` from the directory
+    /// of the configuration file: the shipped config finds the shipped pack.
+    #[test]
+    fn the_default_pack_is_found_next_to_the_config_directory() {
+        let config = repo_root().join("configs/default.toml");
+        let loaded = load_config(config.to_str().expect("utf-8 path")).expect("shipped config loads");
+        let dir = loaded.owasp.rules_dir.expect("load_config resolves the pack directory");
+        let expected = std::fs::canonicalize(repo_root().join("rules/owasp-crs")).expect("shipped pack exists");
+        assert_eq!(std::fs::canonicalize(&dir).expect("resolved pack exists"), expected);
+        assert!(dir.is_absolute(), "{}", dir.display());
+        assert_eq!(loaded.owasp.rule_pack, RulePack::Crs);
+        assert!(
+            !loaded.owasp.ready_when_degraded,
+            "a degraded pack is not ready by default"
+        );
+    }
+
+    /// A relative `rules_dir` is taken from the config directory, an absolute
+    /// one as written, and neither reads the working directory.
+    #[test]
+    fn relative_and_absolute_rules_dir_resolution() {
+        let config = Path::new("/srv/waf/etc/prx-waf.toml");
+        let mut owasp = OwaspConfig {
+            rules_dir: Some(PathBuf::from("packs/./crs")),
+            ..OwaspConfig::default()
+        };
+        owasp.resolve_rules_dir(config);
+        assert_eq!(owasp.rules_dir, Some(PathBuf::from("/srv/waf/etc/packs/crs")));
+
+        let mut owasp = OwaspConfig {
+            rules_dir: Some(PathBuf::from("/opt/prx-waf/rules/owasp-crs")),
+            ..OwaspConfig::default()
+        };
+        owasp.resolve_rules_dir(config);
+        assert_eq!(owasp.rules_dir, Some(PathBuf::from("/opt/prx-waf/rules/owasp-crs")));
+
+        let mut owasp = OwaspConfig::default();
+        owasp.resolve_rules_dir(config);
+        assert_eq!(owasp.rules_dir, Some(PathBuf::from("/srv/waf/rules/owasp-crs")));
+    }
+
+    /// The `[owasp]` keys parse from TOML; the pack name is lowercase.
+    #[test]
+    fn rule_pack_keys_parse() {
+        let owasp: OwaspConfig =
+            toml::from_str("rule_pack = \"minimal\"\nrules_dir = \"/x\"\nready_when_degraded = true\n")
+                .expect("parses");
+        assert_eq!(owasp.rule_pack, RulePack::Minimal);
+        assert_eq!(owasp.rules_dir, Some(PathBuf::from("/x")));
+        assert!(owasp.ready_when_degraded);
+        assert!(toml::from_str::<OwaspConfig>("rule_pack = \"full\"\n").is_err());
     }
 }

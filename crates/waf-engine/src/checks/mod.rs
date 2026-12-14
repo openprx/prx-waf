@@ -31,7 +31,10 @@ pub use dir_traversal::DirTraversalCheck;
 // `Lane1BodyBudget` is defined in this module (see below) and re-exported by
 // `waf_engine`'s prelude alongside the detectors it governs.
 pub use geo::{GeoCheck, GeoRule, GeoRuleMode};
-pub use owasp::{OWASPCheck, OverrideLoadReport, RuleDescriptor, RuleOverrideError, RuleOverrideSpec, RuleState};
+pub use owasp::{
+    OWASPCheck, OverrideLoadReport, PackManifest, RuleDescriptor, RuleOverrideError, RuleOverrideSpec, RulePackInfo,
+    RulePackSource, RulePackStatus, RuleState,
+};
 pub use rce::RceCheck;
 pub use scanner::ScannerCheck;
 pub use sensitive::SensitiveCheck;

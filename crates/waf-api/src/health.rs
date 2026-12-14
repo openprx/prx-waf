@@ -1,14 +1,97 @@
-//! Health check endpoint — GET /health
+//! Health and readiness endpoints.
 //!
-//! Returns 200 with component status when all critical services are healthy,
-//! or 503 when any critical component is degraded.
+//! * `GET /health` — liveness, unchanged: 200 with component status when the
+//!   database answers, 503 otherwise. Container health checks use it.
+//! * `GET /ready` — readiness (A10): 200 `{"status":"ready"}` only when the
+//!   database answers **and** the CRS rule pack is complete (or the minimal
+//!   pack was selected explicitly, or it is degraded and `[owasp]
+//!   ready_when_degraded = true`); otherwise 503 `{"status":"not_ready"}`.
+//!   Unauthenticated, like `/health`, so a load balancer can probe it, and
+//!   for that reason it says nothing else: which component failed, the pack's
+//!   path and its digest are for administrators only.
+//! * `GET /api/system/readiness` — admin-only: the same verdict with the
+//!   reasons.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::{Json, extract::State, http::StatusCode, response::IntoResponse};
 use serde_json::{Value, json};
 
+use crate::error::ApiResult;
+use crate::rules::pack_json;
 use crate::state::AppState;
+
+/// How long the readiness probe waits for a database connection.
+const READINESS_DB_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// The inputs of the readiness verdict.
+struct Readiness {
+    db_ok: bool,
+    pack_ready: bool,
+}
+
+impl Readiness {
+    async fn probe(state: &AppState) -> Self {
+        let db_ok = matches!(
+            tokio::time::timeout(READINESS_DB_TIMEOUT, state.db.pool().acquire()).await,
+            Ok(Ok(_))
+        );
+        Self {
+            db_ok,
+            pack_ready: state.engine.rule_pack_ready(),
+        }
+    }
+
+    const fn ready(&self) -> bool {
+        self.db_ok && self.pack_ready
+    }
+
+    const fn code(&self) -> StatusCode {
+        if self.ready() {
+            StatusCode::OK
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+    }
+
+    const fn label(&self) -> &'static str {
+        if self.ready() { "ready" } else { "not_ready" }
+    }
+}
+
+/// GET /ready — the bare verdict, for unauthenticated probes.
+pub async fn readiness_check(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let readiness = Readiness::probe(&state).await;
+    (readiness.code(), Json(json!({ "status": readiness.label() }))).into_response()
+}
+
+/// GET /api/system/readiness — the verdict with its reasons (admin only).
+///
+/// Always answers 200 when the caller is authorised; the verdict is in the
+/// body, so the reasons stay readable while the process is not ready.
+pub async fn readiness_detail(State(state): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
+    let readiness = Readiness::probe(&state).await;
+    let owasp = state.engine.owasp_check();
+    let summary = owasp.load_summary();
+    Ok(Json(json!({
+        "success": true,
+        "data": {
+            "status": readiness.label(),
+            "components": {
+                "database": if readiness.db_ok { "ok" } else { "error" },
+                "rule_pack": pack_json(owasp.pack(), readiness.pack_ready),
+            },
+            "rules": {
+                "request_compiled": owasp.request_rule_count(),
+                "response_compiled": owasp.response_rule_count(),
+                "declared": summary.attempted,
+                "rejected": summary.rejected.len(),
+            },
+            "version": env!("CARGO_PKG_VERSION"),
+        }
+    })))
+}
 
 /// GET /health
 pub async fn health_check(State(state): State<Arc<AppState>>) -> impl IntoResponse {

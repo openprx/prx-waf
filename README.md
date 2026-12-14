@@ -81,6 +81,9 @@ configuration has no field a `HEALTHCHECK` could go in. If you run the image
 with a bare `docker run`, pass
 `--health-cmd 'curl -fsS http://localhost:9527/health'` to get the same
 behaviour.
+`/health` is liveness. For a readiness probe (a load balancer, a Kubernetes
+`readinessProbe`) use `GET /ready`, which also fails while the CRS rule pack
+is missing or degraded.
 
 `latest` tracks the newest stable release and never a pre-release. Pin an exact
 version in production:
@@ -520,7 +523,9 @@ curl -X POST http://127.0.0.1:9527/api/rules/reload \
 
 The Admin UI and `POST /api/rules/overrides` already trigger this on every write, so the endpoint is only needed for changes made out of band — the CLI against a shared database, a migration, a `psql` session.
 
-**The CRS rule files** under `rules/owasp-crs/` are parsed and compiled into matchers once, at startup. They are not re-read while the process is serving: restart to pick up an edited rule file. There is no file watcher and no SIGHUP handler — `prx-waf rules reload` is not implemented and says so.
+**The CRS rule pack** is the directory `[owasp] rules_dir` names, resolved against the directory of the configuration file and never against the working directory; unset, it is `../rules/owasp-crs` from there, which is where the release tarball, both container images and every compose file put it (`--config /app/configs/default.toml` reads `/app/rules/owasp-crs`). `PRXWAF_OWASP_RULES_DIR` (an absolute path) overrides it; the systemd unit sets it to `/opt/prx-waf/rules/owasp-crs` because its configuration lives in `/etc/prx-waf`. `rule_pack = "minimal"` selects the three-rule pack compiled into the binary instead (no CRS coverage); nothing else ever selects it. A pack directory that is missing, unreadable or yields no rule is **not** replaced by that pack: the CRS enforces nothing, the startup log has an ERROR naming the path tried, and `GET /ready` answers 503. A pack that loads but is degraded — a source failed to parse, a rule failed for a defect of the pack (an invalid value, a missing wordlist), or fewer rules than the pack's own `pack.toml` states — is logged at ERROR and is not ready either, unless `[owasp] ready_when_degraded = true`. Rules the engine cannot evaluate by design (listed in the load summary) do not degrade the pack. The startup log, `GET /api/rules/registry` (`data.pack`) and `GET /api/system/readiness` report the pack's path, `sha256` digest, compiled request/response and rejected counts, and status.
+
+**The CRS rule files** are parsed and compiled into matchers once, at startup. They are not re-read while the process is serving: restart to pick up an edited rule file. There is no file watcher and no SIGHUP handler — `prx-waf rules reload` is not implemented and says so.
 
 ### Built-in Rules
 
@@ -689,7 +694,9 @@ Content-Type: application/json
 
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | `/health` | Health check (public) |
+| GET | `/health` | Liveness (public): 200 while the database answers |
+| GET | `/ready` | Readiness (public): 200 `{"status":"ready"}` when the database answers and the CRS rule pack is complete, 503 `{"status":"not_ready"}` otherwise; no details |
+| GET | `/api/system/readiness` | Readiness with its reasons: database, rule pack path, digest, counts, status, problems (admin) |
 | POST | `/api/auth/login` | Obtain JWT token |
 | POST | `/api/auth/logout` | Invalidate session |
 | POST | `/api/auth/refresh` | Refresh JWT token |

@@ -1,0 +1,14 @@
+# Manifest of this rule pack, read by prx-waf at startup (A10).
+#
+# The counts are lower bounds for a complete copy of the pack: a loaded pack
+# that declares or compiles fewer rules has lost something (a file, a
+# wordlist) and is reported "degraded", which the readiness probe (GET /ready)
+# answers with 503 unless [owasp] ready_when_degraded = true. Adding rules
+# does not degrade it. Update these numbers together with the pinned counts
+# in `shipped_crs_inventory_is_fully_accounted_for` whenever the pack is
+# re-converted from upstream.
+name = "owasp-crs"
+upstream = "OWASP CRS v4.25.0"
+declared = 297
+request_rules = 235
+response_rules = 59

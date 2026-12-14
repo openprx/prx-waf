@@ -33,7 +33,7 @@ use crate::handlers::{
     list_certificates, list_custom_rules, list_hosts, list_lb_backends, list_security_events, list_sensitive_patterns,
     reload_rules, update_host, update_lb_backend, upload_certificate, upsert_hotlink_config,
 };
-use crate::health::health_check;
+use crate::health::{health_check, readiness_check, readiness_detail};
 use crate::middleware::{require_admin, require_auth};
 use crate::notifications::{
     create_notification, delete_notification, list_notifications, notification_log, test_notification,
@@ -91,7 +91,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 
     // Health check — intentionally NOT behind the admin IP allowlist so external
     // load balancers / orchestrators can probe liveness.
-    let health_route = Router::new().route("/health", get(health_check));
+    // Readiness (A10) sits beside it for the same reason and answers only
+    // ready / not ready; the reasons are on the admin route below.
+    let health_route = Router::new()
+        .route("/health", get(health_check))
+        .route("/ready", get(readiness_check));
 
     // ── Read-only routes: any authenticated user (login required, no admin) ──────
     let readonly_routes = Router::new()
@@ -171,6 +175,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // inspects, and the override list is a map of the rules an operator has
         // switched off. See `rules.rs`.
         .route("/api/rules/registry", get(rules_registry))
+        // Readiness with its reasons: the rule pack's path, digest, status and
+        // problems, and the database. Admin-only, like the registry.
+        .route("/api/system/readiness", get(readiness_detail))
         .route("/api/rules/reload", post(reload_rules_overrides))
         .route(
             "/api/rules/overrides",

@@ -752,11 +752,11 @@ pub struct DefenseConfig {
     pub dir_traversal: bool,
     /// Enable the OWASP Core Rule Set check. Default: `true` at paranoia 1.
     ///
-    /// Low false-positive: paranoia 1 only, and it degrades gracefully — if the
-    /// `rules/owasp-crs/` directory is absent, a minimal embedded rule set is
-    /// used (`OWASPCheck::new` logs a `warn!`); if even that yields no rules the
-    /// check simply iterates an empty set and no-ops. Never blocks legitimate
-    /// traffic on a fresh install.
+    /// Low false-positive: paranoia 1 only. The rules come from the pack
+    /// `[owasp] rule_pack` / `rules_dir` select; a missing pack leaves the
+    /// check with an empty set (it no-ops, the startup log says so at ERROR
+    /// and `GET /ready` answers 503). Never blocks legitimate traffic on a
+    /// fresh install.
     pub owasp_set: bool,
     /// CC / rate-limit protection enabled
     #[serde(default = "bool_true")]

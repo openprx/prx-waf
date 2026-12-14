@@ -2,6 +2,7 @@
 
 mod upgrade;
 
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -21,9 +22,9 @@ use waf_engine::checks::ResponseCheckSet;
 use waf_engine::{
     BUILTIN_BAD_BOTS, BUILTIN_GOOD_BOTS, BotAction, BotCheck, CrowdSecClient, CrowdSecConfig, EnforcementMode,
     ExportFormat, GeoIpService, IpFeedFormat, IpFeedSource, MAX_USER_PATTERNS, OWASPCheck, RuleDescriptor, RuleManager,
-    RuleOverrideSpec, RuleState, RuleToggles, RuntimeContentSecurityConfig, UserBotPattern, WafEngine, WafEngineConfig,
-    XdbUpdater, cache_policy_from_str, export_registry, init_community, init_crowdsec, semantic_rule_inventory,
-    spawn_auto_updater, spawn_ip_feed_sync, validate_user_pattern,
+    RuleOverrideSpec, RulePackStatus, RuleState, RuleToggles, RuntimeContentSecurityConfig, UserBotPattern, WafEngine,
+    WafEngineConfig, XdbUpdater, cache_policy_from_str, export_registry, init_community, init_crowdsec,
+    semantic_rule_inventory, spawn_auto_updater, spawn_ip_feed_sync, validate_user_pattern,
 };
 use waf_storage::Database;
 
@@ -858,10 +859,19 @@ async fn run_rules_cmd(cmd: RulesCommands, config: &AppConfig) -> anyhow::Result
 
             println!("Rule statistics — scope: {}", scope_label(host.as_deref()));
             println!("{}", "-".repeat(60));
+            let pack = checker.pack();
             println!(
-                "  Declared:  {:>5}  (rules read from rules/owasp-crs/)",
-                summary.attempted
+                "  Pack:      {} ({}, {}, status {})",
+                pack.path
+                    .as_ref()
+                    .map_or_else(|| pack.source.as_str().to_owned(), |p| p.display().to_string()),
+                pack.digest.as_deref().unwrap_or("no digest"),
+                pack.manifest
+                    .as_ref()
+                    .map_or("no manifest", |m| m.upstream.as_deref().unwrap_or(m.name.as_str())),
+                pack.status
             );
+            println!("  Declared:  {:>5}  (rules read from the rule pack)", summary.attempted);
             println!(
                 "  Enforced:  {:>5}  (compiled into a matcher this WAF runs)",
                 rules.len()
@@ -870,7 +880,7 @@ async fn run_rules_cmd(cmd: RulesCommands, config: &AppConfig) -> anyhow::Result
                 "  Rejected:  {:>5}  (declared but not enforced){}",
                 summary.rejected.len(),
                 if summary.used_embedded_fallback {
-                    "; the minimal embedded rule set was substituted"
+                    "; the minimal embedded rule pack is selected"
                 } else {
                     ""
                 }
@@ -1204,20 +1214,33 @@ where
 /// operator thinks it is. `None` when the whole declared set is enforced.
 fn degraded_warning(checker: &OWASPCheck) -> Option<String> {
     let summary = checker.load_summary();
-    if !summary.is_degraded() {
+    let pack = checker.pack();
+    if !summary.is_degraded() && pack.status == RulePackStatus::Complete {
         return None;
     }
-    Some(format!(
+    let mut text = format!(
         "WARNING: {} of {} declared rule(s) are NOT enforced ({} unreadable source(s)){}.",
         summary.rejected.len(),
         summary.attempted,
         summary.source_errors.len(),
         if summary.used_embedded_fallback {
-            "; the minimal embedded rule set was substituted"
+            "; the minimal embedded rule pack is selected ([owasp] rule_pack = \"minimal\")"
         } else {
             ""
         }
-    ))
+    );
+    if matches!(pack.status, RulePackStatus::Degraded | RulePackStatus::Missing) {
+        let _ = write!(
+            text,
+            "\nWARNING: rule pack {} is {}: {}",
+            pack.path
+                .as_ref()
+                .map_or_else(|| "-".to_owned(), |p| p.display().to_string()),
+            pack.status,
+            pack.problems.join("; ")
+        );
+    }
+    Some(text)
 }
 
 /// [`degraded_warning`] on stdout, for the reads that print a report there.
@@ -1249,17 +1272,17 @@ fn admin_api_origin(listen_addr: &str) -> String {
 /// `info`, `search`, `stats` — answers "what is this WAF enforcing" and not
 /// "what is in some file".
 ///
-/// [`OWASPCheck::new`] reads `rules/owasp-crs/` relative to the working
-/// directory — the same hardcoded path the serving process uses — so running
-/// the CLI from the deployment root gives the deployment's rule set. The
-/// overrides are then layered on from the database.
+/// [`OWASPCheck::from_config`] reads the rule pack `[owasp]` selects, at the
+/// location `load_config` resolved against the configuration file — the same
+/// pack the serving process loads, from whatever directory the CLI runs in.
+/// The overrides are then layered on from the database.
 ///
 /// The second return value is a warning to print when the database could not be
 /// consulted: the listing is still useful (it is the whole declared rule set),
 /// but the *state* column would then be the declared one rather than the
 /// effective one, and an operator has to be told which they are looking at.
 async fn live_rule_registry(config: &AppConfig) -> (OWASPCheck, Option<String>) {
-    let checker = OWASPCheck::new().with_config(&config.owasp);
+    let checker = OWASPCheck::from_config(&config.owasp);
     let db = match waf_storage::Database::connect(&config.storage.database_url, config.storage.max_connections).await {
         Ok(db) => db,
         Err(e) => {
@@ -1325,7 +1348,7 @@ async fn write_rule_override(
     write: RuleOverrideWrite,
 ) -> anyhow::Result<()> {
     let rule_id = rule_id.trim();
-    let checker = OWASPCheck::new();
+    let checker = OWASPCheck::from_config(&config.owasp);
     if !checker.knows_rule(rule_id) {
         anyhow::bail!(
             "unknown rule id {rule_id:?} — nothing was written. It is not in the rule set this \
@@ -1895,7 +1918,13 @@ async fn run_seed_admin(config: &AppConfig) -> anyhow::Result<()> {
     let db = Arc::new(Database::connect(&config.storage.database_url, config.storage.max_connections).await?);
     db.migrate().await?;
 
-    let engine = Arc::new(WafEngine::new(Arc::clone(&db), WafEngineConfig::default()));
+    let engine = Arc::new(WafEngine::new(
+        Arc::clone(&db),
+        WafEngineConfig {
+            owasp: config.owasp.clone(),
+            ..WafEngineConfig::default()
+        },
+    ));
     let router = Arc::new(HostRouter::new());
     let state = Arc::new(AppState::new(Arc::clone(&db), engine, router)?);
 
@@ -4889,7 +4918,7 @@ mod tests {
     //     cargo test -p prx-waf -- --ignored --nocapture
     use std::collections::HashMap;
     use uuid::Uuid;
-    use waf_common::{RequestCtx, WafAction};
+    use waf_common::{Phase, RequestCtx, WafAction};
     use waf_storage::models::{CreateHost, Host};
 
     fn database_url() -> String {
@@ -4964,9 +4993,39 @@ mod tests {
         }
     }
 
+    /// The CRS rule pack an engine under test loads (A10). Named, so a test
+    /// states which pack its expectation holds for instead of inheriting
+    /// whatever the working directory used to supply.
+    #[derive(Clone, Copy)]
+    enum TestPack {
+        /// The three-rule minimal pack: no CRS `SQLi` rule, so a verdict on a
+        /// `SQLi` request is the Lane 1 detector's alone.
+        Minimal,
+        /// The shipped `rules/owasp-crs` pack.
+        FullCrs,
+    }
+
+    fn engine_config(pack: TestPack) -> WafEngineConfig {
+        let owasp = match pack {
+            TestPack::Minimal => waf_common::OwaspConfig {
+                rule_pack: waf_common::RulePack::Minimal,
+                ..waf_common::OwaspConfig::default()
+            },
+            TestPack::FullCrs => waf_common::OwaspConfig {
+                rules_dir: Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../rules/owasp-crs")),
+                ..waf_common::OwaspConfig::default()
+            },
+        };
+        WafEngineConfig {
+            owasp,
+            ..WafEngineConfig::default()
+        }
+    }
+
     /// Seed a host, then reload it exactly the way `init_async` does at
     /// process startup (`list_hosts` + the shared projection helper +
-    /// `HostRouter::register`), and drive a live `WafEngine` with it.
+    /// `HostRouter::register`), and drive a live `WafEngine` (minimal pack)
+    /// with it.
     async fn restart_and_inspect(log_only_mode: bool) -> WafAction {
         let db = Database::connect(&database_url(), 5).await.expect("connect Postgres");
         db.migrate().await.expect("migrate");
@@ -4994,7 +5053,7 @@ mod tests {
         );
 
         let engine_db = Arc::new(Database::connect(&database_url(), 5).await.expect("connect Postgres"));
-        let engine = WafEngine::new(engine_db, WafEngineConfig::default());
+        let engine = WafEngine::new(engine_db, engine_config(TestPack::Minimal));
         let mut ctx = malicious_ctx(resolved);
         let decision = engine.inspect(&mut ctx).await;
 
@@ -5048,8 +5107,9 @@ mod tests {
     }
 
     /// Reload a `defense_json`-carrying host the way `init_async` does at
-    /// startup and drive a live `WafEngine` with the resolved config.
-    async fn restart_and_inspect_defense(sqli: bool) -> WafAction {
+    /// startup and drive a live `WafEngine` on `pack` with the resolved
+    /// config. Returns the action and the phase that decided it.
+    async fn restart_and_inspect_defense(sqli: bool, pack: TestPack) -> (WafAction, Option<Phase>) {
         let db = Database::connect(&database_url(), 5).await.expect("connect Postgres");
         db.migrate().await.expect("migrate");
         let seeded = seed_host_with_sqli(&db, sqli).await;
@@ -5074,18 +5134,22 @@ mod tests {
         );
 
         let engine_db = Arc::new(Database::connect(&database_url(), 5).await.expect("connect Postgres"));
-        let engine = WafEngine::new(engine_db, WafEngineConfig::default());
+        let engine = WafEngine::new(engine_db, engine_config(pack));
         let mut ctx = malicious_ctx(resolved);
         let decision = engine.inspect(&mut ctx).await;
 
         let _ = db.delete_host(seeded.id).await;
-        decision.action
+        (decision.action, decision.result.map(|r| r.phase))
     }
 
+    /// Minimal pack: the CRS has no `SQLi` rule, so switching the host's Lane 1
+    /// `sqli` detector off lets the request through. Before A10 this held only
+    /// when the test ran from a crate directory (where the minimal pack was
+    /// substituted); from the repository root the full CRS blocked it.
     #[tokio::test]
     #[ignore = "requires live Postgres; run with --ignored"]
-    async fn restart_reload_of_sqli_disabled_allows_sqli_request() {
-        let action = restart_and_inspect_defense(false).await;
+    async fn minimal_pack_restart_reload_of_sqli_disabled_allows_sqli_request() {
+        let (action, _) = restart_and_inspect_defense(false, TestPack::Minimal).await;
         assert!(
             matches!(action, WafAction::Allow),
             "sqli-disabled host reloaded at startup must ALLOW the SQLi request, got {action:?}"
@@ -5094,12 +5158,35 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires live Postgres; run with --ignored"]
-    async fn restart_reload_of_sqli_enabled_blocks_sqli_request() {
-        let action = restart_and_inspect_defense(true).await;
+    async fn minimal_pack_restart_reload_of_sqli_enabled_blocks_sqli_request() {
+        let (action, phase) = restart_and_inspect_defense(true, TestPack::Minimal).await;
         assert!(
             matches!(action, WafAction::Block { status: 403, .. }),
             "sqli-enabled host reloaded at startup must BLOCK the SQLi request, got {action:?}"
         );
+        assert_eq!(phase, Some(Phase::SqlInjection), "the Lane 1 detector decides");
+    }
+
+    /// Full CRS: the host's `sqli` toggle gates the Lane 1 detector only (the
+    /// A3 contract in `DefenseConfig`), so with it off the CRS `SQLi` rules
+    /// still block the request — after the restart as before it.
+    #[tokio::test]
+    #[ignore = "requires live Postgres; run with --ignored"]
+    async fn full_crs_restart_reload_of_sqli_disabled_still_blocks_by_crs() {
+        let (action, phase) = restart_and_inspect_defense(false, TestPack::FullCrs).await;
+        assert!(
+            matches!(action, WafAction::Block { status: 403, .. }),
+            "the full CRS blocks the SQLi request whatever the Lane 1 toggle, got {action:?}"
+        );
+        assert_eq!(phase, Some(Phase::Owasp), "the CRS decides once Lane 1 sqli is off");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres; run with --ignored"]
+    async fn full_crs_restart_reload_of_sqli_enabled_blocks_by_lane1() {
+        let (action, phase) = restart_and_inspect_defense(true, TestPack::FullCrs).await;
+        assert!(matches!(action, WafAction::Block { status: 403, .. }), "{action:?}");
+        assert_eq!(phase, Some(Phase::SqlInjection), "Lane 1 runs before the CRS");
     }
 
     // ── CrowdSec bouncer startup broadcast ───────────────────────────────────

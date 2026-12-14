@@ -293,11 +293,7 @@ impl WafEngine {
             sink
         });
 
-        let owasp = Arc::new(
-            OWASPCheck::new()
-                .with_config(&config.owasp)
-                .with_audit_log(audit_log.clone()),
-        );
+        let owasp = Arc::new(OWASPCheck::from_config(&config.owasp).with_audit_log(audit_log.clone()));
         let geo_check = Arc::new(GeoCheck::new());
 
         // CC is a dedicated field (single counting point — see field docs).
@@ -411,6 +407,13 @@ impl WafEngine {
     /// all three.
     pub const fn owasp_check(&self) -> &Arc<OWASPCheck> {
         &self.owasp
+    }
+
+    /// Whether the loaded CRS rule pack lets the process report ready (A10):
+    /// complete or explicitly minimal, or degraded with `[owasp]
+    /// ready_when_degraded = true`. A missing pack never is.
+    pub fn rule_pack_ready(&self) -> bool {
+        self.owasp.pack().is_ready(self.config.owasp.ready_when_degraded)
     }
 
     /// Reload all rules from the database

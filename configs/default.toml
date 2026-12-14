@@ -924,6 +924,21 @@ refused_request_content_types = [
 # ...) may be listed here. Any RFC 2231 charset* parameter is refused.
 # CRS-920530 refuses a Content-Type with two charsets.
 allowed_request_content_type_charsets = ["utf-8", "iso-8859-1", "iso-8859-15", "windows-1252", "us-ascii"]
+# Rule pack (A10). rule_pack = "crs" loads the pack directory below;
+# "minimal" loads the three-rule pack compiled into the binary (no CRS
+# coverage) and is the only way that pack is ever used. rules_dir is resolved
+# against the directory of THIS file, never the working directory; unset means
+# "../rules/owasp-crs" from here, the layout of the release tarball, both
+# images and every compose file. PRXWAF_OWASP_RULES_DIR (absolute path) and
+# PRXWAF_OWASP_RULE_PACK override both. A pack that is missing (not found,
+# unreadable, no rule) leaves the CRS empty and GET /ready answers 503; a pack
+# that is degraded (a source failed, a rule failed for a pack defect, fewer
+# rules than its pack.toml states) is not ready either unless
+# ready_when_degraded = true. GET /api/rules/registry ("pack") and
+# GET /api/system/readiness (admin) show the path, digest, counts and reasons.
+rule_pack = "crs"
+# rules_dir = "../rules/owasp-crs"
+ready_when_degraded = false
 
 # ── Rule-hit audit log ────────────────────────────────────────────────────────
 # One line per CRS rule that matched, plus one line for the anomaly-score verdict,
