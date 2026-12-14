@@ -1058,6 +1058,41 @@ impl Verdict {
     }
 }
 
+/// Longest script error a dry run reports, in bytes.
+const DRY_RUN_DETAIL_BYTES: usize = 512;
+
+/// How a dry run ([`CustomRulesEngine::dry_run`]) came out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DryRunKind {
+    /// The conditions or the script matched.
+    Match,
+    /// They did not.
+    NoMatch,
+    /// An Allow rule on a path the origin may resolve differently: never
+    /// matches.
+    AmbiguousPath,
+    /// The script returned something other than a boolean: no match.
+    ScriptNotBoolean,
+    /// The script reached a name no function, property or variable has: no
+    /// match.
+    ScriptMissingName,
+    /// The script failed and the rule detects: it matches (fail closed).
+    ScriptFailedClosed,
+    /// The script of an Allow rule failed: no match.
+    ScriptFailed,
+}
+
+/// One rule's decision for one sample request (A03 dry run).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DryRunOutcome {
+    /// Whether the rule would take its action for the request.
+    pub matched: bool,
+    pub outcome: DryRunKind,
+    /// Why, when the outcome needs a reason (a script error, bounded).
+    pub detail: Option<String>,
+}
+
 // ── Custom rules engine ───────────────────────────────────────────────────────
 
 /// Thread-safe custom rules engine.
@@ -1231,6 +1266,70 @@ impl CustomRulesEngine {
         }
 
         None
+    }
+
+    /// What `rule` alone decides for `ctx` (A03 dry run): the same
+    /// evaluation the request path runs, for one rule, without counting or
+    /// logging a script failure. The rule's `enabled` flag is not consulted:
+    /// a disabled rule is tested as if it were on.
+    pub fn dry_run(rule: &CustomRule, ctx: &RequestCtx) -> DryRunOutcome {
+        let readings = RequestReadings::new(ctx);
+        if matches!(rule.action, RuleAction::Allow) && readings.exempt_path().is_none() {
+            return DryRunOutcome {
+                matched: false,
+                outcome: DryRunKind::AmbiguousPath,
+                detail: Some(
+                    "an Allow rule never matches a path the origin may resolve differently \
+                     (encoded separators, dot segments)"
+                        .to_owned(),
+                ),
+            };
+        }
+        let Some(script) = rule.script.as_ref() else {
+            let matched = Self::eval_conditions(&readings, rule);
+            return DryRunOutcome {
+                matched,
+                outcome: if matched {
+                    DryRunKind::Match
+                } else {
+                    DryRunKind::NoMatch
+                },
+                detail: None,
+            };
+        };
+        let detecting = !matches!(rule.action, RuleAction::Allow);
+        match script.outcome(ctx) {
+            Outcome::Verdict(matched) => DryRunOutcome {
+                matched,
+                outcome: if matched {
+                    DryRunKind::Match
+                } else {
+                    DryRunKind::NoMatch
+                },
+                detail: None,
+            },
+            Outcome::NotBoolean(type_name) => DryRunOutcome {
+                matched: false,
+                outcome: DryRunKind::ScriptNotBoolean,
+                detail: Some(format!(
+                    "the script returned a value of type {type_name}; a script must return a boolean"
+                )),
+            },
+            Outcome::MissingName(_, reason) => DryRunOutcome {
+                matched: false,
+                outcome: DryRunKind::ScriptMissingName,
+                detail: Some(reason.to_string()),
+            },
+            Outcome::Failed(error) => DryRunOutcome {
+                matched: detecting,
+                outcome: if detecting {
+                    DryRunKind::ScriptFailedClosed
+                } else {
+                    DryRunKind::ScriptFailed
+                },
+                detail: Some(log_excerpt(&error.to_string(), DRY_RUN_DETAIL_BYTES)),
+            },
+        }
     }
 
     // ── Private helpers ───────────────────────────────────────────────────────

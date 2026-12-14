@@ -861,12 +861,28 @@ pub async fn create_custom_rule(
 /// stored and enforced. On success the version is incremented, the engine
 /// holds the new version in place of the old one, and the answer is as for
 /// create.
+///
+/// A definition identical to the stored one (as the list returned it, before
+/// any normalisation) changes nothing: no write, no new version, and the
+/// answer says `"changed": false` (A03). That is what makes "open, save
+/// unchanged" a no-op in the editor, also for a stored row the current
+/// validator would no longer accept.
 pub async fn update_custom_rule(
     State(state): State<Arc<AppState>>,
     Path(id): Path<Uuid>,
     Json(req): Json<UpdateCustomRule>,
 ) -> ApiResult<Json<Value>> {
     let expected_version = req.expected_version;
+    if let Some(stored) = state.db.get_custom_rule(id).await?
+        && expected_version.is_none_or(|v| v == stored.version)
+        && same_definition(&stored, &req.rule)
+    {
+        return Ok(Json(json!({
+            "success": true,
+            "changed": false,
+            "data": custom_rule_json(&state, &stored),
+        })));
+    }
     let rule = without_blank_script(req.rule);
     precheck_custom_rule(&rule)?;
     let mut compiled = None;
@@ -899,7 +915,167 @@ pub async fn update_custom_rule(
     state
         .cluster_broadcast_upsert(waf_engine::cluster_sync::custom_rule_to_rule(&row))
         .await;
-    Ok(Json(json!({ "success": true, "data": custom_rule_json(&state, &row) })))
+    Ok(Json(json!({
+        "success": true,
+        "changed": true,
+        "data": custom_rule_json(&state, &row),
+    })))
+}
+
+/// Whether `req` is the stored rule `row` as written, field by field, with
+/// the defaults a write applies to absent fields. `conditions` compares as
+/// JSON values, so key order and whitespace do not count.
+fn same_definition(row: &waf_storage::models::CustomRule, req: &CreateCustomRule) -> bool {
+    row.host_code == req.host_code
+        && row.name == req.name
+        && row.description == req.description
+        && row.priority == req.priority.unwrap_or(100)
+        && row.enabled == req.enabled.unwrap_or(true)
+        && row.condition_op == req.condition_op.as_deref().unwrap_or("and")
+        && row.conditions == req.conditions
+        && row.action == req.action.as_deref().unwrap_or("block")
+        && row.action_status == req.action_status.unwrap_or(403)
+        && row.action_msg == req.action_msg
+        && row.script == req.script
+}
+
+/// Largest sample body a dry run takes, in bytes.
+const DRY_RUN_MAX_BODY_BYTES: usize = 256 * 1024;
+
+/// The sample request of a dry run (A03).
+#[derive(Debug, Deserialize)]
+pub struct DryRunRequest {
+    #[serde(default = "dry_run_method")]
+    pub method: String,
+    /// Path, optionally with `?query`.
+    #[serde(default = "dry_run_path")]
+    pub path: String,
+    /// Query string without the `?`; appended to one given in `path`.
+    #[serde(default)]
+    pub query: String,
+    /// Header names are matched case-insensitively, as on the request path.
+    #[serde(default)]
+    pub headers: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub body: String,
+    /// Client address; `192.0.2.10` when absent.
+    #[serde(default)]
+    pub client_ip: Option<std::net::IpAddr>,
+}
+
+fn dry_run_method() -> String {
+    "GET".to_owned()
+}
+
+fn dry_run_path() -> String {
+    "/".to_owned()
+}
+
+/// `POST /api/custom-rules/dry-run` body: a complete rule definition, as for
+/// create, and a sample request.
+#[derive(Debug, Deserialize)]
+pub struct CustomRuleDryRun {
+    pub rule: CreateCustomRule,
+    pub request: DryRunRequest,
+}
+
+/// `POST /api/custom-rules/dry-run` — validate a rule and evaluate it against
+/// a sample request without storing anything (A03).
+///
+/// The rule goes through the same validator as create (`400` with its
+/// message) and the same conversion as a stored row (`422`); then the engine
+/// evaluates it alone against the sample request, as the request path does,
+/// with the rule's `enabled` flag ignored. Nothing is stored, loaded or
+/// broadcast, and a script failure is not counted in the metrics. `GeoIP`
+/// fields are empty: the sample has no looked-up location.
+pub async fn dry_run_custom_rule(Json(req): Json<CustomRuleDryRun>) -> ApiResult<Json<Value>> {
+    let rule = without_blank_script(req.rule);
+    precheck_custom_rule(&rule)?;
+    let sample = req.request;
+    if sample.body.len() > DRY_RUN_MAX_BODY_BYTES {
+        return Err(ApiError::BadRequest(format!(
+            "the sample body is {} bytes; a dry run takes at most {DRY_RUN_MAX_BODY_BYTES}",
+            sample.body.len()
+        )));
+    }
+    let now = chrono::Utc::now();
+    let row = waf_storage::models::CustomRule {
+        id: Uuid::nil(),
+        host_code: rule.host_code.clone(),
+        name: rule.name.clone(),
+        description: rule.description.clone(),
+        priority: rule.priority.unwrap_or(100),
+        enabled: true,
+        condition_op: rule.condition_op.clone().unwrap_or_else(|| "and".to_owned()),
+        conditions: rule.conditions.clone(),
+        action: rule.action.clone().unwrap_or_else(|| "block".to_owned()),
+        action_status: rule.action_status.unwrap_or(403),
+        action_msg: rule.action_msg.clone(),
+        script: rule.script.clone(),
+        created_at: now,
+        updated_at: now,
+        version: 0,
+    };
+    let compiled = engine_form(&row)
+        .map_err(|reason| ApiError::Unprocessable(format!("the engine refused the rule: {reason}")))?;
+    let ctx = dry_run_ctx(&rule.host_code, sample);
+    let outcome = waf_engine::CustomRulesEngine::dry_run(&compiled, &ctx);
+    Ok(Json(json!({
+        "success": true,
+        "data": {
+            "matched": outcome.matched,
+            "outcome": outcome.outcome,
+            "detail": outcome.detail,
+            "evaluated": if compiled.script.is_some() { "script" } else { "conditions" },
+            "action": row.action,
+            "action_status": row.action_status,
+        },
+    })))
+}
+
+/// The request context of a dry-run sample.
+fn dry_run_ctx(host_code: &str, sample: DryRunRequest) -> waf_common::RequestCtx {
+    let (path, inline_query) = match sample.path.split_once('?') {
+        Some((path, query)) => (path.to_owned(), query.to_owned()),
+        None => (sample.path, String::new()),
+    };
+    let query = match (inline_query.is_empty(), sample.query.is_empty()) {
+        (true, _) => sample.query,
+        (false, true) => inline_query,
+        (false, false) => format!("{inline_query}&{}", sample.query),
+    };
+    let headers: std::collections::HashMap<String, String> = sample
+        .headers
+        .into_iter()
+        .map(|(name, value)| (name.trim().to_ascii_lowercase(), value))
+        .collect();
+    let host = headers
+        .get("host")
+        .cloned()
+        .unwrap_or_else(|| "dry-run.invalid".to_owned());
+    let body = sample.body.into_bytes();
+    waf_common::RequestCtx {
+        req_id: "dry-run".to_owned(),
+        client_ip: sample
+            .client_ip
+            .unwrap_or_else(|| std::net::IpAddr::from([192, 0, 2, 10])),
+        client_port: 0,
+        method: sample.method.to_ascii_uppercase(),
+        host: host.clone(),
+        port: 80,
+        path,
+        query,
+        headers,
+        content_length: u64::try_from(body.len()).unwrap_or(u64::MAX),
+        body_preview: body.into(),
+        is_tls: false,
+        host_config: Arc::new(HostConfig {
+            code: host_code.to_owned(),
+            host,
+            ..HostConfig::default()
+        }),
+        geo: None,
+    }
 }
 
 /// `DELETE /api/custom-rules/{id}` — delete a rule and take it off the

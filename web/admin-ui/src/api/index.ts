@@ -137,9 +137,17 @@ export const observationsApi = {
 }
 
 // ─── Custom Rules ─────────────────────────────────────────────────────────────
+// `update` takes the complete definition plus `expected_version`: a stale
+// version is a 409, an invalid rule a 400 with the validator's message, and an
+// unchanged definition answers `changed: false` without a write. `dryRun`
+// validates a definition and evaluates it against a sample request without
+// storing anything.
 export const customRulesApi = {
   list: (hostCode?: string) => api.get('/api/custom-rules', { params: { host_code: hostCode } }),
   create: (data: any) => api.post('/api/custom-rules', data),
+  update: (id: string, data: any, expectedVersion: number) =>
+    api.put(`/api/custom-rules/${id}`, { ...data, expected_version: expectedVersion }),
+  dryRun: (rule: any, request: any) => api.post('/api/custom-rules/dry-run', { rule, request }),
   delete: (id: string) => api.delete(`/api/custom-rules/${id}`),
 }
 

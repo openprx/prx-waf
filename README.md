@@ -742,7 +742,8 @@ which also revokes that account's refresh tokens and is audited as
 | GET | `/api/status` | System status |
 | POST | `/api/reload` | Hot-reload rules |
 | GET/POST | `/api/custom-rules` | List / create custom rules (validated before storing; answers carry `version` and `runtime.applied`) |
-| PUT | `/api/custom-rules/:id` | Replace a custom rule (optional `expected_version`; `400` invalid, `409` stale, previous version stays active on failure) |
+| PUT | `/api/custom-rules/:id` | Replace a custom rule (optional `expected_version`; `400` invalid, `409` stale, previous version stays active on failure; the stored definition sent back unchanged is a no-op, `"changed": false`) |
+| POST | `/api/custom-rules/dry-run` | Validate a rule definition and evaluate it against a sample request (`{"rule": {...}, "request": {"method", "path", "query", "headers", "body", "client_ip"}}`); stores nothing |
 | DELETE | `/api/custom-rules/:id` | Delete custom rule |
 | GET/POST | `/api/sensitive-patterns` | List / add sensitive word patterns |
 | DELETE | `/api/sensitive-patterns/:id` | Delete sensitive pattern |

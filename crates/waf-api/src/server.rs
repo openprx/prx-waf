@@ -28,10 +28,11 @@ use crate::crowdsec::{
 use crate::handlers::{
     create_allow_ip, create_allow_url, create_block_ip, create_block_url, create_custom_rule, create_host,
     create_lb_backend, create_sensitive_pattern, delete_allow_ip, delete_allow_url, delete_block_ip, delete_block_url,
-    delete_certificate, delete_custom_rule, delete_host, delete_lb_backend, delete_sensitive_pattern, get_host,
-    get_hotlink_config, get_status, list_allow_ips, list_allow_urls, list_attack_logs, list_block_ips, list_block_urls,
-    list_certificates, list_custom_rules, list_hosts, list_lb_backends, list_security_events, list_sensitive_patterns,
-    reload_rules, update_custom_rule, update_host, update_lb_backend, upload_certificate, upsert_hotlink_config,
+    delete_certificate, delete_custom_rule, delete_host, delete_lb_backend, delete_sensitive_pattern,
+    dry_run_custom_rule, get_host, get_hotlink_config, get_status, list_allow_ips, list_allow_urls, list_attack_logs,
+    list_block_ips, list_block_urls, list_certificates, list_custom_rules, list_hosts, list_lb_backends,
+    list_security_events, list_sensitive_patterns, reload_rules, update_custom_rule, update_host, update_lb_backend,
+    upload_certificate, upsert_hotlink_config,
 };
 use crate::health::{health_check, readiness_check, readiness_detail};
 use crate::middleware::{require_admin, require_auth};
@@ -160,6 +161,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/reload", post(reload_rules))
         // Custom rules
         .route("/api/custom-rules", post(create_custom_rule))
+        // Validate and evaluate a rule against a sample request; stores nothing.
+        .route("/api/custom-rules/dry-run", post(dry_run_custom_rule))
         .route("/api/custom-rules/{id}", put(update_custom_rule).delete(delete_custom_rule))
         // Bot detection patterns — reads are admin-only too, deliberately: the
         // list is a detection signature set plus every whitelist that lets a
