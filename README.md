@@ -163,9 +163,25 @@ Commands:
   migrate      Run database migrations only
   seed-admin   Create default admin user (username: admin, password: $ADMIN_PASSWORD if set, else a random 24-char password printed once to stdout)
   crowdsec     CrowdSec integration management
-  rules        Rule management (list, load, validate, hot-reload)
+  rules        Rule management (list, info, enable, disable, validate, export)
   sources      List `[[rules.sources]]` (add/remove/update/sync refuse: not implemented)
-  bot          Bot detection management (list, add, test)
+  bot          Bot detection management (list, add, remove, test)
+  cluster      Cluster configuration and the API calls for live cluster actions
+```
+
+### Cluster Commands
+
+`status` and `nodes` print what the configuration file says; the live state is
+`GET /api/cluster/status` and `GET /api/cluster/nodes` (any signed-in user).
+The other commands change nothing themselves and exit non-zero with the exact
+request to send instead:
+
+```bash
+prx-waf cluster status | nodes          # Configuration only; points at the live routes
+prx-waf cluster token generate --ttl 24h  # Prints POST /api/cluster/token {"ttl_ms": ...} (admin, main node)
+prx-waf cluster remove <node-id>        # Prints POST /api/cluster/nodes/remove {"node_id": ...} (admin, main node)
+prx-waf cluster promote | demote <id>   # Not implemented: no route; the main is configured or elected
+prx-waf cluster cert-init ...           # Generates the cluster CA and node certificates
 ```
 
 ### CrowdSec Commands
@@ -714,6 +730,20 @@ database. An administrator can clear another account's second factor (for a
 lost authenticator) with `POST /api/admin/users/totp-reset {"username": "..."}`,
 which also revokes that account's refresh tokens and is audited as
 `totp_reset`.
+
+### Cluster: the main node is the write entry
+
+In a cluster, management changes are made on the main node only. On a node
+that is not the main every write route of the admin API (every `POST`, `PUT`
+and `DELETE` below, account two-factor changes included) answers
+`409 {"code": "cluster_not_main", "main": {"node_id": "...", "cluster_addr": "..."}}`
+after the administrator check and before anything is stored; `main` is `null`
+while no main is known. Requests are not forwarded. Reads, sign-in, the
+custom-rule dry run, the response-cache flushes and the CrowdSec connectivity
+test still work on a worker. Custom rules, IP and URL lists, sensitive
+patterns and the semantic configuration reach the workers through cluster
+sync; other settings (sites, overrides, bot patterns, certificates) are read
+by a worker from its own database when it starts.
 
 ### Key Endpoints
 

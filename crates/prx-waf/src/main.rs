@@ -822,7 +822,8 @@ async fn run_rules_cmd(cmd: RulesCommands, config: &AppConfig) -> anyhow::Result
                  \x20 * operator-managed rules: use the admin API at {api} (or the Admin UI) — \
                  those take effect immediately.\n\
                  \x20 * to switch one CRS rule off or down: `prx-waf rules disable <id>` \
-                 [--log-only], then `curl -X POST {api}/api/rules/reload`.\n\n\
+                 [--log-only], then `curl -X POST {api}/api/rules/reload -H 'Authorization: Bearer \
+                 <admin JWT>'` (on the main node in a cluster).\n\n\
                  {RULE_SOURCES_ARE_CLI_ONLY}"
             );
         }
@@ -1120,9 +1121,11 @@ fn run_sources_cmd(cmd: SourcesCommands, config: &AppConfig) -> anyhow::Result<(
 /// Saying "disabled" without saying this is how an operator ends up believing a
 /// rule is off when it is still blocking.
 const RULE_OVERRIDE_RELOAD_NOTE: &str = "A running proxy keeps its current override snapshot until it reloads. Apply it with \
-     `POST /api/rules/reload` (or `POST /api/reload`), or restart the process. Changes made \
-     through the Admin UI / `POST /api/rules/overrides` take effect immediately and need none of \
-     this.";
+     `POST /api/rules/reload` (or `POST /api/reload`) with an administrator's token, or restart \
+     the process. Changes made through the Admin UI / `POST /api/rules/overrides` take effect \
+     immediately and need none of this. In a cluster only the main node accepts these routes (a \
+     worker answers 409), and overrides are not synced to workers: a worker reads them from its \
+     own database when it restarts.";
 
 /// Which scope a `rules` read is reporting on, spelled the one way.
 fn scope_label(host: Option<&str>) -> String {
@@ -1466,9 +1469,11 @@ const NO_REMOTE_RULE_FETCH: &str = "No sub-command fetches a remote rule feed: `
 /// Saying "added" without saying this is how an operator ends up believing a
 /// rule is live when it is not.
 const BOT_RELOAD_NOTE: &str = "A running proxy keeps its current snapshot until it reloads. \
-     Apply it with `POST /api/reload` (Admin UI → any rule change triggers one) or restart the \
-     process. Changes made through the Admin UI / `POST /api/bot-patterns` take effect \
-     immediately and need none of this.";
+     Apply it with `POST /api/reload` (an administrator's token; Admin UI → any rule change \
+     triggers one) or restart the process. Changes made through the Admin UI / \
+     `POST /api/bot-patterns` take effect immediately and need none of this. In a cluster only \
+     the main node accepts these routes (a worker answers 409), and bot patterns are not synced \
+     to workers: a worker reads them from its own database when it restarts.";
 
 /// Load the operator bot patterns into a detached [`BotCheck`], the way the
 /// engine does at startup, so `bot list` / `bot test` report the *running*
@@ -1631,7 +1636,23 @@ async fn run_bot_cmd(cmd: BotCommands, config: &AppConfig) -> anyhow::Result<()>
 
 // ── Cluster commands ──────────────────────────────────────────────────────────
 
+/// A `--ttl` such as `30m`, `24h` or `7d`, in milliseconds.
+fn parse_ttl_ms(ttl: &str) -> Option<u64> {
+    let ttl = ttl.trim();
+    let split = ttl.find(|c: char| !c.is_ascii_digit())?;
+    let (number, unit) = ttl.split_at(split);
+    let unit_ms: u64 = match unit {
+        "s" => 1_000,
+        "m" => 60_000,
+        "h" => 3_600_000,
+        "d" => 86_400_000,
+        _ => return None,
+    };
+    number.parse::<u64>().ok().filter(|n| *n > 0)?.checked_mul(unit_ms)
+}
+
 fn run_cluster_cmd(cmd: ClusterCommands, config: &AppConfig) -> anyhow::Result<()> {
+    let api = admin_api_origin(&config.api.listen_addr);
     let cluster_addr = config
         .cluster
         .as_ref()
@@ -1639,8 +1660,8 @@ fn run_cluster_cmd(cmd: ClusterCommands, config: &AppConfig) -> anyhow::Result<(
 
     match cmd {
         ClusterCommands::Status => {
-            println!("Cluster Status");
-            println!("==============");
+            println!("Cluster Status (from the configuration file)");
+            println!("============================================");
             println!();
             if let Some(cluster) = &config.cluster {
                 println!("  Enabled:    {}", cluster.enabled);
@@ -1648,14 +1669,18 @@ fn run_cluster_cmd(cmd: ClusterCommands, config: &AppConfig) -> anyhow::Result<(
                 println!("  Role:       {}", cluster.role);
                 println!("  Node ID:    {}", cluster.node_id);
                 println!("  Seeds:      {}", cluster.seeds.join(", "));
+                println!();
+                println!("  The live role, term and node health come from the running node:");
+                println!("    curl {api}/api/cluster/status -H 'Authorization: Bearer <JWT>'");
+                println!("  (any signed-in user).");
             } else {
                 println!("  [INFO] Cluster is not configured. Add a [cluster] section to your config.");
             }
         }
 
         ClusterCommands::Nodes => {
-            println!("Cluster Nodes");
-            println!("=============");
+            println!("Cluster Nodes (from the configuration file)");
+            println!("===========================================");
             println!();
             if let Some(cluster) = &config.cluster {
                 println!("  This node:  {} ({})", cluster.node_id, cluster.listen_addr);
@@ -1668,37 +1693,63 @@ fn run_cluster_cmd(cmd: ClusterCommands, config: &AppConfig) -> anyhow::Result<(
                     }
                 }
                 println!();
-                println!("  Note: live node list is only available through the running cluster API.");
+                println!("  The live node list comes from the running node:");
+                println!("    curl {api}/api/cluster/nodes -H 'Authorization: Bearer <JWT>'");
+                println!("  (any signed-in user).");
             } else {
                 println!("  [INFO] Cluster is not configured.");
             }
         }
 
         ClusterCommands::Token(ClusterTokenCommands::Generate { ttl }) => {
-            println!("Cluster Join Token");
-            println!("==================");
-            println!();
-            println!("  Listen addr: {cluster_addr}");
-            println!("  TTL:         {ttl}");
-            println!();
-            println!("  Note: token generation requires a running cluster node.");
-            println!("  Use the management API to generate tokens:");
-            println!("    POST /api/v1/cluster/tokens  {{ \"ttl\": \"{ttl}\" }}");
+            let Some(ttl_ms) = parse_ttl_ms(&ttl) else {
+                anyhow::bail!(
+                    "invalid --ttl {ttl:?}: use a number with a unit, e.g. 30m, 24h or 7d \
+                     (s, m, h, d)"
+                );
+            };
+            anyhow::bail!(
+                "`cluster token generate` does not generate a token itself — nothing was \
+                 created. A join token is signed with the cluster CA key, which only the running \
+                 main node holds. Ask the main node's admin API (an administrator's token; a \
+                 worker answers 409, and a node without the CA key answers 404):\n\n\
+                 \x20 curl -X POST {api}/api/cluster/token -H 'Authorization: Bearer <admin JWT>' \
+                 -H 'Content-Type: application/json' -d '{{\"ttl_ms\": {ttl_ms}}}'\n\n\
+                 Cluster listen address in this configuration: {cluster_addr}. Run the command \
+                 against the main node's API address, not a worker's."
+            );
         }
 
         ClusterCommands::Promote { node_id } => {
-            println!("Promote node '{node_id}' to Main");
-            println!("Note: use the management API: POST /api/v1/cluster/nodes/{node_id}/promote");
+            anyhow::bail!(
+                "`cluster promote` is not implemented — node '{node_id}' was not promoted, and \
+                 no API route does it either. The main node is the one configured with \
+                 `role = \"main\"` or, with `role = \"auto\"`, the one the cluster elects. To \
+                 move the main role, change the `[cluster] role` settings and restart the nodes; \
+                 `curl {api}/api/cluster/status` shows the current main."
+            );
         }
 
         ClusterCommands::Demote { node_id } => {
-            println!("Demote node '{node_id}' to Worker");
-            println!("Note: use the management API: POST /api/v1/cluster/nodes/{node_id}/demote");
+            anyhow::bail!(
+                "`cluster demote` is not implemented — node '{node_id}' was not demoted, and no \
+                 API route does it either. The main node is the one configured with \
+                 `role = \"main\"` or, with `role = \"auto\"`, the one the cluster elects. To \
+                 move the main role, change the `[cluster] role` settings and restart the nodes; \
+                 `curl {api}/api/cluster/status` shows the current main."
+            );
         }
 
         ClusterCommands::Remove { node_id } => {
-            println!("Remove node '{node_id}' from cluster");
-            println!("Note: use the management API: DELETE /api/v1/cluster/nodes/{node_id}");
+            anyhow::bail!(
+                "`cluster remove` does not remove a node itself — '{node_id}' was not touched. \
+                 Ask the main node's admin API (an administrator's token; a worker answers 409):\n\n\
+                 \x20 curl -X POST {api}/api/cluster/nodes/remove -H 'Authorization: Bearer \
+                 <admin JWT>' -H 'Content-Type: application/json' -d '{{\"node_id\": \
+                 \"{node_id}\"}}'\n\n\
+                 That drops the node from the main's peer list; a node that is still running \
+                 and holds a valid certificate joins again, so stop it first."
+            );
         }
 
         ClusterCommands::CertInit {
@@ -5416,6 +5467,72 @@ mod tests {
 
     /// `rules reload` prints a command an operator can run. A bind address is
     /// not always a connectable one, so the wildcard binds resolve to loopback.
+    #[test]
+    fn cluster_token_ttl_is_parsed_into_milliseconds() {
+        assert_eq!(parse_ttl_ms("24h"), Some(86_400_000));
+        assert_eq!(parse_ttl_ms("7d"), Some(604_800_000));
+        assert_eq!(parse_ttl_ms("30m"), Some(1_800_000));
+        assert_eq!(parse_ttl_ms(" 90s "), Some(90_000));
+        for bad in ["", "24", "h", "0h", "24w", "-1h", "1.5h"] {
+            assert_eq!(parse_ttl_ms(bad), None, "{bad:?}");
+        }
+    }
+
+    /// A09: every cluster hint names a route that exists, with its real
+    /// method, body and permission, and a command that does nothing exits
+    /// non-zero.
+    #[test]
+    fn cluster_cli_hints_name_the_real_routes() {
+        let config = AppConfig::default();
+        let error = |cmd| {
+            run_cluster_cmd(cmd, &config)
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default()
+        };
+
+        let token = error(ClusterCommands::Token(ClusterTokenCommands::Generate {
+            ttl: "2h".to_owned(),
+        }));
+        assert!(
+            token.contains("curl -X POST http://127.0.0.1:9527/api/cluster/token"),
+            "{token}"
+        );
+        assert!(token.contains(r#"{"ttl_ms": 7200000}"#), "{token}");
+        assert!(token.contains("admin JWT") && token.contains("409"), "{token}");
+
+        let remove = error(ClusterCommands::Remove {
+            node_id: "node-b".to_owned(),
+        });
+        assert!(remove.contains("/api/cluster/nodes/remove"), "{remove}");
+        assert!(remove.contains(r#"{"node_id": "node-b"}"#), "{remove}");
+
+        for cmd in [
+            ClusterCommands::Promote {
+                node_id: "node-b".to_owned(),
+            },
+            ClusterCommands::Demote {
+                node_id: "node-b".to_owned(),
+            },
+        ] {
+            let text = error(cmd);
+            assert!(
+                text.contains("not implemented") && text.contains("no API route"),
+                "{text}"
+            );
+        }
+        for text in [&token, &remove] {
+            assert!(!text.contains("/api/v1/"), "{text}");
+        }
+        assert!(
+            error(ClusterCommands::Token(ClusterTokenCommands::Generate {
+                ttl: "soon".to_owned()
+            }))
+            .contains("invalid --ttl")
+        );
+        assert!(run_cluster_cmd(ClusterCommands::Status, &config).is_ok());
+    }
+
     #[test]
     fn admin_api_origin_turns_a_bind_address_into_a_reachable_one() {
         assert_eq!(admin_api_origin("0.0.0.0:9527"), "http://127.0.0.1:9527");

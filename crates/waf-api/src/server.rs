@@ -21,6 +21,7 @@ use crate::bot_patterns::{
 };
 use crate::cache_api::{cache_flush, cache_flush_host, cache_flush_key, cache_stats};
 use crate::cluster::{cluster_status, generate_join_token, get_cluster_node, list_cluster_nodes, remove_cluster_node};
+use crate::cluster_write::main_only_writes;
 use crate::crowdsec::{
     crowdsec_stats, crowdsec_status, delete_crowdsec_decision, get_crowdsec_config, list_crowdsec_decisions,
     list_crowdsec_events, test_crowdsec_connection, update_crowdsec_config,
@@ -137,7 +138,13 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/account/totp", get(totp_status))
         .route("/api/account/totp/setup", post(totp_setup))
         .route("/api/account/totp/verify", post(totp_verify))
-        .route("/api/account/totp/disable", post(totp_disable));
+        .route("/api/account/totp/disable", post(totp_disable))
+        // A09: the account writes above are refused on a cluster worker like
+        // every admin write below; reads pass.
+        .route_layer(middleware::from_fn_with_state(
+            state.cluster_state.clone(),
+            main_only_writes,
+        ));
 
     // ── Admin-only routes: all mutations + sensitive operations ─────────────────
     let admin_routes = Router::new()
@@ -245,6 +252,13 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/crowdsec/config", put(update_crowdsec_config))
         // Recovery: clear another account's second factor (audited as totp_reset).
         .route("/api/admin/users/totp-reset", post(totp_reset))
+        // A09: on a cluster node that is not the Main every write here is
+        // refused (409, naming the Main) after the admin gate, so the caller
+        // must be an admin to learn the cluster layout. See `cluster_write`.
+        .route_layer(middleware::from_fn_with_state(
+            state.cluster_state.clone(),
+            main_only_writes,
+        ))
         // Admin gate runs after require_auth (which injects Claims), before handler.
         .route_layer(middleware::from_fn(require_admin))
         // Audit trail wraps the admin gate, so a *refused* mutation is recorded
