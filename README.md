@@ -701,7 +701,11 @@ Two-factor authentication is managed per account under **Account** in the
 admin UI, or through the API: `POST /api/account/totp/setup` returns the
 secret and an `otpauth://` link once, `POST /api/account/totp/verify
 {"code": "..."}` turns it on, and `POST /api/account/totp/disable` with
-`{"code": "..."}` or `{"password": "..."}` turns it off. Turning it on or off
+`{"code": "..."}` or `{"password": "..."}` turns it off. A wrong code or
+password on `verify` or `disable` is `400 {"error": "..."}` (not `401`, so a
+client keeps its session), five in a row are `429` until the lock expires, and
+`verify` before `setup` is `400` as well; scripts that call these endpoints
+should treat any `4xx` as "not changed". Turning it on or off
 revokes every refresh token of the account and returns a fresh token pair for
 the caller; access tokens already issued to other sessions stay valid until
 they expire (at most 24 hours), because they are not checked against the
