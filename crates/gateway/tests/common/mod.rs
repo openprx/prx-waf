@@ -649,6 +649,24 @@ pub mod h3 {
         Err(format!("no handshake within 5 s: {last}"))
     }
 
+    /// The certificate index the listener serves, holding one certificate.
+    fn cert_store(cert_pem: String, key_pem: String) -> Arc<gateway::cert_index::CertStore> {
+        let store = gateway::cert_index::CertStore::new();
+        store.apply(
+            &gateway::cert_index::Gathered {
+                candidates: vec![gateway::cert_index::CertCandidate {
+                    id: "test".to_owned(),
+                    kind: gateway::cert_index::SourceKind::ProxyFiles,
+                    bind: Vec::new(),
+                    material: Ok((cert_pem, key_pem)),
+                }],
+                store_unavailable: None,
+            },
+            chrono::Utc::now(),
+        );
+        store
+    }
+
     /// Start the real HTTP/3 listener for [`site`] and return a connected
     /// client. The listener binds its own socket, so it is started again on a
     /// fresh port when no handshake completes.
@@ -665,15 +683,15 @@ pub mod h3 {
             let cert = key.cert.der().clone();
             let mut server = tokio::spawn(start_http3_server(
                 addr,
-                key.cert.pem(),
-                key.signing_key.serialize_pem(),
-                false,
-                false,
-                Arc::clone(&engine),
-                Arc::clone(&router),
-                UpstreamTimeouts::default(),
-                HEAD_LIMIT,
-                hygiene,
+                cert_store(key.cert.pem(), key.signing_key.serialize_pem()),
+                gateway::http3::Http3Service {
+                    upstream_tls_verify: false,
+                    smuggling_detection: false,
+                    upstream_timeouts: UpstreamTimeouts::default(),
+                    max_head_bytes: HEAD_LIMIT,
+                    request_hygiene: hygiene,
+                    ..gateway::http3::Http3Service::new(Arc::clone(&engine), Arc::clone(&router))
+                },
             ));
             match listener_answers(addr, cert.clone(), &mut server).await {
                 Ok(()) => return client(addr, cert).await,

@@ -289,8 +289,14 @@ type ReportedDays = HashMap<uuid::Uuid, i64>;
 /// Deliberately independent of the ACME renewal task: it alerts on *every*
 /// active certificate, including hand-installed ones that no automation will
 /// renew, and it keeps working when ACME is disabled entirely.
+///
+/// `served` is the TLS listeners' certificate index. The rows of the
+/// `certificates` table are alerted on from the table; the certificates the
+/// listeners serve from files (`[proxy] tls_cert_pem`, `[http3] cert_pem`, a
+/// site's `cert_file`) have no row, and are alerted on from the index.
 pub fn spawn_cert_expiry_monitor(
     db: Arc<Database>,
+    served: Option<Arc<gateway::cert_index::CertReloader>>,
     bus: Arc<NotificationBus>,
     interval: Duration,
     warn_days: i64,
@@ -303,6 +309,7 @@ pub fn spawn_cert_expiry_monitor(
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut reported: ReportedDays = HashMap::new();
+        let mut reported_files: HashMap<String, i64> = HashMap::new();
 
         loop {
             // `interval` fires immediately on its first tick, so an already
@@ -329,8 +336,50 @@ pub fn spawn_cert_expiry_monitor(
                 }
                 Err(e) => warn!("Certificate expiry check failed: {e}"),
             }
+            if let Some(served) = &served {
+                for (key, event) in file_cert_expiry_events(served, warn_days, &mut reported_files) {
+                    debug!(source = %key, "certificate expiry event for a file-served certificate");
+                    bus.publish(event);
+                }
+            }
         }
     })
+}
+
+/// `cert_expiry` events for the certificates the listeners serve from files,
+/// each at most once per remaining-day value (`reported`, keyed by source id).
+fn file_cert_expiry_events(
+    served: &gateway::cert_index::CertReloader,
+    warn_days: i64,
+    reported: &mut HashMap<String, i64>,
+) -> Vec<(String, NotificationEvent)> {
+    let index = served.store().snapshot();
+    let now = chrono::Utc::now();
+    let mut live: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut events = Vec::new();
+    for cert in index.served() {
+        if cert.kind == gateway::cert_index::SourceKind::Store {
+            continue;
+        }
+        let days_left = (cert.not_after - now).num_days();
+        if days_left > warn_days {
+            continue;
+        }
+        live.insert(cert.id.clone());
+        if reported.get(&cert.id) == Some(&days_left) {
+            continue;
+        }
+        reported.insert(cert.id.clone(), days_left);
+        // A site's own files belong to that site (a channel scoped to it
+        // hears about them); the global files are named by their source.
+        let owner = cert.id.strip_prefix("site:").unwrap_or_else(|| cert.kind.label());
+        events.push((
+            cert.id.clone(),
+            cert_expiry_event(owner, cert.primary_name(), days_left, cert.not_after),
+        ));
+    }
+    reported.retain(|id, _| live.contains(id));
+    events
 }
 
 /// Build the `cert_expiry` event, wording it for the expired case too.
@@ -495,6 +544,7 @@ pub fn start(
 
     tasks.push(spawn_cert_expiry_monitor(
         Arc::clone(db),
+        state.certs.clone(),
         Arc::clone(&bus),
         Duration::from_secs(cfg.cert_expiry_check_interval_secs.max(1)),
         cfg.cert_expiry_warn_days.max(0),
@@ -528,6 +578,77 @@ mod tests {
             &format!("attack on {host}"),
             "body",
         )
+    }
+
+    // ── Certificate expiry of file-served certificates ──────────────────────
+
+    fn file_cert(
+        id: &str,
+        kind: gateway::cert_index::SourceKind,
+        bind: &str,
+        days: i64,
+    ) -> gateway::cert_index::CertCandidate {
+        let until = chrono::Utc::now() + chrono::Duration::days(days);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec![bind.to_owned()]).unwrap();
+        params.not_before = rcgen::date_time_ymd(2025, 1, 1);
+        let ymd = until.date_naive();
+        params.not_after = rcgen::date_time_ymd(
+            chrono::Datelike::year(&ymd),
+            u8::try_from(chrono::Datelike::month(&ymd)).unwrap(),
+            u8::try_from(chrono::Datelike::day(&ymd)).unwrap(),
+        );
+        let cert = params.self_signed(&key).unwrap();
+        gateway::cert_index::CertCandidate {
+            id: id.to_owned(),
+            kind,
+            bind: if kind == gateway::cert_index::SourceKind::SiteFiles {
+                vec![bind.to_owned()]
+            } else {
+                Vec::new()
+            },
+            material: Ok((cert.pem(), key.serialize_pem())),
+        }
+    }
+
+    #[test]
+    fn file_served_certificates_near_expiry_alert_once_per_day_count() {
+        use gateway::cert_index::{CertReloader, CertSources, CertStore, Gathered, SourceKind};
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let store = CertStore::new();
+        store.apply(
+            &Gathered {
+                candidates: vec![
+                    file_cert("proxy", SourceKind::ProxyFiles, "default.example", 400),
+                    file_cert("site:shop", SourceKind::SiteFiles, "shop.example", 10),
+                    // The table's rows alert from the table, not from here.
+                    file_cert("store:x", SourceKind::Store, "row.example", 5),
+                ],
+                store_unavailable: None,
+            },
+            chrono::Utc::now(),
+        );
+        let reloader = CertReloader::new(
+            store,
+            CertSources {
+                proxy_files: (None, None),
+                http3_files: (None, None),
+                router: None,
+                db: None,
+            },
+            30,
+        );
+        let mut reported = HashMap::new();
+        let events = file_cert_expiry_events(&reloader, 30, &mut reported);
+        let [(id, event)] = events.as_slice() else {
+            panic!("one event expected: {events:?}");
+        };
+        assert_eq!(id, "site:shop");
+        assert_eq!(event.kind, NotificationEventKind::CertExpiry);
+        assert_eq!(event.host_code.as_deref(), Some("shop"));
+        assert!(event.title.contains("shop.example"), "{}", event.title);
+        // The same day count is not repeated.
+        assert_eq!(file_cert_expiry_events(&reloader, 30, &mut reported).len(), 0);
     }
 
     // ── ① Leading edge alerts immediately ────────────────────────────────────

@@ -2326,8 +2326,17 @@ fn run_server(config: &AppConfig, taking_over: bool) -> anyhow::Result<()> {
     // `_shutdown_guards` holds the watch senders that signal background workers
     // to stop.  They are dropped automatically when `run_server` returns (after
     // `server.run_forever()` exits), which sends the shutdown signal.
-    let (engine, router, api_state, acme_challenges, lb_registry, response_cache, _shutdown_guards, cluster_node_state) =
-        rt.block_on(init_async(config))?;
+    let (
+        engine,
+        router,
+        api_state,
+        acme_challenges,
+        lb_registry,
+        response_cache,
+        _shutdown_guards,
+        cluster_node_state,
+        cert_reloader,
+    ) = rt.block_on(init_async(config))?;
 
     // Pingora carries the proxy listener across an upgrade, and nothing else.
     // The admin API, the metrics endpoint and the HTTP/3 listener each own a
@@ -2344,12 +2353,12 @@ fn run_server(config: &AppConfig, taking_over: bool) -> anyhow::Result<()> {
         .then(|| upgrade::handover_bind_window(std::time::Duration::from_secs(config.proxy.drain_timeout_secs)));
 
     // What `[proxy] listen_addr_tls` will actually do on this launch. Resolved
-    // here rather than beside the other startup broadcasts because the shipped
-    // answer comes out of the database, which does not exist until `init_async`
-    // has run; and before the HTTP/3 thread is spawned so its own certificate
-    // line can be compared with this one in the log without scrolling.
-    let tls_listener = rt.block_on(resolve_tls_listener(&config.proxy, &api_state.db));
-    for line in tls_listener.startup_broadcast(&config.http3) {
+    // here rather than beside the other startup broadcasts because the
+    // certificate index is loaded by `init_async` (part of it comes out of the
+    // database); and before the HTTP/3 thread is spawned, which serves the same
+    // index.
+    let tls_listener = resolve_tls_listener(&config.proxy, config.acme.enabled, cert_reloader.as_deref());
+    for line in tls_listener.startup_broadcast(&config.http3, cert_reloader.as_deref()) {
         match line.level {
             BroadcastLevel::Info => info!("{}", line.text),
             BroadcastLevel::Warn => tracing::warn!("{}", line.text),
@@ -2423,26 +2432,30 @@ fn run_server(config: &AppConfig, taking_over: bool) -> anyhow::Result<()> {
         });
     }
 
-    // Category ③ (external dependency): HTTP/3 needs a TLS cert + key, so it is
-    // off for a zero-config single node. Rather than hard-enabling it (which
-    // would fail without certificates), treat "both cert_pem and key_pem are
-    // configured" as intent to enable — an operator who points HTTP/3 at a
-    // keypair clearly wants it. With no certs it stays disabled.
-    let http3_enabled = http3_is_enabled(&config.http3);
+    // HTTP/3 is off for a zero-config single node. `[http3] enabled = true`
+    // turns it on, and so does configuring both `cert_pem` and `key_pem` — an
+    // operator who points HTTP/3 at a keypair clearly wants it. It serves the
+    // same certificate index as the TCP TLS listener, so it is started only
+    // when that index holds a certificate or ACME is about to issue one.
+    let http3_certs = http3_certificates(&config.http3, config.acme.enabled, cert_reloader.as_deref());
+    let http3_enabled = http3_certs.is_some();
 
-    // Optionally start HTTP/3 listener
-    if http3_enabled {
-        let h3_config = config.http3.clone();
-        let h3_smuggling_detection = config.proxy.smuggling_detection;
-        // Same `[proxy.upstream_timeouts]` the Pingora path resolves below; the
-        // H3 forwarder maps it onto reqwest (see `UpstreamTimeouts::apply_to_reqwest`).
-        let h3_upstream_timeouts = gateway::UpstreamTimeouts::from_config(&config.proxy.upstream_timeouts);
-        // The same request head ceiling HTTP/2 enforces: h3 defaults to none.
-        let h3_max_head_bytes = config.proxy.http2.max_header_list_size_bytes;
-        // The same forwarding-header and content-coding rules as the Pingora path.
-        let h3_request_hygiene = gateway::RequestHygiene::from_config(&config.proxy);
-        let h3_engine = Arc::clone(&engine);
-        let h3_router = Arc::clone(&router);
+    if let Some(h3_certs) = http3_certs {
+        let h3_listen = config.http3.listen_addr.clone();
+        let h3_service = gateway::http3::Http3Service {
+            upstream_tls_verify: config.http3.upstream_tls_verify,
+            smuggling_detection: config.proxy.smuggling_detection,
+            // Same `[proxy.upstream_timeouts]` the Pingora path resolves below;
+            // the H3 forwarder maps it onto reqwest (see
+            // `UpstreamTimeouts::apply_to_reqwest`).
+            upstream_timeouts: gateway::UpstreamTimeouts::from_config(&config.proxy.upstream_timeouts),
+            // The same request head ceiling HTTP/2 enforces: h3 defaults to none.
+            max_head_bytes: config.proxy.http2.max_header_list_size_bytes,
+            // The same forwarding-header and content-coding rules as the
+            // Pingora path.
+            request_hygiene: gateway::RequestHygiene::from_config(&config.proxy),
+            ..gateway::http3::Http3Service::new(Arc::clone(&engine), Arc::clone(&router))
+        };
         std::thread::spawn(move || {
             let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
                 Ok(rt) => rt,
@@ -2452,31 +2465,7 @@ fn run_server(config: &AppConfig, taking_over: bool) -> anyhow::Result<()> {
                 }
             };
             rt.block_on(async move {
-                let cert_pem = if let Some(p) = h3_config.cert_pem.as_deref() {
-                    match std::fs::read_to_string(p) {
-                        Ok(s) => s,
-                        Err(e) => {
-                            tracing::error!("HTTP/3 cert read error: {e}");
-                            return;
-                        }
-                    }
-                } else {
-                    tracing::error!("HTTP/3 cert_pem not configured");
-                    return;
-                };
-                let key_pem = if let Some(p) = h3_config.key_pem.as_deref() {
-                    match std::fs::read_to_string(p) {
-                        Ok(s) => s,
-                        Err(e) => {
-                            tracing::error!("HTTP/3 key read error: {e}");
-                            return;
-                        }
-                    }
-                } else {
-                    tracing::error!("HTTP/3 key_pem not configured");
-                    return;
-                };
-                let addr: std::net::SocketAddr = match h3_config.listen_addr.parse() {
+                let addr: std::net::SocketAddr = match h3_listen.parse() {
                     Ok(a) => a,
                     Err(e) => {
                         tracing::error!("HTTP/3 listen_addr parse error: {e}");
@@ -2496,18 +2485,7 @@ fn run_server(config: &AppConfig, taking_over: bool) -> anyhow::Result<()> {
                 // dropped at the handover and reconnect; only HTTP/1.1 and
                 // HTTP/2 over the Pingora listener survive it.
                 let served = upgrade::serve_through_handover("HTTP/3 listener", handover_window, || {
-                    gateway::http3::start_http3_server(
-                        addr,
-                        cert_pem.clone(),
-                        key_pem.clone(),
-                        h3_config.upstream_tls_verify,
-                        h3_smuggling_detection,
-                        Arc::clone(&h3_engine),
-                        Arc::clone(&h3_router),
-                        h3_upstream_timeouts,
-                        h3_max_head_bytes,
-                        h3_request_hygiene,
-                    )
+                    gateway::http3::start_http3_server(addr, h3_certs.clone(), h3_service.clone())
                 })
                 .await;
                 if let Err(e) = served {
@@ -2685,7 +2663,7 @@ fn run_server(config: &AppConfig, taking_over: bool) -> anyhow::Result<()> {
 
     let mut proxy_service = pingora_proxy::http_proxy_service(&server.configuration, proxy);
     proxy_service.add_tcp(&config.proxy.listen_addr);
-    add_tls_endpoint(&mut proxy_service, &tls_listener);
+    add_tls_endpoint(&mut proxy_service, &tls_listener, cert_reloader.as_deref());
     // HTTP/2 is only reachable over the TLS listener's ALPN, so its frame-layer
     // limits are only worth setting — and only worth announcing — when that
     // listener actually bound. The options themselves are harmless otherwise;
@@ -2743,14 +2721,43 @@ impl BroadcastLine {
     }
 }
 
-/// Whether the HTTP/3 listener will run.
+/// Whether HTTP/3 is asked for.
 ///
-/// A function rather than an expression at its one former call site because the
-/// TLS listener's startup broadcast asks the same question — whether a second
-/// certificate is about to be served on the same port from a different source —
-/// and two copies of "or both paths are configured" would drift.
+/// A function rather than an expression at its call sites because the
+/// certificate index and the TLS broadcast ask the same question, and two
+/// copies of "or both paths are configured" would drift.
 const fn http3_is_enabled(http3: &waf_common::config::Http3Config) -> bool {
     http3.enabled || (http3.cert_pem.is_some() && http3.key_pem.is_some())
+}
+
+/// Whether any TLS listener is asked for, and so a certificate index is
+/// needed.
+fn tls_wanted(proxy: &waf_common::config::ProxyConfig, http3: &waf_common::config::Http3Config) -> bool {
+    !proxy.listen_addr_tls.trim().is_empty() || http3_is_enabled(http3)
+}
+
+/// The certificate resolver the HTTP/3 listener serves, or `None` when it does
+/// not start: not asked for, or asked for with no certificate to serve and no
+/// ACME to issue one (said at ERROR).
+fn http3_certificates(
+    http3: &waf_common::config::Http3Config,
+    acme_enabled: bool,
+    certs: Option<&gateway::cert_index::CertReloader>,
+) -> Option<Arc<dyn rustls::server::ResolvesServerCert>> {
+    if !http3_is_enabled(http3) {
+        return None;
+    }
+    let store = certs.map(|c| Arc::clone(c.store()))?;
+    if store.snapshot().is_empty() && !acme_enabled {
+        tracing::error!(
+            "HTTP/3 is enabled but NOT started: no certificate loads from any source ([proxy] tls_cert_pem, \
+             [http3] cert_pem, a site's cert_file, the certificates table) and ACME is off. The ERROR lines \
+             above name each source that failed. Restart once a certificate is in place."
+        );
+        return None;
+    }
+    let resolver: Arc<dyn rustls::server::ResolvesServerCert> = store;
+    Some(resolver)
 }
 
 /// What `[proxy] listen_addr_tls` resolved to on this launch.
@@ -2761,11 +2768,8 @@ const fn http3_is_enabled(http3: &waf_common::config::Http3Config) -> bool {
 enum TlsListener {
     /// `[proxy] listen_addr_tls` is empty. Nothing was asked for.
     NotRequested,
-    /// The address will be bound and this certificate served on it.
-    Ready {
-        addr: String,
-        material: Box<gateway::tls_listener::TlsMaterial>,
-    },
+    /// The address will be bound and served from the certificate index.
+    Ready { addr: String },
     /// The address was asked for and will not be bound.
     Unavailable { addr: String, reason: String },
 }
@@ -2776,7 +2780,11 @@ impl TlsListener {
     /// `listen_addr_tls` has shipped with a default of `0.0.0.0:443` since long
     /// before anything listened on it, so silence here is indistinguishable
     /// from the bug this replaces. Every branch emits a line.
-    fn startup_broadcast(&self, http3: &waf_common::config::Http3Config) -> Vec<BroadcastLine> {
+    fn startup_broadcast(
+        &self,
+        http3: &waf_common::config::Http3Config,
+        certs: Option<&gateway::cert_index::CertReloader>,
+    ) -> Vec<BroadcastLine> {
         let mut lines = Vec::new();
         match self {
             Self::NotRequested => {
@@ -2794,53 +2802,45 @@ impl TlsListener {
                      {reason}"
                 )));
             }
-            Self::Ready { addr, material } => {
+            Self::Ready { addr } => {
+                let index = certs.map(|c| c.store().snapshot());
+                let served = index.as_ref().map_or(0, |i| i.served().len());
+                let names = index.as_ref().map_or_else(Vec::new, |i| i.names());
+                let default = index
+                    .as_ref()
+                    .and_then(|i| {
+                        i.default_cert()
+                            .map(|c| format!("{} ({})", c.primary_name(), c.kind.label()))
+                    })
+                    .unwrap_or_else(|| "none".to_owned());
                 lines.push(BroadcastLine::info(format!(
-                    "TLS termination active on {addr}, certificate from {}. TLS 1.2 and 1.3 only — Pingora's rustls \
-                     backend builds the acceptor with exactly those two protocol versions and the ring provider's \
-                     cipher suites, so 1.0/1.1, export and null suites cannot be negotiated. ALPN advertises h2 then \
-                     http/1.1, in that order, so a client offering both negotiates HTTP/2; a client offering neither \
-                     still gets HTTP/1.1. Both versions run the same routing, detection and body-inspection path.",
-                    material.origin.describe()
+                    "TLS termination active on {addr}: {served} certificate(s) serve {} name(s) ({}); default \
+                     certificate {default}. The certificate is chosen per handshake by SNI (exact name, then a \
+                     one-label wildcard, then the default) and the index is updated live: ACME issuance and \
+                     renewal, management-API certificate and site writes, and file changes are served without a \
+                     restart. TLS 1.2 and 1.3 only — Pingora's rustls backend builds the acceptor with exactly \
+                     those two protocol versions and the ring provider's cipher suites, so 1.0/1.1, export and null \
+                     suites cannot be negotiated. ALPN advertises h2 then http/1.1, in that order, so a client \
+                     offering both negotiates HTTP/2; a client offering neither still gets HTTP/1.1. Both versions \
+                     run the same routing, detection and body-inspection path.",
+                    names.len(),
+                    if names.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        names.join(", ")
+                    },
                 )));
-                if !material.unserved_domains.is_empty() {
-                    lines.push(BroadcastLine::warn(format!(
-                        "One certificate serves this port and {} other active certificate(s) in the store will NOT be \
-                         presented: {}. This TLS listener has one certificate per endpoint and no SNI selection, so \
-                         clients asking for those names get a certificate-name mismatch. Cover them with \
-                         one SAN or wildcard certificate, pin the right one with [proxy] tls_cert_pem / tls_key_pem, \
-                         or terminate their TLS elsewhere.",
-                        material.unserved_domains.len(),
-                        material.unserved_domains.join(", ")
-                    )));
-                }
-                // Renewal writes to the database and to nothing else. The
-                // acceptor holds certificates rustls parsed once, at listener
-                // construction (`listeners/tls/rustls/mod.rs:49-83`), and
-                // Pingora exposes no way to replace them on a running endpoint.
-                if matches!(material.origin, gateway::tls_listener::CertOrigin::AcmeStore { .. }) {
-                    lines.push(BroadcastLine::info(
-                        "This certificate was read once, at startup. ACME renewal updates the certificates table but \
-                         cannot reach the running listener — Pingora's rustls acceptor parses its certificate when \
-                         the endpoint is built and offers no way to swap it afterwards — so a renewed certificate is \
-                         served only after a restart. `prx-waf run --upgrade` does that without dropping connections."
-                            .to_string(),
-                    ));
-                }
-                if http3_is_enabled(http3) && material.origin == gateway::tls_listener::CertOrigin::ConfiguredFiles {
-                    lines.push(BroadcastLine::info(
-                        "HTTP/3 reads [http3] cert_pem / key_pem and this listener reads [proxy] tls_cert_pem / \
-                         tls_key_pem. Point both pairs at the same files unless the two protocols are meant to \
-                         present different certificates."
-                            .to_string(),
-                    ));
-                } else if http3_is_enabled(http3) {
+                if served == 0 {
                     lines.push(BroadcastLine::warn(
-                        "HTTP/3 is enabled and the two TLS listeners have different certificate sources: this one \
-                         serves the certificates table, HTTP/3 serves the files named in [http3] cert_pem / key_pem \
-                         and never reads the database. A client that negotiates h3 over the Alt-Svc advertisement can \
-                         therefore be shown a different certificate from the one it got over TCP. Set [proxy] \
-                         tls_cert_pem / tls_key_pem to the same files [http3] uses to make the two agree."
+                        "No certificate is loaded yet, so every TLS handshake on this port fails until one is. \
+                         ACME is enabled: the first certificate it issues is served as soon as it is stored."
+                            .to_string(),
+                    ));
+                }
+                if http3_is_enabled(http3) {
+                    lines.push(BroadcastLine::info(
+                        "HTTP/3 serves the same certificate index, so a client is shown the same certificate for a \
+                         name over TCP and over QUIC."
                             .to_string(),
                     ));
                 }
@@ -2851,7 +2851,11 @@ impl TlsListener {
 }
 
 /// Decide what `[proxy] listen_addr_tls` does on this launch.
-async fn resolve_tls_listener(proxy: &waf_common::config::ProxyConfig, db: &Database) -> TlsListener {
+fn resolve_tls_listener(
+    proxy: &waf_common::config::ProxyConfig,
+    acme_enabled: bool,
+    certs: Option<&gateway::cert_index::CertReloader>,
+) -> TlsListener {
     let addr = proxy.listen_addr_tls.trim();
     if addr.is_empty() {
         return TlsListener::NotRequested;
@@ -2879,25 +2883,28 @@ async fn resolve_tls_listener(proxy: &waf_common::config::ProxyConfig, db: &Data
         };
     }
 
-    let plan = gateway::tls_listener::resolve(
-        proxy.tls_cert_pem.as_deref(),
-        proxy.tls_key_pem.as_deref(),
-        db,
-        upgrade::private_tls_dir,
-    )
-    .await;
-
-    match plan {
-        gateway::tls_listener::TlsPlan::Ready(material) => TlsListener::Ready { addr, material },
-        gateway::tls_listener::TlsPlan::Unavailable { reason } => TlsListener::Unavailable { addr, reason },
+    let loaded = certs.is_some_and(|c| !c.store().snapshot().is_empty());
+    if !loaded && !acme_enabled {
+        return TlsListener::Unavailable {
+            reason: "No certificate loads from any source: [proxy] tls_cert_pem / tls_key_pem, [http3] cert_pem / \
+                     key_pem, a site's cert_file / key_file, or the certificates table (an upload through the \
+                     management API). The ERROR lines above name each source that failed to load. Provide one, or \
+                     enable [acme]; the port is bound at the next start."
+                .to_string(),
+            addr,
+        };
     }
+    TlsListener::Ready { addr }
 }
 
 /// Attach the TLS endpoint to the proxy service, when there is one to attach.
 ///
-/// The certificate and key have already been parsed and paired by
-/// `gateway::tls_listener::validate`, which is what keeps the `panic!`/`unwrap`
-/// inside Pingora's own `TlsSettings::build` out of reach.
+/// The endpoint has no certificate of its own: rustls asks the certificate
+/// index ([`gateway::cert_index::CertStore`]) for one per handshake, by SNI.
+/// Pingora's `TlsSettings::build` then never loads a file, so its
+/// `panic!`/`unwrap` on a bad certificate file is out of reach, and a broken
+/// certificate is refused by the index instead (the previous one keeps
+/// serving).
 ///
 /// **ALPN advertises `h2` then `http/1.1`.** That order is server preference —
 /// rustls picks the first entry of *this* list that the client also offered
@@ -2915,22 +2922,28 @@ async fn resolve_tls_listener(proxy: &waf_common::config::ProxyConfig, db: &Data
 /// contradicting a `Host` creates, which `h2` 0.4 does not check for itself and
 /// which Pingora 0.9 also refuses at stream accept (`v2/server.rs:476`), one
 /// layer below the resolver.
-fn add_tls_endpoint<SV>(service: &mut pingora_core::services::listening::Service<SV>, listener: &TlsListener) {
-    let TlsListener::Ready { addr, material } = listener else {
+fn add_tls_endpoint<SV>(
+    service: &mut pingora_core::services::listening::Service<SV>,
+    listener: &TlsListener,
+    certs: Option<&gateway::cert_index::CertReloader>,
+) {
+    let (TlsListener::Ready { addr }, Some(certs)) = (listener, certs) else {
         return;
     };
-    let (cert, key) = (material.cert_path.display(), material.key_path.display());
-    match pingora_core::listeners::tls::TlsSettings::intermediate(&cert.to_string(), &key.to_string()) {
+    // `intermediate` only records the two paths, which `build` ignores once a
+    // resolver is set.
+    match pingora_core::listeners::tls::TlsSettings::intermediate("", "") {
         Ok(mut settings) => {
+            settings.set_cert_resolver(Arc::clone(certs.store()) as Arc<dyn rustls::server::ResolvesServerCert>);
             settings.enable_h2();
             service.add_tls_with_settings(addr, None, settings);
         }
         // Unreachable with the rustls backend, whose `intermediate` only ever
         // returns Ok. Reported rather than ignored so that swapping the backend
         // cannot turn TLS off in silence.
-        Err(e) => tracing::error!(
-            "TLS listener on {addr} could not be created from {cert} / {key}: {e}. The plaintext listener is unaffected."
-        ),
+        Err(e) => {
+            tracing::error!("TLS listener on {addr} could not be created: {e}. The plaintext listener is unaffected.");
+        }
     }
 }
 
@@ -3756,6 +3769,7 @@ type InitResult = (
     Option<Arc<ResponseCache>>,
     ShutdownGuards,
     Option<Arc<waf_cluster::NodeState>>,
+    Option<Arc<gateway::cert_index::CertReloader>>,
 );
 
 async fn init_async(config: &AppConfig) -> anyhow::Result<InitResult> {
@@ -3884,6 +3898,32 @@ async fn init_async(config: &AppConfig) -> anyhow::Result<InitResult> {
     // that registry, so pools an admin API write installs later are used and
     // watched as well.
     let lb_registry = api_state.sites.pools();
+
+    // The certificate index the TLS listeners serve (SNI selection, live
+    // updates). Built only when a TLS listener can run: `[proxy]
+    // listen_addr_tls` or HTTP/3. Loaded once here, so the startup line about
+    // the TLS port reports what is actually served, then kept current by a
+    // timer, by ACME (below) and by the admin API.
+    let cert_reloader = tls_wanted(&config.proxy, &config.http3).then(|| {
+        gateway::cert_index::CertReloader::new(
+            gateway::cert_index::CertStore::new(),
+            gateway::cert_index::CertSources {
+                proxy_files: (config.proxy.tls_cert_pem.clone(), config.proxy.tls_key_pem.clone()),
+                http3_files: (config.http3.cert_pem.clone(), config.http3.key_pem.clone()),
+                router: Some(Arc::clone(&router)),
+                db: Some(Arc::clone(&db)),
+            },
+            config.notifications.cert_expiry_warn_days,
+        )
+    });
+    if let Some(reloader) = &cert_reloader {
+        reloader.reload_now().await;
+        let interval = (config.proxy.tls_reload_interval_secs > 0)
+            .then(|| std::time::Duration::from_secs(config.proxy.tls_reload_interval_secs));
+        // Runs for the process lifetime, like the other background tasks here.
+        drop(reloader.spawn(interval));
+        api_state.certs = Some(Arc::clone(reloader));
+    }
 
     // Response cache. Built from config so the proxy and the management API
     // (cache stats / purge endpoints) share a single instance. The cache is
@@ -4101,7 +4141,7 @@ async fn init_async(config: &AppConfig) -> anyhow::Result<InitResult> {
     // ACME / Let's Encrypt automatic TLS (M-3). Returns the shared challenge
     // store injected into the proxy so HTTP-01 probes can be answered; an empty
     // store when ACME is disabled.
-    let acme_challenges = setup_acme(config, Arc::clone(&db), Arc::clone(&router)).await;
+    let acme_challenges = setup_acme(config, Arc::clone(&db), Arc::clone(&router), cert_reloader.clone()).await;
 
     // Phase 7: Cluster node state (shared with the API layer and the data plane).
     //
@@ -4158,6 +4198,7 @@ async fn init_async(config: &AppConfig) -> anyhow::Result<InitResult> {
         response_cache,
         guards,
         cluster_node_state,
+        cert_reloader,
     ))
 }
 
@@ -4246,7 +4287,12 @@ fn spawn_ip_feeds(config: &AppConfig, engine: &Arc<WafEngine>) {
 /// this is where the `Database` handle and populated `HostRouter` are in scope;
 /// the background tasks are spawned on the caller's multi-threaded runtime,
 /// which outlives `init_async` for the process lifetime.
-async fn setup_acme(config: &AppConfig, db: Arc<Database>, router: Arc<HostRouter>) -> Arc<ChallengeStore> {
+async fn setup_acme(
+    config: &AppConfig,
+    db: Arc<Database>,
+    router: Arc<HostRouter>,
+    cert_reload: Option<Arc<gateway::cert_index::CertReloader>>,
+) -> Arc<ChallengeStore> {
     if !config.acme.enabled {
         return Arc::new(ChallengeStore::new());
     }
@@ -4256,10 +4302,12 @@ async fn setup_acme(config: &AppConfig, db: Arc<Database>, router: Arc<HostRoute
     }
 
     let manager = Arc::new(
-        SslManager::new(Arc::clone(&db), config.acme.email.clone(), config.acme.staging).with_directory(
-            config.acme.directory_url.clone(),
-            config.acme.ca_root_pem.as_ref().map(std::path::PathBuf::from),
-        ),
+        SslManager::new(Arc::clone(&db), config.acme.email.clone(), config.acme.staging)
+            .with_directory(
+                config.acme.directory_url.clone(),
+                config.acme.ca_root_pem.as_ref().map(std::path::PathBuf::from),
+            )
+            .with_cert_reload(cert_reload),
     );
     let challenges = Arc::clone(&manager.challenges);
 
@@ -4752,6 +4800,66 @@ mod tests {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../configs/default.toml");
         let shipped = load_config(path).expect("shipped default.toml must load").metrics;
         assert_eq!(shipped, MetricsConfig::default());
+    }
+
+    // ── TLS listener binding ─────────────────────────────────────────────────
+
+    fn tls_proxy(tls: &str) -> waf_common::config::ProxyConfig {
+        waf_common::config::ProxyConfig {
+            listen_addr: "0.0.0.0:80".to_owned(),
+            listen_addr_tls: tls.to_owned(),
+            ..waf_common::config::ProxyConfig::default()
+        }
+    }
+
+    fn empty_index() -> Arc<gateway::cert_index::CertReloader> {
+        gateway::cert_index::CertReloader::new(
+            gateway::cert_index::CertStore::new(),
+            gateway::cert_index::CertSources {
+                proxy_files: (None, None),
+                http3_files: (None, None),
+                router: None,
+                db: None,
+            },
+            30,
+        )
+    }
+
+    #[test]
+    fn the_tls_port_is_bound_with_a_certificate_or_acme_and_refused_otherwise() {
+        let certs = empty_index();
+        assert!(matches!(
+            resolve_tls_listener(&tls_proxy(""), true, Some(&certs)),
+            TlsListener::NotRequested
+        ));
+        // Nothing loaded and no ACME: not bound, and the reason names the sources.
+        match resolve_tls_listener(&tls_proxy("0.0.0.0:443"), false, Some(&certs)) {
+            TlsListener::Unavailable { reason, .. } => assert!(reason.contains("cert_file"), "{reason}"),
+            _ => panic!("expected Unavailable"),
+        }
+        // ACME will issue: bound now, served once the first certificate lands.
+        assert!(matches!(
+            resolve_tls_listener(&tls_proxy("0.0.0.0:443"), true, Some(&certs)),
+            TlsListener::Ready { .. }
+        ));
+        // A clash with the plaintext address or a typo is refused either way.
+        for bad in ["0.0.0.0:80", "not-an-addr"] {
+            assert!(
+                matches!(
+                    resolve_tls_listener(&tls_proxy(bad), true, Some(&certs)),
+                    TlsListener::Unavailable { .. }
+                ),
+                "{bad}"
+            );
+        }
+        // HTTP/3 asked for with nothing to serve and no ACME does not start.
+        let http3 = waf_common::config::Http3Config {
+            enabled: true,
+            ..waf_common::config::Http3Config::default()
+        };
+        assert!(http3_certificates(&http3, false, Some(&certs)).is_none());
+        assert!(http3_certificates(&http3, true, Some(&certs)).is_some());
+        assert!(http3_certificates(&http3_off(), true, Some(&certs)).is_none());
     }
 
     // ── IPv4-mapped config broadcast ─────────────────────────────────────────

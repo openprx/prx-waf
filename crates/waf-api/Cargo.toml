@@ -50,6 +50,8 @@ rustls = { workspace = true }
 # Test-only: the never-connecting `Database` behind the host write handlers
 # in `tests/host_defense_config.rs`.
 waf-storage = { path = "../waf-storage", features = ["test-support"] }
+# Test-only: certificates minted at test time for `tests/db_certificate_activation.rs`.
+rcgen = { workspace = true }
 # Test-only: `tests/host_defense_config.rs` reads the ERROR lines a stored
 # `defense_json` field that cannot be read produces.
 tracing-subscriber = { workspace = true }

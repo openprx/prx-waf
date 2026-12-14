@@ -1067,40 +1067,42 @@ pub struct ProxyConfig {
     /// Where the proxy terminates TLS. Set to the empty string to run no TLS
     /// listener at all.
     ///
-    /// A certificate is required before this can bind, and the default install
-    /// has none, so the listener is created only when one can be resolved —
-    /// from [`Self::tls_cert_pem`] if configured, otherwise from the newest
-    /// usable row in the `certificates` table, which is what ACME issues into.
-    /// When neither yields a certificate the address is not bound and the
-    /// reason is logged at WARN; the plaintext listener is unaffected.
+    /// The listener is bound when at least one certificate loads at startup,
+    /// or when `[acme] enabled = true` (the first issuance then arrives while
+    /// it runs). Otherwise the address is not bound, the reason is logged at
+    /// WARN, and the plaintext listener is unaffected.
     ///
-    /// **One certificate, no SNI.** This listener builds its acceptor with
-    /// `with_single_cert` (`pingora-core-0.9.0/src/listeners/tls/rustls/mod.rs:87`).
-    /// Pingora 0.9's rustls backend does expose a per-ClientHello hook —
-    /// `TlsSettings::set_cert_resolver` (`:127`) — but prx-waf does not wire
-    /// one, so one certificate serves every hostname that
-    /// arrives on this port. Hosts not covered by it get a name-mismatch
-    /// failure in the client. Cover several names with one SAN or wildcard
-    /// certificate, or terminate their TLS elsewhere.
+    /// **A certificate per name (SNI).** The listener picks the certificate for
+    /// each handshake from one index built from [`Self::tls_cert_pem`],
+    /// `[http3] cert_pem`, every site's `cert_file` / `key_file` and the
+    /// `certificates` table (ACME and uploads): an exact name, else a
+    /// one-label wildcard, else the default certificate. The HTTP/3 listener
+    /// serves the same index. The policy is documented in
+    /// `gateway::cert_index` and in the README.
     pub listen_addr_tls: String,
     /// PEM certificate chain file for [`Self::listen_addr_tls`], leaf first.
     ///
-    /// Set together with [`Self::tls_key_pem`] to serve a specific certificate
-    /// instead of whatever the `certificates` table currently holds. That is
-    /// the way to pin one host when several are provisioned, to run TLS with
-    /// no ACME at all, and to make the TCP listener serve the same file
-    /// `[http3] cert_pem` does — HTTP/3 reads only from configured paths and
-    /// never from the database, so leaving this unset while HTTP/3 is enabled
-    /// means the two protocols can present different certificates.
+    /// Set together with [`Self::tls_key_pem`]. The certificate is served for
+    /// the names it covers and is the **default certificate**: the one a client
+    /// gets without SNI or for a name no certificate covers. Without it the
+    /// default is `[http3] cert_pem`, else the certificate that sorts first.
     ///
-    /// Renewal is not this file's business: whatever writes it is responsible
-    /// for keeping it current, and a change is picked up on restart.
+    /// The files are read again every [`Self::tls_reload_interval_secs`]; a
+    /// changed pair is served from then on, and a pair that no longer loads
+    /// keeps the previous certificate serving and is logged at ERROR.
     #[serde(default)]
     pub tls_cert_pem: Option<String>,
     /// PEM private key file for [`Self::tls_cert_pem`]. Both must be set for
     /// either to take effect.
     #[serde(default)]
     pub tls_key_pem: Option<String>,
+    /// Seconds between two reads of every certificate source (configured
+    /// files, site files, the `certificates` table). Unchanged bytes are not
+    /// parsed again. An ACME issuance or renewal and an admin API certificate
+    /// or site write reload at once whatever this says. `0` turns the timer
+    /// off. Default 60.
+    #[serde(default = "default_tls_reload_interval_secs")]
+    pub tls_reload_interval_secs: u64,
     /// Worker threads for the Pingora proxy data plane — the runtime every
     /// request is accepted, inspected and relayed on.
     ///
@@ -1214,6 +1216,11 @@ const fn default_drain_timeout_secs() -> u64 {
     30
 }
 
+/// See [`ProxyConfig::tls_reload_interval_secs`].
+const fn default_tls_reload_interval_secs() -> u64 {
+    60
+}
+
 /// `[proxy] request_content_encoding`: what the gateway does with a request
 /// body in a content coding (`Content-Encoding: gzip`, `deflate`, `br`, ...).
 ///
@@ -1245,6 +1252,7 @@ impl Default for ProxyConfig {
             listen_addr_tls: "0.0.0.0:443".to_string(),
             tls_cert_pem: None,
             tls_key_pem: None,
+            tls_reload_interval_secs: default_tls_reload_interval_secs(),
             worker_threads: None,
             trust_proxy_headers: false,
             trusted_proxies: Vec::new(),
@@ -1995,9 +2003,13 @@ pub struct Http3Config {
     /// on a non-default port has always obeyed it. It is documented here because
     /// HTTP/3 is the first listener commonly run off-port.
     pub listen_addr: String,
-    /// Path to TLS certificate PEM (required when enabled)
+    /// Path to a TLS certificate PEM. Optional: the HTTP/3 listener serves the
+    /// same certificate index as `[proxy] listen_addr_tls` (SNI selection,
+    /// live updates), and this pair is one more source of it, the default
+    /// certificate when `[proxy] tls_cert_pem` is unset. Setting both this
+    /// and `key_pem` enables HTTP/3 as `enabled = true` does.
     pub cert_pem: Option<String>,
-    /// Path to TLS key PEM (required when enabled)
+    /// Path to the TLS key PEM for [`Self::cert_pem`].
     pub key_pem: Option<String>,
     /// Verify upstream TLS certificates.
     /// When `true` (default), invalid/self-signed upstream certs are rejected.

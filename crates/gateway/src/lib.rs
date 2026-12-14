@@ -1,5 +1,6 @@
 pub mod authority;
 pub mod cache;
+pub mod cert_index;
 pub mod context;
 pub mod http3;
 pub mod lb;

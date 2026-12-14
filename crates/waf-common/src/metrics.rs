@@ -1428,6 +1428,9 @@ pub struct MetricsState {
     /// Requests whose Lane 2 verdict came back `degraded` — part of the request
     /// was never inspected.
     degraded: AtomicU64,
+    /// The TLS certificates the listeners serve right now, replaced whole by
+    /// the certificate reloader ([`set_tls_certificates`]).
+    tls_certificates: parking_lot::RwLock<Vec<TlsCertificate>>,
 }
 
 impl MetricsState {
@@ -1458,6 +1461,7 @@ impl MetricsState {
             queue_depth: QueueGauge::ALL.iter().map(|_| AtomicI64::new(0)).collect(),
             pool: PoolGauge::ALL.iter().map(|_| AtomicI64::new(0)).collect(),
             degraded: AtomicU64::new(0),
+            tls_certificates: parking_lot::RwLock::new(Vec::new()),
             hosts,
         }
     }
@@ -1488,6 +1492,7 @@ impl Collector for MetricsState {
         self.encode_lanes(&mut encoder)?;
         self.encode_budget(&mut encoder)?;
         self.encode_queues(&mut encoder)?;
+        self.encode_tls(&mut encoder)?;
         Ok(())
     }
 }
@@ -1660,6 +1665,25 @@ impl MetricsState {
             let labels = [("state", gauge.label())];
             let mut family = pool.encode_family(&labels)?;
             family.encode_gauge(&value)?;
+        }
+        Ok(())
+    }
+}
+
+impl MetricsState {
+    fn encode_tls(&self, encoder: &mut DescriptorEncoder) -> Result<(), std::fmt::Error> {
+        let certificates = self.tls_certificates.read().clone();
+        let mut family = encoder.encode_descriptor(
+            "prxwaf_tls_certificate_not_after_seconds",
+            "Expiry (notAfter, Unix seconds) of each TLS certificate the listeners serve, by the \
+             name it is reported under and where it came from",
+            None,
+            MetricType::Gauge,
+        )?;
+        for cert in &certificates {
+            let labels = [("name", cert.name.as_str()), ("source", cert.source)];
+            let mut series = family.encode_family(&labels)?;
+            series.encode_gauge(&cert.not_after_unix)?;
         }
         Ok(())
     }
@@ -1889,6 +1913,33 @@ pub fn set_pool_gauge(gauge: PoolGauge, value: i64) {
         && let Some(slot) = m.state.pool.get(gauge.index())
     {
         slot.store(value, Ordering::Relaxed);
+    }
+}
+
+/// One served TLS certificate, as `prxwaf_tls_certificate_not_after_seconds`
+/// reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TlsCertificate {
+    /// The name the certificate is reported under (its first bound or covered
+    /// DNS name).
+    pub name: String,
+    /// Where it came from: `proxy_files`, `http3_files`, `site_files` or
+    /// `certificates_table`.
+    pub source: &'static str,
+    /// `notAfter` in Unix seconds.
+    pub not_after_unix: i64,
+}
+
+/// Most certificates the gauge carries. Sources are configuration, not
+/// traffic, so this is a guard against a runaway table, not a fold.
+pub const MAX_TLS_CERTIFICATE_SERIES: usize = 1024;
+
+/// Replace the served-certificate table. Called by the certificate reloader
+/// after every reload; the first [`MAX_TLS_CERTIFICATE_SERIES`] are kept.
+pub fn set_tls_certificates(mut certificates: Vec<TlsCertificate>) {
+    if let Some(m) = metrics() {
+        certificates.truncate(MAX_TLS_CERTIFICATE_SERIES);
+        *m.state.tls_certificates.write() = certificates;
     }
 }
 
@@ -2270,6 +2321,36 @@ mod tests {
         for fixed in FIXED_HOST_LABELS {
             assert!(text.contains(&format!(r#"host="{fixed}""#)), "{text}");
         }
+    }
+
+    #[test]
+    fn tls_certificate_expiry_is_a_gauge_per_served_certificate() {
+        let m = Metrics::new(0);
+        *m.state.tls_certificates.write() = vec![
+            TlsCertificate {
+                name: "a.example".to_owned(),
+                source: "site_files",
+                not_after_unix: 1_900_000_000,
+            },
+            TlsCertificate {
+                name: "*.b.example".to_owned(),
+                source: "certificates_table",
+                not_after_unix: 1_800_000_000,
+            },
+        ];
+        let text = m.encode().expect("encode");
+        assert!(
+            text.contains(
+                r#"prxwaf_tls_certificate_not_after_seconds{name="a.example",source="site_files"} 1900000000"#
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                r#"prxwaf_tls_certificate_not_after_seconds{name="*.b.example",source="certificates_table"} 1800000000"#
+            ),
+            "{text}"
+        );
     }
 
     #[test]

@@ -12,28 +12,36 @@ listen_addr = "0.0.0.0:80"
 # Where HTTPS is terminated. Set to "" to run no TLS listener at all.
 #
 # Binding it needs a certificate, and a fresh install has none, so this address
-# is bound only once one can be resolved. Two sources, in this order:
+# is bound only when at least one certificate loads at startup, or when
+# [acme] enabled = true (the first issuance then arrives while it runs). When
+# neither holds, the port is NOT bound and startup says why at WARN. HTTPS
+# clients get connection refused; the plaintext listener above is unaffected.
 #
-#   1. tls_cert_pem + tls_key_pem below, if both are set;
-#   2. otherwise the newest usable row in the `certificates` table — which is
-#      where ACME issues, and where a management-API upload lands.
+# A CERTIFICATE PER NAME (SNI). Every certificate source feeds one index:
 #
-# When neither yields a certificate the port is NOT bound and startup says why
-# at WARN. HTTPS clients get connection refused; the plaintext listener above is
-# unaffected. Every launch logs one line about this port whichever way it goes.
+#   - tls_cert_pem + tls_key_pem below, and [http3] cert_pem + key_pem;
+#   - each site's cert_file + key_file ([[hosts]] or a database site), served
+#     for the site's host name as well as the names the certificate covers;
+#   - the `certificates` table, where ACME issues and renews and where a
+#     management-API upload lands.
 #
-# ONE CERTIFICATE, NO SNI. This listener gives an endpoint a single certificate
-# and does not choose one per client hostname (Pingora 0.9 has a resolver hook
-# for that; prx-waf does not wire it), so whatever is resolved here is
-# presented to every connection on this port.
-# Hosts it does not cover fail with a certificate-name mismatch in the client.
-# Cover several names with one SAN or wildcard certificate, pin a specific one
-# with tls_cert_pem below, or terminate their TLS elsewhere. When the store
-# holds more than one active certificate, startup names the ones not served.
+# Each certificate serves the DNS names it covers (subjectAltName, else the
+# common name). For a client's SNI the listener takes an exact name, else a
+# one-label wildcard (*.example.com covers a.example.com, not example.com and
+# not a.b.example.com), else the DEFAULT certificate, which is also what a
+# client without SNI gets. The default is tls_cert_pem, else [http3] cert_pem,
+# else the certificate that sorts first (not expired, configured files before
+# the table, then by name). When two certificates cover one name: not expired
+# first, then configured files over the table, then the later expiry — so a
+# renewal takes over as soon as it is stored. The HTTP/3 listener serves the
+# same index.
 #
-# RENEWAL NEEDS A RESTART. The certificate is read once, while the listener is
-# built. ACME renewal updates the database and cannot reach a running listener.
-# `prx-waf run --upgrade` picks up the new one without dropping connections.
+# LIVE UPDATES. ACME issuance and renewal, a management-API upload or delete
+# and a site write reload the index at once; every source is also read again
+# every tls_reload_interval_secs. Nothing restarts. A source whose new
+# certificate or key does not load keeps serving the previous one and is
+# logged at ERROR. Expiry is exported as prxwaf_tls_certificate_not_after_seconds
+# and warned about [notifications] cert_expiry_warn_days ahead.
 #
 # HTTP/2 AND HTTP/1.1, IN THAT ORDER. ALPN offers `h2` first, so a client that
 # speaks both negotiates HTTP/2 and one that speaks only HTTP/1.1 is still
@@ -46,19 +54,15 @@ listen_addr = "0.0.0.0:80"
 # routed under one name and served under the other.
 listen_addr_tls = "0.0.0.0:443"
 
-# Serve a certificate from files instead of from the database. Both or neither;
-# setting one alone is a startup error rather than a silent fallback.
-#
-# This is how to pin one host when several are provisioned, how to run HTTPS
-# with no ACME at all, and how to make this listener and the HTTP/3 one agree —
-# [http3] cert_pem / key_pem below are always file paths and never read the
-# database, so leaving these unset while HTTP/3 is on means the two protocols
-# can present different certificates. Startup warns when that is the case.
-#
-# Nothing here is renewed for you: whatever writes these files owns keeping them
-# current, and a change takes effect on restart.
+# The default certificate, from files. Both or neither; setting one alone
+# refuses that pair (logged at ERROR) rather than falling back in silence.
+# Whatever writes these files owns keeping them current; a changed pair is
+# picked up within tls_reload_interval_secs.
 # tls_cert_pem = "/etc/prx-waf/tls/cert.pem"
 # tls_key_pem  = "/etc/prx-waf/tls/key.pem"
+# Seconds between two reads of every certificate source; 0 turns the timer off
+# (ACME, API and site writes still reload at once).
+# tls_reload_interval_secs = 60
 
 # ── Stopping, and replacing a running process ─────────────────────────────────
 # How long this process keeps serving requests it has already accepted after it
@@ -439,9 +443,12 @@ default_ttl_secs = 60
 max_ttl_secs = 3600
 
 # ── Phase 5: HTTP/3 (QUIC) ────────────────────────────────────────────────────
-# HTTP/3 needs a TLS cert + key, so it stays off for a zero-config single node.
-# It auto-enables once BOTH cert_pem and key_pem are configured (no need to also
-# flip `enabled`); uncomment those two lines to turn it on.
+# Off for a zero-config single node. `enabled = true` turns it on; so does
+# setting BOTH cert_pem and key_pem. The QUIC listener serves the same
+# certificate index as listen_addr_tls (SNI selection, live updates; see
+# [proxy] above), so it needs no certificate of its own: cert_pem / key_pem
+# are one more source of that index, and its default when [proxy]
+# tls_cert_pem is unset.
 #
 # ON A NON-443 PORT, REGISTER YOUR HOSTS WITH THAT PORT.
 #

@@ -29,7 +29,7 @@ PRX-WAF is a production-ready Web Application Firewall proxy built on [Pingora](
 - **Sensitive word detection** — Aho-Corasick multi-pattern matching for PII / credential leakage
 - **Anti-hotlinking protection** — Referer-based validation per host
 - **CrowdSec integration** — Bouncer (decision cache from LAPI) + AppSec (remote HTTP inspection) + Log Pusher
-- **SSL/TLS automation** — Let's Encrypt via instant-acme (ACME v2); auto-renewal
+- **SSL/TLS automation** — Let's Encrypt via instant-acme (ACME v2); auto-renewal; per-name certificates by SNI (exact, wildcard, default) on HTTPS and HTTP/3, swapped live on renewal, upload or file change ([docs/tls-certificates.md](docs/tls-certificates.md))
 - **Response caching** — moka LRU in-memory cache with TTL and size limits
 - **PostgreSQL 16+ storage** — all configuration, rules, logs, and stats persisted
 - **Vue 3 Admin UI** — JWT + TOTP authentication; real-time WebSocket monitoring; embedded in the binary
@@ -272,14 +272,16 @@ Configuration is loaded from a TOML file (default: `configs/default.toml`).
 ```toml
 [proxy]
 listen_addr     = "0.0.0.0:80"
-# Bound only once a certificate resolves — from tls_cert_pem/tls_key_pem if set,
-# otherwise from the `certificates` table that ACME issues into. With neither,
-# the port is left unbound and startup says so. One certificate serves the whole
-# port (no SNI), and it is read at startup, so a renewal takes effect on the
-# next start; `prx-waf run --upgrade` does that without dropping connections.
+# Serves a certificate per name (SNI: exact, then wildcard, then the default)
+# from tls_cert_pem/tls_key_pem, [http3] cert_pem/key_pem, each site's
+# cert_file/key_file and the `certificates` table (ACME, API uploads). Bound
+# when a certificate loads at startup or ACME is enabled. Changes are served
+# without a restart; a broken replacement keeps the previous certificate.
+# See docs/tls-certificates.md.
 listen_addr_tls = "0.0.0.0:443"
-# tls_cert_pem  = "/etc/prx-waf/tls/cert.pem"   # both, or neither
+# tls_cert_pem  = "/etc/prx-waf/tls/cert.pem"   # the default certificate; both, or neither
 # tls_key_pem   = "/etc/prx-waf/tls/key.pem"
+# tls_reload_interval_secs = 60                 # file poll; 0 = off
 worker_threads  = 4          # optional; unset or 0 = the CPUs this process may use
 # X-Forwarded-For, X-Real-IP and X-Forwarded-Proto sent to the origin are always
 # the WAF's own (with trust_proxy_headers = true, a trusted proxy's
@@ -812,8 +814,8 @@ by a worker from its own database when it starts.
 | GET/POST | `/api/hotlink-config` | Get / set anti-hotlink config |
 | GET/POST | `/api/lb-backends` | List / add load-balancer backends (applied live; see "Backend pools") |
 | PUT/DELETE | `/api/lb-backends/:id` | Update (weight, enabled, address) / delete an LB backend |
-| GET/POST | `/api/certificates` | List / upload TLS certificates |
-| DELETE | `/api/certificates/:id` | Delete certificate |
+| GET/POST | `/api/certificates` | List / upload TLS certificates (served at once; the answer's `activation` says for which names) |
+| DELETE | `/api/certificates/:id` | Delete certificate (stops serving it at once) |
 | GET | `/api/stats/overview` | Aggregated traffic statistics |
 | GET | `/api/stats/timeseries` | Time-series traffic data |
 | GET | `/api/stats/geo` | Geo-distribution statistics |

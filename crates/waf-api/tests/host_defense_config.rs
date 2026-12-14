@@ -242,6 +242,7 @@ fn state(db: Arc<Database>) -> Arc<AppState> {
         security_config: waf_common::config::SecurityConfig::default(),
         rate_limiter: None,
         login_rate_limiter: None,
+        certs: None,
     })
 }
 

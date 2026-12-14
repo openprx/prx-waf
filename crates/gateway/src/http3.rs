@@ -185,21 +185,13 @@ impl UpstreamClients {
 
 // ─── TLS config builder ───────────────────────────────────────────────────────
 
-/// Build a `rustls::ServerConfig` suitable for QUIC (ALPN "h3").
-pub fn build_tls_config(cert_pem: &str, key_pem: &str) -> anyhow::Result<rustls::ServerConfig> {
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-    use rustls_pki_types::pem::PemObject as _;
-
-    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
-        .collect::<Result<Vec<_>, _>>()
-        .context("failed to parse certificate PEM")?;
-
-    let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).context("no private key found in PEM")?;
-
+/// Build a `rustls::ServerConfig` suitable for QUIC (ALPN "h3") that picks
+/// its certificate per handshake from `certs`, the same certificate index the
+/// TCP TLS listener serves ([`crate::cert_index::CertStore`]).
+pub fn build_tls_config(certs: Arc<dyn rustls::server::ResolvesServerCert>) -> rustls::ServerConfig {
     let mut tls_config = rustls::ServerConfig::builder()
         .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .context("invalid TLS certificate / key")?;
+        .with_cert_resolver(certs);
 
     // 0-RTT is off. A replayed early-data request would reach the origin with
     // nothing in the WAF to detect the replay. QUIC allows only 0 or `u32::MAX`
@@ -208,58 +200,88 @@ pub fn build_tls_config(cert_pem: &str, key_pem: &str) -> anyhow::Result<rustls:
     tls_config.max_early_data_size = 0;
     tls_config.alpn_protocols = vec![b"h3".to_vec()];
 
-    Ok(tls_config)
+    tls_config
 }
 
 // ─── HTTP/3 server ────────────────────────────────────────────────────────────
 
+/// What every HTTP/3 request on a listener is served with.
+///
+/// Every field but the TLS certificate. [`Self::new`] gives the defaults the
+/// Pingora path also starts from; `main` fills each field from the same
+/// configuration the Pingora path reads.
+#[derive(Clone)]
+pub struct Http3Service {
+    /// The WAF engine: header and body phases, as on HTTP/1.1.
+    pub engine: Arc<WafEngine>,
+    /// The live site table, the one `WafProxy` routes on.
+    pub router: Arc<HostRouter>,
+    /// Verify the certificate of an `https` upstream (`[http3]
+    /// upstream_tls_verify`). Default `true`.
+    pub upstream_tls_verify: bool,
+    /// `[proxy] smuggling_detection`: log framing-header desync indicators.
+    /// Default `true`.
+    pub smuggling_detection: bool,
+    /// The resolved `[proxy.upstream_timeouts]`, shared with the Pingora path.
+    /// Unlimited by default, in which case the upstream clients are built
+    /// exactly as they always were.
+    pub upstream_timeouts: UpstreamTimeouts,
+    /// The request head ceiling, counted as RFC 9114 section 4.2.2 counts it
+    /// (name + value + 32 bytes per field), which is how RFC 9113 section
+    /// 6.5.2 counts the HTTP/2 header list. `main` passes `[proxy.http2]
+    /// max_header_list_size_bytes`, so both protocols share one knob. A larger
+    /// head is answered 431 before any inspection or upstream call.
+    ///
+    /// The same value also bounds the declared length of every HTTP/3 frame h3
+    /// must hold whole to parse it: a request's HEADERS and trailing HEADERS,
+    /// and the frames of the control stream. A frame whose encoded length is
+    /// over the limit plus 2 bytes (the QPACK prefix) is refused from its frame
+    /// header, before its payload is received; a request head refused this way
+    /// is answered the same 431. Frames of unknown type are discarded as they
+    /// arrive, without being held. DATA is streamed and bounded by
+    /// [`MAX_H3_REQUEST_BODY`]. The number of streams per connection and the
+    /// QUIC flow-control windows are still quinn's defaults. Default 65 536.
+    pub max_head_bytes: u32,
+    /// The resolved `[proxy] forward_client_host_headers` and
+    /// `request_content_encoding`, shared with the Pingora path: the
+    /// forwarding headers the origin receives and whether an encoded request
+    /// body is refused are the same on every protocol.
+    pub request_hygiene: RequestHygiene,
+}
+
+impl Http3Service {
+    /// The defaults for `engine` and `router`.
+    pub fn new(engine: Arc<WafEngine>, router: Arc<HostRouter>) -> Self {
+        Self {
+            engine,
+            router,
+            upstream_tls_verify: true,
+            smuggling_detection: true,
+            upstream_timeouts: UpstreamTimeouts::default(),
+            max_head_bytes: 65_536,
+            request_hygiene: RequestHygiene::default(),
+        }
+    }
+}
+
 /// Start the HTTP/3 listener.  Runs until the process exits.
 ///
-/// Accepts `engine` and `router` so every HTTP/3 request goes through the same
-/// WAF inspection pipeline and per-host routing as HTTP/1.1 traffic handled by
-/// Pingora.  `upstream_tls_verify` controls whether upstream TLS certificates
-/// are validated when a host's backend uses `https`.
+/// `certs` chooses the certificate for each handshake by SNI; `main` passes
+/// the [`crate::cert_index::CertStore`] the TCP TLS listener serves, so both
+/// present the same certificate for a name and a certificate update reaches
+/// both at once.
 ///
-/// `upstream_timeouts` is the resolved `[proxy.upstream_timeouts]`, shared with
-/// the Pingora path. It defaults to unlimited, in which case the upstream
-/// clients are built exactly as they always were.
-///
-/// `max_head_bytes` is the request head ceiling, counted as RFC 9114 section
-/// 4.2.2 counts it (name + value + 32 bytes per field), which is how RFC 9113
-/// section 6.5.2 counts the HTTP/2 header list. `main` passes
-/// `[proxy.http2] max_header_list_size_bytes`, so both protocols share one
-/// knob. A larger head is answered 431 before any inspection or upstream call.
-///
-/// The same value also bounds the declared length of every HTTP/3 frame h3 must
-/// hold whole to parse it: a request's HEADERS and trailing HEADERS, and the
-/// frames of the control stream. A frame whose encoded length is over the limit
-/// plus 2 bytes (the QPACK prefix) is refused from its frame header, before its
-/// payload is received; a request head refused this way is answered the same
-/// 431. Frames of unknown type are discarded as they arrive, without being held.
-/// DATA is streamed and bounded by [`MAX_H3_REQUEST_BODY`]. The number of
-/// streams per connection and the QUIC flow-control windows are still quinn's
-/// defaults.
-///
-/// `request_hygiene` is the resolved `[proxy] forward_client_host_headers` and
-/// `request_content_encoding`, shared with the Pingora path: the forwarding
-/// headers the origin receives and whether an encoded request body is refused
-/// are the same on every protocol.
-#[allow(clippy::too_many_arguments)]
+/// Every request goes through the same WAF inspection pipeline and per-host
+/// routing as HTTP/1.1 traffic handled by Pingora; see [`Http3Service`].
 pub async fn start_http3_server(
     listen_addr: SocketAddr,
-    cert_pem: String,
-    key_pem: String,
-    upstream_tls_verify: bool,
-    smuggling_detection: bool,
-    engine: Arc<WafEngine>,
-    router: Arc<HostRouter>,
-    upstream_timeouts: UpstreamTimeouts,
-    max_head_bytes: u32,
-    request_hygiene: RequestHygiene,
+    certs: Arc<dyn rustls::server::ResolvesServerCert>,
+    service: Http3Service,
 ) -> anyhow::Result<()> {
-    if !upstream_timeouts.is_unlimited() {
-        info!("HTTP/3 upstream timeouts: {}", upstream_timeouts.reqwest_summary());
-        if let Some(stage) = upstream_timeouts.reqwest_unenforced() {
+    let timeouts = service.upstream_timeouts;
+    if !timeouts.is_unlimited() {
+        info!("HTTP/3 upstream timeouts: {}", timeouts.reqwest_summary());
+        if let Some(stage) = timeouts.reqwest_unenforced() {
             warn!(
                 "[proxy.upstream_timeouts] {stage} is NOT enforced on the HTTP/3 path: the H3 forwarder dials \
                  upstreams with reqwest, which has no write timeout. HTTP/1.1 and HTTP/2 are unaffected."
@@ -267,7 +289,7 @@ pub async fn start_http3_server(
         }
     }
 
-    let tls_config = build_tls_config(&cert_pem, &key_pem)?;
+    let tls_config = build_tls_config(certs);
     let quic_config = quinn::crypto::rustls::QuicServerConfig::try_from(tls_config)
         .map_err(|e| anyhow::anyhow!("QUIC TLS config error: {e:?}"))?;
     let server_config = quinn::ServerConfig::with_crypto(Arc::new(quic_config));
@@ -276,25 +298,13 @@ pub async fn start_http3_server(
 
     info!("HTTP/3 listener on {}", listen_addr);
 
+    let service = Arc::new(service);
     while let Some(incoming) = endpoint.accept().await {
-        let verify_tls = upstream_tls_verify;
-        let eng = Arc::clone(&engine);
-        let rtr = Arc::clone(&router);
+        let service = Arc::clone(&service);
         tokio::spawn(async move {
             match incoming.await {
                 Ok(conn) => {
-                    if let Err(e) = handle_quic_connection(
-                        conn,
-                        verify_tls,
-                        smuggling_detection,
-                        eng,
-                        rtr,
-                        upstream_timeouts,
-                        max_head_bytes,
-                        request_hygiene,
-                    )
-                    .await
-                    {
+                    if let Err(e) = handle_quic_connection(conn, service).await {
                         warn!("HTTP/3 connection error: {}", peer_error_text(&e));
                     }
                 }
@@ -307,20 +317,7 @@ pub async fn start_http3_server(
 }
 
 /// Handle a single QUIC connection — serve all HTTP/3 requests on it.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the listener's settings, passed through one connection at a time"
-)]
-async fn handle_quic_connection(
-    conn: quinn::Connection,
-    upstream_tls_verify: bool,
-    smuggling_detection: bool,
-    engine: Arc<WafEngine>,
-    router: Arc<HostRouter>,
-    upstream_timeouts: UpstreamTimeouts,
-    max_head_bytes: u32,
-    request_hygiene: RequestHygiene,
-) -> anyhow::Result<()> {
+async fn handle_quic_connection(conn: quinn::Connection, service: Arc<Http3Service>) -> anyhow::Result<()> {
     let peer = conn.remote_address();
     debug!(%peer, "HTTP/3 connection accepted");
     // The bare canonical address every other HTTP/3 refusal logs as `ip=`.
@@ -328,30 +325,27 @@ async fn handle_quic_connection(
 
     let h3_conn = h3_quinn::Connection::new(conn);
     let mut server_conn: h3::server::Connection<_, bytes::Bytes> = h3::server::builder()
-        .max_field_section_size(u64::from(max_head_bytes))
+        .max_field_section_size(u64::from(service.max_head_bytes))
         .build(h3_conn)
         .await
         .context("h3 handshake failed")?;
 
-    let clients = Arc::new(UpstreamClients::build(upstream_tls_verify, upstream_timeouts)?);
+    let clients = Arc::new(UpstreamClients::build(
+        service.upstream_tls_verify,
+        service.upstream_timeouts,
+    )?);
 
     loop {
         match server_conn.accept().await {
             Ok(Some(resolver)) => {
                 let clients = Arc::clone(&clients);
-                let eng = Arc::clone(&engine);
-                let rtr = Arc::clone(&router);
+                let service = Arc::clone(&service);
                 let remote = peer;
                 tokio::spawn(async move {
                     // h3 0.0.8: use resolver.resolve_request() to get (req, stream)
                     match resolver.resolve_request().await {
                         Ok((req, stream)) => {
-                            let settings = H3Settings {
-                                smuggling_detection,
-                                request_hygiene,
-                            };
-                            if let Err(e) = handle_h3_request(req, stream, &clients, &eng, &rtr, remote, settings).await
-                            {
+                            if let Err(e) = handle_h3_request(req, stream, &clients, &service, remote).await {
                                 warn!("HTTP/3 request error: {}", peer_error_text(&e));
                             }
                         }
@@ -419,16 +413,6 @@ fn capped_log_text(text: &str, max: usize) -> String {
 }
 
 // ─── RED accounting ───────────────────────────────────────────────────────────
-
-/// The listener settings every HTTP/3 request on it is served with.
-#[derive(Debug, Clone, Copy)]
-struct H3Settings {
-    /// `[proxy] smuggling_detection`: log framing-header desync indicators.
-    smuggling_detection: bool,
-    /// What reaches the origin besides the inspected request; the same
-    /// [`RequestHygiene`] the HTTP/1.1 path applies.
-    request_hygiene: RequestHygiene,
-}
 
 /// What one finished HTTP/3 request contributes to the RED metrics.
 ///
@@ -533,10 +517,8 @@ async fn handle_h3_request<C>(
     req: http::Request<()>,
     stream: h3::server::RequestStream<C, Bytes>,
     clients: &UpstreamClients,
-    engine: &WafEngine,
-    router: &HostRouter,
+    service: &Http3Service,
     peer: SocketAddr,
-    settings: H3Settings,
 ) -> anyhow::Result<()>
 where
     C: h3::quic::BidiStream<Bytes>,
@@ -546,7 +528,7 @@ where
     let started = metrics::enabled().then(std::time::Instant::now);
     let mut outcome = H3Outcome::default();
 
-    let result = serve_h3_request(req, stream, clients, engine, router, peer, settings, &mut outcome).await;
+    let result = serve_h3_request(req, stream, clients, service, peer, &mut outcome).await;
 
     // Recorded on the error path too: a request whose QUIC stream broke still
     // happened, and dropping it would make the request count disagree with the
@@ -591,18 +573,12 @@ fn record_h3_outcome(outcome: &H3Outcome, started: Option<std::time::Instant>) {
 ///
 /// Writes its verdict into `outcome` as it goes; [`handle_h3_request`] turns
 /// that into the metrics after this returns, however it returns.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "one accounting out-parameter past the lint's bound"
-)]
 async fn serve_h3_request<C>(
     req: http::Request<()>,
     mut stream: h3::server::RequestStream<C, Bytes>,
     clients: &UpstreamClients,
-    engine: &WafEngine,
-    router: &HostRouter,
+    service: &Http3Service,
     peer: SocketAddr,
-    settings: H3Settings,
     outcome: &mut H3Outcome,
 ) -> anyhow::Result<()>
 where
@@ -726,7 +702,7 @@ where
     }
 
     // ── Host routing (matches proxy.rs; no default-config fall-through) ──────
-    let Some(host_config) = router.resolve(authority) else {
+    let Some(host_config) = service.router.resolve(authority) else {
         // Unknown authority: previously this path built a default HostConfig
         // and forwarded anyway (audit H-7). Now unrouted traffic is refused and
         // never reaches an upstream.
@@ -766,7 +742,7 @@ where
     // defence in depth — a duplicate/obfuscated framing header that somehow
     // survives into the parsed map is logged. In practice h3 requests rarely
     // trip it; the check is cheap and log-only, and never alters routing.
-    if settings.smuggling_detection {
+    if service.smuggling_detection {
         let findings = crate::smuggling::detect(&parts.headers);
         if !findings.is_empty() {
             crate::smuggling::log_findings(&findings, client_ip, authority, &path);
@@ -813,6 +789,7 @@ where
     // ── WAF header-phase inspection ─────────────────────────────────────────
     // HTTP/3 has no GatewayCtx, so the Lane 2 budget lives in a local instance
     // reused across the header and body phases (plan §12.3).
+    let engine = &service.engine;
     let mut content_inspection = engine.new_content_inspection_state();
     let decision = engine
         .inspect_with_state(&mut request_ctx, &mut content_inspection)
@@ -834,7 +811,7 @@ where
     // Refused after the header phase and before a byte of the body is read:
     // the detectors would read the encoded bytes while an origin that decodes
     // request bodies acts on the plain text.
-    if settings.request_hygiene.refuses_body_coding(&parts.headers) {
+    if service.request_hygiene.refuses_body_coding(&parts.headers) {
         outcome.action = Some(RequestAction::Block);
         warn!(
             action = RequestAction::Block.label(),
@@ -973,7 +950,7 @@ where
         if is_hop_by_hop(key)
             || key.eq_ignore_ascii_case("content-length")
             || key.eq_ignore_ascii_case("host")
-            || settings.request_hygiene.drops(key)
+            || service.request_hygiene.drops(key)
             || (cookie.is_some() && *name == http::header::COOKIE)
         {
             continue;
@@ -1209,11 +1186,7 @@ mod tests {
     fn tls_config_refuses_zero_rtt_early_data() {
         // `install_default` errors only when a provider is already set.
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let key_pair = rcgen::KeyPair::generate().expect("test key pair");
-        let params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).expect("test cert params");
-        let cert = params.self_signed(&key_pair).expect("test self-signed cert");
-
-        let config = build_tls_config(&cert.pem(), &key_pair.serialize_pem()).expect("tls config builds");
+        let config = build_tls_config(crate::cert_index::CertStore::new());
 
         assert_eq!(config.max_early_data_size, 0, "0-RTT early data must stay off");
         assert_eq!(config.alpn_protocols, vec![b"h3".to_vec()]);

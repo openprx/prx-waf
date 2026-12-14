@@ -498,6 +498,10 @@ pub async fn delete_host(State(state): State<Arc<AppState>>, Path(id): Path<Uuid
     // Take the site off the proxy: its routes (never another site's) and its
     // backend pool, whose health check stops.
     state.sites.remove_db_site(&host.code).await;
+    // Its own certificate files stop being served.
+    if let Some(certs) = &state.certs {
+        certs.request_reload();
+    }
     // Clear any rules associated with this host
     state.engine.store.allow_ips.clear_host(&host.code);
     state.engine.store.block_ips.clear_host(&host.code);
@@ -512,6 +516,12 @@ pub async fn delete_host(State(state): State<Arc<AppState>>, Path(id): Path<Uuid
 /// says whether it is also live. A failure to read the site back is reported
 /// as not applied, never as applied.
 async fn apply_site(state: &AppState, code: &str) -> RuntimeApply {
+    // A site's `cert_file` / `key_file` are a certificate source of the TLS
+    // listeners; the reload runs in the background and is cheap when nothing
+    // changed.
+    if let Some(certs) = &state.certs {
+        certs.request_reload();
+    }
     match state.sites.apply_db_site(&state.db, code).await {
         Ok(outcome) => outcome,
         Err(error) => {
@@ -1413,7 +1423,7 @@ pub async fn list_certificates(
 
 /// The PEM the TLS listener will actually try to serve for this row.
 ///
-/// `tls_listener::resolve` appends `chain_pem` to `cert_pem` before validating,
+/// `cert_index::CertSources` appends `chain_pem` to `cert_pem` before validating,
 /// so checking `cert_pem` on its own here would wave through an upload whose
 /// intermediate bundle is the broken half and leave the listener to discover it
 /// at the next start. Validation has to see the same bytes serving will.
@@ -1436,11 +1446,12 @@ fn require_pem<'a>(value: Option<&'a String>, field: &str) -> ApiResult<&'a str>
 ///
 /// Until this checked anything, the endpoint accepted any two strings, reported
 /// `status: active`, and left the operator believing a certificate was installed.
-/// The listener then skipped the row at startup with a WARN, because Pingora's
-/// `build()` panics on material it cannot load and [`gateway::tls_listener`]
-/// screens for that first — so the upload was not merely unvalidated, it was
-/// *known* to be unusable by the only component that would ever read it, one
-/// restart later and in a log nobody was watching.
+/// The listener then skipped the row with a WARN — so the upload was not
+/// merely unvalidated, it was *known* to be unusable by the only component
+/// that would ever read it, in a log nobody was watching.
+///
+/// The row is served without a restart: the answer's `activation` reloads the
+/// certificate index and reports whether this row now serves a name.
 ///
 /// Rejection is limited to what can never work for anyone: PEM that does not
 /// parse, and a key that is not the certificate's. **Expiry is not a rejection.**
@@ -1518,21 +1529,56 @@ pub async fn upload_certificate(
             "issuer": facts.issuer,
             "subject": facts.subject,
             "warnings": warnings,
-            // Stored is not served. The TLS listener reads this table once,
-            // while Pingora builds the endpoint, and Pingora offers no way to
-            // replace an acceptor's certificate on a running one — so an upload
-            // that reported success and changed nothing on the wire would be
-            // indistinguishable, from here, from one that worked.
-            "activation": "Stored. The proxy's TLS listener reads certificates at startup only; \
-                           run `prx-waf run --upgrade` to serve this one without dropping connections.",
+            "activation": activation(&state, &format!("store:{}", row.id)).await,
         }
     })))
+}
+
+/// Reload the TLS certificate index after a certificate write and say what
+/// the listeners serve now.
+///
+/// `served` is true when the stored row now serves at least one name (or the
+/// default); a row another certificate outranks for every name it covers is
+/// stored and loaded but not served, and `reason` says which.
+async fn activation(state: &AppState, source_id: &str) -> Value {
+    let Some(certs) = &state.certs else {
+        return json!({
+            "served": false,
+            "reason": "this process runs no TLS listener ([proxy] listen_addr_tls is empty and HTTP/3 is off)",
+        });
+    };
+    let report = certs.reload_now().await;
+    if let Some(reason) = report.failed(source_id) {
+        return json!({ "served": false, "reason": reason });
+    }
+    let index = certs.store().snapshot();
+    let served = index.served().into_iter().find(|c| c.id == source_id);
+    served.map_or_else(
+        || {
+            json!({
+                "served": false,
+                "reason": "another certificate is preferred for every name this one covers (one that expires \
+                           later, or a configured file)",
+            })
+        },
+        |cert| {
+            json!({
+                "served": true,
+                "names": cert.covers,
+                "default": index.default_cert().is_some_and(|d| d.id == source_id),
+            })
+        },
+    )
 }
 
 pub async fn delete_certificate(State(state): State<Arc<AppState>>, Path(id): Path<Uuid>) -> ApiResult<Json<Value>> {
     let deleted = state.db.delete_certificate(id).await?;
     if !deleted {
         return Err(ApiError::NotFound(format!("Certificate {id} not found")));
+    }
+    // Stop serving it now rather than at the next poll.
+    if let Some(certs) = &state.certs {
+        certs.reload_now().await;
     }
     Ok(Json(json!({ "success": true, "data": null })))
 }
@@ -1613,7 +1659,7 @@ mod tests {
 
     #[test]
     fn the_chain_is_appended_the_way_the_listener_appends_it() {
-        // Mirrors `tls_listener::resolve`: leaf first, one newline, intermediates
+        // Mirrors `cert_index::CertSources::gather`: leaf first, one newline, intermediates
         // after. Validating the leaf alone would accept a broken bundle.
         let joined = super::served_chain("LEAF\n", Some("  INTERMEDIATE\n"));
         assert_eq!(joined, "LEAF\nINTERMEDIATE\n");

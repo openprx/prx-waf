@@ -60,6 +60,10 @@ pub struct AppState {
     /// Dedicated rate limiter for login endpoint — stricter than general API
     /// to mitigate brute-force credential attacks (None if disabled)
     pub login_rate_limiter: Option<Arc<crate::security::ApiRateLimiter>>,
+    /// The certificate index the TLS listeners serve, and what keeps it
+    /// current. `None` when this process runs no TLS listener. Certificate and
+    /// site writes reload it, so a change is served without a restart.
+    pub certs: Option<Arc<gateway::cert_index::CertReloader>>,
 }
 
 /// Minimum acceptable length for `JWT_SECRET` (characters).
@@ -174,6 +178,7 @@ impl AppState {
             security_config: waf_common::config::SecurityConfig::default(),
             rate_limiter: None,
             login_rate_limiter: None,
+            certs: None,
         })
     }
 

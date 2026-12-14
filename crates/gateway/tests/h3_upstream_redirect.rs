@@ -23,6 +23,24 @@ use waf_storage::Database;
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 type H3Send = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
 
+/// The certificate index the listener serves, holding one certificate.
+fn cert_store(cert_pem: String, key_pem: String) -> Arc<gateway::cert_index::CertStore> {
+    let store = gateway::cert_index::CertStore::new();
+    store.apply(
+        &gateway::cert_index::Gathered {
+            candidates: vec![gateway::cert_index::CertCandidate {
+                id: "test".to_owned(),
+                kind: gateway::cert_index::SourceKind::ProxyFiles,
+                bind: Vec::new(),
+                material: Ok((cert_pem, key_pem)),
+            }],
+            store_unavailable: None,
+        },
+        chrono::Utc::now(),
+    );
+    store
+}
+
 /// The request head ceiling the listener runs with in these tests: the default
 /// of `[proxy.http2] max_header_list_size_bytes`.
 const HEAD_LIMIT: u32 = 65_536;
@@ -145,15 +163,15 @@ async fn start_listener(
         let cert = key.cert.der().clone();
         let mut server = tokio::spawn(start_http3_server(
             addr,
-            key.cert.pem(),
-            key.signing_key.serialize_pem(),
-            false,
-            false,
-            Arc::clone(&engine),
-            Arc::clone(&router),
-            timeouts,
-            HEAD_LIMIT,
-            gateway::RequestHygiene::default(),
+            cert_store(key.cert.pem(), key.signing_key.serialize_pem()),
+            gateway::http3::Http3Service {
+                upstream_tls_verify: false,
+                smuggling_detection: false,
+                upstream_timeouts: timeouts,
+                max_head_bytes: HEAD_LIMIT,
+                request_hygiene: gateway::RequestHygiene::default(),
+                ..gateway::http3::Http3Service::new(Arc::clone(&engine), Arc::clone(&router))
+            },
         ));
         match listener_answers(addr, cert.clone(), &mut server).await {
             Ok(()) => return Ok((addr, cert)),

@@ -140,6 +140,11 @@ the `H` host slots and for each of the three fixed values `__other__`,
 | **128 (default)** | **3 900** |
 | 4096 (the clamp) | 115 004 |
 
+Not in the formula: `prxwaf_tls_certificate_not_after_seconds`, one series
+per certificate the TLS listeners serve (at most 1024), which scales with
+certificates rather than with hosts or traffic and is empty when no TLS
+listener runs.
+
 The rows up to 128 are measured, not only calculated: the `waf-common` unit
 test `the_documented_series_count_is_the_exposition` builds the registry in
 process with each bound, resolves three more hostnames than the bound admits,
@@ -386,6 +391,20 @@ detecting and cannot write it down", and those two states must never look alike.
 `db_pool` is sampled once a second by a background task rather than recorded at
 a call site, because occupancy is a level and not an event. A scrape therefore
 reads a value at most one second old.
+
+### TLS certificates
+
+```
+prxwaf_tls_certificate_not_after_seconds{name, source}
+    source = proxy_files | http3_files | site_files | certificates_table
+```
+
+A **gauge**: the notAfter of each certificate the TLS listeners serve, in Unix
+seconds, refreshed whenever the certificate index is reloaded. `name` is the
+site host for a site's own files, else the first name the leaf covers.
+`prxwaf_tls_certificate_not_after_seconds - time() < 14 * 86400` is an expiry
+alert that also covers certificates no ACME renews. See
+[tls-certificates.md](tls-certificates.md).
 
 ---
 
