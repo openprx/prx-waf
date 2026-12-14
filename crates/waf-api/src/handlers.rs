@@ -12,14 +12,16 @@ use uuid::Uuid;
 
 use waf_storage::models::{
     AttackLogQuery, CreateCertificate, CreateCustomRule, CreateHost, CreateIpRule, CreateLbBackend,
-    CreateSensitivePattern, CreateUrlRule, Host, SecurityEventQuery, UpdateHost, UpsertHotlinkConfig,
+    CreateSensitivePattern, CreateUrlRule, Host, LbBackend, SecurityEventQuery, UpdateHost, UpdateLbBackend,
+    UpsertHotlinkConfig,
 };
 
 use waf_common::content_security_config::MIN_BODY_MAX_DATA_BYTES;
 use waf_common::content_type_policy;
-use waf_common::{DefenseConfig, HostConfig};
+use waf_common::{BackendConfig, DefenseConfig, HostConfig, LoadBalanceStrategy, MAX_BACKEND_WEIGHT};
 
 use crate::error::{ApiError, ApiResult};
+use crate::sites::RuntimeApply;
 use crate::state::AppState;
 
 // ─── Response wrapper ─────────────────────────────────────────────────────────
@@ -38,15 +40,29 @@ impl<T: Serialize> ApiResponse<T> {
 
 // ─── Hosts ────────────────────────────────────────────────────────────────────
 
-/// Build the runtime [`HostConfig`] the router serves from a persisted [`Host`].
+/// Build the runtime [`HostConfig`] the proxy serves from a persisted [`Host`]
+/// and the site's `lb_backends` rows.
 ///
-/// Shared by `create_host` and `update_host` so the field mapping — most
-/// importantly `log_only_mode`, whose omission previously left API-configured
-/// log-only hosts silently blocking — cannot drift between the two paths.
+/// The one database projection: the admin API's host and backend writes and
+/// process startup all go through it ([`crate::sites::SiteRuntime`]), so the
+/// field mapping — `log_only_mode`, whose omission once left API-configured
+/// log-only hosts silently blocking, and the backend pool, whose omission left
+/// API-defined pools unused — cannot drift between them.
 ///
-/// This is a deliberately partial projection: fields the admin API does not yet
-/// surface into the runtime (load-balancing, `exclude_url_log`, block page
-/// template, backends) keep their `HostConfig::default()` values.
+/// The pool maps the way a config-file `[[hosts]]` entry maps
+/// ([`waf_common::config::HostEntry::runtime_config`]): the enabled rows of this
+/// site become `backends` ([`backend_pool`]); a non-empty pool turns load
+/// balancing on with the strategy stored in `load_balance_stage`
+/// ([`LoadBalanceStrategy::from_stage`]); an empty one leaves the single
+/// `remote_host`/`remote_port` upstream. The stored `is_enable_load_balance`
+/// column is not consulted: the admin API has never written it, and the pool
+/// alone decides, as it does for a config-file site. Per-backend
+/// `health_check_url` and `health_check_interval_secs` are not used either:
+/// every pool, from either source, is health checked by TCP connect at the
+/// runtime's interval.
+///
+/// Fields the admin API does not surface (`exclude_url_log`, block page
+/// template, `upstream_ssl`) keep their `HostConfig::default()` values.
 ///
 /// `defense_config` is projected from the persisted `defense_json` JSONB column,
 /// field by field ([`defense_config_from_stored`]): a stored config drives the
@@ -54,13 +70,22 @@ impl<T: Serialize> ApiResponse<T> {
 /// its default alone, and `NULL` falls back to `DefenseConfig::default()` —
 /// every detector on, the historical behaviour.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-pub fn host_runtime_config(host: &Host) -> HostConfig {
+pub fn host_runtime_config(host: &Host, backends: &[LbBackend]) -> HostConfig {
     let defense_config = host
         .defense_json
         .as_ref()
         .map_or_else(DefenseConfig::default, |stored| {
             defense_config_from_stored(&host.code, stored)
         });
+    let backends = backend_pool(&host.code, backends);
+    let load_balance_strategy = LoadBalanceStrategy::from_stage(host.load_balance_stage).unwrap_or_else(|| {
+        tracing::warn!(
+            host_code = %host.code,
+            stage = host.load_balance_stage,
+            "load_balance_stage of this host names no strategy; its pool is balanced round robin"
+        );
+        LoadBalanceStrategy::default()
+    });
     HostConfig {
         code: host.code.clone(),
         host: host.host.clone(),
@@ -75,8 +100,55 @@ pub fn host_runtime_config(host: &Host) -> HostConfig {
         start_status: host.start_status,
         log_only_mode: host.log_only_mode,
         defense_config,
+        is_enable_load_balance: !backends.is_empty(),
+        load_balance_strategy,
+        backends,
         ..HostConfig::default()
     }
+}
+
+/// The live pool of site `host_code` from its `lb_backends` rows.
+///
+/// Only enabled rows of this site count, in creation order (so every path
+/// builds the same pool in the same order, whatever order the rows were read
+/// in). A row the runtime cannot dial — an empty host, a port outside
+/// 1..=65535, written before the admin API checked them — is left out and
+/// reported at WARN; so is a second row for a `host:port` already in the pool.
+/// A weight outside 1..=[`MAX_BACKEND_WEIGHT`] is clamped into it.
+pub fn backend_pool(host_code: &str, rows: &[LbBackend]) -> Vec<BackendConfig> {
+    let mut rows: Vec<&LbBackend> = rows
+        .iter()
+        .filter(|row| row.enabled && row.host_code == host_code)
+        .collect();
+    rows.sort_by_key(|row| (row.created_at, row.id));
+    let mut pool: Vec<BackendConfig> = Vec::with_capacity(rows.len());
+    for row in rows {
+        let host = row.backend_host.trim();
+        let port = u16::try_from(row.backend_port).ok().filter(|port| *port != 0);
+        let (false, Some(port)) = (host.is_empty(), port) else {
+            tracing::warn!(
+                host_code,
+                backend_id = %row.id,
+                "a stored backend of this host has no usable address; it is left out of the pool"
+            );
+            continue;
+        };
+        if pool.iter().any(|b| b.host == host && b.port == port) {
+            tracing::warn!(
+                host_code,
+                backend_id = %row.id,
+                "a stored backend repeats {host}:{port} of this host; the repeat is left out of the pool"
+            );
+            continue;
+        }
+        let weight = u32::try_from(row.weight).unwrap_or(1).clamp(1, MAX_BACKEND_WEIGHT);
+        pool.push(BackendConfig {
+            host: host.to_owned(),
+            port,
+            weight,
+        });
+    }
+    pool
 }
 
 /// Read a stored `defense_json` field by field.
@@ -373,12 +445,8 @@ pub async fn create_host(State(state): State<Arc<AppState>>, Json(body): Json<Va
     }
 
     let host = state.db.create_host(req).await?;
-
-    // Register with router
-    let config = Arc::new(host_runtime_config(&host));
-    state.router.register(&config);
-
-    Ok(Json(json!({ "success": true, "data": host })))
+    let runtime = apply_site(&state, &host.code).await;
+    Ok(Json(json!({ "success": true, "data": host, "runtime": runtime })))
 }
 
 pub async fn update_host(
@@ -399,29 +467,20 @@ pub async fn update_host(
         return Err(ApiError::BadRequest("remote_port must be between 1 and 65535".into()));
     }
 
-    // Fetch old host to unregister from router before update
-
-    let old_host = state
-        .db
-        .get_host(id)
-        .await?
-        .ok_or_else(|| ApiError::NotFound(format!("Host {id} not found")))?;
     let host = state
         .db
         .update_host(id, req)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("Host {id} not found")))?;
-    // Unregister old route, register updated config
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let old_port = old_host.port as u16;
-    state.router.unregister(&old_host.host, old_port);
-    let config = Arc::new(host_runtime_config(&host));
-    state.router.register(&config);
-    Ok(Json(json!({ "success": true, "data": host })))
+    // Re-installs the site from what is now stored: the route moves with it
+    // (the old one is released) and the pool is rebuilt under the stored
+    // strategy.
+    let runtime = apply_site(&state, &host.code).await;
+    Ok(Json(json!({ "success": true, "data": host, "runtime": runtime })))
 }
 
 pub async fn delete_host(State(state): State<Arc<AppState>>, Path(id): Path<Uuid>) -> ApiResult<Json<Value>> {
-    // Fetch host before deleting to get hostname/port for router unregister
+    // Fetch host before deleting to get its code for the runtime
     let host = state
         .db
         .get_host(id)
@@ -431,16 +490,30 @@ pub async fn delete_host(State(state): State<Arc<AppState>>, Path(id): Path<Uuid
     if !deleted {
         return Err(ApiError::NotFound(format!("Host {id} not found")));
     }
-    // Unregister from in-memory router
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let port = host.port as u16;
-    state.router.unregister(&host.host, port);
+    // Take the site off the proxy: its routes (never another site's) and its
+    // backend pool, whose health check stops.
+    state.sites.remove_db_site(&host.code).await;
     // Clear any rules associated with this host
     state.engine.store.allow_ips.clear_host(&host.code);
     state.engine.store.block_ips.clear_host(&host.code);
     state.engine.store.allow_urls.clear_host(&host.code);
     state.engine.store.block_urls.clear_host(&host.code);
     Ok(Json(json!({ "success": true, "data": null })))
+}
+
+/// Install the stored state of site `code` on the live proxy.
+///
+/// The write that preceded this is stored whatever happens here; the answer
+/// says whether it is also live. A failure to read the site back is reported
+/// as not applied, never as applied.
+async fn apply_site(state: &AppState, code: &str) -> RuntimeApply {
+    match state.sites.apply_db_site(&state.db, code).await {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            tracing::error!(host_code = %code, error = %error, "a stored site change could not be applied");
+            RuntimeApply::not_applied(code, "the change is stored but could not be read back to apply it")
+        }
+    }
 }
 
 // ─── Allow IPs ───────────────────────────────────────────────────────────────
@@ -807,16 +880,157 @@ pub async fn create_lb_backend(
     State(state): State<Arc<AppState>>,
     Json(req): Json<CreateLbBackend>,
 ) -> ApiResult<Json<Value>> {
+    check_backend_fields(
+        Some(&req.backend_host),
+        Some(req.backend_port),
+        req.weight,
+        req.health_check_interval_secs,
+    )?;
+    if state.db.get_host_by_code(&req.host_code).await?.is_none() {
+        return Err(ApiError::BadRequest(format!(
+            "host_code {} names no site stored by the admin API",
+            req.host_code
+        )));
+    }
+    check_backend_unique(&state, &req.host_code, None, req.backend_host.trim(), req.backend_port).await?;
+    let req = CreateLbBackend {
+        backend_host: req.backend_host.trim().to_owned(),
+        ..req
+    };
     let row = state.db.create_lb_backend(req).await?;
-    Ok(Json(json!({ "success": true, "data": row })))
+    let runtime = apply_site(&state, &row.host_code).await;
+    Ok(Json(json!({ "success": true, "data": row, "runtime": runtime })))
+}
+
+pub async fn update_lb_backend(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<UpdateLbBackend>,
+) -> ApiResult<Json<Value>> {
+    check_backend_fields(
+        req.backend_host.as_deref(),
+        req.backend_port,
+        req.weight,
+        req.health_check_interval_secs,
+    )?;
+    let current = state
+        .db
+        .get_lb_backend(id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("Backend {id} not found")))?;
+    let host = req
+        .backend_host
+        .as_deref()
+        .map_or(current.backend_host.as_str(), str::trim);
+    let port = req.backend_port.unwrap_or(current.backend_port);
+    check_backend_unique(&state, &current.host_code, Some(id), host, port).await?;
+    let req = UpdateLbBackend {
+        backend_host: req.backend_host.as_deref().map(|h| h.trim().to_owned()),
+        ..req
+    };
+    let row = state
+        .db
+        .update_lb_backend(id, req)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("Backend {id} not found")))?;
+    let runtime = apply_site(&state, &row.host_code).await;
+    Ok(Json(json!({ "success": true, "data": row, "runtime": runtime })))
 }
 
 pub async fn delete_lb_backend(State(state): State<Arc<AppState>>, Path(id): Path<Uuid>) -> ApiResult<Json<Value>> {
-    let deleted = state.db.delete_lb_backend(id).await?;
-    if !deleted {
-        return Err(ApiError::NotFound(format!("Backend {id} not found")));
+    let row = state
+        .db
+        .delete_lb_backend(id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("Backend {id} not found")))?;
+    let runtime = apply_site(&state, &row.host_code).await;
+    Ok(Json(json!({ "success": true, "data": null, "runtime": runtime })))
+}
+
+/// Refuse, before anything is stored, a backend field the runtime could not
+/// use. `None` is a field the request leaves alone.
+fn check_backend_fields(
+    host: Option<&str>,
+    port: Option<i32>,
+    weight: Option<i32>,
+    health_check_interval_secs: Option<i32>,
+) -> ApiResult<()> {
+    if let Some(host) = host {
+        check_backend_host(host.trim())?;
     }
-    Ok(Json(json!({ "success": true, "data": null })))
+    if let Some(port) = port
+        && !(1..=65535).contains(&port)
+    {
+        return Err(ApiError::BadRequest("backend_port must be between 1 and 65535".into()));
+    }
+    if let Some(weight) = weight
+        && !u32::try_from(weight).is_ok_and(|w| (1..=MAX_BACKEND_WEIGHT).contains(&w))
+    {
+        return Err(ApiError::BadRequest(format!(
+            "weight must be between 1 and {MAX_BACKEND_WEIGHT}"
+        )));
+    }
+    if let Some(interval) = health_check_interval_secs
+        && interval < 1
+    {
+        return Err(ApiError::BadRequest(
+            "health_check_interval_secs must be at least 1".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// A backend host the proxy can dial as `host:port`: a hostname, an IPv4
+/// address, or an IPv6 address in brackets (`[::1]`) — unbracketed, the port
+/// would read as part of the address.
+fn check_backend_host(host: &str) -> ApiResult<()> {
+    let refuse = |why: &str| Err(ApiError::BadRequest(format!("backend_host {why}")));
+    if host.is_empty() {
+        return refuse("must not be empty");
+    }
+    if host.len() > 253 {
+        return refuse("must be at most 253 characters");
+    }
+    if let Some(inner) = host.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
+        return if inner.parse::<std::net::Ipv6Addr>().is_ok() {
+            Ok(())
+        } else {
+            refuse("in brackets must be an IPv6 address")
+        };
+    }
+    if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        return refuse("must put an IPv6 address in brackets, as [::1]");
+    }
+    if !host
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    {
+        return refuse("must be a hostname or an IP address");
+    }
+    Ok(())
+}
+
+/// Refuse a second backend of one site on the same `host:port` (`except` is
+/// the backend being updated).
+async fn check_backend_unique(
+    state: &AppState,
+    host_code: &str,
+    except: Option<Uuid>,
+    host: &str,
+    port: i32,
+) -> ApiResult<()> {
+    let taken = state
+        .db
+        .list_lb_backends(Some(host_code))
+        .await?
+        .iter()
+        .any(|row| Some(row.id) != except && row.backend_host.trim() == host && row.backend_port == port);
+    if taken {
+        return Err(ApiError::BadRequest(format!(
+            "site {host_code} already has a backend on {host}:{port}"
+        )));
+    }
+    Ok(())
 }
 
 // ─── Certificates ─────────────────────────────────────────────────────────────
@@ -1173,7 +1387,7 @@ mod tests {
     /// User-Agent keeps the header-phase scanner/bot detectors from firing ahead
     /// of the `SQLi` content detector.
     fn malicious_ctx(host: &Host) -> RequestCtx {
-        let host_config = Arc::new(host_runtime_config(host));
+        let host_config = Arc::new(host_runtime_config(host, &[]));
         let mut headers = HashMap::new();
         headers.insert("user-agent".to_string(), "Mozilla/5.0 (logonly-wiring)".to_string());
         RequestCtx {
@@ -1206,7 +1420,7 @@ mod tests {
         let eng = engine().await;
         let host = sample_host(false);
         // Sanity: the projection actually carried the field the bug dropped.
-        assert!(!host_runtime_config(&host).log_only_mode);
+        assert!(!host_runtime_config(&host, &[]).log_only_mode);
         let mut ctx = malicious_ctx(&host);
         let decision = eng.inspect(&mut ctx).await;
         assert!(
@@ -1221,7 +1435,7 @@ mod tests {
     async fn host_runtime_config_carries_log_only_true_downgrades_to_logonly() {
         let eng = engine().await;
         let host = sample_host(true);
-        assert!(host_runtime_config(&host).log_only_mode);
+        assert!(host_runtime_config(&host, &[]).log_only_mode);
         let mut ctx = malicious_ctx(&host);
         let decision = eng.inspect(&mut ctx).await;
         assert!(
@@ -1231,5 +1445,188 @@ mod tests {
         );
         assert!(decision.is_allowed(), "LogOnly must forward (be allowed)");
         assert!(decision.result.is_some(), "the SQLi detection must still be recorded");
+    }
+}
+
+#[cfg(test)]
+mod backend_projection_tests {
+    use super::{backend_pool, check_backend_fields, check_backend_host, host_runtime_config};
+    use chrono::{Duration, Utc};
+    use serde_json::json;
+    use uuid::Uuid;
+    use waf_common::config::HostEntry;
+    use waf_common::{BackendConfig, LoadBalanceStrategy, MAX_BACKEND_WEIGHT};
+    use waf_storage::models::{Host, LbBackend};
+
+    const CODE: &str = "a04site";
+
+    fn host(stage: i32) -> Host {
+        Host {
+            id: Uuid::new_v4(),
+            code: CODE.to_owned(),
+            host: "shop.test".to_owned(),
+            port: 80,
+            ssl: false,
+            guard_status: true,
+            remote_host: "127.0.0.1".to_owned(),
+            remote_port: 9001,
+            remote_ip: None,
+            cert_file: None,
+            key_file: None,
+            remarks: None,
+            start_status: true,
+            exclude_url_log: None,
+            is_enable_load_balance: false,
+            load_balance_stage: stage,
+            defense_json: None,
+            log_only_mode: false,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        }
+    }
+
+    /// A row created `age` seconds before now.
+    fn row(port: i32, weight: i32, enabled: bool, age: i64) -> LbBackend {
+        let at = Utc::now() - Duration::seconds(age);
+        LbBackend {
+            id: Uuid::new_v4(),
+            host_code: CODE.to_owned(),
+            backend_host: "127.0.0.1".to_owned(),
+            backend_port: port,
+            weight,
+            enabled,
+            health_check_url: None,
+            health_check_interval_secs: 30,
+            last_health_check: None,
+            is_healthy: true,
+            created_at: at,
+            updated_at: at,
+        }
+    }
+
+    fn backend(port: u16, weight: u32) -> BackendConfig {
+        BackendConfig {
+            host: "127.0.0.1".to_owned(),
+            port,
+            weight,
+        }
+    }
+
+    #[test]
+    fn stored_backends_become_the_runtime_pool() {
+        let config = host_runtime_config(&host(0), &[row(9002, 1, true, 20), row(9003, 1, true, 10)]);
+        assert!(config.is_enable_load_balance);
+        assert_eq!(config.load_balance_strategy, LoadBalanceStrategy::RoundRobin);
+        assert_eq!(config.backends, vec![backend(9002, 1), backend(9003, 1)]);
+        assert_eq!((config.remote_host.as_str(), config.remote_port), ("127.0.0.1", 9001));
+    }
+
+    #[test]
+    fn no_enabled_backend_leaves_the_single_upstream() {
+        let config = host_runtime_config(&host(1), &[row(9002, 1, false, 10)]);
+        assert!(!config.is_enable_load_balance);
+        assert_eq!(config.backends, Vec::<BackendConfig>::new());
+    }
+
+    /// The same B/C pool from a config-file entry and from the database
+    /// projects to the same runtime pool: the audit's control site (TOML)
+    /// split 10/10 while the database site did not.
+    #[test]
+    fn database_and_config_file_pools_project_alike() {
+        let entry: HostEntry = serde_json::from_value(json!({
+            "host": "shop.test",
+            "port": 80,
+            "remote_host": "127.0.0.1",
+            "remote_port": 9001,
+            "load_balance_strategy": "weighted_round_robin",
+            "backends": [
+                { "host": "127.0.0.1", "port": 9002, "weight": 3 },
+                { "host": "127.0.0.1", "port": 9003 }
+            ]
+        }))
+        .unwrap();
+        let from_file = entry.runtime_config(CODE.to_owned());
+        let from_db = host_runtime_config(
+            &host(LoadBalanceStrategy::WeightedRoundRobin.stage()),
+            &[row(9002, 3, true, 20), row(9003, 1, true, 10)],
+        );
+        assert_eq!(from_db.backends, from_file.backends);
+        assert_eq!(from_db.load_balance_strategy, from_file.load_balance_strategy);
+        assert_eq!(from_db.is_enable_load_balance, from_file.is_enable_load_balance);
+        assert_eq!(
+            (from_db.host.as_str(), from_db.port, from_db.remote_port),
+            (from_file.host.as_str(), from_file.port, from_file.remote_port)
+        );
+    }
+
+    #[test]
+    fn pool_order_is_creation_order_whatever_the_read_order() {
+        let older = row(9002, 5, true, 20);
+        let newer = row(9003, 1, true, 10);
+        let a = backend_pool(CODE, &[older.clone(), newer.clone()]);
+        let b = backend_pool(CODE, &[newer, older]);
+        assert_eq!(a, b);
+        assert_eq!(a.first().map(|b| b.port), Some(9002));
+    }
+
+    #[test]
+    fn unusable_repeated_and_foreign_rows_are_left_out() {
+        let mut foreign = row(9004, 1, true, 5);
+        foreign.host_code = "other".to_owned();
+        let mut blank = row(9005, 1, true, 4);
+        blank.backend_host = "  ".to_owned();
+        let pool = backend_pool(
+            CODE,
+            &[
+                row(9002, 1, true, 30),
+                row(9002, 1, true, 20),
+                row(0, 1, true, 10),
+                row(70_000, 1, true, 9),
+                foreign,
+                blank,
+            ],
+        );
+        assert_eq!(pool, vec![backend(9002, 1)]);
+    }
+
+    #[test]
+    fn weights_are_clamped_into_range() {
+        let pool = backend_pool(CODE, &[row(9002, 0, true, 20), row(9003, i32::MAX, true, 10)]);
+        assert_eq!(pool, vec![backend(9002, 1), backend(9003, MAX_BACKEND_WEIGHT)]);
+    }
+
+    #[test]
+    fn stages_map_to_strategies_and_back() {
+        for strategy in [
+            LoadBalanceStrategy::RoundRobin,
+            LoadBalanceStrategy::WeightedRoundRobin,
+            LoadBalanceStrategy::IpHash,
+            LoadBalanceStrategy::LeastConnections,
+        ] {
+            assert_eq!(LoadBalanceStrategy::from_stage(strategy.stage()), Some(strategy));
+            let config = host_runtime_config(&host(strategy.stage()), &[row(9002, 1, true, 1)]);
+            assert_eq!(config.load_balance_strategy, strategy);
+        }
+        let unknown = host_runtime_config(&host(42), &[row(9002, 1, true, 1)]);
+        assert_eq!(unknown.load_balance_strategy, LoadBalanceStrategy::RoundRobin);
+    }
+
+    #[test]
+    fn backend_writes_are_checked_before_they_are_stored() {
+        assert!(check_backend_fields(Some("10.0.0.2"), Some(8080), Some(1), Some(30)).is_ok());
+        assert!(check_backend_fields(None, None, None, None).is_ok());
+        assert!(check_backend_fields(None, Some(0), None, None).is_err());
+        assert!(check_backend_fields(None, Some(65_536), None, None).is_err());
+        assert!(check_backend_fields(None, None, Some(0), None).is_err());
+        assert!(check_backend_fields(None, None, Some(-3), None).is_err());
+        assert!(check_backend_fields(None, None, Some(10_001), None).is_err());
+        assert!(check_backend_fields(None, None, None, Some(0)).is_err());
+
+        for good in ["origin.internal", "10.0.0.2", "[::1]", "a-b_c.example"] {
+            assert!(check_backend_host(good).is_ok(), "{good}");
+        }
+        for bad in ["", "::1", "[nope]", "a b", "a/b", "user@host", &"a".repeat(254)] {
+            assert!(check_backend_host(bad).is_err(), "{bad:?}");
+        }
     }
 }

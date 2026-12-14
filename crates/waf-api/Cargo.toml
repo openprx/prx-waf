@@ -53,6 +53,10 @@ waf-storage = { path = "../waf-storage", features = ["test-support"] }
 # Test-only: `tests/host_defense_config.rs` reads the ERROR lines a stored
 # `defense_json` field that cannot be read produces.
 tracing-subscriber = { workspace = true }
+# Test-only: `tests/db_backend_pools.rs` runs the real Pingora proxy service
+# in front of loopback origins.
+pingora-core = { workspace = true }
+pingora-proxy = { workspace = true }
 
 [lints]
 workspace = true

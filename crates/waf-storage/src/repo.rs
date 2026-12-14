@@ -15,10 +15,11 @@ use crate::models::{
     GeoDistEntry, GeoStats, Host, HotlinkConfig, LabeledCount, LbBackend, NotificationConfig, NotificationLog,
     RefreshToken, RuleOverride, SecurityEvent, SecurityEventQuery, SemanticObservation, SemanticObservationFilter,
     SemanticObservationQuery, SensitivePattern, StatsOverview, TimeSeriesPoint, TopEntry, TunnelRow, UpdateBotPattern,
-    UpdateCertificatePem, UpdateHost, UpdateNotificationConfig, UpdateRuleOverride, UpsertCrowdSecConfig,
-    UpsertHotlinkConfig, WasmPluginRow,
+    UpdateCertificatePem, UpdateHost, UpdateLbBackend, UpdateNotificationConfig, UpdateRuleOverride,
+    UpsertCrowdSecConfig, UpsertHotlinkConfig, WasmPluginRow,
 };
 use crate::retention::{DEFAULT_DELETE_BATCH_SIZE, RetentionTable, prune_in_batches};
+use waf_common::LoadBalanceStrategy;
 use waf_common::notify::{NotificationEvent, NotificationEventKind};
 
 /// The `action` value that means "this request was actually stopped".
@@ -241,7 +242,7 @@ impl Database {
                 $1, $2, $3, $4, $5, $6,
                 $7, $8, $9::inet, $10, $11,
                 $12, $13, $14, $15::jsonb,
-                false, 0,
+                false, $17,
                 $16, $16
             ) RETURNING {HOST_COLUMNS}"
         );
@@ -262,6 +263,7 @@ impl Database {
             .bind(req.log_only_mode)
             .bind(defense)
             .bind(now)
+            .bind(req.load_balance_strategy.unwrap_or_default().stage())
             .fetch_one(&self.pool)
             .await?;
 
@@ -290,7 +292,8 @@ impl Database {
                 start_status = COALESCE($12, start_status),
                 log_only_mode = COALESCE($13, log_only_mode),
                 defense_json = COALESCE($14::jsonb, defense_json),
-                updated_at = $15
+                updated_at = $15,
+                load_balance_stage = COALESCE($16, load_balance_stage)
             WHERE id = $1
             RETURNING {HOST_COLUMNS}"
         );
@@ -310,6 +313,7 @@ impl Database {
             .bind(req.log_only_mode)
             .bind(defense)
             .bind(now)
+            .bind(req.load_balance_strategy.map(LoadBalanceStrategy::stage))
             .fetch_optional(&self.pool)
             .await?;
 
@@ -1622,12 +1626,48 @@ impl Database {
         Ok(row)
     }
 
-    pub async fn delete_lb_backend(&self, id: Uuid) -> Result<bool, StorageError> {
-        let r = sqlx::query("DELETE FROM lb_backends WHERE id = $1")
+    pub async fn get_lb_backend(&self, id: Uuid) -> Result<Option<LbBackend>, StorageError> {
+        let row = sqlx::query_as::<_, LbBackend>("SELECT * FROM lb_backends WHERE id = $1")
             .bind(id)
-            .execute(&self.pool)
+            .fetch_optional(&self.pool)
             .await?;
-        Ok(r.rows_affected() > 0)
+        Ok(row)
+    }
+
+    /// Update the fields `req` sets; `None` when no backend has `id`.
+    pub async fn update_lb_backend(&self, id: Uuid, req: UpdateLbBackend) -> Result<Option<LbBackend>, StorageError> {
+        let row = sqlx::query_as::<_, LbBackend>(
+            r"UPDATE lb_backends SET
+                backend_host = COALESCE($2, backend_host),
+                backend_port = COALESCE($3, backend_port),
+                weight = COALESCE($4, weight),
+                enabled = COALESCE($5, enabled),
+                health_check_url = COALESCE($6, health_check_url),
+                health_check_interval_secs = COALESCE($7, health_check_interval_secs),
+                updated_at = NOW()
+              WHERE id = $1
+              RETURNING *",
+        )
+        .bind(id)
+        .bind(req.backend_host)
+        .bind(req.backend_port)
+        .bind(req.weight)
+        .bind(req.enabled)
+        .bind(req.health_check_url)
+        .bind(req.health_check_interval_secs)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    /// Delete a backend; the deleted row (so the caller knows which host's
+    /// pool changed), or `None` when no backend has `id`.
+    pub async fn delete_lb_backend(&self, id: Uuid) -> Result<Option<LbBackend>, StorageError> {
+        let row = sqlx::query_as::<_, LbBackend>("DELETE FROM lb_backends WHERE id = $1 RETURNING *")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row)
     }
 
     pub async fn update_lb_backend_health(&self, id: Uuid, is_healthy: bool) -> Result<(), StorageError> {

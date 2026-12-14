@@ -13,6 +13,10 @@ pub struct AppState {
     pub db: Arc<Database>,
     pub engine: Arc<WafEngine>,
     pub router: Arc<HostRouter>,
+    /// The live site table over `router`: routes and backend pools of every
+    /// site, config-file and database alike. Admin API site and backend writes
+    /// apply through it; the proxy reads its pool registry.
+    pub sites: Arc<crate::sites::SiteRuntime>,
     /// Total request counter (incremented by the proxy layer)
     pub request_counter: Arc<AtomicU64>,
     /// Blocked request counter
@@ -142,6 +146,7 @@ impl AppState {
         Ok(Self {
             db,
             engine,
+            sites: Arc::new(crate::sites::SiteRuntime::new(Arc::clone(&router))),
             router,
             request_counter: Arc::new(AtomicU64::new(0)),
             blocked_counter: Arc::new(AtomicU64::new(0)),

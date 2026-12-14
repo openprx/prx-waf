@@ -678,7 +678,7 @@ impl Default for HostConfig {
 }
 
 /// Load balancing strategy
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum LoadBalanceStrategy {
     #[default]
@@ -687,6 +687,39 @@ pub enum LoadBalanceStrategy {
     WeightedRoundRobin,
     LeastConnections,
 }
+
+impl LoadBalanceStrategy {
+    /// The value stored for this strategy in the `hosts.load_balance_stage`
+    /// column: 0 round robin (the default of every row), 1 weighted round
+    /// robin, 2 IP hash, 3 least connections.
+    #[must_use]
+    pub const fn stage(self) -> i32 {
+        match self {
+            Self::RoundRobin => 0,
+            Self::WeightedRoundRobin => 1,
+            Self::IpHash => 2,
+            Self::LeastConnections => 3,
+        }
+    }
+
+    /// The strategy a stored `hosts.load_balance_stage` names, `None` for a
+    /// value no strategy is stored as.
+    #[must_use]
+    pub const fn from_stage(stage: i32) -> Option<Self> {
+        match stage {
+            0 => Some(Self::RoundRobin),
+            1 => Some(Self::WeightedRoundRobin),
+            2 => Some(Self::IpHash),
+            3 => Some(Self::LeastConnections),
+            _ => None,
+        }
+    }
+}
+
+/// The largest backend weight the admin API accepts. Weighted round robin
+/// sums the weights of a pool in a `u32`, so an unbounded weight could
+/// overflow that sum.
+pub const MAX_BACKEND_WEIGHT: u32 = 10_000;
 
 /// Defense configuration per host.
 ///

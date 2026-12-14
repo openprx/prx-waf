@@ -1701,6 +1701,53 @@ pub struct HostEntry {
     pub block_page_template: Option<String>,
 }
 
+impl HostEntry {
+    /// The runtime site a config-file `[[hosts]]` entry serves, under `code`.
+    ///
+    /// The config-file counterpart of the admin API's database projection
+    /// (`waf_api::handlers::host_runtime_config`). Both produce the same
+    /// [`HostConfig`](crate::types::HostConfig) shape, and the backend pool in
+    /// particular means the same thing on both: a non-empty `backends` list
+    /// turns load balancing on with `load_balance_strategy`, an empty one
+    /// leaves the single `remote_host`/`remote_port` upstream.
+    #[must_use]
+    pub fn runtime_config(&self, code: String) -> crate::types::HostConfig {
+        crate::types::HostConfig {
+            code,
+            host: self.host.clone(),
+            port: self.port,
+            ssl: self.ssl.unwrap_or(false),
+            // Absent → None → `upstream_uses_tls()` falls back to `ssl`, the
+            // behaviour of every config file written before the key existed.
+            upstream_ssl: self.upstream_ssl,
+            guard_status: self.guard_status.unwrap_or(true),
+            remote_host: self.remote_host.clone(),
+            remote_port: self.remote_port,
+            cert_file: self.cert_file.clone(),
+            key_file: self.key_file.clone(),
+            // Multi-backend load balancing (empty → single-backend, unchanged).
+            is_enable_load_balance: !self.backends.is_empty(),
+            load_balance_strategy: self.load_balance_strategy,
+            backends: self.backends.clone(),
+            // Per-host Lane1 detector toggles from the config file (defaults to
+            // every detector on when the key is absent).
+            defense_config: self.defense_config.clone(),
+            // Detect-only posture from the config file (defaults to enforce).
+            log_only_mode: self.log_only_mode,
+            // Administrative on/off from the config file (defaults to serving).
+            // Without this line the `..HostConfig::default()` below would force
+            // `start_status = true` and a config-file `start_status = false`
+            // would be a no-op — the site would keep serving while the operator
+            // believed they had closed it.
+            start_status: self.start_status,
+            // Custom block page from the config file. `None` keeps the built-in
+            // template, which is what every config file has rendered so far.
+            block_page_template: self.block_page_template.clone(),
+            ..crate::types::HostConfig::default()
+        }
+    }
+}
+
 /// Response caching configuration (`[cache]`).
 ///
 /// **Off by default, and opt-in per site.** A WAF is not a CDN: serving one

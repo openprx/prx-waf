@@ -2,7 +2,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 use uuid::Uuid;
-use waf_common::DefenseConfig;
+use waf_common::{DefenseConfig, LoadBalanceStrategy};
 
 /// Host / site configuration
 #[allow(clippy::struct_excessive_bools)]
@@ -322,6 +322,11 @@ pub struct CreateHost {
     /// (every detector on), preserving the historical default.
     #[serde(default)]
     pub defense_config: Option<DefenseConfig>,
+    /// How the site's backend pool (`lb_backends`) is balanced; the same key
+    /// and values as `load_balance_strategy` in a config-file `[[hosts]]`
+    /// entry. Stored in `load_balance_stage`. `None` stores round robin.
+    #[serde(default)]
+    pub load_balance_strategy: Option<LoadBalanceStrategy>,
 }
 
 /// Update host request
@@ -343,6 +348,10 @@ pub struct UpdateHost {
     /// unchanged (COALESCE); `Some(cfg)` overwrites it.
     #[serde(default)]
     pub defense_config: Option<DefenseConfig>,
+    /// How the site's backend pool is balanced. `None` leaves the stored
+    /// value unchanged.
+    #[serde(default)]
+    pub load_balance_strategy: Option<LoadBalanceStrategy>,
 }
 
 /// Create IP rule request
@@ -523,6 +532,19 @@ pub struct CreateLbBackend {
     pub host_code: String,
     pub backend_host: String,
     pub backend_port: i32,
+    pub weight: Option<i32>,
+    pub enabled: Option<bool>,
+    pub health_check_url: Option<String>,
+    pub health_check_interval_secs: Option<i32>,
+}
+
+/// Update LB backend request. Every field is optional; `None` leaves the
+/// stored value unchanged. The host a backend belongs to cannot be changed:
+/// delete it and create it under the other host.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateLbBackend {
+    pub backend_host: Option<String>,
+    pub backend_port: Option<i32>,
     pub weight: Option<i32>,
     pub enabled: Option<bool>,
     pub health_check_url: Option<String>,

@@ -46,7 +46,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gateway::LoadBalancer;
+use gateway::LoadBalancerRegistry;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior};
@@ -363,25 +363,17 @@ fn cert_expiry_event(
 
 // ─── Producer: backend health ─────────────────────────────────────────────────
 
-/// A load-balanced pool to watch, paired with the host it serves.
-///
-/// The binary already builds one `LoadBalancer` per multi-backend host; it hands
-/// the same `Arc`s here so health is observed through the gateway's existing
-/// checker rather than by opening a second set of probes against the operator's
-/// upstreams.
-pub struct MonitoredPool {
-    pub host_code: String,
-    pub lb: Arc<LoadBalancer>,
-}
-
 /// Spawn the upstream-health monitor.
 ///
-/// Samples the health flags the gateway's own TCP checker maintains and emits an
-/// event on each **transition**, so a backend that stays down produces one alert
-/// rather than one per poll. Recoveries are announced too — an alert you are
-/// never told is over is an alert you learn to ignore.
+/// Samples the health flags the gateway's own TCP checker maintains — the same
+/// pools the proxy uses, read from `pools` on every poll, so a pool installed,
+/// rebuilt or removed by an admin API write is watched from the next poll on,
+/// rather than opening a second set of probes against the operator's
+/// upstreams. Emits an event on each **transition**, so a backend that stays
+/// down produces one alert rather than one per poll. Recoveries are announced
+/// too — an alert you are never told is over is an alert you learn to ignore.
 pub fn spawn_backend_health_monitor(
-    pools: Vec<MonitoredPool>,
+    pools: Arc<LoadBalancerRegistry>,
     bus: Arc<NotificationBus>,
     poll: Duration,
 ) -> JoinHandle<()> {
@@ -395,9 +387,9 @@ pub fn spawn_backend_health_monitor(
         // gateway starts every backend as healthy, and a fresh process must not
         // announce a state it never observed changing.
         let mut last: HashMap<(String, String), bool> = HashMap::new();
-        for pool in &pools {
-            for backend in pool.lb.all_backends() {
-                last.insert((pool.host_code.clone(), backend.id.clone()), backend.is_healthy());
+        for (host_code, lb) in pools.snapshot() {
+            for backend in lb.all_backends() {
+                last.insert((host_code.clone(), backend.id.clone()), backend.is_healthy());
             }
         }
 
@@ -405,19 +397,21 @@ pub fn spawn_backend_health_monitor(
         ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
-            for pool in &pools {
-                for backend in pool.lb.all_backends() {
-                    let key = (pool.host_code.clone(), backend.id.clone());
+            let mut seen: HashMap<(String, String), bool> = HashMap::with_capacity(last.len());
+            for (host_code, lb) in pools.snapshot() {
+                for backend in lb.all_backends() {
+                    let key = (host_code.clone(), backend.id.clone());
                     let healthy = backend.is_healthy();
-                    let previous = last.insert(key, healthy);
-                    // `None` = a backend added after startup; adopt its state
-                    // without alerting, same as the initial seed.
-                    if previous.is_none_or(|was| was == healthy) {
-                        continue;
+                    // `None` = a backend (or a pool) added since the last poll;
+                    // adopt its state without alerting, same as the initial seed.
+                    if last.get(&key).is_some_and(|was| *was != healthy) {
+                        bus.publish(backend_health_event(&host_code, &backend.addr(), healthy));
                     }
-                    bus.publish(backend_health_event(&pool.host_code, &backend.addr(), healthy));
+                    seen.insert(key, healthy);
                 }
             }
+            // Backends no longer in any pool are forgotten.
+            last = seen;
         }
     })
 }
@@ -479,7 +473,7 @@ pub fn start(
     cfg: &NotificationsConfig,
     state: &Arc<AppState>,
     db: &Arc<Database>,
-    pools: Vec<MonitoredPool>,
+    pools: Arc<LoadBalancerRegistry>,
 ) -> Option<NotifyRuntime> {
     if !cfg.enabled {
         info!("Notification delivery disabled by config; no events will be raised");
@@ -506,15 +500,13 @@ pub fn start(
         cfg.cert_expiry_warn_days.max(0),
     ));
 
-    if pools.is_empty() {
-        info!("No load-balanced host pools configured; backend_down monitoring is inactive");
-    } else {
-        tasks.push(spawn_backend_health_monitor(
-            pools,
-            Arc::clone(&bus),
-            Duration::from_secs(cfg.backend_health_poll_secs.max(1)),
-        ));
-    }
+    // Always started: a site with no pool at startup can get one from an
+    // admin API write at any time.
+    tasks.push(spawn_backend_health_monitor(
+        pools,
+        Arc::clone(&bus),
+        Duration::from_secs(cfg.backend_health_poll_secs.max(1)),
+    ));
 
     info!("Notification runtime started (attack_detected, cert_expiry, backend_down)");
     Some(NotifyRuntime { bus, tasks })
@@ -728,5 +720,38 @@ mod tests {
         let summaries = c.flush(t0 + window);
         let summary = summaries.first().expect("one summary");
         assert!(summary.message.contains("LATEST-PAYLOAD"));
+    }
+
+    // ── Pools installed after the monitor started are watched ────────────────
+
+    #[tokio::test]
+    async fn the_health_monitor_watches_pools_installed_later() {
+        use gateway::LoadBalancer;
+        use waf_common::{BackendConfig, LoadBalanceStrategy};
+
+        let registry = Arc::new(LoadBalancerRegistry::new());
+        let (bus, mut rx) = NotificationBus::new(8);
+        let monitor = spawn_backend_health_monitor(Arc::clone(&registry), bus, Duration::from_millis(10));
+
+        // Installed after the monitor's first poll, as an admin API write does.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let lb = Arc::new(LoadBalancer::from_backend_configs(
+            LoadBalanceStrategy::RoundRobin,
+            &[BackendConfig {
+                host: "127.0.0.1".to_owned(),
+                port: 9,
+                weight: 1,
+            }],
+        ));
+        registry.register_arc("late", Arc::clone(&lb));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        lb.all_backends().first().unwrap().set_healthy(false);
+
+        let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("a backend_down event")
+            .expect("bus open");
+        assert_eq!(event.host_code.as_deref(), Some("late"));
+        monitor.abort();
     }
 }

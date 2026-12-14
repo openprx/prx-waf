@@ -9,11 +9,8 @@ use clap::{Parser, Subcommand};
 use tracing::info;
 use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 
-use gateway::{
-    ChallengeStore, HostRouter, LoadBalancer, LoadBalancerRegistry, ResponseCache, SslManager, TunnelConfig, WafProxy,
-    spawn_health_checker,
-};
-use waf_api::notify_runtime::{MonitoredPool, NotifyRuntime};
+use gateway::{ChallengeStore, HostRouter, LoadBalancerRegistry, ResponseCache, SslManager, TunnelConfig, WafProxy};
+use waf_api::notify_runtime::NotifyRuntime;
 use waf_api::{AppState, start_api_server};
 use waf_common::config::{
     ApiConfig, AppConfig, ConfigError, Http2Config, SecurityConfig, WorkerThreadPlan, WorkerThreadSource,
@@ -3665,59 +3662,25 @@ async fn init_async(config: &AppConfig) -> anyhow::Result<InitResult> {
     // to init_async so the wiring lives beside the other background spawns.
     spawn_ip_feeds(config, &engine);
 
-    // Host router
+    // Host router, and the live site table over it. The site table is the
+    // admin API's (`AppState::sites`), so the API's site and backend writes
+    // change the very routes and pools the proxy reads.
     let router = Arc::new(HostRouter::new());
+    let mut api_state = AppState::new(Arc::clone(&db), Arc::clone(&engine), Arc::clone(&router))?;
 
-    // Load hosts from database
-    let hosts = db.list_hosts().await?;
-    info!("Loading {} hosts from database", hosts.len());
-    for host in &hosts {
-        // Reuse the same Host -> HostConfig projection the API's create_host /
-        // update_host handlers use, so the startup path can never drift from
-        // the hot path (e.g. silently dropping log_only_mode on restart).
-        let cfg = Arc::new(waf_api::handlers::host_runtime_config(host));
-        router.register(&cfg);
-    }
-
-    // Register hosts from config file
-    for entry in &config.hosts {
-        use waf_common::HostConfig;
-        let code = format!("cfg-{}", &uuid::Uuid::new_v4().to_string().replace('-', "")[..8]);
-        let cfg = Arc::new(HostConfig {
-            code,
-            host: entry.host.clone(),
-            port: entry.port,
-            ssl: entry.ssl.unwrap_or(false),
-            // Absent → None → `upstream_uses_tls()` falls back to `ssl`, the
-            // behaviour of every config file written before the key existed.
-            upstream_ssl: entry.upstream_ssl,
-            guard_status: entry.guard_status.unwrap_or(true),
-            remote_host: entry.remote_host.clone(),
-            remote_port: entry.remote_port,
-            cert_file: entry.cert_file.clone(),
-            key_file: entry.key_file.clone(),
-            // Multi-backend load balancing (empty → single-backend, unchanged).
-            is_enable_load_balance: !entry.backends.is_empty(),
-            load_balance_strategy: entry.load_balance_strategy.clone(),
-            backends: entry.backends.clone(),
-            // Per-host Lane1 detector toggles from the config file (defaults to
-            // every detector on when the key is absent).
-            defense_config: entry.defense_config.clone(),
-            // Detect-only posture from the config file (defaults to enforce).
-            log_only_mode: entry.log_only_mode,
-            // Administrative on/off from the config file (defaults to serving).
-            // Without this line the `..HostConfig::default()` below would force
-            // `start_status = true` and a config-file `start_status = false`
-            // would be a no-op — the site would keep serving while the operator
-            // believed they had closed it.
-            start_status: entry.start_status,
-            // Custom block page from the config file. `None` keeps the built-in
-            // template, which is what every config file has rendered so far.
-            block_page_template: entry.block_page_template.clone(),
-            ..HostConfig::default()
-        });
-        router.register(&cfg);
-    }
+    // Sites from the config file and from the database, each with its backend
+    // pool. A config-file site owns its route: a database site on the same
+    // `host:port` is not served, and is named in a WARN (see
+    // `waf_api::sites`).
+    let config_sites: Vec<waf_common::HostConfig> = config
+        .hosts
+        .iter()
+        .map(|entry| {
+            let code = format!("cfg-{}", &uuid::Uuid::new_v4().to_string().replace('-', "")[..8]);
+            entry.runtime_config(code)
+        })
+        .collect();
+    api_state.sites.load(&db, config_sites).await?;
 
     info!("Registered {} host routes", router.len());
 
@@ -3744,40 +3707,11 @@ async fn init_async(config: &AppConfig) -> anyhow::Result<InitResult> {
         }
     }
 
-    // Build a load balancer for every host that declares a multi-backend pool.
-    // Hosts without `backends` are absent from the registry and continue to use
-    // their single `remote_host`/`remote_port` upstream (backward compatible).
-    let lb_registry = Arc::new(LoadBalancerRegistry::new());
-    // The same `Arc`s are handed to the notification runtime so `backend_down`
-    // alerts observe the health flags this checker maintains, instead of opening
-    // a second set of probes against the operator's upstreams.
-    let mut monitored_pools: Vec<MonitoredPool> = Vec::new();
-    for host in router.list() {
-        if host.backends.is_empty() {
-            continue;
-        }
-        let lb = Arc::new(LoadBalancer::from_backend_configs(
-            host.load_balance_strategy.clone(),
-            &host.backends,
-        ));
-        // Spawn a background TCP health checker for this pool (every 10s).
-        let handle = spawn_health_checker(Arc::clone(&lb), std::time::Duration::from_secs(10));
-        std::mem::forget(handle);
-        monitored_pools.push(MonitoredPool {
-            host_code: host.code.clone(),
-            lb: Arc::clone(&lb),
-        });
-        lb_registry.register_arc(&host.code, lb);
-        info!(
-            "Load balancer active for host {} ({} backends, strategy {:?})",
-            host.host,
-            host.backends.len(),
-            host.load_balance_strategy,
-        );
-    }
-
-    // Build app state
-    let mut api_state = AppState::new(Arc::clone(&db), Arc::clone(&engine), Arc::clone(&router))?;
+    // Every load-balanced pool, config-file and database alike, lives in the
+    // site table's registry; the proxy and the backend-health notifier read
+    // that registry, so pools an admin API write installs later are used and
+    // watched as well.
+    let lb_registry = api_state.sites.pools();
 
     // Response cache. Built from config so the proxy and the management API
     // (cache stats / purge endpoints) share a single instance. The cache is
@@ -4034,7 +3968,7 @@ async fn init_async(config: &AppConfig) -> anyhow::Result<InitResult> {
     // the runtime installs the bus on the database (so blocked requests raise
     // `attack_detected` from the existing security-event write path) and spawns
     // the certificate-expiry and backend-health producers.
-    let notify_guard = waf_api::notify_runtime::start(&config.notifications, &api_state, &db, monitored_pools);
+    let notify_guard = waf_api::notify_runtime::start(&config.notifications, &api_state, &db, Arc::clone(&lb_registry));
 
     let guards = ShutdownGuards {
         _crowdsec: crowdsec_shutdown_guard,
@@ -4985,6 +4919,7 @@ mod tests {
             start_status: true,
             log_only_mode,
             defense_config,
+            load_balance_strategy: None,
         }
     }
 
@@ -5047,7 +4982,7 @@ mod tests {
             .clone();
 
         let router = HostRouter::new();
-        let cfg = Arc::new(waf_api::handlers::host_runtime_config(&persisted));
+        let cfg = Arc::new(waf_api::handlers::host_runtime_config(&persisted, &[]));
         router.register(&cfg);
 
         let resolved = router
@@ -5127,7 +5062,7 @@ mod tests {
             .clone();
 
         let router = HostRouter::new();
-        let cfg = Arc::new(waf_api::handlers::host_runtime_config(&persisted));
+        let cfg = Arc::new(waf_api::handlers::host_runtime_config(&persisted, &[]));
         router.register(&cfg);
 
         let resolved = router

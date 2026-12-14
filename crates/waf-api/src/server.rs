@@ -31,7 +31,7 @@ use crate::handlers::{
     delete_certificate, delete_custom_rule, delete_host, delete_lb_backend, delete_sensitive_pattern, get_host,
     get_hotlink_config, get_status, list_allow_ips, list_allow_urls, list_attack_logs, list_block_ips, list_block_urls,
     list_certificates, list_custom_rules, list_hosts, list_lb_backends, list_security_events, list_sensitive_patterns,
-    reload_rules, update_host, upload_certificate, upsert_hotlink_config,
+    reload_rules, update_host, update_lb_backend, upload_certificate, upsert_hotlink_config,
 };
 use crate::health::health_check;
 use crate::middleware::{require_admin, require_auth};
@@ -187,7 +187,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/hotlink-config", post(upsert_hotlink_config))
         // LB backends
         .route("/api/lb-backends", post(create_lb_backend))
-        .route("/api/lb-backends/{id}", delete(delete_lb_backend))
+        .route(
+            "/api/lb-backends/{id}",
+            put(update_lb_backend).delete(delete_lb_backend),
+        )
         // Certificates
         .route("/api/certificates", post(upload_certificate))
         .route("/api/certificates/{id}", delete(delete_certificate))

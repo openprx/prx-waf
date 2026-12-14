@@ -5652,6 +5652,8 @@ dependencies = [
  "jsonwebtoken",
  "lettre",
  "parking_lot",
+ "pingora-core",
+ "pingora-proxy",
  "rand 0.8.8",
  "reqwest",
  "rust-embed",

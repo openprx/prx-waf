@@ -617,6 +617,16 @@ Main logic:
 
 Incremental sync is bounded by a 500-entry ring buffer on the main node.
 
+### Sites and backend pools are not synced
+
+The sync above carries rules only. Sites (`hosts`) and backend pools
+(`lb_backends`) are not sent to workers: an admin API change to a site or its
+pool takes effect at once on the node that served the write, and every other
+node reads the sites and pools from the database when it starts. After
+changing a site or a pool, restart the workers that share that database. The
+precedence between config-file and database sites (README, "Backend pools")
+applies on each node against that node's own config file.
+
 ---
 
 ## CLI Reference

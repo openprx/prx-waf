@@ -340,6 +340,59 @@ fallback_action       = "allow"     # allow | block | log — what the bouncer d
 # upstream_ssl = false   # see "Site TLS vs upstream TLS" below
 ```
 
+### Backend pools: config file and admin API
+
+A site can spread its traffic over a pool of backends instead of its single
+`remote_host:remote_port`. The pool is defined either in the config file
+
+```toml
+[[hosts]]
+host        = "shop.example"
+port        = 80
+remote_host = "127.0.0.1"     # used only while the pool is empty
+remote_port = 8080
+load_balance_strategy = "weighted_round_robin"   # round_robin (default) | weighted_round_robin | ip_hash | least_connections
+backends = [
+  { host = "10.0.0.11", port = 8080, weight = 3 },
+  { host = "10.0.0.12", port = 8080 },             # weight defaults to 1
+]
+```
+
+or, for a site created through the admin API, as `lb_backends` rows
+(`POST /api/lb-backends` with `host_code`, `backend_host`, `backend_port`,
+`weight`, `enabled`; `PUT` and `DELETE /api/lb-backends/:id`), with the
+strategy set by `load_balance_strategy` on `POST /api/hosts` or
+`PUT /api/hosts/:id`. Both mean the same thing: the enabled backends form the
+pool, a non-empty pool is balanced with the site's strategy, and every backend
+is health checked by TCP connect every 10 seconds; a backend that fails is
+taken out of rotation until it answers again (if every backend fails, the whole
+pool is used rather than none). The per-row `health_check_url` and
+`health_check_interval_secs` columns are stored but not used.
+
+An admin API change takes effect at once, without a restart: the pool is
+rebuilt and swapped in one step, backends that stay keep their observed health,
+and the old pool's health check stops. Every site and backend write answers
+with a `runtime` object stating whether the change is live:
+
+```json
+{ "success": true, "data": { ... },
+  "runtime": { "applied": true, "host_code": "…", "backends": 2, "strategy": "round_robin" } }
+```
+
+`"applied": false` comes with a `reason`; the change is stored but the proxy
+does not serve it.
+
+**Precedence.** A config-file site owns its route. When the config file and the
+database both define a site on the same `host:port`, the config-file site is
+served, the database site is not (and gets no pool), startup logs a warning
+naming it, and its writes answer `"applied": false`. A database site on the same
+hostname but another port is served on its own `host:port`; the bare hostname
+(ports 80 and 443) stays with the config-file site.
+
+**Cluster.** Site and backend changes are not pushed to cluster workers. A
+worker reads the sites and pools from the database when it starts, so restart
+the workers after changing a pool on the main.
+
 ### Site TLS vs upstream TLS
 
 `ssl` describes the **site**: it is the flag ACME issues and renews a
@@ -650,8 +703,8 @@ Content-Type: application/json
 | PUT/DELETE | `/api/bot-patterns/:id` | Update / delete an operator bot pattern |
 | GET | `/api/bot-patterns/test` | Evaluate a `user_agent` against the live rule set |
 | GET/POST | `/api/hotlink-config` | Get / set anti-hotlink config |
-| GET/POST | `/api/lb-backends` | List / add load-balancer backends |
-| DELETE | `/api/lb-backends/:id` | Delete LB backend |
+| GET/POST | `/api/lb-backends` | List / add load-balancer backends (applied live; see "Backend pools") |
+| PUT/DELETE | `/api/lb-backends/:id` | Update (weight, enabled, address) / delete an LB backend |
 | GET/POST | `/api/certificates` | List / upload TLS certificates |
 | DELETE | `/api/certificates/:id` | Delete certificate |
 | GET | `/api/stats/overview` | Aggregated traffic statistics |

@@ -17,6 +17,7 @@ pub mod plugins;
 pub mod rules;
 pub mod security;
 pub mod server;
+pub mod sites;
 pub mod state;
 pub mod static_files;
 pub mod stats;
