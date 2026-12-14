@@ -1520,7 +1520,7 @@ impl WafEngine {
             return ControlFlow::Continue(AdmittedBody::default());
         };
         let lane1_reads = lane1 && !state.body_account_mut().passed();
-        let fed = feed_structured_body(ctx, state, window, lane1_reads, crs);
+        let mut fed = feed_structured_body(ctx, state, window, lane1_reads, crs);
         let media = content_type.map(body_processors::media_type).unwrap_or_default();
         let scanner = state.structured_mut();
         let facts = BodyWindowFacts {
@@ -1539,6 +1539,12 @@ impl WafEngine {
             state
                 .body_account_mut()
                 .window(&facts, limit, &config.body.opaque_types, config.lane1_body_budget);
+        // A body without a `Content-Type` that is text, not opaque and not a
+        // document, is read by the CRS as one anonymous parameter too, so the
+        // rules that read only parameters see it.
+        if let Some(members) = fed.crs.as_mut() {
+            members.undeclared_text = media.is_empty() && state.body_account_mut().class() == Some(BodyClass::Text);
+        }
         let admission = match outcome {
             WindowOutcome::Admitted(admission) => admission,
             WindowOutcome::OverLimit { data, class } => match policy {

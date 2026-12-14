@@ -1633,6 +1633,19 @@ struct RequestView<'a> {
     /// aside for the fields that read `ARGS_POST` (see
     /// [`Self::body_surface_applies`]).
     body_is_form: bool,
+    /// `true` when the body has no `Content-Type` and is text (B-undeclared):
+    /// no processor claims it upstream, which leaves it to `REQUEST_BODY`
+    /// only, and the rules that read just parameters, headers and cookies —
+    /// CRS-944150's `Log4Shell` lookup among them — never saw it. Such a body
+    /// is read as one anonymous `ARGS_POST` member as well, unless a JSON
+    /// document opened in it. In the body phase the engine decides it from
+    /// the request's body class ([`body_processors::StructuredWindow::undeclared_text`]),
+    /// so an opaque (binary) body stays out; a caller without request state
+    /// uses the same test on its one buffer: an untyped body other than a
+    /// `POST`'s is binary when it holds a NUL byte.
+    undeclared_text: bool,
+    /// Set when [`Self::args_post`] read the body as that anonymous member.
+    body_member: Cell<bool>,
     /// `XML:/*` and `XML://@*`, from the XML body processor.
     ///
     /// Built on first use and empty for every content type upstream would not
@@ -1736,6 +1749,13 @@ impl<'a> RequestView<'a> {
         at: Option<BodyWindow>,
     ) -> Self {
         let content_type = ctx.headers.get("content-type").map(String::as_str);
+        let undeclared_text = window.as_ref().map_or_else(
+            || {
+                content_type.is_none_or(|value| body_processors::media_type(value).is_empty())
+                    && (super::body_policy::is_post(&ctx.method) || !ctx.body_preview.contains(&0))
+            },
+            |window| window.undeclared_text,
+        );
         let (scanned, structured) = window.map_or((None, None), |window| {
             let members = WindowMembers {
                 args: Cell::new(window.args),
@@ -1782,6 +1802,8 @@ impl<'a> RequestView<'a> {
             query: percent_decode(&ctx.query, Plus::IsSpace),
             body,
             body_is_form: is_form_urlencoded(content_type),
+            undeclared_text,
+            body_member: Cell::new(false),
             xml: OnceCell::new(),
             args_get: OnceCell::new(),
             args_post,
@@ -1882,7 +1904,8 @@ impl<'a> RequestView<'a> {
     ///
     /// A body no processor claims contributes nothing here, which is exactly
     /// when upstream's CRS-901340 forces `REQUEST_BODY` instead — the surface
-    /// [`Self::body`] carries.
+    /// [`Self::body`] carries — except a body with no `Content-Type` at all
+    /// that is text: it is one anonymous member ([`Self::undeclared_text`]).
     ///
     /// Every processor's members are followed by their JSON-unescaped copies
     /// ([`ArgList`]).
@@ -1896,6 +1919,17 @@ impl<'a> RequestView<'a> {
             // A JSON body, routed by its type or sniffed by its first byte. An
             // urlencoded body that is really JSON gets both processors.
             args.extend(self.json_members().into_iter().map(|(name, value)| Arg { name, value }));
+            // An untyped text body no processor claimed: one anonymous member,
+            // decoded as `REQUEST_BODY` is. A name would put its line breaks
+            // in `ARGS_NAMES`, where CRS-921150 reads them as header
+            // injection.
+            if self.undeclared_text && args.is_empty() && !self.body.is_empty() {
+                args.push(Arg {
+                    name: String::new(),
+                    value: self.body.clone().into_owned(),
+                });
+                self.body_member.set(true);
+            }
             ArgList::new(args)
         })
     }
@@ -1928,8 +1962,23 @@ impl<'a> RequestView<'a> {
     /// handful whose variable list really is the whole request (`all`), and
     /// narrowing what *those* see is a separate decision with its own
     /// evidence — not a side effect of fixing the XML surface.
-    const fn body_surface_applies(&self, surfaces: Surfaces) -> bool {
-        surfaces.has(Surfaces::BODY) && !(self.body_is_form && surfaces.has(Surfaces::ARGS_POST))
+    ///
+    /// An untyped text body read as one anonymous `ARGS_POST` member
+    /// ([`Self::undeclared_text`]) stands aside the same way: the member is
+    /// the same decoded text.
+    fn body_surface_applies(&self, surfaces: Surfaces) -> bool {
+        if !surfaces.has(Surfaces::BODY) {
+            return false;
+        }
+        if !surfaces.has(Surfaces::ARGS_POST) || !(self.body_is_form || self.undeclared_text) {
+            return true;
+        }
+        if self.body_is_form {
+            return false;
+        }
+        // Whether the member was added is known once the members are built.
+        let _ = self.args_post();
+        !self.body_member.get()
     }
 
     /// `value` with `chain` applied, reusing this request's earlier answer for
@@ -8438,9 +8487,9 @@ Content-Disposition: form-data; name=\"file\"; filename=\"shell.php\"\r\n\r\n\
     /// body with no `=` in it is one `ARGS` member whose *name* is the whole
     /// payload, which is exactly what upstream's URLENCODED processor makes of
     /// it — and that is the surface the rule reads. A body sent with no
-    /// `Content-Type` at all populates only `REQUEST_BODY`, upstream included;
-    /// that gap is CRS's, not this engine's, and pretending otherwise is what
-    /// the `XML:/*` mis-mapping used to do.
+    /// `Content-Type` at all populates only `REQUEST_BODY` upstream; here an
+    /// untyped text body is also one anonymous `ARGS_POST` member (see
+    /// `an_untyped_text_body_is_one_anonymous_parameter`).
     #[test]
     fn php_webshell_upload_is_still_detected_in_the_request_phase() {
         let checker = OWASPCheck::from_directory(&crs_dir());
@@ -8461,6 +8510,59 @@ Content-Disposition: form-data; name=\"file\"; filename=\"shell.php\"\r\n\r\n\
                 "detection must come from a request-phase rule, not the 955 response set, got {id}"
             );
         }
+    }
+
+    /// An untyped text body is one anonymous `ARGS_POST` member as well as
+    /// `REQUEST_BODY`, and the whole-body surface stands aside for the fields
+    /// that read both; a sniffed JSON document keeps its own members, a
+    /// declared type its own processor, and an untyped non-`POST` body with a
+    /// NUL byte (opaque) stays out.
+    #[test]
+    fn an_untyped_text_body_is_one_anonymous_parameter() {
+        let members = |method: &str, headers: &[(&str, &str)], body: &str| {
+            let ctx = probe(method, "/api", "", headers, body, 1);
+            let view = RequestView::new(&ctx);
+            let args: Vec<(String, String)> = view
+                .args_post()
+                .members
+                .iter()
+                .map(|arg| (arg.name.clone(), arg.value.clone()))
+                .collect();
+            (
+                args,
+                view.body_surface_applies(Surfaces(Surfaces::BODY | Surfaces::ARGS_POST)),
+            )
+        };
+        let (args, blob) = members("GET", &[], "line one\n${jndi:ldap://x/a}");
+        assert_eq!(args, [(String::new(), "line one\n${jndi:ldap://x/a}".to_owned())]);
+        assert!(!blob, "the member carries the body; the blob stands aside");
+
+        let (args, blob) = members("POST", &[], "a%20b+c");
+        assert_eq!(
+            args,
+            [(String::new(), "a b c".to_owned())],
+            "decoded as REQUEST_BODY is"
+        );
+        assert!(!blob);
+
+        let (args, blob) = members("POST", &[], r#"{"q":"x"}"#);
+        assert_eq!(
+            args,
+            [("q".to_owned(), "x".to_owned())],
+            "a sniffed document keeps its members"
+        );
+        assert!(blob);
+
+        let (args, blob) = members("POST", &[("content-type", "text/plain")], "hello");
+        assert!(args.is_empty(), "a declared type keeps its processor");
+        assert!(blob);
+
+        let (args, blob) = members("GET", &[], "bin\u{0}ary");
+        assert!(args.is_empty(), "an opaque untyped body is not a parameter");
+        assert!(blob);
+
+        let (args, _) = members("GET", &[], "");
+        assert!(args.is_empty(), "no body, no member");
     }
 
     /// A representative `pm_from_file` rule from the shipped set actually fires.

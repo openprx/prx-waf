@@ -346,6 +346,11 @@ pub(crate) struct BodyAccount {
 }
 
 impl BodyAccount {
+    /// The body's class, once its first window with bytes decided it.
+    pub(crate) const fn class(&self) -> Option<BodyClass> {
+        self.class
+    }
+
     /// A request that has sent no body yet.
     pub(crate) const fn new() -> Self {
         Self {

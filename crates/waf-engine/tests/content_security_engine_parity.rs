@@ -735,10 +735,8 @@ async fn minimal_pack_fallthrough_crs_only_blocks_by_owasp() {
 }
 
 /// The same fall-through on the full CRS: CRS-944150 reads the request
-/// arguments, so the payload is sent as a form field. (The minimal pack's
-/// `Log4Shell` rule reads every surface, the raw untyped body included; the CRS
-/// rule, like upstream's, reads arguments, headers and cookies, so an untyped
-/// GET body is not its input.)
+/// arguments, here a form field. (An untyped text body is one anonymous
+/// argument too; `crs_undeclared_body.rs` covers that case.)
 #[tokio::test]
 #[ignore = "requires live Postgres; run with --ignored"]
 async fn full_crs_fallthrough_crs_only_blocks_by_owasp() {

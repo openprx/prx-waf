@@ -364,6 +364,12 @@ pub struct StructuredWindow {
     /// [`MultipartWindow::reading_bytes`]. The CRS body budget counts it
     /// with the window's bytes (`docs/dos-budget.md` §2.3).
     pub reading_bytes: u64,
+    /// The body has no `Content-Type` and its request is classed `text`
+    /// (not opaque, no JSON or XML document opened): the CRS reads the
+    /// window as one anonymous `ARGS_POST` member besides `REQUEST_BODY`.
+    /// Set by the engine once the window is classed; the scanner leaves it
+    /// `false`.
+    pub undeclared_text: bool,
 }
 
 /// Append one `name=value` entry to a Lane 1 rendering (B53 D8). A member
