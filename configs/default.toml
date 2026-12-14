@@ -773,6 +773,12 @@ cors_origins = []
 # `enable_builtin_scanner`, `[[rules.sources]]`). It is deliberately absent
 # here, because setting it would not change what the daemon does.
 #
+# `dir` and every relative `[[rules.sources]]` `path` are resolved against the
+# directory holding this file, never against the working directory, like
+# `[owasp] rules_dir`; unset, `dir` is `../rules` from here.
+# `PRXWAF_RULES_DIR` (absolute) overrides it; a directory that does not exist is
+# logged at ERROR with the path when the rule directory is read.
+#
 # `RuleManager` — the only consumer of those keys — is constructed by exactly
 # one CLI subcommand, `rules validate`, which parses a single file and reports
 # its errors (`crates/prx-waf/src/main.rs`). `sources list` and the `rules

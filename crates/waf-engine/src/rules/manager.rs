@@ -6,7 +6,7 @@ use std::sync::Arc;
 use parking_lot::RwLock;
 
 use anyhow::{Context, Result, bail};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use waf_common::config::RulesConfig;
 
@@ -22,7 +22,9 @@ use super::sources::{RuleLoadReport, RuleReloadReport, RuleSource};
 pub struct RuleManager {
     pub registry: Arc<RwLock<RuleRegistry>>,
     pub sources: Vec<RuleSource>,
-    pub rules_dir: PathBuf,
+    /// The resolved `[rules] dir`; `None` when the process runs without a
+    /// configuration file and `PRXWAF_RULES_DIR` is unset.
+    pub rules_dir: Option<PathBuf>,
     enable_builtin_owasp: bool,
     enable_builtin_bot: bool,
     enable_builtin_scanner: bool,
@@ -90,7 +92,7 @@ impl RuleManager {
         Self {
             registry: Arc::new(RwLock::new(RuleRegistry::new())),
             sources,
-            rules_dir: PathBuf::from(&config.dir),
+            rules_dir: config.dir.clone(),
             enable_builtin_owasp: config.enable_builtin_owasp,
             enable_builtin_bot: config.enable_builtin_bot,
             enable_builtin_scanner: config.enable_builtin_scanner,
@@ -120,10 +122,27 @@ impl RuleManager {
         report.sources_loaded += 1;
 
         // Load from rules directory
-        if self.rules_dir.is_dir() {
-            match self.load_from_dir(&self.rules_dir.clone()) {
+        match self.rules_dir.clone() {
+            Some(dir) if dir.is_dir() => match self.load_from_dir(&dir) {
                 Ok(sub) => report.merge(sub),
                 Err(e) => report.errors.push(format!("rules dir: {e}")),
+            },
+            Some(dir) => {
+                error!(
+                    path = %dir.display(),
+                    "rules directory does not exist; no rule file from it is loaded \
+                     (set [rules] dir relative to the config file, or PRXWAF_RULES_DIR)"
+                );
+                report
+                    .errors
+                    .push(format!("rules dir: {} does not exist", dir.display()));
+            }
+            None => {
+                error!(
+                    "no rules directory: the process has no configuration file and \
+                     PRXWAF_RULES_DIR is unset"
+                );
+                report.errors.push("rules dir: not configured".to_owned());
             }
         }
 

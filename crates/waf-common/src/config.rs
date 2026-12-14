@@ -247,7 +247,7 @@ pub struct AuditLogConfig {
     #[serde(default)]
     pub enabled: bool,
     /// Path of the live log file. Relative paths resolve against the working
-    /// directory, like `rules.dir`.
+    /// directory.
     #[serde(default = "default_audit_log_path")]
     pub path: String,
     /// Rotate the live file once it exceeds this many megabytes. `0` disables
@@ -641,12 +641,7 @@ impl OwaspConfig {
             .rules_dir
             .take()
             .unwrap_or_else(|| PathBuf::from(DEFAULT_OWASP_RULES_DIR));
-        let joined = if configured.is_absolute() {
-            configured
-        } else {
-            config_dir.join(configured)
-        };
-        self.rules_dir = Some(normalize_lexically(&joined));
+        self.rules_dir = Some(resolve_against(&config_dir, configured));
     }
 
     /// Reject a scoring model that cannot express a decision, a CRS body
@@ -887,9 +882,16 @@ const fn default_update_interval() -> u64 {
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RulesConfig {
-    /// Directory to watch for rule files
-    #[serde(default = "default_rules_dir")]
-    pub dir: String,
+    /// Directory of the rule files outside the CRS pack (`rules validate`,
+    /// [`crate::config::RulesConfig`] consumers). A relative value is resolved
+    /// against the directory holding the configuration file, never against
+    /// the working directory; unset means [`DEFAULT_RULES_DIR`] from there,
+    /// which is where the release tarball, both container images and every
+    /// compose file put it. [`load_config`] stores the resolved, absolute
+    /// path back here. `PRXWAF_RULES_DIR` (absolute) overrides it. `None`
+    /// only when the process runs without a configuration file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir: Option<PathBuf>,
     /// Enable file-system hot-reload
     #[serde(default = "default_hot_reload")]
     pub hot_reload: bool,
@@ -910,9 +912,10 @@ pub struct RulesConfig {
     pub sources: Vec<RuleSourceEntry>,
 }
 
-fn default_rules_dir() -> String {
-    "rules/".to_string()
-}
+/// Where the rule directory lives when `[rules] dir` is not set, relative to
+/// the directory of the configuration file.
+pub const DEFAULT_RULES_DIR: &str = "../rules";
+
 const fn default_hot_reload() -> bool {
     true
 }
@@ -926,7 +929,7 @@ const fn default_true() -> bool {
 impl Default for RulesConfig {
     fn default() -> Self {
         Self {
-            dir: default_rules_dir(),
+            dir: None,
             hot_reload: default_hot_reload(),
             reload_debounce_ms: default_debounce_ms(),
             enable_builtin_owasp: true,
@@ -935,6 +938,37 @@ impl Default for RulesConfig {
             sources: Vec::new(),
         }
     }
+}
+
+impl RulesConfig {
+    /// Resolve [`Self::dir`] and every relative `[[rules.sources]]` `path`
+    /// against the configuration file at `config_path`, the same way
+    /// [`OwaspConfig::resolve_rules_dir`] places the CRS pack.
+    ///
+    /// The working directory only turns a relative `config_path` into an
+    /// absolute one; it never moves the rule directory.
+    pub fn resolve_paths(&mut self, config_path: &Path) {
+        let config_dir = config_dir_of(config_path);
+        let configured = self.dir.take().unwrap_or_else(|| PathBuf::from(DEFAULT_RULES_DIR));
+        self.dir = Some(resolve_against(&config_dir, configured));
+        for source in &mut self.sources {
+            let Some(path) = source.path.as_deref() else {
+                continue;
+            };
+            let resolved = resolve_against(&config_dir, PathBuf::from(path));
+            // A path that is not valid UTF-8 cannot come out of TOML, so the
+            // join of two UTF-8 paths always converts back.
+            if let Some(text) = resolved.to_str() {
+                source.path = Some(text.to_owned());
+            }
+        }
+    }
+}
+
+/// `path` as written when absolute, else joined onto `base`; normalized.
+fn resolve_against(base: &Path, path: PathBuf) -> PathBuf {
+    let joined = if path.is_absolute() { path } else { base.join(path) };
+    normalize_lexically(&joined)
 }
 
 /// `CrowdSec` integration configuration.
@@ -2216,6 +2250,7 @@ pub fn load_config(path: &str) -> Result<AppConfig, ConfigError> {
     let mut config: AppConfig = toml::from_str(&content).map_err(|e| ConfigError::Parse(e.to_string()))?;
     config.validate().map_err(ConfigError::Validate)?;
     config.owasp.resolve_rules_dir(Path::new(path));
+    config.rules.resolve_paths(Path::new(path));
     Ok(config)
 }
 
@@ -2296,6 +2331,7 @@ fn parse_env_list(raw: &str) -> Vec<String> {
 /// | `PRXWAF_WORKER_THREADS` | `proxy.worker_threads` | integer, `0` = follow available CPUs |
 /// | `PRXWAF_OWASP_RULES_DIR` | `owasp.rules_dir` | absolute path |
 /// | `PRXWAF_OWASP_RULE_PACK` | `owasp.rule_pack` | `crs` or `minimal` |
+/// | `PRXWAF_RULES_DIR` | `rules.dir` | absolute path |
 /// | `PRXWAF_CLUSTER_JOIN_TOKEN` | `cluster.join_token` | string |
 /// | `PRXWAF_CLUSTER_MEMBERS` | `cluster.members` | comma-separated node ids |
 /// | `PRXWAF_CLUSTER_MAIN_ELIGIBLE` | `cluster.main_eligible` | comma-separated node ids |
@@ -2386,6 +2422,17 @@ where
             );
         }
         config.owasp.rules_dir = Some(normalize_lexically(&dir));
+    }
+    // The non-CRS rule directory follows the same rule as the pack above.
+    if let Some(v) = get("PRXWAF_RULES_DIR") {
+        let dir = PathBuf::from(v.trim());
+        if !dir.is_absolute() {
+            anyhow::bail!(
+                "environment variable PRXWAF_RULES_DIR must be an absolute path, got '{}'",
+                dir.display()
+            );
+        }
+        config.rules.dir = Some(normalize_lexically(&dir));
     }
     if let Some(v) = get("PRXWAF_OWASP_RULE_PACK") {
         config.owasp.rule_pack = match v.trim().to_ascii_lowercase().as_str() {
@@ -3177,6 +3224,17 @@ mod env_override_tests {
     /// too; the location must be absolute and the selection must be a known
     /// name, so a typo fails startup instead of loading something else.
     #[test]
+    fn rules_dir_env_override_applies_and_must_be_absolute() {
+        let mut cfg = AppConfig::default();
+        apply_env_overrides_from(&mut cfg, getter(&[("PRXWAF_RULES_DIR", "/opt/prx-waf/./rules")]))
+            .expect("override should apply");
+        assert_eq!(cfg.rules.dir, Some(PathBuf::from("/opt/prx-waf/rules")));
+        let err = apply_env_overrides_from(&mut cfg, getter(&[("PRXWAF_RULES_DIR", "rules")]))
+            .expect_err("a relative directory is refused");
+        assert!(err.to_string().contains("PRXWAF_RULES_DIR"), "{err}");
+    }
+
+    #[test]
     fn owasp_rule_pack_env_overrides_apply_and_refuse_bad_values() {
         let mut cfg = AppConfig::default();
         apply_env_overrides_from(
@@ -3762,6 +3820,48 @@ mod rule_pack_location_tests {
         let mut owasp = OwaspConfig::default();
         owasp.resolve_rules_dir(config);
         assert_eq!(owasp.rules_dir, Some(PathBuf::from("/srv/waf/rules/owasp-crs")));
+    }
+
+    /// `[rules] dir` defaults to `../rules` from the config directory: the
+    /// shipped config finds the shipped rule directory.
+    #[test]
+    fn the_default_rules_dir_is_found_next_to_the_config_directory() {
+        let config = repo_root().join("configs/default.toml");
+        let loaded = load_config(config.to_str().expect("utf-8 path")).expect("shipped config loads");
+        let dir = loaded.rules.dir.expect("load_config resolves the rule directory");
+        assert!(dir.is_absolute(), "{}", dir.display());
+        let expected = std::fs::canonicalize(repo_root().join("rules")).expect("shipped rules exist");
+        assert_eq!(std::fs::canonicalize(&dir).expect("resolved dir exists"), expected);
+    }
+
+    /// A relative `[rules] dir` and relative source paths are taken from the
+    /// config directory; absolute ones are kept; URLs are untouched.
+    #[test]
+    fn relative_and_absolute_rules_dir_and_source_resolution() {
+        let config = Path::new("/srv/waf/etc/prx-waf.toml");
+        let mut rules: RulesConfig = toml::from_str(
+            "dir = \"local/./rules\"\n\
+             [[sources]]\nname = \"a\"\npath = \"../extra/a.yaml\"\n\
+             [[sources]]\nname = \"b\"\npath = \"/var/rules/b\"\n\
+             [[sources]]\nname = \"c\"\nurl = \"https://example.com/r.yaml\"\n",
+        )
+        .expect("parses");
+        rules.resolve_paths(config);
+        assert_eq!(rules.dir, Some(PathBuf::from("/srv/waf/etc/local/rules")));
+        let paths: Vec<Option<&str>> = rules.sources.iter().map(|s| s.path.as_deref()).collect();
+        assert_eq!(paths, [Some("/srv/waf/extra/a.yaml"), Some("/var/rules/b"), None]);
+
+        let mut rules = RulesConfig {
+            dir: Some(PathBuf::from("/opt/prx-waf/rules")),
+            ..RulesConfig::default()
+        };
+        rules.resolve_paths(config);
+        assert_eq!(rules.dir, Some(PathBuf::from("/opt/prx-waf/rules")));
+
+        let mut rules = RulesConfig::default();
+        assert_eq!(rules.dir, None, "no configuration file, no directory");
+        rules.resolve_paths(config);
+        assert_eq!(rules.dir, Some(PathBuf::from("/srv/waf/rules")));
     }
 
     /// The `[owasp]` keys parse from TOML; the pack name is lowercase.

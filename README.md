@@ -284,7 +284,7 @@ cors_origins            = []
 
 # --- Rule Management ---
 [rules]
-dir                    = "rules/"   # rules directory to watch
+dir                    = "../rules" # relative to this config file; PRXWAF_RULES_DIR (absolute) overrides
 hot_reload             = true       # enable file watching
 reload_debounce_ms     = 500
 enable_builtin_owasp   = true       # built-in OWASP CRS subset
