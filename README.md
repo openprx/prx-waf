@@ -382,6 +382,18 @@ with a `runtime` object stating whether the change is live:
 `"applied": false` comes with a `reason`; the change is stored but the proxy
 does not serve it.
 
+**Hosts that do not resolve.** The admin API refuses a site or backend write
+whose `remote_host` or `backend_host` does not resolve from the node serving
+the API, with `400` and the message `… does not resolve from this node;
+nothing was stored`; nothing is stored. An IP address is never looked up. A
+name that stops resolving later, or one in the config file or written before
+this check, never stops the proxy: a pool member that does not resolve is
+skipped and marked down until it resolves again (the health check re-resolves
+every name every 10 seconds), a site whose only upstream does not resolve
+answers `502`, every other site is served, and startup logs a warning naming
+each such host. On the request path the warning is rate-limited to one line
+every 10 seconds.
+
 **Precedence.** A config-file site owns its route. When the config file and the
 database both define a site on the same `host:port`, the config-file site is
 served, the database site is not (and gets no pool), startup logs a warning

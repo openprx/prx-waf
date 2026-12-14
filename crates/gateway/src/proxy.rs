@@ -31,6 +31,7 @@ use crate::response::{
 use crate::router::HostRouter;
 use crate::ssl::ChallengeStore;
 use crate::upgrade::{declares_body, is_websocket_upgrade, relays_switch};
+use crate::upstream_addr;
 use crate::upstream_timeout::{UpstreamTimeouts, is_streaming_request};
 
 /// Pingora-based reverse proxy with WAF integration
@@ -694,13 +695,27 @@ impl ProxyHttp for WafProxy {
         // Multi-backend path: if this host has a registered load balancer, pick a
         // backend from the pool. The client IP (already resolved in
         // `request_filter`) feeds the IpHash strategy for sticky sessions.
+        //
+        // Every peer is built from a resolved `SocketAddr`, never from a name:
+        // `HttpPeer::new` resolves a name itself and panics when it does not
+        // resolve. A pool member whose host does not resolve is marked
+        // unhealthy (the health check marks it healthy again once it resolves)
+        // and the next member is tried, at most once per member.
         if let Some(lb) = self.lb_registry.get(&host_config.code) {
             let client_ip = ctx
                 .request_ctx
                 .as_ref()
                 .map_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), |c| c.client_ip);
 
-            if let Some(backend) = lb.select_backend(client_ip) {
+            for _ in 0..lb.all_backends().len() {
+                let Some(backend) = lb.select_backend(client_ip) else {
+                    break;
+                };
+                let Some(peer_addr) = backend.socket_addr().await else {
+                    backend.set_healthy(false);
+                    upstream_addr::report_unresolvable(&backend.host, "Backend");
+                    continue;
+                };
                 // Track the active connection for Least-Connections accounting;
                 // released in `logging`. Guard against a retry re-entering this
                 // callback by releasing any previously selected backend first.
@@ -708,28 +723,39 @@ impl ProxyHttp for WafProxy {
                     prev.release_connection();
                 }
                 backend.acquire_connection();
-                let upstream_addr = backend.addr();
                 let sni = backend.host.clone();
                 ctx.selected_backend = Some(backend);
 
                 // Per request, so `debug`: at `info` (what the shipped unit
                 // runs) a request flood becomes a log flood as well.
-                debug!("Proxying {} → {} (load-balanced)", host_config.host, upstream_addr);
-                let mut peer = HttpPeer::new(&upstream_addr, use_tls, sni);
+                debug!("Proxying {} → {} (load-balanced)", host_config.host, peer_addr);
+                let mut peer = HttpPeer::new(peer_addr, use_tls, sni);
                 self.upstream_timeouts.apply(&mut peer, streaming);
                 return Ok(Box::new(peer));
             }
-            // Empty / fully-drained pool → fall through to the single backend.
-            warn!(
+            // Empty pool, or no member resolves → fall through to the single
+            // backend. Per request, so `debug`; an unresolvable member is
+            // reported (rate-limited) above.
+            debug!(
                 "Load balancer for host {} returned no backend; using single upstream",
                 host_config.host
             );
         }
 
-        // Single-backend path (unchanged, backward compatible).
-        let upstream_addr = format!("{}:{}", host_config.remote_host, host_config.remote_port);
-        debug!("Proxying {} → {}", host_config.host, upstream_addr);
-        let mut peer = HttpPeer::new(&upstream_addr, use_tls, host_config.remote_host.clone());
+        // Single-backend path (unchanged, backward compatible). A name is looked
+        // up here, asynchronously; one that does not resolve is a failed
+        // upstream (502), not a panic.
+        let Some(peer_addr) = upstream_addr::resolve(&host_config.remote_host, host_config.remote_port).await else {
+            upstream_addr::report_unresolvable(&host_config.remote_host, "Upstream");
+            // `HTTPStatus(502)`: a bare error type would be answered 500, and
+            // this is an upstream that cannot be reached, not a fault here.
+            return Err(pingora_core::Error::explain(
+                pingora_core::ErrorType::HTTPStatus(502),
+                "upstream host does not resolve",
+            ));
+        };
+        debug!("Proxying {} → {}", host_config.host, peer_addr);
+        let mut peer = HttpPeer::new(peer_addr, use_tls, host_config.remote_host.clone());
         self.upstream_timeouts.apply(&mut peer, streaming);
         Ok(Box::new(peer))
     }

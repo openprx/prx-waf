@@ -184,6 +184,21 @@ impl SiteRuntime {
              file), {} load-balanced pool(s)",
             summary.config_sites, summary.database_sites, summary.shadowed, summary.pools,
         );
+        // Name every upstream and backend host that does not resolve, in the
+        // background so a slow resolver cannot hold startup up. Such a host
+        // does not stop anything: the proxy answers 502 for a site whose
+        // upstream cannot be reached and skips a pool member it cannot reach.
+        let served = self.router.list();
+        tokio::spawn(async move {
+            for (site, host) in unresolvable_hosts(&served).await {
+                warn!(
+                    site = %site,
+                    host = %host,
+                    "Upstream or backend host does not resolve; the proxy skips it (502 when a site has no other \
+                     upstream) until it resolves"
+                );
+            }
+        });
         Ok(summary)
     }
 
@@ -283,6 +298,25 @@ impl SiteRuntime {
     }
 }
 
+/// Every `(site, host)` among the upstreams and pool members of `sites`
+/// whose host does not resolve.
+pub async fn unresolvable_hosts(sites: &[Arc<HostConfig>]) -> Vec<(String, String)> {
+    let mut missing = Vec::new();
+    for site in sites {
+        let name = format!("{}:{}", site.host, site.port);
+        let hosts = std::iter::once((site.remote_host.as_str(), site.remote_port))
+            .chain(site.backends.iter().map(|b| (b.host.as_str(), b.port)));
+        for (host, port) in hosts {
+            if gateway::upstream_addr::resolve(host, port).await.is_none()
+                && !missing.iter().any(|(s, h): &(String, String)| *s == name && h == host)
+            {
+                missing.push((name.clone(), host.to_owned()));
+            }
+        }
+    }
+    missing
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -375,5 +409,25 @@ mod tests {
         assert!(sites.pools.get("db1").is_none());
         sites.remove_db_site("cfg-1-not-a-db-site").await;
         assert_eq!(sites.router.resolve("shop.test").unwrap().code, "cfg-1");
+    }
+
+    #[tokio::test]
+    async fn unresolvable_upstreams_and_members_are_named() {
+        let mut bad = site("cfg-1", "bad.test", 80, vec![backend(2)]);
+        bad.remote_host = "origin.invalid".to_owned();
+        bad.backends.push(BackendConfig {
+            host: "pool.invalid".to_owned(),
+            port: 8080,
+            weight: 1,
+        });
+        let good = site("db1", "good.test", 80, vec![backend(3)]);
+        let named = unresolvable_hosts(&[Arc::new(bad), Arc::new(good)]).await;
+        assert_eq!(
+            named,
+            vec![
+                ("bad.test:80".to_owned(), "origin.invalid".to_owned()),
+                ("bad.test:80".to_owned(), "pool.invalid".to_owned()),
+            ]
+        );
     }
 }

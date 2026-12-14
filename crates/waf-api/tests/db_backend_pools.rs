@@ -18,6 +18,13 @@
 //!
 //! Before A04 every request of every step went to `A`.
 //!
+//! Hosts that do not resolve (names under `.invalid`, RFC 2606) are covered
+//! by two more tests: the admin API refuses them before storing anything, and
+//! a stored backend that does not resolve (written before the check, or a
+//! name that stopped resolving) is skipped, live and after a restart, while a
+//! config-file site whose upstream does not resolve answers 502 and leaves the
+//! other sites served.
+//!
 //! Needs a live Postgres, like the other DB-gated suites:
 //!
 //! ```text
@@ -56,6 +63,7 @@ use waf_common::HostConfig;
 use waf_engine::checks::content_security::Lane2Clock;
 use waf_engine::{PluginManager, RuntimeContentSecurityConfig, WafEngine, WafEngineConfig};
 use waf_storage::Database;
+use waf_storage::models::CreateLbBackend;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 type Fallible<T> = Result<T, Box<dyn std::error::Error>>;
@@ -292,8 +300,8 @@ fn api(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-/// Send `body` to `uri`; the response body, which must come with 200.
-fn call(app: &Router, method: &str, uri: &str, body: &Value) -> Fallible<Value> {
+/// Send `body` to `uri`; the status and the response body.
+fn call_status(app: &Router, method: &str, uri: &str, body: &Value) -> Fallible<(StatusCode, Value)> {
     let request = Request::builder()
         .method(method)
         .uri(uri)
@@ -302,7 +310,12 @@ fn call(app: &Router, method: &str, uri: &str, body: &Value) -> Fallible<Value> 
     let response = runtime()?.block_on(app.clone().oneshot(request))?;
     let status = response.status();
     let bytes = runtime()?.block_on(axum::body::to_bytes(response.into_body(), 1 << 20))?;
-    let value: Value = serde_json::from_slice(&bytes)?;
+    Ok((status, serde_json::from_slice(&bytes)?))
+}
+
+/// Send `body` to `uri`; the response body, which must come with 200.
+fn call(app: &Router, method: &str, uri: &str, body: &Value) -> Fallible<Value> {
+    let (status, value) = call_status(app, method, uri, body)?;
     if status != StatusCode::OK {
         return Err(format!("{method} {uri} answered {status}: {value}").into());
     }
@@ -564,6 +577,178 @@ fn database_backend_pools_drive_live_traffic() -> TestResult {
     let (status, body) = get(&gateway, &site, "/product/after-delete")?;
     assert_eq!(status, 404, "a deleted site is not served: {body}");
 
+    drop(gateway);
+    Ok(())
+}
+
+/// A site created through the API with upstream `origin`; its id and code.
+fn create_site(app: &Router, site: &str, origin: &NamedOrigin) -> Fallible<(String, String)> {
+    let created = call(
+        app,
+        "POST",
+        "/api/hosts",
+        &json!({
+            "host": site, "port": 80, "ssl": false, "guard_status": true,
+            "remote_host": "127.0.0.1", "remote_port": origin.port,
+            "start_status": true, "log_only_mode": false
+        }),
+    )?;
+    let id = created["data"]["id"].as_str().ok_or("no host id")?.to_owned();
+    let code = created["data"]["code"].as_str().ok_or("no host code")?.to_owned();
+    Ok((id, code))
+}
+
+#[test]
+#[ignore = "requires live Postgres; run with DATABASE_URL and --ignored"]
+fn the_api_refuses_hosts_that_do_not_resolve() -> TestResult {
+    let rt = runtime()?;
+    let db = Arc::new(rt.block_on(Database::connect(&database_url(), 4))?);
+    rt.block_on(db.migrate())?;
+    let engine = engine(&db)?;
+    let origin_a = NamedOrigin::start("A")?;
+    let origin_b = NamedOrigin::start("B")?;
+    let tag = uuid::Uuid::new_v4().simple().to_string();
+    let site = format!("a04-dns-{}.test", tag.get(..12).unwrap_or_default());
+    let sites = Arc::new(SiteRuntime::with_health_interval(
+        Arc::new(HostRouter::new()),
+        HEALTH_INTERVAL,
+    ));
+    let app = api(state(&db, &engine, &sites));
+
+    // A new site whose upstream does not resolve: refused, nothing stored.
+    let before = rt.block_on(db.list_hosts())?.len();
+    let (status, reply) = call_status(
+        &app,
+        "POST",
+        "/api/hosts",
+        &json!({
+            "host": format!("bad-{site}"), "port": 80, "ssl": false, "guard_status": true,
+            "remote_host": "origin.invalid", "remote_port": 8080,
+            "start_status": true, "log_only_mode": false
+        }),
+    )?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+    assert!(reply.to_string().contains("does not resolve"), "{reply}");
+    assert_eq!(rt.block_on(db.list_hosts())?.len(), before, "nothing is stored");
+
+    let (host_id, code) = create_site(&app, &site, &origin_a)?;
+    let (status, reply) = call_status(
+        &app,
+        "PUT",
+        &format!("/api/hosts/{host_id}"),
+        &json!({ "remote_host": "origin.invalid" }),
+    )?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+
+    // A backend that does not resolve: refused, nothing stored.
+    let (status, reply) = call_status(
+        &app,
+        "POST",
+        "/api/lb-backends",
+        &json!({ "host_code": code, "backend_host": "backend.invalid", "backend_port": 8080 }),
+    )?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+    assert!(reply.to_string().contains("does not resolve"), "{reply}");
+    assert!(
+        rt.block_on(db.list_lb_backends(Some(&code)))?.is_empty(),
+        "nothing is stored"
+    );
+
+    let (id_b, _) = add_backend(&app, &code, &origin_b, 1)?;
+    let (status, reply) = call_status(
+        &app,
+        "PUT",
+        &format!("/api/lb-backends/{id_b}"),
+        &json!({ "backend_host": "backend.invalid" }),
+    )?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+
+    // The refused writes changed nothing live: the site still uses its pool.
+    let gateway = start_gateway(&sites, &engine)?;
+    let counts = split(&gateway, &site, "after-refusals")?;
+    assert_eq!(hits(&counts, &origin_b), REQUESTS, "{counts:?}");
+
+    call(&app, "DELETE", &format!("/api/lb-backends/{id_b}"), &Value::Null)?;
+    call(&app, "DELETE", &format!("/api/hosts/{host_id}"), &Value::Null)?;
+    drop(gateway);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires live Postgres; run with DATABASE_URL and --ignored"]
+fn unresolvable_backends_are_skipped_live_and_after_a_restart() -> TestResult {
+    let rt = runtime()?;
+    let db = Arc::new(rt.block_on(Database::connect(&database_url(), 4))?);
+    rt.block_on(db.migrate())?;
+    let engine = engine(&db)?;
+    let origin_a = NamedOrigin::start("A")?;
+    let origin_b = NamedOrigin::start("B")?;
+    let tag = uuid::Uuid::new_v4().simple().to_string();
+    let site = format!("a04-skip-{}.test", tag.get(..12).unwrap_or_default());
+
+    let sites = Arc::new(SiteRuntime::with_health_interval(
+        Arc::new(HostRouter::new()),
+        HEALTH_INTERVAL,
+    ));
+    let app = api(state(&db, &engine, &sites));
+    let gateway = start_gateway(&sites, &engine)?;
+    let (host_id, code) = create_site(&app, &site, &origin_a)?;
+    let (id_b, _) = add_backend(&app, &code, &origin_b, 1)?;
+
+    // A stored backend that does not resolve: a row written before the API
+    // checked names, or a name that has stopped resolving since.
+    let bad = rt.block_on(db.create_lb_backend(CreateLbBackend {
+        host_code: code.clone(),
+        backend_host: "backend.invalid".into(),
+        backend_port: 8080,
+        weight: Some(1),
+        enabled: Some(true),
+        health_check_url: None,
+        health_check_interval_secs: None,
+    }))?;
+    let outcome = rt.block_on(sites.apply_db_site(&db, &code))?;
+    assert!(outcome.applied, "{outcome:?}");
+    let counts = split(&gateway, &site, "one-member-unresolvable")?;
+    assert_eq!(hits(&counts, &origin_b), REQUESTS, "{counts:?}");
+
+    // Restart with a config-file site whose upstream and pool do not resolve.
+    drop(gateway);
+    drop(app);
+    drop(sites);
+    let bad_site = format!("a04-bad-{}.test", tag.get(..12).unwrap_or_default());
+    let config_site = HostConfig {
+        code: format!("cfg-{}", tag.get(..8).unwrap_or_default()),
+        host: bad_site.clone(),
+        port: 80,
+        remote_host: "origin.invalid".into(),
+        remote_port: 8080,
+        is_enable_load_balance: true,
+        backends: vec![waf_common::BackendConfig {
+            host: "pool.invalid".into(),
+            port: 8080,
+            weight: 1,
+        }],
+        ..HostConfig::default()
+    };
+    let sites = Arc::new(SiteRuntime::with_health_interval(
+        Arc::new(HostRouter::new()),
+        HEALTH_INTERVAL,
+    ));
+    rt.block_on(sites.load(&db, vec![config_site]))?;
+    let app = api(state(&db, &engine, &sites));
+    let gateway = start_gateway(&sites, &engine)?;
+    let counts = split(&gateway, &site, "restart-one-member-unresolvable")?;
+    assert_eq!(hits(&counts, &origin_b), REQUESTS, "{counts:?}");
+    for i in 0..3 {
+        let (status, body) = get(&gateway, &bad_site, &format!("/product/bad/{i}"))?;
+        assert_eq!(status, 502, "a site with no upstream that resolves answers 502: {body}");
+    }
+    let counts = split(&gateway, &site, "other-sites-still-served")?;
+    assert_eq!(hits(&counts, &origin_b), REQUESTS, "{counts:?}");
+
+    rt.block_on(db.delete_lb_backend(bad.id))?;
+    call(&app, "DELETE", &format!("/api/lb-backends/{id_b}"), &Value::Null)?;
+    call(&app, "DELETE", &format!("/api/hosts/{host_id}"), &Value::Null)?;
     drop(gateway);
     Ok(())
 }

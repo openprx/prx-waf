@@ -23,6 +23,16 @@
   start. Backend writes are now checked before they are stored: the site must
   exist, the port must be 1 to 65535, the weight 1 to 10000, the host a
   hostname, an IPv4 address or a bracketed IPv6 address, and one site cannot
-  list the same `host:port` twice. In a cluster, site and backend changes are
-  not pushed to workers; a worker picks them up from the database when it
-  starts.
+  list the same `host:port` twice. A site or backend write whose
+  `remote_host` or `backend_host` does not resolve from the node is refused with
+  `400` and nothing is stored. A host that does not resolve can no longer take
+  down requests: the proxy handed Pingora a `host:port` string, which Pingora
+  resolves with the blocking resolver and panics on when the name does not
+  resolve, so every request that picked such an upstream or pool member was
+  dropped. Every peer is now built from an address resolved without panicking
+  (an IP address without a lookup); a pool member that does not resolve is
+  skipped and marked down until the health check, which re-resolves names
+  every 10 seconds, finds it again, a site whose only upstream does not
+  resolve answers `502`, and startup names each such host in a warning while
+  serving every other site. In a cluster, site and backend changes are not
+  pushed to workers; a worker picks them up from the database when it starts.

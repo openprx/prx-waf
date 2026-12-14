@@ -8,7 +8,7 @@
 //!
 //! Health checks run as a background Tokio task (TCP connect).
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -19,6 +19,8 @@ use dashmap::DashMap;
 use tracing::{debug, info, warn};
 
 use waf_common::{BackendConfig, LoadBalanceStrategy};
+
+use crate::upstream_addr;
 
 // ── Backend ───────────────────────────────────────────────────────────────────
 
@@ -31,22 +33,51 @@ pub struct Backend {
     pub is_healthy: Arc<std::sync::atomic::AtomicBool>,
     /// Active connection counter (Least Connections strategy)
     pub active_connections: Arc<AtomicUsize>,
+    /// The address `host` last resolved to: set at once for an IP literal,
+    /// refreshed by every health check for a name, so the request path dials
+    /// an address instead of looking the name up. `None` until a name first
+    /// resolves, and again once it stops resolving.
+    resolved: Arc<RwLock<Option<SocketAddr>>>,
 }
 
 impl Backend {
     pub fn new(id: impl Into<String>, host: impl Into<String>, port: u16, weight: u32) -> Self {
+        let host = host.into();
+        let resolved = upstream_addr::ip_literal(&host).map(|ip| SocketAddr::new(ip, port));
         Self {
             id: id.into(),
-            host: host.into(),
+            host,
             port,
             weight,
             is_healthy: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             active_connections: Arc::new(AtomicUsize::new(0)),
+            resolved: Arc::new(RwLock::new(resolved)),
         }
     }
 
     pub fn addr(&self) -> String {
         format!("{}:{}", self.host, self.port)
+    }
+
+    /// The address to dial: the cached one, else a lookup now (whose answer
+    /// is cached). `None` when the host does not resolve.
+    pub async fn socket_addr(&self) -> Option<SocketAddr> {
+        let cached = *self.resolved.read();
+        if cached.is_some() {
+            return cached;
+        }
+        let addr = upstream_addr::resolve(&self.host, self.port).await;
+        if addr.is_some() {
+            *self.resolved.write() = addr;
+        }
+        addr
+    }
+
+    /// Look the host up again and cache the answer (`None` included).
+    async fn refresh_addr(&self) -> Option<SocketAddr> {
+        let addr = upstream_addr::resolve(&self.host, self.port).await;
+        *self.resolved.write() = addr;
+        addr
     }
 
     pub fn is_healthy(&self) -> bool {
@@ -346,19 +377,38 @@ impl Default for LoadBalancerRegistry {
 
 /// Run a TCP health check against `host:port`.
 ///
-/// Returns `true` if the connection succeeds within `timeout`.
+/// Returns `true` if the host resolves and the connection succeeds within
+/// `timeout`. A host that does not resolve is unhealthy, never a panic.
 pub async fn tcp_health_check(host: &str, port: u16, timeout: Duration) -> bool {
-    match tokio::time::timeout(timeout, tokio::net::TcpStream::connect(format!("{host}:{port}"))).await {
+    let Some(addr) = upstream_addr::resolve(host, port).await else {
+        debug!("Health check {host}:{port}: host does not resolve");
+        return false;
+    };
+    tcp_connect_check(addr, timeout).await
+}
+
+async fn tcp_connect_check(addr: SocketAddr, timeout: Duration) -> bool {
+    match tokio::time::timeout(timeout, tokio::net::TcpStream::connect(addr)).await {
         Ok(Ok(_)) => true,
         Ok(Err(e)) => {
-            debug!("Health check {host}:{port} failed: {e}");
+            debug!("Health check {addr} failed: {e}");
             false
         }
         Err(_) => {
-            debug!("Health check {host}:{port} timed out");
+            debug!("Health check {addr} timed out");
             false
         }
     }
+}
+
+/// One health check of `backend`: resolve its host again (refreshing the
+/// address the request path dials), then connect to it.
+async fn check_backend(backend: &Backend, timeout: Duration) -> bool {
+    let Some(addr) = backend.refresh_addr().await else {
+        upstream_addr::report_unresolvable(&backend.host, "Backend");
+        return false;
+    };
+    tcp_connect_check(addr, timeout).await
 }
 
 /// Spawn a background health-check task for a `LoadBalancer`.
@@ -372,7 +422,7 @@ pub fn spawn_health_checker(lb: Arc<LoadBalancer>, interval: Duration) -> tokio:
 
             let backends = lb.all_backends();
             for backend in &backends {
-                let healthy = tcp_health_check(&backend.host, backend.port, timeout).await;
+                let healthy = check_backend(backend, timeout).await;
                 let was_healthy = backend.is_healthy();
                 backend.set_healthy(healthy);
 
@@ -611,5 +661,32 @@ mod tests {
         let healthy: Vec<String> = lb.healthy_backends().iter().map(Backend::addr).collect();
         assert_eq!(healthy, vec![format!("127.0.0.1:{open}")]);
         drop(listener);
+    }
+
+    #[tokio::test]
+    async fn health_task_marks_an_unresolvable_backend_unhealthy() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let open = listener.local_addr().unwrap().port();
+        let registry = LoadBalancerRegistry::new();
+        let lb = pool(&[("127.0.0.1", open), ("backend.invalid", 8080)]);
+        registry.replace_pool("h", Arc::clone(&lb), Duration::from_millis(20));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while lb.healthy_backends().len() != 1 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let healthy: Vec<String> = lb.healthy_backends().iter().map(Backend::addr).collect();
+        assert_eq!(healthy, vec![format!("127.0.0.1:{open}")]);
+        drop(listener);
+    }
+
+    #[tokio::test]
+    async fn socket_addr_is_cached_for_literals_and_none_for_unresolvable_names() {
+        let literal = Backend::new("l", "127.0.0.1", 81, 1);
+        assert_eq!(literal.socket_addr().await, Some("127.0.0.1:81".parse().unwrap()));
+        let name = Backend::new("n", "localhost", 82, 1);
+        assert!(name.socket_addr().await.is_some_and(|a| a.port() == 82));
+        let broken = Backend::new("b", "backend.invalid", 83, 1);
+        assert_eq!(broken.socket_addr().await, None);
+        assert!(!tcp_health_check("backend.invalid", 83, Duration::from_secs(1)).await);
     }
 }

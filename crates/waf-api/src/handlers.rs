@@ -443,6 +443,7 @@ pub async fn create_host(State(state): State<Arc<AppState>>, Json(body): Json<Va
     if !(1..=65535).contains(&req.remote_port) {
         return Err(ApiError::BadRequest("remote_port must be between 1 and 65535".into()));
     }
+    check_resolves("remote_host", &req.remote_host).await?;
 
     let host = state.db.create_host(req).await?;
     let runtime = apply_site(&state, &host.code).await;
@@ -465,6 +466,9 @@ pub async fn update_host(
         && !(1..=65535).contains(&remote_port)
     {
         return Err(ApiError::BadRequest("remote_port must be between 1 and 65535".into()));
+    }
+    if let Some(remote_host) = &req.remote_host {
+        check_resolves("remote_host", remote_host).await?;
     }
 
     let host = state
@@ -886,6 +890,7 @@ pub async fn create_lb_backend(
         req.weight,
         req.health_check_interval_secs,
     )?;
+    check_resolves("backend_host", req.backend_host.trim()).await?;
     if state.db.get_host_by_code(&req.host_code).await?.is_none() {
         return Err(ApiError::BadRequest(format!(
             "host_code {} names no site stored by the admin API",
@@ -913,6 +918,9 @@ pub async fn update_lb_backend(
         req.weight,
         req.health_check_interval_secs,
     )?;
+    if let Some(host) = &req.backend_host {
+        check_resolves("backend_host", host.trim()).await?;
+    }
     let current = state
         .db
         .get_lb_backend(id)
@@ -978,6 +986,20 @@ fn check_backend_fields(
         ));
     }
     Ok(())
+}
+
+/// Refuse, before anything is stored, an upstream or backend host that does
+/// not resolve from this node: the proxy (same process) could not dial it.
+/// An IP literal passes without a lookup. A name that stops resolving later
+/// is handled at run time: the proxy skips it and the health check marks it
+/// down.
+async fn check_resolves(field: &str, host: &str) -> ApiResult<()> {
+    if gateway::upstream_addr::resolve(host, 0).await.is_some() {
+        return Ok(());
+    }
+    Err(ApiError::BadRequest(format!(
+        "{field} {host} does not resolve from this node; nothing was stored"
+    )))
 }
 
 /// A backend host the proxy can dial as `host:port`: a hostname, an IPv4
