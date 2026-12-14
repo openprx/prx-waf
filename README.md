@@ -15,7 +15,7 @@ PRX-WAF is a production-ready Web Application Firewall proxy built on [Pingora](
 
 ## Features
 
-- **Pingora reverse proxy** — HTTP/1.1, HTTP/2, HTTP/3 via QUIC (Quinn); weighted round-robin load balancing
+- **Pingora reverse proxy** — HTTP/1.1, HTTP/2, HTTP/3 via QUIC (Quinn); weighted round-robin load balancing; one site runtime (pools, cache, response checks, timeouts) on every protocol ([docs/protocol-matrix.md](docs/protocol-matrix.md))
 - **10+ attack detection checkers** — SQL injection, XSS, RFI/LFI, SSRF, path traversal, command injection, scanner detection, protocol violations
 - **libinjection-based SQLi/XSS detection** — battle-tested libinjection fingerprint engine for accurate SQL injection and XSS detection with low false-positive rates
 - **SSRF protection** — URL validation with public-IP enforcement and scheme-allowlist modes; blocks requests to RFC-1918 / loopback / link-local addresses
@@ -468,6 +468,15 @@ Leaving `upstream_ssl` unset keeps the old behaviour exactly — it falls back t
 that really was encrypted is not silently downgraded. Every host still relying
 on that fallback is named in a warning at startup; setting `upstream_ssl` either
 way silences it.
+
+### HTTP/3 and the other protocols
+
+HTTP/3 serves a site with the same runtime as HTTP/1.1 and HTTP/2: the same
+backend pool pick, response cache, response-phase detectors, upstream timeouts
+and logs. Where it differs (it buffers bodies, never reads `X-Forwarded-For`,
+and drops its connections on a graceful upgrade), and the one combination
+refused at config load (`[proxy.upstream_timeouts] write_ms` with HTTP/3
+enabled), are listed in [docs/protocol-matrix.md](docs/protocol-matrix.md).
 
 ### HTTP/3 on a non-default port
 

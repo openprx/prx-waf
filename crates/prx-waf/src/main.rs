@@ -2432,6 +2432,32 @@ fn run_server(config: &AppConfig, taking_over: bool) -> anyhow::Result<()> {
         });
     }
 
+    // ── Response-phase detectors ──────────────────────────────────────────────
+    // The CRS check is registered here, and only when it actually has
+    // response-phase rules loaded. That condition is the whole contract of the
+    // response path: `ResponseCheckSet::is_empty()` gates every response-phase
+    // action in the gateway, so a deployment whose rule directory carries no
+    // `RESPONSE-95x` file keeps the exact response path it had before response
+    // inspection existed — nothing gated, nothing folded, nothing buffered.
+    //
+    // Built before the HTTP/3 listener starts, which serves the same set.
+    let response_checks = Arc::new({
+        let owasp = Arc::clone(engine.owasp_check());
+        let count = owasp.response_rule_count();
+        if count == 0 {
+            info!("Response-phase WAF: no CRS response rules loaded — response inspection stays off");
+            ResponseCheckSet::new()
+        } else {
+            let policy = gateway::response_inspection_policy();
+            info!(
+                "Response-phase WAF: {count} CRS response rule(s) armed in {:?} mode \
+                 (PRXWAF_RESPONSE_INSPECT_MODE), inspecting up to {} body bytes per response",
+                policy.mode, policy.max_total_bytes,
+            );
+            ResponseCheckSet::from_checks(vec![Box::new(owasp)])
+        }
+    });
+
     // HTTP/3 is off for a zero-config single node. `[http3] enabled = true`
     // turns it on, and so does configuring both `cert_pem` and `key_pem` — an
     // operator who points HTTP/3 at a keypair clearly wants it. It serves the
@@ -2454,6 +2480,11 @@ fn run_server(config: &AppConfig, taking_over: bool) -> anyhow::Result<()> {
             // The same forwarding-header and content-coding rules as the
             // Pingora path.
             request_hygiene: gateway::RequestHygiene::from_config(&config.proxy),
+            // The site runtime the Pingora path below is given: the same pools,
+            // cache and response-phase detectors (docs/protocol-matrix.md).
+            lb_registry: Arc::clone(&lb_registry),
+            cache: response_cache.clone(),
+            response_checks: Arc::clone(&response_checks),
             ..gateway::http3::Http3Service::new(Arc::clone(&engine), Arc::clone(&router))
         };
         std::thread::spawn(move || {
@@ -2570,32 +2601,8 @@ fn run_server(config: &AppConfig, taking_over: bool) -> anyhow::Result<()> {
     // was taken, and the process being replaced is untouched.
     server.bootstrap();
 
-    // ── Response-phase detectors ──────────────────────────────────────────────
-    // The CRS check is registered here, and only when it actually has
-    // response-phase rules loaded. That condition is the whole contract of the
-    // response path: `ResponseCheckSet::is_empty()` gates every response-phase
-    // action in the gateway, so a deployment whose rule directory carries no
-    // `RESPONSE-95x` file keeps the exact response path it had before response
-    // inspection existed — nothing gated, nothing folded, nothing buffered.
-    let response_checks = {
-        let owasp = Arc::clone(engine.owasp_check());
-        let count = owasp.response_rule_count();
-        if count == 0 {
-            info!("Response-phase WAF: no CRS response rules loaded — response inspection stays off");
-            ResponseCheckSet::new()
-        } else {
-            let policy = gateway::response_inspection_policy();
-            info!(
-                "Response-phase WAF: {count} CRS response rule(s) armed in {:?} mode \
-                 (PRXWAF_RESPONSE_INSPECT_MODE), inspecting up to {} body bytes per response",
-                policy.mode, policy.max_total_bytes,
-            );
-            ResponseCheckSet::from_checks(vec![Box::new(owasp)])
-        }
-    };
-
     let mut proxy = WafProxy::new(router, engine);
-    proxy.response_checks = Arc::new(response_checks);
+    proxy.response_checks = response_checks;
     proxy.acme_challenges = acme_challenges;
     proxy.lb_registry = lb_registry;
     proxy.cache = response_cache;
@@ -2721,19 +2728,10 @@ impl BroadcastLine {
     }
 }
 
-/// Whether HTTP/3 is asked for.
-///
-/// A function rather than an expression at its call sites because the
-/// certificate index and the TLS broadcast ask the same question, and two
-/// copies of "or both paths are configured" would drift.
-const fn http3_is_enabled(http3: &waf_common::config::Http3Config) -> bool {
-    http3.enabled || (http3.cert_pem.is_some() && http3.key_pem.is_some())
-}
-
 /// Whether any TLS listener is asked for, and so a certificate index is
 /// needed.
 fn tls_wanted(proxy: &waf_common::config::ProxyConfig, http3: &waf_common::config::Http3Config) -> bool {
-    !proxy.listen_addr_tls.trim().is_empty() || http3_is_enabled(http3)
+    !proxy.listen_addr_tls.trim().is_empty() || http3.is_enabled()
 }
 
 /// The certificate resolver the HTTP/3 listener serves, or `None` when it does
@@ -2744,7 +2742,7 @@ fn http3_certificates(
     acme_enabled: bool,
     certs: Option<&gateway::cert_index::CertReloader>,
 ) -> Option<Arc<dyn rustls::server::ResolvesServerCert>> {
-    if !http3_is_enabled(http3) {
+    if !http3.is_enabled() {
         return None;
     }
     let store = certs.map(|c| Arc::clone(c.store()))?;
@@ -2837,7 +2835,7 @@ impl TlsListener {
                             .to_string(),
                     ));
                 }
-                if http3_is_enabled(http3) {
+                if http3.is_enabled() {
                     lines.push(BroadcastLine::info(
                         "HTTP/3 serves the same certificate index, so a client is shown the same certificate for a \
                          name over TCP and over QUIC."

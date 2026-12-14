@@ -178,6 +178,31 @@ impl LoadBalancer {
         self.select_backend(client_ip).map(|b| b.addr())
     }
 
+    /// Pick the member one request is sent to, with the address to dial.
+    ///
+    /// The one selection every protocol uses (the Pingora path's
+    /// `upstream_peer` and the HTTP/3 forwarder), so a site splits its traffic
+    /// the same way whichever protocol the client speaks. A member whose host
+    /// does not resolve is marked unhealthy (the health check marks it healthy
+    /// again once it resolves), reported, and the next one is tried, at most
+    /// once per member. `None` when the pool is empty or nothing resolves.
+    ///
+    /// The caller holds the member's Least-Connections slot:
+    /// [`Backend::acquire_connection`] when it starts using it and
+    /// [`Backend::release_connection`] when the request ends.
+    pub async fn pick(&self, client_ip: IpAddr) -> Option<(Backend, SocketAddr)> {
+        for _ in 0..self.all_backends().len() {
+            let backend = self.select_backend(client_ip)?;
+            let Some(addr) = backend.socket_addr().await else {
+                backend.set_healthy(false);
+                upstream_addr::report_unresolvable(&backend.host, "Backend");
+                continue;
+            };
+            return Some((backend, addr));
+        }
+        None
+    }
+
     /// Pick the next backend according to the strategy, returning the full
     /// [`Backend`] so the caller can `acquire_connection` / `release_connection`
     /// (required for correct Least-Connections accounting).

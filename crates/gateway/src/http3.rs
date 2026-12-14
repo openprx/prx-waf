@@ -11,13 +11,22 @@
 //! authority matches no configured route are rejected (404) and never
 //! forwarded — closing the H3 detection-bypass / SSRF surface (audit H-7).
 //!
+//! A site is served by the same runtime on every protocol: the backend pool
+//! pick ([`crate::lb::LoadBalancer::pick`], strategies, health state and
+//! resolved addresses), the response cache (one key space, so a page stored
+//! over HTTP/1.1 is served over HTTP/3 and the other way round), the
+//! response-phase detectors, the upstream timeouts and the request log line.
+//! Where HTTP/3 differs, `docs/protocol-matrix.md` says so; the combinations
+//! it lists as unsupported are refused at config load.
+//!
 //! "Authority" is deliberate: HTTP/3 has no `Host` *header*, it has an
 //! `:authority` pseudo-header, and a compliant client sends only that.  See
 //! [`crate::authority`] for how the two are reconciled — that resolver is
 //! shared with the HTTP/1.1 and h2 paths so all three protocols answer "which
 //! site is this?" the same way.
 
-use std::net::SocketAddr;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -25,19 +34,27 @@ use bytes::{Buf, Bytes};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use waf_common::metrics::{self, HostSlot, RequestAction};
-use waf_common::{HostConfig, RequestCtx, WafAction, WafDecision};
+use waf_common::metrics::{self, BudgetEvent, HostSlot, RequestAction};
+use waf_common::{DetectionResult, HostConfig, RequestCtx, WafAction, WafDecision};
+use waf_engine::checks::ResponseCheckSet;
 use waf_engine::{ContentInspectionState, WafEngine};
 
 use crate::authority::{RouteAuthority, route_authority};
+use crate::cache::{CacheKey, CachedResponse, ResponseCache, request_key_parts};
 use crate::context::{
     BodyInspectionPolicy, BodyOverflowAction, BodyWindows, body_inspection_policy, fold_request_headers,
     joined_cookie_lines,
 };
+use crate::lb::{Backend, LoadBalancerRegistry};
 use crate::log_excerpt::excerpt;
-use crate::proxy::request_action_of;
+use crate::proxy::{cache_body_limit, is_uncacheable_header, request_action_of, storable_headers};
 use crate::request_hygiene::{ForwardingHeaders, RequestHygiene, X_FORWARDED_FOR, X_FORWARDED_PROTO, X_REAL_IP};
+use crate::response::{
+    ResponseInspectMode, ResponseInspectionPolicy, ResponseInspector, fold_response_headers, gate as response_gate,
+    response_inspection_policy,
+};
 use crate::router::HostRouter;
+use crate::upstream_addr;
 use crate::upstream_timeout::{UpstreamTimeouts, headers_are_streaming};
 
 // ─── Limits ───────────────────────────────────────────────────────────────────
@@ -93,19 +110,134 @@ const fn upstream_scheme(host_config: &HostConfig) -> &'static str {
     }
 }
 
-/// Build the absolute upstream URL for a request, using the per-host
-/// `remote_host`/`remote_port` (same source as the Pingora `upstream_peer`).
+/// The absolute upstream URL for one request to `upstream`.
 ///
-/// This replaces the previously hard-coded `http://127.0.0.1:8080`, so H3 now
-/// honours each host's configured backend just like HTTP/1.1.
-fn upstream_target(host_config: &HostConfig, path_and_query: &str) -> String {
+/// The host is the upstream's *name* (a pool member's `host`, or the site's
+/// `remote_host`), as the Pingora path passes it as the TLS SNI, so an `https`
+/// origin is verified against the same name on every protocol. The address
+/// dialled is the one the pick resolved, through [`PinnedResolver`].
+fn upstream_url(host_config: &HostConfig, upstream: &UpstreamChoice, path_and_query: &str) -> String {
+    let host = match upstream_addr::ip_literal(&upstream.host) {
+        Some(IpAddr::V6(v6)) => format!("[{v6}]"),
+        Some(IpAddr::V4(v4)) => v4.to_string(),
+        None => upstream.host.clone(),
+    };
     format!(
         "{}://{}:{}{}",
         upstream_scheme(host_config),
-        host_config.remote_host,
-        host_config.remote_port,
+        host,
+        upstream.port,
         path_and_query
     )
+}
+
+/// The upstream one request goes to: a pool member or the site's single
+/// upstream, with the address to dial.
+struct UpstreamChoice {
+    /// The name as configured (pool member `host`, or `remote_host`).
+    host: String,
+    port: u16,
+    /// What `host` resolved to for this request.
+    addr: SocketAddr,
+    /// The pool member's Least-Connections slot, released when the request
+    /// ends, however it ends. `None` for the single upstream.
+    _slot: Option<ConnectionSlot>,
+}
+
+/// One active request on a pool member, for Least-Connections accounting.
+///
+/// The Pingora path acquires in `upstream_peer` and releases in `logging`;
+/// HTTP/3 has no `logging` callback, so the release is a `Drop`.
+struct ConnectionSlot(Backend);
+
+impl ConnectionSlot {
+    fn hold(backend: Backend) -> Self {
+        backend.acquire_connection();
+        Self(backend)
+    }
+}
+
+impl Drop for ConnectionSlot {
+    fn drop(&mut self) {
+        self.0.release_connection();
+    }
+}
+
+/// Pick the upstream for one request to `host_config`, exactly as the Pingora
+/// path's `upstream_peer` does: the site's pool when it has one
+/// ([`crate::lb::LoadBalancer::pick`]), else its single upstream, looked up
+/// with [`upstream_addr::resolve`]. `None` when nothing resolves (reported,
+/// rate-limited), which the caller answers 502 as Pingora does.
+async fn choose_upstream(
+    registry: &LoadBalancerRegistry,
+    host_config: &HostConfig,
+    client_ip: IpAddr,
+) -> Option<UpstreamChoice> {
+    if let Some(lb) = registry.get(&host_config.code) {
+        if let Some((backend, addr)) = lb.pick(client_ip).await {
+            return Some(UpstreamChoice {
+                host: backend.host.clone(),
+                port: backend.port,
+                addr,
+                _slot: Some(ConnectionSlot::hold(backend)),
+            });
+        }
+        debug!(
+            "Load balancer for host {} returned no backend; using single upstream",
+            host_config.host
+        );
+    }
+    let Some(addr) = upstream_addr::resolve(&host_config.remote_host, host_config.remote_port).await else {
+        upstream_addr::report_unresolvable(&host_config.remote_host, "Upstream");
+        return None;
+    };
+    Some(UpstreamChoice {
+        host: host_config.remote_host.clone(),
+        port: host_config.remote_port,
+        addr,
+        _slot: None,
+    })
+}
+
+/// The DNS resolver of the forwarder's `reqwest` clients.
+///
+/// A name is answered with the address the pick last resolved it to, so the
+/// connection goes to the member the pick chose (the Pingora path dials that
+/// address directly). A name the pick has not resolved yet is looked up with
+/// [`upstream_addr::resolve`], the Pingora path's lookup, never the system
+/// resolver behind its back. One per QUIC connection, holding at most one entry
+/// per upstream name its requests used.
+#[derive(Default)]
+struct PinnedResolver {
+    pins: parking_lot::RwLock<HashMap<String, IpAddr>>,
+}
+
+impl PinnedResolver {
+    fn pin(&self, host: &str, ip: IpAddr) {
+        if upstream_addr::ip_literal(host).is_none() {
+            self.pins.write().insert(host.to_ascii_lowercase(), ip);
+        }
+    }
+}
+
+impl reqwest::dns::Resolve for PinnedResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_ascii_lowercase();
+        let pinned = self.pins.read().get(&host).copied();
+        Box::pin(async move {
+            let ip = match pinned {
+                Some(ip) => Some(ip),
+                None => upstream_addr::resolve(&host, 0).await.map(|a| a.ip()),
+            };
+            ip.map_or_else(
+                || Err(format!("upstream host {} does not resolve", excerpt(&host)).into()),
+                |ip| {
+                    let addrs: reqwest::dns::Addrs = Box::new(std::iter::once(SocketAddr::new(ip, 0)));
+                    Ok(addrs)
+                },
+            )
+        })
+    }
 }
 
 /// Hop-by-hop headers (RFC 7230 §6.1) that must not cross a proxy boundary.
@@ -144,6 +276,8 @@ struct UpstreamClients {
     /// `bounded` minus the read timeout, for requests that
     /// [`headers_are_streaming`] flags while `stream_exempt` is on.
     exempt: Option<reqwest::Client>,
+    /// What both clients resolve upstream names with.
+    resolver: Arc<PinnedResolver>,
 }
 
 impl UpstreamClients {
@@ -156,11 +290,13 @@ impl UpstreamClients {
         // followed `Location` would make the gateway fetch whatever the origin
         // names, with the client's headers. Proxy variables in the environment
         // must not redirect origin traffic either.
+        let resolver = Arc::new(PinnedResolver::default());
         let base = || {
             reqwest::Client::builder()
                 .danger_accept_invalid_certs(!upstream_tls_verify)
                 .redirect(reqwest::redirect::Policy::none())
                 .no_proxy()
+                .dns_resolver(Arc::clone(&resolver))
         };
 
         let bounded = timeouts.apply_to_reqwest(base(), false).build()?;
@@ -171,7 +307,11 @@ impl UpstreamClients {
             None
         };
 
-        Ok(Self { bounded, exempt })
+        Ok(Self {
+            bounded,
+            exempt,
+            resolver,
+        })
     }
 
     /// The client to use for a request with these headers.
@@ -247,6 +387,18 @@ pub struct Http3Service {
     /// forwarding headers the origin receives and whether an encoded request
     /// body is refused are the same on every protocol.
     pub request_hygiene: RequestHygiene,
+    /// The backend pools, the registry `WafProxy::lb_registry` holds. A site
+    /// with a pool is split across it as on HTTP/1.1 and h2. Empty by default.
+    pub lb_registry: Arc<LoadBalancerRegistry>,
+    /// The response cache `WafProxy::cache` holds; `None` when caching is off
+    /// (the default).
+    pub cache: Option<Arc<ResponseCache>>,
+    /// The response-phase detectors `WafProxy::response_checks` holds. Empty
+    /// by default, in which case no response is inspected.
+    pub response_checks: Arc<ResponseCheckSet>,
+    /// How responses are inspected: `PRXWAF_RESPONSE_INSPECT_*`, as on the
+    /// Pingora path ([`response_inspection_policy`]).
+    pub response_policy: ResponseInspectionPolicy,
 }
 
 impl Http3Service {
@@ -260,6 +412,10 @@ impl Http3Service {
             upstream_timeouts: UpstreamTimeouts::default(),
             max_head_bytes: 65_536,
             request_hygiene: RequestHygiene::default(),
+            lb_registry: Arc::new(LoadBalancerRegistry::new()),
+            cache: None,
+            response_checks: Arc::new(ResponseCheckSet::new()),
+            response_policy: *response_inspection_policy(),
         }
     }
 }
@@ -279,14 +435,16 @@ pub async fn start_http3_server(
     service: Http3Service,
 ) -> anyhow::Result<()> {
     let timeouts = service.upstream_timeouts;
+    // `AppConfig::validate` refuses a stage reqwest cannot enforce while
+    // HTTP/3 is on; a caller that builds the service by hand is refused here.
+    if let Some(stage) = timeouts.reqwest_unenforced() {
+        anyhow::bail!(
+            "[proxy.upstream_timeouts] {stage} cannot be enforced on HTTP/3 (the forwarder has no per-write \
+             timer); see docs/protocol-matrix.md"
+        );
+    }
     if !timeouts.is_unlimited() {
         info!("HTTP/3 upstream timeouts: {}", timeouts.reqwest_summary());
-        if let Some(stage) = timeouts.reqwest_unenforced() {
-            warn!(
-                "[proxy.upstream_timeouts] {stage} is NOT enforced on the HTTP/3 path: the H3 forwarder dials \
-                 upstreams with reqwest, which has no write timeout. HTTP/1.1 and HTTP/2 are unaffected."
-            );
-        }
     }
 
     let tls_config = build_tls_config(certs);
@@ -443,6 +601,11 @@ struct H3Outcome {
     /// when no response header ever went out, which is what
     /// `Session::response_written()` reports on the HTTP/1.1 path.
     status: Option<u16>,
+    /// `method host path` of a routed request, for the `Request completed`
+    /// line the Pingora path writes in `logging`.
+    request_line: Option<String>,
+    /// The upstream address dialled, when one was.
+    upstream: Option<SocketAddr>,
 }
 
 /// Send a simple (self-generated) HTTP/3 response with a body and finish the
@@ -534,6 +697,12 @@ where
     // happened, and dropping it would make the request count disagree with the
     // duration count under exactly the conditions worth alerting on.
     record_h3_outcome(&outcome, started);
+    if let Some(line) = &outcome.request_line {
+        debug!(
+            "Request completed: {line} → upstream={}",
+            outcome.upstream.map_or_else(|| "unknown".to_owned(), |a| a.to_string())
+        );
+    }
 
     result
 }
@@ -598,6 +767,18 @@ where
     let path = parts.uri.path().to_string();
     let query = parts.uri.query().unwrap_or("").to_string();
     let method = parts.method.to_string();
+
+    // ── Health check endpoint (host-independent), as on HTTP/1.1 and h2 ─────
+    if parts.method == http::Method::GET && path == "/health" {
+        return respond_simple(
+            &mut stream,
+            http::StatusCode::OK,
+            "text/plain; charset=utf-8",
+            Bytes::new(),
+            outcome,
+        )
+        .await;
+    }
 
     // ── Backslash in the `:path` path ────────────────────────────────────────
     // The forwarder rebuilds the target as a URL string and reqwest's parser
@@ -785,6 +966,12 @@ where
         host_config: Arc::clone(&host_config),
         geo: None,
     };
+    outcome.request_line = Some(format!(
+        "{} {} {}",
+        request_ctx.method,
+        request_ctx.host,
+        excerpt(&request_ctx.path)
+    ));
 
     // ── WAF header-phase inspection ─────────────────────────────────────────
     // HTTP/3 has no GatewayCtx, so the Lane 2 budget lives in a local instance
@@ -930,9 +1117,36 @@ where
         }
     }
 
+    // ── Response cache lookup ───────────────────────────────────────────────
+    // After every detection, as on the Pingora path: a hit still had to pass
+    // them, it only skips the upstream. A request that sent a body bypasses
+    // the cache, which is what the Pingora path decides from its framing.
+    let cache_key = match &service.cache {
+        Some(cache) if body_buf.is_empty() => h3_cache_key(service, cache, &host_config, authority, &parts),
+        _ => None,
+    };
+    if let (Some(cache), Some(key)) = (&service.cache, &cache_key)
+        && let Some(hit) = cache.get(key).await
+    {
+        return respond_cached(&mut stream, &hit, outcome).await;
+    }
+
     // ── Forward the request to the per-host upstream ────────────────────────
-    let target = upstream_target(&host_config, &path_and_query);
-    debug!(method = %request_ctx.method, %target, "HTTP/3 → upstream");
+    let Some(upstream) = choose_upstream(&service.lb_registry, &host_config, client_ip).await else {
+        // As on the Pingora path: a 502, and the decision stands as an allow.
+        return respond_simple(
+            &mut stream,
+            http::StatusCode::BAD_GATEWAY,
+            "text/plain; charset=utf-8",
+            Bytes::from_static(b"Bad Gateway"),
+            outcome,
+        )
+        .await;
+    };
+    clients.resolver.pin(&upstream.host, upstream.addr.ip());
+    outcome.upstream = Some(upstream.addr);
+    let target = upstream_url(&host_config, &upstream, &path_and_query);
+    debug!(method = %request_ctx.method, %target, addr = %upstream.addr, "HTTP/3 → upstream");
 
     let method = reqwest::Method::from_bytes(parts.method.as_str().as_bytes()).context("invalid H3 method")?;
     let mut req_builder = clients.select(&parts.headers).request(method, &target);
@@ -1031,6 +1245,43 @@ where
         }
     };
 
+    // The pool slot is held until the upstream exchange is over, as the
+    // Pingora path holds it until `logging`.
+    drop(upstream);
+
+    // ── Response-phase detectors, over the buffered response ────────────────
+    // The same checks, gate and windows as the Pingora path. The body is
+    // already whole here, so an enforce-mode finding is always a real 403
+    // with nothing of the response sent, where the Pingora path can only cut a
+    // response whose head has already gone out.
+    if let Some(finding) = inspect_buffered_response(
+        &service.response_checks,
+        &service.response_policy,
+        &request_ctx,
+        status.as_u16(),
+        &upstream_headers,
+        &body_bytes,
+    ) {
+        warn!(
+            "WAF blocked upstream response: rule={} phase={} status={} ip={} host={} path={} detail={}",
+            finding.rule_name,
+            finding.phase,
+            status.as_u16(),
+            request_ctx.client_ip,
+            request_ctx.host,
+            excerpt(&request_ctx.path),
+            finding.detail,
+        );
+        return respond_simple(
+            &mut stream,
+            http::StatusCode::FORBIDDEN,
+            "text/html; charset=utf-8",
+            Bytes::from_static(b"Access Denied"),
+            outcome,
+        )
+        .await;
+    }
+
     let mut builder = http::Response::builder().status(status);
     for (name, value) in &upstream_headers {
         let key = name.as_str();
@@ -1051,11 +1302,183 @@ where
     // must show up as a 5xx even though the WAF's own decision was an allow.
     outcome.status = Some(status.as_u16());
     if !body_bytes.is_empty() {
-        stream.send_data(body_bytes).await.context("h3 send_data")?;
+        stream.send_data(body_bytes.clone()).await.context("h3 send_data")?;
     }
     stream.finish().await.context("h3 finish")?;
 
+    // ── Store in the shared cache, after the client has its answer ──────────
+    if let (Some(cache), Some(key)) = (&service.cache, cache_key) {
+        store_response(cache, key, status.as_u16(), &upstream_headers, body_bytes).await;
+    }
+
     Ok(())
+}
+
+/// The cache key of an HTTP/3 request to an opted-in site, or `None` when it
+/// bypasses the cache: the Pingora path's `cacheable_request_key`, with the
+/// scheme `https` (QUIC is always TLS), so a page is one entry for HTTPS
+/// clients of every protocol.
+fn h3_cache_key(
+    service: &Http3Service,
+    cache: &ResponseCache,
+    site: &HostConfig,
+    authority: &str,
+    parts: &http::request::Parts,
+) -> Option<CacheKey> {
+    if !cache.admits_host(&site.host) {
+        return None;
+    }
+    if service.request_hygiene.forwards_routing_header(&parts.headers) {
+        metrics::record_budget_event(BudgetEvent::CacheBypassRoutingHeader);
+        debug!("Response cache bypassed: the request forwards a client routing header");
+        return None;
+    }
+    match request_key_parts(
+        "https",
+        authority,
+        site,
+        parts.method.as_str(),
+        &parts.headers,
+        &parts.uri,
+    ) {
+        Ok(key) => Some(key),
+        Err(reason) => {
+            debug!(?reason, "Response cache bypassed for this request");
+            None
+        }
+    }
+}
+
+/// Answer from the cache, as the Pingora path does: every stored line
+/// replayed, plus `x-cache: HIT`.
+async fn respond_cached<C>(
+    stream: &mut h3::server::RequestStream<C, Bytes>,
+    hit: &CachedResponse,
+    outcome: &mut H3Outcome,
+) -> anyhow::Result<()>
+where
+    C: h3::quic::BidiStream<Bytes>,
+{
+    let status = http::StatusCode::from_u16(hit.status).context("invalid cached status")?;
+    let mut builder = http::Response::builder().status(status);
+    for (name, value) in &hit.headers {
+        // The stored lines are already free of hop-by-hop headers; the length
+        // is set from the stored body.
+        if name.eq_ignore_ascii_case("content-length") {
+            continue;
+        }
+        builder = builder.header(name.as_str(), value.as_str());
+    }
+    let response = builder
+        .header("x-cache", "HIT")
+        .header("content-length", hit.body.len().to_string())
+        .body(())
+        .map_err(|e| anyhow::anyhow!("failed to build H3 cached response: {e}"))?;
+    stream.send_response(response).await.context("h3 send_response")?;
+    outcome.status = Some(hit.status);
+    if !hit.body.is_empty() {
+        stream.send_data(hit.body.clone()).await.context("h3 send_data")?;
+    }
+    stream.finish().await.context("h3 finish")?;
+    Ok(())
+}
+
+/// Store an upstream response in the shared cache when the Pingora path would:
+/// replayable header values, a response `store_lifetime` admits, and a body
+/// within [`cache_body_limit`]. Hop-by-hop lines are not stored.
+async fn store_response(cache: &ResponseCache, key: CacheKey, status: u16, headers: &http::HeaderMap, body: Bytes) {
+    let Some(lines) = storable_headers(headers) else {
+        debug!("Not caching: a response header value is not UTF-8 and could not be replayed verbatim");
+        return;
+    };
+    if let Err(reason) = cache.store_lifetime(key.bucket(), status, &lines) {
+        debug!(?reason, "Not caching the upstream response");
+        return;
+    }
+    let limit = cache_body_limit(cache);
+    if body.len() > limit {
+        debug!("Response exceeds {limit} byte cache limit; not caching");
+        cache.note_oversize_reject();
+        return;
+    }
+    let lines = lines
+        .into_iter()
+        .filter(|(name, _)| !is_uncacheable_header(name))
+        .collect();
+    cache.put(key, status, lines, body).await;
+}
+
+/// The response-phase detectors over a whole upstream response, in the
+/// windows the Pingora path scans a streamed one in.
+///
+/// Returns the finding when the response must be refused: enforce mode and a
+/// site not in `log_only_mode`. Otherwise a finding is logged, as on the
+/// Pingora path, and `None` lets the response through.
+fn inspect_buffered_response(
+    checks: &ResponseCheckSet,
+    policy: &ResponseInspectionPolicy,
+    request: &RequestCtx,
+    status: u16,
+    headers: &http::HeaderMap,
+    body: &Bytes,
+) -> Option<DetectionResult> {
+    let header_str = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    let decision = response_gate(
+        !checks.is_empty(),
+        request.host_config.guard_status,
+        status,
+        header_str("content-type"),
+        header_str("content-encoding"),
+    );
+    if !decision.is_inspect() {
+        if !checks.is_empty() {
+            debug!("Response phase skipped: {}", decision.reason());
+        }
+        return None;
+    }
+
+    let mut inspector = ResponseInspector::new(*policy, status, fold_response_headers(headers));
+    let step_bytes = policy.window_bytes.max(1);
+    let mut offset = 0;
+    while offset < body.len() {
+        let end = offset.saturating_add(step_bytes).min(body.len());
+        let mut chunk = Some(body.slice(offset..end));
+        offset = end;
+        let step = inspector.push(&mut chunk, offset >= body.len());
+        if step.over_cap {
+            warn!(
+                "Response body exceeds the {} byte inspection ceiling; the remainder is delivered UNINSPECTED: \
+                 host={} path={}",
+                policy.max_total_bytes,
+                request.host,
+                excerpt(&request.path),
+            );
+        }
+        if let Some(window) = step.inspect {
+            let response_ctx = inspector.context(request, window, step.truncated);
+            if let Some(finding) = checks.evaluate(&response_ctx) {
+                let log_only = policy.mode == ResponseInspectMode::Observe || request.host_config.log_only_mode;
+                if !log_only {
+                    return Some(finding);
+                }
+                warn!(
+                    "WAF response detection (log only): rule={} phase={} status={} ip={} host={} path={} detail={}",
+                    finding.rule_name,
+                    finding.phase,
+                    status,
+                    request.client_ip,
+                    request.host,
+                    excerpt(&request.path),
+                    finding.detail,
+                );
+                return None;
+            }
+        }
+        if step.truncated {
+            break;
+        }
+    }
+    None
 }
 
 /// Record an upstream failure on the H3 path.
@@ -1197,6 +1620,78 @@ mod tests {
     #[test]
     fn alt_svc_header_formats_port() {
         assert_eq!(alt_svc_header(443), "h3=\":443\"; ma=86400");
+    }
+
+    /// The URL for the site's single upstream.
+    fn upstream_target(cfg: &HostConfig, path_and_query: &str) -> String {
+        let choice = UpstreamChoice {
+            host: cfg.remote_host.clone(),
+            port: cfg.remote_port,
+            addr: SocketAddr::from(([127, 0, 0, 1], cfg.remote_port)),
+            _slot: None,
+        };
+        upstream_url(cfg, &choice, path_and_query)
+    }
+
+    #[test]
+    fn an_ipv6_upstream_is_bracketed_in_the_url() {
+        for literal in ["::1", "[::1]"] {
+            let cfg = host_cfg("a.com", literal, 9000, false);
+            assert_eq!(upstream_target(&cfg, "/"), "http://[::1]:9000/", "{literal}");
+        }
+    }
+
+    /// A pool member's slot is taken for the request and given back when the
+    /// choice is dropped, as `logging` gives it back on the Pingora path.
+    #[tokio::test]
+    async fn a_pool_pick_holds_a_connection_slot_until_dropped() {
+        let registry = LoadBalancerRegistry::new();
+        let lb = crate::lb::LoadBalancer::new(waf_common::LoadBalanceStrategy::RoundRobin);
+        lb.add_backend(Backend::new("m1", "127.0.0.1", 9001, 1));
+        registry.register("site", lb);
+        let site = HostConfig {
+            code: "site".to_owned(),
+            host: "a.com".to_owned(),
+            remote_host: "127.0.0.1".to_owned(),
+            remote_port: 9000,
+            ..HostConfig::default()
+        };
+        let member = registry.get("site").and_then(|lb| lb.all_backends().into_iter().next());
+        let Some(member) = member else {
+            panic!("the member is registered");
+        };
+        let choice = choose_upstream(&registry, &site, IpAddr::from([127, 0, 0, 1])).await;
+        let Some(choice) = choice else {
+            panic!("a literal member resolves");
+        };
+        assert_eq!(choice.addr, SocketAddr::from(([127, 0, 0, 1], 9001)));
+        assert_eq!(member.active_connections.load(std::sync::atomic::Ordering::Relaxed), 1);
+        drop(choice);
+        assert_eq!(member.active_connections.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+        // No pool: the single upstream, no slot.
+        let lone = HostConfig {
+            code: "lone".to_owned(),
+            ..site
+        };
+        let choice = choose_upstream(&registry, &lone, IpAddr::from([127, 0, 0, 1])).await;
+        assert_eq!(choice.map(|c| c.addr), Some(SocketAddr::from(([127, 0, 0, 1], 9000))));
+    }
+
+    /// A name the pick resolved is dialled at that address; a literal is never
+    /// pinned (reqwest dials it directly).
+    #[tokio::test]
+    async fn the_resolver_answers_with_the_picked_address() {
+        use reqwest::dns::Resolve as _;
+        let resolver = PinnedResolver::default();
+        resolver.pin("Backend.Example", IpAddr::from([10, 0, 0, 7]));
+        resolver.pin("10.0.0.8", IpAddr::from([10, 0, 0, 9]));
+        assert_eq!(resolver.pins.read().len(), 1);
+        let name: reqwest::dns::Name = "backend.example".parse().unwrap();
+        let addrs: Vec<SocketAddr> = resolver.resolve(name).await.unwrap().collect();
+        assert_eq!(addrs, vec![SocketAddr::from(([10, 0, 0, 7], 0))]);
+        let unknown: reqwest::dns::Name = "backend.invalid".parse().unwrap();
+        assert!(resolver.resolve(unknown).await.is_err());
     }
 
     #[test]
@@ -1516,7 +2011,15 @@ mod tests {
         let mut sent = 0;
         for &(host, action, status, times) in paths {
             for _ in 0..times {
-                record_h3_outcome(&H3Outcome { host, action, status }, Some(std::time::Instant::now()));
+                record_h3_outcome(
+                    &H3Outcome {
+                        host,
+                        action,
+                        status,
+                        ..H3Outcome::default()
+                    },
+                    Some(std::time::Instant::now()),
+                );
                 sent += 1;
             }
         }

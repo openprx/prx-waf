@@ -267,8 +267,10 @@ request_content_encoding = "refuse"
 #                       fallback connect_ms also has to cover DNS and TLS —
 #                       stricter on H3 than on HTTP/1.1.
 #   read_ms          -> reqwest read_timeout (exact: same inactivity semantics)
-#   write_ms         -> NOT ENFORCED. reqwest 0.13 has no write timeout. Setting
-#                       it logs a WARN at H3 startup so the gap is visible.
+#   write_ms         -> REFUSED while HTTP/3 is enabled: reqwest 0.13 has no
+#                       write timeout, so the config fails to load rather than
+#                       bound two protocols and not the third
+#                       (docs/protocol-matrix.md).
 #   idle_ms          -> reqwest pool_idle_timeout. NOTE: 0 does NOT mean
 #                       unlimited here. Every other reqwest timer defaults to
 #                       off, but pool_idle_timeout defaults to 90 SECONDS, so 0

@@ -23,16 +23,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use common::{Fallible, TestResult, free_port, plain_engine, runtime};
+use common::tls::client_config;
+use common::{Fallible, TestResult, plain_engine, runtime};
 use gateway::cert_index::{CertReloader, CertSources, CertStore};
 use gateway::proxy::WafProxy;
 use gateway::router::HostRouter;
-use pingora_core::listeners::tls::TlsSettings;
-use pingora_core::server::configuration::ServerConf;
-use pingora_core::services::Service as _;
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{DigitallySignedStruct, SignatureScheme};
+use rustls::pki_types::{CertificateDer, ServerName};
 use waf_common::HostConfig;
 
 /// A certificate minted for this test: its PEM, its key and its DER leaf.
@@ -95,57 +91,6 @@ fn site(code: &str, host: &str, (cert, key): &(String, String)) -> Arc<HostConfi
 
 // ─── A client that records what it was shown ────────────────────────────────
 
-/// Accepts any certificate and checks only the handshake signature, so a
-/// handshake completes whatever the server presents and the test reads the
-/// leaf afterwards.
-#[derive(Debug)]
-struct AcceptAny(Arc<rustls::crypto::CryptoProvider>);
-
-impl ServerCertVerifier for AcceptAny {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        Ok(ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.0.signature_verification_algorithms)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.0.signature_verification_algorithms)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.0.signature_verification_algorithms.supported_schemes()
-    }
-}
-
-fn client_config(alpn: &[u8]) -> rustls::ClientConfig {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut config = rustls::ClientConfig::builder()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(AcceptAny(provider)))
-        .with_no_client_auth();
-    config.alpn_protocols = vec![alpn.to_vec()];
-    config
-}
-
 /// The server name a client sends: a DNS name (sent as SNI), or no SNI at all
 /// (an IP address is never sent as SNI).
 fn server_name(sni: Option<&str>) -> Fallible<ServerName<'static>> {
@@ -195,48 +140,6 @@ async fn quic_leaf(addr: SocketAddr, sni: &str) -> Fallible<Vec<u8>> {
     Ok(leaf)
 }
 
-// ─── The TLS endpoint ───────────────────────────────────────────────────────
-
-/// A running Pingora TLS endpoint; stopped when dropped.
-struct TlsGateway {
-    port: u16,
-    shutdown: tokio::sync::watch::Sender<bool>,
-}
-
-impl Drop for TlsGateway {
-    fn drop(&mut self) {
-        let _ = self.shutdown.send(true);
-    }
-}
-
-/// The proxy service over TLS, its certificate chosen per handshake by
-/// `store`, as `main.rs` attaches it.
-fn start_tls_gateway(router: &Arc<HostRouter>, store: &Arc<CertStore>) -> Fallible<TlsGateway> {
-    let rt = runtime()?;
-    let engine = plain_engine()?;
-    let conf = Arc::new(ServerConf::default());
-    for _ in 0..5 {
-        let port = free_port()?;
-        let mut service =
-            pingora_proxy::http_proxy_service(&conf, WafProxy::new(Arc::clone(router), Arc::clone(&engine)));
-        let mut settings = TlsSettings::intermediate("", "")?;
-        settings.set_cert_resolver(Arc::clone(store) as Arc<dyn rustls::server::ResolvesServerCert>);
-        settings.enable_h2();
-        service.add_tls_with_settings(&format!("127.0.0.1:{port}"), None, settings);
-        let (shutdown, watch) = tokio::sync::watch::channel(false);
-        let task = rt.spawn(async move { service.start_service(None, watch, 1).await });
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline && !task.is_finished() {
-            if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-                return Ok(TlsGateway { port, shutdown });
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        task.abort();
-    }
-    Err("the TLS gateway never came up".into())
-}
-
 // ─── The test ───────────────────────────────────────────────────────────────
 
 #[test]
@@ -268,8 +171,13 @@ fn one_port_serves_a_certificate_per_name_and_swaps_without_a_restart() -> TestR
     assert!(report.changed && report.rejected.is_empty(), "{report:?}");
     assert_eq!(report.served, 3, "{report:?}");
 
-    let gateway = start_tls_gateway(&router, reloader.store())?;
-    let port = gateway.port;
+    let resolver: Arc<dyn rustls::server::ResolvesServerCert> = reloader.store().clone();
+    let engine = plain_engine()?;
+    let (gateway, port) = common::start_gateway_tls(
+        || WafProxy::new(Arc::clone(&router), Arc::clone(&engine)),
+        false,
+        Some(&resolver),
+    )?;
 
     // Exact names, in any case; a one-label wildcard; the default.
     assert_eq!(tcp_leaf(port, Some("a.example"))?, shop.der, "exact name");
@@ -319,15 +227,13 @@ fn one_port_serves_a_certificate_per_name_and_swaps_without_a_restart() -> TestR
 
     // HTTP/3 serves the same index: the same certificate for the same name.
     let quic = runtime()?.block_on(async {
-        let engine = plain_engine()?;
         let socket = UdpSocket::bind("127.0.0.1:0")?;
         let addr = socket.local_addr()?;
         drop(socket);
-        let resolver: Arc<dyn rustls::server::ResolvesServerCert> = reloader.store().clone();
         let server = tokio::spawn(gateway::http3::start_http3_server(
             addr,
             resolver,
-            gateway::http3::Http3Service::new(engine, Arc::clone(&router)),
+            gateway::http3::Http3Service::new(Arc::clone(&engine), Arc::clone(&router)),
         ));
         let mut leaves = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(5);

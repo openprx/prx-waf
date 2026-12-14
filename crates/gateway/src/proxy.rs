@@ -552,7 +552,7 @@ fn redirect_response_header(location: &str) -> pingora_core::Result<Box<Response
 /// Hop-by-hop headers (RFC 7230 §6.1) that must not be forwarded from a cached
 /// response, plus `set-cookie` which is already rejected at store time. These
 /// are connection-specific and would corrupt a replayed response.
-fn is_uncacheable_header(name: &str) -> bool {
+pub(crate) fn is_uncacheable_header(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
         "connection"
@@ -575,7 +575,7 @@ fn is_uncacheable_header(name: &str) -> bool {
 /// stored. Every line is kept, repeated names included, so the store decision
 /// sees every `Cache-Control`, `Vary` and `Set-Cookie` line rather than the
 /// first.
-fn storable_headers(headers: &http::HeaderMap) -> Option<Vec<(String, String)>> {
+pub(crate) fn storable_headers(headers: &http::HeaderMap) -> Option<Vec<(String, String)>> {
     headers
         .iter()
         .map(|(name, value)| {
@@ -584,6 +584,17 @@ fn storable_headers(headers: &http::HeaderMap) -> Option<Vec<(String, String)>> 
                 .map(|v| (name.as_str().to_string(), v.to_string()))
         })
         .collect()
+}
+
+/// The largest response body worth buffering for the cache: the global
+/// per-request bound, or the cache's own per-entry admission cap when that is
+/// smaller (a small `cache.max_size_mb` makes it smaller). Accumulating past
+/// the cap only to have `ResponseCache::put` refuse the entry is per-request
+/// memory spent for nothing. Shared with the HTTP/3 forwarder.
+pub(crate) fn cache_body_limit(cache: &ResponseCache) -> usize {
+    usize::try_from(cache.max_entry_bytes())
+        .unwrap_or(CACHE_BODY_LIMIT)
+        .min(CACHE_BODY_LIMIT)
 }
 
 /// Body value that withholds the current chunk from the upstream.
@@ -698,24 +709,16 @@ impl ProxyHttp for WafProxy {
         //
         // Every peer is built from a resolved `SocketAddr`, never from a name:
         // `HttpPeer::new` resolves a name itself and panics when it does not
-        // resolve. A pool member whose host does not resolve is marked
-        // unhealthy (the health check marks it healthy again once it resolves)
-        // and the next member is tried, at most once per member.
+        // resolve. The pick is the one the HTTP/3 forwarder makes too
+        // (`LoadBalancer::pick`), so a site splits the same way on every
+        // protocol.
         if let Some(lb) = self.lb_registry.get(&host_config.code) {
             let client_ip = ctx
                 .request_ctx
                 .as_ref()
                 .map_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), |c| c.client_ip);
 
-            for _ in 0..lb.all_backends().len() {
-                let Some(backend) = lb.select_backend(client_ip) else {
-                    break;
-                };
-                let Some(peer_addr) = backend.socket_addr().await else {
-                    backend.set_healthy(false);
-                    upstream_addr::report_unresolvable(&backend.host, "Backend");
-                    continue;
-                };
+            if let Some((backend, peer_addr)) = lb.pick(client_ip).await {
                 // Track the active connection for Least-Connections accounting;
                 // released in `logging`. Guard against a retry re-entering this
                 // callback by releasing any previously selected backend first.
@@ -735,7 +738,7 @@ impl ProxyHttp for WafProxy {
             }
             // Empty pool, or no member resolves → fall through to the single
             // backend. Per request, so `debug`; an unresolvable member is
-            // reported (rate-limited) above.
+            // reported (rate-limited) by the pick.
             debug!(
                 "Load balancer for host {} returned no backend; using single upstream",
                 host_config.host
@@ -1484,16 +1487,8 @@ impl ProxyHttp for WafProxy {
             return Ok(None);
         }
 
-        // Buffer only up to what is actually cacheable: the global per-request
-        // bound, or the cache's own per-entry admission cap when that is
-        // smaller (a small `cache.max_size_mb` makes it smaller). Accumulating
-        // past the cap only to have `ResponseCache::put` refuse the entry is
-        // per-request memory spent for nothing.
-        let body_limit = self.cache.as_ref().map_or(CACHE_BODY_LIMIT, |cache| {
-            usize::try_from(cache.max_entry_bytes())
-                .unwrap_or(CACHE_BODY_LIMIT)
-                .min(CACHE_BODY_LIMIT)
-        });
+        // Buffer only up to what is actually cacheable.
+        let body_limit = self.cache.as_deref().map_or(CACHE_BODY_LIMIT, cache_body_limit);
 
         if let Some(chunk) = body {
             if ctx.cache_body.len().saturating_add(chunk.len()) > body_limit {

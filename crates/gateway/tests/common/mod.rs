@@ -160,11 +160,24 @@ pub fn start_gateway(make: impl Fn() -> WafProxy) -> Fallible<Gateway> {
 /// knowledge) when `h2c` is set. Production speaks HTTP/2 only through TLS
 /// ALPN; both reach the same `WafProxy` phases.
 pub fn start_gateway_with(make: impl Fn() -> WafProxy, h2c: bool) -> Fallible<Gateway> {
+    start_gateway_tls(make, h2c, None).map(|(gateway, _)| gateway)
+}
+
+/// [`start_gateway_with`], plus a TLS endpoint on a second port when `certs`
+/// is given, attached as `main.rs` attaches it (certificate per handshake from
+/// `certs`, ALPN h2 then http/1.1). Returns the gateway and the TLS port (0
+/// without one).
+pub fn start_gateway_tls(
+    make: impl Fn() -> WafProxy,
+    h2c: bool,
+    certs: Option<&Arc<dyn rustls::server::ResolvesServerCert>>,
+) -> Fallible<(Gateway, u16)> {
     let rt = runtime()?;
     let conf = Arc::new(ServerConf::default());
     let mut failures = Vec::new();
     for _ in 0..GATEWAY_ATTEMPTS {
         let port = free_port()?;
+        let tls_port = if certs.is_some() { free_port()? } else { 0 };
         let mut service = pingora_proxy::http_proxy_service(&conf, make());
         if h2c && let Some(app) = service.app_logic_mut() {
             let mut options = HttpServerOptions::default();
@@ -172,12 +185,19 @@ pub fn start_gateway_with(make: impl Fn() -> WafProxy, h2c: bool) -> Fallible<Ga
             app.server_options = Some(options);
         }
         service.add_tcp(&format!("127.0.0.1:{port}"));
+        if let Some(certs) = certs {
+            let mut settings = pingora_core::listeners::tls::TlsSettings::intermediate("", "")?;
+            settings.set_cert_resolver(Arc::clone(certs));
+            settings.enable_h2();
+            service.add_tls_with_settings(&format!("127.0.0.1:{tls_port}"), None, settings);
+        }
         let (shutdown, watch) = tokio::sync::watch::channel(false);
         let task = rt.spawn(async move { service.start_service(None, watch, 1).await });
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline && !task.is_finished() {
-            if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-                return Ok(Gateway { port, shutdown });
+            let tls_up = tls_port == 0 || TcpStream::connect(("127.0.0.1", tls_port)).is_ok();
+            if TcpStream::connect(("127.0.0.1", port)).is_ok() && tls_up {
+                return Ok((Gateway { port, shutdown }, tls_port));
             }
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -558,6 +578,108 @@ pub fn request(method: &str, target: &str, extra: &[u8], body: &[u8]) -> Vec<u8>
     raw
 }
 
+// ─── TLS clients ────────────────────────────────────────────────────────────
+
+/// A TLS client that accepts any certificate, so a handshake completes
+/// whatever the server presents and a test reads the presented leaf, or
+/// talks through the gateway, afterwards.
+pub mod tls {
+    use std::sync::Arc;
+
+    use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+    use rustls::{DigitallySignedStruct, SignatureScheme};
+
+    /// Accepts every certificate; checks only the handshake signature.
+    #[derive(Debug)]
+    pub struct AcceptAny(Arc<rustls::crypto::CryptoProvider>);
+
+    impl ServerCertVerifier for AcceptAny {
+        fn verify_server_cert(
+            &self,
+            _end_entity: &CertificateDer<'_>,
+            _intermediates: &[CertificateDer<'_>],
+            _server_name: &ServerName<'_>,
+            _ocsp_response: &[u8],
+            _now: UnixTime,
+        ) -> Result<ServerCertVerified, rustls::Error> {
+            Ok(ServerCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls12_signature(message, cert, dss, &self.0.signature_verification_algorithms)
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls13_signature(message, cert, dss, &self.0.signature_verification_algorithms)
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            self.0.signature_verification_algorithms.supported_schemes()
+        }
+    }
+
+    /// A client config offering `alpn` and accepting any certificate.
+    pub fn client_config(alpn: &[u8]) -> rustls::ClientConfig {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut config = rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AcceptAny(provider)))
+            .with_no_client_auth();
+        config.alpn_protocols = vec![alpn.to_vec()];
+        config
+    }
+
+    /// The certificate index a test listener serves, holding one certificate.
+    pub fn cert_store(cert_pem: String, key_pem: String) -> Arc<gateway::cert_index::CertStore> {
+        let store = gateway::cert_index::CertStore::new();
+        store.apply(
+            &gateway::cert_index::Gathered {
+                candidates: vec![gateway::cert_index::CertCandidate {
+                    id: "test".to_owned(),
+                    kind: gateway::cert_index::SourceKind::ProxyFiles,
+                    bind: Vec::new(),
+                    material: Ok((cert_pem, key_pem)),
+                }],
+                store_unavailable: None,
+            },
+            chrono::Utc::now(),
+        );
+        store
+    }
+}
+
+/// [`send`] over TLS (HTTP/1.1, SNI `sni`) to the TLS endpoint on `port`.
+pub fn send_tls(port: u16, sni: &str, raw: &[u8]) -> Fallible<Reply> {
+    let name = rustls::pki_types::ServerName::try_from(sni.to_owned())?;
+    let mut conn = rustls::ClientConnection::new(Arc::new(tls::client_config(b"http/1.1")), name)?;
+    let mut sock = TcpStream::connect(("127.0.0.1", port))?;
+    sock.set_read_timeout(Some(CLIENT_TIMEOUT))?;
+    let mut stream = rustls::Stream::new(&mut conn, &mut sock);
+    stream.write_all(raw)?;
+    let mut out = Vec::new();
+    let _ = stream.read_to_end(&mut out);
+    let split = find(&out, b"\r\n\r\n").map_or(out.len(), |i| i + 4);
+    let head = out.get(..split).unwrap_or_default().to_vec();
+    let status = String::from_utf8_lossy(&head)
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| format!("no status line in {:?}", String::from_utf8_lossy(&out)))?;
+    let body = out.get(split..).unwrap_or_default().to_vec();
+    Ok(Reply { status, head, body })
+}
+
 // ─── HTTP/3 ─────────────────────────────────────────────────────────────────
 
 /// The real HTTP/3 listener and a client of it, as `h3_upstream_redirect.rs`
@@ -649,31 +771,27 @@ pub mod h3 {
         Err(format!("no handshake within 5 s: {last}"))
     }
 
-    /// The certificate index the listener serves, holding one certificate.
-    fn cert_store(cert_pem: String, key_pem: String) -> Arc<gateway::cert_index::CertStore> {
-        let store = gateway::cert_index::CertStore::new();
-        store.apply(
-            &gateway::cert_index::Gathered {
-                candidates: vec![gateway::cert_index::CertCandidate {
-                    id: "test".to_owned(),
-                    kind: gateway::cert_index::SourceKind::ProxyFiles,
-                    bind: Vec::new(),
-                    material: Ok((cert_pem, key_pem)),
-                }],
-                store_unavailable: None,
-            },
-            chrono::Utc::now(),
-        );
-        store
-    }
-
     /// Start the real HTTP/3 listener for [`site`] and return a connected
-    /// client. The listener binds its own socket, so it is started again on a
-    /// fresh port when no handshake completes.
+    /// client.
     pub async fn start(engine: Arc<WafEngine>, origin_port: u16, hygiene: gateway::RequestHygiene) -> Fallible<H3Send> {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let router = Arc::new(HostRouter::new());
         router.register(&site(origin_port));
+        start_service(gateway::http3::Http3Service {
+            upstream_tls_verify: false,
+            smuggling_detection: false,
+            upstream_timeouts: UpstreamTimeouts::default(),
+            max_head_bytes: HEAD_LIMIT,
+            request_hygiene: hygiene,
+            ..gateway::http3::Http3Service::new(engine, router)
+        })
+        .await
+    }
+
+    /// Start the real HTTP/3 listener serving `service` and return a
+    /// connected client. The listener binds its own socket, so it is started
+    /// again on a fresh port when no handshake completes.
+    pub async fn start_service(service: gateway::http3::Http3Service) -> Fallible<H3Send> {
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let mut failures = Vec::new();
         for _ in 0..LISTENER_ATTEMPTS {
             let socket = UdpSocket::bind("127.0.0.1:0")?;
@@ -683,15 +801,8 @@ pub mod h3 {
             let cert = key.cert.der().clone();
             let mut server = tokio::spawn(start_http3_server(
                 addr,
-                cert_store(key.cert.pem(), key.signing_key.serialize_pem()),
-                gateway::http3::Http3Service {
-                    upstream_tls_verify: false,
-                    smuggling_detection: false,
-                    upstream_timeouts: UpstreamTimeouts::default(),
-                    max_head_bytes: HEAD_LIMIT,
-                    request_hygiene: hygiene,
-                    ..gateway::http3::Http3Service::new(Arc::clone(&engine), Arc::clone(&router))
-                },
+                super::tls::cert_store(key.cert.pem(), key.signing_key.serialize_pem()),
+                service.clone(),
             ));
             match listener_answers(addr, cert.clone(), &mut server).await {
                 Ok(()) => return client(addr, cert).await,
