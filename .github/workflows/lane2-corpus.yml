@@ -1,8 +1,9 @@
 # Lane 2 semantic-engine FP/FN corpus.
 #
 # Purpose is regression detection with a ratchet, not a green tick. The gate is
-# tests/lane2/baseline.json: a run fails when FEWER attacks are detected or MORE
-# benign requests are flagged than the recorded baseline. The baseline lives in a
+# tests/lane2/baseline.json: a run fails when any attack family detects FEWER
+# cases or either false-positive bucket flags MORE benign requests than the
+# recorded baseline (tests/lane2/gate.py; no offsets). The baseline lives in a
 # file, so moving it is a reviewable diff in the PR that earned it.
 #
 # ── Why this is a gate and tests/perf/ is not ────────────────────────────────

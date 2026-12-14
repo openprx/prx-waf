@@ -52,6 +52,12 @@ jobs:
       # is checked against the build by the waf-engine test capability_manifest.
       - name: Documented numbers
         run: scripts/capabilities.py check
+      # The CRS and Lane 2 regression gates themselves (A07): per bucket, no
+      # offsets, per-test diff. Standard library only, so they run here.
+      - name: Regression gate unit tests
+        run: |
+          python3 -m unittest discover -s tests/ftw -p 'test_*.py'
+          python3 -m unittest discover -s tests/lane2 -p 'test_*.py'
 
   lint:
     name: Lint

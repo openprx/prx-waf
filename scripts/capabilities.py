@@ -17,7 +17,10 @@ What it owns:
     docker-compose.yml, which follow the workspace version;
   * the CRS regression tables in tests/ftw/README.md (between
     `<!-- ftw-baseline:begin -->` and `<!-- ftw-baseline:end -->`), generated
-    from tests/ftw/baseline.json, the file the CRS regression gate reads.
+    from tests/ftw/baseline.json, the file the CRS regression gate reads;
+  * the Lane 2 corpus tables in tests/lane2/README.md (the totals between
+    `<!-- lane2-baseline:begin -->` and `<!-- lane2-baseline:end -->`, and the
+    per-family detection columns), from tests/lane2/baseline.json.
 
 Commands
 --------
@@ -44,6 +47,11 @@ FTW_README = ROOT / "tests" / "ftw" / "README.md"
 FTW_BEGIN = "<!-- ftw-baseline:begin -->"
 FTW_END = "<!-- ftw-baseline:end -->"
 BUCKETS = ["not-implemented", "paranoia-scope", "over-block", "missed-detection", "harness"]
+LANE2_BASELINE = ROOT / "tests" / "lane2" / "baseline.json"
+LANE2_README = ROOT / "tests" / "lane2" / "README.md"
+LANE2_BEGIN = "<!-- lane2-baseline:begin -->"
+LANE2_END = "<!-- lane2-baseline:end -->"
+FAMILY_ROW = re.compile(r"^\| `(?P<family>[a-z_]+)` \| [^|]+ \| [^|]+ \| [^|]+ \|(?P<rest>.*)$", re.M)
 FTW_MODES = [
     (
         "log",
@@ -139,6 +147,78 @@ def render_ftw_block(baseline: dict) -> str:
     return "\n".join(lines)
 
 
+def family_rate(detected: int, n: int) -> str:
+    if n and detected == n:
+        return f"{detected} (100%)"
+    return f"{detected} ({100.0 * detected / n:.1f}%)" if n else f"{detected}"
+
+
+def render_lane2_block(baseline: dict) -> str:
+    """The Lane 2 totals tables of tests/lane2/README.md, from baseline.json."""
+    shadow, enforce = baseline["modes"]["shadow"], baseline["modes"]["enforce"]
+    sa, sb = shadow["attack"], shadow["benign"]
+    ea, eb = enforce["attack"], enforce["benign"]
+    lines = [
+        LANE2_BEGIN,
+        "<!-- Generated from tests/lane2/baseline.json by scripts/capabilities.py render; do not edit. -->",
+        "",
+        f"Recorded on {baseline['recorded_at']} from the corpus in `corpus/`, at the shipped",
+        "`configs/default.toml` posture. These are the figures the CI gate reads from",
+        "`baseline.json` (`gate.py`); the tables are generated from it.",
+        "",
+        "**A detection rate is meaningless without its mode — always quote both.**",
+        "",
+        "### shadow mode — detection quality",
+        "",
+        "The shipped `log_only` posture, verbatim except for the Lane 2 wall-clock",
+        "deadlines ([below](#both-modes-the-lane-2-wall-clock-deadlines)). Verdicts come",
+        "from the `semantic_observations` rows the lane persists.",
+        "",
+        f"| | attack ({sa['n']}) | benign ({sb['n']}) |",
+        "|---|---|---|",
+        f"| **detected / false positive** | **{sa['detected']} ({sa['detection_rate']:.2f}%)** |"
+        f" **{sb['false_positives']} ({sb['fp_rate']:.2f}%)** |",
+        f"| of which would block | — | **{sb['fp_block']} ({sb['fp_block_rate']:.2f}%)** |",
+        f"| clean | — | {sb['buckets']['clean']} |",
+        f"| sub-threshold | {sa['buckets']['sub-threshold']} | {sb['buckets']['sub-threshold']} |",
+        f"| misattributed / wrong-family | {sa['buckets']['misattributed']} / {sa['buckets']['wrong-family']} | — |",
+        f"| blind | {sa['buckets']['blind']} | — |",
+        f"| harness | {sa['buckets']['harness']} | {sb['buckets']['harness']} |",
+        "",
+        "### enforce mode — the blocking decision",
+        "",
+        "`enforcement_mode = \"enforce\"`, `rollout_bps = 10000`. Verdicts from HTTP status",
+        "codes. This is what actually happens to traffic.",
+        "",
+        f"| | attack ({ea['n']}) | benign ({eb['n']}) |",
+        "|---|---|---|",
+        f"| **blocked** | **{ea['detected']} ({ea['detection_rate']:.2f}%)** |"
+        f" **{eb['fp_block']} ({eb['fp_block_rate']:.2f}%)** |",
+        f"| passed | {ea['buckets']['not-blocked']} | {eb['buckets']['passed']} |",
+        f"| harness | {ea['buckets']['harness']} | {eb['buckets']['harness']} |",
+        LANE2_END,
+    ]
+    return "\n".join(lines)
+
+
+def with_family_columns(text: str, baseline: dict) -> str:
+    """Rewrite the n / shadow detected / enforce blocked cells of the By family
+    table from baseline.json; the benign columns are not recorded there and
+    are kept as written."""
+    shadow = baseline["modes"]["shadow"]["attack"]["by_family"]
+    enforce = baseline["modes"]["enforce"]["attack"]["by_family"]
+
+    def row(m: re.Match) -> str:
+        family = m.group("family")
+        if family not in shadow or family not in enforce:
+            return m.group(0)
+        n = shadow[family]["n"]
+        return (f"| `{family}` | {n} | {family_rate(shadow[family]['detected'], n)} |"
+                f" {family_rate(enforce[family]['detected'], enforce[family]['n'])} |{m.group('rest')}")
+
+    return FAMILY_ROW.sub(row, text)
+
+
 def replace_block(text: str, begin: str, end: str, block: str, name: str) -> str:
     start, stop = text.find(begin), text.find(end)
     if start < 0 or stop < start:
@@ -163,6 +243,11 @@ def rendered(manifest: dict) -> dict[Path, str]:
     baseline = json.loads(FTW_BASELINE.read_text(encoding="utf-8"))
     ftw = FTW_README.read_text(encoding="utf-8")
     out[FTW_README] = replace_block(ftw, FTW_BEGIN, FTW_END, render_ftw_block(baseline), "tests/ftw/README.md")
+    lane2 = json.loads(LANE2_BASELINE.read_text(encoding="utf-8"))
+    text = replace_block(
+        LANE2_README.read_text(encoding="utf-8"), LANE2_BEGIN, LANE2_END, render_lane2_block(lane2), "tests/lane2/README.md"
+    )
+    out[LANE2_README] = with_family_columns(text, lane2)
     compose = ROOT / "docker-compose.yml"
     out[compose] = with_version(compose.read_text(encoding="utf-8"), manifest["version"])
     return out
@@ -187,14 +272,14 @@ def main(argv: list[str]) -> int:
             sys.stdout.writelines(difflib.unified_diff(old.splitlines(True), new.splitlines(True), rel, rel + " (from docs/capabilities.json)"))
     if drift:
         print(
-            f"\n{drift} file(s) quote numbers that differ from docs/capabilities.json or tests/ftw/baseline.json; "
+            f"\n{drift} file(s) quote numbers that differ from docs/capabilities.json or a baseline.json; "
             "run scripts/capabilities.py render (and, if the build moved, regenerate the "
             "manifest first: PRX_WAF_UPDATE_CAPABILITIES=1 cargo test -p waf-engine --test capability_manifest).",
             file=sys.stderr,
         )
         return 1
     if argv[1] == "check":
-        print("README.md, docker-compose.yml and tests/ftw/README.md match their sources")
+        print("README.md, docker-compose.yml, tests/ftw/README.md and tests/lane2/README.md match their sources")
     return 0
 
 

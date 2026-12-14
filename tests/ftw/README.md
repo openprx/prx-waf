@@ -407,9 +407,17 @@ meaningfully — never for tests that merely fail.
 
 `.github/workflows/crs-regression.yml` runs **both modes at PL1 and PL2** — four
 independent jobs — on every PR that touches the rules, the engine, the gateway
-or this directory. It gates on `baseline.json`: a job goes red only when *more*
-tests fail than the recorded baseline for that mode and level, plus its
-tolerance. The baseline is a file, not a workflow constant, so raising or
+or this directory. It gates on `baseline.json` per failure bucket
+(`baseline_gate.py`): a job goes red when any one bucket — over-block,
+missed-detection, not-implemented, paranoia-scope, harness — holds more tests
+than the recorded baseline for that mode and level plus that bucket's
+tolerance (`bucket_tolerance`: 2 / 2 / 0 / 0 / 1), or when the total exceeds
+the baseline total plus `tolerance`. A new over-block is never paid for by a
+fixed missed detection. When the baseline records the failing test ids
+(`failed_ids`), the report also lists every new failure, new pass and bucket
+move by test id; `python3 tests/ftw/baseline_gate.py record --baseline
+tests/ftw/baseline.json report-pl*.json` writes them from the CI report
+artifacts. The baseline is a file, not a workflow constant, so raising or
 lowering it is a reviewable diff in the PR that earned it.
 
 Both modes run because neither is a superset of the other. Log mode is the

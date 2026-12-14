@@ -2,7 +2,8 @@
 #
 # Purpose is regression detection, not a green tick: the suite does not pass
 # today and is not expected to. The gate is tests/ftw/baseline.json — a run
-# fails only when MORE tests fail than the recorded baseline allows. The
+# fails when any failure bucket (over-block, missed-detection, ...) holds more
+# tests than the recorded baseline allows for it, or the total does. The
 # baseline lives in a file, not in this workflow, so moving it is a reviewable
 # diff in the PR that earned it.
 #
@@ -134,7 +135,8 @@ jobs:
         run: cargo build --release -p prx-waf
 
       # run.sh gates on tests/ftw/baseline.json itself (BASELINE=...): it exits
-      # non-zero only when MORE tests fail than the baseline plus its tolerance.
+      # non-zero when a failure bucket or the total grows past the baseline plus
+      # its tolerance (tests/ftw/baseline_gate.py).
       - name: Run CRS regression suite
         env:
           MODE: ${{ matrix.mode }}
