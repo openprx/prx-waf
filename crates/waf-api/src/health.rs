@@ -93,6 +93,25 @@ pub async fn readiness_detail(State(state): State<Arc<AppState>>) -> ApiResult<J
     })))
 }
 
+/// GET /api/system/manifest — the capability manifest of this process (A01).
+///
+/// Admin only. Version and commit, the CRS pack's
+/// declared and compiled counts, the Lane 2 rule keys and the mode the lane
+/// runs in now, and the status of the unfinished features. The committed
+/// `docs/capabilities.json` is the same document for the shipped
+/// configuration, without the commit.
+pub async fn system_manifest(State(state): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
+    let (content_security, _) = state.engine.live_semantic_config();
+    let manifest = waf_engine::CapabilityManifest::build(
+        crate::build_info::VERSION,
+        crate::build_info::git_sha(),
+        "running",
+        state.engine.owasp_check(),
+        &content_security,
+    );
+    Ok(Json(json!({ "success": true, "data": manifest })))
+}
+
 /// GET /health
 pub async fn health_check(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let db_ok = state.db.pool().acquire().await.is_ok();

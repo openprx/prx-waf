@@ -38,6 +38,30 @@ PRX-WAF is a production-ready Web Application Firewall proxy built on [Pingora](
 - **AES-256-GCM encryption at rest** — sensitive config values (API keys, passwords) encrypted in PostgreSQL
 - **Docker & systemd deployment** — signed multi-arch images on `ghcr.io/openprx/prx-waf`, Docker Compose files and systemd unit examples included
 
+### What this build enforces
+
+<!-- capabilities:begin -->
+<!-- Generated from docs/capabilities.json by scripts/capabilities.py render; do not edit. -->
+
+What version 0.3.2 enforces with the shipped `configs/default.toml` (`prx-waf info` prints the same for any configuration, `GET /api/system/manifest` for a running node, with the commit):
+
+| | |
+|---|---|
+| OWASP CRS pack | OWASP CRS v4.25.0: 297 rules declared, 294 compiled (235 request, 59 response), 3 not enforced (listed by `GET /api/rules/registry`) |
+| Lane 2 semantic rules | 115 rule keys in 10 attack families; 81 ship on, 34 off |
+| Lane 2 as shipped | enabled, `log_only`, `rollout_bps = 0`, 81 rule keys on |
+| Lane 2 without `[content_security]` | disabled, `log_only`, `rollout_bps = 0`, 81 rule keys on |
+
+Not finished (see [Feature status](#feature-status)):
+
+- **Custom rule action "challenge"** (not implemented): There is no challenge or CAPTCHA page. A custom rule with action "challenge" blocks a matching request with its configured status, exactly as "block".
+- **WASM plugins** (experimental): Stored plugins are compiled and listed at startup, but the gateway request path never calls them, so no plugin inspects, blocks or changes a request.
+- **Reverse tunnels** (experimental): A tunnel client can register over /ws/tunnel and is kept alive, but no proxied request is forwarded through a tunnel.
+- **External rule sources** (not implemented): Nothing fetches or loads a remote or local rule source: [[rules.sources]] is read only by `sources list`, and `rules import`, `rules update`, `rules reload` and `sources add/remove/update/sync` refuse.
+
+These are the CRS rules this build compiles, not a count of every detection: the native detectors, bot signatures, GeoIP, CrowdSec, IP intelligence and custom rules are separate mechanisms with their own sources and conditions, and adding them up would mislead.
+<!-- capabilities:end -->
+
 ---
 
 ## Quick Start
@@ -86,7 +110,7 @@ is missing or degraded.
 version in production:
 
 ```bash
-PRX_WAF_VERSION=v0.2.60 docker compose up -d
+PRX_WAF_VERSION=v0.3.2 docker compose up -d
 ```
 
 The image is signed with [cosign](https://docs.sigstore.dev/) in keyless mode —
@@ -94,11 +118,11 @@ there is no long-lived signing key — and carries SLSA build provenance. Verify
 before you run it:
 
 ```bash
-cosign verify ghcr.io/openprx/prx-waf:v0.2.60 \
+cosign verify ghcr.io/openprx/prx-waf:v0.3.2 \
   --certificate-identity-regexp '^https://github\.com/openprx/prx-waf/\.github/workflows/release\.yml@refs/tags/v.*$' \
   --certificate-oidc-issuer 'https://token.actions.githubusercontent.com'
 
-gh attestation verify oci://ghcr.io/openprx/prx-waf:v0.2.60 --repo openprx/prx-waf
+gh attestation verify oci://ghcr.io/openprx/prx-waf:v0.3.2 --repo openprx/prx-waf
 ```
 
 To run your own build instead of the published image:
@@ -167,6 +191,8 @@ Commands:
   sources      List `[[rules.sources]]` (add/remove/update/sync refuse: not implemented)
   bot          Bot detection management (list, add, remove, test)
   cluster      Cluster configuration and the API calls for live cluster actions
+  info         Version, commit, CRS rule counts, Lane 2 rule keys and mode, feature status
+               (--format json); `prx-waf --version` prints the version and commit
 ```
 
 ### Cluster Commands
@@ -753,6 +779,7 @@ by a worker from its own database when it starts.
 | GET | `/ready` | Readiness (public): 200 `{"status":"ready"}` when the database answers and the CRS rule pack is complete, 503 `{"status":"not_ready"}` otherwise; no details |
 | GET | `/api/system/readiness` | Readiness with its reasons: database, rule pack path, digest, counts, status, problems (admin) |
 | GET | `/api/system/features` | Features that do not act on traffic yet (challenge action, WASM plugins, tunnels, external rule sources), with what they really do |
+| GET | `/api/system/manifest` | Version, commit, CRS declared/compiled counts, Lane 2 rule keys and running mode, feature status (admin); `prx-waf info` prints the same for a configuration |
 | POST | `/api/auth/login` | Obtain JWT token |
 | POST | `/api/auth/logout` | Invalidate session |
 | POST | `/api/auth/refresh` | Refresh JWT token |

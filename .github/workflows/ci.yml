@@ -47,6 +47,11 @@ jobs:
       # runner image; the script imports nothing outside the standard library.
       - name: Changelog fragments
         run: scripts/changelog.py check
+      # README / docker-compose / tests/ftw/README numbers quoted from
+      # docs/capabilities.json and tests/ftw/baseline.json. The manifest itself
+      # is checked against the build by the waf-engine test capability_manifest.
+      - name: Documented numbers
+        run: scripts/capabilities.py check
 
   lint:
     name: Lint

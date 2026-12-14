@@ -35,7 +35,7 @@ use crate::handlers::{
     list_security_events, list_sensitive_patterns, reload_rules, update_custom_rule, update_host, update_lb_backend,
     upload_certificate, upsert_hotlink_config,
 };
-use crate::health::{health_check, readiness_check, readiness_detail};
+use crate::health::{health_check, readiness_check, readiness_detail, system_manifest};
 use crate::middleware::{require_admin, require_auth};
 use crate::notifications::{
     create_notification, delete_notification, list_notifications, notification_log, test_notification,
@@ -191,6 +191,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // Readiness with its reasons: the rule pack's path, digest, status and
         // problems, and the database. Admin-only, like the registry.
         .route("/api/system/readiness", get(readiness_detail))
+        // Version, commit, rule counts and feature status (A01).
+        .route("/api/system/manifest", get(system_manifest))
         .route("/api/rules/reload", post(reload_rules_overrides))
         .route(
             "/api/rules/overrides",

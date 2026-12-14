@@ -117,6 +117,17 @@ git diff Cargo.lock        # expect only the seven workspace crates' versions to
                            # waf-engine, waf-storage)
 ```
 
+The version is also quoted in the README's install examples and in
+`docs/capabilities.json`, the capability manifest the build produces (A01).
+Regenerate both, or CI's `Documented numbers` step and the waf-engine test
+`capability_manifest` fail:
+
+```bash
+PRX_WAF_UPDATE_CAPABILITIES=1 cargo test -p waf-engine --test capability_manifest
+scripts/capabilities.py render   # README.md, docker-compose.yml, tests/ftw/README.md
+git diff --stat                  # expect docs/capabilities.json and the version examples
+```
+
 Versioning rules (pre-1.0, SemVer-flavoured):
 
 | Change                                                              | Bump  |

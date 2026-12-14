@@ -28,9 +28,19 @@ use waf_engine::{
 };
 use waf_storage::Database;
 
+/// `--version`: the workspace version and the commit the binary was built
+/// from (A01).
+static LONG_VERSION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    format!(
+        "{} (commit {})",
+        waf_api::build_info::VERSION,
+        waf_api::build_info::GIT_SHA
+    )
+});
+
 /// PRX-WAF — High-performance Pingora-based Web Application Firewall
 #[derive(Parser, Debug)]
-#[command(name = "prx-waf", version, about)]
+#[command(name = "prx-waf", version = LONG_VERSION.as_str(), about)]
 struct Cli {
     /// Path to configuration file
     #[arg(short, long, default_value = "configs/default.toml")]
@@ -85,6 +95,14 @@ enum Commands {
     /// Cluster management (status, nodes, token, promote/demote/remove)
     #[command(subcommand)]
     Cluster(ClusterCommands),
+    /// Print the version and capability manifest: version, commit, CRS rule
+    /// counts, Lane 2 rule keys and mode, and the status of unfinished
+    /// features, for the configuration given with --config
+    Info {
+        /// Output format: text (default) or json
+        #[arg(long, default_value = "text")]
+        format: String,
+    },
 }
 
 // ── Community sub-commands ────────────────────────────────────────────────────
@@ -409,6 +427,7 @@ fn main() -> anyhow::Result<()> {
     // stderr. Every other command keeps logging to stdout.
     if matches!(&cli.command, Commands::Rules(RulesCommands::Export { .. }))
         || matches!(&cli.command, Commands::Rules(RulesCommands::Semantic { format, .. }) if format.trim().eq_ignore_ascii_case("json"))
+        || matches!(&cli.command, Commands::Info { .. })
     {
         tracing_subscriber::registry()
             .with(
@@ -498,6 +517,9 @@ fn main() -> anyhow::Result<()> {
         }
         Commands::Cluster(sub) => {
             run_cluster_cmd(sub, &config)?;
+        }
+        Commands::Info { format } => {
+            print_manifest(&config, &cli.config, &format)?;
         }
     }
 
@@ -919,6 +941,72 @@ async fn run_rules_cmd(cmd: RulesCommands, config: &AppConfig) -> anyhow::Result
         }
     }
 
+    Ok(())
+}
+
+// ── Version and capability manifest ───────────────────────────────────────────
+
+/// The manifest of this build for `config` (A01), as `prx-waf info` prints it
+/// and `GET /api/system/manifest` answers it.
+fn build_manifest(config: &AppConfig, config_path: &str) -> anyhow::Result<waf_engine::CapabilityManifest> {
+    let owasp = OWASPCheck::from_config(&config.owasp);
+    let content_security = RuntimeContentSecurityConfig::compile(&config.content_security)
+        .map_err(|e| anyhow::anyhow!("[content_security] does not compile: {e}"))?;
+    Ok(waf_engine::CapabilityManifest::build(
+        waf_api::build_info::VERSION,
+        waf_api::build_info::git_sha(),
+        config_path,
+        &owasp,
+        &content_security,
+    ))
+}
+
+fn print_manifest(config: &AppConfig, config_path: &str, format: &str) -> anyhow::Result<()> {
+    let manifest = build_manifest(config, config_path)?;
+    match format.trim().to_ascii_lowercase().as_str() {
+        "json" => println!("{}", serde_json::to_string_pretty(&manifest)?),
+        "text" => {
+            let crs = &manifest.crs;
+            let lane2 = &manifest.lane2;
+            let mode = |m: &waf_engine::Lane2Mode| {
+                format!(
+                    "{}, {}, rollout {} bps, {} rule keys on",
+                    if m.enabled { "enabled" } else { "disabled" },
+                    m.enforcement_mode,
+                    m.rollout_bps,
+                    m.rules_on
+                )
+            };
+            println!("prx-waf {} (commit {})", manifest.version, waf_api::build_info::GIT_SHA);
+            println!();
+            println!(
+                "OWASP CRS pack: {} — {} declared, {} compiled ({} request, {} response), {} not enforced",
+                crs.upstream.as_deref().unwrap_or("no pack.toml"),
+                crs.declared,
+                crs.compiled,
+                crs.request_rules,
+                crs.response_rules,
+                crs.rejected
+            );
+            if let (Some(declared), Some(request), Some(response)) =
+                (crs.pack_declared, crs.pack_request_rules, crs.pack_response_rules)
+            {
+                println!("  pack.toml expects at least {declared} declared, {request} request, {response} response");
+            }
+            println!(
+                "Lane 2 semantic rules: {} keys in {} families, {} on / {} off as shipped",
+                lane2.rule_keys, lane2.families, lane2.default_on, lane2.default_off
+            );
+            println!("  without [content_security]: {}", mode(&lane2.compiled_default));
+            println!("  {}: {}", manifest.config_source, mode(&lane2.configured));
+            println!();
+            println!("Not finished (GET /api/system/features):");
+            for feature in &manifest.features {
+                println!("  {}: {}", feature.name, feature.summary);
+            }
+        }
+        other => anyhow::bail!("--format must be text or json, got '{other}'"),
+    }
     Ok(())
 }
 
@@ -5467,6 +5555,31 @@ mod tests {
 
     /// `rules reload` prints a command an operator can run. A bind address is
     /// not always a connectable one, so the wildcard binds resolve to loopback.
+    /// A01: `prx-waf info` for the shipped configuration prints the committed
+    /// manifest, plus the commit.
+    #[test]
+    fn info_for_the_shipped_config_is_the_committed_manifest() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let config_path = root.join("configs/default.toml");
+        let config = waf_common::load_config(config_path.to_str().expect("utf-8 path")).expect("shipped config loads");
+        let manifest = build_manifest(&config, "configs/default.toml").expect("manifest builds");
+        let mut live = serde_json::to_value(&manifest).expect("serializes");
+        let committed: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(root.join("docs/capabilities.json")).expect("docs/capabilities.json"),
+        )
+        .expect("valid JSON");
+        assert_eq!(
+            live.get("git_sha").and_then(|v| v.as_str()),
+            waf_api::build_info::git_sha()
+        );
+        if let Some(object) = live.as_object_mut() {
+            object.remove("git_sha");
+        }
+        assert_eq!(live, committed);
+        assert!(LONG_VERSION.starts_with(env!("CARGO_PKG_VERSION")));
+        assert!(LONG_VERSION.contains(waf_api::build_info::GIT_SHA));
+    }
+
     #[test]
     fn cluster_token_ttl_is_parsed_into_milliseconds() {
         assert_eq!(parse_ttl_ms("24h"), Some(86_400_000));
