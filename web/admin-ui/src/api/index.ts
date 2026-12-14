@@ -14,11 +14,17 @@ api.interceptors.request.use((config) => {
   return config
 })
 
+// Requests whose 401 is an answer for the form that sent it, not an expired
+// session: a wrong password or two-factor code on the login page must stay on
+// that page (and keep the second-factor step) instead of reloading it.
+const ANSWERS_401_ITSELF = ['/api/auth/login']
+
 // Auto-logout on 401
 api.interceptors.response.use(
   (r) => r,
   (err) => {
-    if (err.response?.status === 401) {
+    const url: string = err.config?.url || ''
+    if (err.response?.status === 401 && !ANSWERS_401_ITSELF.includes(url)) {
       localStorage.removeItem('access_token')
       localStorage.removeItem('refresh_token')
       window.location.href = '/ui/login'
@@ -31,12 +37,24 @@ export default api
 
 // ─── Auth ─────────────────────────────────────────────────────────────────────
 export const authApi = {
-  login: (username: string, password: string) =>
-    api.post('/api/auth/login', { username, password }),
+  login: (username: string, password: string, totpCode?: string) =>
+    api.post('/api/auth/login', totpCode ? { username, password, totp_code: totpCode } : { username, password }),
   logout: (refreshToken: string) =>
     api.post('/api/auth/logout', { refresh_token: refreshToken }),
   refresh: (refreshToken: string) =>
     api.post('/api/auth/refresh', { refresh_token: refreshToken }),
+}
+
+// ─── Account: two-factor authentication ───────────────────────────────────────
+// `enable` and `disable` revoke every refresh token of the account and answer
+// with a fresh token pair for this session, which the caller must store.
+export const accountApi = {
+  totpStatus: () => api.get('/api/account/totp'),
+  totpSetup: () => api.post('/api/account/totp/setup'),
+  totpVerify: (code: string) => api.post('/api/account/totp/verify', { code }),
+  totpDisable: (body: { code?: string; password?: string }) => api.post('/api/account/totp/disable', body),
+  // Admin only: clear another account's two-factor setup (recovery).
+  totpReset: (username: string) => api.post('/api/admin/users/totp-reset', { username }),
 }
 
 // ─── Hosts ────────────────────────────────────────────────────────────────────

@@ -1874,6 +1874,64 @@ impl Database {
 
     // ─── Phase 4: Refresh Tokens ──────────────────────────────────────────────
 
+    /// Consume TOTP step `step` for `id` if it is newer than the last one
+    /// consumed, and clear the wrong-code counter. Returns `false` when a
+    /// concurrent request consumed that step (or a later one) first, so one
+    /// code admits one request.
+    pub async fn consume_admin_user_totp_step(&self, id: Uuid, step: i64) -> Result<bool, StorageError> {
+        let done = sqlx::query(
+            "UPDATE admin_users SET totp_last_step = $2, totp_failed_attempts = 0, updated_at = NOW() \
+             WHERE id = $1 AND totp_last_step < $2",
+        )
+        .bind(id)
+        .bind(step)
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    /// Count one wrong second-factor attempt for `id`. When it is the
+    /// `max_failures`-th in a row the counter restarts and the second factor
+    /// is locked for `lock_secs` seconds. Returns the lock end when this
+    /// attempt set it.
+    pub async fn record_admin_user_totp_failure(
+        &self,
+        id: Uuid,
+        max_failures: i32,
+        lock_secs: f64,
+    ) -> Result<Option<DateTime<Utc>>, StorageError> {
+        let row: Option<(i32, Option<DateTime<Utc>>)> = sqlx::query_as(
+            r"UPDATE admin_users SET
+                 totp_failed_attempts = CASE WHEN totp_failed_attempts + 1 >= $2 THEN 0
+                                             ELSE totp_failed_attempts + 1 END,
+                 totp_locked_until = CASE WHEN totp_failed_attempts + 1 >= $2
+                                          THEN NOW() + make_interval(secs => $3)
+                                          ELSE totp_locked_until END,
+                 updated_at = NOW()
+               WHERE id = $1
+               RETURNING totp_failed_attempts, totp_locked_until",
+        )
+        .bind(id)
+        .bind(max_failures)
+        .bind(lock_secs)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.and_then(|(attempts, until)| if attempts == 0 { until } else { None }))
+    }
+
+    /// Remove every trace of the second factor of `id`: secret, enabled
+    /// flag, consumed step, wrong-code counter and lock.
+    pub async fn clear_admin_user_totp(&self, id: Uuid) -> Result<(), StorageError> {
+        sqlx::query(
+            "UPDATE admin_users SET totp_secret = NULL, totp_enabled = false, totp_last_step = 0, \
+             totp_failed_attempts = 0, totp_locked_until = NULL, updated_at = NOW() WHERE id = $1",
+        )
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     pub async fn create_refresh_token(
         &self,
         user_id: Uuid,

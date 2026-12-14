@@ -21,6 +21,7 @@ const routes: RouteRecordRaw[] = [
   { path: '/notifications', component: () => import('../views/Notifications.vue') },
   { path: '/audit-log', component: () => import('../views/AuditLog.vue') },
   { path: '/settings', component: () => import('../views/Settings.vue') },
+  { path: '/account', component: () => import('../views/Account.vue') },
   // Phase 6: CrowdSec
   { path: '/crowdsec-settings', component: () => import('../views/CrowdSecSettings.vue') },
   { path: '/crowdsec-decisions', component: () => import('../views/CrowdSecDecisions.vue') },

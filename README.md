@@ -687,8 +687,28 @@ Content-Type: application/json
 
 {"username": "admin", "password": "<admin-password>", "totp_code": "123456"}
 
-→ {"token": "eyJ...", "refresh_token": "..."}
+→ {"success": true, "data": {"access_token": "eyJ...", "refresh_token": "...", "token_type": "Bearer", "expires_in": 86400}}
 ```
+
+`totp_code` is needed only when the account has two-factor authentication
+enabled. With the right password and a missing or wrong code the answer is
+`401 {"error": "...", "totp_required": true}`; a wrong password or an unknown
+user is a plain `401 {"error": "Invalid credentials"}`. Five wrong codes in a
+row lock the account's second factor for 15 minutes (`429`), and each wrong
+code is written to the audit log (`totp_failed`).
+
+Two-factor authentication is managed per account under **Account** in the
+admin UI, or through the API: `POST /api/account/totp/setup` returns the
+secret and an `otpauth://` link once, `POST /api/account/totp/verify
+{"code": "..."}` turns it on, and `POST /api/account/totp/disable` with
+`{"code": "..."}` or `{"password": "..."}` turns it off. Turning it on or off
+revokes every refresh token of the account and returns a fresh token pair for
+the caller; access tokens already issued to other sessions stay valid until
+they expire (at most 24 hours), because they are not checked against the
+database. An administrator can clear another account's second factor (for a
+lost authenticator) with `POST /api/admin/users/totp-reset {"username": "..."}`,
+which also revokes that account's refresh tokens and is audited as
+`totp_reset`.
 
 ### Key Endpoints
 
@@ -700,6 +720,9 @@ Content-Type: application/json
 | POST | `/api/auth/login` | Obtain JWT token |
 | POST | `/api/auth/logout` | Invalidate session |
 | POST | `/api/auth/refresh` | Refresh JWT token |
+| GET | `/api/account/totp` | Two-factor status of the current account (`enabled`, `pending`; never the secret) |
+| POST | `/api/account/totp/setup` / `verify` / `disable` | Enrol, confirm, disable two-factor authentication (current account) |
+| POST | `/api/admin/users/totp-reset` | Clear another account's two-factor authentication (admin, audited) |
 | GET/POST | `/api/hosts` | List / add proxy hosts |
 | GET/PUT/DELETE | `/api/hosts/:id` | Get / update / delete host |
 | GET/POST | `/api/allow-ips` | List / add IP allowlist entries |

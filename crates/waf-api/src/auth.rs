@@ -4,6 +4,11 @@
 ///   POST /api/auth/login   — returns `access_token` + `refresh_token`
 ///   POST /api/auth/logout  — revokes the `refresh_token`
 ///   POST /api/auth/refresh — exchanges `refresh_token` for a new `access_token`
+///
+/// Two-factor (TOTP) self-service lives under `/api/account/totp`, and the
+/// admin-only recovery reset under `/api/admin/users/totp-reset`. Every
+/// enrolment, confirmation, disable, reset and wrong code writes an
+/// `audit_log` row (actions `totp_*`); secrets are never logged.
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -18,7 +23,7 @@ use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
-use waf_storage::models::CreateAdminUser;
+use waf_storage::models::{AdminUser, CreateAdminUser};
 
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
@@ -152,24 +157,33 @@ pub async fn login(
         return Err(ApiError::Unauthorized("Invalid credentials".into()));
     }
 
-    // Second factor: enforce TOTP when the account has it enabled.
+    // Second factor: enforce TOTP when the account has it enabled. Only a
+    // caller who gave the right password learns that a code is needed.
+    let ip = crate::security::canonical_peer_ip(peer_addr).to_string();
     if user.totp_enabled {
         let secret = user
             .totp_secret
             .as_deref()
             .ok_or_else(|| ApiError::Unauthorized("Two-factor authentication is misconfigured".into()))?;
-        let code = req.totp_code.as_deref().unwrap_or("");
-        let now = u64::try_from(Utc::now().timestamp()).unwrap_or(0);
-        let last_step = u64::try_from(user.totp_last_step).unwrap_or(0);
-        match crate::totp::verify_code(secret, code, now, last_step) {
-            Some(step) => {
-                let step = i64::try_from(step).unwrap_or(i64::MAX);
-                state.db.update_admin_user_totp_last_step(user.id, step).await?;
-            }
-            None => return Err(ApiError::Unauthorized("Invalid two-factor code".into())),
+        let code = req.totp_code.as_deref().map(str::trim).unwrap_or_default();
+        if code.is_empty() {
+            return Err(ApiError::SecondFactorRequired("Two-factor code required".into()));
         }
+        check_second_factor(&state, &user, secret, code, SecondFactorUse::Login, &ip, || {
+            ApiError::SecondFactorRequired("Invalid two-factor code".into())
+        })
+        .await?;
     }
 
+    let session = issue_session(&state, &user).await?;
+    state.db.update_admin_user_last_login(user.id).await?;
+
+    Ok(Json(serde_json::json!({ "success": true, "data": session })))
+}
+
+/// A new access token and refresh token for `user`, the refresh token stored
+/// (hashed) for seven days.
+async fn issue_session(state: &AppState, user: &AdminUser) -> ApiResult<serde_json::Value> {
     let access_token =
         generate_access_token(user.id, &user.username, &user.role, &state.jwt_secret).map_err(ApiError::Internal)?;
 
@@ -187,17 +201,12 @@ pub async fn login(
 
     state.db.create_refresh_token(user.id, &token_hash, expires_at).await?;
 
-    state.db.update_admin_user_last_login(user.id).await?;
-
-    Ok(Json(serde_json::json!({
-        "success": true,
-        "data": {
-            "access_token": access_token,
-            "refresh_token": raw_refresh,
-            "token_type": "Bearer",
-            "expires_in": 86400,
-        }
-    })))
+    Ok(serde_json::json!({
+        "access_token": access_token,
+        "refresh_token": raw_refresh,
+        "token_type": "Bearer",
+        "expires_in": 86400,
+    }))
 }
 
 pub async fn logout(
@@ -298,9 +307,47 @@ pub async fn ensure_default_admin(state: &AppState) -> anyhow::Result<()> {
 
 const TOTP_ISSUER: &str = "prx-waf";
 
+/// Wrong second-factor codes in a row that lock the second factor.
+pub const TOTP_MAX_FAILURES: i32 = 5;
+/// How long the second factor stays locked, in seconds.
+pub const TOTP_LOCK_SECS: i64 = 15 * 60;
+
 #[derive(Deserialize)]
 pub struct TotpCodeRequest {
     pub code: String,
+}
+
+/// `POST /api/account/totp/disable` body: a current code or the password.
+#[derive(Deserialize)]
+pub struct TotpDisableRequest {
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
+}
+
+/// `POST /api/admin/users/totp-reset` body.
+#[derive(Deserialize)]
+pub struct TotpResetRequest {
+    pub username: String,
+}
+
+/// Where a second-factor code was checked, for the audit trail.
+#[derive(Clone, Copy)]
+enum SecondFactorUse {
+    Login,
+    Enrol,
+    Disable,
+}
+
+impl SecondFactorUse {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Login => "login",
+            Self::Enrol => "enrol",
+            Self::Disable => "disable",
+        }
+    }
 }
 
 /// Resolve the current authenticated user id from the injected [`Claims`].
@@ -308,22 +355,158 @@ fn claims_user_id(claims: &Claims) -> ApiResult<Uuid> {
     Uuid::parse_str(&claims.sub).map_err(|_| ApiError::Unauthorized("Invalid token subject".into()))
 }
 
+async fn current_user(state: &AppState, claims: &Claims) -> ApiResult<AdminUser> {
+    let user_id = claims_user_id(claims)?;
+    state
+        .db
+        .get_admin_user_by_id(user_id)
+        .await?
+        .ok_or_else(|| ApiError::Unauthorized("User not found".into()))
+}
+
+/// Write one `totp_*` row to the audit log. A failed write is logged and
+/// does not fail the request, like the audit middleware.
+async fn audit_totp(state: &AppState, actor: &str, action: &str, subject: &str, detail: serde_json::Value, ip: &str) {
+    if let Err(e) = state
+        .db
+        .create_audit_log(
+            Some(actor),
+            action,
+            Some("admin_user"),
+            Some(subject),
+            Some(detail),
+            Some(ip),
+        )
+        .await
+    {
+        tracing::warn!(action, "audit_log write failed: {e}");
+    }
+}
+
+fn locked_error() -> ApiError {
+    ApiError::TooManyRequests("Too many wrong two-factor codes; try again later".into())
+}
+
+fn is_locked(user: &AdminUser) -> bool {
+    user.totp_locked_until.is_some_and(|until| until > Utc::now())
+}
+
+/// Count a wrong second-factor attempt (code, or password on disable),
+/// audit it, and lock the second factor on the [`TOTP_MAX_FAILURES`]-th in a
+/// row. Returns the error to answer with.
+async fn second_factor_failed(
+    state: &AppState,
+    user: &AdminUser,
+    used_for: SecondFactorUse,
+    proof: &str,
+    ip: &str,
+    wrong: ApiError,
+) -> ApiResult<ApiError> {
+    #[allow(clippy::cast_precision_loss)] // 900 is exact in f64
+    let lock_secs = TOTP_LOCK_SECS as f64;
+    let locked = state
+        .db
+        .record_admin_user_totp_failure(user.id, TOTP_MAX_FAILURES, lock_secs)
+        .await?;
+    audit_totp(
+        state,
+        &user.username,
+        "totp_failed",
+        &user.username,
+        serde_json::json!({ "during": used_for.as_str(), "proof": proof, "locked": locked.is_some() }),
+        ip,
+    )
+    .await;
+    if locked.is_some() {
+        tracing::warn!(
+            user = %user.username,
+            "second factor locked for {TOTP_LOCK_SECS}s after {TOTP_MAX_FAILURES} wrong attempts"
+        );
+        return Ok(locked_error());
+    }
+    Ok(wrong)
+}
+
+/// Check `code` against the user's TOTP secret: refused while locked, one
+/// code admits one request (replay protection, also across concurrent
+/// requests), and a wrong code counts towards the lock.
+async fn check_second_factor(
+    state: &AppState,
+    user: &AdminUser,
+    secret: &str,
+    code: &str,
+    used_for: SecondFactorUse,
+    ip: &str,
+    wrong: impl FnOnce() -> ApiError,
+) -> ApiResult<()> {
+    if is_locked(user) {
+        return Err(locked_error());
+    }
+    let now = u64::try_from(Utc::now().timestamp()).unwrap_or(0);
+    let last_step = u64::try_from(user.totp_last_step).unwrap_or(0);
+    let consumed = match crate::totp::verify_code(secret, code, now, last_step) {
+        Some(step) => {
+            let step = i64::try_from(step).unwrap_or(i64::MAX);
+            state.db.consume_admin_user_totp_step(user.id, step).await?
+        }
+        None => false,
+    };
+    if consumed {
+        return Ok(());
+    }
+    Err(second_factor_failed(state, user, used_for, "code", ip, wrong()).await?)
+}
+
+/// GET /api/account/totp — whether the current user's second factor is on,
+/// and whether an enrolment is waiting for its confirming code. Never
+/// returns the secret.
+pub async fn totp_status(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(claims): axum::Extension<Claims>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let user = current_user(&state, &claims).await?;
+    Ok(Json(serde_json::json!({
+        "success": true,
+        "data": {
+            "enabled": user.totp_enabled,
+            "pending": !user.totp_enabled && user.totp_secret.is_some(),
+        }
+    })))
+}
+
 /// POST /api/account/totp/setup — generate a new secret for the current user.
 ///
 /// Two-step enablement: this stores a fresh secret with `totp_enabled = false`
 /// so the account is not locked out. Enforcement only begins after the operator
-/// confirms a valid code via [`totp_verify`].
+/// confirms a valid code via [`totp_verify`]. The secret is returned in this
+/// answer only. Refused (`409`) while two-factor is enabled: replacing the
+/// secret of an enabled account would switch its second factor off.
 pub async fn totp_setup(
     State(state): State<Arc<AppState>>,
+    axum::extract::ConnectInfo(peer_addr): axum::extract::ConnectInfo<SocketAddr>,
     axum::Extension(claims): axum::Extension<Claims>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let user_id = claims_user_id(&claims)?;
+    let user = current_user(&state, &claims).await?;
+    if user.totp_enabled {
+        return Err(ApiError::Conflict(
+            "Two-factor authentication is already enabled; disable it before enrolling again".into(),
+        ));
+    }
     let secret = crate::totp::generate_secret();
-    state.db.set_admin_user_totp_secret(user_id, Some(&secret)).await?;
-    state.db.set_admin_user_totp_enabled(user_id, false).await?;
-    state.db.update_admin_user_totp_last_step(user_id, 0).await?;
+    state.db.set_admin_user_totp_secret(user.id, Some(&secret)).await?;
+    state.db.update_admin_user_totp_last_step(user.id, 0).await?;
+    let ip = crate::security::canonical_peer_ip(peer_addr).to_string();
+    audit_totp(
+        &state,
+        &user.username,
+        "totp_enrol_started",
+        &user.username,
+        serde_json::json!({}),
+        &ip,
+    )
+    .await;
 
-    let uri = crate::totp::provisioning_uri(TOTP_ISSUER, &claims.username, &secret);
+    let uri = crate::totp::provisioning_uri(TOTP_ISSUER, &user.username, &secret);
     Ok(Json(serde_json::json!({
         "success": true,
         "data": {
@@ -335,77 +518,170 @@ pub async fn totp_setup(
 }
 
 /// POST /api/account/totp/verify — confirm a code and enable TOTP.
+///
+/// On success every refresh token of the account is revoked and the answer
+/// carries a fresh token pair for the caller's session. A wrong code is a
+/// `400` (not `401`: the session is fine, the code is not) and counts
+/// towards the lock.
 pub async fn totp_verify(
     State(state): State<Arc<AppState>>,
+    axum::extract::ConnectInfo(peer_addr): axum::extract::ConnectInfo<SocketAddr>,
     axum::Extension(claims): axum::Extension<Claims>,
     Json(req): Json<TotpCodeRequest>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let user_id = claims_user_id(&claims)?;
-    let user = state
-        .db
-        .get_admin_user_by_id(user_id)
-        .await?
-        .ok_or_else(|| ApiError::Unauthorized("User not found".into()))?;
+    let user = current_user(&state, &claims).await?;
+    if user.totp_enabled {
+        return Err(ApiError::Conflict(
+            "Two-factor authentication is already enabled".into(),
+        ));
+    }
     let secret = user
         .totp_secret
         .as_deref()
         .ok_or_else(|| ApiError::BadRequest("Run TOTP setup before verifying".into()))?;
+    let ip = crate::security::canonical_peer_ip(peer_addr).to_string();
+    check_second_factor(&state, &user, secret, &req.code, SecondFactorUse::Enrol, &ip, || {
+        ApiError::BadRequest("Invalid two-factor code".into())
+    })
+    .await?;
 
-    let now = u64::try_from(Utc::now().timestamp()).unwrap_or(0);
-    let last_step = u64::try_from(user.totp_last_step).unwrap_or(0);
-    match crate::totp::verify_code(secret, &req.code, now, last_step) {
-        Some(step) => {
-            let step = i64::try_from(step).unwrap_or(i64::MAX);
-            state.db.update_admin_user_totp_last_step(user_id, step).await?;
-            state.db.set_admin_user_totp_enabled(user_id, true).await?;
-            Ok(Json(serde_json::json!({
-                "success": true,
-                "data": { "enabled": true }
-            })))
-        }
-        None => Err(ApiError::Unauthorized("Invalid two-factor code".into())),
+    state.db.set_admin_user_totp_enabled(user.id, true).await?;
+    state.db.revoke_all_user_tokens(user.id).await?;
+    let session = issue_session(&state, &user).await?;
+    audit_totp(
+        &state,
+        &user.username,
+        "totp_enabled",
+        &user.username,
+        serde_json::json!({ "refresh_tokens_revoked": true }),
+        &ip,
+    )
+    .await;
+    let mut data = session;
+    if let Some(object) = data.as_object_mut() {
+        object.insert("enabled".to_owned(), serde_json::Value::Bool(true));
     }
+    Ok(Json(serde_json::json!({ "success": true, "data": data })))
 }
 
 /// POST /api/account/totp/disable — turn off TOTP for the current user.
 ///
-/// Requires a valid current code when TOTP is enabled, so a hijacked session
-/// alone cannot silently strip the second factor.
+/// When TOTP is enabled, requires a current code or the account password,
+/// so a hijacked session alone cannot strip the second factor; wrong ones
+/// count towards the lock. On success every refresh token of the account is
+/// revoked and the answer carries a fresh token pair. With TOTP not enabled
+/// this only drops an unconfirmed enrolment.
 pub async fn totp_disable(
     State(state): State<Arc<AppState>>,
+    axum::extract::ConnectInfo(peer_addr): axum::extract::ConnectInfo<SocketAddr>,
     axum::Extension(claims): axum::Extension<Claims>,
-    Json(req): Json<TotpCodeRequest>,
+    Json(req): Json<TotpDisableRequest>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let user_id = claims_user_id(&claims)?;
-    let user = state
-        .db
-        .get_admin_user_by_id(user_id)
-        .await?
-        .ok_or_else(|| ApiError::Unauthorized("User not found".into()))?;
+    let user = current_user(&state, &claims).await?;
+    let ip = crate::security::canonical_peer_ip(peer_addr).to_string();
 
-    if user.totp_enabled {
-        let secret = user
-            .totp_secret
-            .as_deref()
-            .ok_or_else(|| ApiError::Unauthorized("Two-factor authentication is misconfigured".into()))?;
-        let now = u64::try_from(Utc::now().timestamp()).unwrap_or(0);
-        let last_step = u64::try_from(user.totp_last_step).unwrap_or(0);
-        match crate::totp::verify_code(secret, &req.code, now, last_step) {
-            Some(step) => {
-                let step = i64::try_from(step).unwrap_or(i64::MAX);
-                state.db.update_admin_user_totp_last_step(user_id, step).await?;
-            }
-            None => return Err(ApiError::Unauthorized("Invalid two-factor code".into())),
+    if !user.totp_enabled {
+        if user.totp_secret.is_some() {
+            state.db.clear_admin_user_totp(user.id).await?;
+            audit_totp(
+                &state,
+                &user.username,
+                "totp_enrol_cancelled",
+                &user.username,
+                serde_json::json!({}),
+                &ip,
+            )
+            .await;
         }
+        return Ok(Json(
+            serde_json::json!({ "success": true, "data": { "enabled": false } }),
+        ));
     }
 
-    state.db.set_admin_user_totp_enabled(user_id, false).await?;
-    state.db.set_admin_user_totp_secret(user_id, None).await?;
-    state.db.update_admin_user_totp_last_step(user_id, 0).await?;
+    let secret = user
+        .totp_secret
+        .as_deref()
+        .ok_or_else(|| ApiError::Unauthorized("Two-factor authentication is misconfigured".into()))?;
+    let code = req.code.as_deref().map(str::trim).unwrap_or_default();
+    let password = req.password.as_deref().unwrap_or_default();
+    let proof = if !code.is_empty() {
+        check_second_factor(&state, &user, secret, code, SecondFactorUse::Disable, &ip, || {
+            ApiError::BadRequest("Invalid two-factor code".into())
+        })
+        .await?;
+        "code"
+    } else if !password.is_empty() {
+        if is_locked(&user) {
+            return Err(locked_error());
+        }
+        if !verify_password(password, &user.password_hash) {
+            let wrong = ApiError::BadRequest("Invalid password".into());
+            return Err(second_factor_failed(&state, &user, SecondFactorUse::Disable, "password", &ip, wrong).await?);
+        }
+        "password"
+    } else {
+        return Err(ApiError::BadRequest(
+            "A current two-factor code or the account password is required".into(),
+        ));
+    };
 
+    state.db.clear_admin_user_totp(user.id).await?;
+    state.db.revoke_all_user_tokens(user.id).await?;
+    let session = issue_session(&state, &user).await?;
+    audit_totp(
+        &state,
+        &user.username,
+        "totp_disabled",
+        &user.username,
+        serde_json::json!({ "proof": proof, "refresh_tokens_revoked": true }),
+        &ip,
+    )
+    .await;
+    let mut data = session;
+    if let Some(object) = data.as_object_mut() {
+        object.insert("enabled".to_owned(), serde_json::Value::Bool(false));
+    }
+    Ok(Json(serde_json::json!({ "success": true, "data": data })))
+}
+
+/// POST /api/admin/users/totp-reset — recovery of another account's second factor.
+///
+/// An administrator clears the account's secret, enabled flag, wrong-code
+/// count and lock, and revokes its refresh tokens. Admin only (route layer);
+/// an administrator's own account is refused, it goes through account
+/// settings. Audited as `totp_reset`.
+pub async fn totp_reset(
+    State(state): State<Arc<AppState>>,
+    axum::extract::ConnectInfo(peer_addr): axum::extract::ConnectInfo<SocketAddr>,
+    axum::Extension(claims): axum::Extension<Claims>,
+    Json(req): Json<TotpResetRequest>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let username = req.username.trim();
+    if username == claims.username {
+        return Err(ApiError::BadRequest(
+            "Use account settings to change your own two-factor setup".into(),
+        ));
+    }
+    let target = state
+        .db
+        .get_admin_user_by_username(username)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("User {username} not found")))?;
+    state.db.clear_admin_user_totp(target.id).await?;
+    state.db.revoke_all_user_tokens(target.id).await?;
+    let ip = crate::security::canonical_peer_ip(peer_addr).to_string();
+    audit_totp(
+        &state,
+        &claims.username,
+        "totp_reset",
+        &target.username,
+        serde_json::json!({ "was_enabled": target.totp_enabled, "refresh_tokens_revoked": true }),
+        &ip,
+    )
+    .await;
     Ok(Json(serde_json::json!({
         "success": true,
-        "data": { "enabled": false }
+        "data": { "username": target.username, "enabled": false, "refresh_tokens_revoked": true }
     })))
 }
 

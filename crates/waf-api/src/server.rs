@@ -15,7 +15,7 @@ use tower_http::trace::TraceLayer;
 use tracing::{info, warn};
 
 use crate::audit::audit_log_middleware;
-use crate::auth::{login, logout, refresh_token, totp_disable, totp_setup, totp_verify};
+use crate::auth::{login, logout, refresh_token, totp_disable, totp_reset, totp_setup, totp_status, totp_verify};
 use crate::bot_patterns::{
     create_bot_pattern, delete_bot_pattern, list_bot_patterns, test_bot_pattern, update_bot_pattern,
 };
@@ -131,6 +131,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/crowdsec/events", get(list_crowdsec_events))
         // Self-service two-factor management — operates on the caller's own
         // account (identified by the JWT subject), so it only requires login.
+        .route("/api/account/totp", get(totp_status))
         .route("/api/account/totp/setup", post(totp_setup))
         .route("/api/account/totp/verify", post(totp_verify))
         .route("/api/account/totp/disable", post(totp_disable));
@@ -237,6 +238,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/crowdsec/decisions/{id}", delete(delete_crowdsec_decision))
         .route("/api/crowdsec/test", post(test_crowdsec_connection))
         .route("/api/crowdsec/config", put(update_crowdsec_config))
+        // Recovery: clear another account's second factor (audited as totp_reset).
+        .route("/api/admin/users/totp-reset", post(totp_reset))
         // Admin gate runs after require_auth (which injects Claims), before handler.
         .route_layer(middleware::from_fn(require_admin))
         // Audit trail wraps the admin gate, so a *refused* mutation is recorded

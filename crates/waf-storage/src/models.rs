@@ -615,6 +615,12 @@ pub struct AdminUser {
     /// Highest TOTP step number already consumed (replay protection).
     #[serde(skip_serializing)]
     pub totp_last_step: i64,
+    /// Wrong second-factor codes in a row since the last correct one or lock.
+    #[serde(skip_serializing)]
+    pub totp_failed_attempts: i32,
+    /// Second-factor attempts are refused until then.
+    #[serde(skip_serializing)]
+    pub totp_locked_until: Option<DateTime<Utc>>,
     pub last_login: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,

@@ -22,13 +22,23 @@ export const useAuthStore = defineStore('auth', () => {
     return claims?.username || ''
   })
 
-  async function login(user: string, pass: string): Promise<void> {
-    const resp = await authApi.login(user, pass)
+  const role = computed(() => {
+    if (!accessToken.value) return ''
+    const claims = parseJwt(accessToken.value)
+    return claims?.role || ''
+  })
+
+  function setTokens(access: string, refresh: string): void {
+    accessToken.value = access
+    refreshToken.value = refresh
+    localStorage.setItem('access_token', access)
+    localStorage.setItem('refresh_token', refresh)
+  }
+
+  async function login(user: string, pass: string, totpCode?: string): Promise<void> {
+    const resp = await authApi.login(user, pass, totpCode)
     const data = resp.data.data
-    accessToken.value = data.access_token
-    refreshToken.value = data.refresh_token
-    localStorage.setItem('access_token', data.access_token)
-    localStorage.setItem('refresh_token', data.refresh_token)
+    setTokens(data.access_token, data.refresh_token)
   }
 
   async function logout(): Promise<void> {
@@ -43,5 +53,5 @@ export const useAuthStore = defineStore('auth', () => {
     localStorage.removeItem('refresh_token')
   }
 
-  return { accessToken, refreshToken, isLoggedIn, username, login, logout }
+  return { accessToken, refreshToken, isLoggedIn, username, role, setTokens, login, logout }
 })
