@@ -1274,6 +1274,105 @@ impl Database {
         Ok(row)
     }
 
+    /// Store a new custom rule and run `check` on the stored row inside the
+    /// same transaction (A02): when `check` refuses the row the insert is
+    /// rolled back and the refusal is returned, so a rule the engine cannot
+    /// take is never left behind in the table.
+    pub async fn create_custom_rule_checked<E>(
+        &self,
+        req: &CreateCustomRule,
+        check: impl FnOnce(&CustomRule) -> Result<(), E>,
+    ) -> Result<Result<CustomRule, E>, StorageError> {
+        let mut tx = self.pool.begin().await?;
+        let now = chrono::Utc::now();
+        let row = sqlx::query_as::<_, CustomRule>(
+            r"INSERT INTO custom_rules
+               (id, host_code, name, description, priority, enabled, condition_op, conditions,
+                action, action_status, action_msg, script, created_at, updated_at, version)
+               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$13,1) RETURNING *",
+        )
+        .bind(Uuid::new_v4())
+        .bind(&req.host_code)
+        .bind(&req.name)
+        .bind(&req.description)
+        .bind(req.priority.unwrap_or(100))
+        .bind(req.enabled.unwrap_or(true))
+        .bind(req.condition_op.as_deref().unwrap_or("and"))
+        .bind(&req.conditions)
+        .bind(req.action.as_deref().unwrap_or("block"))
+        .bind(req.action_status.unwrap_or(403))
+        .bind(&req.action_msg)
+        .bind(&req.script)
+        .bind(now)
+        .fetch_one(&mut *tx)
+        .await?;
+        if let Err(e) = check(&row) {
+            tx.rollback().await?;
+            return Ok(Err(e));
+        }
+        tx.commit().await?;
+        Ok(Ok(row))
+    }
+
+    /// Replace the definition of custom rule `id` with `req`, increment its
+    /// version, and run `check` on the new row inside the same transaction
+    /// (A02). Omitted optional fields take the same defaults as on create.
+    ///
+    /// Nothing changes when the rule does not exist, when `expected_version`
+    /// is given and the stored version differs, or when `check` refuses the
+    /// new row (the update is rolled back, so the previous version stays
+    /// stored).
+    pub async fn update_custom_rule_checked<E>(
+        &self,
+        id: Uuid,
+        req: &CreateCustomRule,
+        expected_version: Option<i32>,
+        check: impl FnOnce(&CustomRule) -> Result<(), E>,
+    ) -> Result<CustomRuleWrite<E>, StorageError> {
+        let mut tx = self.pool.begin().await?;
+        let current: Option<i32> = sqlx::query_scalar("SELECT version FROM custom_rules WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(current) = current else {
+            tx.rollback().await?;
+            return Ok(CustomRuleWrite::NotFound);
+        };
+        if let Some(expected) = expected_version
+            && expected != current
+        {
+            tx.rollback().await?;
+            return Ok(CustomRuleWrite::VersionConflict { current });
+        }
+        let row = sqlx::query_as::<_, CustomRule>(
+            r"UPDATE custom_rules SET
+                host_code = $2, name = $3, description = $4, priority = $5, enabled = $6,
+                condition_op = $7, conditions = $8, action = $9, action_status = $10,
+                action_msg = $11, script = $12, updated_at = NOW(), version = version + 1
+              WHERE id = $1 RETURNING *",
+        )
+        .bind(id)
+        .bind(&req.host_code)
+        .bind(&req.name)
+        .bind(&req.description)
+        .bind(req.priority.unwrap_or(100))
+        .bind(req.enabled.unwrap_or(true))
+        .bind(req.condition_op.as_deref().unwrap_or("and"))
+        .bind(&req.conditions)
+        .bind(req.action.as_deref().unwrap_or("block"))
+        .bind(req.action_status.unwrap_or(403))
+        .bind(&req.action_msg)
+        .bind(&req.script)
+        .fetch_one(&mut *tx)
+        .await?;
+        if let Err(e) = check(&row) {
+            tx.rollback().await?;
+            return Ok(CustomRuleWrite::Refused(e));
+        }
+        tx.commit().await?;
+        Ok(CustomRuleWrite::Written(Box::new(row)))
+    }
+
     pub async fn delete_custom_rule(&self, id: Uuid) -> Result<bool, StorageError> {
         let r = sqlx::query("DELETE FROM custom_rules WHERE id = $1")
             .bind(id)
@@ -1283,7 +1382,7 @@ impl Database {
     }
 
     pub async fn set_custom_rule_enabled(&self, id: Uuid, enabled: bool) -> Result<bool, StorageError> {
-        let r = sqlx::query("UPDATE custom_rules SET enabled=$2, updated_at=NOW() WHERE id=$1")
+        let r = sqlx::query("UPDATE custom_rules SET enabled=$2, updated_at=NOW(), version = version + 1 WHERE id=$1")
             .bind(id)
             .bind(enabled)
             .execute(&self.pool)
@@ -2816,4 +2915,17 @@ where
     .await?
     .rows_affected();
     Ok(affected)
+}
+
+/// Outcome of [`Database::update_custom_rule_checked`].
+#[derive(Debug)]
+pub enum CustomRuleWrite<E> {
+    /// The new row, committed.
+    Written(Box<CustomRule>),
+    /// No rule has that id.
+    NotFound,
+    /// The stored version is not the one the caller based the update on.
+    VersionConflict { current: i32 },
+    /// The caller's check refused the new row; the update was rolled back.
+    Refused(E),
 }

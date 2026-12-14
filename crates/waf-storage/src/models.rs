@@ -150,6 +150,15 @@ pub struct CustomRule {
     pub script: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// Incremented by every write that changes the rule (A02). Defaults to 1
+    /// when absent, so a row serialised by a node from before the column (a
+    /// cluster payload) still decodes.
+    #[serde(default = "first_custom_rule_version")]
+    pub version: i32,
+}
+
+const fn first_custom_rule_version() -> i32 {
+    1
 }
 
 /// Sensitive pattern entry
@@ -502,6 +511,19 @@ pub struct CreateCustomRule {
     pub action_status: Option<i32>,
     pub action_msg: Option<String>,
     pub script: Option<String>,
+}
+
+/// Update custom rule request (A02).
+///
+/// The complete new definition, plus the version it was based on. When
+/// `expected_version` is given and the stored rule has moved on, the update is
+/// refused and nothing changes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateCustomRule {
+    #[serde(flatten)]
+    pub rule: CreateCustomRule,
+    #[serde(default)]
+    pub expected_version: Option<i32>,
 }
 
 /// Create sensitive pattern request

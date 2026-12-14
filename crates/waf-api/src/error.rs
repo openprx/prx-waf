@@ -17,6 +17,16 @@ pub enum ApiError {
     #[error("Unauthorized: {0}")]
     Unauthorized(String),
 
+    /// The request conflicts with the stored state (a stale version). The
+    /// message is authored by the handler and safe to return.
+    #[error("Conflict: {0}")]
+    Conflict(String),
+
+    /// The request is well-formed but the server cannot apply it. The message
+    /// is authored by the handler and safe to return.
+    #[error("Unprocessable: {0}")]
+    Unprocessable(String),
+
     #[error("Too many requests: {0}")]
     TooManyRequests(String),
 
@@ -52,6 +62,8 @@ impl IntoResponse for ApiError {
                 (StatusCode::BAD_REQUEST, msg.clone())
             }
             Self::Unauthorized(msg) => (StatusCode::UNAUTHORIZED, msg.clone()),
+            Self::Conflict(msg) => (StatusCode::CONFLICT, msg.clone()),
+            Self::Unprocessable(msg) => (StatusCode::UNPROCESSABLE_ENTITY, msg.clone()),
             Self::TooManyRequests(msg) => (StatusCode::TOO_MANY_REQUESTS, msg.clone()),
             Self::ServiceUnavailable(msg) => (StatusCode::SERVICE_UNAVAILABLE, msg.clone()),
             Self::Upstream(e) => {

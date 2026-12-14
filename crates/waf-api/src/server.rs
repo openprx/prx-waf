@@ -31,7 +31,7 @@ use crate::handlers::{
     delete_certificate, delete_custom_rule, delete_host, delete_lb_backend, delete_sensitive_pattern, get_host,
     get_hotlink_config, get_status, list_allow_ips, list_allow_urls, list_attack_logs, list_block_ips, list_block_urls,
     list_certificates, list_custom_rules, list_hosts, list_lb_backends, list_security_events, list_sensitive_patterns,
-    reload_rules, update_host, update_lb_backend, upload_certificate, upsert_hotlink_config,
+    reload_rules, update_custom_rule, update_host, update_lb_backend, upload_certificate, upsert_hotlink_config,
 };
 use crate::health::{health_check, readiness_check, readiness_detail};
 use crate::middleware::{require_admin, require_auth};
@@ -159,7 +159,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/reload", post(reload_rules))
         // Custom rules
         .route("/api/custom-rules", post(create_custom_rule))
-        .route("/api/custom-rules/{id}", delete(delete_custom_rule))
+        .route("/api/custom-rules/{id}", put(update_custom_rule).delete(delete_custom_rule))
         // Bot detection patterns — reads are admin-only too, deliberately: the
         // list is a detection signature set plus every whitelist that lets a
         // request skip bot detection, which is an evasion recipe in the hands of

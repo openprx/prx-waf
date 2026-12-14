@@ -1067,11 +1067,113 @@ impl Verdict {
 /// global rules that apply to every host.
 pub struct CustomRulesEngine {
     rules: DashMap<String, Vec<CustomRule>>,
+    /// What this engine did with each stored rule it was handed, by rule id
+    /// (A02): the version it holds, or why it holds none.
+    statuses: DashMap<String, CustomRuleStatus>,
+}
+
+/// What the running engine did with one stored custom rule (A02).
+///
+/// `applied` is `true` only when the engine holds the rule at `version`; a
+/// disabled rule that is held is applied (it is held, and skipped on the
+/// request path). `reason` says why a rule is not applied.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CustomRuleStatus {
+    /// The stored version this status describes.
+    pub version: i32,
+    /// Whether the engine holds the rule at that version.
+    pub applied: bool,
+    /// Why it does not, when it does not.
+    pub reason: Option<String>,
 }
 
 impl CustomRulesEngine {
     pub fn new() -> Self {
-        Self { rules: DashMap::new() }
+        Self {
+            rules: DashMap::new(),
+            statuses: DashMap::new(),
+        }
+    }
+
+    /// Build the engine form of a stored rule, or say why it cannot be
+    /// held: the one conversion every load path uses (startup, reload, the
+    /// admin API after a write, a cluster worker's rebuild).
+    pub fn prepare(row: &DbCustomRule) -> anyhow::Result<CustomRule> {
+        from_db_rule(row)
+    }
+
+    /// Hold `rule`, built from stored version `version`, in place of any
+    /// earlier version of it (in whichever host bucket that one was), and
+    /// record it as applied.
+    pub fn upsert_rule(&self, rule: CustomRule, version: i32) {
+        let id = rule.id.clone();
+        for mut bucket in self.rules.iter_mut() {
+            bucket.value_mut().retain(|r| r.id != id);
+        }
+        self.add_rule(rule);
+        self.statuses.insert(
+            id,
+            CustomRuleStatus {
+                version,
+                applied: true,
+                reason: None,
+            },
+        );
+    }
+
+    /// Replace every held rule with the stored `rows` (A02).
+    ///
+    /// Each row goes through [`Self::prepare`]. A row that does not convert —
+    /// typically one stored under older semantics that the engine no longer
+    /// accepts — is logged with its id and name, recorded as not applied with
+    /// the reason, and left out; the others are held. Host buckets that no
+    /// longer have a rule are emptied, so a reload drops rules deleted behind
+    /// the engine's back. Returns the number of rows not applied.
+    pub fn load_rows<'a>(&self, rows: impl IntoIterator<Item = &'a DbCustomRule>) -> usize {
+        let mut by_host: HashMap<String, Vec<CustomRule>> = HashMap::new();
+        let mut statuses = HashMap::new();
+        let mut refused = 0usize;
+        for row in rows {
+            match Self::prepare(row) {
+                Ok(rule) => {
+                    by_host.entry(row.host_code.clone()).or_default().push(rule);
+                    statuses.insert(
+                        row.id.to_string(),
+                        CustomRuleStatus {
+                            version: row.version,
+                            applied: true,
+                            reason: None,
+                        },
+                    );
+                }
+                Err(e) => {
+                    warn_not_loaded(row, &e);
+                    refused = refused.saturating_add(1);
+                    statuses.insert(
+                        row.id.to_string(),
+                        CustomRuleStatus {
+                            version: row.version,
+                            applied: false,
+                            reason: Some(log_excerpt(&format!("{e:#}"), LOAD_REASON_BYTES)),
+                        },
+                    );
+                }
+            }
+        }
+        self.rules.retain(|host, _| by_host.contains_key(host));
+        for (host, rules) in by_host {
+            self.load_host(&host, rules);
+        }
+        self.statuses.retain(|id, _| statuses.contains_key(id));
+        for (id, status) in statuses {
+            self.statuses.insert(id, status);
+        }
+        refused
+    }
+
+    /// What the engine did with stored rule `id`, if it was handed one.
+    pub fn status(&self, id: &str) -> Option<CustomRuleStatus> {
+        self.statuses.get(id).map(|s| s.value().clone())
     }
 
     /// Replace all rules for a host (sorted by priority).
@@ -1094,6 +1196,7 @@ impl CustomRulesEngine {
         if let Some(mut rules) = self.rules.get_mut(host_code) {
             rules.retain(|r| r.id != rule_id);
         }
+        self.statuses.remove(rule_id);
     }
 
     /// Total number of cached rules.
@@ -1759,9 +1862,9 @@ fn check_condition(index: usize, cond: &Condition) -> Result<(), CustomRuleError
 /// * `action_status`, when given, is 100-599 (the gateway cannot answer with
 ///   another code).
 ///
-/// Meant for the admin API's create handler, to answer `400` with the error's
-/// text; the handler does not call it yet. [`from_db_rule`] stays lenient
-/// towards stored rows, apart from what it has always refused.
+/// The admin API's create and update handlers call it before anything is
+/// stored and answer `400` with the error's text (A02). [`from_db_rule`]
+/// stays lenient towards stored rows, apart from what it has always refused.
 pub fn validate_custom_rule(rule: &CreateCustomRule) -> Result<(), CustomRuleError> {
     if let Some(status) = rule.action_status
         && !(100..=599).contains(&status)
@@ -2081,6 +2184,7 @@ mod tests {
             script: None,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
+            version: 1,
         }
     }
 
@@ -2108,6 +2212,61 @@ mod tests {
             {"field": "path", "operator": "regex", "value": "([unclosed"}
         ]));
         assert!(from_db_rule(&row).is_err());
+    }
+
+    /// A02: an updated rule replaces the version the engine held, even when
+    /// the update moved it to another host bucket, and the status follows.
+    #[test]
+    fn upsert_replaces_the_held_version() {
+        let engine = CustomRulesEngine::new();
+        let mut v1 = db_rule(serde_json::json!([{"field": "path", "operator": "eq", "value": "/old"}]));
+        v1.host_code = "*".into();
+        engine.upsert_rule(CustomRulesEngine::prepare(&v1).expect("v1"), 1);
+        assert!(engine.check(&make_ctx("/old", "GET", "1.2.3.4")).is_some());
+
+        let mut v2 = db_rule(serde_json::json!([{"field": "path", "operator": "eq", "value": "/new"}]));
+        v2.version = 2;
+        engine.upsert_rule(CustomRulesEngine::prepare(&v2).expect("v2"), 2);
+        assert!(
+            engine.check(&make_ctx("/old", "GET", "1.2.3.4")).is_none(),
+            "v1 is gone"
+        );
+        assert!(engine.check(&make_ctx("/new", "GET", "1.2.3.4")).is_some());
+        assert_eq!(engine.len(), 1);
+        let status = engine.status(&v2.id.to_string());
+        assert_eq!(status.map(|s| (s.version, s.applied)), Some((2, true)));
+
+        engine.remove_rule("test", &v2.id.to_string());
+        assert!(engine.status(&v2.id.to_string()).is_none());
+    }
+
+    /// A02: a stored rule that no longer converts is recorded as not applied
+    /// with the reason, the others load, and a reload empties host buckets
+    /// whose rules are gone.
+    #[test]
+    fn load_rows_reports_rows_it_cannot_hold() {
+        let engine = CustomRulesEngine::new();
+        let mut gone = db_rule(serde_json::json!([{"field": "path", "operator": "eq", "value": "/gone"}]));
+        gone.id = uuid::Uuid::new_v4();
+        gone.host_code = "other".into();
+        assert_eq!(engine.load_rows([&gone]), 0);
+
+        let good = db_rule(serde_json::json!([{"field": "path", "operator": "eq", "value": "/a"}]));
+        let mut bad = db_rule(serde_json::json!([{"field": "path", "operator": "regex", "value": "("}]));
+        bad.id = uuid::Uuid::new_v4();
+        bad.version = 4;
+        assert_eq!(engine.load_rows([&good, &bad]), 1);
+
+        assert!(engine.check(&make_ctx("/a", "GET", "1.2.3.4")).is_some());
+        assert_eq!(engine.len(), 1, "the rule of a host with no stored rules is dropped");
+        assert!(engine.status(&gone.id.to_string()).is_none());
+        let status = engine.status(&bad.id.to_string());
+        assert!(
+            status.as_ref().is_some_and(|s| !s.applied
+                && s.version == 4
+                && s.reason.as_deref().is_some_and(|r| r.contains("regex"))),
+            "{status:?}"
+        );
     }
 
     #[test]

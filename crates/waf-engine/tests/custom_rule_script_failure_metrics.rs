@@ -59,6 +59,7 @@ fn script_row(action: &str, script: &str) -> DbCustomRule {
         script: Some(script.to_string()),
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
+        version: 1,
     }
 }
 

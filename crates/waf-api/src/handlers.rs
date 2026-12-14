@@ -12,9 +12,10 @@ use uuid::Uuid;
 
 use waf_storage::models::{
     AttackLogQuery, CreateCertificate, CreateCustomRule, CreateHost, CreateIpRule, CreateLbBackend,
-    CreateSensitivePattern, CreateUrlRule, Host, LbBackend, SecurityEventQuery, UpdateHost, UpdateLbBackend,
-    UpsertHotlinkConfig,
+    CreateSensitivePattern, CreateUrlRule, Host, LbBackend, SecurityEventQuery, UpdateCustomRule, UpdateHost,
+    UpdateLbBackend, UpsertHotlinkConfig,
 };
+use waf_storage::repo::CustomRuleWrite;
 
 use waf_common::content_security_config::MIN_BODY_MAX_DATA_BYTES;
 use waf_common::content_type_policy;
@@ -745,7 +746,8 @@ pub async fn list_custom_rules(
     Query(filter): Query<HostCodeFilter>,
 ) -> ApiResult<Json<Value>> {
     let rows = state.db.list_custom_rules(filter.host_code.as_deref()).await?;
-    Ok(Json(json!({ "success": true, "data": rows })))
+    let data: Vec<Value> = rows.iter().map(|row| custom_rule_json(&state, row)).collect();
+    Ok(Json(json!({ "success": true, "data": data })))
 }
 
 /// A blank script (the admin UI sends `""`) means "no script": store it as
@@ -759,25 +761,150 @@ fn without_blank_script(mut req: CreateCustomRule) -> CreateCustomRule {
     req
 }
 
+/// What this node's engine did with a stored rule (A02), for the API.
+///
+/// `applied: true` means the engine holds the rule at the stored version;
+/// anything else carries the reason.
+fn runtime_json(state: &AppState, row: &waf_storage::models::CustomRule) -> Value {
+    match state.engine.custom_rule_status(&row.id.to_string()) {
+        Some(status) if status.applied && status.version == row.version => json!({
+            "applied": true,
+            "version": status.version,
+            "active": row.enabled,
+        }),
+        Some(status) if status.applied => json!({
+            "applied": false,
+            "version": status.version,
+            "reason": format!(
+                "this node runs version {} of the rule; version {} is stored and has not been loaded here yet",
+                status.version, row.version
+            ),
+        }),
+        Some(status) => json!({
+            "applied": false,
+            "version": status.version,
+            "reason": status.reason,
+        }),
+        None => json!({
+            "applied": false,
+            "version": null,
+            "reason": "this node has not loaded the rule (it was stored by another node, or after the last reload)",
+        }),
+    }
+}
+
+/// A stored rule with its runtime status.
+fn custom_rule_json(state: &AppState, row: &waf_storage::models::CustomRule) -> Value {
+    let mut value = json!(row);
+    if let Some(object) = value.as_object_mut() {
+        object.insert("runtime".to_owned(), runtime_json(state, row));
+    }
+    value
+}
+
+/// The one check every custom-rule write runs before anything is stored
+/// (A02): the engine's validator, which compiles the conditions and the
+/// script and dry-runs the script. Its message is the `400` answer.
+fn precheck_custom_rule(req: &CreateCustomRule) -> ApiResult<()> {
+    waf_engine::rules::engine::validate_custom_rule(req).map_err(|e| ApiError::BadRequest(e.to_string()))
+}
+
+/// Build the engine form of the row just written, inside the write's
+/// transaction: a row the engine cannot take is rolled back.
+fn engine_form(row: &waf_storage::models::CustomRule) -> Result<waf_engine::CustomRule, String> {
+    waf_engine::CustomRulesEngine::prepare(row).map_err(|e| format!("{e:#}"))
+}
+
+/// `POST /api/custom-rules` — validate, store, apply (A02).
+///
+/// The rule is validated and compiled before anything is stored; an invalid
+/// rule is a `400` with the validator's message and nothing is written. The
+/// stored row is converted to the engine's form inside the insert's
+/// transaction, so a row the engine would not take is rolled back (`422`)
+/// rather than left behind. The answer carries the stored row (with its
+/// `version`) and `runtime`: `applied`, `version`, and `active` (the rule's
+/// `enabled`).
 pub async fn create_custom_rule(
     State(state): State<Arc<AppState>>,
     Json(req): Json<CreateCustomRule>,
 ) -> ApiResult<Json<Value>> {
-    use waf_engine::rules::engine::from_db_rule;
-
     let req = without_blank_script(req);
-    let row = state.db.create_custom_rule(req.clone()).await?;
-    // Hot-add to engine
-    if let Ok(rule) = from_db_rule(&row) {
-        state.engine.custom_rules.add_rule(rule);
+    precheck_custom_rule(&req)?;
+    let mut compiled = None;
+    let row = state
+        .db
+        .create_custom_rule_checked(&req, |row| {
+            compiled = Some(engine_form(row)?);
+            Ok::<(), String>(())
+        })
+        .await?
+        .map_err(|reason| {
+            ApiError::Unprocessable(format!("the engine refused the rule, nothing was stored: {reason}"))
+        })?;
+    if let Some(rule) = compiled {
+        state.engine.custom_rules.upsert_rule(rule, row.version);
     }
     // Cluster: broadcast so workers pick up the new rule on their request path.
     state
         .cluster_broadcast_upsert(waf_engine::cluster_sync::custom_rule_to_rule(&row))
         .await;
-    Ok(Json(json!({ "success": true, "data": row })))
+    Ok(Json(json!({ "success": true, "data": custom_rule_json(&state, &row) })))
 }
 
+/// `PUT /api/custom-rules/{id}` — replace a rule's definition (A02).
+///
+/// The body is the complete definition, as on create, plus an optional
+/// `expected_version`. The new definition is validated before anything is
+/// written; when it is invalid (`400`), when the stored version is not
+/// `expected_version` (`409`), or when the engine refuses the written row
+/// (`422`, rolled back), nothing changes and the previous version stays
+/// stored and enforced. On success the version is incremented, the engine
+/// holds the new version in place of the old one, and the answer is as for
+/// create.
+pub async fn update_custom_rule(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<UpdateCustomRule>,
+) -> ApiResult<Json<Value>> {
+    let expected_version = req.expected_version;
+    let rule = without_blank_script(req.rule);
+    precheck_custom_rule(&rule)?;
+    let mut compiled = None;
+    let row = match state
+        .db
+        .update_custom_rule_checked(id, &rule, expected_version, |row| {
+            compiled = Some(engine_form(row)?);
+            Ok::<(), String>(())
+        })
+        .await?
+    {
+        CustomRuleWrite::Written(row) => *row,
+        CustomRuleWrite::NotFound => return Err(ApiError::NotFound(format!("Rule {id} not found"))),
+        CustomRuleWrite::VersionConflict { current } => {
+            return Err(ApiError::Conflict(format!(
+                "rule {id} is at version {current}, not {}; reload it and apply the change again",
+                expected_version.unwrap_or_default()
+            )));
+        }
+        CustomRuleWrite::Refused(reason) => {
+            return Err(ApiError::Unprocessable(format!(
+                "the engine refused the new definition, nothing was changed and the previous version stays \
+                 active: {reason}"
+            )));
+        }
+    };
+    if let Some(rule) = compiled {
+        state.engine.custom_rules.upsert_rule(rule, row.version);
+    }
+    state
+        .cluster_broadcast_upsert(waf_engine::cluster_sync::custom_rule_to_rule(&row))
+        .await;
+    Ok(Json(json!({ "success": true, "data": custom_rule_json(&state, &row) })))
+}
+
+/// `DELETE /api/custom-rules/{id}` — delete a rule and take it off the
+/// engine. The answer names the deleted rule and version and the runtime
+/// result (`applied: true`: the engine no longer holds it).
 pub async fn delete_custom_rule(State(state): State<Arc<AppState>>, Path(id): Path<Uuid>) -> ApiResult<Json<Value>> {
     let rule = state
         .db
@@ -792,10 +919,15 @@ pub async fn delete_custom_rule(State(state): State<Arc<AppState>>, Path(id): Pa
         .engine
         .custom_rules
         .remove_rule(&rule.host_code, &rule.id.to_string());
+    let still_held = state.engine.custom_rules.status(&rule.id.to_string()).is_some();
     state
         .cluster_broadcast_delete(waf_engine::cluster_sync::SyncedKind::Custom, id)
         .await;
-    Ok(Json(json!({ "success": true, "data": null })))
+    Ok(Json(json!({
+        "success": true,
+        "data": { "id": rule.id, "name": rule.name, "version": rule.version },
+        "runtime": { "applied": !still_held, "removed": !still_held },
+    })))
 }
 
 // ─── Sensitive Patterns ───────────────────────────────────────────────────────

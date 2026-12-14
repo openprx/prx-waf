@@ -2,9 +2,8 @@
   script stay inactive; save them again to activate. Such a script never parsed,
   so the rule never matched, and taking effect now would exempt requests from
   inspection that were inspected until now; the load logs one warning naming
-  each such rule. The admin API has no edit call for custom rules, so saving
-  again means creating the rule anew and deleting the old one; the API now
-  stores an empty script as no script. Block, Challenge and Log rules stored
+  each such rule. Save such a rule again with `PUT /api/custom-rules/{id}`;
+  the API stores an empty script as no script. Block, Challenge and Log rules stored
   with an empty script now take effect through their conditions. A stored script
   longer than the 4 KiB allowed for new rules still loads, with a warning, up to
   64 KiB; a longer one is skipped with a warning naming the rule. A stored

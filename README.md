@@ -714,7 +714,8 @@ Content-Type: application/json
 | GET | `/api/security-events` | Security event stream history |
 | GET | `/api/status` | System status |
 | POST | `/api/reload` | Hot-reload rules |
-| GET/POST | `/api/custom-rules` | List / create custom rules |
+| GET/POST | `/api/custom-rules` | List / create custom rules (validated before storing; answers carry `version` and `runtime.applied`) |
+| PUT | `/api/custom-rules/:id` | Replace a custom rule (optional `expected_version`; `400` invalid, `409` stale, previous version stays active on failure) |
 | DELETE | `/api/custom-rules/:id` | Delete custom rule |
 | GET/POST | `/api/sensitive-patterns` | List / add sensitive word patterns |
 | DELETE | `/api/sensitive-patterns/:id` | Delete sensitive pattern |

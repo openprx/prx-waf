@@ -44,7 +44,7 @@ use crate::detection_sink::{
 };
 use crate::geoip::GeoIpService;
 use crate::rules::cluster_sync::{SyncedRuleStore, SyncedSemanticConfig};
-use crate::rules::engine::{CustomRuleMatch, CustomRulesEngine, RuleAction, from_db_rule, warn_not_loaded};
+use crate::rules::engine::{CustomRuleMatch, CustomRulesEngine, RuleAction};
 use crate::rules::registry::RuleRegistry;
 use crate::semantic_sink::{
     EVENT_CHANNEL_CAPACITY, OBSERVATION_CHANNEL_CAPACITY, SemanticObservationSink, spawn_worker_if_runtime,
@@ -422,20 +422,16 @@ impl WafEngine {
         self.store.reload_all().await?;
 
         // Reload custom rules
+        // A02: a stored rule that no longer converts is logged with its id and
+        // name and recorded as not applied, which the list API shows.
         let custom_rules = self.db.list_custom_rules(None).await?;
-        {
-            let mut by_host: std::collections::HashMap<String, Vec<_>> = std::collections::HashMap::new();
-            for row in &custom_rules {
-                match from_db_rule(row) {
-                    Ok(rule) => {
-                        by_host.entry(row.host_code.clone()).or_default().push(rule);
-                    }
-                    Err(e) => warn_not_loaded(row, &e),
-                }
-            }
-            for (host_code, rules) in by_host {
-                self.custom_rules.load_host(&host_code, rules);
-            }
+        let refused = self.custom_rules.load_rows(&custom_rules);
+        if refused > 0 {
+            warn!(
+                "{refused} of {} stored custom rule(s) are not enforced; GET /api/custom-rules shows each with \
+                 runtime.applied = false and the reason",
+                custom_rules.len()
+            );
         }
 
         // Reload sensitive patterns
@@ -593,6 +589,18 @@ impl WafEngine {
         if self.synced_registry.set(registry).is_err() {
             warn!("synced registry already attached; ignoring duplicate attach");
         }
+    }
+
+    /// What this node did with stored custom rule `id` (A02): the status from
+    /// the database-loaded rules, else from the cluster-synced ones a worker
+    /// runs, else `None` (this node was never handed the rule).
+    pub fn custom_rule_status(&self, id: &str) -> Option<crate::rules::engine::CustomRuleStatus> {
+        self.custom_rules.status(id).or_else(|| {
+            self.synced
+                .load()
+                .as_ref()
+                .and_then(|store| store.custom_rules.status(id))
+        })
     }
 
     /// Returns `true` when a cluster synced registry has been attached.

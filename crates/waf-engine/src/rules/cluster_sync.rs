@@ -57,7 +57,7 @@ use waf_common::content_security_config::ContentSecurityConfig;
 use waf_storage::models::{AllowIp, AllowUrl, BlockIp, BlockUrl, CustomRule as DbCustomRule, SensitivePattern};
 
 use crate::checks::{RuntimeContentSecurityConfig, SensitiveCheck};
-use crate::rules::engine::{CustomRulesEngine, from_db_rule, warn_not_loaded};
+use crate::rules::engine::CustomRulesEngine;
 use crate::rules::registry::{Rule, RuleRegistry};
 use crate::rules::{IpRuleSet, UrlMatchType, UrlRule, UrlRuleSet};
 
@@ -140,7 +140,7 @@ pub fn registry_id(kind: SyncedKind, id: Uuid) -> String {
 // ─── Encode: DB row → generic Rule (trigger side) ───────────────────────────────
 
 /// Encode a custom-rule row into a synced [`Rule`], embedding the full row JSON
-/// so the worker can reconstruct the typed `CustomRule` via [`from_db_rule`].
+/// so the worker can reconstruct the typed `CustomRule` via [`crate::rules::engine::from_db_rule`].
 #[must_use]
 pub fn custom_rule_to_rule(row: &DbCustomRule) -> Rule {
     let mut metadata = HashMap::new();
@@ -470,7 +470,7 @@ impl SyncedRuleStore {
 
         // Group the typed payloads per host_code so each store bucket is loaded
         // exactly once (matching the DB reload path's grouping).
-        let mut custom_by_host: HashMap<String, Vec<_>> = HashMap::new();
+        let mut custom_rows: Vec<DbCustomRule> = Vec::new();
         let mut allow_ip_by_host: HashMap<String, Vec<String>> = HashMap::new();
         let mut block_ip_by_host: HashMap<String, Vec<String>> = HashMap::new();
         let mut allow_url_by_host: HashMap<String, Vec<UrlRule>> = HashMap::new();
@@ -492,11 +492,10 @@ impl SyncedRuleStore {
                         warn!("cluster custom rule {} missing payload metadata", rule.id);
                         continue;
                     };
+                    // A02: decoded rows (version included) are applied below
+                    // through the same path the main node uses.
                     match serde_json::from_str::<DbCustomRule>(payload) {
-                        Ok(row) => match from_db_rule(&row) {
-                            Ok(custom) => custom_by_host.entry(row.host_code.clone()).or_default().push(custom),
-                            Err(e) => warn_not_loaded(&row, &e),
-                        },
+                        Ok(row) => custom_rows.push(row),
                         Err(e) => warn!("failed to decode synced custom rule {}: {e}", rule.id),
                     }
                 }
@@ -576,9 +575,7 @@ impl SyncedRuleStore {
             }
         }
 
-        for (host, rules) in custom_by_host {
-            custom_rules.load_host(&host, rules);
-        }
+        custom_rules.load_rows(&custom_rows);
         for (host, cidrs) in allow_ip_by_host {
             allow_ips.load(&host, &cidrs);
         }
@@ -659,6 +656,7 @@ mod tests {
             script: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            version: 1,
         }
     }
 
@@ -684,6 +682,42 @@ mod tests {
             store.custom_rules.check(&ctx("/public")).is_none(),
             "an unrelated request must not match"
         );
+    }
+
+    /// A02: the stored version travels with a synced rule, and a worker
+    /// applies it through the same path as the main node: a later version
+    /// replaces the earlier one, and a row the worker cannot convert is
+    /// recorded as not applied with the reason instead of vanishing.
+    #[test]
+    fn synced_rules_carry_their_version_and_status() {
+        let id = Uuid::new_v4();
+        let mut row = custom_row(id, "h1", "/admin");
+        row.version = 3;
+        let mut registry = RuleRegistry::new();
+        registry.insert(custom_rule_to_rule(&row));
+        let store = SyncedRuleStore::from_registry(&registry);
+        let status = store.custom_rules.status(&id.to_string());
+        assert_eq!(
+            status.map(|s| (s.version, s.applied)),
+            Some((3, true)),
+            "the worker holds the version the main node stored"
+        );
+
+        let broken = Uuid::new_v4();
+        let mut bad = custom_row(broken, "h1", "/x");
+        bad.version = 2;
+        bad.conditions = serde_json::json!([{"field": "path", "operator": "regex", "value": "("}]);
+        registry.insert(custom_rule_to_rule(&bad));
+        let store = SyncedRuleStore::from_registry(&registry);
+        let status = store.custom_rules.status(&broken.to_string());
+        assert!(
+            status
+                .as_ref()
+                .is_some_and(|s| !s.applied && s.version == 2 && s.reason.is_some()),
+            "an unconvertible synced rule is reported, not dropped: {status:?}"
+        );
+        assert!(store.custom_rules.check(&ctx("/admin/users")).is_some());
+        assert!(store.custom_rules.check(&ctx("/x")).is_none());
     }
 
     /// A synced script with a misspelt function after `||` loads on a worker
