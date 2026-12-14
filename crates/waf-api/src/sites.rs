@@ -224,6 +224,14 @@ impl SiteRuntime {
         Ok(outcome)
     }
 
+    /// Install a site the cluster Main publishes (B08), exactly as a database
+    /// site: the precedence rule against this node's config-file sites
+    /// applies, the route is replaced in place and the pool rebuilt.
+    pub async fn install_synced_site(&self, site: HostConfig) -> RuntimeApply {
+        let _apply = self.apply_lock.lock().await;
+        self.install_db_site(site)
+    }
+
     /// Take database site `code` off the proxy: its routes (those it still
     /// holds) and its pool, whose health check stops.
     pub async fn remove_db_site(&self, code: &str) {

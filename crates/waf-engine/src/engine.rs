@@ -32,9 +32,9 @@ use crate::checks::content_security::config::UninspectableBodyPolicy;
 use crate::checks::multipart::{self, Boundary};
 use crate::checks::owasp::multipart_strict_detection;
 use crate::checks::{
-    AntiHotlinkCheck, BotAction, BotCheck, CcCheck, Check, ContentInspectionState, ContentSecuritySubsystem,
-    ContentVerdict, GeoCheck, InspectionScope, OWASPCheck, OverrideLoadReport, RuleOverrideSpec, RuleState,
-    RuntimeContentSecurityConfig, ScannerCheck, SemanticAction, SensitiveCheck, UserBotPattern,
+    AntiHotlinkCheck, BotCheck, CcCheck, Check, ContentInspectionState, ContentSecuritySubsystem, ContentVerdict,
+    GeoCheck, InspectionScope, OWASPCheck, OverrideLoadReport, RuntimeContentSecurityConfig, ScannerCheck,
+    SemanticAction, SensitiveCheck,
 };
 use crate::community::{CommunityChecker, CommunityReporter, RequestInfo};
 use crate::crowdsec::{AppSecClient, AppSecResult, CrowdSecChecker, FallbackAction, appsec_to_detection};
@@ -112,11 +112,6 @@ pub struct BodyWindow {
     /// (the overlap) but must not skip any.
     pub offset: u64,
 }
-
-/// The only `bot_patterns.pattern_type` the bot checker inspects. The 0007
-/// schema also reserves `ip` and `behavior`; IP-based blocking is the IP rule
-/// lists' job and behavioural detection is CC's, so neither belongs here.
-const BOT_PATTERN_TYPE_UA: &str = "ua";
 
 /// WAF engine configuration
 #[derive(Debug, Clone, Default)]
@@ -220,6 +215,11 @@ pub struct WafEngine {
     /// on a standalone (non-cluster) node it stays `None`, so the request path is
     /// byte-for-byte unchanged.
     synced: ArcSwapOption<SyncedRuleStore>,
+    /// Payload of the cluster-synced rule-override set currently applied, so a
+    /// sync tick that carries the same set does not rebuild the layer (B08).
+    synced_overrides_payload: ArcSwapOption<String>,
+    /// Payload of the cluster-synced bot-pattern set currently applied (B08).
+    synced_bots_payload: ArcSwapOption<String>,
     /// Bounded, back-pressured sink for Lane 2 semantic observations (codex A-1).
     /// The hot path only `try_send`s here; a single background worker (started in
     /// [`Self::new`] when a runtime is present) drains a bounded batch, then
@@ -358,6 +358,8 @@ impl WafEngine {
             geoip: OnceLock::new(),
             synced_registry: OnceLock::new(),
             synced: ArcSwapOption::empty(),
+            synced_overrides_payload: ArcSwapOption::empty(),
+            synced_bots_payload: ArcSwapOption::empty(),
             semantic_sink,
             detection_sink,
             audit_log,
@@ -494,24 +496,7 @@ impl WafEngine {
     pub async fn reload_rule_overrides(&self) -> anyhow::Result<OverrideLoadReport> {
         let rows = self.db.list_rule_overrides().await?;
         let total = rows.len();
-        let mut specs = Vec::with_capacity(total);
-        for row in rows {
-            if row.host_id.is_some() && row.host_code.is_none() {
-                warn!(
-                    "ignoring rule override {} for {}: it is scoped to a host that no longer exists",
-                    row.id, row.rule_id
-                );
-                continue;
-            }
-            match RuleState::from_row(row.enabled, row.action_override.as_deref()) {
-                Ok(state) => specs.push(RuleOverrideSpec {
-                    rule_id: row.rule_id,
-                    host_code: row.host_code,
-                    state,
-                }),
-                Err(e) => warn!("ignoring rule override {} for {}: {e}", row.id, row.rule_id),
-            }
-        }
+        let specs = crate::rules::cluster_policy::override_specs(rows);
 
         let report = self.owasp.load_overrides(&specs);
         debug!(
@@ -536,31 +521,7 @@ impl WafEngine {
     pub async fn reload_bot_patterns(&self) -> anyhow::Result<()> {
         let rows = self.db.list_bot_patterns(true).await?;
         let total = rows.len();
-        let patterns: Vec<UserBotPattern> = rows
-            .into_iter()
-            .filter_map(|row| {
-                if row.pattern_type != BOT_PATTERN_TYPE_UA {
-                    warn!(
-                        "ignoring bot pattern {} ({:?}): pattern_type {:?} is not inspected by the bot checker",
-                        row.id, row.name, row.pattern_type
-                    );
-                    return None;
-                }
-                let Some(action) = BotAction::parse(&row.action) else {
-                    warn!(
-                        "ignoring bot pattern {} ({:?}): action {:?} is not one the request path can carry out",
-                        row.id, row.name, row.action
-                    );
-                    return None;
-                };
-                Some(UserBotPattern {
-                    id: row.id,
-                    name: row.name,
-                    pattern: row.pattern,
-                    action,
-                })
-            })
-            .collect();
+        let patterns = crate::rules::cluster_policy::user_bot_patterns(rows);
 
         let report = self.bot_check.load_user_patterns(patterns);
         debug!(
@@ -617,12 +578,66 @@ impl WafEngine {
         let Some(registry) = self.synced_registry.get() else {
             return;
         };
-        let store = {
+        let (store, overrides, bots) = {
             let guard = registry.read();
-            SyncedRuleStore::from_registry(&guard)
+            (
+                SyncedRuleStore::from_registry(&guard),
+                crate::rules::cluster_policy::synced_overrides(&guard),
+                crate::rules::cluster_policy::synced_bot_patterns(&guard),
+            )
         };
         self.apply_synced_semantic_config(store.semantic.as_ref());
         self.synced.store(Some(Arc::new(store)));
+        self.apply_synced_overrides(overrides);
+        self.apply_synced_bot_patterns(bots);
+    }
+
+    /// Adopt the Main's CRS rule-override set when it differs from the one
+    /// already applied (B08). `None` (the Main sent no set) keeps the layer this
+    /// node loaded from its own database. The set replaces the layer whole, as
+    /// a database reload does.
+    fn apply_synced_overrides(&self, incoming: Option<crate::rules::cluster_policy::SyncedOverrides>) {
+        let Some(incoming) = incoming else {
+            return;
+        };
+        if self
+            .synced_overrides_payload
+            .load()
+            .as_deref()
+            .is_some_and(|live| *live == incoming.payload)
+        {
+            return;
+        }
+        let report = self.owasp.load_overrides(&incoming.specs);
+        info!(
+            applied = report.applied,
+            unknown = report.unknown_rule_ids.len(),
+            "adopting the cluster-synced CRS rule override set"
+        );
+        self.synced_overrides_payload.store(Some(Arc::new(incoming.payload)));
+    }
+
+    /// Adopt the Main's operator bot-pattern set when it differs from the one
+    /// already applied (B08). `None` keeps this node's own set.
+    fn apply_synced_bot_patterns(&self, incoming: Option<crate::rules::cluster_policy::SyncedBotPatterns>) {
+        let Some(incoming) = incoming else {
+            return;
+        };
+        if self
+            .synced_bots_payload
+            .load()
+            .as_deref()
+            .is_some_and(|live| *live == incoming.payload)
+        {
+            return;
+        }
+        let report = self.bot_check.load_user_patterns(incoming.patterns);
+        info!(
+            loaded = report.loaded,
+            rejected = report.rejected,
+            "adopting the cluster-synced operator bot pattern set"
+        );
+        self.synced_bots_payload.store(Some(Arc::new(incoming.payload)));
     }
 
     /// Adopt a cluster-synced Lane 2 config, if the Main sent one and it differs

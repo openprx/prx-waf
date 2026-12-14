@@ -11,8 +11,9 @@ mod test_support;
 pub mod transport;
 
 pub use cluster_forward::PendingForwards;
-pub use node::{NodeState, PeerInfo, StorageMode};
+pub use node::{NodeState, PeerInfo, PolicyChange, RollbackOutcome, StorageMode};
 pub use protocol::{ChangeOp, ClusterMessage};
+pub use sync::policy::{PolicySource, PolicyStatus};
 pub use sync::{ApiForwardHandler, NoopRuleReloader};
 pub use waf_common::config::{ClusterConfig, NodeRole};
 pub use waf_engine::RuleReloader;
@@ -209,6 +210,11 @@ pub async fn run_with_certificates(
     node_state.attach_cluster_identity(Arc::new(identity));
 
     attach_genesis_proof(&node_state).await;
+    // B08: the configured Main publishes its policy, with a new session, as it
+    // starts (an elected Main does so on its election win).
+    if node_state.current_role().await == NodeRole::Main {
+        node_state.begin_policy_tenure().await;
+    }
 
     info!(
         node_id = %node_state.node_id,
@@ -310,7 +316,8 @@ pub async fn run_with_certificates(
     {
         let state_pull = Arc::clone(&node_state);
         tokio::spawn(async move {
-            crate::sync::run_rule_pull_loop(state_pull, crate::sync::SYNC_INTERVAL_MS).await;
+            let interval_ms = state_pull.config.sync.policy_pull_interval_ms;
+            crate::sync::run_rule_pull_loop(state_pull, interval_ms).await;
         });
     }
     // Main config-broadcast loop: advertise the current config to peers.

@@ -1373,6 +1373,55 @@ impl Database {
         Ok(CustomRuleWrite::Written(Box::new(row)))
     }
 
+    /// Make the custom-rule table exactly `rows` in one transaction (a cluster
+    /// policy rollback, B08): rows not listed are deleted, listed rows are
+    /// written back with their ids and definitions. A row that exists is
+    /// updated and its version incremented, so an editor holding the
+    /// pre-rollback version gets a version conflict rather than overwriting
+    /// the restored rule.
+    pub async fn restore_custom_rules(&self, rows: &[CustomRule]) -> Result<(), StorageError> {
+        let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM custom_rules WHERE NOT (id = ANY($1))")
+            .bind(&ids)
+            .execute(&mut *tx)
+            .await?;
+        for row in rows {
+            sqlx::query(
+                r"INSERT INTO custom_rules
+                   (id, host_code, name, description, priority, enabled, condition_op, conditions,
+                    action, action_status, action_msg, script, created_at, updated_at, version)
+                  VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,NOW(),$14)
+                  ON CONFLICT (id) DO UPDATE SET
+                    host_code = EXCLUDED.host_code, name = EXCLUDED.name,
+                    description = EXCLUDED.description, priority = EXCLUDED.priority,
+                    enabled = EXCLUDED.enabled, condition_op = EXCLUDED.condition_op,
+                    conditions = EXCLUDED.conditions, action = EXCLUDED.action,
+                    action_status = EXCLUDED.action_status, action_msg = EXCLUDED.action_msg,
+                    script = EXCLUDED.script, updated_at = NOW(),
+                    version = GREATEST(custom_rules.version, EXCLUDED.version) + 1",
+            )
+            .bind(row.id)
+            .bind(&row.host_code)
+            .bind(&row.name)
+            .bind(&row.description)
+            .bind(row.priority)
+            .bind(row.enabled)
+            .bind(&row.condition_op)
+            .bind(&row.conditions)
+            .bind(&row.action)
+            .bind(row.action_status)
+            .bind(&row.action_msg)
+            .bind(&row.script)
+            .bind(row.created_at)
+            .bind(row.version)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn delete_custom_rule(&self, id: Uuid) -> Result<bool, StorageError> {
         let r = sqlx::query("DELETE FROM custom_rules WHERE id = $1")
             .bind(id)
@@ -1637,6 +1686,44 @@ impl Database {
         .fetch_optional(&self.pool)
         .await?;
         Ok(row)
+    }
+
+    /// Make the rule-override table exactly `rows` in one transaction (a
+    /// cluster policy rollback, B08). Rows keep their ids; a host-scoped row
+    /// whose host no longer exists is not restored (it would be dropped at
+    /// load anyway). Returns how many rows were written.
+    pub async fn replace_rule_overrides(&self, rows: &[RuleOverride]) -> Result<u64, StorageError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM rule_overrides").execute(&mut *tx).await?;
+        let mut written = 0u64;
+        for row in rows {
+            let r = sqlx::query(
+                r"INSERT INTO rule_overrides
+                    (id, rule_id, host_id, enabled, action_override, note, created_at, updated_at)
+                  SELECT $1, $2, $3, $4, $5, $6, $7, NOW()
+                   WHERE $3::UUID IS NULL OR EXISTS (SELECT 1 FROM hosts WHERE id = $3)",
+            )
+            .bind(row.id)
+            .bind(&row.rule_id)
+            .bind(row.host_id)
+            .bind(row.enabled)
+            .bind(&row.action_override)
+            .bind(&row.note)
+            .bind(row.created_at)
+            .execute(&mut *tx)
+            .await?;
+            written += r.rows_affected();
+        }
+        // Explicit ids leave the serial behind; move it past them so the next
+        // create does not collide.
+        sqlx::query(
+            "SELECT setval(pg_get_serial_sequence('rule_overrides', 'id'), \
+             GREATEST((SELECT COALESCE(MAX(id), 0) FROM rule_overrides), 1))",
+        )
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(written)
     }
 
     pub async fn delete_rule_override(&self, id: i32) -> Result<bool, StorageError> {

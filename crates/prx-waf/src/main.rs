@@ -123,8 +123,15 @@ enum CommunityCommands {
 /// Cluster management sub-commands
 #[derive(Subcommand, Debug)]
 enum ClusterCommands {
-    /// Show cluster status (role, term, nodes, health)
-    Status,
+    /// Show cluster status: the configuration, and with an admin token the
+    /// live policy view of the running node (every node's acknowledged policy
+    /// generation and digest per kind, from `GET /api/cluster/policy`)
+    Status {
+        /// Admin API token (JWT). Defaults to the `PRX_WAF_ADMIN_TOKEN`
+        /// environment variable, which keeps it out of the process list.
+        #[arg(long)]
+        token: Option<String>,
+    },
     /// List cluster nodes and their roles
     Nodes,
     /// Cluster join-token management
@@ -1724,6 +1731,171 @@ async fn run_bot_cmd(cmd: BotCommands, config: &AppConfig) -> anyhow::Result<()>
 
 // ── Cluster commands ──────────────────────────────────────────────────────────
 
+/// `GET {origin}{path}` on the admin API with a bearer token, over plain HTTP
+/// (the admin API listener), answering the JSON body of a `200`.
+fn http_get_json(origin: &str, path: &str, token: &str) -> anyhow::Result<serde_json::Value> {
+    use std::io::{Read as _, Write as _};
+    let authority = origin
+        .strip_prefix("http://")
+        .ok_or_else(|| anyhow::anyhow!("the admin API origin {origin} is not plain http"))?;
+    let addr = std::net::ToSocketAddrs::to_socket_addrs(authority)
+        .map_err(|e| anyhow::anyhow!("cannot resolve the admin API at {authority}: {e}"))?
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("the admin API address {authority} resolves to nothing"))?;
+    let timeout = std::time::Duration::from_secs(10);
+    let mut stream = std::net::TcpStream::connect_timeout(&addr, timeout)
+        .map_err(|e| anyhow::anyhow!("cannot reach the admin API at {authority}: {e}"))?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {token}\r\nAccept: \
+         application/json\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes())?;
+    let mut raw = Vec::new();
+    stream.take(16 * 1024 * 1024).read_to_end(&mut raw)?;
+    let text = String::from_utf8_lossy(&raw);
+    let (head, body) = text
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| anyhow::anyhow!("the admin API answered with no HTTP header"))?;
+    let status = head.split_whitespace().nth(1).unwrap_or_default();
+    let chunked = head.lines().any(|l| {
+        l.to_ascii_lowercase().starts_with("transfer-encoding:") && l.to_ascii_lowercase().contains("chunked")
+    });
+    let body = if chunked { dechunk(body) } else { body.to_owned() };
+    if status != "200" {
+        anyhow::bail!("GET {path} answered {status}: {}", body.trim());
+    }
+    serde_json::from_str(&body).map_err(|e| anyhow::anyhow!("GET {path} did not answer JSON: {e}"))
+}
+
+/// Decode an HTTP/1.1 chunked body.
+fn dechunk(mut body: &str) -> String {
+    let mut out = String::new();
+    while let Some((size, rest)) = body.split_once("\r\n") {
+        let Ok(size) = usize::from_str_radix(size.trim(), 16) else {
+            break;
+        };
+        if size == 0 {
+            break;
+        }
+        let Some(chunk) = rest.get(..size) else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(chunk);
+        body = rest.get(size..).unwrap_or_default().trim_start_matches("\r\n");
+    }
+    out
+}
+
+/// Render `GET /api/cluster/policy` as the `cluster status` table.
+fn render_policy_status(body: &serde_json::Value) -> String {
+    use std::fmt::Write as _;
+    let str_of = |v: &serde_json::Value, k: &str| v.get(k).and_then(serde_json::Value::as_str).unwrap_or("").to_owned();
+    let mut out = String::new();
+    let is_main = body
+        .get("is_main")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let _ = writeln!(out, "Cluster Policy (live, from the running node)");
+    let _ = writeln!(out, "============================================");
+    let _ = writeln!(
+        out,
+        "  Node: {}  role: {}  session: {}",
+        str_of(body, "node_id"),
+        if is_main { "main" } else { "not main" },
+        str_of(body, "session")
+    );
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "  {:<20} {:>10}  {:<16}  {:>7}",
+        "KIND", "GENERATION", "DIGEST", "HISTORY"
+    );
+    for kind in body
+        .get("kinds")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let digest = str_of(kind, "digest");
+        let _ = writeln!(
+            out,
+            "  {:<20} {:>10}  {:<16}  {:>7}",
+            str_of(kind, "kind"),
+            kind.get("generation").and_then(serde_json::Value::as_u64).unwrap_or(0),
+            digest.get(..16).unwrap_or(&digest),
+            kind.get("history").and_then(serde_json::Value::as_u64).unwrap_or(0),
+        );
+    }
+    let nodes = body.get("nodes").and_then(serde_json::Value::as_array);
+    if !is_main {
+        let _ = writeln!(
+            out,
+            "\n  This node is not the Main: it shows what it applied. Run this on the Main to see every node."
+        );
+        return out;
+    }
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "  {:<24} {:<8} {:<8} BEHIND (kind: acknowledged/expected)",
+        "NODE", "IN SYNC", "SESSION"
+    );
+    for node in nodes.into_iter().flatten() {
+        let in_sync = node
+            .get("in_sync")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let current = node
+            .get("session_current")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let behind: Vec<String> = node
+            .get("kinds")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|k| !k.get("in_sync").and_then(serde_json::Value::as_bool).unwrap_or(false))
+            .map(|k| {
+                let acked = k
+                    .get("acknowledged_generation")
+                    .and_then(serde_json::Value::as_u64)
+                    .map_or_else(|| "-".to_owned(), |g| g.to_string());
+                let expected = k
+                    .get("expected_generation")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                let digest_only =
+                    k.get("acknowledged_generation").and_then(serde_json::Value::as_u64) == Some(expected);
+                format!(
+                    "{}: {acked}/{expected}{}",
+                    str_of(k, "kind"),
+                    if digest_only { " (digest differs)" } else { "" }
+                )
+            })
+            .collect();
+        let mut name = str_of(node, "node_id");
+        if node
+            .get("is_self")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+        {
+            name.push_str(" (self)");
+        }
+        let _ = writeln!(
+            out,
+            "  {:<24} {:<8} {:<8} {}",
+            name,
+            if in_sync { "yes" } else { "no" },
+            if current { "current" } else { "stale" },
+            behind.join(", ")
+        );
+    }
+    out
+}
+
 /// A `--ttl` such as `30m`, `24h` or `7d`, in milliseconds.
 fn parse_ttl_ms(ttl: &str) -> Option<u64> {
     let ttl = ttl.trim();
@@ -1747,7 +1919,7 @@ fn run_cluster_cmd(cmd: ClusterCommands, config: &AppConfig) -> anyhow::Result<(
         .map_or("(not configured)", |c| c.listen_addr.as_str());
 
     match cmd {
-        ClusterCommands::Status => {
+        ClusterCommands::Status { token } => {
             println!("Cluster Status (from the configuration file)");
             println!("============================================");
             println!();
@@ -1763,6 +1935,16 @@ fn run_cluster_cmd(cmd: ClusterCommands, config: &AppConfig) -> anyhow::Result<(
                 println!("  (any signed-in user).");
             } else {
                 println!("  [INFO] Cluster is not configured. Add a [cluster] section to your config.");
+            }
+            let token = token.or_else(|| std::env::var("PRX_WAF_ADMIN_TOKEN").ok().filter(|t| !t.is_empty()));
+            if let Some(token) = token {
+                let body = http_get_json(&api, "/api/cluster/policy", &token)?;
+                println!();
+                print!("{}", render_policy_status(&body));
+            } else {
+                println!();
+                println!("  Policy generations per node (B08): pass --token or set PRX_WAF_ADMIN_TOKEN, or");
+                println!("    curl {api}/api/cluster/policy -H 'Authorization: Bearer <JWT>'");
             }
         }
 
@@ -2532,8 +2714,20 @@ fn run_server(config: &AppConfig, taking_over: bool) -> anyhow::Result<()> {
     {
         // Cluster↔engine wiring: applied rule syncs notify the running WafEngine
         // (which implements RuleReloader) so the data plane refreshes.
-        let engine_reloader = Arc::clone(&engine);
-        let cluster_reloader: Arc<dyn waf_cluster::RuleReloader> = engine_reloader;
+        //
+        // B08: the applier hands every applied sync to the engine first, then
+        // installs the synced sites (with their backend pools) and serves the
+        // synced certificates.
+        let engine_reloader: Arc<dyn waf_cluster::RuleReloader> = Arc::clone(&engine) as _;
+        let cluster_reloader: Option<Arc<dyn waf_cluster::RuleReloader>> = cluster_node_state.as_ref().map(|state| {
+            Arc::new(waf_api::cluster_policy::ClusterPolicyApplier::new(
+                Some(Arc::clone(&engine_reloader)),
+                Arc::clone(&state.rule_registry),
+                Arc::clone(&api_state.sites),
+                cert_reloader.clone(),
+            )) as Arc<dyn waf_cluster::RuleReloader>
+        });
+        let cluster_reloader = cluster_reloader.unwrap_or(engine_reloader);
         // Run on the SAME node state shared with the API layer + engine (built in
         // init_async), so both rule-sync hooks operate on one instance.
         let shared_node_state = cluster_node_state;
@@ -4157,7 +4351,20 @@ async fn init_async(config: &AppConfig) -> anyhow::Result<InitResult> {
             Ok(state) => {
                 let state = Arc::new(state);
                 engine.attach_synced_registry(Arc::clone(&state.rule_registry));
-                publish_semantic_config_if_main(&state, &config.content_security).await;
+                // B08: whenever this node becomes Main (at start when it is the
+                // configured Main, on an election win otherwise) it publishes
+                // its database policy — or, when it has synced from an earlier
+                // Main, the replicated policy — plus its own Lane 2 config when
+                // its configuration file sets one.
+                state.attach_policy_source(Arc::new(waf_api::cluster_policy::DbPolicySource::new(Arc::clone(&db))));
+                state.set_local_main_policy(local_main_policy(
+                    &config.content_security,
+                    config.content_security_configured,
+                ));
+                std::mem::forget(waf_api::cluster_policy::spawn_certificate_publisher(
+                    Arc::clone(&state),
+                    Arc::clone(&db),
+                ));
                 api_state.cluster_state = Some(Arc::clone(&state));
                 info!("Cluster node state shared with API layer and data plane");
                 Some(state)
@@ -4200,49 +4407,43 @@ async fn init_async(config: &AppConfig) -> anyhow::Result<InitResult> {
     ))
 }
 
-/// Publish this node's Lane 2 semantic config to the cluster, when it is the Main.
+/// The entries this node publishes whenever it becomes the cluster Main: its
+/// Lane 2 semantic config, and only when its configuration file has a
+/// `[content_security]` section.
 ///
-/// Lane 2 config has no database representation, so unlike the six rule kinds
-/// there is no admin write for the sync hook to fire on — the Main's own config
-/// file *is* the authoritative copy, and this is the point at which it becomes
-/// visible to anyone else. Publishing it into the rule registry both makes it
-/// available to workers pulling a snapshot and broadcasts it to those already
-/// connected; a worker whose own file says nothing about `[content_security]`
-/// then runs the Main's posture instead of the compiled default of "lane off".
-///
-/// Main-only, and the role check is the whole safety argument. A worker that
-/// published here would seed its registry with its own local config, which the
-/// Main's incremental pushes would never overwrite — so the node would keep
-/// enforcing a posture nobody in the cluster asked for, exactly the divergence
-/// this is meant to end. A worker later promoted to Main re-publishes on its
-/// next start; until then it serves what it last pulled.
-async fn publish_semantic_config_if_main(
-    state: &waf_cluster::NodeState,
+/// Lane 2 config has no database representation, so the Main's own config
+/// file is its source. A worker whose file says nothing about
+/// `[content_security]` then runs the Main's posture instead of the compiled
+/// default of "lane off". A Main whose file has no such section publishes
+/// nothing for it: pushing the built-in default would switch the lane off on
+/// every worker that configured it, and after a failover the replicated config
+/// of the previous Main stays in force instead.
+fn local_main_policy(
     cfg: &waf_common::content_security_config::ContentSecurityConfig,
-) {
-    if state.current_role().await != waf_cluster::NodeRole::Main {
-        return;
+    configured: bool,
+) -> Vec<waf_engine::Rule> {
+    if !configured {
+        return Vec::new();
     }
     match waf_engine::cluster_sync::semantic_config_to_rule(cfg) {
         Ok(rule) => {
-            let id = rule.id.clone();
-            state
-                .record_rule_change(waf_cluster::ChangeOp::Upsert, id, Some(rule))
-                .await;
             info!(
                 enabled = cfg.enabled,
                 enforcement_mode = %cfg.enforcement_mode,
                 rollout_bps = cfg.rollout_bps,
-                "Published Lane 2 semantic config to the cluster"
+                "Lane 2 semantic config will be published to the cluster whenever this node is Main"
             );
+            vec![rule]
         }
         // Unreachable short of a serde bug — every field of the struct is a
         // plain scalar, map or vec — but the alternative to saying so is a
-        // cluster that silently never learns its semantic posture, which is the
-        // failure this function exists to fix.
-        Err(e) => tracing::error!(
-            "Failed to encode Lane 2 semantic config for cluster sync: {e}; workers will keep their own posture"
-        ),
+        // cluster that silently never learns its semantic posture.
+        Err(e) => {
+            tracing::error!(
+                "Failed to encode Lane 2 semantic config for cluster sync: {e}; workers will keep their own posture"
+            );
+            Vec::new()
+        }
     }
 }
 
@@ -5749,7 +5950,63 @@ mod tests {
             }))
             .contains("invalid --ttl")
         );
-        assert!(run_cluster_cmd(ClusterCommands::Status, &config).is_ok());
+        assert!(run_cluster_cmd(ClusterCommands::Status { token: None }, &config).is_ok());
+    }
+
+    /// B08: `cluster status --token` reads the live policy view and names
+    /// every node that is behind, per kind.
+    #[test]
+    fn cluster_status_renders_the_live_policy_view() {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let body = serde_json::json!({
+            "node_id": "a", "is_main": true, "session": "s1",
+            "kinds": [{"kind": "custom_rules", "generation": 4, "digest": "0123456789abcdef0123", "history": 2}],
+            "nodes": [
+                {"node_id": "a", "is_self": true, "in_sync": true, "session_current": true, "kinds": []},
+                {"node_id": "b", "is_self": false, "in_sync": false, "session_current": true, "kinds": [
+                    {"kind": "custom_rules", "expected_generation": 4, "acknowledged_generation": 3, "in_sync": false}
+                ]},
+                {"node_id": "c", "is_self": false, "in_sync": false, "session_current": false, "kinds": [
+                    {"kind": "custom_rules", "expected_generation": 4, "acknowledged_generation": null, "in_sync": false}
+                ]}
+            ]
+        })
+        .to_string();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("accept");
+            let mut request = Vec::new();
+            let mut buf = [0u8; 512];
+            while !request.ends_with(b"\r\n\r\n") {
+                let n = conn.read(&mut buf).expect("read request");
+                assert!(n > 0, "request ended early");
+                request.extend_from_slice(buf.get(..n).unwrap_or_default());
+            }
+            let request = String::from_utf8_lossy(&request).into_owned();
+            let half = body.len() / 2;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n{:x}\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+                half,
+                &body[..half],
+                body.len() - half,
+                &body[half..]
+            );
+            conn.write_all(reply.as_bytes()).expect("write");
+            request
+        });
+        let json = http_get_json(&format!("http://127.0.0.1:{port}"), "/api/cluster/policy", "tok-123").expect("fetch");
+        let request = server.join().expect("server thread");
+        assert!(request.starts_with("GET /api/cluster/policy HTTP/1.1"), "{request}");
+        assert!(request.contains("Authorization: Bearer tok-123"), "{request}");
+        let text = render_policy_status(&json);
+        assert!(!text.contains("tok-123"));
+        assert!(
+            text.contains("custom_rules") && text.contains("0123456789abcdef"),
+            "{text}"
+        );
+        assert!(text.contains("custom_rules: 3/4"), "{text}");
+        assert!(text.contains("custom_rules: -/4") && text.contains("stale"), "{text}");
     }
 
     #[test]

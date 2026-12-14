@@ -89,6 +89,8 @@ pub enum SourceKind {
     SiteFiles,
     /// A row of the `certificates` table (ACME or an upload).
     Store,
+    /// A certificate the cluster Main serves, synced to this node (B08).
+    Cluster,
 }
 
 impl SourceKind {
@@ -99,12 +101,13 @@ impl SourceKind {
             Self::Http3Files => "http3_files",
             Self::SiteFiles => "site_files",
             Self::Store => "certificates_table",
+            Self::Cluster => "cluster",
         }
     }
 
     /// Configured files rank above the table.
     const fn is_configured(self) -> bool {
-        !matches!(self, Self::Store)
+        !matches!(self, Self::Store | Self::Cluster)
     }
 }
 
@@ -726,10 +729,25 @@ struct ReloadMemory {
     expiry_warned: HashMap<String, i64>,
 }
 
+/// A certificate the cluster Main serves, synced to this node (B08). `Debug`
+/// is not derived: the key must never reach a log line.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ClusterCertificate {
+    /// The Main's `certificates.id`; served under the source id `cluster:<id>`.
+    pub id: String,
+    /// The PEM chain, leaf first.
+    pub cert_pem: String,
+    /// The PEM private key.
+    pub key_pem: String,
+}
+
 /// Keeps a [`CertStore`] in step with its sources.
 pub struct CertReloader {
     store: Arc<CertStore>,
     sources: CertSources,
+    /// Certificates synced from the cluster Main, served next to the other
+    /// sources (B08). Empty on a standalone node and on the Main.
+    cluster: parking_lot::RwLock<Vec<ClusterCertificate>>,
     memory: tokio::sync::Mutex<ReloadMemory>,
     wake: tokio::sync::Notify,
     /// Warn this many days before a served certificate expires.
@@ -741,6 +759,7 @@ impl CertReloader {
         Arc::new(Self {
             store,
             sources,
+            cluster: parking_lot::RwLock::new(Vec::new()),
             memory: tokio::sync::Mutex::new(ReloadMemory::default()),
             wake: tokio::sync::Notify::new(),
             warn_days: warn_days.max(0),
@@ -754,11 +773,34 @@ impl CertReloader {
     /// Gather every source and apply it now. Reloads run one at a time.
     pub async fn reload_now(&self) -> ReloadReport {
         let mut memory = self.memory.lock().await;
-        let gathered = self.sources.gather().await;
+        let mut gathered = self.sources.gather().await;
+        gathered
+            .candidates
+            .extend(self.cluster.read().iter().map(|cert| CertCandidate {
+                id: format!("cluster:{}", cert.id),
+                kind: SourceKind::Cluster,
+                bind: Vec::new(),
+                material: Ok((cert.cert_pem.clone(), cert.key_pem.clone())),
+            }));
         let now = Utc::now();
         let report = self.store.apply(&gathered, now);
         self.say(&report, &mut memory, now);
         report
+    }
+
+    /// Replace the certificates synced from the cluster Main and reload when
+    /// they changed. Returns whether they changed.
+    pub async fn set_cluster_certificates(&self, mut certs: Vec<ClusterCertificate>) -> bool {
+        certs.sort_by(|a, b| a.id.cmp(&b.id));
+        {
+            let mut current = self.cluster.write();
+            if *current == certs {
+                return false;
+            }
+            *current = certs;
+        }
+        self.reload_now().await;
+        true
     }
 
     /// Ask the background task for a reload without waiting for it.

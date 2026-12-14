@@ -4,6 +4,7 @@ pub mod bot_patterns;
 pub mod build_info;
 pub mod cache_api;
 pub mod cluster;
+pub mod cluster_policy;
 pub mod cluster_sync_hook;
 pub mod cluster_write;
 pub mod crowdsec;

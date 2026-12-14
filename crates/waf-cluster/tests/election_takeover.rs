@@ -166,6 +166,7 @@ fn full_snapshot(version: u64, rules: &[Rule]) -> RuleSyncResponse {
         sync_type: SyncType::Full,
         changes: vec![],
         snapshot_lz4: snapshot_rules(rules).expect("snapshot"),
+        policy: None,
     }
 }
 
@@ -368,6 +369,7 @@ async fn t5_narrow_to_broad_upsert_removes_the_allow() {
             rule_json: Some(serde_json::to_value(rule).expect("json")),
         }],
         snapshot_lz4: Vec::new(),
+        policy: None,
     };
     waf_cluster::sync::apply_incoming_rule_sync(&b, "a", upsert(&narrow, 1)).await;
     assert!(b.rule_registry.read().rules.contains_key(&narrow.id));

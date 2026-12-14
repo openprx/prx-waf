@@ -126,6 +126,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/tunnels", get(list_tunnels))
         .route("/api/cache/stats", get(cache_stats))
         .route("/api/cluster/status", get(cluster_status))
+        .route("/api/cluster/policy", get(crate::cluster_policy::policy_status))
         .route("/api/cluster/nodes", get(list_cluster_nodes))
         .route("/api/cluster/nodes/{id}", get(get_cluster_node))
         .route("/api/crowdsec/status", get(crowdsec_status))
@@ -248,6 +249,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // Cluster management
         .route("/api/cluster/token", post(generate_join_token))
         .route("/api/cluster/nodes/remove", post(remove_cluster_node))
+        .route(
+            "/api/cluster/policy/{kind}/rollback",
+            post(crate::cluster_policy::rollback_policy),
+        )
         // CrowdSec management
         .route("/api/crowdsec/decisions/{id}", delete(delete_crowdsec_decision))
         .route("/api/crowdsec/test", post(test_crowdsec_connection))

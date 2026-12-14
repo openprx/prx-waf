@@ -75,6 +75,9 @@ pub struct ClusterStatusResponse {
     pub config_version: u64,
     pub listen_addr: String,
     pub nodes: Vec<NodeInfo>,
+    /// Policy generations and digests per kind, and on the Main every node's
+    /// acknowledgement of them (B08); the same as `GET /api/cluster/policy`.
+    pub policy: waf_cluster::PolicyStatus,
 }
 
 #[derive(Debug, Serialize)]
@@ -163,6 +166,7 @@ pub async fn cluster_status(State(state): State<Arc<AppState>>) -> ApiResult<Jso
         config_version,
         listen_addr: ns.config.listen_addr.clone(),
         nodes,
+        policy: ns.policy_status().await,
     }))
 }
 

@@ -136,12 +136,14 @@ impl RuleChangelog {
                 sync_type: SyncType::Full,
                 changes: Vec::new(),
                 snapshot_lz4: Vec::new(),
+                policy: None,
             },
             |changes| RuleSyncResponse {
                 version: self.current_version,
                 sync_type: SyncType::Incremental,
                 changes,
                 snapshot_lz4: Vec::new(),
+                policy: None,
             },
         )
     }
@@ -469,7 +471,10 @@ mod tests {
         );
         let response = handle_sync_request(
             &changelog,
-            &RuleSyncRequest { current_version: 7 },
+            &RuleSyncRequest {
+                current_version: 7,
+                policy: None,
+            },
             std::slice::from_ref(&rule),
         )
         .expect("handle_sync_request");

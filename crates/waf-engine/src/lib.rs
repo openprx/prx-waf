@@ -37,6 +37,7 @@ pub use geoip::{GeoIpService, cache_policy_from_str};
 pub use geoip_updater::{UpdateResult, XdbUpdater, spawn_auto_updater};
 pub use manifest::{CapabilityManifest, CrsCounts, Lane2Counts, Lane2Mode};
 pub use plugins::{PluginAction, PluginInfo, PluginManager, WasmPlugin};
+pub use rules::cluster_policy::{self, PolicyKind};
 pub use rules::cluster_sync::{self, SyncedRuleStore, SyncedSemanticConfig};
 pub use rules::engine::{CustomRule, CustomRuleStatus, CustomRulesEngine, DryRunKind, DryRunOutcome};
 pub use rules::formats::{ExportFormat, RuleFormat, ValidationError, export_registry};

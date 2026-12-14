@@ -361,6 +361,8 @@ pub async fn reload_rules_overrides(State(state): State<Arc<AppState>>) -> ApiRe
 /// it was not — but the response carries `applied: false`, so they are not told
 /// it is live either.
 async fn reload(state: &Arc<AppState>) -> Option<waf_engine::OverrideLoadReport> {
+    // B08: the Main publishes the stored override set to the cluster.
+    crate::cluster_policy::publish_kind(state, waf_engine::PolicyKind::RuleOverrides).await;
     match state.engine.reload_rule_overrides().await {
         Ok(report) => Some(report),
         Err(e) => {

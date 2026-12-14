@@ -1,5 +1,6 @@
 pub mod config;
 pub mod events;
+pub mod policy;
 pub mod rules;
 pub mod scheduler;
 
@@ -69,6 +70,8 @@ pub async fn apply_incoming_rule_sync(node_state: &NodeState, auth_id: &str, res
     // Capture the authoritative version before `response` is moved into the
     // applier so we can advance the telemetry counter after a successful apply.
     let version = response.version;
+    let full = matches!(response.sync_type, crate::protocol::SyncType::Full);
+    let stamp = response.policy.clone();
     let reloader = node_state.rule_reloader();
     let guard = rules::AllowGuard {
         accept_broad: node_state.config.accept_broad_synced_allow,
@@ -86,6 +89,14 @@ pub async fn apply_incoming_rule_sync(node_state: &NodeState, auth_id: &str, res
     // out-of-order or stale push never regresses the reported version. This
     // mirrors how `apply_incoming_config_sync` advances `config_version`.
     node_state.advance_rules_version(version).await;
+    // B08: record the applied generations and acknowledge a new position at
+    // once (the pull carries the acknowledgement; its answer changes nothing,
+    // so this does not loop).
+    if let Some(stamp) = stamp
+        && node_state.note_applied_policy(&stamp, full)
+    {
+        node_state.request_policy_sync();
+    }
 }
 
 /// Apply a config-sync push received from a peer.
@@ -147,6 +158,7 @@ mod tests {
             sync_type: SyncType::Full,
             changes: Vec::new(),
             snapshot_lz4: snapshot_rules(rules).expect("snapshot"),
+            policy: None,
         }
     }
 
@@ -160,6 +172,7 @@ mod tests {
                 rule_json: Some(serde_json::to_value(r).expect("serialize rule")),
             }],
             snapshot_lz4: Vec::new(),
+            policy: None,
         }
     }
 
@@ -312,7 +325,10 @@ mod tests {
             let changelog = main.rule_changelog.lock().await;
             rules::handle_sync_request(
                 &changelog,
-                &crate::protocol::RuleSyncRequest { current_version: 0 },
+                &crate::protocol::RuleSyncRequest {
+                    current_version: 0,
+                    policy: None,
+                },
                 &rules,
             )
             .expect("handle_sync_request")
@@ -333,7 +349,10 @@ mod tests {
             let changelog2 = main.rule_changelog.lock().await;
             rules::handle_sync_request(
                 &changelog2,
-                &crate::protocol::RuleSyncRequest { current_version: 1 },
+                &crate::protocol::RuleSyncRequest {
+                    current_version: 1,
+                    policy: None,
+                },
                 &rules2,
             )
             .expect("handle_sync_request")

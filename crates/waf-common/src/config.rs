@@ -50,6 +50,12 @@ pub struct AppConfig {
     /// [`crate::content_security_config::ContentSecurityConfig`].
     #[serde(default)]
     pub content_security: crate::content_security_config::ContentSecurityConfig,
+    /// Whether the configuration file has a `[content_security]` section.
+    /// Not a config key: set by [`load_config`]. A cluster Main publishes its
+    /// Lane 2 config only when it is configured here, so a Main without the
+    /// section never pushes the built-in default to its workers (B08).
+    #[serde(skip)]
+    pub content_security_configured: bool,
     /// OWASP CRS anomaly-scoring model (severity weights + blocking threshold).
     ///
     /// Defaults reproduce upstream CRS v4.25.0 exactly, so a zero-config
@@ -2292,10 +2298,18 @@ pub fn load_config(path: &str) -> Result<AppConfig, ConfigError> {
         Err(e) => return Err(ConfigError::Parse(format!("{path}: {e}"))),
     };
     let mut config: AppConfig = toml::from_str(&content).map_err(|e| ConfigError::Parse(e.to_string()))?;
+    config.content_security_configured = content_security_section_present(&content);
     config.validate().map_err(ConfigError::Validate)?;
     config.owasp.resolve_rules_dir(Path::new(path));
     config.rules.resolve_paths(Path::new(path));
     Ok(config)
+}
+
+/// Whether a TOML document has a top-level `[content_security]` table.
+fn content_security_section_present(content: &str) -> bool {
+    content
+        .parse::<toml::Table>()
+        .is_ok_and(|table| table.contains_key("content_security"))
 }
 
 // --- Environment-variable override layer ---
@@ -2621,6 +2635,15 @@ pub struct ClusterSyncConfig {
     /// Maximum events in the worker queue before dropping oldest
     #[serde(default = "default_events_queue_size")]
     pub events_queue_size: usize,
+    /// How often a worker pulls policy from the Main and acknowledges what it
+    /// applied, in milliseconds (B08). Floor 200. A worker also pulls at once
+    /// after joining, after a Main change and after applying a new generation.
+    #[serde(default = "default_policy_pull_interval_ms")]
+    pub policy_pull_interval_ms: u64,
+}
+
+const fn default_policy_pull_interval_ms() -> u64 {
+    5_000
 }
 
 const fn default_rules_interval() -> u64 {
@@ -2651,6 +2674,7 @@ impl Default for ClusterSyncConfig {
             events_flush_interval_secs: default_events_flush_interval(),
             stats_interval_secs: default_stats_interval(),
             events_queue_size: default_events_queue_size(),
+            policy_pull_interval_ms: default_policy_pull_interval_ms(),
         }
     }
 }
@@ -3938,5 +3962,23 @@ mod rule_pack_location_tests {
         assert_eq!(owasp.rules_dir, Some(PathBuf::from("/x")));
         assert!(owasp.ready_when_degraded);
         assert!(toml::from_str::<OwaspConfig>("rule_pack = \"full\"\n").is_err());
+    }
+}
+
+#[cfg(test)]
+mod content_security_section_tests {
+    use super::content_security_section_present;
+
+    #[test]
+    fn only_a_top_level_section_counts() {
+        assert!(content_security_section_present("[content_security]\nenabled = true\n"));
+        assert!(content_security_section_present("[content_security.weights]\nx = 1\n"));
+        assert!(!content_security_section_present(
+            "[proxy]\nlisten_addr = \"0.0.0.0:80\"\n"
+        ));
+        assert!(!content_security_section_present(
+            "[proxy]\nnote = \"content_security\"\n"
+        ));
+        assert!(!content_security_section_present("not toml ["));
     }
 }

@@ -498,6 +498,7 @@ pub async fn delete_host(State(state): State<Arc<AppState>>, Path(id): Path<Uuid
     // Take the site off the proxy: its routes (never another site's) and its
     // backend pool, whose health check stops.
     state.sites.remove_db_site(&host.code).await;
+    crate::cluster_policy::publish_kind(&state, waf_engine::PolicyKind::Sites).await;
     // Its own certificate files stop being served.
     if let Some(certs) = &state.certs {
         certs.request_reload();
@@ -522,7 +523,10 @@ async fn apply_site(state: &AppState, code: &str) -> RuntimeApply {
     if let Some(certs) = &state.certs {
         certs.request_reload();
     }
-    match state.sites.apply_db_site(&state.db, code).await {
+    let outcome = state.sites.apply_db_site(&state.db, code).await;
+    // B08: the Main publishes the stored site to the cluster, served or not.
+    crate::cluster_policy::publish_kind(state, waf_engine::PolicyKind::Sites).await;
+    match outcome {
         Ok(outcome) => outcome,
         Err(error) => {
             tracing::error!(host_code = %code, error = %error, "a stored site change could not be applied");
@@ -1518,6 +1522,7 @@ pub async fn upload_certificate(
             subject: &facts.subject,
         })
         .await?;
+    crate::cluster_policy::publish_kind(&state, waf_engine::PolicyKind::Certificates).await;
     Ok(Json(json!({
         "success": true,
         "data": {
@@ -1580,6 +1585,7 @@ pub async fn delete_certificate(State(state): State<Arc<AppState>>, Path(id): Pa
     if let Some(certs) = &state.certs {
         certs.reload_now().await;
     }
+    crate::cluster_policy::publish_kind(&state, waf_engine::PolicyKind::Certificates).await;
     Ok(Json(json!({ "success": true, "data": null })))
 }
 
