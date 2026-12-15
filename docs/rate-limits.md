@@ -161,4 +161,7 @@ site carries `source` and `read_only` too:
   config file. `GET` answers the policies the running site enforces (secrets
   masked as above); `PUT` answers `409` and changes nothing, because the config
   file defines them: edit `[hosts.rate_limit]` there and restart. The admin UI
-  shows such a site marked "Defined in config file", read-only.
+  shows such a site marked "Defined in config file", read-only. Its
+  `host_code` is `cfg-` and 12 hex digits derived from the site's `host:port`
+  (host lower-cased), so it stays the same across restarts and is the same on
+  every node with the same config file.

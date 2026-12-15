@@ -4710,13 +4710,13 @@ async fn init_async(config: &AppConfig) -> anyhow::Result<InitResult> {
             anyhow::bail!("[[hosts]] {}:{} challenge: {e}", entry.host, entry.port);
         }
     }
+    // Each config-file site's code is derived from its route, so it is the
+    // same at every start (see `waf_common::config::config_site_codes`).
     let config_sites: Vec<waf_common::HostConfig> = config
         .hosts
         .iter()
-        .map(|entry| {
-            let code = format!("cfg-{}", &uuid::Uuid::new_v4().to_string().replace('-', "")[..8]);
-            entry.runtime_config(code)
-        })
+        .zip(waf_common::config::config_site_codes(&config.hosts))
+        .map(|(entry, code)| entry.runtime_config(code))
         .collect();
     api_state.sites.load(&db, config_sites).await?;
 

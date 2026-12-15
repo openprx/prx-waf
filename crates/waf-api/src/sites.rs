@@ -18,10 +18,13 @@
 //! 80 and 443) are reserved. A database site never takes a reserved key: when
 //! its own `host:port` is reserved it is not served at all and its backend
 //! pool is not built; when only its bare hostname is reserved it is served on
-//! `host:port` alone. Config-file sites have no stable code (a fresh `cfg-`
-//! code is drawn at every start), so the route is the only identity the two
-//! sources can share and the only place they can conflict. Startup logs a
-//! WARN for every conflict, and an admin API write whose site loses to a
+//! `host:port` alone. A config-file site's code is derived from its route
+//! (`cfg-` and 12 hex digits of the SHA-256 of `host:port`, host lower-cased;
+//! [`waf_common::config::config_site_codes`]), so it is the same at every
+//! start, and never the code of a database site (16 hex digits, no prefix).
+//! The two sources therefore never share a code: the route is the only
+//! identity they can share and the only place they can conflict. Startup logs
+//! a WARN for every conflict, and an admin API write whose site loses to a
 //! config-file site answers `runtime.applied = false` with the reason.
 //!
 //! # Live changes

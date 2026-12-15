@@ -1990,6 +1990,86 @@ impl HostEntry {
             ..crate::types::HostConfig::default()
         }
     }
+
+    /// The route this entry owns, in canonical form: `host:port` with the
+    /// host lower-cased (host names compare case-insensitively). The same
+    /// form the declarative config keys a site by.
+    #[must_use]
+    pub fn route_identity(&self) -> String {
+        format!("{}:{}", self.host.to_ascii_lowercase(), self.port)
+    }
+}
+
+/// Prefix of every config-file site code. A database site's code is 16
+/// lower-case hex digits, so a `cfg-` code can never name a database site.
+pub const CONFIG_SITE_CODE_PREFIX: &str = "cfg-";
+
+/// The code of a config-file site whose route identity is `identity`
+/// ([`HostEntry::route_identity`]): `cfg-` and the first 12 hex digits of the
+/// SHA-256 of the identity. `round` is 0 for every site but one that shares
+/// its code with an earlier entry ([`config_site_codes`]), which hashes
+/// `identity#round` instead.
+fn config_site_code(identity: &str, round: u32) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+
+    let digest = if round == 0 {
+        Sha256::digest(identity.as_bytes())
+    } else {
+        Sha256::digest(format!("{identity}#{round}").as_bytes())
+    };
+    digest
+        .iter()
+        .take(6)
+        .fold(String::from(CONFIG_SITE_CODE_PREFIX), |mut out, b| {
+            let _ = write!(out, "{b:02x}");
+            out
+        })
+}
+
+/// The `host_code` of every `[[hosts]]` entry, in config-file order.
+///
+/// A config-file site's code is derived from the route it owns
+/// ([`HostEntry::route_identity`]), so it is the same at every start and on
+/// every node with the same config file; the admin API, security events,
+/// rate-limit state and backend pools all key the site by it. Two entries
+/// with the same route identity (the same `host:port`, host names compared
+/// case-insensitively) would share a code and with it a pool, rate-limit
+/// state and events. The later one gets a code of its own instead, derived
+/// from its identity and its order among the duplicates, and a WARN names
+/// both entries. Which entry serves the route is not decided here.
+#[must_use]
+pub fn config_site_codes(entries: &[HostEntry]) -> Vec<String> {
+    let mut taken: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut codes = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        let identity = entry.route_identity();
+        let first = config_site_code(&identity, 0);
+        let mut code = first.clone();
+        let mut round = 0;
+        while let Some(&earlier) = taken.get(&code) {
+            round += 1;
+            if round == 1 {
+                let other = entries
+                    .get(earlier)
+                    .map_or_else(String::new, |e| format!("{}:{}", e.host, e.port));
+                tracing::warn!(
+                    "[[hosts]] entry {} ({}:{}) would share site code {first} with entry {} ({other}); \
+                     entries on the same route ({identity}, host names compared case-insensitively) \
+                     conflict. The later entry gets a code of its own; remove or merge one of the two \
+                     entries.",
+                    index + 1,
+                    entry.host,
+                    entry.port,
+                    earlier + 1,
+                );
+            }
+            code = config_site_code(&identity, round);
+        }
+        taken.insert(code.clone(), index);
+        codes.push(code);
+    }
+    codes
 }
 
 /// Response caching configuration (`[cache]`).
@@ -4118,5 +4198,81 @@ mod content_security_section_tests {
             "[proxy]\nnote = \"content_security\"\n"
         ));
         assert!(!content_security_section_present("not toml ["));
+    }
+}
+
+#[cfg(test)]
+mod config_site_code_tests {
+    use super::*;
+
+    fn entry(host: &str, port: u16) -> HostEntry {
+        toml::from_str(&format!(
+            "host = \"{host}\"\nport = {port}\nremote_host = \"127.0.0.1\"\nremote_port = 8080\n"
+        ))
+        .unwrap()
+    }
+
+    fn is_config_code(code: &str) -> bool {
+        code.strip_prefix(CONFIG_SITE_CODE_PREFIX)
+            .is_some_and(|hex| hex.len() == 12 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+    }
+
+    /// The same config file yields the same codes at every start, and the
+    /// code is the documented derivation of the route identity.
+    #[test]
+    fn same_config_same_codes() {
+        let hosts = vec![entry("shop.test", 80), entry("api.test", 8443)];
+        let first = config_site_codes(&hosts);
+        let second = config_site_codes(&hosts);
+        assert_eq!(first, second);
+        assert!(first.iter().all(|c| is_config_code(c)), "{first:?}");
+        // sha256("shop.test:80"), first 6 bytes.
+        let expected = {
+            use sha2::{Digest, Sha256};
+            use std::fmt::Write as _;
+            let digest = Sha256::digest(b"shop.test:80");
+            digest.iter().take(6).fold(String::from("cfg-"), |mut out, b| {
+                write!(out, "{b:02x}").unwrap();
+                out
+            })
+        };
+        assert_eq!(first.first(), Some(&expected));
+    }
+
+    /// A different host or port is a different site, with a different code;
+    /// the code does not depend on the entry's position or upstream.
+    #[test]
+    fn code_follows_route_only() {
+        let base = config_site_codes(&[entry("shop.test", 80)]).remove(0);
+        assert_ne!(base, config_site_codes(&[entry("shop.test", 8080)]).remove(0));
+        assert_ne!(base, config_site_codes(&[entry("shop2.test", 80)]).remove(0));
+        let mut moved = entry("shop.test", 80);
+        moved.remote_host = "10.0.0.9".to_owned();
+        moved.remote_port = 9000;
+        let reordered = config_site_codes(&[entry("other.test", 80), moved]);
+        assert_eq!(reordered.get(1), Some(&base));
+    }
+
+    /// Host names compare case-insensitively.
+    #[test]
+    fn host_case_does_not_change_the_code() {
+        assert_eq!(
+            config_site_codes(&[entry("Shop.Test", 443)]),
+            config_site_codes(&[entry("shop.test", 443)])
+        );
+        assert_eq!(entry("Shop.Test", 443).route_identity(), "shop.test:443");
+    }
+
+    /// Two entries on one route identity never share a code: the first keeps
+    /// the derived code, later ones get codes of their own, stable as well.
+    #[test]
+    fn duplicate_routes_get_distinct_codes() {
+        let hosts = vec![entry("shop.test", 80), entry("SHOP.test", 80), entry("shop.test", 80)];
+        let codes = config_site_codes(&hosts);
+        assert_eq!(codes.first(), config_site_codes(&[entry("shop.test", 80)]).first());
+        let distinct: std::collections::HashSet<_> = codes.iter().collect();
+        assert_eq!(distinct.len(), 3, "{codes:?}");
+        assert!(codes.iter().all(|c| is_config_code(c)), "{codes:?}");
+        assert_eq!(codes, config_site_codes(&hosts));
     }
 }
