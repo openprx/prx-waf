@@ -282,7 +282,6 @@ export default {
     features: {
       wasm_plugins: { name: 'WASM plugins', summary: 'Stored plugins are compiled at startup, but the request path never calls them.', next: 'Uploading and enabling plugins is refused; existing plugins can be disabled or deleted. Use custom rules for request logic.' },
       tunnels: { name: 'Reverse tunnels', summary: 'A tunnel client can connect, but no request is forwarded through a tunnel.', next: 'Creating tunnels is refused; existing tunnels can be deleted. Point the site upstream at an address the proxy can reach.' },
-      rule_sources: { name: 'External rule sources', summary: 'Nothing loads or fetches rule sources; the CLI commands for them refuse.', next: 'Put CRS rule files in the rule pack and restart, or manage custom rules here.' },
       cluster_rate_limit_quota: { name: 'Cluster-wide rate-limit quotas', summary: 'Rate limits are counted on each node separately; a client reaching n nodes can make up to n times a limit.', next: 'Size each limit per node, or keep a client on one node where a limit must hold exactly.' },
     },
   },

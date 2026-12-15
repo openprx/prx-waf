@@ -790,9 +790,7 @@ cors_origins = []
 #
 # `RuleManager` — the only consumer of those keys — is constructed by exactly
 # one CLI subcommand, `rules validate`, which parses a single file and reports
-# its errors (`crates/prx-waf/src/main.rs`). `sources list` and the `rules
-# update` refusal print `[[rules.sources]]` straight off the config. Nothing
-# else touches the section: the serving process never builds a `RuleManager`,
+# its errors (`crates/prx-waf/src/main.rs`). Nothing else touches the section: the serving process never builds a `RuleManager`,
 # and the `rules` reads (`list`, `info`, `search`, `stats`, `export`) report the
 # enforced set instead — the CRS rules this build compiled, with the database
 # overrides layered on. What the request path actually uses is:
@@ -807,16 +805,32 @@ cors_origins = []
 #
 # `hot_reload` / `reload_debounce_ms` in particular reload nothing: the file
 # watcher they configure (`crates/waf-engine/src/rules/hot_reload.rs`) is never
-# started, and `prx-waf rules reload` is not implemented. Overrides are applied
-# to a running process with `POST /api/rules/reload`; an edited CRS file needs a
-# restart.
+# started. Overrides are applied to a running process with
+# `POST /api/rules/reload`; an edited CRS file with `prx-waf rules reload`
+# (`POST /api/rule-packs/reload`), which recompiles the pack in force.
 #
-# `[[rules.sources]]` is likewise inert (feature status "rule_sources" in
-# `GET /api/system/features`: not implemented). `rules import` and `rules update` are
-# not implemented — both used to fetch or parse rules into a registry the
-# command then discarded, and both now refuse and say so. Nothing in this
-# codebase pulls a remote rule feed: a feed URL is a supply chain, and pinning,
-# signature verification and review-before-apply are not designed yet.
+# `[[rules.sources]]` is likewise inert. CRS packs fetched from a URL are signed
+# rule packs, with their own sources in `[[rule_packs.sources]]` (below).
+#
+# ── [rule_packs] — signed CRS rule packs installed at runtime (B03) ────────────
+#
+# Off unless `store_dir` is set. A pack is a `pack.toml` listing every file with
+# its SHA-256, an Ed25519 signature over it (`pack.toml.sig`) by one of
+# `trusted_keys`, and the rule files. Installing one verifies and compiles it in
+# a staging engine and shows the diff; nothing changes until it is approved
+# (optionally after a canary), and one rollback puts the previous pack back.
+# See docs/rule-packs.md.
+#
+# [rule_packs]
+# store_dir      = "../data/rule-packs"  # relative to this file
+# trusted_keys   = ["<64 hex characters: an Ed25519 public key>"]
+# allow_unsigned = false                 # development only
+# keep           = 5                     # installed packs kept on disk (1..=50)
+# max_pack_bytes = 8388608               # 64 KiB..=10 MiB
+#
+# [[rule_packs.sources]]                 # the only URLs a pack is fetched from
+# name = "crs"
+# url  = "https://rules.example.com/prx-waf-crs.tar.zst"
 #
 # The other directories under `rules/` (`advanced/`, `owasp-api/`,
 # `modsecurity/`, `cve-patches/`, `bot-detection/`, `custom/`) are not loaded by

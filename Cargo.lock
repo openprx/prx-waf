@@ -5645,6 +5645,7 @@ dependencies = [
  "chrono",
  "dashmap 6.2.1",
  "data-encoding",
+ "ed25519-dalek",
  "futures-util",
  "gateway",
  "hex",

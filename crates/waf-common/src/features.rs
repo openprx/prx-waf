@@ -38,14 +38,11 @@ pub struct Feature {
 pub const WASM_PLUGINS: &str = "wasm_plugins";
 /// Key of the reverse tunnels.
 pub const TUNNELS: &str = "tunnels";
-/// Key of external rule sources (`[[rules.sources]]`, `rules import/update`,
-/// `sources add/remove/update/sync`, the unrouted Rule Sources page).
-pub const RULE_SOURCES: &str = "rule_sources";
 /// Key of a cluster-wide quota for rate-limit policies (B06).
 pub const CLUSTER_RATE_LIMIT_QUOTA: &str = "cluster_rate_limit_quota";
 
 /// Every feature that is not what its name promises.
-pub const FEATURES: [Feature; 4] = [
+pub const FEATURES: [Feature; 3] = [
     Feature {
         key: WASM_PLUGINS,
         name: "WASM plugins",
@@ -67,18 +64,6 @@ pub const FEATURES: [Feature; 4] = [
         next_step: "Creating tunnels is refused. Existing tunnels stay listed, their clients can \
                     still connect, and they can be deleted. Point the site's upstream at an \
                     address the proxy can reach directly.",
-    },
-    Feature {
-        key: RULE_SOURCES,
-        name: "External rule sources",
-        state: FeatureState::NotImplemented,
-        applied_to_traffic: false,
-        summary: "Nothing fetches or loads a remote or local rule source: [[rules.sources]] is \
-                  read only by `sources list`, and `rules import`, `rules update`, `rules \
-                  reload` and `sources add/remove/update/sync` refuse.",
-        next_step: "Put CRS rule files in the [owasp] rules_dir pack and restart; manage custom \
-                    rules, IP/URL lists and bot patterns through the admin API; switch CRS rules \
-                    off or to log-only with overrides and POST /api/rules/reload.",
     },
     Feature {
         key: CLUSTER_RATE_LIMIT_QUOTA,

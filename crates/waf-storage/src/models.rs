@@ -239,6 +239,18 @@ pub struct UpdateBotPattern {
 /// identifies a host by its code (`HostConfig::code`), the 0007 schema keys this
 /// table by the `hosts` UUID, and the engine needs the code. Doing the join here
 /// keeps that translation in one place.
+/// One kept earlier generation of a cluster policy kind (B03,
+/// `policy_history`): what a rollback restores.
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct PolicyHistoryRow {
+    pub id: i64,
+    pub kind: String,
+    pub generation: i64,
+    /// The registry entries of the kind, as a JSON array.
+    pub rules: serde_json::Value,
+    pub created_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct RuleOverride {
     pub id: i32,

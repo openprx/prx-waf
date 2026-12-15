@@ -38,6 +38,9 @@ ipnet = { workspace = true }
 parking_lot = { workspace = true }
 
 [dev-dependencies]
+# Test-only: rule packs signed with a key made at test time in
+# `tests/cluster_rule_pack.rs`.
+ed25519-dalek = { workspace = true }
 tower = { workspace = true, features = ["util"] }
 base64 = { workspace = true }
 bytes = { workspace = true }

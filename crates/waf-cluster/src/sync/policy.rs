@@ -33,6 +33,12 @@
 //! kept beyond its live entry), so an operator can restore the previous
 //! generation. A restore is itself a new, higher generation distributed like
 //! any change.
+//!
+//! The kinds a rollback restores ([`PolicyKind::persists_history`]) are also
+//! written to a [`PolicyHistoryStore`] when one is attached (the database,
+//! B03), and the ledger is seeded from it at the start of every Main tenure,
+//! so a rollback still reaches back after a restart of the Main or a
+//! failover to a Main that shares the database.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
@@ -56,6 +62,19 @@ pub trait PolicySource: Send + Sync {
     /// Every stored policy entry, encoded for the cluster registry. Only the
     /// stored kinds ([`PolicyKind::is_stored`]) are read from the result.
     async fn load_policy(&self) -> anyhow::Result<Vec<Rule>>;
+}
+
+/// Where the earlier generations a rollback restores are kept beyond this
+/// process (B03). Only kinds with [`PolicyKind::persists_history`] are
+/// written.
+#[async_trait]
+pub trait PolicyHistoryStore: Send + Sync {
+    /// Every kept state of `kind`, oldest first.
+    async fn load_history(&self, kind: PolicyKind) -> anyhow::Result<Vec<HistoryEntry>>;
+    /// Keep `entry` as the newest state of `kind`, and at most `keep` states.
+    async fn push_history(&self, kind: PolicyKind, entry: &HistoryEntry, keep: usize) -> anyhow::Result<()>;
+    /// Drop the newest kept state of `kind` (a rollback consumed it).
+    async fn pop_history(&self, kind: PolicyKind) -> anyhow::Result<()>;
 }
 
 /// One earlier state of a kind.
@@ -236,6 +255,17 @@ impl PolicyLedger {
             entries.pop_front();
         }
         entries.push_back(HistoryEntry { generation, rules });
+    }
+
+    /// Replace the kept states of `kind` with `entries` (oldest first), as a
+    /// history store holds them; at most [`MAX_HISTORY_PER_KIND`] are kept.
+    pub fn replace_history(&mut self, kind: PolicyKind, entries: Vec<HistoryEntry>) {
+        if !kind.keeps_history() {
+            return;
+        }
+        let skip = entries.len().saturating_sub(MAX_HISTORY_PER_KIND);
+        self.history
+            .insert(kind.as_str().to_owned(), entries.into_iter().skip(skip).collect());
     }
 
     /// The state of `kind` before its last change, if one is kept.

@@ -48,14 +48,6 @@
       "next_step": "Creating tunnels is refused. Existing tunnels stay listed, their clients can still connect, and they can be deleted. Point the site's upstream at an address the proxy can reach directly."
     },
     {
-      "key": "rule_sources",
-      "name": "External rule sources",
-      "state": "not_implemented",
-      "applied_to_traffic": false,
-      "summary": "Nothing fetches or loads a remote or local rule source: [[rules.sources]] is read only by `sources list`, and `rules import`, `rules update`, `rules reload` and `sources add/remove/update/sync` refuse.",
-      "next_step": "Put CRS rule files in the [owasp] rules_dir pack and restart; manage custom rules, IP/URL lists and bot patterns through the admin API; switch CRS rules off or to log-only with overrides and POST /api/rules/reload."
-    },
-    {
       "key": "cluster_rate_limit_quota",
       "name": "Cluster-wide rate-limit quotas",
       "state": "not_implemented",

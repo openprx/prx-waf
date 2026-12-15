@@ -649,6 +649,7 @@ database of their own.
 | Rule overrides (`rule_overrides`) | `/api/rules/overrides` | Synced, rollback | the OWASP rule override set |
 | Bot patterns (`bot_patterns`) | `/api/bot-patterns` | Synced | the bot check's user patterns |
 | TLS certificates (`certificates`) | `/api/certificates`, ACME | Synced (republished every 60 s for ACME renewals) | the TLS certificate index, source `cluster:<id>` |
+| CRS rule pack (`rule_pack`) | `/api/rule-packs` | Synced from the Main's pack store (pack in force and canary, files included) | the worker's own pack store, after it verifies the signature with its own `trusted_keys` |
 | Hotlink protection | `/api/hotlink-config` | Not synced | each node reads its database at start |
 | CrowdSec settings, notifications, plugins, tunnels, users, cache flushes | various | Not synced (node-local) | — |
 
@@ -680,6 +681,13 @@ Notes:
   `PRXWAF_CHALLENGE_SECRET` at start, so set the same value on every node
   (`docs/challenge.md`, "Secret"). A node without it signs with a random
   secret, and a clearance earned on it is refused by every other node.
+- **CRS rule packs** (B03). The Main publishes the pack in force and the
+  canary with every file of each. A worker installs one only after verifying
+  the signature against its **own** `[rule_packs] trusted_keys` and every
+  file hash, and only when the files hash to the digest the Main announced; a
+  refused pack is logged at ERROR and the worker keeps what it runs. A worker
+  without `[rule_packs] store_dir` keeps its own pack and logs a WARN once.
+  Set the same `trusted_keys` on every node (`docs/rule-packs.md`, "Clusters").
 - **Shared database.** Workers that share the Main's database already load
   the same rows at start; the synced copy is the same policy and the engine
   evaluates both, which is harmless (the outcome is identical) and keeps a
@@ -731,8 +739,12 @@ carries the same summary under `policy`.
 
 ### Rollback
 
-The Main keeps the previous state of each kind for its last eight changes
-since it became Main. One admin call restores the state before the last change
+The Main keeps the previous state of each kind for its last eight changes.
+For `custom_rules` and `rule_overrides` these states are also kept in the
+database (table `policy_history`, migration `0021`), and every Main reads them
+back when its tenure starts, so a rollback still reaches back after the Main
+restarts or after a failover to a node that shares the database. One admin
+call restores the state before the last change
 and publishes it as a new generation, so it converges like any other change;
 calling it again goes one more step back.
 

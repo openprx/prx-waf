@@ -80,7 +80,7 @@ enum Commands {
     /// stats, export, enable, disable, validate)
     #[command(subcommand)]
     Rules(RulesCommands),
-    /// Rule source management (add, remove, sync, …)
+    /// Approved rule pack sources (list, add, remove, update, sync)
     #[command(subcommand)]
     Sources(SourcesCommands),
     /// Bot detection management (list, add, remove, test)
@@ -262,18 +262,19 @@ enum RulesCommands {
         #[arg(long)]
         log_only: bool,
     },
-    /// Not implemented — prints how to make an override take effect and exits
-    /// non-zero
+    /// Compile the CRS pack in force again from disk and swap it in, on the
+    /// running process (admin API; `PRX_WAF_ADMIN_TOKEN`)
     Reload,
     /// Validate a rule file without loading it
     Validate {
         /// Path to the rule file
         path: PathBuf,
     },
-    /// Not implemented — prints where a rule can actually be added and exits
-    /// non-zero
+    /// Install a signed rule pack on the running process: a directory, a
+    /// `.tar` / `.tar.zst` file, or an approved source URL. Prints the diff;
+    /// nothing changes until `rules approve` (admin API; `PRX_WAF_ADMIN_TOKEN`)
     Import {
-        /// File path or HTTP(S) URL
+        /// Pack directory, archive file, or approved source URL
         source: String,
     },
     /// Write the enforced rule inventory to stdout as YAML or JSON — the same
@@ -287,9 +288,39 @@ enum RulesCommands {
         #[arg(long)]
         host: Option<String>,
     },
-    /// Not implemented — prints why remote rule feeds are refused and exits
-    /// non-zero
-    Update,
+    /// Fetch and install the pack of an approved source, or of every source
+    /// (admin API; `PRX_WAF_ADMIN_TOKEN`)
+    Update {
+        /// Source name (all sources when omitted)
+        source: Option<String>,
+    },
+    /// Show the pack in force, the canary, installed packs and the history
+    /// (admin API; `PRX_WAF_ADMIN_TOKEN`)
+    Packs,
+    /// Put an installed pack in force (admin API; `PRX_WAF_ADMIN_TOKEN`)
+    Approve {
+        /// The pack's digest (`sha256:…` or the hex)
+        digest: String,
+    },
+    /// Run an installed pack on a share of requests or on chosen sites
+    /// before approving it (admin API; `PRX_WAF_ADMIN_TOKEN`)
+    Canary {
+        /// The pack's digest (`sha256:…` or the hex)
+        digest: String,
+        /// Share of requests, 0 to 100
+        #[arg(long, default_value_t = 0)]
+        percent: u8,
+        /// Host code whose every request runs the canary (repeatable)
+        #[arg(long = "site")]
+        sites: Vec<String>,
+    },
+    /// Put the canary in force (admin API; `PRX_WAF_ADMIN_TOKEN`)
+    Promote,
+    /// Stop the canary (admin API; `PRX_WAF_ADMIN_TOKEN`)
+    Abort,
+    /// Put back the pack in force before the last approval (admin API;
+    /// `PRX_WAF_ADMIN_TOKEN`)
+    Rollback,
     /// Search the enforced rules by id, name, category, or source file
     Search {
         /// Case-insensitive substring, matched against id, CRS id, name,
@@ -323,32 +354,31 @@ enum RulesCommands {
 
 // ── Sources sub-commands ──────────────────────────────────────────────────────
 
-/// Rule source sub-commands
+/// Approved rule pack sources (B03). Every sub-command but a `list` without
+/// a token calls the admin API of the running process with the admin JWT in
+/// `PRX_WAF_ADMIN_TOKEN`.
 #[derive(Subcommand, Debug)]
 enum SourcesCommands {
-    /// List configured rule sources
+    /// List the approved sources
     List,
-    /// Add a remote rule source
+    /// Approve a source URL (https, or http to a loopback address)
     Add {
-        /// Source name
+        /// Source name, `[A-Za-z0-9_-]`
         name: String,
-        /// Remote URL
+        /// The exact URL a pack is fetched from
         url: String,
-        /// Format: yaml | modsec | json
-        #[arg(long, default_value = "yaml")]
-        format: String,
     },
-    /// Remove a rule source by name
+    /// Withdraw a source added through the API
     Remove {
         /// Source name
         name: String,
     },
-    /// Fetch latest rules from a source (or all sources)
+    /// Fetch and install the pack of one source (or of every source)
     Update {
-        /// Source name (optional — all sources if omitted)
+        /// Source name (all sources when omitted)
         name: Option<String>,
     },
-    /// Sync all configured sources
+    /// Fetch and install the pack of every source
     Sync,
 }
 
@@ -723,23 +753,21 @@ async fn run_rules_cmd(cmd: RulesCommands, config: &AppConfig) -> anyhow::Result
         }
 
         RulesCommands::Reload => {
-            let api = admin_api_origin(&config.api.listen_addr);
-            anyhow::bail!(
-                "`rules reload` is not implemented — nothing was reloaded, and no running process \
-                 was contacted.\n\
-                 There is nothing here to reload. A serving `prx-waf run` compiles its OWASP CRS \
-                 set once at startup from the `[owasp] rules_dir` pack and never re-reads those files, and \
-                 it keeps its operator overrides in its own memory, rebuilt from the database. \
-                 This command holds neither.\n\n\
-                 To apply `rules enable` / `rules disable` (or any out-of-band edit of \
-                 `rule_overrides`) to a running proxy:\n\
-                 \x20 curl -X POST {api}/api/rules/reload -H 'Authorization: Bearer <admin JWT>'\n\
-                 That endpoint rebuilds the override layer in place, with no dropped connections, \
-                 and reports how many rules ended up disabled or log-only. The Admin UI does the \
-                 same on every rule change.\n\n\
-                 To pick up an edited file in that pack, restart the process: the CRS \
-                 automata are built at startup and are not rebuilt under live traffic.\n\n\
-                 {RULE_SOURCES_ARE_CLI_ONLY}"
+            let body = admin_call(config, "POST", "/api/rule-packs/reload", None)?;
+            let data = body.get("data").cloned().unwrap_or_default();
+            println!(
+                "CRS pack in force recompiled from disk: {} ({} request + {} response rules).",
+                json_str(&data, "digest"),
+                data.get("request_rules")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0),
+                data.get("response_rules")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0),
+            );
+            println!(
+                "Operator overrides are kept. To apply `rules enable` / `rules disable` alone, \
+                 POST /api/rules/reload."
             );
         }
 
@@ -758,27 +786,21 @@ async fn run_rules_cmd(cmd: RulesCommands, config: &AppConfig) -> anyhow::Result
         }
 
         RulesCommands::Import { source } => {
-            let api = admin_api_origin(&config.api.listen_addr);
-            anyhow::bail!(
-                "`rules import` is not implemented — nothing was imported, nothing was written to \
-                 disk or to the database, and no running process was contacted.\n\
-                 What it did was parse {source} into a rule registry this command owned, print a \
-                 count, and exit, discarding every rule it had just read. There is no store behind \
-                 it: `[rules]`, the section it read, is not consulted by the serving process at \
-                 all.\n\n\
-                 To check that a rule file parses — which is all this command ever really did:\n\
-                 \x20 prx-waf rules validate {source}\n\n\
-                 To add a detection this WAF actually enforces:\n\
-                 \x20 * an OWASP CRS rule: put the YAML file in the `[owasp] rules_dir` pack \
-                 (default `../rules/owasp-crs` from the configuration file's directory; \
-                 `PRXWAF_OWASP_RULES_DIR` overrides it) on every node and restart. The pack is \
-                 compiled once at startup — there is no import step for it and no live reload.\n\
-                 \x20 * anything operator-managed (custom rules, IP/URL lists, bot patterns, \
-                 sensitive-data patterns): POST it to the admin API, which stores it and applies \
-                 it immediately, e.g.\n\
-                 \x20     curl -X POST {api}/api/custom-rules -H 'Authorization: Bearer <admin \
-                 JWT>' -H 'Content-Type: application/json' -d @rule.json\n\n\
-                 {RULE_SOURCES_ARE_CLI_ONLY}"
+            let body = if source.starts_with("https://") || source.starts_with("http://") {
+                let request = serde_json::json!({ "url": source });
+                admin_call(
+                    config,
+                    "POST",
+                    "/api/rule-packs/fetch",
+                    Some(JsonOrBytes::Json(&request)),
+                )?
+            } else {
+                let archive = read_pack_source(std::path::Path::new(&source))?;
+                admin_call(config, "POST", "/api/rule-packs", Some(JsonOrBytes::Bytes(&archive)))?
+            };
+            print!(
+                "{}",
+                render_stage_report(body.get("data").unwrap_or(&serde_json::Value::Null))
             );
         }
 
@@ -812,49 +834,41 @@ async fn run_rules_cmd(cmd: RulesCommands, config: &AppConfig) -> anyhow::Result
             }
         }
 
-        RulesCommands::Update => {
-            let api = admin_api_origin(&config.api.listen_addr);
-            let configured = if config.rules.sources.is_empty() {
-                "There are no `[[rules.sources]]` entries in this config, so it had nothing to \
-                 fetch in any case."
-                    .to_owned()
-            } else {
-                let rows: Vec<String> = config
-                    .rules
-                    .sources
-                    .iter()
-                    .map(|src| {
-                        let location = src.url.as_deref().or(src.path.as_deref()).unwrap_or("(none)");
-                        format!("   {:<20} {location}", src.name)
-                    })
-                    .collect();
-                format!(
-                    "The entries it would have fetched (inert — nothing but this message and \
-                     `sources list` reads them):\n{}",
-                    rows.join("\n")
-                )
-            };
-            anyhow::bail!(
-                "`rules update` is not implemented — nothing was fetched, nothing was written, and \
-                 no running process was contacted.\n\
-                 What it did was download every `[[rules.sources]]` URL into a rule registry this \
-                 command owned, print a count per source, and exit, discarding all of it. \
-                 {configured}\n\n\
-                 It is withheld rather than merely unfinished. A remote rule feed is a supply \
-                 chain: whoever controls that URL controls what this WAF detects, and a single \
-                 fetched rule is enough to turn it into a deny-all (a `.*` pattern on every \
-                 request) or to quietly retire a detection class. Pinning, signature verification \
-                 and review-before-apply are not designed yet, so the fetch does not happen at all \
-                 rather than happening unchecked.\n\n\
-                 To change what this WAF enforces today:\n\
-                 \x20 * OWASP CRS: edit or add YAML in the `[owasp] rules_dir` pack and restart.\n\
-                 \x20 * operator-managed rules: use the admin API at {api} (or the Admin UI) — \
-                 those take effect immediately.\n\
-                 \x20 * to switch one CRS rule off or down: `prx-waf rules disable <id>` \
-                 [--log-only], then `curl -X POST {api}/api/rules/reload -H 'Authorization: Bearer \
-                 <admin JWT>'` (on the main node in a cluster).\n\n\
-                 {RULE_SOURCES_ARE_CLI_ONLY}"
+        RulesCommands::Update { source } => {
+            fetch_sources(config, source.as_deref())?;
+        }
+
+        RulesCommands::Packs => {
+            let body = admin_call(config, "GET", "/api/rule-packs", None)?;
+            print!(
+                "{}",
+                render_rule_packs(body.get("data").unwrap_or(&serde_json::Value::Null))
             );
+        }
+
+        RulesCommands::Approve { digest } => {
+            let path = format!("/api/rule-packs/{}/approve", digest_path(&digest)?);
+            let body = admin_call(config, "POST", &path, None)?;
+            print_action(&body);
+        }
+
+        RulesCommands::Canary { digest, percent, sites } => {
+            let path = format!("/api/rule-packs/{}/canary", digest_path(&digest)?);
+            let request = serde_json::json!({ "percent": percent, "sites": sites });
+            let body = admin_call(config, "POST", &path, Some(JsonOrBytes::Json(&request)))?;
+            print_action(&body);
+        }
+
+        RulesCommands::Promote => {
+            print_action(&admin_call(config, "POST", "/api/rule-packs/canary/promote", None)?);
+        }
+
+        RulesCommands::Abort => {
+            print_action(&admin_call(config, "POST", "/api/rule-packs/canary/abort", None)?);
+        }
+
+        RulesCommands::Rollback => {
+            print_action(&admin_call(config, "POST", "/api/rule-packs/rollback", None)?);
         }
 
         RulesCommands::Search { query, host } => {
@@ -1151,62 +1165,362 @@ fn print_semantic_rules(
 fn run_sources_cmd(cmd: SourcesCommands, config: &AppConfig) -> anyhow::Result<()> {
     match cmd {
         SourcesCommands::List => {
-            println!("{:<20} {:<12} URL/Path", "Name", "Type");
+            println!("{:<20} {:<11} URL", "Name", "Origin");
             println!("{}", "-".repeat(80));
-            for src in &config.rules.sources {
-                let type_str = if src.url.is_some() { "remote_url" } else { "local" };
-                let location = src.url.as_deref().or(src.path.as_deref()).unwrap_or("-");
-                println!("{:<20} {:<12} {}", src.name, type_str, location);
-            }
-            if config.rules.enable_builtin_owasp {
-                println!("{:<20} {:<12} (compiled-in)", "builtin-owasp", "builtin");
-            }
-            if config.rules.enable_builtin_bot {
-                println!("{:<20} {:<12} (compiled-in)", "builtin-bot", "builtin");
-            }
-            if config.rules.enable_builtin_scanner {
-                println!("{:<20} {:<12} (compiled-in)", "builtin-scanner", "builtin");
+            if admin_token().is_some() {
+                let body = admin_call(config, "GET", "/api/rule-packs", None)?;
+                let sources = body
+                    .pointer("/data/sources")
+                    .and_then(serde_json::Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                for source in &sources {
+                    let origin = if source.get("configured").and_then(serde_json::Value::as_bool) == Some(true) {
+                        "config"
+                    } else {
+                        "api"
+                    };
+                    println!(
+                        "{:<20} {origin:<11} {}",
+                        json_str(source, "name"),
+                        json_str(source, "url")
+                    );
+                }
+            } else {
+                for source in &config.rule_packs.sources {
+                    println!("{:<20} {:<11} {}", source.name, "config", source.url);
+                }
+                println!();
+                println!(
+                    "Configured sources only. Set PRX_WAF_ADMIN_TOKEN to an admin JWT to list the \
+                     sources the running process approves, those added through the API included."
+                );
             }
         }
-        SourcesCommands::Add { name, url, format } => {
-            anyhow::bail!(
-                "`sources add` is not implemented — nothing was written.\n\
-                 External rule sources are not loaded by anything: an entry for '{name}' \
-                 ({format}, {url}) in `[[rules.sources]]` would be listed by `sources list` and \
-                 otherwise ignored, so adding one to the config file changes nothing either.\n\
-                 {NO_REMOTE_RULE_FETCH}\n\n\
-                 To enforce the rules that source carries: review them, put the CRS YAML files in \
-                 the `[owasp] rules_dir` pack and restart, or turn them into custom rules through \
-                 the admin API (`POST /api/custom-rules`).\n\n\
-                 {RULE_SOURCES_ARE_CLI_ONLY}"
+        SourcesCommands::Add { name, url } => {
+            let request = serde_json::json!({ "name": name, "url": url });
+            admin_call(
+                config,
+                "POST",
+                "/api/rule-packs/sources",
+                Some(JsonOrBytes::Json(&request)),
+            )?;
+            println!("Source {name} approved: {url}");
+            println!(
+                "Fetch its pack with `prx-waf sources update {name}`; a pack is still installed only when signed by a trusted key."
             );
         }
         SourcesCommands::Remove { name } => {
-            anyhow::bail!(
-                "`sources remove` is not implemented — source '{name}' was not touched.\n\
-                 Nothing loads `[[rules.sources]]`, so the entry has no effect to remove; delete it \
-                 from the configuration file if you no longer want `sources list` to show it (no \
-                 restart needed).\n\n\
-                 {RULE_SOURCES_ARE_CLI_ONLY}"
-            );
+            let path = format!("/api/rule-packs/sources/{}", url_segment(&name)?);
+            admin_call(config, "DELETE", &path, None)?;
+            println!("Source {name} withdrawn. Packs installed from it stay installed.");
         }
-        SourcesCommands::Update { name } => {
-            let which = name.as_deref().unwrap_or("all sources");
-            anyhow::bail!(
-                "`sources update` is not implemented — '{which}' was not fetched.\n\
-                 {NO_REMOTE_RULE_FETCH}\n\n\
-                 {RULE_SOURCES_ARE_CLI_ONLY}"
-            );
-        }
-        SourcesCommands::Sync => {
-            anyhow::bail!(
-                "`sources sync` is not implemented — nothing was fetched.\n\
-                 {NO_REMOTE_RULE_FETCH}\n\n\
-                 {RULE_SOURCES_ARE_CLI_ONLY}"
-            );
-        }
+        SourcesCommands::Update { name } => fetch_sources(config, name.as_deref())?,
+        SourcesCommands::Sync => fetch_sources(config, None)?,
     }
     Ok(())
+}
+
+// ── Rule pack helpers (B03) ───────────────────────────────────────────────────
+
+/// The admin JWT the pack commands send: `PRX_WAF_ADMIN_TOKEN`. Read from
+/// the environment only, so it never appears in a process listing.
+fn admin_token() -> Option<String> {
+    std::env::var("PRX_WAF_ADMIN_TOKEN").ok().filter(|t| !t.is_empty())
+}
+
+/// A request body for [`admin_call`].
+#[derive(Clone, Copy)]
+enum JsonOrBytes<'a> {
+    Json(&'a serde_json::Value),
+    Bytes(&'a [u8]),
+}
+
+/// Call the admin API of the process configured in `config`.
+fn admin_call(
+    config: &AppConfig,
+    method: &str,
+    path: &str,
+    body: Option<JsonOrBytes<'_>>,
+) -> anyhow::Result<serde_json::Value> {
+    let token = admin_token().ok_or_else(|| {
+        anyhow::anyhow!(
+            "this command calls the admin API of the running process: set PRX_WAF_ADMIN_TOKEN to an admin JWT \
+             (POST /api/auth/login)"
+        )
+    })?;
+    let api = admin_api_origin(&config.api.listen_addr);
+    let encoded;
+    let body = match body {
+        Some(JsonOrBytes::Json(value)) => {
+            encoded = serde_json::to_vec(value)?;
+            Some(("application/json", encoded.as_slice()))
+        }
+        Some(JsonOrBytes::Bytes(bytes)) => Some(("application/octet-stream", bytes)),
+        None => None,
+    };
+    http_json(&api, method, path, &token, body)
+}
+
+/// A pack path as an archive: a directory is packed as a tar archive of its
+/// files (top level and `data/`), a file is sent as it is.
+fn read_pack_source(path: &std::path::Path) -> anyhow::Result<Vec<u8>> {
+    let max = waf_common::rule_packs::MAX_MAX_PACK_BYTES;
+    if path.is_dir() {
+        let files = waf_engine::rule_pack::archive::read_directory(path, max)
+            .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+        return waf_engine::rule_pack::archive::write_tar(&files).map_err(|e| anyhow::anyhow!("{e}"));
+    }
+    let bytes = std::fs::read(path).map_err(|e| anyhow::anyhow!("cannot read {}: {e}", path.display()))?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max {
+        anyhow::bail!("{} is larger than {max} bytes", path.display());
+    }
+    Ok(bytes)
+}
+
+/// The path segment of a digest given as `sha256:<hex>` or as the hex.
+fn digest_path(digest: &str) -> anyhow::Result<String> {
+    let hex = digest.strip_prefix("sha256:").unwrap_or(digest);
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        anyhow::bail!("{digest:?} is not a pack digest (sha256: and 64 hex characters)");
+    }
+    Ok(hex.to_ascii_lowercase())
+}
+
+/// A source name as a path segment.
+fn url_segment(name: &str) -> anyhow::Result<&str> {
+    waf_common::rule_packs::validate_source_name(name).map_err(|e| anyhow::anyhow!(e))?;
+    Ok(name)
+}
+
+/// Fetch and install the pack of source `name`, or of every source.
+fn fetch_sources(config: &AppConfig, name: Option<&str>) -> anyhow::Result<()> {
+    let names: Vec<String> = if let Some(name) = name {
+        vec![name.to_owned()]
+    } else {
+        let body = admin_call(config, "GET", "/api/rule-packs", None)?;
+        body.pointer("/data/sources")
+            .and_then(serde_json::Value::as_array)
+            .map(|list| list.iter().map(|s| json_str(s, "name")).collect())
+            .unwrap_or_default()
+    };
+    if names.is_empty() {
+        println!("No approved source. Add one with `prx-waf sources add <name> <url>` or [[rule_packs.sources]].");
+        return Ok(());
+    }
+    let mut failed = 0usize;
+    for name in &names {
+        let request = serde_json::json!({ "source": name });
+        match admin_call(
+            config,
+            "POST",
+            "/api/rule-packs/fetch",
+            Some(JsonOrBytes::Json(&request)),
+        ) {
+            Ok(body) => {
+                println!("== {name}");
+                print!(
+                    "{}",
+                    render_stage_report(body.get("data").unwrap_or(&serde_json::Value::Null))
+                );
+            }
+            Err(e) => {
+                failed = failed.saturating_add(1);
+                eprintln!("== {name}: {e}");
+            }
+        }
+    }
+    if failed > 0 {
+        anyhow::bail!(
+            "{failed} of {} source(s) failed; the pack in force is unchanged",
+            names.len()
+        );
+    }
+    Ok(())
+}
+
+fn json_str(value: &serde_json::Value, key: &str) -> String {
+    match value.get(key) {
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(serde_json::Value::Null) | None => "-".to_owned(),
+        Some(other) => other.to_string(),
+    }
+}
+
+/// The answer of an install, for the terminal.
+fn render_stage_report(data: &serde_json::Value) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let pack = data.get("pack").unwrap_or(&serde_json::Value::Null);
+    let diff = data.get("diff").unwrap_or(&serde_json::Value::Null);
+    let count = |v: &serde_json::Value, k: &str| v.get(k).and_then(serde_json::Value::as_u64).unwrap_or(0);
+    let _ = writeln!(
+        out,
+        "Installed {} {} ({}), signed by {}, waiting for approval.",
+        json_str(pack, "name"),
+        json_str(pack, "version"),
+        json_str(pack, "digest"),
+        pack.get("signer")
+            .and_then(serde_json::Value::as_str)
+            .map_or_else(|| "NO TRUSTED KEY (allow_unsigned)".to_owned(), |k| format!("key {k}")),
+    );
+    if data.get("already_installed").and_then(serde_json::Value::as_bool) == Some(true) {
+        let _ = writeln!(out, "  (this pack was installed before)");
+    }
+    let current = diff.get("current").unwrap_or(&serde_json::Value::Null);
+    let candidate = diff.get("candidate").unwrap_or(&serde_json::Value::Null);
+    let _ = writeln!(
+        out,
+        "  Compiled: {} request + {} response rules (in force: {} + {}).",
+        count(candidate, "request_rules"),
+        count(candidate, "response_rules"),
+        count(current, "request_rules"),
+        count(current, "response_rules"),
+    );
+    for (label, list, total) in [
+        ("added", "added", "added_count"),
+        ("removed", "removed", "removed_count"),
+        ("changed", "changed", "changed_count"),
+    ] {
+        let ids: Vec<String> = diff
+            .get(list)
+            .and_then(serde_json::Value::as_array)
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+            .unwrap_or_default();
+        let shown = ids.iter().take(20).cloned().collect::<Vec<_>>().join(", ");
+        let more = if ids.len() > 20 { ", …" } else { "" };
+        let _ = writeln!(out, "  {label}: {} {shown}{more}", count(diff, total));
+    }
+    if let Some(data_changed) = diff.get("data_changed").and_then(serde_json::Value::as_array)
+        && !data_changed.is_empty()
+    {
+        let names: Vec<&str> = data_changed.iter().filter_map(serde_json::Value::as_str).collect();
+        let _ = writeln!(out, "  wordlists changed: {}", names.join(", "));
+    }
+    if let Some(ignored) = data.get("ignored").and_then(serde_json::Value::as_array)
+        && !ignored.is_empty()
+    {
+        let names: Vec<&str> = ignored.iter().filter_map(serde_json::Value::as_str).collect();
+        let _ = writeln!(out, "  not installed (not in the manifest): {}", names.join(", "));
+    }
+    let _ = writeln!(
+        out,
+        "Next: `prx-waf rules approve {0}`, or `prx-waf rules canary {0} --percent 10` first.",
+        json_str(pack, "digest")
+    );
+    out
+}
+
+/// `GET /api/rule-packs`, for the terminal.
+fn render_rule_packs(data: &serde_json::Value) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let count = |v: &serde_json::Value, k: &str| v.get(k).and_then(serde_json::Value::as_u64).unwrap_or(0);
+    let running = |out: &mut String, label: &str, v: &serde_json::Value| {
+        let _ = writeln!(
+            out,
+            "{label}: {} {} {} [{}] — {} request + {} response rules, {} evaluations, {} detections",
+            json_str(v, "digest"),
+            json_str(v, "name"),
+            json_str(v, "version"),
+            json_str(v, "origin"),
+            count(v, "request_rules"),
+            count(v, "response_rules"),
+            count(v, "evaluations"),
+            count(v, "detections"),
+        );
+    };
+    running(
+        &mut out,
+        "In force",
+        data.get("active").unwrap_or(&serde_json::Value::Null),
+    );
+    if data.get("enabled").and_then(serde_json::Value::as_bool) != Some(true) {
+        let _ = writeln!(
+            out,
+            "Installing packs is off: set [rule_packs] store_dir and trusted_keys."
+        );
+        return out;
+    }
+    match data.get("canary").and_then(serde_json::Value::as_array) {
+        Some(pair) => {
+            if let Some(slot) = pair.first() {
+                running(&mut out, "Canary", slot);
+            }
+            if let Some(split) = pair.get(1) {
+                let _ = writeln!(out, "  split: {split}");
+            }
+        }
+        None => {
+            let _ = writeln!(out, "Canary: none");
+        }
+    }
+    match data.get("rollback_to") {
+        Some(serde_json::Value::Null) | None => {
+            let _ = writeln!(out, "Rollback: nothing to roll back to");
+        }
+        Some(serde_json::Value::String(d)) => {
+            let _ = writeln!(out, "Rollback to: {d}");
+        }
+        Some(_) => {
+            let _ = writeln!(out, "Rollback to: the [owasp] rules_dir pack");
+        }
+    }
+    let _ = writeln!(out, "Installed packs:");
+    for pack in data
+        .get("packs")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let _ = writeln!(
+            out,
+            "  {} {} {} [{}] by {} from {}",
+            json_str(pack, "digest"),
+            json_str(pack, "name"),
+            json_str(pack, "version"),
+            json_str(pack, "state"),
+            json_str(pack, "installed_by"),
+            json_str(pack, "origin"),
+        );
+    }
+    let _ = writeln!(out, "Recent actions:");
+    for event in data
+        .get("history")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .take(10)
+    {
+        let _ = writeln!(
+            out,
+            "  {} {} {} {} {}",
+            count(event, "at"),
+            json_str(event, "actor"),
+            json_str(event, "action"),
+            json_str(event, "digest"),
+            json_str(event, "detail"),
+        );
+    }
+    out
+}
+
+/// The answer of approve, canary, promote, abort or rollback.
+fn print_action(body: &serde_json::Value) {
+    let data = body.get("data").unwrap_or(&serde_json::Value::Null);
+    let pack = |k: &str| match data.get(k) {
+        Some(serde_json::Value::String(d)) => d.clone(),
+        _ => "the [owasp] rules_dir pack".to_owned(),
+    };
+    println!(
+        "{}: in force now {} (before: {}).",
+        json_str(data, "action"),
+        pack("active"),
+        pack("previous")
+    );
+    if let Some(canary) = data.get("canary").and_then(serde_json::Value::as_str) {
+        println!("Canary: {canary}");
+    }
 }
 
 /// What every mutating `rules` sub-command has to say.
@@ -1530,31 +1844,6 @@ async fn write_rule_override(
     Ok(())
 }
 
-/// The one fact every `sources` / `rules` failure message has to carry.
-///
-/// `[rules]` — `dir`, `sources`, `enable_builtin_*`, `hot_reload` — is read by
-/// `rules validate` (which builds a [`RuleManager`] to parse one file) and by
-/// `sources list` / the `rules update` refusal (which print `[[rules.sources]]`
-/// back). Nothing else reads it: the daemon never constructs a `RuleManager`,
-/// and the `rules` reads (`list` / `info` / `search` / `stats` / `export`) go to
-/// the enforced set instead. Telling an operator to edit `[[rules.sources]]`
-/// without saying so would trade one false promise for another.
-const RULE_SOURCES_ARE_CLI_ONLY: &str = "Note: `[rules]` (dir / sources / builtin toggles) is consulted by `rules validate` and by \
-     `sources list` only, and changes nothing about what is enforced. The running proxy compiles \
-     its OWASP CRS set from the `[owasp] rules_dir` pack at startup and takes every operator-managed rule \
-     (hosts, IP/URL lists, custom Rhai rules, sensitive patterns, bot patterns) from the database.";
-
-/// Why no `sources` / `rules` sub-command fetches a remote feed.
-///
-/// `sources update` / `sources sync` used to redirect to `rules update` as the
-/// one that "really does fetch"; it fetched into a registry it then threw away,
-/// and is now withheld outright. Three commands pointing at each other in a
-/// circle is how an operator concludes the feature exists somewhere.
-const NO_REMOTE_RULE_FETCH: &str = "No sub-command fetches a remote rule feed: `rules update` is withheld too. A feed URL is a \
-     supply chain — whoever controls it controls what this WAF detects — and pinning, signature \
-     verification and review-before-apply are not designed yet, so the fetch does not happen \
-     rather than happening unchecked.";
-
 // ── Bot commands ──────────────────────────────────────────────────────────────
 
 /// What every mutating `bot` sub-command has to say.
@@ -1734,6 +2023,19 @@ async fn run_bot_cmd(cmd: BotCommands, config: &AppConfig) -> anyhow::Result<()>
 /// `GET {origin}{path}` on the admin API with a bearer token, over plain HTTP
 /// (the admin API listener), answering the JSON body of a `200`.
 fn http_get_json(origin: &str, path: &str, token: &str) -> anyhow::Result<serde_json::Value> {
+    http_json(origin, "GET", path, token, None)
+}
+
+/// `{method} {origin}{path}` on the admin API with a bearer token and an
+/// optional `(content type, body)`, over plain HTTP, answering the JSON body
+/// of a 2xx.
+fn http_json(
+    origin: &str,
+    method: &str,
+    path: &str,
+    token: &str,
+    body: Option<(&str, &[u8])>,
+) -> anyhow::Result<serde_json::Value> {
     use std::io::{Read as _, Write as _};
     let authority = origin
         .strip_prefix("http://")
@@ -1742,16 +2044,23 @@ fn http_get_json(origin: &str, path: &str, token: &str) -> anyhow::Result<serde_
         .map_err(|e| anyhow::anyhow!("cannot resolve the admin API at {authority}: {e}"))?
         .next()
         .ok_or_else(|| anyhow::anyhow!("the admin API address {authority} resolves to nothing"))?;
-    let timeout = std::time::Duration::from_secs(10);
+    // Installing a pack compiles it twice on the server.
+    let timeout = std::time::Duration::from_secs(120);
     let mut stream = std::net::TcpStream::connect_timeout(&addr, timeout)
         .map_err(|e| anyhow::anyhow!("cannot reach the admin API at {authority}: {e}"))?;
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
+    let content = body.map_or_else(String::new, |(kind, bytes)| {
+        format!("Content-Type: {kind}\r\nContent-Length: {}\r\n", bytes.len())
+    });
     let request = format!(
-        "GET {path} HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {token}\r\nAccept: \
-         application/json\r\nConnection: close\r\n\r\n"
+        "{method} {path} HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {token}\r\nAccept: \
+         application/json\r\n{content}Connection: close\r\n\r\n"
     );
     stream.write_all(request.as_bytes())?;
+    if let Some((_, bytes)) = body {
+        stream.write_all(bytes)?;
+    }
     let mut raw = Vec::new();
     stream.take(16 * 1024 * 1024).read_to_end(&mut raw)?;
     let text = String::from_utf8_lossy(&raw);
@@ -1763,10 +2072,10 @@ fn http_get_json(origin: &str, path: &str, token: &str) -> anyhow::Result<serde_
         l.to_ascii_lowercase().starts_with("transfer-encoding:") && l.to_ascii_lowercase().contains("chunked")
     });
     let body = if chunked { dechunk(body) } else { body.to_owned() };
-    if status != "200" {
-        anyhow::bail!("GET {path} answered {status}: {}", body.trim());
+    if !status.starts_with('2') {
+        anyhow::bail!("{method} {path} answered {status}: {}", body.trim());
     }
-    serde_json::from_str(&body).map_err(|e| anyhow::anyhow!("GET {path} did not answer JSON: {e}"))
+    serde_json::from_str(&body).map_err(|e| anyhow::anyhow!("{method} {path} did not answer JSON: {e}"))
 }
 
 /// Decode an HTTP/1.1 chunked body.
@@ -2624,8 +2933,7 @@ fn run_server(config: &AppConfig, taking_over: bool) -> anyhow::Result<()> {
     //
     // Built before the HTTP/3 listener starts, which serves the same set.
     let response_checks = Arc::new({
-        let owasp = Arc::clone(engine.owasp_check());
-        let count = owasp.response_rule_count();
+        let count = engine.owasp_check().response_rule_count();
         if count == 0 {
             info!("Response-phase WAF: no CRS response rules loaded — response inspection stays off");
             ResponseCheckSet::new()
@@ -2636,7 +2944,8 @@ fn run_server(config: &AppConfig, taking_over: bool) -> anyhow::Result<()> {
                  (PRXWAF_RESPONSE_INSPECT_MODE), inspecting up to {} body bytes per response",
                 policy.mode, policy.max_total_bytes,
             );
-            ResponseCheckSet::from_checks(vec![Box::new(owasp)])
+            // The pack in force, read at every response (B03).
+            ResponseCheckSet::from_checks(vec![Box::new(engine.crs_response_check())])
         }
     });
 
@@ -4031,6 +4340,32 @@ async fn init_async(config: &AppConfig) -> anyhow::Result<InitResult> {
         Err(e) => anyhow::bail!("challenge secret: {e}"),
     }
 
+    // B03: signed CRS rule packs. With a store configured, the pinned pack
+    // (and canary) replace the `[owasp] rules_dir` pack loaded above, after
+    // verification; a pinned pack that no longer verifies is logged and the
+    // rules_dir pack stays.
+    match waf_engine::rule_pack::RulePackManager::open(&config.rule_packs) {
+        Ok(Some(manager)) => {
+            let manager = Arc::new(manager);
+            manager.restore(&engine).await;
+            info!(
+                store = %manager.store_dir().display(),
+                trusted_keys = config.rule_packs.trusted_keys.len(),
+                "Rule pack installation enabled"
+            );
+            engine.set_rule_pack_manager(manager);
+        }
+        Ok(None) => {}
+        Err(e) => anyhow::bail!("[rule_packs]: {e}"),
+    }
+    if !config.rules.sources.is_empty() {
+        tracing::warn!(
+            count = config.rules.sources.len(),
+            "[[rules.sources]] is not read by the proxy; CRS packs fetched from a URL are signed rule packs \
+             with sources in [[rule_packs.sources]] (docs/rule-packs.md)"
+        );
+    }
+
     // GeoIP service
     if config.geoip.enabled {
         let policy = cache_policy_from_str(&config.geoip.cache_policy);
@@ -4399,6 +4734,21 @@ async fn init_async(config: &AppConfig) -> anyhow::Result<InitResult> {
                     &config.content_security,
                     config.content_security_configured,
                 ));
+                // B03: the rollback history of custom rules and overrides is
+                // kept in the database, and the rule pack in force (with its
+                // canary) is published whenever this node is Main.
+                state.attach_policy_history(Arc::new(waf_api::cluster_policy::DbPolicyHistory::new(Arc::clone(&db))));
+                if let Some(manager) = engine.rule_pack_manager() {
+                    match manager.cluster_state().await {
+                        Ok((active, canary)) => {
+                            match waf_engine::cluster_policy::rule_pack_rules(&active, canary.as_ref()) {
+                                Ok(rules) => state.set_local_main_kind(waf_engine::PolicyKind::RulePack, rules),
+                                Err(e) => tracing::error!("Cannot encode the rule pack for the cluster: {e}"),
+                            }
+                        }
+                        Err(e) => tracing::error!("Cannot read the rule pack to publish it to the cluster: {e}"),
+                    }
+                }
                 std::mem::forget(waf_api::cluster_policy::spawn_certificate_publisher(
                     Arc::clone(&state),
                     Arc::clone(&db),
@@ -6045,6 +6395,49 @@ mod tests {
         );
         assert!(text.contains("custom_rules: 3/4"), "{text}");
         assert!(text.contains("custom_rules: -/4") && text.contains("stale"), "{text}");
+    }
+
+    #[test]
+    fn a_pack_digest_is_taken_in_either_spelling_and_nothing_else() {
+        let hex = "AB".repeat(32);
+        assert_eq!(digest_path(&format!("sha256:{hex}")).ok(), Some("ab".repeat(32)));
+        assert_eq!(digest_path(&hex).ok(), Some("ab".repeat(32)));
+        assert!(digest_path("sha256:abc").is_err());
+        assert!(digest_path(&"zz".repeat(32)).is_err());
+        assert!(digest_path("../../etc").is_err());
+    }
+
+    #[test]
+    fn an_install_report_names_the_pack_its_signer_and_the_diff() {
+        let data = serde_json::json!({
+            "pack": {"digest": "sha256:00", "name": "crs", "version": "4.25.0", "signer": "0011223344556677"},
+            "diff": {
+                "added": ["A"], "added_count": 1, "removed": [], "removed_count": 0,
+                "changed": ["C"], "changed_count": 1, "data_changed": ["data/x.data"],
+                "current": {"request_rules": 2, "response_rules": 0},
+                "candidate": {"request_rules": 3, "response_rules": 1},
+            },
+            "ignored": ["README.md"],
+            "already_installed": false,
+        });
+        let text = render_stage_report(&data);
+        assert!(
+            text.contains("crs 4.25.0 (sha256:00), signed by key 0011223344556677"),
+            "{text}"
+        );
+        assert!(
+            text.contains("3 request + 1 response rules (in force: 2 + 0)"),
+            "{text}"
+        );
+        assert!(text.contains("added: 1 A") && text.contains("changed: 1 C"), "{text}");
+        assert!(text.contains("wordlists changed: data/x.data"), "{text}");
+        assert!(
+            text.contains("not installed (not in the manifest): README.md"),
+            "{text}"
+        );
+        assert!(text.contains("prx-waf rules approve sha256:00"), "{text}");
+        let unsigned = render_stage_report(&serde_json::json!({"pack": {"signer": null}}));
+        assert!(unsigned.contains("NO TRUSTED KEY"), "{unsigned}");
     }
 
     #[test]

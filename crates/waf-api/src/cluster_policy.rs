@@ -35,7 +35,7 @@ use gateway::cert_index::{CertReloader, ClusterCertificate};
 use parking_lot::RwLock as ParkingRwLock;
 use serde_json::{Value, json};
 use tracing::{info, warn};
-use waf_cluster::{NodeState, PolicySource, PolicyStatus};
+use waf_cluster::{HistoryEntry, NodeState, PolicyHistoryStore, PolicySource, PolicyStatus};
 use waf_common::config::NodeRole;
 use waf_engine::cluster_policy::{
     PolicyKind, bot_patterns_to_rule, certificate_to_rule, rule_override_rows, rule_overrides_to_rule, site_to_rule,
@@ -125,8 +125,9 @@ pub async fn encode_kind(db: &Database, kind: PolicyKind) -> anyhow::Result<Vec<
             .iter()
             .filter_map(certificate_to_rule)
             .collect(),
-        // Not stored: the Main's configuration file is its source.
-        PolicyKind::SemanticConfig => Vec::new(),
+        // Not stored: the Main's configuration file, or its rule pack store,
+        // is the source (published through the local Main policy).
+        PolicyKind::SemanticConfig | PolicyKind::RulePack => Vec::new(),
     })
 }
 
@@ -150,6 +151,54 @@ impl PolicySource for DbPolicySource {
             rules.extend(encode_kind(&self.db, kind).await?);
         }
         Ok(rules)
+    }
+}
+
+/// The rollback history of `custom_rules` and `rule_overrides` in the
+/// `policy_history` table (B03), so it survives a restart of the Main and a
+/// failover to a Main sharing the database.
+pub struct DbPolicyHistory {
+    db: Arc<Database>,
+}
+
+impl DbPolicyHistory {
+    #[must_use]
+    pub const fn new(db: Arc<Database>) -> Self {
+        Self { db }
+    }
+}
+
+#[async_trait::async_trait]
+impl PolicyHistoryStore for DbPolicyHistory {
+    async fn load_history(&self, kind: PolicyKind) -> anyhow::Result<Vec<HistoryEntry>> {
+        let rows = self.db.list_policy_history(kind.as_str()).await?;
+        let mut entries = Vec::with_capacity(rows.len());
+        for row in rows {
+            let rules: Vec<Rule> = serde_json::from_value(row.rules)?;
+            entries.push(HistoryEntry {
+                generation: u64::try_from(row.generation).unwrap_or(0),
+                rules,
+            });
+        }
+        Ok(entries)
+    }
+
+    async fn push_history(&self, kind: PolicyKind, entry: &HistoryEntry, keep: usize) -> anyhow::Result<()> {
+        let rules = serde_json::to_value(&entry.rules)?;
+        self.db
+            .push_policy_history(
+                kind.as_str(),
+                i64::try_from(entry.generation).unwrap_or(i64::MAX),
+                &rules,
+                i64::try_from(keep).unwrap_or(i64::MAX),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn pop_history(&self, kind: PolicyKind) -> anyhow::Result<()> {
+        self.db.pop_policy_history(kind.as_str()).await?;
+        Ok(())
     }
 }
 

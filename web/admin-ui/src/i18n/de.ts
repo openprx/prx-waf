@@ -252,7 +252,6 @@ export default {
     features: {
       wasm_plugins: { name: 'WASM-Plugins', summary: 'Gespeicherte Plugins werden beim Start kompiliert, aber der Anfragepfad ruft sie nie auf.', next: 'Hochladen und Aktivieren wird abgelehnt; bestehende Plugins können deaktiviert oder gelöscht werden. Nutzen Sie eigene Regeln für Anfragelogik.' },
       tunnels: { name: 'Reverse-Tunnel', summary: 'Ein Tunnel-Client kann sich verbinden, aber keine Anfrage wird durch einen Tunnel weitergeleitet.', next: 'Das Anlegen von Tunneln wird abgelehnt; bestehende Tunnel können gelöscht werden. Richten Sie den Upstream der Site auf eine direkt erreichbare Adresse.' },
-      rule_sources: { name: 'Externe Regelquellen', summary: 'Nichts lädt oder holt Regelquellen; die zugehörigen CLI-Befehle verweigern den Dienst.', next: 'Legen Sie CRS-Regeldateien in das Regelpaket und starten Sie neu, oder verwalten Sie hier eigene Regeln.' },
       cluster_rate_limit_quota: { name: 'Clusterweite Rate-Limit-Kontingente', summary: 'Rate-Limits werden auf jedem Knoten getrennt gezählt; ein Client, der n Knoten erreicht, kann bis zum n-Fachen eines Limits senden.', next: 'Jedes Limit je Knoten bemessen oder einen Client an einen Knoten binden, wo ein Limit exakt gelten muss.' },
     },
   },

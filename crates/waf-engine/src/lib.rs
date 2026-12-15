@@ -11,6 +11,7 @@ pub mod geoip;
 pub mod geoip_updater;
 pub mod manifest;
 pub mod plugins;
+pub mod rule_pack;
 pub mod rules;
 pub mod semantic_sink;
 
@@ -86,6 +87,8 @@ impl RuleReloader for WafEngine {
     async fn on_rules_updated(&self, _version: u64) -> anyhow::Result<()> {
         if self.has_synced_registry() {
             self.refresh_synced_rules();
+            // B03: the Main's rule pack, verified here before it runs.
+            self.apply_synced_rule_pack().await;
             Ok(())
         } else {
             self.reload_rules().await

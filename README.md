@@ -23,6 +23,7 @@ PRX-WAF is a production-ready Web Application Firewall proxy built on [Pingora](
 - **Iterative URL decoding** — up to 5 rounds of percent-decoding before analysis, preventing double/triple-encoding bypass techniques
 - **CC/DDoS protection** — sliding-window rate limiting per IP with configurable thresholds
 - **Rate-limit policies per route and identity** — per-site limits for route templates (`/api/users/{id}`, `/api/*`), counted per client address or per verified API key / JWT subject, with their own burst, window and block or log action; most specific policy wins; per-node counters ([docs/rate-limits.md](docs/rate-limits.md))
+- **Signed rule packs** — CRS packs installed while the proxy runs: Ed25519-signed manifest with per-file SHA-256, trusted keys from config, staging compile with a rule diff, approval before anything changes, canary by share of requests or by site with per-pack counters, atomic swap without restart, one-step rollback, audit log, cluster workers verify the signature themselves ([docs/rule-packs.md](docs/rule-packs.md))
 - **Interactive challenge** — custom rules with action `challenge` answer browser navigations with a self-hosted proof-of-work page (no third-party service) and a signed, HttpOnly clearance cookie bound to the site, the client network and the user agent; API clients get an explicit non-interactive policy (403, 429 or log); per-site settings in the config file, the admin API and the admin UI ([docs/challenge.md](docs/challenge.md))
 - **Rhai scripting engine** — write custom detection rules in a sandboxed scripting language
 - **OWASP CRS rule support** — load and manage OWASP Core Rule Set in YAML format
@@ -58,7 +59,6 @@ Not finished (see [Feature status](#feature-status)):
 
 - **WASM plugins** (experimental): Stored plugins are compiled and listed at startup, but the gateway request path never calls them, so no plugin inspects, blocks or changes a request.
 - **Reverse tunnels** (experimental): A tunnel client can register over /ws/tunnel and is kept alive, but no proxied request is forwarded through a tunnel.
-- **External rule sources** (not implemented): Nothing fetches or loads a remote or local rule source: [[rules.sources]] is read only by `sources list`, and `rules import`, `rules update`, `rules reload` and `sources add/remove/update/sync` refuse.
 - **Cluster-wide rate-limit quotas** (not implemented): Rate-limit policies and the site-wide CC limit count requests on each node separately; nodes share no counters. A client whose requests reach n nodes can make up to n times a policy's limit.
 
 These are the CRS rules this build compiles, not a count of every detection: the native detectors, bot signatures, GeoIP, CrowdSec, IP intelligence and custom rules are separate mechanisms with their own sources and conditions, and adding them up would mislead.
@@ -189,8 +189,9 @@ Commands:
   migrate      Run database migrations only
   seed-admin   Create default admin user (username: admin, password: $ADMIN_PASSWORD if set, else a random 24-char password printed once to stdout)
   crowdsec     CrowdSec integration management
-  rules        Rule management (list, info, enable, disable, validate, export)
-  sources      List `[[rules.sources]]` (add/remove/update/sync refuse: not implemented)
+  rules        Rule management (list, info, enable, disable, validate, export) and signed
+               CRS rule packs (import, packs, approve, canary, promote, abort, rollback, reload)
+  sources      Approved rule pack sources (list, add, remove, update, sync)
   bot          Bot detection management (list, add, remove, test)
   cluster      Cluster configuration and the API calls for live cluster actions
   info         Version, commit, CRS rule counts, Lane 2 rule keys and mode, feature status
@@ -249,14 +250,23 @@ prx-waf rules validate <path>             # Parse-check a rule file (reads `[rul
 prx-waf rules export [--format yaml] [--host CODE]
                                           # Dump the enforced set — same source as `list`/`stats`.
                                           # Inventory on stdout, everything else on stderr.
-prx-waf rules import <path|url>           # Not implemented; exits non-zero
-prx-waf rules update                      # Withheld pending supply-chain review; exits non-zero
 
-# Source management (external rule sources are not implemented)
-prx-waf sources list                      # Print the configured `[[rules.sources]]` (inert)
-# add / remove / update / sync exit non-zero: nothing loads or fetches a rule
-# source, so editing `[[rules.sources]]` changes nothing either. Put CRS files in
-# the `[owasp] rules_dir` pack and restart, or use the admin API for custom rules.
+# Signed CRS rule packs (docs/rule-packs.md). These call the admin API of the
+# running process with the admin JWT in PRX_WAF_ADMIN_TOKEN (never an argument).
+prx-waf rules import <dir|pack.tar[.zst]|url>  # Verify, install and compile; prints the diff. Not in force yet
+prx-waf rules packs                       # Pack in force, canary, installed packs, history
+prx-waf rules approve <digest>            # Put an installed pack in force (no restart)
+prx-waf rules canary <digest> --percent 10 [--site CODE]  # Run it on a share of requests first
+prx-waf rules promote | abort             # Approve or drop the canary
+prx-waf rules rollback                    # Back to the pack in force before the last approval
+prx-waf rules reload                      # Recompile the pack in force from disk and swap it in
+prx-waf rules update [source]             # Fetch and install from approved sources
+
+# Approved sources: the only URLs a pack is fetched from
+prx-waf sources list                      # Configured and API-added sources
+prx-waf sources add <name> <https-url>    # Approve a URL (https; http only to loopback)
+prx-waf sources remove <name>
+prx-waf sources update [name] | sync      # Fetch and install (still needs approve)
 
 # Bot detection
 prx-waf bot list                          # List known bot signatures
@@ -335,9 +345,16 @@ enable_builtin_owasp   = true       # built-in OWASP CRS subset
 enable_builtin_bot     = true       # built-in bot detection
 enable_builtin_scanner = true       # built-in scanner detection
 
-# External rule sources are NOT implemented: `[[rules.sources]]` entries are
-# accepted and listed by `prx-waf sources list`, and nothing loads or fetches
-# them. See "Feature status" below.
+# Signed CRS rule packs installed at runtime (docs/rule-packs.md). Off unless
+# store_dir is set. `[[rules.sources]]` is not read by the proxy; pack sources
+# are `[[rule_packs.sources]]`.
+# [rule_packs]
+# store_dir    = "../data/rule-packs"   # relative to this config file
+# trusted_keys = ["<64 hex characters of an Ed25519 public key>"]
+# keep         = 5                      # installed packs kept on disk
+# [[rule_packs.sources]]
+# name = "crs"
+# url  = "https://rules.example.com/prx-waf-crs.tar.zst"
 
 # --- Cluster ---
 [cluster]
@@ -518,7 +535,7 @@ default and a non-default port takes one `[[hosts]]` entry per port.
 
 ## Rule Management
 
-The enforced rules are the OWASP CRS pack (YAML, compiled at startup) and the operator-managed rules in the database (custom rules, IP/URL lists, bot patterns, overrides), which apply without a restart. External rule sources (`[[rules.sources]]`, `rules import`, `rules update`) are not implemented. The formats below are what `prx-waf rules validate` parses.
+The enforced rules are the OWASP CRS pack (YAML) and the operator-managed rules in the database (custom rules, IP/URL lists, bot patterns, overrides), which apply without a restart. A new CRS pack is installed at runtime as a signed rule pack: verified against configured Ed25519 keys and per-file SHA-256, compiled in a staging engine, shown as a diff, and put in force only on approval, optionally after a canary, with one-step rollback ([docs/rule-packs.md](docs/rule-packs.md)). `[[rules.sources]]` is not read by the proxy. The formats below are what `prx-waf rules validate` parses.
 
 ### Rule Formats
 
@@ -570,7 +587,7 @@ The Admin UI and `POST /api/rules/overrides` already trigger this on every write
 
 **The CRS rule pack** is the directory `[owasp] rules_dir` names, resolved against the directory of the configuration file and never against the working directory; unset, it is `../rules/owasp-crs` from there, which is where the release tarball, both container images and every compose file put it (`--config /app/configs/default.toml` reads `/app/rules/owasp-crs`). `PRXWAF_OWASP_RULES_DIR` (an absolute path) overrides it; the systemd unit sets it to `/opt/prx-waf/rules/owasp-crs` because its configuration lives in `/etc/prx-waf`. `rule_pack = "minimal"` selects the three-rule pack compiled into the binary instead (no CRS coverage); nothing else ever selects it. A pack directory that is missing, unreadable or yields no rule is **not** replaced by that pack: the CRS enforces nothing, the startup log has an ERROR naming the path tried, and `GET /ready` answers 503. A pack that loads but is degraded — a source failed to parse, a rule failed for a defect of the pack (an invalid value, a missing wordlist), or fewer rules than the pack's own `pack.toml` states — is logged at ERROR and is not ready either, unless `[owasp] ready_when_degraded = true`. Rules the engine cannot evaluate by design (listed in the load summary) do not degrade the pack. The startup log, `GET /api/rules/registry` (`data.pack`) and `GET /api/system/readiness` report the pack's path, `sha256` digest, compiled request/response and rejected counts, and status.
 
-**The CRS rule files** are parsed and compiled into matchers once, at startup. They are not re-read while the process is serving: restart to pick up an edited rule file. There is no file watcher and no SIGHUP handler — `prx-waf rules reload` is not implemented and says so.
+**The CRS rule files** are compiled into matchers at startup and again only when asked: `prx-waf rules reload` (`POST /api/rule-packs/reload`) recompiles the pack in force from disk and swaps it in atomically, without a restart; a pack that does not compile ready is refused and the running one stays. Approving, promoting or rolling back a signed rule pack swaps the same way. There is no file watcher and no SIGHUP handler.
 
 ### Feature status
 
@@ -580,7 +597,6 @@ These features exist in the code but do not do what their name suggests yet. `GE
 |---|---|---|---|
 | WASM plugins | experimental | Stored plugins are compiled and listed at startup, but the request path never calls them | `POST /api/plugins` and `POST /api/plugins/:id/enable` answer `422`; list, disable and delete work |
 | Reverse tunnels | experimental | A client can register over `/ws/tunnel`, but no request is forwarded through a tunnel | `POST /api/tunnels` answers `422`; list, delete and existing tunnels' connections work |
-| External rule sources | not implemented | Nothing loads or fetches `[[rules.sources]]` | CLI `rules import/update/reload` and `sources add/remove/update/sync` exit non-zero with the alternative |
 
 ### Built-in Rules
 
@@ -790,7 +806,7 @@ by a worker from its own database when it starts.
 | GET | `/health` | Liveness (public): 200 while the database answers |
 | GET | `/ready` | Readiness (public): 200 `{"status":"ready"}` when the database answers and the CRS rule pack is complete, 503 `{"status":"not_ready"}` otherwise; no details |
 | GET | `/api/system/readiness` | Readiness with its reasons: database, rule pack path, digest, counts, status, problems (admin) |
-| GET | `/api/system/features` | Features that do not act on traffic yet (WASM plugins, tunnels, external rule sources, cluster-wide rate-limit quotas), with what they really do |
+| GET | `/api/system/features` | Features that do not act on traffic yet (WASM plugins, tunnels, cluster-wide rate-limit quotas), with what they really do |
 | GET | `/api/system/manifest` | Version, commit, CRS declared/compiled counts, Lane 2 rule keys and running mode, feature status (admin); `prx-waf info` prints the same for a configuration |
 | POST | `/api/auth/login` | Obtain JWT token |
 | POST | `/api/auth/logout` | Invalidate session |
@@ -802,6 +818,12 @@ by a worker from its own database when it starts.
 | GET/PUT/DELETE | `/api/hosts/:id` | Get / update / delete host |
 | GET/PUT | `/api/rate-limits/:host_code` | Rate-limit policies of a site, secrets masked (admin) |
 | GET/PUT | `/api/challenge/:host_code` | Interactive challenge settings of a site (admin); see [docs/challenge.md](docs/challenge.md) |
+| GET/POST | `/api/rule-packs` | Signed CRS rule packs: the pack in force, canary, installed packs and history; `POST` installs an uploaded pack (admin); see [docs/rule-packs.md](docs/rule-packs.md) |
+| POST | `/api/rule-packs/fetch` | Install a pack from an approved source (admin) |
+| GET | `/api/rule-packs/:digest` | An installed pack and its diff against the pack in force |
+| POST | `/api/rule-packs/:digest/approve` · `/:digest/canary` | Put a pack in force, or run it as a canary (admin) |
+| POST | `/api/rule-packs/canary/promote` · `/canary/abort` · `/rollback` · `/reload` | Promote or drop the canary, roll back, recompile (admin) |
+| POST/DELETE | `/api/rule-packs/sources` · `/sources/:name` | Approve or withdraw a pack source URL (admin) |
 | GET/POST | `/api/allow-ips` | List / add IP allowlist entries |
 | DELETE | `/api/allow-ips/:id` | Remove IP allowlist entry |
 | GET/POST | `/api/block-ips` | List / add IP blocklist entries |

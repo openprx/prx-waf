@@ -51,7 +51,10 @@ use crate::protocol::{
     RuleChange, RuleSyncRequest, RuleSyncResponse, SyncType,
 };
 use crate::sync::config::ConfigSyncer;
-use crate::sync::policy::{KindStatus, PolicyLedger, PolicySource, PolicyStatus, node_status};
+use crate::sync::policy::{
+    HistoryEntry, KindStatus, MAX_HISTORY_PER_KIND, PolicyHistoryStore, PolicyLedger, PolicySource, PolicyStatus,
+    node_status,
+};
 use crate::sync::rules::{RuleChangelog, handle_sync_request, snapshot_rules};
 use crate::sync::{ApiForwardHandler, NoopRuleReloader};
 use crate::transport::LinkVersion;
@@ -373,6 +376,9 @@ pub struct NodeState {
     /// This node's own policy store, read when it becomes Main without having
     /// synced from another Main. `None` until attached.
     policy_source: ParkingMutex<Option<Arc<dyn PolicySource>>>,
+    /// Where the rollback history of the persisted kinds is kept beyond this
+    /// process (B03). `None` until attached: memory only.
+    policy_history: ParkingMutex<Option<Arc<dyn PolicyHistoryStore>>>,
     /// Entries this node publishes whenever it becomes Main: the Lane 2
     /// config, when its own configuration file sets one.
     local_main_policy: ParkingMutex<Vec<Rule>>,
@@ -483,6 +489,7 @@ impl NodeState {
             api_forward_handler: ParkingMutex::new(None),
             policy: ParkingMutex::new(PolicyLedger::new()),
             policy_source: ParkingMutex::new(None),
+            policy_history: ParkingMutex::new(None),
             local_main_policy: ParkingMutex::new(Vec::new()),
             enforces_registry: AtomicBool::new(false),
         })
@@ -1571,6 +1578,46 @@ impl NodeState {
         *self.policy_source.lock() = Some(source);
     }
 
+    /// Keep the rollback history of the persisted kinds in `store` (B03), and
+    /// seed it from there at the start of every Main tenure.
+    pub fn attach_policy_history(&self, store: Arc<dyn PolicyHistoryStore>) {
+        *self.policy_history.lock() = Some(store);
+    }
+
+    /// Replace the entries of `kind` among those this node publishes whenever
+    /// it becomes Main (B03: its rule pack, after every change of it).
+    pub fn set_local_main_kind(&self, kind: PolicyKind, rules: Vec<Rule>) {
+        let mut local = self.local_main_policy.lock();
+        local.retain(|r| PolicyKind::of_registry_id(&r.id) != Some(kind));
+        local.extend(rules);
+    }
+
+    /// Seed the ledger's rollback history of the persisted kinds from the
+    /// history store, at the start of a Main tenure.
+    async fn seed_policy_history(&self) {
+        let Some(store) = self.policy_history.lock().clone() else {
+            return;
+        };
+        for kind in PolicyKind::ALL.into_iter().filter(|k| k.persists_history()) {
+            match store.load_history(kind).await {
+                Ok(entries) => {
+                    if !entries.is_empty() {
+                        info!(
+                            kind = kind.as_str(),
+                            kept = entries.len(),
+                            "Rollback history restored from the database"
+                        );
+                    }
+                    self.policy.lock().replace_history(kind, entries);
+                }
+                Err(e) => warn!(
+                    kind = kind.as_str(),
+                    "Cannot read the kept rollback history: {e:#}; only changes from now on can be rolled back"
+                ),
+            }
+        }
+    }
+
     /// Set the entries this node publishes whenever it becomes Main (its Lane 2
     /// config, when its configuration file sets one). Empty leaves those kinds
     /// as replicated.
@@ -1700,15 +1747,36 @@ impl NodeState {
         };
         self.set_rules_version(version).await;
 
-        let (generation, stamp) = {
+        let (generation, stamp, persist) = {
             let mut ledger = self.policy.lock();
+            let mut persist = None;
             if let (Some(rules), Some(pk)) = (before, policy_kind) {
                 let previous = ledger.generation(kind);
+                if pk.persists_history() {
+                    persist = Some((
+                        pk,
+                        HistoryEntry {
+                            generation: previous,
+                            rules: rules.clone(),
+                        },
+                    ));
+                }
                 ledger.push_history(pk, previous, rules);
             }
             let generation = ledger.bump(kind);
-            (generation, ledger.stamp())
+            (generation, ledger.stamp(), persist)
         };
+        if let Some((pk, entry)) = persist {
+            let store = self.policy_history.lock().clone();
+            if let Some(store) = store
+                && let Err(e) = store.push_history(pk, &entry, MAX_HISTORY_PER_KIND).await
+            {
+                warn!(
+                    kind,
+                    "Cannot keep the rollback history in the database: {e:#}; it is kept in memory"
+                );
+            }
+        }
 
         let push = ClusterMessage::RuleSyncResponse(RuleSyncResponse {
             version,
@@ -1782,6 +1850,17 @@ impl NodeState {
         replacement: Option<Vec<Rule>>,
     ) -> Option<RollbackOutcome> {
         let entry = self.policy.lock().pop_history(kind)?;
+        if kind.persists_history() {
+            let store = self.policy_history.lock().clone();
+            if let Some(store) = store
+                && let Err(e) = store.pop_history(kind).await
+            {
+                warn!(
+                    kind = kind.as_str(),
+                    "Cannot drop the restored state from the kept rollback history: {e:#}"
+                );
+            }
+        }
         let rules = replacement.unwrap_or(entry.rules);
         // Identical content is still a new generation, so every node can tell
         // the rollback was applied.
@@ -1811,6 +1890,7 @@ impl NodeState {
     /// [`Self::set_local_main_policy`] are published on top, and every
     /// worker's next pull is answered with a full snapshot.
     pub async fn begin_policy_tenure(&self) {
+        self.seed_policy_history().await;
         let continuing = self.policy.lock().has_synced();
         let source = self.policy_source.lock().clone();
         let stored = match source {

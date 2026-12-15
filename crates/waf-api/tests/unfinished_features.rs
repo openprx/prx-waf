@@ -27,7 +27,7 @@ use waf_api::handlers::{CustomRuleDryRun, create_custom_rule, dry_run_custom_rul
 use waf_api::plugins::{delete_plugin, disable_plugin, enable_plugin, list_plugins, upload_plugin};
 use waf_api::sites::SiteRuntime;
 use waf_api::tunnels::{create_tunnel, delete_tunnel, list_tunnels};
-use waf_common::features::{RULE_SOURCES, TUNNELS, WASM_PLUGINS};
+use waf_common::features::{TUNNELS, WASM_PLUGINS};
 use waf_engine::{PluginManager, WafEngine, WafEngineConfig};
 use waf_storage::Database;
 use waf_storage::models::{CreateCustomRule, CreateTunnel, CreateWasmPlugin};
@@ -60,7 +60,8 @@ async fn the_status_list_names_every_unfinished_feature() -> Fallible<()> {
     assert_eq!(state_of("challenge_action"), None);
     assert_eq!(state_of(WASM_PLUGINS), Some((json!("experimental"), json!(false))));
     assert_eq!(state_of(TUNNELS), Some((json!("experimental"), json!(false))));
-    assert_eq!(state_of(RULE_SOURCES), Some((json!("not_implemented"), json!(false))));
+    // B03: signed rule packs and approved sources replaced the refusals.
+    assert_eq!(state_of("rule_sources"), None);
     for row in rows {
         assert!(row["summary"].as_str().is_some_and(|s| !s.is_empty()), "{row}");
         assert!(row["next_step"].as_str().is_some_and(|s| !s.is_empty()), "{row}");

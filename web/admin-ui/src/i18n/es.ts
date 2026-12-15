@@ -252,7 +252,6 @@ export default {
     features: {
       wasm_plugins: { name: 'Plugins WASM', summary: 'Los plugins guardados se compilan al iniciar, pero la ruta de peticiones nunca los llama.', next: 'Se rechaza subir y activar plugins; los existentes se pueden desactivar o borrar. Use reglas personalizadas para la lógica de peticiones.' },
       tunnels: { name: 'Túneles inversos', summary: 'Un cliente de túnel puede conectarse, pero ninguna petición se reenvía por un túnel.', next: 'Se rechaza crear túneles; los existentes se pueden borrar. Apunte el upstream del sitio a una dirección que el proxy alcance directamente.' },
-      rule_sources: { name: 'Fuentes de reglas externas', summary: 'Nada carga ni descarga fuentes de reglas; sus comandos de CLI se niegan.', next: 'Coloque los archivos de reglas CRS en el paquete de reglas y reinicie, o gestione aquí las reglas personalizadas.' },
       cluster_rate_limit_quota: { name: 'Cuotas de límite de tasa en todo el clúster', summary: 'Los límites se cuentan en cada nodo por separado; un cliente que llega a n nodos puede hacer hasta n veces un límite.', next: 'Dimensione cada límite por nodo, o mantenga al cliente en un nodo donde un límite deba cumplirse con exactitud.' },
     },
   },

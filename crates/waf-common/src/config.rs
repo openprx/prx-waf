@@ -84,6 +84,10 @@ pub struct AppConfig {
     /// off-by-default.
     #[serde(default)]
     pub metrics: crate::metrics::MetricsConfig,
+    /// Signed CRS rule packs installed while the process runs (B03). Off
+    /// unless `store_dir` is set. See [`crate::rule_packs::RulePacksConfig`].
+    #[serde(default)]
+    pub rule_packs: crate::rule_packs::RulePacksConfig,
 }
 
 /// Runtime settings for operator-notification delivery.
@@ -198,6 +202,7 @@ impl AppConfig {
         self.proxy.http2.validate()?;
         self.cache.validate()?;
         self.validate_protocol_matrix()?;
+        self.rule_packs.validate()?;
         self.audit_log.validate()
     }
 
@@ -2262,6 +2267,13 @@ impl Default for CommunityConfig {
 /// Symlinks in the directory part are resolved when the directory exists, so
 /// a `..` that follows names the parent on disk; otherwise the path is only
 /// made absolute.
+/// `path` as written when absolute, else placed in the directory of the
+/// configuration file at `config_path`; normalized.
+#[must_use]
+pub fn resolve_config_path(config_path: &Path, path: PathBuf) -> PathBuf {
+    resolve_against(&config_dir_of(config_path), path)
+}
+
 fn config_dir_of(path: &Path) -> PathBuf {
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
@@ -2312,6 +2324,7 @@ pub fn load_config(path: &str) -> Result<AppConfig, ConfigError> {
     config.validate().map_err(ConfigError::Validate)?;
     config.owasp.resolve_rules_dir(Path::new(path));
     config.rules.resolve_paths(Path::new(path));
+    config.rule_packs.resolve_paths(Path::new(path));
     Ok(config)
 }
 

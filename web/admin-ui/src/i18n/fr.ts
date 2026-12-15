@@ -252,7 +252,6 @@ export default {
     features: {
       wasm_plugins: { name: 'Plugins WASM', summary: 'Les plugins enregistrés sont compilés au démarrage, mais le chemin des requêtes ne les appelle jamais.', next: 'L’envoi et l’activation de plugins sont refusés ; les plugins existants peuvent être désactivés ou supprimés. Utilisez des règles personnalisées pour la logique des requêtes.' },
       tunnels: { name: 'Tunnels inverses', summary: 'Un client de tunnel peut se connecter, mais aucune requête n’est transmise par un tunnel.', next: 'La création de tunnels est refusée ; les tunnels existants peuvent être supprimés. Pointez l’upstream du site vers une adresse que le proxy atteint directement.' },
-      rule_sources: { name: 'Sources de règles externes', summary: 'Rien ne charge ni ne récupère de source de règles ; leurs commandes CLI refusent.', next: 'Placez les fichiers de règles CRS dans le paquet de règles et redémarrez, ou gérez ici les règles personnalisées.' },
       cluster_rate_limit_quota: { name: 'Quotas de débit à l’échelle du cluster', summary: 'Les limites sont comptées sur chaque nœud séparément ; un client qui atteint n nœuds peut aller jusqu’à n fois une limite.', next: 'Dimensionnez chaque limite par nœud, ou gardez un client sur un seul nœud là où une limite doit être exacte.' },
     },
   },

@@ -12,6 +12,7 @@
 //! | rule overrides    | `cluster-rule-overrides` | `cluster-rule-overrides:all`       | every `rule_overrides` row   |
 //! | bot patterns      | `cluster-bot-patterns`   | `cluster-bot-patterns:all`         | every `bot_patterns` row     |
 //! | certificate       | `cluster-certificate`    | `cluster-certificate:<row id>`     | PEM chain + PEM private key  |
+//! | CRS rule pack     | `cluster-rule-pack`      | `cluster-rule-pack:active\|canary` | the signed pack's files      |
 //!
 //! Overrides and bot patterns are each one set-valued entry: the request path
 //! loads them as a whole set, and a whole set is what a rollback restores.
@@ -53,6 +54,8 @@ pub const CAT_RULE_OVERRIDES: &str = "cluster-rule-overrides";
 pub const CAT_BOT_PATTERNS: &str = "cluster-bot-patterns";
 /// `category` of a synced TLS certificate.
 pub const CAT_CERTIFICATE: &str = "cluster-certificate";
+/// `category` of the synced CRS rule pack in force and its canary (B03).
+pub const CAT_RULE_PACK: &str = "cluster-rule-pack";
 
 /// Key of the set-valued entries (overrides, bot patterns).
 const SET_KEY: &str = "all";
@@ -77,11 +80,12 @@ pub enum PolicyKind {
     RuleOverrides,
     BotPatterns,
     Certificates,
+    RulePack,
 }
 
 impl PolicyKind {
     /// Every kind, in the order status output lists them.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::CustomRules,
         Self::IpLists,
         Self::UrlLists,
@@ -91,6 +95,7 @@ impl PolicyKind {
         Self::RuleOverrides,
         Self::BotPatterns,
         Self::Certificates,
+        Self::RulePack,
     ];
 
     /// The wire and API name.
@@ -106,6 +111,7 @@ impl PolicyKind {
             Self::RuleOverrides => "rule_overrides",
             Self::BotPatterns => "bot_patterns",
             Self::Certificates => "certificates",
+            Self::RulePack => "rule_pack",
         }
     }
 
@@ -128,6 +134,7 @@ impl PolicyKind {
             CAT_RULE_OVERRIDES => Self::RuleOverrides,
             CAT_BOT_PATTERNS => Self::BotPatterns,
             CAT_CERTIFICATE => Self::Certificates,
+            CAT_RULE_PACK => Self::RulePack,
             _ => return None,
         })
     }
@@ -139,10 +146,19 @@ impl PolicyKind {
     }
 
     /// Whether the Main stores this node's own database rows of this kind, as
-    /// opposed to its configuration file (the Lane 2 config).
+    /// opposed to its configuration file (the Lane 2 config) or its rule pack
+    /// store.
     #[must_use]
     pub const fn is_stored(self) -> bool {
-        !matches!(self, Self::SemanticConfig)
+        !matches!(self, Self::SemanticConfig | Self::RulePack)
+    }
+
+    /// Whether the earlier generations a rollback restores are kept in the
+    /// database, so they survive a restart and a failover (B03): the kinds
+    /// `POST /api/cluster/policy/{kind}/rollback` restores.
+    #[must_use]
+    pub const fn persists_history(self) -> bool {
+        matches!(self, Self::CustomRules | Self::RuleOverrides)
     }
 
     /// Whether the Main keeps earlier generations of this kind for a rollback.
@@ -150,7 +166,7 @@ impl PolicyKind {
     /// live entry.
     #[must_use]
     pub const fn keeps_history(self) -> bool {
-        !matches!(self, Self::Certificates)
+        !matches!(self, Self::Certificates | Self::RulePack)
     }
 }
 
@@ -373,6 +389,103 @@ pub fn synced_overrides(registry: &RuleRegistry) -> Option<SyncedOverrides> {
             None
         }
     }
+}
+
+// ─── CRS rule pack (B03) ────────────────────────────────────────────────────────
+
+/// A rule pack as the cluster carries it: the pack in force or the canary.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SyncedRulePack {
+    /// `None`: the receiving node's own `[owasp] rules_dir` pack.
+    pub digest: Option<String>,
+    /// Every installed file, so the receiver verifies the signature itself.
+    pub files: crate::rule_pack::archive::PackFiles,
+    /// The canary's split; `None` for the pack in force.
+    pub split: Option<crate::rule_pack::live::CanarySplit>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RulePackPayload {
+    #[serde(default)]
+    digest: Option<String>,
+    /// Path → base64 of the file.
+    #[serde(default)]
+    files: BTreeMap<String, String>,
+    #[serde(default)]
+    split: Option<crate::rule_pack::live::CanarySplit>,
+}
+
+fn rule_pack_to_rule(key: &str, pack: &SyncedRulePack) -> Result<Rule, serde_json::Error> {
+    use base64::Engine as _;
+    let payload = RulePackPayload {
+        digest: pack.digest.clone(),
+        files: pack
+            .files
+            .iter()
+            .map(|(path, bytes)| (path.clone(), base64::engine::general_purpose::STANDARD.encode(bytes)))
+            .collect(),
+        split: pack.split.clone(),
+    };
+    Ok(payload_rule(
+        CAT_RULE_PACK,
+        key,
+        format!("rule pack {key} {}", pack.digest.as_deref().unwrap_or("(rules_dir)")),
+        canonical_json(&payload)?,
+    ))
+}
+
+/// The registry entries of the pack in force and the canary.
+///
+/// # Errors
+///
+/// The `serde_json` error when a payload cannot be serialised.
+pub fn rule_pack_rules(
+    active: &SyncedRulePack,
+    canary: Option<&SyncedRulePack>,
+) -> Result<Vec<Rule>, serde_json::Error> {
+    let mut rules = vec![rule_pack_to_rule("active", active)?];
+    if let Some(canary) = canary {
+        rules.push(rule_pack_to_rule("canary", canary)?);
+    }
+    Ok(rules)
+}
+
+fn synced_pack_entry(registry: &RuleRegistry, key: &str) -> Option<SyncedRulePack> {
+    use base64::Engine as _;
+    let rule = registry.get(&format!("{CAT_RULE_PACK}:{key}"))?;
+    let payload = payload_of(rule, CAT_RULE_PACK)?;
+    let decoded: RulePackPayload = match serde_json::from_str(payload) {
+        Ok(p) => p,
+        Err(e) => {
+            warn!("failed to decode the synced rule pack ({key}): {e}");
+            return None;
+        }
+    };
+    let mut files = crate::rule_pack::archive::PackFiles::new();
+    for (path, b64) in decoded.files {
+        match base64::engine::general_purpose::STANDARD.decode(b64) {
+            Ok(bytes) => {
+                files.insert(path, bytes);
+            }
+            Err(e) => {
+                warn!("failed to decode {path} of the synced rule pack ({key}): {e}");
+                return None;
+            }
+        }
+    }
+    Some(SyncedRulePack {
+        digest: decoded.digest,
+        files,
+        split: decoded.split,
+    })
+}
+
+/// The pack in force and the canary the Main publishes, or `None` when it
+/// publishes no rule pack (this node then keeps its own).
+#[must_use]
+pub fn synced_rule_pack(registry: &RuleRegistry) -> Option<(SyncedRulePack, Option<SyncedRulePack>)> {
+    let active = synced_pack_entry(registry, "active")?;
+    Some((active, synced_pack_entry(registry, "canary")))
 }
 
 // ─── Bot patterns ───────────────────────────────────────────────────────────────

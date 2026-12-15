@@ -13,10 +13,10 @@ use crate::models::{
     CreateSecurityEvent, CreateSemanticObservation, CreateSensitivePattern, CreateTunnel, CreateUrlRule,
     CreateWasmPlugin, CrowdSecConfigRow, CrowdSecDecisionRow, CrowdSecEventQuery, CrowdSecEventRow, CustomRule,
     GeoDistEntry, GeoStats, Host, HotlinkConfig, LabeledCount, LbBackend, NotificationConfig, NotificationLog,
-    RefreshToken, RuleOverride, SecurityEvent, SecurityEventQuery, SemanticObservation, SemanticObservationFilter,
-    SemanticObservationQuery, SensitivePattern, StatsOverview, TimeSeriesPoint, TopEntry, TunnelRow, UpdateBotPattern,
-    UpdateCertificatePem, UpdateHost, UpdateLbBackend, UpdateNotificationConfig, UpdateRuleOverride,
-    UpsertCrowdSecConfig, UpsertHotlinkConfig, WasmPluginRow,
+    PolicyHistoryRow, RefreshToken, RuleOverride, SecurityEvent, SecurityEventQuery, SemanticObservation,
+    SemanticObservationFilter, SemanticObservationQuery, SensitivePattern, StatsOverview, TimeSeriesPoint, TopEntry,
+    TunnelRow, UpdateBotPattern, UpdateCertificatePem, UpdateHost, UpdateLbBackend, UpdateNotificationConfig,
+    UpdateRuleOverride, UpsertCrowdSecConfig, UpsertHotlinkConfig, WasmPluginRow,
 };
 use crate::retention::{DEFAULT_DELETE_BATCH_SIZE, RetentionTable, prune_in_batches};
 use waf_common::LoadBalanceStrategy;
@@ -1763,6 +1763,58 @@ impl Database {
         .await?;
         tx.commit().await?;
         Ok(written)
+    }
+
+    /// Every kept earlier generation of `kind`, oldest first (B03).
+    pub async fn list_policy_history(&self, kind: &str) -> Result<Vec<PolicyHistoryRow>, StorageError> {
+        let rows = sqlx::query_as::<_, PolicyHistoryRow>(
+            "SELECT id, kind, generation, rules, created_at FROM policy_history WHERE kind = $1 ORDER BY id",
+        )
+        .bind(kind)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    /// Keep `rules` as the newest earlier generation of `kind`, and drop all
+    /// but the newest `keep` (B03).
+    pub async fn push_policy_history(
+        &self,
+        kind: &str,
+        generation: i64,
+        rules: &serde_json::Value,
+        keep: i64,
+    ) -> Result<(), StorageError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("INSERT INTO policy_history (kind, generation, rules) VALUES ($1, $2, $3)")
+            .bind(kind)
+            .bind(generation)
+            .bind(rules)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "DELETE FROM policy_history WHERE kind = $1 AND id NOT IN \
+             (SELECT id FROM policy_history WHERE kind = $1 ORDER BY id DESC LIMIT $2)",
+        )
+        .bind(kind)
+        .bind(keep)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Drop the newest kept generation of `kind` (a rollback restored it).
+    /// Returns whether one was kept.
+    pub async fn pop_policy_history(&self, kind: &str) -> Result<bool, StorageError> {
+        let r = sqlx::query(
+            "DELETE FROM policy_history WHERE id = \
+             (SELECT id FROM policy_history WHERE kind = $1 ORDER BY id DESC LIMIT 1)",
+        )
+        .bind(kind)
+        .execute(&self.pool)
+        .await?;
+        Ok(r.rows_affected() > 0)
     }
 
     pub async fn delete_rule_override(&self, id: i32) -> Result<bool, StorageError> {

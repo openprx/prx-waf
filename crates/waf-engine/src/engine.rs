@@ -190,7 +190,22 @@ pub struct WafEngine {
     /// subsystem it would otherwise rebuild anchors the restart shadow latch and
     /// the circuit breaker, both measured in minutes.
     semantic_payload: ArcSwapOption<String>,
-    owasp: Arc<OWASPCheck>,
+    /// The CRS pack in force (B03: swapped atomically by a reload, an
+    /// approval or a rollback). Shared with the response phase through
+    /// [`Self::crs_response_check`].
+    crs: Arc<ArcSwap<crate::rule_pack::live::CrsSlot>>,
+    /// A pack evaluated instead of the one in force on the requests its split
+    /// selects (B03).
+    crs_canary: ArcSwapOption<crate::rule_pack::live::CanarySlot>,
+    /// The operator override specs last applied, applied again to every pack
+    /// swapped in.
+    override_specs: ArcSwap<Vec<crate::checks::RuleOverrideSpec>>,
+    /// Installs and switches signed rule packs (B03); set once at start when
+    /// `[rule_packs] store_dir` is configured.
+    rule_packs: OnceLock<Arc<crate::rule_pack::RulePackManager>>,
+    /// Whether the "cluster publishes rule packs but no store" warning was
+    /// logged.
+    rule_pack_unsynced_warned: std::sync::atomic::AtomicBool,
     /// GeoIP-based access control check (Phase 17).
     geo_check: Arc<GeoCheck>,
     // ── Phase 6: `CrowdSec` ───────────────────────────────────────────────────
@@ -299,6 +314,7 @@ impl WafEngine {
         });
 
         let owasp = Arc::new(OWASPCheck::from_config(&config.owasp).with_audit_log(audit_log.clone()));
+        let crs = Arc::new(ArcSwap::from_pointee(crate::rule_pack::live::CrsSlot::new(owasp)));
         let geo_check = Arc::new(GeoCheck::new());
 
         // CC is a dedicated field (single counting point — see field docs).
@@ -356,7 +372,11 @@ impl WafEngine {
             header_checkers,
             content_security: ArcSwap::from_pointee(content_security),
             semantic_payload: ArcSwapOption::empty(),
-            owasp,
+            crs,
+            crs_canary: ArcSwapOption::empty(),
+            override_specs: ArcSwap::from_pointee(Vec::new()),
+            rule_packs: OnceLock::new(),
+            rule_pack_unsynced_warned: std::sync::atomic::AtomicBool::new(false),
             geo_check,
             crowdsec_checker: OnceLock::new(),
             appsec_client: OnceLock::new(),
@@ -418,22 +438,125 @@ impl WafEngine {
         &self.geo_check
     }
 
-    /// The CRS check, so the gateway can register it as a response-phase
-    /// detector.
-    ///
-    /// The **same** instance the request phase uses, deliberately: it carries
-    /// the compiled rule set, the configured scoring model and the audit-log
-    /// sink, and a second load would give the response phase a private copy of
-    /// all three.
-    pub const fn owasp_check(&self) -> &Arc<OWASPCheck> {
-        &self.owasp
+    /// The CRS pack in force: the rules, the scoring model and the audit
+    /// sink the request phase runs now. A reload, an approval or a rollback
+    /// replaces it (B03); a caller holding this keeps the pack it was handed.
+    pub fn owasp_check(&self) -> Arc<OWASPCheck> {
+        Arc::clone(&self.crs.load().check)
+    }
+
+    /// The CRS for the response phase: always the pack in force, read at
+    /// each response, so a swap reaches the response phase too.
+    pub fn crs_response_check(&self) -> crate::rule_pack::live::LiveCrsResponse {
+        crate::rule_pack::live::LiveCrsResponse::new(Arc::clone(&self.crs))
+    }
+
+    /// The pack in force with its counters (B03).
+    pub fn crs_active(&self) -> Arc<crate::rule_pack::live::CrsSlot> {
+        self.crs.load_full()
+    }
+
+    /// The canary pack with its split and counters, when one runs (B03).
+    pub fn crs_canary(&self) -> Option<Arc<crate::rule_pack::live::CanarySlot>> {
+        self.crs_canary.load_full()
+    }
+
+    /// What compiles a CRS pack the way this engine runs one: its scoring
+    /// model, policy settings and audit sink. Owned, for a blocking task.
+    pub fn crs_builder(&self) -> crate::rule_pack::CrsBuilder {
+        crate::rule_pack::CrsBuilder::new(self.config.owasp.clone(), self.audit_log.clone())
+    }
+
+    /// Put `check` in force (B03): the operator overrides in force are
+    /// applied to it first, then it is swapped in atomically. Requests in
+    /// flight finish on the pack they started with.
+    pub fn activate_crs(&self, check: OWASPCheck) {
+        let specs = self.override_specs.load();
+        if !specs.is_empty() {
+            check.load_overrides(&specs);
+        }
+        let slot = crate::rule_pack::live::CrsSlot::new(Arc::new(check));
+        info!(
+            digest = slot.digest.as_deref().unwrap_or("-"),
+            request_rules = slot.check.request_rule_count(),
+            response_rules = slot.check.response_rule_count(),
+            "CRS rule pack in force"
+        );
+        self.crs.store(Arc::new(slot));
+    }
+
+    /// Run `canary` (a pack and the requests it takes) beside the pack in
+    /// force, or stop the canary with `None` (B03).
+    pub fn set_crs_canary(&self, canary: Option<(OWASPCheck, crate::rule_pack::live::CanarySplit)>) {
+        let slot = canary.map(|(check, split)| {
+            let specs = self.override_specs.load();
+            if !specs.is_empty() {
+                check.load_overrides(&specs);
+            }
+            Arc::new(crate::rule_pack::live::CanarySlot {
+                slot: crate::rule_pack::live::CrsSlot::new(Arc::new(check)),
+                split,
+            })
+        });
+        self.crs_canary.store(slot);
+    }
+
+    /// Apply `specs` to the pack in force and the canary, and remember them
+    /// for every pack swapped in later.
+    fn load_override_specs(&self, specs: Vec<crate::checks::RuleOverrideSpec>) -> OverrideLoadReport {
+        let report = self.crs.load().check.load_overrides(&specs);
+        if let Some(canary) = self.crs_canary.load().as_ref() {
+            canary.slot.check.load_overrides(&specs);
+        }
+        self.override_specs.store(Arc::new(specs));
+        report
+    }
+
+    /// Install the rule pack manager (B03); a second call is ignored.
+    pub fn set_rule_pack_manager(&self, manager: Arc<crate::rule_pack::RulePackManager>) {
+        if self.rule_packs.set(manager).is_err() {
+            warn!("rule pack manager already set; ignoring");
+        }
+    }
+
+    /// The rule pack manager, when `[rule_packs] store_dir` is configured.
+    pub fn rule_pack_manager(&self) -> Option<Arc<crate::rule_pack::RulePackManager>> {
+        self.rule_packs.get().cloned()
+    }
+
+    /// Adopt the rule pack the cluster Main publishes (worker side, B03).
+    pub async fn apply_synced_rule_pack(&self) {
+        let Some(registry) = self.synced_registry.get() else {
+            return;
+        };
+        let Some((active, canary)) = crate::rules::cluster_policy::synced_rule_pack(&registry.read()) else {
+            return;
+        };
+        match self.rule_pack_manager() {
+            Some(manager) => manager.apply_synced(self, active, canary).await,
+            None => {
+                if !self
+                    .rule_pack_unsynced_warned
+                    .swap(true, std::sync::atomic::Ordering::Relaxed)
+                {
+                    warn!(
+                        "the cluster Main publishes CRS rule packs; set [rule_packs] store_dir and trusted_keys on \
+                         this node to run them (it keeps its own pack)"
+                    );
+                }
+            }
+        }
     }
 
     /// Whether the loaded CRS rule pack lets the process report ready (A10):
     /// complete or explicitly minimal, or degraded with `[owasp]
     /// ready_when_degraded = true`. A missing pack never is.
     pub fn rule_pack_ready(&self) -> bool {
-        self.owasp.pack().is_ready(self.config.owasp.ready_when_degraded)
+        self.crs
+            .load()
+            .check
+            .pack()
+            .is_ready(self.config.owasp.ready_when_degraded)
     }
 
     /// Reload all rules from the database
@@ -516,7 +639,7 @@ impl WafEngine {
         let total = rows.len();
         let specs = crate::rules::cluster_policy::override_specs(rows);
 
-        let report = self.owasp.load_overrides(&specs);
+        let report = self.load_override_specs(specs);
         debug!(
             "OWASP rule overrides reloaded: {} applied, {} unknown rule id(s), {} rows read",
             report.applied,
@@ -626,7 +749,7 @@ impl WafEngine {
         {
             return;
         }
-        let report = self.owasp.load_overrides(&incoming.specs);
+        let report = self.load_override_specs(incoming.specs);
         info!(
             applied = report.applied,
             unknown = report.unknown_rule_ids.len(),
@@ -1941,11 +2064,20 @@ impl WafEngine {
     ) -> CrsVerdict {
         let limits =
             CrsBodyLimits::from_config(&self.config.owasp).at_paranoia(ctx.host_config.defense_config.owasp_paranoia);
+        // B03: the canary pack when its split selects this request, else the
+        // pack in force; the same for every phase of one request.
+        let active = self.crs.load_full();
+        let canary = self.crs_canary.load_full();
+        let slot = crate::rule_pack::live::select(&active, canary.as_ref(), ctx);
+        let counted = ctx.host_config.defense_config.owasp_set;
         if body_window.is_none() || limits.is_off() || !ctx.host_config.defense_config.owasp_set {
-            return self
-                .owasp
-                .check_with_body(ctx, structured, body_window, Some(state.crs_head_mut()))
-                .map_or(CrsVerdict::Pass, CrsVerdict::Detected);
+            let result = slot
+                .check
+                .check_with_body(ctx, structured, body_window, Some(state.crs_head_mut()));
+            if counted {
+                slot.count(result.is_some());
+            }
+            return result.map_or(CrsVerdict::Pass, CrsVerdict::Detected);
         }
         if state.crs_body_budget_expired() {
             state.mark_degraded();
@@ -1965,9 +2097,10 @@ impl WafEngine {
             ctx.body_preview.len(),
             readings,
         );
-        let result = self
-            .owasp
+        let result = slot
+            .check
             .check_with_body_deadline(ctx, structured, body_window, Some(memo), Some(&mut deadline));
+        slot.count(result.is_some());
         let refused = deadline.finish();
         match result {
             Some(result) if refused => {

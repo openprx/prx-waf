@@ -50,6 +50,23 @@ pub struct PackManifest {
     pub request_rules: usize,
     /// Response-phase rules this engine compiles from it, at least.
     pub response_rules: usize,
+    /// The pack's version. Required for a pack installed at runtime (B03).
+    #[serde(default)]
+    pub version: Option<String>,
+    /// Every file of the pack with its SHA-256, covered by the pack's
+    /// signature. Required for a pack installed at runtime (B03).
+    #[serde(default)]
+    pub files: Vec<ManifestFile>,
+}
+
+/// One file a manifest lists (B03).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManifestFile {
+    /// `<name>.yaml` or `data/<name>`.
+    pub path: String,
+    /// SHA-256 of the file, 64 hex characters.
+    pub sha256: String,
 }
 
 /// Whether the loaded pack is the one the configuration asked for.
@@ -390,26 +407,32 @@ fn pack_files(dir: &Path) -> (Vec<PathBuf>, Vec<String>) {
 /// its length as eight little-endian bytes, and its bytes.
 fn digest_directory(dir: &Path) -> (Option<String>, usize, Vec<String>) {
     let (files, mut problems) = pack_files(dir);
-    let mut hasher = Sha256::new();
-    let mut files_hashed = 0usize;
-    for rel in &files {
-        match std::fs::read(dir.join(rel)) {
-            Ok(bytes) => {
-                hasher.update(rel.to_string_lossy().as_bytes());
-                hasher.update([0u8]);
-                hasher.update(u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_le_bytes());
-                hasher.update(&bytes);
-                files_hashed = files_hashed.saturating_add(1);
-            }
+    let mut read = Vec::with_capacity(files.len());
+    for rel in files {
+        match std::fs::read(dir.join(&rel)) {
+            Ok(bytes) => read.push((rel, bytes)),
             Err(e) => problems.push(format!("cannot read {} for the pack digest: {e}", rel.display())),
         }
     }
-    if files_hashed == 0 {
-        return (None, 0, problems);
+    let digest = digest_pack_entries(read.iter().map(|(rel, bytes)| (rel.as_path(), bytes.as_slice())));
+    (digest, read.len(), problems)
+}
+
+/// The pack digest over `entries` (relative path, bytes), in path order as
+/// [`Path`] orders them; `None` for no entry. The same value a directory
+/// holding exactly these files digests to (B03 names a pack by it).
+pub fn digest_pack_entries<'a>(entries: impl IntoIterator<Item = (&'a Path, &'a [u8])>) -> Option<String> {
+    let mut entries: Vec<(&Path, &[u8])> = entries.into_iter().collect();
+    if entries.is_empty() {
+        return None;
     }
-    (
-        Some(format!("sha256:{}", hex::encode(hasher.finalize()))),
-        files_hashed,
-        problems,
-    )
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+    let mut hasher = Sha256::new();
+    for (rel, bytes) in entries {
+        hasher.update(rel.to_string_lossy().as_bytes());
+        hasher.update([0u8]);
+        hasher.update(u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_le_bytes());
+        hasher.update(bytes);
+    }
+    Some(format!("sha256:{}", hex::encode(hasher.finalize())))
 }

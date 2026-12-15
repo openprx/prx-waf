@@ -42,6 +42,11 @@ use crate::notifications::{
     update_notification,
 };
 use crate::observations::{list_observations, observation_stats};
+/// Largest rule pack upload the route reads: the largest configurable
+/// `[rule_packs] max_pack_bytes` (10 MiB) plus slack; the manager enforces
+/// the configured limit.
+const RULE_PACK_UPLOAD_MAX: usize = 10 * 1024 * 1024 + 64 * 1024;
+
 use crate::plugins::{WASM_UPLOAD_MAX, delete_plugin, disable_plugin, enable_plugin, list_plugins, upload_plugin};
 use crate::rules::{
     create_rule_override, delete_rule_override, list_rule_overrides, reload_rules_overrides, rules_registry,
@@ -257,6 +262,31 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/cache", delete(cache_flush))
         .route("/api/cache/host/{host}", delete(cache_flush_host))
         .route("/api/cache/key", delete(cache_flush_key))
+        // Signed CRS rule packs (B03). The upload route takes a pack up to
+        // the largest configurable size; the manager enforces the configured
+        // one.
+        .route(
+            "/api/rule-packs",
+            get(crate::rule_packs::list_rule_packs)
+                .post(crate::rule_packs::upload_rule_pack)
+                .layer(DefaultBodyLimit::max(RULE_PACK_UPLOAD_MAX)),
+        )
+        .route("/api/rule-packs/{digest}", get(crate::rule_packs::get_rule_pack))
+        .route("/api/rule-packs/fetch", post(crate::rule_packs::fetch_rule_pack))
+        .route("/api/rule-packs/reload", post(crate::rule_packs::reload_rule_pack))
+        .route("/api/rule-packs/rollback", post(crate::rule_packs::rollback_rule_pack))
+        .route("/api/rule-packs/canary/promote", post(crate::rule_packs::promote_canary))
+        .route("/api/rule-packs/canary/abort", post(crate::rule_packs::abort_canary))
+        .route("/api/rule-packs/sources", post(crate::rule_packs::add_rule_pack_source))
+        .route(
+            "/api/rule-packs/sources/{name}",
+            delete(crate::rule_packs::remove_rule_pack_source),
+        )
+        .route(
+            "/api/rule-packs/{digest}/approve",
+            post(crate::rule_packs::approve_rule_pack),
+        )
+        .route("/api/rule-packs/{digest}/canary", post(crate::rule_packs::canary_rule_pack))
         // Cluster management
         .route("/api/cluster/token", post(generate_join_token))
         .route("/api/cluster/nodes/remove", post(remove_cluster_node))

@@ -54,7 +54,9 @@ use crate::engine::BodyWindow;
 mod ascii_classes;
 mod pack;
 
-pub use pack::{PACK_MANIFEST_FILE, PackManifest, RulePackInfo, RulePackSource, RulePackStatus};
+pub use pack::{
+    ManifestFile, PACK_MANIFEST_FILE, PackManifest, RulePackInfo, RulePackSource, RulePackStatus, digest_pack_entries,
+};
 
 /// How many contributing rules are named in the `detail` of a score-triggered
 /// block before the list is elided.
@@ -66,7 +68,7 @@ pub use pack::{PACK_MANIFEST_FILE, PackManifest, RulePackInfo, RulePackSource, R
 const MAX_NAMED_CONTRIBUTORS: usize = 12;
 
 /// Sub-directory of the rule set holding `pm_from_file` wordlists.
-const DATA_SUBDIR: &str = "data";
+pub(crate) const DATA_SUBDIR: &str = "data";
 
 /// Origin label used when rules come from an in-memory YAML string.
 const INLINE_ORIGIN: &str = "<inline yaml>";

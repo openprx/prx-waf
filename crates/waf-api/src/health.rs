@@ -106,7 +106,7 @@ pub async fn system_manifest(State(state): State<Arc<AppState>>) -> ApiResult<Js
         crate::build_info::VERSION,
         crate::build_info::git_sha(),
         "running",
-        state.engine.owasp_check(),
+        &state.engine.owasp_check(),
         &content_security,
     );
     Ok(Json(json!({ "success": true, "data": manifest })))
