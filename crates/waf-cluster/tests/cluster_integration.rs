@@ -28,7 +28,7 @@ use waf_common::config::{ClusterConfig, NodeRole};
 use waf_engine::{Rule, RuleRegistry, SyncedRuleStore, cluster_sync};
 
 mod common;
-use common::{TestPki, signature_forgery};
+use common::{TestPki, free_addr, node_socket, signature_forgery};
 
 // ─── Shared test helpers ───────────────────────────────────────────────────────
 
@@ -57,12 +57,6 @@ fn make_test_rule(id: &str) -> Rule {
         tags: vec![],
         metadata: HashMap::new(),
     }
-}
-
-/// Bind to a random available port on loopback and return its `SocketAddr`.
-fn random_loopback_addr() -> SocketAddr {
-    let listener = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind UDP");
-    listener.local_addr().expect("local_addr")
 }
 
 /// Build a minimal `ClusterConfig` pointing to the given listen address.
@@ -108,8 +102,8 @@ async fn two_nodes_connect_and_exchange_heartbeat() {
     install_crypto_provider();
 
     // ── Addresses ──────────────────────────────────────────────────────────
-    let server_addr = random_loopback_addr();
-    let client_addr = random_loopback_addr();
+    let server_addr = free_addr();
+    let client_addr = free_addr();
 
     // ── Shared cluster CA ──────────────────────────────────────────────────
     let ca = CertificateAuthority::generate(365).expect("CA generate");
@@ -143,7 +137,7 @@ async fn two_nodes_connect_and_exchange_heartbeat() {
 
     let server_state_srv = Arc::clone(&server_state);
     tokio::spawn(async move {
-        if let Err(e) = server.serve(server_state_srv).await {
+        if let Err(e) = server.serve_on(node_socket(server_addr), server_state_srv).await {
             tracing::error!("Server error: {e}");
         }
     });
@@ -392,7 +386,7 @@ async fn synced_rule_from_main_takes_effect_on_worker_request_path() {
         metadata,
     };
 
-    let main_state = make_node_state("main-dp", minimal_config(random_loopback_addr()));
+    let main_state = make_node_state("main-dp", minimal_config(free_addr()));
     main_state
         .record_rule_change(ChangeOp::Upsert, rule_id.clone(), Some(block_ip_rule.clone()))
         .await;
@@ -453,7 +447,7 @@ async fn synced_semantic_config_from_main_reaches_a_worker_with_none_of_its_own(
     let rule = cluster_sync::semantic_config_to_rule(&published).expect("encode semantic config");
     let rule_id = rule.id.clone();
 
-    let main_state = make_node_state("main-sem", minimal_config(random_loopback_addr()));
+    let main_state = make_node_state("main-sem", minimal_config(free_addr()));
     main_state
         .record_rule_change(ChangeOp::Upsert, rule_id.clone(), Some(rule))
         .await;
@@ -571,8 +565,8 @@ async fn rule_sync_falls_back_to_full_when_worker_too_far_behind() {
 async fn e2e_rule_sync_applied_only_from_authenticated_main() {
     install_crypto_provider();
 
-    let server_addr = random_loopback_addr();
-    let client_addr = random_loopback_addr();
+    let server_addr = free_addr();
+    let client_addr = free_addr();
 
     // B11: the worker verifies the Main's proof against the cluster CA, so the
     // nodes share a `TestPki` instead of a bare CA.
@@ -601,7 +595,7 @@ async fn e2e_rule_sync_applied_only_from_authenticated_main() {
     );
     let main_srv = Arc::clone(&main_state);
     tokio::spawn(async move {
-        if let Err(e) = server.serve(main_srv).await {
+        if let Err(e) = server.serve_on(node_socket(server_addr), main_srv).await {
             tracing::error!("e2e server error: {e}");
         }
     });
@@ -684,7 +678,7 @@ async fn e2e_forged_election_result_cannot_hijack_the_rule_registry() {
     install_crypto_provider();
     let pki = TestPki::new();
 
-    let victim_addr = random_loopback_addr();
+    let victim_addr = free_addr();
     let ca_cert_der = pki.ca().cert_der().expect("CA DER");
     let victim_cert = pki.node_cert("victim");
     let rogue_cert = pki.node_cert("rogue");
@@ -698,13 +692,13 @@ async fn e2e_forged_election_result_cannot_hijack_the_rule_registry() {
     );
     let victim_srv = Arc::clone(&victim_state);
     tokio::spawn(async move {
-        if let Err(e) = server.serve(victim_srv).await {
+        if let Err(e) = server.serve_on(node_socket(victim_addr), victim_srv).await {
             tracing::error!("victim server error: {e}");
         }
     });
     tokio::time::sleep(Duration::from_millis(60)).await;
 
-    let rogue_state = make_signing_node_state("rogue", minimal_config(random_loopback_addr()), &pki);
+    let rogue_state = make_signing_node_state("rogue", minimal_config(free_addr()), &pki);
     let (tx, rx) = mpsc::channel::<ClusterMessage>(16);
     let client = ClusterClient::new(
         victim_addr,
@@ -781,7 +775,7 @@ async fn e2e_minority_usurper_cannot_forge_a_quorum() {
     let pki = TestPki::new();
     let foreign = TestPki::new();
 
-    let victim_addr = random_loopback_addr();
+    let victim_addr = free_addr();
     let ca_cert_der = pki.ca().cert_der().expect("CA DER");
     let victim_cert = pki.node_cert("victim");
     let rogue_cert = pki.node_cert("rogue");
@@ -804,13 +798,13 @@ async fn e2e_minority_usurper_cannot_forge_a_quorum() {
     );
     let victim_srv = Arc::clone(&victim_state);
     tokio::spawn(async move {
-        if let Err(e) = server.serve(victim_srv).await {
+        if let Err(e) = server.serve_on(node_socket(victim_addr), victim_srv).await {
             tracing::error!("victim server error: {e}");
         }
     });
     tokio::time::sleep(Duration::from_millis(60)).await;
 
-    let mut rogue_cfg = minimal_config(random_loopback_addr());
+    let mut rogue_cfg = minimal_config(free_addr());
     rogue_cfg.members = ["victim", "rogue", "n3", "n4", "n5"]
         .into_iter()
         .map(String::from)
@@ -907,7 +901,7 @@ async fn e2e_proven_quorum_installs_the_new_main() {
     install_crypto_provider();
     let pki = TestPki::new();
 
-    let victim_addr = random_loopback_addr();
+    let victim_addr = free_addr();
     let ca_cert_der = pki.ca().cert_der().expect("CA DER");
     let victim_cert = pki.node_cert("follower");
     let winner_cert = pki.node_cert("winner");
@@ -930,13 +924,13 @@ async fn e2e_proven_quorum_installs_the_new_main() {
     );
     let follower_srv = Arc::clone(&follower_state);
     tokio::spawn(async move {
-        if let Err(e) = server.serve(follower_srv).await {
+        if let Err(e) = server.serve_on(node_socket(victim_addr), follower_srv).await {
             tracing::error!("follower server error: {e}");
         }
     });
     tokio::time::sleep(Duration::from_millis(60)).await;
 
-    let mut winner_cfg = minimal_config(random_loopback_addr());
+    let mut winner_cfg = minimal_config(free_addr());
     winner_cfg.members = members;
     let winner_state = make_signing_node_state("winner", winner_cfg, &pki);
     let (tx, rx) = mpsc::channel::<ClusterMessage>(16);
@@ -1006,7 +1000,7 @@ async fn e2e_proven_quorum_installs_the_new_main() {
 async fn e2e_worker_joins_main_with_a_token_and_syncs_rules() {
     install_crypto_provider();
 
-    let main_addr = random_loopback_addr();
+    let main_addr = free_addr();
     let pki = TestPki::new();
     let ca = pki.ca();
     let ca_cert_der = ca.cert_der().expect("CA DER");
@@ -1042,14 +1036,14 @@ async fn e2e_worker_joins_main_with_a_token_and_syncs_rules() {
     );
     let main_srv = Arc::clone(&main_state);
     tokio::spawn(async move {
-        if let Err(e) = server.serve(main_srv).await {
+        if let Err(e) = server.serve_on(node_socket(main_addr), main_srv).await {
             tracing::error!("join-main server error: {e}");
         }
     });
     tokio::time::sleep(Duration::from_millis(60)).await;
 
     // ── Worker: same token in its config, no Main known yet ────────────────
-    let mut worker_cfg = minimal_config(random_loopback_addr());
+    let mut worker_cfg = minimal_config(free_addr());
     worker_cfg.join_token = token;
     let worker_state = make_signing_node_state("join-worker", worker_cfg, &pki);
     assert!(worker_state.main_node_id().await.is_none());

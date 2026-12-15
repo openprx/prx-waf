@@ -6,7 +6,7 @@
 //! The scenarios are rebuilt from the cluster audit findings CL-01, CL-02,
 //! CL-06 and CL-08 and the takeover walk-through (V3 steps 1-8). Ids follow
 //! the design's test table (T*, P*). The end-to-end tests run real nodes
-//! (`run_with_certificates`, each in its own runtime) over loopback QUIC with
+//! (`run_with_socket`, each in its own runtime) over loopback QUIC with
 //! mTLS; the rogue member is either a `ClusterClient` driven by the test or a
 //! scripted QUIC server (`common::RogueServer`).
 #![allow(
@@ -41,7 +41,7 @@ use waf_engine::{Rule, SyncedRuleStore, cluster_sync};
 mod common;
 use common::{
     LiveNode, LogCapture, RogueReply, RogueServer, TestPki, UdpProxy, cluster_counter, free_addr, global_log,
-    node_config, now_ms, wait_until,
+    node_config, node_socket, now_ms, wait_until,
 };
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -927,7 +927,7 @@ async fn t15_pinned_seed_redirect_is_refused() {
     );
     let c_for_server = Arc::clone(&c_state);
     let server_task = tokio::spawn(async move {
-        let _ = server.serve(c_for_server).await;
+        let _ = server.serve_on(node_socket(addr_c), c_for_server).await;
     });
     tokio::time::sleep(Duration::from_millis(100)).await;
 
@@ -1162,7 +1162,7 @@ async fn p9_self_dial_ends_the_client_task() {
     );
     let a_server = Arc::clone(&a);
     let server_task = tokio::spawn(async move {
-        let _ = server.serve(a_server).await;
+        let _ = server.serve_on(node_socket(addr), a_server).await;
     });
     tokio::time::sleep(Duration::from_millis(100)).await;
 

@@ -1,9 +1,10 @@
 //! Shared cluster-PKI helpers for the integration tests.
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -175,10 +176,40 @@ pub fn cluster_counter(limit: &str) -> u64 {
         .unwrap_or_default()
 }
 
-/// A loopback UDP address that was free a moment ago.
+/// The sockets [`free_addr`] reserved, until a node serves on them.
+static RESERVED: LazyLock<Mutex<HashMap<SocketAddr, std::net::UdpSocket>>> = LazyLock::new(Mutex::default);
+
+/// A loopback UDP address reserved for a node of this test process.
+///
+/// The socket stays bound until [`node_socket`] hands it to the node that
+/// serves the address. A port picked by binding and releasing it could be
+/// taken by any other socket (another node's client endpoint, another test
+/// process) before the node binds it again, and that node would then never
+/// serve. An address no node serves stays reserved, and silent, until the
+/// process exits.
 pub fn free_addr() -> SocketAddr {
     let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind UDP");
-    sock.local_addr().expect("local_addr")
+    let addr = sock.local_addr().expect("local_addr");
+    RESERVED.lock().insert(addr, sock);
+    addr
+}
+
+/// The socket a node serves `addr` on: the one [`free_addr`] reserved, or, for
+/// a node restarted on the address its stopped predecessor held, the address
+/// bound again once the predecessor has released it.
+pub fn node_socket(addr: SocketAddr) -> std::net::UdpSocket {
+    let reserved = RESERVED.lock().remove(&addr);
+    if let Some(sock) = reserved {
+        return sock;
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let bound = std::net::UdpSocket::bind(addr);
+        if bound.is_ok() || std::time::Instant::now() >= deadline {
+            return bound.expect("the address of a restarted node is released by its predecessor");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// Wall-clock Unix milliseconds, as the cluster uses them.
@@ -234,7 +265,7 @@ where
     }
 }
 
-/// A cluster node running every service (`run_with_certificates`) in its own
+/// A cluster node running every service (`run_with_socket`) in its own
 /// tokio runtime, so a test can stop it the way a crash would: every task and
 /// socket of the node goes away at once, without a goodbye on the wire.
 pub struct LiveNode {
@@ -255,6 +286,7 @@ impl LiveNode {
     /// validates join tokens.
     pub fn start_with_state(pki: &TestPki, state: Arc<NodeState>) -> Self {
         let addr: SocketAddr = state.config.listen_addr.parse().expect("listen addr");
+        let socket = node_socket(addr);
         if state.config.role == "main" {
             *state.ca_key_pem.lock() = Some(pki.ca().key_pem().to_string());
         }
@@ -267,7 +299,7 @@ impl LiveNode {
             .expect("node runtime");
         let run_state = Arc::clone(&state);
         runtime.spawn(async move {
-            if let Err(e) = waf_cluster::run_with_certificates(run_state, addr, ca_der, cert).await {
+            if let Err(e) = waf_cluster::run_with_socket(run_state, socket, ca_der, cert).await {
                 tracing::error!("live node stopped: {e}");
             }
         });

@@ -1,7 +1,7 @@
 //! B08: policy generations, acknowledgements, catch-up, failover and rollback
 //! across real nodes.
 //!
-//! Every test runs three nodes (`run_with_certificates`, each in its own
+//! Every test runs three nodes (`run_with_socket`, each in its own
 //! runtime) over loopback QUIC with mTLS in a pinned mesh, pulling every
 //! 200 ms. Convergence is read the way an operator reads it: the Main's
 //! `policy_status`, where every node acknowledges the Main's generation and

@@ -197,6 +197,51 @@ pub async fn run_with_certificates(
     ca_cert_der: CertificateDer<'static>,
     node_cert: NodeCertificate,
 ) -> Result<()> {
+    run_services(node_state, Listener::Addr(listen_addr), ca_cert_der, node_cert).await
+}
+
+/// [`run_with_certificates`] with the QUIC server on a UDP socket the caller
+/// has already bound; the node listens on the socket's address.
+///
+/// A caller that must hold its port from the moment it is chosen uses this:
+/// an in-process cluster picks every node's address before it builds the
+/// nodes, because each node's seeds name the others. A port picked by binding
+/// and releasing it can be taken by any other socket before the node binds it
+/// again, and that node then never serves.
+///
+/// # Errors
+///
+/// As [`run_with_certificates`], and when the socket's address cannot be read.
+pub async fn run_with_socket(
+    node_state: Arc<NodeState>,
+    socket: std::net::UdpSocket,
+    ca_cert_der: CertificateDer<'static>,
+    node_cert: NodeCertificate,
+) -> Result<()> {
+    run_services(node_state, Listener::Socket(socket), ca_cert_der, node_cert).await
+}
+
+/// Where the cluster QUIC server listens.
+enum Listener {
+    /// Bound by the server when it starts.
+    Addr(SocketAddr),
+    /// Already bound by the caller.
+    Socket(std::net::UdpSocket),
+}
+
+/// The body of [`run_with_certificates`] and [`run_with_socket`].
+async fn run_services(
+    node_state: Arc<NodeState>,
+    listener: Listener,
+    ca_cert_der: CertificateDer<'static>,
+    node_cert: NodeCertificate,
+) -> Result<()> {
+    let listen_addr = match &listener {
+        Listener::Addr(addr) => *addr,
+        Listener::Socket(socket) => socket
+            .local_addr()
+            .context("failed to read the address of the cluster socket")?,
+    };
     validate_cluster_topology(&node_state.config, &node_state.node_id)?;
 
     // ── Election signing identity (H-12) ─────────────────────────────────
@@ -332,7 +377,10 @@ pub async fn run_with_certificates(
 
     let server = ClusterServer::new(listen_addr, ca_cert_der, node_cert.cert_pem, node_cert.key_pem);
 
-    server.serve(node_state).await
+    match listener {
+        Listener::Addr(_) => server.serve(node_state).await,
+        Listener::Socket(socket) => server.serve_on(socket, node_state).await,
+    }
 }
 
 /// Give a configured Main its genesis proof (B11): a CA-key signature over a

@@ -79,41 +79,67 @@ impl ClusterServer {
         Ok(tls_config)
     }
 
+    /// The QUIC server configuration: mTLS with the cluster CA.
+    fn server_config(&self) -> Result<quinn::ServerConfig> {
+        let tls_config = self.build_tls_config()?;
+        let quic_config = quinn::crypto::rustls::QuicServerConfig::try_from(tls_config)
+            .map_err(|e| anyhow::anyhow!("QUIC server TLS config error: {e:?}"))?;
+        Ok(quinn::ServerConfig::with_crypto(Arc::new(quic_config)))
+    }
+
     /// Start accepting inbound QUIC connections from peer nodes.
     ///
     /// Runs forever; returns only on fatal error.
     pub async fn serve(self, node_state: Arc<NodeState>) -> Result<()> {
-        let tls_config = self.build_tls_config()?;
-        let quic_config = quinn::crypto::rustls::QuicServerConfig::try_from(tls_config)
-            .map_err(|e| anyhow::anyhow!("QUIC server TLS config error: {e:?}"))?;
-        let server_config = quinn::ServerConfig::with_crypto(Arc::new(quic_config));
-
+        let server_config = self.server_config()?;
         let endpoint =
             quinn::Endpoint::server(server_config, self.listen_addr).context("failed to bind QUIC cluster endpoint")?;
-
         info!(addr = %self.listen_addr, "Cluster QUIC mTLS server listening");
+        accept_loop(endpoint, node_state).await
+    }
 
-        while let Some(incoming) = endpoint.accept().await {
-            let state = Arc::clone(&node_state);
-            tokio::spawn(async move {
-                match incoming.await {
-                    Ok(conn) => {
-                        if let Err(e) = handle_peer_connection(conn, state).await {
-                            warn!("Cluster peer connection error: {e}");
-                        }
-                    }
-                    Err(e) => warn!("QUIC cluster accept error: {e}"),
-                }
-            });
-        }
-
-        Ok(())
+    /// [`Self::serve`] on a UDP socket the caller has already bound, instead
+    /// of binding `listen_addr` here.
+    ///
+    /// The caller holds the port from the moment it is chosen until the
+    /// server owns it, so nothing else can take it in between: an in-process
+    /// cluster in a test picks its ports before it builds its nodes, and every
+    /// node's seeds must name them.
+    pub async fn serve_on(self, socket: std::net::UdpSocket, node_state: Arc<NodeState>) -> Result<()> {
+        let server_config = self.server_config()?;
+        let addr = socket
+            .local_addr()
+            .context("failed to read the cluster socket address")?;
+        let runtime = quinn::default_runtime().context("no async runtime for the QUIC cluster endpoint")?;
+        let endpoint = quinn::Endpoint::new(quinn::EndpointConfig::default(), Some(server_config), socket, runtime)
+            .context("failed to open the QUIC cluster endpoint on the bound socket")?;
+        info!(%addr, "Cluster QUIC mTLS server listening");
+        accept_loop(endpoint, node_state).await
     }
 
     /// Returns the configured listen address.
     pub const fn listen_addr(&self) -> SocketAddr {
         self.listen_addr
     }
+}
+
+/// Accept inbound connections on `endpoint` until it closes.
+async fn accept_loop(endpoint: quinn::Endpoint, node_state: Arc<NodeState>) -> Result<()> {
+    while let Some(incoming) = endpoint.accept().await {
+        let state = Arc::clone(&node_state);
+        tokio::spawn(async move {
+            match incoming.await {
+                Ok(conn) => {
+                    if let Err(e) = handle_peer_connection(conn, state).await {
+                        warn!("Cluster peer connection error: {e}");
+                    }
+                }
+                Err(e) => warn!("QUIC cluster accept error: {e}"),
+            }
+        });
+    }
+
+    Ok(())
 }
 
 /// Handle a single authenticated peer connection.
@@ -566,6 +592,42 @@ mod tests {
             ..ClusterConfig::default()
         };
         Arc::new(NodeState::new(cfg, StorageMode::Full).expect("NodeState::new"))
+    }
+
+    /// A server for `addr` with fresh certificate material.
+    fn server_for(addr: SocketAddr) -> ClusterServer {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let ca = crate::crypto::ca::CertificateAuthority::generate(1).expect("CA");
+        let cert = crate::crypto::node_cert::NodeCertificate::generate("srv", &ca, 1).expect("node cert");
+        ClusterServer::new(addr, ca.cert_der().expect("CA DER"), cert.cert_pem, cert.key_pem)
+    }
+
+    #[tokio::test]
+    async fn serve_reports_a_listen_address_that_is_taken() {
+        let held = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+        let addr = held.local_addr().expect("addr");
+        let err = server_for(addr)
+            .serve(node("srv"))
+            .await
+            .expect_err("the address is taken");
+        assert!(
+            format!("{err:#}").contains("failed to bind QUIC cluster endpoint"),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn serve_on_serves_on_the_socket_it_is_handed() {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+        let addr = socket.local_addr().expect("addr");
+        let task = tokio::spawn(server_for(addr).serve_on(socket, node("srv")));
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!task.is_finished(), "the server keeps serving on the handed socket");
+        assert!(
+            std::net::UdpSocket::bind(addr).is_err(),
+            "the server holds the port it was handed"
+        );
+        task.abort();
     }
 
     /// A node wired to a signing identity minted under `pki`.

@@ -22,11 +22,16 @@ use waf_engine::PolicyKind;
 use waf_engine::cluster_policy::{certificate_to_rule, site_to_rule};
 use waf_storage::models::Certificate;
 
-fn free_addr() -> SocketAddr {
-    std::net::UdpSocket::bind("127.0.0.1:0")
-        .expect("bind")
-        .local_addr()
-        .expect("addr")
+/// A loopback UDP socket for one node to serve on, with its address.
+///
+/// The test holds the socket from the moment its port is chosen until the node
+/// serves on it: a port picked by binding and releasing it can be taken by any
+/// other socket before the node binds it again, and that node then never
+/// serves (a Main that never serves leaves the worker nothing to pull from).
+fn node_socket() -> (std::net::UdpSocket, SocketAddr) {
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+    let addr = socket.local_addr().expect("addr");
+    (socket, addr)
 }
 
 fn config(id: &str, role: &str, listen: SocketAddr, seeds: Vec<String>, token: String) -> ClusterConfig {
@@ -45,12 +50,12 @@ fn config(id: &str, role: &str, listen: SocketAddr, seeds: Vec<String>, token: S
     cfg
 }
 
-fn run(state: &Arc<NodeState>, ca: &CertificateAuthority, listen: SocketAddr) {
+fn run(state: &Arc<NodeState>, ca: &CertificateAuthority, socket: std::net::UdpSocket) {
     let cert = NodeCertificate::generate(&state.node_id, ca, 30).expect("node cert");
     let ca_der = ca.cert_der().expect("CA DER");
     let state = Arc::clone(state);
     tokio::spawn(async move {
-        if let Err(e) = waf_cluster::run_with_certificates(state, listen, ca_der, cert).await {
+        if let Err(e) = waf_cluster::run_with_socket(state, socket, ca_der, cert).await {
             tracing::error!("node stopped: {e}");
         }
     });
@@ -99,7 +104,7 @@ async fn wait_until<F: FnMut() -> bool>(mut check: F) -> bool {
 async fn sites_and_certificates_reach_the_worker() {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let ca = CertificateAuthority::generate(30).expect("CA");
-    let (main_addr, worker_addr) = (free_addr(), free_addr());
+    let ((main_socket, main_addr), (worker_socket, worker_addr)) = (node_socket(), node_socket());
 
     let main = Arc::new(
         NodeState::new(
@@ -141,8 +146,8 @@ async fn sites_and_certificates_reach_the_worker() {
         Some(Arc::clone(&certs)),
     )));
 
-    run(&main, &ca, main_addr);
-    run(&worker, &ca, worker_addr);
+    run(&main, &ca, main_socket);
+    run(&worker, &ca, worker_socket);
 
     let site = HostConfig {
         code: "site-1".to_owned(),
