@@ -618,20 +618,25 @@ fn the_api_refuses_hosts_that_do_not_resolve() -> TestResult {
     let app = api(state(&db, &engine, &sites));
 
     // A new site whose upstream does not resolve: refused, nothing stored.
-    let before = rt.block_on(db.list_hosts())?.len();
+    // Sibling tests share the database and add hosts in parallel, so check
+    // for this run's unique hostname rather than comparing row counts.
+    let bad_site = format!("bad-{site}");
     let (status, reply) = call_status(
         &app,
         "POST",
         "/api/hosts",
         &json!({
-            "host": format!("bad-{site}"), "port": 80, "ssl": false, "guard_status": true,
+            "host": bad_site, "port": 80, "ssl": false, "guard_status": true,
             "remote_host": "origin.invalid", "remote_port": 8080,
             "start_status": true, "log_only_mode": false
         }),
     )?;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
     assert!(reply.to_string().contains("does not resolve"), "{reply}");
-    assert_eq!(rt.block_on(db.list_hosts())?.len(), before, "nothing is stored");
+    assert!(
+        !rt.block_on(db.list_hosts())?.iter().any(|host| host.host == bad_site),
+        "nothing is stored"
+    );
 
     let (host_id, code) = create_site(&app, &site, &origin_a)?;
     let (status, reply) = call_status(
