@@ -5,9 +5,9 @@
 
       <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <!-- LB Backends -->
-        <div class="bg-white rounded-xl shadow-sm p-4">
+        <section aria-labelledby="cc-backends-title" class="bg-white rounded-xl shadow-sm p-4">
           <div class="flex items-center justify-between mb-3">
-            <h3 class="text-sm font-semibold text-gray-700">{{ $t('ccProtection.backends') }}</h3>
+            <h3 id="cc-backends-title" class="text-sm font-semibold text-gray-700">{{ $t('ccProtection.backends') }}</h3>
             <button @click="showBackendForm = !showBackendForm" class="text-xs text-blue-600">{{ $t('ccProtection.addBackend') }}</button>
           </div>
 
@@ -33,13 +33,13 @@
             </div>
             <p v-if="!backends.length" class="text-xs text-gray-400 text-center py-2">{{ $t('ccProtection.noBackends') }}</p>
           </div>
-        </div>
+        </section>
 
         <!-- Hotlink Config -->
-        <div class="bg-white rounded-xl shadow-sm p-4">
-          <h3 class="text-sm font-semibold text-gray-700 mb-3">{{ $t('ccProtection.hotlink') }}</h3>
+        <section aria-labelledby="cc-hotlink-title" class="bg-white rounded-xl shadow-sm p-4">
+          <h3 id="cc-hotlink-title" class="text-sm font-semibold text-gray-700 mb-3">{{ $t('ccProtection.hotlink') }}</h3>
           <div class="space-y-3">
-            <input v-model="hotlinkForm.host_code" :placeholder="$t('ccProtection.hostCode')" class="input text-sm w-full" />
+            <input v-model="hotlinkForm.host_code" :placeholder="$t('ccProtection.hostCode')" :aria-label="$t('ccProtection.hostCode')" class="input text-sm w-full" />
             <div class="flex items-center gap-3">
               <label class="flex items-center gap-1 text-sm">
                 <input type="checkbox" v-model="hotlinkForm.enabled" />
@@ -50,16 +50,16 @@
                 {{ $t('ccProtection.allowEmptyReferer') }}
               </label>
             </div>
-            <input v-model="hotlinkForm.redirect_url" :placeholder="$t('ccProtection.redirectUrl')" class="input text-sm w-full" />
-            <button @click="saveHotlink" class="btn-primary text-sm">{{ $t('common.save') }}</button>
+            <input v-model="hotlinkForm.redirect_url" :placeholder="$t('ccProtection.redirectUrl')" :aria-label="$t('ccProtection.redirectUrl')" class="input text-sm w-full" />
+            <button type="button" @click="saveHotlink" class="btn-primary text-sm">{{ $t('common.save') }}</button>
           </div>
-        </div>
+        </section>
       </div>
 
       <!-- Rate-limit policies (B06) -->
-      <div class="bg-white rounded-xl shadow-sm p-4 mt-6">
+      <section aria-labelledby="cc-ratelimits-title" class="bg-white rounded-xl shadow-sm p-4 mt-6">
         <div class="flex flex-wrap items-center justify-between gap-3 mb-1">
-          <h3 class="text-sm font-semibold text-gray-700">{{ $t('ccProtection.rateLimits') }}</h3>
+          <h3 id="cc-ratelimits-title" class="text-sm font-semibold text-gray-700">{{ $t('ccProtection.rateLimits') }}</h3>
           <label class="flex items-center gap-2 text-sm">
             <span class="text-gray-600">{{ $t('ccProtection.site') }}</span>
             <select v-model="rlHost" @change="loadRateLimits" class="input text-sm" :aria-label="$t('ccProtection.site')">
@@ -165,11 +165,11 @@
           </div>
 
           <div class="flex items-center gap-3 mt-4">
-            <button @click="saveRateLimits" :disabled="rlSaving" class="btn-primary text-sm">{{ $t('ccProtection.saveRateLimits') }}</button>
+            <button type="button" @click="saveRateLimits" :disabled="rlSaving" class="btn-primary text-sm">{{ $t('ccProtection.saveRateLimits') }}</button>
             <span v-if="rlMessage" role="status" :class="rlError ? 'text-red-600' : 'text-green-600'" class="text-xs">{{ rlMessage }}</span>
           </div>
         </template>
-      </div>
+      </section>
     </div>
   </Layout>
 </template>
