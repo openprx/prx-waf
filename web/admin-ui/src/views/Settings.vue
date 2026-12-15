@@ -22,8 +22,7 @@
           <div>
             <p class="text-gray-500">{{ $t('settings.rules') }}</p>
             <p class="font-medium">
-              IPs: {{ status.rules?.allow_ips + status.rules?.block_ips }}
-              / URLs: {{ status.rules?.allow_urls + status.rules?.block_urls }}
+              {{ $t('settings.ruleCounts', { ips: status.rules?.allow_ips + status.rules?.block_ips, urls: status.rules?.allow_urls + status.rules?.block_urls }) }}
             </p>
           </div>
         </div>
@@ -59,15 +58,14 @@
       <div class="bg-white rounded-xl shadow-sm p-4">
         <h3 class="text-sm font-semibold text-gray-700 mb-3">{{ $t('settings.configuration') }}</h3>
         <div class="space-y-2 text-sm text-gray-600">
-          <p>API endpoint: <code class="bg-gray-100 px-1 rounded">http://&lt;host&gt;:9527</code></p>
-          <p>Admin UI: <code class="bg-gray-100 px-1 rounded">http://&lt;host&gt;:9527/ui/</code></p>
-          <p>WebSocket events: <code class="bg-gray-100 px-1 rounded">ws://&lt;host&gt;:9527/ws/events?token=JWT</code></p>
-          <p>WebSocket logs: <code class="bg-gray-100 px-1 rounded">ws://&lt;host&gt;:9527/ws/logs?token=JWT</code></p>
-          <p class="text-xs text-gray-400 mt-3">
-            Set <code class="bg-gray-100 px-1 rounded">JWT_SECRET</code> and
-            <code class="bg-gray-100 px-1 rounded">MASTER_KEY</code> environment variables
-            for production security.
-          </p>
+          <p>{{ $t('settings.apiEndpoint') }}: <code class="bg-gray-100 px-1 rounded">http://&lt;host&gt;:9527</code></p>
+          <p>{{ $t('settings.adminUi') }}: <code class="bg-gray-100 px-1 rounded">http://&lt;host&gt;:9527/ui/</code></p>
+          <p>{{ $t('settings.wsEvents') }}: <code class="bg-gray-100 px-1 rounded">ws://&lt;host&gt;:9527/ws/events?token=JWT</code></p>
+          <p>{{ $t('settings.wsLogs') }}: <code class="bg-gray-100 px-1 rounded">ws://&lt;host&gt;:9527/ws/logs?token=JWT</code></p>
+          <i18n-t keypath="settings.productionHint" tag="p" class="text-xs text-gray-400 mt-3">
+            <template #jwt><code class="bg-gray-100 px-1 rounded">JWT_SECRET</code></template>
+            <template #master><code class="bg-gray-100 px-1 rounded">MASTER_KEY</code></template>
+          </i18n-t>
         </div>
       </div>
     </div>

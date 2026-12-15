@@ -13,7 +13,7 @@
           <input v-model="form.host" :placeholder="$t('hosts.hostname')" class="input" />
           <input v-model.number="form.port" :placeholder="$t('hosts.port')" type="number" class="input" />
           <input v-model="form.remote_host" :placeholder="$t('hosts.upstream')" class="input" />
-          <input v-model.number="form.remote_port" placeholder="Upstream port" type="number" class="input" />
+          <input v-model.number="form.remote_port" :placeholder="$t('hosts.upstreamPort')" type="number" class="input" />
           <input v-model="form.remarks" :placeholder="$t('hosts.remarks')" class="input col-span-2" />
         </div>
         <div class="flex gap-3 mt-3">

@@ -85,9 +85,9 @@
 
         <!-- Footer: master rules version -->
         <p class="mt-3 text-xs text-gray-500">
-          Master rules version: <span class="font-mono">{{ status.rules_version }}</span>
-          · Config version: <span class="font-mono">{{ status.config_version }}</span>
-          · Term: <span class="font-mono">{{ status.term }}</span>
+          {{ $t('cluster.mainRulesVersion') }}: <span class="font-mono">{{ status.rules_version }}</span>
+          · {{ $t('cluster.configVersion') }}: <span class="font-mono">{{ status.config_version }}</span>
+          · {{ $t('cluster.term') }}: <span class="font-mono">{{ status.term }}</span>
         </p>
       </template>
     </div>

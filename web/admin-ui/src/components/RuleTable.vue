@@ -4,14 +4,14 @@
       <h3 class="text-sm font-semibold" :class="color === 'green' ? 'text-green-700' : 'text-red-700'">
         {{ title }}
       </h3>
-      <button @click="showAdd = !showAdd" class="text-xs text-blue-600 hover:text-blue-800">+ Add</button>
+      <button @click="showAdd = !showAdd" class="text-xs text-blue-600 hover:text-blue-800">+ {{ $t('common.add') }}</button>
     </div>
 
     <!-- Add form -->
     <div v-if="showAdd" class="flex gap-2 mb-3">
       <input v-model="newValue" :placeholder="fieldLabel" class="input flex-1 text-sm" />
-      <input v-model="newHostCode" placeholder="Host code (optional)" class="input text-sm w-40" />
-      <button @click="addRow" class="btn-primary text-xs">Add</button>
+      <input v-model="newHostCode" :placeholder="$t('common.hostCodeOptional')" class="input text-sm w-40" />
+      <button @click="addRow" class="btn-primary text-xs">{{ $t('common.add') }}</button>
     </div>
 
     <!-- List -->
@@ -27,7 +27,7 @@
           <button @click="$emit('delete', row.id)" class="text-red-500 hover:text-red-700">✕</button>
         </div>
       </div>
-      <p v-if="!rows.length" class="text-xs text-gray-400 text-center py-2">Empty</p>
+      <p v-if="!rows.length" class="text-xs text-gray-400 text-center py-2">{{ $t('common.noData') }}</p>
     </div>
   </div>
 </template>

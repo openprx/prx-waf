@@ -89,7 +89,7 @@
               <tr v-if="expanded.has(o.id)" class="bg-gray-50">
                 <td></td>
                 <td colspan="7" class="px-4 py-3">
-                  <div class="text-xs text-gray-500 mb-2 font-mono">{{ $t('observations.reqId') }}: {{ o.req_id }} · schema v{{ o.schema_version }} · {{ o.pipeline }}</div>
+                  <div class="text-xs text-gray-500 mb-2 font-mono">{{ $t('observations.reqId') }}: {{ o.req_id }} · {{ $t('observations.schemaVersion', { v: o.schema_version }) }} · {{ o.pipeline }}</div>
                   <table v-if="o.signals.length" class="w-full text-xs border border-gray-200 rounded">
                     <thead class="bg-gray-100">
                       <tr>
