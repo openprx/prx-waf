@@ -1022,6 +1022,20 @@ impl RulesConfig {
             }
         }
     }
+
+    /// Why [`Self::dir`] cannot be read, naming the resolved path, or `None`
+    /// when it is a directory or not configured (no configuration file).
+    #[must_use]
+    pub fn dir_problem(&self) -> Option<String> {
+        let dir = self.dir.as_deref()?;
+        if dir.is_dir() {
+            None
+        } else if dir.exists() {
+            Some(format!("[rules] dir {} is not a directory", dir.display()))
+        } else {
+            Some(format!("[rules] dir {} does not exist", dir.display()))
+        }
+    }
 }
 
 /// `path` as written when absolute, else joined onto `base`; normalized.
@@ -4041,6 +4055,39 @@ mod rule_pack_location_tests {
         assert_eq!(rules.dir, None, "no configuration file, no directory");
         rules.resolve_paths(config);
         assert_eq!(rules.dir, Some(PathBuf::from("/srv/waf/rules")));
+    }
+
+    /// A missing or non-directory `[rules] dir` is named with its path.
+    #[test]
+    fn a_rules_dir_that_cannot_be_read_is_named() {
+        let tmp = std::env::temp_dir();
+        let present = RulesConfig {
+            dir: Some(tmp.clone()),
+            ..RulesConfig::default()
+        };
+        assert_eq!(present.dir_problem(), None);
+        assert_eq!(RulesConfig::default().dir_problem(), None, "no configuration file");
+
+        let missing = tmp.join("prx-waf-no-such-rules-dir-4f1c");
+        let problem = RulesConfig {
+            dir: Some(missing.clone()),
+            ..RulesConfig::default()
+        }
+        .dir_problem()
+        .expect("missing");
+        assert!(problem.contains(&missing.display().to_string()), "{problem}");
+        assert!(problem.ends_with("does not exist"), "{problem}");
+
+        let file = tmp.join(format!("prx-waf-rules-dir-file-{}", std::process::id()));
+        std::fs::write(&file, b"x").expect("write");
+        let problem = RulesConfig {
+            dir: Some(file.clone()),
+            ..RulesConfig::default()
+        }
+        .dir_problem()
+        .expect("a file");
+        std::fs::remove_file(&file).expect("remove");
+        assert!(problem.ends_with("is not a directory"), "{problem}");
     }
 
     /// The `[owasp]` keys parse from TOML; the pack name is lowercase.

@@ -1081,6 +1081,14 @@ async fn run_rules_cmd(cmd: RulesCommands, config: &AppConfig) -> anyhow::Result
                     .map_or("no manifest", |m| m.upstream.as_deref().unwrap_or(m.name.as_str())),
                 pack.status
             );
+            match config.rules.dir_problem() {
+                Some(problem) => println!("  Rules dir: {problem}"),
+                None => {
+                    if let Some(dir) = &config.rules.dir {
+                        println!("  Rules dir: {}", dir.display());
+                    }
+                }
+            }
             println!("  Declared:  {:>5}  (rules read from the rule pack)", summary.attempted);
             println!(
                 "  Enforced:  {:>5}  (compiled into a matcher this WAF runs)",
@@ -2951,6 +2959,16 @@ fn app_config_to_crowdsec(config: &AppConfig) -> CrowdSecConfig {
 fn run_server(config: &AppConfig, taking_over: bool) -> anyhow::Result<()> {
     use pingora_core::server::Server;
     use pingora_core::server::configuration::Opt;
+
+    // The proxy itself enforces the CRS pack (`[owasp] rules_dir`), not the
+    // files of `[rules] dir`; a directory that cannot be read is still a
+    // configuration error the operator has to see, with the path it resolved to.
+    if let Some(problem) = config.rules.dir_problem() {
+        tracing::error!(
+            "{problem}: no rule file kept there is found (`rules validate`, rule files outside the CRS pack). Set \
+             [rules] dir relative to the configuration file, or PRXWAF_RULES_DIR, to an existing directory"
+        );
+    }
 
     // Settled before anything expensive happens. On a handover launch an
     // unusable socket directory is fatal, and discovering that after a database

@@ -7,8 +7,9 @@
   the configuration file; unset, `dir` is `../rules` from there, which is the
   layout of the release tarball, both container images and every compose file.
   New environment override `PRXWAF_RULES_DIR` (absolute path). A rule
-  directory that does not exist is logged at ERROR with the path and reported
-  as a load error instead of being skipped in silence. **Upgrade note:** a
+  directory that does not exist is logged at ERROR with the resolved path when
+  `run` starts and shown on the `Rules dir:` line of `rules stats`, and the
+  rule manager reports it as a load error instead of skipping it in silence. **Upgrade note:** a
   configuration that set `dir = "rules/"` with the configuration file outside
   the install root must set an absolute `dir` or `PRXWAF_RULES_DIR`; the
   shipped systemd unit now sets `PRXWAF_RULES_DIR=/opt/prx-waf/rules`.
