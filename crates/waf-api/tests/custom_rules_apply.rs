@@ -311,6 +311,84 @@ async fn a_delete_reports_the_rule_taken_off_the_engine() -> Fallible<()> {
     Ok(())
 }
 
+/// Follow-up to A02: a rule without a name, or with a condition whose value
+/// is blank for an operator other than `eq` / `ne` (`path starts_with ""`
+/// matched every request), is refused with `400` on create and on update;
+/// nothing is stored and the previous version stays enforced. `eq ""` is
+/// still accepted.
+#[tokio::test]
+#[ignore = "requires live Postgres; run with --ignored"]
+async fn blank_names_and_blank_values_are_refused_on_create_and_update() -> Fallible<()> {
+    let state = state().await?;
+    let host = host_code("blank");
+
+    let unnamed = path_rule(&host, "  ", "/x");
+    let (status, body) = answer(create_custom_rule(State(Arc::clone(&state)), Json(unnamed)).await).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"].as_str().is_some_and(|e| e.contains("needs a name")),
+        "{body}"
+    );
+
+    for operator in ["starts_with", "contains", "ends_with", "regex", "contains_ci"] {
+        let mut rule = path_rule(&host, "match all", "/x");
+        rule.conditions = json!([{ "field": "path", "operator": operator, "value": "" }]);
+        let (status, body) = answer(create_custom_rule(State(Arc::clone(&state)), Json(rule)).await).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{operator}: {body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|e| e.starts_with("condition 0: the value is empty")),
+            "{operator}: {body}"
+        );
+    }
+    assert!(stored_names(&state, &host).await?.is_empty(), "nothing is stored");
+    assert!(state.engine.custom_rules.check(&request(&host, "/anything")).is_none());
+
+    let (id, _) = created(&state, path_rule(&host, "v1", "/old")).await?;
+    let mut blank = path_rule(&host, "v2", "");
+    let (status, body) = put(&state, id, blank.clone(), Some(1)).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    blank.conditions = json!([{ "field": "path", "operator": "starts_with", "value": "/new" }]);
+    blank.name = String::new();
+    let (status, body) = put(&state, id, blank, Some(1)).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let row = state.db.get_custom_rule(id).await?.ok_or("row gone")?;
+    assert_eq!((row.name.as_str(), row.version), ("v1", 1));
+    assert!(state.engine.custom_rules.check(&request(&host, "/old")).is_some());
+    assert!(state.engine.custom_rules.check(&request(&host, "/other")).is_none());
+
+    let mut empty_query = path_rule(&host, "empty query", "/x");
+    empty_query.conditions = json!([{ "field": "query", "operator": "eq", "value": "" }]);
+    created(&state, empty_query).await?;
+    Ok(())
+}
+
+/// A row of that kind stored before the check existed keeps loading at
+/// startup, enforced as stored (with a warning in the log).
+#[tokio::test]
+#[ignore = "requires live Postgres; run with --ignored"]
+async fn a_stored_blank_value_rule_still_loads_after_startup() -> Fallible<()> {
+    let state = state().await?;
+    let host = host_code("blankload");
+    let mut legacy = path_rule(&host, "", "");
+    legacy.conditions = json!([{ "field": "path", "operator": "starts_with", "value": "" }]);
+    let row = state.db.create_custom_rule(legacy).await?;
+
+    state.engine.reload_rules().await?;
+
+    let list = listed(&state, &host).await?;
+    let loaded = list
+        .as_array()
+        .and_then(|rows| rows.iter().find(|r| r["id"] == row.id.to_string()))
+        .cloned()
+        .unwrap_or(Value::Null);
+    assert_eq!(loaded["runtime"]["applied"], true, "{list}");
+    assert!(state.engine.custom_rules.check(&request(&host, "/anything")).is_some());
+    state.db.delete_custom_rule(row.id).await?;
+    Ok(())
+}
+
 /// A rule stored before this check existed (written here through the
 /// unchecked repository call) that no longer compiles is not dropped
 /// silently on startup: the reload logs it and the list shows it as not

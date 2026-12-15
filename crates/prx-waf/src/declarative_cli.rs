@@ -210,8 +210,45 @@ fn fetch_live(config: &AppConfig) -> anyhow::Result<(LiveState, Value)> {
 }
 
 fn desired_of(document: &ConfigDocument) -> anyhow::Result<DesiredState> {
-    DesiredState::from_document(document)
-        .map_err(|errors| anyhow!("the document is not valid:\n  {}", errors.join("\n  ")))
+    let desired = DesiredState::from_document(document);
+    let mut errors = desired.as_ref().err().cloned().unwrap_or_default();
+    errors.extend(custom_rule_errors(document));
+    match desired {
+        Ok(desired) if errors.is_empty() => Ok(desired),
+        _ => Err(anyhow!("the document is not valid:\n  {}", errors.join("\n  "))),
+    }
+}
+
+/// Every custom rule of `document` that the admin API would refuse, checked
+/// with the same validator before anything is written, so `apply` stops
+/// before its first change rather than half way through. A rule without a
+/// name is reported by [`DesiredState::from_document`] already.
+fn custom_rule_errors(document: &ConfigDocument) -> Vec<String> {
+    let Some(rules) = &document.custom_rules else {
+        return Vec::new();
+    };
+    rules
+        .iter()
+        .filter(|rule| !rule.name.trim().is_empty())
+        .filter_map(|rule| {
+            let request = waf_storage::models::CreateCustomRule {
+                host_code: rule.site.clone(),
+                name: rule.name.clone(),
+                description: rule.description.clone(),
+                priority: Some(rule.priority),
+                enabled: Some(rule.enabled),
+                condition_op: Some(rule.condition_op.clone()),
+                conditions: rule.conditions.clone(),
+                action: Some(rule.action.clone()),
+                action_status: Some(rule.action_status),
+                action_msg: rule.action_msg.clone(),
+                script: rule.script.clone().filter(|s| !s.trim().is_empty()),
+            };
+            waf_engine::rules::engine::validate_custom_rule(&request)
+                .err()
+                .map(|e| format!("custom_rule {}/{}: {e}", site_ref(&rule.site), rule.name.trim()))
+        })
+        .collect()
 }
 
 /// The plan as text, one line per change and a summary.
@@ -846,12 +883,45 @@ mod tests {
         )
         .unwrap();
         let loaded = load(&dir.0).unwrap();
-        let desired = DesiredState::from_document(&loaded.document).unwrap();
+        let desired = desired_of(&loaded.document).unwrap();
         // A site with its backends, rate limits and API policy, a rule, two
         // overrides and a semantic entry.
         assert_eq!(desired.len(), 9);
         let stored = serde_json::to_string(&loaded.document.redacted()).unwrap();
         assert!(!stored.contains("partner-key-from-the-environment"));
+    }
+
+    /// A custom rule the admin API would refuse stops `apply` before its
+    /// first write: a blank value (`starts_with ""` matches every request)
+    /// and a blank name are reported, each naming its rule.
+    #[test]
+    fn custom_rules_the_api_refuses_are_reported_before_anything_is_written() {
+        let document: ConfigDocument = serde_json::from_value(json!({
+            "apiVersion": API_VERSION,
+            "custom_rules": [
+                { "name": "match all", "conditions": [{ "field": "path", "operator": "starts_with", "value": "" }] },
+                { "name": "  ", "conditions": [{ "field": "path", "operator": "eq", "value": "/x" }] },
+                { "name": "empty query", "conditions": [{ "field": "query", "operator": "eq", "value": "" }] },
+                { "name": "admin", "conditions": [{ "field": "path", "operator": "starts_with", "value": "/admin" }] }
+            ]
+        }))
+        .unwrap();
+        let text = format!("{:#}", desired_of(&document).map(|_| ()).unwrap_err());
+        assert!(
+            text.contains("custom_rule */match all: condition 0: the value is empty"),
+            "{text}"
+        );
+        assert!(text.contains("custom_rule: a rule has no name"), "{text}");
+        assert!(!text.contains("empty query") && !text.contains("*/admin"), "{text}");
+
+        let valid: ConfigDocument = serde_json::from_value(json!({
+            "apiVersion": API_VERSION,
+            "custom_rules": [
+                { "name": "admin", "conditions": [{ "field": "path", "operator": "starts_with", "value": "/admin" }] }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(desired_of(&valid).unwrap().len(), 1);
     }
 
     #[test]

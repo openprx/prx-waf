@@ -1544,6 +1544,12 @@ pub enum CustomRuleError {
     Cidr { index: usize },
     /// Condition `index` reads a header without a name.
     HeaderName { index: usize },
+    /// Condition `index` has an empty (or whitespace-only) value for an
+    /// operator other than `eq` / `ne`: `starts_with ""`, `contains ""` and
+    /// `regex ""` match every request, `not_in_list []` too.
+    BlankValue { index: usize },
+    /// The rule's name is empty or whitespace only.
+    Name,
     /// The script is longer than [`MAX_SCRIPT_BYTES`].
     ScriptTooLong { len: usize },
     /// A stored script is longer than [`MAX_STORED_SCRIPT_BYTES`].
@@ -1598,6 +1604,13 @@ impl fmt::Display for CustomRuleError {
                 "condition {index}: cidr_match needs a CIDR such as 10.0.0.0/8 or 192.0.2.1/32"
             ),
             Self::HeaderName { index } => write!(f, "condition {index}: the header name is empty"),
+            Self::BlankValue { index } => write!(
+                f,
+                "condition {index}: the value is empty; with an empty value this operator matches every \
+                 request (or none), on every site the rule covers. Enter a value or remove the condition \
+                 (only eq and ne take an empty value)"
+            ),
+            Self::Name => write!(f, "the rule needs a name"),
             Self::ScriptTooLong { len } => {
                 write!(f, "script is {len} bytes; the limit is {MAX_SCRIPT_BYTES}")
             }
@@ -1904,6 +1917,18 @@ impl<'a> ScriptScan<'a> {
     }
 }
 
+/// Whether `cond` has no value where its operator needs one: a string that is
+/// empty or whitespace only for any string operator but `eq` / `ne` (which
+/// can mean "equal to, or not equal to, the empty string"), or a list with no
+/// non-blank entry. The admin UI's editor refuses the same rows.
+fn has_blank_value(cond: &Condition) -> bool {
+    match (&cond.operator, &cond.value) {
+        (Operator::Eq | Operator::Ne, _) | (_, ConditionValue::Number(_)) => false,
+        (_, ConditionValue::Str(value)) => value.trim().is_empty(),
+        (_, ConditionValue::List(values)) => values.iter().all(|v| v.trim().is_empty()),
+    }
+}
+
 /// Check that condition `index` can match as written.
 fn check_condition(index: usize, cond: &Condition) -> Result<(), CustomRuleError> {
     let fits = matches!(
@@ -1933,6 +1958,9 @@ fn check_condition(index: usize, cond: &Condition) -> Result<(), CustomRuleError
     if !fits {
         return Err(CustomRuleError::OperatorValue { index });
     }
+    if has_blank_value(cond) {
+        return Err(CustomRuleError::BlankValue { index });
+    }
     if let (Operator::CidrMatch, ConditionValue::Str(cidr)) = (&cond.operator, &cond.value)
         && cidr.parse::<ipnet::IpNet>().is_err()
     {
@@ -1950,11 +1978,13 @@ fn check_condition(index: usize, cond: &Condition) -> Result<(), CustomRuleError
 ///
 /// Accepts only a rule the engine enforces as written:
 ///
+/// * `name` is not blank;
 /// * `conditions` is `null` or a list of conditions; each operator has a value
 ///   of the kind it compares (string operators a string, the `in_list`
-///   variants a list, `gt` / `lt` / `gte` / `lte` a number); every `regex`
-///   compiles; every `cidr_match` value is a CIDR; every header name is
-///   non-empty;
+///   variants a list, `gt` / `lt` / `gte` / `lte` a number); no value is
+///   blank, except for `eq` / `ne` (a blank `starts_with`, `contains`,
+///   `regex`, ... value matches every request); every `regex` compiles; every
+///   `cidr_match` value is a CIDR; every header name is non-empty;
 /// * a non-blank `script` is at most [`MAX_SCRIPT_BYTES`], compiles as a
 ///   sandboxed Rhai expression that reads no variable other than the request
 ///   fields, and does not name `sleep` (a name built at run time cannot be
@@ -1973,6 +2003,9 @@ fn check_condition(index: usize, cond: &Condition) -> Result<(), CustomRuleError
 /// stored and answer `400` with the error's text (A02). [`from_db_rule`]
 /// stays lenient towards stored rows, apart from what it has always refused.
 pub fn validate_custom_rule(rule: &CreateCustomRule) -> Result<(), CustomRuleError> {
+    if rule.name.trim().is_empty() {
+        return Err(CustomRuleError::Name);
+    }
     if let Some(status) = rule.action_status
         && !(100..=599).contains(&status)
     {
@@ -1998,6 +2031,29 @@ pub fn validate_custom_rule(rule: &CreateCustomRule) -> Result<(), CustomRuleErr
     Ok(())
 }
 
+/// Warn about a stored rule that the validator would now refuse but that
+/// keeps loading as it did: a blank name, or a condition whose blank value
+/// makes it match every request (or none). The rule is enforced as stored;
+/// the warning tells the operator to fix it.
+fn warn_unsafe_stored(row: &DbCustomRule, conditions: &[Condition]) {
+    if row.name.trim().is_empty() {
+        warn!(
+            rule_id = %row.id,
+            "Custom rule is stored without a name; it is loaded as stored, give it a name"
+        );
+    }
+    if let Some(index) = conditions.iter().position(has_blank_value) {
+        warn!(
+            rule_id = %row.id,
+            rule_name = ?row.name,
+            action = ?row.action,
+            condition = index,
+            "Custom rule has a condition with an empty value, which matches every request (or none); \
+             it is loaded as stored, edit the condition"
+        );
+    }
+}
+
 /// Log that the stored rule `row` was not loaded, with the reason, naming it
 /// by id, name and action, so an operator can tell which rule (a Block rule,
 /// say) is no longer enforced. The name is quoted and the reason escaped, so
@@ -2020,9 +2076,11 @@ pub(crate) fn warn_not_loaded(row: &DbCustomRule, error: &anyhow::Error) {
 /// stored with a blank script. The script is compiled, never run. Other
 /// checks of [`validate_custom_rule`] are not applied here, so a row stored
 /// before that check existed keeps loading as it did: a stored script over
-/// [`MAX_SCRIPT_BYTES`] loads with a warning, a script that reads a variable
-/// other than the request fields loads (that read is a missing name), and an
-/// `action_status` outside 100-599 becomes 403.
+/// [`MAX_SCRIPT_BYTES`] loads with a warning, a blank name or a condition
+/// with a blank value (which the validator now refuses) loads with a
+/// warning, a script that reads a variable other than the request fields
+/// loads (that read is a missing name), and an `action_status` outside
+/// 100-599 becomes 403.
 pub fn from_db_rule(row: &DbCustomRule) -> anyhow::Result<CustomRule> {
     // M-8: parse conditions strictly. Malformed JSON is a load-time error (the
     // caller warns and skips the rule) rather than a silent fail-open to an
@@ -2034,6 +2092,7 @@ pub fn from_db_rule(row: &DbCustomRule) -> anyhow::Result<CustomRule> {
     // Precompile any regex conditions once, at load time. An invalid pattern is
     // a load-time error (skip + warn) instead of a per-request silent no-match.
     let regex_cache = compile_regexes(&conditions).with_context(|| format!("custom rule {}", row.id))?;
+    warn_unsafe_stored(row, &conditions);
 
     let action = RuleAction::parse_str(&row.action);
     let source = non_blank(row.script.as_deref());
@@ -3086,6 +3145,74 @@ mod tests {
             rule.action_status = Some(status);
             assert_eq!(validate_custom_rule(&rule), Err(CustomRuleError::ActionStatus(status)));
         }
+    }
+
+    /// Follow-up to A02: a blank name, and a blank value for any operator but
+    /// `eq` / `ne`, are refused; `path starts_with ""` matched every request
+    /// on every site.
+    #[test]
+    fn validate_refuses_blank_names_and_blank_values() {
+        let mut unnamed = create(serde_json::Value::Null, Some("true"));
+        for name in ["", "   ", "\t\n"] {
+            unnamed.name = name.into();
+            assert_eq!(validate_custom_rule(&unnamed), Err(CustomRuleError::Name), "{name:?}");
+        }
+        let blank = [
+            serde_json::json!({"field": "path", "operator": "starts_with", "value": ""}),
+            serde_json::json!({"field": "path", "operator": "contains", "value": "  "}),
+            serde_json::json!({"field": "path", "operator": "ends_with", "value": ""}),
+            serde_json::json!({"field": "path", "operator": "not_contains", "value": ""}),
+            serde_json::json!({"field": "query", "operator": "regex", "value": ""}),
+            serde_json::json!({"field": "user_agent", "operator": "contains_ci", "value": ""}),
+            serde_json::json!({"field": "user_agent", "operator": "starts_with_ci", "value": " "}),
+            serde_json::json!({"field": "user_agent", "operator": "ends_with_ci", "value": ""}),
+            serde_json::json!({"field": "user_agent", "operator": "not_contains_ci", "value": ""}),
+            serde_json::json!({"field": "ip", "operator": "cidr_match", "value": ""}),
+            serde_json::json!({"field": "method", "operator": "in_list", "value": []}),
+            serde_json::json!({"field": "method", "operator": "not_in_list", "value": ["", " "]}),
+            serde_json::json!({"field": "method", "operator": "in_list_ci", "value": []}),
+            serde_json::json!({"field": "method", "operator": "not_in_list_ci", "value": []}),
+        ];
+        for cond in blank {
+            let rule = create(
+                serde_json::json!([
+                    {"field": "method", "operator": "eq", "value": "GET"},
+                    cond
+                ]),
+                None,
+            );
+            let err = validate_custom_rule(&rule).expect_err("a blank value is refused");
+            assert_eq!(err, CustomRuleError::BlankValue { index: 1 }, "{cond}");
+            let text = err.to_string();
+            assert!(text.starts_with("condition 1: the value is empty"), "{text}");
+        }
+        // `eq` / `ne` with an empty value mean "equal to, or not equal to, the
+        // empty string": allowed, as in the editor.
+        for operator in ["eq", "ne"] {
+            let rule = create(
+                serde_json::json!([{"field": "query", "operator": operator, "value": ""}]),
+                None,
+            );
+            assert_eq!(validate_settled(&rule), Ok(()), "{operator}");
+        }
+    }
+
+    /// A stored row of that kind keeps loading (startup must not break); it
+    /// is enforced as stored and logs a warning.
+    #[test]
+    fn from_db_rule_loads_stored_blank_names_and_blank_values() {
+        let mut row = db_rule(serde_json::json!([
+            {"field": "path", "operator": "starts_with", "value": ""}
+        ]));
+        row.name = "  ".into();
+        let rule = from_db_rule(&row).expect("a stored blank-value row loads");
+        let engine = CustomRulesEngine::new();
+        engine.add_rule(rule);
+        assert!(
+            engine.check(&make_ctx("/anything", "GET", "1.2.3.4")).is_some(),
+            "enforced as stored"
+        );
+        assert_eq!(engine.load_rows(&[row]), 0, "no row is refused at load");
     }
 
     #[test]
