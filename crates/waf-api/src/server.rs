@@ -246,7 +246,9 @@ fn protected_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/hosts", post(create_host))
         .route("/api/hosts/{id}", put(update_host).delete(delete_host))
         // Rate-limit policies of a site (B06). Reads are admin-only too: they
-        // map where the limits are and list API key digests.
+        // map where the limits are and list API key digests. The list names
+        // each site's source; a config-file site is read-only.
+        .route("/api/rate-limits", get(crate::rate_limits::list_rate_limit_sites))
         .route(
             "/api/rate-limits/{host_code}",
             get(crate::rate_limits::get_rate_limits).put(crate::rate_limits::put_rate_limits),

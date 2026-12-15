@@ -677,6 +677,8 @@ export default {
     saveRateLimits: 'حفظ السياسات',
     rateLimitsSaved: 'تم حفظ سياسات تحديد المعدل',
     rateLimitsError: 'تعذّر الحفظ: {msg}',
+    sourceConfigFile: 'معرّف في ملف الإعداد',
+    configFileReadOnly: 'هذا الموقع معرّف في ملف الإعداد، لذا تُعرض سياساته للقراءة فقط. لتغييرها، عدّل [hosts.rate_limit] في مدخل [[hosts]] الخاص به في ملف الإعداد ثم أعد التشغيل.',
   },
   challenge: {
     title: 'إعدادات التحدي',

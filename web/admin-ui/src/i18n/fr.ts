@@ -677,6 +677,8 @@ export default {
     saveRateLimits: 'Enregistrer les politiques',
     rateLimitsSaved: 'Politiques de limitation enregistrées',
     rateLimitsError: 'Échec de l’enregistrement : {msg}',
+    sourceConfigFile: 'Défini dans le fichier de configuration',
+    configFileReadOnly: 'Ce site est défini dans le fichier de configuration : ses politiques sont affichées en lecture seule. Pour les modifier, éditez [hosts.rate_limit] de son entrée [[hosts]] dans le fichier de configuration et redémarrez.',
   },
   challenge: {
     title: 'Réglages du défi',

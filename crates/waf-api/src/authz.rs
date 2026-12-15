@@ -473,6 +473,7 @@ pub static ROUTES: &[RouteRule] = &[
         Site::Row(T::Hosts),
         "site.delete",
     ),
+    r("GET", "/api/rate-limits", P::SitePolicyRead, Site::None),
     r(
         "GET",
         "/api/rate-limits/{host_code}",

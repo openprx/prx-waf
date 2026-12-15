@@ -677,6 +677,8 @@ export default {
     saveRateLimits: 'Save policies',
     rateLimitsSaved: 'Rate-limit policies saved',
     rateLimitsError: 'Could not save: {msg}',
+    sourceConfigFile: 'Defined in config file',
+    configFileReadOnly: 'This site is defined in the config file, so its policies are shown read-only. To change them, edit [hosts.rate_limit] of its [[hosts]] entry in the config file and restart.',
   },
   challenge: {
     title: 'Challenge settings',

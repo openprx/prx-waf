@@ -738,6 +738,9 @@ export const ccApi = {
   listBackends: (hostCode?: string) => api.get('/api/lb-backends', { params: { host_code: hostCode } }),
   createBackend: (data: any) => api.post('/api/lb-backends', data),
   deleteBackend: (id: string) => api.delete(`/api/lb-backends/${id}`),
+  // Sites whose rate-limit policies can be read, each with its `source`
+  // (`database`, or `config_file`, which is read-only).
+  listRateLimitSites: () => api.get('/api/rate-limits'),
   // Rate-limit policies of one site (B06); secrets come back masked.
   getRateLimits: (hostCode: string) => api.get(`/api/rate-limits/${encodeURIComponent(hostCode)}`),
   putRateLimits: (hostCode: string, data: any) => api.put(`/api/rate-limits/${encodeURIComponent(hostCode)}`, data),

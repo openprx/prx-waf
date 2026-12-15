@@ -107,6 +107,8 @@ pub struct SiteRuntime {
     pools: Arc<LoadBalancerRegistry>,
     /// Router keys held by config-file sites; database sites never take them.
     config_routes: parking_lot::RwLock<HashSet<String>>,
+    /// Codes of the config-file sites, which the admin API shows read-only.
+    config_codes: parking_lot::RwLock<HashSet<String>>,
     health_interval: Duration,
     /// Serialises applies, so two writes for one site cannot install their
     /// reads in the opposite order and leave the older state live.
@@ -125,6 +127,7 @@ impl SiteRuntime {
             router,
             pools: Arc::new(LoadBalancerRegistry::new()),
             config_routes: parking_lot::RwLock::new(HashSet::new()),
+            config_codes: parking_lot::RwLock::new(HashSet::new()),
             health_interval,
             apply_lock: tokio::sync::Mutex::new(()),
         }
@@ -132,6 +135,26 @@ impl SiteRuntime {
 
     pub const fn router(&self) -> &Arc<HostRouter> {
         &self.router
+    }
+
+    /// The config-file site with code `code`, as it runs. `None` for a
+    /// database site (or a site the cluster Main publishes) and for an
+    /// unknown code.
+    pub fn config_site(&self, code: &str) -> Option<Arc<HostConfig>> {
+        if !self.config_codes.read().contains(code) {
+            return None;
+        }
+        self.router.list().into_iter().find(|site| site.code == code)
+    }
+
+    /// Every config-file site, as it runs, in no particular order.
+    pub fn config_sites(&self) -> Vec<Arc<HostConfig>> {
+        let codes = self.config_codes.read();
+        self.router
+            .list()
+            .into_iter()
+            .filter(|site| codes.contains(&site.code))
+            .collect()
     }
 
     /// The pool registry the proxy must read (`WafProxy::lb_registry`).
@@ -246,6 +269,7 @@ impl SiteRuntime {
         self.config_routes
             .write()
             .extend(HostRouter::route_keys(&site.host, site.port));
+        self.config_codes.write().insert(site.code.clone());
         self.router.register(&site);
         self.install_pool(&site);
     }
@@ -384,6 +408,24 @@ mod tests {
             "the bare hostname stays with the config-file site"
         );
         assert_eq!(sites.pools.get("db1").unwrap().all_backends().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn config_sites_are_told_apart_from_database_sites() {
+        let sites = runtime();
+        sites.install_config_site(site("cfg-1", "shop.test", 80, Vec::new()));
+        sites.install_db_site(site("db1", "other.test", 80, Vec::new()));
+        assert_eq!(
+            sites.config_site("cfg-1").map(|s| s.host.clone()).as_deref(),
+            Some("shop.test")
+        );
+        assert!(
+            sites.config_site("db1").is_none(),
+            "a database site is not a config-file site"
+        );
+        assert!(sites.config_site("nope").is_none());
+        let listed: Vec<String> = sites.config_sites().iter().map(|s| s.code.clone()).collect();
+        assert_eq!(listed, vec!["cfg-1".to_owned()]);
     }
 
     #[tokio::test]

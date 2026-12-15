@@ -677,6 +677,8 @@ export default {
     saveRateLimits: 'ポリシーを保存',
     rateLimitsSaved: 'レート制限ポリシーを保存しました',
     rateLimitsError: '保存できませんでした: {msg}',
+    sourceConfigFile: '設定ファイルで定義',
+    configFileReadOnly: 'このサイトは設定ファイルで定義されているため、ポリシーは読み取り専用で表示されます。変更するには、設定ファイルの該当する [[hosts]] エントリの [hosts.rate_limit] を編集して再起動してください。',
   },
   challenge: {
     title: 'チャレンジ設定',

@@ -677,6 +677,8 @@ export default {
     saveRateLimits: 'Richtlinien speichern',
     rateLimitsSaved: 'Rate-Limit-Richtlinien gespeichert',
     rateLimitsError: 'Speichern fehlgeschlagen: {msg}',
+    sourceConfigFile: 'In der Konfigurationsdatei definiert',
+    configFileReadOnly: 'Diese Site ist in der Konfigurationsdatei definiert, daher werden ihre Richtlinien schreibgeschützt angezeigt. Um sie zu ändern, bearbeiten Sie [hosts.rate_limit] ihres [[hosts]]-Eintrags in der Konfigurationsdatei und starten Sie neu.',
   },
   challenge: {
     title: 'Challenge-Einstellungen',

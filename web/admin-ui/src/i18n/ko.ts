@@ -677,6 +677,8 @@ export default {
     saveRateLimits: '정책 저장',
     rateLimitsSaved: '속도 제한 정책을 저장했습니다',
     rateLimitsError: '저장하지 못했습니다: {msg}',
+    sourceConfigFile: '설정 파일에서 정의됨',
+    configFileReadOnly: '이 사이트는 설정 파일에서 정의되어 정책을 읽기 전용으로 표시합니다. 변경하려면 설정 파일에서 해당 [[hosts]] 항목의 [hosts.rate_limit]을 수정하고 다시 시작하세요.',
   },
   challenge: {
     title: '챌린지 설정',

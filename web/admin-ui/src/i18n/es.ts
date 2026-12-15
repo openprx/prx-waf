@@ -677,6 +677,8 @@ export default {
     saveRateLimits: 'Guardar políticas',
     rateLimitsSaved: 'Políticas de límite de tasa guardadas',
     rateLimitsError: 'No se pudo guardar: {msg}',
+    sourceConfigFile: 'Definido en el archivo de configuración',
+    configFileReadOnly: 'Este sitio está definido en el archivo de configuración, por lo que sus políticas se muestran en modo de solo lectura. Para cambiarlas, edite [hosts.rate_limit] de su entrada [[hosts]] en el archivo de configuración y reinicie.',
   },
   challenge: {
     title: 'Ajustes de desafío',

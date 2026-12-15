@@ -677,6 +677,8 @@ export default {
     saveRateLimits: '保存策略',
     rateLimitsSaved: '限流策略已保存',
     rateLimitsError: '保存失败：{msg}',
+    sourceConfigFile: '在配置文件中定义',
+    configFileReadOnly: '此站点在配置文件中定义，其策略仅供查看。如需修改，请编辑配置文件中该 [[hosts]] 条目的 [hosts.rate_limit] 并重启。',
   },
   challenge: {
     title: '质询设置',
