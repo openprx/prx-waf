@@ -10,8 +10,11 @@
 //! (CRS-920470, CRS-920480, CRS-920530) overridden off, so the floor answers
 //! on its own. Sizes: one window and 900 KB.
 //!
-//! Every test holds [`SERIAL`]: `waf_common::metrics` is a process-global
-//! registry, and the counter deltas asserted below must be this request's.
+//! Every test runs in a process of its own ([`in_own_process`]) and holds
+//! [`SERIAL`] there: `waf_common::metrics` is a process-global registry, and
+//! the counter deltas asserted below must be this request's. One registry per
+//! test lets the harness run the tests side by side; in one process they
+//! would have to take turns.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -54,6 +57,57 @@ const CRS_921421_OFF: &str = "crs-921421-off";
 const CRS_921421_921120_OFF: &str = "crs-921421-921120-off";
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Set in the environment of the process [`in_own_process`] runs a test in.
+const OWN_PROCESS: &str = "PRX_WAF_CHARSET_DECLARATION_OWN_PROCESS";
+
+/// Run the calling test, `name`, in a process of its own.
+///
+/// In the test binary the harness started, this runs this binary again with
+/// only `name` selected and [`OWN_PROCESS`] set, waits for it and answers
+/// `None`: the test has run and passed, or an error with the child's output
+/// is returned. In that child (or in a binary run with
+/// [`OWN_PROCESS`] set, where the tests share one process again) it answers
+/// the [`SERIAL`] guard, and the test runs on. A child that did not run
+/// exactly one test, and pass it, is a failure, so a misspelt `name` cannot
+/// pass unseen.
+async fn in_own_process(name: &str) -> Result<Option<tokio::sync::MutexGuard<'static, ()>>, AnyError> {
+    if std::env::var_os(OWN_PROCESS).is_some() {
+        return Ok(Some(SERIAL.lock().await));
+    }
+    let output = tokio::process::Command::new(std::env::current_exe()?)
+        .args([name, "--exact", "--nocapture", "--test-threads=1"])
+        .env(OWN_PROCESS, "1")
+        .output()
+        .await?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if output.status.success() && stdout.contains("test result: ok. 1 passed;") {
+        return Ok(None);
+    }
+    Err(Box::new(ChildFailed(format!(
+        "{name} in its own process: {}\n{stdout}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    ))))
+}
+
+/// A test that failed in its own process, with that process's output, which
+/// the harness prints with its line breaks.
+struct ChildFailed(String);
+
+impl std::fmt::Debug for ChildFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::fmt::Display for ChildFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ChildFailed {}
 
 fn engine() -> Result<WafEngine, AnyError> {
     engine_with(None)
@@ -506,7 +560,9 @@ fn refused_body(size: usize, utf32: bool) -> Vec<u8> {
 /// floor wherever the CRS's own charset rules do not answer first.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_declaration_is_refused_at_the_header() -> TestResult {
-    let _serial = SERIAL.lock().await;
+    let Some(_serial) = in_own_process("a_refused_declaration_is_refused_at_the_header").await? else {
+        return Ok(());
+    };
     let mut driver = Driver::new()?;
     let mut failures = Vec::new();
     for &(content_type, label, utf32) in REFUSED {
@@ -550,7 +606,9 @@ async fn a_refused_declaration_is_refused_at_the_header() -> TestResult {
 /// first.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_declaration_is_logged_once_on_a_log_only_host() -> TestResult {
-    let _serial = SERIAL.lock().await;
+    let Some(_serial) = in_own_process("a_refused_declaration_is_logged_once_on_a_log_only_host").await? else {
+        return Ok(());
+    };
     let mut driver = Driver::new()?;
     let mut failures = Vec::new();
     let rows = [
@@ -598,50 +656,15 @@ async fn a_refused_declaration_is_logged_once_on_a_log_only_host() -> TestResult
 /// the little-endian order, carrying its injection in the big-endian one
 /// (what Java's `String` readers decode). Lane 1 reads both orders; a
 /// CRS-only host, whose structured scanner reads one, refuses it as
-/// `uncovered`.
+/// `uncovered`. One window here, with a benign body; 900 KB in the two tests
+/// below, which split the hosts so that the harness runs them side by side.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_routed_bare_utf16_is_read_in_both_orders() -> TestResult {
-    let _serial = SERIAL.lock().await;
+    let Some(_serial) = in_own_process("a_routed_bare_utf16_is_read_in_both_orders").await? else {
+        return Ok(());
+    };
     let mut driver = Driver::new()?;
-    let mut failures = Vec::new();
-    let payload = format!("' OR '1'='1' -- {ROW}");
-    for size in SIZES {
-        let pad = "a".repeat(size / 2);
-        let json = u16le(&format!("[\"{pad}\",\"{}\"]", swapped16(&payload)));
-        let xml = u16le(&format!("<a><b>{pad}</b><c>{}</c></a>", swapped16(&payload)));
-        let json32 = {
-            let mut body = u32le(&format!("[\"{}\",\"", &pad[..pad.len() / 2]));
-            for c in payload.chars() {
-                body.extend_from_slice(&u32::from(c).to_be_bytes());
-            }
-            body.extend(u32le("\"]"));
-            body
-        };
-        let rows: [(&str, &[u8], &str); 6] = [
-            ("application/json; charset=utf-16", &json, "body(transcoded-utf-16be"),
-            ("application/json; charset=UTF-16", &json, "body(transcoded-utf-16be"),
-            (
-                "application/problem+json; charset=utf-16",
-                &json,
-                "body(transcoded-utf-16be",
-            ),
-            ("application/xml; charset=utf-16", &xml, "body(transcoded-utf-16be"),
-            ("text/xml; charset=utf-16", &xml, "body(transcoded-utf-16be"),
-            ("application/json; charset=utf-32", &json32, "body(transcoded-utf-32be"),
-        ];
-        for (content_type, body, target) in rows {
-            for host in Host::all() {
-                let before = floor_count()?;
-                let walk = driver.walk(host, content_type, body).await;
-                let counted = floor_count()? - before;
-                if !read_both_ways(host, &walk, counted, target) {
-                    failures.push(format!(
-                        "{content_type} | {size} | {host:?}: counted {counted}: {walk:?}"
-                    ));
-                }
-            }
-        }
-    }
+    let mut failures = routed_bare_utf16(&mut driver, 600, &Host::all()).await?;
     // A benign .NET `Encoding.Unicode` JSON body: read on every host with
     // Lane 1, refused as `uncovered` on a CRS-only one.
     let doc = u16le("{\"name\":\"\u{5F20}\u{4E09}\",\"note\":\"hello world, see you at 10:30\"}");
@@ -666,6 +689,72 @@ async fn a_routed_bare_utf16_is_read_in_both_orders() -> TestResult {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     Ok(())
+}
+
+/// Group F at 900 KB on the blocking hosts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_routed_bare_utf16_is_read_in_both_orders_at_900_kb_blocking() -> TestResult {
+    let Some(_serial) = in_own_process("a_routed_bare_utf16_is_read_in_both_orders_at_900_kb_blocking").await? else {
+        return Ok(());
+    };
+    let hosts: Vec<Host> = Host::all().into_iter().filter(|host| !host.log_only).collect();
+    let failures = routed_bare_utf16(&mut Driver::new()?, LARGE, &hosts).await?;
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
+/// Group F at 900 KB on the `log_only` hosts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_routed_bare_utf16_is_read_in_both_orders_at_900_kb_log_only() -> TestResult {
+    let Some(_serial) = in_own_process("a_routed_bare_utf16_is_read_in_both_orders_at_900_kb_log_only").await? else {
+        return Ok(());
+    };
+    let hosts: Vec<Host> = Host::all().into_iter().filter(|host| host.log_only).collect();
+    let failures = routed_bare_utf16(&mut Driver::new()?, LARGE, &hosts).await?;
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
+/// Group F's rows at `size` on `hosts`; the failures.
+async fn routed_bare_utf16(driver: &mut Driver, size: usize, hosts: &[Host]) -> Result<Vec<String>, AnyError> {
+    let mut failures = Vec::new();
+    let payload = format!("' OR '1'='1' -- {ROW}");
+    let pad = "a".repeat(size / 2);
+    let json = u16le(&format!("[\"{pad}\",\"{}\"]", swapped16(&payload)));
+    let xml = u16le(&format!("<a><b>{pad}</b><c>{}</c></a>", swapped16(&payload)));
+    let json32 = {
+        let mut body = u32le(&format!("[\"{}\",\"", &pad[..pad.len() / 2]));
+        for c in payload.chars() {
+            body.extend_from_slice(&u32::from(c).to_be_bytes());
+        }
+        body.extend(u32le("\"]"));
+        body
+    };
+    let rows: [(&str, &[u8], &str); 6] = [
+        ("application/json; charset=utf-16", &json, "body(transcoded-utf-16be"),
+        ("application/json; charset=UTF-16", &json, "body(transcoded-utf-16be"),
+        (
+            "application/problem+json; charset=utf-16",
+            &json,
+            "body(transcoded-utf-16be",
+        ),
+        ("application/xml; charset=utf-16", &xml, "body(transcoded-utf-16be"),
+        ("text/xml; charset=utf-16", &xml, "body(transcoded-utf-16be"),
+        ("application/json; charset=utf-32", &json32, "body(transcoded-utf-32be"),
+    ];
+    for (content_type, body, target) in rows {
+        for &host in hosts {
+            let before = floor_count()?;
+            let walk = driver.walk(host, content_type, body).await;
+            let counted = floor_count()? - before;
+            if !read_both_ways(host, &walk, counted, target) {
+                failures.push(format!(
+                    "{content_type} | {size} | {host:?}: counted {counted}: {walk:?}"
+                ));
+            }
+        }
+    }
+    Ok(failures)
 }
 
 /// Group F's outcome on `host`: detected in the other order's form where
@@ -699,7 +788,9 @@ fn refused_for_the_mark(block: &Event) -> bool {
 /// later window.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_mark_against_a_routed_charset_order_is_refused_or_read() -> TestResult {
-    let _serial = SERIAL.lock().await;
+    let Some(_serial) = in_own_process("a_mark_against_a_routed_charset_order_is_refused_or_read").await? else {
+        return Ok(());
+    };
     let mut driver = Driver::new()?;
     let mut failures = Vec::new();
     let attack = format!("' OR '1'='1' -- {ROW}");
@@ -755,11 +846,31 @@ async fn a_mark_against_a_routed_charset_order_is_refused_or_read() -> TestResul
 
 /// S1: a multipart request or field part the scanner refuses as
 /// `part_charset` is refused on a Lane-1-only host too, counted once, and
-/// logged once on a `log_only` one; CRS hosts refuse it as before.
+/// logged once on a `log_only` one; CRS hosts refuse it as before. One
+/// window here, 900 KB in the test below.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_part_charset_is_refused_on_a_lane1_only_host() -> TestResult {
-    let _serial = SERIAL.lock().await;
-    let mut driver = Driver::new()?;
+    let Some(_serial) = in_own_process("a_part_charset_is_refused_on_a_lane1_only_host").await? else {
+        return Ok(());
+    };
+    let failures = part_charset_refused(&mut Driver::new()?, 600).await?;
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
+/// S1 at 900 KB.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_part_charset_is_refused_on_a_lane1_only_host_at_900_kb() -> TestResult {
+    let Some(_serial) = in_own_process("a_part_charset_is_refused_on_a_lane1_only_host_at_900_kb").await? else {
+        return Ok(());
+    };
+    let failures = part_charset_refused(&mut Driver::new()?, LARGE).await?;
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
+/// S1's rows behind a field of `size` bytes; the failures.
+async fn part_charset_refused(driver: &mut Driver, size: usize) -> Result<Vec<String>, AnyError> {
     let mut failures = Vec::new();
     let names = ["utf-7", "cp037", "unicode_escape", "\"utf-16le:2024\""];
     let hosts = [
@@ -771,7 +882,7 @@ async fn a_part_charset_is_refused_on_a_lane1_only_host() -> TestResult {
         Host::new(Lanes::CrsOnly, false),
     ];
     let mut rows = Vec::new();
-    for (name, size) in names.into_iter().flat_map(|name| SIZES.map(|size| (name, size))) {
+    for name in names {
         let pad = part("pad", None, "A".repeat(size).as_bytes());
         let field = format!("text/plain; charset={name}");
         let in_part = multipart(&[pad.clone(), part("q", Some(&field), b"hello world")]);
@@ -798,8 +909,7 @@ async fn a_part_charset_is_refused_on_a_lane1_only_host() -> TestResult {
             }
         }
     }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
-    Ok(())
+    Ok(failures)
 }
 
 /// A refusal in the header phase by one of the CRS's own charset rules.
@@ -838,7 +948,9 @@ fn refused_once(host: Host, request: bool, walk: &Walk) -> bool {
 /// the CRS's charset rules off, which refuse a UTF-16 form first (B59).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_transcoded_form_is_decoded() -> TestResult {
-    let _serial = SERIAL.lock().await;
+    let Some(_serial) = in_own_process("a_transcoded_form_is_decoded").await? else {
+        return Ok(());
+    };
     let mut driver = Driver::new()?;
     let mut failures = Vec::new();
     let form = "name=a&q=%27%20UNION%20SELECT%20password%20FROM%20users--%20-";
@@ -880,7 +992,9 @@ async fn a_transcoded_form_is_decoded() -> TestResult {
 /// Lane 1, by Lane 1 where the CRS's charset rules are off.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn earlier_groups_stay_blocked() -> TestResult {
-    let _serial = SERIAL.lock().await;
+    let Some(_serial) = in_own_process("earlier_groups_stay_blocked").await? else {
+        return Ok(());
+    };
     let mut driver = Driver::new()?;
     let mut failures = Vec::new();
     let text = cjk(100, ROW);
@@ -967,7 +1081,9 @@ const BENIGN_NAMES: [&str; 16] = [
 /// C10 (e): benign requests pass, are not counted, and log nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_benign_set_passes() -> TestResult {
-    let _serial = SERIAL.lock().await;
+    let Some(_serial) = in_own_process("the_benign_set_passes").await? else {
+        return Ok(());
+    };
     let mut driver = Driver::new()?;
     let mut failures = Vec::new();
     let mut check = |row: String, host: Host, walk: &Walk, counted: (u64, u64)| {
@@ -1260,7 +1376,9 @@ async fn the_benign_set_passes() -> TestResult {
 /// as well: the floor does not wait for bytes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_body_less_request_is_refused_on_a_blocking_host() -> TestResult {
-    let _serial = SERIAL.lock().await;
+    let Some(_serial) = in_own_process("a_body_less_request_is_refused_on_a_blocking_host").await? else {
+        return Ok(());
+    };
     let mut driver = Driver::new()?;
     let before = floor_count()?;
     let walk = driver
@@ -1476,7 +1594,9 @@ const C7_EXCEPTIONS: &[&str] = &[
 /// (R3-1) is refused by the CRS first.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_floor_refuses_nothing_the_crs_admits() -> TestResult {
-    let _serial = SERIAL.lock().await;
+    let Some(_serial) = in_own_process("the_floor_refuses_nothing_the_crs_admits").await? else {
+        return Ok(());
+    };
     let mut driver = Driver::new()?;
     let full = Host::new(Lanes::Full, false);
     let mut failures = Vec::new();
@@ -1629,7 +1749,9 @@ fn strict_once(host: Host, walk: &Walk, label: &str, at: At) -> bool {
 /// floor as `unknown` where the CRS's charset rules do not refuse it first.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_space_inside_a_charset_name_is_refused() -> TestResult {
-    let _serial = SERIAL.lock().await;
+    let Some(_serial) = in_own_process("a_space_inside_a_charset_name_is_refused").await? else {
+        return Ok(());
+    };
     let mut driver = Driver::new()?;
     let mut failures = Vec::new();
     let t16 = format!("\u{4E8C}\u{4E09}{RCE}");
@@ -1936,7 +2058,9 @@ fn strict_rows() -> Vec<(&'static str, String, Vec<u8>)> {
 /// UTF-16LE field that a strict error leaves read as bytes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_strict_multipart_error_is_refused_on_a_lane1_only_host() -> TestResult {
-    let _serial = SERIAL.lock().await;
+    let Some(_serial) = in_own_process("a_strict_multipart_error_is_refused_on_a_lane1_only_host").await? else {
+        return Ok(());
+    };
     let mut driver = Driver::new()?;
     let mut failures = Vec::new();
     let full = Host::new(Lanes::Full, false);
@@ -2013,7 +2137,9 @@ async fn a_strict_multipart_error_is_refused_on_a_lane1_only_host() -> TestResul
 /// inside a part; a preamble under 64 KiB; LF line breaks throughout.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_client_multipart_bodies_pass_every_host() -> TestResult {
-    let _serial = SERIAL.lock().await;
+    let Some(_serial) = in_own_process("real_client_multipart_bodies_pass_every_host").await? else {
+        return Ok(());
+    };
     let mut driver = Driver::new()?;
     let mut failures = Vec::new();
     let rebound = |body: &[u8], boundary: &str| -> Vec<u8> {
@@ -2133,7 +2259,10 @@ fn ebcdic_document() -> Vec<u8> {
 /// encoding. CRS hosts are unchanged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_xml_document_encoding_or_entity_is_refused_on_a_lane1_only_host() -> TestResult {
-    let _serial = SERIAL.lock().await;
+    let Some(_serial) = in_own_process("an_xml_document_encoding_or_entity_is_refused_on_a_lane1_only_host").await?
+    else {
+        return Ok(());
+    };
     let mut driver = Driver::new()?;
     let mut failures = Vec::new();
     let mut iso = b"<?xml version=\"1.0\" encoding=\"ISO-2022-JP\"?><a>-1 UNION ALL SEL".to_vec();
@@ -2278,7 +2407,11 @@ async fn an_xml_document_encoding_or_entity_is_refused_on_a_lane1_only_host() ->
 /// Lane-1-only host and counts it under `structured_body/opt_out_allow`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_uninspectable_body_switch_forwards_an_xml_encoding_on_a_lane1_only_host() -> TestResult {
-    let _serial = SERIAL.lock().await;
+    let Some(_serial) =
+        in_own_process("the_uninspectable_body_switch_forwards_an_xml_encoding_on_a_lane1_only_host").await?
+    else {
+        return Ok(());
+    };
     let mut driver = Driver::with("allow")?;
     let before = (
         count("structured_body", "opt_out_allow")?,
@@ -2306,7 +2439,9 @@ async fn the_uninspectable_body_switch_forwards_an_xml_encoding_on_a_lane1_only_
 /// the payload in the first only, the floor logs the second.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_log_only_floor_event_behind_another_phase_is_not_counted() -> TestResult {
-    let _serial = SERIAL.lock().await;
+    let Some(_serial) = in_own_process("a_log_only_floor_event_behind_another_phase_is_not_counted").await? else {
+        return Ok(());
+    };
     let mut driver = Driver::new()?;
     let host = Host::new(Lanes::Lane1Only, true);
     let content_type = "text/plain; charset=\"utf-16le:2024\"";
@@ -2447,23 +2582,39 @@ fn refused_where_read(host: Host, walk: &Walk, at: At, lane1: &str, crs: &str) -
 /// R4-1: a `multipart/*` request whose `Content-Type` names one of rule
 /// 200000's XML types in a parameter is read as multipart, as the charset
 /// floor, the CRS phase and every origin read it. Five such types, three
-/// UTF-16 RCE fields, one window and 70 KB, on the eight hosts and on the
-/// CRS hosts with CRS-921421 off, and with CRS-921120 off as well: refused,
-/// or logged, on every host. Where CRS-921421 is on it refuses them at the
-/// header; elsewhere the field is read in its `charset` or mark in the
-/// window it arrives in, by Lane 1 (RCE-001) where it runs and by the CRS's
-/// command-injection rules (CRS-932235) on a CRS-only host.
+/// UTF-16 RCE fields, one window (here) and 70 KB (the test below), on the
+/// eight hosts and on the CRS hosts with CRS-921421 off, and with CRS-921120
+/// off as well: refused, or logged, on every host. Where CRS-921421 is on it
+/// refuses them at the header; elsewhere the field is read in its `charset`
+/// or mark in the window it arrives in, by Lane 1 (RCE-001) where it runs and
+/// by the CRS's command-injection rules (CRS-932235) on a CRS-only host.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_multipart_type_naming_xml_in_a_parameter_is_read_as_multipart() -> TestResult {
-    let _serial = SERIAL.lock().await;
+    let Some(_serial) = in_own_process("a_multipart_type_naming_xml_in_a_parameter_is_read_as_multipart").await? else {
+        return Ok(());
+    };
+    xml_named_multipart_read(false).await
+}
+
+/// R4-1 with the field behind a 70 KB field, in the second window.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_multipart_type_naming_xml_in_a_parameter_is_read_as_multipart_at_70_kb() -> TestResult {
+    let Some(_serial) =
+        in_own_process("a_multipart_type_naming_xml_in_a_parameter_is_read_as_multipart_at_70_kb").await?
+    else {
+        return Ok(());
+    };
+    xml_named_multipart_read(true).await
+}
+
+/// R4-1's rows, the field behind a 70 KB field when `padded`.
+async fn xml_named_multipart_read(padded: bool) -> TestResult {
     let mut driver = Driver::new()?;
     let mut requests = Vec::new();
     for (content_type, boundary) in xml_named_multipart_types() {
         for (label, field) in wide_rce_fields() {
-            for padded in [false, true] {
-                let body = rebound(&fields(padded, std::slice::from_ref(&field)), &boundary);
-                requests.push((label, content_type.clone(), body, field_window(padded)));
-            }
+            let body = rebound(&fields(padded, std::slice::from_ref(&field)), &boundary);
+            requests.push((label, content_type.clone(), body, field_window(padded)));
         }
     }
     let mut failures = Vec::new();
@@ -2480,7 +2631,7 @@ async fn a_multipart_type_naming_xml_in_a_parameter_is_read_as_multipart() -> Te
             }
         }
     }
-    assert_eq!(rows, 5 * 3 * 2 * 16);
+    assert_eq!(rows, 5 * 3 * 16);
     assert!(
         failures.is_empty(),
         "{} of {rows} rows:\n{}",
@@ -2498,7 +2649,9 @@ async fn a_multipart_type_naming_xml_in_a_parameter_is_read_as_multipart() -> Te
 /// is the control.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_floor_and_the_crs_read_those_types_in_the_scanners_envelope() -> TestResult {
-    let _serial = SERIAL.lock().await;
+    let Some(_serial) = in_own_process("the_floor_and_the_crs_read_those_types_in_the_scanners_envelope").await? else {
+        return Ok(());
+    };
     let mut driver = Driver::new()?;
     let mut failures = Vec::new();
     let parts: Vec<Vec<u8>> = (0..1001).map(|_| part("a", None, b"12345678")).collect();
@@ -2583,14 +2736,32 @@ fn soap(kind: Soap, title: &str, attachment: usize) -> (String, Vec<u8>) {
 
 /// A3.6: a SQL keyword split by a character reference or by a CDATA section
 /// in the SOAP root part of an MTOM (SOAP 1.2) or SOAP-with-attachments
-/// request, in a body within one window and before a 200 KB attachment. The
-/// root part is no form field, so only the XML reading of the body joins the
-/// keyword: Lane 1 refuses it in the window it arrives in (SQLI-001), as
-/// through next's XML route; CRS-921421 refuses the type at the header; with
-/// it off, the CRS's SQL rules read it in `XML:` (CRS-942).
+/// request, in a body within one window (here) and before a 200 KB
+/// attachment (the test below). The root part is no form field, so only the
+/// XML reading of the body joins the keyword: Lane 1 refuses it in the
+/// window it arrives in (SQLI-001), as through next's XML route; CRS-921421
+/// refuses the type at the header; with it off, the CRS's SQL rules read it
+/// in `XML:` (CRS-942).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_soap_root_part_is_read_as_xml_beside_the_envelope() -> TestResult {
-    let _serial = SERIAL.lock().await;
+    let Some(_serial) = in_own_process("a_soap_root_part_is_read_as_xml_beside_the_envelope").await? else {
+        return Ok(());
+    };
+    soap_root_part_read(2_000).await
+}
+
+/// A3.6 before a 200 KB attachment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_soap_root_part_is_read_as_xml_beside_the_envelope_before_200_kb() -> TestResult {
+    let Some(_serial) = in_own_process("a_soap_root_part_is_read_as_xml_beside_the_envelope_before_200_kb").await?
+    else {
+        return Ok(());
+    };
+    soap_root_part_read(200_000).await
+}
+
+/// A3.6's rows before an attachment of `attachment` bytes.
+async fn soap_root_part_read(attachment: usize) -> TestResult {
     let mut driver = Driver::new()?;
     let mut failures = Vec::new();
     let mut rows = 0usize;
@@ -2607,10 +2778,8 @@ async fn a_soap_root_part_is_read_as_xml_beside_the_envelope() -> TestResult {
     let mut requests = Vec::new();
     for kind in [Soap::Mtom12, Soap::Swa11] {
         for (label, title) in split {
-            for attachment in [2_000, 200_000] {
-                let (content_type, body) = soap(kind, title, attachment);
-                requests.push((format!("{kind:?} | {label} | {attachment} B"), content_type, body));
-            }
+            let (content_type, body) = soap(kind, title, attachment);
+            requests.push((format!("{kind:?} | {label} | {attachment} B"), content_type, body));
         }
     }
     for (label, content_type, body) in &requests {
@@ -2622,7 +2791,7 @@ async fn a_soap_root_part_is_read_as_xml_beside_the_envelope() -> TestResult {
             }
         }
     }
-    assert_eq!(rows, 2 * 2 * 2 * 16);
+    assert_eq!(rows, 2 * 2 * 16);
     assert!(
         failures.is_empty(),
         "{} of {rows} rows:\n{}",
@@ -2633,25 +2802,49 @@ async fn a_soap_root_part_is_read_as_xml_beside_the_envelope() -> TestResult {
 }
 
 /// A3.6's benign rows: MTOM with SOAP 1.1 and 1.2 and SOAP with attachments,
-/// each with a 200 KB attachment holding `<`, `&` and NUL, and a benign field
-/// under each of the five types, with and without a part `Content-Type`, one
-/// window and 70 KB. They pass on the Lane-1-only hosts and on the CRS hosts
-/// with CRS-921421 and CRS-921120 off. With CRS-921421 off alone, CRS-921120
-/// refuses a line break and `Content-Type:` in the `XML:` text, which the XML
-/// reading of a MIME envelope holds at every part header that names one, as
-/// next's XML route did; where CRS-921421 is on it refuses the type at the
-/// header, as on next.
+/// each with a 200 KB attachment holding `<`, `&` and NUL (here), and a
+/// benign field under each of the five types, with and without a part
+/// `Content-Type`, one window and 70 KB (the two tests below). They pass on
+/// the Lane-1-only hosts and on the CRS hosts with CRS-921421 and CRS-921120
+/// off. With CRS-921421 off alone, CRS-921120 refuses a line break and
+/// `Content-Type:` in the `XML:` text, which the XML reading of a MIME
+/// envelope holds at every part header that names one, as next's XML route
+/// did; where CRS-921421 is on it refuses the type at the header, as on next.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn benign_soap_requests_and_fields_pass_where_their_type_is_admitted() -> TestResult {
-    let _serial = SERIAL.lock().await;
-    let mut driver = Driver::new()?;
-    let mut failures = Vec::new();
-    // (label, Content-Type, body, whether a part names a `Content-Type`).
+    let Some(_serial) = in_own_process("benign_soap_requests_and_fields_pass_where_their_type_is_admitted").await?
+    else {
+        return Ok(());
+    };
     let mut rows: Vec<(String, String, Vec<u8>, bool)> = Vec::new();
     for kind in [Soap::Mtom11, Soap::Mtom12, Soap::Swa11] {
         let (content_type, body) = soap(kind, "Quarterly report", 200_000);
         rows.push((format!("{kind:?}, 200 KB attachment"), content_type, body, true));
     }
+    benign_soap_pass(&rows).await
+}
+
+/// A3.6's benign fields in one window.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn benign_soap_fields_pass_where_their_type_is_admitted() -> TestResult {
+    let Some(_serial) = in_own_process("benign_soap_fields_pass_where_their_type_is_admitted").await? else {
+        return Ok(());
+    };
+    benign_soap_pass(&benign_soap_fields(false)).await
+}
+
+/// A3.6's benign fields behind a 70 KB field.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn benign_soap_fields_pass_where_their_type_is_admitted_at_70_kb() -> TestResult {
+    let Some(_serial) = in_own_process("benign_soap_fields_pass_where_their_type_is_admitted_at_70_kb").await? else {
+        return Ok(());
+    };
+    benign_soap_pass(&benign_soap_fields(true)).await
+}
+
+/// A3.6's benign field rows, behind a 70 KB field when `padded`: (label,
+/// `Content-Type`, body, whether a part names a `Content-Type`).
+fn benign_soap_fields(padded: bool) -> Vec<(String, String, Vec<u8>, bool)> {
     let fields_of = [
         (
             "utf-16le field",
@@ -2664,15 +2857,22 @@ async fn benign_soap_requests_and_fields_pass_where_their_type_is_admitted() -> 
         ),
         ("plain field", part("q", None, b"hello world, see you at 10:30"), false),
     ];
+    let mut rows = Vec::new();
     for (content_type, boundary) in xml_named_multipart_types() {
         for (label, field, typed) in &fields_of {
-            for padded in [false, true] {
-                let body = rebound(&fields(padded, std::slice::from_ref(field)), &boundary);
-                rows.push((format!("{label}, padded {padded}"), content_type.clone(), body, *typed));
-            }
+            let body = rebound(&fields(padded, std::slice::from_ref(field)), &boundary);
+            rows.push((format!("{label}, padded {padded}"), content_type.clone(), body, *typed));
         }
     }
-    for (label, content_type, body, typed) in &rows {
+    rows
+}
+
+/// A3.6's benign rows on the R4-1 hosts: passed where their type is
+/// admitted, refused by the rule that refuses it elsewhere.
+async fn benign_soap_pass(rows: &[(String, String, Vec<u8>, bool)]) -> TestResult {
+    let mut driver = Driver::new()?;
+    let mut failures = Vec::new();
+    for (label, content_type, body, typed) in rows {
         for host in r4_1_hosts() {
             let walk = driver.walk(host, content_type, body).await;
             let ok = if host.lanes == Lanes::Lane1Only || host.crs_921120_off() {
@@ -2706,7 +2906,9 @@ async fn benign_soap_requests_and_fields_pass_where_their_type_is_admitted() -> 
 /// CRS-921120 off it is refused in that window.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_multipart_body_read_as_xml_is_read_raw_in_every_window() -> TestResult {
-    let _serial = SERIAL.lock().await;
+    let Some(_serial) = in_own_process("a_multipart_body_read_as_xml_is_read_raw_in_every_window").await? else {
+        return Ok(());
+    };
     let mut driver = Driver::new()?;
     let b = BOUNDARY;
     let shapes = [
