@@ -42,9 +42,11 @@ on 2 physical cores, small GET, saturated):
 
 ## Storage
 
-Rows per detection: one `attack_logs` row and one `security_events` row per
-blocked request, one `semantic_observations` row per Lane 2 observation, one
-`audit_log` row per admin change. The write path drained about 20,000 rows/s
+Rows per detection: one event row per refused or logged request (a
+`security_events` row for a detection, an `attack_logs` row instead for a
+request refused by an IP or URL list), one `semantic_observations` row per
+Lane 2 observation, one `audit_log` row per admin change. The write path
+drained about 20,000 rows/s
 with 3 database connections on the perf host; above the rate your database
 sustains, rows are dropped and counted, never queued without bound.
 
@@ -57,8 +59,8 @@ steady size per table ≈ events per second × 86,400 × avg_row_bytes × retent
 
 `avg_row_bytes` includes indexes and is measured on your rows. As an
 illustration only, with 1 KiB per row: 10 blocked requests per second kept
-for the default 90 days is 10 × 86,400 × 2 rows × 1 KiB × 90 ≈ 155 GiB; 1
-blocked request per second is about 15 GiB. Leave room for bloat and WAL on
+for the default 90 days is 10 × 86,400 × 1 row × 1 KiB × 90 ≈ 78 GiB; 1
+blocked request per second is about 8 GiB. Leave room for bloat and WAL on
 top, and set `alert_database_size_mb`. The configuration tables are small
 next to the event tables and are what `prx-waf backup` copies by default;
 events are optional (`--include-events`).

@@ -110,7 +110,7 @@ evaluated, because the other three read the metric counters.
 
 | Parameter | |
 |---|---|
-| `type` | `attack_logs`, `security_events`, `semantic_observations` or `audit_log` |
+| `type` | `security_events` (detections), `attack_logs` (IP and URL list blocks), `semantic_observations` or `audit_log` ([audit-export.md](audit-export.md#what-is-exported)) |
 | `from`, `to` | RFC 3339; `from` inclusive, `to` exclusive; default the last 24 hours |
 | `format` | `ndjson` (default; one event per line) or `csv` (RFC 4180, header row) |
 | `schema` | `ecs` (default; the ECS subset of [audit-export.md](audit-export.md)) or `raw` (the table's own columns) |
@@ -125,9 +125,9 @@ wherever it is, and rows written meanwhile never shift a later page.
 
 ```bash
 curl -s -H "Authorization: Bearer $TOKEN" \
-  "http://127.0.0.1:16827/api/storage/export?type=attack_logs&from=2026-12-14T00:00:00Z&to=2026-12-15T00:00:00Z&limit=50000" \
-  > attack_logs-1.ndjson
-tail -1 attack_logs-1.ndjson | jq -r '"\(.["@timestamp"]),\(.event.id)"'   # the next `after`
+  "http://127.0.0.1:16827/api/storage/export?type=security_events&from=2026-12-14T00:00:00Z&to=2026-12-15T00:00:00Z&limit=50000" \
+  > security_events-1.ndjson
+tail -1 security_events-1.ndjson | jq -r '"\(.["@timestamp"]),\(.event.id)"'   # the next `after`
 ```
 
 In CSV a text cell that starts with `=`, `+`, `-`, `@`, a tab or a carriage

@@ -8,6 +8,9 @@
   (`password`, `token`, `api_key`, ...) become `[REDACTED]` in headers, query
   strings and detection text, and client addresses can be truncated to a
   prefix. `at_storage = true` applies the same before events are written.
+  Detections are exported from `security_events`, which stores the path
+  without the query string; `attack_logs` holds the requests refused by IP
+  and URL lists, with their query.
   Exports are confined to the caller's sites, the audit trail is exported only
   under the right to read it, and each export's audit row records the sites
   and the redaction. `POST /api/storage/erase` deletes the events of a client

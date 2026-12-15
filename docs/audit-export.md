@@ -10,8 +10,8 @@ deletion shown. The export endpoint itself (paging, cursor, CSV) is in
 
 | `type` | Contents | Permission |
 | --- | --- | --- |
-| `attack_logs` | Requests the WAF blocked or logged: client, method, host, path, query, rule, action, phase, detail | `site_export` (operator) |
-| `security_events` | Rule detections: client, method, path, rule, action, detail | `site_export` |
+| `attack_logs` | Requests refused by an IP or URL list (the block side of the admin and cluster-synced lists, and the threat-intelligence IP feeds): client, method, host, path, query, rule, action, phase, detail | `site_export` (operator) |
+| `security_events` | Every other detection, blocked or logged (Lane 1, the OWASP CRS, custom rules, rate limits, bot, geo, API schema, sensitive data, ...): client, method, path without the query string, rule, action, detail | `site_export` |
 | `semantic_observations` | Lane 2 observations: client, request id, score, recommendation, de-identified signals | `site_export` |
 | `audit_log` | Admin API calls, refused ones included, sign-ins, approvals, exports, erasures | `site_audit` (site admin) |
 
@@ -23,7 +23,11 @@ audit row cannot be written is refused.
 
 There is no per-request access log table: requests that pass without a
 detection are counted (`request_stats`, Prometheus) but not stored one by
-one, so they cannot be exported. `attack_logs` is the stored request log.
+one, so they cannot be exported. Each refused or logged request is one row
+in exactly one of the two event tables: `security_events` for detections
+(most of them), `attack_logs` for list blocks. Export `security_events` for
+the detections; on a site without IP or URL block lists `attack_logs` stays
+empty.
 
 ## The standard schema: an ECS subset
 
@@ -88,7 +92,10 @@ The values shown are the defaults. Every export is redacted, raw or ECS:
   of a listed header or parameter name becomes `[REDACTED]`.
 * **Query strings** (`query`, the query part of `path`): the value of a listed
   parameter (compared after percent-decoding the name) becomes `[REDACTED]`;
-  the rest of the string is kept byte for byte.
+  the rest of the string is kept byte for byte. Only `attack_logs` rows
+  store a query string; a `security_events` row keeps the path alone, so a
+  secret in the query of a detected request is not stored there at all,
+  and one quoted in its `detail` is redacted as free text.
 * **Free text** (`detail`, the audit detail): `name=value`, `"name": "value"`,
   `"name": value` and, for headers, `Name: value` up to the end of the line,
   for every listed name, so a detection message that quotes the matched
@@ -125,6 +132,9 @@ POST /api/storage/erase
 At least an address or a time bound is required. It needs `site_erase` (site
 admin) on the site named, or a global site admin for every site, and can be
 put behind two-person approval (`[approvals] actions = ["storage.erase"]`).
+Only a real erasure is held for approval: a dry run deletes nothing and
+answers at once with its counts, and a request the endpoint refuses (no
+address or time bound, a table it does not erase) is refused at once too.
 Rows are deleted in bounded batches like a retention sweep; afterwards the
 rows still matching are counted (`remaining_rows`, `0` is a verified
 deletion), and the answer, the deletion ledger and the audit trail
