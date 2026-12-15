@@ -69,14 +69,17 @@ events are optional (`--include-events`).
 checks, over the second half of the run, that memory, descriptors, latency
 and the storage queues are flat and that nothing is dropped
 ([tests/soak/README.md](../tests/soak/README.md)). The acceptance run is 72
-hours; the 5-minute short mode proves the harness. Reference short run
+hours; the 5-minute short mode proves the harness. The memory slope is
+judged only when the second half spans at least an hour (`--rss-min-hours`):
+over minutes it measures warm-up, so a short run reports it as `info`.
+Reference short run
 (Apple silicon laptop, release build, PostgreSQL 16 in podman, 50 req/s,
 10 % attacks):
 
 | | |
 |---|---|
 | requests | 15,004 in 5 minutes, 0 transport errors |
-| RSS | 135–148 MiB, no upward slope over the second half |
+| RSS | 135–148 MiB (slope reported as info in a short run) |
 | open descriptors | 38–41 |
 | latency p50 / p95 / p99 | 2.7 / 4.0 / 5.1 ms |
 | attacks blocked / benign refused | 1,492 of 1,492 / 0 of 13,512 |

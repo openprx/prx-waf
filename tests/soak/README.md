@@ -6,7 +6,7 @@ Lane 1 check and the OWASP CRS on) and `soak.py` drives it and reports.
 
 ```bash
 tests/soak/run.sh                        # the acceptance run: 72 h, 50 req/s, 10 % attacks
-SHORT=1 tests/soak/run.sh                # 5 minutes: proves the harness works
+SHORT=1 tests/soak/run.sh                # 5 minutes: proves the harness works (memory slope as info)
 DURATION=24h RATE=200 ATTACK_PERCENT=20 tests/soak/run.sh
 PRXWAF_BIN=target/release/prx-waf WORK=/var/tmp/soak tests/soak/run.sh
 ```
@@ -41,7 +41,7 @@ failed. The second half of the run is judged (the first is warm-up):
 
 | Check | Default rule | Flag |
 |---|---|---|
-| memory | RSS slope ≤ 1 % of its mean per hour | `--rss-growth-pct-per-hour` |
+| memory | RSS slope ≤ 1 % of its mean per hour, judged when the second half spans ≥ 1 h (shorter: reported as `info`, never a failure) | `--rss-growth-pct-per-hour`, `--rss-min-hours` |
 | file descriptors | spread ≤ 64 | `--fd-spread` |
 | transport errors | ≤ 0.1 % of requests | `--error-pct` |
 | benign refused | ≤ 0.5 % of benign requests | `--false-positive-pct` |

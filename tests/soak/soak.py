@@ -364,8 +364,9 @@ def slope_per_hour(points: list[tuple[float, float]]) -> float | None:
 def verdicts(rows: list[dict], total: Window, duration: float, limits: argparse.Namespace) -> list[dict]:
     checks = []
 
-    def check(name: str, ok: bool | None, value: str, rule: str) -> None:
-        checks.append({"check": name, "result": "skip" if ok is None else ("pass" if ok else "fail"),
+    def check(name: str, ok: bool | None, value: str, rule: str, result: str | None = None) -> None:
+        checks.append({"check": name,
+                       "result": result or ("skip" if ok is None else ("pass" if ok else "fail")),
                        "value": value, "rule": rule})
 
     # Judge the second half: the first is warm-up (caches, pools, queues).
@@ -375,9 +376,17 @@ def verdicts(rows: list[dict], total: Window, duration: float, limits: argparse.
         mean = sum(v for _, v in rss) / len(rss)
         slope = slope_per_hour(rss)
         growth = (slope or 0) / mean * 100 if mean else 0
-        check("memory", growth <= limits.rss_growth_pct_per_hour,
-              f"{mean:.0f} MiB mean, {slope or 0:+.2f} MiB/h ({growth:+.2f} %/h)",
-              f"RSS slope over the second half <= {limits.rss_growth_pct_per_hour} % of its mean per hour")
+        window_h = (rss[-1][0] - rss[0][0]) / 3600
+        value = f"{mean:.0f} MiB mean, {slope or 0:+.2f} MiB/h ({growth:+.2f} %/h) over {window_h:.2f} h"
+        rule = f"RSS slope over the second half <= {limits.rss_growth_pct_per_hour} % of its mean per hour"
+        if window_h < limits.rss_min_hours:
+            # Minutes of samples measure allocator and cache warm-up, not a
+            # leak: a per-hour slope extrapolated from them says nothing.
+            check("memory", None, value,
+                  f"{rule}; judged only when the second half spans >= {limits.rss_min_hours} h",
+                  result="info")
+        else:
+            check("memory", growth <= limits.rss_growth_pct_per_hour, value, rule)
     else:
         check("memory", None, "no RSS samples", "needs --pid or --container")
     fds = [r["fds"] for r in half if r["fds"] is not None]
@@ -621,6 +630,9 @@ def main() -> int:
     d.add_argument("--runtime", default=shutil.which("podman") and "podman" or "docker")
     d.add_argument("--out", required=True, help="directory for samples.csv, summary.json, report.md")
     d.add_argument("--rss-growth-pct-per-hour", type=float, default=1.0)
+    d.add_argument("--rss-min-hours", type=float, default=1.0,
+                   help="judge the memory slope only when the judged window spans this long (default 1 h); "
+                        "shorter, it is reported as info")
     d.add_argument("--fd-spread", type=int, default=64)
     d.add_argument("--error-pct", type=float, default=0.1)
     d.add_argument("--false-positive-pct", type=float, default=0.5)
