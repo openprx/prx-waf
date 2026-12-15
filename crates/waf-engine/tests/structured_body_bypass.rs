@@ -173,6 +173,7 @@ enum Action {
     Block(u16),
     LogOnly,
     Redirect,
+    Respond(u16),
 }
 
 /// What the engine decided for a whole request body.
@@ -194,6 +195,7 @@ impl Verdict {
             WafAction::Block { status, .. } => Action::Block(status),
             WafAction::LogOnly => Action::LogOnly,
             WafAction::Redirect { .. } => Action::Redirect,
+            WafAction::Respond { status, .. } => Action::Respond(status),
         };
         Self { action, rule, detail }
     }

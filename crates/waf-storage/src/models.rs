@@ -33,6 +33,10 @@ pub struct Host {
     /// only through `GET /api/hosts/{code}/rate-limits`, masked.
     #[serde(skip_serializing, default)]
     pub rate_limit_json: Option<serde_json::Value>,
+    /// Challenge settings (B07), as `waf_common::challenge::ChallengeConfig`.
+    /// Served through `GET /api/challenge/{host_code}`.
+    #[serde(skip_serializing, default)]
+    pub challenge_json: Option<serde_json::Value>,
 }
 
 /// IP allowlist entry

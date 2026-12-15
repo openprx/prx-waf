@@ -327,6 +327,7 @@ fn describe(decision: &WafDecision) -> String {
         WafAction::Block { status, .. } => format!("{status} {rule}"),
         WafAction::LogOnly => format!("log-only {rule}"),
         WafAction::Redirect { .. } => format!("redirect {rule}"),
+        WafAction::Respond { status, .. } => format!("respond {status} {rule}"),
     }
 }
 

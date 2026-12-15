@@ -181,6 +181,7 @@ impl Verdict {
             WafAction::Block { status, .. } => format!("block {status}"),
             WafAction::LogOnly => "log_only".to_string(),
             WafAction::Redirect { .. } => "redirect".to_string(),
+            WafAction::Respond { status, .. } => format!("respond {status}"),
         };
         Self { action, rule, detail }
     }

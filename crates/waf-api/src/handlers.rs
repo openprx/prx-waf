@@ -105,6 +105,7 @@ pub fn host_runtime_config(host: &Host, backends: &[LbBackend]) -> HostConfig {
         load_balance_strategy,
         backends,
         rate_limit: stored_rate_limit(&host.code, host.rate_limit_json.as_ref()),
+        challenge: stored_challenge(&host.code, host.challenge_json.as_ref()),
         ..HostConfig::default()
     }
 }
@@ -124,6 +125,36 @@ pub fn stored_rate_limit(host_code: &str, stored: Option<&Value>) -> waf_common:
         );
         waf_common::rate_limit::RateLimitConfig::default()
     })
+}
+
+/// The challenge settings stored for site `host_code` (B07).
+///
+/// A document that cannot be read, or holds a value out of bounds, is
+/// reported at ERROR and read as the defaults: the admin API validates what
+/// it stores, so such a document was written by hand.
+pub fn stored_challenge(host_code: &str, stored: Option<&Value>) -> waf_common::challenge::ChallengeConfig {
+    let Some(stored) = stored else {
+        return waf_common::challenge::ChallengeConfig::default();
+    };
+    match serde_json::from_value::<waf_common::challenge::ChallengeConfig>(stored.clone()) {
+        Ok(cfg) => match cfg.validate() {
+            Ok(()) => cfg,
+            Err(e) => {
+                tracing::error!(
+                    host_code,
+                    "challenge_json of this site is out of bounds; the default challenge settings apply: {e}"
+                );
+                waf_common::challenge::ChallengeConfig::default()
+            }
+        },
+        Err(e) => {
+            tracing::error!(
+                host_code,
+                "challenge_json of this site cannot be read; the default challenge settings apply: {e}"
+            );
+            waf_common::challenge::ChallengeConfig::default()
+        }
+    }
 }
 
 /// The live pool of site `host_code` from its `lb_backends` rows.
@@ -839,16 +870,14 @@ fn custom_rule_json(state: &AppState, row: &waf_storage::models::CustomRule) -> 
     value
 }
 
-/// What a custom rule's `action` really does, when that differs from its
-/// name. `challenge` is accepted, so existing rules keep loading and
-/// blocking, but there is no challenge page: it blocks like `block`.
+/// What a custom rule's `action` does that its name does not say. For
+/// `challenge` (B07): who is shown the page and who gets the site's
+/// non-interactive policy instead.
 pub fn action_warnings(action: &str) -> Vec<String> {
     if !action.trim().eq_ignore_ascii_case("challenge") {
         return Vec::new();
     }
-    waf_common::features::feature(waf_common::features::CHALLENGE)
-        .map(|f| vec![format!("{} {}", f.summary, f.next_step)])
-        .unwrap_or_default()
+    vec![waf_common::challenge::CHALLENGE_ACTION_NOTE.to_owned()]
 }
 
 /// The one check every custom-rule write runs before anything is stored
@@ -1799,6 +1828,7 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
             rate_limit_json: None,
+            challenge_json: None,
         }
     }
 
@@ -1902,6 +1932,7 @@ mod backend_projection_tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
             rate_limit_json: None,
+            challenge_json: None,
         }
     }
 

@@ -75,7 +75,7 @@
             {{ $t('common.enabled') }}
           </label>
         </div>
-        <p v-if="editor.form.action === 'challenge'" class="text-xs text-amber-700 bg-amber-50 rounded p-2">
+        <p v-if="editor.form.action === 'challenge'" class="text-xs text-blue-800 bg-blue-50 rounded p-2">
           {{ $t('customRules.challengeNote') }}
         </p>
         <p v-if="editor.form.action === 'allow'" class="text-xs text-gray-600 bg-gray-50 rounded p-2">
@@ -234,7 +234,7 @@
               <td class="px-4 py-3">
                 <span :class="r.action === 'block' || r.action === 'challenge' ? 'bg-red-100 text-red-700' : 'bg-blue-100 text-blue-700'"
                       class="text-xs px-2 py-0.5 rounded font-medium">{{ r.action }}</span>
-                <span v-if="r.action === 'challenge'" class="block text-xs text-amber-700 mt-1">{{ $t('customRules.challengeShort') }}</span>
+                <span v-if="r.action === 'challenge'" class="block text-xs text-gray-500 mt-1">{{ $t('customRules.challengeShort') }}</span>
               </td>
               <td class="px-4 py-3"><Badge :active="r.enabled" :yes="$t('common.yes')" :no="$t('common.no')" /></td>
               <td class="px-4 py-3">{{ r.version }}</td>

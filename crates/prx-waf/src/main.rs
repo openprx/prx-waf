@@ -4003,6 +4003,34 @@ async fn init_async(config: &AppConfig) -> anyhow::Result<InitResult> {
     ));
     engine.reload_rules().await?;
 
+    // B07: the secret challenge clearances are signed with. From the
+    // environment, the same on every cluster node; without it a random
+    // secret is used, so clearances end with the process and other nodes do
+    // not honour them.
+    match waf_engine::challenge::ChallengeKeyring::from_env() {
+        Ok(Some(keyring)) => {
+            info!(
+                key = keyring.current_key_id(),
+                "Challenge clearances are signed with the configured secret"
+            );
+            engine.set_challenge_keyring(keyring);
+        }
+        Ok(None) => {
+            let cluster = config.cluster.as_ref().is_some_and(|c| c.enabled);
+            tracing::warn!(
+                "{} is not set: challenge clearances are signed with a random secret made at startup, so they \
+                 end when this process does{}",
+                waf_engine::challenge::SECRET_ENV,
+                if cluster {
+                    ", and other cluster nodes do not honour them: set the same secret on every node"
+                } else {
+                    ""
+                }
+            );
+        }
+        Err(e) => anyhow::bail!("challenge secret: {e}"),
+    }
+
     // GeoIP service
     if config.geoip.enabled {
         let policy = cache_policy_from_str(&config.geoip.cache_policy);
@@ -4055,6 +4083,9 @@ async fn init_async(config: &AppConfig) -> anyhow::Result<InitResult> {
     for entry in &config.hosts {
         if let Err(e) = waf_engine::checks::rate_limit::CompiledRateLimits::compile(&entry.rate_limit) {
             anyhow::bail!("[[hosts]] {}:{} rate_limit: {e}", entry.host, entry.port);
+        }
+        if let Err(e) = entry.challenge.validate() {
+            anyhow::bail!("[[hosts]] {}:{} challenge: {e}", entry.host, entry.port);
         }
     }
     let config_sites: Vec<waf_common::HostConfig> = config

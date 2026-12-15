@@ -44,6 +44,9 @@ hex = { workspace = true }
 sha2 = { workspace = true }
 # B06: verified identities for rate-limit keys (signed API keys, JWT).
 hmac = { workspace = true }
+# B07: challenge nonces and the fallback challenge secret. Already in the tree
+# (waf-common, waf-cluster).
+rand = { workspace = true }
 jsonwebtoken = { workspace = true }
 # The rule pack manifest, `pack.toml` (A10).
 toml = { workspace = true }
@@ -95,7 +98,6 @@ test-support = []
 [dev-dependencies]
 # Test-only: the never-connecting `Database` used by the engine smoke tests.
 waf-storage = { path = "../waf-storage", features = ["test-support"] }
-rand = { workspace = true }
 # Test-only: install the process-level rustls `ring` CryptoProvider before the
 # reqwest-backed AppSec / community paths build a client (production does this in
 # `prx-waf` main.rs; reqwest is built with `rustls-no-provider`).

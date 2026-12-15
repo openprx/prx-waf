@@ -674,6 +674,12 @@ Notes:
 - **Rate-limit policies** (`hosts.rate_limit_json`, B06) are part of a site
   and travel with it. Their counters stay per node: there is no cluster-wide
   quota (`docs/rate-limits.md`, "Clusters").
+- **Challenge settings** (`hosts.challenge_json`, B07) are part of a site and
+  travel with it. The secret clearance cookies are signed with does **not**
+  travel over the cluster channel: every node reads it from
+  `PRXWAF_CHALLENGE_SECRET` at start, so set the same value on every node
+  (`docs/challenge.md`, "Secret"). A node without it signs with a random
+  secret, and a clearance earned on it is refused by every other node.
 - **Shared database.** Workers that share the Main's database already load
   the same rows at start; the synced copy is the same policy and the engine
   evaluates both, which is harmless (the outcome is identical) and keeps a

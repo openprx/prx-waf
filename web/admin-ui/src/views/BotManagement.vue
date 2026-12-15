@@ -179,6 +179,8 @@
           </div>
         </div>
       </div>
+
+      <ChallengeSettings />
     </div>
   </Layout>
 </template>
@@ -187,6 +189,7 @@
 import { ref, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import Layout from '../components/Layout.vue'
+import ChallengeSettings from '../components/ChallengeSettings.vue'
 import { botPatternsApi, type BotPattern, type BotPatternLimits, type BotTestResult } from '../api'
 
 const { t } = useI18n()

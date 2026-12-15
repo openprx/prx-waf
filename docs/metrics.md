@@ -117,28 +117,31 @@ Two known properties of the bound, both by design for now:
 
 | Metric | Label combinations | Series each | Total |
 |---|--:|--:|--:|
-| `prxwaf_requests_total` | `(H+3) × 4` actions | 1 | `4H + 12` |
+| `prxwaf_requests_total` | `(H+3) × 5` actions | 1 | `5H + 15` |
 | `prxwaf_responses_total` | `(H+3) × 5` classes | 1 | `5H + 15` |
 | `prxwaf_request_duration_seconds` | `H+3` hosts | 19 (16 buckets + `+Inf` + sum + count) | `19H + 57` |
-| `prxwaf_detections_total` | 26 phases × 3 actions | 1 | 78 |
+| `prxwaf_detections_total` | 26 phases × 4 actions | 1 | 104 |
 | `prxwaf_degraded_requests_total` | — | 1 | 1 |
 | `prxwaf_inspection_duration_seconds` | 3 lanes | 21 (18 buckets + `+Inf` + sum + count) | 63 |
 | `prxwaf_budget_events_total` | 79 `(subsystem, limit)` pairs | 1 | 79 |
 | `prxwaf_request_body_bytes_total` | 5 classes | 1 | 5 |
 | `prxwaf_queue_depth` | 5 queues | 1 | 5 |
 | `prxwaf_db_pool` | 2 states | 1 | 2 |
+| `prxwaf_challenge_events_total` | 4 events | 1 | 4 |
+| `prxwaf_challenge_clearance_checks_total` | 3 results | 1 | 3 |
+| `prxwaf_challenge_solve_seconds` | — | 12 (9 buckets + `+Inf` + sum + count) | 12 |
 
-Total = **`28H + 317`**, where `H` = `max_host_labels`: 28 series for each of
+Total = **`29H + 365`**, where `H` = `max_host_labels`: 29 series for each of
 the `H` host slots and for each of the three fixed values `__other__`,
-`__unrouted__` and `__invalid__`, plus 233 without a host label.
+`__unrouted__` and `__invalid__`, plus 278 without a host label.
 
 | `max_host_labels` | Series |
 |--:|--:|
-| 0 (fold everything) | 317 |
-| 4 | 429 |
-| 16 | 765 |
-| **128 (default)** | **3 901** |
-| 4096 (the clamp) | 115 005 |
+| 0 (fold everything) | 365 |
+| 4 | 481 |
+| 16 | 829 |
+| **128 (default)** | **4 077** |
+| 4096 (the clamp) | 119 149 |
 
 Not in the formula: `prxwaf_tls_certificate_not_after_seconds`, one series
 per certificate the TLS listeners serve (at most 1024), which scales with
@@ -148,12 +151,12 @@ listener runs.
 The rows up to 128 are measured, not only calculated: the `waf-common` unit
 test `the_documented_series_count_is_the_exposition` builds the registry in
 process with each bound, resolves three more hostnames than the bound admits,
-and counts the sample lines of the exposition — **exactly 317, 429, 765 and
-3 901 series**, the host label values plus the three fixed values, with the
+and counts the sample lines of the exposition — **exactly 365, 481, 829 and
+4 077 series**, the host label values plus the three fixed values, with the
 extra hostnames folded into `__other__`. A family, label value or bucket added
 without updating the formula there fails that test.
 
-A **100-host deployment at the default** produces about **3 100 series** — the
+A **100-host deployment at the default** produces about **3 270 series** — the
 order of magnitude of a single small exporter, and roughly what one `node_exporter`
 emits. Nothing in that number moves with request rate, attack volume, distinct
 client IPs, distinct paths or rule-set size.
@@ -179,7 +182,7 @@ capped setting rather than as an allocation.
 ### RED
 
 ```
-prxwaf_requests_total{host, action}      action = allow | block | log_only | redirect
+prxwaf_requests_total{host, action}      action = allow | block | log_only | redirect | challenge
 prxwaf_responses_total{host, status}     status = 1xx | 2xx | 3xx | 4xx | 5xx
 prxwaf_request_duration_seconds{host}    histogram, 0.5 ms … 60 s
 ```
@@ -235,7 +238,7 @@ prxwaf_detections_total{phase, action}
 ```
 
 26 phases (`sql_injection`, `xss`, `rce`, `owasp`, `crowdsec`, `nosql_injection`,
-`ssti`, …) × 3 actions. This is the mix — what is being caught, by which layer,
+`ssti`, …) × 4 actions (`block`, `log_only`, `redirect`, `challenge`). This is the mix — what is being caught, by which layer,
 and whether it is being blocked or only recorded.
 
 Reading it against `prxwaf_requests_total` is the intended use: Lane 2 ships in
@@ -368,6 +371,27 @@ of them. An evicted key starts again with a full bucket, so a steady rate
 during an attack means some clients' limits are being reset: raise `max_keys`
 for that policy, or look for a client minting keys. See
 [`docs/rate-limits.md`](rate-limits.md).
+
+### Interactive challenge
+
+```
+prxwaf_challenge_events_total{event}             event = issued | solved | failed | non_interactive
+prxwaf_challenge_clearance_checks_total{result}  result = valid | expired | rejected
+prxwaf_challenge_solve_seconds                   histogram, 0.25 s to 300 s
+```
+
+`issued` counts challenge pages answered, `solved` verified solutions (each
+sets a clearance cookie), `failed` refused solutions, and `non_interactive`
+matching requests that got the site's non-interactive policy instead of the
+page. The completion rate is `solved / issued`; a falling rate with steady
+`issued` means browsers are not finishing (difficulty too high, JavaScript
+blocked) or the traffic is not browsers. `clearance_checks` counts cookies
+checked on requests that matched a challenge rule: `rejected` rising is
+replayed or forged cookies (another network, another user agent, another
+site). `solve_seconds` is the time from the page to its verified solution,
+the delay a real visitor pays. A request answered with the page or the
+verification counts as `prxwaf_requests_total{action="challenge"}`. See
+[`docs/challenge.md`](challenge.md).
 
 ### The write path behind the detection
 

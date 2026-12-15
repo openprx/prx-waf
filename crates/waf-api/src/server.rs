@@ -164,6 +164,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/rate-limits/{host_code}",
             get(crate::rate_limits::get_rate_limits).put(crate::rate_limits::put_rate_limits),
         )
+        // Interactive challenge settings of a site (B07).
+        .route(
+            "/api/challenge/{host_code}",
+            get(crate::challenge::get_challenge).put(crate::challenge::put_challenge),
+        )
         // IP / URL lists
         .route("/api/allow-ips", post(create_allow_ip))
         .route("/api/allow-ips/{id}", delete(delete_allow_ip))

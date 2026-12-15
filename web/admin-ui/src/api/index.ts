@@ -312,6 +312,12 @@ export const certsApi = {
 }
 
 // ─── CC Protection ────────────────────────────────────────────────────────────
+// Interactive challenge settings of one site (B07).
+export const challengeApi = {
+  get: (hostCode: string) => api.get(`/api/challenge/${encodeURIComponent(hostCode)}`),
+  put: (hostCode: string, data: any) => api.put(`/api/challenge/${encodeURIComponent(hostCode)}`, data),
+}
+
 export const ccApi = {
   getHotlink: (hostCode: string) => api.get('/api/hotlink-config', { params: { host_code: hostCode } }),
   upsertHotlink: (data: any) => api.post('/api/hotlink-config', data),

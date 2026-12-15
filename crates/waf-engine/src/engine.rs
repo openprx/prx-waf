@@ -158,6 +158,8 @@ pub struct WafEngine {
     cc_check: CcCheck,
     /// Rate-limit policies per route template and verified identity (B06).
     rate_limit_check: crate::checks::RateLimitCheck,
+    /// The interactive challenge's signing keys (B07).
+    challenge: crate::challenge::ChallengeService,
     /// Bot checker handle, held **in addition to** the copy inside
     /// `header_checkers`.
     ///
@@ -276,6 +278,7 @@ fn record_detection_metric(decision: &WafDecision, result: &DetectionResult) {
         WafAction::Block { .. } => metrics::VerdictAction::Block,
         WafAction::LogOnly => metrics::VerdictAction::LogOnly,
         WafAction::Redirect { .. } => metrics::VerdictAction::Redirect,
+        WafAction::Respond { .. } => metrics::VerdictAction::Challenge,
     };
     metrics::record_detection(result.phase, action);
 }
@@ -348,6 +351,7 @@ impl WafEngine {
             config,
             cc_check,
             rate_limit_check: crate::checks::RateLimitCheck::new(),
+            challenge: crate::challenge::ChallengeService::default(),
             bot_check,
             header_checkers,
             content_security: ArcSwap::from_pointee(content_security),
@@ -396,6 +400,17 @@ impl WafEngine {
     /// the checker pipeline runs, enabling `GeoIP`-based rules.
     pub fn set_geoip(&self, service: Arc<GeoIpService>) {
         let _ = self.geoip.set(service);
+    }
+
+    /// Sign clearance cookies and challenge tokens with `keyring` (B07). An
+    /// engine starts with a random key until this is called.
+    pub fn set_challenge_keyring(&self, keyring: crate::challenge::ChallengeKeyring) {
+        self.challenge.set_keyring(keyring);
+    }
+
+    /// The challenge keys in force (B07).
+    pub fn challenge_keyring(&self) -> Arc<crate::challenge::ChallengeKeyring> {
+        self.challenge.keyring()
     }
 
     /// Return a reference to the `GeoCheck` so callers can load rules.
@@ -853,13 +868,13 @@ impl WafEngine {
         // Database-backed custom rules first, then cluster-synced ones. Both go
         // through the same dispatch so a synced rule behaves identically.
         if let Some(m) = self.custom_rules.check(ctx)
-            && let Some(decision) = self.dispatch_custom_match(ctx, m)
+            && let Some(decision) = self.dispatch_custom_match(ctx, m, scope)
         {
             return Some(decision);
         }
         if let Some(synced) = &synced
             && let Some(m) = synced.custom_rules.check(ctx)
-            && let Some(decision) = self.dispatch_custom_match(ctx, m)
+            && let Some(decision) = self.dispatch_custom_match(ctx, m, scope)
         {
             return Some(decision);
         }
@@ -1159,7 +1174,12 @@ impl WafEngine {
     /// block / challenge) and `None` when the rule only logged and the pipeline
     /// should continue. Shared by the database-backed and cluster-synced custom
     /// rule engines so both behave identically.
-    fn dispatch_custom_match(&self, ctx: &RequestCtx, m: CustomRuleMatch) -> Option<WafDecision> {
+    fn dispatch_custom_match(
+        &self,
+        ctx: &RequestCtx,
+        m: CustomRuleMatch,
+        scope: InspectionScope,
+    ) -> Option<WafDecision> {
         match m.action {
             // Allow acts as an explicit exception: short-circuit and allow,
             // which skips CRS and the sensitive-data check. The rules engine
@@ -1177,10 +1197,125 @@ impl WafEngine {
                 self.report_community_signal(ctx, &decision);
                 None
             }
-            // Block / Challenge deny using the rule's configured status code
-            // (Challenge has no interactive backend yet, so it denies too).
-            RuleAction::Block | RuleAction::Challenge => {
+            // Block denies using the rule's configured status code.
+            RuleAction::Block => Some(self.record_block_status(ctx, m.result, m.action_status, m.action_msg, true)),
+            // Challenge (B07): a clearance passes the rule, a browser
+            // navigation gets the page, anything else the site's
+            // non-interactive policy.
+            RuleAction::Challenge => self.challenge_match(ctx, m, scope),
+        }
+    }
+
+    /// A `challenge` rule matched (B07).
+    ///
+    /// A valid clearance cookie lets the request continue the pipeline. A
+    /// browser navigation in the header phase is answered with the
+    /// proof-of-work page. Any other request (another method, no HTML in
+    /// `Accept`, a path under the site's API prefixes, a match on the body)
+    /// gets the site's non-interactive policy: blocked with the rule's
+    /// status, refused with 429, or logged and let through. A `log_only`
+    /// site records the match and serves no page.
+    fn challenge_match(&self, ctx: &RequestCtx, m: CustomRuleMatch, scope: InspectionScope) -> Option<WafDecision> {
+        use crate::challenge as ch;
+        let cfg = &ctx.host_config.challenge;
+        let keys = self.challenge.keyring();
+        let binding = ch::Binding::of(ctx);
+        let now = std::time::SystemTime::now();
+        if let Some(cookies) = ctx.headers.get("cookie")
+            && let Some(check) = ch::check_cookie_header(&keys, cfg, &binding, cookies, ch::unix_secs(now))
+        {
+            metrics::record_clearance_check(check);
+            if check == metrics::ClearanceCheck::Valid {
+                return None;
+            }
+        }
+        if ctx.host_config.log_only_mode {
+            return Some(self.record_block_status(ctx, m.result, m.action_status, m.action_msg, true));
+        }
+        if scope == InspectionScope::Header && ch::is_browser_navigation(ctx, cfg) {
+            let token = ch::issue_token(&keys, cfg, &binding, ch::unix_millis(now));
+            let (status, headers, body) = ch::page_response(&token, cfg.difficulty, &ch::return_target(ctx));
+            let decision = WafDecision {
+                action: WafAction::Respond { status, headers, body },
+                result: Some(m.result),
+            };
+            metrics::record_challenge_event(metrics::ChallengeEvent::Issued);
+            self.log_security_event(ctx, &decision);
+            return Some(decision);
+        }
+        metrics::record_challenge_event(metrics::ChallengeEvent::NonInteractive);
+        match cfg.non_interactive {
+            waf_common::challenge::NonInteractivePolicy::Block => {
                 Some(self.record_block_status(ctx, m.result, m.action_status, m.action_msg, true))
+            }
+            waf_common::challenge::NonInteractivePolicy::TooManyRequests => {
+                Some(self.record_block_status(ctx, m.result, 429, m.action_msg, true))
+            }
+            waf_common::challenge::NonInteractivePolicy::Log => {
+                let decision = WafDecision {
+                    action: WafAction::LogOnly,
+                    result: Some(m.result),
+                };
+                self.log_security_event(ctx, &decision);
+                None
+            }
+        }
+    }
+
+    /// Answer a request to the challenge verification path (B07): a `POST`
+    /// carrying a token, a counter and the original path. A verified
+    /// solution earns the clearance cookie and a `303` back; anything else is
+    /// refused without reaching the origin.
+    fn challenge_verify(&self, ctx: &RequestCtx) -> WafDecision {
+        use crate::challenge as ch;
+        let respond = |(status, headers, body): (u16, Vec<(String, String)>, String)| WafDecision {
+            action: WafAction::Respond { status, headers, body },
+            result: None,
+        };
+        if !ctx.method.eq_ignore_ascii_case("POST") {
+            let (status, mut headers, body) = ch::failed_response(405, "the verification takes a POST");
+            headers.push(("allow".to_owned(), "POST".to_owned()));
+            return respond((status, headers, body));
+        }
+        let Some(submission) = ch::parse_submission(&ctx.query) else {
+            metrics::record_challenge_event(metrics::ChallengeEvent::Failed);
+            return respond(ch::failed_response(400, "malformed request"));
+        };
+        let cfg = &ctx.host_config.challenge;
+        let keys = self.challenge.keyring();
+        let binding = ch::Binding::of(ctx);
+        let now = std::time::SystemTime::now();
+        match ch::verify_solution(
+            &keys,
+            cfg,
+            &binding,
+            &submission.token,
+            &submission.counter,
+            ch::unix_millis(now),
+        ) {
+            Ok(elapsed) => {
+                metrics::record_challenge_event(metrics::ChallengeEvent::Solved);
+                metrics::record_challenge_solve(elapsed);
+                let target = ch::validate_return_path(&submission.return_path).unwrap_or("/");
+                let cookie = ch::issue_clearance(&keys, cfg, &binding, ch::unix_secs(now));
+                respond(ch::solved_response(
+                    target,
+                    ch::set_cookie_value(&cookie, cfg, ctx.is_tls),
+                ))
+            }
+            Err(e) => {
+                metrics::record_challenge_event(metrics::ChallengeEvent::Failed);
+                debug!(
+                    "Challenge solution refused ({e:?}): ip={} host={}",
+                    ctx.client_ip, ctx.host_config.code
+                );
+                let reason = match e {
+                    ch::SolveError::Expired => "the challenge expired",
+                    ch::SolveError::BadToken | ch::SolveError::TooEasy | ch::SolveError::InsufficientWork => {
+                        "the solution was not accepted"
+                    }
+                };
+                respond(ch::failed_response(403, reason))
             }
         }
     }
@@ -1221,6 +1356,11 @@ impl WafEngine {
         // Skip WAF if guard is disabled for this host
         if !ctx.host_config.guard_status {
             return WafDecision::allow();
+        }
+
+        // ── Challenge verification (B07): the WAF's own endpoint ─────────────
+        if ctx.path == waf_common::challenge::CHALLENGE_PATH {
+            return self.challenge_verify(ctx);
         }
 
         // ── GeoIP enrichment — populate ctx.geo before any checks ────────────

@@ -32,14 +32,6 @@
   },
   "features": [
     {
-      "key": "challenge_action",
-      "name": "Custom rule action \"challenge\"",
-      "state": "not_implemented",
-      "applied_to_traffic": true,
-      "summary": "There is no challenge or CAPTCHA page. A custom rule with action \"challenge\" blocks a matching request with its configured status, exactly as \"block\".",
-      "next_step": "Rules with action \"challenge\" are still accepted and keep blocking; the API answers them with a warning. Use \"block\" to say what happens."
-    },
-    {
       "key": "wasm_plugins",
       "name": "WASM plugins",
       "state": "experimental",

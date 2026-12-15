@@ -95,7 +95,7 @@ pub struct MetricsConfig {
     ///
     /// This is the only number in the file that decides how many time series
     /// this process can produce, so it is worth setting deliberately: at most
-    /// `28 x max_host_labels + 314` series (`docs/metrics.md`). The default of
+    /// `29 x max_host_labels + 365` series (`docs/metrics.md`). The default of
     /// 128 fits every deployment that fits in one node's routing table with
     /// room to spare.
     pub max_host_labels: usize,
@@ -130,7 +130,7 @@ impl MetricsConfig {
 
 /// Hard ceiling on `max_host_labels`, whatever the config says.
 ///
-/// At the ceiling this process can emit roughly 115 000 series, which is
+/// At the ceiling this process can emit roughly 119 000 series, which is
 /// already more than a single Prometheus instance wants from one target. The
 /// clamp exists so a typo (`max_host_labels = 1000000`) fails as a capped
 /// setting rather than as an allocation.
@@ -151,10 +151,13 @@ pub enum RequestAction {
     LogOnly,
     /// Answered with a redirect.
     Redirect,
+    /// Answered by the WAF itself with the interactive challenge or its
+    /// verification (B07).
+    Challenge,
 }
 
 impl RequestAction {
-    const ALL: [Self; 4] = [Self::Allow, Self::Block, Self::LogOnly, Self::Redirect];
+    const ALL: [Self; 5] = [Self::Allow, Self::Block, Self::LogOnly, Self::Redirect, Self::Challenge];
 
     const fn index(self) -> usize {
         self as usize
@@ -176,6 +179,7 @@ impl RequestAction {
             Self::Block => "block",
             Self::LogOnly => "log_only",
             Self::Redirect => "redirect",
+            Self::Challenge => "challenge",
         }
     }
 
@@ -194,6 +198,7 @@ impl RequestAction {
             crate::types::WafAction::Block { .. } => Self::Block,
             crate::types::WafAction::LogOnly => Self::LogOnly,
             crate::types::WafAction::Redirect { .. } => Self::Redirect,
+            crate::types::WafAction::Respond { .. } => Self::Challenge,
         }
     }
 }
@@ -205,10 +210,12 @@ pub enum VerdictAction {
     Block,
     LogOnly,
     Redirect,
+    /// Answered with the interactive challenge page (B07).
+    Challenge,
 }
 
 impl VerdictAction {
-    const ALL: [Self; 3] = [Self::Block, Self::LogOnly, Self::Redirect];
+    const ALL: [Self; 4] = [Self::Block, Self::LogOnly, Self::Redirect, Self::Challenge];
 
     const fn index(self) -> usize {
         self as usize
@@ -219,9 +226,86 @@ impl VerdictAction {
             Self::Block => "block",
             Self::LogOnly => "log_only",
             Self::Redirect => "redirect",
+            Self::Challenge => "challenge",
         }
     }
 }
+
+/// A step of the interactive challenge flow (B07).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChallengeEvent {
+    /// A challenge page was answered.
+    Issued,
+    /// A solution verified and a clearance cookie was set.
+    Solved,
+    /// A posted solution did not verify (bad or expired token, binding,
+    /// too little work).
+    Failed,
+    /// A matching request that cannot be shown the page got the site's
+    /// non-interactive policy.
+    NonInteractive,
+}
+
+impl ChallengeEvent {
+    const ALL: [Self; 4] = [Self::Issued, Self::Solved, Self::Failed, Self::NonInteractive];
+
+    const fn index(self) -> usize {
+        self as usize
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Issued => "issued",
+            Self::Solved => "solved",
+            Self::Failed => "failed",
+            Self::NonInteractive => "non_interactive",
+        }
+    }
+}
+
+/// The result of checking a clearance cookie a request carried (B07).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClearanceCheck {
+    /// Signed by a key in force, for this site, address and user agent, and
+    /// not expired.
+    Valid,
+    /// Well formed and signed, but past its expiry.
+    Expired,
+    /// Malformed, signed by an unknown key, or bound to another site,
+    /// address or user agent.
+    Rejected,
+}
+
+impl ClearanceCheck {
+    const ALL: [Self; 3] = [Self::Valid, Self::Expired, Self::Rejected];
+
+    const fn index(self) -> usize {
+        self as usize
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Valid => "valid",
+            Self::Expired => "expired",
+            Self::Rejected => "rejected",
+        }
+    }
+}
+
+/// Upper bounds, in nanoseconds, of the time from a challenge page being
+/// answered to its solution being verified: a browser at the default
+/// difficulty takes well under a second; a page left open takes minutes.
+const SOLVE_BUCKETS_NANOS: [u64; 9] = [
+    250_000_000,
+    500_000_000,
+    1_000_000_000,
+    2_000_000_000,
+    5_000_000_000,
+    10_000_000_000,
+    30_000_000_000,
+    60_000_000_000,
+    300_000_000_000,
+];
 
 /// Response status bucketed to its class.
 ///
@@ -1439,6 +1523,12 @@ pub struct MetricsState {
     /// The TLS certificates the listeners serve right now, replaced whole by
     /// the certificate reloader ([`set_tls_certificates`]).
     tls_certificates: parking_lot::RwLock<Vec<TlsCertificate>>,
+    /// One slot per [`ChallengeEvent`].
+    challenge_events: Box<[AtomicU64]>,
+    /// One slot per [`ClearanceCheck`].
+    clearance_checks: Box<[AtomicU64]>,
+    /// Time from a challenge page to its verified solution.
+    challenge_solve: AtomicHistogram,
 }
 
 impl MetricsState {
@@ -1470,6 +1560,9 @@ impl MetricsState {
             pool: PoolGauge::ALL.iter().map(|_| AtomicI64::new(0)).collect(),
             degraded: AtomicU64::new(0),
             tls_certificates: parking_lot::RwLock::new(Vec::new()),
+            challenge_events: ChallengeEvent::ALL.iter().map(|_| AtomicU64::new(0)).collect(),
+            clearance_checks: ClearanceCheck::ALL.iter().map(|_| AtomicU64::new(0)).collect(),
+            challenge_solve: AtomicHistogram::new(&SOLVE_BUCKETS_NANOS),
             hosts,
         }
     }
@@ -1501,6 +1594,7 @@ impl Collector for MetricsState {
         self.encode_budget(&mut encoder)?;
         self.encode_queues(&mut encoder)?;
         self.encode_tls(&mut encoder)?;
+        self.encode_challenge(&mut encoder)?;
         Ok(())
     }
 }
@@ -1679,6 +1773,51 @@ impl MetricsState {
 }
 
 impl MetricsState {
+    fn encode_challenge(&self, encoder: &mut DescriptorEncoder) -> Result<(), std::fmt::Error> {
+        let mut events = encoder.encode_descriptor(
+            "prxwaf_challenge_events",
+            "Interactive challenge steps: pages issued, solutions verified, solutions refused, and \
+             matching requests given the non-interactive policy",
+            None,
+            MetricType::Counter,
+        )?;
+        for event in ChallengeEvent::ALL {
+            let value = self
+                .challenge_events
+                .get(event.index())
+                .map_or(0, |c| c.load(Ordering::Relaxed));
+            let labels = [("event", event.label())];
+            let mut family = events.encode_family(&labels)?;
+            family.encode_counter::<NoLabelSet, u64, u64>(&value, None)?;
+        }
+
+        let mut checks = encoder.encode_descriptor(
+            "prxwaf_challenge_clearance_checks",
+            "Clearance cookies checked on requests matching a challenge rule, by result",
+            None,
+            MetricType::Counter,
+        )?;
+        for result in ClearanceCheck::ALL {
+            let value = self
+                .clearance_checks
+                .get(result.index())
+                .map_or(0, |c| c.load(Ordering::Relaxed));
+            let labels = [("result", result.label())];
+            let mut family = checks.encode_family(&labels)?;
+            family.encode_counter::<NoLabelSet, u64, u64>(&value, None)?;
+        }
+
+        let mut solve = encoder.encode_descriptor(
+            "prxwaf_challenge_solve_seconds",
+            "Time from a challenge page being answered to its solution being verified",
+            None,
+            MetricType::Histogram,
+        )?;
+        let (sum, count, buckets) = self.challenge_solve.snapshot();
+        solve.encode_histogram::<NoLabelSet>(sum, count, &buckets, None)?;
+        Ok(())
+    }
+
     fn encode_tls(&self, encoder: &mut DescriptorEncoder) -> Result<(), std::fmt::Error> {
         let certificates = self.tls_certificates.read().clone();
         let mut family = encoder.encode_descriptor(
@@ -1866,6 +2005,30 @@ pub fn record_lane_duration(lane: Lane, elapsed: Duration) {
         && let Some(hist) = m.state.lane_duration.get(lane.index())
     {
         hist.observe(duration_nanos(elapsed));
+    }
+}
+
+/// One step of the interactive challenge flow (B07).
+#[inline]
+pub fn record_challenge_event(event: ChallengeEvent) {
+    if let Some(m) = metrics() {
+        MetricsState::bump(&m.state.challenge_events, event.index());
+    }
+}
+
+/// One clearance cookie checked (B07).
+#[inline]
+pub fn record_clearance_check(result: ClearanceCheck) {
+    if let Some(m) = metrics() {
+        MetricsState::bump(&m.state.clearance_checks, result.index());
+    }
+}
+
+/// One verified solution, `elapsed` after its page was answered (B07).
+#[inline]
+pub fn record_challenge_solve(elapsed: Duration) {
+    if let Some(m) = metrics() {
+        m.state.challenge_solve.observe(duration_nanos(elapsed));
     }
 }
 
@@ -2680,15 +2843,15 @@ mod tests {
         assert_eq!(distinct, 19, "16 bounded hosts plus the three fixed slots");
     }
 
-    /// `docs/metrics.md` gives the worst case as `28H + 317` series, `H` being
-    /// `max_host_labels`: 28 per host label value (4 request actions, 5 status
+    /// `docs/metrics.md` gives the worst case as `29H + 365` series, `H` being
+    /// `max_host_labels`: 29 per host label value (5 request actions, 5 status
     /// classes, 19 duration samples) for `H` hosts plus the fixed `__other__`,
-    /// `__unrouted__` and `__invalid__`, and 233 without a host label. Counted
+    /// `__unrouted__` and `__invalid__`, and 278 without a host label. Counted
     /// here on the real exposition, with more hostnames than the bound admits,
     /// so the documented figures and the code cannot drift apart.
     #[test]
     fn the_documented_series_count_is_the_exposition() {
-        for (bound, documented) in [(0, 317), (4, 429), (16, 765), (128, 3_901)] {
+        for (bound, documented) in [(0, 365), (4, 481), (16, 829), (128, 4_077)] {
             let m = Metrics::new(bound);
             for i in 0..bound + 3 {
                 m.state.hosts.resolve(&format!("host-{i}.example"));
@@ -2698,7 +2861,7 @@ mod tests {
                 .lines()
                 .filter(|line| !line.is_empty() && !line.starts_with('#'))
                 .count();
-            assert_eq!(series, 28 * bound + 317, "max_host_labels = {bound}");
+            assert_eq!(series, 29 * bound + 365, "max_host_labels = {bound}");
             assert_eq!(series, documented, "the docs/metrics.md row for {bound}");
         }
     }
@@ -2835,5 +2998,29 @@ mod tests {
         queue_depth_inc(QueueGauge::AttackLog);
         queue_depth_dec(QueueGauge::AttackLog);
         set_pool_gauge(PoolGauge::Idle, 4);
+    }
+
+    /// B07: the challenge families export every label value from the first
+    /// scrape and count what is recorded.
+    #[test]
+    fn challenge_families_are_exported_and_count() {
+        let m = Metrics::new(0);
+        MetricsState::bump(&m.state.challenge_events, ChallengeEvent::Solved.index());
+        MetricsState::bump(&m.state.clearance_checks, ClearanceCheck::Rejected.index());
+        m.state.challenge_solve.observe(700_000_000);
+        let text = m.encode().unwrap();
+        for line in [
+            r#"prxwaf_challenge_events_total{event="issued"} 0"#,
+            r#"prxwaf_challenge_events_total{event="solved"} 1"#,
+            r#"prxwaf_challenge_events_total{event="non_interactive"} 0"#,
+            r#"prxwaf_challenge_clearance_checks_total{result="rejected"} 1"#,
+            r#"prxwaf_challenge_clearance_checks_total{result="valid"} 0"#,
+            r#"prxwaf_challenge_solve_seconds_bucket{le="1.0"} 1"#,
+            "prxwaf_challenge_solve_seconds_count 1",
+        ] {
+            assert!(text.lines().any(|l| l == line), "missing {line:?} in\n{text}");
+        }
+        assert_eq!(RequestAction::Challenge.label(), "challenge");
+        assert_eq!(VerdictAction::Challenge.label(), RequestAction::Challenge.label());
     }
 }

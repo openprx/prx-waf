@@ -23,6 +23,7 @@ PRX-WAF is a production-ready Web Application Firewall proxy built on [Pingora](
 - **Iterative URL decoding** — up to 5 rounds of percent-decoding before analysis, preventing double/triple-encoding bypass techniques
 - **CC/DDoS protection** — sliding-window rate limiting per IP with configurable thresholds
 - **Rate-limit policies per route and identity** — per-site limits for route templates (`/api/users/{id}`, `/api/*`), counted per client address or per verified API key / JWT subject, with their own burst, window and block or log action; most specific policy wins; per-node counters ([docs/rate-limits.md](docs/rate-limits.md))
+- **Interactive challenge** — custom rules with action `challenge` answer browser navigations with a self-hosted proof-of-work page (no third-party service) and a signed, HttpOnly clearance cookie bound to the site, the client network and the user agent; API clients get an explicit non-interactive policy (403, 429 or log); per-site settings in the config file, the admin API and the admin UI ([docs/challenge.md](docs/challenge.md))
 - **Rhai scripting engine** — write custom detection rules in a sandboxed scripting language
 - **OWASP CRS rule support** — load and manage OWASP Core Rule Set in YAML format
 - **ModSecurity rule parser** — import SecRule directives (basic subset: ARGS, REQUEST_HEADERS, REQUEST_URI, REQUEST_BODY)
@@ -55,7 +56,6 @@ What version 0.3.2 enforces with the shipped `configs/default.toml` (`prx-waf in
 
 Not finished (see [Feature status](#feature-status)):
 
-- **Custom rule action "challenge"** (not implemented): There is no challenge or CAPTCHA page. A custom rule with action "challenge" blocks a matching request with its configured status, exactly as "block".
 - **WASM plugins** (experimental): Stored plugins are compiled and listed at startup, but the gateway request path never calls them, so no plugin inspects, blocks or changes a request.
 - **Reverse tunnels** (experimental): A tunnel client can register over /ws/tunnel and is kept alive, but no proxied request is forwarded through a tunnel.
 - **External rule sources** (not implemented): Nothing fetches or loads a remote or local rule source: [[rules.sources]] is read only by `sources list`, and `rules import`, `rules update`, `rules reload` and `sources add/remove/update/sync` refuse.
@@ -578,7 +578,6 @@ These features exist in the code but do not do what their name suggests yet. `GE
 
 | Feature | Status | What happens | What the API does |
 |---|---|---|---|
-| Custom rule action `challenge` | not implemented | There is no challenge or CAPTCHA page; a matching request is blocked with the rule's status, exactly as `block` | Accepted (existing rules keep working); answers carry a `warnings` entry |
 | WASM plugins | experimental | Stored plugins are compiled and listed at startup, but the request path never calls them | `POST /api/plugins` and `POST /api/plugins/:id/enable` answer `422`; list, disable and delete work |
 | Reverse tunnels | experimental | A client can register over `/ws/tunnel`, but no request is forwarded through a tunnel | `POST /api/tunnels` answers `422`; list, delete and existing tunnels' connections work |
 | External rule sources | not implemented | Nothing loads or fetches `[[rules.sources]]` | CLI `rules import/update/reload` and `sources add/remove/update/sync` exit non-zero with the alternative |
@@ -719,7 +718,7 @@ except `host` is a compile-time enumeration; `host` is the configured host a
 request routed to, bounded by `max_host_labels` and folded into `__other__` past
 it, with the fixed values `__unrouted__` (no route matched) and `__invalid__`
 beside it. Client IP, rule id, path and user agent are never labels. Total
-series is `28 × max_host_labels + 317` — 3 901 at the default, whatever the
+series is `29 × max_host_labels + 365` — 4 077 at the default, whatever the
 traffic does.
 
 The endpoint is **unauthenticated by design** and its own listener, not a route
@@ -791,7 +790,7 @@ by a worker from its own database when it starts.
 | GET | `/health` | Liveness (public): 200 while the database answers |
 | GET | `/ready` | Readiness (public): 200 `{"status":"ready"}` when the database answers and the CRS rule pack is complete, 503 `{"status":"not_ready"}` otherwise; no details |
 | GET | `/api/system/readiness` | Readiness with its reasons: database, rule pack path, digest, counts, status, problems (admin) |
-| GET | `/api/system/features` | Features that do not act on traffic yet (challenge action, WASM plugins, tunnels, external rule sources), with what they really do |
+| GET | `/api/system/features` | Features that do not act on traffic yet (WASM plugins, tunnels, external rule sources, cluster-wide rate-limit quotas), with what they really do |
 | GET | `/api/system/manifest` | Version, commit, CRS declared/compiled counts, Lane 2 rule keys and running mode, feature status (admin); `prx-waf info` prints the same for a configuration |
 | POST | `/api/auth/login` | Obtain JWT token |
 | POST | `/api/auth/logout` | Invalidate session |
@@ -801,6 +800,8 @@ by a worker from its own database when it starts.
 | POST | `/api/admin/users/totp-reset` | Clear another account's two-factor authentication (admin, audited) |
 | GET/POST | `/api/hosts` | List / add proxy hosts |
 | GET/PUT/DELETE | `/api/hosts/:id` | Get / update / delete host |
+| GET/PUT | `/api/rate-limits/:host_code` | Rate-limit policies of a site, secrets masked (admin) |
+| GET/PUT | `/api/challenge/:host_code` | Interactive challenge settings of a site (admin); see [docs/challenge.md](docs/challenge.md) |
 | GET/POST | `/api/allow-ips` | List / add IP allowlist entries |
 | DELETE | `/api/allow-ips/:id` | Remove IP allowlist entry |
 | GET/POST | `/api/block-ips` | List / add IP blocklist entries |

@@ -240,6 +240,7 @@ fn describe(path: &str, outcome: &Outcome) -> String {
         WafAction::Block { status, .. } => format!("block {status}"),
         WafAction::LogOnly => "log only".to_string(),
         WafAction::Redirect { .. } => "redirect".to_string(),
+        WafAction::Respond { status, .. } => format!("respond {status}"),
     };
     format!(
         "{path}: {action} by {rule} after {} windows, the last at byte {}",

@@ -630,7 +630,43 @@ pub(crate) const fn request_action_of(action: &WafAction) -> Option<RequestActio
         WafAction::Block { .. } => Some(RequestAction::Block),
         WafAction::LogOnly => Some(RequestAction::LogOnly),
         WafAction::Redirect { .. } => Some(RequestAction::Redirect),
+        WafAction::Respond { .. } => Some(RequestAction::Challenge),
     }
+}
+
+/// Build the header of a response the WAF answers itself (B07): `status`,
+/// every header as the engine gave it, and the body's length.
+fn waf_answer_header(
+    status: u16,
+    headers: &[(String, String)],
+    body_len: usize,
+) -> pingora_core::Result<Box<ResponseHeader>> {
+    let mut response = ResponseHeader::build(status, Some(headers.len() + 1))?;
+    for (name, value) in headers {
+        response.append_header(name.clone(), value.as_str())?;
+    }
+    response.insert_header(http::header::CONTENT_LENGTH, body_len.to_string())?;
+    Ok(Box::new(response))
+}
+
+/// Write a response the WAF answers itself (B07); a `HEAD` gets the header
+/// only.
+async fn write_waf_answer(
+    session: &mut Session,
+    status: u16,
+    headers: &[(String, String)],
+    body: &str,
+) -> pingora_core::Result<()> {
+    let head_only = session.req_header().method == http::Method::HEAD || body.is_empty();
+    session
+        .write_response_header(waf_answer_header(status, headers, body.len())?, head_only)
+        .await?;
+    if !head_only {
+        session
+            .write_response_body(Some(Bytes::copy_from_slice(body.as_bytes())), true)
+            .await?;
+    }
+    Ok(())
 }
 
 /// Whether Pingora will retry after `e`. Read off the field rather than with
@@ -1059,7 +1095,18 @@ impl ProxyHttp for WafProxy {
                         .await?;
                     return Ok(true);
                 }
-                _ => {}
+                WafAction::Respond { status, headers, body } => {
+                    // The challenge page or its verification (B07): answered
+                    // here, never forwarded.
+                    debug!(
+                        action = RequestAction::Challenge.label(),
+                        phase = detected_phase,
+                        "WAF answered a challenge step: ip={client_ip} path={path} host={host} status={status}"
+                    );
+                    write_waf_answer(session, *status, headers, body).await?;
+                    return Ok(true);
+                }
+                WafAction::Allow | WafAction::LogOnly => {}
             }
         }
 
@@ -1325,7 +1372,17 @@ impl ProxyHttp for WafProxy {
                         "WAF redirected request",
                     ));
                 }
-                _ => {}
+                WafAction::Respond { status, headers, body } => {
+                    // The engine answers body-phase challenge matches with the
+                    // non-interactive policy; written as given if it ever
+                    // does not.
+                    write_waf_answer(session, *status, headers, body).await?;
+                    return Err(pingora_core::Error::explain(
+                        pingora_core::ErrorType::HTTPStatus(*status),
+                        "WAF answered the request",
+                    ));
+                }
+                WafAction::Allow | WafAction::LogOnly => {}
             }
         }
 

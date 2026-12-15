@@ -1850,6 +1850,10 @@ pub struct HostEntry {
     /// (`[hosts.rate_limit]`, B06). See [`crate::rate_limit`].
     #[serde(default)]
     pub rate_limit: crate::rate_limit::RateLimitConfig,
+    /// Interactive challenge settings (`[hosts.challenge]`, B07). See
+    /// [`crate::challenge`].
+    #[serde(default)]
+    pub challenge: crate::challenge::ChallengeConfig,
 }
 
 impl HostEntry {
@@ -1895,6 +1899,7 @@ impl HostEntry {
             // template, which is what every config file has rendered so far.
             block_page_template: self.block_page_template.clone(),
             rate_limit: self.rate_limit.clone(),
+            challenge: self.challenge.clone(),
             ..crate::types::HostConfig::default()
         }
     }

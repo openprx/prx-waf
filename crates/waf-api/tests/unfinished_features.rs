@@ -27,7 +27,7 @@ use waf_api::handlers::{CustomRuleDryRun, create_custom_rule, dry_run_custom_rul
 use waf_api::plugins::{delete_plugin, disable_plugin, enable_plugin, list_plugins, upload_plugin};
 use waf_api::sites::SiteRuntime;
 use waf_api::tunnels::{create_tunnel, delete_tunnel, list_tunnels};
-use waf_common::features::{CHALLENGE, RULE_SOURCES, TUNNELS, WASM_PLUGINS};
+use waf_common::features::{RULE_SOURCES, TUNNELS, WASM_PLUGINS};
 use waf_engine::{PluginManager, WafEngine, WafEngineConfig};
 use waf_storage::Database;
 use waf_storage::models::{CreateCustomRule, CreateTunnel, CreateWasmPlugin};
@@ -56,7 +56,8 @@ async fn the_status_list_names_every_unfinished_feature() -> Fallible<()> {
             .find(|row| row["key"] == key)
             .map(|row| (row["state"].clone(), row["applied_to_traffic"].clone()))
     };
-    assert_eq!(state_of(CHALLENGE), Some((json!("not_implemented"), json!(true))));
+    // B07: the challenge action is implemented and left the list.
+    assert_eq!(state_of("challenge_action"), None);
     assert_eq!(state_of(WASM_PLUGINS), Some((json!("experimental"), json!(false))));
     assert_eq!(state_of(TUNNELS), Some((json!("experimental"), json!(false))));
     assert_eq!(state_of(RULE_SOURCES), Some((json!("not_implemented"), json!(false))));
@@ -94,7 +95,7 @@ async fn tunnel_creation_is_refused_before_anything_is_stored() -> Fallible<()> 
 }
 
 #[tokio::test]
-async fn a_challenge_rule_is_tested_with_a_warning_that_it_blocks() -> Fallible<()> {
+async fn a_challenge_rule_is_tested_with_a_note_on_who_gets_the_page() -> Fallible<()> {
     let request: CustomRuleDryRun = serde_json::from_value(json!({
         "rule": {
             "host_code": "*",
@@ -108,7 +109,8 @@ async fn a_challenge_rule_is_tested_with_a_warning_that_it_blocks() -> Fallible<
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["data"]["matched"], true);
     let warning = body["data"]["warnings"][0].as_str().ok_or("one warning")?;
-    assert!(warning.contains("exactly as \"block\""), "{warning}");
+    assert!(warning.contains("proof-of-work page"), "{warning}");
+    assert!(warning.contains("non-interactive policy"), "{warning}");
 
     let block: CustomRuleDryRun = serde_json::from_value(json!({
         "rule": {"host_code": "*", "name": "block", "conditions": [], "action": "block",
@@ -248,7 +250,7 @@ async fn a_challenge_rule_is_still_saved_and_answered_with_a_warning() -> Fallib
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["data"]["action"], "challenge");
     let warning = body["data"]["warnings"][0].as_str().ok_or("one warning")?;
-    assert!(warning.contains("There is no challenge"), "{warning}");
+    assert!(warning.contains("non-interactive policy"), "{warning}");
     let id: uuid::Uuid = serde_json::from_value(body["data"]["id"].clone())?;
     state.db.delete_custom_rule(id).await?;
     Ok(())

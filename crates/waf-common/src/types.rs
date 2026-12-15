@@ -312,9 +312,23 @@ pub fn is_opaque_content_encoding(content_encoding: Option<&str>) -> bool {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WafAction {
     Allow,
-    Block { status: u16, body: Option<String> },
+    Block {
+        status: u16,
+        body: Option<String>,
+    },
     LogOnly,
-    Redirect { url: String },
+    Redirect {
+        url: String,
+    },
+    /// A complete answer the WAF gives itself instead of forwarding: the
+    /// interactive challenge page and its verification (B07). Every header
+    /// in `headers` is written as given; the gateway adds nothing but the
+    /// framing.
+    Respond {
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: String,
+    },
 }
 
 /// WAF decision with context
@@ -599,6 +613,10 @@ pub struct HostConfig {
     /// enforced next to the site-wide CC bucket of `defense_config`.
     #[serde(default, skip_serializing_if = "crate::rate_limit::RateLimitConfig::is_empty")]
     pub rate_limit: crate::rate_limit::RateLimitConfig,
+    /// Interactive challenge settings (B07), read when a custom rule with
+    /// action `challenge` matches.
+    #[serde(default, skip_serializing_if = "crate::challenge::ChallengeConfig::is_default")]
+    pub challenge: crate::challenge::ChallengeConfig,
 }
 
 /// A single upstream backend in a load-balanced pool.
@@ -678,6 +696,7 @@ impl Default for HostConfig {
             block_page_template: None,
             backends: Vec::new(),
             rate_limit: crate::rate_limit::RateLimitConfig::default(),
+            challenge: crate::challenge::ChallengeConfig::default(),
         }
     }
 }

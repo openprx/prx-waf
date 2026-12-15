@@ -1583,6 +1583,33 @@ where
             .await;
             Ok(Some(result))
         }
+        // The challenge page or its verification (B07), written as given.
+        WafAction::Respond { status, headers, body } => {
+            let status_code = http::StatusCode::from_u16(*status).unwrap_or(http::StatusCode::FORBIDDEN);
+            let head_only = ctx.method.eq_ignore_ascii_case("HEAD");
+            let mut builder = http::Response::builder()
+                .status(status_code)
+                .header("content-length", body.len().to_string())
+                .header("server", "prx-waf/h3");
+            for (name, value) in headers {
+                builder = builder.header(name.as_str(), value.as_str());
+            }
+            let response = builder
+                .body(())
+                .map_err(|e| anyhow::anyhow!("failed to build H3 challenge response: {e}"))?;
+            let body = Bytes::copy_from_slice(body.as_bytes());
+            let result = async {
+                stream.send_response(response).await.context("h3 send_response")?;
+                outcome.status = Some(status_code.as_u16());
+                if !head_only && !body.is_empty() {
+                    stream.send_data(body).await.context("h3 send_data")?;
+                }
+                stream.finish().await.context("h3 finish")?;
+                Ok(())
+            }
+            .await;
+            Ok(Some(result))
+        }
         // Allow / LogOnly are not terminal — keep forwarding.
         WafAction::Allow | WafAction::LogOnly => Ok(None),
     }

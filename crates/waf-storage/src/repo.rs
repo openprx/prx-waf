@@ -93,7 +93,7 @@ fn attack_event(host_code: &str, client_ip: &str, method: &str, path: &str, rule
 const HOST_COLUMNS: &str = "id, code, host, port, ssl, guard_status, remote_host, remote_port, \
      host(remote_ip) AS remote_ip, cert_file, key_file, remarks, start_status, exclude_url_log, \
      is_enable_load_balance, load_balance_stage, defense_json, log_only_mode, created_at, updated_at, \
-     rate_limit_json";
+     rate_limit_json, challenge_json";
 
 /// Column projection for every `attack_logs` read.
 ///
@@ -335,6 +335,25 @@ impl Database {
         let row = sqlx::query_as::<_, Host>(sqlx::AssertSqlSafe(sql))
             .bind(code)
             .bind(rate_limit)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row)
+    }
+
+    /// Replace the challenge settings of site `code` (B07); `None` restores
+    /// the defaults. `Ok(None)` when no site has that code.
+    pub async fn set_host_challenge(
+        &self,
+        code: &str,
+        challenge: Option<&serde_json::Value>,
+    ) -> Result<Option<Host>, StorageError> {
+        let sql = format!(
+            "UPDATE hosts SET challenge_json = $2, updated_at = NOW() WHERE code = $1 RETURNING {HOST_COLUMNS}"
+        );
+        // `HOST_COLUMNS` is a fixed column-list constant, not caller input.
+        let row = sqlx::query_as::<_, Host>(sqlx::AssertSqlSafe(sql))
+            .bind(code)
+            .bind(challenge)
             .fetch_optional(&self.pool)
             .await?;
         Ok(row)

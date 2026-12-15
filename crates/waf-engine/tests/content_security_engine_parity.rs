@@ -926,6 +926,7 @@ fn action_kind(d: &waf_common::WafDecision) -> (&'static str, Option<Phase>) {
         WafAction::Block { .. } => "block",
         WafAction::LogOnly => "log_only",
         WafAction::Redirect { .. } => "redirect",
+        WafAction::Respond { .. } => "respond",
     };
     (tag, d.result.as_ref().map(|r| r.phase))
 }
@@ -1566,6 +1567,7 @@ fn decision_fingerprint(
         WafAction::Block { status, body } => ("block", Some(*status), body.clone()),
         WafAction::LogOnly => ("log_only", None, None),
         WafAction::Redirect { url } => ("redirect", None, Some(url.clone())),
+        WafAction::Respond { status, body, .. } => ("respond", Some(*status), Some(body.clone())),
     };
     let rule_id = d.result.as_ref().and_then(|r| r.rule_id.clone());
     let phase = d.result.as_ref().map(|r| r.phase);

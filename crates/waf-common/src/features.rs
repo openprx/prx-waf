@@ -34,8 +34,6 @@ pub struct Feature {
     pub next_step: &'static str,
 }
 
-/// Key of the custom-rule `challenge` action.
-pub const CHALLENGE: &str = "challenge_action";
 /// Key of the WASM plugin manager.
 pub const WASM_PLUGINS: &str = "wasm_plugins";
 /// Key of the reverse tunnels.
@@ -47,17 +45,7 @@ pub const RULE_SOURCES: &str = "rule_sources";
 pub const CLUSTER_RATE_LIMIT_QUOTA: &str = "cluster_rate_limit_quota";
 
 /// Every feature that is not what its name promises.
-pub const FEATURES: [Feature; 5] = [
-    Feature {
-        key: CHALLENGE,
-        name: "Custom rule action \"challenge\"",
-        state: FeatureState::NotImplemented,
-        applied_to_traffic: true,
-        summary: "There is no challenge or CAPTCHA page. A custom rule with action \"challenge\" \
-                  blocks a matching request with its configured status, exactly as \"block\".",
-        next_step: "Rules with action \"challenge\" are still accepted and keep blocking; the \
-                    API answers them with a warning. Use \"block\" to say what happens.",
-    },
+pub const FEATURES: [Feature; 4] = [
     Feature {
         key: WASM_PLUGINS,
         name: "WASM plugins",
@@ -132,7 +120,9 @@ mod tests {
     fn serializes_snake_case_state() {
         let first = FEATURES.first().expect("one feature at least");
         let value = serde_json::to_value(first).expect("serializes");
-        assert_eq!(value.get("state"), Some(&serde_json::json!("not_implemented")));
-        assert_eq!(value.get("key"), Some(&serde_json::json!(CHALLENGE)));
+        assert_eq!(value.get("state"), Some(&serde_json::json!("experimental")));
+        assert_eq!(value.get("key"), Some(&serde_json::json!(WASM_PLUGINS)));
+        // B07: the challenge action works and left the list.
+        assert!(feature("challenge_action").is_none());
     }
 }
