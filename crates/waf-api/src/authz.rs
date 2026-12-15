@@ -582,6 +582,11 @@ pub static ROUTES: &[RouteRule] = &[
     r("GET", "/api/observations", P::SiteEvents, Site::Query),
     r("GET", "/api/stats/timeseries", P::SiteEvents, Site::Query),
     r("GET", "/api/storage/export", P::SiteExport, Site::None),
+    // Deletion by request (C04): a site-scoped caller names its site in the
+    // body; without one the erasure covers every site and needs a global
+    // role.
+    gated("POST", "/api/storage/erase", P::SiteErase, Site::Body, "storage.erase"),
+    r("GET", "/api/storage/deletions", P::SiteAudit, Site::None),
     r("GET", "/api/audit-log", P::SiteAudit, Site::None),
     // ── System state ──
     r("GET", "/api/observations/stats", P::SystemRead, Site::None),

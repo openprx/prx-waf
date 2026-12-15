@@ -268,6 +268,25 @@ impl RetentionTable {
     }
 }
 
+impl RetentionTable {
+    /// The rows a sweep up to the cutoff `$1` left behind, for the deletion
+    /// ledger: the same predicate as [`Self::delete_batch_sql`], counted. Not
+    /// zero only when a sweep stopped at its batch cap.
+    pub(crate) const fn remaining_sql(self) -> &'static str {
+        match self {
+            Self::SemanticObservations => "SELECT count(*) AS n FROM semantic_observations WHERE created_at < $1",
+            Self::SecurityEvents => "SELECT count(*) AS n FROM security_events WHERE created_at < $1",
+            Self::AttackLogs => "SELECT count(*) AS n FROM attack_logs WHERE created_at < $1",
+            Self::AuditLog => "SELECT count(*) AS n FROM audit_log WHERE created_at < $1",
+            Self::CrowdsecEvents => "SELECT count(*) AS n FROM crowdsec_events WHERE created_at < $1",
+            Self::CrowdsecDecisions => "SELECT count(*) AS n FROM crowdsec_decisions WHERE expires_at < $1",
+            Self::RefreshTokens => "SELECT count(*) AS n FROM refresh_tokens WHERE (expires_at < $1 OR revoked = TRUE)",
+            Self::NotificationLog => "SELECT count(*) AS n FROM notification_log WHERE created_at < $1",
+            Self::RequestStats => "SELECT count(*) AS n FROM request_stats WHERE period_start < $1",
+        }
+    }
+}
+
 /// One table's retention policy: how long its rows are kept.
 ///
 /// A `retention_days` of `0` or below is the operator's explicit "keep rows
@@ -592,6 +611,17 @@ mod tests {
     }
 
     // ─── Table metadata ───────────────────────────────────────────────────────
+
+    #[test]
+    fn the_ledger_count_uses_the_delete_predicate() {
+        for table in RetentionTable::ALL {
+            let delete = table.delete_batch_sql();
+            let count = table.remaining_sql();
+            assert!(count.starts_with(&format!("SELECT count(*) AS n FROM {} WHERE", table.name())));
+            let predicate = count.split(" WHERE ").nth(1).unwrap_or_default();
+            assert!(delete.contains(predicate), "{table:?}: {predicate}");
+        }
+    }
 
     #[test]
     fn every_table_has_a_distinct_name_key_and_statement() {

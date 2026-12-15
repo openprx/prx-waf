@@ -276,7 +276,10 @@ async fn a_team_member_sees_and_changes_only_its_sites() -> Fallible<()> {
         .map(serde_json::from_str)
         .collect::<Result<_, _>>()?;
     assert_ne!(lines.len(), 0);
-    assert!(lines.iter().all(|l| l["host_code"] == shop.as_str()), "{lines:?}");
+    assert!(
+        lines.iter().all(|l| l["labels"]["host_code"] == shop.as_str()),
+        "{lines:?}"
+    );
 
     // What the caller may do, for the UI.
     let (status, me) = call(&state, "GET", "/api/auth/me", Some(&alice), None).await?;

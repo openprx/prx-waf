@@ -145,8 +145,9 @@ ttl_hours = 24
 ```
 
 Actions: `site.delete`, `rule_pack.approve`, `user.update`, `user.delete`,
-`team.delete`, `team.members`, `team.sites`, `cluster.node_remove`. Off by
-default, so a single-administrator install cannot lock itself out.
+`team.delete`, `team.members`, `team.sites`, `storage.erase`,
+`cluster.node_remove`. Off by default, so a single-administrator install
+cannot lock itself out.
 
 A request for a listed action is checked as usual, then stored instead of run;
 the answer is `202` with `approval_required: true` and the approval. A

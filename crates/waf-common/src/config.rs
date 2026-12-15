@@ -96,6 +96,10 @@ pub struct AppConfig {
     /// See [`crate::access_config::ApprovalsConfig`].
     #[serde(default)]
     pub approvals: crate::access_config::ApprovalsConfig,
+    /// Redaction of sensitive fields at export and, optionally, at storage
+    /// (C04). See [`crate::privacy::PrivacyConfig`].
+    #[serde(default)]
+    pub privacy: crate::privacy::PrivacyConfig,
 }
 
 /// Runtime settings for operator-notification delivery.
@@ -213,6 +217,7 @@ impl AppConfig {
         self.rule_packs.validate()?;
         self.oidc.validate()?;
         self.approvals.validate()?;
+        self.privacy.validate()?;
         self.audit_log.validate()
     }
 

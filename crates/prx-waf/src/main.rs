@@ -4301,6 +4301,13 @@ async fn init_async(config: &AppConfig) -> anyhow::Result<InitResult> {
         config.storage.storage_monitor_interval(),
     ));
 
+    // C04: with `[privacy] at_storage = true`, events are redacted before
+    // they are written. Installed before any writer starts.
+    db.install_storage_redaction(waf_common::privacy::Redactor::new(&config.privacy));
+    if config.privacy.at_storage {
+        info!("Event redaction at storage is on ([privacy] at_storage)");
+    }
+
     // Compile the (already-validated) Lane 2 semantic config into the immutable
     // runtime form. `load_config` already ran strict validation; this resolves
     // detector-id strings and is a hard failure if it somehow fails.
@@ -4425,6 +4432,7 @@ async fn init_async(config: &AppConfig) -> anyhow::Result<InitResult> {
     api_state.governance = Arc::new(waf_api::state::Governance {
         oidc: waf_api::oidc::OidcClient::from_config(&config.oidc)?.map(Arc::new),
         approvals: config.approvals.clone(),
+        privacy: Arc::new(waf_common::privacy::Redactor::new(&config.privacy)),
     });
     if config.oidc.enabled {
         info!("Admin single sign-on through OIDC issuer {}", config.oidc.issuer);

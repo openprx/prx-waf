@@ -185,6 +185,13 @@ jobs:
         env:
           DATABASE_URL: postgresql://prx_waf:prx_waf@127.0.0.1:15432/prx_waf
         run: cargo test -p waf-api --test db_access_control -- --ignored --nocapture --test-threads=1
+      # Audit export and erasure (C04): ECS export redacted and confined to
+      # the caller's sites, erasure by address and time range with the
+      # deletion ledger, retention sweeps in the ledger, redaction at storage.
+      - name: Run DB-gated audit export and erasure tests
+        env:
+          DATABASE_URL: postgresql://prx_waf:prx_waf@127.0.0.1:15432/prx_waf
+        run: cargo test -p waf-api --test db_audit_export -- --ignored --nocapture --test-threads=1
 
   # ACME issuance is the one production path that cannot be tested without a CA,
   # and so was never tested at all — while the instant-acme 0.8 upgrade rewrote

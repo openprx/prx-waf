@@ -31,6 +31,10 @@ pub struct Database {
     /// startup by the binary ([`Database::install_storage_settings`]) so the
     /// capacity estimate can report them.
     pub(crate) storage_settings: OnceLock<crate::capacity::StorageSettings>,
+    /// Redaction applied before events are written (`[privacy] at_storage`),
+    /// installed once at startup ([`Database::install_storage_redaction`]).
+    /// Unset: events are stored as they arrive.
+    pub(crate) storage_redaction: OnceLock<Arc<waf_common::privacy::Redactor>>,
 }
 
 impl Database {
@@ -50,6 +54,7 @@ impl Database {
             event_tx,
             notification_bus: OnceLock::new(),
             storage_settings: OnceLock::new(),
+            storage_redaction: OnceLock::new(),
         })
     }
 
@@ -74,6 +79,7 @@ impl Database {
             event_tx,
             notification_bus: OnceLock::new(),
             storage_settings: OnceLock::new(),
+            storage_redaction: OnceLock::new(),
         })
     }
 

@@ -1,9 +1,12 @@
 pub mod access;
 pub mod capacity;
 pub mod db;
+pub mod ecs;
+pub mod erasure;
 pub mod error;
 pub mod export;
 pub mod models;
+mod redaction;
 pub mod repo;
 pub mod retention;
 pub mod semantic_tuning;
@@ -11,6 +14,7 @@ pub mod semantic_tuning;
 pub use access::{Approval, NewApproval, SiteRowTable, StoredGrants, Team, TeamMember, TeamSite};
 pub use capacity::{CapacityReport, StorageSettings};
 pub use db::Database;
+pub use erasure::{DataDeletion, ErasableTable, EraseRequester, EraseSelector, ErasedTable};
 pub use error::StorageError;
 pub use export::{ExportCursor, ExportFormat, ExportKind, ExportRow};
 pub use retention::{

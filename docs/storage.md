@@ -47,7 +47,11 @@ expired rows in batches (`retention_prune_interval_hours`,
 | `request_stats_retention_days` | `request_stats` | 180 |
 
 `0` keeps a table forever and warns at startup. What each sweep removed is
-`prxwaf_retention_deleted_rows_total{table}`.
+`prxwaf_retention_deleted_rows_total{table}`, and every sweep that deleted
+rows is a row of the deletion ledger (`GET /api/storage/deletions`, reason
+`retention`) with the cutoff and the rows it left behind, so a deletion can be
+shown, not only counted. Deletion on request (by client address or time
+range) is in [audit-export.md](audit-export.md).
 
 ## Capacity estimate
 
@@ -108,7 +112,8 @@ evaluated, because the other three read the metric counters.
 |---|---|
 | `type` | `attack_logs`, `security_events`, `semantic_observations` or `audit_log` |
 | `from`, `to` | RFC 3339; `from` inclusive, `to` exclusive; default the last 24 hours |
-| `format` | `ndjson` (default; one `to_jsonb` row per line) or `csv` (RFC 4180, header row) |
+| `format` | `ndjson` (default; one event per line) or `csv` (RFC 4180, header row) |
+| `schema` | `ecs` (default; the ECS subset of [audit-export.md](audit-export.md)) or `raw` (the table's own columns) |
 | `limit` | rows in this page, 1..100000, default 10000 |
 | `after` | `<created_at>,<id>` of the last row of the previous page |
 
@@ -122,16 +127,21 @@ wherever it is, and rows written meanwhile never shift a later page.
 curl -s -H "Authorization: Bearer $TOKEN" \
   "http://127.0.0.1:16827/api/storage/export?type=attack_logs&from=2026-12-14T00:00:00Z&to=2026-12-15T00:00:00Z&limit=50000" \
   > attack_logs-1.ndjson
-tail -1 attack_logs-1.ndjson | jq -r '"\(.created_at),\(.id)"'   # the next `after`
+tail -1 attack_logs-1.ndjson | jq -r '"\(.["@timestamp"]),\(.event.id)"'   # the next `after`
 ```
 
 In CSV a text cell that starts with `=`, `+`, `-`, `@`, a tab or a carriage
 return gets a leading `'`, so a spreadsheet shows request data instead of
-running it; nested values (headers, observations) are their JSON text.
+running it. ECS events are flattened to dotted columns (`event.action`,
+`url.path`); custom JSON values (headers, observations) are their JSON text.
+
+Every exported row is redacted by `[privacy]` first, whatever the schema:
+sensitive headers and parameters lose their values and client addresses can
+be truncated (see [audit-export.md](audit-export.md)).
 
 The export carries client addresses, paths and request headers. Each request
 is written to `audit_log` (`storage.export`, with the table, range, format,
-limit, cursor and the sites exported) before the first byte is sent, and refused if that write
+schema, limit, cursor, the sites exported and what was redacted) before the first byte is sent, and refused if that write
 fails. At most two exports stream at once; a third gets `429`. The page is read
 in chunks of 1000 rows by separate statements, so no transaction stays open
 while a slow client reads. A database error mid-stream ends the transfer

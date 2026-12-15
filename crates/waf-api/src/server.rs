@@ -273,6 +273,9 @@ fn protected_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
         // audit-logged by its handler: a GET is not seen by the audit layer.
         .route("/api/system/storage/capacity", get(crate::storage_ops::capacity))
         .route("/api/storage/export", get(crate::storage_ops::export))
+        // Deletion by request and the deletion ledger (C04).
+        .route("/api/storage/erase", post(crate::storage_ops::erase))
+        .route("/api/storage/deletions", get(crate::storage_ops::list_deletions))
         .route("/api/rules/reload", post(reload_rules_overrides))
         .route(
             "/api/rules/overrides",

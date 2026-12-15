@@ -109,6 +109,8 @@ fn query(kind: &str, from: &str, to: &str, format: &str, limit: i64, after: Opti
         from: Some(from.to_owned()),
         to: Some(to.to_owned()),
         format: Some(format.to_owned()),
+        // The stored rows as they are: this test is about paging and CSV.
+        schema: Some("raw".to_owned()),
         limit: Some(limit),
         after,
     }

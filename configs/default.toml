@@ -311,12 +311,27 @@ listen_addr = "0.0.0.0:9527"
 # right on the same site approves them; then they run as the requester. Off by
 # default so a single-admin install cannot lock itself out. Actions:
 # site.delete, rule_pack.approve, user.update, user.delete, team.delete,
-# team.members, team.sites, cluster.node_remove.
+# team.members, team.sites, storage.erase, cluster.node_remove.
 #
 # [approvals]
 # enabled = true
 # actions = ["site.delete", "user.update", "user.delete", "team.members"]
 # ttl_hours = 24
+
+# ── Redaction of stored and exported events ─────────────────────────────────
+# Every event export (GET /api/storage/export) loses the values of these
+# headers and parameters and can truncate client addresses; at_storage = true
+# applies the same before events are written. The lists below are the
+# defaults. See docs/audit-export.md.
+#
+# [privacy]
+# redact_headers = ["authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key", "x-auth-token"]
+# redact_params = ["password", "passwd", "pwd", "pass", "secret", "client_secret", "token", "access_token",
+#                  "refresh_token", "id_token", "api_key", "apikey", "session", "sessionid", "session_id",
+#                  "jsessionid", "phpsessid", "otp", "totp_code", "credit_card", "card_number", "cvv"]
+# ipv4_prefix = 24
+# ipv6_prefix = 48
+# at_storage = false
 
 # ── Prometheus metrics ────────────────────────────────────────────────────────
 # On by default, and bound to loopback. Off by default would mean most

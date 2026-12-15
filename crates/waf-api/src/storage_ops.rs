@@ -3,8 +3,12 @@
 //! * `GET /api/system/storage/capacity` — per table rows, bytes, average row
 //!   size, events per second and the projected disk per day and at the
 //!   retention window's steady state; the writer queues; the storage warnings.
-//! * `GET /api/storage/export?type=&from=&to=&format=&limit=&after=` — one
-//!   page of an event table as NDJSON or CSV, streamed in chunks.
+//! * `GET /api/storage/export?type=&from=&to=&format=&schema=&limit=&after=`
+//!   — one page of an event table as NDJSON or CSV, streamed in chunks, as
+//!   ECS events (the default) or raw rows, redacted by `[privacy]` (C04).
+//! * `POST /api/storage/erase` — delete the events of a client address or a
+//!   time range, verify, and record it in the deletion ledger (C04).
+//! * `GET /api/storage/deletions` — the deletion ledger (C04).
 //!
 //! The capacity estimate needs a global role. An export is scoped (C01): a
 //! team member exports the rows of its own sites only, and the `audit_log`
@@ -27,8 +31,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::warn;
+use waf_common::privacy::Redactor;
+use waf_storage::ecs::{ExportSchema, ecs_event, flatten, redact_row};
 use waf_storage::export::{csv_columns, csv_line, csv_row, ndjson_line};
-use waf_storage::{Database, ExportCursor, ExportFormat, ExportKind};
+use waf_storage::{Database, ErasableTable, EraseRequester, EraseSelector, ExportCursor, ExportFormat, ExportKind};
 
 use crate::auth::Claims;
 use crate::authz::{Access, Permission};
@@ -68,6 +74,8 @@ pub struct ExportQuery {
     pub to: Option<String>,
     /// `ndjson` (default) or `csv`.
     pub format: Option<String>,
+    /// `ecs` (default) or `raw`.
+    pub schema: Option<String>,
     /// Rows in this page, `1..=100000`, default 10000.
     pub limit: Option<i64>,
     /// `<created_at>,<id>` of the last row of the previous page.
@@ -81,6 +89,7 @@ struct ExportPlan {
     from: DateTime<Utc>,
     to: DateTime<Utc>,
     format: ExportFormat,
+    schema: ExportSchema,
     limit: i64,
     after: Option<ExportCursor>,
 }
@@ -118,6 +127,12 @@ impl ExportQuery {
                 ExportFormat::parse(f).ok_or_else(|| ApiError::BadRequest("format must be ndjson or csv".into()))?
             }
         };
+        let schema = match self.schema.as_deref() {
+            None => ExportSchema::Ecs,
+            Some(v) => {
+                ExportSchema::parse(v).ok_or_else(|| ApiError::BadRequest("schema must be ecs or raw".into()))?
+            }
+        };
         let limit = self.limit.unwrap_or(DEFAULT_EXPORT_ROWS);
         if !(1..=MAX_EXPORT_ROWS).contains(&limit) {
             return Err(ApiError::BadRequest(format!("limit must be 1..={MAX_EXPORT_ROWS}")));
@@ -132,6 +147,7 @@ impl ExportQuery {
             from,
             to,
             format,
+            schema,
             limit,
             after,
         })
@@ -144,6 +160,8 @@ struct ExportStream {
     plan: ExportPlan,
     /// The sites the caller may export; `None` for every site.
     host_codes: Option<Vec<String>>,
+    /// What every row loses before it is sent.
+    redactor: Arc<Redactor>,
     after: Option<ExportCursor>,
     remaining: i64,
     columns: Option<Vec<String>>,
@@ -153,6 +171,17 @@ struct ExportStream {
 }
 
 impl ExportStream {
+    /// One stored row as it leaves: redacted, then mapped to the schema
+    /// (ECS flattened to dotted columns for CSV).
+    fn event(&self, mut row: Value) -> Value {
+        redact_row(self.plan.kind, &self.redactor, &mut row);
+        match (self.plan.schema, self.plan.format) {
+            (ExportSchema::Raw, _) => row,
+            (ExportSchema::Ecs, ExportFormat::Ndjson) => ecs_event(self.plan.kind, &row),
+            (ExportSchema::Ecs, ExportFormat::Csv) => flatten(&ecs_event(self.plan.kind, &row)),
+        }
+    }
+
     /// The next chunk of the body, `None` once the page is complete.
     async fn next_chunk(&mut self) -> Option<Result<String, std::io::Error>> {
         if self.done || self.remaining <= 0 {
@@ -187,21 +216,22 @@ impl ExportStream {
         }
         self.remaining = self.remaining.saturating_sub(fetched);
         let mut chunk = String::new();
-        for row in &rows {
+        if let Some(last) = rows.last() {
+            self.after = Some(last.cursor());
+        }
+        for row in rows {
+            let event = self.event(row.row);
             match self.plan.format {
-                ExportFormat::Ndjson => chunk.push_str(&ndjson_line(&row.row)),
+                ExportFormat::Ndjson => chunk.push_str(&ndjson_line(&event)),
                 ExportFormat::Csv => {
                     let columns = self.columns.get_or_insert_with(|| {
-                        let columns = csv_columns(&row.row);
+                        let columns = csv_columns(&event);
                         chunk.push_str(&csv_line(&columns));
                         columns
                     });
-                    chunk.push_str(&csv_row(columns, &row.row));
+                    chunk.push_str(&csv_row(columns, &event));
                 }
             }
-        }
-        if let Some(last) = rows.last() {
-            self.after = Some(last.cursor());
         }
         if chunk.is_empty() {
             self.done = true;
@@ -246,6 +276,11 @@ pub async fn export(
         "limit": plan.limit,
         "after": plan.after.as_ref().map(ToString::to_string),
         "sites": host_codes.as_ref().map_or_else(|| json!("all"), |codes| json!(codes)),
+        "schema": plan.schema.name(),
+        "redacted": {
+            "names": state.governance.privacy.names(),
+            "client_ip_truncated": state.governance.privacy.truncates_ips(),
+        },
     });
     state
         .db
@@ -276,6 +311,7 @@ pub async fn export(
         remaining: plan.limit,
         plan,
         host_codes,
+        redactor: Arc::clone(&state.governance.privacy),
         columns: None,
         done: false,
         _permit: permit,
@@ -293,6 +329,195 @@ pub async fn export(
     Ok(response)
 }
 
+// ─── Deletion by request (C04) ───────────────────────────────────────────────
+
+/// Body of `POST /api/storage/erase`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EraseRequest {
+    /// Delete the events of this client address.
+    pub client_ip: Option<String>,
+    /// RFC 3339, inclusive.
+    pub from: Option<String>,
+    /// RFC 3339, exclusive.
+    pub to: Option<String>,
+    /// Only this site. Without it the erasure covers every site, which needs
+    /// a global role (the authorizer checks it).
+    pub host_code: Option<String>,
+    /// `attack_logs`, `security_events`, `semantic_observations`; default all
+    /// three. The audit trail is not erasable here.
+    pub tables: Option<Vec<String>>,
+    /// Count what would be deleted; delete nothing.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// A validated erasure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ErasePlan {
+    tables: Vec<ErasableTable>,
+    selector: EraseSelector,
+    dry_run: bool,
+}
+
+impl EraseRequest {
+    fn plan(&self) -> ApiResult<ErasePlan> {
+        let client_ip = self
+            .client_ip
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(|v| {
+                v.parse::<std::net::IpAddr>()
+                    .map(|ip| waf_common::net::canonicalize_client_ip(ip).to_string())
+                    .map_err(|_| ApiError::BadRequest("client_ip is not an IP address".into()))
+            })
+            .transpose()?;
+        let from = self.from.as_deref().map(|v| parse_time("from", v)).transpose()?;
+        let to = self.to.as_deref().map(|v| parse_time("to", v)).transpose()?;
+        if let (Some(f), Some(t)) = (from, to)
+            && f >= t
+        {
+            return Err(ApiError::BadRequest("from must be before to".into()));
+        }
+        if client_ip.is_none() && from.is_none() && to.is_none() {
+            return Err(ApiError::BadRequest(
+                "name a client_ip, a time range (from, to) or both".into(),
+            ));
+        }
+        let tables = match &self.tables {
+            None => ErasableTable::ALL.to_vec(),
+            Some(names) if names.is_empty() => {
+                return Err(ApiError::BadRequest("tables is empty".into()));
+            }
+            Some(names) => {
+                let mut tables = Vec::with_capacity(names.len());
+                for name in names {
+                    let table = ErasableTable::parse(name).ok_or_else(|| {
+                        ApiError::BadRequest(format!(
+                            "{name} cannot be erased here; tables: attack_logs, security_events, semantic_observations"
+                        ))
+                    })?;
+                    if !tables.contains(&table) {
+                        tables.push(table);
+                    }
+                }
+                tables
+            }
+        };
+        let host_codes = self
+            .host_code
+            .as_deref()
+            .map(str::trim)
+            .filter(|h| !h.is_empty() && *h != "*")
+            .map(|h| vec![h.to_owned()]);
+        Ok(ErasePlan {
+            tables,
+            selector: EraseSelector {
+                client_ip,
+                from,
+                to,
+                host_codes,
+            },
+            dry_run: self.dry_run,
+        })
+    }
+}
+
+/// `POST /api/storage/erase`: delete the events of a client address or a
+/// time range (or both), optionally on one site.
+///
+/// Afterwards the rows still matching are counted, and the deletion ledger
+/// and the audit trail record it. Can need a second person's approval
+/// (`storage.erase`).
+pub async fn erase(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<EraseRequest>,
+) -> ApiResult<Json<Value>> {
+    let plan = req.plan()?;
+    let approval_id = headers
+        .get(crate::authz::APPROVAL_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| uuid::Uuid::parse_str(v).ok());
+    let result = if plan.dry_run {
+        state.db.erase_preview(&plan.tables, &plan.selector).await?
+    } else {
+        state
+            .db
+            .erase(
+                &plan.tables,
+                &plan.selector,
+                EraseRequester {
+                    username: &claims.username,
+                    approval_id,
+                },
+            )
+            .await?
+    };
+    let verified = result.iter().all(|t| t.remaining_rows == 0);
+    let detail = json!({
+        "dry_run": plan.dry_run,
+        "tables": result,
+        // The address itself is not repeated in the trail; the ledger keeps
+        // its SHA-256.
+        "client_ip": plan.selector.client_ip.is_some(),
+        "from": plan.selector.from.map(|t| t.to_rfc3339()),
+        "to": plan.selector.to.map(|t| t.to_rfc3339()),
+        "sites": plan.selector.host_codes.as_ref().map_or_else(|| json!("all"), |codes| json!(codes)),
+        "verified": !plan.dry_run && verified,
+    });
+    if let Err(e) = state
+        .db
+        .create_site_audit_log(
+            Some(&claims.username),
+            if plan.dry_run {
+                "storage.erase_preview"
+            } else {
+                "storage.erase"
+            },
+            Some("event_data"),
+            None,
+            Some(detail.clone()),
+            None,
+            plan.selector
+                .host_codes
+                .as_ref()
+                .and_then(|c| c.first())
+                .map(String::as_str),
+        )
+        .await
+    {
+        warn!("audit_log write failed after an erasure: {e}");
+    }
+    Ok(Json(json!({ "success": true, "data": detail })))
+}
+
+/// Query of `GET /api/storage/deletions`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeletionsQuery {
+    /// Newest first, at most this many (1..=1000, default 100).
+    pub limit: Option<i64>,
+}
+
+/// `GET /api/storage/deletions`: the deletion ledger. A site-scoped caller
+/// sees the erasures confined to its sites; retention sweeps and erasures
+/// over every site need a global role.
+pub async fn list_deletions(
+    State(state): State<Arc<AppState>>,
+    Extension(access): Extension<Access>,
+    Query(q): Query<DeletionsQuery>,
+) -> ApiResult<Json<Value>> {
+    let sites = access.sites().host_codes();
+    let rows = state
+        .db
+        .list_data_deletions(sites.as_deref(), q.limit.unwrap_or(100))
+        .await?;
+    Ok(Json(json!({ "success": true, "data": rows })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -303,6 +528,7 @@ mod tests {
             from: None,
             to: None,
             format: None,
+            schema: None,
             limit: None,
             after: None,
         }
@@ -346,5 +572,55 @@ mod tests {
         let plan = q.plan(now()).expect("plan");
         assert_eq!(plan.format, ExportFormat::Csv);
         assert_eq!(plan.after.map(|c| c.id), Some("17".to_string()));
+    }
+
+    fn erase_req(body: serde_json::Value) -> ApiResult<ErasePlan> {
+        serde_json::from_value::<EraseRequest>(body)
+            .map_err(|e| ApiError::BadRequest(e.to_string()))?
+            .plan()
+    }
+
+    #[test]
+    fn an_erasure_names_what_it_deletes() {
+        assert!(erase_req(json!({})).is_err(), "no selector");
+        assert!(
+            erase_req(json!({ "host_code": "shop" })).is_err(),
+            "a site alone is no selector"
+        );
+        assert!(erase_req(json!({ "client_ip": "not-an-ip" })).is_err());
+        assert!(erase_req(json!({ "client_ip": "192.0.2.1", "tables": ["audit_log"] })).is_err());
+        assert!(erase_req(json!({ "client_ip": "192.0.2.1", "tables": [] })).is_err());
+        assert!(erase_req(json!({ "from": "2026-12-15T12:00:00Z", "to": "2026-12-15T11:00:00Z" })).is_err());
+        assert!(erase_req(json!({ "client_ip": "192.0.2.1", "extra": 1 })).is_err());
+
+        let plan = erase_req(json!({ "client_ip": " ::ffff:192.0.2.1 ", "host_code": "shop" })).expect("plan");
+        assert_eq!(plan.selector.client_ip.as_deref(), Some("192.0.2.1"), "canonical form");
+        assert_eq!(plan.selector.host_codes, Some(vec!["shop".to_owned()]));
+        assert_eq!(plan.tables, ErasableTable::ALL.to_vec());
+        assert!(!plan.dry_run);
+
+        let plan = erase_req(json!({
+            "from": "2026-12-15T10:00:00Z",
+            "tables": ["attack_logs", "attack_logs"],
+            "host_code": "*",
+            "dry_run": true,
+        }))
+        .expect("plan");
+        assert_eq!(plan.tables, vec![ErasableTable::AttackLogs]);
+        assert_eq!(plan.selector.host_codes, None, "the global bucket is every site");
+        assert!(plan.dry_run);
+    }
+
+    #[test]
+    fn the_export_schema_defaults_to_ecs() {
+        assert_eq!(
+            query("attack_logs").plan(now()).expect("plan").schema,
+            ExportSchema::Ecs
+        );
+        let mut q = query("attack_logs");
+        q.schema = Some("raw".into());
+        assert_eq!(q.plan(now()).expect("plan").schema, ExportSchema::Raw);
+        q.schema = Some("ocsf".into());
+        assert!(q.plan(now()).is_err());
     }
 }

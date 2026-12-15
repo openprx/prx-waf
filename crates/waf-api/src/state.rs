@@ -68,13 +68,17 @@ pub struct AppState {
     pub governance: Arc<Governance>,
 }
 
-/// Single sign-on and two-person approval settings of the admin API.
+/// Single sign-on, two-person approval and export redaction settings of the
+/// admin API.
 #[derive(Default)]
 pub struct Governance {
     /// The OIDC provider, `None` when `[oidc]` is off.
     pub oidc: Option<Arc<crate::oidc::OidcClient>>,
     /// Which changes need a second person.
     pub approvals: waf_common::access_config::ApprovalsConfig,
+    /// What an export redacts (C04); the default policy when `[privacy]` is
+    /// absent.
+    pub privacy: Arc<waf_common::privacy::Redactor>,
     /// Grants of test accounts, so a unit test can walk the route table
     /// without a database.
     #[cfg(test)]

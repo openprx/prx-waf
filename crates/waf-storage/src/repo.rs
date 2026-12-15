@@ -552,6 +552,7 @@ impl Database {
     // ─── Attack Logs ─────────────────────────────────────────────────────────
 
     pub async fn create_attack_log(&self, log: AttackLog) -> Result<(), StorageError> {
+        let log = self.stored_attack_log(log);
         // `client_ip` is `INET NOT NULL`; without the explicit cast Postgres
         // rejects the text parameter outright (`42804`). The only caller runs
         // detached and downgrades the failure to a `warn!`, so a silent break
@@ -624,6 +625,7 @@ impl Database {
         if logs.is_empty() {
             return Ok(());
         }
+        let logs: Vec<AttackLog> = logs.into_iter().map(|log| self.stored_attack_log(log)).collect();
         for log in &logs {
             validate_ip("client_ip", &log.client_ip)?;
         }
@@ -757,6 +759,7 @@ impl Database {
     // ─── Security Events ─────────────────────────────────────────────────────
 
     pub async fn create_security_event(&self, req: CreateSecurityEvent) -> Result<(), StorageError> {
+        let req = self.stored_security_event(req);
         sqlx::query(
             r"INSERT INTO security_events
                (host_code, client_ip, method, path, rule_id, rule_name, action, detail, geo_info)
@@ -815,6 +818,10 @@ impl Database {
         if events.is_empty() {
             return Ok(());
         }
+        let events: Vec<CreateSecurityEvent> = events
+            .into_iter()
+            .map(|event| self.stored_security_event(event))
+            .collect();
 
         let mut sql = String::from(
             "INSERT INTO security_events
@@ -880,6 +887,7 @@ impl Database {
     /// Insert one Lane 2 semantic observation (plan §13.1). Parameterised
     /// query; the JSONB `observations` array is de-identified by the caller.
     pub async fn insert_semantic_observation(&self, req: CreateSemanticObservation) -> Result<(), StorageError> {
+        let req = self.stored_observation(req);
         sqlx::query(
             r"INSERT INTO semantic_observations
                (host_code, client_ip, req_id, scope, request_score, recommendation,
@@ -1116,11 +1124,23 @@ impl Database {
         let sql = table.delete_batch_sql();
         let pool = &self.pool;
 
-        prune_in_batches(table.name(), batch_size, move |limit| async move {
+        let deleted = prune_in_batches(table.name(), batch_size, move |limit| async move {
             let result = sqlx::query(sql).bind(cutoff).bind(limit).execute(pool).await?;
             Ok(result.rows_affected())
         })
-        .await
+        .await?;
+        // C04: every sweep that deleted something is in the deletion ledger,
+        // with what it left behind. A ledger failure does not undo or fail
+        // the sweep; it is logged.
+        if deleted > 0
+            && let Err(e) = self.record_retention_deletion(table, cutoff, deleted).await
+        {
+            tracing::warn!(
+                table = table.name(),
+                "could not record a retention sweep in data_deletions: {e}"
+            );
+        }
+        Ok(deleted)
     }
 
     /// Prune Lane 2 semantic observations older than `retention_days` — the
