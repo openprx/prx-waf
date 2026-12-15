@@ -412,6 +412,15 @@ pub fn long_prefix_input(rng: &mut Rng) -> String {
         "x=a'.'b ",
         "x=\\n ",
         "x=utf-8\\r\\nb ",
+        "sudo -u root ",
+        "timeout 5 ",
+        "nice -n5 ",
+        "chroot /srv ",
+        "then ",
+        "if ",
+        "su -c '",
+        "eval \"",
+        "env -S '",
     ];
     const HOLDING: &[&str] = &[
         "2>&1 ",
@@ -1714,8 +1723,16 @@ const FIXTURES: &[(&str, &str)] = &[
         include_str!("../fixtures/lane1/benign_near_misses.tsv"),
     ),
     (
+        "brace_built_command_word",
+        include_str!("../fixtures/lane1/brace_built_command_word.tsv"),
+    ),
+    (
         "command_behind_a_blank_head",
         include_str!("../fixtures/lane1/command_behind_a_blank_head.tsv"),
+    ),
+    (
+        "command_behind_a_padded_separator",
+        include_str!("../fixtures/lane1/command_behind_a_padded_separator.tsv"),
     ),
     (
         "command_behind_a_prefix",
@@ -1724,6 +1741,10 @@ const FIXTURES: &[(&str, &str)] = &[
     (
         "command_behind_many_prefixes",
         include_str!("../fixtures/lane1/command_behind_many_prefixes.tsv"),
+    ),
+    (
+        "command_behind_a_runner_word",
+        include_str!("../fixtures/lane1/command_behind_a_runner_word.tsv"),
     ),
     (
         "command_plain_behind_a_prefix",

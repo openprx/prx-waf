@@ -325,8 +325,342 @@ mod oracle {
         const PEEK: usize = 4;
         const MAX_NAME: usize = 8;
         const SEPARATORS: &str = ";&|`\r\n";
-        const PREFIX_WORDS: [&str; 6] = ["time", "exec", "env", "nohup", "command", "builtin"];
-        const OPTIONS_WITH_AN_ARGUMENT: [&str; 7] = ["-a", "-u", "-C", "-P", "-S", "-f", "-o"];
+        /// How far behind the command the closing quote of a command string
+        /// is looked for (B115).
+        const STRING_END_REACH: usize = 256;
+
+        /// A word that runs the command behind it (B115) and its grammar, as
+        /// the design's table writes it.
+        pub struct Runner {
+            name: &'static str,
+            with_argument: &'static [&'static str],
+            operands: usize,
+            describing: &'static [&'static str],
+            command_string: &'static [&'static str],
+            string_operand: bool,
+            /// `if`, `elif`, `while`, `until`: a `(` behind it ends the
+            /// prefixes (gate G-RW, F1).
+            condition: bool,
+            /// `until`, `else`: read only by shape 10 (gate G-RW, F2).
+            disguised_only: bool,
+        }
+
+        const W: Runner = Runner {
+            name: "",
+            with_argument: &[],
+            operands: 0,
+            describing: &[],
+            command_string: &[],
+            string_operand: false,
+            condition: false,
+            disguised_only: false,
+        };
+
+        const RUNNERS: &[Runner] = &[
+            Runner {
+                name: "time",
+                with_argument: &["-f", "-o", "--format", "--output"],
+                ..W
+            },
+            Runner {
+                name: "exec",
+                with_argument: &["-a"],
+                ..W
+            },
+            Runner {
+                name: "env",
+                with_argument: &["-u", "-C", "-P", "-S", "--unset", "--chdir", "--split-string"],
+                command_string: &["-S", "--split-string"],
+                ..W
+            },
+            Runner { name: "nohup", ..W },
+            Runner {
+                name: "command",
+                describing: &["-v", "-V"],
+                ..W
+            },
+            Runner { name: "builtin", ..W },
+            Runner {
+                name: "eval",
+                string_operand: true,
+                ..W
+            },
+            Runner {
+                name: "nice",
+                with_argument: &["-n", "--adjustment"],
+                ..W
+            },
+            Runner {
+                name: "ionice",
+                with_argument: &["-c", "-n", "-p", "-P", "-u", "--class", "--classdata"],
+                describing: &["-p", "-P", "-u", "--pid", "--pgid", "--uid"],
+                ..W
+            },
+            Runner {
+                name: "chrt",
+                with_argument: &[
+                    "-T",
+                    "-P",
+                    "-D",
+                    "--sched-runtime",
+                    "--sched-period",
+                    "--sched-deadline",
+                ],
+                operands: 1,
+                describing: &["-p", "--pid", "-m", "--max"],
+                ..W
+            },
+            Runner {
+                name: "taskset",
+                operands: 1,
+                describing: &["-p", "--pid"],
+                ..W
+            },
+            Runner {
+                name: "timeout",
+                with_argument: &["-s", "-k", "--signal", "--kill-after"],
+                operands: 1,
+                ..W
+            },
+            Runner {
+                name: "stdbuf",
+                with_argument: &["-i", "-o", "-e", "--input", "--output", "--error"],
+                ..W
+            },
+            Runner { name: "setsid", ..W },
+            Runner {
+                name: "sudo",
+                with_argument: &[
+                    "-u",
+                    "-g",
+                    "-C",
+                    "-D",
+                    "-h",
+                    "-p",
+                    "-r",
+                    "-t",
+                    "-T",
+                    "-U",
+                    "--user",
+                    "--group",
+                    "--close-from",
+                    "--chdir",
+                    "--host",
+                    "--prompt",
+                    "--role",
+                    "--type",
+                    "--command-timeout",
+                    "--other-user",
+                ],
+                describing: &[
+                    "-l",
+                    "-v",
+                    "-K",
+                    "-k",
+                    "-V",
+                    "-e",
+                    "--list",
+                    "--validate",
+                    "--remove-timestamp",
+                    "--reset-timestamp",
+                    "--version",
+                    "--edit",
+                ],
+                ..W
+            },
+            Runner {
+                name: "doas",
+                with_argument: &["-u", "-C"],
+                describing: &["-C"],
+                ..W
+            },
+            Runner {
+                name: "su",
+                with_argument: &[
+                    "-s",
+                    "-g",
+                    "-G",
+                    "-c",
+                    "--shell",
+                    "--group",
+                    "--supp-group",
+                    "--command",
+                ],
+                command_string: &["-c", "--command"],
+                ..W
+            },
+            Runner {
+                name: "runuser",
+                with_argument: &[
+                    "-u",
+                    "-g",
+                    "-G",
+                    "-s",
+                    "-c",
+                    "--user",
+                    "--group",
+                    "--supp-group",
+                    "--shell",
+                    "--command",
+                ],
+                command_string: &["-c", "--command"],
+                ..W
+            },
+            Runner {
+                name: "xargs",
+                with_argument: &[
+                    "-a",
+                    "-d",
+                    "-E",
+                    "-I",
+                    "-L",
+                    "-n",
+                    "-P",
+                    "-s",
+                    "--arg-file",
+                    "--delimiter",
+                    "--eof",
+                    "--replace",
+                    "--max-lines",
+                    "--max-args",
+                    "--max-procs",
+                    "--max-chars",
+                    "--process-slot-var",
+                ],
+                ..W
+            },
+            Runner {
+                name: "busybox",
+                describing: &["--list", "--list-full", "--help"],
+                ..W
+            },
+            Runner {
+                name: "chroot",
+                with_argument: &["--userspec", "--groups"],
+                operands: 1,
+                ..W
+            },
+            Runner {
+                name: "flock",
+                with_argument: &["-w", "-E", "-c", "--timeout", "--conflict-exit-code", "--command"],
+                operands: 1,
+                command_string: &["-c", "--command"],
+                ..W
+            },
+            Runner {
+                name: "watch",
+                with_argument: &["-n", "--interval"],
+                ..W
+            },
+            Runner {
+                name: "strace",
+                with_argument: &["-o", "-e", "-p", "-s", "-u", "-E", "-P", "-I", "-a", "-S", "-X", "-O"],
+                describing: &["-p"],
+                ..W
+            },
+            Runner {
+                name: "ltrace",
+                with_argument: &["-o", "-e", "-p", "-s", "-u", "-E", "-a", "-n", "-x", "-l", "-w"],
+                describing: &["-p"],
+                ..W
+            },
+            Runner { name: "unshare", ..W },
+            Runner {
+                name: "nsenter",
+                with_argument: &["-t", "--target"],
+                ..W
+            },
+            Runner { name: "setpriv", ..W },
+            Runner {
+                name: "systemd-run",
+                with_argument: &[
+                    "-p",
+                    "-u",
+                    "-E",
+                    "-H",
+                    "-M",
+                    "--unit",
+                    "--property",
+                    "--setenv",
+                    "--host",
+                    "--machine",
+                    "--uid",
+                    "--gid",
+                    "--nice",
+                    "--description",
+                    "--slice",
+                    "--working-directory",
+                ],
+                ..W
+            },
+            Runner { name: "firejail", ..W },
+            Runner {
+                name: "fakeroot",
+                with_argument: &["-s", "-i"],
+                ..W
+            },
+            Runner { name: "unbuffer", ..W },
+            Runner {
+                name: "faketime",
+                with_argument: &["-f"],
+                operands: 1,
+                ..W
+            },
+            Runner {
+                name: "script",
+                with_argument: &[
+                    "-c",
+                    "-E",
+                    "-I",
+                    "-O",
+                    "-B",
+                    "-T",
+                    "-m",
+                    "--command",
+                    "--echo",
+                    "--log-in",
+                    "--log-out",
+                    "--log-io",
+                    "--log-timing",
+                    "--logging-format",
+                ],
+                command_string: &["-c", "--command"],
+                ..W
+            },
+            Runner {
+                name: "if",
+                condition: true,
+                ..W
+            },
+            Runner { name: "then", ..W },
+            Runner {
+                name: "else",
+                disguised_only: true,
+                ..W
+            },
+            Runner {
+                name: "elif",
+                condition: true,
+                ..W
+            },
+            Runner { name: "do", ..W },
+            Runner {
+                name: "while",
+                condition: true,
+                ..W
+            },
+            Runner {
+                name: "until",
+                condition: true,
+                disguised_only: true,
+                ..W
+            },
+        ];
+
+        /// The names of RCE-001's branch (a).
+        const UNAMBIGUOUS: [&str; 12] = [
+            "whoami", "uname", "passthru", "popen", "mkfifo", "chmod", "nmap", "ncat", "wget", "curl", "bash", "zsh",
+        ];
         /// Shape 6's names, which may take shape 6's argument.
         const QUOTED_ARGUMENT_NAMES: [&str; 22] = [
             "whoami", "uname", "curl", "wget", "nc", "ncat", "netcat", "nmap", "bash", "zsh", "sh", "python",
@@ -345,6 +679,19 @@ mod oracle {
         pub const QUOTED_END: &str = r#"\A[ \t]*(?:\z|[&`"\\<>])"#;
         /// ... or, for shape 6's names, an argument like shape 6's.
         pub const QUOTED_ARGUMENT: &str = r#"\A[ \t]+(?:[-+]{1,2}[a-z0-9]|[^\s;,'"|&]{0,40}[/.:0-9])"#;
+        /// Shape 14's argument tail (B115), as the design writes it.
+        pub const ARGUMENT_TAIL: &str = concat!(
+            r"\A(?:whoami|uname|passthru|popen|mkfifo|chmod|nmap|ncat|wget|curl|bash|zsh",
+            r"|cat|ls|dir|sh|fish|nc|python[23]?|perl|ruby|php|exec|system|id|rm|echo|base64",
+            r"|chown|dd|shred|netcat)[ \t]+(?:",
+            r"(?:[^\s;|&`]{1,40}[ \t]+)?(?:[-+]{1,2}[A-Za-z0-9]|[^\s;|&`]{0,40}/)",
+            r"|\.{1,2}[A-Za-z0-9_/]",
+            r"|~(?:$|[\s/A-Za-z0-9_])",
+            r"|[A-Za-z0-9_-]{1,63}(?:\.[A-Za-z0-9_-]{1,63}){0,8}\.[A-Za-z][A-Za-z0-9_-]{0,62}(?::[0-9]{1,5})?",
+            r#"(?:$|[\s;|&`"'<>)\\]))"#,
+            r"|\A(?:curl|wget|nc|ncat|netcat|nmap)[ \t]+(?:[^\s;|&`]{1,40}[ \t]+)?",
+            r#"[0-9]{1,3}(?:\.[0-9]{1,3}){3}(?::[0-9]{1,5})?(?:$|[\s;|&`"'<>)\\])"#,
+        );
         /// An empty expansion.
         const EXPANSION: &str = r"\$(?:[@*!1-9]|\(\)|\{\}|\{[@*!]\}|\{[1-9][0-9]{0,5}\})";
 
@@ -360,6 +707,8 @@ mod oracle {
             redirection: Regex,
             assignment: Regex,
             name_word: Regex,
+            named_parameter: Regex,
+            pub argument_tail: Regex,
         }
 
         impl Regexes {
@@ -385,7 +734,9 @@ mod oracle {
                     )
                     .expect("redirection"),
                     assignment: Regex::new(r"\A[A-Za-z_][A-Za-z0-9_]*\+?=").expect("assignment"),
-                    name_word: Regex::new(r"\A[A-Za-z_][A-Za-z0-9_]*").expect("name word"),
+                    name_word: Regex::new(r"\A[A-Za-z_][A-Za-z0-9_-]*").expect("name word"),
+                    named_parameter: Regex::new(r"\A\$\{[A-Za-z_][A-Za-z0-9_]{0,63}\}").expect("named parameter"),
+                    argument_tail: Regex::new(ARGUMENT_TAIL).expect("argument tail"),
                 }
             }
         }
@@ -412,12 +763,21 @@ mod oracle {
                     return false;
                 }
                 let text = &value[at + 1..];
-                let found = prefixes(text, re);
+                let found = prefixes_in(text, re, true);
                 let Some((word, disguise, rest, in_subshell)) = command_word(text, &found, re) else {
                     return false;
                 };
                 if !name.is_match(&word) {
                     return false;
+                }
+                // A whole command written as one comma term (rule 4).
+                if let Some(alternatives) = whole_comma_term(text, found.at, rest) {
+                    let others = alternatives.get(1..).unwrap_or_default().join(" ");
+                    return alternatives.iter().any(|a| a.is_empty())
+                        || UNAMBIGUOUS.contains(&word.as_str())
+                        || re
+                            .argument_tail
+                            .is_match(&format!("{word} {}", others.replace(',', " ")));
                 }
                 let next = rest.trim_start_matches([' ', '\t']).chars().next();
                 let json_end = matches!(next, Some('"' | '\\'));
@@ -476,10 +836,12 @@ mod oracle {
                         .len();
                 for from in [after, line] {
                     let text = &value[from..];
-                    let found = prefixes(text, re);
-                    if found.crossings > ALLOWANCE {
-                        let start = value.len() - text.trim_start_matches([' ', '\t']).len();
-                        long.push((start, from + found.read));
+                    for disguised in [false, true] {
+                        let found = prefixes_in(text, re, disguised);
+                        if found.crossings > ALLOWANCE {
+                            let start = value.len() - text.trim_start_matches([' ', '\t']).len();
+                            long.push((start, from + found.read));
+                        }
                     }
                 }
             }
@@ -495,7 +857,7 @@ mod oracle {
             found: &Prefixes,
             re: &Regexes,
         ) -> Option<(String, Disguise, &'t str, bool)> {
-            let (name, disguise, len) = read_word(text, found.at, re)?;
+            let (name, disguise, len) = read_word(text, found.at, re, found.in_string)?;
             Some((name, disguise, &text[found.at + len..], found.in_subshell))
         }
 
@@ -515,6 +877,56 @@ mod oracle {
             pub crossings: usize,
             /// The offset in the text up to which the run read.
             pub read: usize,
+            /// The quote that closes the command string the command stands in
+            /// (B115).
+            pub in_string: Option<char>,
+            /// The offset of the last runner word read (B115).
+            pub runner: Option<usize>,
+        }
+
+        impl Prefixes {
+            /// The text behind the prefixes up to the closing quote of the
+            /// command string the command stands in, when that quote lies
+            /// within [`STRING_END_REACH`] bytes.
+            pub fn rest<'t>(&self, text: &'t str) -> &'t str {
+                let rest = &text[self.at..];
+                match self.in_string {
+                    Some(quote) => match rest.find(quote) {
+                        Some(close) if close < STRING_END_REACH => &rest[..close],
+                        _ => rest,
+                    },
+                    None => rest,
+                }
+            }
+        }
+
+        /// The grammar of the runner word in front, while it lasts.
+        #[derive(Clone, Copy)]
+        struct Grammar {
+            runner: &'static Runner,
+            options: bool,
+            operands: usize,
+            string: bool,
+        }
+
+        /// What a prefix token was.
+        enum Kind {
+            Subshell,
+            Other,
+            Runner,
+            Grammar,
+            /// The opening quote of a command string.
+            String(char),
+        }
+
+        /// A prefix token: its length with the blanks behind it, its kind,
+        /// whether it was read through text that is no shell command line,
+        /// and the grammar that goes on behind it.
+        type Token = (usize, Kind, bool, Option<Grammar>);
+
+        /// [`prefixes_in`] as shapes 11 to 14 read them.
+        pub fn prefixes(text: &str, re: &Regexes) -> Prefixes {
+            prefixes_in(text, re, false)
         }
 
         /// The prefixes that start `text` (what follows a separator) past its
@@ -522,86 +934,89 @@ mod oracle {
         /// command word in `text`, whether a `(` was among them, whether any
         /// was read, whether they were read through text that is no shell
         /// command line, and the separator chars the run read and how far.
-        /// An option of `command` that holds a `v` or `V` ends them (since
-        /// B111).
-        pub fn prefixes(text: &str, re: &Regexes) -> Prefixes {
-            let start = text.trim_start_matches([' ', '\t']);
-            let first = text.len() - start.len();
-            let mut rest = start;
-            let (mut in_subshell, mut options, mut any, mut through_code) = (false, false, false, false);
-            // The prefix word whose options are being read is `command`.
-            let mut of_command = false;
+        /// Since B115 the runner words are read with their grammars, and
+        /// `disguised` reads them as shape 10 does.
+        pub fn prefixes_in(text: &str, re: &Regexes, disguised: bool) -> Prefixes {
+            let first = text.len() - text.trim_start_matches([' ', '\t']).len();
+            let mut at = first;
+            let (mut in_subshell, mut any, mut through_code) = (false, false, false);
+            let (mut in_string, mut runner) = (None, None);
+            let mut grammar = None;
             let mut read = first;
             loop {
-                let at = text.len() - rest.len();
-                let subshell = rest.starts_with('(');
-                let (len, is_word, code) = if subshell {
-                    (1, false, false)
-                } else {
-                    match prefix(rest, options, re) {
-                        Ok(found) => found,
-                        Err(len) => {
-                            read = read.max(at + len);
-                            break;
+                match token(&text[at..], grammar, re, disguised) {
+                    Err(len) => {
+                        read = read.max(at + len);
+                        break;
+                    }
+                    Ok((len, kind, code, next)) => {
+                        match kind {
+                            Kind::Subshell => in_subshell = true,
+                            Kind::String(quote) => in_string = Some(quote),
+                            Kind::Runner => runner = Some(at),
+                            Kind::Other | Kind::Grammar => {}
                         }
-                    }
-                };
-                read = read.max(at + len);
-                let token = &rest[..len];
-                // `command -v name` (or `-V`) describes `name`, runs nothing.
-                let option = token.starts_with('-');
-                if option && of_command && token.split([' ', '\t']).next().is_some_and(|o| o.contains(['v', 'V'])) {
-                    break;
-                }
-                let after = &rest[len..];
-                let trimmed = after.trim_start_matches([' ', '\t']);
-                if !subshell && trimmed.len() == after.len() {
-                    break;
-                }
-                rest = trimmed;
-                through_code |= code;
-                if subshell {
-                    in_subshell = true;
-                    options = false;
-                    of_command = false;
-                } else {
-                    options = is_word;
-                    if !option {
-                        of_command = token == "command";
+                        through_code |= code;
+                        any = true;
+                        grammar = next;
+                        at += len;
+                        read = read.max(at);
                     }
                 }
-                any = true;
             }
             let crossings = text
-                .get(first..read)
+                .get(first..read.min(text.len()))
                 .unwrap_or_default()
                 .chars()
                 .filter(|&c| SEPARATORS.contains(c))
                 .count();
             Prefixes {
-                at: text.len() - rest.len(),
+                at,
                 in_subshell,
                 any,
                 through_code,
                 crossings,
                 read,
+                in_string,
+                runner,
             }
         }
 
-        /// The length of the prefix (not `(`) that starts `text`, without the
-        /// blanks behind it, whether it is a prefix word or an option, and
-        /// whether it was read through text that is no shell command line;
-        /// or, when none starts there, how far it was read before that
-        /// showed.
-        fn prefix(text: &str, options: bool, re: &Regexes) -> Result<(usize, bool, bool), usize> {
+        /// The number of spaces and tabs that start `text`.
+        fn blanks(text: &str) -> usize {
+            text.len() - text.trim_start_matches([' ', '\t']).len()
+        }
+
+        /// The prefix token that starts `text`; or, when none does, how far
+        /// it was read before that showed.
+        fn token(text: &str, grammar: Option<Grammar>, re: &Regexes, disguised: bool) -> Result<Token, usize> {
+            if let Some(grammar) = grammar
+                && let Some(token) = grammar_token(text, grammar)?
+            {
+                return Ok(token);
+            }
+            if text.starts_with('(') {
+                return Ok((1 + blanks(&text[1..]), Kind::Subshell, false, None));
+            }
+            let (len, kind, code, next) = generic(text, re, disguised)?;
+            let blank = blanks(&text[len..]);
+            if blank == 0 {
+                return Err(len);
+            }
+            Ok((len + blank, kind, code, next))
+        }
+
+        /// A token other than `(` and the runner grammar's, without the
+        /// blanks behind it.
+        fn generic(text: &str, re: &Regexes, disguised: bool) -> Result<Token, usize> {
             if text.starts_with('!') || text.starts_with("{ ") || text.starts_with("{\t") {
-                return Ok((1, false, false));
+                return Ok((1, Kind::Other, false, None));
             }
             if let Some(found) = re.redirection.find(text) {
                 let at = found.end();
                 let (target, code) = shell_word_len(&text[at..]).map_err(|read| at + read)?;
                 return if target > 0 {
-                    Ok((at + target, false, code))
+                    Ok((at + target, Kind::Other, code, None))
                 } else {
                     Err(at)
                 };
@@ -612,31 +1027,136 @@ mod oracle {
             if let Some(found) = re.assignment.find(text) {
                 let at = found.end();
                 let (len, code) = shell_word_len(&text[at..]).map_err(|read| at + read)?;
-                return Ok((at + len, false, code));
+                return Ok((at + len, Kind::Other, code, None));
             }
             if let Some(found) = re.name_word.find(text) {
-                return if PREFIX_WORDS.contains(&found.as_str()) {
-                    Ok((found.end(), true, false))
-                } else {
-                    Err(found.end())
-                };
-            }
-            if options && text.starts_with('-') {
-                let (option, code) = shell_word_len(text)?;
-                if !OPTIONS_WITH_AN_ARGUMENT.contains(&&text[..option]) {
-                    return Ok((option, true, code));
-                }
-                let after = &text[option..];
-                let argument = after.trim_start_matches([' ', '\t']);
-                let blanks = after.len() - argument.len();
-                let (len, argument_code) = shell_word_len(argument).map_err(|read| option + blanks + read)?;
-                return if blanks > 0 && len > 0 {
-                    Ok((option + blanks + len, true, code || argument_code))
-                } else {
-                    Err(option + blanks + len)
+                let runner = RUNNERS
+                    .iter()
+                    .find(|r| r.name == found.as_str() && (disguised || !r.disguised_only));
+                return match runner {
+                    Some(runner) => Ok((
+                        found.end(),
+                        Kind::Runner,
+                        false,
+                        Some(Grammar {
+                            runner,
+                            options: true,
+                            operands: runner.operands,
+                            string: false,
+                        }),
+                    )),
+                    None => Err(found.end()),
                 };
             }
             Err(0)
+        }
+
+        /// The token the grammar of the runner in front reads at the start
+        /// of `text`: an option and its argument, an operand, or the opening
+        /// quote of a command string; `Ok(None)` when it reads none there.
+        fn grammar_token(text: &str, grammar: Grammar) -> Result<Option<Token>, usize> {
+            let Some(c) = text.chars().next() else {
+                return Err(0);
+            };
+            let runner = grammar.runner;
+            if runner.condition && c == '(' {
+                return Err(1);
+            }
+            let quote = c == '\'' || c == '"';
+            let opened = || Ok(Some((1 + blanks(&text[1..]), Kind::String(c), false, None)));
+            if grammar.string {
+                return if quote { opened() } else { Err(1) };
+            }
+            let string_option = runner.command_string.iter().any(|option| {
+                text.strip_prefix(option)
+                    .is_some_and(|after| after.starts_with([' ', '\t', '\'', '"', '=']))
+            });
+            if c == '-' && (grammar.options || string_option) {
+                return option(text, grammar).map(Some);
+            }
+            if grammar.operands > 0 {
+                let (len, code) = shell_word_len(text)?;
+                let blank = blanks(&text[len..]);
+                if len == 0 || blank == 0 {
+                    return Err(len + blank);
+                }
+                let next = Grammar {
+                    options: false,
+                    operands: grammar.operands - 1,
+                    ..grammar
+                };
+                return Ok(Some((len + blank, Kind::Grammar, code, Some(next))));
+            }
+            if runner.string_operand && quote {
+                return opened();
+            }
+            Ok(None)
+        }
+
+        /// An option of the runner in front at the start of `text`, with its
+        /// argument; a command string's opening quote ends the token.
+        fn option(text: &str, grammar: Grammar) -> Result<Token, usize> {
+            let runner = grammar.runner;
+            let (end, mut code) = shell_word_len(text)?;
+            let word = &text[..end];
+            let mut next = grammar;
+            let at_quote = |at: usize| text[at..].starts_with(['\'', '"']);
+            // The option takes the next word; `true` when that is a command
+            // string.
+            let mut argument = None;
+            if let Some(long) = word.strip_prefix("--") {
+                if long.is_empty() {
+                    next.options = false;
+                } else {
+                    let name = word.split('=').next().unwrap_or(word);
+                    if runner.describing.contains(&name) {
+                        return Err(name.len());
+                    }
+                    if name.len() == end && runner.with_argument.contains(&name) {
+                        argument = Some(runner.command_string.contains(&name));
+                    } else if name.len() < end && runner.command_string.contains(&name) && at_quote(name.len() + 1) {
+                        next.string = true;
+                        return Ok((name.len() + 1, Kind::Grammar, code, Some(next)));
+                    }
+                }
+            } else {
+                for (i, letter) in word.char_indices().skip(1) {
+                    let option = format!("-{letter}");
+                    let after = i + letter.len_utf8();
+                    if runner.describing.contains(&option.as_str()) {
+                        return Err(after);
+                    }
+                    if runner.with_argument.contains(&option.as_str()) {
+                        let string = runner.command_string.contains(&option.as_str());
+                        if after == end {
+                            argument = Some(string);
+                        } else if string && at_quote(after) {
+                            next.string = true;
+                            return Ok((after, Kind::Grammar, code, Some(next)));
+                        }
+                        break;
+                    }
+                }
+            }
+            let blank = blanks(&text[end..]);
+            if blank == 0 {
+                return Err(end);
+            }
+            let mut len = end + blank;
+            if let Some(string) = argument {
+                if string && at_quote(len) {
+                    next.string = true;
+                    return Ok((len, Kind::Grammar, code, Some(next)));
+                }
+                let (argument_len, argument_code) = shell_word_len(&text[len..]).map_err(|read| len + read)?;
+                let blank = blanks(&text[len + argument_len..]);
+                if argument_len == 0 || blank == 0 {
+                    return Err(len + argument_len + blank);
+                }
+                len += argument_len + blank;
+                code |= argument_code;
+            }
+            Ok((len, Kind::Grammar, code, Some(next)))
         }
 
         /// The length of the shell word that starts `text`, quoted parts and
@@ -712,10 +1232,196 @@ mod oracle {
             c.is_ascii_alphanumeric() || c == '_'
         }
 
+        /// The end of the shell word that starts at `at` in `text`, as brace
+        /// reading takes it: up to an unquoted blank, separator, operator
+        /// byte or backtick, or the quote that closes the command string;
+        /// quoted parts, escapes and `${…}` read whole.
+        fn brace_word_end(text: &str, at: usize, string_end: Option<char>) -> usize {
+            let bytes = text.as_bytes();
+            let mut pos = at;
+            loop {
+                match bytes.get(pos) {
+                    None => return text.len(),
+                    Some(&b) if string_end == Some(char::from(b)) => return pos,
+                    Some(b' ' | b'\t' | b'\n' | b'\r' | b';' | b'&' | b'|' | b'(' | b')' | b'<' | b'>' | b'`') => {
+                        return pos;
+                    }
+                    Some(b'\\') => pos += 2,
+                    Some(&q @ (b'\'' | b'"')) => {
+                        pos += 1;
+                        while let Some(&b) = bytes.get(pos) {
+                            if b == q {
+                                break;
+                            }
+                            pos += if q == b'"' && b == b'\\' { 2 } else { 1 };
+                        }
+                        if pos >= bytes.len() {
+                            return text.len();
+                        }
+                        pos += 1;
+                    }
+                    Some(b'$') if bytes.get(pos + 1) == Some(&b'{') => {
+                        pos += 2;
+                        while bytes.get(pos).is_some_and(|&b| b != b'}') {
+                            pos += 1;
+                        }
+                        pos += 1;
+                    }
+                    Some(_) => pos += 1,
+                }
+            }
+        }
+
+        /// The pairs of `word` (a shell word, see [`brace_word_end`]): for
+        /// each unquoted, unescaped `{` that is no `${`, its matching `}` and
+        /// the offsets of the commas at its own depth.
+        fn brace_pairs(word: &str) -> Vec<(usize, usize, Vec<usize>)> {
+            let bytes = word.as_bytes();
+            let mut open: Vec<(usize, Vec<usize>)> = Vec::new();
+            let mut pairs = Vec::new();
+            let mut pos = 0;
+            while let Some(&b) = bytes.get(pos) {
+                match b {
+                    b'\\' => pos += 1,
+                    b'\'' | b'"' => {
+                        pos += 1;
+                        while let Some(&c) = bytes.get(pos) {
+                            if c == b {
+                                break;
+                            }
+                            pos += if b == b'"' && c == b'\\' { 2 } else { 1 };
+                        }
+                    }
+                    b'$' if bytes.get(pos + 1) == Some(&b'{') => {
+                        while bytes.get(pos).is_some_and(|&c| c != b'}') {
+                            pos += 1;
+                        }
+                    }
+                    b'{' => open.push((pos, Vec::new())),
+                    b',' => {
+                        if let Some((_, commas)) = open.last_mut() {
+                            commas.push(pos);
+                        }
+                    }
+                    b'}' => {
+                        if let Some((at, commas)) = open.pop() {
+                            pairs.push((at, pos, commas));
+                        }
+                    }
+                    _ => {}
+                }
+                pos += 1;
+            }
+            pairs.sort_by_key(|p| p.0);
+            pairs
+        }
+
+        /// Where the first element of a brace sequence `inner` ends, when it
+        /// is one: two integers or two single letters and an optional
+        /// integer step.
+        fn sequence_first(inner: &str) -> Option<usize> {
+            let integer = |s: &str| {
+                let d = s.strip_prefix('-').unwrap_or(s);
+                !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())
+            };
+            let letter = |s: &str| s.len() == 1 && s.bytes().all(|b| b.is_ascii_alphabetic());
+            let parts: Vec<&str> = inner.split("..").collect();
+            let ok = match parts.as_slice() {
+                [a, b] => (integer(a) && integer(b)) || (letter(a) && letter(b)),
+                [a, b, step] => ((integer(a) && integer(b)) || (letter(a) && letter(b))) && integer(step),
+                _ => false,
+            };
+            ok.then(|| parts.first().map_or(0, |first| first.len()))
+        }
+
+        /// The first word of the brace expansion of `word`, and whether a
+        /// term was replaced; `None` when a pair on the way is literal.
+        fn first_word(word: &str) -> Option<(String, bool)> {
+            let pairs = brace_pairs(word);
+            let mut out = String::new();
+            let mut replaced = false;
+            // Jumps from the end of a term's first word past its `}`.
+            let mut jumps: Vec<(usize, usize)> = Vec::new();
+            let mut pos = 0;
+            while pos < word.len() {
+                if let Some(&(from, to)) = jumps.last()
+                    && from == pos
+                {
+                    jumps.pop();
+                    pos = to;
+                    continue;
+                }
+                let c = word[pos..].chars().next()?;
+                if let Some((open, close, commas)) = pairs.iter().find(|p| p.0 == pos) {
+                    let first_end = match commas.first() {
+                        Some(&comma) => comma,
+                        None => open + 1 + sequence_first(&word[open + 1..*close])?,
+                    };
+                    replaced = true;
+                    jumps.push((first_end, close + 1));
+                    pos = open + 1;
+                    continue;
+                }
+                out.push(c);
+                pos += c.len_utf8();
+            }
+            Some((out, replaced))
+        }
+
+        /// The alternatives of the word at `at` in `text`, ending where
+        /// `rest` starts, when the whole word is one comma term.
+        fn whole_comma_term(text: &str, at: usize, rest: &str) -> Option<Vec<String>> {
+            let end = text.len() - rest.len();
+            let word = text.get(at..end)?;
+            let pairs = brace_pairs(word);
+            let (open, close, commas) = pairs.first()?;
+            if *open != 0 || *close + 1 != word.len() || commas.is_empty() {
+                return None;
+            }
+            let mut bounds = vec![0];
+            bounds.extend(commas.iter().copied());
+            bounds.push(*close);
+            Some(
+                bounds
+                    .windows(2)
+                    .filter_map(|w| match w {
+                        [from, to] => word.get(from + 1..*to).map(str::to_string),
+                        _ => None,
+                    })
+                    .collect(),
+            )
+        }
+
         /// The command word at `at` in `text`: its name after quote removal,
         /// how it was written, and its length; `None` when it cannot be a
-        /// command name.
-        fn read_word(text: &str, at: usize, re: &Regexes) -> Option<(String, Disguise, usize)> {
+        /// command name. In a command string, its closing quote ends it. A
+        /// brace term (B115) is read as its expansion's first word.
+        fn read_word(
+            text: &str,
+            at: usize,
+            re: &Regexes,
+            string_end: Option<char>,
+        ) -> Option<(String, Disguise, usize)> {
+            // A word the reader ends before any `{` is read as it was.
+            if let Some(found) = read_word_plain(text, at, re, string_end) {
+                return Some(found);
+            }
+            let end = brace_word_end(text, at, string_end);
+            let (first, replaced) = first_word(&text[at..end])?;
+            if !replaced {
+                return None;
+            }
+            let (name, _, _) = read_word_plain(&first, 0, re, None)?;
+            Some((name, Disguise::Hidden, end - at))
+        }
+
+        /// [`read_word`] with no brace term in the word.
+        fn read_word_plain(
+            text: &str,
+            at: usize,
+            re: &Regexes,
+            string_end: Option<char>,
+        ) -> Option<(String, Disguise, usize)> {
             let mut name = String::new();
             let (mut bare, mut parts, mut hidden, mut escaped) = (0, 0, false, false);
             let mut pos = at;
@@ -723,6 +1429,9 @@ mod oracle {
                 let rest = &text[pos..];
                 let prev = text[..pos].chars().next_back();
                 let Some(c) = rest.chars().next() else { break };
+                if Some(c) == string_end {
+                    break;
+                }
                 if is_word(c) {
                     name.push(c);
                     bare += 1;
@@ -786,7 +1495,12 @@ mod oracle {
                         None => return None,
                     }
                 } else if c == '$' {
-                    let found = re.expansion.find(rest)?;
+                    let found = re.expansion.find(rest).or_else(|| {
+                        // A braced named parameter inside the name (B115).
+                        re.named_parameter.find(rest).filter(|found| {
+                            prev.is_some_and(is_word) && rest[found.end()..].chars().next().is_some_and(is_word)
+                        })
+                    })?;
                     hidden = true;
                     pos += found.end();
                 } else if c == '`' {
@@ -959,6 +1673,16 @@ mod oracle {
             r"(?:[^\S\n]|[\x00-\x08\x0e-\x1f\x7f-\x84\x86-\x9f\u{ad}\u{34f}\u{61c}\u{115f}\u{1160}\u{17b4}\u{17b5}\u{180b}-\u{180f}\u{200b}-\u{200f}\u{202a}-\u{202e}\u{2060}-\u{206f}\u{3164}\u{fe00}-\u{fe0f}\u{feff}\u{ffa0}\u{fff0}-\u{fff8}\u{1bca0}-\u{1bca3}\u{1d173}-\u{1d17a}\u{e0000}-\u{e0fff}])*\z",
         );
 
+        /// An invisible non-blank (B57).
+        const INVISIBLE: &str = r"[\x00-\x08\x0e-\x1f\x7f-\x84\x86-\x9f\u{ad}\u{34f}\u{61c}\u{115f}\u{1160}\u{17b4}\u{17b5}\u{180b}-\u{180f}\u{200b}-\u{200f}\u{202a}-\u{202e}\u{2060}-\u{206f}\u{3164}\u{fe00}-\u{fe0f}\u{feff}\u{ffa0}\u{fff0}-\u{fff8}\u{1bca0}-\u{1bca3}\u{1d173}-\u{1d17a}\u{e0000}-\u{e0fff}]";
+        /// Shape 4's value-like head, ending the text (K2 of the B115 design).
+        const K2: &str = concat!(
+            r#"(?:^|[=?:,"'\[{(])"#,
+            r"(?:[^\s|;&`]{0,63}[0-9]|[^\s|;&`]{0,64}[./][A-Za-z0-9_-][^\s|;&`]{0,64})\z",
+        );
+        /// Shape 8's head of words from a value start, ending the text.
+        const K5: &str = r#"(?:^|["'=])[^"'=;|&`\r\n]*[^\s"'=;|&`][^\S\r\n]+[^"'=;|&`\r\n]*[^\s"'=;|&`]\z"#;
+
         pub struct Regexes {
             h1: Regex,
             h2: Regex,
@@ -981,6 +1705,11 @@ mod oracle {
             argument_command: Regex,
             destructive_command: Regex,
             with_argument: Regex,
+            k2: Regex,
+            k5: Regex,
+            blank_run: Regex,
+            x_end: Regex,
+            reference_end: Regex,
         }
 
         impl Regexes {
@@ -1040,6 +1769,11 @@ mod oracle {
                     ))
                     .expect("destructive command"),
                     with_argument: Regex::new(WITH_ARGUMENT).expect("command with an argument"),
+                    k2: Regex::new(K2).expect("value-like head"),
+                    k5: Regex::new(K5).expect("words from the value start"),
+                    blank_run: Regex::new(&format!(r"(?:[^\S\r\n]|{INVISIBLE})*\z")).expect("blank run"),
+                    x_end: Regex::new(&format!(r"[^\s;&|`]\z")).expect("chain head"),
+                    reference_end: Regex::new(r"&[A-Za-z0-9#]+\z").expect("character reference"),
                 }
             }
         }
@@ -1101,7 +1835,7 @@ mod oracle {
         /// command of shape 4 or branch (a) does, as above.
         fn behind_pipe(text: &str, re: &Regexes, prefixes: &hidden::Regexes) -> bool {
             let found = hidden::prefixes(text, prefixes);
-            let rest = &text[found.at..];
+            let rest = found.rest(text);
             let command = if found.in_subshell {
                 &re.subshell_command
             } else {
@@ -1141,7 +1875,7 @@ mod oracle {
             let lone_pipe = run == "|";
             let front = &value[..at];
             let head = front.trim_end_matches(|c: char| c.is_whitespace() && c != '\n');
-            let rest = &behind[found.at..];
+            let rest = found.rest(behind);
             if !found.any || (found.through_code && !re.with_argument.is_match(rest)) {
                 return false;
             }
@@ -1171,13 +1905,68 @@ mod oracle {
                 || ((chain || lone_pipe) && re.h7_g.is_match(front) && guarded.is_match(rest))
         }
 
+        /// Shape 14 (B115) on `value`, in the oracle form of the design:
+        ///
+        /// ```text
+        /// CHAIN: X (?:[^\S\r\n]|I)* (?:[;&]{1,2}|\|\|) [ \t]* PREFIXES? TAIL
+        /// PIPE:  (?:K1|K2|(?:^|["'=])HEAD) (?:[^\S\r\n]|I)* \| [ \t]* PREFIXES? TAIL
+        /// ```
+        ///
+        /// where the run follows no separator char, a pipe is no `||`, and a
+        /// `;` that closes a character reference starts no run. Behind
+        /// prefixes read through code the command also needs a flag or a
+        /// path, and the last runner word among them is tried as the command
+        /// too.
+        pub fn padded_matches(value: &str, re: &Regexes, prefixes: &hidden::Regexes) -> bool {
+            value.char_indices().any(|(at, c)| {
+                if !matches!(c, ';' | '&' | '|') {
+                    return false;
+                }
+                let front = &value[..at];
+                if front.ends_with([';', '&', '|', '`']) || (c == ';' && re.reference_end.is_match(front)) {
+                    return false;
+                }
+                let blank = re.blank_run.find(front).map_or(at, |m| m.start());
+                let head = &value[..blank];
+                let rest = &value[at..];
+                let pipe = c == '|' && !rest.starts_with("||");
+                let lengths: &[usize] = if rest.starts_with("||") {
+                    &[2]
+                } else if pipe {
+                    &[1]
+                } else if rest[1..].starts_with([';', '&']) {
+                    &[1, 2]
+                } else {
+                    &[1]
+                };
+                let head_ok = if pipe {
+                    re.k1.is_match(head) || re.k2.is_match(head) || re.k5.is_match(head)
+                } else {
+                    re.x_end.is_match(head)
+                };
+                head_ok
+                    && lengths.iter().any(|&len| {
+                        let behind = value[at + len..].trim_start_matches([' ', '\t']);
+                        if prefixes.argument_tail.is_match(behind) {
+                            return true;
+                        }
+                        let found = hidden::prefixes(behind, prefixes);
+                        let asked = |rest: &str| {
+                            prefixes.argument_tail.is_match(rest)
+                                && (!found.through_code || re.with_argument.is_match(rest))
+                        };
+                        found.any && (asked(found.rest(behind)) || found.runner.is_some_and(|r| asked(&behind[r..])))
+                    })
+            })
+        }
+
         /// At least one prefix starts `text`, and `tail` matches behind them,
         /// or `subshell` does behind a `(` among them; behind prefixes read
         /// through text that is no shell command line, only for a command
         /// with an argument (`argument`).
         fn behind(text: &str, tail: &Regex, subshell: &Regex, argument: &Regex, prefixes: &hidden::Regexes) -> bool {
             let found = hidden::prefixes(text, prefixes);
-            let rest = &text[found.at..];
+            let rest = found.rest(text);
             found.any
                 && (tail.is_match(rest) || (found.in_subshell && subshell.is_match(rest)))
                 && (!found.through_code || argument.is_match(rest))
@@ -1488,7 +2277,8 @@ impl Oracle {
                 || oracle::hidden::matches(value, &self.hidden, &self.split)
                 || oracle::plain::matches(value, &self.plain, &self.hidden)
                 || oracle::plain::separator_matches(value, &self.plain, &self.hidden)
-                || oracle::plain::token_matches(value, &self.plain, &self.hidden),
+                || oracle::plain::token_matches(value, &self.plain, &self.hidden)
+                || oracle::plain::padded_matches(value, &self.plain, &self.hidden),
             trav: set(&self.trav),
         }
     }
@@ -1530,6 +2320,7 @@ impl Oracle {
             || oracle::plain::matches(value, &self.plain, &self.hidden)
             || oracle::plain::separator_matches(value, &self.plain, &self.hidden)
             || oracle::plain::token_matches(value, &self.plain, &self.hidden)
+            || oracle::plain::padded_matches(value, &self.plain, &self.hidden)
     }
 }
 

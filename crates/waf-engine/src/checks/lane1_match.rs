@@ -677,7 +677,7 @@ impl SeparatorShape {
             let command = after + blanks_from(bytes, after);
             behind_prefixes(bytes, command, &scan).is_some_and(|prefixes| {
                 prefixes.cut
-                    || value.get(prefixes.end..).is_some_and(|rest| {
+                    || prefixes.rest(value).is_some_and(|rest| {
                         (chain_tail(rest, prefixes.in_subshell)
                             || self.pipe_command_matches(rest, prefixes.in_subshell))
                             && self.carries_what_code_asks(rest, &prefixes)
@@ -719,7 +719,7 @@ impl SeparatorShape {
         line_commands(bytes).any(|(first_break, command)| {
             behind_prefixes(bytes, command, &scan).is_some_and(|prefixes| {
                 prefixes.cut
-                    || value.get(prefixes.end..).is_some_and(|rest| {
+                    || prefixes.rest(value).is_some_and(|rest| {
                         starts_like_a_command(rest)
                             && (self.line.is_match(rest) || (prefixes.in_subshell && self.subshell_line.is_match(rest)))
                             && self.carries_what_code_asks(rest, &prefixes)
@@ -799,7 +799,7 @@ impl SeparatorShape {
         let Some(prefixes) = behind_prefixes(bytes, command, scan) else {
             return false;
         };
-        let (Some(rest), Some(front)) = (value.get(prefixes.end..), value.get(..at)) else {
+        let (Some(rest), Some(front)) = (prefixes.rest(value), value.get(..at)) else {
             return false;
         };
         let reads_a_command = starts_like_a_command(rest) && self.carries_what_code_asks(rest, &prefixes);
@@ -907,7 +907,7 @@ impl SeparatorShape {
 /// RCE-001 shapes 4 and 7 stops at it; branch (g) of shape 7 counts it in its
 /// run (B57, review follow-up of B55b). The set is Unicode's
 /// `Default_Ignorable_Code_Point` plus the controls.
-const fn is_invisible_non_blank(c: char) -> bool {
+pub(super) const fn is_invisible_non_blank(c: char) -> bool {
     matches!(
         c,
         '\u{0}'..='\u{8}'
@@ -1009,7 +1009,7 @@ fn line_opens_before(text: &str) -> bool {
 }
 
 /// A blank other than a line break, `[^\S\r\n]`.
-const fn is_inline_blank(c: char) -> bool {
+pub(super) const fn is_inline_blank(c: char) -> bool {
     c.is_whitespace() && c != '\r' && c != '\n'
 }
 
@@ -1020,7 +1020,7 @@ const fn is_chain(b: u8) -> bool {
 
 /// Where the longest run of chars at the end of `text` that `blank` accepts
 /// begins.
-fn start_of_trailing(text: &str, blank: impl Fn(char) -> bool) -> usize {
+pub(super) fn start_of_trailing(text: &str, blank: impl Fn(char) -> bool) -> usize {
     text.char_indices()
         .rev()
         .find(|&(_, c)| !blank(c))
@@ -1073,7 +1073,7 @@ const fn is_separator(b: u8) -> bool {
 /// with a shorter run), a char that is not a head char ends both, and the
 /// start of the value after 1 to 64 run chars ends the first. Chars, not
 /// bytes, are counted, as the regex counts them. Reads back at most 65 chars.
-fn token_head_ends_at(value: &str, end: usize) -> bool {
+pub(super) fn token_head_ends_at(value: &str, end: usize) -> bool {
     let Some(text) = value.get(..end) else {
         return false;
     };
@@ -1119,7 +1119,7 @@ fn opens_value_at(bytes: &[u8], at: usize) -> bool {
 /// start of the value. Any opener in the run would do; the nearest one in
 /// front of the part that may hold none gives the shortest run, so it is the
 /// one checked.
-fn value_like_head_ends_at(value: &str, end: usize) -> bool {
+pub(super) fn value_like_head_ends_at(value: &str, end: usize) -> bool {
     value.get(..end).is_some_and(|text| digit_head(text) || path_head(text))
 }
 
