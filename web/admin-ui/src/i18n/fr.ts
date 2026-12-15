@@ -1031,6 +1031,8 @@ export default {
     notApplied: 'Non appliquée',
     requestFailed: 'La requête a échoué',
     invalidJson: 'Les conditions ne sont pas un JSON valide.',
+    nameRequired: 'Saisissez un nom pour la règle.',
+    blankValue: 'La condition {n} n\'a pas de valeur. Saisissez une valeur ou supprimez la condition.',
     noChanges: 'Aucune modification ; rien n\'a été enregistré.',
     savedApplied: 'Enregistrée en version {version} et appliquée.',
     savedNotApplied: 'Enregistrée en version {version}, non appliquée sur ce nœud : {reason}',

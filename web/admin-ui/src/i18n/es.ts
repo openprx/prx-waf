@@ -1031,6 +1031,8 @@ export default {
     notApplied: 'No aplicada',
     requestFailed: 'La solicitud falló',
     invalidJson: 'Las condiciones no son JSON válido.',
+    nameRequired: 'Introduzca un nombre para la regla.',
+    blankValue: 'La condición {n} no tiene valor. Introduzca un valor o elimine la condición.',
     noChanges: 'Sin cambios; no se guardó nada.',
     savedApplied: 'Guardada como versión {version} y aplicada.',
     savedNotApplied: 'Guardada como versión {version}, no aplicada en este nodo: {reason}',

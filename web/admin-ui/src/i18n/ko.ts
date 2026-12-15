@@ -1031,6 +1031,8 @@ export default {
     notApplied: '적용되지 않음',
     requestFailed: '요청 실패',
     invalidJson: '조건이 올바른 JSON이 아닙니다.',
+    nameRequired: '규칙 이름을 입력하세요.',
+    blankValue: '조건 {n}에 값이 없습니다. 값을 입력하거나 조건을 삭제하세요.',
     noChanges: '변경 사항이 없어 저장하지 않았습니다.',
     savedApplied: '버전 {version}(으)로 저장되어 적용되었습니다.',
     savedNotApplied: '버전 {version}(으)로 저장되었지만 이 노드에서는 적용되지 않았습니다: {reason}',

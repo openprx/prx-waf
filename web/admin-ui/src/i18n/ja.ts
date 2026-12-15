@@ -1031,6 +1031,8 @@ export default {
     notApplied: '未適用',
     requestFailed: 'リクエストに失敗しました',
     invalidJson: '条件が有効な JSON ではありません。',
+    nameRequired: 'ルール名を入力してください。',
+    blankValue: '条件 {n} に値がありません。値を入力するか、条件を削除してください。',
     noChanges: '変更はありません。何も保存されていません。',
     savedApplied: 'バージョン {version} として保存し、適用しました。',
     savedNotApplied: 'バージョン {version} として保存しましたが、このノードでは未適用です: {reason}',

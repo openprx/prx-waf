@@ -33,21 +33,22 @@
         <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
           <label class="text-sm">
             <span class="block text-gray-600 mb-1">{{ $t('common.name') }}</span>
-            <input v-model="editor.form.name" class="input" />
+            <input v-model="editor.form.name" type="text" required class="input" />
           </label>
-          <label class="text-sm">
-            <span class="block text-gray-600 mb-1">{{ $t('rules.host') }}</span>
-            <input v-model="editor.form.host_code" class="input font-mono" :placeholder="'*'" />
-            <span class="block text-xs text-gray-400 mt-1">{{ $t('customRules.hostHint') }}</span>
-          </label>
-          <label class="text-sm">
-            <span class="block text-gray-600 mb-1">{{ $t('rules.priority') }}</span>
-            <input v-model.number="editor.form.priority" type="number" class="input" />
-            <span class="block text-xs text-gray-400 mt-1">{{ $t('customRules.priorityHint') }}</span>
-          </label>
+          <!-- The hints sit outside the labels, so a field's name is only its label. -->
+          <div class="text-sm">
+            <label for="cr-host" class="block text-gray-600 mb-1">{{ $t('rules.host') }}</label>
+            <input id="cr-host" v-model="editor.form.host_code" type="text" class="input font-mono" :placeholder="'*'" aria-describedby="cr-host-hint" />
+            <span id="cr-host-hint" class="block text-xs text-gray-400 mt-1">{{ $t('customRules.hostHint') }}</span>
+          </div>
+          <div class="text-sm">
+            <label for="cr-priority" class="block text-gray-600 mb-1">{{ $t('rules.priority') }}</label>
+            <input id="cr-priority" v-model.number="editor.form.priority" type="number" class="input" aria-describedby="cr-priority-hint" />
+            <span id="cr-priority-hint" class="block text-xs text-gray-400 mt-1">{{ $t('customRules.priorityHint') }}</span>
+          </div>
           <label class="text-sm md:col-span-3">
             <span class="block text-gray-600 mb-1">{{ $t('customRules.description') }}</span>
-            <input v-model="editor.form.description" class="input" />
+            <input v-model="editor.form.description" type="text" class="input" />
           </label>
           <label class="text-sm">
             <span class="block text-gray-600 mb-1">{{ $t('security.action') }}</span>
@@ -68,7 +69,7 @@
           </label>
           <label class="text-sm">
             <span class="block text-gray-600 mb-1">{{ $t('customRules.actionMsg') }}</span>
-            <input v-model="editor.form.action_msg" class="input" />
+            <input v-model="editor.form.action_msg" type="text" class="input" />
           </label>
           <label class="text-sm flex items-center gap-2">
             <input type="checkbox" v-model="editor.form.enabled" />
@@ -117,6 +118,7 @@
               <input
                 v-if="row.field === 'header'"
                 v-model="row.header"
+                type="text"
                 class="input md:col-span-2 font-mono"
                 :placeholder="$t('customRules.headerName')"
                 :aria-label="$t('customRules.headerName')"
@@ -139,9 +141,12 @@
                 <input
                   v-else
                   v-model="row.value"
+                  type="text"
                   :inputmode="valueKind(row.operator) === 'number' ? 'numeric' : undefined"
                   class="input font-mono"
+                  :placeholder="$t('rules.value')"
                   :aria-label="$t('rules.value')"
+                  :aria-invalid="errorRow === i ? 'true' : undefined"
                 />
                 <span v-if="valueKind(row.operator) === 'list'" class="block text-xs text-gray-400 mt-1">{{ $t('customRules.listHint') }}</span>
                 <span v-else-if="valueKind(row.operator) === 'number'" class="block text-xs text-gray-400 mt-1">{{ $t('customRules.numberHint') }}</span>
@@ -176,10 +181,10 @@
         </div>
 
         <div class="flex gap-2">
-          <button @click="save" :disabled="busy" class="btn-primary text-sm">
+          <button type="button" @click="save" :disabled="busy" class="btn-primary text-sm">
             {{ editor.id ? $t('customRules.saveChanges') : $t('common.create') }}
           </button>
-          <button @click="closeEditor" :disabled="busy" class="btn-secondary text-sm">{{ $t('common.cancel') }}</button>
+          <button type="button" @click="closeEditor" :disabled="busy" class="btn-secondary text-sm">{{ $t('common.cancel') }}</button>
         </div>
 
         <!-- Dry run -->
@@ -273,6 +278,7 @@ import {
   conditionIndexOf,
   conditionsOfRows,
   definitionOf,
+  firstBlankValueRow,
   headersFromText,
   rowsFromConditions,
   sameJson,
@@ -485,6 +491,20 @@ async function save() {
     editor.value = null
     return
   }
+  if (def.name.trim() === '') {
+    formError.value = t('customRules.nameRequired')
+    return
+  }
+  // Only rows that are sent: `definition` puts new conditions in `def` when
+  // the rows changed, and keeps the stored ones (the same object) otherwise.
+  if (e.mode === 'conditions' && e.rows !== null && def.conditions !== e.original.conditions) {
+    const blank = firstBlankValueRow(e.rows)
+    if (blank !== null) {
+      formError.value = t('customRules.blankValue', { n: blank + 1 })
+      errorRow.value = blank
+      return
+    }
+  }
   busy.value = true
   try {
     const r = e.id ? await customRulesApi.update(e.id, def, e.version) : await customRulesApi.create(def)
@@ -554,6 +574,7 @@ async function runTest() {
 
 async function deleteRule(id: string) {
   if (!confirm(t('rules.confirmDelete'))) return
+  notice.value = ''
   try {
     await customRulesApi.delete(id)
   } catch (err) {

@@ -1031,6 +1031,8 @@ export default {
     notApplied: 'غير مُطبَّقة',
     requestFailed: 'فشل الطلب',
     invalidJson: 'الشروط ليست JSON صالحاً.',
+    nameRequired: 'أدخل اسمًا للقاعدة.',
+    blankValue: 'الشرط {n} بلا قيمة. أدخل قيمة أو احذف الشرط.',
     noChanges: 'لا تغييرات؛ لم يُحفظ شيء.',
     savedApplied: 'حُفظت كإصدار {version} وطُبّقت.',
     savedNotApplied: 'حُفظت كإصدار {version} ولم تُطبَّق على هذه العقدة: {reason}',

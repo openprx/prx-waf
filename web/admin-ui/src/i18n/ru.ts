@@ -1031,6 +1031,8 @@ export default {
     notApplied: 'Не применено',
     requestFailed: 'Ошибка запроса',
     invalidJson: 'Условия не являются корректным JSON.',
+    nameRequired: 'Введите имя правила.',
+    blankValue: 'У условия {n} нет значения. Введите значение или удалите условие.',
     noChanges: 'Изменений нет; ничего не сохранено.',
     savedApplied: 'Сохранено как версия {version} и применено.',
     savedNotApplied: 'Сохранено как версия {version}, на этом узле не применено: {reason}',

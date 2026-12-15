@@ -140,6 +140,20 @@ export function conditionsOfRows(rows: ConditionRow[]): Record<string, unknown>[
   return rows.map(conditionOfRow)
 }
 
+/** Operators for which an empty string is a value someone can mean (equal to, or not equal to, ""). */
+const BLANK_VALUE_OPERATORS: readonly string[] = ['eq', 'ne']
+
+/**
+ * The index of the first row that has no value where the operator needs one,
+ * or `null`. The engine accepts such a row, but it is almost never meant:
+ * `starts_with ""`, `contains ""` and `regex ""` match every request, so the
+ * fresh row of a new rule saved untouched would block all traffic.
+ */
+export function firstBlankValueRow(rows: ConditionRow[]): number | null {
+  const index = rows.findIndex((r) => !BLANK_VALUE_OPERATORS.includes(r.operator) && r.value.trim() === '')
+  return index < 0 ? null : index
+}
+
 /** Structural equality of JSON values; object key order does not count, as in the database. */
 export function sameJson(a: unknown, b: unknown): boolean {
   if (a === b) return true

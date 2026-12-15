@@ -1031,6 +1031,8 @@ export default {
     notApplied: 'Nicht angewendet',
     requestFailed: 'Anfrage fehlgeschlagen',
     invalidJson: 'Die Bedingungen sind kein gültiges JSON.',
+    nameRequired: 'Geben Sie einen Namen für die Regel ein.',
+    blankValue: 'Bedingung {n} hat keinen Wert. Geben Sie einen Wert ein oder entfernen Sie die Bedingung.',
     noChanges: 'Keine Änderungen; nichts gespeichert.',
     savedApplied: 'Als Version {version} gespeichert und angewendet.',
     savedNotApplied: 'Als Version {version} gespeichert, auf diesem Knoten nicht angewendet: {reason}',

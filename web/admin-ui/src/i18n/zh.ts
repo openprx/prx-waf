@@ -1031,6 +1031,8 @@ export default {
     notApplied: '未生效',
     requestFailed: '请求失败',
     invalidJson: '条件不是有效的 JSON。',
+    nameRequired: '请输入规则名称。',
+    blankValue: '条件 {n} 没有值。请填写值或删除该条件。',
     noChanges: '没有修改，未保存任何内容。',
     savedApplied: '已保存为版本 {version} 并已生效。',
     savedNotApplied: '已保存为版本 {version}，但本节点未生效：{reason}',
