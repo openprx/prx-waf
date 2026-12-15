@@ -1,0 +1,228 @@
+# Default values for the prx-waf chart. See docs/kubernetes.md.
+#
+# No secret value is ever written here: the chart only names Kubernetes
+# Secrets you create yourself (kubectl, External Secrets, Sealed Secrets, SOPS).
+
+image:
+  repository: ghcr.io/openprx/prx-waf
+  # Defaults to the chart's appVersion (as vX.Y.Z). Pin a version in production.
+  tag: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+nameOverride: ""
+fullnameOverride: ""
+
+# ── Secrets (required) ────────────────────────────────────────────────────────
+# One Secret with these keys:
+#   JWT_SECRET      >= 32 random characters (admin sessions)
+#   MASTER_KEY      >= 32 random characters (encryption at rest)
+#   DATABASE_URL    postgresql://prx_waf_app:<password>@<host>:5432/prx_waf
+#   ADMIN_PASSWORD  optional: the first admin's password (else generated and logged once)
+secrets:
+  existingSecret: ""
+  keys:
+    jwtSecret: JWT_SECRET
+    masterKey: MASTER_KEY
+    databaseUrl: DATABASE_URL
+    adminPassword: ADMIN_PASSWORD
+
+# ── Database ──────────────────────────────────────────────────────────────────
+# PostgreSQL 16 is an external dependency (a managed service, CloudNativePG, or
+# any operator); the chart does not run one. DATABASE_URL in the Secret above
+# points at it. Run the WAF as an unprivileged role (see deploy/postgres-init).
+database:
+  maxConnections: 20
+
+# Schema migrations run in a Job before the pods of an install or upgrade
+# (Helm hook). The server also migrates at start, so this is what makes a
+# failed migration stop the rollout instead of crash-looping the new pods.
+migrations:
+  enabled: true
+  backoffLimit: 1
+  activeDeadlineSeconds: 600
+
+# ── Topology ──────────────────────────────────────────────────────────────────
+# cluster.enabled=false: one standalone node (StatefulSet "<name>-main").
+# cluster.enabled=true:  one Main ("<name>-main-0", holds the cluster CA key)
+#                        and cluster.workers workers ("<name>-worker-N"),
+#                        a full pinned QUIC mesh, as docs/cluster-guide.md.
+cluster:
+  enabled: false
+  workers: 2
+  port: 16851
+  # Certificates from `prx-waf cluster cert-init --nodes <the pod names>`
+  # (docs/kubernetes.md). Secret for the Main: cluster-ca.pem, cluster-ca.key,
+  # <name>-main-0.pem and <name>-main-0.key.
+  mainCertsSecret: ""
+  # Secret for the workers: cluster-ca.pem and <pod>.pem / <pod>.key for every
+  # worker pod. The workers never receive the CA key; each pod copies only its
+  # own key out of the Secret, but the Secret is mounted in every worker pod.
+  workerCertsSecret: ""
+  # Optional Secret with one join token per worker pod name (minted on the
+  # Main: POST /api/cluster/token). A worker without one cannot complete the
+  # join handshake on its first start.
+  joinTokensSecret: ""
+  # Optional Secret key holding the CA key passphrase (PRXWAF_CLUSTER_CA_PASSPHRASE).
+  caPassphraseSecret: ""
+  caPassphraseKey: PRXWAF_CLUSTER_CA_PASSPHRASE
+  sync:
+    rulesIntervalSecs: 10
+    configIntervalSecs: 30
+
+# ── Ports (inside the pod; non-root, so above 1024) ───────────────────────────
+ports:
+  http: 8080
+  https: 8443
+  admin: 9527
+  metrics: 9127
+
+service:
+  # The proxy. LoadBalancer or NodePort to take traffic from outside.
+  type: ClusterIP
+  httpPort: 80
+  httpsPort: 443
+  annotations: {}
+  # Keep client addresses (needed for IP rules and rate limits per client).
+  externalTrafficPolicy: ""
+  loadBalancerSourceRanges: []
+
+adminService:
+  # The admin API and UI of the Main only (workers refuse writes). Keep it
+  # internal; reach it with kubectl port-forward or an internal ingress.
+  type: ClusterIP
+  port: 9527
+  annotations: {}
+
+# ── WAF configuration ─────────────────────────────────────────────────────────
+proxy:
+  # CIDRs of the load balancer / ingress in front, whose X-Forwarded-For is
+  # trusted (PRXWAF_TRUSTED_PROXIES). Empty: the peer address is the client.
+  trustedProxies: []
+  drainTimeoutSecs: 30
+
+security:
+  # Source CIDRs allowed to reach the admin API. Pod and node CIDRs of the
+  # cluster usually belong here; empty allows every source that reaches the
+  # admin Service.
+  adminIpAllowlist: []
+  maxRequestBodyBytes: 10485760
+  # Admin API requests per second per client.
+  apiRateLimitRps: 100
+  corsOrigins: []
+
+metrics:
+  enabled: true
+  # true binds /metrics on 0.0.0.0 for a Prometheus inside the cluster (add a
+  # NetworkPolicy); false keeps it on the pod's loopback.
+  expose: false
+  maxHostLabels: 128
+
+geoip:
+  # The ip2region databases are not in the image; fetch them into the data
+  # volume (prx-waf geoip download) before turning this on.
+  enabled: false
+
+rulePacks:
+  # Signed CRS rule packs (docs/rule-packs.md), stored on the data volume.
+  enabled: false
+  trustedKeys: []
+
+# Appended verbatim to every node's configuration (TOML). Use it for sections
+# the chart does not write: [owasp], [content_security], [cache], [crowdsec],
+# [storage] retention keys... Do not repeat a section the chart writes
+# ([proxy], [api], [metrics], [storage], [security], [geoip], [rule_packs],
+# [cluster]): TOML refuses a table defined twice.
+extraConfig: ""
+
+env: []
+
+# ── Pods ──────────────────────────────────────────────────────────────────────
+resources:
+  requests:
+    cpu: 250m
+    memory: 256Mi
+  limits:
+    memory: 1Gi
+
+workerResources: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: ["ALL"]
+
+# Longer than proxy.drainTimeoutSecs, so in-flight requests finish.
+terminationGracePeriodSeconds: 45
+
+probes:
+  startup:
+    periodSeconds: 5
+    failureThreshold: 60
+  readiness:
+    periodSeconds: 10
+    failureThreshold: 3
+  liveness:
+    periodSeconds: 20
+    failureThreshold: 3
+
+persistence:
+  # /app/data: rule pack store and GeoIP databases.
+  enabled: true
+  size: 1Gi
+  storageClass: ""
+  accessModes: ["ReadWriteOnce"]
+
+podDisruptionBudget:
+  enabled: true
+  maxUnavailable: 1
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+topologySpreadConstraints: []
+podAnnotations: {}
+podLabels: {}
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+networkPolicy:
+  # Ingress: proxy ports from anywhere, the admin port from the selectors
+  # below, the cluster port from the release's own pods.
+  enabled: false
+  adminFrom: []
+
+# ── GitOps: declarative configuration ─────────────────────────────────────────
+# Runs `prx-waf apply -f` against the admin Service after every install and
+# upgrade (Helm hook), and on a schedule when `schedule` is set, so the live
+# configuration converges on the documents in Git. See docs/declarative-config.md.
+gitops:
+  enabled: false
+  # A ConfigMap holding the documents (*.yaml / *.json, flat). Created by your
+  # GitOps tool (Kustomize configMapGenerator, a Helm parent chart...), or
+  # inline below.
+  configMap: ""
+  documents: {}
+  #  waf.yaml: |
+  #    apiVersion: prx-waf/v1
+  #    sites: [...]
+  prune: false
+  # Cron schedule for drift correction; empty: only on install/upgrade.
+  schedule: ""
+  # A Secret with PRX_WAF_ADMIN_USER and PRX_WAF_ADMIN_PASSWORD of an
+  # account without a second factor (a token would expire), or with
+  # PRX_WAF_ADMIN_TOKEN.
+  credentialsSecret: ""
+  backoffLimit: 2

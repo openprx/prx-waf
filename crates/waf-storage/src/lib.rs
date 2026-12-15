@@ -1,6 +1,7 @@
 pub mod access;
 pub mod api_security;
 pub mod capacity;
+pub mod config_revisions;
 pub mod db;
 pub mod ecs;
 pub mod erasure;
@@ -18,6 +19,7 @@ pub use api_security::{
     ApiInventoryRow, ApiPolicyInForce, ApiPolicyVersion, ApiSpecRow, ApiSpecSummary, NewApiPolicyVersion, NewApiSpec,
 };
 pub use capacity::{CapacityReport, StorageSettings};
+pub use config_revisions::{ConfigRevision, NewConfigRevision};
 pub use db::Database;
 pub use erasure::{DataDeletion, ErasableTable, EraseRequester, EraseSelector, ErasedTable};
 pub use error::StorageError;

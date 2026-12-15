@@ -23,6 +23,7 @@ const routes: RouteRecordRaw[] = [
   { path: '/cc-protection', component: () => import('../views/CCProtection.vue') },
   { path: '/notifications', component: () => import('../views/Notifications.vue') },
   { path: '/audit-log', component: () => import('../views/AuditLog.vue') },
+  { path: '/config-drift', component: () => import('../views/ConfigDrift.vue') },
   { path: '/settings', component: () => import('../views/Settings.vue') },
   { path: '/account', component: () => import('../views/Account.vue') },
   // C01 access control: accounts, teams with their sites, two-person approval.

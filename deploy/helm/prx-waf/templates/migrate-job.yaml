@@ -1,0 +1,51 @@
+{{- if .Values.migrations.enabled }}
+# Schema migrations before the pods of an install or upgrade start. A failed
+# migration fails the release and leaves the running pods untouched.
+# Migrations are forward only: rolling back across one needs the backup taken
+# before the upgrade (docs/kubernetes.md, "Rollback").
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "prx-waf.fullname" . }}-migrate
+  labels:
+    {{- include "prx-waf.labels" . | nindent 4 }}
+    app.kubernetes.io/component: migrate
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "0"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: {{ .Values.migrations.backoffLimit }}
+  activeDeadlineSeconds: {{ .Values.migrations.activeDeadlineSeconds }}
+  template:
+    metadata:
+      labels:
+        {{- include "prx-waf.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: migrate
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: migrate
+          image: {{ include "prx-waf.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          # The image's own configs/default.toml; DATABASE_URL replaces its
+          # database. The chart's ConfigMap does not exist yet on install.
+          args: ["/usr/local/bin/prx-waf", "--config", "/app/configs/default.toml", "migrate"]
+          env:
+            {{- include "prx-waf.secretEnv" . | nindent 12 }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+{{- end }}

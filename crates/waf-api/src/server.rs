@@ -383,6 +383,16 @@ fn protected_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
             "/api/cluster/policy/{kind}/rollback",
             post(crate::cluster_policy::rollback_policy),
         )
+        // Declarative configuration (C03): the live state as a document and
+        // as objects, a plan for a supplied document, the applied revisions
+        // and the drift of the newest one.
+        .route("/api/config/export", get(crate::config_state::export))
+        .route("/api/config/diff", post(crate::config_state::diff_document))
+        .route("/api/config/drift", get(crate::config_state::drift))
+        .route(
+            "/api/config/revisions",
+            get(crate::config_state::list_revisions).post(crate::config_state::record_revision),
+        )
         // Semantic policy tuning (B05): labels, the replay preview, staged
         // enablement and rollback.
         .route(

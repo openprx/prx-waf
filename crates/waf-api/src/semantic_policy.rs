@@ -74,7 +74,7 @@ fn entries_of(row: &SemanticPolicyVersion) -> ApiResult<Vec<SemanticPolicyEntry>
 
 /// The version in force and its entries (version 0 and none when nothing
 /// was ever staged).
-async fn current(state: &AppState) -> ApiResult<(i64, Vec<SemanticPolicyEntry>)> {
+pub(crate) async fn current(state: &AppState) -> ApiResult<(i64, Vec<SemanticPolicyEntry>)> {
     match state.db.latest_semantic_policy().await? {
         Some(row) => Ok((row.id, entries_of(&row)?)),
         None => Ok((0, Vec::new())),

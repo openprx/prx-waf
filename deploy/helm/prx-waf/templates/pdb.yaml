@@ -1,0 +1,17 @@
+{{- if .Values.podDisruptionBudget.enabled }}
+# At most one data-plane node is evicted at a time (node drains, upgrades of
+# the Kubernetes nodes). With a single standalone node this still lets a drain
+# proceed; run the cluster for zero-downtime drains.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "prx-waf.fullname" . }}
+  labels:
+    {{- include "prx-waf.labels" . | nindent 4 }}
+spec:
+  maxUnavailable: {{ .Values.podDisruptionBudget.maxUnavailable }}
+  selector:
+    matchLabels:
+      {{- include "prx-waf.selectorLabels" . | nindent 6 }}
+      prx-waf.sylvode.org/data-plane: "true"
+{{- end }}

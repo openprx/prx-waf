@@ -735,6 +735,14 @@ pub static ROUTES: &[RouteRule] = &[
         P::PolicyWrite,
         Site::None,
     ),
+    // Declarative configuration (C03): reading the whole configuration is a
+    // global policy read; recording an applied document a global policy
+    // write (the objects themselves are written through their own routes).
+    r("GET", "/api/config/export", P::PolicyRead, Site::None),
+    r("POST", "/api/config/diff", P::PolicyRead, Site::Stateless),
+    r("GET", "/api/config/drift", P::PolicyRead, Site::None),
+    r("GET", "/api/config/revisions", P::PolicyRead, Site::None),
+    r("POST", "/api/config/revisions", P::PolicyWrite, Site::None),
     r("POST", "/api/semantic-policy/preview", P::PolicyRead, Site::Stateless),
     r("POST", "/api/semantic-policy/stage", P::PolicyWrite, Site::None),
     r("POST", "/api/semantic-policy/rollback", P::PolicyWrite, Site::None),

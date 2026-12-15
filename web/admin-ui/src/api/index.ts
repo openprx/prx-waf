@@ -832,6 +832,34 @@ export const crowdsecApi = {
   test: (data: CrowdSecTestReq) => api.post('/api/crowdsec/test', data),
 }
 
+// ─── Declarative configuration (C03) ─────────────────────────────────────────
+export interface ConfigRevision {
+  id: number
+  sha256: string
+  name: string
+  revision: string
+  prune: boolean
+  summary: Record<string, number>
+  applied_by: string
+  created_at: string
+}
+export interface ConfigChange {
+  kind: string
+  key: string
+  op: 'create' | 'update' | 'delete'
+  fields?: string[]
+}
+export interface ConfigDriftReport {
+  revision: ConfigRevision | null
+  in_sync: boolean | null
+  summary: { create: number; update: number; delete: number; unchanged: number } | null
+  plan: { changes: ConfigChange[]; unchanged: number; conflicts?: string[] } | null
+}
+export const configApi = {
+  drift: () => api.get('/api/config/drift'),
+  revisions: (limit = 20) => api.get('/api/config/revisions', { params: { limit } }),
+}
+
 // ─── Cluster ──────────────────────────────────────────────────────────────────
 export const clusterApi = {
   status: () => api.get('/api/cluster/status'),

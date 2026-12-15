@@ -11,6 +11,7 @@ pub mod cluster;
 pub mod cluster_policy;
 pub mod cluster_sync_hook;
 pub mod cluster_write;
+pub mod config_state;
 pub mod crowdsec;
 pub mod error;
 pub mod feature_status;

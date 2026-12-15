@@ -1,0 +1,40 @@
+{{- if .Values.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "prx-waf.fullname" . }}
+  labels:
+    {{- include "prx-waf.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "prx-waf.selectorLabels" . | nindent 6 }}
+      prx-waf.sylvode.org/data-plane: "true"
+  policyTypes: ["Ingress"]
+  ingress:
+    # The proxy: from anywhere.
+    - ports:
+        - port: http
+        - port: https
+    # The admin API: from the listed peers and the release's own jobs.
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "prx-waf.selectorLabels" . | nindent 14 }}
+        {{- with .Values.networkPolicy.adminFrom }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      ports:
+        - port: admin
+    {{- if .Values.cluster.enabled }}
+    # The cluster mesh: between the release's own nodes.
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "prx-waf.selectorLabels" . | nindent 14 }}
+              prx-waf.sylvode.org/data-plane: "true"
+      ports:
+        - port: cluster
+          protocol: UDP
+    {{- end }}
+{{- end }}

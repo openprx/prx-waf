@@ -21,6 +21,7 @@
         <NavItem to="/cc-protection" :icon="ShieldCheck">{{ $t('nav.ccProtection') }}</NavItem>
         <NavItem to="/notifications" :icon="Bell">{{ $t('nav.notifications') }}</NavItem>
         <NavItem to="/audit-log" :icon="ScrollText">{{ $t('nav.auditLog') }}</NavItem>
+        <NavItem to="/config-drift" :icon="GitCompare">{{ $t('nav.configDrift') }}</NavItem>
         <NavItem to="/settings" :icon="Settings">{{ $t('nav.settings') }}</NavItem>
         <NavItem to="/account" :icon="UserCog">{{ $t('nav.account') }}</NavItem>
         <div class="pt-2 pb-1 px-3 text-xs font-semibold text-gray-500 uppercase tracking-wider">{{ $t('nav.access') }}</div>
@@ -127,6 +128,7 @@ import {
   Users,
   UsersRound,
   Stamp,
+  GitCompare,
 } from 'lucide-vue-next'
 import { approvalNotice } from '../api'
 

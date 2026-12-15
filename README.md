@@ -196,7 +196,15 @@ Commands:
   cluster      Cluster configuration and the API calls for live cluster actions
   info         Version, commit, CRS rule counts, Lane 2 rule keys and mode, feature status
                (--format json); `prx-waf --version` prints the version and commit
+  apply        Apply declarative configuration files through the admin API
+               (-f <dir|file>, --dry-run, --prune); see docs/declarative-config.md
+  diff         What apply would change, and what is live but not declared (--exit-code)
+  export       The live configuration as a declarative document (secrets masked)
 ```
+
+Kubernetes: the Helm chart in `deploy/helm/prx-waf` installs a standalone node
+or a Main with workers, with GitOps apply jobs; see
+[docs/kubernetes.md](docs/kubernetes.md).
 
 ### Cluster Commands
 
@@ -874,6 +882,10 @@ by a worker from its own database when it starts.
 | DELETE | `/api/cache/host/:host` | Flush cache for a host |
 | DELETE | `/api/cache/key` | Flush a specific cache key |
 | GET | `/api/audit-log` | Admin action audit log |
+| GET | `/api/config/export` | The live configuration as a declarative document (secrets masked) |
+| POST | `/api/config/diff` | Plan of a declarative document against the live state |
+| GET | `/api/config/drift` | The last applied configuration revision against the live state |
+| GET/POST | `/api/config/revisions` | Applied configuration revisions (documents without secrets); see [docs/declarative-config.md](docs/declarative-config.md) |
 | GET | `/api/cluster/status` | Cluster health overview |
 | GET | `/api/cluster/nodes` | List cluster nodes |
 | GET | `/api/cluster/nodes/:id` | Get cluster node details |

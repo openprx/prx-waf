@@ -1,0 +1,1 @@
+{{ include "prx-waf.statefulset" (dict "root" . "role" "main" "replicas" 1) }}

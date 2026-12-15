@@ -1,0 +1,3 @@
+{{- if and .Values.cluster.enabled (gt (int .Values.cluster.workers) 0) }}
+{{ include "prx-waf.statefulset" (dict "root" . "role" "worker" "replicas" (int .Values.cluster.workers)) }}
+{{- end }}

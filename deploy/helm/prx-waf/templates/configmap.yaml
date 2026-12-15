@@ -1,0 +1,16 @@
+{{- $full := include "prx-waf.fullname" . }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $full }}-config
+  labels:
+    {{- include "prx-waf.labels" . | nindent 4 }}
+data:
+  {{ $full }}-main-0.toml: |
+    {{- include "prx-waf.nodeConfig" (dict "root" . "pod" (printf "%s-main-0" $full) "role" "main") | nindent 4 }}
+  {{- if .Values.cluster.enabled }}
+  {{- range $i := until (int .Values.cluster.workers) }}
+  {{ $full }}-worker-{{ $i }}.toml: |
+    {{- include "prx-waf.nodeConfig" (dict "root" $ "pod" (printf "%s-worker-%d" $full $i) "role" "worker") | nindent 4 }}
+  {{- end }}
+  {{- end }}

@@ -1,5 +1,6 @@
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
+mod declarative_cli;
 mod upgrade;
 
 use std::fmt::Write as _;
@@ -95,6 +96,49 @@ enum Commands {
     /// Cluster management (status, nodes, token, promote/demote/remove)
     #[command(subcommand)]
     Cluster(ClusterCommands),
+    /// Apply a declarative configuration (sites, backends, rate limits, API
+    /// policy, custom rules, rule overrides, semantic policy) through the
+    /// admin API. Idempotent: a second run changes nothing. Admin API, see
+    /// docs/declarative-config.md
+    Apply {
+        /// A YAML or JSON file, or a directory of them (merged in name order)
+        #[arg(short = 'f', long = "file")]
+        file: PathBuf,
+        /// Also delete what is live but not declared, for every list the
+        /// document has
+        #[arg(long)]
+        prune: bool,
+        /// Show the plan and change nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Write the rate limits of every site whose document carries a
+        /// secret in clear even when nothing else changed (secret rotation)
+        #[arg(long)]
+        rewrite_secrets: bool,
+    },
+    /// Show what `apply` would change and what is live but not declared.
+    /// Admin API, see docs/declarative-config.md
+    Diff {
+        /// A YAML or JSON file, or a directory of them (merged in name order)
+        #[arg(short = 'f', long = "file")]
+        file: PathBuf,
+        /// Output format: text (default) or json
+        #[arg(long, default_value = "text")]
+        format: String,
+        /// Mark undeclared objects as deletions, as `apply --prune` would
+        #[arg(long)]
+        prune: bool,
+        /// Exit with status 2 when the live state is not the document
+        #[arg(long)]
+        exit_code: bool,
+    },
+    /// Print the live configuration as a declarative document (secrets
+    /// masked). Admin API, see docs/declarative-config.md
+    Export {
+        /// Output format: yaml (default) or json
+        #[arg(long, default_value = "yaml")]
+        format: String,
+    },
     /// Print the version and capability manifest: version, commit, CRS rule
     /// counts, Lane 2 rule keys and mode, and the status of unfinished
     /// features, for the configuration given with --config
@@ -465,6 +509,10 @@ fn main() -> anyhow::Result<()> {
     if matches!(&cli.command, Commands::Rules(RulesCommands::Export { .. }))
         || matches!(&cli.command, Commands::Rules(RulesCommands::Semantic { format, .. }) if format.trim().eq_ignore_ascii_case("json"))
         || matches!(&cli.command, Commands::Info { .. })
+        || matches!(
+            &cli.command,
+            Commands::Apply { .. } | Commands::Diff { .. } | Commands::Export { .. }
+        )
     {
         tracing_subscriber::registry()
             .with(
@@ -557,6 +605,36 @@ fn main() -> anyhow::Result<()> {
         }
         Commands::Info { format } => {
             print_manifest(&config, &cli.config, &format)?;
+        }
+        Commands::Apply {
+            file,
+            prune,
+            dry_run,
+            rewrite_secrets,
+        } => {
+            declarative_cli::run_apply(
+                &config,
+                &file,
+                declarative_cli::ApplyOptions {
+                    prune,
+                    dry_run,
+                    rewrite_secrets,
+                },
+            )?;
+        }
+        Commands::Diff {
+            file,
+            format,
+            prune,
+            exit_code,
+        } => {
+            let in_sync = declarative_cli::run_diff(&config, &file, &format, prune)?;
+            if exit_code && !in_sync {
+                std::process::exit(2);
+            }
+        }
+        Commands::Export { format } => {
+            declarative_cli::run_export(&config, &format)?;
         }
     }
 
@@ -1229,6 +1307,49 @@ fn admin_token() -> Option<String> {
     std::env::var("PRX_WAF_ADMIN_TOKEN").ok().filter(|t| !t.is_empty())
 }
 
+/// The admin API to call: `PRX_WAF_ADMIN_URL` (an `http://host:port`
+/// origin, for a job that runs next to the cluster rather than in the WAF's
+/// own pod), else the `[api] listen_addr` of the configuration.
+fn admin_origin(config: &AppConfig) -> anyhow::Result<String> {
+    match std::env::var("PRX_WAF_ADMIN_URL").ok().filter(|u| !u.trim().is_empty()) {
+        Some(url) => {
+            let url = url.trim().trim_end_matches('/');
+            if !url.starts_with("http://") || url["http://".len()..].contains('/') {
+                anyhow::bail!("PRX_WAF_ADMIN_URL must be an origin like http://prx-waf-admin:9527, without a path");
+            }
+            Ok(url.to_owned())
+        }
+        None => Ok(admin_api_origin(&config.api.listen_addr)),
+    }
+}
+
+/// Without `PRX_WAF_ADMIN_TOKEN`: sign in once with `PRX_WAF_ADMIN_USER` and
+/// `PRX_WAF_ADMIN_PASSWORD` (a scheduled job whose token would expire) and
+/// keep the access token for the rest of the run.
+fn login_token(api: &str) -> anyhow::Result<String> {
+    static SESSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    if let Some(token) = SESSION.get() {
+        return Ok(token.clone());
+    }
+    let user = std::env::var("PRX_WAF_ADMIN_USER").ok().filter(|u| !u.is_empty());
+    let password = std::env::var("PRX_WAF_ADMIN_PASSWORD").ok().filter(|p| !p.is_empty());
+    let (Some(user), Some(password)) = (user, password) else {
+        anyhow::bail!(
+            "this command calls the admin API of the running process: set PRX_WAF_ADMIN_TOKEN to an admin JWT \
+             (POST /api/auth/login), or PRX_WAF_ADMIN_USER and PRX_WAF_ADMIN_PASSWORD"
+        );
+    };
+    let body = serde_json::to_vec(&serde_json::json!({ "username": user, "password": password }))?;
+    let answer = http_json(api, "POST", "/api/auth/login", "", Some(("application/json", &body)))
+        .map_err(|e| anyhow::anyhow!("sign-in as {user} failed: {e}"))?;
+    let token = answer
+        .pointer("/data/access_token")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("sign-in as {user} answered no access token"))?
+        .to_owned();
+    Ok(SESSION.get_or_init(|| token).clone())
+}
+
 /// A request body for [`admin_call`].
 #[derive(Clone, Copy)]
 enum JsonOrBytes<'a> {
@@ -1243,13 +1364,11 @@ fn admin_call(
     path: &str,
     body: Option<JsonOrBytes<'_>>,
 ) -> anyhow::Result<serde_json::Value> {
-    let token = admin_token().ok_or_else(|| {
-        anyhow::anyhow!(
-            "this command calls the admin API of the running process: set PRX_WAF_ADMIN_TOKEN to an admin JWT \
-             (POST /api/auth/login)"
-        )
-    })?;
-    let api = admin_api_origin(&config.api.listen_addr);
+    let api = admin_origin(config)?;
+    let token = match admin_token() {
+        Some(token) => token,
+        None => login_token(&api)?,
+    };
     let encoded;
     let body = match body {
         Some(JsonOrBytes::Json(value)) => {
@@ -2053,9 +2172,15 @@ fn http_json(
     let content = body.map_or_else(String::new, |(kind, bytes)| {
         format!("Content-Type: {kind}\r\nContent-Length: {}\r\n", bytes.len())
     });
+    // An empty token is a sign-in: no Authorization header.
+    let auth = if token.is_empty() {
+        String::new()
+    } else {
+        format!("Authorization: Bearer {token}\r\n")
+    };
     let request = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {token}\r\nAccept: \
-         application/json\r\n{content}Connection: close\r\n\r\n"
+        "{method} {path} HTTP/1.1\r\nHost: {authority}\r\n{auth}Accept: application/json\r\n{content}Connection: \
+         close\r\n\r\n"
     );
     stream.write_all(request.as_bytes())?;
     if let Some((_, bytes)) = body {
