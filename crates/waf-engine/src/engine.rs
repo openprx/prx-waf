@@ -19,7 +19,10 @@ mod api;
 
 use crate::audit_log::{AuditLogSink, spawn_worker_if_runtime as spawn_audit_worker_if_runtime};
 use crate::block_page::render_block_page;
-use crate::checker::{RuleStore, check_ip_blacklist, check_ip_whitelist, check_url_blacklist, check_url_whitelist};
+use crate::checker::{
+    RuleStore, check_ip_blacklist, check_ip_feed_blocklist, check_ip_whitelist, check_url_blacklist,
+    check_url_whitelist,
+};
 use crate::checks::body_policy::{
     BODY_LIMIT_STATUS, BodyAdmission, BodyClass, BodyWindowFacts, OverDataLimit, WindowOutcome, Withheld,
     body_limit_result, is_post, record_data_limit,
@@ -972,6 +975,17 @@ impl WafEngine {
 
     /// Current synced-rule snapshot, if any. Cheap (an `Arc` clone) so it is safe
     /// to call once per request phase.
+    ///
+    /// While there is one, this node follows the cluster Main (a worker after
+    /// its first sync, or an elected Main enforcing the replicated policy), and
+    /// the synced custom rules, IP and URL lists and sensitive patterns are the
+    /// ones in force: the copy of those kinds this node loaded from its own
+    /// database is not evaluated. That copy is read at start (and on this
+    /// node's own admin writes), so on a worker sharing the Main's database it
+    /// still holds rows the Main deleted or rolled back since. Without a
+    /// snapshot (a standalone node, a configured Main, a worker before its
+    /// first sync, a promoted Main) the database copy is in force. The threat
+    /// feed blocklist is not cluster policy and is always evaluated.
     fn synced_snapshot(&self) -> Option<Arc<SyncedRuleStore>> {
         self.synced.load_full()
     }
@@ -1109,9 +1123,11 @@ impl WafEngine {
         let synced = self.synced_snapshot();
 
         // ── Phase 12: Custom rules engine (dispatch on the rule action, M-7) ──
-        // Database-backed custom rules first, then cluster-synced ones. Both go
+        // Database-backed custom rules, or on a node following the Main the
+        // cluster-synced ones instead (see `Self::synced_snapshot`). Both go
         // through the same dispatch so a synced rule behaves identically.
-        if let Some(m) = self.custom_rules.check(ctx)
+        if synced.is_none()
+            && let Some(m) = self.custom_rules.check(ctx)
             && let Some(decision) = self.dispatch_custom_match(ctx, m, scope)
         {
             return Some(decision);
@@ -1183,7 +1199,9 @@ impl WafEngine {
         };
 
         // ── Phase 14: Sensitive data ───────────────────────────────────────────
-        if let Some(result) = self.sensitive.check(ctx) {
+        if synced.is_none()
+            && let Some(result) = self.sensitive.check(ctx)
+        {
             return Some(self.record_block(ctx, result, true));
         }
         if let Some(synced) = &synced
@@ -1621,18 +1639,22 @@ impl WafEngine {
         }
 
         // Cluster-synced IP/URL rules live in a separate, DB-isolated store.
-        // Snapshot once for this pipeline; `None` on a standalone node.
+        // Snapshot once for this pipeline; `None` on a standalone node. While
+        // there is one, it replaces the database lists (`Self::synced_snapshot`).
         let synced = self.synced_snapshot();
+        let db_lists = synced.is_none();
         let host_code = ctx.host_config.code.clone();
 
         // ── Phase 1: IP Whitelist — allow immediately if matched ──────────────
-        let ip_whitelist = check_ip_whitelist(ctx, &self.store);
-        if let Some(ref result) = ip_whitelist.result
-            && matches!(ip_whitelist.action, WafAction::Allow)
-            && result.phase == waf_common::Phase::IpWhitelist
-        {
-            debug!("Request allowed by IP whitelist: {}", ctx.client_ip);
-            return ip_whitelist;
+        if db_lists {
+            let ip_whitelist = check_ip_whitelist(ctx, &self.store);
+            if let Some(ref result) = ip_whitelist.result
+                && matches!(ip_whitelist.action, WafAction::Allow)
+                && result.phase == waf_common::Phase::IpWhitelist
+            {
+                debug!("Request allowed by IP whitelist: {}", ctx.client_ip);
+                return ip_whitelist;
+            }
         }
         if let Some(s) = &synced
             && s.allow_ips.matches(&host_code, ctx.client_ip)
@@ -1650,7 +1672,13 @@ impl WafEngine {
         }
 
         // ── Phase 2: IP Blacklist — block if matched ───────────────────────────
-        let ip_blacklist = check_ip_blacklist(ctx, &self.store);
+        // The database list (then the threat feeds), or the synced list then
+        // the threat feeds: an explicit rule's detail wins either way.
+        let ip_blacklist = if db_lists {
+            check_ip_blacklist(ctx, &self.store)
+        } else {
+            WafDecision::allow()
+        };
         if !ip_blacklist.is_allowed() {
             self.log_attack(ctx, &ip_blacklist);
             self.report_community_signal(ctx, &ip_blacklist);
@@ -1673,6 +1701,14 @@ impl WafEngine {
             self.report_community_signal(ctx, &decision);
             return decision;
         }
+        if !db_lists {
+            let feed = check_ip_feed_blocklist(ctx, &self.store);
+            if !feed.is_allowed() {
+                self.log_attack(ctx, &feed);
+                self.report_community_signal(ctx, &feed);
+                return feed;
+            }
+        }
 
         // ── Phase 3: URL Whitelist ─────────────────────────────────────────────
         // A whitelist hit is an *exemption from content inspection*, not a
@@ -1682,7 +1718,11 @@ impl WafEngine {
         // in a *client*, so it must not switch off IP reputation, geo control
         // or rate limiting — that would turn any whitelisted prefix into a free
         // DoS / blocklist-evasion channel.
-        let mut url_whitelist = check_url_whitelist(ctx, &self.store);
+        let mut url_whitelist = if db_lists {
+            check_url_whitelist(ctx, &self.store)
+        } else {
+            None
+        };
         if url_whitelist.is_none()
             && let Some(s) = &synced
             && let Some(rule_id) = crate::checker::match_url_whitelist(&s.allow_urls, &host_code, &ctx.path)
@@ -1700,7 +1740,11 @@ impl WafEngine {
 
         // ── Phase 4: URL Blacklist — block if matched ──────────────────────────
         if url_whitelist.is_none() {
-            let url_bl = check_url_blacklist(ctx, &self.store);
+            let url_bl = if db_lists {
+                check_url_blacklist(ctx, &self.store)
+            } else {
+                WafDecision::allow()
+            };
             if !url_bl.is_allowed() {
                 self.log_attack(ctx, &url_bl);
                 self.report_community_signal(ctx, &url_bl);

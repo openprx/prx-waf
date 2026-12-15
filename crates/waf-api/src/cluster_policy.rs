@@ -170,8 +170,11 @@ impl PolicySource for DbPolicySource {
     }
 }
 
-/// The rollback history of `custom_rules` and `rule_overrides` in the
-/// `policy_history` table (B03), so it survives a restart of the Main and a
+/// Cluster policy kept in the database across Main tenures.
+///
+/// The rollback history of `custom_rules` and `rule_overrides` is in the
+/// `policy_history` table (B03) and the highest generation issued per kind in
+/// `policy_generations` (B08), so both survive a restart of the Main and a
 /// failover to a Main sharing the database.
 pub struct DbPolicyHistory {
     db: Arc<Database>,
@@ -214,6 +217,25 @@ impl PolicyHistoryStore for DbPolicyHistory {
 
     async fn pop_history(&self, kind: PolicyKind) -> anyhow::Result<()> {
         self.db.pop_policy_history(kind.as_str()).await?;
+        Ok(())
+    }
+
+    async fn load_generations(&self) -> anyhow::Result<BTreeMap<String, u64>> {
+        Ok(self
+            .db
+            .list_policy_generations()
+            .await?
+            .into_iter()
+            .map(|(kind, generation)| (kind, u64::try_from(generation).unwrap_or(0)))
+            .collect())
+    }
+
+    async fn raise_generations(&self, generations: &BTreeMap<String, u64>) -> anyhow::Result<()> {
+        let rows: Vec<(String, i64)> = generations
+            .iter()
+            .map(|(kind, generation)| (kind.clone(), i64::try_from(*generation).unwrap_or(i64::MAX)))
+            .collect();
+        self.db.raise_policy_generations(&rows).await?;
         Ok(())
     }
 }

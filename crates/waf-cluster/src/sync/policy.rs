@@ -39,6 +39,12 @@
 //! B03), and the ledger is seeded from it at the start of every Main tenure,
 //! so a rollback still reaches back after a restart of the Main or a
 //! failover to a Main that shares the database.
+//!
+//! The same store keeps the highest generation issued per kind. A Main
+//! continues past it from the start of its tenure, so after a restart it is
+//! ahead of every worker before any worker has reported (a worker's link to
+//! the new process can take a while to come back), and a rollback made in
+//! that window is still a newer generation than the one the workers hold.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
@@ -75,6 +81,10 @@ pub trait PolicyHistoryStore: Send + Sync {
     async fn push_history(&self, kind: PolicyKind, entry: &HistoryEntry, keep: usize) -> anyhow::Result<()>;
     /// Drop the newest kept state of `kind` (a rollback consumed it).
     async fn pop_history(&self, kind: PolicyKind) -> anyhow::Result<()>;
+    /// The highest generation per kind issued by any Main on this store.
+    async fn load_generations(&self) -> anyhow::Result<BTreeMap<String, u64>>;
+    /// Keep `generations` as issued: a kind's kept value only ever rises.
+    async fn raise_generations(&self, generations: &BTreeMap<String, u64>) -> anyhow::Result<()>;
 }
 
 /// One earlier state of a kind.
@@ -135,6 +145,22 @@ impl PolicyLedger {
     #[must_use]
     pub const fn has_synced(&self) -> bool {
         !self.applied_session.is_empty()
+    }
+
+    /// Generations issued before this process (a history store's record of
+    /// every Main on it): the next tenure and every later change continue
+    /// past them.
+    pub fn seed_issued(&mut self, generations: &BTreeMap<String, u64>) {
+        for (kind, generation) in generations {
+            let seen = self.highest_seen.entry(kind.clone()).or_insert(0);
+            *seen = (*seen).max(*generation);
+        }
+    }
+
+    /// The generations issued while Main, `None` while not Main.
+    #[must_use]
+    pub fn issued(&self) -> Option<BTreeMap<String, u64>> {
+        (!self.session.is_empty()).then(|| self.generations.clone())
     }
 
     /// The generation issued for `kind`.
@@ -211,8 +237,10 @@ impl PolicyLedger {
 
     /// Remember `peer`'s acknowledgement. While Main, a peer that reports a
     /// higher generation from another session lifts this node's numbering past
-    /// it, so generations stay monotonic for that peer too.
-    pub fn observe_peer(&mut self, peer: &str, ack: &PolicyAck, now_ms: u64) {
+    /// it, so generations stay monotonic for that peer too. Returns whether
+    /// it did.
+    pub fn observe_peer(&mut self, peer: &str, ack: &PolicyAck, now_ms: u64) -> bool {
+        let mut lifted = false;
         for (kind, generation) in &ack.generations {
             let seen = self.highest_seen.entry(kind.clone()).or_insert(0);
             *seen = (*seen).max(*generation);
@@ -221,6 +249,7 @@ impl PolicyLedger {
                 if *generation >= *own {
                     *own = generation.saturating_add(1);
                     self.applied.insert(kind.clone(), *own);
+                    lifted = true;
                 }
             }
         }
@@ -237,6 +266,7 @@ impl PolicyLedger {
                 at_ms: now_ms,
             },
         );
+        lifted
     }
 
     /// The latest acknowledgement of every node.
@@ -423,12 +453,24 @@ mod tests {
     }
 
     #[test]
+    fn a_restarted_main_continues_past_what_was_issued_before() {
+        let mut ledger = PolicyLedger::new();
+        assert_eq!(ledger.issued(), None, "nothing is issued while not Main");
+        ledger.seed_issued(&std::iter::once(("custom_rules".to_owned(), 5)).collect());
+        ledger.begin_session("s3".to_owned());
+        assert_eq!(ledger.generation("custom_rules"), 6);
+        assert_eq!(ledger.bump("custom_rules"), 7, "a rollback right after the restart");
+        assert_eq!(ledger.generation("rule_overrides"), 1);
+        assert_eq!(ledger.issued().and_then(|g| g.get("custom_rules").copied()), Some(7));
+    }
+
+    #[test]
     fn a_main_is_lifted_past_a_peer_from_another_session() {
         let mut ledger = PolicyLedger::new();
         ledger.begin_session("s2".to_owned());
-        ledger.observe_peer("b", &ack("s1", &[("custom_rules", 12)]), 5);
+        assert!(ledger.observe_peer("b", &ack("s1", &[("custom_rules", 12)]), 5));
         assert_eq!(ledger.generation("custom_rules"), 13);
-        ledger.observe_peer("b", &ack("s2", &[("custom_rules", 13)]), 6);
+        assert!(!ledger.observe_peer("b", &ack("s2", &[("custom_rules", 13)]), 6));
         assert_eq!(
             ledger.generation("custom_rules"),
             13,

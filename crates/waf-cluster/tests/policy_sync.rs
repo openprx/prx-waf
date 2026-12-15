@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use waf_cluster::protocol::ChangeOp;
-use waf_cluster::{ClusterConfig, NodeRole, NodeState, PolicySource, StorageMode};
+use waf_cluster::{ClusterConfig, HistoryEntry, NodeRole, NodeState, PolicyHistoryStore, PolicySource, StorageMode};
 use waf_engine::cluster_policy::{self, PolicyKind};
 use waf_engine::{Rule, cluster_sync};
 
@@ -121,6 +121,50 @@ impl PolicySource for FixedSource {
     }
 }
 
+/// A history store shared by the processes of one test, as a database is
+/// shared by the Main before and after its restart.
+#[derive(Default)]
+struct MemoryHistory {
+    history: parking_lot::Mutex<std::collections::HashMap<String, Vec<HistoryEntry>>>,
+    issued: parking_lot::Mutex<std::collections::BTreeMap<String, u64>>,
+}
+
+#[async_trait::async_trait]
+impl PolicyHistoryStore for MemoryHistory {
+    async fn load_history(&self, kind: PolicyKind) -> anyhow::Result<Vec<HistoryEntry>> {
+        Ok(self.history.lock().get(kind.as_str()).cloned().unwrap_or_default())
+    }
+
+    async fn push_history(&self, kind: PolicyKind, entry: &HistoryEntry, keep: usize) -> anyhow::Result<()> {
+        let mut history = self.history.lock();
+        let entries = history.entry(kind.as_str().to_owned()).or_default();
+        entries.push(entry.clone());
+        let excess = entries.len().saturating_sub(keep);
+        entries.drain(..excess);
+        drop(history);
+        Ok(())
+    }
+
+    async fn pop_history(&self, kind: PolicyKind) -> anyhow::Result<()> {
+        self.history.lock().entry(kind.as_str().to_owned()).or_default().pop();
+        Ok(())
+    }
+
+    async fn load_generations(&self) -> anyhow::Result<std::collections::BTreeMap<String, u64>> {
+        Ok(self.issued.lock().clone())
+    }
+
+    async fn raise_generations(&self, generations: &std::collections::BTreeMap<String, u64>) -> anyhow::Result<()> {
+        let mut issued = self.issued.lock();
+        for (kind, generation) in generations {
+            let kept = issued.entry(kind.clone()).or_insert(0);
+            *kept = (*kept).max(*generation);
+        }
+        drop(issued);
+        Ok(())
+    }
+}
+
 fn state(cfg: ClusterConfig) -> Arc<NodeState> {
     Arc::new(NodeState::new(cfg, StorageMode::Full).expect("NodeState::new"))
 }
@@ -163,7 +207,11 @@ async fn converged(main: &Arc<NodeState>, workers: &[&Arc<NodeState>]) -> bool {
 }
 
 async fn wait_converged(main: &Arc<NodeState>, workers: &[&Arc<NodeState>], what: &str) {
-    let ok = wait_until(Duration::from_secs(10), || {
+    wait_converged_within(Duration::from_secs(10), main, workers, what).await;
+}
+
+async fn wait_converged_within(limit: Duration, main: &Arc<NodeState>, workers: &[&Arc<NodeState>], what: &str) {
+    let ok = wait_until(limit, || {
         let main = Arc::clone(main);
         let workers: Vec<Arc<NodeState>> = workers.iter().map(|w| Arc::clone(w)).collect();
         async move { converged(&main, &workers.iter().collect::<Vec<_>>()).await }
@@ -414,4 +462,101 @@ async fn a_rollback_converges() {
     a.state.rollback_policy_kind(PolicyKind::RuleOverrides, None).await;
     wait_converged(&a.state, &[&b.state, &c.state], "second rollback").await;
     assert!(!has(&c.state, &cluster_policy::rule_overrides_registry_id()));
+}
+
+/// The Main restarts and rolls back before any worker has reported to the new
+/// process (the workers' links to it are still being re-established). The
+/// rollback is still a generation above every one a worker holds, every
+/// worker adopts it (one of them restarted earlier), and a worker that still
+/// reports the old digest is not shown in sync.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_after_a_restart_of_the_main_is_newer_than_every_worker() {
+    let pki = TestPki::new();
+    let history = Arc::new(MemoryHistory::default());
+    let addrs = vec![("a", free_addr()), ("b", free_addr()), ("c", free_addr())];
+    let a = state(config(&pki, "a", "main", &addrs));
+    a.attach_policy_source(Arc::new(FixedSource(Vec::new())));
+    a.attach_policy_history(Arc::clone(&history) as Arc<dyn PolicyHistoryStore>);
+    let mut a = LiveNode::start_with_state(&pki, a);
+    let mut b = LiveNode::start(&pki, config(&pki, "b", "worker", &addrs));
+    let c = LiveNode::start(&pki, config(&pki, "c", "worker", &addrs));
+    // The Main publishes its store when it starts; write only after that.
+    wait_converged(&a.state, &[&b.state, &c.state], "start").await;
+
+    // Three generations of custom rules: one rule added each time.
+    let rules: Vec<Rule> = (1..=3).map(|n| custom_rule(n, &format!("/r{n}"))).collect();
+    for rule in &rules {
+        a.state
+            .record_rule_change(ChangeOp::Upsert, rule.id.clone(), Some(rule.clone()))
+            .await;
+        wait_converged(&a.state, &[&b.state, &c.state], "a write").await;
+    }
+
+    // b restarts as a new process and converges.
+    b.stop();
+    wait_port_free(addrs[1].1).await;
+    b = LiveNode::start(&pki, config(&pki, "b", "worker", &addrs));
+    wait_converged(&a.state, &[&b.state, &c.state], "b restarted").await;
+    let old_digest = b.state.policy_ack().digests["custom_rules"].clone();
+    let held = [&b.state, &c.state]
+        .iter()
+        .map(|w| w.policy_ack().generations["custom_rules"])
+        .max()
+        .expect("two workers");
+
+    // The Main restarts: a new process on the same stores (its database).
+    a.stop();
+    wait_port_free(addrs[0].1).await;
+    let restarted = state(config(&pki, "a", "main", &addrs));
+    restarted.attach_policy_source(Arc::new(FixedSource(rules.clone())));
+    restarted.attach_policy_history(Arc::clone(&history) as Arc<dyn PolicyHistoryStore>);
+    restarted.begin_policy_tenure().await;
+    let outcome = restarted
+        .rollback_policy_kind(PolicyKind::CustomRules, None)
+        .await
+        .expect("the history survived the restart");
+    assert!(
+        outcome.generation > held,
+        "the rollback ({}) is newer than every generation a worker holds ({held})",
+        outcome.generation
+    );
+    assert!(!has(&restarted, &rules[2].id), "the last rule is rolled back");
+
+    // A worker notices that its own link to the stopped process is dead only
+    // when the link times out (30 s without traffic); until then its pulls
+    // do not reach the new process.
+    let a = LiveNode::start_with_state(&pki, restarted);
+    wait_converged_within(
+        Duration::from_secs(60),
+        &a.state,
+        &[&b.state, &c.state],
+        "after the rollback",
+    )
+    .await;
+    for worker in [&b.state, &c.state] {
+        assert!(
+            !has(worker, &rules[2].id),
+            "{}: the rolled-back rule is gone",
+            worker.node_id
+        );
+        assert!(
+            has(worker, &rules[1].id) && has(worker, &rules[0].id),
+            "{}: the earlier rules stay; registry {:?}, main {:?}",
+            worker.node_id,
+            worker.rule_registry.read().rules.keys().collect::<Vec<_>>(),
+            a.state.rule_registry.read().rules.keys().collect::<Vec<_>>()
+        );
+        assert!(worker.policy_ack().generations["custom_rules"] > held);
+        assert_ne!(worker.policy_ack().digests["custom_rules"], old_digest);
+    }
+
+    // A worker that still reports the digest it held before the rollback is
+    // not in sync, whatever generation it names.
+    let mut stale = b.state.policy_ack();
+    stale.digests.insert("custom_rules".to_owned(), old_digest);
+    a.state.observe_peer_policy("b", &stale).await;
+    let status = a.state.policy_status().await;
+    let node_b = status.nodes.iter().find(|n| n.node_id == "b").expect("b listed");
+    assert!(!node_b.in_sync, "an old digest is not in sync: {node_b:#?}");
+    wait_converged(&a.state, &[&b.state, &c.state], "b reports again").await;
 }

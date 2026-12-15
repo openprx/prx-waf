@@ -411,7 +411,7 @@ async fn dispatch_message(msg: ClusterMessage, node_state: &NodeState, auth_id: 
             // B08: every node remembers the acknowledgement, so a node that later
             // wins an election continues past the highest generation it heard.
             if let Some(ack) = &req.policy {
-                node_state.observe_peer_policy(auth_id, ack);
+                node_state.observe_peer_policy(auth_id, ack).await;
             }
             // Only the authoritative Main serves rules. A non-Main node dropping
             // the request avoids handing out a stale rule view; the worker will

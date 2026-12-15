@@ -1848,6 +1848,31 @@ impl Database {
         Ok(r.rows_affected() > 0)
     }
 
+    /// The highest cluster policy generation issued per kind (B08).
+    pub async fn list_policy_generations(&self) -> Result<Vec<(String, i64)>, StorageError> {
+        let rows = sqlx::query_as::<_, (String, i64)>("SELECT kind, generation FROM policy_generations")
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows)
+    }
+
+    /// Raise the kept generation of each `(kind, generation)` to at least the
+    /// one given; a kept value is never lowered (B08). Each kind at most once.
+    pub async fn raise_policy_generations(&self, generations: &[(String, i64)]) -> Result<(), StorageError> {
+        let (kinds, values): (Vec<String>, Vec<i64>) = generations.iter().cloned().unzip();
+        sqlx::query(
+            "INSERT INTO policy_generations (kind, generation) \
+             SELECT k, g FROM UNNEST($1::text[], $2::bigint[]) AS t(k, g) \
+             ON CONFLICT (kind) DO UPDATE \
+             SET generation = GREATEST(policy_generations.generation, EXCLUDED.generation), updated_at = NOW()",
+        )
+        .bind(kinds)
+        .bind(values)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     pub async fn delete_rule_override(&self, id: i32) -> Result<bool, StorageError> {
         let r = sqlx::query("DELETE FROM rule_overrides WHERE id = $1")
             .bind(id)

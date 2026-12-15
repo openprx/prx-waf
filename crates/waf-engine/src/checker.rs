@@ -514,8 +514,13 @@ pub fn check_ip_blacklist(ctx: &RequestCtx, store: &RuleStore) -> WafDecision {
     }
 
     // Threat-intelligence IP feeds (global, source-tagged). Checked after the
-    // admin blacklist so an explicit rule's detail wins; the matched feed name
-    // is surfaced for traceability.
+    // admin blacklist so an explicit rule's detail wins.
+    check_ip_feed_blocklist(ctx, store)
+}
+
+/// The threat-intelligence part of Phase 2: the IP feeds (global,
+/// source-tagged); the matched feed name is surfaced for traceability.
+pub fn check_ip_feed_blocklist(ctx: &RequestCtx, store: &RuleStore) -> WafDecision {
     if let Some(source) = store.feed_block_ips.match_source(ctx.client_ip) {
         debug!("IP {} blocked by threat feed '{}'", ctx.client_ip, source);
         return WafDecision::block(

@@ -703,10 +703,16 @@ Notes:
   worker keeps the policy it runs. The endpoint inventory is counted and
   stored on each node; imports, mode changes and rollbacks are made on the
   Main.
-- **Shared database.** Workers that share the Main's database already load
-  the same rows at start; the synced copy is the same policy and the engine
-  evaluates both, which is harmless (the outcome is identical) and keeps a
-  worker correct when it starts before the Main has written.
+- **Shared database.** A worker loads the custom rules, IP/URL lists and
+  sensitive patterns of its own database at start and enforces them until
+  its first sync from the Main arrives, so it is protected when it starts
+  before the Main is reachable. From the first sync on it enforces only the
+  synced copy of those kinds: the copy loaded at start is not re-read, and on
+  a worker sharing the Main's database it would still hold rows the Main has
+  deleted or rolled back since. A worker with a database of its own likewise
+  enforces what the Main publishes, not rows only its own database holds. The
+  threat-feed IP blocklist is not cluster policy and stays in force on every
+  node.
 
 ### Policy versions and acknowledgement
 
@@ -747,7 +753,13 @@ carries the same summary under `policy`.
     and the new Main keeps enforcing it on its own traffic.
 - Generations **continue from the highest generation known** to the new Main
   — issued, applied, or acknowledged by any node — plus one; they never reset
-  to zero, so every worker can tell the new policy is newer.
+  to zero, so every worker can tell the new policy is newer. The highest
+  generation issued per kind is also kept in the database (table
+  `policy_generations`, migration `0028`), so a restarted Main, or a node
+  sharing the database that is elected Main, is ahead of every worker from its
+  first moment, before any worker has reported to it. A worker's own link to a
+  restarted Main can take up to the 30 s link timeout to come back, and a
+  change made in that window is still newer than what the workers hold.
 - Main-eligible nodes should share the database. A promoted Main with a
   database of its own enforces and serves the replicated policy, but its admin
   API lists only its own rows until it is written through.
@@ -760,8 +772,10 @@ database (table `policy_history`, migration `0021`), and every Main reads them
 back when its tenure starts, so a rollback still reaches back after the Main
 restarts or after a failover to a node that shares the database. One admin
 call restores the state before the last change
-and publishes it as a new generation, so it converges like any other change;
-calling it again goes one more step back.
+and publishes it as a new generation, higher than any generation a node holds
+(after a restart too), so it converges like any other change: every worker
+replaces its copy of the kind, and a rolled-back rule stops matching on every
+node. Calling it again goes one more step back.
 
 ```bash
 curl -s -X POST http://127.0.0.1:16827/api/cluster/policy/custom_rules/rollback \

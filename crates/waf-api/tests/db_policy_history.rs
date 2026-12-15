@@ -124,15 +124,27 @@ async fn the_rollback_history_survives_a_restart_of_the_main() -> Fallible<()> {
     publish_kind(&first, PolicyKind::CustomRules).await;
     first.db.create_custom_rule(custom_rule("two")).await?;
     publish_kind(&first, PolicyKind::CustomRules).await;
+    let issued = first
+        .cluster_state
+        .as_ref()
+        .ok_or("no cluster state")?
+        .policy_generation(PolicyKind::CustomRules);
     let kept = db.list_policy_history("custom_rules").await?;
     assert_eq!(kept.len(), 2, "both earlier generations are in the database");
     assert_eq!(kept[0].rules, serde_json::json!([]), "oldest first: no rule");
     drop(first);
 
     // Second process on the same database: the history is still there.
+    // It continues past every generation the first one issued, before any
+    // worker has reported what it holds.
     let second = main_on(&db).await?;
     let (status, body) = rollback(&second, "custom_rules").await?;
     assert_eq!(status, StatusCode::OK, "{body}");
+    let generation = body["data"]["generation"].as_u64().ok_or("no generation")?;
+    assert!(
+        generation > issued,
+        "the rollback after the restart ({generation}) is newer than the first process's {issued}"
+    );
     let rows = second.db.list_custom_rules(None).await?;
     assert_eq!(rows.len(), 1, "back to the first change: {body}");
     assert_eq!(rows[0].name, "one");
@@ -169,5 +181,24 @@ async fn the_kept_history_is_bounded_per_kind() -> Fallible<()> {
     assert_eq!(kept[0].generation, 4, "the oldest are dropped");
     assert_eq!(kept[7].generation, 11);
     while db.pop_policy_history(kind).await? {}
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: DATABASE_URL (writes policy_generations)"]
+async fn the_issued_generations_only_rise() -> Fallible<()> {
+    let db = Arc::new(Database::connect(&database_url(), 4).await?);
+    db.migrate().await?;
+    let kind = "test_issued_generations";
+    let kept = |rows: Vec<(String, i64)>| rows.into_iter().find(|(k, _)| k == kind).map(|(_, g)| g);
+    let start = kept(db.list_policy_generations().await?).unwrap_or(0);
+    db.raise_policy_generations(&[(kind.to_owned(), start + 5)]).await?;
+    assert_eq!(kept(db.list_policy_generations().await?), Some(start + 5));
+    db.raise_policy_generations(&[(kind.to_owned(), start + 2)]).await?;
+    assert_eq!(
+        kept(db.list_policy_generations().await?),
+        Some(start + 5),
+        "a lower value never lowers the kept one"
+    );
     Ok(())
 }

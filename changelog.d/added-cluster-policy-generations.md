@@ -15,6 +15,13 @@
   `[content_security]` section pushed the built-in default (lane off) to its
   workers; it now publishes nothing for it. `POST
   /api/cluster/policy/{kind}/rollback` restores the previous generation of
-  custom rules or rule overrides on the Main and distributes it. New key
+  custom rules or rule overrides on the Main and distributes it, as a
+  generation higher than any a node holds even right after the Main restarts:
+  the highest generation issued per kind is kept in the database (migration
+  `0028`). Once a worker has synced from the Main it enforces the synced
+  custom rules, IP/URL lists and sensitive patterns only, not the copy of its
+  own database it loaded at start, so a rule the Main deletes or rolls back
+  stops matching on workers that share its database (and a worker with a
+  database of its own enforces what the Main publishes). New key
   `[cluster.sync] policy_pull_interval_ms` (default 5000). See
   `docs/cluster-guide.md`, "Policy sync coverage".

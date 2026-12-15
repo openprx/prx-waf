@@ -1592,12 +1592,20 @@ impl NodeState {
         local.extend(rules);
     }
 
-    /// Seed the ledger's rollback history of the persisted kinds from the
-    /// history store, at the start of a Main tenure.
+    /// Seed the ledger's rollback history of the persisted kinds, and the
+    /// generations issued before this tenure, from the history store, at the
+    /// start of a Main tenure.
     async fn seed_policy_history(&self) {
         let Some(store) = self.policy_history.lock().clone() else {
             return;
         };
+        match store.load_generations().await {
+            Ok(issued) => self.policy.lock().seed_issued(&issued),
+            Err(e) => warn!(
+                "Cannot read the policy generations issued before: {e:#}; numbering continues from what this node \
+                 and the workers report"
+            ),
+        }
         for kind in PolicyKind::ALL.into_iter().filter(|k| k.persists_history()) {
             match store.load_history(kind).await {
                 Ok(entries) => {
@@ -1615,6 +1623,23 @@ impl NodeState {
                     "Cannot read the kept rollback history: {e:#}; only changes from now on can be rolled back"
                 ),
             }
+        }
+    }
+
+    /// Keep the generations this Main issued in the history store, before
+    /// they are published, so a later tenure continues past them.
+    async fn persist_issued_generations(&self) {
+        let Some(store) = self.policy_history.lock().clone() else {
+            return;
+        };
+        let Some(issued) = self.policy.lock().issued() else {
+            return;
+        };
+        if let Err(e) = store.raise_generations(&issued).await {
+            warn!(
+                "Cannot keep the issued policy generations in the database: {e:#}; a restarted Main continues from \
+                 what the workers report"
+            );
         }
     }
 
@@ -1669,9 +1694,13 @@ impl NodeState {
     }
 
     /// Remember a peer's acknowledgement (any role: a node that later wins an
-    /// election continues past the highest generation acknowledged to it).
-    pub fn observe_peer_policy(&self, peer: &str, ack: &PolicyAck) {
-        self.policy.lock().observe_peer(peer, ack, crate::health::now_unix_ms());
+    /// election continues past the highest generation acknowledged to it). A
+    /// Main lifted past the peer keeps its new numbering before answering.
+    pub async fn observe_peer_policy(&self, peer: &str, ack: &PolicyAck) {
+        let lifted = self.policy.lock().observe_peer(peer, ack, crate::health::now_unix_ms());
+        if lifted {
+            self.persist_issued_generations().await;
+        }
     }
 
     /// Answer a worker's pull (Main side): a full snapshot when the worker's
@@ -1766,6 +1795,7 @@ impl NodeState {
             let generation = ledger.bump(kind);
             (generation, ledger.stamp(), persist)
         };
+        self.persist_issued_generations().await;
         if let Some((pk, entry)) = persist {
             let store = self.policy_history.lock().clone();
             if let Some(store) = store
@@ -1864,10 +1894,13 @@ impl NodeState {
         let rules = replacement.unwrap_or(entry.rules);
         // Identical content is still a new generation, so every node can tell
         // the rollback was applied.
-        let generation = self
-            .replace_kind(kind, rules, false)
-            .await
-            .unwrap_or_else(|| self.policy.lock().bump(kind.as_str()));
+        let generation = if let Some(generation) = self.replace_kind(kind, rules, false).await {
+            generation
+        } else {
+            let generation = self.policy.lock().bump(kind.as_str());
+            self.persist_issued_generations().await;
+            generation
+        };
         info!(
             kind = kind.as_str(),
             restored = entry.generation,
@@ -1936,6 +1969,7 @@ impl NodeState {
             ledger.begin_session(session);
             ledger.stamp()
         };
+        self.persist_issued_generations().await;
         let version = self.rule_changelog.lock().await.current_version();
         let rules: Vec<Rule> = self.rule_registry.read().list().into_iter().cloned().collect();
         match snapshot_rules(&rules) {
