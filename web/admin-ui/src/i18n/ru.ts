@@ -131,6 +131,7 @@ export default {
   auth: {
     or: 'или',
     ssoButton: 'Войти через {name}',
+    ssoButtonDefault: 'Войти через единый вход',
     ssoRedirecting: 'Перенаправление...',
     ssoFailed: 'Ошибка единого входа: {reason}',
     login: 'Вход',

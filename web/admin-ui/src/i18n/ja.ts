@@ -131,6 +131,7 @@ export default {
   auth: {
     or: 'または',
     ssoButton: '{name} でサインイン',
+    ssoButtonDefault: 'シングルサインオンでサインイン',
     ssoRedirecting: 'リダイレクト中...',
     ssoFailed: 'シングルサインオンに失敗しました: {reason}',
     login: 'ログイン',

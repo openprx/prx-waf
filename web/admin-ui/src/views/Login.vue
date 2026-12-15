@@ -51,7 +51,7 @@
           :disabled="ssoLoading"
           class="w-full border border-gray-300 text-gray-800 rounded-lg py-2 text-sm font-medium hover:bg-gray-50 disabled:opacity-50 transition-colors"
         >
-          {{ ssoLoading ? $t('auth.ssoRedirecting') : $t('auth.ssoButton', { name: sso.displayName }) }}
+          {{ ssoLoading ? $t('auth.ssoRedirecting') : ssoLabel }}
         </button>
       </div>
 
@@ -94,7 +94,7 @@
 </template>
 
 <script setup lang="ts">
-import { nextTick, onMounted, ref } from 'vue'
+import { computed, nextTick, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { useAuthStore } from '../stores/auth'
@@ -111,6 +111,18 @@ const error = ref('')
 const codeInput = ref<HTMLInputElement | null>(null)
 const sso = ref({ enabled: false, displayName: '' })
 const ssoLoading = ref(false)
+
+// The name the server reports when `[oidc] display_name` is not set
+// (`default_display_name` in crates/waf-common/src/access_config.rs). It is
+// English, so it is replaced by the translated generic label; a name the
+// operator chose (a provider or company name) is shown as given.
+const SERVER_DEFAULT_SSO_NAME = 'Single sign-on'
+const ssoLabel = computed(() => {
+  const name = sso.value.displayName.trim()
+  return name === '' || name === SERVER_DEFAULT_SSO_NAME
+    ? t('auth.ssoButtonDefault')
+    : t('auth.ssoButton', { name })
+})
 
 onMounted(async () => {
   const failed = sessionStorage.getItem(OIDC_ERROR_KEY)

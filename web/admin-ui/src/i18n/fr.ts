@@ -131,6 +131,7 @@ export default {
   auth: {
     or: 'ou',
     ssoButton: 'Se connecter avec {name}',
+    ssoButtonDefault: 'Se connecter par authentification unique',
     ssoRedirecting: 'Redirection...',
     ssoFailed: 'L\'authentification unique a échoué : {reason}',
     login: 'Connexion',

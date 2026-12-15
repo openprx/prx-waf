@@ -131,6 +131,7 @@ export default {
   auth: {
     or: 'أو',
     ssoButton: 'تسجيل الدخول عبر {name}',
+    ssoButtonDefault: 'تسجيل الدخول الموحد',
     ssoRedirecting: 'جارٍ التحويل...',
     ssoFailed: 'فشل تسجيل الدخول الموحد: {reason}',
     login: 'تسجيل الدخول',

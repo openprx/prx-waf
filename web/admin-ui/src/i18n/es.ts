@@ -131,6 +131,7 @@ export default {
   auth: {
     or: 'o',
     ssoButton: 'Iniciar sesión con {name}',
+    ssoButtonDefault: 'Acceder con inicio de sesión único',
     ssoRedirecting: 'Redirigiendo...',
     ssoFailed: 'El inicio de sesión único falló: {reason}',
     login: 'Iniciar sesion',

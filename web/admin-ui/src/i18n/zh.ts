@@ -131,6 +131,7 @@ export default {
   auth: {
     or: '或',
     ssoButton: '使用 {name} 登录',
+    ssoButtonDefault: '使用单点登录',
     ssoRedirecting: '正在跳转...',
     ssoFailed: '单点登录失败：{reason}',
     login: '登录',

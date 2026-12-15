@@ -131,6 +131,7 @@ export default {
   auth: {
     or: 'oder',
     ssoButton: 'Mit {name} anmelden',
+    ssoButtonDefault: 'Mit Single Sign-on anmelden',
     ssoRedirecting: 'Weiterleitung...',
     ssoFailed: 'Single Sign-on fehlgeschlagen: {reason}',
     login: 'Anmelden',

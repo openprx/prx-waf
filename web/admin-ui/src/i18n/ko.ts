@@ -131,6 +131,7 @@ export default {
   auth: {
     or: '또는',
     ssoButton: '{name}(으)로 로그인',
+    ssoButtonDefault: '싱글 사인온으로 로그인',
     ssoRedirecting: '이동 중...',
     ssoFailed: '싱글 사인온 실패: {reason}',
     login: '로그인',

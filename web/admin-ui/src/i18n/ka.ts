@@ -131,6 +131,7 @@ export default {
   auth: {
     or: 'ან',
     ssoButton: 'შესვლა {name}-ით',
+    ssoButtonDefault: 'შესვლა ერთიანი ავტორიზაციით',
     ssoRedirecting: 'გადამისამართება...',
     ssoFailed: 'ერთიანი შესვლა ვერ მოხერხდა: {reason}',
     login: 'შესვლა',
