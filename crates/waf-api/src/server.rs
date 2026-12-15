@@ -215,6 +215,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/system/readiness", get(readiness_detail))
         // Version, commit, rule counts and feature status (A01).
         .route("/api/system/manifest", get(system_manifest))
+        // Storage capacity estimate and event export (B09). The export is
+        // audit-logged by its handler: a GET is not seen by the audit layer.
+        .route("/api/system/storage/capacity", get(crate::storage_ops::capacity))
+        .route("/api/storage/export", get(crate::storage_ops::export))
         .route("/api/rules/reload", post(reload_rules_overrides))
         .route(
             "/api/rules/overrides",

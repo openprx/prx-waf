@@ -12,6 +12,9 @@ What it owns:
   * the block between `<!-- capabilities:begin -->` and
     `<!-- capabilities:end -->` in README.md: CRS pack counts, Lane 2 rule
     keys and modes, and the unfinished features;
+  * the `/metrics` series formula (`29 × max_host_labels + N` in README.md,
+    the bold `29H + N` in docs/metrics.md), from the manifest's `metrics` section,
+    which the build takes from `waf_common::metrics::SERIES_*`;
   * every pinned-version example (`PRX_WAF_VERSION=vX.Y.Z`,
     `ghcr.io/openprx/prx-waf:vX.Y.Z`, "a vX.Y.Z image") in README.md and
     docker-compose.yml, which follow the workspace version;
@@ -70,6 +73,12 @@ VERSION_PATTERNS = [
     re.compile(r"(PRX_WAF_VERSION=)v\d+\.\d+\.\d+"),
     re.compile(r"(ghcr\.io/openprx/prx-waf:)v\d+\.\d+\.\d+"),
     re.compile(r"(\ba )v\d+\.\d+\.\d+( image\b)"),
+]
+
+METRICS_DOC = ROOT / "docs" / "metrics.md"
+SERIES_PATTERNS = [
+    (re.compile(r"`\d+ × max_host_labels \+ \d+`"), "`{per} × max_host_labels + {fixed}`"),
+    (re.compile(r"\*\*`\d+H \+ \d+`\*\*"), "**`{per}H + {fixed}`**"),
 ]
 
 STATE = {"experimental": "experimental", "not_implemented": "not implemented"}
@@ -235,11 +244,19 @@ def with_version(text: str, version: str) -> str:
     return text
 
 
+def with_series(text: str, manifest: dict) -> str:
+    per, fixed = manifest["metrics"]["series_per_host"], manifest["metrics"]["series_fixed"]
+    for pattern, template in SERIES_PATTERNS:
+        text = pattern.sub(template.format(per=per, fixed=fixed), text)
+    return text
+
+
 def rendered(manifest: dict) -> dict[Path, str]:
     out: dict[Path, str] = {}
     readme = ROOT / "README.md"
     text = replace_block(readme.read_text(encoding="utf-8"), BEGIN, END, render_block(manifest), "README.md")
-    out[readme] = with_version(text, manifest["version"])
+    out[readme] = with_series(with_version(text, manifest["version"]), manifest)
+    out[METRICS_DOC] = with_series(METRICS_DOC.read_text(encoding="utf-8"), manifest)
     baseline = json.loads(FTW_BASELINE.read_text(encoding="utf-8"))
     ftw = FTW_README.read_text(encoding="utf-8")
     out[FTW_README] = replace_block(ftw, FTW_BEGIN, FTW_END, render_ftw_block(baseline), "tests/ftw/README.md")
@@ -279,7 +296,10 @@ def main(argv: list[str]) -> int:
         )
         return 1
     if argv[1] == "check":
-        print("README.md, docker-compose.yml, tests/ftw/README.md and tests/lane2/README.md match their sources")
+        print(
+            "README.md, docs/metrics.md, docker-compose.yml, tests/ftw/README.md and tests/lane2/README.md "
+            "match their sources"
+        )
     return 0
 
 

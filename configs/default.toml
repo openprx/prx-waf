@@ -382,6 +382,13 @@ request_stats_retention_days = 180
 retention_prune_interval_hours = 6      # sweep cadence; clamped to >= 1
 retention_prune_batch_size = 5000       # rows per DELETE; clamped to 1..=100000
 
+# Storage alerts (prxwaf_storage_alert and the warnings of
+# GET /api/system/readiness). Queue drops and write errors raise an alert for
+# the interval they happen in; these two thresholds set the other two.
+alert_queue_backlog_percent = 80        # a writer queue this full; 0 = off
+alert_database_size_mb = 0              # database at least this big; 0 = off
+storage_monitor_interval_secs = 60      # clamped to 5..=3600
+
 # ── Phase 5: Response Caching ─────────────────────────────────────────────────
 # OFF by default, and opt-in per site. A WAF is not a CDN: nothing is cached
 # unless `enabled = true` AND `hosts` lists the site (the `host` of a

@@ -60,6 +60,7 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
+use waf_common::metrics::{self, RetentionTableLabel};
 
 use crate::db::Database;
 use crate::error::StorageError;
@@ -120,6 +121,23 @@ impl RetentionTable {
             Self::RefreshTokens => "refresh_tokens",
             Self::NotificationLog => "notification_log",
             Self::RequestStats => "request_stats",
+        }
+    }
+
+    /// The `table` label this table's deletes are counted under in
+    /// `prxwaf_retention_deleted_rows_total`.
+    #[must_use]
+    pub const fn metric_label(self) -> RetentionTableLabel {
+        match self {
+            Self::SemanticObservations => RetentionTableLabel::SemanticObservations,
+            Self::SecurityEvents => RetentionTableLabel::SecurityEvents,
+            Self::AttackLogs => RetentionTableLabel::AttackLogs,
+            Self::AuditLog => RetentionTableLabel::AuditLog,
+            Self::CrowdsecEvents => RetentionTableLabel::CrowdsecEvents,
+            Self::CrowdsecDecisions => RetentionTableLabel::CrowdsecDecisions,
+            Self::RefreshTokens => RetentionTableLabel::RefreshTokens,
+            Self::NotificationLog => RetentionTableLabel::NotificationLog,
+            Self::RequestStats => RetentionTableLabel::RequestStats,
         }
     }
 
@@ -474,12 +492,15 @@ pub async fn run_retention_loop<F, Fut>(
                     retention_days = policy.retention_days,
                     "Retention sweep deleted 0 rows"
                 ),
-                Ok(deleted) => info!(
-                    table,
-                    deleted,
-                    retention_days = policy.retention_days,
-                    "Retention sweep deleted expired rows"
-                ),
+                Ok(deleted) => {
+                    metrics::record_retention_deleted(policy.table.metric_label(), deleted);
+                    info!(
+                        table,
+                        deleted,
+                        retention_days = policy.retention_days,
+                        "Retention sweep deleted expired rows"
+                    );
+                }
                 Err(e) => warn!(
                     table,
                     retention_days = policy.retention_days,

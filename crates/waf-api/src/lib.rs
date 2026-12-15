@@ -29,6 +29,7 @@ pub mod sites;
 pub mod state;
 pub mod static_files;
 pub mod stats;
+pub mod storage_ops;
 pub mod totp;
 pub mod tunnels;
 pub mod websocket;

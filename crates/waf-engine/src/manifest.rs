@@ -60,6 +60,14 @@ pub struct Lane2Counts {
     pub configured: Lane2Mode,
 }
 
+/// The `/metrics` series bound: at most
+/// `series_per_host x max_host_labels + series_fixed` (`docs/metrics.md`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MetricsSeries {
+    pub series_per_host: usize,
+    pub series_fixed: usize,
+}
+
 /// The whole manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CapabilityManifest {
@@ -73,6 +81,7 @@ pub struct CapabilityManifest {
     pub config_source: String,
     pub crs: CrsCounts,
     pub lane2: Lane2Counts,
+    pub metrics: MetricsSeries,
     pub features: Vec<Feature>,
 }
 
@@ -137,6 +146,10 @@ impl CapabilityManifest {
                 families: families.len(),
                 compiled_default: lane2_mode(&RuntimeContentSecurityConfig::default()),
                 configured: lane2_mode(content_security),
+            },
+            metrics: MetricsSeries {
+                series_per_host: waf_common::metrics::SERIES_PER_HOST,
+                series_fixed: waf_common::metrics::SERIES_FIXED,
             },
             features: FEATURES.to_vec(),
         }

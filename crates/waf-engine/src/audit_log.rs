@@ -61,13 +61,13 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
-use waf_common::metrics::{self, BudgetEvent, QueueGauge};
+use waf_common::metrics::{self, BudgetEvent, QueueGauge, WriteResult};
 use waf_common::{AuditLogConfig, RequestCtx};
 
 /// Bounded channel capacity, in per-request blocks. A sustained flood beyond
@@ -204,6 +204,7 @@ impl AuditLogSink {
     #[must_use]
     pub fn new(cfg: &AuditLogConfig) -> Self {
         let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
+        metrics::set_queue_capacity(QueueGauge::AuditLog, CHANNEL_CAPACITY);
         Self {
             tx,
             rx: parking_lot::Mutex::new(Some(rx)),
@@ -387,7 +388,13 @@ impl AuditLogWorker {
                         }
                     }
                     for block in batch {
-                        self.write_block(&block).await;
+                        let started = Instant::now();
+                        let result = if self.write_block(&block).await {
+                            WriteResult::Ok
+                        } else {
+                            WriteResult::Error
+                        };
+                        metrics::record_storage_write(QueueGauge::AuditLog, 1, started.elapsed(), result);
                         metrics::queue_depth_dec(QueueGauge::AuditLog);
                     }
                     self.flush().await;
@@ -397,7 +404,9 @@ impl AuditLogWorker {
     }
 
     /// Append one request's block, rotating first when the file is full.
-    async fn write_block(&mut self, block: &str) {
+    /// `false` when the block was lost (the file could not be opened or
+    /// written).
+    async fn write_block(&mut self, block: &str) -> bool {
         if self.file.is_none() {
             self.open().await;
         }
@@ -407,16 +416,17 @@ impl AuditLogWorker {
             self.rotate().await;
         }
         let Some(file) = self.file.as_mut() else {
-            return;
+            return false;
         };
         if let Err(e) = file.write_all(block.as_bytes()).await {
             warn!("Audit log write failed ({}): {e}", self.path.display());
             // Drop the handle so the next block retries the open; a transient
             // ENOSPC or a rotated-away inode then recovers by itself.
             self.file = None;
-            return;
+            return false;
         }
         self.written = self.written.saturating_add(block.len() as u64);
+        true
     }
 
     async fn flush(&mut self) {

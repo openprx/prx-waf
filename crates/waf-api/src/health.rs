@@ -10,7 +10,8 @@
 //!   for that reason it says nothing else: which component failed, the pack's
 //!   path and its digest are for administrators only.
 //! * `GET /api/system/readiness` — admin-only: the same verdict with the
-//!   reasons.
+//!   reasons, and the storage warnings (queue backlog, drops, write errors,
+//!   database size), which never change the verdict.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -88,6 +89,10 @@ pub async fn readiness_detail(State(state): State<Arc<AppState>>) -> ApiResult<J
                 "declared": summary.attempted,
                 "rejected": summary.rejected.len(),
             },
+            // Storage alerts (B09): conditions to act on before they cost
+            // data. They do not change the verdict; a node with a backlog
+            // still serves.
+            "warnings": waf_common::metrics::storage_warnings(),
             "version": env!("CARGO_PKG_VERSION"),
         }
     })))

@@ -27,6 +27,10 @@ pub struct Database {
     /// every write path. Unset (unit tests, tooling) makes every publish a
     /// no-op.
     notification_bus: OnceLock<Arc<NotificationBus>>,
+    /// Retention windows and storage alert thresholds, installed once at
+    /// startup by the binary ([`Database::install_storage_settings`]) so the
+    /// capacity estimate can report them.
+    pub(crate) storage_settings: OnceLock<crate::capacity::StorageSettings>,
 }
 
 impl Database {
@@ -45,6 +49,7 @@ impl Database {
             pool,
             event_tx,
             notification_bus: OnceLock::new(),
+            storage_settings: OnceLock::new(),
         })
     }
 
@@ -68,6 +73,7 @@ impl Database {
             pool,
             event_tx,
             notification_bus: OnceLock::new(),
+            storage_settings: OnceLock::new(),
         })
     }
 

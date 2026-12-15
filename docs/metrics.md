@@ -130,18 +130,27 @@ Two known properties of the bound, both by design for now:
 | `prxwaf_challenge_events_total` | 4 events | 1 | 4 |
 | `prxwaf_challenge_clearance_checks_total` | 3 results | 1 | 3 |
 | `prxwaf_challenge_solve_seconds` | — | 12 (9 buckets + `+Inf` + sum + count) | 12 |
+| `prxwaf_storage_write_duration_seconds` | 5 queues | 17 (14 buckets + `+Inf` + sum + count) | 85 |
+| `prxwaf_storage_write_rows_total` | 5 queues × 2 results | 1 | 10 |
+| `prxwaf_queue_capacity` | 5 queues | 1 | 5 |
+| `prxwaf_retention_deleted_rows_total` | 9 tables | 1 | 9 |
+| `prxwaf_storage_alert` | 4 alerts | 1 | 4 |
 
-Total = **`29H + 365`**, where `H` = `max_host_labels`: 29 series for each of
+Total = **`29H + 478`**, where `H` = `max_host_labels`: 29 series for each of
 the `H` host slots and for each of the three fixed values `__other__`,
-`__unrouted__` and `__invalid__`, plus 278 without a host label.
+`__unrouted__` and `__invalid__`, plus 391 without a host label. The two
+numbers are `waf_common::metrics::SERIES_PER_HOST` and `SERIES_FIXED`, and
+`docs/capabilities.json` carries them (`metrics`), so
+`scripts/capabilities.py check` fails when this page or the README quotes
+another formula.
 
 | `max_host_labels` | Series |
 |--:|--:|
-| 0 (fold everything) | 365 |
-| 4 | 481 |
-| 16 | 829 |
-| **128 (default)** | **4 077** |
-| 4096 (the clamp) | 119 149 |
+| 0 (fold everything) | 478 |
+| 4 | 594 |
+| 16 | 942 |
+| **128 (default)** | **4 190** |
+| 4096 (the clamp) | 119 262 |
 
 Not in the formula: `prxwaf_tls_certificate_not_after_seconds`, one series
 per certificate the TLS listeners serve (at most 1024), which scales with
@@ -151,12 +160,12 @@ listener runs.
 The rows up to 128 are measured, not only calculated: the `waf-common` unit
 test `the_documented_series_count_is_the_exposition` builds the registry in
 process with each bound, resolves three more hostnames than the bound admits,
-and counts the sample lines of the exposition — **exactly 365, 481, 829 and
-4 077 series**, the host label values plus the three fixed values, with the
+and counts the sample lines of the exposition — **exactly 478, 594, 942 and
+4 190 series**, the host label values plus the three fixed values, with the
 extra hostnames folded into `__other__`. A family, label value or bucket added
 without updating the formula there fails that test.
 
-A **100-host deployment at the default** produces about **3 270 series** — the
+A **100-host deployment at the default** produces about **3 380 series** — the
 order of magnitude of a single small exporter, and roughly what one `node_exporter`
 emits. Nothing in that number moves with request rate, attack volume, distinct
 client IPs, distinct paths or rule-set size.
@@ -424,6 +433,46 @@ detecting and cannot write it down", and those two states must never look alike.
 `db_pool` is sampled once a second by a background task rather than recorded at
 a call site, because occupancy is a level and not an event. A scrape therefore
 reads a value at most one second old.
+
+### Storage capacity
+
+```
+prxwaf_storage_write_duration_seconds{queue}       histogram, 0.5 ms .. 10 s
+prxwaf_storage_write_rows_total{queue, result}     result = ok | error
+prxwaf_queue_capacity{queue}                       gauge
+prxwaf_retention_deleted_rows_total{table}         table = the 9 retention tables
+prxwaf_storage_alert{alert}                        alert = queue_backlog | queue_drops
+                                                         | write_errors | database_size
+```
+
+Per event type (the same five `queue` values as `queue_depth`), how long one
+write takes — a multi-row insert of up to 256 rows for `attack_log` and
+`security_event`, one row for the two semantic queues, one append for the
+audit-log file — and how many rows were written or lost. A write latency that
+climbs is the early warning; `queue_depth` over `queue_capacity` is how much
+room is left before `prxwaf_budget_events_total{subsystem="queue"}` starts
+counting drops. `queue_capacity` is `0` for a queue that is not built (the
+audit-log file writer when `[audit_log]` is off).
+
+`retention_deleted_rows_total` counts what the retention pruner removed per
+table (`[storage] *_retention_days`), so "is retention keeping up" is a rate
+next to the table's insert rate rather than a log grep.
+
+`storage_alert` is `1` while an alert is raised. A monitor evaluates them every
+`[storage] storage_monitor_interval_secs` (60): `queue_backlog` when a queue
+holds at least `alert_queue_backlog_percent` (80) of its capacity,
+`queue_drops` and `write_errors` when rows were dropped or failed since the
+previous check, `database_size` when the database is at least
+`alert_database_size_mb` (off by default). The same alerts are the `warnings`
+of `GET /api/system/readiness`; they never change the readiness verdict. A
+raised alert logs one WARN and a cleared one an INFO. With `[metrics] enabled
+= false` only `database_size` can be evaluated, because the other three read
+these counters.
+
+The disk side is an admin endpoint, `GET /api/system/storage/capacity`, not a
+series: per table, rows, bytes, average row size, rows in the last hour,
+events per second and the projected bytes per day and at the retention
+window's steady state. See [`docs/storage.md`](storage.md).
 
 ### TLS certificates
 

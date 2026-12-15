@@ -95,11 +95,24 @@ pub struct MetricsConfig {
     ///
     /// This is the only number in the file that decides how many time series
     /// this process can produce, so it is worth setting deliberately: at most
-    /// `29 x max_host_labels + 365` series (`docs/metrics.md`). The default of
+    /// `29 x max_host_labels + 478` series (`docs/metrics.md`). The default of
     /// 128 fits every deployment that fits in one node's routing table with
     /// room to spare.
     pub max_host_labels: usize,
 }
+
+/// Series `/metrics` exports per value of the `host` label: 5 request
+/// actions, 5 status classes and 19 duration samples.
+pub const SERIES_PER_HOST: usize = 29;
+
+/// Series `/metrics` exports whatever `max_host_labels` is.
+///
+/// The three fixed `host` values (`__other__`, `__unrouted__`, `__invalid__`)
+/// at [`SERIES_PER_HOST`] each, and every series without a `host` label. The
+/// worst case is `SERIES_PER_HOST x max_host_labels + SERIES_FIXED`; the test
+/// `the_documented_series_count_is_the_exposition` counts it on the real
+/// exposition, and the capability manifest carries both numbers.
+pub const SERIES_FIXED: usize = 478;
 
 impl Default for MetricsConfig {
     fn default() -> Self {
@@ -305,6 +318,27 @@ const SOLVE_BUCKETS_NANOS: [u64; 9] = [
     30_000_000_000,
     60_000_000_000,
     300_000_000_000,
+];
+
+/// Upper bounds, in nanoseconds, of one background write: a multi-row insert
+/// of up to 256 rows (or one row, or one append to the audit-log file). Half a
+/// millisecond is a local, idle database; ten seconds is a pool that is
+/// saturated or a database that is failing over.
+const STORAGE_WRITE_BUCKETS_NANOS: [u64; 14] = [
+    500_000,
+    1_000_000,
+    2_500_000,
+    5_000_000,
+    10_000_000,
+    25_000_000,
+    50_000_000,
+    100_000_000,
+    250_000_000,
+    500_000_000,
+    1_000_000_000,
+    2_500_000_000,
+    5_000_000_000,
+    10_000_000_000,
 ];
 
 /// Response status bucketed to its class.
@@ -1013,7 +1047,7 @@ pub enum QueueGauge {
 impl QueueGauge {
     /// Every variant, in declaration order — the exposition walks this, so a
     /// queue appears in `/metrics` at zero before it has ever been used.
-    const ALL: [Self; 5] = [
+    pub const ALL: [Self; 5] = [
         Self::AttackLog,
         Self::SecurityEvent,
         Self::SemanticObservation,
@@ -1025,7 +1059,9 @@ impl QueueGauge {
         self as usize
     }
 
-    const fn label(self) -> &'static str {
+    /// The exported `queue` label value.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
         match self {
             Self::AttackLog => "attack_log",
             Self::SecurityEvent => "security_event",
@@ -1065,6 +1101,312 @@ impl PoolGauge {
             Self::Idle => "idle",
         }
     }
+}
+
+/// Whether one background write reached its destination — the `result` label
+/// of `prxwaf_storage_write_rows_total`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteResult {
+    /// The rows were written.
+    Ok,
+    /// The write failed; the rows are lost (the writer logs a WARN).
+    Error,
+}
+
+impl WriteResult {
+    const ALL: [Self; 2] = [Self::Ok, Self::Error];
+
+    const fn index(self) -> usize {
+        self as usize
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// A table the retention pruner deletes from — the `table` label of
+/// `prxwaf_retention_deleted_rows_total`.
+///
+/// The same nine tables as `waf_storage::RetentionTable`. Repeated here as a
+/// closed enumeration because labels in this module are compile-time values
+/// and this crate cannot depend on the storage crate; the storage crate maps
+/// one onto the other in one `match`, so adding a table there without adding
+/// it here does not compile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetentionTableLabel {
+    /// `semantic_observations`.
+    SemanticObservations,
+    /// `security_events`.
+    SecurityEvents,
+    /// `attack_logs`.
+    AttackLogs,
+    /// `crowdsec_events`.
+    CrowdsecEvents,
+    /// `crowdsec_decisions`.
+    CrowdsecDecisions,
+    /// `refresh_tokens`.
+    RefreshTokens,
+    /// `notification_log`.
+    NotificationLog,
+    /// `audit_log`.
+    AuditLog,
+    /// `request_stats`.
+    RequestStats,
+}
+
+impl RetentionTableLabel {
+    const ALL: [Self; 9] = [
+        Self::SemanticObservations,
+        Self::SecurityEvents,
+        Self::AttackLogs,
+        Self::CrowdsecEvents,
+        Self::CrowdsecDecisions,
+        Self::RefreshTokens,
+        Self::NotificationLog,
+        Self::AuditLog,
+        Self::RequestStats,
+    ];
+
+    const fn index(self) -> usize {
+        self as usize
+    }
+
+    /// The physical table name, which is the exported label value.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::SemanticObservations => "semantic_observations",
+            Self::SecurityEvents => "security_events",
+            Self::AttackLogs => "attack_logs",
+            Self::CrowdsecEvents => "crowdsec_events",
+            Self::CrowdsecDecisions => "crowdsec_decisions",
+            Self::RefreshTokens => "refresh_tokens",
+            Self::NotificationLog => "notification_log",
+            Self::AuditLog => "audit_log",
+            Self::RequestStats => "request_stats",
+        }
+    }
+}
+
+/// A storage condition an operator should act on before it costs data — the
+/// `alert` label of `prxwaf_storage_alert` and the `alert` of a readiness
+/// warning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StorageAlert {
+    /// A background-writer queue is at or above `alert_queue_backlog_percent`
+    /// of its capacity: the database is not keeping up, and drops are next.
+    QueueBacklog,
+    /// Rows were dropped from a full queue since the previous check.
+    QueueDrops,
+    /// A background write failed since the previous check.
+    WriteErrors,
+    /// The database is at or above `alert_database_size_mb`.
+    DatabaseSize,
+}
+
+impl StorageAlert {
+    const ALL: [Self; 4] = [
+        Self::QueueBacklog,
+        Self::QueueDrops,
+        Self::WriteErrors,
+        Self::DatabaseSize,
+    ];
+
+    const fn index(self) -> usize {
+        self as usize
+    }
+
+    /// The exported label value.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::QueueBacklog => "queue_backlog",
+            Self::QueueDrops => "queue_drops",
+            Self::WriteErrors => "write_errors",
+            Self::DatabaseSize => "database_size",
+        }
+    }
+}
+
+/// One raised storage alert, as `GET /api/system/readiness` lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StorageWarning {
+    /// Which alert.
+    pub alert: StorageAlert,
+    /// What was seen, with the numbers.
+    pub message: String,
+}
+
+/// Thresholds of the storage alerts (`[storage] alert_*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StorageAlertThresholds {
+    /// A queue holding at least this percentage of its capacity raises
+    /// [`StorageAlert::QueueBacklog`]. `0` switches the alert off.
+    pub queue_backlog_percent: u8,
+    /// A database of at least this many bytes raises
+    /// [`StorageAlert::DatabaseSize`]. `0` switches the alert off.
+    pub database_max_bytes: u64,
+}
+
+/// Capacity of each background-writer queue, by [`QueueGauge`].
+///
+/// Process-global rather than a field of [`MetricsState`]: the sinks are built
+/// when the engine is, which can be before [`init`], and the alert evaluator
+/// needs the capacity whether or not `/metrics` is served.
+static QUEUE_CAPACITY: [AtomicI64; QueueGauge::ALL.len()] = [const { AtomicI64::new(0) }; QueueGauge::ALL.len()];
+
+/// `1` while an alert is raised, by [`StorageAlert`]. Process-global for the
+/// same reason as [`QUEUE_CAPACITY`].
+static STORAGE_ALERTS: [AtomicI64; StorageAlert::ALL.len()] = [const { AtomicI64::new(0) }; StorageAlert::ALL.len()];
+
+/// The warnings of the latest evaluation, for the readiness detail.
+static STORAGE_WARNINGS: parking_lot::RwLock<Vec<StorageWarning>> = parking_lot::RwLock::new(Vec::new());
+
+/// Evaluates the storage alerts; one instance per process, driven by a clock
+/// (`waf_storage`'s storage monitor).
+///
+/// It keeps the counter totals of its previous run, so
+/// [`StorageAlert::QueueDrops`] and [`StorageAlert::WriteErrors`] mean "since
+/// the last check" and clear on their own once the cause stops. The first run
+/// only takes the baseline for those two.
+#[derive(Debug, Default)]
+pub struct StorageAlertEvaluator {
+    last_drops: Option<u64>,
+    last_errors: Option<u64>,
+}
+
+impl StorageAlertEvaluator {
+    /// Evaluate every alert on the live counters, publish the result (the
+    /// `prxwaf_storage_alert` gauges and [`storage_warnings`]) and return it.
+    ///
+    /// `database_bytes` is the database size the caller read, `None` when the
+    /// read failed (the size alert then keeps quiet rather than guessing).
+    pub fn evaluate(&mut self, thresholds: StorageAlertThresholds, database_bytes: Option<u64>) -> Vec<StorageWarning> {
+        let snapshot = StorageSnapshot {
+            queues: QueueGauge::ALL
+                .iter()
+                .map(|queue| (*queue, queue_depth(*queue).max(0), queue_capacity(*queue)))
+                .collect(),
+            drops: queue_drop_total(),
+            write_errors: write_error_total(),
+            database_bytes,
+        };
+        let warnings = self.judge(thresholds, &snapshot);
+        publish_storage_warnings(&warnings);
+        warnings
+    }
+
+    /// The alerts `snapshot` raises. Pure apart from the remembered counter
+    /// totals, so each alert is testable without the process-wide metrics.
+    fn judge(&mut self, thresholds: StorageAlertThresholds, snapshot: &StorageSnapshot) -> Vec<StorageWarning> {
+        let mut warnings = Vec::new();
+        if thresholds.queue_backlog_percent > 0 {
+            let percent = i64::from(thresholds.queue_backlog_percent);
+            for (queue, depth, capacity) in &snapshot.queues {
+                if *capacity > 0 && depth.saturating_mul(100) >= capacity.saturating_mul(percent) {
+                    warnings.push(StorageWarning {
+                        alert: StorageAlert::QueueBacklog,
+                        message: format!(
+                            "queue {} holds {depth} of {capacity} rows (alert at {percent}%)",
+                            queue.label()
+                        ),
+                    });
+                }
+            }
+        }
+        if let Some(previous) = self.last_drops.replace(snapshot.drops)
+            && snapshot.drops > previous
+        {
+            warnings.push(StorageWarning {
+                alert: StorageAlert::QueueDrops,
+                message: format!(
+                    "{} rows dropped from full queues since the previous check \
+                     (prxwaf_budget_events_total, subsystem queue)",
+                    snapshot.drops - previous
+                ),
+            });
+        }
+        if let Some(previous) = self.last_errors.replace(snapshot.write_errors)
+            && snapshot.write_errors > previous
+        {
+            warnings.push(StorageWarning {
+                alert: StorageAlert::WriteErrors,
+                message: format!(
+                    "{} rows failed to write since the previous check \
+                     (prxwaf_storage_write_rows_total, result error)",
+                    snapshot.write_errors - previous
+                ),
+            });
+        }
+        if thresholds.database_max_bytes > 0
+            && let Some(bytes) = snapshot.database_bytes
+            && bytes >= thresholds.database_max_bytes
+        {
+            warnings.push(StorageWarning {
+                alert: StorageAlert::DatabaseSize,
+                message: format!(
+                    "database holds {bytes} bytes (alert at {} bytes)",
+                    thresholds.database_max_bytes
+                ),
+            });
+        }
+        warnings
+    }
+}
+
+/// What one alert evaluation looks at.
+#[derive(Debug, Clone, Default)]
+struct StorageSnapshot {
+    /// `(queue, depth, capacity)`.
+    queues: Vec<(QueueGauge, i64, i64)>,
+    /// Queue-drop total so far.
+    drops: u64,
+    /// Failed-row total so far.
+    write_errors: u64,
+    /// Database size, when it could be read.
+    database_bytes: Option<u64>,
+}
+
+fn publish_storage_warnings(warnings: &[StorageWarning]) {
+    for alert in StorageAlert::ALL {
+        let raised = i64::from(warnings.iter().any(|w| w.alert == alert));
+        if let Some(slot) = STORAGE_ALERTS.get(alert.index()) {
+            slot.store(raised, Ordering::Relaxed);
+        }
+    }
+    *STORAGE_WARNINGS.write() = warnings.to_vec();
+}
+
+/// The storage warnings of the latest evaluation (empty before the first).
+#[must_use]
+pub fn storage_warnings() -> Vec<StorageWarning> {
+    STORAGE_WARNINGS.read().clone()
+}
+
+/// Rows dropped from every full queue so far (`subsystem="queue"` budget
+/// events), or `0` with metrics disabled.
+fn queue_drop_total() -> u64 {
+    metrics().map_or(0, |m| {
+        BudgetEvent::ALL
+            .iter()
+            .filter(|event| event.labels().0 == "queue")
+            .filter_map(|event| m.state.budget.get(event.index()))
+            .map(|c| c.load(Ordering::Relaxed))
+            .fold(0, u64::saturating_add)
+    })
+}
+
+/// Rows whose background write failed so far, or `0` with metrics disabled.
+fn write_error_total() -> u64 {
+    QueueGauge::ALL
+        .iter()
+        .map(|queue| storage_write_rows(*queue, WriteResult::Error))
+        .fold(0, u64::saturating_add)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1529,6 +1871,12 @@ pub struct MetricsState {
     clearance_checks: Box<[AtomicU64]>,
     /// Time from a challenge page to its verified solution.
     challenge_solve: AtomicHistogram,
+    /// One histogram per [`QueueGauge`]: how long one background write took.
+    storage_write_duration: Box<[AtomicHistogram]>,
+    /// `queue_index * 2 + write_result`, in rows.
+    storage_writes: Box<[AtomicU64]>,
+    /// Rows the retention pruner deleted, one slot per [`RetentionTableLabel`].
+    retention_deleted: Box<[AtomicU64]>,
 }
 
 impl MetricsState {
@@ -1563,6 +1911,14 @@ impl MetricsState {
             challenge_events: ChallengeEvent::ALL.iter().map(|_| AtomicU64::new(0)).collect(),
             clearance_checks: ClearanceCheck::ALL.iter().map(|_| AtomicU64::new(0)).collect(),
             challenge_solve: AtomicHistogram::new(&SOLVE_BUCKETS_NANOS),
+            storage_write_duration: QueueGauge::ALL
+                .iter()
+                .map(|_| AtomicHistogram::new(&STORAGE_WRITE_BUCKETS_NANOS))
+                .collect(),
+            storage_writes: (0..QueueGauge::ALL.len() * WriteResult::ALL.len())
+                .map(|_| AtomicU64::new(0))
+                .collect(),
+            retention_deleted: RetentionTableLabel::ALL.iter().map(|_| AtomicU64::new(0)).collect(),
             hosts,
         }
     }
@@ -1595,6 +1951,7 @@ impl Collector for MetricsState {
         self.encode_queues(&mut encoder)?;
         self.encode_tls(&mut encoder)?;
         self.encode_challenge(&mut encoder)?;
+        self.encode_storage(&mut encoder)?;
         Ok(())
     }
 }
@@ -1766,6 +2123,90 @@ impl MetricsState {
             let value = self.pool.get(gauge.index()).map_or(0, |g| g.load(Ordering::Relaxed));
             let labels = [("state", gauge.label())];
             let mut family = pool.encode_family(&labels)?;
+            family.encode_gauge(&value)?;
+        }
+        Ok(())
+    }
+}
+
+impl MetricsState {
+    fn encode_storage(&self, encoder: &mut DescriptorEncoder) -> Result<(), std::fmt::Error> {
+        let mut duration = encoder.encode_descriptor(
+            "prxwaf_storage_write_duration_seconds",
+            "Time one background write took, by queue: a multi-row insert, a single-row insert, \
+             or an append to the audit-log file",
+            None,
+            MetricType::Histogram,
+        )?;
+        for queue in QueueGauge::ALL {
+            let Some(hist) = self.storage_write_duration.get(queue.index()) else {
+                continue;
+            };
+            let (sum, count, buckets) = hist.snapshot();
+            let labels = [("queue", queue.label())];
+            let mut family = duration.encode_family(&labels)?;
+            family.encode_histogram::<NoLabelSet>(sum, count, &buckets, None)?;
+        }
+
+        let mut rows = encoder.encode_descriptor(
+            "prxwaf_storage_write_rows",
+            "Rows a background writer took off its queue, by queue and whether the write succeeded",
+            None,
+            MetricType::Counter,
+        )?;
+        for queue in QueueGauge::ALL {
+            for result in WriteResult::ALL {
+                let idx = queue.index() * WriteResult::ALL.len() + result.index();
+                let value = self.storage_writes.get(idx).map_or(0, |c| c.load(Ordering::Relaxed));
+                let labels = [("queue", queue.label()), ("result", result.label())];
+                let mut family = rows.encode_family(&labels)?;
+                family.encode_counter::<NoLabelSet, u64, u64>(&value, None)?;
+            }
+        }
+
+        let mut capacity = encoder.encode_descriptor(
+            "prxwaf_queue_capacity",
+            "Items a background-writer queue holds before it drops; prxwaf_queue_depth over this \
+             is how full it is",
+            None,
+            MetricType::Gauge,
+        )?;
+        for queue in QueueGauge::ALL {
+            let value = queue_capacity(queue);
+            let labels = [("queue", queue.label())];
+            let mut family = capacity.encode_family(&labels)?;
+            family.encode_gauge(&value)?;
+        }
+
+        let mut retention = encoder.encode_descriptor(
+            "prxwaf_retention_deleted_rows",
+            "Rows the retention pruner deleted, by table",
+            None,
+            MetricType::Counter,
+        )?;
+        for table in RetentionTableLabel::ALL {
+            let value = self
+                .retention_deleted
+                .get(table.index())
+                .map_or(0, |c| c.load(Ordering::Relaxed));
+            let labels = [("table", table.label())];
+            let mut family = retention.encode_family(&labels)?;
+            family.encode_counter::<NoLabelSet, u64, u64>(&value, None)?;
+        }
+
+        let mut alerts = encoder.encode_descriptor(
+            "prxwaf_storage_alert",
+            "1 while a storage alert is raised (queue backlog, queue drops, write errors, \
+             database size); the thresholds are the [storage] alert_* settings",
+            None,
+            MetricType::Gauge,
+        )?;
+        for alert in StorageAlert::ALL {
+            let value = STORAGE_ALERTS
+                .get(alert.index())
+                .map_or(0, |g| g.load(Ordering::Relaxed));
+            let labels = [("alert", alert.label())];
+            let mut family = alerts.encode_family(&labels)?;
             family.encode_gauge(&value)?;
         }
         Ok(())
@@ -2123,6 +2564,69 @@ pub fn queue_depth(queue: QueueGauge) -> i64 {
             .queue_depth
             .get(queue.index())
             .map_or(0, |g| g.load(Ordering::Relaxed))
+    })
+}
+
+/// One background write finished: `rows` rows taken off `queue`'s channel,
+/// written or lost (`result`), in `elapsed`.
+#[inline]
+pub fn record_storage_write(queue: QueueGauge, rows: usize, elapsed: Duration, result: WriteResult) {
+    if let Some(m) = metrics() {
+        if let Some(hist) = m.state.storage_write_duration.get(queue.index()) {
+            hist.observe(duration_nanos(elapsed));
+        }
+        let idx = queue.index() * WriteResult::ALL.len() + result.index();
+        if let Some(slot) = m.state.storage_writes.get(idx) {
+            slot.fetch_add(u64::try_from(rows).unwrap_or(u64::MAX), Ordering::Relaxed);
+        }
+    }
+}
+
+/// Rows of `queue` whose write ended in `result` so far (tests, alerts).
+#[must_use]
+pub fn storage_write_rows(queue: QueueGauge, result: WriteResult) -> u64 {
+    metrics().map_or(0, |m| {
+        m.state
+            .storage_writes
+            .get(queue.index() * WriteResult::ALL.len() + result.index())
+            .map_or(0, |c| c.load(Ordering::Relaxed))
+    })
+}
+
+/// State the capacity of `queue`. Called once by whoever builds its channel.
+pub fn set_queue_capacity(queue: QueueGauge, capacity: usize) {
+    if let Some(slot) = QUEUE_CAPACITY.get(queue.index()) {
+        slot.store(i64::try_from(capacity).unwrap_or(i64::MAX), Ordering::Relaxed);
+    }
+}
+
+/// The capacity of `queue`, `0` before its channel was built.
+#[must_use]
+pub fn queue_capacity(queue: QueueGauge) -> i64 {
+    QUEUE_CAPACITY
+        .get(queue.index())
+        .map_or(0, |slot| slot.load(Ordering::Relaxed))
+}
+
+/// The retention pruner deleted `rows` rows of `table`.
+#[inline]
+pub fn record_retention_deleted(table: RetentionTableLabel, rows: u64) {
+    if rows != 0
+        && let Some(m) = metrics()
+        && let Some(slot) = m.state.retention_deleted.get(table.index())
+    {
+        slot.fetch_add(rows, Ordering::Relaxed);
+    }
+}
+
+/// Rows deleted from `table` so far (tests).
+#[must_use]
+pub fn retention_deleted_rows(table: RetentionTableLabel) -> u64 {
+    metrics().map_or(0, |m| {
+        m.state
+            .retention_deleted
+            .get(table.index())
+            .map_or(0, |c| c.load(Ordering::Relaxed))
     })
 }
 
@@ -2843,15 +3347,15 @@ mod tests {
         assert_eq!(distinct, 19, "16 bounded hosts plus the three fixed slots");
     }
 
-    /// `docs/metrics.md` gives the worst case as `29H + 365` series, `H` being
+    /// `docs/metrics.md` gives the worst case as `29H + 478` series, `H` being
     /// `max_host_labels`: 29 per host label value (5 request actions, 5 status
     /// classes, 19 duration samples) for `H` hosts plus the fixed `__other__`,
-    /// `__unrouted__` and `__invalid__`, and 278 without a host label. Counted
+    /// `__unrouted__` and `__invalid__`, and 391 without a host label. Counted
     /// here on the real exposition, with more hostnames than the bound admits,
     /// so the documented figures and the code cannot drift apart.
     #[test]
     fn the_documented_series_count_is_the_exposition() {
-        for (bound, documented) in [(0, 365), (4, 481), (16, 829), (128, 4_077)] {
+        for (bound, documented) in [(0, 478), (4, 594), (16, 942), (128, 4_190)] {
             let m = Metrics::new(bound);
             for i in 0..bound + 3 {
                 m.state.hosts.resolve(&format!("host-{i}.example"));
@@ -2861,7 +3365,11 @@ mod tests {
                 .lines()
                 .filter(|line| !line.is_empty() && !line.starts_with('#'))
                 .count();
-            assert_eq!(series, 29 * bound + 365, "max_host_labels = {bound}");
+            assert_eq!(
+                series,
+                SERIES_PER_HOST * bound + SERIES_FIXED,
+                "max_host_labels = {bound}"
+            );
             assert_eq!(series, documented, "the docs/metrics.md row for {bound}");
         }
     }
@@ -2980,6 +3488,136 @@ mod tests {
         }
     }
 
+    /// B09: the storage families export every label value from the first
+    /// scrape and count what is recorded.
+    #[test]
+    fn storage_families_are_exported_and_count() {
+        let m = Metrics::new(0);
+        if let Some(h) = m.state.storage_write_duration.get(QueueGauge::AttackLog.index()) {
+            h.observe(3_000_000);
+        }
+        let idx = QueueGauge::SecurityEvent.index() * WriteResult::ALL.len() + WriteResult::Error.index();
+        m.state.storage_writes.get(idx).unwrap().fetch_add(7, Ordering::Relaxed);
+        m.state
+            .retention_deleted
+            .get(RetentionTableLabel::AuditLog.index())
+            .unwrap()
+            .fetch_add(12, Ordering::Relaxed);
+        set_queue_capacity(QueueGauge::SemanticEvent, 4096);
+        let text = m.encode().unwrap();
+        for line in [
+            r#"prxwaf_storage_write_duration_seconds_count{queue="attack_log"} 1"#,
+            r#"prxwaf_storage_write_duration_seconds_bucket{le="0.005",queue="attack_log"} 1"#,
+            r#"prxwaf_storage_write_duration_seconds_count{queue="audit_log"} 0"#,
+            r#"prxwaf_storage_write_rows_total{queue="security_event",result="error"} 7"#,
+            r#"prxwaf_storage_write_rows_total{queue="security_event",result="ok"} 0"#,
+            r#"prxwaf_queue_capacity{queue="semantic_events"} 4096"#,
+            r#"prxwaf_retention_deleted_rows_total{table="audit_log"} 12"#,
+            r#"prxwaf_retention_deleted_rows_total{table="request_stats"} 0"#,
+            r#"prxwaf_storage_alert{alert="queue_backlog"} "#,
+            r#"prxwaf_storage_alert{alert="database_size"} "#,
+        ] {
+            assert!(text.contains(line), "{line} in:\n{text}");
+        }
+    }
+
+    fn snapshot(depth: i64, drops: u64, errors: u64, bytes: Option<u64>) -> StorageSnapshot {
+        StorageSnapshot {
+            queues: vec![(QueueGauge::AttackLog, depth, 100), (QueueGauge::AuditLog, 0, 0)],
+            drops,
+            write_errors: errors,
+            database_bytes: bytes,
+        }
+    }
+
+    const THRESHOLDS: StorageAlertThresholds = StorageAlertThresholds {
+        queue_backlog_percent: 80,
+        database_max_bytes: 1_000,
+    };
+
+    fn alerts(warnings: &[StorageWarning]) -> Vec<StorageAlert> {
+        warnings.iter().map(|w| w.alert).collect()
+    }
+
+    #[test]
+    fn a_full_queue_and_a_big_database_raise_their_alerts() {
+        let mut evaluator = StorageAlertEvaluator::default();
+        assert_eq!(evaluator.judge(THRESHOLDS, &snapshot(79, 0, 0, Some(999))), Vec::new());
+        let raised = evaluator.judge(THRESHOLDS, &snapshot(80, 0, 0, Some(1_000)));
+        assert_eq!(
+            alerts(&raised),
+            vec![StorageAlert::QueueBacklog, StorageAlert::DatabaseSize]
+        );
+        assert!(
+            raised.first().unwrap().message.contains("attack_log holds 80 of 100"),
+            "{}",
+            raised.first().unwrap().message
+        );
+        // A queue that was never built (capacity 0) never raises, and a
+        // threshold of 0 switches an alert off.
+        let off = StorageAlertThresholds {
+            queue_backlog_percent: 0,
+            database_max_bytes: 0,
+        };
+        assert_eq!(evaluator.judge(off, &snapshot(100, 0, 0, Some(u64::MAX))), Vec::new());
+        assert_eq!(evaluator.judge(THRESHOLDS, &snapshot(0, 0, 0, None)), Vec::new());
+    }
+
+    #[test]
+    fn drops_and_write_errors_alert_for_the_interval_they_happen_in() {
+        let mut evaluator = StorageAlertEvaluator::default();
+        // The first run takes the baseline, whatever the totals are.
+        assert_eq!(evaluator.judge(THRESHOLDS, &snapshot(0, 50, 3, None)), Vec::new());
+        let raised = evaluator.judge(THRESHOLDS, &snapshot(0, 55, 4, None));
+        assert_eq!(
+            alerts(&raised),
+            vec![StorageAlert::QueueDrops, StorageAlert::WriteErrors]
+        );
+        assert!(
+            raised.first().unwrap().message.starts_with("5 rows dropped"),
+            "{}",
+            raised.first().unwrap().message
+        );
+        assert!(
+            raised.get(1).unwrap().message.starts_with("1 rows failed"),
+            "{}",
+            raised.get(1).unwrap().message
+        );
+        // Nothing new: the alerts clear.
+        assert_eq!(evaluator.judge(THRESHOLDS, &snapshot(0, 55, 4, None)), Vec::new());
+    }
+
+    #[test]
+    fn published_warnings_drive_the_gauges() {
+        let mut evaluator = StorageAlertEvaluator::default();
+        let raised = evaluator.judge(THRESHOLDS, &snapshot(0, 0, 0, Some(5_000)));
+        publish_storage_warnings(&raised);
+        assert_eq!(
+            STORAGE_ALERTS
+                .get(StorageAlert::DatabaseSize.index())
+                .unwrap()
+                .load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            STORAGE_ALERTS
+                .get(StorageAlert::QueueBacklog.index())
+                .unwrap()
+                .load(Ordering::Relaxed),
+            0
+        );
+        assert_eq!(alerts(&storage_warnings()), vec![StorageAlert::DatabaseSize]);
+        publish_storage_warnings(&[]);
+        assert_eq!(
+            STORAGE_ALERTS
+                .get(StorageAlert::DatabaseSize.index())
+                .unwrap()
+                .load(Ordering::Relaxed),
+            0
+        );
+        assert_eq!(storage_warnings(), Vec::new());
+    }
+
     #[test]
     fn record_sites_are_inert_before_init() {
         // The global is process-wide and other tests may have set it; this only
@@ -2998,6 +3636,8 @@ mod tests {
         queue_depth_inc(QueueGauge::AttackLog);
         queue_depth_dec(QueueGauge::AttackLog);
         set_pool_gauge(PoolGauge::Idle, 4);
+        record_storage_write(QueueGauge::AttackLog, 3, Duration::from_millis(2), WriteResult::Ok);
+        record_retention_deleted(RetentionTableLabel::AttackLogs, 9);
     }
 
     /// B07: the challenge families export every label value from the first

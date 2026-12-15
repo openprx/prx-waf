@@ -4288,6 +4288,19 @@ async fn init_async(config: &AppConfig) -> anyhow::Result<InitResult> {
     // does, so the handle is deliberately dropped.
     drop(db.spawn_pool_gauge_sampler());
 
+    // Storage alerts (B09): the retention windows and thresholds go on the
+    // database handle for the capacity estimate, and the monitor evaluates the
+    // alerts on a clock (queue backlog, drops, write errors, database size).
+    // Same lifetime rule as the pool sampler: it holds a `Weak`.
+    db.install_storage_settings(waf_storage::StorageSettings {
+        retention: retention_policies(&config.storage),
+        thresholds: config.storage.alert_thresholds(),
+    });
+    drop(db.spawn_storage_monitor(
+        config.storage.alert_thresholds(),
+        config.storage.storage_monitor_interval(),
+    ));
+
     // Compile the (already-validated) Lane 2 semantic config into the immutable
     // runtime form. `load_config` already ran strict validation; this resolves
     // detector-id strings and is a hard failure if it somehow fails.

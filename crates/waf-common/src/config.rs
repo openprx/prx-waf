@@ -1610,6 +1610,46 @@ pub struct StorageConfig {
     /// rows at once. Clamped to `1..=100000`; `0` falls back to the default.
     #[serde(default = "default_retention_prune_batch_size")]
     pub retention_prune_batch_size: i64,
+    /// Raise the `queue_backlog` storage alert when a background-writer queue
+    /// holds at least this percentage of its capacity (B09). `0` switches the
+    /// alert off; values above 100 are read as 100.
+    #[serde(default = "default_alert_queue_backlog_percent")]
+    pub alert_queue_backlog_percent: u8,
+    /// Raise the `database_size` storage alert when the database is at least
+    /// this many MiB. `0` (the default) switches the alert off.
+    #[serde(default)]
+    pub alert_database_size_mb: u64,
+    /// How often the storage monitor reads the database size and evaluates the
+    /// storage alerts, in seconds. Clamped to `5..=3600`.
+    #[serde(default = "default_storage_monitor_interval_secs")]
+    pub storage_monitor_interval_secs: u64,
+}
+
+impl StorageConfig {
+    /// The alert thresholds in the form the evaluator takes.
+    #[must_use]
+    pub fn alert_thresholds(&self) -> crate::metrics::StorageAlertThresholds {
+        crate::metrics::StorageAlertThresholds {
+            queue_backlog_percent: self.alert_queue_backlog_percent.min(100),
+            database_max_bytes: self.alert_database_size_mb.saturating_mul(1024 * 1024),
+        }
+    }
+
+    /// The storage monitor interval, clamped.
+    #[must_use]
+    pub fn storage_monitor_interval(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.storage_monitor_interval_secs.clamp(5, 3600))
+    }
+}
+
+/// Default backlog alert: a queue 80% full.
+const fn default_alert_queue_backlog_percent() -> u8 {
+    80
+}
+
+/// Default storage monitor interval: one minute.
+const fn default_storage_monitor_interval_secs() -> u64 {
+    60
 }
 
 /// Default `semantic_observations` retention: 30 days.
@@ -1750,6 +1790,9 @@ impl Default for StorageConfig {
             request_stats_retention_days: default_request_stats_retention_days(),
             retention_prune_interval_hours: default_retention_prune_interval_hours(),
             retention_prune_batch_size: default_retention_prune_batch_size(),
+            alert_queue_backlog_percent: default_alert_queue_backlog_percent(),
+            alert_database_size_mb: 0,
+            storage_monitor_interval_secs: default_storage_monitor_interval_secs(),
         }
     }
 }
