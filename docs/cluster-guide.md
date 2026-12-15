@@ -671,6 +671,9 @@ Notes:
   Main without the section publishes nothing for it: it never pushes the
   built-in default (lane off) over a worker's own posture, and after a
   failover the previous Main's replicated config stays in force.
+- **Rate-limit policies** (`hosts.rate_limit_json`, B06) are part of a site
+  and travel with it. Their counters stay per node: there is no cluster-wide
+  quota (`docs/rate-limits.md`, "Clusters").
 - **Shared database.** Workers that share the Main's database already load
   the same rows at start; the synced copy is the same policy and the engine
   evaluates both, which is harmless (the outcome is identical) and keeps a

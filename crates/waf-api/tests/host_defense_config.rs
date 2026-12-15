@@ -116,6 +116,7 @@ fn stored_host(defense_json: Option<Value>) -> Host {
         log_only_mode: false,
         created_at: Utc::now(),
         updated_at: Utc::now(),
+        rate_limit_json: None,
     }
 }
 

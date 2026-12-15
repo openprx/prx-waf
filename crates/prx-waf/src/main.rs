@@ -4050,6 +4050,13 @@ async fn init_async(config: &AppConfig) -> anyhow::Result<InitResult> {
     // pool. A config-file site owns its route: a database site on the same
     // `host:port` is not served, and is named in a WARN (see
     // `waf_api::sites`).
+    // B06: a config-file site's rate-limit policies are validated here, so a
+    // mistake stops the start instead of leaving the limits unenforced.
+    for entry in &config.hosts {
+        if let Err(e) = waf_engine::checks::rate_limit::CompiledRateLimits::compile(&entry.rate_limit) {
+            anyhow::bail!("[[hosts]] {}:{} rate_limit: {e}", entry.host, entry.port);
+        }
+    }
     let config_sites: Vec<waf_common::HostConfig> = config
         .hosts
         .iter()

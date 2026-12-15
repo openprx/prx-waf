@@ -10,6 +10,7 @@ pub mod geo;
 pub(crate) mod lane1_match;
 pub(crate) mod multipart;
 pub mod owasp;
+pub mod rate_limit;
 pub mod rce;
 pub mod scanner;
 pub mod sensitive;
@@ -35,6 +36,7 @@ pub use owasp::{
     OWASPCheck, OverrideLoadReport, PackManifest, RuleDescriptor, RuleOverrideError, RuleOverrideSpec, RulePackInfo,
     RulePackSource, RulePackStatus, RuleState,
 };
+pub use rate_limit::{RateLimitCheck, RateLimitHit};
 pub use rce::RceCheck;
 pub use scanner::ScannerCheck;
 pub use sensitive::SensitiveCheck;

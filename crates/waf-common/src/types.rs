@@ -595,6 +595,10 @@ pub struct HostConfig {
     /// the listed backends according to `load_balance_strategy`.
     #[serde(default)]
     pub backends: Vec<BackendConfig>,
+    /// Rate-limit policies per route template and verified identity (B06),
+    /// enforced next to the site-wide CC bucket of `defense_config`.
+    #[serde(default, skip_serializing_if = "crate::rate_limit::RateLimitConfig::is_empty")]
+    pub rate_limit: crate::rate_limit::RateLimitConfig,
 }
 
 /// A single upstream backend in a load-balanced pool.
@@ -673,6 +677,7 @@ impl Default for HostConfig {
             log_only_mode: false,
             block_page_template: None,
             backends: Vec::new(),
+            rate_limit: crate::rate_limit::RateLimitConfig::default(),
         }
     }
 }

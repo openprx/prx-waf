@@ -22,6 +22,7 @@ PRX-WAF is a production-ready Web Application Firewall proxy built on [Pingora](
 - **DNS rebinding guard** — IP pinning after initial DNS resolution prevents mid-request DNS rebinding attacks
 - **Iterative URL decoding** — up to 5 rounds of percent-decoding before analysis, preventing double/triple-encoding bypass techniques
 - **CC/DDoS protection** — sliding-window rate limiting per IP with configurable thresholds
+- **Rate-limit policies per route and identity** — per-site limits for route templates (`/api/users/{id}`, `/api/*`), counted per client address or per verified API key / JWT subject, with their own burst, window and block or log action; most specific policy wins; per-node counters ([docs/rate-limits.md](docs/rate-limits.md))
 - **Rhai scripting engine** — write custom detection rules in a sandboxed scripting language
 - **OWASP CRS rule support** — load and manage OWASP Core Rule Set in YAML format
 - **ModSecurity rule parser** — import SecRule directives (basic subset: ARGS, REQUEST_HEADERS, REQUEST_URI, REQUEST_BODY)
@@ -58,6 +59,7 @@ Not finished (see [Feature status](#feature-status)):
 - **WASM plugins** (experimental): Stored plugins are compiled and listed at startup, but the gateway request path never calls them, so no plugin inspects, blocks or changes a request.
 - **Reverse tunnels** (experimental): A tunnel client can register over /ws/tunnel and is kept alive, but no proxied request is forwarded through a tunnel.
 - **External rule sources** (not implemented): Nothing fetches or loads a remote or local rule source: [[rules.sources]] is read only by `sources list`, and `rules import`, `rules update`, `rules reload` and `sources add/remove/update/sync` refuse.
+- **Cluster-wide rate-limit quotas** (not implemented): Rate-limit policies and the site-wide CC limit count requests on each node separately; nodes share no counters. A client whose requests reach n nodes can make up to n times a policy's limit.
 
 These are the CRS rules this build compiles, not a count of every detection: the native detectors, bot signatures, GeoIP, CrowdSec, IP intelligence and custom rules are separate mechanisms with their own sources and conditions, and adding them up would mislead.
 <!-- capabilities:end -->
@@ -717,7 +719,7 @@ except `host` is a compile-time enumeration; `host` is the configured host a
 request routed to, bounded by `max_host_labels` and folded into `__other__` past
 it, with the fixed values `__unrouted__` (no route matched) and `__invalid__`
 beside it. Client IP, rule id, path and user agent are never labels. Total
-series is `28 × max_host_labels + 316` — 3 900 at the default, whatever the
+series is `28 × max_host_labels + 317` — 3 901 at the default, whatever the
 traffic does.
 
 The endpoint is **unauthenticated by design** and its own listener, not a route

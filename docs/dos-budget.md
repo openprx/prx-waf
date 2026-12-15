@@ -2897,6 +2897,7 @@ counters and need none: they bound peak memory, not coverage, and cannot be
 | `MAX_PART_HEADER_LINES` | `BODY-200003` | `multipart` | `part_header_lines` |
 | custom-rule script sandbox (`MAX_SCRIPT_STRING_BYTES`, `MAX_SCRIPT_ARRAY_LEN`, `MAX_SCRIPT_MAP_LEN`, `MAX_SCRIPT_OPERATIONS`) or a script error the request data may cause | a Block, Challenge or Log rule matches (fail closed); an Allow rule does not | `custom_rule` | `script_failure` |
 | custom-rule script missing name (function, arity, variable, property, data race) or non-boolean result | no match, as before | `custom_rule` | `script_failure` |
+| rate-limit policy key table full (`max_keys`, default 10,000 per policy) | a refilled key, else the oldest, is evicted; it starts again with a full bucket | `rate_limit` | `key_evicted` |
 | JSON syntax error inside the first value (routed) | fail-closed | `structured_body` | `json_syntax` |
 | `JSON_MAX_DEPTH` (routed) | fail-closed | `structured_body` | `json_depth` |
 | `charset` off the allowlist, given twice, or disagreeing with the bytes, or a JSON zero-byte pattern without a BOM or a UTF-16/32 `charset` (routed) | fail-closed | `structured_body` | `charset` |

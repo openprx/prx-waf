@@ -43,9 +43,11 @@ pub const TUNNELS: &str = "tunnels";
 /// Key of external rule sources (`[[rules.sources]]`, `rules import/update`,
 /// `sources add/remove/update/sync`, the unrouted Rule Sources page).
 pub const RULE_SOURCES: &str = "rule_sources";
+/// Key of a cluster-wide quota for rate-limit policies (B06).
+pub const CLUSTER_RATE_LIMIT_QUOTA: &str = "cluster_rate_limit_quota";
 
 /// Every feature that is not what its name promises.
-pub const FEATURES: [Feature; 4] = [
+pub const FEATURES: [Feature; 5] = [
     Feature {
         key: CHALLENGE,
         name: "Custom rule action \"challenge\"",
@@ -89,6 +91,17 @@ pub const FEATURES: [Feature; 4] = [
         next_step: "Put CRS rule files in the [owasp] rules_dir pack and restart; manage custom \
                     rules, IP/URL lists and bot patterns through the admin API; switch CRS rules \
                     off or to log-only with overrides and POST /api/rules/reload.",
+    },
+    Feature {
+        key: CLUSTER_RATE_LIMIT_QUOTA,
+        name: "Cluster-wide rate-limit quotas",
+        state: FeatureState::NotImplemented,
+        applied_to_traffic: true,
+        summary: "Rate-limit policies and the site-wide CC limit count requests on each node \
+                  separately; nodes share no counters. A client whose requests reach n nodes \
+                  can make up to n times a policy's limit.",
+        next_step: "Policies sync to every node; size each limit per node, or route a client to \
+                    one node (sticky load balancing) where the limit must hold exactly.",
     },
 ];
 

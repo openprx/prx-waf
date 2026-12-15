@@ -62,6 +62,14 @@
       "applied_to_traffic": false,
       "summary": "Nothing fetches or loads a remote or local rule source: [[rules.sources]] is read only by `sources list`, and `rules import`, `rules update`, `rules reload` and `sources add/remove/update/sync` refuse.",
       "next_step": "Put CRS rule files in the [owasp] rules_dir pack and restart; manage custom rules, IP/URL lists and bot patterns through the admin API; switch CRS rules off or to log-only with overrides and POST /api/rules/reload."
+    },
+    {
+      "key": "cluster_rate_limit_quota",
+      "name": "Cluster-wide rate-limit quotas",
+      "state": "not_implemented",
+      "applied_to_traffic": true,
+      "summary": "Rate-limit policies and the site-wide CC limit count requests on each node separately; nodes share no counters. A client whose requests reach n nodes can make up to n times a policy's limit.",
+      "next_step": "Policies sync to every node; size each limit per node, or route a client to one node (sticky load balancing) where the limit must hold exactly."
     }
   ]
 }

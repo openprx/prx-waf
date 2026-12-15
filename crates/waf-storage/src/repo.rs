@@ -92,7 +92,8 @@ fn attack_event(host_code: &str, client_ip: &str, method: &str, path: &str, rule
 /// the projection can never drift between the list/get/insert/update paths.
 const HOST_COLUMNS: &str = "id, code, host, port, ssl, guard_status, remote_host, remote_port, \
      host(remote_ip) AS remote_ip, cert_file, key_file, remarks, start_status, exclude_url_log, \
-     is_enable_load_balance, load_balance_stage, defense_json, log_only_mode, created_at, updated_at";
+     is_enable_load_balance, load_balance_stage, defense_json, log_only_mode, created_at, updated_at, \
+     rate_limit_json";
 
 /// Column projection for every `attack_logs` read.
 ///
@@ -317,6 +318,25 @@ impl Database {
             .fetch_optional(&self.pool)
             .await?;
 
+        Ok(row)
+    }
+
+    /// Replace the rate-limit policies of site `code` (B06); `None` clears
+    /// them. `Ok(None)` when no site has that code.
+    pub async fn set_host_rate_limit(
+        &self,
+        code: &str,
+        rate_limit: Option<&serde_json::Value>,
+    ) -> Result<Option<Host>, StorageError> {
+        let sql = format!(
+            "UPDATE hosts SET rate_limit_json = $2, updated_at = NOW() WHERE code = $1 RETURNING {HOST_COLUMNS}"
+        );
+        // `HOST_COLUMNS` is a fixed column-list constant, not caller input.
+        let row = sqlx::query_as::<_, Host>(sqlx::AssertSqlSafe(sql))
+            .bind(code)
+            .bind(rate_limit)
+            .fetch_optional(&self.pool)
+            .await?;
         Ok(row)
     }
 

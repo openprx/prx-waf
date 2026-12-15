@@ -28,6 +28,11 @@ pub struct Host {
     pub log_only_mode: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// Rate-limit policies (B06), as `waf_common::rate_limit::RateLimitConfig`.
+    /// Never serialised: it holds identity secrets, and the admin API serves it
+    /// only through `GET /api/hosts/{code}/rate-limits`, masked.
+    #[serde(skip_serializing, default)]
+    pub rate_limit_json: Option<serde_json::Value>,
 }
 
 /// IP allowlist entry

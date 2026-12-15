@@ -18,6 +18,7 @@ pub mod notifications;
 pub mod notify_runtime;
 pub mod observations;
 pub mod plugins;
+pub mod rate_limits;
 pub mod rules;
 pub mod security;
 pub mod server;

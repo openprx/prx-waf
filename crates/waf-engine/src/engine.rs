@@ -156,6 +156,8 @@ pub struct WafEngine {
     /// preventing the double-counting that would otherwise occur when a request
     /// with a body is inspected again in [`inspect_body`].
     cc_check: CcCheck,
+    /// Rate-limit policies per route template and verified identity (B06).
+    rate_limit_check: crate::checks::RateLimitCheck,
     /// Bot checker handle, held **in addition to** the copy inside
     /// `header_checkers`.
     ///
@@ -345,6 +347,7 @@ impl WafEngine {
             db,
             config,
             cc_check,
+            rate_limit_check: crate::checks::RateLimitCheck::new(),
             bot_check,
             header_checkers,
             content_security: ArcSwap::from_pointee(content_security),
@@ -1388,6 +1391,25 @@ impl WafEngine {
         // ── Phase 11: CC / rate limit — single counting point ─────────────────
         if let Some(result) = self.cc_check.check(ctx) {
             return self.record_block(ctx, result, true);
+        }
+
+        // ── Phase 11b: rate-limit policies per route and identity (B06) ───────
+        // The most specific matching policy of the site counts the request; a
+        // `block` policy refuses it with 429, a `log` policy records it and
+        // lets it continue.
+        if let Some(hit) = self.rate_limit_check.check(ctx) {
+            match hit.action {
+                waf_common::rate_limit::RateLimitAction::Block => {
+                    return self.record_block_status(ctx, hit.result, 429, None, true);
+                }
+                waf_common::rate_limit::RateLimitAction::Log => {
+                    let decision = WafDecision {
+                        action: WafAction::LogOnly,
+                        result: Some(hit.result),
+                    };
+                    self.log_security_event(ctx, &decision);
+                }
+            }
         }
 
         // ── Phase 3 (deferred): URL whitelist exemption ───────────────────────

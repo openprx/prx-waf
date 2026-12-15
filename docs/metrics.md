@@ -123,22 +123,22 @@ Two known properties of the bound, both by design for now:
 | `prxwaf_detections_total` | 26 phases × 3 actions | 1 | 78 |
 | `prxwaf_degraded_requests_total` | — | 1 | 1 |
 | `prxwaf_inspection_duration_seconds` | 3 lanes | 21 (18 buckets + `+Inf` + sum + count) | 63 |
-| `prxwaf_budget_events_total` | 78 `(subsystem, limit)` pairs | 1 | 78 |
+| `prxwaf_budget_events_total` | 79 `(subsystem, limit)` pairs | 1 | 79 |
 | `prxwaf_request_body_bytes_total` | 5 classes | 1 | 5 |
 | `prxwaf_queue_depth` | 5 queues | 1 | 5 |
 | `prxwaf_db_pool` | 2 states | 1 | 2 |
 
-Total = **`28H + 316`**, where `H` = `max_host_labels`: 28 series for each of
+Total = **`28H + 317`**, where `H` = `max_host_labels`: 28 series for each of
 the `H` host slots and for each of the three fixed values `__other__`,
-`__unrouted__` and `__invalid__`, plus 232 without a host label.
+`__unrouted__` and `__invalid__`, plus 233 without a host label.
 
 | `max_host_labels` | Series |
 |--:|--:|
-| 0 (fold everything) | 316 |
-| 4 | 428 |
-| 16 | 764 |
-| **128 (default)** | **3 900** |
-| 4096 (the clamp) | 115 004 |
+| 0 (fold everything) | 317 |
+| 4 | 429 |
+| 16 | 765 |
+| **128 (default)** | **3 901** |
+| 4096 (the clamp) | 115 005 |
 
 Not in the formula: `prxwaf_tls_certificate_not_after_seconds`, one series
 per certificate the TLS listeners serve (at most 1024), which scales with
@@ -148,8 +148,8 @@ listener runs.
 The rows up to 128 are measured, not only calculated: the `waf-common` unit
 test `the_documented_series_count_is_the_exposition` builds the registry in
 process with each bound, resolves three more hostnames than the bound admits,
-and counts the sample lines of the exposition — **exactly 316, 428, 764 and
-3 900 series**, the host label values plus the three fixed values, with the
+and counts the sample lines of the exposition — **exactly 317, 429, 765 and
+3 901 series**, the host label values plus the three fixed values, with the
 extra hostnames folded into `__other__`. A family, label value or bucket added
 without updating the formula there fails that test.
 
@@ -359,6 +359,15 @@ detecting rule means it matches the requests its script fails on: often an
 unguarded call such as `query.parse_int()` on an empty query. A steady rate of
 `class=missing_name` or `class=result_type` means part of the script never
 takes effect.
+
+### Rate-limit policies
+
+`{subsystem="rate_limit", limit="key_evicted"}` counts keys (clients or
+identities) a rate-limit policy dropped because it already tracked `max_keys`
+of them. An evicted key starts again with a full bucket, so a steady rate
+during an attack means some clients' limits are being reset: raise `max_keys`
+for that policy, or look for a client minting keys. See
+[`docs/rate-limits.md`](rate-limits.md).
 
 ### The write path behind the detection
 

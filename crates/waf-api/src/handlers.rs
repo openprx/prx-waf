@@ -104,8 +104,26 @@ pub fn host_runtime_config(host: &Host, backends: &[LbBackend]) -> HostConfig {
         is_enable_load_balance: !backends.is_empty(),
         load_balance_strategy,
         backends,
+        rate_limit: stored_rate_limit(&host.code, host.rate_limit_json.as_ref()),
         ..HostConfig::default()
     }
+}
+
+/// The rate-limit policies stored for site `host_code` (B06).
+///
+/// A document that cannot be read is reported at ERROR and read as no policies: it was not
+/// written by the admin API, which validates what it stores.
+pub fn stored_rate_limit(host_code: &str, stored: Option<&Value>) -> waf_common::rate_limit::RateLimitConfig {
+    let Some(stored) = stored else {
+        return waf_common::rate_limit::RateLimitConfig::default();
+    };
+    serde_json::from_value(stored.clone()).unwrap_or_else(|e| {
+        tracing::error!(
+            host_code,
+            "rate_limit_json of this site cannot be read; its rate-limit policies are not enforced: {e}"
+        );
+        waf_common::rate_limit::RateLimitConfig::default()
+    })
 }
 
 /// The live pool of site `host_code` from its `lb_backends` rows.
@@ -516,7 +534,7 @@ pub async fn delete_host(State(state): State<Arc<AppState>>, Path(id): Path<Uuid
 /// The write that preceded this is stored whatever happens here; the answer
 /// says whether it is also live. A failure to read the site back is reported
 /// as not applied, never as applied.
-async fn apply_site(state: &AppState, code: &str) -> RuntimeApply {
+pub(crate) async fn apply_site(state: &AppState, code: &str) -> RuntimeApply {
     // A site's `cert_file` / `key_file` are a certificate source of the TLS
     // listeners; the reload runs in the background and is cheap when nothing
     // changed.
@@ -1780,6 +1798,7 @@ mod tests {
             log_only_mode,
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            rate_limit_json: None,
         }
     }
 
@@ -1882,6 +1901,7 @@ mod backend_projection_tests {
             log_only_mode: false,
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            rate_limit_json: None,
         }
     }
 

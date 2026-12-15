@@ -654,13 +654,19 @@ pub enum BudgetEvent {
     /// or Log rule then matches (fails closed); an Allow rule does not.
     /// **Unit: script evaluations.**
     CustomRuleScriptFailure,
+
+    // ── §1.4 rate-limit policies ─────────────────────────────────────────────
+    /// A rate-limit policy (B06) tracked as many keys as its `max_keys` and
+    /// dropped the state of one to make room for a new one; that key starts
+    /// again with a full bucket. **Unit: evicted keys.**
+    RateLimitKeyEvicted,
 }
 
 impl BudgetEvent {
     /// Every variant, in declaration order. The exposition walks this, so a new
     /// variant appears in `/metrics` (at zero) the moment it is added — a
     /// counter an operator has never seen fire still has to be graphable.
-    const ALL: [Self; 78] = [
+    const ALL: [Self; 79] = [
         Self::HeaderValueCountExceeded,
         Self::HeaderFoldBytesExceeded,
         Self::DuplicateHost,
@@ -739,6 +745,7 @@ impl BudgetEvent {
         Self::MultipartPartCharset,
         Self::RequestBodyCharset,
         Self::CustomRuleScriptFailure,
+        Self::RateLimitKeyEvicted,
     ];
 
     const fn index(self) -> usize {
@@ -837,6 +844,7 @@ impl BudgetEvent {
             Self::UnverifiedUpgradeResponse => ("upstream_response", "unverified_upgrade"),
             Self::CacheBypassRoutingHeader => ("response_cache", "routing_header_bypass"),
             Self::CustomRuleScriptFailure => ("custom_rule", "script_failure"),
+            Self::RateLimitKeyEvicted => ("rate_limit", "key_evicted"),
             Self::BodyDataLimitReject => ("request_body", "data_limit_reject"),
             Self::BodyDataLimitForward => ("request_body", "data_limit_forward"),
             Self::CrsBodyDeadline => ("crs", "body_deadline_ms"),
@@ -2672,15 +2680,15 @@ mod tests {
         assert_eq!(distinct, 19, "16 bounded hosts plus the three fixed slots");
     }
 
-    /// `docs/metrics.md` gives the worst case as `28H + 316` series, `H` being
+    /// `docs/metrics.md` gives the worst case as `28H + 317` series, `H` being
     /// `max_host_labels`: 28 per host label value (4 request actions, 5 status
     /// classes, 19 duration samples) for `H` hosts plus the fixed `__other__`,
-    /// `__unrouted__` and `__invalid__`, and 232 without a host label. Counted
+    /// `__unrouted__` and `__invalid__`, and 233 without a host label. Counted
     /// here on the real exposition, with more hostnames than the bound admits,
     /// so the documented figures and the code cannot drift apart.
     #[test]
     fn the_documented_series_count_is_the_exposition() {
-        for (bound, documented) in [(0, 316), (4, 428), (16, 764), (128, 3_900)] {
+        for (bound, documented) in [(0, 317), (4, 429), (16, 765), (128, 3_901)] {
             let m = Metrics::new(bound);
             for i in 0..bound + 3 {
                 m.state.hosts.resolve(&format!("host-{i}.example"));
@@ -2690,7 +2698,7 @@ mod tests {
                 .lines()
                 .filter(|line| !line.is_empty() && !line.starts_with('#'))
                 .count();
-            assert_eq!(series, 28 * bound + 316, "max_host_labels = {bound}");
+            assert_eq!(series, 28 * bound + 317, "max_host_labels = {bound}");
             assert_eq!(series, documented, "the docs/metrics.md row for {bound}");
         }
     }

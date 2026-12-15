@@ -158,6 +158,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // Hosts
         .route("/api/hosts", post(create_host))
         .route("/api/hosts/{id}", put(update_host).delete(delete_host))
+        // Rate-limit policies of a site (B06). Reads are admin-only too: they
+        // map where the limits are and list API key digests.
+        .route(
+            "/api/rate-limits/{host_code}",
+            get(crate::rate_limits::get_rate_limits).put(crate::rate_limits::put_rate_limits),
+        )
         // IP / URL lists
         .route("/api/allow-ips", post(create_allow_ip))
         .route("/api/allow-ips/{id}", delete(delete_allow_ip))

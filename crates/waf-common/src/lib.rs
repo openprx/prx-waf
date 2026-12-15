@@ -6,6 +6,7 @@ pub mod features;
 pub mod metrics;
 pub mod net;
 pub mod notify;
+pub mod rate_limit;
 pub mod types;
 pub mod url_validator;
 

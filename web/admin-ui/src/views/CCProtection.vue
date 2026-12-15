@@ -55,6 +55,121 @@
           </div>
         </div>
       </div>
+
+      <!-- Rate-limit policies (B06) -->
+      <div class="bg-white rounded-xl shadow-sm p-4 mt-6">
+        <div class="flex flex-wrap items-center justify-between gap-3 mb-1">
+          <h3 class="text-sm font-semibold text-gray-700">{{ $t('ccProtection.rateLimits') }}</h3>
+          <label class="flex items-center gap-2 text-sm">
+            <span class="text-gray-600">{{ $t('ccProtection.site') }}</span>
+            <select v-model="rlHost" @change="loadRateLimits" class="input text-sm" :aria-label="$t('ccProtection.site')">
+              <option value="">{{ $t('ccProtection.selectSite') }}</option>
+              <option v-for="h in hosts" :key="h.code" :value="h.code">{{ h.host }}:{{ h.port }} ({{ h.code }})</option>
+            </select>
+          </label>
+        </div>
+        <p class="text-xs text-gray-500 mb-3">{{ $t('ccProtection.rateLimitsIntro') }}</p>
+
+        <template v-if="rlHost">
+          <div class="overflow-x-auto">
+            <table class="w-full text-xs">
+              <thead>
+                <tr class="text-left text-gray-500">
+                  <th class="py-1 pr-2">{{ $t('ccProtection.enabledPolicy') }}</th>
+                  <th class="py-1 pr-2">{{ $t('ccProtection.policyName') }}</th>
+                  <th class="py-1 pr-2">{{ $t('ccProtection.methods') }}</th>
+                  <th class="py-1 pr-2">{{ $t('ccProtection.path') }}</th>
+                  <th class="py-1 pr-2">{{ $t('ccProtection.keyBy') }}</th>
+                  <th class="py-1 pr-2">{{ $t('ccProtection.requests') }}</th>
+                  <th class="py-1 pr-2">{{ $t('ccProtection.windowSecs') }}</th>
+                  <th class="py-1 pr-2">{{ $t('ccProtection.burst') }}</th>
+                  <th class="py-1 pr-2">{{ $t('ccProtection.action') }}</th>
+                  <th class="py-1 pr-2">{{ $t('ccProtection.maxKeys') }}</th>
+                  <th class="py-1"><span class="sr-only">{{ $t('ccProtection.remove') }}</span></th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="(p, i) in policies" :key="i" class="align-top">
+                  <td class="py-1 pr-2"><input type="checkbox" v-model="p.enabled" :aria-label="$t('ccProtection.enabledPolicy')" /></td>
+                  <td class="py-1 pr-2"><input v-model="p.name" class="input text-xs w-28" :aria-label="$t('ccProtection.policyName')" /></td>
+                  <td class="py-1 pr-2"><input v-model="p.methods" placeholder="GET, POST" class="input text-xs w-24" :aria-label="$t('ccProtection.methods')" /></td>
+                  <td class="py-1 pr-2"><input v-model="p.path" placeholder="/api/users/{id}" class="input text-xs w-48 font-mono" :aria-label="$t('ccProtection.path')" /></td>
+                  <td class="py-1 pr-2">
+                    <select v-model="p.key" class="input text-xs" :aria-label="$t('ccProtection.keyBy')">
+                      <option value="ip">{{ $t('ccProtection.keyIp') }}</option>
+                      <option value="identity">{{ $t('ccProtection.keyIdentity') }}</option>
+                    </select>
+                  </td>
+                  <td class="py-1 pr-2"><input v-model.number="p.requests" type="number" min="1" class="input text-xs w-20" :aria-label="$t('ccProtection.requests')" /></td>
+                  <td class="py-1 pr-2"><input v-model.number="p.window_secs" type="number" min="1" class="input text-xs w-20" :aria-label="$t('ccProtection.windowSecs')" /></td>
+                  <td class="py-1 pr-2"><input v-model.number="p.burst" type="number" min="1" class="input text-xs w-20" :aria-label="$t('ccProtection.burst')" /></td>
+                  <td class="py-1 pr-2">
+                    <select v-model="p.action" class="input text-xs" :aria-label="$t('ccProtection.action')">
+                      <option value="block">{{ $t('ccProtection.actionBlock') }}</option>
+                      <option value="log">{{ $t('ccProtection.actionLog') }}</option>
+                    </select>
+                  </td>
+                  <td class="py-1 pr-2"><input v-model.number="p.max_keys" type="number" min="1" class="input text-xs w-24" :aria-label="$t('ccProtection.maxKeys')" /></td>
+                  <td class="py-1">
+                    <button @click="policies.splice(i, 1)" class="text-red-500 flex items-center" :aria-label="$t('ccProtection.remove')" :title="$t('ccProtection.remove')">
+                      <X :size="14" />
+                    </button>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+            <p v-if="!policies.length" class="text-xs text-gray-400 text-center py-2">{{ $t('ccProtection.noPolicies') }}</p>
+          </div>
+          <button @click="addPolicy" class="text-xs text-blue-600 mt-2">{{ $t('ccProtection.addPolicy') }}</button>
+
+          <h4 class="text-xs font-semibold text-gray-700 mt-4 mb-2">{{ $t('ccProtection.identity') }}</h4>
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div class="space-y-2">
+              <label class="block text-xs text-gray-600">{{ $t('ccProtection.apiKeyHeader') }}
+                <input v-model="identity.api_key_header" placeholder="x-api-key" class="input text-sm w-full font-mono" />
+              </label>
+              <div class="text-xs text-gray-600">{{ $t('ccProtection.apiKeys') }}</div>
+              <div v-for="(k, i) in apiKeys" :key="i" class="flex items-center gap-2">
+                <input v-model="k.id" :placeholder="$t('ccProtection.apiKeyId')" class="input text-xs w-32" :aria-label="$t('ccProtection.apiKeyId')" />
+                <span v-if="k.sha256 && !k.key" class="text-xs text-gray-500 font-mono" :title="k.sha256">{{ k.sha256.slice(0, 12) }}… {{ $t('ccProtection.apiKeyStored') }}</span>
+                <input v-else v-model="k.key" type="password" autocomplete="new-password" :placeholder="$t('ccProtection.apiKeyValue')" class="input text-xs flex-1" :aria-label="$t('ccProtection.apiKeyValue')" />
+                <button @click="apiKeys.splice(i, 1)" class="text-red-500 flex items-center" :aria-label="$t('ccProtection.remove')" :title="$t('ccProtection.remove')">
+                  <X :size="14" />
+                </button>
+              </div>
+              <button @click="apiKeys.push({ id: '', sha256: '', key: '' })" class="text-xs text-blue-600">{{ $t('ccProtection.addApiKey') }}</button>
+              <label class="block text-xs text-gray-600">{{ $t('ccProtection.hmacSecret') }}
+                <input v-model="identity.api_key_hmac_secret" type="password" autocomplete="new-password" class="input text-sm w-full" />
+              </label>
+            </div>
+            <div class="space-y-2">
+              <label class="block text-xs text-gray-600">{{ $t('ccProtection.jwtAlgorithm') }}
+                <select v-model="jwt.algorithm" class="input text-sm w-full">
+                  <option value="">{{ $t('ccProtection.jwtNone') }}</option>
+                  <option v-for="a in jwtAlgorithms" :key="a" :value="a">{{ a }}</option>
+                </select>
+              </label>
+              <template v-if="jwt.algorithm">
+                <label class="block text-xs text-gray-600">{{ $t('ccProtection.jwtKey') }}
+                  <input v-if="jwt.algorithm.startsWith('HS')" v-model="jwt.key" type="password" autocomplete="new-password" class="input text-sm w-full" />
+                  <textarea v-else v-model="jwt.key" rows="3" class="input text-xs w-full font-mono" placeholder='{"kty":"RSA","n":"…","e":"AQAB"}'></textarea>
+                </label>
+                <label class="block text-xs text-gray-600">{{ $t('ccProtection.jwtIssuer') }}
+                  <input v-model="jwt.issuer" class="input text-sm w-full" />
+                </label>
+                <label class="block text-xs text-gray-600">{{ $t('ccProtection.jwtAudience') }}
+                  <input v-model="jwt.audience" class="input text-sm w-full" />
+                </label>
+              </template>
+            </div>
+          </div>
+
+          <div class="flex items-center gap-3 mt-4">
+            <button @click="saveRateLimits" :disabled="rlSaving" class="btn-primary text-sm">{{ $t('ccProtection.saveRateLimits') }}</button>
+            <span v-if="rlMessage" role="status" :class="rlError ? 'text-red-600' : 'text-green-600'" class="text-xs">{{ rlMessage }}</span>
+          </div>
+        </template>
+      </div>
     </div>
   </Layout>
 </template>
@@ -63,7 +178,7 @@
 import { ref, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { X } from 'lucide-vue-next'
-import { ccApi } from '../api'
+import { ccApi, hostsApi } from '../api'
 import Layout from '../components/Layout.vue'
 
 const { t } = useI18n()
@@ -93,5 +208,127 @@ async function saveHotlink() {
   alert(t('ccProtection.hotlinkSaved'))
 }
 
-onMounted(load)
+// ─── Rate-limit policies (B06) ───────────────────────────────────────────────
+
+interface PolicyRow {
+  name: string
+  enabled: boolean
+  methods: string
+  path: string
+  key: 'ip' | 'identity'
+  requests: number | null
+  window_secs: number | null
+  burst: number | null
+  action: 'block' | 'log'
+  max_keys: number | null
+}
+interface ApiKeyRow { id: string; sha256: string; key: string }
+
+const jwtAlgorithms = ['HS256', 'HS384', 'HS512', 'RS256', 'RS384', 'RS512', 'PS256', 'PS384', 'PS512', 'ES256', 'ES384', 'EdDSA']
+const hosts = ref<any[]>([])
+const rlHost = ref('')
+const policies = ref<PolicyRow[]>([])
+const apiKeys = ref<ApiKeyRow[]>([])
+const identity = ref({ api_key_header: '', api_key_hmac_secret: '' })
+const jwt = ref({ algorithm: '', key: '', issuer: '', audience: '' })
+const rlSaving = ref(false)
+const rlMessage = ref('')
+const rlError = ref(false)
+
+function addPolicy() {
+  policies.value.push({
+    name: '', enabled: true, methods: '', path: '/', key: 'ip',
+    requests: 60, window_secs: 60, burst: null, action: 'block', max_keys: null,
+  })
+}
+
+async function loadHosts() {
+  const r = await hostsApi.list()
+  hosts.value = r.data.data ?? []
+}
+
+async function loadRateLimits() {
+  rlMessage.value = ''
+  if (!rlHost.value) return
+  const r = await ccApi.getRateLimits(rlHost.value)
+  const cfg = r.data.data?.rate_limit ?? {}
+  policies.value = (cfg.policies ?? []).map((p: any): PolicyRow => ({
+    name: p.name,
+    enabled: p.enabled !== false,
+    methods: (p.methods ?? []).join(', '),
+    path: p.path,
+    key: p.key ?? 'ip',
+    requests: p.requests,
+    window_secs: p.window_secs ?? 60,
+    burst: p.burst ?? null,
+    action: p.action ?? 'block',
+    max_keys: p.max_keys ?? null,
+  }))
+  const id = cfg.identity ?? {}
+  identity.value = { api_key_header: id.api_key_header ?? '', api_key_hmac_secret: id.api_key_hmac_secret ?? '' }
+  apiKeys.value = (id.api_keys ?? []).map((k: any) => ({ id: k.id, sha256: k.sha256 ?? '', key: '' }))
+  jwt.value = {
+    algorithm: id.jwt?.algorithm ?? '',
+    key: id.jwt?.key ?? '',
+    issuer: id.jwt?.issuer ?? '',
+    audience: id.jwt?.audience ?? '',
+  }
+}
+
+// Empty optional fields are left out, so the server applies its defaults.
+function payload() {
+  const num = (v: number | null) => (typeof v === 'number' && Number.isFinite(v) ? v : undefined)
+  const out: any = {
+    policies: policies.value.map((p) => ({
+      name: p.name.trim(),
+      enabled: p.enabled,
+      methods: p.methods.split(',').map((m) => m.trim()).filter(Boolean),
+      path: p.path.trim(),
+      key: p.key,
+      requests: num(p.requests),
+      window_secs: num(p.window_secs),
+      burst: num(p.burst),
+      action: p.action,
+      max_keys: num(p.max_keys),
+    })),
+    identity: {} as any,
+  }
+  if (identity.value.api_key_header.trim()) out.identity.api_key_header = identity.value.api_key_header.trim()
+  const keys = apiKeys.value
+    .filter((k) => k.id.trim())
+    .map((k) => (k.key ? { id: k.id.trim(), key: k.key } : { id: k.id.trim(), sha256: k.sha256 }))
+  if (keys.length) out.identity.api_keys = keys
+  if (identity.value.api_key_hmac_secret) out.identity.api_key_hmac_secret = identity.value.api_key_hmac_secret
+  if (jwt.value.algorithm) {
+    out.identity.jwt = {
+      algorithm: jwt.value.algorithm,
+      key: jwt.value.key,
+      issuer: jwt.value.issuer.trim() || undefined,
+      audience: jwt.value.audience.trim() || undefined,
+    }
+  }
+  return out
+}
+
+async function saveRateLimits() {
+  rlSaving.value = true
+  rlMessage.value = ''
+  try {
+    await ccApi.putRateLimits(rlHost.value, payload())
+    rlError.value = false
+    rlMessage.value = t('ccProtection.rateLimitsSaved')
+    await loadRateLimits()
+    rlMessage.value = t('ccProtection.rateLimitsSaved')
+  } catch (e: any) {
+    rlError.value = true
+    rlMessage.value = t('ccProtection.rateLimitsError', { msg: e?.response?.data?.error ?? String(e) })
+  } finally {
+    rlSaving.value = false
+  }
+}
+
+onMounted(() => {
+  load()
+  loadHosts()
+})
 </script>

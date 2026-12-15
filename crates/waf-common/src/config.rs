@@ -1846,6 +1846,10 @@ pub struct HostEntry {
     /// writing the `hosts` row by hand.
     #[serde(default)]
     pub block_page_template: Option<String>,
+    /// Rate-limit policies per route template and verified identity
+    /// (`[hosts.rate_limit]`, B06). See [`crate::rate_limit`].
+    #[serde(default)]
+    pub rate_limit: crate::rate_limit::RateLimitConfig,
 }
 
 impl HostEntry {
@@ -1890,6 +1894,7 @@ impl HostEntry {
             // Custom block page from the config file. `None` keeps the built-in
             // template, which is what every config file has rendered so far.
             block_page_template: self.block_page_template.clone(),
+            rate_limit: self.rate_limit.clone(),
             ..crate::types::HostConfig::default()
         }
     }
