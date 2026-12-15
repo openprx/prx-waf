@@ -4,7 +4,7 @@ description: PRX-WAF, a Pingora-based web application firewall, as a standalone 
 type: application
 # The chart's own version; appVersion is the image tag deployed by default.
 version: 0.1.0
-appVersion: "0.3.2"
+appVersion: "0.4.0"
 home: https://sylvode.org
 sources:
   - https://github.com/openprx/prx-waf

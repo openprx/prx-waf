@@ -18,6 +18,1026 @@ a merge conflict that was committed to `main` with its markers intact. See
 
 ---
 
+## [0.4.0] — 2026-12-15
+
+This release fixes two command-injection detection vulnerabilities, each published as a GitHub Security Advisory and listed under Security below, and adds the management features that running the WAF for several teams needs: roles scoped per site with teams, OpenID Connect sign-in and optional two-person approval; an OpenAPI contract per site; rate-limit policies per route and verified identity; an interactive challenge; signed CRS rule packs installed without a restart; a certificate per name (SNI) with reload; declarative configuration with drift reports and a Helm chart; backup and restore; cluster policy generations with acknowledgement and rollback; and tuning tools for the OWASP CRS and the semantic lane. Every deployment of 0.3.2 or earlier should upgrade.
+
+The first start of 0.4.0 applies twelve database migrations and rewrites some account roles, and 0.3.2 cannot start on the migrated database. Some configurations that 0.3.2 accepted are refused, some admin API answers change, and custom rules behave differently where they fail. Read "Breaking Changes" and its upgrade steps before you upgrade, and take a backup first.
+
+### Breaking Changes
+
+Each item says what to do. The entries under Security, Added, Changed and Fixed give the details.
+
+- **HTTP/3 now serves a site with the same runtime as HTTP/1.1 and HTTP/2,
+  and `[proxy.upstream_timeouts] write_ms` with HTTP/3 enabled is refused at
+  config load.** The HTTP/3 forwarder dialled each site's `remote_host`
+  directly: a site's backend pool, the response cache and the response-phase
+  detectors were all skipped on HTTP/3. It now picks the upstream through the
+  same pool selection (strategies, health state, resolved addresses), reads
+  and stores the shared response cache (one key space, so a page cached over
+  HTTPS/1.1 is a hit over HTTP/3 and the other way round), runs the same
+  response checks (in enforce mode a flagged response is a 403), answers
+  `GET /health`, and writes the same `Request completed` line. `write_ms` has
+  no equivalent in the HTTP/3 forwarder and used to be warned about and not
+  enforced; a configuration that sets it while HTTP/3 is enabled now fails to
+  load. Remove `write_ms` (`read_ms` and `connect_ms` bound a stalled upstream
+  on every protocol) or turn HTTP/3 off. The full protocol matrix is in
+  `docs/protocol-matrix.md`.
+
+- **Installs whose configuration file is not in the install tree must say
+  where the CRS pack and the rule directory are.** `[owasp] rules_dir` and
+  `[rules] dir` are now resolved against the directory that holds the
+  configuration file, no longer against the working directory, and a missing
+  CRS pack is no longer replaced by the small embedded set: the CRS then runs
+  empty, startup logs an ERROR, and the new `GET /ready` answers `503`. The
+  shipped systemd unit (configuration in `/etc/prx-waf`, install in
+  `/opt/prx-waf`) now sets `PRXWAF_OWASP_RULES_DIR` and `PRXWAF_RULES_DIR`;
+  if you run your own unit or a copy of the 0.3.2 one, set both, or set
+  `[owasp] rules_dir` and `[rules] dir` to absolute paths. The release
+  tarball, both container images and every compose file need no change.
+  `[[rules.sources]]` is not read and logs a warning; external CRS packs now
+  come as signed rule packs (`[rule_packs]`).
+
+- **In a cluster, write through the Main.** Every write route of the admin API
+  answers `409 {"code": "cluster_not_main"}` on a node that is not the Main.
+  Point scripts and the admin UI that wrote through a worker at the Main.
+
+- **Custom rules: check failing scripts before you upgrade.** A Block,
+  Challenge or Log rule whose script fails on a request now matches (0.3.2 let
+  the request through), so a rule that fails on ordinary requests blocks them
+  after the upgrade. Search the logs of the running 0.3.2 for `Rhai script
+  error` and fix or disable each rule it names. Allow rules stored with an
+  empty script stay inactive until they are saved again; Block, Challenge and
+  Log rules stored with an empty script now take effect through their
+  conditions. Conditions now also read the percent-decoded value, and an
+  Allow rule matches less: check Allow rules that relied on a raw spelling or
+  on a `starts_with` path condition that crosses a segment boundary. A new or
+  changed rule needs a name and a value in every condition other than `eq`
+  and `ne` (`400` otherwise), and its script may be at most 4 KiB and may not
+  use `eval` or `try`.
+
+- **Custom rules with action `challenge` now challenge.** A matching browser
+  navigation gets a proof-of-work page and passes once it is solved; every
+  other matching request gets the site's non-interactive policy, which
+  blocks as before unless the site's challenge settings say otherwise. Set
+  `PRXWAF_CHALLENGE_SECRET` to the same value on every node; without it each
+  process signs clearance cookies with a random secret of its own, so a
+  clearance does not survive a restart or move to another node.
+
+- **Admin accounts: roles are checked on every route.** Migration 0023 turns
+  the role `user` into `viewer` and every role other than `admin`,
+  `site_admin`, `operator`, `viewer` and `member` into `member`, which holds
+  no right outside its teams. A `viewer` reads sites, their lists and their
+  events, but not site policy, settings or the audit trail, which every
+  account could read in 0.3.2. Before upgrading, list the accounts and their
+  roles (`SELECT username, role FROM admin_users;`), and afterwards give each
+  account the role it needs (`docs/access-control.md`). Wrong two-factor
+  codes on `POST /api/account/totp/verify` and `/disable` are answered `400`
+  (was `401`), and five wrong codes in a row lock the second factor for 15
+  minutes (`429`).
+
+- **Admin API refusals.** Uploading or enabling a WASM plugin and creating a
+  reverse tunnel answer `422`: neither acts on traffic. A site or backend
+  whose upstream host does not resolve from the node is refused with `400`.
+  A custom-rule update can name the version it was based on
+  (`expected_version`) and gets `409` when the rule has changed since.
+
+- **URL allow and deny rules read paths the way origins do.** Deny rules now
+  ignore letter case and also match the path with `;` parameters removed,
+  `\` read as `/`, `%uXXXX` escapes decoded and a trailing `/` dropped. An
+  allow `Prefix` pattern now ends at a path-segment boundary, and an allow rule
+  no longer exempts a path that holds `;`, a `%uXXXX` escape or percent-encoded
+  bytes that are not UTF-8. Check allow rules that relied on matching across
+  a segment boundary or a `;jsessionid=` suffix: such requests are now
+  inspected.
+
+- **Possible new matches on benign traffic.** The built-in command-injection
+  detector now reads commands behind long runs of shell prefixes, behind a
+  separator with blanks in front of it, behind words that run the command
+  behind them, and in brace-built command names; the two Security entries
+  below list the benign text known to match. A request body sent without a
+  `Content-Type` is now also scored by the CRS rules that read parameters, as
+  a form field is. Where a CRS rule matches legitimate traffic, use the
+  per-rule overrides (`prx-waf rules disable <rule id>`, with `--log-only` to
+  keep auditing it); the built-in detectors can be turned off for one host
+  only as a whole, with the `sqli`, `xss`, `rce` and `dir_traversal` defense
+  settings. Two CRS translation differences that over-blocked are fixed, and
+  the CRS rules that read the raw request URI now also read its query (see
+  Fixed).
+
+Upgrade steps:
+
+1. **Back up the database with 0.3.2.** 0.3.2 has no `prx-waf backup`; take a
+   `pg_dump` (with the shipped compose file:
+   `docker compose exec -T postgres pg_dump -U prx_waf -Fc prx_waf > pre-0.4.0.dump`).
+   Migrations are forward only: 0.3.2 refuses to start on a database that
+   0.4.0 has migrated, so the way back is to drop the schema, restore this
+   dump with `pg_restore` and start 0.3.2 again (the commands are in
+   `docs/disaster-recovery.md`, "Roll back an upgrade"). Changes made between
+   the upgrade and such a restore are lost. From 0.4.0 on, `prx-waf backup` and
+   `prx-waf restore` take this role (`docs/disaster-recovery.md`).
+2. **Plan for the migrations.** The first start of 0.4.0 (or
+   `prx-waf migrate`, or the Helm chart's migration hook) applies migrations
+   0017 to 0028 before the node serves traffic:
+   - 0017 adds `custom_rules.version` (existing rules start at 1);
+   - 0018 adds the two-factor lock columns to `admin_users`;
+   - 0019 and 0020 add `hosts.rate_limit_json` and `hosts.challenge_json`;
+   - 0021 and 0028 add `policy_history` and `policy_generations` for cluster
+     rollback;
+   - 0022 adds three columns and an index to `semantic_observations`, and the
+     tables `semantic_observation_labels` and `semantic_policy_versions`;
+   - 0023 adds the OIDC columns to `admin_users`, `audit_log.host_code` with
+     an index, and the tables `teams`, `team_members`, `team_sites` and
+     `approvals`, and rewrites roles as described above;
+   - 0024 adds the deletion ledger `data_deletions`;
+   - 0025 adds `api_specs`, `api_policy_versions` and
+     `api_endpoint_inventory`;
+   - 0026 adds `security_event_labels`, `tuning_suggestions` and an index on
+     `security_events`;
+   - 0027 adds `config_revisions`.
+
+   Three indexes are built on existing tables (`semantic_observations`,
+   `audit_log`, `security_events`) and hold writes to them while they are
+   built, for a time that grows with those tables; on a large event store, run
+   `prx-waf migrate` in a maintenance window before starting the new version.
+   A node with a database of its own (a worker that does not share the
+   Main's) migrates its database when it starts.
+3. **Upgrade the whole cluster.** Stop every node, start the Main on 0.4.0,
+   then the workers. Do not run the cluster on both versions.
+4. **Review the configuration** for the items above (`write_ms` with HTTP/3,
+   the rule directories, `PRXWAF_CHALLENGE_SECRET`), and restart each node
+   after you change its configuration file. Use a restart, not
+   `systemctl reload`, which this release does not support. The Linux
+   release tarballs need glibc 2.38 or later (Ubuntu 24.04, Debian 13); on an
+   older system, run the container image instead.
+5. **After the start,** check `GET /ready` (`200` once the database answers
+   and the CRS pack is complete), `GET /api/custom-rules` for rules with
+   `runtime.applied = false`, the WARN lines naming custom rules that are
+   skipped, inactive or missing a name or value, and the accounts' roles.
+
+### Security
+
+In short:
+
+- **High: command injection behind long runs of shell prefixes, and behind
+  some forms of them, passed the built-in command-injection detector
+  ([GHSA-j95r-j2pp-h2rr](https://github.com/openprx/prx-waf/security/advisories/GHSA-j95r-j2pp-h2rr)).**
+  0.3.2 read the prefixes a shell reads in front of a command (subshells,
+  assignments, redirections and command-modifier words) only up to a limit on
+  their number and length, and not in some of their forms. The detector now
+  reads them at any count and length, and a run of them it cannot read within
+  its linear bound counts as a command.
+- **High: command injection behind a blank-padded separator, a
+  command-running word or a brace-built command name passed the built-in
+  command-injection detector
+  ([GHSA-4cx4-4c89-mmf7](https://github.com/openprx/prx-waf/security/advisories/GHSA-4cx4-4c89-mmf7)).**
+  The detector now recognises a command with a command-like argument behind
+  a separator with blanks in front of it, reads past shell builtins, some
+  shell keywords, and programs that execute their operands, and reads a
+  command name built by brace expansion as a shell does.
+
+Both were found by the project's own security audit. The following are also
+fixed in this release, without an advisory of their own because they need a
+custom rule or URL list written by an operator, an option that is off by
+default, or an admin account, or because the WAF behaved as upstream CRS does:
+custom rules that compared only the raw request and Allow rules that reached
+past their scope, custom-rule scripts without resource bounds and `parse_json`
+evaluating request text passed to it, URL allow and deny lists that read paths
+differently from origins, request bodies without a `Content-Type` that the CRS
+parameter rules did not read, response checks skipped on HTTP/3 (see Breaking
+Changes), and the admin UI's missing two-factor sign-in with no lock on wrong
+codes.
+
+**Update to GHSA-m23v-3hrx-wjfr and GHSA-38f4-gh2w-97gp.** GHSA-m23v-3hrx-wjfr
+says that 0.3.1 added detection of commands disguised by shell quoting and
+empty expansions, and behind runs of blanks around a separator. In 0.3.1 and
+0.3.2 a disguised command name was recognised only right behind the
+separator, not behind shell prefixes, and a command behind a separator with
+blanks or tabs in front of it only in a few forms. GHSA-38f4-gh2w-97gp says
+that 0.3.2 recognises a command behind a value of several words; with blanks in
+front of the separator it did so only in a few forms. Both advisories now
+carry this note and point to the two advisories above. Their affected and
+patched versions are unchanged.
+
+In detail:
+
+- **The built-in command-injection detector now reads the prefixes a shell
+  reads in front of a command at any count and length.** The subshells and
+  brace groups, pipeline negations, variable assignments, redirections and
+  command-modifier words (with their options) that stand between a separator
+  and a command were read only within bounds on their number, their length
+  and the separators they hold, so a command written behind a long enough
+  run of them was not recognised, in a query string as well as in a body, a
+  form field, a JSON member or a header. The detector now reads them at any
+  count and length, and a run of them that it cannot read within its linear
+  bound, because it overlaps an earlier long run, counts as a command. It
+  also reads a redirection whose descriptor is a name in braces, recognises
+  a command with a brace expansion glued to its name and an argument behind
+  it inside a subshell, and reads past prefixes that hold a quoted part of
+  punctuation glued into a word or a backslash in front of an `n` or `r`,
+  behind which it recognises a command with an option, path or URL argument.
+  This supersedes the previous release's statement that the prefixes are
+  read within the same bounds as for a disguised command name; its statement
+  that the detector asks the same of the command behind the prefixes as
+  right behind the separator holds behind prefixes that hold no such quoted
+  punctuation or backslash. Some benign text is known to match: a long list
+  of assignments joined by escaped separators, followed by a word. The
+  detector stays linear in the input.
+
+- **The built-in command-injection detector now recognises three more ways of
+  writing a command behind a separator.** A command written with blanks in
+  front of the separator (`;`, `&`, `&&`, `||`, or a pipe behind a value-like
+  head), behind a head of several words or behind an earlier command, was
+  recognised only in some carriers and for some arguments; the detector now
+  recognises it in every carrier when the command carries an argument that
+  looks like a command's (a flag, a path, a dot or home path, a dotted file
+  or host name, or an address behind a network command). A command written
+  behind a word that runs the command behind it (shell builtins, some shell
+  keywords, and programs that execute their operands) was not read past that
+  word; the detector now reads a list of such words, each with its options,
+  operands and quoted command strings, and an option that only describes a
+  command ends the reading. A command name built by brace expansion, or with
+  an unset braced parameter inside it, was not
+  recognised; the detector now reads such a word as the shell's first
+  expansion word, and a whole command written as one brace list counts when
+  one alternative is empty, the name is one that only a command has, or the
+  other alternatives form a command-like argument. Some benign text is known
+  to match: a shell command line written with blanks around its separators
+  in which a command carries such an argument, and a brace list in text
+  whose first alternative is a name only a command has. The detector stays
+  linear in the input.
+
+- **Custom rules now compare decoded request fields, and an Allow rule no
+  longer reaches past its scope.** Conditions read the raw request, so a rule
+  written against the plain spelling of a value missed its percent-encoded or
+  path-normalised forms, and an Allow rule, which skips CRS, could match a path
+  the origin resolved outside the rule's prefix. Block, Challenge and Log rules
+  now test `query`, `body` and `cookie` conditions on the raw and on the
+  percent-decoded value, and `path` conditions on every form the URL deny list
+  tests; negated operators (`ne`, `not_contains`, `not_in_list`) read the field
+  as before, so they block no more ordinary traffic than they did. An Allow rule
+  now matches only when every condition holds for every one of those readings,
+  its `starts_with` and `starts_with_ci` path conditions end at a path-segment
+  boundary unless the value ends in `/`, and it never matches a path the URL
+  allow list treats as ambiguous, whatever its conditions or script say; a
+  request it no longer matches is inspected as usual. The new operators
+  `contains_ci`, `not_contains_ci`, `starts_with_ci`, `ends_with_ci`,
+  `in_list_ci` and `not_in_list_ci` ignore ASCII letter case; the existing
+  operators are unchanged (`eq` and `ne` already ignored it).
+
+- **Custom-rule scripts no longer evaluate request data passed to
+  `parse_json`.** Custom-rule scripts that passed a request field to
+  `parse_json` evaluated script expressions contained in that field, a
+  behaviour of the scripting library's JSON reader that has since been fixed
+  upstream, so a client could make such a rule hold a worker thread.
+  `parse_json` in scripts now reads only standard JSON and never evaluates its
+  input. Only rules whose script calls `parse_json` on request data were
+  affected.
+
+- **Custom-rule scripts are compiled once and run in a bounded sandbox, and a
+  Block, Challenge or Log rule whose script fails now matches.** A script was
+  parsed again on every request, could allocate memory without a limit, could
+  hold a worker thread with `sleep`, and logged a warning for every request on
+  which it failed. Scripts are now compiled when the rule is loaded and run
+  under a limit of 10,000 interpreter operations per evaluation (was 100,000),
+  not counting the calls a closure makes for each element of an array (`filter`,
+  `some`, `map` and similar), so such a script's time grows with the arrays it
+  builds. Scripts cannot build a string over 1 MiB or an array or map over
+  65,536 entries, `eval` and `try`/`catch` are unavailable, `sleep` does
+  nothing, `pad` with an empty padding string leaves the string unchanged (it
+  never returned before), and `print` and `debug` output is discarded. When a
+  script fails on a request, a Block, Challenge or Log rule now matches instead
+  of letting the request
+  through. The causes include a sandbox limit, a number that does not parse, an
+  index past the end, a method or property of a missing value, a function given
+  arguments of the wrong type, and `parse_json` on text that is not standard
+  JSON. As before, a script that calls a function or reads a variable that does
+  not exist, or reads a property that no type has, and a script whose result is
+  not a boolean, do not match on the requests that reach them; a misspelt
+  property still fails closed when the script can build a map (`#{`,
+  `parse_json`, `Fn`) or reads it from a missing value, because there the
+  request may decide whether it exists; a `()` result (an `if` without `else`)
+  counts as no match. An Allow rule never matches when its script fails. A
+  script on which the scripting library stops with an internal error is now a
+  failing script like any other: it is counted and logged, a Block, Challenge or
+  Log rule matches, and an Allow rule does not. `parse_json` in scripts now
+  reads only standard JSON and never evaluates its input: Rhai-only forms now
+  fail to parse (single-quoted characters, `1_000`, hexadecimal numbers,
+  expressions, comments, trailing commas, numbers beyond `f64`), and a detecting
+  rule fails closed on them; top-level arrays, scalars and `null`, `\/`, and
+  duplicate keys (the last one wins) now parse; and `to_json` output uses
+  standard JSON formatting. A new rule's script may be at most 4 KiB and read
+  only the request fields (`ip`, `path`, `method`, `query`, `host`,
+  `user_agent`, `referer`, `content_type`, `content_length`); it is also run
+  once on a plain `GET /` request and refused if there it misspells a function,
+  variable or property, returns something other than a boolean or `()`, fails as
+  a Block, Challenge or Log rule, exceeds the validation budget of 100,000 steps
+  or 50 ms, or stops the scripting library with an internal error. Stored rules
+  load unless they are malformed, over 64 KiB, use `eval` or `try`, or do not
+  compile; a stored script that reads a misspelt variable still loads. Every
+  failing evaluation is counted in
+  `prxwaf_budget_events_total{subsystem="custom_rule",limit="script_failure"}`
+  and logged at most once a minute per rule, with its class, the number of
+  failures since the last warning and an escaped excerpt of the error. An empty
+  script field now means that the rule has no script (Allow rules excepted; see
+  the upgrade notes), and a stored `action_status` outside 100-599 now blocks
+  with 403.
+
+- **The custom-rule script engine is moved to a version without a memory-safety
+  regression in method calls.** The release it replaces has the regression in
+  method calls on variables, the form custom-rule scripts use on request
+  fields. The engine stays on the earlier version until a release with the
+  upstream fix is out.
+
+- **Two-factor sign-in and account settings in the admin UI, with a lock on
+  wrong codes.** The API enforced TOTP at login, but the admin UI had no field
+  for the code, so an account with TOTP enabled could not sign in through it,
+  and nothing in the UI could enrol or disable TOTP. The login page now asks
+  for the code after a correct password, and the new **Account** page enrols
+  (secret and `otpauth://` link, shown once), confirms with a code, and
+  disables with a current code or the password, in every shipped language.
+  Server side: login answers `401` with `"totp_required": true` only after a
+  correct password (a wrong password or unknown user is unchanged); five wrong
+  codes in a row lock the account's second factor for 15 minutes (`429`); one
+  code admits one request also under concurrent use; `setup` is refused
+  (`409`) while TOTP is enabled, so an enabled secret is never replaced or
+  returned again; wrong codes on `verify` and `disable` are `400` instead of
+  `401`; enrolment, confirmation, disable, reset and every wrong code are
+  written to the audit log (`totp_enrol_started`, `totp_enabled`,
+  `totp_disabled`, `totp_enrol_cancelled`, `totp_reset`, `totp_failed`).
+  Enabling or disabling revokes every refresh token of the account and returns
+  a fresh pair to the caller; access tokens already issued elsewhere stay valid
+  until they expire (at most 24 hours). New: `GET /api/account/totp` (status,
+  never the secret) and the admin-only `POST /api/admin/users/totp-reset`
+  (recovery for a lost authenticator; an admin's own account is refused).
+  **Upgrade notes:** migration `0018_totp_lockout.sql` adds two columns to
+  `admin_users`. `POST /api/account/totp/disable` now also accepts
+  `{"password": "..."}`; clients that relied on a `401` for a wrong code on
+  `verify` or `disable` now get `400`.
+
+- **A request body without a `Content-Type` is read by the CRS parameter
+  rules.** No body processor claims such a body, so it reached only
+  `REQUEST_BODY`, and the CRS rules that read parameters, headers and cookies
+  never saw it: `${jndi:ldap://…}` in the body of a `GET` (or `POST`, `PUT`,
+  `DELETE`) without a `Content-Type` was allowed under the full CRS, while the
+  same bytes as a form field were refused by CRS-944150. Upstream CRS leaves
+  this gap open unless `tx.enforce_bodyproc_urlencoded` is set. An untyped body
+  that the request-body admission classes as text is now also one anonymous
+  `ARGS_POST` member, decoded as `REQUEST_BODY` is; it has no name, so its line
+  breaks never reach `ARGS_NAMES` (CRS-921150). A request without a body is
+  unchanged; a sniffed JSON document keeps its own members; a declared type,
+  `text/plain` included, keeps its own processor; an untyped body of a method
+  other than `POST` with a NUL byte in its first window is opaque, as Lane 1
+  classes it, and stays out. The member is evaluated under the same CRS body
+  budget as every other window. **Upgrade note:** clients that send text bodies
+  without a `Content-Type` now have those bodies scored by the parameter rules,
+  as a form field would be.
+
+- **URL allow and deny rules now read the request path the way origins do.**
+  A deny rule was tested only on the raw, the decoded and the dot-segment-free
+  path, letter for letter, so origins that route case-insensitively, strip `;`
+  path parameters or take `\` as a separator (IIS, Express, Tomcat, Spring)
+  could be reached past it under another spelling. A deny rule now ignores ASCII
+  letter case and is also tested on the path with `;` parameters removed, `\`
+  read as `/`, IIS `%uXXXX` escapes decoded and a trailing `/` dropped; a deny
+  `Prefix` pattern still covers every path that starts with it. An allow rule
+  no longer applies to a path that contains `;` (a `;jsessionid=` suffix
+  included), a `%uXXXX` escape or percent-encoded bytes that are not UTF-8,
+  just as it already did not apply to one that contains `\`; such requests are
+  inspected like any other. Allow rules stay case-sensitive, and an allow
+  `Prefix` pattern now ends at a path-segment boundary: `/static` exempts
+  `/static` and everything below `/static/`, but no longer `/static-admin`; a
+  pattern that ends in `/` is a plain prefix as before. No configuration change
+  is needed.
+
+### Added
+
+- **Sites can enforce an OpenAPI contract route by route, with an endpoint
+  inventory from real traffic.** An OpenAPI 3.0/3.1 document (JSON or YAML)
+  is imported per site as a versioned document; the import report lists every
+  construct that is not enforced, with its JSON pointer, instead of dropping
+  it silently. Each documented route runs `off`, `observe` or `enforce`
+  against unknown endpoints, unknown query parameters and body fields, type
+  mismatches, missing required values and constraints, with bounded body size
+  and depth, the same on HTTP/1.1, h2 and HTTP/3. Switching a route to enforce
+  has its own route and approval action `api_schema.enforce`; every change is
+  a policy version with an `audit_log` row, published to cluster workers as
+  policy kind `api_policy`, and a rollback with a reason restores an earlier
+  version and its document. The inventory counts methods and normalised
+  routes per site and shows them against the document (undocumented, and
+  documented but unseen). New `[api_security]` bounds, migration 0025, admin
+  page "API Security"; see `docs/api-security.md`.
+
+- **Event exports use a standard schema and are redacted, and event data can
+  be erased on request with a verifiable deletion ledger.**
+  `GET /api/storage/export` now answers with Elastic Common Schema 8.11
+  events by default (`schema=raw` keeps the table columns; the ECS subset is
+  listed in `docs/audit-export.md`), and every exported row is redacted by the
+  new `[privacy]` section first: the values of listed headers (`Cookie`,
+  `Authorization`, `Set-Cookie`, ...) and query, body and JSON parameters
+  (`password`, `token`, `api_key`, ...) become `[REDACTED]` in headers, query
+  strings and detection text, and client addresses can be truncated to a
+  prefix. `at_storage = true` applies the same before events are written.
+  Detections are exported from `security_events`, which stores the path
+  without the query string; `attack_logs` holds the requests refused by IP
+  and URL lists, with their query.
+  Exports are confined to the caller's sites, the audit trail is exported only
+  under the right to read it, and each export's audit row records the sites
+  and the redaction. `POST /api/storage/erase` deletes the events of a client
+  address or a time range (optionally on one site, with a dry run, and behind
+  two-person approval as `storage.erase`; a dry run is never held for
+  approval), counts what still matches
+  afterwards, and records it in a new deletion ledger
+  (`GET /api/storage/deletions`, migration 0024) that keeps the address only
+  as its SHA-256; every retention sweep that deletes rows is recorded there
+  too. The audit trail itself stays erasable only by its retention window.
+
+- **Backup and restore, disaster-recovery drills, a long-run soak harness.**
+  `prx-waf backup -o <dir>` writes a consistent online snapshot of the
+  database (every configuration table read in one `REPEATABLE READ`
+  transaction; events with `--include-events`; sessions never), the signed
+  rule pack store and the node's cluster certificates, with a manifest and
+  `SHA256SUMS`. `prx-waf restore -i <dir>` verifies every digest first,
+  refuses a schema that is not the binary's (an older one only with
+  `--allow-migrate`, migrated after the load), a different `MASTER_KEY` or a
+  key on one side only (the manifest records whether one was set) and
+  a non-empty target without `--replace` (all findings listed together;
+  `--dry-run` prints the plan and the same findings and exits non-zero when
+  the restore would be refused), then loads every table in one
+  transaction. `tests/dr/drill.sh restore|failover` measures RTO and RPO;
+  `tests/soak/run.sh` drives mixed benign and attack traffic for 72 hours (5
+  minutes with `SHORT=1`) and checks memory, descriptors, latency, storage
+  queues and database growth. New `docs/disaster-recovery.md` (Compose
+  upgrade, rollback and restore; the RTO/RPO model) and `docs/capacity.md`.
+
+- **A version and capability manifest generated from the build.** One
+  document says what a build is and enforces: version, commit, the CRS
+  pack's upstream release with its declared, compiled, request, response and
+  not-enforced rule counts (against the lower bounds in `pack.toml`), the
+  Lane 2 semantic rule keys (total, families, shipped on/off) with the lane's
+  mode both as compiled and as configured, and the status of the unfinished
+  features. It is served by `GET /api/system/manifest` (admin, live
+  posture), printed by `prx-waf info [--format json]` for any
+  configuration, and committed as `docs/capabilities.json` for the shipped
+  configuration; a test fails when the committed file no longer matches the
+  build. `prx-waf --version` now names the commit. The README's numbers, its
+  pinned-version examples (they still said `v0.2.60`) and the CRS regression
+  tables in `tests/ftw/README.md` (cloud PL2 said 80.36%; the baseline is
+  80.96%, and seven other cells had drifted) are generated from those files
+  by `scripts/capabilities.py render`, and CI's preflight runs
+  `scripts/capabilities.py check`, which fails when they drift.
+
+- **Cluster policy generations, acknowledgement, catch-up, failover and
+  rollback.** Sites with their backend pools, rule overrides, bot patterns
+  and TLS certificates now sync from the cluster Main to every worker, next to
+  custom rules, IP/URL lists, sensitive patterns and the Lane 2 config, and are
+  applied the way an admin write applies them (sites through the site runtime,
+  certificates through the TLS certificate index; private keys only inside the
+  mutual-TLS cluster channel, never logged). The Main keeps a generation per
+  policy kind; workers acknowledge the generation and a digest of the policy
+  they hold, and `GET /api/cluster/policy`, `GET /api/cluster/status` and
+  `prx-waf cluster status --token` show every node's expected against
+  acknowledged generation and digest. A reconnecting or new worker gets a full
+  snapshot, and a newly elected Main continues the generations and publishes
+  on election win. Two gaps are closed: with `role = "auto"` an elected Main
+  never published the Lane 2 config, and a Main whose config had no
+  `[content_security]` section pushed the built-in default (lane off) to its
+  workers; it now publishes nothing for it. `POST
+  /api/cluster/policy/{kind}/rollback` restores the previous generation of
+  custom rules or rule overrides on the Main and distributes it, as a
+  generation higher than any a node holds even right after the Main restarts:
+  the highest generation issued per kind is kept in the database (migration
+  `0028`). Once a worker has synced from the Main it enforces the synced
+  custom rules, IP/URL lists and sensitive patterns only, not the copy of its
+  own database it loaded at start, so a rule the Main deletes or rolls back
+  stops matching on workers that share its database (and a worker with a
+  database of its own enforces what the Main publishes). New key
+  `[cluster.sync] policy_pull_interval_ms` (default 5000). See
+  `docs/cluster-guide.md`, "Policy sync coverage".
+
+- **The Custom Rules page edits conditions and scripts, saves in place and can
+  test a rule before saving it.** The page used to submit a fixed empty
+  condition list and offered only create and delete. It now has a condition
+  editor (field, header name, operator and value rows for every field and
+  operator the engine's validator accepts, match all or any), a script mode,
+  editing of existing rules through `PUT /api/custom-rules/{id}` with
+  `expected_version`, the validator's message shown with the condition it
+  names, a reload prompt when another change got there first (`409`), and the
+  stored version and runtime status (`applied`, or the reason it is not) of
+  every rule. Conditions the rows cannot show without loss are edited as JSON
+  and saved as written; a field left untouched is sent back exactly as it was
+  loaded. New `POST /api/custom-rules/dry-run` (admin) takes a rule definition
+  and a sample request (method, path, query, headers, body, client address),
+  runs the same validator as create (`400`) and evaluates the rule alone, as
+  the request path does, without storing, loading or broadcasting anything,
+  and answers `matched`, the outcome (match, no match, an Allow rule on an
+  ambiguous path, or the script's failure) and the action. `PUT` with the
+  definition exactly as stored is now a no-op: nothing is written, the version
+  stays, and the answer carries `"changed": false` (`"changed": true` after a
+  write). Strings are in all ten shipped languages.
+
+- **Declarative configuration, drift and a Helm chart.** `prx-waf apply -f
+  <dir|file>`, `prx-waf diff` and `prx-waf export` keep sites, backends, rate
+  limits, API policies, custom rules, rule overrides and the semantic policy in
+  YAML or JSON files: versioned documents (`apiVersion: prx-waf/v1`), stable
+  keys, a dry-run plan, idempotent apply through the admin API (validation,
+  approvals and audit rows included), deletion only with `--prune`, secrets
+  only as digests or masks, `${env:NAME}` for values kept out of Git. Every
+  apply records a configuration revision (migration 0027); `GET
+  /api/config/drift` and the new admin page "Config Drift" list what differs
+  from it. The commands that call the admin API also take
+  `PRX_WAF_ADMIN_URL` and, without a token, `PRX_WAF_ADMIN_USER` /
+  `PRX_WAF_ADMIN_PASSWORD` for scheduled jobs. The Helm chart
+  `deploy/helm/prx-waf` deploys a standalone node or a Main with workers
+  (non-root, read-only root filesystem, `/ready` probes, migration hook,
+  PodDisruptionBudget, Secrets by reference only, optional GitOps apply
+  Job/CronJob); it is not an Ingress Controller. See
+  `docs/declarative-config.md` and `docs/kubernetes.md`.
+
+- **Custom rules with action `challenge` now challenge instead of blocking.**
+  A browser navigation (GET or HEAD accepting `text/html`) that matches is
+  answered with a self-hosted proof-of-work page; once solved, the WAF sets a
+  signed `HttpOnly`, `SameSite=Lax` clearance cookie (`Secure` over TLS)
+  bound to the site, the client address or network and the user agent, and
+  redirects back to the original same-origin path. Other requests (API
+  clients, other methods, configured API path prefixes, body-phase matches)
+  get the site's non-interactive policy: blocked with the rule's status
+  (default), refused with 429, or logged and let through. Per-site settings
+  (difficulty, clearance lifetime, IP binding, policy, API prefixes) live in
+  `[hosts.challenge]`, `GET`/`PUT /api/challenge/{host_code}` (migration
+  `0020` adds `hosts.challenge_json`) and the admin UI's Bot Detection page.
+  The signing secret comes from `PRXWAF_CHALLENGE_SECRET` (same value on every
+  cluster node; `PRXWAF_CHALLENGE_SECRET_PREVIOUS` during a rotation); without
+  it a random per-process secret is used and a warning logged. New metrics
+  `prxwaf_challenge_events_total`, `prxwaf_challenge_clearance_checks_total`,
+  `prxwaf_challenge_solve_seconds` and the `challenge` value of the request
+  and detection `action` labels move the documented series count to
+  `29 × max_host_labels + 365`. The challenge action leaves the feature
+  status list. See `docs/challenge.md`.
+
+- **The admin API checks every route against one permission matrix, scoped per
+  site, with teams, OIDC single sign-on and optional two-person approval.**
+  Until now an account was either `admin` or not, and every other account could
+  read everything. Roles are now `viewer`, `operator`, `site_admin` and `admin`,
+  held globally or through a team on the team's sites only; every mounted route
+  declares its permission in `waf_api::authz` (a route without one is refused,
+  and a test walks the whole table for every role), lists, the audit trail and
+  event exports are narrowed to the caller's sites, and grants are re-read on
+  every request so a demotion applies at once. `[oidc]` adds sign-in through an
+  OpenID Connect provider (authorization code with PKCE, discovery, JWKS
+  signature, issuer, audience, nonce and state checks, claim-to-role and
+  claim-to-team mapping). `[approvals]` (off by default) holds the listed
+  high-risk changes until a different account with the same right approves
+  them, then runs them once as the requester; every step is audit-logged. The
+  admin UI gains the single sign-on button and Users, Teams and Approvals
+  pages. Migration 0023 turns the retired role `user` into `viewer` and adds
+  `audit_log.host_code`. This is site isolation within one organisation, not
+  multi-tenant hosting. See `docs/access-control.md`.
+
+- **Rate-limit policies per route template and verified identity.** A site
+  can declare limits for route templates (`/api/users/{id}`, `/api/*`), each
+  with its own token bucket, burst, window and action (`block` answers 429,
+  `log` records and lets through), counted per client address or per verified
+  identity: an API key listed by SHA-256 digest or signed with an HMAC secret,
+  or the `sub` of a JWT whose signature verifies with the configured HMAC
+  secret or JWK public key. A request whose identity does not verify is
+  counted per client address. Paths are normalised before matching, and when
+  several policies match only the most specific counts the request. Each
+  policy tracks at most `max_keys` keys (default 10,000) and evicts past that,
+  counted as `prxwaf_budget_events_total{subsystem="rate_limit",
+  limit="key_evicted"}`. Policies are set in the config file
+  (`[hosts.rate_limit]`, checked at start), through
+  `GET`/`PUT /api/rate-limits/{host_code}` (admin only; secrets answered
+  masked, API keys stored as digests; migration `0019` adds
+  `hosts.rate_limit_json`) and on the admin UI's CC Protection page, and sync
+  with the site in a cluster. Counters are per node, with no cluster-wide
+  quota (`cluster_rate_limit_quota` in the feature status). See
+  `docs/rate-limits.md`.
+
+- **Lane 2 semantic detection can be tuned per site from the admin UI and
+  API.** A new Semantic Tuning page (and `/api/semantic-policy`) lists each
+  site's hits per attack family over a window: shadow hits (the request went
+  through) and enforced blocks, with the rule keys, score and recommendation.
+  An administrator labels a hit true or false positive with a note, and the
+  summary shows label counts and precision per site and family. A change (one
+  family set to `log_only`, `enforce` with a share of clients, `off`, or
+  `inherit` to remove the entries, on listed sites or on every site) can be
+  previewed first: recent hits are replayed with the request path's own
+  decision function under the policy in force and the candidate, and the
+  answer counts what moves from log to block and back, per site and family,
+  including hits labelled false positive that would be blocked. Applying a
+  change stores a new version of the staged policy with the administrator and
+  the reason and takes effect on the request path at once; a rollback restores
+  the previous or a named version and requires a reason. Two changes made from
+  the same version conflict (`409`) instead of one silently overwriting the
+  other. A staged entry for a site wins over one for every site, which wins
+  over `[content_security]` in the config file; warmup, the circuit breaker,
+  the site's `log_only_mode` and the blind-view guard still apply, and
+  `enforce` blocks only the hits the lane recommends blocking (score at the
+  family's `block_threshold`); a hit recommended for logging stays a log.
+  Startup warns when the lane is enabled but no attack family is configured,
+  which scores nothing. Every
+  semantic observation now also records its primary family, whether a block
+  could enforce, and what the request path did (migration `0022`, which also
+  adds `semantic_observation_labels` and `semantic_policy_versions`). Labels,
+  stages and rollbacks are audit-logged. In a cluster the Main publishes the
+  version in force as the policy kind `semantic_policy`. See
+  `docs/semantic-tuning.md`.
+
+- **Signed CRS rule packs, installed while the proxy runs.** With
+  `[rule_packs] store_dir` and `trusted_keys` set, a pack (a directory or a
+  `.tar` / `.tar.zst` archive: `pack.toml` listing every file with its
+  SHA-256, an Ed25519 signature over it in `pack.toml.sig`, the rule files and
+  wordlists) is verified, stored and compiled in a staging engine, and the
+  answer shows the rules added, removed and changed and the compiled counts.
+  Nothing changes on the request path until it is approved; approving swaps
+  the CRS atomically with no restart, keeping the operator overrides. A
+  canary runs an installed pack on a share of requests (by request id) or on
+  listed sites, with evaluation and detection counters per pack, and is
+  promoted or aborted. One rollback puts back the previous pack; the last
+  `keep` packs stay on disk and the pinned pack is restored at start. Unsigned
+  or untrusted packs are refused unless the development switch
+  `allow_unsigned` is on. Install, approve, canary, promote, rollback and
+  source changes are audit-logged with the administrator and the digest.
+  New routes under `/api/rule-packs`; the CLI's `rules import`, `rules
+  update`, `rules reload` and `sources add/remove/update/sync` now work
+  (through the admin API, with the admin JWT in `PRX_WAF_ADMIN_TOKEN`), plus
+  `rules packs/approve/canary/promote/abort/rollback`. Packs are fetched only
+  from approved sources (`[[rule_packs.sources]]` or added through the API;
+  `https`, or `http` to loopback). External rule sources leave the feature
+  status list; `[[rules.sources]]` is not read by the proxy and logs a
+  warning when set. In a cluster the Main publishes the pack in force and the
+  canary as the policy kind `rule_pack`, and every worker verifies the
+  signature with its own trusted keys before running it. The rollback history
+  of `custom_rules` and `rule_overrides` is now kept in the database
+  (migration `0021`, table `policy_history`), so a cluster rollback survives a
+  restart of the Main and a failover. See `docs/rule-packs.md`.
+
+- **The TLS listeners now pick a certificate per name (SNI) and pick up
+  certificate changes without a restart.** One certificate used to serve the
+  whole HTTPS port, read once at startup, so a second site's certificate was
+  never shown and an ACME renewal or an uploaded certificate waited for the
+  next restart. HTTPS (HTTP/1.1 and h2) and HTTP/3 now serve one shared index
+  built from `[proxy] tls_cert_pem`, `[http3] cert_pem`, every site's
+  `cert_file` / `key_file` and the `certificates` table: an exact name wins,
+  then a one-label wildcard, then the default certificate (also used without
+  SNI). The index is swapped atomically after ACME issuance or renewal, after
+  certificate and site writes through the admin API, and when files change
+  (`[proxy] tls_reload_interval_secs`, default 60). A replacement that does
+  not load keeps the previous certificate serving and logs an ERROR. New
+  gauge `prxwaf_tls_certificate_not_after_seconds`, a WARN and an expiry
+  notification for file-served certificates too. The upload answer's
+  `activation` now reports whether the row is served. The TLS port is bound
+  when a certificate loads or ACME is enabled. See `docs/tls-certificates.md`.
+
+- **Storage capacity is measured, alerted on and exportable.** Every
+  background writer (attack logs, security events, the two Lane 2 queues, the
+  audit-log file) now reports its write latency
+  (`prxwaf_storage_write_duration_seconds`), the rows it wrote and lost
+  (`prxwaf_storage_write_rows_total{result}`) and its capacity
+  (`prxwaf_queue_capacity`) next to the existing depth and drop counters, and
+  the retention pruner counts what it deletes per table
+  (`prxwaf_retention_deleted_rows_total`). A storage monitor raises
+  `prxwaf_storage_alert` for a queue backlog (`[storage]
+  alert_queue_backlog_percent`, 80 by default), drops or write errors since
+  the previous check, and a database size threshold (`alert_database_size_mb`,
+  off by default); the raised alerts are the new `warnings` of
+  `GET /api/system/readiness` and never change the readiness verdict. The
+  series bound is now `29 × max_host_labels + 482` (4 194 at the default), and
+  the capability manifest carries it. `GET /api/system/storage/capacity`
+  estimates per table the rows, bytes, average row size, events per second and
+  the projected disk per day and at the retention window's steady state.
+  `GET /api/storage/export` streams attack logs, security events, semantic
+  observations or the audit log over a time range as NDJSON or CSV (with
+  spreadsheet formulas neutralised), in pages with a keyset cursor; it is
+  admin-only, audit-logged before the first byte, and limited to two at once.
+  See `docs/storage.md`.
+
+- **Tuning suggestions with evidence, applied only on approval and
+  revertible (pilot).** Operators label security events as true or false
+  positive (Security Events page, `PUT /api/security-events/{id}/label`).
+  Fixed, documented rules over the stored (redacted) events, the labels and
+  the API endpoint inventory suggest: a CRS rule override to `log` for a site
+  where the rule's hits are labelled false positive or come from clients
+  that set off nothing else; excluding the false-positive paths from a custom
+  rule; documenting an undocumented API route with steady traffic. Each
+  suggestion carries its evidence (window, counts, labels, busiest paths,
+  sample event ids, no client addresses) and an impact estimate. Applying
+  one goes through the existing change path of its kind (rule override,
+  custom rule version, API policy version) and can be put under two-person
+  approval as `tuning.apply`; a revert with a reason restores the previous
+  state; dismissed suggestions are not made again for `dismiss_days`. Every
+  decision is in the audit log. Nothing is learned or trained; an optional
+  advisor endpoint, off by default, can add notes from the redacted
+  evidence. New `[tuning]` section, migration 0026, admin page "Tuning
+  Suggestions"; see `docs/tuning.md`.
+
+### Changed
+
+- **In a cluster, the main node is the only management write entry.** A
+  management write on a worker used to change that worker alone: it was
+  stored in the worker's database and applied there, never sent to the other
+  nodes, and replaced by the next sync from the main. Every write route of the
+  admin API (`POST`, `PUT`, `DELETE`, the account two-factor routes included)
+  now answers `409 {"code": "cluster_not_main"}` on a node that is not the
+  main, naming the main node and its cluster address when known, after the
+  administrator check and before anything is stored. Requests are not
+  forwarded (no forwarding path exists). Reads, sign-in, the custom-rule dry
+  run, response-cache flushes and the CrowdSec connectivity test still work
+  on a worker. Standalone nodes and the main are unchanged. The `cluster`
+  CLI hints now name the real routes (`POST /api/cluster/token` with
+  `ttl_ms`, `POST /api/cluster/nodes/remove`) and their permissions instead
+  of `/api/v1/...` paths that never existed, `cluster promote` / `demote` say
+  that no route exists, and every command that changes nothing exits
+  non-zero. **Upgrade note:** a script that wrote through a worker's API gets
+  `409`; send it to the main node.
+
+- **A site defined in the config file keeps its `host_code` across
+  restarts.** A `[[hosts]]` entry got a random `cfg-` code at every start, so
+  `GET /api/rate-limits/{host_code}`, security events and attack logs named
+  the same site differently after each restart. The code is now `cfg-` and
+  the first 12 hex digits of the SHA-256 of the site's `host:port` (host
+  lower-cased): the same at every start and on every node with the same
+  config file. Two entries on the same `host:port` still get distinct codes:
+  the later one gets a code of its own and startup logs a WARN naming both.
+  Events recorded before the upgrade keep the old random code.
+
+- **The admin API refuses a custom rule without a name, or with a condition
+  that has no value.** A rule whose name was empty or whitespace was stored,
+  and so was a condition such as `path starts_with ""`, which matches every
+  request on every site the rule covers (the same for `contains`,
+  `ends_with`, `regex`, their `_ci` variants and an empty `in_list` /
+  `not_in_list`). `POST` and `PUT /api/custom-rules` now answer `400` with
+  `the rule needs a name` or `condition N: the value is empty ...`, and store
+  nothing; `eq` and `ne` still take an empty value, as in the editor.
+  `prx-waf apply` checks every custom rule of the document with the same
+  validator and stops before its first write, naming each refused rule.
+  **Upgrade note:** a rule stored before this change keeps loading and is
+  enforced as stored; the log carries a WARN naming it, and the next save of
+  that rule must give it a name and a value.
+
+- **Upgrade notes for stored custom rules.** Allow rules stored with an empty
+  script stay inactive; save them again to activate. Such a script never parsed,
+  so the rule never matched, and taking effect now would exempt requests from
+  inspection that were inspected until now; the load logs one warning naming
+  each such rule. Save such a rule again with `PUT /api/custom-rules/{id}`;
+  the API stores an empty script as no script. Block, Challenge and Log rules stored
+  with an empty script now take effect through their conditions. A stored script
+  longer than the 4 KiB allowed for new rules still loads, with a warning, up to
+  64 KiB; a longer one is skipped with a warning naming the rule. A stored
+  script that names `eval` or uses `try` is skipped the same way. Stored
+  scripts are compiled at load but not run. A script with a misspelt variable
+  such as `paht` still
+  loads and, like a misspelt function, does not match on the requests that reach
+  it, as before. **Behaviour change:** on every request where a Block, Challenge
+  or Log script fails for a reason other than a misspelt function or variable,
+  the rule now matches. If that failure happens on ordinary requests, those
+  requests are blocked after the upgrade. Examples are `query.parse_int() > 5`
+  on an empty query, `content_length.len`, `path.chars().filter(..)`, and
+  `parse_json(query)` on a query that is not JSON. A misspelt property counts as
+  such a failure when the script builds a map (`#{`, `parse_json`, `Fn`) or
+  reads the property from a missing value, as in
+  `path.split("/").get(2).lenght`. A map built through a function whose name the
+  script puts together at run time, such as `map("parse_" + "json")`, is not
+  recognised as one, so a misspelt property read from it does not match; only an
+  operator can write such a script, but the request then decides whether that
+  read fails, and a read that fails does not match instead of failing closed.
+  Before upgrading, search the logs of the running version for `Rhai script
+  error`: it logs every failing evaluation, so each such line marks a script
+  that failed; fix or disable those rules. After upgrading, watch for the
+  warnings `Custom rule script failed` with `class=failure` and `Custom rule
+  skipped at load`, and for the `custom_rule/script_failure` counter.
+
+- **Custom rules are checked before they are stored, can be edited, and every
+  write says whether the engine took it.** `POST /api/custom-rules` stored a
+  rule first and added it to the engine only if it converted, answering
+  success either way: a rule with a regex that does not compile was stored,
+  reported created and never enforced. Create and the new
+  `PUT /api/custom-rules/{id}` now run the engine's validator (conditions,
+  regexes, script compilation and dry run) before writing; an invalid rule is
+  a `400` with the validator's message and nothing is stored. The written row
+  is converted to the engine's form inside the write's transaction, so a row
+  the engine refuses is rolled back (`422`). Rules carry a `version` (new
+  migration `0017_custom_rule_version.sql`, existing rows start at 1, every
+  update and enable toggle increments it); `PUT` takes the complete definition
+  plus an optional `expected_version` and answers `409` when the stored rule
+  has moved on. A failed update leaves the previous version stored and
+  enforced. Create, update and list answers carry `runtime`: `applied`,
+  `version` and, when not applied, the `reason`; delete answers with the
+  deleted rule's id, name and version and `runtime.removed`. **Upgrade note:**
+  a stored rule that no longer compiles is still left out of the engine at
+  startup and reload, but it is now listed with `runtime.applied = false` and
+  the reason, and the reload logs how many stored rules are not enforced; check
+  `GET /api/custom-rules` after upgrading and fix or delete those rules. Cluster
+  workers receive the version with each synced rule and apply it through the
+  same conversion, recording the same status. `applied` describes the node that
+  answered; on a main node it reflects the rules that node loaded.
+
+- **Rate-limit policies of a site defined in the config file are shown,
+  read-only.** `GET /api/rate-limits/{host_code}` answered `404` for a
+  `[[hosts]]` site of the config file, so the CC Protection page could not
+  show its policies (nor list the site). It now answers the policies the
+  running site enforces, secrets masked, with `"source": "config_file"` and
+  `"read_only": true`; a database site answers `"source": "database"`. `PUT`
+  to a config-file site answers `409` and changes nothing: the config file
+  defines those policies. The new `GET /api/rate-limits` lists every site
+  whose policies the caller may read, with its source; the CC Protection page
+  uses it and shows a config-file site marked "Defined in config file",
+  read-only.
+
+- **The CRS and Lane 2 regression gates no longer let one bucket pay for
+  another.** The CRS gate compared only the total of failed tests with the
+  baseline plus 5, so three new over-blocks passed when three missed
+  detections were fixed. It now gates each failure bucket (over-block,
+  missed-detection, not-implemented, paranoia-scope, harness) against its
+  own baseline count plus `bucket_tolerance` (2 / 2 / 0 / 0 / 1 in
+  `tests/ftw/baseline.json`), keeps the total gate, and prints the per-test
+  diff (new failures, new passes, bucket moves) once the baseline records the
+  failing test ids; `tests/ftw/baseline_gate.py record` writes them from the
+  CI report artifacts. The Lane 2 corpus gate (`tests/lane2/gate.py`) now
+  gates every attack family's detections and each false-positive bucket
+  (`fp-log`, `fp-block`) besides the totals, and lists the benign cases that
+  entered or left a false-positive bucket (and, once recorded, the attacks
+  newly detected or missed). The Lane 2 README's totals and per-family
+  detection columns are generated from its baseline like the CRS tables, and
+  both gates have unit tests in CI. Detection behaviour is unchanged.
+
+- **The CRS rule pack is found from the configuration file, not the working
+  directory, and a missing pack is reported instead of being replaced.** The
+  same binary and configuration compiled 294 CRS rules when started from the
+  repository root and 3 (the embedded minimal set) from any other directory,
+  because the pack was looked up at the relative path `rules/owasp-crs` and a
+  missing directory silently fell back to the minimal set. New `[owasp]` keys:
+  `rules_dir` (relative values are resolved against the directory holding the
+  configuration file; unset means `../rules/owasp-crs` from there, the layout
+  of the release tarball, both container images and every compose file),
+  `rule_pack` (`"crs"`, the default, or `"minimal"`, now the only way to load
+  the minimal set) and `ready_when_degraded` (default `false`); environment
+  overrides `PRXWAF_OWASP_RULES_DIR` (absolute path) and
+  `PRXWAF_OWASP_RULE_PACK`. A pack directory that is missing, unreadable or
+  yields no rule leaves the CRS empty and is logged at ERROR with the path
+  tried. The pack now carries a manifest (`rules/owasp-crs/pack.toml`) with the
+  rule counts a complete copy has; a pack that falls short of it, has a source
+  that fails to parse, or has a rule that fails for a defect of the pack is
+  "degraded". The startup log, `GET /api/rules/registry` (new `data.pack`) and
+  the new admin-only `GET /api/system/readiness` report the pack's path,
+  `sha256` digest, compiled request/response and rejected counts, status and
+  problems. New public `GET /ready` answers 200 `{"status":"ready"}` when the
+  database answers and the pack is complete (or `"minimal"` was selected, or a
+  degraded pack is accepted with `ready_when_degraded = true`) and 503
+  `{"status":"not_ready"}` otherwise, with no further detail; `/health` is
+  unchanged. `prx-waf rules stats` prints the pack line. **Upgrade note:** if
+  you relied on the working directory to find the pack — a configuration file
+  outside the install root with the process started in it, as the shipped
+  systemd unit does (`/etc/prx-waf/config.toml`, working directory
+  `/opt/prx-waf`) — set `[owasp] rules_dir` or `PRXWAF_OWASP_RULES_DIR`; the
+  shipped unit now sets `PRXWAF_OWASP_RULES_DIR=/opt/prx-waf/rules/owasp-crs`.
+  Without it the CRS runs empty and `GET /ready` answers 503. A process
+  started without any configuration file has no pack location and is not
+  ready. If you edit the shipped pack and remove rules, lower the counts in
+  `pack.toml`.
+
+- **`[rules] dir` is found from the configuration file, not the working
+  directory.** The directory of the rule files outside the CRS pack (read by
+  `rules validate` and the rule manager) was the relative path `rules/` taken
+  from wherever the process was started, while `[owasp] rules_dir` had already
+  moved to the configuration file's directory. `dir`, and every relative
+  `[[rules.sources]]` `path`, are now resolved against the directory holding
+  the configuration file; unset, `dir` is `../rules` from there, which is the
+  layout of the release tarball, both container images and every compose file.
+  New environment override `PRXWAF_RULES_DIR` (absolute path). A rule
+  directory that does not exist is logged at ERROR with the resolved path when
+  `run` starts and shown on the `Rules dir:` line of `rules stats`, and the
+  rule manager reports it as a load error instead of skipping it in silence. **Upgrade note:** a
+  configuration that set `dir = "rules/"` with the configuration file outside
+  the install root must set an absolute `dir` or `PRXWAF_RULES_DIR`; the
+  shipped systemd unit now sets `PRXWAF_RULES_DIR=/opt/prx-waf/rules`.
+
+- **Unfinished features say what they really do.** Features that exist in the
+  code but do not act on traffic as their names suggest are listed with their
+  real status by the new `GET /api/system/features` (and a Feature status card
+  under Settings, in every shipped locale). In 0.4.0 the list names:
+  - WASM plugins: compiled at startup, never called on the request path.
+    `POST /api/plugins` and `POST /api/plugins/:id/enable` now answer `422`
+    before anything is stored. Stored plugins stay listed (with
+    `"applied_to_traffic": false`) and can be disabled and deleted.
+  - reverse tunnels: a client can register, no request is forwarded.
+    `POST /api/tunnels` now answers `422`; stored tunnels stay listed (with
+    `"forwards_traffic": false`), their clients can still connect, and they
+    can be deleted.
+  - cluster-wide rate-limit quotas: rate-limit counters are kept per node.
+
+  The custom rule action `challenge` and external rule sources were on the
+  list while this release was developed; both now work (see Added), and
+  `[[rules.sources]]` is replaced by signed rule packs.
+
+  The README no longer advertises remote rule source loading, a WASM plugin
+  system or tunnel access as features, its `[[rules.sources]]` example is
+  gone, `bot add` lists the actions that exist (`block`, `allow`), and the
+  stale "hardcoded path" notes for the CRS pack (CLI messages,
+  `configs/default.toml`, `rules/*/README.md`) name `[owasp] rules_dir`.
+  **Upgrade note:** a script that uploads or enables a plugin or creates a
+  tunnel now gets `422`.
+
+### Fixed
+
+- **The admin UI no longer shows English help text in the other nine
+  languages.** A walk of every page in Arabic, Georgian and Chinese still found
+  English: the Settings page's configuration lines, rule counts and production
+  hint, the CrowdSec page's status line, key placeholder, save message and
+  command-line hint, the add button, placeholder and empty-list text of the IP
+  and URL rule lists, the cluster sync footer and join-token lifetime, the
+  upstream port field of a new site, the schema version of a semantic
+  observation, and the Lane 2 mode names on the Semantic Tuning page (shown as
+  `log_only`, `enforce`, `off`). They are translated in every locale, as are
+  values that had been left equal to the English (Russian "Email"; Spanish,
+  French and German "Version", "Guard", "Overrides", "Detail", "Categories",
+  "General", "Role", "Scenario", "Drift").
+
+- **The admin UI is fully translated in every locale, lays Arabic out right to
+  left, and its rate-limit and custom-rule forms are reachable by name.** Eight
+  locales lacked the Semantic Observations page strings and showed them in
+  English; a missing key now fails `npm run typecheck`. The single sign-on
+  button no longer reads "Single sign-on" in English when no `display_name` is
+  set. `<html lang>` and `dir` follow the chosen language, and the layout uses
+  logical spacing, so the sidebar and table alignment mirror for Arabic. The
+  CC Protection cards are named regions; the custom rule editor's Host and
+  Priority fields are named by their labels alone, and the editor refuses a
+  rule without a name or a condition without a value (a new rule saved
+  untouched used to match every request on every host and block it).
+
+- **Three CRS translation differences that blocked benign requests or missed
+  attacks are fixed, each with benign and attack regression samples.** An XML
+  element or attribute *name* is no longer read as a value: for a body the XML
+  processor parsed cleanly, the rules that read `REQUEST_BODY` together with
+  `XML:/*` read the XML surfaces only, as upstream does, so
+  `<java.lang.Runtime>…</java.lang.Runtime>` as `application/xml` no longer
+  trips CRS-944100/944110/944120/944210, while the same class name as element
+  text or attribute value still does; a sniffed or not cleanly parsed body
+  keeps the whole-body read. A path made only of letters, digits and `-./_` is
+  no longer a target of the 32 XSS keyword rules upstream rule 941010 exempts
+  (`xss-perf-disable`), so `/manual/document.cookie` passes CRS-941180; the
+  converter spells that conditional target `path_xss`. `REQUEST_URI_RAW` now
+  includes the raw query, so CVE-2021-40438's `/?unix:…|http://…` is refused by
+  CRS-921240. The CRS regression baseline moves by these tests only: log mode
+  over-blocks 25 → 0 at PL1 and 31 → 0 at PL2, cloud mode 1414 → 1387 failed
+  at PL1 and 890 → 857 at PL2, no test from pass to fail
+  (`docs/crs-fp-batch-1.md`). The FTW, Lane 2 corpus and performance
+  harnesses now point the WAF at the tree's CRS pack
+  (`PRXWAF_OWASP_RULES_DIR`); with their generated configuration in the work
+  directory they had started it with an empty CRS.
+
+- **Backend pools stored through the admin API now carry live traffic, the
+  same way pools from the config file do.** A site's `lb_backends` rows were
+  written and listed but never reached the proxy: the database projection left
+  the pool empty, and startup built pools only for config-file sites, so every
+  request of an API-defined site kept going to its single `remote_host`, also
+  after a restart. The rows now map onto the same runtime site config as a
+  config-file `[[hosts]]` entry (enabled rows, in creation order; a non-empty
+  pool turns load balancing on), at startup and on every write. Creating,
+  updating (`PUT /api/lb-backends/{id}`, new: weight, enabled, address) and
+  deleting a backend, and creating, updating and deleting a site, take effect
+  at once: the pool is rebuilt and swapped in one step, backends kept across
+  the swap keep their observed health, and the replaced pool's health check
+  stops. Health checks take a failed backend out of a database pool as they do
+  for a config-file one, and the `backend_down` notifier watches pools added
+  after startup. Site writes accept `load_balance_strategy` (`round_robin`,
+  `weighted_round_robin`, `ip_hash`, `least_connections`; stored in
+  `load_balance_stage` as 0, 1, 2, 3). Site and backend write responses carry a
+  `runtime` object: `applied`, `backends`, `strategy`, and a `reason` when the
+  stored change is not live. **Precedence:** a config-file site owns its route;
+  a database site on the same `host:port` is stored but not served, is named in
+  a startup WARN, and its writes answer `runtime.applied: false`. Before, the
+  database site took the route over at runtime and lost it again at the next
+  start. Backend writes are now checked before they are stored: the site must
+  exist, the port must be 1 to 65535, the weight 1 to 10000, the host a
+  hostname, an IPv4 address or a bracketed IPv6 address, and one site cannot
+  list the same `host:port` twice. A site or backend write whose
+  `remote_host` or `backend_host` does not resolve from the node is refused with
+  `400` and nothing is stored. A host that does not resolve can no longer take
+  down requests: the proxy handed Pingora a `host:port` string, which Pingora
+  resolves with the blocking resolver and panics on when the name does not
+  resolve, so every request that picked such an upstream or pool member was
+  dropped. Every peer is now built from an address resolved without panicking
+  (an IP address without a lookup); a pool member that does not resolve is
+  skipped and marked down until the health check, which re-resolves names
+  every 10 seconds, finds it again, a site whose only upstream does not
+  resolve answers `502`, and startup names each such host in a warning while
+  serving every other site. In a cluster, site and backend changes reach the
+  workers through the policy sync (see "Cluster policy generations" under
+  Added).
+
+- **A WebSocket connection stays open after the `101` however fast the origin
+  answers the handshake.** Pingora 0.9.1 could take the end of the handshake
+  request for the end of the upgraded stream when the origin's `101` was read
+  first, and then closed both connections right after the client had received
+  the `101`. It happened when the origin answered faster than the proxy thread
+  got from sending the request to relaying, most likely with a nearby origin on
+  a busy or CPU-throttled host. pingora-proxy carries the fix upstream merged
+  on its main branch (from cloudflare/pingora#1051) until a release does.
+
+---
+
 ## [0.3.2] — 2026-12-11
 
 This is a security release. It fixes five vulnerabilities, each published as a GitHub Security Advisory and listed under Security below. It also hands origins the WAF's own forwarding headers instead of the client's, refuses request bodies it cannot read (bodies in a content coding, serialization formats the OWASP CRS cannot parse, and character sets it cannot read safely), and turns off HTTP/3 early data. Every deployment of 0.3.1 or earlier should upgrade.

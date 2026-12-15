@@ -46,7 +46,7 @@ PRX-WAF is a production-ready Web Application Firewall proxy built on [Pingora](
 <!-- capabilities:begin -->
 <!-- Generated from docs/capabilities.json by scripts/capabilities.py render; do not edit. -->
 
-What version 0.3.2 enforces with the shipped `configs/default.toml` (`prx-waf info` prints the same for any configuration, `GET /api/system/manifest` for a running node, with the commit):
+What version 0.4.0 enforces with the shipped `configs/default.toml` (`prx-waf info` prints the same for any configuration, `GET /api/system/manifest` for a running node, with the commit):
 
 | | |
 |---|---|
@@ -112,7 +112,7 @@ is missing or degraded.
 version in production:
 
 ```bash
-PRX_WAF_VERSION=v0.3.2 docker compose up -d
+PRX_WAF_VERSION=v0.4.0 docker compose up -d
 ```
 
 The image is signed with [cosign](https://docs.sigstore.dev/) in keyless mode —
@@ -120,11 +120,11 @@ there is no long-lived signing key — and carries SLSA build provenance. Verify
 before you run it:
 
 ```bash
-cosign verify ghcr.io/openprx/prx-waf:v0.3.2 \
+cosign verify ghcr.io/openprx/prx-waf:v0.4.0 \
   --certificate-identity-regexp '^https://github\.com/openprx/prx-waf/\.github/workflows/release\.yml@refs/tags/v.*$' \
   --certificate-oidc-issuer 'https://token.actions.githubusercontent.com'
 
-gh attestation verify oci://ghcr.io/openprx/prx-waf:v0.3.2 --repo openprx/prx-waf
+gh attestation verify oci://ghcr.io/openprx/prx-waf:v0.4.0 --repo openprx/prx-waf
 ```
 
 To run your own build instead of the published image:

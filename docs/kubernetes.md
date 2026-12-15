@@ -56,7 +56,7 @@ kubectl -n waf create secret generic prx-waf-secrets \
 
 helm install waf deploy/helm/prx-waf -n waf \
   --set secrets.existingSecret=prx-waf-secrets \
-  --set image.tag=v0.3.2 \
+  --set image.tag=v0.4.0 \
   --set service.type=LoadBalancer \
   --set service.externalTrafficPolicy=Local
 
@@ -127,7 +127,7 @@ kubectl -n waf exec waf-prx-waf-main-0 -- \
   prx-waf --config /app/configs/waf-prx-waf-main-0.toml backup -o /app/data/backups/pre-upgrade
 kubectl -n waf cp waf-prx-waf-main-0:/app/data/backups/pre-upgrade ./pre-upgrade   # then store it encrypted
 # 2. Read the release notes for migrations and breaking changes.
-helm upgrade waf deploy/helm/prx-waf -n waf --reuse-values --set image.tag=v0.3.3
+helm upgrade waf deploy/helm/prx-waf -n waf --reuse-values --set image.tag=v0.4.0
 kubectl -n waf rollout status statefulset/waf-prx-waf-main
 ```
 
@@ -204,7 +204,7 @@ spec:
   destination: { server: https://kubernetes.default.svc, namespace: waf }
   sources:
     - repoURL: https://github.com/openprx/prx-waf
-      targetRevision: v0.3.3
+      targetRevision: v0.4.0
       path: deploy/helm/prx-waf
       helm:
         valueFiles: [$values/waf/values-production.yaml]

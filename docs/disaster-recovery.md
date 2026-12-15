@@ -129,7 +129,7 @@ docker compose run --rm --no-deps -v "$PWD/backups:/backups" prx-waf \
   prx-waf --config /app/configs/default.toml backup -o /backups/pre-upgrade-$(date -u +%Y%m%dT%H%M%SZ)
 
 # 2. Move to the new version. The server migrates the schema when it starts.
-sed -i 's/^PRX_WAF_VERSION=.*/PRX_WAF_VERSION=v0.3.3/' .env   # or export it
+sed -i 's/^PRX_WAF_VERSION=.*/PRX_WAF_VERSION=v0.4.0/' .env   # or export it
 docker compose pull prx-waf
 docker compose up -d prx-waf
 
@@ -145,21 +145,38 @@ the running WAF is untouched.
 
 A version without `prx-waf backup` (0.3.2 and earlier) cannot take the
 pre-upgrade backup: take a `pg_dump` from the database container instead
-(`docker compose exec postgres pg_dump -U prx_waf -Fc prx_waf > pre-upgrade.dump`).
+(`docker compose exec -T postgres pg_dump -U prx_waf -Fc prx_waf > pre-upgrade.dump`;
+`-T` keeps a terminal from altering the binary output).
 
 ### Roll back an upgrade
 
 Without a migration in between, set the previous `PRX_WAF_VERSION` and
 `docker compose up -d prx-waf`. Across a migration the older binary refuses the
-newer schema, so restore the backup taken before the upgrade with the older
-version (which must itself have `prx-waf restore`; otherwise restore the
-`pg_dump` with `pg_restore --clean`):
+newer schema, so restore the backup taken before the upgrade, with the older
+version's own `prx-waf restore`:
+
+```bash
+sed -i 's/^PRX_WAF_VERSION=.*/PRX_WAF_VERSION=v0.4.0/' .env
+docker compose stop prx-waf
+docker compose run --rm --no-deps -v "$PWD/backups:/backups:ro" prx-waf \
+  prx-waf --config /app/configs/default.toml restore -i /backups/pre-upgrade-20261215T020000Z --replace
+docker compose up -d prx-waf
+```
+
+A version without `prx-waf restore` (0.3.2 and earlier) cannot do this, and
+its pre-upgrade backup is the `pg_dump` above. Stop the WAF, replace the
+whole schema with the dump, then start the older version. Dropping the
+schema first also removes the tables and indexes the newer version added,
+which `pg_restore --clean` alone would leave behind. The commands run as the
+database's bootstrap superuser (`POSTGRES_USER`, `prx_waf` in the shipped
+compose file), and the restored objects keep their owner, `prx_waf_app`:
 
 ```bash
 sed -i 's/^PRX_WAF_VERSION=.*/PRX_WAF_VERSION=v0.3.2/' .env
 docker compose stop prx-waf
-docker compose run --rm --no-deps -v "$PWD/backups:/backups:ro" prx-waf \
-  prx-waf --config /app/configs/default.toml restore -i /backups/pre-upgrade-20261215T020000Z --replace
+docker compose exec -T postgres psql -U prx_waf -d prx_waf -v ON_ERROR_STOP=1 \
+  -c 'DROP SCHEMA public CASCADE' -c 'CREATE SCHEMA public AUTHORIZATION prx_waf_app'
+docker compose exec -T postgres pg_restore -U prx_waf -d prx_waf --exit-on-error < pre-upgrade.dump
 docker compose up -d prx-waf
 ```
 
