@@ -22,13 +22,13 @@
         <table class="w-full text-sm">
           <thead class="bg-gray-50 border-b">
             <tr>
-              <th class="text-left px-4 py-3 font-medium text-gray-600">{{ $t('security.time') }}</th>
-              <th class="text-left px-4 py-3 font-medium text-gray-600">{{ $t('security.clientIP') }}</th>
-              <th class="text-left px-4 py-3 font-medium text-gray-600">{{ $t('security.method') }}</th>
-              <th class="text-left px-4 py-3 font-medium text-gray-600">{{ $t('security.path') }}</th>
-              <th class="text-left px-4 py-3 font-medium text-gray-600">{{ $t('security.ruleName') }}</th>
-              <th class="text-left px-4 py-3 font-medium text-gray-600">{{ $t('security.action') }}</th>
-              <th class="text-left px-4 py-3 font-medium text-gray-600">{{ $t('tuning.eventLabel') }}</th>
+              <th class="text-start px-4 py-3 font-medium text-gray-600">{{ $t('security.time') }}</th>
+              <th class="text-start px-4 py-3 font-medium text-gray-600">{{ $t('security.clientIP') }}</th>
+              <th class="text-start px-4 py-3 font-medium text-gray-600">{{ $t('security.method') }}</th>
+              <th class="text-start px-4 py-3 font-medium text-gray-600">{{ $t('security.path') }}</th>
+              <th class="text-start px-4 py-3 font-medium text-gray-600">{{ $t('security.ruleName') }}</th>
+              <th class="text-start px-4 py-3 font-medium text-gray-600">{{ $t('security.action') }}</th>
+              <th class="text-start px-4 py-3 font-medium text-gray-600">{{ $t('tuning.eventLabel') }}</th>
             </tr>
           </thead>
           <tbody class="divide-y divide-gray-100">
@@ -46,11 +46,11 @@
                 <template v-if="e.label">
                   <span :class="e.label === 'false_positive' ? 'bg-amber-100 text-amber-800' : 'bg-red-100 text-red-700'"
                         class="text-xs px-2 py-0.5 rounded">{{ $t(e.label === 'false_positive' ? 'tuning.falsePositive' : 'tuning.truePositive') }}</span>
-                  <button @click="unlabel(e)" :disabled="busy" class="ml-2 text-xs text-gray-500 hover:underline">{{ $t('tuning.clearLabel') }}</button>
+                  <button @click="unlabel(e)" :disabled="busy" class="ms-2 text-xs text-gray-500 hover:underline">{{ $t('tuning.clearLabel') }}</button>
                 </template>
                 <template v-else>
                   <button @click="label(e, 'false_positive')" :disabled="busy" class="text-xs text-amber-700 hover:underline">{{ $t('tuning.markFalse') }}</button>
-                  <button @click="label(e, 'true_positive')" :disabled="busy" class="ml-2 text-xs text-red-700 hover:underline">{{ $t('tuning.markTrue') }}</button>
+                  <button @click="label(e, 'true_positive')" :disabled="busy" class="ms-2 text-xs text-red-700 hover:underline">{{ $t('tuning.markTrue') }}</button>
                 </template>
               </td>
             </tr>

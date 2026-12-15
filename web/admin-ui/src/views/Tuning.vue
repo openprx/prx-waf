@@ -38,7 +38,7 @@
           <span :class="statusClass(s.status)" class="text-xs px-2 py-0.5 rounded">{{ $t(`tuning.status_${s.status}`) }}</span>
           <span class="text-xs px-2 py-0.5 rounded bg-gray-100 text-gray-700">{{ $t(`tuning.kind_${s.kind}`) }}</span>
           <span class="font-mono text-xs text-gray-500">{{ s.host_code }}</span>
-          <span class="ml-auto text-xs text-gray-400">{{ fmtTime(s.updated_at) }}</span>
+          <span class="ms-auto text-xs text-gray-400">{{ fmtTime(s.updated_at) }}</span>
         </div>
         <div class="font-medium text-gray-800">{{ s.title }}</div>
 

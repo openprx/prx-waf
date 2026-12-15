@@ -27,12 +27,12 @@
           <table class="w-full text-sm">
             <thead class="bg-gray-50 border-b">
               <tr>
-                <th class="text-left px-4 py-3 font-medium text-gray-600">{{ $t('auditLog.time') }}</th>
-                <th class="text-left px-4 py-3 font-medium text-gray-600">{{ $t('access.action') }}</th>
-                <th class="text-left px-4 py-3 font-medium text-gray-600">{{ $t('access.site') }}</th>
-                <th class="text-left px-4 py-3 font-medium text-gray-600">{{ $t('access.requestedBy') }}</th>
-                <th class="text-left px-4 py-3 font-medium text-gray-600">{{ $t('access.status') }}</th>
-                <th class="text-right px-4 py-3 font-medium text-gray-600">{{ $t('common.actions') }}</th>
+                <th class="text-start px-4 py-3 font-medium text-gray-600">{{ $t('auditLog.time') }}</th>
+                <th class="text-start px-4 py-3 font-medium text-gray-600">{{ $t('access.action') }}</th>
+                <th class="text-start px-4 py-3 font-medium text-gray-600">{{ $t('access.site') }}</th>
+                <th class="text-start px-4 py-3 font-medium text-gray-600">{{ $t('access.requestedBy') }}</th>
+                <th class="text-start px-4 py-3 font-medium text-gray-600">{{ $t('access.status') }}</th>
+                <th class="text-end px-4 py-3 font-medium text-gray-600">{{ $t('common.actions') }}</th>
               </tr>
             </thead>
             <tbody class="divide-y divide-gray-100">
@@ -54,9 +54,9 @@
                   <div v-if="a.decision_note" class="text-gray-500 italic">{{ a.decision_note }}</div>
                   <div v-if="a.result_status" class="text-gray-400">HTTP {{ a.result_status }}</div>
                 </td>
-                <td class="px-4 py-3 text-right whitespace-nowrap">
+                <td class="px-4 py-3 text-end whitespace-nowrap">
                   <template v-if="a.may_decide">
-                    <button @click="decide(a, 'approve')" class="text-xs text-green-700 hover:text-green-900 mr-3">{{ $t('access.approve') }}</button>
+                    <button @click="decide(a, 'approve')" class="text-xs text-green-700 hover:text-green-900 me-3">{{ $t('access.approve') }}</button>
                     <button @click="decide(a, 'reject')" class="text-xs text-red-600 hover:text-red-800">{{ $t('access.reject') }}</button>
                   </template>
                   <button

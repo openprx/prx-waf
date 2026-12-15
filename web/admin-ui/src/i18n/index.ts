@@ -1,3 +1,4 @@
+import { watch } from 'vue'
 import { createI18n } from 'vue-i18n'
 import en from './en'
 import zh from './zh'
@@ -19,9 +20,26 @@ type Messages = Shape<typeof en>
 
 const messages: Record<string, Messages> = { en, zh, ru, ka, ja, ko, es, fr, de, ar }
 
+/** Locales written right to left. */
+const RTL_LOCALES = new Set(['ar'])
+
+const stored = localStorage.getItem('locale')
+
 export const i18n = createI18n({
   legacy: false,
-  locale: localStorage.getItem('locale') || 'en',
+  locale: stored && stored in messages ? stored : 'en',
   fallbackLocale: 'en',
   messages,
 })
+
+/**
+ * Keeps `<html lang>` and `<html dir>` in step with the UI locale, so screen
+ * readers pick the right voice and Arabic lays out right to left.
+ */
+function applyDocumentLocale(locale: string): void {
+  const root = document.documentElement
+  root.lang = locale
+  root.dir = RTL_LOCALES.has(locale) ? 'rtl' : 'ltr'
+}
+
+watch(i18n.global.locale, applyDocumentLocale, { immediate: true })

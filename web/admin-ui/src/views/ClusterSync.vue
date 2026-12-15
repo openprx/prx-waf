@@ -35,12 +35,12 @@
           <table class="w-full text-sm">
             <thead class="bg-gray-50 text-xs text-gray-500 uppercase tracking-wider">
               <tr>
-                <th class="px-6 py-3 text-left">{{ $t('cluster.nodeId') }}</th>
-                <th class="px-6 py-3 text-left">{{ $t('cluster.role') }}</th>
-                <th class="px-6 py-3 text-left">{{ $t('cluster.syncRulesVersion') }}</th>
-                <th class="px-6 py-3 text-left">{{ $t('cluster.syncConfigVersion') }}</th>
-                <th class="px-6 py-3 text-left">{{ $t('cluster.syncDrift') }}</th>
-                <th class="px-6 py-3 text-left">{{ $t('cluster.health') }}</th>
+                <th class="px-6 py-3 text-start">{{ $t('cluster.nodeId') }}</th>
+                <th class="px-6 py-3 text-start">{{ $t('cluster.role') }}</th>
+                <th class="px-6 py-3 text-start">{{ $t('cluster.syncRulesVersion') }}</th>
+                <th class="px-6 py-3 text-start">{{ $t('cluster.syncConfigVersion') }}</th>
+                <th class="px-6 py-3 text-start">{{ $t('cluster.syncDrift') }}</th>
+                <th class="px-6 py-3 text-start">{{ $t('cluster.health') }}</th>
               </tr>
             </thead>
             <tbody class="divide-y divide-gray-100">

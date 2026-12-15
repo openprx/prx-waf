@@ -14,7 +14,7 @@
         <div class="flex items-center justify-between">
           <h3 class="text-sm font-semibold">
             {{ editor.id ? $t('customRules.editRule') : $t('rules.createRule') }}
-            <span v-if="editor.id" class="ml-2 text-xs font-normal text-gray-500">
+            <span v-if="editor.id" class="ms-2 text-xs font-normal text-gray-500">
               {{ $t('customRules.version') }} {{ editor.version }}
             </span>
           </h3>
@@ -216,13 +216,13 @@
         <table class="w-full text-sm">
           <thead class="bg-gray-50 border-b">
             <tr>
-              <th class="text-left px-4 py-3 font-medium text-gray-600">{{ $t('common.name') }}</th>
-              <th class="text-left px-4 py-3 font-medium text-gray-600">{{ $t('rules.host') }}</th>
-              <th class="text-left px-4 py-3 font-medium text-gray-600">{{ $t('rules.priority') }}</th>
-              <th class="text-left px-4 py-3 font-medium text-gray-600">{{ $t('security.action') }}</th>
-              <th class="text-left px-4 py-3 font-medium text-gray-600">{{ $t('common.enabled') }}</th>
-              <th class="text-left px-4 py-3 font-medium text-gray-600">{{ $t('customRules.version') }}</th>
-              <th class="text-left px-4 py-3 font-medium text-gray-600">{{ $t('customRules.runtime') }}</th>
+              <th class="text-start px-4 py-3 font-medium text-gray-600">{{ $t('common.name') }}</th>
+              <th class="text-start px-4 py-3 font-medium text-gray-600">{{ $t('rules.host') }}</th>
+              <th class="text-start px-4 py-3 font-medium text-gray-600">{{ $t('rules.priority') }}</th>
+              <th class="text-start px-4 py-3 font-medium text-gray-600">{{ $t('security.action') }}</th>
+              <th class="text-start px-4 py-3 font-medium text-gray-600">{{ $t('common.enabled') }}</th>
+              <th class="text-start px-4 py-3 font-medium text-gray-600">{{ $t('customRules.version') }}</th>
+              <th class="text-start px-4 py-3 font-medium text-gray-600">{{ $t('customRules.runtime') }}</th>
               <th class="px-4 py-3"></th>
             </tr>
           </thead>
@@ -245,8 +245,8 @@
                   <span v-if="r.runtime?.reason" class="block text-xs text-gray-500 break-words">{{ r.runtime.reason }}</span>
                 </template>
               </td>
-              <td class="px-4 py-3 text-right whitespace-nowrap">
-                <button @click="openEdit(r)" class="text-blue-600 hover:text-blue-800 text-xs mr-3">{{ $t('common.edit') }}</button>
+              <td class="px-4 py-3 text-end whitespace-nowrap">
+                <button @click="openEdit(r)" class="text-blue-600 hover:text-blue-800 text-xs me-3">{{ $t('common.edit') }}</button>
                 <button @click="deleteRule(r.id)" class="text-red-500 hover:text-red-700 text-xs">{{ $t('common.delete') }}</button>
               </td>
             </tr>

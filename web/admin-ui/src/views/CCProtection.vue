@@ -74,42 +74,42 @@
           <div class="overflow-x-auto">
             <table class="w-full text-xs">
               <thead>
-                <tr class="text-left text-gray-500">
-                  <th class="py-1 pr-2">{{ $t('ccProtection.enabledPolicy') }}</th>
-                  <th class="py-1 pr-2">{{ $t('ccProtection.policyName') }}</th>
-                  <th class="py-1 pr-2">{{ $t('ccProtection.methods') }}</th>
-                  <th class="py-1 pr-2">{{ $t('ccProtection.path') }}</th>
-                  <th class="py-1 pr-2">{{ $t('ccProtection.keyBy') }}</th>
-                  <th class="py-1 pr-2">{{ $t('ccProtection.requests') }}</th>
-                  <th class="py-1 pr-2">{{ $t('ccProtection.windowSecs') }}</th>
-                  <th class="py-1 pr-2">{{ $t('ccProtection.burst') }}</th>
-                  <th class="py-1 pr-2">{{ $t('ccProtection.action') }}</th>
-                  <th class="py-1 pr-2">{{ $t('ccProtection.maxKeys') }}</th>
+                <tr class="text-start text-gray-500">
+                  <th class="py-1 pe-2">{{ $t('ccProtection.enabledPolicy') }}</th>
+                  <th class="py-1 pe-2">{{ $t('ccProtection.policyName') }}</th>
+                  <th class="py-1 pe-2">{{ $t('ccProtection.methods') }}</th>
+                  <th class="py-1 pe-2">{{ $t('ccProtection.path') }}</th>
+                  <th class="py-1 pe-2">{{ $t('ccProtection.keyBy') }}</th>
+                  <th class="py-1 pe-2">{{ $t('ccProtection.requests') }}</th>
+                  <th class="py-1 pe-2">{{ $t('ccProtection.windowSecs') }}</th>
+                  <th class="py-1 pe-2">{{ $t('ccProtection.burst') }}</th>
+                  <th class="py-1 pe-2">{{ $t('ccProtection.action') }}</th>
+                  <th class="py-1 pe-2">{{ $t('ccProtection.maxKeys') }}</th>
                   <th class="py-1"><span class="sr-only">{{ $t('ccProtection.remove') }}</span></th>
                 </tr>
               </thead>
               <tbody>
                 <tr v-for="(p, i) in policies" :key="i" class="align-top">
-                  <td class="py-1 pr-2"><input type="checkbox" v-model="p.enabled" :aria-label="$t('ccProtection.enabledPolicy')" /></td>
-                  <td class="py-1 pr-2"><input v-model="p.name" class="input text-xs w-28" :aria-label="$t('ccProtection.policyName')" /></td>
-                  <td class="py-1 pr-2"><input v-model="p.methods" placeholder="GET, POST" class="input text-xs w-24" :aria-label="$t('ccProtection.methods')" /></td>
-                  <td class="py-1 pr-2"><input v-model="p.path" placeholder="/api/users/{id}" class="input text-xs w-48 font-mono" :aria-label="$t('ccProtection.path')" /></td>
-                  <td class="py-1 pr-2">
+                  <td class="py-1 pe-2"><input type="checkbox" v-model="p.enabled" :aria-label="$t('ccProtection.enabledPolicy')" /></td>
+                  <td class="py-1 pe-2"><input v-model="p.name" class="input text-xs w-28" :aria-label="$t('ccProtection.policyName')" /></td>
+                  <td class="py-1 pe-2"><input v-model="p.methods" placeholder="GET, POST" class="input text-xs w-24" :aria-label="$t('ccProtection.methods')" /></td>
+                  <td class="py-1 pe-2"><input v-model="p.path" placeholder="/api/users/{id}" class="input text-xs w-48 font-mono" :aria-label="$t('ccProtection.path')" /></td>
+                  <td class="py-1 pe-2">
                     <select v-model="p.key" class="input text-xs" :aria-label="$t('ccProtection.keyBy')">
                       <option value="ip">{{ $t('ccProtection.keyIp') }}</option>
                       <option value="identity">{{ $t('ccProtection.keyIdentity') }}</option>
                     </select>
                   </td>
-                  <td class="py-1 pr-2"><input v-model.number="p.requests" type="number" min="1" class="input text-xs w-20" :aria-label="$t('ccProtection.requests')" /></td>
-                  <td class="py-1 pr-2"><input v-model.number="p.window_secs" type="number" min="1" class="input text-xs w-20" :aria-label="$t('ccProtection.windowSecs')" /></td>
-                  <td class="py-1 pr-2"><input v-model.number="p.burst" type="number" min="1" class="input text-xs w-20" :aria-label="$t('ccProtection.burst')" /></td>
-                  <td class="py-1 pr-2">
+                  <td class="py-1 pe-2"><input v-model.number="p.requests" type="number" min="1" class="input text-xs w-20" :aria-label="$t('ccProtection.requests')" /></td>
+                  <td class="py-1 pe-2"><input v-model.number="p.window_secs" type="number" min="1" class="input text-xs w-20" :aria-label="$t('ccProtection.windowSecs')" /></td>
+                  <td class="py-1 pe-2"><input v-model.number="p.burst" type="number" min="1" class="input text-xs w-20" :aria-label="$t('ccProtection.burst')" /></td>
+                  <td class="py-1 pe-2">
                     <select v-model="p.action" class="input text-xs" :aria-label="$t('ccProtection.action')">
                       <option value="block">{{ $t('ccProtection.actionBlock') }}</option>
                       <option value="log">{{ $t('ccProtection.actionLog') }}</option>
                     </select>
                   </td>
-                  <td class="py-1 pr-2"><input v-model.number="p.max_keys" type="number" min="1" class="input text-xs w-24" :aria-label="$t('ccProtection.maxKeys')" /></td>
+                  <td class="py-1 pe-2"><input v-model.number="p.max_keys" type="number" min="1" class="input text-xs w-24" :aria-label="$t('ccProtection.maxKeys')" /></td>
                   <td class="py-1">
                     <button @click="policies.splice(i, 1)" class="text-red-500 flex items-center" :aria-label="$t('ccProtection.remove')" :title="$t('ccProtection.remove')">
                       <X :size="14" />

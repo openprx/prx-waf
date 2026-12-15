@@ -38,7 +38,7 @@
               <li v-for="m in team.members" :key="m.user_id" class="py-1.5 flex items-center gap-2">
                 <span class="flex-1 text-gray-800">
                   {{ m.username }}
-                  <span v-if="m.source === 'oidc'" class="text-xs text-gray-400 ml-1">{{ $t('access.sourceOidc') }}</span>
+                  <span v-if="m.source === 'oidc'" class="text-xs text-gray-400 ms-1">{{ $t('access.sourceOidc') }}</span>
                 </span>
                 <select
                   :value="m.role"

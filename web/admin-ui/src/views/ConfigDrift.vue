@@ -81,7 +81,7 @@
         <!-- Conflicts -->
         <div v-if="conflicts.length" class="bg-red-50 border border-red-200 rounded-lg p-4 mb-4 text-sm text-red-800">
           <p class="font-medium mb-1">{{ $t('configDrift.conflicts') }}</p>
-          <ul class="list-disc pl-5 font-mono text-xs">
+          <ul class="list-disc ps-5 font-mono text-xs">
             <li v-for="c in conflicts" :key="c">{{ c }}</li>
           </ul>
         </div>
@@ -91,10 +91,10 @@
           <table class="w-full text-sm">
             <thead class="bg-gray-50 text-xs text-gray-500 uppercase tracking-wider">
               <tr>
-                <th class="px-6 py-3 text-left">{{ $t('configDrift.kind') }}</th>
-                <th class="px-6 py-3 text-left">{{ $t('configDrift.key') }}</th>
-                <th class="px-6 py-3 text-left">{{ $t('configDrift.status') }}</th>
-                <th class="px-6 py-3 text-left">{{ $t('configDrift.fields') }}</th>
+                <th class="px-6 py-3 text-start">{{ $t('configDrift.kind') }}</th>
+                <th class="px-6 py-3 text-start">{{ $t('configDrift.key') }}</th>
+                <th class="px-6 py-3 text-start">{{ $t('configDrift.status') }}</th>
+                <th class="px-6 py-3 text-start">{{ $t('configDrift.fields') }}</th>
               </tr>
             </thead>
             <tbody class="divide-y divide-gray-100">
@@ -117,11 +117,11 @@
         <table class="w-full text-sm">
           <thead class="bg-gray-50 text-xs text-gray-500 uppercase tracking-wider">
             <tr>
-              <th class="px-6 py-2 text-left">#</th>
-              <th class="px-6 py-2 text-left">{{ $t('configDrift.name') }}</th>
-              <th class="px-6 py-2 text-left">{{ $t('configDrift.gitRevision') }}</th>
-              <th class="px-6 py-2 text-left">{{ $t('configDrift.appliedBy') }}</th>
-              <th class="px-6 py-2 text-left">{{ $t('configDrift.appliedAt') }}</th>
+              <th class="px-6 py-2 text-start">#</th>
+              <th class="px-6 py-2 text-start">{{ $t('configDrift.name') }}</th>
+              <th class="px-6 py-2 text-start">{{ $t('configDrift.gitRevision') }}</th>
+              <th class="px-6 py-2 text-start">{{ $t('configDrift.appliedBy') }}</th>
+              <th class="px-6 py-2 text-start">{{ $t('configDrift.appliedAt') }}</th>
             </tr>
           </thead>
           <tbody class="divide-y divide-gray-100">

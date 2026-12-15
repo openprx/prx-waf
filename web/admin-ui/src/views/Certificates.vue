@@ -26,11 +26,11 @@
         <table class="w-full text-sm">
           <thead class="bg-gray-50 border-b">
             <tr>
-              <th class="text-left px-4 py-3 font-medium text-gray-600">{{ $t('certificates.domain') }}</th>
-              <th class="text-left px-4 py-3 font-medium text-gray-600">{{ $t('certificates.host') }}</th>
-              <th class="text-left px-4 py-3 font-medium text-gray-600">{{ $t('certificates.issuer') }}</th>
-              <th class="text-left px-4 py-3 font-medium text-gray-600">{{ $t('certificates.expires') }}</th>
-              <th class="text-left px-4 py-3 font-medium text-gray-600">{{ $t('certificates.status') }}</th>
+              <th class="text-start px-4 py-3 font-medium text-gray-600">{{ $t('certificates.domain') }}</th>
+              <th class="text-start px-4 py-3 font-medium text-gray-600">{{ $t('certificates.host') }}</th>
+              <th class="text-start px-4 py-3 font-medium text-gray-600">{{ $t('certificates.issuer') }}</th>
+              <th class="text-start px-4 py-3 font-medium text-gray-600">{{ $t('certificates.expires') }}</th>
+              <th class="text-start px-4 py-3 font-medium text-gray-600">{{ $t('certificates.status') }}</th>
               <th class="px-4 py-3"></th>
             </tr>
           </thead>
@@ -44,7 +44,7 @@
                 <span :class="c.status === 'active' ? 'bg-green-100 text-green-700' : 'bg-gray-100 text-gray-500'"
                       class="text-xs px-2 py-0.5 rounded font-medium">{{ c.status }}</span>
               </td>
-              <td class="px-4 py-3 text-right">
+              <td class="px-4 py-3 text-end">
                 <button @click="deleteCert(c.id)" class="text-red-500 hover:text-red-700 text-xs">{{ $t('common.delete') }}</button>
               </td>
             </tr>

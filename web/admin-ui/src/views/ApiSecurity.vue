@@ -16,7 +16,7 @@
       <!-- Sites -->
       <section class="bg-white rounded-xl shadow-sm overflow-hidden">
         <div class="px-4 pt-4 flex flex-wrap items-end gap-3">
-          <h3 class="text-sm font-semibold text-gray-700 mr-auto">{{ $t('apiSecurity.sitesTitle') }}</h3>
+          <h3 class="text-sm font-semibold text-gray-700 me-auto">{{ $t('apiSecurity.sitesTitle') }}</h3>
           <button @click="loadSites" class="btn-secondary">{{ $t('common.refresh') }}</button>
         </div>
         <table class="w-full text-sm mt-2">
@@ -24,7 +24,7 @@
             <tr>
               <th class="th">{{ $t('apiSecurity.site') }}</th>
               <th class="th">{{ $t('apiSecurity.document') }}</th>
-              <th class="th text-right">{{ $t('apiSecurity.operations') }}</th>
+              <th class="th text-end">{{ $t('apiSecurity.operations') }}</th>
               <th class="th">{{ $t('apiSecurity.version') }}</th>
               <th class="th">{{ $t('apiSecurity.state') }}</th>
               <th class="th"></th>
@@ -34,15 +34,15 @@
             <tr v-for="s in sites" :key="s.host_code" :class="s.host_code === site ? 'bg-blue-50' : ''">
               <td class="td"><span class="font-mono text-xs">{{ s.host }}</span> <span class="text-xs text-gray-400">({{ s.host_code }})</span></td>
               <td class="td text-xs">{{ s.spec ? `${s.spec.title} ${s.spec.api_version} (OpenAPI ${s.spec.openapi})` : '—' }}</td>
-              <td class="td text-right">{{ s.spec?.operations ?? '—' }}</td>
+              <td class="td text-end">{{ s.spec?.operations ?? '—' }}</td>
               <td class="td">{{ s.policy_version ? 'v' + s.policy_version : '—' }}</td>
               <td class="td">
                 <span v-if="s.enforcing" class="text-xs px-2 py-0.5 rounded bg-red-100 text-red-700">{{ $t('apiSecurity.enforcing') }}</span>
                 <span v-else-if="s.policy" class="text-xs px-2 py-0.5 rounded bg-amber-100 text-amber-700">{{ $t('apiSecurity.observing') }}</span>
                 <span v-else class="text-xs text-gray-400">{{ $t('apiSecurity.noPolicy') }}</span>
-                <span v-if="s.log_only_mode" class="ml-1 text-xs text-amber-700">({{ $t('apiSecurity.siteLogOnly') }})</span>
+                <span v-if="s.log_only_mode" class="ms-1 text-xs text-amber-700">({{ $t('apiSecurity.siteLogOnly') }})</span>
               </td>
-              <td class="td text-right"><button class="link" @click="select(s.host_code)">{{ $t('apiSecurity.manage') }}</button></td>
+              <td class="td text-end"><button class="link" @click="select(s.host_code)">{{ $t('apiSecurity.manage') }}</button></td>
             </tr>
             <tr v-if="!sites.length">
               <td colspan="6" class="px-4 py-6 text-center text-gray-400">{{ $t('apiSecurity.noSites') }}</td>
@@ -167,7 +167,7 @@
             <p v-if="!report.unsupported.length" class="text-green-700">{{ $t('apiSecurity.reportAllSupported') }}</p>
             <template v-else>
               <p class="text-amber-800">{{ $t('apiSecurity.reportUnsupported', { n: report.unsupported.length + report.unsupported_not_listed }) }}</p>
-              <ul class="list-disc ml-5 max-h-64 overflow-auto text-xs">
+              <ul class="list-disc ms-5 max-h-64 overflow-auto text-xs">
                 <li v-for="(u, i) in report.unsupported" :key="i"><span class="font-mono">{{ u.pointer }}</span>: {{ u.feature }}</li>
               </ul>
             </template>
@@ -186,8 +186,8 @@
               <tr>
                 <th class="th">{{ $t('apiSecurity.version') }}</th>
                 <th class="th">{{ $t('apiSecurity.document') }}</th>
-                <th class="th text-right">{{ $t('apiSecurity.operations') }}</th>
-                <th class="th text-right">{{ $t('apiSecurity.unsupported') }}</th>
+                <th class="th text-end">{{ $t('apiSecurity.operations') }}</th>
+                <th class="th text-end">{{ $t('apiSecurity.unsupported') }}</th>
                 <th class="th">{{ $t('apiSecurity.time') }}</th>
                 <th class="th">{{ $t('apiSecurity.by') }}</th>
                 <th class="th"></th>
@@ -197,11 +197,11 @@
               <tr v-for="d in specs" :key="d.id">
                 <td class="td">v{{ d.version }}</td>
                 <td class="td text-xs">{{ d.title }} {{ d.api_version }} <span class="text-gray-400">({{ d.source_format }}, OpenAPI {{ d.openapi }})</span><div v-if="d.note" class="text-gray-500">{{ d.note }}</div></td>
-                <td class="td text-right">{{ d.operations }}</td>
-                <td class="td text-right">{{ d.unsupported.length }}</td>
+                <td class="td text-end">{{ d.operations }}</td>
+                <td class="td text-end">{{ d.unsupported.length }}</td>
                 <td class="td text-xs text-gray-500 whitespace-nowrap">{{ fmtTime(d.created_at) }}</td>
                 <td class="td text-xs">{{ d.created_by }}</td>
-                <td class="td text-right whitespace-nowrap">
+                <td class="td text-end whitespace-nowrap">
                   <span v-if="d.id === detail.policy.spec_id" class="text-xs text-green-700">{{ $t('apiSecurity.inForce') }}</span>
                   <button v-else class="link" :disabled="busy" @click="activateSpec(d.id)">{{ $t('apiSecurity.activate') }}</button>
                 </td>
@@ -216,7 +216,7 @@
         <!-- Inventory -->
         <section class="bg-white rounded-xl shadow-sm overflow-hidden">
           <div class="px-4 pt-4 flex flex-wrap items-end gap-3">
-            <h3 class="text-sm font-semibold text-gray-700 mr-auto">{{ $t('apiSecurity.inventoryTitle') }}</h3>
+            <h3 class="text-sm font-semibold text-gray-700 me-auto">{{ $t('apiSecurity.inventoryTitle') }}</h3>
             <label class="text-sm text-gray-600">
               <span class="block mb-1">{{ $t('apiSecurity.window') }}</span>
               <select v-model.number="hours" @change="loadInventory" class="input w-40">
@@ -235,8 +235,8 @@
                 <th class="th">{{ $t('apiSecurity.method') }}</th>
                 <th class="th">{{ $t('apiSecurity.route') }}</th>
                 <th class="th">{{ $t('apiSecurity.documented') }}</th>
-                <th class="th text-right">{{ $t('apiSecurity.hits') }}</th>
-                <th class="th text-right">{{ $t('apiSecurity.violations') }}</th>
+                <th class="th text-end">{{ $t('apiSecurity.hits') }}</th>
+                <th class="th text-end">{{ $t('apiSecurity.violations') }}</th>
                 <th class="th">{{ $t('apiSecurity.firstSeen') }}</th>
                 <th class="th">{{ $t('apiSecurity.lastSeen') }}</th>
               </tr>
@@ -249,8 +249,8 @@
                   <span v-if="r.documented" class="text-xs px-2 py-0.5 rounded bg-green-100 text-green-700">{{ $t('apiSecurity.yes') }}</span>
                   <span v-else class="text-xs px-2 py-0.5 rounded bg-amber-100 text-amber-700">{{ $t('apiSecurity.undocumented') }}</span>
                 </td>
-                <td class="td text-right">{{ r.hits }}</td>
-                <td class="td text-right">{{ r.violations }}</td>
+                <td class="td text-end">{{ r.hits }}</td>
+                <td class="td text-end">{{ r.violations }}</td>
                 <td class="td text-xs text-gray-500 whitespace-nowrap">{{ fmtTime(r.first_seen) }}</td>
                 <td class="td text-xs text-gray-500 whitespace-nowrap">{{ fmtTime(r.last_seen) }}</td>
               </tr>
@@ -292,7 +292,7 @@
                 <td class="td text-xs">{{ v.created_by }}</td>
                 <td class="td text-xs">{{ actionLabel(v) }}</td>
                 <td class="td text-xs">{{ v.reason || '—' }}</td>
-                <td class="td text-right whitespace-nowrap">
+                <td class="td text-end whitespace-nowrap">
                   <span v-if="v.id === detail.version?.id" class="text-xs text-green-700">{{ $t('apiSecurity.inForce') }}</span>
                   <button v-else class="link" :disabled="busy" @click="restore(v.id)">{{ $t('apiSecurity.restore') }}</button>
                 </td>
@@ -574,6 +574,6 @@ onMounted(loadSites)
 .btn-primary { @apply bg-blue-600 text-white px-4 py-2 rounded-md text-sm font-medium hover:bg-blue-700 disabled:opacity-50; }
 .btn-secondary { @apply bg-white text-gray-700 border border-gray-300 px-4 py-2 rounded-md text-sm font-medium hover:bg-gray-50 disabled:opacity-50; }
 .link { @apply text-blue-600 text-xs hover:underline disabled:opacity-50; }
-.th { @apply text-left px-3 py-2 font-medium text-gray-600; }
+.th { @apply text-start px-3 py-2 font-medium text-gray-600; }
 .td { @apply px-3 py-2; }
 </style>

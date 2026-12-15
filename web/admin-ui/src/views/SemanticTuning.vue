@@ -64,13 +64,13 @@
             <tr>
               <th class="th">{{ $t('semanticTuning.site') }}</th>
               <th class="th">{{ $t('semanticTuning.family') }}</th>
-              <th class="th text-right">{{ $t('semanticTuning.hits') }}</th>
-              <th class="th text-right">{{ $t('semanticTuning.recommendedBlock') }}</th>
-              <th class="th text-right">{{ $t('semanticTuning.shadow') }}</th>
-              <th class="th text-right">{{ $t('semanticTuning.enforced') }}</th>
-              <th class="th text-right">{{ $t('semanticTuning.truePositive') }}</th>
-              <th class="th text-right">{{ $t('semanticTuning.falsePositive') }}</th>
-              <th class="th text-right">{{ $t('semanticTuning.precision') }}</th>
+              <th class="th text-end">{{ $t('semanticTuning.hits') }}</th>
+              <th class="th text-end">{{ $t('semanticTuning.recommendedBlock') }}</th>
+              <th class="th text-end">{{ $t('semanticTuning.shadow') }}</th>
+              <th class="th text-end">{{ $t('semanticTuning.enforced') }}</th>
+              <th class="th text-end">{{ $t('semanticTuning.truePositive') }}</th>
+              <th class="th text-end">{{ $t('semanticTuning.falsePositive') }}</th>
+              <th class="th text-end">{{ $t('semanticTuning.precision') }}</th>
               <th class="th">{{ $t('semanticTuning.mode') }}</th>
               <th class="th"></th>
             </tr>
@@ -79,15 +79,15 @@
             <tr v-for="r in summary" :key="r.host_code + r.family">
               <td class="td font-mono text-xs">{{ r.host_code }}</td>
               <td class="td font-mono text-xs">{{ r.family }}</td>
-              <td class="td text-right">{{ r.hits }}</td>
-              <td class="td text-right">{{ r.recommended_block }}</td>
-              <td class="td text-right">{{ r.shadow }}</td>
-              <td class="td text-right">{{ r.enforced }}</td>
-              <td class="td text-right">{{ r.true_positive }}</td>
-              <td class="td text-right">{{ r.false_positive }}</td>
-              <td class="td text-right">{{ r.precision === null ? '—' : (r.precision * 100).toFixed(1) + '%' }}</td>
+              <td class="td text-end">{{ r.hits }}</td>
+              <td class="td text-end">{{ r.recommended_block }}</td>
+              <td class="td text-end">{{ r.shadow }}</td>
+              <td class="td text-end">{{ r.enforced }}</td>
+              <td class="td text-end">{{ r.true_positive }}</td>
+              <td class="td text-end">{{ r.false_positive }}</td>
+              <td class="td text-end">{{ r.precision === null ? '—' : (r.precision * 100).toFixed(1) + '%' }}</td>
               <td class="td font-mono text-xs">{{ r.mode }} · {{ percent(r.rollout_bps) }}</td>
-              <td class="td text-right">
+              <td class="td text-end">
                 <button class="link" @click="prefill(r.host_code, r.family)">{{ $t('semanticTuning.stageThis') }}</button>
               </td>
             </tr>
@@ -101,7 +101,7 @@
       <!-- Hits -->
       <section class="bg-white rounded-xl shadow-sm overflow-hidden">
         <div class="px-4 pt-4 flex flex-wrap items-center gap-3">
-          <h3 class="text-sm font-semibold text-gray-700 mr-auto">{{ $t('semanticTuning.hitsTitle') }}</h3>
+          <h3 class="text-sm font-semibold text-gray-700 me-auto">{{ $t('semanticTuning.hitsTitle') }}</h3>
           <select v-model="hitFamily" @change="loadHits(1)" class="input text-xs w-40" :aria-label="$t('semanticTuning.family')">
             <option value="">{{ $t('semanticTuning.allFamilies') }}</option>
             <option v-for="f in policy?.families ?? []" :key="f" :value="f">{{ f }}</option>
@@ -125,7 +125,7 @@
               <th class="th">{{ $t('semanticTuning.site') }}</th>
               <th class="th">{{ $t('semanticTuning.family') }}</th>
               <th class="th">{{ $t('semanticTuning.ruleKeys') }}</th>
-              <th class="th text-right">{{ $t('semanticTuning.score') }}</th>
+              <th class="th text-end">{{ $t('semanticTuning.score') }}</th>
               <th class="th">{{ $t('semanticTuning.outcome') }}</th>
               <th class="th">{{ $t('semanticTuning.label') }}</th>
               <th class="th">{{ $t('semanticTuning.note') }}</th>
@@ -138,12 +138,12 @@
               <td class="td font-mono text-xs">{{ h.host_code }}</td>
               <td class="td font-mono text-xs">{{ h.family ?? '—' }}</td>
               <td class="td font-mono text-xs">{{ ruleKeys(h) }}</td>
-              <td class="td text-right">{{ h.request_score }}</td>
+              <td class="td text-end">{{ h.request_score }}</td>
               <td class="td">
                 <span :class="h.outcome === 'enforced' ? 'bg-red-100 text-red-700' : 'bg-amber-100 text-amber-700'" class="text-xs px-2 py-0.5 rounded">
                   {{ h.outcome === 'enforced' ? $t('semanticTuning.outcomeEnforced') : $t('semanticTuning.outcomeShadow') }}
                 </span>
-                <span class="ml-1 text-xs text-gray-500">{{ $t('semanticTuning.recommended', { action: h.recommendation }) }}</span>
+                <span class="ms-1 text-xs text-gray-500">{{ $t('semanticTuning.recommended', { action: h.recommendation }) }}</span>
               </td>
               <td class="td">
                 <span v-if="h.label" :class="h.label === 'false_positive' ? 'bg-purple-100 text-purple-700' : 'bg-green-100 text-green-700'" class="text-xs px-2 py-0.5 rounded">
@@ -154,10 +154,10 @@
               <td class="td">
                 <input v-model="notes[h.id]" :placeholder="$t('semanticTuning.notePlaceholder')" maxlength="1000" class="input text-xs w-48" :aria-label="$t('semanticTuning.note')" />
               </td>
-              <td class="td whitespace-nowrap text-right">
+              <td class="td whitespace-nowrap text-end">
                 <button class="link" @click="setLabel(h, 'true_positive')">{{ $t('semanticTuning.markTrue') }}</button>
-                <button class="link ml-2" @click="setLabel(h, 'false_positive')">{{ $t('semanticTuning.markFalse') }}</button>
-                <button v-if="h.label" class="link ml-2 text-gray-500" @click="clearLabel(h)">{{ $t('semanticTuning.clearLabel') }}</button>
+                <button class="link ms-2" @click="setLabel(h, 'false_positive')">{{ $t('semanticTuning.markFalse') }}</button>
+                <button v-if="h.label" class="link ms-2 text-gray-500" @click="clearLabel(h)">{{ $t('semanticTuning.clearLabel') }}</button>
               </td>
             </tr>
             <tr v-if="!hits.length">
@@ -225,7 +225,7 @@
           <div class="font-medium">{{ $t('semanticTuning.previewTitle', { hours: preview.window_hours }) }}</div>
           <p v-if="!preview.lane_runs" class="text-amber-800">{{ $t('semanticTuning.laneNotRunning') }}</p>
           <p>{{ $t('semanticTuning.previewSummary', { rows: preview.report.rows, changed: preview.report.changed, now: preview.report.blocks_now, next: preview.report.blocks_candidate }) }}</p>
-          <ul v-if="Object.keys(preview.report.transitions).length" class="list-disc ml-5">
+          <ul v-if="Object.keys(preview.report.transitions).length" class="list-disc ms-5">
             <li v-for="(n, t) in preview.report.transitions" :key="t"><span class="font-mono">{{ t }}</span>: {{ n }}</li>
           </ul>
           <p v-if="falsePositivesBlocked > 0" class="text-red-700">{{ $t('semanticTuning.previewFalsePositives', { n: falsePositivesBlocked }) }}</p>
@@ -236,22 +236,22 @@
               <tr>
                 <th class="th">{{ $t('semanticTuning.site') }}</th>
                 <th class="th">{{ $t('semanticTuning.family') }}</th>
-                <th class="th text-right">{{ $t('semanticTuning.hits') }}</th>
-                <th class="th text-right">{{ $t('semanticTuning.toBlock') }}</th>
-                <th class="th text-right">{{ $t('semanticTuning.toLog') }}</th>
-                <th class="th text-right">{{ $t('semanticTuning.toNone') }}</th>
-                <th class="th text-right">{{ $t('semanticTuning.falsePositive') }}</th>
+                <th class="th text-end">{{ $t('semanticTuning.hits') }}</th>
+                <th class="th text-end">{{ $t('semanticTuning.toBlock') }}</th>
+                <th class="th text-end">{{ $t('semanticTuning.toLog') }}</th>
+                <th class="th text-end">{{ $t('semanticTuning.toNone') }}</th>
+                <th class="th text-end">{{ $t('semanticTuning.falsePositive') }}</th>
               </tr>
             </thead>
             <tbody>
               <tr v-for="g in preview.report.groups" :key="g.host_code + g.family" class="border-t border-gray-100">
                 <td class="td font-mono">{{ g.host_code }}</td>
                 <td class="td font-mono">{{ g.family }}</td>
-                <td class="td text-right">{{ g.rows }}</td>
-                <td class="td text-right">{{ g.to_block }}</td>
-                <td class="td text-right">{{ g.to_log }}</td>
-                <td class="td text-right">{{ g.to_none }}</td>
-                <td class="td text-right">{{ g.false_positive_to_block }}</td>
+                <td class="td text-end">{{ g.rows }}</td>
+                <td class="td text-end">{{ g.to_block }}</td>
+                <td class="td text-end">{{ g.to_log }}</td>
+                <td class="td text-end">{{ g.to_none }}</td>
+                <td class="td text-end">{{ g.false_positive_to_block }}</td>
               </tr>
             </tbody>
           </table>
@@ -267,7 +267,7 @@
               <th class="th">{{ $t('semanticTuning.site') }}</th>
               <th class="th">{{ $t('semanticTuning.family') }}</th>
               <th class="th">{{ $t('semanticTuning.mode') }}</th>
-              <th class="th text-right">{{ $t('semanticTuning.rollout') }}</th>
+              <th class="th text-end">{{ $t('semanticTuning.rollout') }}</th>
             </tr>
           </thead>
           <tbody class="divide-y divide-gray-100">
@@ -275,7 +275,7 @@
               <td class="td font-mono text-xs">{{ e.host_code === '*' ? $t('semanticTuning.allSites') : e.host_code }}</td>
               <td class="td font-mono text-xs">{{ e.family }}</td>
               <td class="td font-mono text-xs">{{ e.mode }}</td>
-              <td class="td text-right">{{ e.mode === 'enforce' ? percent(e.rollout_bps) : '—' }}</td>
+              <td class="td text-end">{{ e.mode === 'enforce' ? percent(e.rollout_bps) : '—' }}</td>
             </tr>
             <tr v-if="!(policy?.entries ?? []).length">
               <td colspan="4" class="px-4 py-4 text-center text-gray-400">{{ $t('semanticTuning.noEntries') }}</td>
@@ -296,7 +296,7 @@
               <th class="th">{{ $t('semanticTuning.by') }}</th>
               <th class="th">{{ $t('semanticTuning.action') }}</th>
               <th class="th">{{ $t('semanticTuning.reason') }}</th>
-              <th class="th text-right">{{ $t('semanticTuning.entries') }}</th>
+              <th class="th text-end">{{ $t('semanticTuning.entries') }}</th>
               <th class="th"></th>
             </tr>
           </thead>
@@ -309,11 +309,11 @@
                 {{ v.action === 'rollback' ? $t('semanticTuning.actionRollback', { v: v.rolled_back_to }) : $t('semanticTuning.actionStage') }}
               </td>
               <td class="td text-xs">{{ v.reason || '—' }}</td>
-              <td class="td text-right">{{ v.entries.length }}</td>
-              <td class="td whitespace-nowrap text-right">
+              <td class="td text-end">{{ v.entries.length }}</td>
+              <td class="td whitespace-nowrap text-end">
                 <template v-if="v.id !== policy?.version">
                   <button class="link" :disabled="busy" @click="previewVersion(v.id)">{{ $t('semanticTuning.preview') }}</button>
-                  <button class="link ml-2" :disabled="busy" @click="restore(v.id)">{{ $t('semanticTuning.restore') }}</button>
+                  <button class="link ms-2" :disabled="busy" @click="restore(v.id)">{{ $t('semanticTuning.restore') }}</button>
                 </template>
                 <span v-else class="text-xs text-green-700">{{ $t('semanticTuning.inForce') }}</span>
               </td>
@@ -540,6 +540,6 @@ onMounted(reloadAll)
 .btn-primary { @apply bg-blue-600 text-white px-4 py-2 rounded-md text-sm font-medium hover:bg-blue-700 disabled:opacity-50; }
 .btn-secondary { @apply bg-white text-gray-700 border border-gray-300 px-4 py-2 rounded-md text-sm font-medium hover:bg-gray-50 disabled:opacity-50; }
 .link { @apply text-blue-600 text-xs hover:underline disabled:opacity-50; }
-.th { @apply text-left px-3 py-2 font-medium text-gray-600; }
+.th { @apply text-start px-3 py-2 font-medium text-gray-600; }
 .td { @apply px-3 py-2; }
 </style>

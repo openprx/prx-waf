@@ -19,7 +19,7 @@
               <div class="flex-1 h-2 bg-gray-100 rounded overflow-hidden">
                 <div class="h-full bg-indigo-400 rounded" :style="{ width: barWidth(f.count, maxFamily) }"></div>
               </div>
-              <span class="w-10 text-right text-xs text-gray-500">{{ f.count }}</span>
+              <span class="w-10 text-end text-xs text-gray-500">{{ f.count }}</span>
             </div>
           </div>
           <p v-else class="text-xs text-gray-400">{{ $t('common.noData') }}</p>
@@ -53,13 +53,13 @@
           <thead class="bg-gray-50 border-b">
             <tr>
               <th class="w-8 px-2 py-3"></th>
-              <th class="text-left px-4 py-3 font-medium text-gray-600">{{ $t('observations.time') }}</th>
-              <th class="text-left px-4 py-3 font-medium text-gray-600">{{ $t('observations.host') }}</th>
-              <th class="text-left px-4 py-3 font-medium text-gray-600">{{ $t('observations.clientIP') }}</th>
-              <th class="text-left px-4 py-3 font-medium text-gray-600">{{ $t('observations.scope') }}</th>
-              <th class="text-left px-4 py-3 font-medium text-gray-600">{{ $t('observations.attack') }}</th>
-              <th class="text-left px-4 py-3 font-medium text-gray-600">{{ $t('observations.score') }}</th>
-              <th class="text-left px-4 py-3 font-medium text-gray-600">{{ $t('observations.recommendation') }}</th>
+              <th class="text-start px-4 py-3 font-medium text-gray-600">{{ $t('observations.time') }}</th>
+              <th class="text-start px-4 py-3 font-medium text-gray-600">{{ $t('observations.host') }}</th>
+              <th class="text-start px-4 py-3 font-medium text-gray-600">{{ $t('observations.clientIP') }}</th>
+              <th class="text-start px-4 py-3 font-medium text-gray-600">{{ $t('observations.scope') }}</th>
+              <th class="text-start px-4 py-3 font-medium text-gray-600">{{ $t('observations.attack') }}</th>
+              <th class="text-start px-4 py-3 font-medium text-gray-600">{{ $t('observations.score') }}</th>
+              <th class="text-start px-4 py-3 font-medium text-gray-600">{{ $t('observations.recommendation') }}</th>
             </tr>
           </thead>
           <tbody class="divide-y divide-gray-100">
@@ -73,7 +73,7 @@
                 <td class="px-4 py-3 font-mono text-xs">{{ o.client_ip }}</td>
                 <td class="px-4 py-3 text-gray-600">{{ o.scope }}</td>
                 <td class="px-4 py-3">
-                  <span v-for="fam in families2(o)" :key="fam" class="mr-1 inline-block bg-indigo-50 text-indigo-700 text-xs px-1.5 py-0.5 rounded font-mono">{{ fam }}</span>
+                  <span v-for="fam in families2(o)" :key="fam" class="me-1 inline-block bg-indigo-50 text-indigo-700 text-xs px-1.5 py-0.5 rounded font-mono">{{ fam }}</span>
                   <span v-if="!families2(o).length" class="text-gray-300 text-xs">—</span>
                 </td>
                 <td class="px-4 py-3">
@@ -81,8 +81,8 @@
                 </td>
                 <td class="px-4 py-3">
                   <span :class="recClass(o.recommendation)" class="text-xs px-2 py-0.5 rounded font-medium">{{ o.recommendation }}</span>
-                  <span v-if="o.degraded" class="ml-1 text-xs px-1.5 py-0.5 rounded bg-orange-100 text-orange-700">{{ $t('observations.degraded') }}</span>
-                  <span v-if="o.exhausted" class="ml-1 text-xs px-1.5 py-0.5 rounded bg-orange-100 text-orange-700">{{ $t('observations.exhausted') }}</span>
+                  <span v-if="o.degraded" class="ms-1 text-xs px-1.5 py-0.5 rounded bg-orange-100 text-orange-700">{{ $t('observations.degraded') }}</span>
+                  <span v-if="o.exhausted" class="ms-1 text-xs px-1.5 py-0.5 rounded bg-orange-100 text-orange-700">{{ $t('observations.exhausted') }}</span>
                 </td>
               </tr>
               <!-- Expanded signal breakdown -->
@@ -93,13 +93,13 @@
                   <table v-if="o.signals.length" class="w-full text-xs border border-gray-200 rounded">
                     <thead class="bg-gray-100">
                       <tr>
-                        <th class="text-left px-3 py-2 font-medium text-gray-500">{{ $t('observations.detector') }}</th>
-                        <th class="text-left px-3 py-2 font-medium text-gray-500">{{ $t('observations.attack') }}</th>
-                        <th class="text-left px-3 py-2 font-medium text-gray-500">{{ $t('observations.field') }}</th>
-                        <th class="text-left px-3 py-2 font-medium text-gray-500">{{ $t('observations.scope') }}</th>
-                        <th class="text-left px-3 py-2 font-medium text-gray-500">{{ $t('observations.ruleKey') }}</th>
-                        <th class="text-left px-3 py-2 font-medium text-gray-500">{{ $t('observations.provenance') }}</th>
-                        <th class="text-left px-3 py-2 font-medium text-gray-500">{{ $t('observations.confidence') }}</th>
+                        <th class="text-start px-3 py-2 font-medium text-gray-500">{{ $t('observations.detector') }}</th>
+                        <th class="text-start px-3 py-2 font-medium text-gray-500">{{ $t('observations.attack') }}</th>
+                        <th class="text-start px-3 py-2 font-medium text-gray-500">{{ $t('observations.field') }}</th>
+                        <th class="text-start px-3 py-2 font-medium text-gray-500">{{ $t('observations.scope') }}</th>
+                        <th class="text-start px-3 py-2 font-medium text-gray-500">{{ $t('observations.ruleKey') }}</th>
+                        <th class="text-start px-3 py-2 font-medium text-gray-500">{{ $t('observations.provenance') }}</th>
+                        <th class="text-start px-3 py-2 font-medium text-gray-500">{{ $t('observations.confidence') }}</th>
                       </tr>
                     </thead>
                     <tbody>

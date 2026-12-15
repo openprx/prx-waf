@@ -118,7 +118,7 @@
           class="px-4 py-2 text-sm font-medium"
         >
           {{ $t('rules.tabOverrides') }}
-          <span class="ml-1 text-xs bg-gray-100 text-gray-600 px-1.5 py-0.5 rounded-full">{{ overrides.length }}</span>
+          <span class="ms-1 text-xs bg-gray-100 text-gray-600 px-1.5 py-0.5 rounded-full">{{ overrides.length }}</span>
         </button>
       </div>
 
@@ -155,16 +155,16 @@
             <table class="min-w-full divide-y divide-gray-200">
               <thead class="bg-gray-50">
                 <tr>
-                  <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">{{ $t('rules.ruleId') }}</th>
-                  <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">{{ $t('common.name') }}</th>
-                  <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">{{ $t('rules.category') }}</th>
-                  <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">{{ $t('rules.severity') }}</th>
-                  <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">{{ $t('rules.paranoia') }}</th>
-                  <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">{{ $t('rules.phase') }}</th>
-                  <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">{{ $t('rules.declaredAction') }}</th>
-                  <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">{{ $t('rules.effectiveAction') }}</th>
-                  <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">{{ $t('common.status') }}</th>
-                  <th class="px-4 py-3 text-right text-xs font-medium text-gray-500 uppercase">{{ $t('common.actions') }}</th>
+                  <th class="px-4 py-3 text-start text-xs font-medium text-gray-500 uppercase">{{ $t('rules.ruleId') }}</th>
+                  <th class="px-4 py-3 text-start text-xs font-medium text-gray-500 uppercase">{{ $t('common.name') }}</th>
+                  <th class="px-4 py-3 text-start text-xs font-medium text-gray-500 uppercase">{{ $t('rules.category') }}</th>
+                  <th class="px-4 py-3 text-start text-xs font-medium text-gray-500 uppercase">{{ $t('rules.severity') }}</th>
+                  <th class="px-4 py-3 text-start text-xs font-medium text-gray-500 uppercase">{{ $t('rules.paranoia') }}</th>
+                  <th class="px-4 py-3 text-start text-xs font-medium text-gray-500 uppercase">{{ $t('rules.phase') }}</th>
+                  <th class="px-4 py-3 text-start text-xs font-medium text-gray-500 uppercase">{{ $t('rules.declaredAction') }}</th>
+                  <th class="px-4 py-3 text-start text-xs font-medium text-gray-500 uppercase">{{ $t('rules.effectiveAction') }}</th>
+                  <th class="px-4 py-3 text-start text-xs font-medium text-gray-500 uppercase">{{ $t('common.status') }}</th>
+                  <th class="px-4 py-3 text-end text-xs font-medium text-gray-500 uppercase">{{ $t('common.actions') }}</th>
                 </tr>
               </thead>
               <tbody class="divide-y divide-gray-100">
@@ -193,13 +193,13 @@
                   </td>
                   <td class="px-4 py-3">
                     <span :class="stateClass(rule.state)" class="px-2 py-0.5 rounded text-xs font-medium">{{ stateLabel(rule.state) }}</span>
-                    <span v-if="rule.overridden" class="ml-1 px-1.5 py-0.5 rounded text-xs bg-gray-100 text-gray-500">{{ $t('rules.stateOverridden') }}</span>
+                    <span v-if="rule.overridden" class="ms-1 px-1.5 py-0.5 rounded text-xs bg-gray-100 text-gray-500">{{ $t('rules.stateOverridden') }}</span>
                   </td>
-                  <td class="px-4 py-3 text-right whitespace-nowrap text-xs">
-                    <button v-if="rule.state !== 'disabled'" @click="openDisableDialog(rule)" class="text-red-600 hover:underline mr-2">
+                  <td class="px-4 py-3 text-end whitespace-nowrap text-xs">
+                    <button v-if="rule.state !== 'disabled'" @click="openDisableDialog(rule)" class="text-red-600 hover:underline me-2">
                       {{ $t('rules.disable') }}
                     </button>
-                    <button v-if="rule.state !== 'log_only'" @click="setLogOnly(rule)" class="text-yellow-700 hover:underline mr-2">
+                    <button v-if="rule.state !== 'log_only'" @click="setLogOnly(rule)" class="text-yellow-700 hover:underline me-2">
                       {{ $t('rules.setLogOnly') }}
                     </button>
                     <button v-if="rule.overridden" @click="restoreRule(rule)" class="text-blue-600 hover:underline">
@@ -229,13 +229,13 @@
             <table class="min-w-full divide-y divide-gray-200">
               <thead class="bg-gray-50">
                 <tr>
-                  <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">{{ $t('rules.ruleId') }}</th>
-                  <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">{{ $t('rules.overrideScope') }}</th>
-                  <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">{{ $t('common.status') }}</th>
-                  <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">{{ $t('rules.note') }}</th>
-                  <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">{{ $t('rules.created') }}</th>
-                  <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">{{ $t('rules.updated') }}</th>
-                  <th class="px-4 py-3 text-right text-xs font-medium text-gray-500 uppercase">{{ $t('common.actions') }}</th>
+                  <th class="px-4 py-3 text-start text-xs font-medium text-gray-500 uppercase">{{ $t('rules.ruleId') }}</th>
+                  <th class="px-4 py-3 text-start text-xs font-medium text-gray-500 uppercase">{{ $t('rules.overrideScope') }}</th>
+                  <th class="px-4 py-3 text-start text-xs font-medium text-gray-500 uppercase">{{ $t('common.status') }}</th>
+                  <th class="px-4 py-3 text-start text-xs font-medium text-gray-500 uppercase">{{ $t('rules.note') }}</th>
+                  <th class="px-4 py-3 text-start text-xs font-medium text-gray-500 uppercase">{{ $t('rules.created') }}</th>
+                  <th class="px-4 py-3 text-start text-xs font-medium text-gray-500 uppercase">{{ $t('rules.updated') }}</th>
+                  <th class="px-4 py-3 text-end text-xs font-medium text-gray-500 uppercase">{{ $t('common.actions') }}</th>
                 </tr>
               </thead>
               <tbody class="divide-y divide-gray-100">
@@ -248,7 +248,7 @@
                     <span
                       v-if="!o.known_rule"
                       :title="$t('rules.unknownRuleHint')"
-                      class="ml-1 px-1.5 py-0.5 rounded text-xs bg-gray-200 text-gray-600"
+                      class="ms-1 px-1.5 py-0.5 rounded text-xs bg-gray-200 text-gray-600"
                     >{{ $t('rules.unknownRuleBadge') }}</span>
                   </td>
                   <td class="px-4 py-3 text-xs text-gray-600">{{ o.host_code ?? $t('rules.scopeGlobal') }}</td>
@@ -259,8 +259,8 @@
                   <td class="px-4 py-3 text-xs text-gray-600 max-w-xs truncate" :title="o.note ?? ''">{{ o.note || '—' }}</td>
                   <td class="px-4 py-3 text-xs text-gray-400 whitespace-nowrap">{{ o.created_at }}</td>
                   <td class="px-4 py-3 text-xs text-gray-400 whitespace-nowrap">{{ o.updated_at }}</td>
-                  <td class="px-4 py-3 text-right whitespace-nowrap text-xs">
-                    <button @click="openEditNote(o)" class="text-blue-600 hover:underline mr-2">{{ $t('rules.editNote') }}</button>
+                  <td class="px-4 py-3 text-end whitespace-nowrap text-xs">
+                    <button @click="openEditNote(o)" class="text-blue-600 hover:underline me-2">{{ $t('rules.editNote') }}</button>
                     <button @click="deleteOverrideRow(o)" class="text-red-600 hover:underline">{{ $t('common.delete') }}</button>
                   </td>
                 </tr>

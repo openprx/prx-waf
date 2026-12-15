@@ -39,12 +39,12 @@
           <table class="w-full text-sm">
             <thead class="bg-gray-50 border-b">
               <tr>
-                <th class="text-left px-4 py-3 font-medium text-gray-600">{{ $t('auditLog.time') }}</th>
-                <th class="text-left px-4 py-3 font-medium text-gray-600">{{ $t('auditLog.admin') }}</th>
-                <th class="text-left px-4 py-3 font-medium text-gray-600">{{ $t('auditLog.action') }}</th>
-                <th class="text-left px-4 py-3 font-medium text-gray-600">{{ $t('auditLog.resource') }}</th>
-                <th class="text-left px-4 py-3 font-medium text-gray-600">{{ $t('auditLog.outcome') }}</th>
-                <th class="text-left px-4 py-3 font-medium text-gray-600">{{ $t('auditLog.ip') }}</th>
+                <th class="text-start px-4 py-3 font-medium text-gray-600">{{ $t('auditLog.time') }}</th>
+                <th class="text-start px-4 py-3 font-medium text-gray-600">{{ $t('auditLog.admin') }}</th>
+                <th class="text-start px-4 py-3 font-medium text-gray-600">{{ $t('auditLog.action') }}</th>
+                <th class="text-start px-4 py-3 font-medium text-gray-600">{{ $t('auditLog.resource') }}</th>
+                <th class="text-start px-4 py-3 font-medium text-gray-600">{{ $t('auditLog.outcome') }}</th>
+                <th class="text-start px-4 py-3 font-medium text-gray-600">{{ $t('auditLog.ip') }}</th>
               </tr>
             </thead>
             <tbody class="divide-y divide-gray-100">
@@ -54,13 +54,13 @@
                 <td class="px-4 py-3 font-mono text-xs text-gray-700">{{ e.action }}</td>
                 <td class="px-4 py-3 text-xs text-gray-600">
                   <span>{{ e.resource_type ?? '—' }}</span>
-                  <span v-if="e.resource_id" class="font-mono text-gray-400 ml-1">{{ e.resource_id }}</span>
+                  <span v-if="e.resource_id" class="font-mono text-gray-400 ms-1">{{ e.resource_id }}</span>
                 </td>
                 <td class="px-4 py-3">
                   <span :class="outcomeClass(e)" class="text-xs px-2 py-0.5 rounded font-medium">
                     {{ outcomeLabel(e) }}
                   </span>
-                  <span v-if="e.detail?.status" class="text-xs text-gray-400 ml-1">{{ e.detail.status }}</span>
+                  <span v-if="e.detail?.status" class="text-xs text-gray-400 ms-1">{{ e.detail.status }}</span>
                 </td>
                 <td class="px-4 py-3 font-mono text-xs text-gray-500">{{ e.ip_addr ?? '—' }}</td>
               </tr>
