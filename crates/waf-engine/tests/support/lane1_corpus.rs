@@ -362,6 +362,171 @@ impl Generator {
     }
 }
 
+/// An input with a long run of prefixes for RCE-001 shapes 10 to 13 (B114):
+/// a head, a blank run, a separator run and the blanks behind it, then a run
+/// of the prefixes a shell reads in front of a command: many of them, a long
+/// one, many holding separator chars, or assignments joined by escaped
+/// separators, whose runs overlap; sometimes `command -v`, then a command
+/// name or a near miss and what follows it; one in four has one character
+/// changed. Most are longer than [`Generator`]'s 320 characters.
+pub fn long_prefix_input(rng: &mut Rng) -> String {
+    const HEADS: &[&str] = &[
+        "",
+        "127.0.0.1",
+        "abc",
+        "a=",
+        "a b",
+        "ping -c 1 x",
+        "/srv/www/htdocs/assets/uploads/2024/archive/reports/quarterly/data.txt",
+        "Hello world ",
+        "{\"q\":\"x",
+    ];
+    const BLANKS: &[&str] = &["", "", "", " ", "\t", "\u{a0}", "\r", "\u{200b}"];
+    const SEPARATORS: &[&str] = &[";", "&", "&&", "||", "|", "`", "|;", ";|", "|&", "\n", "\r\n", "\n\t"];
+    const AFTER: &[&str] = &["", "", " ", "\t", "  "];
+    const SHORT: &[&str] = &[
+        "x=1 ",
+        "PATH=/bin ",
+        "time ",
+        "exec ",
+        "env ",
+        "nohup ",
+        "command ",
+        "builtin ",
+        "( ",
+        "(",
+        "{ ",
+        "! ",
+        ">x ",
+        "2>/dev/null ",
+        "{fd}>/dev/null ",
+        "{v}<&0 ",
+        "env -i ",
+        "time -p ",
+        "exec -a n ",
+        "command -p ",
+        "y='a b' ",
+        "z=\"c d\" ",
+        "u=a\\ b ",
+        "x=a\"-\"b ",
+        "x=a'.'b ",
+        "x=\\n ",
+        "x=utf-8\\r\\nb ",
+    ];
+    const HOLDING: &[&str] = &[
+        "2>&1 ",
+        "x='a;b' ",
+        "y=\\; ",
+        "z=\"a|b\" ",
+        ">&2 ",
+        "w='&&' ",
+        "v=$'\\n;' ",
+        "t=\"a\\\"&\" ",
+    ];
+    const NAMES: &[&str] = &[
+        "id",
+        "cat .env",
+        "curl x",
+        "whoami",
+        "i'd'",
+        "c'u'rl x",
+        "hello",
+        "cats",
+        "idx",
+        "-v id",
+        "command -v id",
+        "\"id\"",
+        "rm -f x",
+        "cat /etc/hostname",
+        "id -u",
+        "cat{,} /etc/x",
+        "base64\\r\\n",
+    ];
+    const FOLLOWERS: &[&str] = &[
+        "",
+        "",
+        ")",
+        ") ",
+        ";",
+        " -la",
+        " /etc/hostname",
+        "|x",
+        "=1",
+        ".x",
+        "\n",
+        "\"",
+    ];
+    let mut out = String::new();
+    for part in [HEADS, BLANKS, SEPARATORS, AFTER] {
+        out.push_str(rng.pick_str(part));
+    }
+    match rng.below(4) {
+        // Many prefixes.
+        0 => {
+            let count: usize = *rng.pick(&[8, 16, 17, 32, 60]).unwrap_or(&17);
+            for _ in 0..count {
+                out.push_str(rng.pick_str(SHORT));
+            }
+        }
+        // A few short prefixes, then a long word; sometimes with no blank
+        // behind it.
+        1 => {
+            for _ in 0..rng.below(4) {
+                out.push_str(rng.pick_str(SHORT));
+            }
+            let fill: usize = *rng.pick(&[300, 513, 1500, 4000]).unwrap_or(&513);
+            out.push_str("x=");
+            match rng.below(3) {
+                0 => out.push_str(&"a".repeat(fill)),
+                1 => {
+                    out.push('"');
+                    out.extend((0..fill).map(|k| if k % 4 == 3 { ' ' } else { 'a' }));
+                    out.push('"');
+                }
+                _ => {
+                    out.push_str(&"a".repeat(fill / 2));
+                    out.push_str(&"\\ ".repeat(fill / 4));
+                }
+            }
+            if rng.one_in(6) {
+                out.push_str(rng.pick_str(&[";", "", "\"", ")"]));
+            } else {
+                out.push_str(rng.pick_str(&[" ", " ", "  ", "      "]));
+            }
+        }
+        // Prefixes holding separator chars, about as many as a run takes in
+        // its fast part, or more.
+        2 => {
+            let count: usize = *rng.pick(&[6, 7, 8, 8, 9, 9, 10, 20]).unwrap_or(&9);
+            for _ in 0..count {
+                if rng.one_in(3) {
+                    out.push_str(rng.pick_str(SHORT));
+                }
+                out.push_str(rng.pick_str(HOLDING));
+            }
+            if rng.one_in(8) {
+                out.push_str(rng.pick_str(&["x='a;b;c;d;e;f;g;h;i", "x=\"a&b", "x='", "x=\"a|b|c|d|e|f|g|h|i|j\";"]));
+            }
+        }
+        // Assignments joined by escaped separators, whose runs overlap: with
+        // blanks between them, or glued into one word.
+        _ => {
+            let count = 9 + rng.below(12);
+            let unit = rng.pick_str(&["x=\\; ", "x=\\;", "k=v\\& ", "x=1\\|"]);
+            out.push_str(&unit.repeat(count));
+            if !unit.ends_with(' ') {
+                out.push(' ');
+            }
+        }
+    }
+    if rng.one_in(6) {
+        out.push_str("command -v ");
+    }
+    out.push_str(rng.pick_str(NAMES));
+    out.push_str(rng.pick_str(FOLLOWERS));
+    if rng.one_in(4) { mutate(rng, &out) } else { out }
+}
+
 /// `text` with one character deleted, replaced or inserted.
 fn mutate(rng: &mut Rng, text: &str) -> String {
     let mut chars: Vec<char> = text.chars().collect();
@@ -1555,6 +1720,10 @@ const FIXTURES: &[(&str, &str)] = &[
     (
         "command_behind_a_prefix",
         include_str!("../fixtures/lane1/command_behind_a_prefix.tsv"),
+    ),
+    (
+        "command_behind_many_prefixes",
+        include_str!("../fixtures/lane1/command_behind_many_prefixes.tsv"),
     ),
     (
         "command_plain_behind_a_prefix",

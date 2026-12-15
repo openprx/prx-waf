@@ -505,6 +505,7 @@ const BENIGN_NEAR_MISSES: &str = include_str!("fixtures/lane1/benign_near_misses
 const COMMAND_BEHIND_A_BLANK_HEAD: &str = include_str!("fixtures/lane1/command_behind_a_blank_head.tsv");
 const COMMAND_BEHIND_A_PREFIX: &str = include_str!("fixtures/lane1/command_behind_a_prefix.tsv");
 const COMMAND_PLAIN_BEHIND_A_PREFIX: &str = include_str!("fixtures/lane1/command_plain_behind_a_prefix.tsv");
+const COMMAND_BEHIND_MANY_PREFIXES: &str = include_str!("fixtures/lane1/command_behind_many_prefixes.tsv");
 
 /// Where a fixture row's input goes.
 #[derive(Debug, Clone, Copy)]
@@ -780,6 +781,24 @@ async fn command_plain_behind_a_prefix_rows_block() -> TestResult {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn command_plain_behind_a_prefix_rows_block_in_lane1() -> TestResult {
     check_fixture_in_lane1("command_plain_behind_a_prefix", COMMAND_PLAIN_BEHIND_A_PREFIX).await
+}
+
+/// B114: a command behind a long run of prefixes, read at any count and
+/// length: many prefixes, long prefixes, or prefixes that hold many separator
+/// chars (`x;x=1 … id`, `x;( ( … id ) )`, `x;2>&1 … id`), a redirection whose
+/// descriptor is a name in braces, a brace expansion glued to a command in a
+/// subshell, and prefixes read through text that is no shell command line
+/// elsewhere, in every scope.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn command_behind_many_prefixes_rows_block() -> TestResult {
+    check_fixture("command_behind_many_prefixes", COMMAND_BEHIND_MANY_PREFIXES).await
+}
+
+/// The same rows with CRS off for the host: Lane 1 blocks each of them on
+/// its own, the query string and the JSON member included.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn command_behind_many_prefixes_rows_block_in_lane1() -> TestResult {
+    check_fixture_in_lane1("command_behind_many_prefixes", COMMAND_BEHIND_MANY_PREFIXES).await
 }
 
 /// The review's benign rows (quoted CSV, contractions, prose that names a

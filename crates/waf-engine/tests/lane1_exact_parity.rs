@@ -41,7 +41,7 @@ use regex::{Regex, RegexSet};
 use waf_common::{DefenseConfig, DetectionResult, HostConfig, RequestCtx};
 use waf_engine::checks::{Check, DirTraversalCheck, RceCheck, SqlInjectionCheck, XssCheck};
 
-use lane1_corpus::{Generator, dfa_corpus, fixture_inputs, literal_tokens};
+use lane1_corpus::{Generator, Rng, dfa_corpus, fixture_inputs, literal_tokens, long_prefix_input};
 
 /// RCE-001 shape 8's tail behind a separator, without its anchor (B57).
 macro_rules! RCE_001_HEAD_TAIL {
@@ -293,10 +293,11 @@ mod oracle {
     /// `;`, `&`, `|`, backtick, CR or LF (but a line feed behind an odd run of
     /// backslashes) and the spaces and tabs after it, the shell prefixes (a
     /// subshell `(`, a brace group `{ `, `! `, assignments, redirections, the
-    /// prefix words with their options) are read past: at most 16 of them,
-    /// holding at most 8 separator chars together, with the command word at
-    /// most 512 bytes in. The command word is then read through the shell's
-    /// quote removal. A word that quoting, an ANSI-C escape or an empty
+    /// prefix words with their options) are read past, at any count and
+    /// length (B114; before, within bounds on their count, their length and
+    /// the separator chars they held). A redirection's descriptor may be a
+    /// name in braces (`{fd}>x`, B114). The command word is then read through
+    /// the shell's quote removal. A word that quoting, an ANSI-C escape or an empty
     /// expansion hid matches when it is a command name. A word quoted whole,
     /// or changed only by backslashes in front of its chars, matches only
     /// behind shape 8 (h1)'s separator run glued to a char that is neither
@@ -306,12 +307,22 @@ mod oracle {
     /// word, only behind shape 6's names). The JSON string's end does not
     /// count behind an escaped word that starts with one of JSON's own
     /// escapes. Added by B109's own commit.
+    ///
+    /// The prefixes are read here exactly. The detector reads a run of them
+    /// exactly too, but where two runs of one walk over a value overlap and
+    /// each crosses more separator chars than an allowance, it may cut the
+    /// later one and count a command behind it (see [`overlap_capable`]): on
+    /// such a value it may match where this oracle does not, never the other
+    /// way round.
     pub mod hidden {
         use regex::Regex;
 
-        const MAX_PREFIXES: usize = 16;
-        const MAX_PREFIX_BYTES: usize = 512;
-        const MAX_PREFIX_SEPARATORS: usize = 8;
+        /// The separator chars a run of prefixes reads before the detector
+        /// may cut an overlapping run (B114).
+        const ALLOWANCE: usize = 8;
+        /// How far past what the oracle reads the detector may read a run
+        /// (the bytes it peeks at behind a token).
+        const PEEK: usize = 4;
         const MAX_NAME: usize = 8;
         const SEPARATORS: &str = ";&|`\r\n";
         const PREFIX_WORDS: [&str; 6] = ["time", "exec", "env", "nohup", "command", "builtin"];
@@ -369,7 +380,10 @@ mod oracle {
                     .expect("ansi-c escape"),
                     double: Regex::new(&double).expect("double"),
                     expansion: Regex::new(&format!(r"\A{EXPANSION}")).expect("expansion"),
-                    redirection: Regex::new(r"\A[0-9]*(?:<<<|<<-|>>|>\||>&|<<|<>|<&|>|<)[ \t]*").expect("redirection"),
+                    redirection: Regex::new(
+                        r"\A(?:[0-9]*|\{[A-Za-z_][A-Za-z0-9_]*\})(?:<<<|<<-|>>|>\||>&|<<|<>|<&|>|<)[ \t]*",
+                    )
+                    .expect("redirection"),
                     assignment: Regex::new(r"\A[A-Za-z_][A-Za-z0-9_]*\+?=").expect("assignment"),
                     name_word: Regex::new(r"\A[A-Za-z_][A-Za-z0-9_]*").expect("name word"),
                 }
@@ -397,7 +411,9 @@ mod oracle {
                 if c == '\n' && backslashes % 2 == 1 {
                     return false;
                 }
-                let Some((word, disguise, rest, in_subshell)) = command_word(&value[at + 1..], re) else {
+                let text = &value[at + 1..];
+                let found = prefixes(text, re);
+                let Some((word, disguise, rest, in_subshell)) = command_word(text, &found, re) else {
                     return false;
                 };
                 if !name.is_match(&word) {
@@ -424,144 +440,254 @@ mod oracle {
             })
         }
 
-        /// The command word in `text` (what follows a separator): its name
-        /// after quote removal, how it was written, the text behind it, and
-        /// whether a `(` was among the prefixes.
-        fn command_word<'t>(text: &'t str, re: &Regexes) -> Option<(String, Disguise, &'t str, bool)> {
-            let (word_at, in_subshell, _) = prefixes(text, false, re);
-            let (name, disguise, len) = read_word(text, word_at, re)?;
-            Some((name, disguise, &text[word_at + len..], in_subshell))
+        /// Whether two runs of prefixes the detector may read on `value`
+        /// overlap with each crossing more than [`ALLOWANCE`] separator chars
+        /// (B114): some start behind a separator, past its spaces and tabs or
+        /// its line blanks, whose run crosses that many, and a later such
+        /// start within what that run read. Only on such a value may the
+        /// detector cut a run (see `command_word` in the detector), and so
+        /// match where the oracle does not.
+        pub fn overlap_capable(value: &str, re: &Regexes) -> bool {
+            let long = long_runs(value, re);
+            long.iter()
+                .any(|&(first, read)| long.iter().any(|&(start, _)| first < start && start <= read + PEEK))
+        }
+
+        /// Whether some run of prefixes the detector may read on `value`
+        /// crosses more than [`ALLOWANCE`] separator chars.
+        pub fn has_a_long_run(value: &str, re: &Regexes) -> bool {
+            !long_runs(value, re).is_empty()
+        }
+
+        /// Where the runs of prefixes that cross more than [`ALLOWANCE`]
+        /// separator chars start in `value`, and how far they read: from
+        /// behind each separator, past its spaces and tabs, and past its line
+        /// blanks, as the detector's walks start them.
+        fn long_runs(value: &str, re: &Regexes) -> Vec<(usize, usize)> {
+            let mut long: Vec<(usize, usize)> = Vec::new();
+            for (at, c) in value.char_indices() {
+                if !SEPARATORS.contains(c) {
+                    continue;
+                }
+                let after = at + c.len_utf8();
+                let line = value.len()
+                    - value[after..]
+                        .trim_start_matches(['\r', '\n', ' ', '\t', '\x0b', '\x0c'])
+                        .len();
+                for from in [after, line] {
+                    let text = &value[from..];
+                    let found = prefixes(text, re);
+                    if found.crossings > ALLOWANCE {
+                        let start = value.len() - text.trim_start_matches([' ', '\t']).len();
+                        long.push((start, from + found.read));
+                    }
+                }
+            }
+            long
+        }
+
+        /// The command word in `text` (what follows a separator) behind
+        /// `found`, its prefixes: its name after quote removal, how it was
+        /// written, the text behind it, and whether a `(` was among the
+        /// prefixes.
+        fn command_word<'t>(
+            text: &'t str,
+            found: &Prefixes,
+            re: &Regexes,
+        ) -> Option<(String, Disguise, &'t str, bool)> {
+            let (name, disguise, len) = read_word(text, found.at, re)?;
+            Some((name, disguise, &text[found.at + len..], found.in_subshell))
+        }
+
+        /// The prefixes that start a text.
+        pub struct Prefixes {
+            /// The offset of the command word in the text.
+            pub at: usize,
+            /// A `(` was among them.
+            pub in_subshell: bool,
+            /// At least one was read.
+            pub any: bool,
+            /// They were read through text that is no shell command line (see
+            /// [`shell_word_len`]).
+            pub through_code: bool,
+            /// The separator chars the run read, in its prefixes and in the
+            /// token that ended it, as far as that was read.
+            pub crossings: usize,
+            /// The offset in the text up to which the run read.
+            pub read: usize,
         }
 
         /// The prefixes that start `text` (what follows a separator) past its
-        /// spaces and tabs, read within its first 512 bytes past those: the
-        /// offset of the command word in `text`, whether a `(` was among them,
-        /// and how many there were. A prefix that does not end, with the
-        /// blank behind it, within those bytes is not read, nor (since B111)
-        /// an option of `command` that holds a `v` or `V`. Shape 11 (B111)
-        /// reads them too, `strict`ly: see [`shell_word_len`].
-        pub fn prefixes(text: &str, strict: bool, re: &Regexes) -> (usize, bool, usize) {
+        /// spaces and tabs, at any count and length: the offset of the
+        /// command word in `text`, whether a `(` was among them, whether any
+        /// was read, whether they were read through text that is no shell
+        /// command line, and the separator chars the run read and how far.
+        /// An option of `command` that holds a `v` or `V` ends them (since
+        /// B111).
+        pub fn prefixes(text: &str, re: &Regexes) -> Prefixes {
             let start = text.trim_start_matches([' ', '\t']);
-            let mut cut = start.len().min(MAX_PREFIX_BYTES);
-            while !start.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            let window = &start[..cut];
-            let mut rest = window;
-            let (mut in_subshell, mut options, mut count) = (false, false, 0);
+            let first = text.len() - start.len();
+            let mut rest = start;
+            let (mut in_subshell, mut options, mut any, mut through_code) = (false, false, false, false);
             // The prefix word whose options are being read is `command`.
             let mut of_command = false;
-            let mut separators_left = MAX_PREFIX_SEPARATORS;
-            for _ in 0..MAX_PREFIXES {
-                if let Some(after) = rest.strip_prefix('(') {
-                    rest = after.trim_start_matches([' ', '\t']);
-                    in_subshell = true;
-                    options = false;
-                    of_command = false;
-                    count += 1;
-                    continue;
-                }
-                let Some((len, is_word)) = prefix(rest, options, strict, re) else {
-                    break;
+            let mut read = first;
+            loop {
+                let at = text.len() - rest.len();
+                let subshell = rest.starts_with('(');
+                let (len, is_word, code) = if subshell {
+                    (1, false, false)
+                } else {
+                    match prefix(rest, options, re) {
+                        Ok(found) => found,
+                        Err(len) => {
+                            read = read.max(at + len);
+                            break;
+                        }
+                    }
                 };
+                read = read.max(at + len);
                 let token = &rest[..len];
                 // `command -v name` (or `-V`) describes `name`, runs nothing.
                 let option = token.starts_with('-');
                 if option && of_command && token.split([' ', '\t']).next().is_some_and(|o| o.contains(['v', 'V'])) {
                     break;
                 }
-                let held = rest[..len].chars().filter(|&c| SEPARATORS.contains(c)).count();
                 let after = &rest[len..];
                 let trimmed = after.trim_start_matches([' ', '\t']);
-                if held > separators_left || trimmed.len() == after.len() {
+                if !subshell && trimmed.len() == after.len() {
                     break;
                 }
-                separators_left -= held;
                 rest = trimmed;
-                options = is_word;
-                if !option {
-                    of_command = token == "command";
+                through_code |= code;
+                if subshell {
+                    in_subshell = true;
+                    options = false;
+                    of_command = false;
+                } else {
+                    options = is_word;
+                    if !option {
+                        of_command = token == "command";
+                    }
                 }
-                count += 1;
+                any = true;
             }
-            (text.len() - start.len() + window.len() - rest.len(), in_subshell, count)
+            let crossings = text
+                .get(first..read)
+                .unwrap_or_default()
+                .chars()
+                .filter(|&c| SEPARATORS.contains(c))
+                .count();
+            Prefixes {
+                at: text.len() - rest.len(),
+                in_subshell,
+                any,
+                through_code,
+                crossings,
+                read,
+            }
         }
 
         /// The length of the prefix (not `(`) that starts `text`, without the
-        /// blanks behind it, and whether it is a prefix word or an option.
-        fn prefix(text: &str, options: bool, strict: bool, re: &Regexes) -> Option<(usize, bool)> {
-            if text.starts_with(['{', '!']) {
-                return Some((1, false));
+        /// blanks behind it, whether it is a prefix word or an option, and
+        /// whether it was read through text that is no shell command line;
+        /// or, when none starts there, how far it was read before that
+        /// showed.
+        fn prefix(text: &str, options: bool, re: &Regexes) -> Result<(usize, bool, bool), usize> {
+            if text.starts_with('!') || text.starts_with("{ ") || text.starts_with("{\t") {
+                return Ok((1, false, false));
             }
             if let Some(found) = re.redirection.find(text) {
-                let target = shell_word_len(&text[found.end()..], strict)?;
-                return (target > 0).then_some((found.end() + target, false));
+                let at = found.end();
+                let (target, code) = shell_word_len(&text[at..]).map_err(|read| at + read)?;
+                return if target > 0 {
+                    Ok((at + target, false, code))
+                } else {
+                    Err(at)
+                };
+            }
+            if text.starts_with('{') {
+                return Err(1 + text[1..].chars().take_while(|&c| is_word(c)).count());
             }
             if let Some(found) = re.assignment.find(text) {
-                return Some((found.end() + shell_word_len(&text[found.end()..], strict)?, false));
+                let at = found.end();
+                let (len, code) = shell_word_len(&text[at..]).map_err(|read| at + read)?;
+                return Ok((at + len, false, code));
             }
             if let Some(found) = re.name_word.find(text) {
-                return PREFIX_WORDS.contains(&found.as_str()).then_some((found.end(), true));
+                return if PREFIX_WORDS.contains(&found.as_str()) {
+                    Ok((found.end(), true, false))
+                } else {
+                    Err(found.end())
+                };
             }
             if options && text.starts_with('-') {
-                let option = shell_word_len(text, strict)?;
+                let (option, code) = shell_word_len(text)?;
                 if !OPTIONS_WITH_AN_ARGUMENT.contains(&&text[..option]) {
-                    return Some((option, true));
+                    return Ok((option, true, code));
                 }
                 let after = &text[option..];
                 let argument = after.trim_start_matches([' ', '\t']);
-                let len = shell_word_len(argument, strict)?;
                 let blanks = after.len() - argument.len();
-                return (blanks > 0 && len > 0).then_some((option + blanks + len, true));
+                let (len, argument_code) = shell_word_len(argument).map_err(|read| option + blanks + read)?;
+                return if blanks > 0 && len > 0 {
+                    Ok((option + blanks + len, true, code || argument_code))
+                } else {
+                    Err(option + blanks + len)
+                };
             }
-            None
+            Err(0)
         }
 
         /// The length of the shell word that starts `text`, quoted parts and
-        /// escapes read whole; `None` when a quote does not close or a
-        /// backslash ends the text. `strict` (shape 11, B111) also gives
-        /// `None` where the word holds a JSON line break read undecoded (a
-        /// backslash run outside quotes in front of an `n` or `r`) or the
-        /// boundary between two strings of a list (a quoted part of chars
-        /// that are no ASCII letter, digit or `_`, followed by neither the
-        /// word's end nor another quoted part).
-        fn shell_word_len(text: &str, strict: bool) -> Option<usize> {
+        /// escapes read whole, and whether it holds text that is no shell
+        /// command line: a JSON line break read undecoded (a backslash run
+        /// outside quotes in front of an `n` or `r`) or the boundary between
+        /// two strings of a list (a quoted part of chars that are no ASCII
+        /// letter, digit or `_`, followed by neither the word's end nor
+        /// another quoted part). Since B114 the word is read through both,
+        /// as a shell reads it. Where a quote does not close or a backslash
+        /// ends the text, how far it was read (all of it).
+        fn shell_word_len(text: &str) -> Result<(usize, bool), usize> {
             const ENDS: &str = " \t\n\r;&|()<>`";
             let mut rest = text;
+            let mut code = false;
             loop {
+                let read = text.len() - rest.len();
                 let Some(c) = rest.chars().next() else {
-                    return Some(text.len());
+                    return Ok((text.len(), code));
                 };
                 if ENDS.contains(c) {
-                    return Some(text.len() - rest.len());
+                    return Ok((read, code));
                 }
                 let quoted = if let Some(r) = rest.strip_prefix("$'") {
-                    Some((r, after_quote(r, '\'', true)?))
+                    Some((r, after_quote(r, '\'', true)))
                 } else if let Some(r) = rest.strip_prefix('\'') {
-                    Some((r, after_quote(r, '\'', false)?))
+                    Some((r, after_quote(r, '\'', false)))
                 } else if let Some(r) = rest.strip_prefix('"') {
-                    Some((r, after_quote(r, '"', true)?))
+                    Some((r, after_quote(r, '"', true)))
                 } else {
                     None
                 };
                 rest = if let Some((inner, after)) = quoted {
+                    let Some(after) = after else {
+                        return Err(text.len());
+                    };
                     let part = &inner[..inner.len() - after.len() - 1];
-                    let code = !part.is_empty() && !part.chars().any(|c| c.is_ascii_alphanumeric() || c == '_');
+                    let punctuation = !part.is_empty() && !part.chars().any(|c| c.is_ascii_alphanumeric() || c == '_');
                     let next_ends = after
                         .chars()
                         .next()
                         .is_none_or(|n| ENDS.contains(n) || n == '\'' || n == '"');
                     let runs_on = !(next_ends || after.starts_with("$'") || after.starts_with("$\""));
-                    if strict && code && runs_on {
-                        return None;
-                    }
+                    code |= punctuation && runs_on;
                     after
                 } else if let Some(r) = rest.strip_prefix('\\') {
-                    if strict && r.trim_start_matches('\\').starts_with(['n', 'r']) {
-                        return None;
-                    }
+                    code |= r.trim_start_matches('\\').starts_with(['n', 'r']);
                     let mut chars = r.chars();
-                    chars.next()?;
+                    if chars.next().is_none() {
+                        return Err(text.len());
+                    }
                     chars.as_str()
                 } else {
                     &rest[c.len_utf8()..]
@@ -756,6 +882,13 @@ mod oracle {
     /// (d)'s command with a flag or path; behind shape 7's heads and runs,
     /// (e), (f) and (g)'s command with the guard. Behind a subshell among the
     /// prefixes, the guard is the subshell's. Added by B111's own commit.
+    ///
+    /// Since B114 the prefixes are read at any count and length, and through
+    /// text that is no shell command line (a JSON line break read undecoded,
+    /// the boundary between two strings of a list), behind which shapes 11
+    /// to 13 ask a command with an argument (a flag, a path or a URL) of
+    /// what they ask. A subshell's guard and tails also take a brace
+    /// expansion glued to the command, then blanks and an argument.
     pub mod plain {
         use regex::Regex;
 
@@ -796,8 +929,24 @@ mod oracle {
         );
         /// The commands of branch (a).
         const A_NAMES: &str = r"(?:whoami|uname|passthru|popen|mkfifo|chmod|nmap|ncat|wget|curl|bash|zsh)";
-        /// What may follow a command of a subshell among the prefixes.
-        const SUBSHELL_GUARD: &str = r#"(?:$|[ \t<>$;&`"'\\\r\n]|\)[ \t)]*(?:$|[;&`"'\\\r\n<>]|[0-9]{1,2}[<>]))"#;
+        /// What may follow a command of a subshell among the prefixes; since
+        /// B114, also a brace expansion glued to it, then blanks and an
+        /// argument.
+        const SUBSHELL_GUARD: &str = concat!(
+            r#"(?:$|[ \t<>$;&`"'\\\r\n]|\)[ \t)]*(?:$|[;&`"'\\\r\n<>]|[0-9]{1,2}[<>])"#,
+            r"|\{[^\s{}()]*,[^\s{}()]*\}[ \t]+[^\s)])",
+        );
+        /// What a subshell's tails accept behind a command besides its `)`
+        /// (B114): a brace expansion glued to it, then blanks and an argument.
+        const SUBSHELL_BRACES: &str = r"|\{[^\s{}()]*,[^\s{}()]*\}[ \t]+[^\s)]";
+        /// A command with an argument, which shapes 11 to 13 ask behind
+        /// prefixes read through text that is no shell command line (B114).
+        const WITH_ARGUMENT: &str = concat!(
+            r"\A(?:whoami|uname|passthru|popen|mkfifo|chmod|nmap|ncat|wget|curl|bash|zsh",
+            r"|cat|ls|dir|sh|fish|nc|python[23]?|perl|ruby|php|exec|system|id|rm|echo|base64",
+            r"|chown|dd|shred|netcat)",
+            r"(?:\{[^\s{}()]*,[^\s{}()]*\})?[ \t]+(?:[-+]{1,2}[A-Za-z0-9]|[^\s;|&]{0,40}/)",
+        );
         /// RCE-001's token head, ending the text.
         const K1: &str = r#"(?:^[^\s|;&`]{1,64}|[=?:,"'\[{(][^\s|;&`=?:,"'\[{(]{0,64})\z"#;
         /// Shape 7 (g)'s value-like head and its run of blanks other than a
@@ -831,6 +980,7 @@ mod oracle {
             a_subshell_command: Regex,
             argument_command: Regex,
             destructive_command: Regex,
+            with_argument: Regex,
         }
 
         impl Regexes {
@@ -848,10 +998,12 @@ mod oracle {
                     h3: Regex::new(H3).expect("h3 head"),
                     tail: Regex::new(concat!(r"\A(?:", RCE_001_HEAD_TAIL!(), ")")).expect("tail"),
                     line_tail: Regex::new(line_tail).expect("line tail"),
-                    subshell_tail: Regex::new(&format!(r#"\A{NAMES}[ \t]*\)[ \t)]*(?:$|[;&`"'\\\r\n<])"#))
-                        .expect("subshell tail"),
+                    subshell_tail: Regex::new(&format!(
+                        r#"\A{NAMES}(?:[ \t]*\)[ \t)]*(?:$|[;&`"'\\\r\n<]){SUBSHELL_BRACES})"#
+                    ))
+                    .expect("subshell tail"),
                     subshell_line_tail: Regex::new(&format!(
-                        r#"\A{NAMES}[ \t]*\)[ \t)]*(?:[ \t\r\n\x0b\x0c]*$|[ \t]*[;&`"'\\<])"#
+                        r#"\A{NAMES}(?:[ \t]*\)[ \t)]*(?:[ \t\r\n\x0b\x0c]*$|[ \t]*[;&`"'\\<]){SUBSHELL_BRACES})"#
                     ))
                     .expect("subshell line tail"),
                     h4: Regex::new(H4).expect("h4 head"),
@@ -887,6 +1039,7 @@ mod oracle {
                         r"[ \t]+(?:[^\s;|&]{1,40}[ \t]+){0,1}(?:[-+]{1,2}[a-z0-9]|[^\s;|&]{0,40}/)",
                     ))
                     .expect("destructive command"),
+                    with_argument: Regex::new(WITH_ARGUMENT).expect("command with an argument"),
                 }
             }
         }
@@ -905,6 +1058,7 @@ mod oracle {
                         rest.trim_start_matches([' ', '\t']),
                         &re.tail,
                         &re.subshell_tail,
+                        &re.with_argument,
                         prefixes,
                     ))
                     || (line
@@ -912,6 +1066,7 @@ mod oracle {
                             rest.trim_start_matches(['\r', '\n', ' ', '\t', '\x0b', '\x0c']),
                             &re.line_tail,
                             &re.subshell_line_tail,
+                            &re.with_argument,
                             prefixes,
                         ))
             })
@@ -934,6 +1089,7 @@ mod oracle {
                         rest.trim_start_matches(['\r', '\n', ' ', '\t', '\x0b', '\x0c']),
                         &re.line_command,
                         &re.subshell_line_command,
+                        &re.with_argument,
                         prefixes,
                     );
                 pipe || line
@@ -944,17 +1100,18 @@ mod oracle {
         /// matches (or its subshell tail behind a `(` among them), or a
         /// command of shape 4 or branch (a) does, as above.
         fn behind_pipe(text: &str, re: &Regexes, prefixes: &hidden::Regexes) -> bool {
-            let (word_at, in_subshell, count) = hidden::prefixes(text, true, prefixes);
-            let rest = &text[word_at..];
-            let command = if in_subshell {
+            let found = hidden::prefixes(text, prefixes);
+            let rest = &text[found.at..];
+            let command = if found.in_subshell {
                 &re.subshell_command
             } else {
                 &re.pipe_command
             };
-            count > 0
+            found.any
                 && (re.tail.is_match(rest)
-                    || (in_subshell && re.subshell_tail.is_match(rest))
+                    || (found.in_subshell && re.subshell_tail.is_match(rest))
                     || command.is_match(rest))
+                && (!found.through_code || re.with_argument.is_match(rest))
         }
 
         /// Shape 13 on `value`; `prefixes` are shape 10's regexes.
@@ -979,20 +1136,20 @@ mod oracle {
                 return false;
             };
             let behind = &value[at + len..];
-            let (word_at, in_subshell, count) = hidden::prefixes(behind, true, prefixes);
-            if count == 0 {
-                return false;
-            }
-            let rest = &behind[word_at..];
-            let (guarded, a_guarded) = if in_subshell {
-                (&re.subshell_command, &re.a_subshell_command)
-            } else {
-                (&re.pipe_command, &re.a_command)
-            };
+            let found = hidden::prefixes(behind, prefixes);
             let chain = !run.contains('|') || run == "||";
             let lone_pipe = run == "|";
             let front = &value[..at];
             let head = front.trim_end_matches(|c: char| c.is_whitespace() && c != '\n');
+            let rest = &behind[found.at..];
+            if !found.any || (found.through_code && !re.with_argument.is_match(rest)) {
+                return false;
+            }
+            let (guarded, a_guarded) = if found.in_subshell {
+                (&re.subshell_command, &re.a_subshell_command)
+            } else {
+                (&re.pipe_command, &re.a_command)
+            };
             let blanks = &front[head.len()..];
             // Branches (a), (b) and (c): the run glued to the head.
             let glued = blanks.is_empty()
@@ -1015,11 +1172,15 @@ mod oracle {
         }
 
         /// At least one prefix starts `text`, and `tail` matches behind them,
-        /// or `subshell` does behind a `(` among them.
-        fn behind(text: &str, tail: &Regex, subshell: &Regex, prefixes: &hidden::Regexes) -> bool {
-            let (word_at, in_subshell, count) = hidden::prefixes(text, true, prefixes);
-            let rest = &text[word_at..];
-            count > 0 && (tail.is_match(rest) || (in_subshell && subshell.is_match(rest)))
+        /// or `subshell` does behind a `(` among them; behind prefixes read
+        /// through text that is no shell command line, only for a command
+        /// with an argument (`argument`).
+        fn behind(text: &str, tail: &Regex, subshell: &Regex, argument: &Regex, prefixes: &hidden::Regexes) -> bool {
+            let found = hidden::prefixes(text, prefixes);
+            let rest = &text[found.at..];
+            found.any
+                && (tail.is_match(rest) || (found.in_subshell && subshell.is_match(rest)))
+                && (!found.through_code || argument.is_match(rest))
         }
     }
 
@@ -1332,6 +1493,15 @@ impl Oracle {
         }
     }
 
+    /// Whether `value`, or its RCE-001 quote-removal copy, holds overlapping
+    /// runs of prefixes past the allowance (see
+    /// [`oracle::hidden::overlap_capable`]).
+    fn overlap_capable(&self, value: &str) -> bool {
+        oracle::hidden::overlap_capable(value, &self.hidden)
+            || oracle::without_shell_quoting(value)
+                .is_some_and(|copy| oracle::hidden::overlap_capable(&copy, &self.hidden))
+    }
+
     /// The RCE-001 quote-removal copy's verdict: any RCE-001 shape on it.
     fn copy_hit(&self, value: &str) -> bool {
         oracle::without_shell_quoting(value).is_some_and(|copy| {
@@ -1512,6 +1682,12 @@ struct Diff {
     /// Verdicts the oracle missed and production hit on the JSON or XML
     /// members copy, accepted.
     members_hits: usize,
+    /// Inputs that hold overlapping runs of prefixes past the allowance
+    /// (B114), where production may match RCE-001 where the oracle does not.
+    overlapping: usize,
+    /// Of their RCE-001 verdicts and rule lists, the ones where production
+    /// matched more, accepted.
+    overlap_extra: usize,
     examples: Vec<String>,
 }
 
@@ -1530,6 +1706,8 @@ impl Diff {
         self.extra_hits += part.extra_hits;
         self.extra_hit_inputs += part.extra_hit_inputs;
         self.members_hits += part.members_hits;
+        self.overlapping += part.overlapping;
+        self.overlap_extra += part.overlap_extra;
         self.examples.extend(part.examples);
         self.examples.truncate(25);
     }
@@ -1539,8 +1717,14 @@ impl Diff {
         format!(
             "{label}: {} inputs compared; {} verdicts relaxed (oracle miss on a value with unmodelled body targets), \
              {} of them hit on such a target and were accepted, on {} inputs; {} oracle misses hit on the members \
-             copy and were accepted",
-            self.checked, self.relaxed, self.extra_hits, self.extra_hit_inputs, self.members_hits
+             copy and were accepted; {} inputs with overlapping prefix runs, {} RCE-001 verdicts more there accepted",
+            self.checked,
+            self.relaxed,
+            self.extra_hits,
+            self.extra_hit_inputs,
+            self.members_hits,
+            self.overlapping,
+            self.overlap_extra
         )
     }
 
@@ -1561,8 +1745,17 @@ impl Diff {
 fn compare(oracle: &Oracle, production: &Production, value: &str, diff: &mut Diff) -> OracleView {
     diff.checked += 1;
     let view = oracle.eval(value);
+    // Where two runs of prefixes past the allowance overlap, the detector may
+    // cut the later one and match RCE-001 where the oracle, which reads every
+    // run exactly, does not (B114); never the other way round.
+    let overlapping = oracle.overlap_capable(value);
+    diff.overlapping += usize::from(overlapping);
     for detector in DETECTORS {
         let (want, have) = (view.rules(detector), production.rules(detector, value));
+        if overlapping && detector == "rce" && only_rce_001_more(&want, &have) {
+            diff.overlap_extra += 1;
+            continue;
+        }
         if want != have {
             diff.record(format!(
                 "{detector} rules {value:?}: oracle {want:?}, production {have:?}"
@@ -1619,6 +1812,15 @@ fn compare(oracle: &Oracle, production: &Production, value: &str, diff: &mut Dif
             let from_copy = hit.detail.ends_with(" after shell quote removal");
             (hit.rule_id.unwrap_or_default(), from_copy)
         });
+        if overlapping
+            && detector == "rce"
+            && want != have
+            && want.as_ref().is_none_or(|(rule, _)| rule != "RCE-001")
+            && have.as_ref().is_some_and(|(rule, _)| rule == "RCE-001")
+        {
+            diff.overlap_extra += 1;
+            continue;
+        }
         if want != have {
             diff.record(format!(
                 "{detector} verdict {value:?}: oracle {want:?}, production {have:?}"
@@ -1627,6 +1829,11 @@ fn compare(oracle: &Oracle, production: &Production, value: &str, diff: &mut Dif
     }
     diff.extra_hit_inputs += usize::from(diff.extra_hits > extra_hits);
     view
+}
+
+/// Whether `have` is `want` with RCE-001 (rule 0) added.
+fn only_rce_001_more(want: &[usize], have: &[usize]) -> bool {
+    !want.contains(&0) && have.contains(&0) && have.iter().filter(|&&rule| rule != 0).eq(want.iter())
 }
 
 /// Every oracle pattern: the generator's tokens and shapes.
@@ -1646,6 +1853,7 @@ fn oracle_patterns() -> Vec<&'static str> {
             RCE_001_PLAIN_PREFIXED_SAMPLE,
             RCE_001_SEPARATOR_PREFIXED_SAMPLE,
             RCE_001_TOKEN_PREFIXED_SAMPLE,
+            RCE_001_LONG_PREFIXED_SAMPLE,
         ])
         .collect()
 }
@@ -1737,6 +1945,29 @@ fn the_shape_13_sample_is_a_pattern() {
     assert!(Regex::new(RCE_001_TOKEN_PREFIXED_SAMPLE).is_ok());
 }
 
+/// What the generator writes for the long prefix runs of RCE-001 shapes 10
+/// to 13 (B114), which are code, not a pattern: one of the shapes' heads and
+/// separator runs, a long run of prefixes (many of them, many holding
+/// separator chars, or assignments joined by escaped separators), sometimes
+/// `command -v`, then a command or a near miss and what may follow it. Long
+/// words need longer inputs than the generator writes: see
+/// [`long_prefix_input`]. Only the generator reads it; the oracle is
+/// [`oracle::hidden::prefixes`].
+const RCE_001_LONG_PREFIXED_SAMPLE: &str = concat!(
+    r#"(?:^|[a-z0-9.)'" ])(?:[ \t]|\x{a0}|\r)?(?:[;&`]{1,2}|\|[;&`|]?|\r?\n)[ \t]{0,2}"#,
+    r#"(?:(?:(?:\(|\{ |! |x=1|[a-z]{1,2}='[a-z ;|&]{0,3}'|[a-z]=\\;|>x|2>&1|>&2|\{fd\}>x|x=a"-"b|x=\\n"#,
+    r"|time|exec|env|nohup|command|builtin|env -i|command -p|time -p)[ \t]){14,19}",
+    r"|(?:x=\\; ){9,20}|(?:x=\\;){9,20} )",
+    r"(?:command -v |-v )?",
+    r#"(?:id|ls|cat|curl|whoami|uname|echo|wget|ids|cats|idx|i'd'|c'u'rl|hello|cat\{,\})"#,
+    r#"(?:$|[ \t]{1,2}(?:-[a-z]{1,2}|/[a-z]{0,3}|\.env)?|[ \t]?\)|[;&|`"'\\<>=.-])"#,
+);
+
+#[test]
+fn the_long_run_sample_is_a_pattern() {
+    assert!(Regex::new(RCE_001_LONG_PREFIXED_SAMPLE).is_ok());
+}
+
 /// Shape 7 (g) of [`oracle::RCE_001_PAD`] on its own: its last top-level
 /// branch, which B53a moved from the pattern into code. T2 counts the inputs
 /// that reach it, so a generator that stops aiming at it shows (B53a review
@@ -1774,6 +2005,12 @@ struct Shape7 {
     separator_only: u64,
     /// RCE-001 shape 13 (B111) and no shape that existed before it.
     token_only: u64,
+    /// A run of prefixes past the allowance behind some separator (B114).
+    long: u64,
+    /// ...and RCE-001 matches on the oracle.
+    long_matched: u64,
+    /// Two such runs that overlap (B114), where the detector may match more.
+    overlapping: u64,
 }
 
 impl Shape7 {
@@ -1825,6 +2062,15 @@ impl Shape7 {
         {
             self.token_only += 1;
         }
+        if oracle::hidden::has_a_long_run(value, &oracle.hidden) {
+            self.long += 1;
+            if oracle.eval_rce_001(value) {
+                self.long_matched += 1;
+            }
+            if oracle::hidden::overlap_capable(value, &oracle.hidden) {
+                self.overlapping += 1;
+            }
+        }
         if !oracle.pad.is_match(value) {
             return;
         }
@@ -1851,6 +2097,9 @@ impl Shape7 {
         self.plain_only += other.plain_only;
         self.separator_only += other.separator_only;
         self.token_only += other.token_only;
+        self.long += other.long;
+        self.long_matched += other.long_matched;
+        self.overlapping += other.overlapping;
     }
 }
 
@@ -1873,6 +2122,23 @@ fn the_shape_7_g_branch_is_the_oracle_text() {
 /// their index, so the inputs do not depend on how many threads run them, and
 /// every run starts with the same streams: the release run extends CI's inputs.
 const STREAM_LEN: u64 = 1_000;
+
+/// Every this many inputs of a stream, one is written with a long prefix run
+/// (B114) by [`long_prefix_input`], from its own seed.
+const LONG_EVERY: u64 = 10;
+
+/// The `k`th input of a stream: from the generator, or, one in
+/// [`LONG_EVERY`], with a long prefix run.
+fn stream_input(k: u64, generator: &mut Generator, long: &mut Rng) -> String {
+    if k % LONG_EVERY == LONG_EVERY - 1 {
+        long_prefix_input(long)
+    } else {
+        generator.next_input()
+    }
+}
+
+/// Mixed into a stream's seed for its inputs with a long prefix run.
+const LONG_SEED: u64 = 0x0B11_4CA9;
 
 /// How many inputs matched each rule of each detector.
 type Coverage = [Vec<u64>; 4];
@@ -1914,9 +2180,10 @@ fn generated_parity(seed: u64, inputs: u64, label: &str) -> (Diff, Coverage, Sha
                         }
                         let mut generator = Generator::new(seed.wrapping_add(stream), literals.clone())
                             .shaped_by(patterns.iter().copied());
+                        let mut long = Rng::new(seed.wrapping_add(stream) ^ LONG_SEED);
                         let len = STREAM_LEN.min(inputs - stream * STREAM_LEN);
-                        for _ in 0..len {
-                            let input = generator.next_input();
+                        for k in 0..len {
+                            let input = stream_input(k, &mut generator, &mut long);
                             let view = compare(&oracle, &production, &input, &mut diff);
                             note_coverage(&mut coverage, &view);
                             shape7.note(&oracle, &g, &input);
@@ -1991,6 +2258,20 @@ fn assert_generated_parity(inputs: u64, label: &str) {
     assert!(shape7.plain_only > 0, "no input reaches shape 11 on its own");
     assert!(shape7.separator_only > 0, "no input reaches shape 12 on its own");
     assert!(shape7.token_only > 0, "no input reaches shape 13 on its own");
+    println!(
+        "{label}: RCE-001 prefix runs past the allowance in {} inputs, {} of them matching RCE-001, \
+         {} with overlapping runs",
+        shape7.long, shape7.long_matched, shape7.overlapping
+    );
+    assert!(shape7.long > 0, "no input reaches a prefix run past the allowance");
+    assert!(
+        shape7.overlapping > 0,
+        "no input holds overlapping prefix runs past the allowance"
+    );
+    assert!(
+        diff.overlap_extra > 0,
+        "the detector never matches more on overlapping prefix runs"
+    );
 }
 
 #[test]
