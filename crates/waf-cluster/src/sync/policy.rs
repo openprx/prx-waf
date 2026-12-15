@@ -228,6 +228,13 @@ impl PolicyLedger {
         true
     }
 
+    /// The Main session this node's registry was last brought level with;
+    /// empty when it never was.
+    #[must_use]
+    pub fn applied_session(&self) -> &str {
+        &self.applied_session
+    }
+
     /// This node's applied session and generations (its acknowledgement
     /// without the digests).
     #[must_use]

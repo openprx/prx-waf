@@ -187,6 +187,18 @@ async fn blocked(engine: &WafEngine, path: &str, n: u8) -> bool {
     !matches!(engine.inspect(&mut ctx).await.action, WafAction::Allow)
 }
 
+/// Print the cluster's log with a failure: the harness captures it and shows it
+/// only when the test fails.
+fn show_logs_on_failure() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::new(
+            "waf_cluster=debug,waf_api=info,waf_engine=info,cluster_rule_pack=debug",
+        ))
+        .with_ansi(false)
+        .with_test_writer()
+        .try_init();
+}
+
 async fn wait_until<F: FnMut() -> bool>(mut check: F) -> bool {
     for _ in 0..200 {
         if check() {
@@ -200,6 +212,7 @@ async fn wait_until<F: FnMut() -> bool>(mut check: F) -> bool {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_worker_verifies_and_runs_the_mains_rule_pack() {
     let _ = rustls::crypto::ring::default_provider().install_default();
+    show_logs_on_failure();
     let ca = CertificateAuthority::generate(30).expect("CA");
     let ((main_socket, main_addr), (worker_socket, worker_addr)) = (node_socket(), node_socket());
     let key = SigningKey::generate(&mut rand::rngs::OsRng);

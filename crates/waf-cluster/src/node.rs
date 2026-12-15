@@ -336,6 +336,9 @@ pub struct NodeState {
     pub rule_changelog: TokioMutex<RuleChangelog>,
     /// Config version follower (worker) / builder (main).
     pub config_syncer: TokioMutex<ConfigSyncer>,
+    /// Held while one rule sync is applied, reload included, so two that arrive
+    /// on different links apply one after the other.
+    pub(crate) sync_apply: TokioMutex<()>,
     /// Latest config the main advertises to workers. `None` until set.
     config_broadcast: ParkingMutex<Option<ConfigSync>>,
     /// In-flight API write forwards awaiting a response (worker side).
@@ -474,6 +477,7 @@ impl NodeState {
             rule_registry: Arc::new(ParkingRwLock::new(RuleRegistry::new())),
             rule_changelog: TokioMutex::new(RuleChangelog::new(RULE_CHANGELOG_CAPACITY)),
             config_syncer: TokioMutex::new(ConfigSyncer::new(node_id_for_sync)),
+            sync_apply: TokioMutex::new(()),
             config_broadcast: ParkingMutex::new(None),
             pending_forwards: PendingForwards::new(),
             main: RwLock::new(main),
@@ -1693,6 +1697,12 @@ impl NodeState {
         self.policy.lock().note_applied(stamp, full)
     }
 
+    /// The Main session this node's registry was last brought level with; empty
+    /// when it never was.
+    pub fn applied_policy_session(&self) -> String {
+        self.policy.lock().applied_session().to_owned()
+    }
+
     /// Remember a peer's acknowledgement (any role: a node that later wins an
     /// election continues past the highest generation acknowledged to it). A
     /// Main lifted past the peer keeps its new numbering before answering.
@@ -1714,9 +1724,12 @@ impl NodeState {
         // The changelog is locked before the registry is read: a change that
         // lands in between is then in the content but not yet in the version,
         // and the next delta re-applies it (idempotent) instead of missing it.
+        // The stamp is read first for the same reason: a tenure or a generation
+        // that starts in between is then missing from the stamp, and the next
+        // pull corrects that; a stamp ahead of the content would hide it.
         let changelog = self.rule_changelog.lock().await;
-        let rules: Vec<Rule> = self.rule_registry.read().list().into_iter().cloned().collect();
         let stamp = self.policy.lock().stamp();
+        let rules: Vec<Rule> = self.rule_registry.read().list().into_iter().cloned().collect();
         let session_mismatch = match (&request.policy, &stamp) {
             (Some(ack), Some(stamp)) => ack.session != stamp.session,
             _ => false,

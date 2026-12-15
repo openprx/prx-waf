@@ -941,6 +941,15 @@ In detail:
 
 ### Fixed
 
+- **A cluster worker no longer loses a policy change published while it joins.**
+  The Main's pushes and its answers to a worker's pulls travel on two links and
+  can arrive out of order. A snapshot taken before a change could overwrite the
+  change after it had been applied, and the next answer then marked the worker
+  as up to date without it: the worker ran without that rule, site or rule pack
+  until it rejoined or received a new snapshot. `GET /api/cluster/policy` showed
+  the node as not in sync. A worker now ignores a message older than the policy
+  it holds, and pulls again when a change builds on a state it does not have.
+  Nothing changes in the cluster protocol.
 - **The admin UI no longer shows English help text in the other nine
   languages.** A walk of every page in Arabic, Georgian and Chinese still found
   English: the Settings page's configuration lines, rule counts and production

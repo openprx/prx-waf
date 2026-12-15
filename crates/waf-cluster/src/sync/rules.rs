@@ -279,6 +279,55 @@ fn apply_changes_guarded(
     Ok(())
 }
 
+/// How a sync message relates to the state this node holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Placement {
+    /// It continues (or replaces) the held state.
+    Apply,
+    /// It describes a state older than the held one.
+    Stale,
+    /// It is a delta on a state this node does not hold.
+    Gap,
+}
+
+/// What became of a sync message (see [`apply_sync_response_shared`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncOutcome {
+    /// Applied; the number of broad allows refused.
+    Applied { refused: usize },
+    /// Ignored: this node already holds a newer state of the same session.
+    Stale,
+    /// Ignored: a delta on a state this node does not hold. The caller pulls.
+    Gap,
+}
+
+/// Where `response` belongs against the held `(held_session, held_version)`.
+///
+/// Pushes and pull answers reach a worker on two links, so they arrive in any
+/// order. The Main numbers every change, one version each, and a delta always
+/// runs up to its `version`, so a delta of `n` changes is one on top of
+/// `version - n` and of nothing earlier. Versions compare only within one Main
+/// session; a message without a stamp (a pre-B08 Main) has no session, and its
+/// snapshots always replace the held state.
+fn placement(response: &RuleSyncResponse, held_session: &str, held_version: u64) -> Placement {
+    let session = response.policy.as_ref().map(|stamp| stamp.session.as_str());
+    match response.sync_type {
+        SyncType::Full if session == Some(held_session) && response.version < held_version => Placement::Stale,
+        SyncType::Full => Placement::Apply,
+        SyncType::Incremental => {
+            let changes = u64::try_from(response.changes.len()).unwrap_or(u64::MAX);
+            let base = response.version.saturating_sub(changes);
+            if session.is_some_and(|s| s != held_session) || base > held_version {
+                Placement::Gap
+            } else if response.version < held_version {
+                Placement::Stale
+            } else {
+                Placement::Apply
+            }
+        }
+    }
+}
+
 /// Decode a full snapshot, dropping the broad allows the guard refuses.
 fn guarded_snapshot(data: &[u8], guard: AllowGuard, refusals: &mut RefusalLog) -> Result<Vec<Rule>> {
     let mut rules = restore_snapshot(data)?;
@@ -347,41 +396,59 @@ pub async fn apply_sync_response(
 /// filtered before the swap. Each refusal is counted and logged; the rest of the
 /// sync applies normally.
 ///
+/// # Order
+///
+/// `held_session` is the Main session the registry was last brought level with.
+/// A message older than the held state is ignored, and so is a delta on a state
+/// this node does not hold: raising the registry's version without its content
+/// would make every later pull answer "nothing new". The check and the change
+/// are one step under the registry's write lock.
+///
 /// The authoritative `version` from the response is stamped onto the registry,
 /// and `reloader.on_rules_updated(version)` is awaited **after** the lock is
-/// released. Returns the number of refused rules.
+/// released.
 pub async fn apply_sync_response_shared(
     response: RuleSyncResponse,
     registry: &RwLock<RuleRegistry>,
     reloader: &dyn RuleReloader,
     guard: AllowGuard,
-) -> Result<usize> {
+    held_session: &str,
+) -> Result<SyncOutcome> {
     let version = response.version;
     let mut refusals = RefusalLog::new();
-    match response.sync_type {
-        SyncType::Incremental => {
-            let mut reg = registry.write();
-            apply_changes_guarded(&mut reg, response.changes, guard, &mut refusals)?;
-            reg.version = version;
-        }
+    // Build a full snapshot's registry off-lock so decompression and
+    // deserialisation (the expensive, allocation-heavy work) do not block
+    // data-plane readers.
+    let fresh = match response.sync_type {
+        SyncType::Incremental => None,
         SyncType::Full => {
-            // Build the replacement registry off-lock so decompression and
-            // deserialisation (the expensive, allocation-heavy work) do not
-            // block data-plane readers.
-            let rules = guarded_snapshot(&response.snapshot_lz4, guard, &mut refusals)?;
             let mut fresh = RuleRegistry::new();
-            for rule in rules {
+            for rule in guarded_snapshot(&response.snapshot_lz4, guard, &mut refusals)? {
                 fresh.insert(rule);
             }
             fresh.version = version;
             fresh.mark_loaded();
+            Some(fresh)
+        }
+    };
+    {
+        let mut reg = registry.write();
+        match placement(&response, held_session, reg.version) {
+            Placement::Apply => {}
+            Placement::Stale => return Ok(SyncOutcome::Stale),
+            Placement::Gap => return Ok(SyncOutcome::Gap),
+        }
+        if let Some(fresh) = fresh {
             // Atomic swap: readers see either the old or the new registry.
-            *registry.write() = fresh;
+            *reg = fresh;
+        } else {
+            apply_changes_guarded(&mut reg, response.changes, guard, &mut refusals)?;
+            reg.version = version;
         }
     }
     let refused = refusals.finish();
     reloader.on_rules_updated(version).await?;
-    Ok(refused)
+    Ok(SyncOutcome::Applied { refused })
 }
 
 // ─── Low-level compression helpers (kept for compatibility) ───────────────────
