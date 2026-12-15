@@ -16,7 +16,11 @@
   the same version conflict (`409`) instead of one silently overwriting the
   other. A staged entry for a site wins over one for every site, which wins
   over `[content_security]` in the config file; warmup, the circuit breaker,
-  the site's `log_only_mode` and the blind-view guard still apply. Every
+  the site's `log_only_mode` and the blind-view guard still apply, and
+  `enforce` blocks only the hits the lane recommends blocking (score at the
+  family's `block_threshold`); a hit recommended for logging stays a log.
+  Startup warns when the lane is enabled but no attack family is configured,
+  which scores nothing. Every
   semantic observation now also records its primary family, whether a block
   could enforce, and what the request path did (migration `0022`, which also
   adds `semantic_observation_labels` and `semantic_policy_versions`). Labels,

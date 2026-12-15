@@ -3787,6 +3787,10 @@ fn content_security_startup_broadcast(
 
     let warmup_secs = rt.breaker.window.as_secs();
     let rollout_pct = f64::from(rt.rollout_bps) / 100.0;
+    // `[content_security] enabled = true` without any enabled
+    // `[content_security.attacks.*]` table runs the lane and scores nothing:
+    // the compiled default has no families, only the shipped file lists them.
+    let nothing_scored = enforcing.is_empty() && shadow.is_empty() && no_action.is_empty();
 
     let mut lines = vec![
         BroadcastLine::info(format!(
@@ -3798,6 +3802,14 @@ fn content_security_startup_broadcast(
             render_family_list(&shadow)
         )),
     ];
+    if nothing_scored {
+        lines.push(BroadcastLine::warn(
+            "Lane 2 has NO enabled attack family: [content_security] is enabled but no [content_security.attacks.*] \
+             table is enabled, so nothing is scored, no shadow hit is logged and nothing can be enforced. A \
+             configuration file that omits the tables gets none (the compiled default lists no family); copy the \
+             [content_security.attacks.*] tables from configs/default.toml.",
+        ));
+    }
     if !no_action.is_empty() || !disabled.is_empty() {
         lines.push(BroadcastLine::info(format!(
             "Lane 2 families — off (still detected + persisted as an observation, but no security event and no block): {}; disabled in [content_security.attacks.*] (never scored at all): {}",
@@ -5339,6 +5351,26 @@ mod tests {
             "a disabled rule is a detection this WAF stopped performing"
         );
         assert!(switch.text.contains("sql.union_select"), "{}", switch.text);
+    }
+
+    #[test]
+    fn an_enabled_lane_without_attack_families_says_it_scores_nothing() {
+        let cfg = ContentSecurityConfig {
+            enabled: true,
+            ..ContentSecurityConfig::default()
+        };
+        let lines = broadcast(&cfg);
+        let warn = lines
+            .iter()
+            .find(|l| l.text.contains("NO enabled attack family"))
+            .expect("an enabled lane with no family must say it scores nothing");
+        assert_eq!(warn.level, BroadcastLevel::Warn);
+        assert!(
+            !broadcast(&shipped_content_security())
+                .iter()
+                .any(|l| l.text.contains("NO enabled attack family")),
+            "the shipped families are scored"
+        );
     }
 
     #[test]

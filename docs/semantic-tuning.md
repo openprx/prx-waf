@@ -24,6 +24,16 @@ attack family (`sql_injection`, `rce`, `xss`, `traversal`, `xxe`,
 | `enforce` | a hit the lane recommends blocking is blocked for the share of clients inside the rollout |
 | `off` | no action and no shadow security event (the observation row is still written) |
 
+`enforce` changes what happens to a hit the lane **recommends blocking**,
+nothing else. A hit is recommended for blocking when its score reaches the
+family's `block_threshold` (80 in the shipped config, which for
+`sql_injection` takes both the structural and the AST detector agreeing on
+one field); between `log_threshold` and `block_threshold` it is recommended
+for logging and stays a log under `enforce`. The hits list shows each hit's
+`recommendation`, the summary counts them as `recommended_block`, and the
+preview moves only those rows to `block`: a site whose hits are all `log`
+recommendations previews `to_block: 0` and blocks nothing when staged.
+
 For a request the engine takes the **primary family** of the semantic verdict
 and looks up, in order: the entry for the request's site, the `*` entry, and
 then the config file (`enforcement_overrides`, else `enforcement_mode`, with

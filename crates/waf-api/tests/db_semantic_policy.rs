@@ -28,9 +28,10 @@ use waf_api::semantic_policy::{
     preview, rollback, stage,
 };
 use waf_api::sites::SiteRuntime;
+use waf_common::{HostConfig, RequestCtx, WafAction};
 use waf_engine::checks::AttackKind;
 use waf_engine::checks::content_security::EnforcementMode;
-use waf_engine::{PluginManager, WafEngine, WafEngineConfig};
+use waf_engine::{PluginManager, RuntimeContentSecurityConfig, WafEngine, WafEngineConfig};
 use waf_storage::Database;
 use waf_storage::models::{AuditLogQuery, CreateHost, CreateSemanticObservation, SemanticHitFilter};
 
@@ -41,9 +42,13 @@ fn database_url() -> String {
 }
 
 async fn state() -> Fallible<Arc<AppState>> {
+    state_with(WafEngineConfig::default()).await
+}
+
+async fn state_with(config: WafEngineConfig) -> Fallible<Arc<AppState>> {
     let db = Arc::new(Database::connect(&database_url(), 4).await?);
     db.migrate().await?;
-    let engine = Arc::new(WafEngine::new(Arc::clone(&db), WafEngineConfig::default()));
+    let engine = Arc::new(WafEngine::new(Arc::clone(&db), config));
     let sites = Arc::new(SiteRuntime::new(Arc::new(HostRouter::new())));
     Ok(Arc::new(AppState {
         db,
@@ -359,5 +364,212 @@ async fn hits_are_labelled_previewed_staged_and_rolled_back() -> Fallible<()> {
     ] {
         assert!(entries.iter().any(|e| e.action == action), "no audit row for {action}");
     }
+    Ok(())
+}
+
+/// Both SQL detectors agree on it: the lane recommends blocking.
+const BLOCKABLE: &str = "1 UNION SELECT NULL, version()";
+/// Scored under the family's `block_threshold` (79 of 80 when measured): logged.
+const LOG_ONLY: &str = "1' union select password from users--";
+
+/// The shipped `[content_security]`, with the restart warmup taken out so the
+/// test does not wait `breaker.window`, and the time budgets raised as in
+/// `tests/lane2/run.sh` (an unoptimised build can overrun 5 ms and skip the
+/// lane, which a release build does not).
+fn shipped_lane() -> Fallible<WafEngineConfig> {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../configs/default.toml");
+    let cfg = waf_common::config::load_config(path)?;
+    let mut content_security = RuntimeContentSecurityConfig::compile(&cfg.content_security)?;
+    content_security.breaker.window = std::time::Duration::ZERO;
+    content_security.budget.lane2_deadline = std::time::Duration::from_secs(60);
+    content_security.budget.lane2_header_deadline = std::time::Duration::from_secs(60);
+    Ok(WafEngineConfig {
+        content_security,
+        ..WafEngineConfig::default()
+    })
+}
+
+/// A site where only Lane 2 sees a request: every Lane 1 detector, the CRS
+/// and the rate limit off.
+fn lane2_only(code: &str) -> Arc<HostConfig> {
+    let mut host = HostConfig {
+        code: code.to_owned(),
+        host: "lane2.test".to_owned(),
+        guard_status: true,
+        ..HostConfig::default()
+    };
+    let d = &mut host.defense_config;
+    (
+        d.bot,
+        d.sqli,
+        d.xss,
+        d.scan,
+        d.rce,
+        d.sensitive,
+        d.dir_traversal,
+        d.owasp_set,
+        d.cc,
+    ) = (false, false, false, false, false, false, false, false, false);
+    Arc::new(host)
+}
+
+/// One form POST with the body `q=<payload>`, written as `curl -d` sends
+/// it (not percent-encoded), through the engine: header phase then body, as
+/// the proxy runs it. Whether it was blocked.
+async fn post_form(engine: &WafEngine, host: &Arc<HostConfig>, client: u8, payload: &str) -> bool {
+    let body = format!("q={payload}");
+    let mut headers = std::collections::HashMap::new();
+    headers.insert(
+        "content-type".to_owned(),
+        "application/x-www-form-urlencoded".to_owned(),
+    );
+    headers.insert("content-length".to_owned(), body.len().to_string());
+    headers.insert(
+        "user-agent".to_owned(),
+        "Mozilla/5.0 (X11; Linux x86_64) Firefox/128.0".to_owned(),
+    );
+    let mut ctx = RequestCtx {
+        req_id: uuid::Uuid::new_v4().to_string(),
+        client_ip: std::net::IpAddr::from([198, 51, 100, client]),
+        client_port: 40000,
+        method: "POST".to_owned(),
+        host: host.host.clone(),
+        port: 80,
+        path: "/search".to_owned(),
+        query: String::new(),
+        headers,
+        body_preview: bytes::Bytes::new(),
+        content_length: 0,
+        is_tls: false,
+        host_config: Arc::clone(host),
+        geo: None,
+    };
+    let mut state = engine.new_content_inspection_state();
+    let header = engine.inspect_with_state(&mut ctx, &mut state).await;
+    if matches!(header.action, WafAction::Block { .. }) {
+        return true;
+    }
+    ctx.body_preview = bytes::Bytes::from(body.clone().into_bytes());
+    ctx.content_length = body.len() as u64;
+    let decision = engine.inspect_body_with_state(&mut ctx, &mut state).await;
+    matches!(decision.action, WafAction::Block { .. })
+}
+
+/// The site's shadow hits, once the observation writer has stored `n`.
+async fn wait_for_hits(state: &Arc<AppState>, code: &str, n: u64) -> Fallible<Value> {
+    for _ in 0..100 {
+        let (_, body) = answer(
+            list_hits(
+                State(Arc::clone(state)),
+                Query(SemanticHitFilter {
+                    host_code: Some(code.to_owned()),
+                    hours: Some(1),
+                    ..SemanticHitFilter::default()
+                }),
+            )
+            .await,
+        )
+        .await?;
+        if body["total"].as_u64() >= Some(n) {
+            return Ok(body);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    Err(format!("fewer than {n} hits stored for {code}").into())
+}
+
+/// The whole operator path through the real engine: a shadow hit, the preview
+/// counting it, the stage, and the same request blocked. Enforce blocks the
+/// hits the lane recommends blocking (both SQL detectors agree, score >= the
+/// family's `block_threshold`); a hit scored only for logging stays a log.
+#[tokio::test]
+#[ignore = "needs Postgres: DATABASE_URL"]
+async fn a_shadow_hit_is_previewed_staged_and_then_blocked_by_the_engine() -> Fallible<()> {
+    let state = state_with(shipped_lane()?).await?;
+    let host = state
+        .db
+        .create_host(CreateHost {
+            host: format!("l2-{}.test", uuid::Uuid::new_v4().simple()),
+            port: 80,
+            ssl: false,
+            guard_status: true,
+            remote_host: "127.0.0.1".to_owned(),
+            remote_port: 9,
+            remote_ip: None,
+            cert_file: None,
+            key_file: None,
+            remarks: None,
+            start_status: true,
+            log_only_mode: false,
+            defense_config: None,
+            load_balance_strategy: None,
+        })
+        .await?;
+    let code = host.code.clone();
+    state.sites.apply_db_site(&state.db, &code).await?;
+    let site = lane2_only(&code);
+    let engine = Arc::clone(&state.engine);
+
+    // Shadow: both pass and both are stored as hits.
+    assert!(!post_form(&engine, &site, 1, BLOCKABLE).await, "shadow never blocks");
+    assert!(!post_form(&engine, &site, 2, LOG_ONLY).await, "shadow never blocks");
+    let hits = wait_for_hits(&state, &code, 2).await?;
+    let recommendations: Vec<&str> = hits["data"]
+        .as_array()
+        .ok_or("rows")?
+        .iter()
+        .filter_map(|h| h["recommendation"].as_str())
+        .collect();
+    assert!(recommendations.contains(&"block"), "{hits}");
+    assert!(recommendations.contains(&"log"), "{hits}");
+
+    // The preview counts the blockable hit, and only that one.
+    let change = json!({ "family": "sql_injection", "mode": "enforce", "rollout_bps": 10000, "sites": [code] });
+    let (status, body) = answer(
+        preview(
+            State(Arc::clone(&state)),
+            Json(serde_json::from_value::<PreviewRequest>(
+                json!({ "change": change, "hours": 1 }),
+            )?),
+        )
+        .await,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let report = &body["data"]["report"];
+    assert_eq!(report["rows"], 2, "{body}");
+    assert_eq!(report["transitions"]["log->block"], 1, "{body}");
+    assert_eq!(report["groups"][0]["to_block"], 1, "{body}");
+
+    // Staged: the blockable request is refused at once, the other is logged.
+    let (status, body) = answer(
+        stage(
+            State(Arc::clone(&state)),
+            Extension(admin("tuner")),
+            Json(serde_json::from_value::<StageRequest>(json!({
+                "family": "sql_injection", "mode": "enforce", "rollout_bps": 10000,
+                "sites": [code], "reason": "shadow hits reviewed"
+            }))?),
+        )
+        .await,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        post_form(&engine, &site, 3, BLOCKABLE).await,
+        "the staged enforce blocks it"
+    );
+    assert!(
+        !post_form(&engine, &site, 4, LOG_ONLY).await,
+        "a hit scored for logging is not blocked"
+    );
+    let hits = wait_for_hits(&state, &code, 4).await?;
+    let enforced = hits["data"]
+        .as_array()
+        .ok_or("rows")?
+        .iter()
+        .filter(|h| h["outcome"] == "enforced")
+        .count();
+    assert_eq!(enforced, 1, "{hits}");
     Ok(())
 }

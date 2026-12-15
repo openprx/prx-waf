@@ -1129,6 +1129,11 @@ ready_when_degraded = false
 #
 # A zero-config install with no config file at all also leaves the lane OFF (the
 # compiled default is `enabled = false`).
+#
+# The compiled default also has NO attack family: a configuration file that
+# sets `enabled = true` but leaves out the [content_security.attacks.*] tables
+# below runs the lane and scores nothing (startup warns "Lane 2 has NO enabled
+# attack family"). Copy the tables with the section.
 [content_security]
 enabled = true                        # master switch (default-on SHADOW; log_only never blocks)
 enforcement_mode = "log_only"         # off | log_only (shadow) | enforce (block-capable, opt-in, canary-gated)
