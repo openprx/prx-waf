@@ -48,7 +48,8 @@ prx-waf -c configs/default.toml backup -o /backups/full-... --include-events
   `certificates`), the cluster CA key when taken on the Main, password hashes,
   and secrets encrypted with `MASTER_KEY`. Keep it encrypted at rest (an
   encrypted bucket, `age`, `gpg`) and with the access of the database itself.
-  The manifest carries a one-way check value of `MASTER_KEY`, never the key.
+  The manifest records whether `MASTER_KEY` was set and a one-way check
+  value of it, never the key.
 - **Schedule it.** A cron entry or systemd timer next to Compose, a
   Kubernetes CronJob with the same image (`prx-waf backup -o /backup/...` on a
   volume, then ship it). Keep several generations and test one with a restore
@@ -74,10 +75,15 @@ What happens, in order, before anything is written:
    older backup is refused unless `--allow-migrate`: it is then loaded into an
    empty database at its own schema and migrated to this binary's afterwards,
    exactly as an upgrade would.
-3. **Master key.** When both the backup and this environment carry
-   `MASTER_KEY`, they must be the same key, or the CrowdSec API key and the
-   notification channel secrets would not decrypt; `--allow-other-master-key`
-   restores anyway (re-enter those secrets afterwards).
+3. **Master key.** The manifest records whether `MASTER_KEY` was set and,
+   when it was, a check value of it. The restore needs the same state here:
+   the same key, or no key on both sides. A different key, a backup made
+   with a key restored where none is set, or a backup made without one
+   restored where one is set are refused, because the CrowdSec API key and
+   the notification channel secrets would not decrypt; `--allow-other-master-key`
+   restores anyway (re-enter those secrets afterwards). A manifest from before
+   the state was recorded and without a check value cannot be compared: the
+   restore says so and goes on.
 4. **Target.** An empty database gets the schema created by the migrations.
    A database that already holds tables is refused unless `--replace`, and then
    must be at the backup's exact schema. Files that would replace different

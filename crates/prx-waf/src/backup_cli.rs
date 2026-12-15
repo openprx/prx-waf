@@ -54,7 +54,20 @@ pub struct Manifest {
     /// A one-way check value of `MASTER_KEY` (secrets stored encrypted need
     /// the same key after a restore); `None` when it was not set.
     pub master_key_check: Option<String>,
+    /// Whether `MASTER_KEY` was set when the backup was made. Absent in a
+    /// manifest written before it was recorded: there `master_key_check`
+    /// alone tells "set" from "unknown".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub master_key: Option<MasterKeyState>,
     pub files: Vec<FileEntry>,
+}
+
+/// `MASTER_KEY` at backup time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MasterKeyState {
+    Set,
+    Unset,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -257,6 +270,11 @@ pub async fn run_backup(config: &AppConfig, options: &BackupOptions) -> anyhow::
         git_sha: waf_api::build_info::git_sha().unwrap_or("unknown").to_owned(),
         database: database_section(&info, migrations, options.include_events),
         master_key_check: master_key_check(),
+        master_key: Some(if waf_common::crypto::master_key().is_ok() {
+            MasterKeyState::Set
+        } else {
+            MasterKeyState::Unset
+        }),
         files,
     };
     write_manifest(dir, &manifest)?;
@@ -565,6 +583,42 @@ pub fn schema_compat(backup: &[SchemaMigration], binary: &[SchemaMigration]) -> 
 
 // ── Restore ─────────────────────────────────────────────────────────────────
 
+/// Compare the backup's `MASTER_KEY` with this host's (`ours`, its check
+/// value, `None` when no key is set). A different key, or a key on one side
+/// only, is refused unless `allow` (`--allow-other-master-key`): secrets
+/// stored encrypted under one would not decrypt under the other. A manifest
+/// that predates the recorded state and has no check value cannot be
+/// compared; that is a note, as is a mismatch let through by `allow`.
+fn master_key_verdict(manifest: &Manifest, ours: Option<&str>, allow: bool) -> anyhow::Result<Option<String>> {
+    const SECRETS: &str = "secrets stored encrypted (CrowdSec API key, notification channel secrets) would not \
+                           decrypt";
+    let theirs = match (manifest.master_key, manifest.master_key_check.as_deref()) {
+        (Some(MasterKeyState::Unset), _) => None,
+        (_, Some(check)) => Some(check),
+        (Some(MasterKeyState::Set) | None, None) => {
+            return Ok(Some(
+                "the backup does not record its MASTER_KEY, so it cannot be checked against this host's".to_owned(),
+            ));
+        }
+    };
+    let mismatch = match (theirs, ours) {
+        (Some(theirs), Some(ours)) if theirs == ours => return Ok(None),
+        (None, None) => return Ok(None),
+        (Some(_), Some(_)) => "MASTER_KEY is not the key the backup was made with",
+        (Some(_), None) => "the backup was made with a MASTER_KEY and none is set here",
+        (None, Some(_)) => "the backup was made without a MASTER_KEY and one is set here",
+    };
+    if allow {
+        return Ok(Some(format!(
+            "{mismatch}; restoring anyway (--allow-other-master-key): re-enter the stored secrets afterwards"
+        )));
+    }
+    bail!(
+        "{mismatch}: {SECRETS}. Restore with the same MASTER_KEY (or none) as the backup, or pass \
+         --allow-other-master-key and re-enter those secrets afterwards"
+    )
+}
+
 #[derive(Debug, Clone)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct RestoreOptions {
@@ -613,14 +667,8 @@ pub async fn run_restore(config: &AppConfig, options: &RestoreOptions) -> anyhow
         ),
         SchemaCompat::Incompatible(why) => bail!("this binary cannot restore the backup: {why}"),
     }
-    match (&manifest.master_key_check, master_key_check()) {
-        (Some(theirs), Some(ours)) if theirs != &ours && !options.allow_other_master_key => bail!(
-            "MASTER_KEY is not the key the backup was made with: secrets stored encrypted (CrowdSec API key, \
-             notification channel secrets) would not decrypt. Set the original MASTER_KEY, or pass \
-             --allow-other-master-key and re-enter those secrets afterwards"
-        ),
-        (Some(_), None) => println!("note: MASTER_KEY is not set here, so it cannot be checked against the backup"),
-        _ => {}
+    if let Some(note) = master_key_verdict(&manifest, master_key_check().as_deref(), options.allow_other_master_key)? {
+        println!("note: {note}");
     }
 
     let pool = connect(config).await?;
@@ -915,10 +963,53 @@ mod tests {
                 include_events: false,
             },
             master_key_check: None,
+            master_key: Some(MasterKeyState::Unset),
             files,
         };
         write_manifest(dir, &manifest).unwrap();
         manifest
+    }
+
+    #[test]
+    fn a_master_key_on_one_side_only_or_a_different_one_is_refused() {
+        let dir = Dir::new("key");
+        let mut m = sample(&dir.0);
+        // Made without a key.
+        assert_eq!(master_key_verdict(&m, None, false).unwrap(), None);
+        let err = master_key_verdict(&m, Some("aaaa"), false).unwrap_err().to_string();
+        assert!(err.contains("without a MASTER_KEY and one is set here"), "{err}");
+        assert!(
+            master_key_verdict(&m, Some("aaaa"), true).unwrap().is_some(),
+            "the flag lets it through"
+        );
+        // Made with a key.
+        m.master_key = Some(MasterKeyState::Set);
+        m.master_key_check = Some("aaaa".to_owned());
+        assert_eq!(master_key_verdict(&m, Some("aaaa"), false).unwrap(), None);
+        let err = master_key_verdict(&m, Some("bbbb"), false).unwrap_err().to_string();
+        assert!(err.contains("not the key the backup was made with"), "{err}");
+        let err = master_key_verdict(&m, None, false).unwrap_err().to_string();
+        assert!(err.contains("none is set here"), "{err}");
+        assert!(master_key_verdict(&m, None, true).unwrap().is_some());
+        // A manifest from before the state was recorded: a check value still
+        // means "set"; none means unknown, a note and no refusal.
+        m.master_key = None;
+        assert!(master_key_verdict(&m, Some("bbbb"), false).is_err());
+        m.master_key_check = None;
+        assert!(master_key_verdict(&m, Some("bbbb"), false).unwrap().is_some());
+        assert!(master_key_verdict(&m, None, false).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_manifest_without_the_key_state_still_reads() {
+        let dir = Dir::new("oldmanifest");
+        let m = sample(&dir.0);
+        let mut value = serde_json::to_value(&m).unwrap();
+        value.as_object_mut().unwrap().remove("master_key");
+        let old: Manifest = serde_json::from_value(value).unwrap();
+        assert_eq!(old.master_key, None);
+        let text = serde_json::to_string(&m).unwrap();
+        assert!(text.contains("\"master_key\":\"unset\""), "{text}");
     }
 
     #[test]

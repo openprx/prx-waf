@@ -5,7 +5,8 @@
   rule pack store and the node's cluster certificates, with a manifest and
   `SHA256SUMS`. `prx-waf restore -i <dir>` verifies every digest first,
   refuses a schema that is not the binary's (an older one only with
-  `--allow-migrate`, migrated after the load), a different `MASTER_KEY` and
+  `--allow-migrate`, migrated after the load), a different `MASTER_KEY` or a
+  key on one side only (the manifest records whether one was set) and
   a non-empty target without `--replace`, then loads every table in one
   transaction. `tests/dr/drill.sh restore|failover` measures RTO and RPO;
   `tests/soak/run.sh` drives mixed benign and attack traffic for 72 hours (5
