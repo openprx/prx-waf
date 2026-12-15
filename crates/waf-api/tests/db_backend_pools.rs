@@ -285,6 +285,7 @@ fn state(db: &Arc<Database>, engine: &Arc<WafEngine>, sites: &Arc<SiteRuntime>) 
         rate_limiter: None,
         login_rate_limiter: None,
         certs: None,
+        governance: Arc::default(),
     })
 }
 

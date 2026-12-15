@@ -1,3 +1,4 @@
+pub mod access_config;
 pub mod challenge;
 pub mod config;
 pub mod content_security_config;

@@ -67,6 +67,7 @@ async fn state() -> Fallible<Arc<AppState>> {
         rate_limiter: None,
         login_rate_limiter: None,
         certs: None,
+        governance: Arc::default(),
     }))
 }
 
@@ -175,6 +176,7 @@ async fn audit_actions(state: &AppState, actor: &str) -> Fallible<Vec<(String, V
             action: None,
             page: Some(1),
             page_size: Some(100),
+            host_codes: None,
         })
         .await?;
     Ok(rows

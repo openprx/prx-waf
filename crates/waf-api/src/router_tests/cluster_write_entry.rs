@@ -7,22 +7,20 @@
 //! (the database here never connects, so a handler that ran would answer
 //! something else). Reads and the three node-local writes pass.
 
-#![allow(clippy::indexing_slicing)]
-
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64};
 
+use crate::AppState;
+use crate::auth::generate_access_token;
+use crate::server::build_router;
+use crate::sites::SiteRuntime;
 use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode};
 use gateway::{HostRouter, ResponseCache, TunnelRegistry};
 use serde_json::Value;
 use tower::ServiceExt;
-use waf_api::AppState;
-use waf_api::auth::generate_access_token;
-use waf_api::server::build_router;
-use waf_api::sites::SiteRuntime;
 use waf_cluster::{NodeState, PeerInfo, StorageMode};
 use waf_common::config::{ClusterConfig, NodeRole};
 use waf_engine::{PluginManager, WafEngine, WafEngineConfig};
@@ -128,7 +126,7 @@ fn state(cluster: Option<Arc<NodeState>>) -> Fallible<Arc<AppState>> {
         blocked_counter: Arc::new(AtomicU64::new(0)),
         ws_connections: Arc::new(AtomicU32::new(0)),
         jwt_secret: SECRET.to_owned(),
-        notif_rate_limiter: waf_api::notifications::new_rate_limiter(),
+        notif_rate_limiter: crate::notifications::new_rate_limiter(),
         cache: ResponseCache::new(0, 60, 3600),
         plugin_manager: Arc::new(PluginManager::new()),
         tunnel_registry: TunnelRegistry::new(),
@@ -142,12 +140,13 @@ fn state(cluster: Option<Arc<NodeState>>) -> Fallible<Arc<AppState>> {
         rate_limiter: None,
         login_rate_limiter: None,
         certs: None,
+        governance: Arc::default(),
     }))
 }
 
 /// Send `method path` with an empty JSON object as an administrator.
 async fn send(state: &Arc<AppState>, method: &str, path: &str, role: &str) -> Fallible<(StatusCode, Value)> {
-    let token = generate_access_token(uuid::Uuid::nil(), "tester", role, SECRET)?;
+    let token = generate_access_token(super::grant(state.as_ref(), role), "tester", role, SECRET)?;
     let mut request = Request::builder()
         .method(method)
         .uri(path.replace("{id}", ID))

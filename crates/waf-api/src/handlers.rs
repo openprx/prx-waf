@@ -1,5 +1,5 @@
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, Query, State},
 };
 use serde::de::DeserializeOwned;
@@ -21,6 +21,7 @@ use waf_common::content_security_config::MIN_BODY_MAX_DATA_BYTES;
 use waf_common::content_type_policy;
 use waf_common::{BackendConfig, DefenseConfig, HostConfig, LoadBalanceStrategy, MAX_BACKEND_WEIGHT};
 
+use crate::authz::Access;
 use crate::error::{ApiError, ApiResult};
 use crate::sites::RuntimeApply;
 use crate::state::AppState;
@@ -470,8 +471,13 @@ fn host_write<T: DeserializeOwned>(body: Value) -> ApiResult<T> {
     serde_json::from_value(body).map_err(|error| ApiError::BadRequest(format!("invalid host request: {error}")))
 }
 
-pub async fn list_hosts(State(state): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
-    let hosts = state.db.list_hosts().await?;
+pub async fn list_hosts(
+    State(state): State<Arc<AppState>>,
+    Extension(access): Extension<Access>,
+) -> ApiResult<Json<Value>> {
+    let sites = access.sites();
+    let mut hosts = state.db.list_hosts().await?;
+    hosts.retain(|h| sites.allows(&h.code));
     Ok(Json(json!({ "success": true, "data": hosts })))
 }
 
@@ -593,9 +599,12 @@ pub struct HostCodeFilter {
 
 pub async fn list_allow_ips(
     State(state): State<Arc<AppState>>,
+    Extension(access): Extension<Access>,
     Query(filter): Query<HostCodeFilter>,
 ) -> ApiResult<Json<Value>> {
-    let rows = state.db.list_allow_ips(filter.host_code.as_deref()).await?;
+    let sites = access.sites();
+    let mut rows = state.db.list_allow_ips(filter.host_code.as_deref()).await?;
+    rows.retain(|r| sites.allows(&r.host_code));
     Ok(Json(json!({ "success": true, "data": rows })))
 }
 
@@ -631,9 +640,12 @@ pub async fn delete_allow_ip(State(state): State<Arc<AppState>>, Path(id): Path<
 
 pub async fn list_block_ips(
     State(state): State<Arc<AppState>>,
+    Extension(access): Extension<Access>,
     Query(filter): Query<HostCodeFilter>,
 ) -> ApiResult<Json<Value>> {
-    let rows = state.db.list_block_ips(filter.host_code.as_deref()).await?;
+    let sites = access.sites();
+    let mut rows = state.db.list_block_ips(filter.host_code.as_deref()).await?;
+    rows.retain(|r| sites.allows(&r.host_code));
     Ok(Json(json!({ "success": true, "data": rows })))
 }
 
@@ -669,9 +681,12 @@ pub async fn delete_block_ip(State(state): State<Arc<AppState>>, Path(id): Path<
 
 pub async fn list_allow_urls(
     State(state): State<Arc<AppState>>,
+    Extension(access): Extension<Access>,
     Query(filter): Query<HostCodeFilter>,
 ) -> ApiResult<Json<Value>> {
-    let rows = state.db.list_allow_urls(filter.host_code.as_deref()).await?;
+    let sites = access.sites();
+    let mut rows = state.db.list_allow_urls(filter.host_code.as_deref()).await?;
+    rows.retain(|r| sites.allows(&r.host_code));
     Ok(Json(json!({ "success": true, "data": rows })))
 }
 
@@ -705,9 +720,12 @@ pub async fn delete_allow_url(State(state): State<Arc<AppState>>, Path(id): Path
 
 pub async fn list_block_urls(
     State(state): State<Arc<AppState>>,
+    Extension(access): Extension<Access>,
     Query(filter): Query<HostCodeFilter>,
 ) -> ApiResult<Json<Value>> {
-    let rows = state.db.list_block_urls(filter.host_code.as_deref()).await?;
+    let sites = access.sites();
+    let mut rows = state.db.list_block_urls(filter.host_code.as_deref()).await?;
+    rows.retain(|r| sites.allows(&r.host_code));
     Ok(Json(json!({ "success": true, "data": rows })))
 }
 
@@ -741,8 +759,10 @@ pub async fn delete_block_url(State(state): State<Arc<AppState>>, Path(id): Path
 
 pub async fn list_attack_logs(
     State(state): State<Arc<AppState>>,
-    Query(query): Query<AttackLogQuery>,
+    Extension(access): Extension<Access>,
+    Query(mut query): Query<AttackLogQuery>,
 ) -> ApiResult<Json<Value>> {
+    query.host_codes = access.sites().host_codes();
     let (logs, total) = state.db.list_attack_logs(&query).await?;
     Ok(Json(json!({
         "success": true,
@@ -757,8 +777,10 @@ pub async fn list_attack_logs(
 
 pub async fn list_security_events(
     State(state): State<Arc<AppState>>,
-    Query(query): Query<SecurityEventQuery>,
+    Extension(access): Extension<Access>,
+    Query(mut query): Query<SecurityEventQuery>,
 ) -> ApiResult<Json<Value>> {
+    query.host_codes = access.sites().host_codes();
     let (events, total) = state.db.list_security_events(&query).await?;
     Ok(Json(json!({
         "success": true,
@@ -806,9 +828,12 @@ pub async fn reload_rules(State(state): State<Arc<AppState>>) -> ApiResult<Json<
 
 pub async fn list_custom_rules(
     State(state): State<Arc<AppState>>,
+    Extension(access): Extension<Access>,
     Query(filter): Query<HostCodeFilter>,
 ) -> ApiResult<Json<Value>> {
-    let rows = state.db.list_custom_rules(filter.host_code.as_deref()).await?;
+    let sites = access.sites();
+    let mut rows = state.db.list_custom_rules(filter.host_code.as_deref()).await?;
+    rows.retain(|r| sites.allows(&r.host_code));
     let data: Vec<Value> = rows.iter().map(|row| custom_rule_json(&state, row)).collect();
     Ok(Json(json!({ "success": true, "data": data })))
 }
@@ -1189,9 +1214,12 @@ pub async fn delete_custom_rule(State(state): State<Arc<AppState>>, Path(id): Pa
 
 pub async fn list_sensitive_patterns(
     State(state): State<Arc<AppState>>,
+    Extension(access): Extension<Access>,
     Query(filter): Query<HostCodeFilter>,
 ) -> ApiResult<Json<Value>> {
-    let rows = state.db.list_sensitive_patterns(filter.host_code.as_deref()).await?;
+    let sites = access.sites();
+    let mut rows = state.db.list_sensitive_patterns(filter.host_code.as_deref()).await?;
+    rows.retain(|r| sites.allows(&r.host_code));
     Ok(Json(json!({ "success": true, "data": rows })))
 }
 
@@ -1261,9 +1289,12 @@ pub async fn upsert_hotlink_config(
 
 pub async fn list_lb_backends(
     State(state): State<Arc<AppState>>,
+    Extension(access): Extension<Access>,
     Query(filter): Query<HostCodeFilter>,
 ) -> ApiResult<Json<Value>> {
-    let rows = state.db.list_lb_backends(filter.host_code.as_deref()).await?;
+    let sites = access.sites();
+    let mut rows = state.db.list_lb_backends(filter.host_code.as_deref()).await?;
+    rows.retain(|r| sites.allows(&r.host_code));
     Ok(Json(json!({ "success": true, "data": rows })))
 }
 
@@ -1446,9 +1477,12 @@ async fn check_backend_unique(
 
 pub async fn list_certificates(
     State(state): State<Arc<AppState>>,
+    Extension(access): Extension<Access>,
     Query(filter): Query<HostCodeFilter>,
 ) -> ApiResult<Json<Value>> {
-    let rows = state.db.list_certificates(filter.host_code.as_deref()).await?;
+    let sites = access.sites();
+    let mut rows = state.db.list_certificates(filter.host_code.as_deref()).await?;
+    rows.retain(|r| sites.allows(&r.host_code));
     // Don't expose private keys in list response
     let safe: Vec<Value> = rows
         .iter()

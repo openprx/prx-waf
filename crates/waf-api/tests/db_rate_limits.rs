@@ -63,6 +63,7 @@ async fn state() -> Fallible<Arc<AppState>> {
         rate_limiter: None,
         login_rate_limiter: None,
         certs: None,
+        governance: Arc::default(),
     }))
 }
 
@@ -75,6 +76,19 @@ async fn answer(result: impl IntoResponse) -> Fallible<(StatusCode, Value)> {
 
 async fn put(state: &Arc<AppState>, code: &str, body: Value) -> Fallible<(StatusCode, Value)> {
     answer(put_rate_limits(State(Arc::clone(state)), Path(code.to_owned()), Json(body)).await).await
+}
+
+/// What the authorizer hands a handler for a global administrator.
+fn admin_access() -> waf_api::authz::Access {
+    waf_api::authz::Access {
+        grants: Arc::new(waf_api::authz::Grants {
+            user_id: uuid::Uuid::new_v4(),
+            username: "admin".to_owned(),
+            global: Some(waf_api::authz::Role::Admin),
+            sites: std::collections::BTreeMap::new(),
+        }),
+        permission: waf_api::authz::Permission::SiteRead,
+    }
 }
 
 #[tokio::test]
@@ -164,7 +178,7 @@ async fn rate_limits_are_stored_masked_and_applied() -> Fallible<()> {
     );
 
     // The host listing does not carry the column.
-    let (_, hosts) = answer(list_hosts(State(Arc::clone(&state))).await).await?;
+    let (_, hosts) = answer(list_hosts(State(Arc::clone(&state)), axum::Extension(admin_access())).await).await?;
     assert!(!hosts.to_string().contains("hmac-secret") && !hosts.to_string().contains("rate_limit_json"));
 
     // Refusals: an invalid template, an identity policy without a source, a

@@ -325,6 +325,7 @@ fn event_query(host_code: &str, ip: &str, rule_name: &str, action: &str) -> Secu
         iso_code: None,
         page: None,
         page_size: None,
+        host_codes: None,
     }
 }
 

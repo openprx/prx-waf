@@ -43,7 +43,18 @@ pub struct Claims {
 // ─── Token helpers ────────────────────────────────────────────────────────────
 
 pub fn generate_access_token(user_id: Uuid, username: &str, role: &str, secret: &str) -> anyhow::Result<String> {
-    let exp = (Utc::now() + chrono::Duration::hours(24)).timestamp();
+    generate_access_token_for(user_id, username, role, secret, chrono::Duration::hours(24))
+}
+
+/// An access token that expires after `ttl`.
+pub fn generate_access_token_for(
+    user_id: Uuid,
+    username: &str,
+    role: &str,
+    secret: &str,
+    ttl: chrono::Duration,
+) -> anyhow::Result<String> {
+    let exp = (Utc::now() + ttl).timestamp();
     let claims = Claims {
         sub: user_id.to_string(),
         username: username.to_string(),
@@ -183,7 +194,7 @@ pub async fn login(
 
 /// A new access token and refresh token for `user`, the refresh token stored
 /// (hashed) for seven days.
-async fn issue_session(state: &AppState, user: &AdminUser) -> ApiResult<serde_json::Value> {
+pub(crate) async fn issue_session(state: &AppState, user: &AdminUser) -> ApiResult<serde_json::Value> {
     let access_token =
         generate_access_token(user.id, &user.username, &user.role, &state.jwt_secret).map_err(ApiError::Internal)?;
 
@@ -355,7 +366,7 @@ fn claims_user_id(claims: &Claims) -> ApiResult<Uuid> {
     Uuid::parse_str(&claims.sub).map_err(|_| ApiError::Unauthorized("Invalid token subject".into()))
 }
 
-async fn current_user(state: &AppState, claims: &Claims) -> ApiResult<AdminUser> {
+pub(crate) async fn current_user(state: &AppState, claims: &Claims) -> ApiResult<AdminUser> {
     let user_id = claims_user_id(claims)?;
     state
         .db

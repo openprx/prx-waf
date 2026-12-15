@@ -6,10 +6,13 @@
 //! * `GET /api/storage/export?type=&from=&to=&format=&limit=&after=` — one
 //!   page of an event table as NDJSON or CSV, streamed in chunks.
 //!
-//! Both are admin-only. An export carries client addresses, paths and request
-//! headers, so each one is written to `audit_log` (with the table, range,
-//! format and limit) before the first byte is sent, and refused when that
-//! write fails. At most [`MAX_CONCURRENT_EXPORTS`] run at once.
+//! The capacity estimate needs a global role. An export is scoped (C01): a
+//! team member exports the rows of its own sites only, and the `audit_log`
+//! table needs the right to read the audit trail (site admin) on those sites.
+//! An export carries client addresses, paths and request headers, so each one
+//! is written to `audit_log` (with the table, range, format, limit and the
+//! sites) before the first byte is sent, and refused when that write fails.
+//! At most [`MAX_CONCURRENT_EXPORTS`] run at once.
 
 use std::sync::{Arc, LazyLock};
 
@@ -28,6 +31,7 @@ use waf_storage::export::{csv_columns, csv_line, csv_row, ndjson_line};
 use waf_storage::{Database, ExportCursor, ExportFormat, ExportKind};
 
 use crate::auth::Claims;
+use crate::authz::{Access, Permission};
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 
@@ -138,6 +142,8 @@ impl ExportQuery {
 struct ExportStream {
     db: Arc<Database>,
     plan: ExportPlan,
+    /// The sites the caller may export; `None` for every site.
+    host_codes: Option<Vec<String>>,
     after: Option<ExportCursor>,
     remaining: i64,
     columns: Option<Vec<String>>,
@@ -155,7 +161,14 @@ impl ExportStream {
         let want = self.remaining.min(EXPORT_CHUNK_ROWS);
         let rows = match self
             .db
-            .export_page(self.plan.kind, self.plan.from, self.plan.to, self.after.as_ref(), want)
+            .export_page(
+                self.plan.kind,
+                self.plan.from,
+                self.plan.to,
+                self.after.as_ref(),
+                want,
+                self.host_codes.as_deref(),
+            )
             .await
         {
             Ok(rows) => rows,
@@ -205,9 +218,23 @@ impl ExportStream {
 pub async fn export(
     State(state): State<Arc<AppState>>,
     Extension(claims): Extension<Claims>,
+    Extension(access): Extension<Access>,
     Query(query): Query<ExportQuery>,
 ) -> ApiResult<Response> {
     let plan = query.plan(Utc::now())?;
+    // The audit trail is exported under the right to read it.
+    let permission = if plan.kind == ExportKind::AuditLog {
+        Permission::SiteAudit
+    } else {
+        Permission::SiteExport
+    };
+    let host_codes = access.grants.site_filter(permission).host_codes();
+    if host_codes.as_ref().is_some_and(Vec::is_empty) {
+        return Err(ApiError::Forbidden(format!(
+            "No site on which this account may export {}",
+            plan.kind.name()
+        )));
+    }
     let permit = Arc::clone(&EXPORT_SLOTS)
         .try_acquire_owned()
         .map_err(|_| ApiError::TooManyRequests(format!("at most {MAX_CONCURRENT_EXPORTS} exports run at once")))?;
@@ -218,6 +245,7 @@ pub async fn export(
         "format": plan.format.extension(),
         "limit": plan.limit,
         "after": plan.after.as_ref().map(ToString::to_string),
+        "sites": host_codes.as_ref().map_or_else(|| json!("all"), |codes| json!(codes)),
     });
     state
         .db
@@ -247,6 +275,7 @@ pub async fn export(
         after: plan.after.clone(),
         remaining: plan.limit,
         plan,
+        host_codes,
         columns: None,
         done: false,
         _permit: permit,

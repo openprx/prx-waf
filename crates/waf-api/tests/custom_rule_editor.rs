@@ -205,6 +205,7 @@ async fn state() -> Fallible<Arc<AppState>> {
         rate_limiter: None,
         login_rate_limiter: None,
         certs: None,
+        governance: Arc::default(),
     }))
 }
 
@@ -213,11 +214,25 @@ fn host_code() -> String {
     format!("a03-{}", unique.get(..12).unwrap_or(&unique))
 }
 
+/// What the authorizer hands a handler for a global administrator.
+fn admin_access() -> waf_api::authz::Access {
+    waf_api::authz::Access {
+        grants: Arc::new(waf_api::authz::Grants {
+            user_id: uuid::Uuid::new_v4(),
+            username: "admin".to_owned(),
+            global: Some(waf_api::authz::Role::Admin),
+            sites: std::collections::BTreeMap::new(),
+        }),
+        permission: waf_api::authz::Permission::SiteRead,
+    }
+}
+
 /// The listed row of `host`, as the editor loads it.
 async fn listed(state: &Arc<AppState>, host: &str) -> Fallible<Value> {
     let (_, body) = answer(
         list_custom_rules(
             State(Arc::clone(state)),
+            axum::Extension(admin_access()),
             Query(HostCodeFilter {
                 host_code: Some(host.to_owned()),
             }),

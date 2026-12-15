@@ -1,4 +1,5 @@
 import axios from 'axios'
+import { ref } from 'vue'
 
 const api = axios.create({
   baseURL: '/',
@@ -17,11 +18,22 @@ api.interceptors.request.use((config) => {
 // Requests whose 401 is an answer for the form that sent it, not an expired
 // session: a wrong password or two-factor code on the login page must stay on
 // that page (and keep the second-factor step) instead of reloading it.
-const ANSWERS_401_ITSELF = ['/api/auth/login']
+const ANSWERS_401_ITSELF = ['/api/auth/login', '/api/auth/oidc/callback', '/api/account/password']
+
+/**
+ * Set when the server held a change for a second person's approval (202 with
+ * `approval_required`); the layout shows it until dismissed.
+ */
+export const approvalNotice = ref<string | null>(null)
 
 // Auto-logout on 401
 api.interceptors.response.use(
-  (r) => r,
+  (r) => {
+    if (r.status === 202 && r.data?.approval_required) {
+      approvalNotice.value = r.data?.data?.id ?? ''
+    }
+    return r
+  },
   (err) => {
     const url: string = err.config?.url || ''
     if (err.response?.status === 401 && !ANSWERS_401_ITSELF.includes(url)) {
@@ -43,6 +55,96 @@ export const authApi = {
     api.post('/api/auth/logout', { refresh_token: refreshToken }),
   refresh: (refreshToken: string) =>
     api.post('/api/auth/refresh', { refresh_token: refreshToken }),
+}
+
+// ─── Single sign-on (OIDC) ────────────────────────────────────────────────────
+export const oidcApi = {
+  info: () => api.get('/api/auth/oidc'),
+  start: () => api.post('/api/auth/oidc/start'),
+  callback: (code: string, state: string) => api.post('/api/auth/oidc/callback', { code, state }),
+}
+
+// ─── Accounts, teams and approvals (access control) ──────────────────────────
+export interface AdminUser {
+  id: string
+  username: string
+  email: string | null
+  role: string
+  is_active: boolean
+  totp_enabled: boolean
+  auth_source: 'local' | 'oidc'
+  oidc_issuer: string | null
+  last_login: string | null
+  created_at: string
+}
+
+export interface TeamMember {
+  team_id: string
+  user_id: string
+  username: string
+  role: string
+  source: 'local' | 'oidc'
+}
+
+export interface Team {
+  id: string
+  name: string
+  description: string | null
+  members: TeamMember[]
+  sites: string[]
+}
+
+export interface Approval {
+  id: string
+  action: string
+  method: string
+  path: string
+  host_code: string | null
+  body: string | null
+  requested_by_name: string
+  requested_ip: string | null
+  status: string
+  decided_by_name: string | null
+  decided_at: string | null
+  decision_note: string | null
+  result_status: number | null
+  executed_at: string | null
+  created_at: string
+  expires_at: string
+  may_decide: boolean
+}
+
+/** Global roles, weakest first; `member` holds no global right. */
+export const GLOBAL_ROLES = ['member', 'viewer', 'operator', 'site_admin', 'admin'] as const
+/** Roles a team member holds on the team's sites. */
+export const TEAM_ROLES = ['viewer', 'operator', 'site_admin'] as const
+
+export const accessApi = {
+  me: () => api.get('/api/auth/me'),
+  matrix: () => api.get('/api/access/matrix'),
+  changePassword: (current_password: string, new_password: string) =>
+    api.post('/api/account/password', { current_password, new_password }),
+  listUsers: () => api.get('/api/users'),
+  createUser: (username: string, email?: string) => api.post('/api/users', { username, email }),
+  updateUser: (id: string, body: { email?: string; role?: string; is_active?: boolean }) =>
+    api.put(`/api/users/${id}`, body),
+  deleteUser: (id: string) => api.delete(`/api/users/${id}`),
+  resetPassword: (id: string) => api.post(`/api/users/${id}/password`),
+  listTeams: () => api.get('/api/teams'),
+  createTeam: (name: string, description?: string) => api.post('/api/teams', { name, description }),
+  updateTeam: (id: string, body: { name?: string; description?: string }) => api.put(`/api/teams/${id}`, body),
+  deleteTeam: (id: string) => api.delete(`/api/teams/${id}`),
+  putMember: (teamId: string, userId: string, role: string) =>
+    api.put(`/api/teams/${teamId}/members/${userId}`, { role }),
+  deleteMember: (teamId: string, userId: string) => api.delete(`/api/teams/${teamId}/members/${userId}`),
+  putSite: (teamId: string, hostCode: string) =>
+    api.put(`/api/teams/${teamId}/sites/${encodeURIComponent(hostCode)}`),
+  deleteSite: (teamId: string, hostCode: string) =>
+    api.delete(`/api/teams/${teamId}/sites/${encodeURIComponent(hostCode)}`),
+  listApprovals: (status?: string) => api.get('/api/approvals', { params: { status: status || undefined } }),
+  approve: (id: string, note?: string) => api.post(`/api/approvals/${id}/approve`, note ? { note } : {}),
+  reject: (id: string, note?: string) => api.post(`/api/approvals/${id}/reject`, note ? { note } : {}),
+  cancel: (id: string) => api.post(`/api/approvals/${id}/cancel`, {}),
 }
 
 // ─── Account: two-factor authentication ───────────────────────────────────────

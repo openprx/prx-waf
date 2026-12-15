@@ -64,6 +64,21 @@ pub struct AppState {
     /// current. `None` when this process runs no TLS listener. Certificate and
     /// site writes reload it, so a change is served without a restart.
     pub certs: Option<Arc<gateway::cert_index::CertReloader>>,
+    /// Single sign-on and two-person approval (C01).
+    pub governance: Arc<Governance>,
+}
+
+/// Single sign-on and two-person approval settings of the admin API.
+#[derive(Default)]
+pub struct Governance {
+    /// The OIDC provider, `None` when `[oidc]` is off.
+    pub oidc: Option<Arc<crate::oidc::OidcClient>>,
+    /// Which changes need a second person.
+    pub approvals: waf_common::access_config::ApprovalsConfig,
+    /// Grants of test accounts, so a unit test can walk the route table
+    /// without a database.
+    #[cfg(test)]
+    pub(crate) test_grants: parking_lot::RwLock<std::collections::HashMap<uuid::Uuid, crate::authz::Grants>>,
 }
 
 /// Minimum acceptable length for `JWT_SECRET` (characters).
@@ -179,6 +194,7 @@ impl AppState {
             rate_limiter: None,
             login_rate_limiter: None,
             certs: None,
+            governance: Arc::new(Governance::default()),
         })
     }
 

@@ -1,3 +1,4 @@
+pub mod access;
 pub mod capacity;
 pub mod db;
 pub mod error;
@@ -7,6 +8,7 @@ pub mod repo;
 pub mod retention;
 pub mod semantic_tuning;
 
+pub use access::{Approval, NewApproval, SiteRowTable, StoredGrants, Team, TeamMember, TeamSite};
 pub use capacity::{CapacityReport, StorageSettings};
 pub use db::Database;
 pub use error::StorageError;

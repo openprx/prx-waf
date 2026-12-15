@@ -68,6 +68,7 @@ async fn state() -> Fallible<Arc<AppState>> {
         rate_limiter: None,
         login_rate_limiter: None,
         certs: None,
+        governance: Arc::default(),
     }))
 }
 
@@ -348,6 +349,7 @@ async fn hits_are_labelled_previewed_staged_and_rolled_back() -> Fallible<()> {
             action: None,
             page: Some(1),
             page_size: Some(200),
+            host_codes: None,
         })
         .await?;
     for action in [

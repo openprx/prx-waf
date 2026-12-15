@@ -77,6 +77,7 @@ fn query_for(host_code: &str) -> AttackLogQuery {
         iso_code: None,
         page: None,
         page_size: None,
+        host_codes: None,
     }
 }
 
@@ -443,6 +444,7 @@ async fn a_security_event_batch_writes_every_row_with_its_own_values() {
         iso_code: None,
         page: None,
         page_size: None,
+        host_codes: None,
     };
     let (rows, total) = db.list_security_events(&query).await.expect("read back");
     assert_eq!(total, 4, "all four rows must land in one statement");

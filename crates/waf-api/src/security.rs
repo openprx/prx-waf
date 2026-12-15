@@ -229,8 +229,11 @@ pub fn is_admin_ip_allowed(ip: &IpAddr, allowlist: &[String]) -> bool {
 
 pub async fn list_audit_log(
     State(state): State<Arc<AppState>>,
-    Query(query): Query<AuditLogQuery>,
+    axum::Extension(access): axum::Extension<crate::authz::Access>,
+    Query(mut query): Query<AuditLogQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
+    // A site-scoped caller reads the rows of its sites only (C01).
+    query.host_codes = access.sites().host_codes();
     let (entries, total) = state.db.list_audit_log(&query).await?;
     Ok(Json(json!({
         "entries": entries,

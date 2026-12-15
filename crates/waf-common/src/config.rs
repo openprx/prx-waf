@@ -88,6 +88,14 @@ pub struct AppConfig {
     /// unless `store_dir` is set. See [`crate::rule_packs::RulePacksConfig`].
     #[serde(default)]
     pub rule_packs: crate::rule_packs::RulePacksConfig,
+    /// Admin sign-in through an `OpenID` Connect provider (C01). Off by
+    /// default. See [`crate::access_config::OidcConfig`].
+    #[serde(default)]
+    pub oidc: crate::access_config::OidcConfig,
+    /// Two-person approval of high-risk admin changes (C01). Off by default.
+    /// See [`crate::access_config::ApprovalsConfig`].
+    #[serde(default)]
+    pub approvals: crate::access_config::ApprovalsConfig,
 }
 
 /// Runtime settings for operator-notification delivery.
@@ -203,6 +211,8 @@ impl AppConfig {
         self.cache.validate()?;
         self.validate_protocol_matrix()?;
         self.rule_packs.validate()?;
+        self.oidc.validate()?;
+        self.approvals.validate()?;
         self.audit_log.validate()
     }
 

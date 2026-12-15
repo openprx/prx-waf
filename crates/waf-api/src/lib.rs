@@ -1,5 +1,7 @@
+pub mod approvals;
 pub mod audit;
 pub mod auth;
+pub mod authz;
 pub mod bot_patterns;
 pub mod build_info;
 pub mod cache_api;
@@ -18,8 +20,11 @@ pub mod middleware;
 pub mod notifications;
 pub mod notify_runtime;
 pub mod observations;
+pub mod oidc;
 pub mod plugins;
 pub mod rate_limits;
+#[cfg(test)]
+mod router_tests;
 pub mod rule_packs;
 pub mod rules;
 pub mod security;
@@ -32,6 +37,7 @@ pub mod stats;
 pub mod storage_ops;
 pub mod totp;
 pub mod tunnels;
+pub mod users;
 pub mod websocket;
 
 pub use server::start_api_server;

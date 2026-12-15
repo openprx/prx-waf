@@ -768,6 +768,12 @@ user is a plain `401 {"error": "Invalid credentials"}`. Five wrong codes in a
 row lock the account's second factor for 15 minutes (`429`), and each wrong
 code is written to the audit log (`totp_failed`).
 
+What an account may do is decided per route and per site: global roles
+(`admin`, `site_admin`, `operator`, `viewer`), teams confined to their sites,
+OIDC single sign-on (`/api/auth/oidc`) and optional two-person approval of
+high-risk changes. See [docs/access-control.md](docs/access-control.md);
+`GET /api/access/matrix` lists every route with the permission it needs.
+
 Two-factor authentication is managed per account under **Account** in the
 admin UI, or through the API: `POST /api/account/totp/setup` returns the
 secret and an `otpauth://` link once, `POST /api/account/totp/verify

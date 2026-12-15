@@ -29,7 +29,8 @@ pub enum ExportKind {
 
 /// One page statement. `$1`/`$2` the time range (`from` inclusive, `to`
 /// exclusive), `$3`/`$4` the cursor (both `NULL` for the first page), `$5` the
-/// row limit. Table and id type are literals per arm.
+/// row limit, `$6` the sites the caller may see (`NULL`: every site). Table
+/// and id type are literals per arm; every exported table has `host_code`.
 macro_rules! export_sql {
     ($table:literal, $id_type:literal) => {
         concat!(
@@ -38,7 +39,8 @@ macro_rules! export_sql {
             " t WHERE t.created_at >= $1 AND t.created_at < $2 \
              AND ($3::timestamptz IS NULL OR (t.created_at, t.id) > ($3::timestamptz, $4::text::",
             $id_type,
-            ")) ORDER BY t.created_at, t.id LIMIT $5"
+            ")) AND ($6::text[] IS NULL OR t.host_code = ANY($6::text[])) \
+             ORDER BY t.created_at, t.id LIMIT $5"
         )
     };
 }
@@ -153,7 +155,8 @@ impl ExportRow {
 
 impl Database {
     /// One chunk of an export: at most `limit` rows of `kind` with `from <=
-    /// created_at < to`, after `after`, in `(created_at, id)` order.
+    /// created_at < to`, after `after`, in `(created_at, id)` order; only
+    /// rows of `host_codes` when given.
     pub async fn export_page(
         &self,
         kind: ExportKind,
@@ -161,6 +164,7 @@ impl Database {
         to: DateTime<Utc>,
         after: Option<&ExportCursor>,
         limit: i64,
+        host_codes: Option<&[String]>,
     ) -> Result<Vec<ExportRow>, StorageError> {
         let rows = sqlx::query(kind.page_sql())
             .bind(from)
@@ -168,6 +172,7 @@ impl Database {
             .bind(after.map(|c| c.created_at))
             .bind(after.map(|c| c.id.as_str()))
             .bind(limit.max(1))
+            .bind(host_codes)
             .fetch_all(&self.pool)
             .await?;
         rows.into_iter()

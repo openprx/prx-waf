@@ -1,6 +1,6 @@
 //! Admin API for operator-managed bot detection patterns.
 //!
-//! # Why every route here is admin-only, reads included
+//! # Why reads here need a global role, not just a login
 //!
 //! A bot pattern is a detection signature. Handing the list to any
 //! authenticated account tells the reader exactly which User-Agents are caught

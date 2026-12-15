@@ -17,6 +17,11 @@ pub enum ApiError {
     #[error("Unauthorized: {0}")]
     Unauthorized(String),
 
+    /// `403`: authenticated, but this account may not do this here. The
+    /// message is authored by the handler and safe to return.
+    #[error("Forbidden: {0}")]
+    Forbidden(String),
+
     /// `401` from login after a correct password on an account with
     /// two-factor enabled: the code is missing or wrong. The body carries
     /// `"totp_required": true` so the client asks for the code.
@@ -68,6 +73,7 @@ impl IntoResponse for ApiError {
                 (StatusCode::BAD_REQUEST, msg.clone())
             }
             Self::Unauthorized(msg) => (StatusCode::UNAUTHORIZED, msg.clone()),
+            Self::Forbidden(msg) => (StatusCode::FORBIDDEN, msg.clone()),
             Self::SecondFactorRequired(msg) => {
                 return (
                     StatusCode::UNAUTHORIZED,

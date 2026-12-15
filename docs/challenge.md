@@ -81,7 +81,7 @@ api_path_prefixes = ["/api/"]
 ```
 
 (checked at start; an unknown key or a value out of range stops the start),
-through `GET`/`PUT /api/challenge/{host_code}` (admin only; `422` for a value
+through `GET`/`PUT /api/challenge/{host_code}` (an operator of the site; `422` for a value
 out of range, `400` for an unknown field; applied to the live site at once
 and published to the cluster with the site), or on the admin UI's Bot
 Detection page under Challenge settings. The custom rule itself is written as

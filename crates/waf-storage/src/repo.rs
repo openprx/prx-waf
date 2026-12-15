@@ -718,7 +718,8 @@ impl Database {
                  AND ($2::text IS NULL OR {ip_pred})
                  AND ($3::text IS NULL OR action = $3)
                  AND ($4::text IS NULL OR geo_info->>'iso_code' = $4)
-                 AND ($5::text IS NULL OR geo_info->>'country' ILIKE '%' || $5 || '%')"
+                 AND ($5::text IS NULL OR geo_info->>'country' ILIKE '%' || $5 || '%')
+                 AND ($6::text[] IS NULL OR host_code = ANY($6))"
         );
 
         // Count query
@@ -730,19 +731,21 @@ impl Database {
         .bind(&query.action)
         .bind(&query.iso_code)
         .bind(&query.country)
+        .bind(&query.host_codes)
         .fetch_one(&self.pool)
         .await?;
 
         let rows = sqlx::query_as::<_, AttackLog>(sqlx::AssertSqlSafe(format!(
             "SELECT {ATTACK_LOG_COLUMNS} FROM attack_logs {filters}
                ORDER BY created_at DESC
-               LIMIT $6 OFFSET $7"
+               LIMIT $7 OFFSET $8"
         )))
         .bind(&query.host_code)
         .bind(client_ip)
         .bind(&query.action)
         .bind(&query.iso_code)
         .bind(&query.country)
+        .bind(&query.host_codes)
         .bind(page_size)
         .bind(offset)
         .fetch_all(&self.pool)
@@ -972,7 +975,8 @@ impl Database {
                  AND ($3::jsonb IS NULL OR observations @> $3)
                  AND ($4::int IS NULL OR request_score >= $4)
                  AND ($5::timestamptz IS NULL OR created_at >= $5)
-                 AND ($6::timestamptz IS NULL OR created_at <= $6)",
+                 AND ($6::timestamptz IS NULL OR created_at <= $6)
+                 AND ($7::text[] IS NULL OR host_code = ANY($7))",
         )
         .bind(&filter.host_code)
         .bind(attack_probe.clone())
@@ -980,6 +984,7 @@ impl Database {
         .bind(min_score)
         .bind(filter.from)
         .bind(filter.to)
+        .bind(&filter.host_codes)
         .fetch_one(&self.pool)
         .await?;
 
@@ -991,8 +996,9 @@ impl Database {
                  AND ($4::int IS NULL OR request_score >= $4)
                  AND ($5::timestamptz IS NULL OR created_at >= $5)
                  AND ($6::timestamptz IS NULL OR created_at <= $6)
+                 AND ($7::text[] IS NULL OR host_code = ANY($7))
                ORDER BY created_at DESC
-               LIMIT $7 OFFSET $8",
+               LIMIT $8 OFFSET $9",
         )
         .bind(&filter.host_code)
         .bind(attack_probe)
@@ -1000,6 +1006,7 @@ impl Database {
         .bind(min_score)
         .bind(filter.from)
         .bind(filter.to)
+        .bind(&filter.host_codes)
         .bind(page_size)
         .bind(offset)
         .fetch_all(&self.pool)
@@ -2565,7 +2572,8 @@ impl Database {
                  AND ($3::text IS NULL OR rule_name = $3)
                  AND ($4::text IS NULL OR action = $4)
                  AND ($5::text IS NULL OR geo_info->>'iso_code' = $5)
-                 AND ($6::text IS NULL OR geo_info->>'country' ILIKE '%' || $6 || '%')",
+                 AND ($6::text IS NULL OR geo_info->>'country' ILIKE '%' || $6 || '%')
+                 AND ($7::text[] IS NULL OR host_code = ANY($7))",
         )
         .bind(&query.host_code)
         .bind(&query.client_ip)
@@ -2573,6 +2581,7 @@ impl Database {
         .bind(&query.action)
         .bind(&query.iso_code)
         .bind(&query.country)
+        .bind(&query.host_codes)
         .fetch_one(&self.pool)
         .await?;
 
@@ -2584,8 +2593,9 @@ impl Database {
                  AND ($4::text IS NULL OR action = $4)
                  AND ($5::text IS NULL OR geo_info->>'iso_code' = $5)
                  AND ($6::text IS NULL OR geo_info->>'country' ILIKE '%' || $6 || '%')
+                 AND ($7::text[] IS NULL OR host_code = ANY($7))
                ORDER BY created_at DESC
-               LIMIT $7 OFFSET $8",
+               LIMIT $8 OFFSET $9",
         )
         .bind(&query.host_code)
         .bind(&query.client_ip)
@@ -2593,6 +2603,7 @@ impl Database {
         .bind(&query.action)
         .bind(&query.iso_code)
         .bind(&query.country)
+        .bind(&query.host_codes)
         .bind(page_size)
         .bind(offset)
         .fetch_all(&self.pool)
@@ -2740,10 +2751,35 @@ impl Database {
         detail: Option<serde_json::Value>,
         ip_addr: Option<&str>,
     ) -> Result<(), StorageError> {
+        self.create_site_audit_log(
+            admin_username,
+            action,
+            resource_type,
+            resource_id,
+            detail,
+            ip_addr,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::create_audit_log`] for a call about one site: the row carries
+    /// its `host_code`, so a site-scoped account can read and export it.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_site_audit_log(
+        &self,
+        admin_username: Option<&str>,
+        action: &str,
+        resource_type: Option<&str>,
+        resource_id: Option<&str>,
+        detail: Option<serde_json::Value>,
+        ip_addr: Option<&str>,
+        host_code: Option<&str>,
+    ) -> Result<(), StorageError> {
         sqlx::query(
             r"INSERT INTO audit_log
-               (admin_username, action, resource_type, resource_id, detail, ip_addr)
-               VALUES ($1,$2,$3,$4,$5,$6)",
+               (admin_username, action, resource_type, resource_id, detail, ip_addr, host_code)
+               VALUES ($1,$2,$3,$4,$5,$6,$7)",
         )
         .bind(admin_username)
         .bind(action)
@@ -2751,6 +2787,7 @@ impl Database {
         .bind(resource_id)
         .bind(detail)
         .bind(ip_addr)
+        .bind(host_code)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -2764,10 +2801,12 @@ impl Database {
         let total: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM audit_log
              WHERE ($1::text IS NULL OR admin_username = $1)
-               AND ($2::text IS NULL OR action = $2)",
+               AND ($2::text IS NULL OR action = $2)
+               AND ($3::text[] IS NULL OR host_code = ANY($3))",
         )
         .bind(&query.admin_username)
         .bind(&query.action)
+        .bind(&query.host_codes)
         .fetch_one(&self.pool)
         .await?;
 
@@ -2775,11 +2814,13 @@ impl Database {
             "SELECT * FROM audit_log
              WHERE ($1::text IS NULL OR admin_username = $1)
                AND ($2::text IS NULL OR action = $2)
+               AND ($3::text[] IS NULL OR host_code = ANY($3))
              ORDER BY created_at DESC
-             LIMIT $3 OFFSET $4",
+             LIMIT $4 OFFSET $5",
         )
         .bind(&query.admin_username)
         .bind(&query.action)
+        .bind(&query.host_codes)
         .bind(page_size)
         .bind(offset)
         .fetch_all(&self.pool)

@@ -67,6 +67,7 @@ async fn state() -> Fallible<Arc<AppState>> {
         rate_limiter: None,
         login_rate_limiter: None,
         certs: None,
+        governance: Arc::default(),
     }))
 }
 
@@ -157,6 +158,7 @@ async fn an_invalid_rule_is_refused_and_not_stored() -> Fallible<()> {
     let (_, listed) = answer(
         list_custom_rules(
             State(Arc::clone(&state)),
+            axum::Extension(admin_access()),
             Query(HostCodeFilter {
                 host_code: Some(host.clone()),
             }),
@@ -169,10 +171,24 @@ async fn an_invalid_rule_is_refused_and_not_stored() -> Fallible<()> {
     Ok(())
 }
 
+/// What the authorizer hands a handler for a global administrator.
+fn admin_access() -> waf_api::authz::Access {
+    waf_api::authz::Access {
+        grants: Arc::new(waf_api::authz::Grants {
+            user_id: uuid::Uuid::new_v4(),
+            username: "admin".to_owned(),
+            global: Some(waf_api::authz::Role::Admin),
+            sites: std::collections::BTreeMap::new(),
+        }),
+        permission: waf_api::authz::Permission::SiteRead,
+    }
+}
+
 async fn listed(state: &Arc<AppState>, host: &str) -> Fallible<Value> {
     let (status, body) = answer(
         list_custom_rules(
             State(Arc::clone(state)),
+            axum::Extension(admin_access()),
             Query(HostCodeFilter {
                 host_code: Some(host.to_owned()),
             }),

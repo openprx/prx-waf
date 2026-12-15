@@ -99,7 +99,10 @@ evaluated, because the other three read the metric counters.
 
 ## Export
 
-`GET /api/storage/export` (admin) streams one page of an event table:
+`GET /api/storage/export` streams one page of an event table. It needs the
+`site_export` permission (operator), and `site_audit` (site admin) for
+`audit_log`; a team member gets the rows of its own sites only (see
+[access-control.md](access-control.md)):
 
 | Parameter | |
 |---|---|
@@ -128,7 +131,7 @@ running it; nested values (headers, observations) are their JSON text.
 
 The export carries client addresses, paths and request headers. Each request
 is written to `audit_log` (`storage.export`, with the table, range, format,
-limit and cursor) before the first byte is sent, and refused if that write
+limit, cursor and the sites exported) before the first byte is sent, and refused if that write
 fails. At most two exports stream at once; a third gets `429`. The page is read
 in chunks of 1000 rows by separate statements, so no transaction stays open
 while a slow client reads. A database error mid-stream ends the transfer

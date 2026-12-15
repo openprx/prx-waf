@@ -36,12 +36,14 @@ axum = { workspace = true }
 futures-util = { workspace = true }
 ipnet = { workspace = true }
 parking_lot = { workspace = true }
+# The approval of a held admin request runs it through the router.
+tower = { workspace = true }
+url = { workspace = true }
 
 [dev-dependencies]
 # Test-only: rule packs signed with a key made at test time in
 # `tests/cluster_rule_pack.rs`.
 ed25519-dalek = { workspace = true }
-tower = { workspace = true, features = ["util"] }
 base64 = { workspace = true }
 bytes = { workspace = true }
 # Test-only: build a real `sqlx::Error` to prove database detail never reaches

@@ -24,7 +24,7 @@
 //! status. Reads (`GET`/`HEAD`/`OPTIONS`) are not recorded — they change nothing
 //! and would bury the mutations under dashboard polling.
 //!
-//! Failures are recorded too. This middleware sits *outside* [`require_admin`],
+//! Failures are recorded too. This middleware sits *outside* `authz::authorize`,
 //! so a non-admin's attempt to `DELETE /api/hosts/{id}` produces a row with
 //! status 403. An audit trail that only kept successes would hide exactly the
 //! events a review is looking for.
@@ -49,6 +49,7 @@ use serde_json::json;
 use tracing::warn;
 
 use crate::auth::Claims;
+use crate::authz::AuditSite;
 use crate::state::AppState;
 
 /// Column widths from `migrations/0005_plugins_and_tunnels.sql`. A value longer
@@ -60,6 +61,8 @@ const MAX_RESOURCE_TYPE_LEN: usize = 128;
 const MAX_RESOURCE_ID_LEN: usize = 255;
 const MAX_USERNAME_LEN: usize = 255;
 const MAX_IP_LEN: usize = 64;
+/// `audit_log.host_code` (migration 0023).
+const MAX_HOST_CODE_LEN: usize = 64;
 
 /// The identity of one mutating admin call, as the audit table needs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,17 +146,21 @@ pub fn target_of(method: &Method, path: &str) -> AuditTarget {
 
 /// Record every mutating admin API call in `audit_log`.
 ///
-/// Placed on the admin route group **outside** [`crate::middleware::require_admin`]
+/// Placed on the admin route group **outside** [`crate::authz::authorize`]
 /// and **inside** [`crate::middleware::require_auth`], so [`Claims`] are already
 /// present but an authorization failure is still observed.
 ///
 /// A failed insert never fails the request: the operator's change already
 /// happened, and turning a storage hiccup into a 500 would be worse than a
 /// missing row. It is logged at `warn` so the gap is visible.
-pub async fn audit_log_middleware(State(state): State<Arc<AppState>>, req: Request<Body>, next: Next) -> Response {
+pub async fn audit_log_middleware(State(state): State<Arc<AppState>>, mut req: Request<Body>, next: Next) -> Response {
     if !is_mutating(req.method()) {
         return next.run(req).await;
     }
+    // The authorizer, which runs inside this layer, names the site the call
+    // is about here (C01), so the row carries it.
+    let site = AuditSite::default();
+    req.extensions_mut().insert(site.clone());
 
     let target = target_of(req.method(), req.uri().path());
     let username = req
@@ -178,16 +185,18 @@ pub async fn audit_log_middleware(State(state): State<Arc<AppState>>, req: Reque
 
     let response = next.run(req).await;
     let status = response.status();
+    let host_code = site.0.lock().take().map(|h| clamp(&h, MAX_HOST_CODE_LEN));
 
     if let Err(e) = state
         .db
-        .create_audit_log(
+        .create_site_audit_log(
             username.as_deref(),
             &target.action,
             target.resource_type.as_deref(),
             target.resource_id.as_deref(),
             Some(json!({ "status": status.as_u16(), "outcome": outcome_of(status) })),
             ip.as_deref(),
+            host_code.as_deref(),
         )
         .await
     {

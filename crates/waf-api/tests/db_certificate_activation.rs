@@ -75,6 +75,7 @@ async fn state() -> Fallible<Arc<AppState>> {
         rate_limiter: None,
         login_rate_limiter: None,
         certs: Some(certs),
+        governance: Arc::default(),
     }))
 }
 

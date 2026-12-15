@@ -245,6 +245,7 @@ fn state(db: Arc<Database>) -> Arc<AppState> {
         rate_limiter: None,
         login_rate_limiter: None,
         certs: None,
+        governance: Arc::default(),
     })
 }
 

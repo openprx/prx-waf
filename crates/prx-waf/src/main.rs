@@ -4421,6 +4421,20 @@ async fn init_async(config: &AppConfig) -> anyhow::Result<InitResult> {
     // change the very routes and pools the proxy reads.
     let router = Arc::new(HostRouter::new());
     let mut api_state = AppState::new(Arc::clone(&db), Arc::clone(&engine), Arc::clone(&router))?;
+    // C01: single sign-on and two-person approval of the admin API.
+    api_state.governance = Arc::new(waf_api::state::Governance {
+        oidc: waf_api::oidc::OidcClient::from_config(&config.oidc)?.map(Arc::new),
+        approvals: config.approvals.clone(),
+    });
+    if config.oidc.enabled {
+        info!("Admin single sign-on through OIDC issuer {}", config.oidc.issuer);
+    }
+    if config.approvals.enabled {
+        info!(
+            "Two-person approval required for: {}",
+            config.approvals.actions.join(", ")
+        );
+    }
 
     // Sites from the config file and from the database, each with its backend
     // pool. A config-file site owns its route: a database site on the same

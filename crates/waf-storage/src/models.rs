@@ -411,6 +411,10 @@ pub struct AttackLogQuery {
     pub iso_code: Option<String>,
     pub page: Option<i64>,
     pub page_size: Option<i64>,
+    /// Restrict to these sites (set by the API from the caller's grants,
+    /// never from the query string). `None` is every site.
+    #[serde(skip)]
+    pub host_codes: Option<Vec<String>>,
 }
 
 /// Create security event (used internally by the engine)
@@ -510,6 +514,10 @@ pub struct SemanticObservationFilter {
     pub to: Option<DateTime<Utc>>,
     pub page: Option<i64>,
     pub page_size: Option<i64>,
+    /// Restrict to these sites (set by the API from the caller's grants,
+    /// never from the query string). `None` is every site.
+    #[serde(skip)]
+    pub host_codes: Option<Vec<String>>,
 }
 
 /// Filter of the semantic tuning hit list (B05): observations the lane
@@ -611,6 +619,10 @@ pub struct SecurityEventQuery {
     pub iso_code: Option<String>,
     pub page: Option<i64>,
     pub page_size: Option<i64>,
+    /// Restrict to these sites (set by the API from the caller's grants,
+    /// never from the query string). `None` is every site.
+    #[serde(skip)]
+    pub host_codes: Option<Vec<String>>,
 }
 
 /// Create custom rule request
@@ -740,6 +752,13 @@ pub struct AdminUser {
     pub last_login: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// `local` (password) or `oidc` (the configured `OpenID` Connect provider).
+    pub auth_source: String,
+    /// Issuer of the OIDC identity this account is bound to.
+    pub oidc_issuer: Option<String>,
+    /// Subject of the OIDC identity this account is bound to.
+    #[serde(skip_serializing)]
+    pub oidc_subject: Option<String>,
 }
 
 /// Refresh token entry
@@ -962,6 +981,8 @@ pub struct AuditLogEntry {
     pub detail: Option<serde_json::Value>,
     pub ip_addr: Option<String>,
     pub created_at: DateTime<Utc>,
+    /// The site the call was about; `None` for a call that is not about one.
+    pub host_code: Option<String>,
 }
 
 /// Query parameters for audit log listing
@@ -971,6 +992,10 @@ pub struct AuditLogQuery {
     pub action: Option<String>,
     pub page: Option<i64>,
     pub page_size: Option<i64>,
+    /// Restrict to these sites (set by the API from the caller's grants,
+    /// never from the query string). `None` is every site.
+    #[serde(skip)]
+    pub host_codes: Option<Vec<String>>,
 }
 
 // ─── Phase 6: CrowdSec ────────────────────────────────────────────────────────

@@ -78,6 +78,7 @@ async fn main_on(db: &Arc<Database>) -> Fallible<Arc<AppState>> {
         rate_limiter: None,
         login_rate_limiter: None,
         certs: None,
+        governance: Arc::default(),
     }))
 }
 

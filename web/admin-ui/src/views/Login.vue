@@ -41,7 +41,21 @@
         </button>
       </form>
 
-      <form v-else @submit.prevent="handleLogin" class="space-y-4">
+      <div v-if="step === 'password' && sso.enabled" class="mt-4">
+        <div class="flex items-center gap-2 my-3 text-xs text-gray-400">
+          <span class="flex-1 border-t border-gray-200"></span>{{ $t('auth.or') }}<span class="flex-1 border-t border-gray-200"></span>
+        </div>
+        <button
+          type="button"
+          @click="handleSso"
+          :disabled="ssoLoading"
+          class="w-full border border-gray-300 text-gray-800 rounded-lg py-2 text-sm font-medium hover:bg-gray-50 disabled:opacity-50 transition-colors"
+        >
+          {{ ssoLoading ? $t('auth.ssoRedirecting') : $t('auth.ssoButton', { name: sso.displayName }) }}
+        </button>
+      </div>
+
+      <form v-if="step === 'totp'" @submit.prevent="handleLogin" class="space-y-4">
         <p class="text-sm text-gray-600">{{ $t('auth.totpPrompt') }}</p>
         <div>
           <label for="login-totp" class="block text-sm font-medium text-gray-700 mb-1">{{ $t('auth.totpCode') }}</label>
@@ -80,10 +94,12 @@
 </template>
 
 <script setup lang="ts">
-import { nextTick, ref } from 'vue'
+import { nextTick, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { useAuthStore } from '../stores/auth'
+import { oidcApi } from '../api'
+import { OIDC_ERROR_KEY } from '../oidcCallback'
 
 const router = useRouter()
 const auth = useAuthStore()
@@ -93,6 +109,36 @@ const step = ref<'password' | 'totp'>('password')
 const loading = ref(false)
 const error = ref('')
 const codeInput = ref<HTMLInputElement | null>(null)
+const sso = ref({ enabled: false, displayName: '' })
+const ssoLoading = ref(false)
+
+onMounted(async () => {
+  const failed = sessionStorage.getItem(OIDC_ERROR_KEY)
+  if (failed) {
+    sessionStorage.removeItem(OIDC_ERROR_KEY)
+    error.value = t('auth.ssoFailed', { reason: failed })
+  }
+  try {
+    const resp = await oidcApi.info()
+    const data = resp.data.data
+    sso.value = { enabled: !!data?.enabled, displayName: data?.display_name || '' }
+  } catch (_) {
+    sso.value = { enabled: false, displayName: '' }
+  }
+})
+
+/** Off to the identity provider; it sends the browser back to /ui/oidc/callback. */
+async function handleSso() {
+  ssoLoading.value = true
+  error.value = ''
+  try {
+    const resp = await oidcApi.start()
+    window.location.assign(resp.data.data.authorization_url)
+  } catch (e: any) {
+    error.value = e.response?.data?.error || e.message || t('auth.loginFailed')
+    ssoLoading.value = false
+  }
+}
 
 /** The server's answer, mapped to a message in the UI's language. */
 function messageFor(e: any): string {

@@ -287,6 +287,37 @@ request_content_encoding = "refuse"
 [api]
 listen_addr = "0.0.0.0:9527"
 
+# ── Single sign-on (OIDC) ─────────────────────────────────────────────────────
+# Admin sign-in through an OpenID Connect provider, next to local accounts:
+# authorization code with PKCE, discovery, the ID token's signature checked
+# against the provider's JWKS, issuer, audience, nonce and state checked.
+# The client secret is read from the environment variable named here, never
+# from this file. Claim values map to a global role and to team roles; with
+# require_mapping = true a sign-in that maps to nothing is refused. See
+# docs/access-control.md.
+#
+# [oidc]
+# enabled = true
+# issuer = "https://login.example.com/realms/ops"
+# client_id = "prx-waf"
+# client_secret_env = "PRX_WAF_OIDC_CLIENT_SECRET"
+# redirect_uri = "https://waf-admin.example.com/ui/oidc/callback"
+# groups_claim = "groups"
+# role_mappings = [{ value = "waf-admins", role = "admin" }]
+# team_mappings = [{ value = "shop-ops", team = "shop", role = "operator" }]
+
+# ── Two-person approval ──────────────────────────────────────────────────────
+# High-risk admin changes are held until a different account with the same
+# right on the same site approves them; then they run as the requester. Off by
+# default so a single-admin install cannot lock itself out. Actions:
+# site.delete, rule_pack.approve, user.update, user.delete, team.delete,
+# team.members, team.sites, cluster.node_remove.
+#
+# [approvals]
+# enabled = true
+# actions = ["site.delete", "user.update", "user.delete", "team.members"]
+# ttl_hours = 24
+
 # ── Prometheus metrics ────────────────────────────────────────────────────────
 # On by default, and bound to loopback. Off by default would mean most
 # deployments run blind — no request rate, no block rate, no per-lane detection

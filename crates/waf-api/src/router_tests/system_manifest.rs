@@ -2,23 +2,21 @@
 //! process: the same document as `docs/capabilities.json`, plus the commit and
 //! the live Lane 2 posture. Admin only. Needs no database.
 
-#![allow(clippy::indexing_slicing)]
-
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64};
 
+use crate::AppState;
+use crate::auth::generate_access_token;
+use crate::server::build_router;
+use crate::sites::SiteRuntime;
 use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode};
 use gateway::{HostRouter, ResponseCache, TunnelRegistry};
 use serde_json::Value;
 use tower::ServiceExt;
-use waf_api::AppState;
-use waf_api::auth::generate_access_token;
-use waf_api::server::build_router;
-use waf_api::sites::SiteRuntime;
 use waf_common::OwaspConfig;
 use waf_engine::{PluginManager, WafEngine, WafEngineConfig};
 use waf_storage::Database;
@@ -49,7 +47,7 @@ fn state() -> Fallible<Arc<AppState>> {
         blocked_counter: Arc::new(AtomicU64::new(0)),
         ws_connections: Arc::new(AtomicU32::new(0)),
         jwt_secret: SECRET.to_owned(),
-        notif_rate_limiter: waf_api::notifications::new_rate_limiter(),
+        notif_rate_limiter: crate::notifications::new_rate_limiter(),
         cache: ResponseCache::new(0, 60, 3600),
         plugin_manager: Arc::new(PluginManager::new()),
         tunnel_registry: TunnelRegistry::new(),
@@ -63,11 +61,12 @@ fn state() -> Fallible<Arc<AppState>> {
         rate_limiter: None,
         login_rate_limiter: None,
         certs: None,
+        governance: Arc::default(),
     }))
 }
 
 async fn get(state: Arc<AppState>, role: &str) -> Fallible<(StatusCode, Value)> {
-    let token = generate_access_token(uuid::Uuid::nil(), "tester", role, SECRET)?;
+    let token = generate_access_token(super::grant(state.as_ref(), role), "tester", role, SECRET)?;
     let mut request = Request::builder()
         .uri("/api/system/manifest")
         .header("authorization", format!("Bearer {token}"))
@@ -91,8 +90,8 @@ async fn the_manifest_matches_the_committed_one_for_the_build() -> Fallible<()> 
     )?)?;
 
     assert_eq!(live["version"], committed["version"]);
-    assert_eq!(live["version"], waf_api::build_info::VERSION);
-    assert_eq!(live["git_sha"].as_str(), waf_api::build_info::git_sha());
+    assert_eq!(live["version"], crate::build_info::VERSION);
+    assert_eq!(live["git_sha"].as_str(), crate::build_info::git_sha());
     assert_eq!(live["config_source"], "running");
     // The same pack, so the same counts; the same rule inventory and features.
     assert_eq!(live["crs"], committed["crs"]);

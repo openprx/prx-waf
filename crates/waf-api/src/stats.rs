@@ -2,12 +2,13 @@
 use std::sync::Arc;
 
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Query, State},
 };
 use serde::Deserialize;
 
-use crate::error::ApiResult;
+use crate::authz::{Access, SiteFilter};
+use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 
 #[derive(Deserialize)]
@@ -40,8 +41,16 @@ pub async fn stats_overview(State(state): State<Arc<AppState>>) -> ApiResult<Jso
 /// GET /api/stats/timeseries
 pub async fn stats_timeseries(
     State(state): State<Arc<AppState>>,
+    Extension(access): Extension<Access>,
     Query(q): Query<TimeseriesQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
+    // A site-scoped caller asks for one of its sites (the authorizer checked
+    // it); the series over every site is for a global role.
+    if q.host_code.is_none() && access.sites() != SiteFilter::All {
+        return Err(ApiError::BadRequest(
+            "host_code is required for a site-scoped account".into(),
+        ));
+    }
     let hours = q.hours.unwrap_or(24).clamp(1, 720);
     let series = state.db.get_stats_timeseries(q.host_code.as_deref(), hours).await?;
     Ok(Json(serde_json::json!({ "success": true, "data": series })))

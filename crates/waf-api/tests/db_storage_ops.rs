@@ -65,6 +65,7 @@ async fn state() -> Fallible<Arc<AppState>> {
         rate_limiter: None,
         login_rate_limiter: None,
         certs: None,
+        governance: Arc::default(),
     }))
 }
 
@@ -74,6 +75,19 @@ fn admin(name: &str) -> Claims {
         username: name.to_owned(),
         role: "admin".to_owned(),
         exp: i64::MAX,
+    }
+}
+
+/// What the authorizer hands a handler for a global administrator.
+fn admin_access() -> waf_api::authz::Access {
+    waf_api::authz::Access {
+        grants: Arc::new(waf_api::authz::Grants {
+            user_id: uuid::Uuid::new_v4(),
+            username: "exporter".to_owned(),
+            global: Some(waf_api::authz::Role::Admin),
+            sites: std::collections::BTreeMap::new(),
+        }),
+        permission: waf_api::authz::Permission::SiteExport,
     }
 }
 
@@ -164,6 +178,7 @@ async fn capacity_is_estimated_and_events_export_in_pages() -> Fallible<()> {
         export(
             State(Arc::clone(&state)),
             Extension(exporter.clone()),
+            Extension(admin_access()),
             Query(query("audit_log", from, to, "ndjson", 2, None)),
         )
         .await,
@@ -185,6 +200,7 @@ async fn capacity_is_estimated_and_events_export_in_pages() -> Fallible<()> {
         export(
             State(Arc::clone(&state)),
             Extension(exporter.clone()),
+            Extension(admin_access()),
             Query(query("audit_log", from, to, "ndjson", 10, Some(cursor))),
         )
         .await,
@@ -201,6 +217,7 @@ async fn capacity_is_estimated_and_events_export_in_pages() -> Fallible<()> {
         export(
             State(Arc::clone(&state)),
             Extension(exporter.clone()),
+            Extension(admin_access()),
             Query(query("audit_log", from, to, "csv", 10, None)),
         )
         .await,
@@ -217,6 +234,7 @@ async fn capacity_is_estimated_and_events_export_in_pages() -> Fallible<()> {
     let bad = export(
         State(Arc::clone(&state)),
         Extension(exporter.clone()),
+        Extension(admin_access()),
         Query(query("users", from, to, "csv", 10, None)),
     )
     .await;
@@ -230,6 +248,7 @@ async fn capacity_is_estimated_and_events_export_in_pages() -> Fallible<()> {
             action: Some("storage.export".to_owned()),
             page: Some(1),
             page_size: Some(200),
+            host_codes: None,
         })
         .await?;
     assert!(

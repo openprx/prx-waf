@@ -1,6 +1,6 @@
 //! Admin API for the OWASP CRS rule registry and the per-rule override layer.
 //!
-//! # Why every route here is admin-only, reads included
+//! # Why reads here need a global role, not just a login
 //!
 //! `GET /api/rules/registry` is a complete inventory of what this WAF inspects:
 //! every rule id, the surface it reads, the paranoia level that switches it on,

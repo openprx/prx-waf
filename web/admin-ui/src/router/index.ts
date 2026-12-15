@@ -23,6 +23,10 @@ const routes: RouteRecordRaw[] = [
   { path: '/audit-log', component: () => import('../views/AuditLog.vue') },
   { path: '/settings', component: () => import('../views/Settings.vue') },
   { path: '/account', component: () => import('../views/Account.vue') },
+  // C01 access control: accounts, teams with their sites, two-person approval.
+  { path: '/users', component: () => import('../views/Users.vue') },
+  { path: '/teams', component: () => import('../views/Teams.vue') },
+  { path: '/approvals', component: () => import('../views/Approvals.vue') },
   // Phase 6: CrowdSec
   { path: '/crowdsec-settings', component: () => import('../views/CrowdSecSettings.vue') },
   { path: '/crowdsec-decisions', component: () => import('../views/CrowdSecDecisions.vue') },

@@ -16,6 +16,7 @@ use tracing::{info, warn};
 
 use crate::audit::audit_log_middleware;
 use crate::auth::{login, logout, refresh_token, totp_disable, totp_reset, totp_setup, totp_status, totp_verify};
+use crate::authz::authorize;
 use crate::bot_patterns::{
     create_bot_pattern, delete_bot_pattern, list_bot_patterns, test_bot_pattern, update_bot_pattern,
 };
@@ -36,7 +37,7 @@ use crate::handlers::{
     upload_certificate, upsert_hotlink_config,
 };
 use crate::health::{health_check, readiness_check, readiness_detail, system_manifest};
-use crate::middleware::{require_admin, require_auth};
+use crate::middleware::require_auth;
 use crate::notifications::{
     create_notification, delete_notification, list_notifications, notification_log, test_notification,
     update_notification,
@@ -94,6 +95,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/auth/login", post(login))
         .route("/api/auth/logout", post(logout))
         .route("/api/auth/refresh", post(refresh_token))
+        // Single sign-on (C01): whether it is offered, start, finish.
+        .route("/api/auth/oidc", get(crate::oidc::info))
+        .route("/api/auth/oidc/start", post(crate::oidc::start))
+        .route("/api/auth/oidc/callback", post(crate::oidc::callback))
         .layer(middleware::from_fn_with_state(state.clone(), admin_ip_check_middleware));
 
     // Health check — intentionally NOT behind the admin IP allowlist so external
@@ -104,7 +109,43 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/health", get(health_check))
         .route("/ready", get(readiness_check));
 
-    // ── Read-only routes: any authenticated user (login required, no admin) ──────
+    let protected_routes = protected_routes(&state);
+
+    // WebSocket routes — protected by admin IP allowlist and rate limiting.
+    // Auth is handled via query param inside each handler.
+    let ws_routes = Router::new()
+        .route("/ws/events", get(ws_events))
+        .route("/ws/logs", get(ws_logs))
+        .route("/ws/tunnel", get(ws_tunnel))
+        .layer(middleware::from_fn_with_state(state.clone(), admin_ip_check_middleware))
+        .layer(middleware::from_fn_with_state(state.clone(), rate_limit_middleware));
+
+    // Serve the embedded Vue 3 admin UI at /ui/*
+    let ui_routes = Router::new()
+        .route("/ui", get(static_handler))
+        .route("/ui/", get(static_handler))
+        .route("/ui/{*path}", get(static_handler));
+
+    Router::new()
+        .merge(public_routes)
+        .merge(health_route)
+        .merge(protected_routes)
+        .merge(ws_routes)
+        .merge(ui_routes)
+        .layer(middleware::from_fn(security_headers_middleware))
+        .layer(DefaultBodyLimit::max(global_body_limit))
+        .layer(cors)
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
+}
+
+/// Every authenticated API route with its middleware stack, without CORS,
+/// tracing or the global body limit. `build_router` mounts it; an approved
+/// request (`approvals`) is run through it.
+fn protected_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
+    // ── Routes without an audit-layer row: reads, and the account
+    // self-service writes, which audit themselves. What each needs is
+    // declared in `authz::ROUTES`. ──
     let readonly_routes = Router::new()
         .route("/api/hosts", get(list_hosts))
         .route("/api/hosts/{id}", get(get_host))
@@ -150,14 +191,27 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/account/totp/setup", post(totp_setup))
         .route("/api/account/totp/verify", post(totp_verify))
         .route("/api/account/totp/disable", post(totp_disable))
+        // C01: the caller, the permission matrix, one's own password, and
+        // the approvals (each handler checks the right to decide).
+        .route("/api/auth/me", get(crate::users::me))
+        .route("/api/access/matrix", get(crate::authz::matrix))
+        .route("/api/account/password", post(crate::users::change_password))
+        .route("/api/teams", get(crate::users::list_teams))
+        .route("/api/approvals", get(crate::approvals::list_approvals))
+        .route("/api/approvals/{id}/approve", post(crate::approvals::approve))
+        .route("/api/approvals/{id}/reject", post(crate::approvals::reject))
+        .route("/api/approvals/{id}/cancel", post(crate::approvals::cancel))
         // A09: the account writes above are refused on a cluster worker like
         // every admin write below; reads pass.
         .route_layer(middleware::from_fn_with_state(
             state.cluster_state.clone(),
             main_only_writes,
-        ));
+        ))
+        // C01: every route's declared permission and site, after the
+        // cluster write guard is decided against (outermost of the two).
+        .route_layer(middleware::from_fn_with_state(state.clone(), authorize));
 
-    // ── Admin-only routes: all mutations + sensitive operations ─────────────────
+    // ── Audited routes: every mutation and the sensitive reads ──
     let admin_routes = Router::new()
         // Who changed the WAF's own configuration, from where, and whether they
         // were allowed to. Admin-only rather than read-only: it is a roster of
@@ -318,55 +372,58 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/crowdsec/config", put(update_crowdsec_config))
         // Recovery: clear another account's second factor (audited as totp_reset).
         .route("/api/admin/users/totp-reset", post(totp_reset))
+        // Accounts and teams (C01).
+        .route(
+            "/api/users",
+            get(crate::users::list_users).post(crate::users::create_user),
+        )
+        .route(
+            "/api/users/{id}",
+            put(crate::users::update_user).delete(crate::users::delete_user),
+        )
+        .route("/api/users/{id}/password", post(crate::users::reset_password))
+        .route("/api/teams", post(crate::users::create_team))
+        .route(
+            "/api/teams/{id}",
+            put(crate::users::update_team).delete(crate::users::delete_team),
+        )
+        .route(
+            "/api/teams/{id}/members/{user_id}",
+            put(crate::users::put_member).delete(crate::users::delete_member),
+        )
+        .route(
+            "/api/teams/{id}/sites/{host_code}",
+            put(crate::users::put_site).delete(crate::users::delete_site),
+        )
         // A09: on a cluster node that is not the Main every write here is
-        // refused (409, naming the Main) after the admin gate, so the caller
-        // must be an admin to learn the cluster layout. See `cluster_write`.
+        // refused (409, naming the Main) after the authorizer, so the caller
+        // must hold the route's right to learn the cluster layout. See
+        // `cluster_write`.
         .route_layer(middleware::from_fn_with_state(
             state.cluster_state.clone(),
             main_only_writes,
         ))
-        // Admin gate runs after require_auth (which injects Claims), before handler.
-        .route_layer(middleware::from_fn(require_admin))
+        // C01: the route's declared permission and site (`authz::ROUTES`),
+        // after require_auth (which injects Claims), before the handler.
+        .route_layer(middleware::from_fn_with_state(state.clone(), authorize))
         // Audit trail wraps the admin gate, so a *refused* mutation is recorded
         // too — the row a review most wants is the one where someone tried.
         .route_layer(middleware::from_fn_with_state(state.clone(), audit_log_middleware));
 
-    // Protected API routes: merge admin-only and read-only groups, then apply the
-    // shared middleware stack. Execution order for a request is:
-    //   rate_limit → admin_ip → require_auth (injects Claims) → audit* → require_admin* → handler
-    // (*audit and require_admin only on admin_routes via the route_layers above.)
-    let protected_routes = admin_routes
+    // Protected API routes: merge the two groups, then apply the shared
+    // middleware stack. Execution order for a request is:
+    //   rate_limit → admin_ip → require_auth (injects Claims) → audit* → authorize → main_only_writes → handler
+    // (*audit only on admin_routes via the route_layer above.)
+    admin_routes
         .merge(readonly_routes)
         .layer(middleware::from_fn_with_state(state.clone(), require_auth))
         .layer(middleware::from_fn_with_state(state.clone(), admin_ip_check_middleware))
-        .layer(middleware::from_fn_with_state(state.clone(), rate_limit_middleware));
+        .layer(middleware::from_fn_with_state(state.clone(), rate_limit_middleware))
+}
 
-    // WebSocket routes — protected by admin IP allowlist and rate limiting.
-    // Auth is handled via query param inside each handler.
-    let ws_routes = Router::new()
-        .route("/ws/events", get(ws_events))
-        .route("/ws/logs", get(ws_logs))
-        .route("/ws/tunnel", get(ws_tunnel))
-        .layer(middleware::from_fn_with_state(state.clone(), admin_ip_check_middleware))
-        .layer(middleware::from_fn_with_state(state.clone(), rate_limit_middleware));
-
-    // Serve the embedded Vue 3 admin UI at /ui/*
-    let ui_routes = Router::new()
-        .route("/ui", get(static_handler))
-        .route("/ui/", get(static_handler))
-        .route("/ui/{*path}", get(static_handler));
-
-    Router::new()
-        .merge(public_routes)
-        .merge(health_route)
-        .merge(protected_routes)
-        .merge(ws_routes)
-        .merge(ui_routes)
-        .layer(middleware::from_fn(security_headers_middleware))
-        .layer(DefaultBodyLimit::max(global_body_limit))
-        .layer(cors)
-        .layer(TraceLayer::new_for_http())
-        .with_state(state)
+/// [`protected_routes`] with its state, for running an approved request.
+pub fn protected_router(state: Arc<AppState>) -> Router {
+    protected_routes(&state).with_state(state)
 }
 
 /// Start the management API server
