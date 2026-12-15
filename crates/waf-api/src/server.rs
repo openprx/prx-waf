@@ -177,6 +177,9 @@ fn protected_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
             "/api/api-security/{host_code}/inventory",
             get(crate::api_security::inventory),
         )
+        // Assisted tuning (C06): reads.
+        .route("/api/tuning/suggestions", get(crate::tuning::list_suggestions))
+        .route("/api/tuning/suggestions/{id}", get(crate::tuning::get_suggestion))
         // Semantic policy tuning (B05): reads.
         .route("/api/semantic-policy", get(crate::semantic_policy::get_policy))
         .route("/api/semantic-policy/versions", get(crate::semantic_policy::list_versions))
@@ -404,6 +407,15 @@ fn protected_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/api-security/{host_code}/modes", post(crate::api_security::set_modes))
         .route("/api/api-security/{host_code}/enforce", post(crate::api_security::enforce))
         .route("/api/api-security/{host_code}/rollback", post(crate::api_security::rollback))
+        // Assisted tuning (C06): run, decide, and label events.
+        .route("/api/tuning/generate", post(crate::tuning::generate_now))
+        .route("/api/tuning/suggestions/{id}/apply", post(crate::tuning::apply))
+        .route("/api/tuning/suggestions/{id}/dismiss", post(crate::tuning::dismiss))
+        .route("/api/tuning/suggestions/{id}/revert", post(crate::tuning::revert))
+        .route(
+            "/api/security-events/{id}/label",
+            put(crate::tuning::label_event).delete(crate::tuning::unlabel_event),
+        )
         // CrowdSec management
         .route("/api/crowdsec/decisions/{id}", delete(delete_crowdsec_decision))
         .route("/api/crowdsec/test", post(test_crowdsec_connection))

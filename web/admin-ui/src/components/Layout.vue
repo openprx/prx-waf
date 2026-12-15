@@ -15,6 +15,7 @@
         <NavItem to="/observations" :icon="Eye">{{ $t('nav.observations') }}</NavItem>
         <NavItem to="/semantic-tuning" :icon="SlidersHorizontal">{{ $t('nav.semanticTuning') }}</NavItem>
         <NavItem to="/api-security" :icon="FileJson">{{ $t('nav.apiSecurity') }}</NavItem>
+        <NavItem to="/tuning" :icon="Lightbulb">{{ $t('nav.tuning') }}</NavItem>
         <NavItem to="/custom-rules" :icon="FileEdit">{{ $t('nav.customRules') }}</NavItem>
         <NavItem to="/certificates" :icon="Lock">{{ $t('nav.certificates') }}</NavItem>
         <NavItem to="/cc-protection" :icon="ShieldCheck">{{ $t('nav.ccProtection') }}</NavItem>
@@ -122,6 +123,7 @@ import {
   UserCog,
   SlidersHorizontal,
   FileJson,
+  Lightbulb,
   Users,
   UsersRound,
   Stamp,

@@ -4442,6 +4442,7 @@ async fn init_async(config: &AppConfig) -> anyhow::Result<InitResult> {
         oidc: waf_api::oidc::OidcClient::from_config(&config.oidc)?.map(Arc::new),
         approvals: config.approvals.clone(),
         privacy: Arc::new(waf_common::privacy::Redactor::new(&config.privacy)),
+        tuning: config.tuning.clone(),
     });
     if config.oidc.enabled {
         info!("Admin single sign-on through OIDC issuer {}", config.oidc.issuer);
@@ -4810,6 +4811,14 @@ async fn init_async(config: &AppConfig) -> anyhow::Result<InitResult> {
     };
 
     let api_state = Arc::new(api_state);
+
+    // C06: tuning suggestions are made on a clock when `[tuning] enabled`.
+    if waf_api::tuning::spawn_scheduler(Arc::clone(&api_state)).is_some() {
+        info!(
+            "Tuning suggestions every {} minutes over the last {} hours",
+            config.tuning.interval_mins, config.tuning.window_hours
+        );
+    }
 
     // Notification delivery. Until this call the admin UI could configure alert
     // channels and successfully "test send" them, but no real event ever reached

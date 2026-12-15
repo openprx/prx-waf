@@ -119,6 +119,11 @@ pub struct SecurityEvent {
     pub detail: Option<String>,
     pub geo_info: Option<serde_json::Value>,
     pub created_at: DateTime<Utc>,
+    /// The operator's label (`true_positive` / `false_positive`, C06). Only
+    /// the event list reads it; absent elsewhere.
+    #[sqlx(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 /// SSL Certificate entry

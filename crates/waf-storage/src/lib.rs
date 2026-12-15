@@ -11,6 +11,7 @@ mod redaction;
 pub mod repo;
 pub mod retention;
 pub mod semantic_tuning;
+pub mod tuning;
 
 pub use access::{Approval, NewApproval, SiteRowTable, StoredGrants, Team, TeamMember, TeamSite};
 pub use api_security::{
@@ -23,4 +24,7 @@ pub use error::StorageError;
 pub use export::{ExportCursor, ExportFormat, ExportKind, ExportRow};
 pub use retention::{
     DEFAULT_DELETE_BATCH_SIZE, RetentionConfig, RetentionTable, TableRetention, spawn_retention_pruner,
+};
+pub use tuning::{
+    NewTuningSuggestion, RuleHitStats, RulePathCount, SecurityEventLabel, TuningSuggestion, TuningSuggestionFilter,
 };

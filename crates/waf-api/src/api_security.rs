@@ -32,7 +32,7 @@ use sha2::{Digest, Sha256};
 use tracing::warn;
 use waf_common::api_security::{ApiPolicy, ModeChange, SchemaMode, ViolationKind};
 use waf_engine::api_schema::{ApiSite, CompiledSpec, ImportOptions, SourceFormat, SpecSource};
-use waf_storage::{ApiPolicyVersion, ApiSpecSummary, NewApiPolicyVersion, NewApiSpec};
+use waf_storage::{ApiPolicyVersion, ApiSpecRow, ApiSpecSummary, NewApiPolicyVersion, NewApiSpec};
 
 use crate::auth::Claims;
 use crate::authz::Access;
@@ -71,7 +71,7 @@ fn ensure_site(state: &AppState, host: &str) -> ApiResult<()> {
     }
 }
 
-fn policy_of(row: &ApiPolicyVersion) -> ApiResult<ApiPolicy> {
+pub(crate) fn policy_of(row: &ApiPolicyVersion) -> ApiResult<ApiPolicy> {
     serde_json::from_value(row.policy.clone())
         .map_err(|e| ApiError::Internal(anyhow::anyhow!("API policy version {} does not decode: {e}", row.id)))
 }
@@ -355,15 +355,15 @@ pub async fn validate_spec(
     Ok(Json(json!({ "success": true, "data": report_json(&spec, format) })))
 }
 
-/// `POST /api/api-security/{host_code}/specs`.
-pub async fn import_spec(
-    State(state): State<Arc<AppState>>,
-    Extension(claims): Extension<Claims>,
-    Path(host): Path<String>,
-    Json(body): Json<ImportRequest>,
-) -> ApiResult<Json<Value>> {
-    ensure_site(&state, &host)?;
-    let (spec, format) = compile_import(&state, &body).await?;
+/// Compile and store a document as the site's next spec version, and audit
+/// the import. Activating it is the caller's next step.
+pub(crate) async fn store_spec(
+    state: &AppState,
+    claims: &Claims,
+    host: &str,
+    body: &ImportRequest,
+) -> ApiResult<(ApiSpecRow, CompiledSpec, SourceFormat)> {
+    let (spec, format) = compile_import(state, body).await?;
     let unsupported = serde_json::to_value(&spec.unsupported).map_err(|e| ApiError::Internal(e.into()))?;
     let sha256 = hex::encode(Sha256::digest(body.document.as_bytes()));
     let operations = i32::try_from(spec.operations.len()).unwrap_or(i32::MAX);
@@ -371,7 +371,7 @@ pub async fn import_spec(
     let row = state
         .db
         .insert_api_spec(&NewApiSpec {
-            host_code: &host,
+            host_code: host,
             title: &spec.title,
             api_version: &spec.api_version,
             openapi: &spec.openapi,
@@ -387,9 +387,9 @@ pub async fn import_spec(
         .await?;
     let spec_id = row.summary.id;
     audit(
-        &state,
-        &claims,
-        &host,
+        state,
+        claims,
+        host,
         "api_security.import",
         &spec_id.to_string(),
         json!({
@@ -402,6 +402,19 @@ pub async fn import_spec(
         }),
     )
     .await;
+    Ok((row, spec, format))
+}
+
+/// `POST /api/api-security/{host_code}/specs`.
+pub async fn import_spec(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+    Path(host): Path<String>,
+    Json(body): Json<ImportRequest>,
+) -> ApiResult<Json<Value>> {
+    ensure_site(&state, &host)?;
+    let (row, spec, format) = store_spec(&state, &claims, &host, &body).await?;
+    let spec_id = row.summary.id;
     let version = if body.activate {
         let (parent, policy) = current(&state, &host).await?;
         let next = ApiPolicy {
@@ -440,18 +453,18 @@ pub async fn import_spec(
 // ─── Changes ────────────────────────────────────────────────────────────────
 
 /// A policy version to store.
-struct Commit<'a> {
-    parent: i64,
-    policy: &'a ApiPolicy,
+pub(crate) struct Commit<'a> {
+    pub(crate) parent: i64,
+    pub(crate) policy: &'a ApiPolicy,
     /// The compiled spec `policy.spec_id` names, when the caller has it.
-    spec: Option<Arc<CompiledSpec>>,
-    action: &'a str,
-    reason: &'a str,
-    rolled_back_to: Option<i64>,
+    pub(crate) spec: Option<Arc<CompiledSpec>>,
+    pub(crate) action: &'a str,
+    pub(crate) reason: &'a str,
+    pub(crate) rolled_back_to: Option<i64>,
 }
 
 /// Store a policy version, apply it to this node, publish it and audit it.
-async fn commit(
+pub(crate) async fn commit(
     state: &AppState,
     claims: &Claims,
     host: &str,
@@ -678,22 +691,32 @@ const fn empty_policy() -> ApiPolicy {
     }
 }
 
-/// `POST /api/api-security/{host_code}/rollback`.
-pub async fn rollback(
-    State(state): State<Arc<AppState>>,
-    Extension(claims): Extension<Claims>,
-    Path(host): Path<String>,
-    Json(body): Json<RollbackRequest>,
-) -> ApiResult<Json<Value>> {
-    ensure_site(&state, &host)?;
-    let reason = body.reason.trim();
+/// Restore policy version `to_version` (default: the parent of the version
+/// in force) as a new version. With `expected_head`, refuse when another
+/// version has been put in force since.
+pub(crate) async fn rollback_to(
+    state: &AppState,
+    claims: &Claims,
+    host: &str,
+    expected_head: Option<i64>,
+    to_version: Option<i64>,
+    reason: &str,
+) -> ApiResult<ApiPolicyVersion> {
     if reason.is_empty() {
         return Err(ApiError::Unprocessable("a rollback needs a reason".to_owned()));
     }
-    let Some(head) = state.db.latest_api_policy(&host).await? else {
+    let Some(head) = state.db.latest_api_policy(host).await? else {
         return Err(ApiError::Conflict(format!("site '{host}' has no API policy")));
     };
-    let target = body.to_version.unwrap_or(head.parent_id);
+    if let Some(expected) = expected_head
+        && expected != head.id
+    {
+        return Err(ApiError::Conflict(format!(
+            "API policy version {} of '{host}' is in force, not {expected}; roll back on the API Security page",
+            head.id
+        )));
+    }
+    let target = to_version.unwrap_or(head.parent_id);
     if target == head.id {
         return Err(ApiError::Conflict(format!("version {target} is already in force")));
     }
@@ -702,15 +725,15 @@ pub async fn rollback(
     } else {
         let row = state
             .db
-            .get_api_policy_version(&host, target)
+            .get_api_policy_version(host, target)
             .await?
             .ok_or_else(|| ApiError::NotFound(format!("API policy version {target} of '{host}'")))?;
         policy_of(&row)?
     };
-    let row = commit(
-        &state,
-        &claims,
-        &host,
+    commit(
+        state,
+        claims,
+        host,
         Commit {
             parent: head.id,
             policy: &policy,
@@ -721,7 +744,18 @@ pub async fn rollback(
         },
         json!({ "from_version": head.id, "to_version": target }),
     )
-    .await?;
+    .await
+}
+
+/// `POST /api/api-security/{host_code}/rollback`.
+pub async fn rollback(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+    Path(host): Path<String>,
+    Json(body): Json<RollbackRequest>,
+) -> ApiResult<Json<Value>> {
+    ensure_site(&state, &host)?;
+    let row = rollback_to(&state, &claims, &host, None, body.to_version, body.reason.trim()).await?;
     Ok(Json(json!({ "success": true, "data": version_json(&row) })))
 }
 

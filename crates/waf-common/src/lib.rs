@@ -13,6 +13,7 @@ pub mod privacy;
 pub mod rate_limit;
 pub mod rule_packs;
 pub mod semantic_policy;
+pub mod tuning;
 pub mod types;
 pub mod url_validator;
 

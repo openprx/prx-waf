@@ -192,6 +192,9 @@ export const urlRulesApi = {
 export const eventsApi = {
   listAttackLogs: (params?: any) => api.get('/api/attack-logs', { params }),
   listSecurityEvents: (params?: any) => api.get('/api/security-events', { params }),
+  labelSecurityEvent: (id: string, label: 'true_positive' | 'false_positive', note = '') =>
+    api.put(`/api/security-events/${id}/label`, { label, note }),
+  unlabelSecurityEvent: (id: string) => api.delete(`/api/security-events/${id}/label`),
 }
 
 // ─── Semantic Observations (Lane 2 shadow telemetry) ──────────────────────────
@@ -374,6 +377,46 @@ export const apiSecurityApi = {
   rollback: (code: string, toVersion: number | null, reason: string) =>
     api.post(`${apiSec(code)}/rollback`, toVersion === null ? { reason } : { to_version: toVersion, reason }),
   inventory: (code: string, hours: number) => api.get(`${apiSec(code)}/inventory`, { params: { hours } }),
+}
+
+// ─── Assisted tuning (C06) ─────────────────────────────────────────────────────
+
+export type TuningStatus = 'open' | 'applied' | 'dismissed' | 'reverted'
+export type TuningKind = 'crs_rule_override' | 'custom_rule_narrow' | 'api_add_route'
+export interface TuningSuggestion {
+  id: string
+  host_code: string
+  kind: TuningKind
+  fingerprint: string
+  status: TuningStatus
+  title: string
+  evidence: Record<string, any>
+  impact: Record<string, any>
+  change: Record<string, any>
+  advisor_note: string | null
+  applied: Record<string, any> | null
+  decided_by: string | null
+  decided_at: string | null
+  reason: string
+  created_at: string
+  updated_at: string
+}
+export interface TuningFilters {
+  host_code?: string
+  status?: string
+  kind?: string
+  page?: number
+  page_size?: number
+}
+
+export const tuningApi = {
+  list: (params: TuningFilters) => api.get('/api/tuning/suggestions', { params }),
+  get: (id: string) => api.get(`/api/tuning/suggestions/${id}`),
+  generate: (hostCode: string | null) =>
+    api.post('/api/tuning/generate', hostCode ? { host_code: hostCode } : {}, { timeout: 120000 }),
+  apply: (id: string, reason: string) => api.post(`/api/tuning/suggestions/${id}/apply`, { reason }),
+  dismiss: (id: string, reason: string) => api.post(`/api/tuning/suggestions/${id}/dismiss`, { reason }),
+  revert: (id: string, reason: string) => api.post(`/api/tuning/suggestions/${id}/revert`, { reason }),
 }
 
 // ─── Semantic policy tuning (B05) ─────────────────────────────────────────────

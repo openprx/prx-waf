@@ -645,6 +645,50 @@ pub static ROUTES: &[RouteRule] = &[
         P::SiteEvents,
         Site::Path("host_code"),
     ),
+    // ── Assisted tuning (C06) ──
+    // Suggestions are made from a site's events, so reading them is
+    // `site_events`; deciding is a policy change on the suggestion's site
+    // (a CRS rule override also needs the global `policy_write`, checked by
+    // the handler).
+    r("GET", "/api/tuning/suggestions", P::SiteEvents, Site::Query),
+    r(
+        "GET",
+        "/api/tuning/suggestions/{id}",
+        P::SiteEvents,
+        Site::Row(T::TuningSuggestions),
+    ),
+    r("POST", "/api/tuning/generate", P::SitePolicyWrite, Site::Body),
+    gated(
+        "POST",
+        "/api/tuning/suggestions/{id}/apply",
+        P::SitePolicyWrite,
+        Site::Row(T::TuningSuggestions),
+        "tuning.apply",
+    ),
+    r(
+        "POST",
+        "/api/tuning/suggestions/{id}/dismiss",
+        P::SitePolicyWrite,
+        Site::Row(T::TuningSuggestions),
+    ),
+    r(
+        "POST",
+        "/api/tuning/suggestions/{id}/revert",
+        P::SitePolicyWrite,
+        Site::Row(T::TuningSuggestions),
+    ),
+    r(
+        "PUT",
+        "/api/security-events/{id}/label",
+        P::SitePolicyWrite,
+        Site::Row(T::SecurityEvents),
+    ),
+    r(
+        "DELETE",
+        "/api/security-events/{id}/label",
+        P::SitePolicyWrite,
+        Site::Row(T::SecurityEvents),
+    ),
     // ── Events ──
     r("GET", "/api/attack-logs", P::SiteEvents, Site::Query),
     r("GET", "/api/security-events", P::SiteEvents, Site::Query),

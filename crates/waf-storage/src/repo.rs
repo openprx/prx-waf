@@ -2606,15 +2606,16 @@ impl Database {
         .await?;
 
         let rows = sqlx::query_as::<_, SecurityEvent>(
-            r"SELECT * FROM security_events
-               WHERE ($1::text IS NULL OR host_code = $1)
-                 AND ($2::text IS NULL OR client_ip = $2)
-                 AND ($3::text IS NULL OR rule_name = $3)
-                 AND ($4::text IS NULL OR action = $4)
-                 AND ($5::text IS NULL OR geo_info->>'iso_code' = $5)
-                 AND ($6::text IS NULL OR geo_info->>'country' ILIKE '%' || $6 || '%')
-                 AND ($7::text[] IS NULL OR host_code = ANY($7))
-               ORDER BY created_at DESC
+            r"SELECT e.*, l.label FROM security_events e
+               LEFT JOIN security_event_labels l ON l.event_id = e.id
+               WHERE ($1::text IS NULL OR e.host_code = $1)
+                 AND ($2::text IS NULL OR e.client_ip = $2)
+                 AND ($3::text IS NULL OR e.rule_name = $3)
+                 AND ($4::text IS NULL OR e.action = $4)
+                 AND ($5::text IS NULL OR e.geo_info->>'iso_code' = $5)
+                 AND ($6::text IS NULL OR e.geo_info->>'country' ILIKE '%' || $6 || '%')
+                 AND ($7::text[] IS NULL OR e.host_code = ANY($7))
+               ORDER BY e.created_at DESC
                LIMIT $8 OFFSET $9",
         )
         .bind(&query.host_code)

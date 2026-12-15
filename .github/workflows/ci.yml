@@ -200,6 +200,13 @@ jobs:
         env:
           DATABASE_URL: postgresql://prx_waf:prx_waf@127.0.0.1:15432/prx_waf
         run: cargo test -p waf-api --test db_api_security -- --ignored --nocapture --test-threads=1
+      # C06: labels on events, tuning suggestions of every kind with their
+      # evidence, apply through the existing change paths and revert, dismissed
+      # suggestions not made again, audit rows.
+      - name: Run DB-gated tuning suggestion tests
+        env:
+          DATABASE_URL: postgresql://prx_waf:prx_waf@127.0.0.1:15432/prx_waf
+        run: cargo test -p waf-api --test db_tuning -- --ignored --nocapture --test-threads=1
 
   # ACME issuance is the one production path that cannot be tested without a CA,
   # and so was never tested at all — while the instant-acme 0.8 upgrade rewrote

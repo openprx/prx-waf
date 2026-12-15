@@ -37,6 +37,7 @@ pub mod static_files;
 pub mod stats;
 pub mod storage_ops;
 pub mod totp;
+pub mod tuning;
 pub mod tunnels;
 pub mod users;
 pub mod websocket;

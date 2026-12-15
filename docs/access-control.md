@@ -147,7 +147,8 @@ ttl_hours = 24
 Actions: `site.delete`, `rule_pack.approve`, `user.update`, `user.delete`,
 `team.delete`, `team.members`, `team.sites`, `storage.erase`,
 `cluster.node_remove`, `api_schema.enforce` (switching API routes to
-enforce, [api-security.md](api-security.md)). Off by default, so a single-administrator install
+enforce, [api-security.md](api-security.md)), `tuning.apply` (applying a
+tuning suggestion, [tuning.md](tuning.md)). Off by default, so a single-administrator install
 cannot lock itself out.
 
 A request for a listed action is checked as usual, then stored instead of run;

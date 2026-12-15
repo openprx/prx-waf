@@ -106,6 +106,10 @@ pub enum SiteRowTable {
     SensitivePatterns,
     LbBackends,
     Certificates,
+    /// A security event (its label, C06).
+    SecurityEvents,
+    /// A tuning suggestion (C06).
+    TuningSuggestions,
 }
 
 impl SiteRowTable {
@@ -120,6 +124,8 @@ impl SiteRowTable {
             Self::SensitivePatterns => "SELECT host_code FROM sensitive_patterns WHERE id = $1",
             Self::LbBackends => "SELECT host_code FROM lb_backends WHERE id = $1",
             Self::Certificates => "SELECT host_code FROM certificates WHERE id = $1",
+            Self::SecurityEvents => "SELECT host_code FROM security_events WHERE id = $1",
+            Self::TuningSuggestions => "SELECT host_code FROM tuning_suggestions WHERE id = $1",
         }
     }
 }
@@ -551,6 +557,8 @@ mod tests {
             SiteRowTable::SensitivePatterns,
             SiteRowTable::LbBackends,
             SiteRowTable::Certificates,
+            SiteRowTable::SecurityEvents,
+            SiteRowTable::TuningSuggestions,
         ] {
             let sql = table.site_sql();
             assert!(sql.starts_with("SELECT "), "{sql}");

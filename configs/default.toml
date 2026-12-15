@@ -312,7 +312,7 @@ listen_addr = "0.0.0.0:9527"
 # default so a single-admin install cannot lock itself out. Actions:
 # site.delete, rule_pack.approve, user.update, user.delete, team.delete,
 # team.members, team.sites, storage.erase, cluster.node_remove,
-# api_schema.enforce.
+# api_schema.enforce, tuning.apply.
 #
 # [approvals]
 # enabled = true
@@ -348,6 +348,33 @@ listen_addr = "0.0.0.0:9527"
 # max_spec_bytes = 4194304      # largest OpenAPI document imported
 # max_routes_per_site = 1000    # inventory routes per site; more fold into "(other)"
 # flush_interval_secs = 30      # how often the inventory is written (5..=3600)
+
+# ── Tuning suggestions ──────────────────────────────────────────────────────
+# Fixed rules over stored events, their true/false-positive labels and the
+# API inventory suggest scoped changes (CRS rule override to log, narrowing a
+# custom rule, documenting an API route). Nothing changes until a person
+# applies a suggestion; every applied one is a normal versioned change and can
+# be reverted. Nothing is learned or trained. The advisor is off by default;
+# when on, it receives the redacted evidence of each new suggestion (never a
+# client address) at a URL you run, and its answer is shown as a note only.
+# The values below are the defaults. See docs/tuning.md.
+#
+# [tuning]
+# enabled = true                    # run every interval_mins (POST /api/tuning/generate always works)
+# interval_mins = 60                # 10..=1440
+# window_hours = 168                # events read per run (24..=2160)
+# min_hits = 50                     # CRS hits before benign traffic counts
+# min_clients = 10
+# min_false_positive_labels = 3
+# max_other_rule_client_pct = 10    # clients that set off any other rule, at most
+# min_endpoint_hits = 100           # undocumented API route requests
+# min_endpoint_days = 3
+# dismiss_days = 30                 # a dismissed suggestion is not made again for this long
+#
+# [tuning.advisor]
+# enabled = false
+# url = "https://advisor.internal.example/tuning"
+# timeout_secs = 10
 
 # ── Prometheus metrics ────────────────────────────────────────────────────────
 # On by default, and bound to loopback. Off by default would mean most

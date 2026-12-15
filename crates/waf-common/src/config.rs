@@ -104,6 +104,10 @@ pub struct AppConfig {
     /// [`crate::api_security::ApiSecurityConfig`].
     #[serde(default)]
     pub api_security: crate::api_security::ApiSecurityConfig,
+    /// Assisted tuning suggestions (C06). See
+    /// [`crate::tuning::TuningConfig`].
+    #[serde(default)]
+    pub tuning: crate::tuning::TuningConfig,
 }
 
 /// Runtime settings for operator-notification delivery.
@@ -223,6 +227,7 @@ impl AppConfig {
         self.approvals.validate()?;
         self.privacy.validate()?;
         self.api_security.validate()?;
+        self.tuning.validate()?;
         self.audit_log.validate()
     }
 

@@ -79,6 +79,8 @@ pub struct Governance {
     /// What an export redacts (C04); the default policy when `[privacy]` is
     /// absent.
     pub privacy: Arc<waf_common::privacy::Redactor>,
+    /// Assisted tuning (C06); the defaults when `[tuning]` is absent.
+    pub tuning: waf_common::tuning::TuningConfig,
     /// Grants of test accounts, so a unit test can walk the route table
     /// without a database.
     #[cfg(test)]

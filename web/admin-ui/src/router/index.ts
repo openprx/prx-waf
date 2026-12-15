@@ -17,6 +17,7 @@ const routes: RouteRecordRaw[] = [
   { path: '/observations', component: () => import('../views/Observations.vue') },
   { path: '/semantic-tuning', component: () => import('../views/SemanticTuning.vue') },
   { path: '/api-security', component: () => import('../views/ApiSecurity.vue') },
+  { path: '/tuning', component: () => import('../views/Tuning.vue') },
   { path: '/custom-rules', component: () => import('../views/CustomRules.vue') },
   { path: '/certificates', component: () => import('../views/Certificates.vue') },
   { path: '/cc-protection', component: () => import('../views/CCProtection.vue') },
