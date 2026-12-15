@@ -266,6 +266,8 @@ rules:
 | Field              | Inspects                                           |
 |--------------------|----------------------------------------------------|
 | `path`             | Request URI path (without query string)            |
+| `path_xss`         | `path`, unless it holds only letters, digits and `-./_` (CRS-941010) |
+| `path_raw`         | Request target as received, query included, not decoded |
 | `query`            | Query string (all parameters, decoded)             |
 | `body`             | Request body (decoded)                             |
 | `xml_text`         | Character data of an XML request body, as one value |
@@ -329,6 +331,15 @@ traffic while they carried `all`.
 An unknown or duplicated surface name is rejected at load time rather than
 quietly scanning less than the rule says.
 
+#### `path_xss` is upstream's conditional `REQUEST_FILENAME`
+
+Upstream rule 941010 removes `REQUEST_FILENAME` from every rule tagged
+`xss-perf-disable` when the path holds only the bytes of
+`@validateByteRange 20,45-47,48-57,65-90,95,97-122`. The converter spells that
+target `path_xss` for those rules (and only for `REQUEST_FILENAME`), and the
+engine applies the byte test to the decoded path: `/manual/document.cookie` is
+no XSS payload, `/x/document.cookie;` still is. Other rules read `path`.
+
 #### `xml_text` / `xml_attrs` are content-type gated
 
 These are `ModSecurity`'s `XML:/*` and `XML://@*`, and like upstream they are
@@ -337,6 +348,12 @@ processor claims (`text/xml`, `application/xml`, `application/soap+xml`). A JSON
 or plain-text body leaves both empty; a rule that must see such a body names
 `body`. They were folded onto `body` until CRS v4.25.0, which handed 154 rules
 every byte of every body regardless of content type — do not put them back.
+
+The reverse holds too: for a body the XML processor parsed cleanly, a rule that
+names `body` together with `xml_text` or `xml_attrs` reads the XML surfaces
+only, as upstream leaves `REQUEST_BODY` empty for such a body. Element and
+attribute names are not values. A body sniffed as XML, or one the scanner could
+not read cleanly, is still read as `body` too.
 
 #### Fields the engine cannot evaluate
 

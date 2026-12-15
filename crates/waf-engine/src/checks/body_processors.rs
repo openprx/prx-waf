@@ -370,6 +370,13 @@ pub struct StructuredWindow {
     /// Set by the engine once the window is classed; the scanner leaves it
     /// `false`.
     pub undeclared_text: bool,
+    /// The body went to the XML scanner by its `Content-Type` (upstream
+    /// rule 200000), not by sniffing, it has no second reading, and no byte
+    /// of it so far met an uninspectable condition. Upstream leaves
+    /// `REQUEST_BODY` empty for such a body; the CRS rules that also read
+    /// `XML:/*` let their whole-body surface stand aside for it, so element
+    /// and attribute *names* are not read as values (B04).
+    pub xml_parsed: bool,
 }
 
 /// Append one `name=value` entry to a Lane 1 rendering (B53 D8). A member
@@ -1727,6 +1734,7 @@ impl StructuredBodyScanner {
         }
         self.lane1_requested = false;
         out.route = self.route();
+        out.xml_parsed = self.xml_parsed();
         out
     }
 
@@ -1915,6 +1923,14 @@ impl StructuredBodyScanner {
             }
             out.lane1_members = (!rendered.is_empty()).then_some(rendered);
         }
+    }
+
+    /// See [`StructuredWindow::xml_parsed`].
+    fn xml_parsed(&self) -> bool {
+        matches!(self.lexer, Lexer::Xml(_))
+            && self.class == ContentClass::Xml
+            && self.mirror.is_none()
+            && self.findings.lost.is_none()
     }
 
     /// The route this body took. A sniffed body is [`BodyRoute::None`] until
@@ -4646,6 +4662,33 @@ mod tests {
             assert_eq!(out.lane1_members, None, "{control}");
             assert_eq!(lane1_members_whole(Some(control), body.as_bytes()), None, "{control}");
         }
+    }
+
+    /// B04: `xml_parsed` is the condition under which the CRS rules that also
+    /// read `XML:/*` drop `REQUEST_BODY`, so it holds only for a body the
+    /// `Content-Type` routed to the XML scanner and that was read cleanly.
+    #[test]
+    fn xml_parsed_holds_only_for_a_clean_typed_xml_body() {
+        let parsed = |content_type: Option<&str>, body: &[u8]| scan_whole(content_type, body).xml_parsed;
+        assert!(parsed(Some("application/xml"), b"<r><a x=\"1\">t</a></r>"));
+        assert!(parsed(Some("text/xml; charset=utf-8"), b"<r/>"));
+        assert!(parsed(Some("application/soap+xml"), b"<e:Envelope xmlns:e=\"u\"/>"));
+        // Sniffed, not routed: upstream hands such a body to no processor.
+        assert!(!parsed(None, b"<r>t</r>"));
+        assert!(!parsed(Some("text/plain"), b"<r>t</r>"));
+        // Other processors.
+        assert!(!parsed(JSON, b"{\"a\":\"<r/>\"}"));
+        assert!(!parsed(
+            Some("multipart/form-data; boundary=\"application/xml\""),
+            b"--x\r\n"
+        ));
+        // An uninspectable condition keeps the whole body in play.
+        assert!(!parsed(
+            Some("application/xml"),
+            b"<!DOCTYPE r [<!ENTITY e \"v\">]><r>&e;</r>"
+        ));
+        // Nothing read yet.
+        assert!(!parsed(Some("application/xml"), b""));
     }
 
     #[test]

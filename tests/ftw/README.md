@@ -20,7 +20,7 @@ runs the suite; prints a classified report; and tears everything down again.
 <!-- ftw-baseline:begin -->
 <!-- Generated from tests/ftw/baseline.json by scripts/capabilities.py render; do not edit. -->
 
-CRS v4.25.0, go-ftw v1.3.0, 4674 tests, CRS check only, recorded 2026-12-10: B61 round 4 merged with next at 01e2239 (B62): the B61 request-charset figures of 1e163c2 (two full runs in four jobs, identical per test id, set-diffed against the B59 CI run of 1af3506) plus B62's cloud PL2 change recorded from 3a32d13; every other figure from 3a696c8 - the B59 content-type policy branch. PL4 is carried over from the 2026-07-26 recording.
+CRS v4.25.0, go-ftw v1.3.0, 4674 tests, CRS check only, recorded 2026-12-15: B04 (first CRS false-positive batch) on feat/audit-1412: PL1 and PL2 of both modes from one local run of the branch head in four jobs, set-diffed per test id against the B62 CI reports; every other figure from the earlier recording, B61 round 4 merged with next at 01e2239 (B62): the B61 request-charset figures of 1e163c2 (two full runs in four jobs, identical per test id, set-diffed against the B59 CI run of 1af3506) plus B62's cloud PL2 change recorded from 3a32d13; every other figure from 3a696c8 - the B59 content-type policy branch. PL4 is carried over from the 2026-07-26 recording.
 These are the figures the CI gate reads from `baseline.json`; the tables below are generated from it, and what moved at each recording is in its `_comment`.
 **A pass rate is meaningless without its mode and its paranoia level — always
 quote all three.**
@@ -32,12 +32,12 @@ the posture ModSecurity v2 + CRS and Coraza are measured in.
 
 | | PL1 | PL2 | PL4 |
 |---|---|---|---|
-| passed | 2922 | 3891 | 4301 |
-| **pass rate** | **62.52%** | **83.25%** | **92.02%** |
+| passed | 2950 | 3925 | 4301 |
+| **pass rate** | **63.12%** | **83.98%** | **92.02%** |
 | not-implemented | 164 | 164 | 196 |
 | paranoia-scope | 1516 | 497 | 0 |
-| over-block | 25 | 31 | 33 |
-| missed-detection | 46 | 90 | 143 |
+| over-block | 0 | 0 | 33 |
+| missed-detection | 43 | 87 | 143 |
 | harness | 1 | 1 | 1 |
 
 ### cloud mode — the blocking decision
@@ -46,12 +46,12 @@ WAF enforcing, verdicts from HTTP status codes.
 
 | | PL1 | PL2 | PL4 |
 |---|---|---|---|
-| passed | 3260 | 3784 | 4063 |
-| **pass rate** | **69.75%** | **80.96%** | **86.93%** |
+| passed | 3287 | 3817 | 4063 |
+| **pass rate** | **70.33%** | **81.66%** | **86.93%** |
 | not-implemented | 150 | 145 | 180 |
 | paranoia-scope | 1068 | 384 | 0 |
-| over-block | 93 | 241 | 301 |
-| missed-detection | 102 | 119 | 129 |
+| over-block | 68 | 210 | 301 |
+| missed-detection | 100 | 117 | 129 |
 | harness | 1 | 1 | 1 |
 <!-- ftw-baseline:end -->
 

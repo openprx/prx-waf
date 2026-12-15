@@ -680,8 +680,8 @@ impl Surfaces {
     const HEADER_VALUES: u32 = 1 << 4;
     const USER_AGENT: u32 = 1 << 5;
     const REFERER: u32 = 1 << 6;
-    /// `REQUEST_URI_RAW` / `REQUEST_LINE`: the URI as received, before the
-    /// parser percent-decodes it.
+    /// `REQUEST_URI_RAW` / `REQUEST_LINE`: the URI as received, query
+    /// included, before the parser percent-decodes it.
     const PATH_RAW: u32 = 1 << 7;
     /// `ARGS_GET`: each query-string parameter **value**, decoded.
     const ARGS_GET: u32 = 1 << 8;
@@ -703,10 +703,18 @@ impl Surfaces {
     const XML_TEXT: u32 = 1 << 16;
     /// `XML://@*`: each attribute value of a body parsed as XML.
     const XML_ATTRS: u32 = 1 << 17;
+    /// `REQUEST_FILENAME` as the CRS XSS rules tagged `xss-perf-disable` read
+    /// it: the decoded path, unless it is *plain*. Upstream rule 941010 runs
+    /// `ctl:ruleRemoveTargetByTag=xss-perf-disable;REQUEST_FILENAME` when the
+    /// path holds only the bytes of `@validateByteRange
+    /// 20,45-47,48-57,65-90,95,97-122` (letters, digits, `-./_` and 0x14), so
+    /// `/manual/document.cookie` is not an XSS payload while
+    /// `/<script>` still is (B04). See [`RequestView::path_is_plain`].
+    const PATH_XSS: u32 = 1 << 18;
     /// How many surface bits are declared above (bits `0..DECLARED_BITS`).
     /// Raise it together with a new bit; the assertion below fails until every
     /// declared bit has a side and a name.
-    const DECLARED_BITS: u32 = 18;
+    const DECLARED_BITS: u32 = 19;
     /// Every declared surface bit, whether or not a rule file can name it.
     const DECLARED: u32 = (1 << Self::DECLARED_BITS) - 1;
 
@@ -720,6 +728,7 @@ impl Surfaces {
     /// values are a function of the head alone, which is what lets
     /// [`RuleSplit`] evaluate them once per request.
     const HEAD_SIDE: u32 = Self::PATH
+        | Self::PATH_XSS
         | Self::PATH_RAW
         | Self::QUERY
         | Self::ARGS_GET
@@ -747,8 +756,9 @@ impl Surfaces {
     /// ARGS_POST`); the aggregate spellings come first so the converter's
     /// canonicaliser prefers them and there is exactly one spelling per
     /// meaning.
-    const NAMED: [(&'static str, u32); 20] = [
+    const NAMED: [(&'static str, u32); 21] = [
         ("path", Self::PATH),
+        ("path_xss", Self::PATH_XSS),
         ("path_raw", Self::PATH_RAW),
         ("query", Self::QUERY),
         ("args", Self::ARGS),
@@ -945,7 +955,9 @@ enum Field {
     /// `REQUEST_URI` / `REQUEST_FILENAME` / `REQUEST_BASENAME` / `PATH_INFO` —
     /// the path as the parser decoded it.
     Path,
-    /// `REQUEST_URI_RAW` / `REQUEST_LINE` — the path exactly as received.
+    /// `REQUEST_URI_RAW` / `REQUEST_LINE` — the request target exactly as
+    /// received: the path, then `?` and the raw query when there is one
+    /// ([`RequestView::uri_raw`]).
     ///
     /// Kept apart from [`Self::Path`] because CRS depends on the difference:
     /// CRS-920610 flags a raw `#` in the URI and must not see a legitimately
@@ -1090,7 +1102,9 @@ impl Field {
             // are only populated when the XML body processor ran, so they live
             // in the surface bitset next to the other body-derived surfaces.
             | "xml_text"
-            | "xml_attrs" => Self::Multi(Surfaces::parse(name)?),
+            | "xml_attrs"
+            // `REQUEST_FILENAME` of the rules CRS-941010 may exempt from it.
+            | "path_xss" => Self::Multi(Surfaces::parse(name)?),
             // Composite surface list, e.g. `args+cookies`.  Requires a `+` so a
             // single-surface rule keeps using its dedicated field and there is
             // exactly one spelling per meaning.
@@ -1179,7 +1193,7 @@ impl Field {
             Self::Named(named) if self.is_scalar() => named.names.first().and_then(|n| header(n)),
             Self::Method => Some(Cow::Borrowed(ctx.method.as_str())),
             Self::Path => Some(Cow::Borrowed(view.path.as_ref())),
-            Self::PathRaw => Some(Cow::Borrowed(ctx.path.as_str())),
+            Self::PathRaw => Some(Cow::Borrowed(view.uri_raw.as_ref())),
             Self::Query => Some(Cow::Borrowed(view.query.as_ref())),
             Self::Body => Some(Cow::Borrowed(view.body.as_ref())),
             Self::ContentLength => Some(Cow::Owned(ctx.content_length.to_string())),
@@ -1293,11 +1307,11 @@ impl Field {
                 out.push(Cow::Borrowed(value.as_str()));
             }
         };
-        if s.has(Surfaces::PATH) {
+        if s.has(Surfaces::PATH) || (s.has(Surfaces::PATH_XSS) && !view.path_is_plain()) {
             out.push(Cow::Borrowed(view.path.as_ref()));
         }
         if s.has(Surfaces::PATH_RAW) {
-            out.push(Cow::Borrowed(ctx.path.as_str()));
+            out.push(Cow::Borrowed(view.uri_raw.as_ref()));
         }
         if s.has(Surfaces::QUERY) {
             out.push(Cow::Borrowed(view.query.as_ref()));
@@ -1402,8 +1416,9 @@ impl Field {
         let ctx = view.ctx;
         let header =
             |name: &str, f: &mut dyn FnMut(&str) -> bool| ctx.headers.get(name).is_some_and(|v| test_head_value(f, v));
-        (s.has(Surfaces::PATH) && test_head_value(f, &view.path))
-            || (s.has(Surfaces::PATH_RAW) && test_head_value(f, &ctx.path))
+        ((s.has(Surfaces::PATH) || (s.has(Surfaces::PATH_XSS) && !view.path_is_plain()))
+            && test_head_value(f, &view.path))
+            || (s.has(Surfaces::PATH_RAW) && test_head_value(f, &view.uri_raw))
             || (s.has(Surfaces::QUERY) && test_head_value(f, &view.query))
             || (view.body_surface_applies(s) && f(&view.body))
             || (s.has(Surfaces::XML_TEXT) && !view.xml().text.is_empty() && f(&view.xml().text))
@@ -1420,6 +1435,21 @@ impl Field {
             || (s.has(Surfaces::HEADER_VALUES) && ctx.headers.values().any(|v| test_head_value(f, v)))
             || (s.has(Surfaces::USER_AGENT) && header("user-agent", &mut *f))
             || (s.has(Surfaces::REFERER) && header("referer", &mut *f))
+    }
+}
+
+/// `REQUEST_URI_RAW` of `ctx`: the raw path, then `?` and the raw query when
+/// it is not empty.
+///
+/// The query ends at a `#`: the gateway's HTTP parser cuts the fragment off
+/// before a request reaches the engine, and a caller that builds a context
+/// with one gets the same request target the parser would have produced.
+fn uri_raw(ctx: &RequestCtx) -> Cow<'_, str> {
+    let query = ctx.query.split_once('#').map_or(ctx.query.as_str(), |(query, _)| query);
+    if query.is_empty() {
+        Cow::Borrowed(ctx.path.as_str())
+    } else {
+        Cow::Owned(format!("{}?{query}", ctx.path))
     }
 }
 
@@ -1623,6 +1653,11 @@ struct RequestView<'a> {
     /// place.  Per-parameter `ARGS` members come from [`Self::args_get`]
     /// instead.
     query: Cow<'a, str>,
+    /// `REQUEST_URI_RAW`: the raw path, then `?` and the raw query when the
+    /// request has one ([`uri_raw`]). Upstream's variable is the whole
+    /// request target; the path alone left CRS-921240's `/?unix:…|http://…`
+    /// (CVE-2021-40438), which lives in the query, unread (B04).
+    uri_raw: Cow<'a, str>,
     /// `REQUEST_BODY`: the body preview as lossy UTF-8, then percent- and
     /// `+`-decoded.  A multipart envelope is reduced first to its text and the
     /// parts that are *parameters*, file contents left out (see
@@ -1653,8 +1688,9 @@ struct RequestView<'a> {
     /// Built on first use and empty for every content type upstream would not
     /// have handed to that processor, which is the whole point of the surface:
     /// a JSON or plain-text body populates no `XML:` variable upstream and
-    /// populates none here.
-    xml: OnceCell<body_processors::XmlBody>,
+    /// populates none here. Paired with
+    /// [`body_processors::StructuredWindow::xml_parsed`].
+    xml: OnceCell<(body_processors::XmlBody, bool)>,
     /// `ARGS_GET` / `ARGS_GET_NAMES`, split from the **raw** query string and
     /// then decoded member by member, plus the JSON-unescaped copies
     /// ([`ArgList`]).  Built on first use: a rule set with no argument rules
@@ -1728,6 +1764,7 @@ struct RequestView<'a> {
 struct WindowMembers {
     args: Cell<Vec<(String, String)>>,
     xml: Cell<Option<body_processors::XmlBody>>,
+    xml_parsed: bool,
 }
 
 impl<'a> RequestView<'a> {
@@ -1762,6 +1799,7 @@ impl<'a> RequestView<'a> {
             let members = WindowMembers {
                 args: Cell::new(window.args),
                 xml: Cell::new(window.xml),
+                xml_parsed: window.xml_parsed,
             };
             (window.multipart, Some(members))
         });
@@ -1802,6 +1840,7 @@ impl<'a> RequestView<'a> {
             response: None,
             path: percent_decode(&ctx.path, Plus::IsLiteral),
             query: percent_decode(&ctx.query, Plus::IsSpace),
+            uri_raw: uri_raw(ctx),
             body,
             body_is_form: is_form_urlencoded(content_type),
             undeclared_text,
@@ -1822,14 +1861,23 @@ impl<'a> RequestView<'a> {
     /// The XML body processor's output, parsed at most once per request and
     /// only for a `Content-Type` upstream would have routed to it.
     fn xml(&self) -> &body_processors::XmlBody {
+        &self.xml_state().0
+    }
+
+    /// Whether the XML body processor parsed this body cleanly (see
+    /// [`body_processors::StructuredWindow::xml_parsed`]).
+    fn xml_parsed(&self) -> bool {
+        self.xml_state().1
+    }
+
+    fn xml_state(&self) -> &(body_processors::XmlBody, bool) {
         self.xml.get_or_init(|| {
             if let Some(window) = &self.structured {
-                return window.xml.take().unwrap_or_default();
+                return (window.xml.take().unwrap_or_default(), window.xml_parsed);
             }
             let content_type = self.ctx.headers.get("content-type").map(String::as_str);
-            body_processors::scan_whole(content_type, &self.ctx.body_preview)
-                .xml
-                .unwrap_or_default()
+            let whole = body_processors::scan_whole(content_type, &self.ctx.body_preview);
+            (whole.xml.unwrap_or_default(), whole.xml_parsed)
         })
     }
 
@@ -1946,6 +1994,17 @@ impl<'a> RequestView<'a> {
         body_processors::scan_whole(content_type, &self.ctx.body_preview).args
     }
 
+    /// Whether the decoded path is *plain* in the sense of upstream rule
+    /// 941010: every byte is in `@validateByteRange
+    /// 20,45-47,48-57,65-90,95,97-122` (0x14, `-./`, digits, letters, `_`).
+    /// Such a path is no target of the [`Surfaces::PATH_XSS`] rules. The
+    /// range is upstream's as written, `20` (0x14, not a space) included.
+    fn path_is_plain(&self) -> bool {
+        self.path
+            .bytes()
+            .all(|b| matches!(b, 0x14 | b'-' | b'.' | b'/' | b'0'..=b'9' | b'A'..=b'Z' | b'_' | b'a'..=b'z'))
+    }
+
     /// Whether the whole-`body` surface contributes a value for the field
     /// described by `surfaces`.
     ///
@@ -1968,8 +2027,21 @@ impl<'a> RequestView<'a> {
     /// An untyped text body read as one anonymous `ARGS_POST` member
     /// ([`Self::undeclared_text`]) stands aside the same way: the member is
     /// the same decoded text.
+    ///
+    /// So does a body the XML processor parsed cleanly, for a field that also
+    /// names `XML:/*` or `XML://@*` (B04): upstream leaves `REQUEST_BODY`
+    /// empty for every body rule 200000 hands to that processor, and the XML
+    /// surfaces already carry its text and attribute values. Read as one
+    /// blob, the body also exposed element and attribute *names*, which is
+    /// how `<java.lang.Runtime/>` as a tag name tripped CRS-944100. A body
+    /// sniffed as XML, one with a second reading and one that met an
+    /// uninspectable condition keep the blob, as do the fields without an
+    /// XML surface (CRS-920/931 read `REQUEST_BODY` alone).
     fn body_surface_applies(&self, surfaces: Surfaces) -> bool {
         if !surfaces.has(Surfaces::BODY) {
+            return false;
+        }
+        if surfaces.has(Surfaces::XML_TEXT | Surfaces::XML_ATTRS) && !self.body.is_empty() && self.xml_parsed() {
             return false;
         }
         if !surfaces.has(Surfaces::ARGS_POST) || !(self.body_is_form || self.undeclared_text) {
@@ -8757,6 +8829,127 @@ Content-Disposition: form-data; name=\"file\"; filename=\"shell.php\"\r\n\r\n\
         }
     }
 
+    /// Whether `rule` (`CRS-944100`) contributed to the verdict on `ctx`.
+    fn contributes(checker: &OWASPCheck, ctx: &RequestCtx, rule: &str) -> bool {
+        checker
+            .check(ctx)
+            .is_some_and(|hit| hit.rule_id.as_deref() == Some(rule) || hit.detail.contains(rule))
+    }
+
+    /// B04, CRS FTW 944100-11/12/15/16, 944110-11/12/15/16, 944120-6.. and
+    /// 944210-6..: a Java class name as an XML element or attribute *name* is
+    /// not a value. Upstream reads an XML body through `XML:/*` (text) and
+    /// `XML://@*` (attribute values) only and leaves `REQUEST_BODY` empty, so
+    /// the whole-body blob no longer reaches the rules that name both.
+    #[test]
+    fn xml_names_are_not_values_but_xml_values_still_are() {
+        let checker = OWASPCheck::from_directory(&crs_dir());
+        let xml = |body: &str| probe("POST", "/", "", &[("content-type", "application/xml")], body, 1);
+        for benign in [
+            "<java.lang.Runtime>foo</java.lang.Runtime>",
+            "<xml java.lang.Runtime=\"foo\"/>",
+            "<root><java.lang.ProcessBuilder x=\"1\">ok</java.lang.ProcessBuilder></root>",
+        ] {
+            for rule in ["CRS-944100", "CRS-944110", "CRS-944130"] {
+                assert!(
+                    !contributes(&checker, &xml(benign), rule),
+                    "{rule} fired on the names in {benign}"
+                );
+            }
+        }
+        // The same keywords as an element's text or an attribute's value.
+        for attack in [
+            "<xml>java.lang.Runtime</xml>",
+            "<xml attr=\"java.lang.Runtime\"/>",
+            "<xml>java.lang.ProcessBuilder</xml>",
+        ] {
+            assert!(
+                contributes(&checker, &xml(attack), "CRS-944100"),
+                "CRS-944100 missed {attack}"
+            );
+        }
+        // Not routed to the XML processor: upstream's REQUEST_BODY holds the
+        // bytes (CRS-901340 forces it), and so does the blob here.
+        let name = "<java.lang.Runtime>foo</java.lang.Runtime>";
+        assert!(contributes(
+            &checker,
+            &probe("POST", "/", "", &[], name, 1),
+            "CRS-944100"
+        ));
+        assert!(contributes(
+            &checker,
+            &probe("POST", "/", "", &[("content-type", "text/plain")], name, 1),
+            "CRS-944100"
+        ));
+        // A typed body the XML scanner could not read cleanly keeps the blob.
+        let entity = "<!DOCTYPE r [<!ENTITY e \"v\">]><java.lang.Runtime>&e;</java.lang.Runtime>";
+        assert!(contributes(&checker, &xml(entity), "CRS-944100"));
+    }
+
+    /// B04, CRS FTW 941180-7: upstream rule 941010 drops `REQUEST_FILENAME`
+    /// from the `xss-perf-disable` rules when the path holds only letters,
+    /// digits and `-./_`. Any other byte keeps it a target.
+    #[test]
+    fn a_plain_path_is_no_target_of_the_xss_keyword_rules() {
+        let checker = OWASPCheck::from_directory(&crs_dir());
+        let get = |path: &str, query: &str| probe("GET", path, query, &[], "", 1);
+        for benign in ["/get/javascript-manual/document.cookie", "/docs/window.location/A-Z_09"] {
+            assert!(!contributes(&checker, &get(benign, ""), "CRS-941180"), "{benign}");
+        }
+        for attack in [
+            "/x/document.cookie;",
+            "/x/<b>document.cookie",
+            "/x/document.cookie%3C",
+            "/x/document cookie/document.cookie",
+        ] {
+            assert!(
+                contributes(&checker, &get(attack, ""), "CRS-941180"),
+                "CRS-941180 missed {attack}"
+            );
+        }
+        // The parameters are never exempt.
+        assert!(contributes(&checker, &get("/x", "q=document.cookie"), "CRS-941180"));
+        // `path_xss` is the only spelling that is exempt: the unconditional
+        // `path` surface still reads a plain path.
+        let plain = |path: &str| RequestView::new(&get(path, "")).path_is_plain();
+        assert!(plain("/a/b.c-d_E9"));
+        assert!(!plain("/a/b c"));
+        assert!(!plain("/a/b:c"));
+        assert!(plain("/a/%2e"), "the decoded path is tested");
+    }
+
+    /// B04, CRS FTW 921240-1/2 and 930100-3: `REQUEST_URI_RAW` is the whole
+    /// request target. CVE-2021-40438's `unix:…|` lives in the query.
+    #[test]
+    fn request_uri_raw_includes_the_raw_query() {
+        let checker = OWASPCheck::from_directory(&crs_dir());
+        let get = |query: &str| probe("GET", "/", query, &[], "", 1);
+        for attack in [
+            "unix:AAAAAAAAA|http://example.com/",
+            "unix%3AAAAAAAAAA|http://example.com/",
+        ] {
+            assert!(
+                contributes(&checker, &get(attack), "CRS-921240"),
+                "CRS-921240 missed {attack}"
+            );
+        }
+        for benign in ["os=unix&pipe=a|b", "q=unix", "q=a%7Cb"] {
+            assert!(!contributes(&checker, &get(benign), "CRS-921240"), "{benign}");
+        }
+        assert!(contributes(
+            &checker,
+            &get("foo=0x2e.%000x2f0x2e.%00/WINDOWS/win.ini"),
+            "CRS-930100"
+        ));
+        let query = get("a=%41");
+        assert_eq!(RequestView::new(&query).uri_raw, "/?a=%41");
+        // No fragment, as the gateway's parser delivers none.
+        let fragment = get("lang=en#install");
+        assert_eq!(RequestView::new(&fragment).uri_raw, "/?lang=en");
+        let bare = make_ctx("GET", "/p", 0);
+        assert!(matches!(RequestView::new(&bare).uri_raw, Cow::Borrowed("/p")));
+    }
+
     /// What each chained rule is actually for must still be caught — by that
     /// very rule, not incidentally by a neighbour.
     #[test]
@@ -12676,6 +12869,7 @@ rules:
     fn every_named_surface_is_on_the_side_it_is_read_from() {
         let head = [
             "path",
+            "path_xss",
             "path_raw",
             "query",
             "args_get",

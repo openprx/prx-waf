@@ -215,6 +215,10 @@ export JWT_SECRET="ftw-harness-$(head -c 24 /dev/urandom | od -An -tx1 | tr -d '
 export MASTER_KEY="ftw-harness-$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
 export ADMIN_PASSWORD="ftw-harness-$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')"
 export RUST_LOG="${RUST_LOG:-warn}"
+# The CRS pack is found next to the configuration file's directory unless
+# told otherwise, and the generated configuration lives in $WORK: point the
+# process at the tree's own pack, or it runs with an empty CRS.
+export PRXWAF_OWASP_RULES_DIR="${PRXWAF_OWASP_RULES_DIR:-$SRC/rules/owasp-crs}"
 
 # ── Config generation ────────────────────────────────────────────────────────
 gen_config() {                      # $1 = paranoia level, $2 = output path, $3 = audit log path
