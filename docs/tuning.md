@@ -51,11 +51,15 @@ not suggested again.
   counts and labels (paths redacted under `[privacy]`), and up to ten sample
   event ids to open on the Security Events page. Client addresses are never
   part of a suggestion.
-- **Impact**: what the change would have done to the window: blocks that the
-  rule caused at most (`crs_rule_override`; an upper bound, as other rules
-  could still have reached the threshold), hits and blocks on the excluded
-  paths (`custom_rule_narrow`), unknown-endpoint violations that stop
-  (`api_add_route`).
+- **Impact** (the suggestion's `impact` object): what the change would have
+  done to the window, plus an `effect` sentence:
+  - `crs_rule_override`: `events_in_window`, `blocks_in_window` and
+    `blocks_avoided_at_most`, the blocks the rule caused (an upper bound, as
+    other rules could still have reached the threshold);
+  - `custom_rule_narrow`: `events_in_window`, and `events_excluded` and
+    `blocks_excluded`, the hits and blocks on the excluded paths;
+  - `api_add_route`: `requests_in_inventory`, `unknown_endpoint_violations`
+    (the violations that stop), `unknown_endpoint_mode` and `mode_after`.
 - **Change**: exactly what applying it does, as JSON.
 
 ## Approval, apply and revert
