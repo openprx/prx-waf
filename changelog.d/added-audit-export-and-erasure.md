@@ -12,7 +12,8 @@
   under the right to read it, and each export's audit row records the sites
   and the redaction. `POST /api/storage/erase` deletes the events of a client
   address or a time range (optionally on one site, with a dry run, and behind
-  two-person approval as `storage.erase`), counts what still matches
+  two-person approval as `storage.erase`; a dry run is never held for
+  approval), counts what still matches
   afterwards, and records it in a new deletion ledger
   (`GET /api/storage/deletions`, migration 0024) that keeps the address only
   as its SHA-256; every retention sweep that deletes rows is recorded there

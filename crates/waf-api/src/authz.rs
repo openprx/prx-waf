@@ -1075,7 +1075,7 @@ pub async fn authorize(State(state): State<Arc<AppState>>, req: Request<Body>, n
     });
 
     match (action, body) {
-        (Some(action), Some(body)) => {
+        (Some(action), Some(body)) if !crate::approvals::changes_nothing(action, &body) => {
             crate::approvals::gate(
                 &state,
                 crate::approvals::Held {

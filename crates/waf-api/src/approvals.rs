@@ -90,6 +90,19 @@ async fn audit(state: &AppState, actor: &str, action: &str, approval: &Approval,
     }
 }
 
+/// Whether a request of the gated `action` changes nothing.
+///
+/// Such a request runs at once without an approval: an erasure dry run, or an
+/// erasure the handler refuses anyway. Decided with the handler's own parsing
+/// of the body.
+#[must_use]
+pub fn changes_nothing(action: &str, body: &[u8]) -> bool {
+    match action {
+        "storage.erase" => crate::storage_ops::EraseRequest::deletes_nothing(body),
+        _ => false,
+    }
+}
+
 /// Hold a request for approval, or run an approved one.
 pub async fn gate(state: &AppState, held: Held<'_>, req: Request<Body>, next: Next) -> Response {
     let method = req.method().as_str().to_owned();

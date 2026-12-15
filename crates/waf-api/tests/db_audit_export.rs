@@ -438,6 +438,17 @@ async fn an_erasure_can_need_a_second_person() -> Fallible<()> {
     let (_, second) = account(&state, &format!("two{t}"), "admin").await?;
     state.db.create_attack_log(attack(&site, ip)).await?;
 
+    // A dry run deletes nothing: it answers at once with the counts.
+    let dry = json!({ "client_ip": ip, "host_code": site, "tables": ["attack_logs"], "dry_run": true });
+    let (status, text) = send(&state, "POST", "/api/storage/erase", &first, Some(dry)).await?;
+    assert_eq!(status, StatusCode::OK, "a dry run is not held: {text}");
+    assert_eq!(json_of(&text)["data"]["tables"][0]["deleted_rows"], 1, "{text}");
+    assert_eq!(count(&state.db, "attack_logs", &site, ip).await?, 1, "nothing deleted");
+    // Neither is a request the handler refuses: the refusal comes at once.
+    let bad = json!({ "client_ip": ip, "host_code": site, "tables": ["audit_log"] });
+    let (status, text) = send(&state, "POST", "/api/storage/erase", &first, Some(bad)).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+
     let body = json!({ "client_ip": ip, "host_code": site, "tables": ["attack_logs"] });
     let (status, text) = send(&state, "POST", "/api/storage/erase", &first, Some(body)).await?;
     assert_eq!(status, StatusCode::ACCEPTED, "{text}");

@@ -151,7 +151,8 @@ enforce, [api-security.md](api-security.md)), `tuning.apply` (applying a
 tuning suggestion, [tuning.md](tuning.md)). Off by default, so a single-administrator install
 cannot lock itself out.
 
-A request for a listed action is checked as usual, then stored instead of run;
+A request for a listed action is checked as usual, then stored instead of run
+(an erasure dry run, which deletes nothing, is not held);
 the answer is `202` with `approval_required: true` and the approval. A
 **different** account that holds the same permission on the same site
 approves it (`POST /api/approvals/{id}/approve`) or rejects it; the requester

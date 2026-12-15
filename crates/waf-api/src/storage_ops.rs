@@ -361,6 +361,17 @@ struct ErasePlan {
 }
 
 impl EraseRequest {
+    /// Whether `body` is an erasure that deletes nothing.
+    ///
+    /// It needs no second person even where `storage.erase` is
+    /// approval-gated: a dry run, or a request the handler refuses before
+    /// touching a row (it answers the refusal at once instead of after an
+    /// approval).
+    #[must_use]
+    pub fn deletes_nothing(body: &[u8]) -> bool {
+        serde_json::from_slice::<Self>(body).map_or(true, |req| req.plan().map_or(true, |plan| plan.dry_run))
+    }
+
     fn plan(&self) -> ApiResult<ErasePlan> {
         let client_ip = self
             .client_ip
