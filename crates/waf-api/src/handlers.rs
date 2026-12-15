@@ -1,5 +1,5 @@
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, Query, State},
 };
 use serde::de::DeserializeOwned;
@@ -12,14 +12,18 @@ use uuid::Uuid;
 
 use waf_storage::models::{
     AttackLogQuery, CreateCertificate, CreateCustomRule, CreateHost, CreateIpRule, CreateLbBackend,
-    CreateSensitivePattern, CreateUrlRule, Host, SecurityEventQuery, UpdateHost, UpsertHotlinkConfig,
+    CreateSensitivePattern, CreateUrlRule, Host, LbBackend, SecurityEventQuery, UpdateCustomRule, UpdateHost,
+    UpdateLbBackend, UpsertHotlinkConfig,
 };
+use waf_storage::repo::CustomRuleWrite;
 
 use waf_common::content_security_config::MIN_BODY_MAX_DATA_BYTES;
 use waf_common::content_type_policy;
-use waf_common::{DefenseConfig, HostConfig};
+use waf_common::{BackendConfig, DefenseConfig, HostConfig, LoadBalanceStrategy, MAX_BACKEND_WEIGHT};
 
+use crate::authz::Access;
 use crate::error::{ApiError, ApiResult};
+use crate::sites::RuntimeApply;
 use crate::state::AppState;
 
 // ─── Response wrapper ─────────────────────────────────────────────────────────
@@ -38,15 +42,29 @@ impl<T: Serialize> ApiResponse<T> {
 
 // ─── Hosts ────────────────────────────────────────────────────────────────────
 
-/// Build the runtime [`HostConfig`] the router serves from a persisted [`Host`].
+/// Build the runtime [`HostConfig`] the proxy serves from a persisted [`Host`]
+/// and the site's `lb_backends` rows.
 ///
-/// Shared by `create_host` and `update_host` so the field mapping — most
-/// importantly `log_only_mode`, whose omission previously left API-configured
-/// log-only hosts silently blocking — cannot drift between the two paths.
+/// The one database projection: the admin API's host and backend writes and
+/// process startup all go through it ([`crate::sites::SiteRuntime`]), so the
+/// field mapping — `log_only_mode`, whose omission once left API-configured
+/// log-only hosts silently blocking, and the backend pool, whose omission left
+/// API-defined pools unused — cannot drift between them.
 ///
-/// This is a deliberately partial projection: fields the admin API does not yet
-/// surface into the runtime (load-balancing, `exclude_url_log`, block page
-/// template, backends) keep their `HostConfig::default()` values.
+/// The pool maps the way a config-file `[[hosts]]` entry maps
+/// ([`waf_common::config::HostEntry::runtime_config`]): the enabled rows of this
+/// site become `backends` ([`backend_pool`]); a non-empty pool turns load
+/// balancing on with the strategy stored in `load_balance_stage`
+/// ([`LoadBalanceStrategy::from_stage`]); an empty one leaves the single
+/// `remote_host`/`remote_port` upstream. The stored `is_enable_load_balance`
+/// column is not consulted: the admin API has never written it, and the pool
+/// alone decides, as it does for a config-file site. Per-backend
+/// `health_check_url` and `health_check_interval_secs` are not used either:
+/// every pool, from either source, is health checked by TCP connect at the
+/// runtime's interval.
+///
+/// Fields the admin API does not surface (`exclude_url_log`, block page
+/// template, `upstream_ssl`) keep their `HostConfig::default()` values.
 ///
 /// `defense_config` is projected from the persisted `defense_json` JSONB column,
 /// field by field ([`defense_config_from_stored`]): a stored config drives the
@@ -54,13 +72,22 @@ impl<T: Serialize> ApiResponse<T> {
 /// its default alone, and `NULL` falls back to `DefenseConfig::default()` —
 /// every detector on, the historical behaviour.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-pub fn host_runtime_config(host: &Host) -> HostConfig {
+pub fn host_runtime_config(host: &Host, backends: &[LbBackend]) -> HostConfig {
     let defense_config = host
         .defense_json
         .as_ref()
         .map_or_else(DefenseConfig::default, |stored| {
             defense_config_from_stored(&host.code, stored)
         });
+    let backends = backend_pool(&host.code, backends);
+    let load_balance_strategy = LoadBalanceStrategy::from_stage(host.load_balance_stage).unwrap_or_else(|| {
+        tracing::warn!(
+            host_code = %host.code,
+            stage = host.load_balance_stage,
+            "load_balance_stage of this host names no strategy; its pool is balanced round robin"
+        );
+        LoadBalanceStrategy::default()
+    });
     HostConfig {
         code: host.code.clone(),
         host: host.host.clone(),
@@ -75,8 +102,104 @@ pub fn host_runtime_config(host: &Host) -> HostConfig {
         start_status: host.start_status,
         log_only_mode: host.log_only_mode,
         defense_config,
+        is_enable_load_balance: !backends.is_empty(),
+        load_balance_strategy,
+        backends,
+        rate_limit: stored_rate_limit(&host.code, host.rate_limit_json.as_ref()),
+        challenge: stored_challenge(&host.code, host.challenge_json.as_ref()),
         ..HostConfig::default()
     }
+}
+
+/// The rate-limit policies stored for site `host_code` (B06).
+///
+/// A document that cannot be read is reported at ERROR and read as no policies: it was not
+/// written by the admin API, which validates what it stores.
+pub fn stored_rate_limit(host_code: &str, stored: Option<&Value>) -> waf_common::rate_limit::RateLimitConfig {
+    let Some(stored) = stored else {
+        return waf_common::rate_limit::RateLimitConfig::default();
+    };
+    serde_json::from_value(stored.clone()).unwrap_or_else(|e| {
+        tracing::error!(
+            host_code,
+            "rate_limit_json of this site cannot be read; its rate-limit policies are not enforced: {e}"
+        );
+        waf_common::rate_limit::RateLimitConfig::default()
+    })
+}
+
+/// The challenge settings stored for site `host_code` (B07).
+///
+/// A document that cannot be read, or holds a value out of bounds, is
+/// reported at ERROR and read as the defaults: the admin API validates what
+/// it stores, so such a document was written by hand.
+pub fn stored_challenge(host_code: &str, stored: Option<&Value>) -> waf_common::challenge::ChallengeConfig {
+    let Some(stored) = stored else {
+        return waf_common::challenge::ChallengeConfig::default();
+    };
+    match serde_json::from_value::<waf_common::challenge::ChallengeConfig>(stored.clone()) {
+        Ok(cfg) => match cfg.validate() {
+            Ok(()) => cfg,
+            Err(e) => {
+                tracing::error!(
+                    host_code,
+                    "challenge_json of this site is out of bounds; the default challenge settings apply: {e}"
+                );
+                waf_common::challenge::ChallengeConfig::default()
+            }
+        },
+        Err(e) => {
+            tracing::error!(
+                host_code,
+                "challenge_json of this site cannot be read; the default challenge settings apply: {e}"
+            );
+            waf_common::challenge::ChallengeConfig::default()
+        }
+    }
+}
+
+/// The live pool of site `host_code` from its `lb_backends` rows.
+///
+/// Only enabled rows of this site count, in creation order (so every path
+/// builds the same pool in the same order, whatever order the rows were read
+/// in). A row the runtime cannot dial — an empty host, a port outside
+/// 1..=65535, written before the admin API checked them — is left out and
+/// reported at WARN; so is a second row for a `host:port` already in the pool.
+/// A weight outside 1..=[`MAX_BACKEND_WEIGHT`] is clamped into it.
+pub fn backend_pool(host_code: &str, rows: &[LbBackend]) -> Vec<BackendConfig> {
+    let mut rows: Vec<&LbBackend> = rows
+        .iter()
+        .filter(|row| row.enabled && row.host_code == host_code)
+        .collect();
+    rows.sort_by_key(|row| (row.created_at, row.id));
+    let mut pool: Vec<BackendConfig> = Vec::with_capacity(rows.len());
+    for row in rows {
+        let host = row.backend_host.trim();
+        let port = u16::try_from(row.backend_port).ok().filter(|port| *port != 0);
+        let (false, Some(port)) = (host.is_empty(), port) else {
+            tracing::warn!(
+                host_code,
+                backend_id = %row.id,
+                "a stored backend of this host has no usable address; it is left out of the pool"
+            );
+            continue;
+        };
+        if pool.iter().any(|b| b.host == host && b.port == port) {
+            tracing::warn!(
+                host_code,
+                backend_id = %row.id,
+                "a stored backend repeats {host}:{port} of this host; the repeat is left out of the pool"
+            );
+            continue;
+        }
+        let weight = u32::try_from(row.weight).unwrap_or(1).clamp(1, MAX_BACKEND_WEIGHT);
+        pool.push(BackendConfig {
+            host: host.to_owned(),
+            port,
+            weight,
+        });
+    }
+    pool
 }
 
 /// Read a stored `defense_json` field by field.
@@ -348,8 +471,13 @@ fn host_write<T: DeserializeOwned>(body: Value) -> ApiResult<T> {
     serde_json::from_value(body).map_err(|error| ApiError::BadRequest(format!("invalid host request: {error}")))
 }
 
-pub async fn list_hosts(State(state): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
-    let hosts = state.db.list_hosts().await?;
+pub async fn list_hosts(
+    State(state): State<Arc<AppState>>,
+    Extension(access): Extension<Access>,
+) -> ApiResult<Json<Value>> {
+    let sites = access.sites();
+    let mut hosts = state.db.list_hosts().await?;
+    hosts.retain(|h| sites.allows(&h.code));
     Ok(Json(json!({ "success": true, "data": hosts })))
 }
 
@@ -371,14 +499,11 @@ pub async fn create_host(State(state): State<Arc<AppState>>, Json(body): Json<Va
     if !(1..=65535).contains(&req.remote_port) {
         return Err(ApiError::BadRequest("remote_port must be between 1 and 65535".into()));
     }
+    check_resolves("remote_host", &req.remote_host).await?;
 
     let host = state.db.create_host(req).await?;
-
-    // Register with router
-    let config = Arc::new(host_runtime_config(&host));
-    state.router.register(&config);
-
-    Ok(Json(json!({ "success": true, "data": host })))
+    let runtime = apply_site(&state, &host.code).await;
+    Ok(Json(json!({ "success": true, "data": host, "runtime": runtime })))
 }
 
 pub async fn update_host(
@@ -398,30 +523,24 @@ pub async fn update_host(
     {
         return Err(ApiError::BadRequest("remote_port must be between 1 and 65535".into()));
     }
+    if let Some(remote_host) = &req.remote_host {
+        check_resolves("remote_host", remote_host).await?;
+    }
 
-    // Fetch old host to unregister from router before update
-
-    let old_host = state
-        .db
-        .get_host(id)
-        .await?
-        .ok_or_else(|| ApiError::NotFound(format!("Host {id} not found")))?;
     let host = state
         .db
         .update_host(id, req)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("Host {id} not found")))?;
-    // Unregister old route, register updated config
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let old_port = old_host.port as u16;
-    state.router.unregister(&old_host.host, old_port);
-    let config = Arc::new(host_runtime_config(&host));
-    state.router.register(&config);
-    Ok(Json(json!({ "success": true, "data": host })))
+    // Re-installs the site from what is now stored: the route moves with it
+    // (the old one is released) and the pool is rebuilt under the stored
+    // strategy.
+    let runtime = apply_site(&state, &host.code).await;
+    Ok(Json(json!({ "success": true, "data": host, "runtime": runtime })))
 }
 
 pub async fn delete_host(State(state): State<Arc<AppState>>, Path(id): Path<Uuid>) -> ApiResult<Json<Value>> {
-    // Fetch host before deleting to get hostname/port for router unregister
+    // Fetch host before deleting to get its code for the runtime
     let host = state
         .db
         .get_host(id)
@@ -431,16 +550,44 @@ pub async fn delete_host(State(state): State<Arc<AppState>>, Path(id): Path<Uuid
     if !deleted {
         return Err(ApiError::NotFound(format!("Host {id} not found")));
     }
-    // Unregister from in-memory router
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let port = host.port as u16;
-    state.router.unregister(&host.host, port);
+    // Take the site off the proxy: its routes (never another site's) and its
+    // backend pool, whose health check stops.
+    state.sites.remove_db_site(&host.code).await;
+    crate::cluster_policy::publish_kind(&state, waf_engine::PolicyKind::Sites).await;
+    // Its own certificate files stop being served.
+    if let Some(certs) = &state.certs {
+        certs.request_reload();
+    }
     // Clear any rules associated with this host
     state.engine.store.allow_ips.clear_host(&host.code);
     state.engine.store.block_ips.clear_host(&host.code);
     state.engine.store.allow_urls.clear_host(&host.code);
     state.engine.store.block_urls.clear_host(&host.code);
     Ok(Json(json!({ "success": true, "data": null })))
+}
+
+/// Install the stored state of site `code` on the live proxy.
+///
+/// The write that preceded this is stored whatever happens here; the answer
+/// says whether it is also live. A failure to read the site back is reported
+/// as not applied, never as applied.
+pub(crate) async fn apply_site(state: &AppState, code: &str) -> RuntimeApply {
+    // A site's `cert_file` / `key_file` are a certificate source of the TLS
+    // listeners; the reload runs in the background and is cheap when nothing
+    // changed.
+    if let Some(certs) = &state.certs {
+        certs.request_reload();
+    }
+    let outcome = state.sites.apply_db_site(&state.db, code).await;
+    // B08: the Main publishes the stored site to the cluster, served or not.
+    crate::cluster_policy::publish_kind(state, waf_engine::PolicyKind::Sites).await;
+    match outcome {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            tracing::error!(host_code = %code, error = %error, "a stored site change could not be applied");
+            RuntimeApply::not_applied(code, "the change is stored but could not be read back to apply it")
+        }
+    }
 }
 
 // ─── Allow IPs ───────────────────────────────────────────────────────────────
@@ -452,9 +599,12 @@ pub struct HostCodeFilter {
 
 pub async fn list_allow_ips(
     State(state): State<Arc<AppState>>,
+    Extension(access): Extension<Access>,
     Query(filter): Query<HostCodeFilter>,
 ) -> ApiResult<Json<Value>> {
-    let rows = state.db.list_allow_ips(filter.host_code.as_deref()).await?;
+    let sites = access.sites();
+    let mut rows = state.db.list_allow_ips(filter.host_code.as_deref()).await?;
+    rows.retain(|r| sites.allows(&r.host_code));
     Ok(Json(json!({ "success": true, "data": rows })))
 }
 
@@ -490,9 +640,12 @@ pub async fn delete_allow_ip(State(state): State<Arc<AppState>>, Path(id): Path<
 
 pub async fn list_block_ips(
     State(state): State<Arc<AppState>>,
+    Extension(access): Extension<Access>,
     Query(filter): Query<HostCodeFilter>,
 ) -> ApiResult<Json<Value>> {
-    let rows = state.db.list_block_ips(filter.host_code.as_deref()).await?;
+    let sites = access.sites();
+    let mut rows = state.db.list_block_ips(filter.host_code.as_deref()).await?;
+    rows.retain(|r| sites.allows(&r.host_code));
     Ok(Json(json!({ "success": true, "data": rows })))
 }
 
@@ -528,9 +681,12 @@ pub async fn delete_block_ip(State(state): State<Arc<AppState>>, Path(id): Path<
 
 pub async fn list_allow_urls(
     State(state): State<Arc<AppState>>,
+    Extension(access): Extension<Access>,
     Query(filter): Query<HostCodeFilter>,
 ) -> ApiResult<Json<Value>> {
-    let rows = state.db.list_allow_urls(filter.host_code.as_deref()).await?;
+    let sites = access.sites();
+    let mut rows = state.db.list_allow_urls(filter.host_code.as_deref()).await?;
+    rows.retain(|r| sites.allows(&r.host_code));
     Ok(Json(json!({ "success": true, "data": rows })))
 }
 
@@ -564,9 +720,12 @@ pub async fn delete_allow_url(State(state): State<Arc<AppState>>, Path(id): Path
 
 pub async fn list_block_urls(
     State(state): State<Arc<AppState>>,
+    Extension(access): Extension<Access>,
     Query(filter): Query<HostCodeFilter>,
 ) -> ApiResult<Json<Value>> {
-    let rows = state.db.list_block_urls(filter.host_code.as_deref()).await?;
+    let sites = access.sites();
+    let mut rows = state.db.list_block_urls(filter.host_code.as_deref()).await?;
+    rows.retain(|r| sites.allows(&r.host_code));
     Ok(Json(json!({ "success": true, "data": rows })))
 }
 
@@ -600,8 +759,10 @@ pub async fn delete_block_url(State(state): State<Arc<AppState>>, Path(id): Path
 
 pub async fn list_attack_logs(
     State(state): State<Arc<AppState>>,
-    Query(query): Query<AttackLogQuery>,
+    Extension(access): Extension<Access>,
+    Query(mut query): Query<AttackLogQuery>,
 ) -> ApiResult<Json<Value>> {
+    query.host_codes = access.sites().host_codes();
     let (logs, total) = state.db.list_attack_logs(&query).await?;
     Ok(Json(json!({
         "success": true,
@@ -616,8 +777,10 @@ pub async fn list_attack_logs(
 
 pub async fn list_security_events(
     State(state): State<Arc<AppState>>,
-    Query(query): Query<SecurityEventQuery>,
+    Extension(access): Extension<Access>,
+    Query(mut query): Query<SecurityEventQuery>,
 ) -> ApiResult<Json<Value>> {
+    query.host_codes = access.sites().host_codes();
     let (events, total) = state.db.list_security_events(&query).await?;
     Ok(Json(json!({
         "success": true,
@@ -665,10 +828,14 @@ pub async fn reload_rules(State(state): State<Arc<AppState>>) -> ApiResult<Json<
 
 pub async fn list_custom_rules(
     State(state): State<Arc<AppState>>,
+    Extension(access): Extension<Access>,
     Query(filter): Query<HostCodeFilter>,
 ) -> ApiResult<Json<Value>> {
-    let rows = state.db.list_custom_rules(filter.host_code.as_deref()).await?;
-    Ok(Json(json!({ "success": true, "data": rows })))
+    let sites = access.sites();
+    let mut rows = state.db.list_custom_rules(filter.host_code.as_deref()).await?;
+    rows.retain(|r| sites.allows(&r.host_code));
+    let data: Vec<Value> = rows.iter().map(|row| custom_rule_json(&state, row)).collect();
+    Ok(Json(json!({ "success": true, "data": data })))
 }
 
 /// A blank script (the admin UI sends `""`) means "no script": store it as
@@ -682,25 +849,342 @@ fn without_blank_script(mut req: CreateCustomRule) -> CreateCustomRule {
     req
 }
 
+/// What this node's engine did with a stored rule (A02), for the API.
+///
+/// `applied: true` means the engine holds the rule at the stored version;
+/// anything else carries the reason.
+fn runtime_json(state: &AppState, row: &waf_storage::models::CustomRule) -> Value {
+    match state.engine.custom_rule_status(&row.id.to_string()) {
+        Some(status) if status.applied && status.version == row.version => json!({
+            "applied": true,
+            "version": status.version,
+            "active": row.enabled,
+        }),
+        Some(status) if status.applied => json!({
+            "applied": false,
+            "version": status.version,
+            "reason": format!(
+                "this node runs version {} of the rule; version {} is stored and has not been loaded here yet",
+                status.version, row.version
+            ),
+        }),
+        Some(status) => json!({
+            "applied": false,
+            "version": status.version,
+            "reason": status.reason,
+        }),
+        None => json!({
+            "applied": false,
+            "version": null,
+            "reason": "this node has not loaded the rule (it was stored by another node, or after the last reload)",
+        }),
+    }
+}
+
+/// A stored rule with its runtime status, and `warnings` when what it does
+/// is not what its action says (A06: `challenge` blocks).
+fn custom_rule_json(state: &AppState, row: &waf_storage::models::CustomRule) -> Value {
+    let mut value = json!(row);
+    if let Some(object) = value.as_object_mut() {
+        object.insert("runtime".to_owned(), runtime_json(state, row));
+        let warnings = action_warnings(&row.action);
+        if !warnings.is_empty() {
+            object.insert("warnings".to_owned(), json!(warnings));
+        }
+    }
+    value
+}
+
+/// What a custom rule's `action` does that its name does not say. For
+/// `challenge` (B07): who is shown the page and who gets the site's
+/// non-interactive policy instead.
+pub fn action_warnings(action: &str) -> Vec<String> {
+    if !action.trim().eq_ignore_ascii_case("challenge") {
+        return Vec::new();
+    }
+    vec![waf_common::challenge::CHALLENGE_ACTION_NOTE.to_owned()]
+}
+
+/// The one check every custom-rule write runs before anything is stored
+/// (A02): the engine's validator, which compiles the conditions and the
+/// script and dry-runs the script. Its message is the `400` answer.
+fn precheck_custom_rule(req: &CreateCustomRule) -> ApiResult<()> {
+    waf_engine::rules::engine::validate_custom_rule(req).map_err(|e| ApiError::BadRequest(e.to_string()))
+}
+
+/// Build the engine form of the row just written, inside the write's
+/// transaction: a row the engine cannot take is rolled back.
+fn engine_form(row: &waf_storage::models::CustomRule) -> Result<waf_engine::CustomRule, String> {
+    waf_engine::CustomRulesEngine::prepare(row).map_err(|e| format!("{e:#}"))
+}
+
+/// `POST /api/custom-rules` — validate, store, apply (A02).
+///
+/// The rule is validated and compiled before anything is stored; an invalid
+/// rule is a `400` with the validator's message and nothing is written. The
+/// stored row is converted to the engine's form inside the insert's
+/// transaction, so a row the engine would not take is rolled back (`422`)
+/// rather than left behind. The answer carries the stored row (with its
+/// `version`) and `runtime`: `applied`, `version`, and `active` (the rule's
+/// `enabled`).
 pub async fn create_custom_rule(
     State(state): State<Arc<AppState>>,
     Json(req): Json<CreateCustomRule>,
 ) -> ApiResult<Json<Value>> {
-    use waf_engine::rules::engine::from_db_rule;
-
     let req = without_blank_script(req);
-    let row = state.db.create_custom_rule(req.clone()).await?;
-    // Hot-add to engine
-    if let Ok(rule) = from_db_rule(&row) {
-        state.engine.custom_rules.add_rule(rule);
+    precheck_custom_rule(&req)?;
+    let mut compiled = None;
+    let row = state
+        .db
+        .create_custom_rule_checked(&req, |row| {
+            compiled = Some(engine_form(row)?);
+            Ok::<(), String>(())
+        })
+        .await?
+        .map_err(|reason| {
+            ApiError::Unprocessable(format!("the engine refused the rule, nothing was stored: {reason}"))
+        })?;
+    if let Some(rule) = compiled {
+        state.engine.custom_rules.upsert_rule(rule, row.version);
     }
     // Cluster: broadcast so workers pick up the new rule on their request path.
     state
         .cluster_broadcast_upsert(waf_engine::cluster_sync::custom_rule_to_rule(&row))
         .await;
-    Ok(Json(json!({ "success": true, "data": row })))
+    Ok(Json(json!({ "success": true, "data": custom_rule_json(&state, &row) })))
 }
 
+/// `PUT /api/custom-rules/{id}` — replace a rule's definition (A02).
+///
+/// The body is the complete definition, as on create, plus an optional
+/// `expected_version`. The new definition is validated before anything is
+/// written; when it is invalid (`400`), when the stored version is not
+/// `expected_version` (`409`), or when the engine refuses the written row
+/// (`422`, rolled back), nothing changes and the previous version stays
+/// stored and enforced. On success the version is incremented, the engine
+/// holds the new version in place of the old one, and the answer is as for
+/// create.
+///
+/// A definition identical to the stored one (as the list returned it, before
+/// any normalisation) changes nothing: no write, no new version, and the
+/// answer says `"changed": false` (A03). That is what makes "open, save
+/// unchanged" a no-op in the editor, also for a stored row the current
+/// validator would no longer accept.
+pub async fn update_custom_rule(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<UpdateCustomRule>,
+) -> ApiResult<Json<Value>> {
+    let expected_version = req.expected_version;
+    if let Some(stored) = state.db.get_custom_rule(id).await?
+        && expected_version.is_none_or(|v| v == stored.version)
+        && same_definition(&stored, &req.rule)
+    {
+        return Ok(Json(json!({
+            "success": true,
+            "changed": false,
+            "data": custom_rule_json(&state, &stored),
+        })));
+    }
+    let rule = without_blank_script(req.rule);
+    precheck_custom_rule(&rule)?;
+    let mut compiled = None;
+    let row = match state
+        .db
+        .update_custom_rule_checked(id, &rule, expected_version, |row| {
+            compiled = Some(engine_form(row)?);
+            Ok::<(), String>(())
+        })
+        .await?
+    {
+        CustomRuleWrite::Written(row) => *row,
+        CustomRuleWrite::NotFound => return Err(ApiError::NotFound(format!("Rule {id} not found"))),
+        CustomRuleWrite::VersionConflict { current } => {
+            return Err(ApiError::Conflict(format!(
+                "rule {id} is at version {current}, not {}; reload it and apply the change again",
+                expected_version.unwrap_or_default()
+            )));
+        }
+        CustomRuleWrite::Refused(reason) => {
+            return Err(ApiError::Unprocessable(format!(
+                "the engine refused the new definition, nothing was changed and the previous version stays \
+                 active: {reason}"
+            )));
+        }
+    };
+    if let Some(rule) = compiled {
+        state.engine.custom_rules.upsert_rule(rule, row.version);
+    }
+    state
+        .cluster_broadcast_upsert(waf_engine::cluster_sync::custom_rule_to_rule(&row))
+        .await;
+    Ok(Json(json!({
+        "success": true,
+        "changed": true,
+        "data": custom_rule_json(&state, &row),
+    })))
+}
+
+/// Whether `req` is the stored rule `row` as written, field by field, with
+/// the defaults a write applies to absent fields. `conditions` compares as
+/// JSON values, so key order and whitespace do not count.
+fn same_definition(row: &waf_storage::models::CustomRule, req: &CreateCustomRule) -> bool {
+    row.host_code == req.host_code
+        && row.name == req.name
+        && row.description == req.description
+        && row.priority == req.priority.unwrap_or(100)
+        && row.enabled == req.enabled.unwrap_or(true)
+        && row.condition_op == req.condition_op.as_deref().unwrap_or("and")
+        && row.conditions == req.conditions
+        && row.action == req.action.as_deref().unwrap_or("block")
+        && row.action_status == req.action_status.unwrap_or(403)
+        && row.action_msg == req.action_msg
+        && row.script == req.script
+}
+
+/// Largest sample body a dry run takes, in bytes.
+const DRY_RUN_MAX_BODY_BYTES: usize = 256 * 1024;
+
+/// The sample request of a dry run (A03).
+#[derive(Debug, Deserialize)]
+pub struct DryRunRequest {
+    #[serde(default = "dry_run_method")]
+    pub method: String,
+    /// Path, optionally with `?query`.
+    #[serde(default = "dry_run_path")]
+    pub path: String,
+    /// Query string without the `?`; appended to one given in `path`.
+    #[serde(default)]
+    pub query: String,
+    /// Header names are matched case-insensitively, as on the request path.
+    #[serde(default)]
+    pub headers: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub body: String,
+    /// Client address; `192.0.2.10` when absent.
+    #[serde(default)]
+    pub client_ip: Option<std::net::IpAddr>,
+}
+
+fn dry_run_method() -> String {
+    "GET".to_owned()
+}
+
+fn dry_run_path() -> String {
+    "/".to_owned()
+}
+
+/// `POST /api/custom-rules/dry-run` body: a complete rule definition, as for
+/// create, and a sample request.
+#[derive(Debug, Deserialize)]
+pub struct CustomRuleDryRun {
+    pub rule: CreateCustomRule,
+    pub request: DryRunRequest,
+}
+
+/// `POST /api/custom-rules/dry-run` — validate a rule and evaluate it against
+/// a sample request without storing anything (A03).
+///
+/// The rule goes through the same validator as create (`400` with its
+/// message) and the same conversion as a stored row (`422`); then the engine
+/// evaluates it alone against the sample request, as the request path does,
+/// with the rule's `enabled` flag ignored. Nothing is stored, loaded or
+/// broadcast, and a script failure is not counted in the metrics. `GeoIP`
+/// fields are empty: the sample has no looked-up location.
+pub async fn dry_run_custom_rule(Json(req): Json<CustomRuleDryRun>) -> ApiResult<Json<Value>> {
+    let rule = without_blank_script(req.rule);
+    precheck_custom_rule(&rule)?;
+    let sample = req.request;
+    if sample.body.len() > DRY_RUN_MAX_BODY_BYTES {
+        return Err(ApiError::BadRequest(format!(
+            "the sample body is {} bytes; a dry run takes at most {DRY_RUN_MAX_BODY_BYTES}",
+            sample.body.len()
+        )));
+    }
+    let now = chrono::Utc::now();
+    let row = waf_storage::models::CustomRule {
+        id: Uuid::nil(),
+        host_code: rule.host_code.clone(),
+        name: rule.name.clone(),
+        description: rule.description.clone(),
+        priority: rule.priority.unwrap_or(100),
+        enabled: true,
+        condition_op: rule.condition_op.clone().unwrap_or_else(|| "and".to_owned()),
+        conditions: rule.conditions.clone(),
+        action: rule.action.clone().unwrap_or_else(|| "block".to_owned()),
+        action_status: rule.action_status.unwrap_or(403),
+        action_msg: rule.action_msg.clone(),
+        script: rule.script.clone(),
+        created_at: now,
+        updated_at: now,
+        version: 0,
+    };
+    let compiled = engine_form(&row)
+        .map_err(|reason| ApiError::Unprocessable(format!("the engine refused the rule: {reason}")))?;
+    let ctx = dry_run_ctx(&rule.host_code, sample);
+    let outcome = waf_engine::CustomRulesEngine::dry_run(&compiled, &ctx);
+    Ok(Json(json!({
+        "success": true,
+        "data": {
+            "matched": outcome.matched,
+            "outcome": outcome.outcome,
+            "detail": outcome.detail,
+            "evaluated": if compiled.script.is_some() { "script" } else { "conditions" },
+            "action_status": row.action_status,
+            "warnings": action_warnings(&row.action),
+            "action": row.action,
+        },
+    })))
+}
+
+/// The request context of a dry-run sample.
+fn dry_run_ctx(host_code: &str, sample: DryRunRequest) -> waf_common::RequestCtx {
+    let (path, inline_query) = match sample.path.split_once('?') {
+        Some((path, query)) => (path.to_owned(), query.to_owned()),
+        None => (sample.path, String::new()),
+    };
+    let query = match (inline_query.is_empty(), sample.query.is_empty()) {
+        (true, _) => sample.query,
+        (false, true) => inline_query,
+        (false, false) => format!("{inline_query}&{}", sample.query),
+    };
+    let headers: std::collections::HashMap<String, String> = sample
+        .headers
+        .into_iter()
+        .map(|(name, value)| (name.trim().to_ascii_lowercase(), value))
+        .collect();
+    let host = headers
+        .get("host")
+        .cloned()
+        .unwrap_or_else(|| "dry-run.invalid".to_owned());
+    let body = sample.body.into_bytes();
+    waf_common::RequestCtx {
+        req_id: "dry-run".to_owned(),
+        client_ip: sample
+            .client_ip
+            .unwrap_or_else(|| std::net::IpAddr::from([192, 0, 2, 10])),
+        client_port: 0,
+        method: sample.method.to_ascii_uppercase(),
+        host: host.clone(),
+        port: 80,
+        path,
+        query,
+        headers,
+        content_length: u64::try_from(body.len()).unwrap_or(u64::MAX),
+        body_preview: body.into(),
+        is_tls: false,
+        host_config: Arc::new(HostConfig {
+            code: host_code.to_owned(),
+            host,
+            ..HostConfig::default()
+        }),
+        geo: None,
+    }
+}
+
+/// `DELETE /api/custom-rules/{id}` — delete a rule and take it off the
+/// engine. The answer names the deleted rule and version and the runtime
+/// result (`applied: true`: the engine no longer holds it).
 pub async fn delete_custom_rule(State(state): State<Arc<AppState>>, Path(id): Path<Uuid>) -> ApiResult<Json<Value>> {
     let rule = state
         .db
@@ -715,19 +1199,27 @@ pub async fn delete_custom_rule(State(state): State<Arc<AppState>>, Path(id): Pa
         .engine
         .custom_rules
         .remove_rule(&rule.host_code, &rule.id.to_string());
+    let still_held = state.engine.custom_rules.status(&rule.id.to_string()).is_some();
     state
         .cluster_broadcast_delete(waf_engine::cluster_sync::SyncedKind::Custom, id)
         .await;
-    Ok(Json(json!({ "success": true, "data": null })))
+    Ok(Json(json!({
+        "success": true,
+        "data": { "id": rule.id, "name": rule.name, "version": rule.version },
+        "runtime": { "applied": !still_held, "removed": !still_held },
+    })))
 }
 
 // ─── Sensitive Patterns ───────────────────────────────────────────────────────
 
 pub async fn list_sensitive_patterns(
     State(state): State<Arc<AppState>>,
+    Extension(access): Extension<Access>,
     Query(filter): Query<HostCodeFilter>,
 ) -> ApiResult<Json<Value>> {
-    let rows = state.db.list_sensitive_patterns(filter.host_code.as_deref()).await?;
+    let sites = access.sites();
+    let mut rows = state.db.list_sensitive_patterns(filter.host_code.as_deref()).await?;
+    rows.retain(|r| sites.allows(&r.host_code));
     Ok(Json(json!({ "success": true, "data": rows })))
 }
 
@@ -797,9 +1289,12 @@ pub async fn upsert_hotlink_config(
 
 pub async fn list_lb_backends(
     State(state): State<Arc<AppState>>,
+    Extension(access): Extension<Access>,
     Query(filter): Query<HostCodeFilter>,
 ) -> ApiResult<Json<Value>> {
-    let rows = state.db.list_lb_backends(filter.host_code.as_deref()).await?;
+    let sites = access.sites();
+    let mut rows = state.db.list_lb_backends(filter.host_code.as_deref()).await?;
+    rows.retain(|r| sites.allows(&r.host_code));
     Ok(Json(json!({ "success": true, "data": rows })))
 }
 
@@ -807,25 +1302,187 @@ pub async fn create_lb_backend(
     State(state): State<Arc<AppState>>,
     Json(req): Json<CreateLbBackend>,
 ) -> ApiResult<Json<Value>> {
+    check_backend_fields(
+        Some(&req.backend_host),
+        Some(req.backend_port),
+        req.weight,
+        req.health_check_interval_secs,
+    )?;
+    check_resolves("backend_host", req.backend_host.trim()).await?;
+    if state.db.get_host_by_code(&req.host_code).await?.is_none() {
+        return Err(ApiError::BadRequest(format!(
+            "host_code {} names no site stored by the admin API",
+            req.host_code
+        )));
+    }
+    check_backend_unique(&state, &req.host_code, None, req.backend_host.trim(), req.backend_port).await?;
+    let req = CreateLbBackend {
+        backend_host: req.backend_host.trim().to_owned(),
+        ..req
+    };
     let row = state.db.create_lb_backend(req).await?;
-    Ok(Json(json!({ "success": true, "data": row })))
+    let runtime = apply_site(&state, &row.host_code).await;
+    Ok(Json(json!({ "success": true, "data": row, "runtime": runtime })))
+}
+
+pub async fn update_lb_backend(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<UpdateLbBackend>,
+) -> ApiResult<Json<Value>> {
+    check_backend_fields(
+        req.backend_host.as_deref(),
+        req.backend_port,
+        req.weight,
+        req.health_check_interval_secs,
+    )?;
+    if let Some(host) = &req.backend_host {
+        check_resolves("backend_host", host.trim()).await?;
+    }
+    let current = state
+        .db
+        .get_lb_backend(id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("Backend {id} not found")))?;
+    let host = req
+        .backend_host
+        .as_deref()
+        .map_or(current.backend_host.as_str(), str::trim);
+    let port = req.backend_port.unwrap_or(current.backend_port);
+    check_backend_unique(&state, &current.host_code, Some(id), host, port).await?;
+    let req = UpdateLbBackend {
+        backend_host: req.backend_host.as_deref().map(|h| h.trim().to_owned()),
+        ..req
+    };
+    let row = state
+        .db
+        .update_lb_backend(id, req)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("Backend {id} not found")))?;
+    let runtime = apply_site(&state, &row.host_code).await;
+    Ok(Json(json!({ "success": true, "data": row, "runtime": runtime })))
 }
 
 pub async fn delete_lb_backend(State(state): State<Arc<AppState>>, Path(id): Path<Uuid>) -> ApiResult<Json<Value>> {
-    let deleted = state.db.delete_lb_backend(id).await?;
-    if !deleted {
-        return Err(ApiError::NotFound(format!("Backend {id} not found")));
+    let row = state
+        .db
+        .delete_lb_backend(id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("Backend {id} not found")))?;
+    let runtime = apply_site(&state, &row.host_code).await;
+    Ok(Json(json!({ "success": true, "data": null, "runtime": runtime })))
+}
+
+/// Refuse, before anything is stored, a backend field the runtime could not
+/// use. `None` is a field the request leaves alone.
+fn check_backend_fields(
+    host: Option<&str>,
+    port: Option<i32>,
+    weight: Option<i32>,
+    health_check_interval_secs: Option<i32>,
+) -> ApiResult<()> {
+    if let Some(host) = host {
+        check_backend_host(host.trim())?;
     }
-    Ok(Json(json!({ "success": true, "data": null })))
+    if let Some(port) = port
+        && !(1..=65535).contains(&port)
+    {
+        return Err(ApiError::BadRequest("backend_port must be between 1 and 65535".into()));
+    }
+    if let Some(weight) = weight
+        && !u32::try_from(weight).is_ok_and(|w| (1..=MAX_BACKEND_WEIGHT).contains(&w))
+    {
+        return Err(ApiError::BadRequest(format!(
+            "weight must be between 1 and {MAX_BACKEND_WEIGHT}"
+        )));
+    }
+    if let Some(interval) = health_check_interval_secs
+        && interval < 1
+    {
+        return Err(ApiError::BadRequest(
+            "health_check_interval_secs must be at least 1".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Refuse, before anything is stored, an upstream or backend host that does
+/// not resolve from this node: the proxy (same process) could not dial it.
+/// An IP literal passes without a lookup. A name that stops resolving later
+/// is handled at run time: the proxy skips it and the health check marks it
+/// down.
+async fn check_resolves(field: &str, host: &str) -> ApiResult<()> {
+    if gateway::upstream_addr::resolve(host, 0).await.is_some() {
+        return Ok(());
+    }
+    Err(ApiError::BadRequest(format!(
+        "{field} {host} does not resolve from this node; nothing was stored"
+    )))
+}
+
+/// A backend host the proxy can dial as `host:port`: a hostname, an IPv4
+/// address, or an IPv6 address in brackets (`[::1]`) — unbracketed, the port
+/// would read as part of the address.
+fn check_backend_host(host: &str) -> ApiResult<()> {
+    let refuse = |why: &str| Err(ApiError::BadRequest(format!("backend_host {why}")));
+    if host.is_empty() {
+        return refuse("must not be empty");
+    }
+    if host.len() > 253 {
+        return refuse("must be at most 253 characters");
+    }
+    if let Some(inner) = host.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
+        return if inner.parse::<std::net::Ipv6Addr>().is_ok() {
+            Ok(())
+        } else {
+            refuse("in brackets must be an IPv6 address")
+        };
+    }
+    if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        return refuse("must put an IPv6 address in brackets, as [::1]");
+    }
+    if !host
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    {
+        return refuse("must be a hostname or an IP address");
+    }
+    Ok(())
+}
+
+/// Refuse a second backend of one site on the same `host:port` (`except` is
+/// the backend being updated).
+async fn check_backend_unique(
+    state: &AppState,
+    host_code: &str,
+    except: Option<Uuid>,
+    host: &str,
+    port: i32,
+) -> ApiResult<()> {
+    let taken = state
+        .db
+        .list_lb_backends(Some(host_code))
+        .await?
+        .iter()
+        .any(|row| Some(row.id) != except && row.backend_host.trim() == host && row.backend_port == port);
+    if taken {
+        return Err(ApiError::BadRequest(format!(
+            "site {host_code} already has a backend on {host}:{port}"
+        )));
+    }
+    Ok(())
 }
 
 // ─── Certificates ─────────────────────────────────────────────────────────────
 
 pub async fn list_certificates(
     State(state): State<Arc<AppState>>,
+    Extension(access): Extension<Access>,
     Query(filter): Query<HostCodeFilter>,
 ) -> ApiResult<Json<Value>> {
-    let rows = state.db.list_certificates(filter.host_code.as_deref()).await?;
+    let sites = access.sites();
+    let mut rows = state.db.list_certificates(filter.host_code.as_deref()).await?;
+    rows.retain(|r| sites.allows(&r.host_code));
     // Don't expose private keys in list response
     let safe: Vec<Value> = rows
         .iter()
@@ -851,7 +1508,7 @@ pub async fn list_certificates(
 
 /// The PEM the TLS listener will actually try to serve for this row.
 ///
-/// `tls_listener::resolve` appends `chain_pem` to `cert_pem` before validating,
+/// `cert_index::CertSources` appends `chain_pem` to `cert_pem` before validating,
 /// so checking `cert_pem` on its own here would wave through an upload whose
 /// intermediate bundle is the broken half and leave the listener to discover it
 /// at the next start. Validation has to see the same bytes serving will.
@@ -874,11 +1531,12 @@ fn require_pem<'a>(value: Option<&'a String>, field: &str) -> ApiResult<&'a str>
 ///
 /// Until this checked anything, the endpoint accepted any two strings, reported
 /// `status: active`, and left the operator believing a certificate was installed.
-/// The listener then skipped the row at startup with a WARN, because Pingora's
-/// `build()` panics on material it cannot load and [`gateway::tls_listener`]
-/// screens for that first — so the upload was not merely unvalidated, it was
-/// *known* to be unusable by the only component that would ever read it, one
-/// restart later and in a log nobody was watching.
+/// The listener then skipped the row with a WARN — so the upload was not
+/// merely unvalidated, it was *known* to be unusable by the only component
+/// that would ever read it, in a log nobody was watching.
+///
+/// The row is served without a restart: the answer's `activation` reloads the
+/// certificate index and reports whether this row now serves a name.
 ///
 /// Rejection is limited to what can never work for anyone: PEM that does not
 /// parse, and a key that is not the certificate's. **Expiry is not a rejection.**
@@ -945,6 +1603,7 @@ pub async fn upload_certificate(
             subject: &facts.subject,
         })
         .await?;
+    crate::cluster_policy::publish_kind(&state, waf_engine::PolicyKind::Certificates).await;
     Ok(Json(json!({
         "success": true,
         "data": {
@@ -956,15 +1615,46 @@ pub async fn upload_certificate(
             "issuer": facts.issuer,
             "subject": facts.subject,
             "warnings": warnings,
-            // Stored is not served. The TLS listener reads this table once,
-            // while Pingora builds the endpoint, and Pingora offers no way to
-            // replace an acceptor's certificate on a running one — so an upload
-            // that reported success and changed nothing on the wire would be
-            // indistinguishable, from here, from one that worked.
-            "activation": "Stored. The proxy's TLS listener reads certificates at startup only; \
-                           run `prx-waf run --upgrade` to serve this one without dropping connections.",
+            "activation": activation(&state, &format!("store:{}", row.id)).await,
         }
     })))
+}
+
+/// Reload the TLS certificate index after a certificate write and say what
+/// the listeners serve now.
+///
+/// `served` is true when the stored row now serves at least one name (or the
+/// default); a row another certificate outranks for every name it covers is
+/// stored and loaded but not served, and `reason` says which.
+async fn activation(state: &AppState, source_id: &str) -> Value {
+    let Some(certs) = &state.certs else {
+        return json!({
+            "served": false,
+            "reason": "this process runs no TLS listener ([proxy] listen_addr_tls is empty and HTTP/3 is off)",
+        });
+    };
+    let report = certs.reload_now().await;
+    if let Some(reason) = report.failed(source_id) {
+        return json!({ "served": false, "reason": reason });
+    }
+    let index = certs.store().snapshot();
+    let served = index.served().into_iter().find(|c| c.id == source_id);
+    served.map_or_else(
+        || {
+            json!({
+                "served": false,
+                "reason": "another certificate is preferred for every name this one covers (one that expires \
+                           later, or a configured file)",
+            })
+        },
+        |cert| {
+            json!({
+                "served": true,
+                "names": cert.covers,
+                "default": index.default_cert().is_some_and(|d| d.id == source_id),
+            })
+        },
+    )
 }
 
 pub async fn delete_certificate(State(state): State<Arc<AppState>>, Path(id): Path<Uuid>) -> ApiResult<Json<Value>> {
@@ -972,6 +1662,11 @@ pub async fn delete_certificate(State(state): State<Arc<AppState>>, Path(id): Pa
     if !deleted {
         return Err(ApiError::NotFound(format!("Certificate {id} not found")));
     }
+    // Stop serving it now rather than at the next poll.
+    if let Some(certs) = &state.certs {
+        certs.reload_now().await;
+    }
+    crate::cluster_policy::publish_kind(&state, waf_engine::PolicyKind::Certificates).await;
     Ok(Json(json!({ "success": true, "data": null })))
 }
 
@@ -1051,7 +1746,7 @@ mod tests {
 
     #[test]
     fn the_chain_is_appended_the_way_the_listener_appends_it() {
-        // Mirrors `tls_listener::resolve`: leaf first, one newline, intermediates
+        // Mirrors `cert_index::CertSources::gather`: leaf first, one newline, intermediates
         // after. Validating the leaf alone would accept a broken bundle.
         let joined = super::served_chain("LEAF\n", Some("  INTERMEDIATE\n"));
         assert_eq!(joined, "LEAF\nINTERMEDIATE\n");
@@ -1166,6 +1861,8 @@ mod tests {
             log_only_mode,
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            rate_limit_json: None,
+            challenge_json: None,
         }
     }
 
@@ -1173,7 +1870,7 @@ mod tests {
     /// User-Agent keeps the header-phase scanner/bot detectors from firing ahead
     /// of the `SQLi` content detector.
     fn malicious_ctx(host: &Host) -> RequestCtx {
-        let host_config = Arc::new(host_runtime_config(host));
+        let host_config = Arc::new(host_runtime_config(host, &[]));
         let mut headers = HashMap::new();
         headers.insert("user-agent".to_string(), "Mozilla/5.0 (logonly-wiring)".to_string());
         RequestCtx {
@@ -1206,7 +1903,7 @@ mod tests {
         let eng = engine().await;
         let host = sample_host(false);
         // Sanity: the projection actually carried the field the bug dropped.
-        assert!(!host_runtime_config(&host).log_only_mode);
+        assert!(!host_runtime_config(&host, &[]).log_only_mode);
         let mut ctx = malicious_ctx(&host);
         let decision = eng.inspect(&mut ctx).await;
         assert!(
@@ -1221,7 +1918,7 @@ mod tests {
     async fn host_runtime_config_carries_log_only_true_downgrades_to_logonly() {
         let eng = engine().await;
         let host = sample_host(true);
-        assert!(host_runtime_config(&host).log_only_mode);
+        assert!(host_runtime_config(&host, &[]).log_only_mode);
         let mut ctx = malicious_ctx(&host);
         let decision = eng.inspect(&mut ctx).await;
         assert!(
@@ -1231,5 +1928,190 @@ mod tests {
         );
         assert!(decision.is_allowed(), "LogOnly must forward (be allowed)");
         assert!(decision.result.is_some(), "the SQLi detection must still be recorded");
+    }
+}
+
+#[cfg(test)]
+mod backend_projection_tests {
+    use super::{backend_pool, check_backend_fields, check_backend_host, host_runtime_config};
+    use chrono::{Duration, Utc};
+    use serde_json::json;
+    use uuid::Uuid;
+    use waf_common::config::HostEntry;
+    use waf_common::{BackendConfig, LoadBalanceStrategy, MAX_BACKEND_WEIGHT};
+    use waf_storage::models::{Host, LbBackend};
+
+    const CODE: &str = "a04site";
+
+    fn host(stage: i32) -> Host {
+        Host {
+            id: Uuid::new_v4(),
+            code: CODE.to_owned(),
+            host: "shop.test".to_owned(),
+            port: 80,
+            ssl: false,
+            guard_status: true,
+            remote_host: "127.0.0.1".to_owned(),
+            remote_port: 9001,
+            remote_ip: None,
+            cert_file: None,
+            key_file: None,
+            remarks: None,
+            start_status: true,
+            exclude_url_log: None,
+            is_enable_load_balance: false,
+            load_balance_stage: stage,
+            defense_json: None,
+            log_only_mode: false,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            rate_limit_json: None,
+            challenge_json: None,
+        }
+    }
+
+    /// A row created `age` seconds before now.
+    fn row(port: i32, weight: i32, enabled: bool, age: i64) -> LbBackend {
+        let at = Utc::now() - Duration::seconds(age);
+        LbBackend {
+            id: Uuid::new_v4(),
+            host_code: CODE.to_owned(),
+            backend_host: "127.0.0.1".to_owned(),
+            backend_port: port,
+            weight,
+            enabled,
+            health_check_url: None,
+            health_check_interval_secs: 30,
+            last_health_check: None,
+            is_healthy: true,
+            created_at: at,
+            updated_at: at,
+        }
+    }
+
+    fn backend(port: u16, weight: u32) -> BackendConfig {
+        BackendConfig {
+            host: "127.0.0.1".to_owned(),
+            port,
+            weight,
+        }
+    }
+
+    #[test]
+    fn stored_backends_become_the_runtime_pool() {
+        let config = host_runtime_config(&host(0), &[row(9002, 1, true, 20), row(9003, 1, true, 10)]);
+        assert!(config.is_enable_load_balance);
+        assert_eq!(config.load_balance_strategy, LoadBalanceStrategy::RoundRobin);
+        assert_eq!(config.backends, vec![backend(9002, 1), backend(9003, 1)]);
+        assert_eq!((config.remote_host.as_str(), config.remote_port), ("127.0.0.1", 9001));
+    }
+
+    #[test]
+    fn no_enabled_backend_leaves_the_single_upstream() {
+        let config = host_runtime_config(&host(1), &[row(9002, 1, false, 10)]);
+        assert!(!config.is_enable_load_balance);
+        assert_eq!(config.backends, Vec::<BackendConfig>::new());
+    }
+
+    /// The same B/C pool from a config-file entry and from the database
+    /// projects to the same runtime pool: the audit's control site (TOML)
+    /// split 10/10 while the database site did not.
+    #[test]
+    fn database_and_config_file_pools_project_alike() {
+        let entry: HostEntry = serde_json::from_value(json!({
+            "host": "shop.test",
+            "port": 80,
+            "remote_host": "127.0.0.1",
+            "remote_port": 9001,
+            "load_balance_strategy": "weighted_round_robin",
+            "backends": [
+                { "host": "127.0.0.1", "port": 9002, "weight": 3 },
+                { "host": "127.0.0.1", "port": 9003 }
+            ]
+        }))
+        .unwrap();
+        let from_file = entry.runtime_config(CODE.to_owned());
+        let from_db = host_runtime_config(
+            &host(LoadBalanceStrategy::WeightedRoundRobin.stage()),
+            &[row(9002, 3, true, 20), row(9003, 1, true, 10)],
+        );
+        assert_eq!(from_db.backends, from_file.backends);
+        assert_eq!(from_db.load_balance_strategy, from_file.load_balance_strategy);
+        assert_eq!(from_db.is_enable_load_balance, from_file.is_enable_load_balance);
+        assert_eq!(
+            (from_db.host.as_str(), from_db.port, from_db.remote_port),
+            (from_file.host.as_str(), from_file.port, from_file.remote_port)
+        );
+    }
+
+    #[test]
+    fn pool_order_is_creation_order_whatever_the_read_order() {
+        let older = row(9002, 5, true, 20);
+        let newer = row(9003, 1, true, 10);
+        let a = backend_pool(CODE, &[older.clone(), newer.clone()]);
+        let b = backend_pool(CODE, &[newer, older]);
+        assert_eq!(a, b);
+        assert_eq!(a.first().map(|b| b.port), Some(9002));
+    }
+
+    #[test]
+    fn unusable_repeated_and_foreign_rows_are_left_out() {
+        let mut foreign = row(9004, 1, true, 5);
+        foreign.host_code = "other".to_owned();
+        let mut blank = row(9005, 1, true, 4);
+        blank.backend_host = "  ".to_owned();
+        let pool = backend_pool(
+            CODE,
+            &[
+                row(9002, 1, true, 30),
+                row(9002, 1, true, 20),
+                row(0, 1, true, 10),
+                row(70_000, 1, true, 9),
+                foreign,
+                blank,
+            ],
+        );
+        assert_eq!(pool, vec![backend(9002, 1)]);
+    }
+
+    #[test]
+    fn weights_are_clamped_into_range() {
+        let pool = backend_pool(CODE, &[row(9002, 0, true, 20), row(9003, i32::MAX, true, 10)]);
+        assert_eq!(pool, vec![backend(9002, 1), backend(9003, MAX_BACKEND_WEIGHT)]);
+    }
+
+    #[test]
+    fn stages_map_to_strategies_and_back() {
+        for strategy in [
+            LoadBalanceStrategy::RoundRobin,
+            LoadBalanceStrategy::WeightedRoundRobin,
+            LoadBalanceStrategy::IpHash,
+            LoadBalanceStrategy::LeastConnections,
+        ] {
+            assert_eq!(LoadBalanceStrategy::from_stage(strategy.stage()), Some(strategy));
+            let config = host_runtime_config(&host(strategy.stage()), &[row(9002, 1, true, 1)]);
+            assert_eq!(config.load_balance_strategy, strategy);
+        }
+        let unknown = host_runtime_config(&host(42), &[row(9002, 1, true, 1)]);
+        assert_eq!(unknown.load_balance_strategy, LoadBalanceStrategy::RoundRobin);
+    }
+
+    #[test]
+    fn backend_writes_are_checked_before_they_are_stored() {
+        assert!(check_backend_fields(Some("10.0.0.2"), Some(8080), Some(1), Some(30)).is_ok());
+        assert!(check_backend_fields(None, None, None, None).is_ok());
+        assert!(check_backend_fields(None, Some(0), None, None).is_err());
+        assert!(check_backend_fields(None, Some(65_536), None, None).is_err());
+        assert!(check_backend_fields(None, None, Some(0), None).is_err());
+        assert!(check_backend_fields(None, None, Some(-3), None).is_err());
+        assert!(check_backend_fields(None, None, Some(10_001), None).is_err());
+        assert!(check_backend_fields(None, None, None, Some(0)).is_err());
+
+        for good in ["origin.internal", "10.0.0.2", "[::1]", "a-b_c.example"] {
+            assert!(check_backend_host(good).is_ok(), "{good}");
+        }
+        for bad in ["", "::1", "[nope]", "a b", "a/b", "user@host", &"a".repeat(254)] {
+            assert!(check_backend_host(bad).is_err(), "{bad:?}");
+        }
     }
 }

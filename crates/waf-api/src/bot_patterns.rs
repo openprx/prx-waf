@@ -1,6 +1,6 @@
 //! Admin API for operator-managed bot detection patterns.
 //!
-//! # Why every route here is admin-only, reads included
+//! # Why reads here need a global role, not just a login
 //!
 //! A bot pattern is a detection signature. Handing the list to any
 //! authenticated account tells the reader exactly which User-Agents are caught
@@ -292,6 +292,8 @@ pub async fn test_bot_pattern(
 /// row *was* stored, and the next reload or restart picks it up. Returning an
 /// error would tell the operator the change failed when it did not.
 async fn reload(state: &Arc<AppState>) {
+    // B08: the Main publishes the stored pattern set to the cluster.
+    crate::cluster_policy::publish_kind(state, waf_engine::PolicyKind::BotPatterns).await;
     if let Err(e) = state.engine.reload_bot_patterns().await {
         tracing::error!(
             "bot pattern written but the running engine could not reload it: {e} — \

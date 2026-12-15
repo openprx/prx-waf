@@ -110,7 +110,7 @@ impl UpstreamTimeouts {
     // | `total_connect_ms`          | `connect_timeout`      | exact    |
     // | `connect_ms`                | `connect_timeout` only when `total_connect_ms` is unset — see [`Self::reqwest_connect_timeout`] |
     // | `read_ms`                   | `read_timeout`         | exact    |
-    // | `write_ms`                  | —                      | **not enforced** |
+    // | `write_ms`                  | —                      | **refused** (config) |
     // | `idle_ms`                   | `pool_idle_timeout`    | exact, but the *default* differs — see [`Self::apply_to_reqwest`] |
     // | `stream_exempt`             | a second client        | read only (there is no write timer to exempt) |
 
@@ -146,9 +146,10 @@ impl UpstreamTimeouts {
     ///
     /// reqwest 0.13 has no write timeout — neither on `ClientBuilder` nor on
     /// `RequestBuilder` (`reqwest-0.13.4/src/async_impl/request.rs:294` offers
-    /// only a total per-request deadline) — so `write_ms` is silently absent
-    /// from the H3 data path. The caller logs this once at startup rather than
-    /// letting an operator believe a bound is in force that is not.
+    /// only a total per-request deadline) — so `write_ms` cannot bound the H3
+    /// data path. `AppConfig::validate` refuses it while HTTP/3 is enabled, and
+    /// the H3 listener refuses to start with it, rather than let an operator
+    /// believe a bound is in force that is not.
     pub const fn reqwest_unenforced(&self) -> Option<&'static str> {
         if self.write.is_some() { Some("write_ms") } else { None }
     }

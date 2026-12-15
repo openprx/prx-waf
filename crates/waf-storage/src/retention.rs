@@ -60,6 +60,7 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
+use waf_common::metrics::{self, RetentionTableLabel};
 
 use crate::db::Database;
 use crate::error::StorageError;
@@ -120,6 +121,23 @@ impl RetentionTable {
             Self::RefreshTokens => "refresh_tokens",
             Self::NotificationLog => "notification_log",
             Self::RequestStats => "request_stats",
+        }
+    }
+
+    /// The `table` label this table's deletes are counted under in
+    /// `prxwaf_retention_deleted_rows_total`.
+    #[must_use]
+    pub const fn metric_label(self) -> RetentionTableLabel {
+        match self {
+            Self::SemanticObservations => RetentionTableLabel::SemanticObservations,
+            Self::SecurityEvents => RetentionTableLabel::SecurityEvents,
+            Self::AttackLogs => RetentionTableLabel::AttackLogs,
+            Self::AuditLog => RetentionTableLabel::AuditLog,
+            Self::CrowdsecEvents => RetentionTableLabel::CrowdsecEvents,
+            Self::CrowdsecDecisions => RetentionTableLabel::CrowdsecDecisions,
+            Self::RefreshTokens => RetentionTableLabel::RefreshTokens,
+            Self::NotificationLog => RetentionTableLabel::NotificationLog,
+            Self::RequestStats => RetentionTableLabel::RequestStats,
         }
     }
 
@@ -246,6 +264,25 @@ impl RetentionTable {
                 "DELETE FROM request_stats WHERE ctid IN \
                  (SELECT ctid FROM request_stats WHERE period_start < $1 LIMIT $2)"
             }
+        }
+    }
+}
+
+impl RetentionTable {
+    /// The rows a sweep up to the cutoff `$1` left behind, for the deletion
+    /// ledger: the same predicate as [`Self::delete_batch_sql`], counted. Not
+    /// zero only when a sweep stopped at its batch cap.
+    pub(crate) const fn remaining_sql(self) -> &'static str {
+        match self {
+            Self::SemanticObservations => "SELECT count(*) AS n FROM semantic_observations WHERE created_at < $1",
+            Self::SecurityEvents => "SELECT count(*) AS n FROM security_events WHERE created_at < $1",
+            Self::AttackLogs => "SELECT count(*) AS n FROM attack_logs WHERE created_at < $1",
+            Self::AuditLog => "SELECT count(*) AS n FROM audit_log WHERE created_at < $1",
+            Self::CrowdsecEvents => "SELECT count(*) AS n FROM crowdsec_events WHERE created_at < $1",
+            Self::CrowdsecDecisions => "SELECT count(*) AS n FROM crowdsec_decisions WHERE expires_at < $1",
+            Self::RefreshTokens => "SELECT count(*) AS n FROM refresh_tokens WHERE (expires_at < $1 OR revoked = TRUE)",
+            Self::NotificationLog => "SELECT count(*) AS n FROM notification_log WHERE created_at < $1",
+            Self::RequestStats => "SELECT count(*) AS n FROM request_stats WHERE period_start < $1",
         }
     }
 }
@@ -474,12 +511,15 @@ pub async fn run_retention_loop<F, Fut>(
                     retention_days = policy.retention_days,
                     "Retention sweep deleted 0 rows"
                 ),
-                Ok(deleted) => info!(
-                    table,
-                    deleted,
-                    retention_days = policy.retention_days,
-                    "Retention sweep deleted expired rows"
-                ),
+                Ok(deleted) => {
+                    metrics::record_retention_deleted(policy.table.metric_label(), deleted);
+                    info!(
+                        table,
+                        deleted,
+                        retention_days = policy.retention_days,
+                        "Retention sweep deleted expired rows"
+                    );
+                }
                 Err(e) => warn!(
                     table,
                     retention_days = policy.retention_days,
@@ -571,6 +611,17 @@ mod tests {
     }
 
     // ─── Table metadata ───────────────────────────────────────────────────────
+
+    #[test]
+    fn the_ledger_count_uses_the_delete_predicate() {
+        for table in RetentionTable::ALL {
+            let delete = table.delete_batch_sql();
+            let count = table.remaining_sql();
+            assert!(count.starts_with(&format!("SELECT count(*) AS n FROM {} WHERE", table.name())));
+            let predicate = count.split(" WHERE ").nth(1).unwrap_or_default();
+            assert!(delete.contains(predicate), "{table:?}: {predicate}");
+        }
+    }
 
     #[test]
     fn every_table_has_a_distinct_name_key_and_statement() {

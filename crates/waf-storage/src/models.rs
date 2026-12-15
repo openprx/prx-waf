@@ -2,7 +2,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 use uuid::Uuid;
-use waf_common::DefenseConfig;
+use waf_common::{DefenseConfig, LoadBalanceStrategy};
 
 /// Host / site configuration
 #[allow(clippy::struct_excessive_bools)]
@@ -28,6 +28,15 @@ pub struct Host {
     pub log_only_mode: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// Rate-limit policies (B06), as `waf_common::rate_limit::RateLimitConfig`.
+    /// Never serialised: it holds identity secrets, and the admin API serves it
+    /// only through `GET /api/hosts/{code}/rate-limits`, masked.
+    #[serde(skip_serializing, default)]
+    pub rate_limit_json: Option<serde_json::Value>,
+    /// Challenge settings (B07), as `waf_common::challenge::ChallengeConfig`.
+    /// Served through `GET /api/challenge/{host_code}`.
+    #[serde(skip_serializing, default)]
+    pub challenge_json: Option<serde_json::Value>,
 }
 
 /// IP allowlist entry
@@ -110,6 +119,11 @@ pub struct SecurityEvent {
     pub detail: Option<String>,
     pub geo_info: Option<serde_json::Value>,
     pub created_at: DateTime<Utc>,
+    /// The operator's label (`true_positive` / `false_positive`, C06). Only
+    /// the event list reads it; absent elsewhere.
+    #[sqlx(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 /// SSL Certificate entry
@@ -150,6 +164,15 @@ pub struct CustomRule {
     pub script: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// Incremented by every write that changes the rule (A02). Defaults to 1
+    /// when absent, so a row serialised by a node from before the column (a
+    /// cluster payload) still decodes.
+    #[serde(default = "first_custom_rule_version")]
+    pub version: i32,
+}
+
+const fn first_custom_rule_version() -> i32 {
+    1
 }
 
 /// Sensitive pattern entry
@@ -221,6 +244,18 @@ pub struct UpdateBotPattern {
 /// identifies a host by its code (`HostConfig::code`), the 0007 schema keys this
 /// table by the `hosts` UUID, and the engine needs the code. Doing the join here
 /// keeps that translation in one place.
+/// One kept earlier generation of a cluster policy kind (B03,
+/// `policy_history`): what a rollback restores.
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct PolicyHistoryRow {
+    pub id: i64,
+    pub kind: String,
+    pub generation: i64,
+    /// The registry entries of the kind, as a JSON array.
+    pub rules: serde_json::Value,
+    pub created_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct RuleOverride {
     pub id: i32,
@@ -322,6 +357,11 @@ pub struct CreateHost {
     /// (every detector on), preserving the historical default.
     #[serde(default)]
     pub defense_config: Option<DefenseConfig>,
+    /// How the site's backend pool (`lb_backends`) is balanced; the same key
+    /// and values as `load_balance_strategy` in a config-file `[[hosts]]`
+    /// entry. Stored in `load_balance_stage`. `None` stores round robin.
+    #[serde(default)]
+    pub load_balance_strategy: Option<LoadBalanceStrategy>,
 }
 
 /// Update host request
@@ -343,6 +383,10 @@ pub struct UpdateHost {
     /// unchanged (COALESCE); `Some(cfg)` overwrites it.
     #[serde(default)]
     pub defense_config: Option<DefenseConfig>,
+    /// How the site's backend pool is balanced. `None` leaves the stored
+    /// value unchanged.
+    #[serde(default)]
+    pub load_balance_strategy: Option<LoadBalanceStrategy>,
 }
 
 /// Create IP rule request
@@ -372,6 +416,10 @@ pub struct AttackLogQuery {
     pub iso_code: Option<String>,
     pub page: Option<i64>,
     pub page_size: Option<i64>,
+    /// Restrict to these sites (set by the API from the caller's grants,
+    /// never from the query string). `None` is every site.
+    #[serde(skip)]
+    pub host_codes: Option<Vec<String>>,
 }
 
 /// Create security event (used internally by the engine)
@@ -409,6 +457,15 @@ pub struct SemanticObservation {
     pub schema_version: i32,
     pub observations: serde_json::Value,
     pub created_at: DateTime<Utc>,
+    /// The family that decided the verdict (B05; `None` before 0022).
+    #[sqlx(default)]
+    pub primary_family: Option<String>,
+    /// Whether a block could enforce (B05; `None` before 0022).
+    #[sqlx(default)]
+    pub enforce_safe: Option<bool>,
+    /// What the request path did: `block` / `log` / `none` (B05).
+    #[sqlx(default)]
+    pub effective_action: Option<String>,
 }
 
 /// Create-request for a [`SemanticObservation`].
@@ -425,6 +482,12 @@ pub struct CreateSemanticObservation {
     pub pipeline: String,
     pub schema_version: i32,
     pub observations: serde_json::Value,
+    /// The family that decided the verdict, if any (B05).
+    pub primary_family: Option<String>,
+    /// Whether a block could enforce (B05).
+    pub enforce_safe: bool,
+    /// What the request path did: `block` / `log` / `none` (B05).
+    pub effective_action: String,
 }
 
 /// Query parameters for listing [`SemanticObservation`] rows.
@@ -456,6 +519,90 @@ pub struct SemanticObservationFilter {
     pub to: Option<DateTime<Utc>>,
     pub page: Option<i64>,
     pub page_size: Option<i64>,
+    /// Restrict to these sites (set by the API from the caller's grants,
+    /// never from the query string). `None` is every site.
+    #[serde(skip)]
+    pub host_codes: Option<Vec<String>>,
+}
+
+/// Filter of the semantic tuning hit list (B05): observations the lane
+/// recommended acting on (`block` or `log`), with their label.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SemanticHitFilter {
+    pub host_code: Option<String>,
+    pub family: Option<String>,
+    /// `true_positive`, `false_positive` or `unlabelled`.
+    pub label: Option<String>,
+    /// `shadow` (the request was not blocked) or `enforced` (it was).
+    pub outcome: Option<String>,
+    /// Look-back window in hours (default 24, at most 2160).
+    pub hours: Option<i64>,
+    pub page: Option<i64>,
+    pub page_size: Option<i64>,
+}
+
+/// One semantic hit with its label (B05).
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct SemanticHit {
+    pub id: Uuid,
+    pub host_code: String,
+    pub client_ip: String,
+    pub req_id: String,
+    pub scope: String,
+    pub request_score: i16,
+    pub recommendation: String,
+    pub degraded: bool,
+    pub observations: serde_json::Value,
+    pub created_at: DateTime<Utc>,
+    pub family: Option<String>,
+    pub enforce_safe: Option<bool>,
+    pub effective_action: Option<String>,
+    pub label: Option<String>,
+    pub label_note: Option<String>,
+    pub labelled_by: Option<String>,
+    pub labelled_at: Option<DateTime<Utc>>,
+}
+
+/// Hits of one site and family over a window, with their labels (B05).
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct SemanticHitSummary {
+    pub host_code: String,
+    pub family: String,
+    pub hits: i64,
+    /// The lane recommended a block.
+    pub recommended_block: i64,
+    /// The request path blocked.
+    pub enforced: i64,
+    /// Recommended a block or a log, and the request went through.
+    pub shadow: i64,
+    pub true_positive: i64,
+    pub false_positive: i64,
+}
+
+/// The fields of a stored observation the policy replay reads (B05).
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct SemanticReplayRow {
+    pub id: Uuid,
+    pub host_code: String,
+    pub client_ip: String,
+    pub recommendation: String,
+    pub family: Option<String>,
+    pub enforce_safe: Option<bool>,
+    pub label: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// One version of the staged semantic policy (B05).
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct SemanticPolicyVersion {
+    pub id: i64,
+    pub parent_id: i64,
+    pub entries: serde_json::Value,
+    pub action: String,
+    pub reason: String,
+    pub created_by: String,
+    pub rolled_back_to: Option<i64>,
+    pub created_at: DateTime<Utc>,
 }
 
 /// A grouped `(label, count)` tally used by the observation panel's shadow
@@ -477,6 +624,10 @@ pub struct SecurityEventQuery {
     pub iso_code: Option<String>,
     pub page: Option<i64>,
     pub page_size: Option<i64>,
+    /// Restrict to these sites (set by the API from the caller's grants,
+    /// never from the query string). `None` is every site.
+    #[serde(skip)]
+    pub host_codes: Option<Vec<String>>,
 }
 
 /// Create custom rule request
@@ -493,6 +644,19 @@ pub struct CreateCustomRule {
     pub action_status: Option<i32>,
     pub action_msg: Option<String>,
     pub script: Option<String>,
+}
+
+/// Update custom rule request (A02).
+///
+/// The complete new definition, plus the version it was based on. When
+/// `expected_version` is given and the stored rule has moved on, the update is
+/// refused and nothing changes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateCustomRule {
+    #[serde(flatten)]
+    pub rule: CreateCustomRule,
+    #[serde(default)]
+    pub expected_version: Option<i32>,
 }
 
 /// Create sensitive pattern request
@@ -523,6 +687,19 @@ pub struct CreateLbBackend {
     pub host_code: String,
     pub backend_host: String,
     pub backend_port: i32,
+    pub weight: Option<i32>,
+    pub enabled: Option<bool>,
+    pub health_check_url: Option<String>,
+    pub health_check_interval_secs: Option<i32>,
+}
+
+/// Update LB backend request. Every field is optional; `None` leaves the
+/// stored value unchanged. The host a backend belongs to cannot be changed:
+/// delete it and create it under the other host.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateLbBackend {
+    pub backend_host: Option<String>,
+    pub backend_port: Option<i32>,
     pub weight: Option<i32>,
     pub enabled: Option<bool>,
     pub health_check_url: Option<String>,
@@ -571,9 +748,22 @@ pub struct AdminUser {
     /// Highest TOTP step number already consumed (replay protection).
     #[serde(skip_serializing)]
     pub totp_last_step: i64,
+    /// Wrong second-factor codes in a row since the last correct one or lock.
+    #[serde(skip_serializing)]
+    pub totp_failed_attempts: i32,
+    /// Second-factor attempts are refused until then.
+    #[serde(skip_serializing)]
+    pub totp_locked_until: Option<DateTime<Utc>>,
     pub last_login: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// `local` (password) or `oidc` (the configured `OpenID` Connect provider).
+    pub auth_source: String,
+    /// Issuer of the OIDC identity this account is bound to.
+    pub oidc_issuer: Option<String>,
+    /// Subject of the OIDC identity this account is bound to.
+    #[serde(skip_serializing)]
+    pub oidc_subject: Option<String>,
 }
 
 /// Refresh token entry
@@ -796,6 +986,8 @@ pub struct AuditLogEntry {
     pub detail: Option<serde_json::Value>,
     pub ip_addr: Option<String>,
     pub created_at: DateTime<Utc>,
+    /// The site the call was about; `None` for a call that is not about one.
+    pub host_code: Option<String>,
 }
 
 /// Query parameters for audit log listing
@@ -805,6 +997,10 @@ pub struct AuditLogQuery {
     pub action: Option<String>,
     pub page: Option<i64>,
     pub page_size: Option<i64>,
+    /// Restrict to these sites (set by the API from the caller's grants,
+    /// never from the query string). `None` is every site.
+    #[serde(skip)]
+    pub host_codes: Option<Vec<String>>,
 }
 
 // ─── Phase 6: CrowdSec ────────────────────────────────────────────────────────

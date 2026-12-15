@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
@@ -253,6 +253,40 @@ pub struct NodeInfo {
 pub struct RuleSyncRequest {
     /// Worker's current rule registry version
     pub current_version: u64,
+    /// The worker's applied policy: the Main session it last synced from, the
+    /// generation it applied per kind, and the digest of its effective policy
+    /// per kind (B08). It is the worker's acknowledgement, and it tells the
+    /// Main when only a full snapshot can bring the worker level. Absent from
+    /// a pre-B08 worker, which the Main then serves by version alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<PolicyAck>,
+}
+
+/// A node's applied policy, sent as its acknowledgement (B08).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyAck {
+    /// The Main session the generations were issued in; empty when this node
+    /// has applied nothing from any Main.
+    #[serde(default)]
+    pub session: String,
+    /// Applied generation per policy kind.
+    #[serde(default)]
+    pub generations: BTreeMap<String, u64>,
+    /// SHA-256 (hex) of the effective policy per kind.
+    #[serde(default)]
+    pub digests: BTreeMap<String, String>,
+}
+
+/// The Main's policy position stamped on every rule-sync message (B08).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyStamp {
+    /// Random id of the Main's current tenure. A new process or a newly
+    /// elected Main starts a new session, and a worker synced from another
+    /// session is sent a full snapshot.
+    pub session: String,
+    /// Generation per policy kind after this message applies.
+    #[serde(default)]
+    pub generations: BTreeMap<String, u64>,
 }
 
 /// Main's reply carrying either an incremental diff or a full lz4-compressed snapshot
@@ -264,6 +298,10 @@ pub struct RuleSyncResponse {
     pub changes: Vec<RuleChange>,
     /// lz4-compressed JSON of Vec<Rule> (empty when `sync_type` == Incremental)
     pub snapshot_lz4: Vec<u8>,
+    /// The Main's session and per-kind generations after this message (B08).
+    /// Absent from a pre-B08 Main.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<PolicyStamp>,
 }
 
 /// Whether a rule sync is incremental or a full snapshot

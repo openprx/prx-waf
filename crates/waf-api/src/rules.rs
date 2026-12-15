@@ -1,6 +1,6 @@
 //! Admin API for the OWASP CRS rule registry and the per-rule override layer.
 //!
-//! # Why every route here is admin-only, reads included
+//! # Why reads here need a global role, not just a login
 //!
 //! `GET /api/rules/registry` is a complete inventory of what this WAF inspects:
 //! every rule id, the surface it reads, the paranoia level that switches it on,
@@ -43,7 +43,7 @@ use axum::{Json, http::StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use waf_engine::checks::owasp::{LoadSummary, RuleDescriptor, RuleState};
+use waf_engine::checks::owasp::{LoadSummary, RuleDescriptor, RulePackInfo, RuleState};
 use waf_storage::models::{CreateRuleOverride, RuleOverride, UpdateRuleOverride};
 
 use crate::error::{ApiError, ApiResult};
@@ -94,6 +94,31 @@ fn override_json(row: &RuleOverride, known_rule: bool) -> Value {
             .map_or("invalid", RuleState::as_str),
         "created_at": row.created_at,
         "updated_at": row.updated_at,
+    })
+}
+
+/// The identity of the loaded rule pack (A10): where it came from, its
+/// digest, its manifest, and the status the readiness probe acts on.
+///
+/// `degraded` in [`summary_json`] predates this and counts every rejected
+/// rule, including the ones the engine cannot evaluate by design; `status`
+/// here is the pack-level verdict and is what `GET /ready` uses.
+pub(crate) fn pack_json(pack: &RulePackInfo, ready: bool) -> Value {
+    json!({
+        "source": pack.source.as_str(),
+        "path": pack.path.as_ref().map(|p| p.display().to_string()),
+        "digest": pack.digest,
+        "files": pack.files,
+        "manifest": pack.manifest.as_ref().map(|m| json!({
+            "name": m.name,
+            "upstream": m.upstream,
+            "declared": m.declared,
+            "request_rules": m.request_rules,
+            "response_rules": m.response_rules,
+        })),
+        "status": pack.status.as_str(),
+        "problems": pack.problems,
+        "ready": ready,
     })
 }
 
@@ -208,6 +233,7 @@ pub async fn rules_registry(
         "data": {
             "scope": { "host_code": q.host },
             "summary": summary,
+            "pack": pack_json(owasp.pack(), state.engine.rule_pack_ready()),
             "rules": rules.iter().map(rule_json).collect::<Vec<_>>(),
         }
     })))
@@ -335,6 +361,8 @@ pub async fn reload_rules_overrides(State(state): State<Arc<AppState>>) -> ApiRe
 /// it was not — but the response carries `applied: false`, so they are not told
 /// it is live either.
 async fn reload(state: &Arc<AppState>) -> Option<waf_engine::OverrideLoadReport> {
+    // B08: the Main publishes the stored override set to the cluster.
+    crate::cluster_policy::publish_kind(state, waf_engine::PolicyKind::RuleOverrides).await;
     match state.engine.reload_rule_overrides().await {
         Ok(report) => Some(report),
         Err(e) => {

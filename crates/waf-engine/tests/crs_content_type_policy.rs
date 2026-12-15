@@ -866,7 +866,7 @@ async fn two_charset_parameters_are_refused_by_crs_920530() -> TestResult {
 #[tokio::test]
 async fn the_policy_rules_are_scored_crs_rules() -> TestResult {
     let shipped = shipped_config()?;
-    let check = OWASPCheck::new();
+    let check = OWASPCheck::from_config(&shipped.owasp);
     for id in ["CRS-920420", "920420", "CRS-920480", "920480", "CRS-920530", "920530"] {
         assert!(check.knows_rule(id), "`prx-waf rules disable {id}` resolves the rule");
     }

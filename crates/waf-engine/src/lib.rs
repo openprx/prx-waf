@@ -1,5 +1,7 @@
+pub mod api_schema;
 pub mod audit_log;
 pub mod block_page;
+pub mod challenge;
 pub mod checker;
 pub mod checks;
 pub mod community;
@@ -8,7 +10,9 @@ pub mod detection_sink;
 pub mod engine;
 pub mod geoip;
 pub mod geoip_updater;
+pub mod manifest;
 pub mod plugins;
+pub mod rule_pack;
 pub mod rules;
 pub mod semantic_sink;
 
@@ -18,8 +22,9 @@ pub use checks::{
     AntiHotlinkCheck, BUILTIN_BAD_BOTS, BUILTIN_GOOD_BOTS, BotAction, BotCheck, BotMatch, BotPatternError,
     BotPatternLoadReport, BuiltinBotRule, ContentInspectionState, ContentSecuritySubsystem, ContentVerdict,
     EnforcementMode, GeoCheck, GeoRule, GeoRuleMode, InspectionScope, Lane1BodyBudget, MAX_USER_PATTERN_LEN,
-    MAX_USER_PATTERNS, OWASPCheck, OverrideLoadReport, RuleDescriptor, RuleOverrideError, RuleOverrideSpec, RuleState,
-    RuleToggles, RuntimeContentSecurityConfig, SemanticAction, SemanticRuleInfo, SemanticRuleSource, SemanticVerdict,
+    MAX_USER_PATTERNS, OWASPCheck, OverrideLoadReport, PackManifest, RuleDescriptor, RuleOverrideError,
+    RuleOverrideSpec, RulePackInfo, RulePackSource, RulePackStatus, RuleState, RuleToggles,
+    RuntimeContentSecurityConfig, SemanticAction, SemanticRuleInfo, SemanticRuleSource, SemanticVerdict,
     SensitiveCheck, UserBotPattern, lane1_body_skips, semantic_rule_inventory, user_rule_id, validate_user_pattern,
 };
 pub use community::{
@@ -33,9 +38,11 @@ pub use crowdsec::{
 pub use engine::{WafEngine, WafEngineConfig};
 pub use geoip::{GeoIpService, cache_policy_from_str};
 pub use geoip_updater::{UpdateResult, XdbUpdater, spawn_auto_updater};
+pub use manifest::{CapabilityManifest, CrsCounts, Lane2Counts, Lane2Mode};
 pub use plugins::{PluginAction, PluginInfo, PluginManager, WasmPlugin};
+pub use rules::cluster_policy::{self, PolicyKind};
 pub use rules::cluster_sync::{self, SyncedRuleStore, SyncedSemanticConfig};
-pub use rules::engine::{CustomRule, CustomRulesEngine};
+pub use rules::engine::{CustomRule, CustomRuleStatus, CustomRulesEngine, DryRunKind, DryRunOutcome};
 pub use rules::formats::{ExportFormat, RuleFormat, ValidationError, export_registry};
 pub use rules::ip_feed::{IpFeedFormat, IpFeedSource, spawn_ip_feed_sync};
 pub use rules::manager::RuleManager;
@@ -81,6 +88,8 @@ impl RuleReloader for WafEngine {
     async fn on_rules_updated(&self, _version: u64) -> anyhow::Result<()> {
         if self.has_synced_registry() {
             self.refresh_synced_rules();
+            // B03: the Main's rule pack, verified here before it runs.
+            self.apply_synced_rule_pack().await;
             Ok(())
         } else {
             self.reload_rules().await

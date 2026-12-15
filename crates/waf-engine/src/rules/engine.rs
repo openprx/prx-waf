@@ -309,6 +309,13 @@ fn sandbox(strict_variables: bool) -> rhai::Engine {
     engine.set_strict_variables(strict_variables);
     // `eval` would parse request data as code on every request.
     engine.disable_symbol("eval");
+    // `try`/`catch` is not part of the custom-rule language: a script that
+    // fails stops there, and its rule fails as a whole.
+    engine.disable_symbol("try");
+    // A2.2: every native registered below follows the registration rule stated
+    // before `parse_json`; it is what keeps the `rhai` pin in the workspace
+    // `Cargo.toml` safe. Check it for any native added here.
+    //
     // `sleep` from Rhai's core package holds the worker thread for as long as
     // the script asks, outside the operation limit, and `sleep(1e300)` panics.
     // These overloads shadow both forms however they are reached, by name or
@@ -324,10 +331,11 @@ fn sandbox(strict_variables: bool) -> rhai::Engine {
     // `Fn("parse_json")`, a name built at run time.
     //
     // Every native function registered here follows one rule: one whose first
-    // parameter is not `&mut` neither panics (it catches its own panics) nor
-    // calls back into the interpreter, and a `&mut` method does not call back
-    // into the interpreter. Rhai 1.26 aborts the process when a panic unwinds
-    // through a by-value call (rhai #1188).
+    // parameter is not `&mut` neither panics (it catches its own panics),
+    // sleeps, nor calls back into the interpreter, and a `&mut` method does not
+    // call back into the interpreter. Rhai 1.26 aborts the process when a panic
+    // unwinds through a by-value call whose first argument is a variable
+    // (rhai #1188), and `catch_unwind` cannot contain that.
     engine.register_fn("parse_json", parse_json_strict);
     engine.register_fn("to_json", to_json_standard);
     // `print` and `debug` write to stdout by default: one line per request,
@@ -1058,6 +1066,41 @@ impl Verdict {
     }
 }
 
+/// Longest script error a dry run reports, in bytes.
+const DRY_RUN_DETAIL_BYTES: usize = 512;
+
+/// How a dry run ([`CustomRulesEngine::dry_run`]) came out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DryRunKind {
+    /// The conditions or the script matched.
+    Match,
+    /// They did not.
+    NoMatch,
+    /// An Allow rule on a path the origin may resolve differently: never
+    /// matches.
+    AmbiguousPath,
+    /// The script returned something other than a boolean: no match.
+    ScriptNotBoolean,
+    /// The script reached a name no function, property or variable has: no
+    /// match.
+    ScriptMissingName,
+    /// The script failed and the rule detects: it matches (fail closed).
+    ScriptFailedClosed,
+    /// The script of an Allow rule failed: no match.
+    ScriptFailed,
+}
+
+/// One rule's decision for one sample request (A03 dry run).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DryRunOutcome {
+    /// Whether the rule would take its action for the request.
+    pub matched: bool,
+    pub outcome: DryRunKind,
+    /// Why, when the outcome needs a reason (a script error, bounded).
+    pub detail: Option<String>,
+}
+
 // ── Custom rules engine ───────────────────────────────────────────────────────
 
 /// Thread-safe custom rules engine.
@@ -1067,11 +1110,113 @@ impl Verdict {
 /// global rules that apply to every host.
 pub struct CustomRulesEngine {
     rules: DashMap<String, Vec<CustomRule>>,
+    /// What this engine did with each stored rule it was handed, by rule id
+    /// (A02): the version it holds, or why it holds none.
+    statuses: DashMap<String, CustomRuleStatus>,
+}
+
+/// What the running engine did with one stored custom rule (A02).
+///
+/// `applied` is `true` only when the engine holds the rule at `version`; a
+/// disabled rule that is held is applied (it is held, and skipped on the
+/// request path). `reason` says why a rule is not applied.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CustomRuleStatus {
+    /// The stored version this status describes.
+    pub version: i32,
+    /// Whether the engine holds the rule at that version.
+    pub applied: bool,
+    /// Why it does not, when it does not.
+    pub reason: Option<String>,
 }
 
 impl CustomRulesEngine {
     pub fn new() -> Self {
-        Self { rules: DashMap::new() }
+        Self {
+            rules: DashMap::new(),
+            statuses: DashMap::new(),
+        }
+    }
+
+    /// Build the engine form of a stored rule, or say why it cannot be
+    /// held: the one conversion every load path uses (startup, reload, the
+    /// admin API after a write, a cluster worker's rebuild).
+    pub fn prepare(row: &DbCustomRule) -> anyhow::Result<CustomRule> {
+        from_db_rule(row)
+    }
+
+    /// Hold `rule`, built from stored version `version`, in place of any
+    /// earlier version of it (in whichever host bucket that one was), and
+    /// record it as applied.
+    pub fn upsert_rule(&self, rule: CustomRule, version: i32) {
+        let id = rule.id.clone();
+        for mut bucket in self.rules.iter_mut() {
+            bucket.value_mut().retain(|r| r.id != id);
+        }
+        self.add_rule(rule);
+        self.statuses.insert(
+            id,
+            CustomRuleStatus {
+                version,
+                applied: true,
+                reason: None,
+            },
+        );
+    }
+
+    /// Replace every held rule with the stored `rows` (A02).
+    ///
+    /// Each row goes through [`Self::prepare`]. A row that does not convert —
+    /// typically one stored under older semantics that the engine no longer
+    /// accepts — is logged with its id and name, recorded as not applied with
+    /// the reason, and left out; the others are held. Host buckets that no
+    /// longer have a rule are emptied, so a reload drops rules deleted behind
+    /// the engine's back. Returns the number of rows not applied.
+    pub fn load_rows<'a>(&self, rows: impl IntoIterator<Item = &'a DbCustomRule>) -> usize {
+        let mut by_host: HashMap<String, Vec<CustomRule>> = HashMap::new();
+        let mut statuses = HashMap::new();
+        let mut refused = 0usize;
+        for row in rows {
+            match Self::prepare(row) {
+                Ok(rule) => {
+                    by_host.entry(row.host_code.clone()).or_default().push(rule);
+                    statuses.insert(
+                        row.id.to_string(),
+                        CustomRuleStatus {
+                            version: row.version,
+                            applied: true,
+                            reason: None,
+                        },
+                    );
+                }
+                Err(e) => {
+                    warn_not_loaded(row, &e);
+                    refused = refused.saturating_add(1);
+                    statuses.insert(
+                        row.id.to_string(),
+                        CustomRuleStatus {
+                            version: row.version,
+                            applied: false,
+                            reason: Some(log_excerpt(&format!("{e:#}"), LOAD_REASON_BYTES)),
+                        },
+                    );
+                }
+            }
+        }
+        self.rules.retain(|host, _| by_host.contains_key(host));
+        for (host, rules) in by_host {
+            self.load_host(&host, rules);
+        }
+        self.statuses.retain(|id, _| statuses.contains_key(id));
+        for (id, status) in statuses {
+            self.statuses.insert(id, status);
+        }
+        refused
+    }
+
+    /// What the engine did with stored rule `id`, if it was handed one.
+    pub fn status(&self, id: &str) -> Option<CustomRuleStatus> {
+        self.statuses.get(id).map(|s| s.value().clone())
     }
 
     /// Replace all rules for a host (sorted by priority).
@@ -1094,6 +1239,7 @@ impl CustomRulesEngine {
         if let Some(mut rules) = self.rules.get_mut(host_code) {
             rules.retain(|r| r.id != rule_id);
         }
+        self.statuses.remove(rule_id);
     }
 
     /// Total number of cached rules.
@@ -1128,6 +1274,70 @@ impl CustomRulesEngine {
         }
 
         None
+    }
+
+    /// What `rule` alone decides for `ctx` (A03 dry run): the same
+    /// evaluation the request path runs, for one rule, without counting or
+    /// logging a script failure. The rule's `enabled` flag is not consulted:
+    /// a disabled rule is tested as if it were on.
+    pub fn dry_run(rule: &CustomRule, ctx: &RequestCtx) -> DryRunOutcome {
+        let readings = RequestReadings::new(ctx);
+        if matches!(rule.action, RuleAction::Allow) && readings.exempt_path().is_none() {
+            return DryRunOutcome {
+                matched: false,
+                outcome: DryRunKind::AmbiguousPath,
+                detail: Some(
+                    "an Allow rule never matches a path the origin may resolve differently \
+                     (encoded separators, dot segments)"
+                        .to_owned(),
+                ),
+            };
+        }
+        let Some(script) = rule.script.as_ref() else {
+            let matched = Self::eval_conditions(&readings, rule);
+            return DryRunOutcome {
+                matched,
+                outcome: if matched {
+                    DryRunKind::Match
+                } else {
+                    DryRunKind::NoMatch
+                },
+                detail: None,
+            };
+        };
+        let detecting = !matches!(rule.action, RuleAction::Allow);
+        match script.outcome(ctx) {
+            Outcome::Verdict(matched) => DryRunOutcome {
+                matched,
+                outcome: if matched {
+                    DryRunKind::Match
+                } else {
+                    DryRunKind::NoMatch
+                },
+                detail: None,
+            },
+            Outcome::NotBoolean(type_name) => DryRunOutcome {
+                matched: false,
+                outcome: DryRunKind::ScriptNotBoolean,
+                detail: Some(format!(
+                    "the script returned a value of type {type_name}; a script must return a boolean"
+                )),
+            },
+            Outcome::MissingName(_, reason) => DryRunOutcome {
+                matched: false,
+                outcome: DryRunKind::ScriptMissingName,
+                detail: Some(reason.to_string()),
+            },
+            Outcome::Failed(error) => DryRunOutcome {
+                matched: detecting,
+                outcome: if detecting {
+                    DryRunKind::ScriptFailedClosed
+                } else {
+                    DryRunKind::ScriptFailed
+                },
+                detail: Some(log_excerpt(&error.to_string(), DRY_RUN_DETAIL_BYTES)),
+            },
+        }
     }
 
     // ── Private helpers ───────────────────────────────────────────────────────
@@ -1759,9 +1969,9 @@ fn check_condition(index: usize, cond: &Condition) -> Result<(), CustomRuleError
 /// * `action_status`, when given, is 100-599 (the gateway cannot answer with
 ///   another code).
 ///
-/// Meant for the admin API's create handler, to answer `400` with the error's
-/// text; the handler does not call it yet. [`from_db_rule`] stays lenient
-/// towards stored rows, apart from what it has always refused.
+/// The admin API's create and update handlers call it before anything is
+/// stored and answer `400` with the error's text (A02). [`from_db_rule`]
+/// stays lenient towards stored rows, apart from what it has always refused.
 pub fn validate_custom_rule(rule: &CreateCustomRule) -> Result<(), CustomRuleError> {
     if let Some(status) = rule.action_status
         && !(100..=599).contains(&status)
@@ -2037,6 +2247,77 @@ mod tests {
         assert!(engine.check(&ctx2).is_none());
     }
 
+    /// Natives called on request-field variables, the call shape the workspace
+    /// pin of `rhai` guards (see the comment on it in `Cargo.toml`): method,
+    /// function and property syntax, on string and integer fields. Rhai hands
+    /// such a native a copy of the variable; each script also reads
+    /// the variable again after the call, so a copy that is not restored, or a
+    /// variable consumed by the call, fails the match. A failing script fails
+    /// closed, so a match is checked by its exact detail, not by its presence.
+    /// Run this under Miri before lifting the pin.
+    #[test]
+    fn test_rhai_string_methods_on_request_fields() {
+        let engine = CustomRulesEngine::new();
+        let scripts = [
+            r#"user_agent.contains("sqlmap") && user_agent == "sqlmap/1.8""#,
+            r#"path.ends_with(".php") && path.starts_with("/admin") && path == "/admin/login.php""#,
+            r#"query.contains("id=") && query.len() == 8 && query == "id=1%27x""#,
+            r#"host.starts_with("example") && host.ends_with(".com")"#,
+            r#"contains(user_agent, "sqlmap") && user_agent == "sqlmap/1.8""#,
+            r#"path.len == 16 && path == "/admin/login.php""#,
+            "content_length.max(5) == 5 && content_length == 3",
+        ];
+        // The scripts that read `user_agent`.
+        let reads_user_agent = [0, 4];
+        for (i, script) in scripts.into_iter().enumerate() {
+            engine.add_rule(CustomRule {
+                id: format!("s{i}"),
+                host_code: format!("h{i}"),
+                name: format!("string method {i}"),
+                priority: 1,
+                enabled: true,
+                condition_op: ConditionOp::And,
+                conditions: vec![],
+                action: RuleAction::Block,
+                action_status: 403,
+                action_msg: None,
+                script: Some(RuleScript::compile(script).expect("valid script")),
+                regex_cache: Vec::new(),
+            });
+        }
+        let matched = |i: usize| Some(format!("Custom rule 'string method {i}' matched"));
+
+        let request = |host_code: &str, user_agent: &str| {
+            let mut ctx = make_ctx("/admin/login.php", "GET", "1.2.3.4");
+            ctx.query = "id=1%27x".into();
+            ctx.content_length = 3;
+            ctx.headers.insert("user-agent".into(), user_agent.into());
+            ctx.host_config = Arc::new(HostConfig {
+                code: host_code.into(),
+                host: "example.com".into(),
+                ..HostConfig::default()
+            });
+            ctx
+        };
+
+        for i in 0..scripts.len() {
+            let hit = verdict(&engine, &request(&format!("h{i}"), "sqlmap/1.8"));
+            assert_eq!(hit, matched(i), "script {i} must match");
+        }
+
+        // The user-agent rules do not fire for another client, and the others,
+        // which never read `user_agent`, still do.
+        for i in 0..scripts.len() {
+            let hit = verdict(&engine, &request(&format!("h{i}"), "Mozilla/5.0"));
+            let expected = if reads_user_agent.contains(&i) {
+                None
+            } else {
+                matched(i)
+            };
+            assert_eq!(hit, expected, "script {i} with another client");
+        }
+    }
+
     #[test]
     fn test_match_carries_action_and_status() {
         // M-7: the match must surface the rule's action + status for dispatch.
@@ -2081,6 +2362,7 @@ mod tests {
             script: None,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
+            version: 1,
         }
     }
 
@@ -2108,6 +2390,61 @@ mod tests {
             {"field": "path", "operator": "regex", "value": "([unclosed"}
         ]));
         assert!(from_db_rule(&row).is_err());
+    }
+
+    /// A02: an updated rule replaces the version the engine held, even when
+    /// the update moved it to another host bucket, and the status follows.
+    #[test]
+    fn upsert_replaces_the_held_version() {
+        let engine = CustomRulesEngine::new();
+        let mut v1 = db_rule(serde_json::json!([{"field": "path", "operator": "eq", "value": "/old"}]));
+        v1.host_code = "*".into();
+        engine.upsert_rule(CustomRulesEngine::prepare(&v1).expect("v1"), 1);
+        assert!(engine.check(&make_ctx("/old", "GET", "1.2.3.4")).is_some());
+
+        let mut v2 = db_rule(serde_json::json!([{"field": "path", "operator": "eq", "value": "/new"}]));
+        v2.version = 2;
+        engine.upsert_rule(CustomRulesEngine::prepare(&v2).expect("v2"), 2);
+        assert!(
+            engine.check(&make_ctx("/old", "GET", "1.2.3.4")).is_none(),
+            "v1 is gone"
+        );
+        assert!(engine.check(&make_ctx("/new", "GET", "1.2.3.4")).is_some());
+        assert_eq!(engine.len(), 1);
+        let status = engine.status(&v2.id.to_string());
+        assert_eq!(status.map(|s| (s.version, s.applied)), Some((2, true)));
+
+        engine.remove_rule("test", &v2.id.to_string());
+        assert!(engine.status(&v2.id.to_string()).is_none());
+    }
+
+    /// A02: a stored rule that no longer converts is recorded as not applied
+    /// with the reason, the others load, and a reload empties host buckets
+    /// whose rules are gone.
+    #[test]
+    fn load_rows_reports_rows_it_cannot_hold() {
+        let engine = CustomRulesEngine::new();
+        let mut gone = db_rule(serde_json::json!([{"field": "path", "operator": "eq", "value": "/gone"}]));
+        gone.id = uuid::Uuid::new_v4();
+        gone.host_code = "other".into();
+        assert_eq!(engine.load_rows([&gone]), 0);
+
+        let good = db_rule(serde_json::json!([{"field": "path", "operator": "eq", "value": "/a"}]));
+        let mut bad = db_rule(serde_json::json!([{"field": "path", "operator": "regex", "value": "("}]));
+        bad.id = uuid::Uuid::new_v4();
+        bad.version = 4;
+        assert_eq!(engine.load_rows([&good, &bad]), 1);
+
+        assert!(engine.check(&make_ctx("/a", "GET", "1.2.3.4")).is_some());
+        assert_eq!(engine.len(), 1, "the rule of a host with no stored rules is dropped");
+        assert!(engine.status(&gone.id.to_string()).is_none());
+        let status = engine.status(&bad.id.to_string());
+        assert!(
+            status.as_ref().is_some_and(|s| !s.applied
+                && s.version == 4
+                && s.reason.as_deref().is_some_and(|r| r.contains("regex"))),
+            "{status:?}"
+        );
     }
 
     #[test]
@@ -2581,6 +2918,26 @@ mod tests {
         assert!(SANDBOX.is_symbol_disabled("eval"));
         // Every scope string must fit, so input size alone never fails a script.
         const { assert!(MAX_SCRIPT_STRING_BYTES >= (1 << 20) - 1) };
+    }
+
+    /// `try`/`catch` is not part of the custom-rule language: a new rule whose
+    /// script uses it is refused at validation, and a stored one is skipped
+    /// at load. `try` can be a closure's body, which an expression may hold.
+    #[test]
+    fn try_catch_is_unavailable() {
+        assert!(SANDBOX.is_symbol_disabled("try"));
+        assert!(SANDBOX_LENIENT.is_symbol_disabled("try"));
+        for script in [
+            r#"path.split("/").map(|s| try { s.len } catch { 0 }).len() > 0"#,
+            r#"path.split("/").some(|s| try { s.parse_int() > 0 } catch (e) { false }) || path == "/""#,
+        ] {
+            let refused = validate_custom_rule(&create(serde_json::Value::Null, Some(script)));
+            assert!(
+                matches!(refused, Err(CustomRuleError::Script(_))),
+                "{script}: {refused:?}"
+            );
+            assert!(from_db_rule(&script_row("block", script)).is_err(), "{script}");
+        }
     }
 
     #[test]
@@ -3689,7 +4046,7 @@ mod tests {
     }
 
     /// T-11: `pad` with an empty padding string returns, leaving the string as
-    /// it is (on Rhai 1.27 it never returned); other padding is unchanged.
+    /// it is (Rhai's own `pad`, on 1.26 and 1.27, never returns); other padding is unchanged.
     #[test]
     fn padding_with_an_empty_string_returns() {
         for (script, query, path) in [

@@ -17,7 +17,7 @@ use tracing::debug;
 use waf_common::config::NodeRole;
 
 use crate::node::NodeState;
-use crate::protocol::{ClusterMessage, RuleSyncRequest};
+use crate::protocol::ClusterMessage;
 
 /// Default interval between worker rule pulls / main config broadcasts (ms).
 pub const SYNC_INTERVAL_MS: u64 = 5_000;
@@ -28,16 +28,15 @@ pub const SYNC_INTERVAL_MS: u64 = 5_000;
 /// authoritative source. The request carries the worker's current registry
 /// version so the main can answer with an incremental delta when possible.
 pub async fn run_rule_pull_loop(node_state: Arc<NodeState>, interval_ms: u64) {
-    let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms.max(1_000)));
+    let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms.max(200)));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         ticker.tick().await;
         if node_state.current_role().await == NodeRole::Main {
             continue;
         }
-        let current_version = node_state.rule_registry.read().version;
-        node_state.broadcast(&ClusterMessage::RuleSyncRequest(RuleSyncRequest { current_version }));
-        debug!(current_version, "Worker requested rule sync from cluster");
+        node_state.request_policy_sync();
+        debug!("Worker requested rule sync from cluster");
     }
 }
 

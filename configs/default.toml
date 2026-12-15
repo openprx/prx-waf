@@ -12,28 +12,36 @@ listen_addr = "0.0.0.0:80"
 # Where HTTPS is terminated. Set to "" to run no TLS listener at all.
 #
 # Binding it needs a certificate, and a fresh install has none, so this address
-# is bound only once one can be resolved. Two sources, in this order:
+# is bound only when at least one certificate loads at startup, or when
+# [acme] enabled = true (the first issuance then arrives while it runs). When
+# neither holds, the port is NOT bound and startup says why at WARN. HTTPS
+# clients get connection refused; the plaintext listener above is unaffected.
 #
-#   1. tls_cert_pem + tls_key_pem below, if both are set;
-#   2. otherwise the newest usable row in the `certificates` table — which is
-#      where ACME issues, and where a management-API upload lands.
+# A CERTIFICATE PER NAME (SNI). Every certificate source feeds one index:
 #
-# When neither yields a certificate the port is NOT bound and startup says why
-# at WARN. HTTPS clients get connection refused; the plaintext listener above is
-# unaffected. Every launch logs one line about this port whichever way it goes.
+#   - tls_cert_pem + tls_key_pem below, and [http3] cert_pem + key_pem;
+#   - each site's cert_file + key_file ([[hosts]] or a database site), served
+#     for the site's host name as well as the names the certificate covers;
+#   - the `certificates` table, where ACME issues and renews and where a
+#     management-API upload lands.
 #
-# ONE CERTIFICATE, NO SNI. This listener gives an endpoint a single certificate
-# and does not choose one per client hostname (Pingora 0.9 has a resolver hook
-# for that; prx-waf does not wire it), so whatever is resolved here is
-# presented to every connection on this port.
-# Hosts it does not cover fail with a certificate-name mismatch in the client.
-# Cover several names with one SAN or wildcard certificate, pin a specific one
-# with tls_cert_pem below, or terminate their TLS elsewhere. When the store
-# holds more than one active certificate, startup names the ones not served.
+# Each certificate serves the DNS names it covers (subjectAltName, else the
+# common name). For a client's SNI the listener takes an exact name, else a
+# one-label wildcard (*.example.com covers a.example.com, not example.com and
+# not a.b.example.com), else the DEFAULT certificate, which is also what a
+# client without SNI gets. The default is tls_cert_pem, else [http3] cert_pem,
+# else the certificate that sorts first (not expired, configured files before
+# the table, then by name). When two certificates cover one name: not expired
+# first, then configured files over the table, then the later expiry — so a
+# renewal takes over as soon as it is stored. The HTTP/3 listener serves the
+# same index.
 #
-# RENEWAL NEEDS A RESTART. The certificate is read once, while the listener is
-# built. ACME renewal updates the database and cannot reach a running listener.
-# `prx-waf run --upgrade` picks up the new one without dropping connections.
+# LIVE UPDATES. ACME issuance and renewal, a management-API upload or delete
+# and a site write reload the index at once; every source is also read again
+# every tls_reload_interval_secs. Nothing restarts. A source whose new
+# certificate or key does not load keeps serving the previous one and is
+# logged at ERROR. Expiry is exported as prxwaf_tls_certificate_not_after_seconds
+# and warned about [notifications] cert_expiry_warn_days ahead.
 #
 # HTTP/2 AND HTTP/1.1, IN THAT ORDER. ALPN offers `h2` first, so a client that
 # speaks both negotiates HTTP/2 and one that speaks only HTTP/1.1 is still
@@ -46,19 +54,15 @@ listen_addr = "0.0.0.0:80"
 # routed under one name and served under the other.
 listen_addr_tls = "0.0.0.0:443"
 
-# Serve a certificate from files instead of from the database. Both or neither;
-# setting one alone is a startup error rather than a silent fallback.
-#
-# This is how to pin one host when several are provisioned, how to run HTTPS
-# with no ACME at all, and how to make this listener and the HTTP/3 one agree —
-# [http3] cert_pem / key_pem below are always file paths and never read the
-# database, so leaving these unset while HTTP/3 is on means the two protocols
-# can present different certificates. Startup warns when that is the case.
-#
-# Nothing here is renewed for you: whatever writes these files owns keeping them
-# current, and a change takes effect on restart.
+# The default certificate, from files. Both or neither; setting one alone
+# refuses that pair (logged at ERROR) rather than falling back in silence.
+# Whatever writes these files owns keeping them current; a changed pair is
+# picked up within tls_reload_interval_secs.
 # tls_cert_pem = "/etc/prx-waf/tls/cert.pem"
 # tls_key_pem  = "/etc/prx-waf/tls/key.pem"
+# Seconds between two reads of every certificate source; 0 turns the timer off
+# (ACME, API and site writes still reload at once).
+# tls_reload_interval_secs = 60
 
 # ── Stopping, and replacing a running process ─────────────────────────────────
 # How long this process keeps serving requests it has already accepted after it
@@ -263,8 +267,10 @@ request_content_encoding = "refuse"
 #                       fallback connect_ms also has to cover DNS and TLS —
 #                       stricter on H3 than on HTTP/1.1.
 #   read_ms          -> reqwest read_timeout (exact: same inactivity semantics)
-#   write_ms         -> NOT ENFORCED. reqwest 0.13 has no write timeout. Setting
-#                       it logs a WARN at H3 startup so the gap is visible.
+#   write_ms         -> REFUSED while HTTP/3 is enabled: reqwest 0.13 has no
+#                       write timeout, so the config fails to load rather than
+#                       bound two protocols and not the third
+#                       (docs/protocol-matrix.md).
 #   idle_ms          -> reqwest pool_idle_timeout. NOTE: 0 does NOT mean
 #                       unlimited here. Every other reqwest timer defaults to
 #                       off, but pool_idle_timeout defaults to 90 SECONDS, so 0
@@ -280,6 +286,95 @@ request_content_encoding = "refuse"
 
 [api]
 listen_addr = "0.0.0.0:9527"
+
+# ── Single sign-on (OIDC) ─────────────────────────────────────────────────────
+# Admin sign-in through an OpenID Connect provider, next to local accounts:
+# authorization code with PKCE, discovery, the ID token's signature checked
+# against the provider's JWKS, issuer, audience, nonce and state checked.
+# The client secret is read from the environment variable named here, never
+# from this file. Claim values map to a global role and to team roles; with
+# require_mapping = true a sign-in that maps to nothing is refused. See
+# docs/access-control.md.
+#
+# [oidc]
+# enabled = true
+# issuer = "https://login.example.com/realms/ops"
+# client_id = "prx-waf"
+# client_secret_env = "PRX_WAF_OIDC_CLIENT_SECRET"
+# redirect_uri = "https://waf-admin.example.com/ui/oidc/callback"
+# groups_claim = "groups"
+# role_mappings = [{ value = "waf-admins", role = "admin" }]
+# team_mappings = [{ value = "shop-ops", team = "shop", role = "operator" }]
+
+# ── Two-person approval ──────────────────────────────────────────────────────
+# High-risk admin changes are held until a different account with the same
+# right on the same site approves them; then they run as the requester. Off by
+# default so a single-admin install cannot lock itself out. Actions:
+# site.delete, rule_pack.approve, user.update, user.delete, team.delete,
+# team.members, team.sites, storage.erase, cluster.node_remove,
+# api_schema.enforce, tuning.apply.
+#
+# [approvals]
+# enabled = true
+# actions = ["site.delete", "user.update", "user.delete", "team.members"]
+# ttl_hours = 24
+
+# ── Redaction of stored and exported events ─────────────────────────────────
+# Every event export (GET /api/storage/export) loses the values of these
+# headers and parameters and can truncate client addresses; at_storage = true
+# applies the same before events are written. The lists below are the
+# defaults. See docs/audit-export.md.
+#
+# [privacy]
+# redact_headers = ["authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key", "x-auth-token"]
+# redact_params = ["password", "passwd", "pwd", "pass", "secret", "client_secret", "token", "access_token",
+#                  "refresh_token", "id_token", "api_key", "apikey", "session", "sessionid", "session_id",
+#                  "jsessionid", "phpsessid", "otp", "totp_code", "credit_card", "card_number", "cvv"]
+# ipv4_prefix = 24
+# ipv6_prefix = 48
+# at_storage = false
+
+# ── API contract (OpenAPI schema validation and endpoint inventory) ─────────
+# Per-site policies (document, route modes) are managed in the admin UI or
+# under /api/api-security and stored in the database; this section only sets
+# the bounds every site shares. inventory_all_sites = true counts the routes
+# of sites that have no API policy yet. The values below are the defaults.
+# See docs/api-security.md.
+#
+# [api_security]
+# inventory_all_sites = false
+# max_body_bytes = 1048576      # longest JSON body validated (1024..=16777216)
+# max_depth = 32                # deepest JSON nesting validated (1..=128)
+# max_spec_bytes = 4194304      # largest OpenAPI document imported
+# max_routes_per_site = 1000    # inventory routes per site; more fold into "(other)"
+# flush_interval_secs = 30      # how often the inventory is written (5..=3600)
+
+# ── Tuning suggestions ──────────────────────────────────────────────────────
+# Fixed rules over stored events, their true/false-positive labels and the
+# API inventory suggest scoped changes (CRS rule override to log, narrowing a
+# custom rule, documenting an API route). Nothing changes until a person
+# applies a suggestion; every applied one is a normal versioned change and can
+# be reverted. Nothing is learned or trained. The advisor is off by default;
+# when on, it receives the redacted evidence of each new suggestion (never a
+# client address) at a URL you run, and its answer is shown as a note only.
+# The values below are the defaults. See docs/tuning.md.
+#
+# [tuning]
+# enabled = true                    # run every interval_mins (POST /api/tuning/generate always works)
+# interval_mins = 60                # 10..=1440
+# window_hours = 168                # events read per run (24..=2160)
+# min_hits = 50                     # CRS hits before benign traffic counts
+# min_clients = 10
+# min_false_positive_labels = 3
+# max_other_rule_client_pct = 10    # clients that set off any other rule, at most
+# min_endpoint_hits = 100           # undocumented API route requests
+# min_endpoint_days = 3
+# dismiss_days = 30                 # a dismissed suggestion is not made again for this long
+#
+# [tuning.advisor]
+# enabled = false
+# url = "https://advisor.internal.example/tuning"
+# timeout_secs = 10
 
 # ── Prometheus metrics ────────────────────────────────────────────────────────
 # On by default, and bound to loopback. Off by default would mean most
@@ -376,6 +471,13 @@ request_stats_retention_days = 180
 retention_prune_interval_hours = 6      # sweep cadence; clamped to >= 1
 retention_prune_batch_size = 5000       # rows per DELETE; clamped to 1..=100000
 
+# Storage alerts (prxwaf_storage_alert and the warnings of
+# GET /api/system/readiness). Queue drops and write errors raise an alert for
+# the interval they happen in; these two thresholds set the other two.
+alert_queue_backlog_percent = 80        # a writer queue this full; 0 = off
+alert_database_size_mb = 0              # database at least this big; 0 = off
+storage_monitor_interval_secs = 60      # clamped to 5..=3600
+
 # ── Phase 5: Response Caching ─────────────────────────────────────────────────
 # OFF by default, and opt-in per site. A WAF is not a CDN: nothing is cached
 # unless `enabled = true` AND `hosts` lists the site (the `host` of a
@@ -439,9 +541,12 @@ default_ttl_secs = 60
 max_ttl_secs = 3600
 
 # ── Phase 5: HTTP/3 (QUIC) ────────────────────────────────────────────────────
-# HTTP/3 needs a TLS cert + key, so it stays off for a zero-config single node.
-# It auto-enables once BOTH cert_pem and key_pem are configured (no need to also
-# flip `enabled`); uncomment those two lines to turn it on.
+# Off for a zero-config single node. `enabled = true` turns it on; so does
+# setting BOTH cert_pem and key_pem. The QUIC listener serves the same
+# certificate index as listen_addr_tls (SNI selection, live updates; see
+# [proxy] above), so it needs no certificate of its own: cert_pem / key_pem
+# are one more source of that index, and its default when [proxy]
+# tls_cert_pem is unset.
 #
 # ON A NON-443 PORT, REGISTER YOUR HOSTS WITH THAT PORT.
 #
@@ -773,33 +878,56 @@ cors_origins = []
 # `enable_builtin_scanner`, `[[rules.sources]]`). It is deliberately absent
 # here, because setting it would not change what the daemon does.
 #
+# `dir` and every relative `[[rules.sources]]` `path` are resolved against the
+# directory holding this file, never against the working directory, like
+# `[owasp] rules_dir`; unset, `dir` is `../rules` from here.
+# `PRXWAF_RULES_DIR` (absolute) overrides it; a directory that does not exist is
+# logged at ERROR with the resolved path when `run` starts, and `rules stats`
+# prints it on its `Rules dir:` line.
+#
 # `RuleManager` — the only consumer of those keys — is constructed by exactly
 # one CLI subcommand, `rules validate`, which parses a single file and reports
-# its errors (`crates/prx-waf/src/main.rs`). `sources list` and the `rules
-# update` refusal print `[[rules.sources]]` straight off the config. Nothing
-# else touches the section: the serving process never builds a `RuleManager`,
+# its errors (`crates/prx-waf/src/main.rs`). Nothing else touches the section: the serving process never builds a `RuleManager`,
 # and the `rules` reads (`list`, `info`, `search`, `stats`, `export`) report the
 # enforced set instead — the CRS rules this build compiled, with the database
 # overrides layered on. What the request path actually uses is:
 #
-#   * the OWASP CRS set, compiled at startup from `rules/owasp-crs/`, a
-#     hardcoded path (`crates/waf-engine/src/checks/owasp.rs:53`). `rules.dir`
-#     does not move it and `enable_builtin_owasp = false` does not switch it
-#     off. Tune it with `[owasp]` below and with the per-host paranoia level.
+#   * the OWASP CRS set, compiled at startup from the `[owasp] rules_dir` pack
+#     (default `../rules/owasp-crs` from this file's directory, see `[owasp]`
+#     below). `rules.dir` does not move it and `enable_builtin_owasp = false`
+#     does not switch it off. Tune it with `[owasp]` and the per-host paranoia
+#     level.
 #   * every operator-managed rule — hosts, IP and URL lists, custom rules,
 #     sensitive-data patterns — from the database, over the admin API.
 #
 # `hot_reload` / `reload_debounce_ms` in particular reload nothing: the file
 # watcher they configure (`crates/waf-engine/src/rules/hot_reload.rs`) is never
-# started, and `prx-waf rules reload` is not implemented. Overrides are applied
-# to a running process with `POST /api/rules/reload`; an edited CRS file needs a
-# restart.
+# started. Overrides are applied to a running process with
+# `POST /api/rules/reload`; an edited CRS file with `prx-waf rules reload`
+# (`POST /api/rule-packs/reload`), which recompiles the pack in force.
 #
-# `[[rules.sources]]` is likewise inert. `rules import` and `rules update` are
-# not implemented — both used to fetch or parse rules into a registry the
-# command then discarded, and both now refuse and say so. Nothing in this
-# codebase pulls a remote rule feed: a feed URL is a supply chain, and pinning,
-# signature verification and review-before-apply are not designed yet.
+# `[[rules.sources]]` is likewise inert. CRS packs fetched from a URL are signed
+# rule packs, with their own sources in `[[rule_packs.sources]]` (below).
+#
+# ── [rule_packs] — signed CRS rule packs installed at runtime (B03) ────────────
+#
+# Off unless `store_dir` is set. A pack is a `pack.toml` listing every file with
+# its SHA-256, an Ed25519 signature over it (`pack.toml.sig`) by one of
+# `trusted_keys`, and the rule files. Installing one verifies and compiles it in
+# a staging engine and shows the diff; nothing changes until it is approved
+# (optionally after a canary), and one rollback puts the previous pack back.
+# See docs/rule-packs.md.
+#
+# [rule_packs]
+# store_dir      = "../data/rule-packs"  # relative to this file
+# trusted_keys   = ["<64 hex characters: an Ed25519 public key>"]
+# allow_unsigned = false                 # development only
+# keep           = 5                     # installed packs kept on disk (1..=50)
+# max_pack_bytes = 8388608               # 64 KiB..=10 MiB
+#
+# [[rule_packs.sources]]                 # the only URLs a pack is fetched from
+# name = "crs"
+# url  = "https://rules.example.com/prx-waf-crs.tar.zst"
 #
 # The other directories under `rules/` (`advanced/`, `owasp-api/`,
 # `modsecurity/`, `cve-patches/`, `bot-detection/`, `custom/`) are not loaded by
@@ -924,6 +1052,21 @@ refused_request_content_types = [
 # ...) may be listed here. Any RFC 2231 charset* parameter is refused.
 # CRS-920530 refuses a Content-Type with two charsets.
 allowed_request_content_type_charsets = ["utf-8", "iso-8859-1", "iso-8859-15", "windows-1252", "us-ascii"]
+# Rule pack (A10). rule_pack = "crs" loads the pack directory below;
+# "minimal" loads the three-rule pack compiled into the binary (no CRS
+# coverage) and is the only way that pack is ever used. rules_dir is resolved
+# against the directory of THIS file, never the working directory; unset means
+# "../rules/owasp-crs" from here, the layout of the release tarball, both
+# images and every compose file. PRXWAF_OWASP_RULES_DIR (absolute path) and
+# PRXWAF_OWASP_RULE_PACK override both. A pack that is missing (not found,
+# unreadable, no rule) leaves the CRS empty and GET /ready answers 503; a pack
+# that is degraded (a source failed, a rule failed for a pack defect, fewer
+# rules than its pack.toml states) is not ready either unless
+# ready_when_degraded = true. GET /api/rules/registry ("pack") and
+# GET /api/system/readiness (admin) show the path, digest, counts and reasons.
+rule_pack = "crs"
+# rules_dir = "../rules/owasp-crs"
+ready_when_degraded = false
 
 # ── Rule-hit audit log ────────────────────────────────────────────────────────
 # One line per CRS rule that matched, plus one line for the anomaly-score verdict,
@@ -986,6 +1129,11 @@ allowed_request_content_type_charsets = ["utf-8", "iso-8859-1", "iso-8859-15", "
 #
 # A zero-config install with no config file at all also leaves the lane OFF (the
 # compiled default is `enabled = false`).
+#
+# The compiled default also has NO attack family: a configuration file that
+# sets `enabled = true` but leaves out the [content_security.attacks.*] tables
+# below runs the lane and scores nothing (startup warns "Lane 2 has NO enabled
+# attack family"). Copy the tables with the section.
 [content_security]
 enabled = true                        # master switch (default-on SHADOW; log_only never blocks)
 enforcement_mode = "log_only"         # off | log_only (shadow) | enforce (block-capable, opt-in, canary-gated)

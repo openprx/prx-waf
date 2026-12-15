@@ -95,7 +95,6 @@ fn extract_ws_token(headers: &HeaderMap, params: &WsQuery) -> Option<String> {
     None
 }
 
-#[allow(clippy::unused_async)] // Axum handler signature requires async
 async fn auth_and_upgrade(
     ws: WebSocketUpgrade,
     headers: &HeaderMap,
@@ -112,8 +111,21 @@ async fn auth_and_upgrade(
             .into_response();
     };
 
-    if validate_access_token(&token, &state.jwt_secret).is_err() {
+    let Ok(claims) = validate_access_token(&token, &state.jwt_secret) else {
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "invalid token" }))).into_response();
+    };
+    // The streams carry the events of every site, so they need a global
+    // role (C01): a team member reads its sites through the list routes.
+    match crate::authz::grants_of(&state, &claims).await {
+        Ok(grants) if grants.allows(crate::authz::Permission::SystemRead, None) => {}
+        Ok(_) => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "the live streams need a global role" })),
+            )
+                .into_response();
+        }
+        Err(response) => return response,
     }
 
     // Check connection limit

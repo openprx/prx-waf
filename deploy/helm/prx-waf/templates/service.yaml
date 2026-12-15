@@ -1,0 +1,87 @@
+{{- $full := include "prx-waf.fullname" . }}
+# The proxy: every data-plane node.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $full }}
+  labels:
+    {{- include "prx-waf.labels" . | nindent 4 }}
+  {{- with .Values.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.type }}
+  {{- with .Values.service.externalTrafficPolicy }}
+  externalTrafficPolicy: {{ . }}
+  {{- end }}
+  {{- with .Values.service.loadBalancerSourceRanges }}
+  loadBalancerSourceRanges:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  selector:
+    {{- include "prx-waf.selectorLabels" . | nindent 4 }}
+    prx-waf.sylvode.org/data-plane: "true"
+  ports:
+    - name: http
+      port: {{ .Values.service.httpPort }}
+      targetPort: http
+      protocol: TCP
+    - name: https
+      port: {{ .Values.service.httpsPort }}
+      targetPort: https
+      protocol: TCP
+---
+# The admin API and UI: the Main only.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $full }}-admin
+  labels:
+    {{- include "prx-waf.labels" . | nindent 4 }}
+  {{- with .Values.adminService.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.adminService.type }}
+  selector:
+    {{- include "prx-waf.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: main
+  ports:
+    - name: admin
+      port: {{ .Values.adminService.port }}
+      targetPort: admin
+      protocol: TCP
+---
+# Stable DNS names for the StatefulSet pods: the cluster mesh dials
+# <pod>.<name>-peers.<namespace>.svc.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $full }}-peers
+  labels:
+    {{- include "prx-waf.labels" . | nindent 4 }}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    {{- include "prx-waf.selectorLabels" . | nindent 4 }}
+    prx-waf.sylvode.org/data-plane: "true"
+  ports:
+    - name: admin
+      port: {{ .Values.ports.admin }}
+      targetPort: admin
+      protocol: TCP
+    {{- if .Values.cluster.enabled }}
+    - name: cluster
+      port: {{ .Values.cluster.port }}
+      targetPort: cluster
+      protocol: UDP
+    {{- end }}
+    {{- if and .Values.metrics.enabled .Values.metrics.expose }}
+    - name: metrics
+      port: {{ .Values.ports.metrics }}
+      targetPort: metrics
+      protocol: TCP
+    {{- end }}

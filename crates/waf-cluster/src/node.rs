@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use anyhow::Result;
 use parking_lot::{Mutex as ParkingMutex, RwLock as ParkingRwLock};
@@ -38,7 +38,8 @@ use tracing::{debug, error, info, warn};
 use waf_common::config::{ClusterConfig, NodeRole};
 use waf_common::metrics::{BudgetEvent, record_budget_event};
 
-use waf_engine::{Rule, RuleRegistry, RuleReloader};
+use waf_engine::cluster_policy::{kind_name_of_registry_id, policy_digest, policy_digests, rules_of_kind};
+use waf_engine::{PolicyKind, Rule, RuleRegistry, RuleReloader};
 
 use crate::cluster_forward::PendingForwards;
 use crate::crypto::token::{JoinTokenClaims, UsedJoinTokens};
@@ -46,11 +47,15 @@ use crate::crypto::vote::{ClusterIdentity, EpochId};
 use crate::election::{ANNOUNCE_INTERVAL_MS, ElectionManager, LogPosition, ResultRejection, VoterView};
 use crate::health::HeartbeatTracker;
 use crate::protocol::{
-    ChangeOp, ClusterMessage, ConfigSync, ElectionResult, GenesisProof, Heartbeat, MainProof, RuleChange,
-    RuleSyncRequest, RuleSyncResponse, SyncType,
+    ChangeOp, ClusterMessage, ConfigSync, ElectionResult, GenesisProof, Heartbeat, MainProof, PolicyAck, PolicyStamp,
+    RuleChange, RuleSyncRequest, RuleSyncResponse, SyncType,
 };
 use crate::sync::config::ConfigSyncer;
-use crate::sync::rules::RuleChangelog;
+use crate::sync::policy::{
+    HistoryEntry, KindStatus, MAX_HISTORY_PER_KIND, PolicyHistoryStore, PolicyLedger, PolicySource, PolicyStatus,
+    node_status,
+};
+use crate::sync::rules::{RuleChangelog, handle_sync_request, snapshot_rules};
 use crate::sync::{ApiForwardHandler, NoopRuleReloader};
 use crate::transport::LinkVersion;
 
@@ -365,6 +370,35 @@ pub struct NodeState {
     rule_reloader: ParkingMutex<Arc<dyn RuleReloader>>,
     /// Executor for forwarded API writes (main side). `None` until attached.
     api_forward_handler: ParkingMutex<Option<Arc<dyn ApiForwardHandler>>>,
+    // ── B08: policy generations ──────────────────────────────────────────────
+    /// Generations, sessions, acknowledgements and rollback history.
+    policy: ParkingMutex<PolicyLedger>,
+    /// This node's own policy store, read when it becomes Main without having
+    /// synced from another Main. `None` until attached.
+    policy_source: ParkingMutex<Option<Arc<dyn PolicySource>>>,
+    /// Where the rollback history of the persisted kinds is kept beyond this
+    /// process (B03). `None` until attached: memory only.
+    policy_history: ParkingMutex<Option<Arc<dyn PolicyHistoryStore>>>,
+    /// Entries this node publishes whenever it becomes Main: the Lane 2
+    /// config, when its own configuration file sets one.
+    local_main_policy: ParkingMutex<Vec<Rule>>,
+    /// The request path enforces the registry on this Main: it became Main
+    /// carrying policy replicated from an earlier Main (B08), which may be the
+    /// only copy this node holds.
+    enforces_registry: AtomicBool,
+}
+
+/// One change of a policy batch: the operation, the registry id and, for an
+/// upsert, the entry.
+pub type PolicyChange = (ChangeOp, String, Option<Rule>);
+
+/// What a rollback did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RollbackOutcome {
+    /// The generation whose state was restored.
+    pub restored_generation: u64,
+    /// The new generation the restored state is published as.
+    pub generation: u64,
 }
 
 impl NodeState {
@@ -453,6 +487,11 @@ impl NodeState {
             warn_limiter: ParkingMutex::new(HashMap::new()),
             rule_reloader: ParkingMutex::new(Arc::new(NoopRuleReloader)),
             api_forward_handler: ParkingMutex::new(None),
+            policy: ParkingMutex::new(PolicyLedger::new()),
+            policy_source: ParkingMutex::new(None),
+            policy_history: ParkingMutex::new(None),
+            local_main_policy: ParkingMutex::new(Vec::new()),
+            enforces_registry: AtomicBool::new(false),
         })
     }
 
@@ -472,6 +511,12 @@ impl NodeState {
         if from == new_role {
             debug!(node_id = %self.node_id, role = ?new_role, "Node role unchanged");
             return;
+        }
+        if from == NodeRole::Main {
+            // B08: a node that is not Main issues no generations and stops
+            // enforcing a registry it no longer publishes.
+            self.policy.lock().end_session();
+            self.enforces_registry.store(false, Ordering::Release);
         }
         record_budget_event(BudgetEvent::ClusterRoleChange);
         warn!(
@@ -504,6 +549,8 @@ impl NodeState {
             // it previously consumed from the old Main (the synced store) so the
             // request path stops double-matching them against the DB stores.
             self.rule_reloader().on_promoted_to_main().await;
+            // B08: publish on the election win, continuing the generations.
+            self.begin_policy_tenure().await;
         }
     }
 
@@ -1411,7 +1458,7 @@ impl NodeState {
             // forget ours so the next pull fetches a full snapshot, and ask for
             // it now instead of waiting for the next tick.
             self.reset_rules_version_for_new_main();
-            self.broadcast(&ClusterMessage::RuleSyncRequest(RuleSyncRequest { current_version: 0 }));
+            self.request_policy_sync();
             if old_role != NodeRole::Worker {
                 self.transition_to(NodeRole::Worker).await;
             }
@@ -1514,39 +1561,508 @@ impl NodeState {
     /// Record an authoritative rule change on the main node.
     ///
     /// Updates the shared registry, appends the change to the changelog (so
-    /// workers can be answered with an incremental delta), bumps `rules_version`,
-    /// and broadcasts an incremental push to any dialed peers. `rule` is `None`
+    /// workers can be answered with an incremental delta), raises the
+    /// generation of the change's policy kind (B08), bumps `rules_version`, and
+    /// broadcasts an incremental push to any dialed peers. `rule` is `None`
     /// for a delete.
     pub async fn record_rule_change(&self, op: ChangeOp, rule_id: String, rule: Option<Rule>) {
-        {
-            let mut reg = self.rule_registry.write();
-            match op {
-                ChangeOp::Delete => {
-                    reg.remove(&rule_id);
+        let kind = kind_name_of_registry_id(&rule_id);
+        self.record_policy_changes(kind, vec![(op, rule_id, rule)], true).await;
+    }
+
+    // ── B08: policy generations ──────────────────────────────────────────────
+
+    /// Attach the store this node publishes from when it becomes Main without
+    /// having synced from another Main (its database).
+    pub fn attach_policy_source(&self, source: Arc<dyn PolicySource>) {
+        *self.policy_source.lock() = Some(source);
+    }
+
+    /// Keep the rollback history of the persisted kinds in `store` (B03), and
+    /// seed it from there at the start of every Main tenure.
+    pub fn attach_policy_history(&self, store: Arc<dyn PolicyHistoryStore>) {
+        *self.policy_history.lock() = Some(store);
+    }
+
+    /// Replace the entries of `kind` among those this node publishes whenever
+    /// it becomes Main (B03: its rule pack, after every change of it).
+    pub fn set_local_main_kind(&self, kind: PolicyKind, rules: Vec<Rule>) {
+        let mut local = self.local_main_policy.lock();
+        local.retain(|r| PolicyKind::of_registry_id(&r.id) != Some(kind));
+        local.extend(rules);
+    }
+
+    /// Seed the ledger's rollback history of the persisted kinds, and the
+    /// generations issued before this tenure, from the history store, at the
+    /// start of a Main tenure.
+    async fn seed_policy_history(&self) {
+        let Some(store) = self.policy_history.lock().clone() else {
+            return;
+        };
+        match store.load_generations().await {
+            Ok(issued) => self.policy.lock().seed_issued(&issued),
+            Err(e) => warn!(
+                "Cannot read the policy generations issued before: {e:#}; numbering continues from what this node \
+                 and the workers report"
+            ),
+        }
+        for kind in PolicyKind::ALL.into_iter().filter(|k| k.persists_history()) {
+            match store.load_history(kind).await {
+                Ok(entries) => {
+                    if !entries.is_empty() {
+                        info!(
+                            kind = kind.as_str(),
+                            kept = entries.len(),
+                            "Rollback history restored from the database"
+                        );
+                    }
+                    self.policy.lock().replace_history(kind, entries);
                 }
-                ChangeOp::Upsert => {
-                    if let Some(r) = rule.clone() {
-                        reg.insert(r);
+                Err(e) => warn!(
+                    kind = kind.as_str(),
+                    "Cannot read the kept rollback history: {e:#}; only changes from now on can be rolled back"
+                ),
+            }
+        }
+    }
+
+    /// Keep the generations this Main issued in the history store, before
+    /// they are published, so a later tenure continues past them.
+    async fn persist_issued_generations(&self) {
+        let Some(store) = self.policy_history.lock().clone() else {
+            return;
+        };
+        let Some(issued) = self.policy.lock().issued() else {
+            return;
+        };
+        if let Err(e) = store.raise_generations(&issued).await {
+            warn!(
+                "Cannot keep the issued policy generations in the database: {e:#}; a restarted Main continues from \
+                 what the workers report"
+            );
+        }
+    }
+
+    /// Set the entries this node publishes whenever it becomes Main (its Lane 2
+    /// config, when its configuration file sets one). Empty leaves those kinds
+    /// as replicated.
+    pub fn set_local_main_policy(&self, rules: Vec<Rule>) {
+        *self.local_main_policy.lock() = rules;
+    }
+
+    /// This node's Main session, empty while it is not Main.
+    pub fn policy_session(&self) -> String {
+        self.policy.lock().session().to_owned()
+    }
+
+    /// The generation this Main issued for `kind`.
+    pub fn policy_generation(&self, kind: PolicyKind) -> u64 {
+        self.policy.lock().generation(kind.as_str())
+    }
+
+    /// Whether this Main's request path enforces the replicated registry.
+    pub fn enforces_registry(&self) -> bool {
+        self.enforces_registry.load(Ordering::Acquire)
+    }
+
+    /// This node's acknowledgement: applied session and generations, and the
+    /// digest of its effective policy per kind.
+    pub fn policy_ack(&self) -> PolicyAck {
+        let (session, generations) = self.policy.lock().applied();
+        let digests = policy_digests(&self.rule_registry.read());
+        PolicyAck {
+            session,
+            generations,
+            digests,
+        }
+    }
+
+    /// Pull from the Main now, carrying this node's acknowledgement.
+    pub fn request_policy_sync(&self) {
+        let current_version = self.rule_registry.read().version;
+        self.broadcast(&ClusterMessage::RuleSyncRequest(RuleSyncRequest {
+            current_version,
+            policy: Some(self.policy_ack()),
+        }));
+    }
+
+    /// Record a worker-side apply of a sync message stamped `stamp`; see
+    /// [`PolicyLedger::note_applied`]. Returns whether the applied position
+    /// changed (and an acknowledgement is due).
+    pub fn note_applied_policy(&self, stamp: &PolicyStamp, full: bool) -> bool {
+        self.policy.lock().note_applied(stamp, full)
+    }
+
+    /// Remember a peer's acknowledgement (any role: a node that later wins an
+    /// election continues past the highest generation acknowledged to it). A
+    /// Main lifted past the peer keeps its new numbering before answering.
+    pub async fn observe_peer_policy(&self, peer: &str, ack: &PolicyAck) {
+        let lifted = self.policy.lock().observe_peer(peer, ack, crate::health::now_unix_ms());
+        if lifted {
+            self.persist_issued_generations().await;
+        }
+    }
+
+    /// Answer a worker's pull (Main side): a full snapshot when the worker's
+    /// policy is from another session or unknown, otherwise the version-based
+    /// delta; stamped with this Main's generations.
+    ///
+    /// # Errors
+    ///
+    /// When the snapshot cannot be serialised.
+    pub async fn answer_rule_sync(&self, request: &RuleSyncRequest) -> Result<RuleSyncResponse> {
+        // The changelog is locked before the registry is read: a change that
+        // lands in between is then in the content but not yet in the version,
+        // and the next delta re-applies it (idempotent) instead of missing it.
+        let changelog = self.rule_changelog.lock().await;
+        let rules: Vec<Rule> = self.rule_registry.read().list().into_iter().cloned().collect();
+        let stamp = self.policy.lock().stamp();
+        let session_mismatch = match (&request.policy, &stamp) {
+            (Some(ack), Some(stamp)) => ack.session != stamp.session,
+            _ => false,
+        };
+        let mut response = if session_mismatch {
+            RuleSyncResponse {
+                version: changelog.current_version(),
+                sync_type: SyncType::Full,
+                changes: Vec::new(),
+                snapshot_lz4: snapshot_rules(&rules)?,
+                policy: None,
+            }
+        } else {
+            handle_sync_request(&changelog, request, &rules)?
+        };
+        drop(changelog);
+        response.policy = stamp;
+        Ok(response)
+    }
+
+    /// Record a batch of changes of one policy kind as one generation (Main).
+    ///
+    /// With `keep_history`, the state of the kind before the batch is kept for
+    /// a rollback. Every change is appended to the changelog and the batch is
+    /// pushed to dialled peers as one incremental message. Returns the kind's
+    /// generation afterwards.
+    pub async fn record_policy_changes(&self, kind: &str, changes: Vec<PolicyChange>, keep_history: bool) -> u64 {
+        if changes.is_empty() {
+            return self.policy.lock().generation(kind);
+        }
+        let policy_kind = PolicyKind::parse(kind);
+        let before = {
+            let mut reg = self.rule_registry.write();
+            let before =
+                (keep_history && policy_kind.is_some_and(PolicyKind::keeps_history)).then(|| rules_of_kind(&reg, kind));
+            for (op, id, rule) in &changes {
+                match op {
+                    ChangeOp::Delete => {
+                        reg.remove(id);
+                    }
+                    ChangeOp::Upsert => {
+                        if let Some(r) = rule {
+                            reg.insert(r.clone());
+                        }
                     }
                 }
             }
-        }
+            before
+        };
 
         let version = {
             let mut changelog = self.rule_changelog.lock().await;
-            changelog.record_change(op, rule_id.clone(), rule.as_ref());
+            for (op, id, rule) in &changes {
+                changelog.record_change(*op, id.clone(), rule.as_ref());
+            }
             changelog.current_version()
         };
         self.set_rules_version(version).await;
 
-        let rule_json = rule.as_ref().and_then(|r| serde_json::to_value(r).ok());
+        let (generation, stamp, persist) = {
+            let mut ledger = self.policy.lock();
+            let mut persist = None;
+            if let (Some(rules), Some(pk)) = (before, policy_kind) {
+                let previous = ledger.generation(kind);
+                if pk.persists_history() {
+                    persist = Some((
+                        pk,
+                        HistoryEntry {
+                            generation: previous,
+                            rules: rules.clone(),
+                        },
+                    ));
+                }
+                ledger.push_history(pk, previous, rules);
+            }
+            let generation = ledger.bump(kind);
+            (generation, ledger.stamp(), persist)
+        };
+        self.persist_issued_generations().await;
+        if let Some((pk, entry)) = persist {
+            let store = self.policy_history.lock().clone();
+            if let Some(store) = store
+                && let Err(e) = store.push_history(pk, &entry, MAX_HISTORY_PER_KIND).await
+            {
+                warn!(
+                    kind,
+                    "Cannot keep the rollback history in the database: {e:#}; it is kept in memory"
+                );
+            }
+        }
+
         let push = ClusterMessage::RuleSyncResponse(RuleSyncResponse {
             version,
             sync_type: SyncType::Incremental,
-            changes: vec![RuleChange { op, rule_id, rule_json }],
+            changes: changes
+                .into_iter()
+                .map(|(op, rule_id, rule)| RuleChange {
+                    op,
+                    rule_id,
+                    rule_json: rule.as_ref().and_then(|r| serde_json::to_value(r).ok()),
+                })
+                .collect(),
             snapshot_lz4: Vec::new(),
+            policy: stamp,
         });
         self.broadcast(&push);
+        self.refresh_enforced_registry(version).await;
+        generation
+    }
+
+    /// Make the registry entries of `kind` exactly `rules` (Main), as one
+    /// generation. Returns the new generation, or `None` when nothing differed.
+    pub async fn replace_policy_kind(&self, kind: PolicyKind, rules: Vec<Rule>) -> Option<u64> {
+        self.replace_kind(kind, rules, true).await
+    }
+
+    async fn replace_kind(&self, kind: PolicyKind, rules: Vec<Rule>, keep_history: bool) -> Option<u64> {
+        let name = kind.as_str();
+        let current = rules_of_kind(&self.rule_registry.read(), name);
+        let mut changes: Vec<PolicyChange> = current
+            .iter()
+            .filter(|old| !rules.iter().any(|new| new.id == old.id))
+            .map(|old| (ChangeOp::Delete, old.id.clone(), None))
+            .collect();
+        for rule in rules {
+            if kind_name_of_registry_id(&rule.id) != name {
+                warn!(id = %rule.id, kind = name, "Not publishing a policy entry under another kind");
+                continue;
+            }
+            let unchanged = current
+                .iter()
+                .any(|old| old.id == rule.id && policy_digest([old]) == policy_digest([&rule]));
+            if !unchanged {
+                changes.push((ChangeOp::Upsert, rule.id.clone(), Some(rule)));
+            }
+        }
+        if changes.is_empty() {
+            return None;
+        }
+        Some(self.record_policy_changes(name, changes, keep_history).await)
+    }
+
+    /// The state of `kind` before its last change, with the generation it was
+    /// live at, when the Main still keeps it.
+    pub fn previous_policy(&self, kind: PolicyKind) -> Option<(u64, Vec<Rule>)> {
+        self.policy
+            .lock()
+            .peek_history(kind)
+            .map(|entry| (entry.generation, entry.rules.clone()))
+    }
+
+    /// Restore the state of `kind` before its last change (Main), published as
+    /// a new generation. `replacement` is what to publish instead of the kept
+    /// state, when the caller restored its store and re-read it; `None`
+    /// publishes the kept state itself. The kept state is consumed, so a second
+    /// rollback goes one generation further back. `None` when no earlier state
+    /// is kept.
+    pub async fn rollback_policy_kind(
+        &self,
+        kind: PolicyKind,
+        replacement: Option<Vec<Rule>>,
+    ) -> Option<RollbackOutcome> {
+        let entry = self.policy.lock().pop_history(kind)?;
+        if kind.persists_history() {
+            let store = self.policy_history.lock().clone();
+            if let Some(store) = store
+                && let Err(e) = store.pop_history(kind).await
+            {
+                warn!(
+                    kind = kind.as_str(),
+                    "Cannot drop the restored state from the kept rollback history: {e:#}"
+                );
+            }
+        }
+        let rules = replacement.unwrap_or(entry.rules);
+        // Identical content is still a new generation, so every node can tell
+        // the rollback was applied.
+        let generation = if let Some(generation) = self.replace_kind(kind, rules, false).await {
+            generation
+        } else {
+            let generation = self.policy.lock().bump(kind.as_str());
+            self.persist_issued_generations().await;
+            generation
+        };
+        info!(
+            kind = kind.as_str(),
+            restored = entry.generation,
+            generation,
+            "Rolled policy back to an earlier generation"
+        );
+        Some(RollbackOutcome {
+            restored_generation: entry.generation,
+            generation,
+        })
+    }
+
+    /// Start a Main tenure (B08): a new session, generations continued past
+    /// everything this node knows of, and its policy published.
+    ///
+    /// The policy is the replicated registry when this node has synced from
+    /// an earlier Main (its own database may not hold that policy: a worker
+    /// with a database of its own), otherwise its own store via the attached
+    /// [`PolicySource`]. Either way the entries of
+    /// [`Self::set_local_main_policy`] are published on top, and every
+    /// worker's next pull is answered with a full snapshot.
+    pub async fn begin_policy_tenure(&self) {
+        self.seed_policy_history().await;
+        let continuing = self.policy.lock().has_synced();
+        let source = self.policy_source.lock().clone();
+        let stored = match source {
+            Some(source) if !continuing => match source.load_policy().await {
+                Ok(rules) => Some(rules),
+                Err(e) => {
+                    error!(
+                        node_id = %self.node_id,
+                        "Cannot read this node's policy store to publish it as Main: {e:#}; publishing the \
+                         registry as it stands"
+                    );
+                    None
+                }
+            },
+            _ => None,
+        };
+        let local = self.local_main_policy.lock().clone();
+        {
+            let mut reg = self.rule_registry.write();
+            if let Some(rules) = stored {
+                let stale: Vec<String> = reg
+                    .rules
+                    .keys()
+                    .filter(|id| PolicyKind::of_registry_id(id).is_some_and(PolicyKind::is_stored))
+                    .cloned()
+                    .collect();
+                for id in stale {
+                    reg.remove(&id);
+                }
+                for rule in rules {
+                    if PolicyKind::of_registry_id(&rule.id).is_some_and(PolicyKind::is_stored) {
+                        reg.insert(rule);
+                    }
+                }
+            }
+            for rule in local {
+                reg.insert(rule);
+            }
+        }
+        let session = format!("{:016x}{:016x}", rand::random::<u64>(), rand::random::<u64>());
+        let stamp = {
+            let mut ledger = self.policy.lock();
+            ledger.begin_session(session);
+            ledger.stamp()
+        };
+        self.persist_issued_generations().await;
+        let version = self.rule_changelog.lock().await.current_version();
+        let rules: Vec<Rule> = self.rule_registry.read().list().into_iter().cloned().collect();
+        match snapshot_rules(&rules) {
+            Ok(snapshot_lz4) => self.broadcast(&ClusterMessage::RuleSyncResponse(RuleSyncResponse {
+                version,
+                sync_type: SyncType::Full,
+                changes: Vec::new(),
+                snapshot_lz4,
+                policy: stamp.clone(),
+            })),
+            Err(e) => warn!("Cannot build the policy snapshot to push on becoming Main: {e:#}"),
+        }
+        info!(
+            node_id = %self.node_id,
+            continuing,
+            entries = rules.len(),
+            generations = ?stamp.map(|s| s.generations),
+            "Publishing cluster policy as Main"
+        );
+        if continuing {
+            self.enforces_registry.store(true, Ordering::Release);
+        }
+        self.refresh_enforced_registry(version).await;
+    }
+
+    /// Refresh the request path from the registry on a Main that enforces it.
+    async fn refresh_enforced_registry(&self, version: u64) {
+        if !self.enforces_registry() || self.current_role().await != NodeRole::Main {
+            return;
+        }
+        if let Err(e) = self.rule_reloader().on_rules_updated(version).await {
+            warn!("Cannot refresh the request path from the cluster registry: {e:#}");
+        }
+    }
+
+    /// This node's policy view; on the Main with every node's acknowledged
+    /// position against it.
+    pub async fn policy_status(&self) -> PolicyStatus {
+        let is_main = self.current_role().await == NodeRole::Main;
+        let digests = policy_digests(&self.rule_registry.read());
+        let peers: Vec<String> = self.peers.read().await.iter().map(|p| p.node_id.clone()).collect();
+        let ledger = self.policy.lock();
+        let (applied_session, applied) = ledger.applied();
+        let session = if is_main {
+            ledger.session().to_owned()
+        } else {
+            applied_session
+        };
+        let kinds: Vec<KindStatus> = PolicyKind::ALL
+            .iter()
+            .map(|kind| {
+                let name = kind.as_str();
+                KindStatus {
+                    kind: name.to_owned(),
+                    generation: if is_main {
+                        ledger.generation(name)
+                    } else {
+                        applied.get(name).copied().unwrap_or(0)
+                    },
+                    digest: digests.get(name).cloned().unwrap_or_default(),
+                    history: if is_main { ledger.history_len(*kind) } else { 0 },
+                }
+            })
+            .collect();
+        let mut nodes = Vec::new();
+        if is_main {
+            let own = crate::sync::policy::NodeAck {
+                ack: PolicyAck {
+                    session: session.clone(),
+                    generations: applied,
+                    digests,
+                },
+                at_ms: crate::health::now_unix_ms(),
+            };
+            let mut own_status = node_status(&self.node_id, true, &kinds, &session, Some(&own));
+            own_status.last_ack_ms = None;
+            nodes.push(own_status);
+            let mut ids: Vec<String> = peers;
+            ids.extend(ledger.acks().keys().cloned());
+            ids.sort();
+            ids.dedup();
+            for id in ids.into_iter().filter(|id| *id != self.node_id) {
+                nodes.push(node_status(&id, false, &kinds, &session, ledger.acks().get(&id)));
+            }
+        }
+        drop(ledger);
+        PolicyStatus {
+            node_id: self.node_id.clone(),
+            is_main,
+            session,
+            kinds,
+            nodes,
+        }
     }
 }
 

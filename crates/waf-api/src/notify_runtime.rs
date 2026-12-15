@@ -46,7 +46,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gateway::LoadBalancer;
+use gateway::LoadBalancerRegistry;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior};
@@ -289,8 +289,14 @@ type ReportedDays = HashMap<uuid::Uuid, i64>;
 /// Deliberately independent of the ACME renewal task: it alerts on *every*
 /// active certificate, including hand-installed ones that no automation will
 /// renew, and it keeps working when ACME is disabled entirely.
+///
+/// `served` is the TLS listeners' certificate index. The rows of the
+/// `certificates` table are alerted on from the table; the certificates the
+/// listeners serve from files (`[proxy] tls_cert_pem`, `[http3] cert_pem`, a
+/// site's `cert_file`) have no row, and are alerted on from the index.
 pub fn spawn_cert_expiry_monitor(
     db: Arc<Database>,
+    served: Option<Arc<gateway::cert_index::CertReloader>>,
     bus: Arc<NotificationBus>,
     interval: Duration,
     warn_days: i64,
@@ -303,6 +309,7 @@ pub fn spawn_cert_expiry_monitor(
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut reported: ReportedDays = HashMap::new();
+        let mut reported_files: HashMap<String, i64> = HashMap::new();
 
         loop {
             // `interval` fires immediately on its first tick, so an already
@@ -329,8 +336,50 @@ pub fn spawn_cert_expiry_monitor(
                 }
                 Err(e) => warn!("Certificate expiry check failed: {e}"),
             }
+            if let Some(served) = &served {
+                for (key, event) in file_cert_expiry_events(served, warn_days, &mut reported_files) {
+                    debug!(source = %key, "certificate expiry event for a file-served certificate");
+                    bus.publish(event);
+                }
+            }
         }
     })
+}
+
+/// `cert_expiry` events for the certificates the listeners serve from files,
+/// each at most once per remaining-day value (`reported`, keyed by source id).
+fn file_cert_expiry_events(
+    served: &gateway::cert_index::CertReloader,
+    warn_days: i64,
+    reported: &mut HashMap<String, i64>,
+) -> Vec<(String, NotificationEvent)> {
+    let index = served.store().snapshot();
+    let now = chrono::Utc::now();
+    let mut live: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut events = Vec::new();
+    for cert in index.served() {
+        if cert.kind == gateway::cert_index::SourceKind::Store {
+            continue;
+        }
+        let days_left = (cert.not_after - now).num_days();
+        if days_left > warn_days {
+            continue;
+        }
+        live.insert(cert.id.clone());
+        if reported.get(&cert.id) == Some(&days_left) {
+            continue;
+        }
+        reported.insert(cert.id.clone(), days_left);
+        // A site's own files belong to that site (a channel scoped to it
+        // hears about them); the global files are named by their source.
+        let owner = cert.id.strip_prefix("site:").unwrap_or_else(|| cert.kind.label());
+        events.push((
+            cert.id.clone(),
+            cert_expiry_event(owner, cert.primary_name(), days_left, cert.not_after),
+        ));
+    }
+    reported.retain(|id, _| live.contains(id));
+    events
 }
 
 /// Build the `cert_expiry` event, wording it for the expired case too.
@@ -363,25 +412,17 @@ fn cert_expiry_event(
 
 // ─── Producer: backend health ─────────────────────────────────────────────────
 
-/// A load-balanced pool to watch, paired with the host it serves.
-///
-/// The binary already builds one `LoadBalancer` per multi-backend host; it hands
-/// the same `Arc`s here so health is observed through the gateway's existing
-/// checker rather than by opening a second set of probes against the operator's
-/// upstreams.
-pub struct MonitoredPool {
-    pub host_code: String,
-    pub lb: Arc<LoadBalancer>,
-}
-
 /// Spawn the upstream-health monitor.
 ///
-/// Samples the health flags the gateway's own TCP checker maintains and emits an
-/// event on each **transition**, so a backend that stays down produces one alert
-/// rather than one per poll. Recoveries are announced too — an alert you are
-/// never told is over is an alert you learn to ignore.
+/// Samples the health flags the gateway's own TCP checker maintains — the same
+/// pools the proxy uses, read from `pools` on every poll, so a pool installed,
+/// rebuilt or removed by an admin API write is watched from the next poll on,
+/// rather than opening a second set of probes against the operator's
+/// upstreams. Emits an event on each **transition**, so a backend that stays
+/// down produces one alert rather than one per poll. Recoveries are announced
+/// too — an alert you are never told is over is an alert you learn to ignore.
 pub fn spawn_backend_health_monitor(
-    pools: Vec<MonitoredPool>,
+    pools: Arc<LoadBalancerRegistry>,
     bus: Arc<NotificationBus>,
     poll: Duration,
 ) -> JoinHandle<()> {
@@ -395,9 +436,9 @@ pub fn spawn_backend_health_monitor(
         // gateway starts every backend as healthy, and a fresh process must not
         // announce a state it never observed changing.
         let mut last: HashMap<(String, String), bool> = HashMap::new();
-        for pool in &pools {
-            for backend in pool.lb.all_backends() {
-                last.insert((pool.host_code.clone(), backend.id.clone()), backend.is_healthy());
+        for (host_code, lb) in pools.snapshot() {
+            for backend in lb.all_backends() {
+                last.insert((host_code.clone(), backend.id.clone()), backend.is_healthy());
             }
         }
 
@@ -405,19 +446,21 @@ pub fn spawn_backend_health_monitor(
         ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
-            for pool in &pools {
-                for backend in pool.lb.all_backends() {
-                    let key = (pool.host_code.clone(), backend.id.clone());
+            let mut seen: HashMap<(String, String), bool> = HashMap::with_capacity(last.len());
+            for (host_code, lb) in pools.snapshot() {
+                for backend in lb.all_backends() {
+                    let key = (host_code.clone(), backend.id.clone());
                     let healthy = backend.is_healthy();
-                    let previous = last.insert(key, healthy);
-                    // `None` = a backend added after startup; adopt its state
-                    // without alerting, same as the initial seed.
-                    if previous.is_none_or(|was| was == healthy) {
-                        continue;
+                    // `None` = a backend (or a pool) added since the last poll;
+                    // adopt its state without alerting, same as the initial seed.
+                    if last.get(&key).is_some_and(|was| *was != healthy) {
+                        bus.publish(backend_health_event(&host_code, &backend.addr(), healthy));
                     }
-                    bus.publish(backend_health_event(&pool.host_code, &backend.addr(), healthy));
+                    seen.insert(key, healthy);
                 }
             }
+            // Backends no longer in any pool are forgotten.
+            last = seen;
         }
     })
 }
@@ -479,7 +522,7 @@ pub fn start(
     cfg: &NotificationsConfig,
     state: &Arc<AppState>,
     db: &Arc<Database>,
-    pools: Vec<MonitoredPool>,
+    pools: Arc<LoadBalancerRegistry>,
 ) -> Option<NotifyRuntime> {
     if !cfg.enabled {
         info!("Notification delivery disabled by config; no events will be raised");
@@ -501,20 +544,19 @@ pub fn start(
 
     tasks.push(spawn_cert_expiry_monitor(
         Arc::clone(db),
+        state.certs.clone(),
         Arc::clone(&bus),
         Duration::from_secs(cfg.cert_expiry_check_interval_secs.max(1)),
         cfg.cert_expiry_warn_days.max(0),
     ));
 
-    if pools.is_empty() {
-        info!("No load-balanced host pools configured; backend_down monitoring is inactive");
-    } else {
-        tasks.push(spawn_backend_health_monitor(
-            pools,
-            Arc::clone(&bus),
-            Duration::from_secs(cfg.backend_health_poll_secs.max(1)),
-        ));
-    }
+    // Always started: a site with no pool at startup can get one from an
+    // admin API write at any time.
+    tasks.push(spawn_backend_health_monitor(
+        pools,
+        Arc::clone(&bus),
+        Duration::from_secs(cfg.backend_health_poll_secs.max(1)),
+    ));
 
     info!("Notification runtime started (attack_detected, cert_expiry, backend_down)");
     Some(NotifyRuntime { bus, tasks })
@@ -536,6 +578,77 @@ mod tests {
             &format!("attack on {host}"),
             "body",
         )
+    }
+
+    // ── Certificate expiry of file-served certificates ──────────────────────
+
+    fn file_cert(
+        id: &str,
+        kind: gateway::cert_index::SourceKind,
+        bind: &str,
+        days: i64,
+    ) -> gateway::cert_index::CertCandidate {
+        let until = chrono::Utc::now() + chrono::Duration::days(days);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec![bind.to_owned()]).unwrap();
+        params.not_before = rcgen::date_time_ymd(2025, 1, 1);
+        let ymd = until.date_naive();
+        params.not_after = rcgen::date_time_ymd(
+            chrono::Datelike::year(&ymd),
+            u8::try_from(chrono::Datelike::month(&ymd)).unwrap(),
+            u8::try_from(chrono::Datelike::day(&ymd)).unwrap(),
+        );
+        let cert = params.self_signed(&key).unwrap();
+        gateway::cert_index::CertCandidate {
+            id: id.to_owned(),
+            kind,
+            bind: if kind == gateway::cert_index::SourceKind::SiteFiles {
+                vec![bind.to_owned()]
+            } else {
+                Vec::new()
+            },
+            material: Ok((cert.pem(), key.serialize_pem())),
+        }
+    }
+
+    #[test]
+    fn file_served_certificates_near_expiry_alert_once_per_day_count() {
+        use gateway::cert_index::{CertReloader, CertSources, CertStore, Gathered, SourceKind};
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let store = CertStore::new();
+        store.apply(
+            &Gathered {
+                candidates: vec![
+                    file_cert("proxy", SourceKind::ProxyFiles, "default.example", 400),
+                    file_cert("site:shop", SourceKind::SiteFiles, "shop.example", 10),
+                    // The table's rows alert from the table, not from here.
+                    file_cert("store:x", SourceKind::Store, "row.example", 5),
+                ],
+                store_unavailable: None,
+            },
+            chrono::Utc::now(),
+        );
+        let reloader = CertReloader::new(
+            store,
+            CertSources {
+                proxy_files: (None, None),
+                http3_files: (None, None),
+                router: None,
+                db: None,
+            },
+            30,
+        );
+        let mut reported = HashMap::new();
+        let events = file_cert_expiry_events(&reloader, 30, &mut reported);
+        let [(id, event)] = events.as_slice() else {
+            panic!("one event expected: {events:?}");
+        };
+        assert_eq!(id, "site:shop");
+        assert_eq!(event.kind, NotificationEventKind::CertExpiry);
+        assert_eq!(event.host_code.as_deref(), Some("shop"));
+        assert!(event.title.contains("shop.example"), "{}", event.title);
+        // The same day count is not repeated.
+        assert_eq!(file_cert_expiry_events(&reloader, 30, &mut reported).len(), 0);
     }
 
     // ── ① Leading edge alerts immediately ────────────────────────────────────
@@ -728,5 +841,38 @@ mod tests {
         let summaries = c.flush(t0 + window);
         let summary = summaries.first().expect("one summary");
         assert!(summary.message.contains("LATEST-PAYLOAD"));
+    }
+
+    // ── Pools installed after the monitor started are watched ────────────────
+
+    #[tokio::test]
+    async fn the_health_monitor_watches_pools_installed_later() {
+        use gateway::LoadBalancer;
+        use waf_common::{BackendConfig, LoadBalanceStrategy};
+
+        let registry = Arc::new(LoadBalancerRegistry::new());
+        let (bus, mut rx) = NotificationBus::new(8);
+        let monitor = spawn_backend_health_monitor(Arc::clone(&registry), bus, Duration::from_millis(10));
+
+        // Installed after the monitor's first poll, as an admin API write does.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let lb = Arc::new(LoadBalancer::from_backend_configs(
+            LoadBalanceStrategy::RoundRobin,
+            &[BackendConfig {
+                host: "127.0.0.1".to_owned(),
+                port: 9,
+                weight: 1,
+            }],
+        ));
+        registry.register_arc("late", Arc::clone(&lb));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        lb.all_backends().first().unwrap().set_healthy(false);
+
+        let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("a backend_down event")
+            .expect("bus open");
+        assert_eq!(event.host_code.as_deref(), Some("late"));
+        monitor.abort();
     }
 }

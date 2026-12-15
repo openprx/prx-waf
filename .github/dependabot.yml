@@ -21,6 +21,12 @@ updates:
     labels:
       - dependencies
       - rust
+    ignore:
+      # rhai is pinned to 1.26.1 (see the comment on it in Cargo.toml): 1.27.x
+      # has a soundness regression whose fix is not in any 1.27 release. Drop
+      # this entry when the pin is lifted.
+      - dependency-name: "rhai"
+        versions: ["1.27.x"]
     groups:
       # Patch/minor bumps arrive as one PR per week; majors stay separate so
       # they get a real review.

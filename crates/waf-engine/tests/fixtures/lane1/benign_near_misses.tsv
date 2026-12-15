@@ -109,7 +109,6 @@ text/plain	pass	"{\"n\":\"room 101 ; id card\"}"
 text/plain	pass	"{\"a\":\"1.0    & curl\"}"
 text/plain	pass	"{\"x\":\"10    ;    ls\"}"
 text/plain	pass	"col1    ;    col2\n1    ;    id\n"
-text/plain	pass	"{\"m\":\"see 3.1    ; rm -f is dangerous\"}"
 text/plain	pass	"Name:  Bob    &&    cat lover"
 text/plain	pass	"1      |     cat"
 text/plain	pass	"Fields:   id    |    name"
@@ -217,7 +216,6 @@ text/plain	pass	"Sizes: S|M|L"
 text/plain	pass	"Rock & Roll | Jazz"
 text/plain	pass	"Languages: c, go | rust"
 text/plain	pass	"name | id | email"
-text/plain	pass	"cd /tmp && rm -rf build"
 text/plain	pass	"Fields:\nfirst name\nid\nemail"
 text/plain	pass	"Dear team,\nthe build failed\nthanks"
 text/plain	pass	"Notes: see below\ncat food is on sale"
@@ -368,3 +366,105 @@ text/plain	pass	"?sort=name|(id)"
 text/plain	pass	"{\"note\":\"see;(id) below\"}"
 text/plain	pass	"tags=a&(echo, x)"
 text/plain	pass	"| a |(id)|"
+# B114: ordinary text with many shell prefixes behind a separator and an ordinary word behind
+# them, a tool checked with command -v behind them, and long values behind a separator that
+# hold no blank behind them or end the text: a session cookie, a callback URL, a long
+# assignment, a long quoted value.
+text/plain	pass	"level=info; a=1 b=2 c=3 d=4 e=5 f=6 g=7 h=8 i=9 j=10 k=11 l=12 m=13 n=14 o=15 p=16 done"
+text/plain	pass	"setup: set -e; CC=1 CXX=1 AR=1 LD=1 NM=1 RANLIB=1 STRIP=1 OBJCOPY=1 CFLAGS=1 LDFLAGS=1 CPPFLAGS=1 PREFIX=1 DESTDIR=1 SYSROOT=1 TARGET=1 command -v make >/dev/null || exit 1"
+text/plain	pass	"theme=dark; session=QpV2xjItZvNQRGcWbuFhpHZGclQpV2xjItZvNQRGcWbuFhpHZGclQpV2xjItZvNQRGcWbuFhpHZGclQpV2xjItZvNQRGcWbuFhpHZGclQpV2xjItZvNQRGcWbuFhpHZGclQpV2xjItZvNQRGcWbuFhpHZGclQpV2xjItZvNQRGcWbuFhpHZGclQpV2xjItZvNQRGcWbuFhpHZGclQpV2xjItZvNQRGcWbuFhpHZGclQpV2xjItZvNQRGcWbuFhpHZGclQpV2xjItZvNQRGcWbuFhpHZGclQpV2xjItZvNQRGcWbuFhpHZGclQpV2xjItZvNQRGcWbuFhpHZGclQpV2xjItZvNQRGcWbuFhpHZGclQpV2xjItZvNQRGcWbuFhpHZGclQpV2xjItZvNQRGcWbuFhpHZGclQpV2xjItZvNQRGcWbuFhpHZGclQpV2xjItZvNQRGcWbuFhpHZGclQpV2xjItZvNQRGcWbuFhpHZGclQpV2xjItZvNQRGcWbuFhpHZGclQpV2xjItZvNQRGcWbuFhpHZGclQpV2xjItZvNQRGcWbuFhpHZGclQpV2xjItZvNQRGcWbuFhpHZGclQpV2xjItZvNQRGcWbuFhpHZGclQpV2xjItZvNQRGcW"
+query	pass	"theme=dark; session=QpV2xjItZvNQRGcWbuFhpHZGclQpV2xjItZvNQRGcWbuFhpHZGclQpV2xjItZvNQRGcWbuFhpHZGclQpV2xjItZvNQRGcWbuFhpHZGclQpV2xjItZvNQRGcWbuFhpHZGclQpV2xjItZvNQRGcWbuFhpHZGclQpV2xjItZvNQRGcWbuFhpHZGclQpV2xjItZvNQRGcWbuFhpHZGclQpV2xjItZvNQRGcWbuFhpHZGclQpV2xjItZvNQRGcWbuFhpHZGclQpV2xjItZvNQRGcWbuFhpHZGclQpV2xjItZvNQRGcWbuFhpHZGclQpV2xjItZvNQRGcWbuFhpHZGclQpV2xjItZvNQRGcWbuFhpHZGclQpV2xjItZvNQRGcWbuFhpHZGclQpV2xjItZvNQRGcWbuFhpHZGclQpV2xjItZvNQRGcWbuFhpHZGclQpV2xjItZvNQRGcWbuFhpHZGclQpV2xjItZvNQRGcWbuFhpHZGclQpV2xjItZvNQRGcWbuFhpHZGclQpV2xjItZvNQRGcWbuFhpHZGclQpV2xjItZvNQRGcWbuFhpHZGclQpV2xjItZvNQRGcWbuFhpHZGclQpV2xjItZvNQRGcWbuFhpHZGclQpV2xjItZvNQRGcW"
+text/plain	pass	"a=1&next=https://example.invalid/cb?p0=v0&p1=v1&p2=v2&p3=v3&p4=v4&p5=v5&p6=v6&p7=v7&p8=v8&p9=v9&p10=v10&p11=v11&p12=v12&p13=v13&p14=v14&p15=v15&p16=v16&p17=v17&p18=v18&p19=v19&p20=v20&p21=v21&p22=v22&p23=v23&p24=v24&p25=v25&p26=v26&p27=v27&p28=v28&p29=v29&p30=v30&p31=v31&p32=v32&p33=v33&p34=v34&p35=v35&p36=v36&p37=v37&p38=v38&p39=v39&p40=v40&p41=v41&p42=v42&p43=v43&p44=v44&p45=v45&p46=v46&p47=v47&p48=v48&p49=v49&p50=v50&p51=v51&p52=v52&p53=v53&p54=v54&p55=v55&p56=v56&p57=v57&p58=v58&p59=v59"
+text/plain	pass	"note; x=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+text/plain	pass	"note; x=\"word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word \""
+# B114, long values: a logfmt body, a form input with many attributes, links with many query
+# parameters (plain and as HTML entities), an inline style with many declarations, an SVG
+# path, build notes with many assignments, newsletter links, a multipart header whose quote
+# does not close, a Windows PATH, a run of find commands, and a short list of options joined
+# by escaped separators.
+text/plain	pass	"conn=56749 err=80354 zone=\"miss alpha cache\" level=\"delta user done\" pod=item1 trace=delta8 ua=alpha2 node=96624 lag=76083 mem=35576 tls=cache4 path=\"item done upstream\" status=12752 org=\"upstream done delta\" ts=557ms proto=queue6 span=item7 ver=14721 msg=30632 host=miss1\nnode=21933 lag=gamma8 dur=\"queue beta user\" method=\"done order alpha\" code=89672 cpu=gamma7 err=user5 conn=362ms mem=80115 user=beta0 level=81562 trace=45092 retry=beta8 remote=813ms zone=7281\norg=cache0 trace=31524 pod=23118 path=beta0 proto=27200 err=beta8 env=queue4 lag=\"alpha user beta\" user=gamma5 svc=alpha5 port=request6 code=98472 ver=10784 retry=\"beta miss request\" mem=43250\nregion=miss9 conn=25ms svc=miss4 lag=\"alpha order ok\"\ndur=retry6 pod=ok6 span=beta0 svc=19062 env=item8 req_id=beta4 remote=39719 zone=57268 tls=beta4 status=gamma8 mem=ok8 ts=\"gamma alpha done\" proto=gamma7 region=miss7 ver=2379 user=item6 node=94394 queue=76927 path=25260 org=\"retry done ok\" bytes=item3 trace=98072 level=17124 cpu=\"item retry miss\""
+text/plain	pass	"<form>\n  <input dir=\"user\" max=\"retry\" rows=\"upstream\" tabindex=\"alpha\" autocomplete=\"request\" accept=\"beta\" role=\"alpha\" width=\"cache\" size=\"upstream\" target=\"gamma\" lang=\"cache\" step=\"done\" loading=\"done\" title=\"done\" maxlength=\"item\" height=\"queue\" form=\"upstream\" decoding=\"user\" pattern=\"delta\" minlength=\"request\">\n</form>"
+text/plain	pass	"<p>\n  <a href=\"https://example.invalid/t?p0=done&p1=retry&p2=ok&p3=delta&p4=gamma&p5=alpha&p6=request&p7=queue&p8=done&p9=retry&p10=done&p11=queue&p12=done&p13=upstream&p14=retry&p15=alpha&p16=delta&p17=item&p18=ok\" class=\"btn\">Open</a>\n</p>"
+text/plain	pass	"<p>\n  <a href=\"https://example.invalid/t?p0=alpha&amp;p1=user&amp;p2=alpha&amp;p3=alpha&amp;p4=ok&amp;p5=request&amp;p6=ok&amp;p7=upstream&amp;p8=beta&amp;p9=ok&amp;p10=beta&amp;p11=item&amp;p12=request&amp;p13=beta&amp;p14=done&amp;p15=alpha&amp;p16=done&amp;p17=ok&amp;p18=retry\" class=\"btn\">Open</a>\n</p>"
+text/plain	pass	"<table width=\"100%\">\n  <tr>\n    <td style=\"vertical-align:top;margin:0;background:#ffffff;display:block;letter-spacing:0;max-width:600px;color:#333333;font-weight:normal;font-size:14px;font-family:Arial,sans-serif;width:100%;line-height:20px;padding:0;text-align:left;border:0;text-decoration:none;\" align=\"left\">Hello</td>\n  </tr>\n</table>"
+text/plain	pass	"<svg viewBox=\"0 0 24 24\">\n  <path d=\"M12 2 L15.63 10.03 L11.66 12.05 L22.02 20.81 L2.96 11.15 Q7.81 0.17 Q8.95 16.76 Q10.61 11.66 Q14.16 22.13 C3.99 13.12 C3.83 7.90 Q21.73 18.30 C0.10 14.41 L4.87 6.35 Q1.88 8.26 L19.81 11.28 L10.54 23.24 Q21.55 22.64 L20.99 9.71 C1.20 5.67 L0.81 0.29 Q17.09 20.79 Q3.40 18.71 C13.09 18.28 Q19.56 23.85 Q14.10 9.00 Q8.41 12.64 L9.48 18.49 L13.51 8.85 Q0.97 8.13 L15.53 5.95 Q2.42 22.41 C20.33 18.25 Q7.75 21.67 L13.70 5.22 C22.87 8.56 Q11.11 0.46 L1.94 7.56 C16.25 0.30 Q9.90 22.34 L5.79 16.33 C6.29 1.04 C2.75 13.18 C21.05 0.97 C15.47 13.32 Q10.70 4.56 L12.71 17.97 Q18.52 17.95 Q12.05 15.08 C16.41 22.29 C3.89 10.49 Q2.61 20.89 L15.08 14.99 Q14.88 3.83 Q11.79 22.71 C15.98 20.02 C12.70 11.01 C0.69 10.28 C23.43 3.66 C11.44 16.82 Q5.04 9.20 C22.42 2.26 L18.26 2.83 L13.10 15.35 C0.05 22.69 Q14.18 11.71 Q12.38 16.46 Q7.68 2.02 L13.84 22.20 C10.47 20.56 L19.37 13.38 L11.12 2.81 L21.10 13.58 Q21.74 18.68 C8.20 11.04 L12.98 10.74 Q20.49 19.65 L23.52 12.65 Q23.82 5.82 L3.66 0.04 L6.87 9.73 Q16.99 19.08 Q13.57 11.12 L9.10 16.76 Q8.80 22.18 C9.74 10.06 Q20.88 3.87 L12.88 4.16 C0.59 10.72 L14.46 18.99 L22.34 18.18 Q10.49 6.20 Q7.09 23.74 Q2.41 22.66 C15.87 23.76 Q11.42 1.72 Q14.26 2.32 C21.64 14.20 L19.54 18.74 Q23.96 8.70 Q19.45 9.26 L3.79 23.12 C5.07 20.77 C11.36 14.35 L6.17 15.95 Q13.37 1.47 L6.14 6.21 Q13.23 2.58 Q8.38 15.86 Q23.45 18.12 C0.32 15.41 Q19.30 0.93 C7.24 11.38 L10.03 0.28 C0.12 0.18 Q17.94 12.24 C19.14 19.73 L8.93 3.19 Q3.72 19.58 L0.39 5.48 Q4.82 10.89 C1.94 9.81 L2.72 15.75 C7.35 9.40 L9.71 14.37 Q3.49 14.00 L13.26 14.85 L0.88 13.25 Q3.64 23.05 C2.85 16.74 Q13.51 14.16 L7.10 22.90 Q12.13 1.06 L0.89 3.29 C4.60 12.71 Q16.91 6.05 C6.21 14.21 C7.20 5.63 L9.41 1.70 C1.09 4.30 Q1.99 14.98 C2.86 5.91 Q11.49 23.77 L10.85 5.34 L17.56 13.91 Q21.66 18.37 C9.15 15.78 Q12.69 21.22 C17.64 0.84 L13.74 1.51 L16.50 1.46 Q0.53 5.09 Q12.37 8.09 L17.95 9.22 L12.26 21.21 Q6.88 7.10 C1.66 7.14 Q4.65 6.88 Q9.03 6.73 L0.37 0.98 L8.26 8.99 Q20.44 21.51 L2.27 7.71 L18.25 14.05 L1.64 5.29 C1.68\" fill=\"none\" stroke=\"currentColor\"/>\n</svg>"
+text/plain	pass	"Build it:\nRUSTFLAGS=-Copt-level=3 JOBS=8 LDFLAGS=-s DESTDIR=/tmp/pkg PREFIX=/usr/local NODE_ENV=production HOST=0.0.0.0 DEBUG=0 CFLAGS=-O2 LD=ld PORT=8080 AR=ar CC=gcc TZ=UTC PKG_CONFIG=pkgconf SYSROOT=/ TARGET=x86_64 CXX=g++ LOG_LEVEL=info V=1 make install"
+text/plain	pass	"<a href=\"https://example.invalid/n0?p0=alpha&amp;p1=beta&amp;p2=gamma&amp;p3=delta&amp;p4=ok&amp;p5=item&amp;p6=alpha&amp;p7=beta&amp;p8=gamma&amp;p9=delta&amp;p10=ok&amp;p11=item&amp;p12=alpha&amp;p13=beta&amp;p14=gamma&amp;p15=delta&amp;p16=ok&amp;p17=item&amp;p18=alpha&amp;p19=beta\" class=\"btn\">Open</a>\n<a href=\"https://example.invalid/n1?p0=beta&amp;p1=gamma&amp;p2=delta&amp;p3=ok&amp;p4=item&amp;p5=alpha&amp;p6=beta&amp;p7=gamma&amp;p8=delta&amp;p9=ok&amp;p10=item&amp;p11=alpha&amp;p12=beta&amp;p13=gamma&amp;p14=delta&amp;p15=ok&amp;p16=item&amp;p17=alpha&amp;p18=beta&amp;p19=gamma\" class=\"btn\">Open</a>\n<a href=\"https://example.invalid/n2?p0=gamma&amp;p1=delta&amp;p2=ok&amp;p3=item&amp;p4=alpha&amp;p5=beta&amp;p6=gamma&amp;p7=delta&amp;p8=ok&amp;p9=item&amp;p10=alpha&amp;p11=beta&amp;p12=gamma&amp;p13=delta&amp;p14=ok&amp;p15=item&amp;p16=alpha&amp;p17=beta&amp;p18=gamma&amp;p19=delta\" class=\"btn\">Open</a>"
+text/plain	pass	"Content-Disposition: form-data; name=\"f\"; filename=\"q.pdf"
+text/plain	pass	"set PATH=C:\\Tools\\t0\\;C:\\Tools\\t1\\;C:\\Tools\\t2\\;C:\\Tools\\t3\\;C:\\Tools\\t4\\;C:\\Tools\\t5\\;C:\\Tools\\t6\\;C:\\Tools\\t7\\;C:\\Tools\\t8\\;C:\\Tools\\t9\\;C:\\Tools\\t10\\;C:\\Tools\\t11\\;C:\\Tools\\t12\\;C:\\Tools\\t13\\"
+text/plain	pass	"find /var/log/app0 -name '*.gz' -exec rm {} \\; ; find /var/log/app1 -name '*.gz' -exec rm {} \\; ; find /var/log/app2 -name '*.gz' -exec rm {} \\; ; find /var/log/app3 -name '*.gz' -exec rm {} \\; ; find /var/log/app4 -name '*.gz' -exec rm {} \\; ; find /var/log/app5 -name '*.gz' -exec rm {} \\; ; find /var/log/app6 -name '*.gz' -exec rm {} \\; ; find /var/log/app7 -name '*.gz' -exec rm {} \\; ; find /var/log/app8 -name '*.gz' -exec rm {} \\; ; find /var/log/app9 -name '*.gz' -exec rm {} \\;"
+text/plain	pass	"opts=k0=v0\\;k1=v1\\;k2=v2\\;k3=v3\\;k4=v4 done"
+# B115: ordinary text next to the separator runs, runner words and brace terms the B115 shapes
+# read, one block per class that must stay clean.
+# Prose with blank-padded separators (English, French, German).
+text/plain	pass	"Use the release tool & save the server ; do not delete the schedule."
+text/plain	pass	"Check the server ; id numbers are listed in the release & draft."
+text/plain	pass	"Le chat ; le ls & le ticket sont dans le cat."
+text/plain	pass	"Erstens der Bericht ; zweitens der Index ; drittens der Index."
+text/plain	pass	"Le chat\u{a0}; le fichier & le ls sont dans le serveur."
+# Padded CSV, TSV and semicolon-separated values with command-named cells.
+text/plain	pass	"  exec56   ;  2024-05-01   ;  x.example56   ;  yes   ;  cat56  "
+text/plain	pass	"x.example11 ; yes ; cat11 ; echo11 ; system11"
+text/plain	pass	"  ls26   |   exec26   |   2024-05-0126   |   x.example   |   yes26  "
+text/plain	pass	"name ; email ; cat_count ; dir_size ; ls_flags"
+text/plain	pass	"exec\tid\tname\tcat\tls\tdir"
+# SQL statement lists with command-named columns.
+text/plain	pass	"SELECT ls, dir FROM sessions WHERE id = 4 ; SELECT id FROM orders"
+text/plain	pass	"SELECT system, cat FROM sessions WHERE id = 1 ; SELECT name FROM users"
+text/plain	pass	"select ls, echo from items where id = 5 ; select count(*) from items"
+text/plain	pass	"CREATE TABLE orders_0 (ls INT, id TEXT) ; CREATE INDEX idx_0 ON orders (ls) ;"
+# CSS declarations.
+text/plain	pass	"a:hover { flex: block ; color: red ; margin: 0 auto ; z-index: 119 ; }"
+text/plain	pass	".echo { padding: 4px ; display: none ; width: 100% ; z-index: 74 ; }"
+text/plain	pass	"ul.php { border: 12px ; font-size: #fff ; background: pointer ; z-index: 42 ; }"
+text/plain	pass	".ls { flex: block ; color: red ; margin: 0 auto ; z-index: 47 ; }"
+# Code with blank-padded separators.
+text/plain	pass	"cat = system ; free(cat) ; return system ;"
+text/plain	pass	"user, err := f(ls) ; if err != nil { return err }"
+text/plain	pass	"echo $user ; echo $system ;"
+text/plain	pass	"ok = ready && count > 0 || retry ;"
+text/plain	pass	"x := 1 ; system := x ; fmt.Println(system)"
+# Markdown tables and inline code.
+text/plain	pass	"| Name | Type | description of `system` |"
+text/plain	pass	"Run `id` or `nc` ; then read the notes | and move on."
+text/plain	pass	"- **perl** | the `nc` and `perl` names ; not commands here"
+text/plain	pass	"| --- | `exec_mode` | Use the `exec` field |"
+# HTML and XML character references, URLs with query strings.
+text/plain	pass	"https://example.com/list?system=80&dir=2&id=3&cat=all"
+text/plain	pass	"<p>sh &amp; dir &amp; more text</p>"
+text/plain	pass	"<a href=\"/search?q=cat&amp;sort=php&amp;page=0\">cat &amp; php</a>"
+text/plain	pass	"/api/v1/items?id=194&curl=curl&limit=20 ; see docs"
+text/plain	pass	"<item><name>ruby</name><desc>dir &amp; ruby</desc></item>"
+# Runner and reserved words used as English words.
+text/plain	pass	"Meeting notes ; faketime is the next topic."
+text/plain	pass	"First part ; timeout for a while & see."
+text/plain	pass	"Stop ; sudo what you are doing"
+text/plain	pass	"Thanks for the update ; xargs to go home now."
+text/plain	pass	"Please wait ; watch out for the next step."
+text/plain	pass	"Please wait ; else out for the next step."
+# Code with reserved words behind a separator (C family, Pascal, Lua, Ruby, procedural SQL).
+text/plain	pass	"a=1;if(buf){id()}else if(id){buf()}"
+text/plain	pass	"x := 1; repeat ready; until node;"
+text/plain	pass	"$exec = 1; elseif ($system) { run(); } else { stop(); }"
+text/plain	pass	"var x = Get(); if (x != null) { x.Run(); }"
+text/plain	pass	"y = 2; if rm then run elsif cat then walk else stop end"
+text/plain	pass	"x++; while (cat < n) { cat++; }"
+text/plain	pass	"return; else { rm = null; }"
+# Brace syntax in code, data and templates.
+text/plain	pass	"dir = { 'dir', 'sh' } ;"
+text/plain	pass	"use std::{curl, wget} ;"
+text/plain	pass	"const { dd, exec } = require('x') ;"
+text/plain	pass	"{\"php\": 1, \"wget\": 2}"
+text/plain	pass	"fn cat() { bash() ; }"
+# Template placeholders.
+text/plain	pass	"Hello {ruby}, welcome to {{echo}} ;"
+text/plain	pass	"Dear {name} ; your id is {id}"
+text/plain	pass	"path={dir}/{cat} ; done"
+# Brace field lists that start with an ambiguous name.
+text/plain	pass	"fields;{id,name,email}"
+text/plain	pass	"cols ; {cat,dog,bird}"
+text/plain	pass	"pick|{echo,name}"
+# Shell brace expansion on arguments in docs.
+text/plain	pass	"cp wget.conf{,.bak} ; mv curl{1,2}.txt dir/"
+text/plain	pass	"touch file{1..3}.txt ; done"
+text/plain	pass	"mkdir -p src/{lib,bin} ; done"

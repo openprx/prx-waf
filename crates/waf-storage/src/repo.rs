@@ -13,12 +13,13 @@ use crate::models::{
     CreateSecurityEvent, CreateSemanticObservation, CreateSensitivePattern, CreateTunnel, CreateUrlRule,
     CreateWasmPlugin, CrowdSecConfigRow, CrowdSecDecisionRow, CrowdSecEventQuery, CrowdSecEventRow, CustomRule,
     GeoDistEntry, GeoStats, Host, HotlinkConfig, LabeledCount, LbBackend, NotificationConfig, NotificationLog,
-    RefreshToken, RuleOverride, SecurityEvent, SecurityEventQuery, SemanticObservation, SemanticObservationFilter,
-    SemanticObservationQuery, SensitivePattern, StatsOverview, TimeSeriesPoint, TopEntry, TunnelRow, UpdateBotPattern,
-    UpdateCertificatePem, UpdateHost, UpdateNotificationConfig, UpdateRuleOverride, UpsertCrowdSecConfig,
-    UpsertHotlinkConfig, WasmPluginRow,
+    PolicyHistoryRow, RefreshToken, RuleOverride, SecurityEvent, SecurityEventQuery, SemanticObservation,
+    SemanticObservationFilter, SemanticObservationQuery, SensitivePattern, StatsOverview, TimeSeriesPoint, TopEntry,
+    TunnelRow, UpdateBotPattern, UpdateCertificatePem, UpdateHost, UpdateLbBackend, UpdateNotificationConfig,
+    UpdateRuleOverride, UpsertCrowdSecConfig, UpsertHotlinkConfig, WasmPluginRow,
 };
 use crate::retention::{DEFAULT_DELETE_BATCH_SIZE, RetentionTable, prune_in_batches};
+use waf_common::LoadBalanceStrategy;
 use waf_common::notify::{NotificationEvent, NotificationEventKind};
 
 /// The `action` value that means "this request was actually stopped".
@@ -91,7 +92,8 @@ fn attack_event(host_code: &str, client_ip: &str, method: &str, path: &str, rule
 /// the projection can never drift between the list/get/insert/update paths.
 const HOST_COLUMNS: &str = "id, code, host, port, ssl, guard_status, remote_host, remote_port, \
      host(remote_ip) AS remote_ip, cert_file, key_file, remarks, start_status, exclude_url_log, \
-     is_enable_load_balance, load_balance_stage, defense_json, log_only_mode, created_at, updated_at";
+     is_enable_load_balance, load_balance_stage, defense_json, log_only_mode, created_at, updated_at, \
+     rate_limit_json, challenge_json";
 
 /// Column projection for every `attack_logs` read.
 ///
@@ -241,7 +243,7 @@ impl Database {
                 $1, $2, $3, $4, $5, $6,
                 $7, $8, $9::inet, $10, $11,
                 $12, $13, $14, $15::jsonb,
-                false, 0,
+                false, $17,
                 $16, $16
             ) RETURNING {HOST_COLUMNS}"
         );
@@ -262,6 +264,7 @@ impl Database {
             .bind(req.log_only_mode)
             .bind(defense)
             .bind(now)
+            .bind(req.load_balance_strategy.unwrap_or_default().stage())
             .fetch_one(&self.pool)
             .await?;
 
@@ -290,7 +293,8 @@ impl Database {
                 start_status = COALESCE($12, start_status),
                 log_only_mode = COALESCE($13, log_only_mode),
                 defense_json = COALESCE($14::jsonb, defense_json),
-                updated_at = $15
+                updated_at = $15,
+                load_balance_stage = COALESCE($16, load_balance_stage)
             WHERE id = $1
             RETURNING {HOST_COLUMNS}"
         );
@@ -310,9 +314,48 @@ impl Database {
             .bind(req.log_only_mode)
             .bind(defense)
             .bind(now)
+            .bind(req.load_balance_strategy.map(LoadBalanceStrategy::stage))
             .fetch_optional(&self.pool)
             .await?;
 
+        Ok(row)
+    }
+
+    /// Replace the rate-limit policies of site `code` (B06); `None` clears
+    /// them. `Ok(None)` when no site has that code.
+    pub async fn set_host_rate_limit(
+        &self,
+        code: &str,
+        rate_limit: Option<&serde_json::Value>,
+    ) -> Result<Option<Host>, StorageError> {
+        let sql = format!(
+            "UPDATE hosts SET rate_limit_json = $2, updated_at = NOW() WHERE code = $1 RETURNING {HOST_COLUMNS}"
+        );
+        // `HOST_COLUMNS` is a fixed column-list constant, not caller input.
+        let row = sqlx::query_as::<_, Host>(sqlx::AssertSqlSafe(sql))
+            .bind(code)
+            .bind(rate_limit)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row)
+    }
+
+    /// Replace the challenge settings of site `code` (B07); `None` restores
+    /// the defaults. `Ok(None)` when no site has that code.
+    pub async fn set_host_challenge(
+        &self,
+        code: &str,
+        challenge: Option<&serde_json::Value>,
+    ) -> Result<Option<Host>, StorageError> {
+        let sql = format!(
+            "UPDATE hosts SET challenge_json = $2, updated_at = NOW() WHERE code = $1 RETURNING {HOST_COLUMNS}"
+        );
+        // `HOST_COLUMNS` is a fixed column-list constant, not caller input.
+        let row = sqlx::query_as::<_, Host>(sqlx::AssertSqlSafe(sql))
+            .bind(code)
+            .bind(challenge)
+            .fetch_optional(&self.pool)
+            .await?;
         Ok(row)
     }
 
@@ -509,6 +552,7 @@ impl Database {
     // ─── Attack Logs ─────────────────────────────────────────────────────────
 
     pub async fn create_attack_log(&self, log: AttackLog) -> Result<(), StorageError> {
+        let log = self.stored_attack_log(log);
         // `client_ip` is `INET NOT NULL`; without the explicit cast Postgres
         // rejects the text parameter outright (`42804`). The only caller runs
         // detached and downgrades the failure to a `warn!`, so a silent break
@@ -581,6 +625,7 @@ impl Database {
         if logs.is_empty() {
             return Ok(());
         }
+        let logs: Vec<AttackLog> = logs.into_iter().map(|log| self.stored_attack_log(log)).collect();
         for log in &logs {
             validate_ip("client_ip", &log.client_ip)?;
         }
@@ -675,7 +720,8 @@ impl Database {
                  AND ($2::text IS NULL OR {ip_pred})
                  AND ($3::text IS NULL OR action = $3)
                  AND ($4::text IS NULL OR geo_info->>'iso_code' = $4)
-                 AND ($5::text IS NULL OR geo_info->>'country' ILIKE '%' || $5 || '%')"
+                 AND ($5::text IS NULL OR geo_info->>'country' ILIKE '%' || $5 || '%')
+                 AND ($6::text[] IS NULL OR host_code = ANY($6))"
         );
 
         // Count query
@@ -687,19 +733,21 @@ impl Database {
         .bind(&query.action)
         .bind(&query.iso_code)
         .bind(&query.country)
+        .bind(&query.host_codes)
         .fetch_one(&self.pool)
         .await?;
 
         let rows = sqlx::query_as::<_, AttackLog>(sqlx::AssertSqlSafe(format!(
             "SELECT {ATTACK_LOG_COLUMNS} FROM attack_logs {filters}
                ORDER BY created_at DESC
-               LIMIT $6 OFFSET $7"
+               LIMIT $7 OFFSET $8"
         )))
         .bind(&query.host_code)
         .bind(client_ip)
         .bind(&query.action)
         .bind(&query.iso_code)
         .bind(&query.country)
+        .bind(&query.host_codes)
         .bind(page_size)
         .bind(offset)
         .fetch_all(&self.pool)
@@ -711,6 +759,7 @@ impl Database {
     // ─── Security Events ─────────────────────────────────────────────────────
 
     pub async fn create_security_event(&self, req: CreateSecurityEvent) -> Result<(), StorageError> {
+        let req = self.stored_security_event(req);
         sqlx::query(
             r"INSERT INTO security_events
                (host_code, client_ip, method, path, rule_id, rule_name, action, detail, geo_info)
@@ -769,6 +818,10 @@ impl Database {
         if events.is_empty() {
             return Ok(());
         }
+        let events: Vec<CreateSecurityEvent> = events
+            .into_iter()
+            .map(|event| self.stored_security_event(event))
+            .collect();
 
         let mut sql = String::from(
             "INSERT INTO security_events
@@ -834,11 +887,13 @@ impl Database {
     /// Insert one Lane 2 semantic observation (plan §13.1). Parameterised
     /// query; the JSONB `observations` array is de-identified by the caller.
     pub async fn insert_semantic_observation(&self, req: CreateSemanticObservation) -> Result<(), StorageError> {
+        let req = self.stored_observation(req);
         sqlx::query(
             r"INSERT INTO semantic_observations
                (host_code, client_ip, req_id, scope, request_score, recommendation,
-                degraded, exhausted, pipeline, schema_version, observations)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+                degraded, exhausted, pipeline, schema_version, observations,
+                primary_family, enforce_safe, effective_action)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
         )
         .bind(&req.host_code)
         .bind(&req.client_ip)
@@ -851,6 +906,9 @@ impl Database {
         .bind(&req.pipeline)
         .bind(req.schema_version)
         .bind(&req.observations)
+        .bind(&req.primary_family)
+        .bind(req.enforce_safe)
+        .bind(&req.effective_action)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -925,7 +983,8 @@ impl Database {
                  AND ($3::jsonb IS NULL OR observations @> $3)
                  AND ($4::int IS NULL OR request_score >= $4)
                  AND ($5::timestamptz IS NULL OR created_at >= $5)
-                 AND ($6::timestamptz IS NULL OR created_at <= $6)",
+                 AND ($6::timestamptz IS NULL OR created_at <= $6)
+                 AND ($7::text[] IS NULL OR host_code = ANY($7))",
         )
         .bind(&filter.host_code)
         .bind(attack_probe.clone())
@@ -933,6 +992,7 @@ impl Database {
         .bind(min_score)
         .bind(filter.from)
         .bind(filter.to)
+        .bind(&filter.host_codes)
         .fetch_one(&self.pool)
         .await?;
 
@@ -944,8 +1004,9 @@ impl Database {
                  AND ($4::int IS NULL OR request_score >= $4)
                  AND ($5::timestamptz IS NULL OR created_at >= $5)
                  AND ($6::timestamptz IS NULL OR created_at <= $6)
+                 AND ($7::text[] IS NULL OR host_code = ANY($7))
                ORDER BY created_at DESC
-               LIMIT $7 OFFSET $8",
+               LIMIT $8 OFFSET $9",
         )
         .bind(&filter.host_code)
         .bind(attack_probe)
@@ -953,6 +1014,7 @@ impl Database {
         .bind(min_score)
         .bind(filter.from)
         .bind(filter.to)
+        .bind(&filter.host_codes)
         .bind(page_size)
         .bind(offset)
         .fetch_all(&self.pool)
@@ -1015,7 +1077,7 @@ impl Database {
     /// Compute a `now() - window_hours` cutoff, clamping the window to
     /// `1..=2160` hours (90 days) and rejecting an overflowing value instead of
     /// panicking.
-    fn window_cutoff(window_hours: i64) -> Result<DateTime<Utc>, StorageError> {
+    pub(crate) fn window_cutoff(window_hours: i64) -> Result<DateTime<Utc>, StorageError> {
         let window_hours = window_hours.clamp(1, 24 * 90);
         let delta = chrono::TimeDelta::try_hours(window_hours)
             .ok_or_else(|| StorageError::InvalidInput(format!("window_hours {window_hours} is out of range")))?;
@@ -1062,11 +1124,23 @@ impl Database {
         let sql = table.delete_batch_sql();
         let pool = &self.pool;
 
-        prune_in_batches(table.name(), batch_size, move |limit| async move {
+        let deleted = prune_in_batches(table.name(), batch_size, move |limit| async move {
             let result = sqlx::query(sql).bind(cutoff).bind(limit).execute(pool).await?;
             Ok(result.rows_affected())
         })
-        .await
+        .await?;
+        // C04: every sweep that deleted something is in the deletion ledger,
+        // with what it left behind. A ledger failure does not undo or fail
+        // the sweep; it is logged.
+        if deleted > 0
+            && let Err(e) = self.record_retention_deletion(table, cutoff, deleted).await
+        {
+            tracing::warn!(
+                table = table.name(),
+                "could not record a retention sweep in data_deletions: {e}"
+            );
+        }
+        Ok(deleted)
     }
 
     /// Prune Lane 2 semantic observations older than `retention_days` — the
@@ -1270,6 +1344,154 @@ impl Database {
         Ok(row)
     }
 
+    /// Store a new custom rule and run `check` on the stored row inside the
+    /// same transaction (A02): when `check` refuses the row the insert is
+    /// rolled back and the refusal is returned, so a rule the engine cannot
+    /// take is never left behind in the table.
+    pub async fn create_custom_rule_checked<E>(
+        &self,
+        req: &CreateCustomRule,
+        check: impl FnOnce(&CustomRule) -> Result<(), E>,
+    ) -> Result<Result<CustomRule, E>, StorageError> {
+        let mut tx = self.pool.begin().await?;
+        let now = chrono::Utc::now();
+        let row = sqlx::query_as::<_, CustomRule>(
+            r"INSERT INTO custom_rules
+               (id, host_code, name, description, priority, enabled, condition_op, conditions,
+                action, action_status, action_msg, script, created_at, updated_at, version)
+               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$13,1) RETURNING *",
+        )
+        .bind(Uuid::new_v4())
+        .bind(&req.host_code)
+        .bind(&req.name)
+        .bind(&req.description)
+        .bind(req.priority.unwrap_or(100))
+        .bind(req.enabled.unwrap_or(true))
+        .bind(req.condition_op.as_deref().unwrap_or("and"))
+        .bind(&req.conditions)
+        .bind(req.action.as_deref().unwrap_or("block"))
+        .bind(req.action_status.unwrap_or(403))
+        .bind(&req.action_msg)
+        .bind(&req.script)
+        .bind(now)
+        .fetch_one(&mut *tx)
+        .await?;
+        if let Err(e) = check(&row) {
+            tx.rollback().await?;
+            return Ok(Err(e));
+        }
+        tx.commit().await?;
+        Ok(Ok(row))
+    }
+
+    /// Replace the definition of custom rule `id` with `req`, increment its
+    /// version, and run `check` on the new row inside the same transaction
+    /// (A02). Omitted optional fields take the same defaults as on create.
+    ///
+    /// Nothing changes when the rule does not exist, when `expected_version`
+    /// is given and the stored version differs, or when `check` refuses the
+    /// new row (the update is rolled back, so the previous version stays
+    /// stored).
+    pub async fn update_custom_rule_checked<E>(
+        &self,
+        id: Uuid,
+        req: &CreateCustomRule,
+        expected_version: Option<i32>,
+        check: impl FnOnce(&CustomRule) -> Result<(), E>,
+    ) -> Result<CustomRuleWrite<E>, StorageError> {
+        let mut tx = self.pool.begin().await?;
+        let current: Option<i32> = sqlx::query_scalar("SELECT version FROM custom_rules WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(current) = current else {
+            tx.rollback().await?;
+            return Ok(CustomRuleWrite::NotFound);
+        };
+        if let Some(expected) = expected_version
+            && expected != current
+        {
+            tx.rollback().await?;
+            return Ok(CustomRuleWrite::VersionConflict { current });
+        }
+        let row = sqlx::query_as::<_, CustomRule>(
+            r"UPDATE custom_rules SET
+                host_code = $2, name = $3, description = $4, priority = $5, enabled = $6,
+                condition_op = $7, conditions = $8, action = $9, action_status = $10,
+                action_msg = $11, script = $12, updated_at = NOW(), version = version + 1
+              WHERE id = $1 RETURNING *",
+        )
+        .bind(id)
+        .bind(&req.host_code)
+        .bind(&req.name)
+        .bind(&req.description)
+        .bind(req.priority.unwrap_or(100))
+        .bind(req.enabled.unwrap_or(true))
+        .bind(req.condition_op.as_deref().unwrap_or("and"))
+        .bind(&req.conditions)
+        .bind(req.action.as_deref().unwrap_or("block"))
+        .bind(req.action_status.unwrap_or(403))
+        .bind(&req.action_msg)
+        .bind(&req.script)
+        .fetch_one(&mut *tx)
+        .await?;
+        if let Err(e) = check(&row) {
+            tx.rollback().await?;
+            return Ok(CustomRuleWrite::Refused(e));
+        }
+        tx.commit().await?;
+        Ok(CustomRuleWrite::Written(Box::new(row)))
+    }
+
+    /// Make the custom-rule table exactly `rows` in one transaction (a cluster
+    /// policy rollback, B08): rows not listed are deleted, listed rows are
+    /// written back with their ids and definitions. A row that exists is
+    /// updated and its version incremented, so an editor holding the
+    /// pre-rollback version gets a version conflict rather than overwriting
+    /// the restored rule.
+    pub async fn restore_custom_rules(&self, rows: &[CustomRule]) -> Result<(), StorageError> {
+        let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM custom_rules WHERE NOT (id = ANY($1))")
+            .bind(&ids)
+            .execute(&mut *tx)
+            .await?;
+        for row in rows {
+            sqlx::query(
+                r"INSERT INTO custom_rules
+                   (id, host_code, name, description, priority, enabled, condition_op, conditions,
+                    action, action_status, action_msg, script, created_at, updated_at, version)
+                  VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,NOW(),$14)
+                  ON CONFLICT (id) DO UPDATE SET
+                    host_code = EXCLUDED.host_code, name = EXCLUDED.name,
+                    description = EXCLUDED.description, priority = EXCLUDED.priority,
+                    enabled = EXCLUDED.enabled, condition_op = EXCLUDED.condition_op,
+                    conditions = EXCLUDED.conditions, action = EXCLUDED.action,
+                    action_status = EXCLUDED.action_status, action_msg = EXCLUDED.action_msg,
+                    script = EXCLUDED.script, updated_at = NOW(),
+                    version = GREATEST(custom_rules.version, EXCLUDED.version) + 1",
+            )
+            .bind(row.id)
+            .bind(&row.host_code)
+            .bind(&row.name)
+            .bind(&row.description)
+            .bind(row.priority)
+            .bind(row.enabled)
+            .bind(&row.condition_op)
+            .bind(&row.conditions)
+            .bind(&row.action)
+            .bind(row.action_status)
+            .bind(&row.action_msg)
+            .bind(&row.script)
+            .bind(row.created_at)
+            .bind(row.version)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn delete_custom_rule(&self, id: Uuid) -> Result<bool, StorageError> {
         let r = sqlx::query("DELETE FROM custom_rules WHERE id = $1")
             .bind(id)
@@ -1279,7 +1501,7 @@ impl Database {
     }
 
     pub async fn set_custom_rule_enabled(&self, id: Uuid, enabled: bool) -> Result<bool, StorageError> {
-        let r = sqlx::query("UPDATE custom_rules SET enabled=$2, updated_at=NOW() WHERE id=$1")
+        let r = sqlx::query("UPDATE custom_rules SET enabled=$2, updated_at=NOW(), version = version + 1 WHERE id=$1")
             .bind(id)
             .bind(enabled)
             .execute(&self.pool)
@@ -1536,6 +1758,121 @@ impl Database {
         Ok(row)
     }
 
+    /// Make the rule-override table exactly `rows` in one transaction (a
+    /// cluster policy rollback, B08). Rows keep their ids; a host-scoped row
+    /// whose host no longer exists is not restored (it would be dropped at
+    /// load anyway). Returns how many rows were written.
+    pub async fn replace_rule_overrides(&self, rows: &[RuleOverride]) -> Result<u64, StorageError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM rule_overrides").execute(&mut *tx).await?;
+        let mut written = 0u64;
+        for row in rows {
+            let r = sqlx::query(
+                r"INSERT INTO rule_overrides
+                    (id, rule_id, host_id, enabled, action_override, note, created_at, updated_at)
+                  SELECT $1, $2, $3, $4, $5, $6, $7, NOW()
+                   WHERE $3::UUID IS NULL OR EXISTS (SELECT 1 FROM hosts WHERE id = $3)",
+            )
+            .bind(row.id)
+            .bind(&row.rule_id)
+            .bind(row.host_id)
+            .bind(row.enabled)
+            .bind(&row.action_override)
+            .bind(&row.note)
+            .bind(row.created_at)
+            .execute(&mut *tx)
+            .await?;
+            written += r.rows_affected();
+        }
+        // Explicit ids leave the serial behind; move it past them so the next
+        // create does not collide.
+        sqlx::query(
+            "SELECT setval(pg_get_serial_sequence('rule_overrides', 'id'), \
+             GREATEST((SELECT COALESCE(MAX(id), 0) FROM rule_overrides), 1))",
+        )
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(written)
+    }
+
+    /// Every kept earlier generation of `kind`, oldest first (B03).
+    pub async fn list_policy_history(&self, kind: &str) -> Result<Vec<PolicyHistoryRow>, StorageError> {
+        let rows = sqlx::query_as::<_, PolicyHistoryRow>(
+            "SELECT id, kind, generation, rules, created_at FROM policy_history WHERE kind = $1 ORDER BY id",
+        )
+        .bind(kind)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    /// Keep `rules` as the newest earlier generation of `kind`, and drop all
+    /// but the newest `keep` (B03).
+    pub async fn push_policy_history(
+        &self,
+        kind: &str,
+        generation: i64,
+        rules: &serde_json::Value,
+        keep: i64,
+    ) -> Result<(), StorageError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("INSERT INTO policy_history (kind, generation, rules) VALUES ($1, $2, $3)")
+            .bind(kind)
+            .bind(generation)
+            .bind(rules)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "DELETE FROM policy_history WHERE kind = $1 AND id NOT IN \
+             (SELECT id FROM policy_history WHERE kind = $1 ORDER BY id DESC LIMIT $2)",
+        )
+        .bind(kind)
+        .bind(keep)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Drop the newest kept generation of `kind` (a rollback restored it).
+    /// Returns whether one was kept.
+    pub async fn pop_policy_history(&self, kind: &str) -> Result<bool, StorageError> {
+        let r = sqlx::query(
+            "DELETE FROM policy_history WHERE id = \
+             (SELECT id FROM policy_history WHERE kind = $1 ORDER BY id DESC LIMIT 1)",
+        )
+        .bind(kind)
+        .execute(&self.pool)
+        .await?;
+        Ok(r.rows_affected() > 0)
+    }
+
+    /// The highest cluster policy generation issued per kind (B08).
+    pub async fn list_policy_generations(&self) -> Result<Vec<(String, i64)>, StorageError> {
+        let rows = sqlx::query_as::<_, (String, i64)>("SELECT kind, generation FROM policy_generations")
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows)
+    }
+
+    /// Raise the kept generation of each `(kind, generation)` to at least the
+    /// one given; a kept value is never lowered (B08). Each kind at most once.
+    pub async fn raise_policy_generations(&self, generations: &[(String, i64)]) -> Result<(), StorageError> {
+        let (kinds, values): (Vec<String>, Vec<i64>) = generations.iter().cloned().unzip();
+        sqlx::query(
+            "INSERT INTO policy_generations (kind, generation) \
+             SELECT k, g FROM UNNEST($1::text[], $2::bigint[]) AS t(k, g) \
+             ON CONFLICT (kind) DO UPDATE \
+             SET generation = GREATEST(policy_generations.generation, EXCLUDED.generation), updated_at = NOW()",
+        )
+        .bind(kinds)
+        .bind(values)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     pub async fn delete_rule_override(&self, id: i32) -> Result<bool, StorageError> {
         let r = sqlx::query("DELETE FROM rule_overrides WHERE id = $1")
             .bind(id)
@@ -1622,12 +1959,48 @@ impl Database {
         Ok(row)
     }
 
-    pub async fn delete_lb_backend(&self, id: Uuid) -> Result<bool, StorageError> {
-        let r = sqlx::query("DELETE FROM lb_backends WHERE id = $1")
+    pub async fn get_lb_backend(&self, id: Uuid) -> Result<Option<LbBackend>, StorageError> {
+        let row = sqlx::query_as::<_, LbBackend>("SELECT * FROM lb_backends WHERE id = $1")
             .bind(id)
-            .execute(&self.pool)
+            .fetch_optional(&self.pool)
             .await?;
-        Ok(r.rows_affected() > 0)
+        Ok(row)
+    }
+
+    /// Update the fields `req` sets; `None` when no backend has `id`.
+    pub async fn update_lb_backend(&self, id: Uuid, req: UpdateLbBackend) -> Result<Option<LbBackend>, StorageError> {
+        let row = sqlx::query_as::<_, LbBackend>(
+            r"UPDATE lb_backends SET
+                backend_host = COALESCE($2, backend_host),
+                backend_port = COALESCE($3, backend_port),
+                weight = COALESCE($4, weight),
+                enabled = COALESCE($5, enabled),
+                health_check_url = COALESCE($6, health_check_url),
+                health_check_interval_secs = COALESCE($7, health_check_interval_secs),
+                updated_at = NOW()
+              WHERE id = $1
+              RETURNING *",
+        )
+        .bind(id)
+        .bind(req.backend_host)
+        .bind(req.backend_port)
+        .bind(req.weight)
+        .bind(req.enabled)
+        .bind(req.health_check_url)
+        .bind(req.health_check_interval_secs)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    /// Delete a backend; the deleted row (so the caller knows which host's
+    /// pool changed), or `None` when no backend has `id`.
+    pub async fn delete_lb_backend(&self, id: Uuid) -> Result<Option<LbBackend>, StorageError> {
+        let row = sqlx::query_as::<_, LbBackend>("DELETE FROM lb_backends WHERE id = $1 RETURNING *")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row)
     }
 
     pub async fn update_lb_backend_health(&self, id: Uuid, is_healthy: bool) -> Result<(), StorageError> {
@@ -1734,6 +2107,64 @@ impl Database {
     }
 
     // ─── Phase 4: Refresh Tokens ──────────────────────────────────────────────
+
+    /// Consume TOTP step `step` for `id` if it is newer than the last one
+    /// consumed, and clear the wrong-code counter. Returns `false` when a
+    /// concurrent request consumed that step (or a later one) first, so one
+    /// code admits one request.
+    pub async fn consume_admin_user_totp_step(&self, id: Uuid, step: i64) -> Result<bool, StorageError> {
+        let done = sqlx::query(
+            "UPDATE admin_users SET totp_last_step = $2, totp_failed_attempts = 0, updated_at = NOW() \
+             WHERE id = $1 AND totp_last_step < $2",
+        )
+        .bind(id)
+        .bind(step)
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    /// Count one wrong second-factor attempt for `id`. When it is the
+    /// `max_failures`-th in a row the counter restarts and the second factor
+    /// is locked for `lock_secs` seconds. Returns the lock end when this
+    /// attempt set it.
+    pub async fn record_admin_user_totp_failure(
+        &self,
+        id: Uuid,
+        max_failures: i32,
+        lock_secs: f64,
+    ) -> Result<Option<DateTime<Utc>>, StorageError> {
+        let row: Option<(i32, Option<DateTime<Utc>>)> = sqlx::query_as(
+            r"UPDATE admin_users SET
+                 totp_failed_attempts = CASE WHEN totp_failed_attempts + 1 >= $2 THEN 0
+                                             ELSE totp_failed_attempts + 1 END,
+                 totp_locked_until = CASE WHEN totp_failed_attempts + 1 >= $2
+                                          THEN NOW() + make_interval(secs => $3)
+                                          ELSE totp_locked_until END,
+                 updated_at = NOW()
+               WHERE id = $1
+               RETURNING totp_failed_attempts, totp_locked_until",
+        )
+        .bind(id)
+        .bind(max_failures)
+        .bind(lock_secs)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.and_then(|(attempts, until)| if attempts == 0 { until } else { None }))
+    }
+
+    /// Remove every trace of the second factor of `id`: secret, enabled
+    /// flag, consumed step, wrong-code counter and lock.
+    pub async fn clear_admin_user_totp(&self, id: Uuid) -> Result<(), StorageError> {
+        sqlx::query(
+            "UPDATE admin_users SET totp_secret = NULL, totp_enabled = false, totp_last_step = 0, \
+             totp_failed_attempts = 0, totp_locked_until = NULL, updated_at = NOW() WHERE id = $1",
+        )
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
 
     pub async fn create_refresh_token(
         &self,
@@ -2186,7 +2617,8 @@ impl Database {
                  AND ($3::text IS NULL OR rule_name = $3)
                  AND ($4::text IS NULL OR action = $4)
                  AND ($5::text IS NULL OR geo_info->>'iso_code' = $5)
-                 AND ($6::text IS NULL OR geo_info->>'country' ILIKE '%' || $6 || '%')",
+                 AND ($6::text IS NULL OR geo_info->>'country' ILIKE '%' || $6 || '%')
+                 AND ($7::text[] IS NULL OR host_code = ANY($7))",
         )
         .bind(&query.host_code)
         .bind(&query.client_ip)
@@ -2194,19 +2626,22 @@ impl Database {
         .bind(&query.action)
         .bind(&query.iso_code)
         .bind(&query.country)
+        .bind(&query.host_codes)
         .fetch_one(&self.pool)
         .await?;
 
         let rows = sqlx::query_as::<_, SecurityEvent>(
-            r"SELECT * FROM security_events
-               WHERE ($1::text IS NULL OR host_code = $1)
-                 AND ($2::text IS NULL OR client_ip = $2)
-                 AND ($3::text IS NULL OR rule_name = $3)
-                 AND ($4::text IS NULL OR action = $4)
-                 AND ($5::text IS NULL OR geo_info->>'iso_code' = $5)
-                 AND ($6::text IS NULL OR geo_info->>'country' ILIKE '%' || $6 || '%')
-               ORDER BY created_at DESC
-               LIMIT $7 OFFSET $8",
+            r"SELECT e.*, l.label FROM security_events e
+               LEFT JOIN security_event_labels l ON l.event_id = e.id
+               WHERE ($1::text IS NULL OR e.host_code = $1)
+                 AND ($2::text IS NULL OR e.client_ip = $2)
+                 AND ($3::text IS NULL OR e.rule_name = $3)
+                 AND ($4::text IS NULL OR e.action = $4)
+                 AND ($5::text IS NULL OR e.geo_info->>'iso_code' = $5)
+                 AND ($6::text IS NULL OR e.geo_info->>'country' ILIKE '%' || $6 || '%')
+                 AND ($7::text[] IS NULL OR e.host_code = ANY($7))
+               ORDER BY e.created_at DESC
+               LIMIT $8 OFFSET $9",
         )
         .bind(&query.host_code)
         .bind(&query.client_ip)
@@ -2214,6 +2649,7 @@ impl Database {
         .bind(&query.action)
         .bind(&query.iso_code)
         .bind(&query.country)
+        .bind(&query.host_codes)
         .bind(page_size)
         .bind(offset)
         .fetch_all(&self.pool)
@@ -2361,10 +2797,35 @@ impl Database {
         detail: Option<serde_json::Value>,
         ip_addr: Option<&str>,
     ) -> Result<(), StorageError> {
+        self.create_site_audit_log(
+            admin_username,
+            action,
+            resource_type,
+            resource_id,
+            detail,
+            ip_addr,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::create_audit_log`] for a call about one site: the row carries
+    /// its `host_code`, so a site-scoped account can read and export it.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_site_audit_log(
+        &self,
+        admin_username: Option<&str>,
+        action: &str,
+        resource_type: Option<&str>,
+        resource_id: Option<&str>,
+        detail: Option<serde_json::Value>,
+        ip_addr: Option<&str>,
+        host_code: Option<&str>,
+    ) -> Result<(), StorageError> {
         sqlx::query(
             r"INSERT INTO audit_log
-               (admin_username, action, resource_type, resource_id, detail, ip_addr)
-               VALUES ($1,$2,$3,$4,$5,$6)",
+               (admin_username, action, resource_type, resource_id, detail, ip_addr, host_code)
+               VALUES ($1,$2,$3,$4,$5,$6,$7)",
         )
         .bind(admin_username)
         .bind(action)
@@ -2372,6 +2833,7 @@ impl Database {
         .bind(resource_id)
         .bind(detail)
         .bind(ip_addr)
+        .bind(host_code)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -2385,10 +2847,12 @@ impl Database {
         let total: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM audit_log
              WHERE ($1::text IS NULL OR admin_username = $1)
-               AND ($2::text IS NULL OR action = $2)",
+               AND ($2::text IS NULL OR action = $2)
+               AND ($3::text[] IS NULL OR host_code = ANY($3))",
         )
         .bind(&query.admin_username)
         .bind(&query.action)
+        .bind(&query.host_codes)
         .fetch_one(&self.pool)
         .await?;
 
@@ -2396,11 +2860,13 @@ impl Database {
             "SELECT * FROM audit_log
              WHERE ($1::text IS NULL OR admin_username = $1)
                AND ($2::text IS NULL OR action = $2)
+               AND ($3::text[] IS NULL OR host_code = ANY($3))
              ORDER BY created_at DESC
-             LIMIT $3 OFFSET $4",
+             LIMIT $4 OFFSET $5",
         )
         .bind(&query.admin_username)
         .bind(&query.action)
+        .bind(&query.host_codes)
         .bind(page_size)
         .bind(offset)
         .fetch_all(&self.pool)
@@ -2776,4 +3242,17 @@ where
     .await?
     .rows_affected();
     Ok(affected)
+}
+
+/// Outcome of [`Database::update_custom_rule_checked`].
+#[derive(Debug)]
+pub enum CustomRuleWrite<E> {
+    /// The new row, committed.
+    Written(Box<CustomRule>),
+    /// No rule has that id.
+    NotFound,
+    /// The stored version is not the one the caller based the update on.
+    VersionConflict { current: i32 },
+    /// The caller's check refused the new row; the update was rolled back.
+    Refused(E),
 }

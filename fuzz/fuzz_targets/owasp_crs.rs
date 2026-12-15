@@ -39,9 +39,9 @@ fn load_check() -> OWASPCheck {
             return loaded;
         }
     }
-    // No usable on-disk rules: `new()` performs the same fallback the engine
-    // does, so the target degrades to the embedded set instead of dying.
-    OWASPCheck::new()
+    // No usable on-disk rules: fuzz the minimal embedded pack instead of
+    // dying, which is what selecting it with `rule_pack = "minimal"` loads.
+    OWASPCheck::minimal()
 }
 
 /// Where the payload is injected. CRS targets different variables per rule, so

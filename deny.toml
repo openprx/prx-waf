@@ -143,6 +143,7 @@ ignore = [
     #      REJECTED: `[sources] unknown-git = "deny"` and vendoring a Cloudflare crate
     #      to carry a one-line manifest change is a larger and more permanent supply
     #      chain liability than one archived PEM parser.
+    #      vendor/pingora-proxy (B116) differs: it backports a merged upstream fix for a real defect; advisories for it are checked through scripts/vendored-as-registry-lock.py.
     # review-by: 2027-03-08
     # remove-when: pingora-rustls drops rustls-pemfile for rustls-pki-types' PemObject
     #              (upstream tracking issue rustls/pemfile#61), or pingora publishes a

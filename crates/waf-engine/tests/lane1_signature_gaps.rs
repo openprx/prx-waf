@@ -505,6 +505,10 @@ const BENIGN_NEAR_MISSES: &str = include_str!("fixtures/lane1/benign_near_misses
 const COMMAND_BEHIND_A_BLANK_HEAD: &str = include_str!("fixtures/lane1/command_behind_a_blank_head.tsv");
 const COMMAND_BEHIND_A_PREFIX: &str = include_str!("fixtures/lane1/command_behind_a_prefix.tsv");
 const COMMAND_PLAIN_BEHIND_A_PREFIX: &str = include_str!("fixtures/lane1/command_plain_behind_a_prefix.tsv");
+const COMMAND_BEHIND_MANY_PREFIXES: &str = include_str!("fixtures/lane1/command_behind_many_prefixes.tsv");
+const COMMAND_BEHIND_A_PADDED_SEPARATOR: &str = include_str!("fixtures/lane1/command_behind_a_padded_separator.tsv");
+const COMMAND_BEHIND_A_RUNNER_WORD: &str = include_str!("fixtures/lane1/command_behind_a_runner_word.tsv");
+const BRACE_BUILT_COMMAND_WORD: &str = include_str!("fixtures/lane1/brace_built_command_word.tsv");
 
 /// Where a fixture row's input goes.
 #[derive(Debug, Clone, Copy)]
@@ -780,6 +784,64 @@ async fn command_plain_behind_a_prefix_rows_block() -> TestResult {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn command_plain_behind_a_prefix_rows_block_in_lane1() -> TestResult {
     check_fixture_in_lane1("command_plain_behind_a_prefix", COMMAND_PLAIN_BEHIND_A_PREFIX).await
+}
+
+/// B114: a command behind a long run of prefixes, read at any count and
+/// length: many prefixes, long prefixes, or prefixes that hold many separator
+/// chars (`x;x=1 … id`, `x;( ( … id ) )`, `x;2>&1 … id`), a redirection whose
+/// descriptor is a name in braces, a brace expansion glued to a command in a
+/// subshell, and prefixes read through text that is no shell command line
+/// elsewhere, in every scope.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn command_behind_many_prefixes_rows_block() -> TestResult {
+    check_fixture("command_behind_many_prefixes", COMMAND_BEHIND_MANY_PREFIXES).await
+}
+
+/// The same rows with CRS off for the host: Lane 1 blocks each of them on
+/// its own, the query string and the JSON member included.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn command_behind_many_prefixes_rows_block_in_lane1() -> TestResult {
+    check_fixture_in_lane1("command_behind_many_prefixes", COMMAND_BEHIND_MANY_PREFIXES).await
+}
+
+/// RCE-001 shape 14 (B115): a command with a command-like argument behind a
+/// separator run with blanks in front of it, in every scope.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn command_behind_a_padded_separator_rows_block() -> TestResult {
+    check_fixture("command_behind_a_padded_separator", COMMAND_BEHIND_A_PADDED_SEPARATOR).await
+}
+
+/// The same rows with CRS off for the host: Lane 1 blocks each on its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn command_behind_a_padded_separator_rows_block_in_lane1() -> TestResult {
+    check_fixture_in_lane1("command_behind_a_padded_separator", COMMAND_BEHIND_A_PADDED_SEPARATOR).await
+}
+
+/// RCE-001 shapes 10 to 14 (B115): a command behind a word that runs the
+/// command behind it, with its options, operands and command strings, and
+/// behind the reserved words the gate keeps, in every scope.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn command_behind_a_runner_word_rows_block() -> TestResult {
+    check_fixture("command_behind_a_runner_word", COMMAND_BEHIND_A_RUNNER_WORD).await
+}
+
+/// The same rows with CRS off for the host: Lane 1 blocks each on its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn command_behind_a_runner_word_rows_block_in_lane1() -> TestResult {
+    check_fixture_in_lane1("command_behind_a_runner_word", COMMAND_BEHIND_A_RUNNER_WORD).await
+}
+
+/// RCE-001 shapes 9 and 10 (B115): a command word built by brace expansion or
+/// with a braced named parameter inside it, in every scope.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn brace_built_command_word_rows_block() -> TestResult {
+    check_fixture("brace_built_command_word", BRACE_BUILT_COMMAND_WORD).await
+}
+
+/// The same rows with CRS off for the host: Lane 1 blocks each on its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn brace_built_command_word_rows_block_in_lane1() -> TestResult {
+    check_fixture_in_lane1("brace_built_command_word", BRACE_BUILT_COMMAND_WORD).await
 }
 
 /// The review's benign rows (quoted CSV, contractions, prose that names a

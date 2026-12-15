@@ -10,6 +10,7 @@ pub mod geo;
 pub(crate) mod lane1_match;
 pub(crate) mod multipart;
 pub mod owasp;
+pub mod rate_limit;
 pub mod rce;
 pub mod scanner;
 pub mod sensitive;
@@ -24,14 +25,18 @@ pub use bot::{
 pub use cc::CcCheck;
 pub use content_security::{
     AttackKind, ContentInspectionState, ContentSecuritySubsystem, ContentVerdict, EnforcementMode, InspectionScope,
-    RuleToggles, RuntimeContentSecurityConfig, SemanticAction, SemanticRuleInfo, SemanticRuleSource, SemanticVerdict,
-    semantic_rule_inventory,
+    RuleToggles, RuntimeContentSecurityConfig, SemanticAction, SemanticRuleInfo, SemanticRuleSource,
+    SemanticSitePolicy, SemanticVerdict, StageDecision, semantic_rule_inventory,
 };
 pub use dir_traversal::DirTraversalCheck;
 // `Lane1BodyBudget` is defined in this module (see below) and re-exported by
 // `waf_engine`'s prelude alongside the detectors it governs.
 pub use geo::{GeoCheck, GeoRule, GeoRuleMode};
-pub use owasp::{OWASPCheck, OverrideLoadReport, RuleDescriptor, RuleOverrideError, RuleOverrideSpec, RuleState};
+pub use owasp::{
+    OWASPCheck, OverrideLoadReport, PackManifest, RuleDescriptor, RuleOverrideError, RuleOverrideSpec, RulePackInfo,
+    RulePackSource, RulePackStatus, RuleState,
+};
+pub use rate_limit::{RateLimitCheck, RateLimitHit};
 pub use rce::RceCheck;
 pub use scanner::ScannerCheck;
 pub use sensitive::SensitiveCheck;

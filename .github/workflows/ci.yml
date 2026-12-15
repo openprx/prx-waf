@@ -47,6 +47,17 @@ jobs:
       # runner image; the script imports nothing outside the standard library.
       - name: Changelog fragments
         run: scripts/changelog.py check
+      # README / docker-compose / tests/ftw/README numbers quoted from
+      # docs/capabilities.json and tests/ftw/baseline.json. The manifest itself
+      # is checked against the build by the waf-engine test capability_manifest.
+      - name: Documented numbers
+        run: scripts/capabilities.py check
+      # The CRS and Lane 2 regression gates themselves (A07): per bucket, no
+      # offsets, per-test diff. Standard library only, so they run here.
+      - name: Regression gate unit tests
+        run: |
+          python3 -m unittest discover -s tests/ftw -p 'test_*.py'
+          python3 -m unittest discover -s tests/lane2 -p 'test_*.py'
 
   lint:
     name: Lint
@@ -62,6 +73,17 @@ jobs:
 
       - name: Format check
         run: cargo fmt --all -- --check
+
+      # The crates under vendor/ replace their registry releases through
+      # [patch.crates-io], and cargo fails neither when one stops applying nor
+      # when pingora-proxy stays behind a pingora update (see the script). The
+      # fuzz workspace patches them too and has no committed lock file, so
+      # resolve one first.
+      - name: Vendored patches in use
+        run: |
+          set -euo pipefail
+          cargo generate-lockfile --manifest-path fuzz/Cargo.toml
+          python3 -I scripts/check-vendored-patches.py Cargo.lock --unused-only fuzz/Cargo.lock
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets --all-features
@@ -125,6 +147,112 @@ jobs:
         env:
           DATABASE_URL: postgresql://prx_waf:prx_waf@127.0.0.1:15432/prx_waf
         run: cargo test -p waf-storage -- --ignored --nocapture --test-threads=1
+
+      # Admin API backend pools on live traffic: a site and its pool written
+      # through the real handlers, 20 requests per step through the real
+      # Pingora proxy to three loopback origins, and a rebuild from the
+      # database. #[ignore]d like the suites above, so this is where it runs.
+      - name: Run DB-gated backend pool test
+        env:
+          DATABASE_URL: postgresql://prx_waf:prx_waf@127.0.0.1:15432/prx_waf
+        run: cargo test -p waf-api --test db_backend_pools -- --ignored --nocapture
+
+      # Per-site challenge settings (B07): validated, stored and applied to the
+      # live site through the real handlers.
+      - name: Run DB-gated challenge settings test
+        env:
+          DATABASE_URL: postgresql://prx_waf:prx_waf@127.0.0.1:15432/prx_waf
+        run: cargo test -p waf-api --test db_challenge -- --ignored --nocapture
+
+      # Cluster policy rollback history kept in the database (B03): it
+      # survives a restart of the Main, and is bounded per kind.
+      - name: Run DB-gated policy history test
+        env:
+          DATABASE_URL: postgresql://prx_waf:prx_waf@127.0.0.1:15432/prx_waf
+        run: cargo test -p waf-api --test db_policy_history -- --ignored --nocapture --test-threads=1
+
+      # Semantic policy tuning (B05): hits, labels, the replay preview, staged
+      # enablement and rollback through the real handlers, and a staged site
+      # enforcing on the real engine path while another stays in shadow.
+      - name: Run DB-gated semantic policy tests
+        env:
+          DATABASE_URL: postgresql://prx_waf:prx_waf@127.0.0.1:15432/prx_waf
+        run: |
+          cargo test -p waf-api --test db_semantic_policy -- --ignored --nocapture
+          cargo test -p waf-engine --test db_semantic_policy -- --ignored --nocapture
+
+      # Storage capacity estimate and event export (B09): the estimate over
+      # every retention-managed table, NDJSON and CSV pages with a keyset
+      # cursor, and an audit row per export.
+      - name: Run DB-gated storage capacity and export tests
+        env:
+          DATABASE_URL: postgresql://prx_waf:prx_waf@127.0.0.1:15432/prx_waf
+        run: cargo test -p waf-api --test db_storage_ops -- --ignored --nocapture
+      # Access control (C01): team members confined to their sites on reads,
+      # by-id writes and the audit trail; two-person approval end to end;
+      # OIDC sign-in against an in-process provider with a key made at test
+      # time.
+      - name: Run DB-gated access control tests
+        env:
+          DATABASE_URL: postgresql://prx_waf:prx_waf@127.0.0.1:15432/prx_waf
+        run: cargo test -p waf-api --test db_access_control -- --ignored --nocapture --test-threads=1
+      # Audit export and erasure (C04): ECS export redacted and confined to
+      # the caller's sites, erasure by address and time range with the
+      # deletion ledger, retention sweeps in the ledger, redaction at storage.
+      - name: Run DB-gated audit export and erasure tests
+        env:
+          DATABASE_URL: postgresql://prx_waf:prx_waf@127.0.0.1:15432/prx_waf
+        run: cargo test -p waf-api --test db_audit_export -- --ignored --nocapture --test-threads=1
+      # API contract (C02): OpenAPI import with the unsupported report,
+      # observe to enforce route by route, versioned documents, rollback with
+      # a reason, a reload from the database, the cluster encoding, audit
+      # rows, and the endpoint inventory written from the engine.
+      - name: Run DB-gated API contract tests
+        env:
+          DATABASE_URL: postgresql://prx_waf:prx_waf@127.0.0.1:15432/prx_waf
+        run: cargo test -p waf-api --test db_api_security -- --ignored --nocapture --test-threads=1
+      # C06: labels on events, tuning suggestions of every kind with their
+      # evidence, apply through the existing change paths and revert, dismissed
+      # suggestions not made again, audit rows.
+      - name: Run DB-gated tuning suggestion tests
+        env:
+          DATABASE_URL: postgresql://prx_waf:prx_waf@127.0.0.1:15432/prx_waf
+        run: cargo test -p waf-api --test db_tuning -- --ignored --nocapture --test-threads=1
+      # C03: `prx-waf apply/diff/export` against a served admin API: dry run,
+      # idempotent re-apply, drift, opt-in prune, export round trip, revisions
+      # without secrets, sign-in with a user for a scheduled job.
+      - name: Run DB-gated declarative configuration tests
+        env:
+          DATABASE_URL: postgresql://prx_waf:prx_waf@127.0.0.1:15432/prx_waf
+        run: cargo test -p prx-waf --test db_declarative_apply -- --ignored --nocapture --test-threads=1
+      # C05: `prx-waf backup` and `restore`: an exact round trip into an empty
+      # database, sessions not carried, sequences continued, refusals (master
+      # key, a changed byte, a non-empty target), --replace, and an older
+      # schema restored only with --allow-migrate.
+      - name: Run DB-gated backup and restore tests
+        env:
+          DATABASE_URL: postgresql://prx_waf:prx_waf@127.0.0.1:15432/prx_waf
+        run: cargo test -p prx-waf --test db_backup_restore -- --ignored --nocapture --test-threads=1
+
+  # C03: the Helm chart. Lint and render it for every topology it supports and
+  # read each node configuration it writes with the binary itself, so a chart
+  # change the server would refuse fails here rather than in a pod.
+  helm:
+    name: Helm chart (lint and render)
+    needs: lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.19.4
+      - name: Build the binary the render check reads configurations with
+        run: cargo build -p prx-waf
+      - name: Lint and render the chart
+        run: ./deploy/helm/tests/render-check.sh
 
   # ACME issuance is the one production path that cannot be tested without a CA,
   # and so was never tested at all — while the instant-acme 0.8 upgrade rewrote

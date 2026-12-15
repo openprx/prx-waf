@@ -250,7 +250,10 @@ async fn rule_created_on_main_synced_to_worker() {
     changelog.record_change(ChangeOp::Upsert, rule_a.id.clone(), Some(&rule_a));
 
     // ── Worker: brand-new — current_version = 0 ───────────────────────────
-    let request_v0 = RuleSyncRequest { current_version: 0 };
+    let request_v0 = RuleSyncRequest {
+        current_version: 0,
+        policy: None,
+    };
 
     // ── Main: respond to the request ──────────────────────────────────────
     let resp_full = handle_sync_request(&changelog, &request_v0, std::slice::from_ref(&rule_a))
@@ -291,6 +294,7 @@ async fn rule_created_on_main_synced_to_worker() {
     // ── Worker: request from its current version ───────────────────────────
     let request_v1 = RuleSyncRequest {
         current_version: worker_registry.version,
+        policy: None,
     };
 
     let all_rules = [rule_a.clone(), rule_b.clone()];
@@ -328,6 +332,7 @@ async fn rule_created_on_main_synced_to_worker() {
 
     let request_v2 = RuleSyncRequest {
         current_version: worker_registry.version,
+        policy: None,
     };
     let remaining_rules = [rule_b.clone()];
     let resp_delete =
@@ -402,6 +407,7 @@ async fn synced_rule_from_main_takes_effect_on_worker_request_path() {
         sync_type: SyncType::Full,
         changes: vec![],
         snapshot_lz4: waf_cluster::sync::rules::snapshot_rules(&rules).expect("snapshot"),
+        policy: None,
     };
 
     // ── Worker: apply the sync, then rebuild the request-path store ───────
@@ -462,6 +468,7 @@ async fn synced_semantic_config_from_main_reaches_a_worker_with_none_of_its_own(
         sync_type: SyncType::Full,
         changes: vec![],
         snapshot_lz4: waf_cluster::sync::rules::snapshot_rules(&rules).expect("snapshot"),
+        policy: None,
     };
 
     // ── Worker: apply, rebuild, and read the posture it is now running ───────
@@ -500,6 +507,7 @@ async fn synced_semantic_config_from_main_reaches_a_worker_with_none_of_its_own(
         sync_type: SyncType::Full,
         changes: vec![],
         snapshot_lz4: waf_cluster::sync::rules::snapshot_rules(&rules).expect("snapshot"),
+        policy: None,
     };
     apply_sync_response(response, &mut worker_registry, &NoopReloader, AllowGuard::default())
         .await
@@ -527,7 +535,10 @@ async fn rule_sync_falls_back_to_full_when_worker_too_far_behind() {
     // Worker at version 0 is behind the oldest retained entry (version 1) once
     // the ring buffer has been populated past its capacity.  With max_retained=3
     // and 3 insertions, the oldest entry is version 1, so version 0 < 1 → Full.
-    let request = RuleSyncRequest { current_version: 0 };
+    let request = RuleSyncRequest {
+        current_version: 0,
+        policy: None,
+    };
     let rules: Vec<Rule> = (0..3u32).map(|i| make_test_rule(&format!("rule-{i:03}"))).collect();
     let resp = handle_sync_request(&changelog, &request, &rules).expect("handle_sync_request failed");
 
@@ -615,9 +626,12 @@ async fn e2e_rule_sync_applied_only_from_authenticated_main() {
     tokio::time::sleep(Duration::from_millis(120)).await;
 
     // ── Pull BEFORE the authenticated main is recorded → must be dropped ──
-    tx.send(ClusterMessage::RuleSyncRequest(RuleSyncRequest { current_version: 0 }))
-        .await
-        .expect("send pull #1");
+    tx.send(ClusterMessage::RuleSyncRequest(RuleSyncRequest {
+        current_version: 0,
+        policy: None,
+    }))
+    .await
+    .expect("send pull #1");
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(
         !worker_state.rule_registry.read().rules.contains_key("sqli-001"),
@@ -636,9 +650,12 @@ async fn e2e_rule_sync_applied_only_from_authenticated_main() {
     );
 
     // ── Pull again → now applied over the real dispatch path ──────────────
-    tx.send(ClusterMessage::RuleSyncRequest(RuleSyncRequest { current_version: 0 }))
-        .await
-        .expect("send pull #2");
+    tx.send(ClusterMessage::RuleSyncRequest(RuleSyncRequest {
+        current_version: 0,
+        policy: None,
+    }))
+    .await
+    .expect("send pull #2");
     tokio::time::sleep(Duration::from_millis(250)).await;
 
     let (rules, version) = {
@@ -719,6 +736,7 @@ async fn e2e_forged_election_result_cannot_hijack_the_rule_registry() {
         sync_type: SyncType::Full,
         changes: vec![],
         snapshot_lz4: snapshot_rules(&[make_test_rule("attacker-owns-you")]).expect("snapshot"),
+        policy: None,
     }))
     .await
     .expect("send forged rule push");
@@ -856,6 +874,7 @@ async fn e2e_minority_usurper_cannot_forge_a_quorum() {
         sync_type: SyncType::Full,
         changes: vec![],
         snapshot_lz4: snapshot_rules(&[make_test_rule("attacker-owns-you")]).expect("snapshot"),
+        policy: None,
     }))
     .await
     .expect("send forged rule push");
@@ -963,6 +982,7 @@ async fn e2e_proven_quorum_installs_the_new_main() {
         sync_type: SyncType::Full,
         changes: vec![],
         snapshot_lz4: snapshot_rules(&[make_test_rule("from-the-real-main")]).expect("snapshot"),
+        policy: None,
     }))
     .await
     .expect("send rule push");
@@ -1060,9 +1080,12 @@ async fn e2e_worker_joins_main_with_a_token_and_syncs_rules() {
     assert!(registered, "the Main registers the joined worker");
 
     // …and rules from that Main are now accepted on the request path.
-    tx.send(ClusterMessage::RuleSyncRequest(RuleSyncRequest { current_version: 0 }))
-        .await
-        .expect("send pull");
+    tx.send(ClusterMessage::RuleSyncRequest(RuleSyncRequest {
+        current_version: 0,
+        policy: None,
+    }))
+    .await
+    .expect("send pull");
     tokio::time::sleep(Duration::from_millis(250)).await;
     assert!(
         worker_state.rule_registry.read().rules.contains_key("sqli-777"),

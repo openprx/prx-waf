@@ -320,6 +320,7 @@ events_batch_size          = 100    # flush event batch at this count
 events_flush_interval_secs = 5      # flush even if batch not full
 stats_interval_secs        = 10
 events_queue_size          = 10000  # drop oldest if worker falls behind
+policy_pull_interval_ms    = 5000   # worker pull + acknowledgement of policy generations (min 200)
 
 [cluster.election]
 timeout_min_ms        = 150   # random election timeout (ms)
@@ -551,16 +552,20 @@ phi_dead              = 8.0    # lower threshold for faster detection
 
 ### Rule sync is slow or not working
 
-- Default sync interval: 10 seconds (periodic poll). Workers also sync immediately
-  on connect.
-- Reduce `rules_interval_secs` for faster sync at the cost of more traffic.
+- Workers pull every `policy_pull_interval_ms` (default 5 s) and also on
+  connect; a change on the Main reaches each worker within one pull.
+- Reduce `policy_pull_interval_ms` for faster convergence at the cost of more
+  traffic (floor 200 ms).
+- `prx-waf cluster status --token <JWT>` on the Main names every node and kind
+  that is behind (see "Policy versions and acknowledgement").
 - Check that node-b/node-c can reach node-a on port 16851.
 
 ### Worker shows "stale" rules after reconnection
 
-After a network partition heals, workers automatically request a full rule snapshot
-on reconnection (safer than relying on a potentially outdated incremental log).
-This is expected behavior; the sync completes within `rules_interval_secs`.
+A worker that reconnects, a new worker, and a worker that followed an earlier
+Main all receive a full snapshot on their next pull: the Main answers a full
+snapshot whenever the worker's acknowledged session is not its own. This is
+expected behavior; the sync completes within `policy_pull_interval_ms`.
 
 ### High memory usage on workers
 
@@ -609,21 +614,189 @@ This adapts automatically to network jitter — no fixed timeout needed.
 ```
 Worker: RuleSyncRequest { current_version: 42 }
 
+Worker: RuleSyncRequest { current_version: 42,
+                          policy: { session, generations, digests } }   # acknowledgement
+
 Main logic:
-  if registry.version == 42 → no-op response
+  record the acknowledgement for this node (identity from its mTLS certificate)
+  if the worker's session is not the Main's → full snapshot
+  else if registry.version == 42 → no-op response
   else if changelog covers [42..current] → incremental delta
   else (worker too far behind) → full snapshot (lz4-compressed JSON)
+  every answer carries policy: { session, generations }
 ```
 
-Incremental sync is bounded by a 500-entry ring buffer on the main node.
+Incremental sync is bounded by a 500-entry ring buffer on the main node. The
+`policy` fields are optional on the wire: a node of an earlier release ignores
+them and keeps syncing as before (its acknowledgements then show as unknown).
+
+### Policy sync coverage
+
+Every policy kind the admin API writes, and how it reaches the other nodes.
+"Synced" kinds are published by the Main into the replicated registry and
+applied by every worker the same way an admin write applies them on the Main,
+in both layouts: workers that share the Main's database and workers with a
+database of their own.
+
+| Policy kind (`kind` in the API) | Admin API | Sync | Applied on a worker through |
+|---|---|---|---|
+| Custom rules (`custom_rules`) | `/api/custom-rules` | Synced, rollback | the engine's synced rule store |
+| IP allow/block lists (`ip_lists`) | `/api/allow-ips`, `/api/block-ips` | Synced | the engine's synced rule store (breadth guard: `accept_broad_synced_allow`) |
+| URL allow/block lists (`url_lists`) | `/api/allow-urls`, `/api/block-urls` | Synced | the engine's synced rule store |
+| Sensitive-data patterns (`sensitive_patterns`) | `/api/sensitive-patterns` | Synced | the engine's synced rule store |
+| Lane 2 semantic config (`semantic_config`) | config file `[content_security]` | Synced from the Main's config file | the engine's semantic config |
+| Sites and backend pools (`sites`) | `/api/hosts`, `/api/lb-backends` | Synced | the site runtime (route + pool), as a database site |
+| Rule overrides (`rule_overrides`) | `/api/rules/overrides` | Synced, rollback | the OWASP rule override set |
+| Bot patterns (`bot_patterns`) | `/api/bot-patterns` | Synced | the bot check's user patterns |
+| TLS certificates (`certificates`) | `/api/certificates`, ACME | Synced (republished every 60 s for ACME renewals) | the TLS certificate index, source `cluster:<id>` |
+| CRS rule pack (`rule_pack`) | `/api/rule-packs` | Synced from the Main's pack store (pack in force and canary, files included) | the worker's own pack store, after it verifies the signature with its own `trusted_keys` |
+| Staged semantic policy (`semantic_policy`) | `/api/semantic-policy` | Synced (the version in force; its history stays in the Main's database) | the engine's staged semantic policy |
+| API contract policy (`api_policy`) | `/api/api-security` | Synced (each site's version in force with its OpenAPI document; history and inventory stay in the Main's database) | the engine's API contract runtime |
+| Hotlink protection | `/api/hotlink-config` | Not synced | each node reads its database at start |
+| CrowdSec settings, notifications, plugins, tunnels, users, cache flushes | various | Not synced (node-local) | — |
+
+Notes:
+
+- **Sites.** A synced site is installed on the worker exactly as a database
+  site written through its own admin API: the precedence between config-file
+  and database sites (README, "Backend pools") applies against the worker's
+  own config file, and a site the worker cannot serve because of that rule is
+  logged and skipped. A site deleted on the Main is taken off the worker.
+  Restarting workers after a site change is no longer needed.
+- **Certificates.** Only active rows with both a certificate and a key are
+  published. The private key travels only inside the cluster channel, which is
+  QUIC with mutual TLS against the cluster CA (every peer proves the node
+  certificate it is pinned to); keys are never logged, and the payload type
+  redacts the key in debug output. A worker serves a synced certificate next
+  to its own sources; a certificate deleted on the Main stops being served.
+- **Semantic config.** It has no database row, so the Main's own config file
+  is its source, and only when that file has a `[content_security]` section. A
+  Main without the section publishes nothing for it: it never pushes the
+  built-in default (lane off) over a worker's own posture, and after a
+  failover the previous Main's replicated config stays in force.
+- **Rate-limit policies** (`hosts.rate_limit_json`, B06) are part of a site
+  and travel with it. Their counters stay per node: there is no cluster-wide
+  quota (`docs/rate-limits.md`, "Clusters").
+- **Challenge settings** (`hosts.challenge_json`, B07) are part of a site and
+  travel with it. The secret clearance cookies are signed with does **not**
+  travel over the cluster channel: every node reads it from
+  `PRXWAF_CHALLENGE_SECRET` at start, so set the same value on every node
+  (`docs/challenge.md`, "Secret"). A node without it signs with a random
+  secret, and a clearance earned on it is refused by every other node.
+- **CRS rule packs** (B03). The Main publishes the pack in force and the
+  canary with every file of each. A worker installs one only after verifying
+  the signature against its **own** `[rule_packs] trusted_keys` and every
+  file hash, and only when the files hash to the digest the Main announced; a
+  refused pack is logged at ERROR and the worker keeps what it runs. A worker
+  without `[rule_packs] store_dir` keeps its own pack and logs a WARN once.
+  Set the same `trusted_keys` on every node (`docs/rule-packs.md`, "Clusters").
+- **Staged semantic policy** (B05). The Main publishes the version in force
+  of `semantic_policy_versions` (version number and entries); a worker
+  compiles it and applies it to its request path, and refuses (logs and
+  keeps its own) a version that names a family it does not know. Labels and
+  the hit list stay in each node's database; previews, stages and rollbacks
+  are made on the Main.
+- **API contract policies** (C02). The Main publishes, per site, the
+  version in force of `api_policy_versions` with the document it names; a
+  worker compiles the document and applies the route modes to its request
+  path. A document that does not compile on the worker is logged and the
+  worker keeps the policy it runs. The endpoint inventory is counted and
+  stored on each node; imports, mode changes and rollbacks are made on the
+  Main.
+- **Shared database.** A worker loads the custom rules, IP/URL lists and
+  sensitive patterns of its own database at start and enforces them until
+  its first sync from the Main arrives, so it is protected when it starts
+  before the Main is reachable. From the first sync on it enforces only the
+  synced copy of those kinds: the copy loaded at start is not re-read, and on
+  a worker sharing the Main's database it would still hold rows the Main has
+  deleted or rolled back since. A worker with a database of its own likewise
+  enforces what the Main publishes, not rows only its own database holds. The
+  threat-feed IP blocklist is not cluster policy and stays in force on every
+  node.
+
+### Policy versions and acknowledgement
+
+The Main keeps a **generation** per policy kind: a counter that grows by one
+for every published change of that kind and never goes back. It is carried
+with every sync answer, together with the Main's **session** (a random id per
+Main tenure).
+
+Each worker records, per kind, the generation it applied and a SHA-256
+**digest** of the policy it holds, and sends both with every pull. The Main
+keeps the latest acknowledgement per node and compares it with its own
+position:
+
+```bash
+# On the Main: every node, every kind, expected vs acknowledged
+curl -s http://127.0.0.1:16827/api/cluster/policy -H "Authorization: Bearer $TOKEN" | jq
+# The same as a table
+PRX_WAF_ADMIN_TOKEN=$TOKEN prx-waf -c configs/node-a.toml cluster status
+```
+
+A node is in sync for a kind when it acknowledged the Main's session, the
+expected generation and an identical digest; `cluster status` lists every
+`kind: acknowledged/expected` pair that is not. `GET /api/cluster/status`
+carries the same summary under `policy`.
+
+### Reconnect, catch-up and failover
+
+- A worker that reconnects after missing changes, a new worker, and a worker
+  whose session is not the Main's get a **full snapshot** on their next pull;
+  a worker that is merely behind within the Main's session gets the
+  incremental delta.
+- When a node becomes Main (configured at start, or elected with `role =
+  "auto"`), it starts a new session and **publishes on election win**:
+  - a node that never synced from another Main publishes its database
+    policy (every stored kind) plus its semantic config when configured;
+  - a node that followed an earlier Main publishes the replicated policy it
+    applied, so a worker with its own database keeps the cluster's policy,
+    and the new Main keeps enforcing it on its own traffic.
+- Generations **continue from the highest generation known** to the new Main
+  — issued, applied, or acknowledged by any node — plus one; they never reset
+  to zero, so every worker can tell the new policy is newer. The highest
+  generation issued per kind is also kept in the database (table
+  `policy_generations`, migration `0028`), so a restarted Main, or a node
+  sharing the database that is elected Main, is ahead of every worker from its
+  first moment, before any worker has reported to it. A worker's own link to a
+  restarted Main can take up to the 30 s link timeout to come back, and a
+  change made in that window is still newer than what the workers hold.
+- Main-eligible nodes should share the database. A promoted Main with a
+  database of its own enforces and serves the replicated policy, but its admin
+  API lists only its own rows until it is written through.
+
+### Rollback
+
+The Main keeps the previous state of each kind for its last eight changes.
+For `custom_rules` and `rule_overrides` these states are also kept in the
+database (table `policy_history`, migration `0021`), and every Main reads them
+back when its tenure starts, so a rollback still reaches back after the Main
+restarts or after a failover to a node that shares the database. One admin
+call restores the state before the last change
+and publishes it as a new generation, higher than any generation a node holds
+(after a restart too), so it converges like any other change: every worker
+replaces its copy of the kind, and a rolled-back rule stops matching on every
+node. Calling it again goes one more step back.
+
+```bash
+curl -s -X POST http://127.0.0.1:16827/api/cluster/policy/custom_rules/rollback \
+     -H "Authorization: Bearer $ADMIN_TOKEN"
+# {"success":true,"data":{"kind":"custom_rules","restored_generation":4,"generation":7}}
+```
+
+Supported kinds are `custom_rules` and `rule_overrides`; the Main's database
+is restored in one transaction first and its engine reloaded. Other kinds
+answer `422`, a kind with no earlier state kept answers `409`, and the call is
+refused on a node that is not the Main. Admin role required.
 
 ---
 
 ## CLI Reference
 
 ```bash
-# Show cluster configuration (from config file, not live state)
+# Show cluster configuration (from config file); with an admin token also the
+# live policy view: every node's acknowledged generation and digest per kind
 prx-waf cluster status
+PRX_WAF_ADMIN_TOKEN=<JWT> prx-waf cluster status     # or --token <JWT>
 
 # List configured seed nodes
 prx-waf cluster nodes

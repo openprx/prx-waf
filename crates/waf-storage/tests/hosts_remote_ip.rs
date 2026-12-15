@@ -40,6 +40,7 @@ fn create_req(remote_ip: Option<&str>) -> CreateHost {
         start_status: true,
         log_only_mode: false,
         defense_config: None,
+        load_balance_strategy: None,
     }
 }
 
@@ -118,6 +119,7 @@ async fn update_changes_remote_ip() {
         start_status: None,
         log_only_mode: None,
         defense_config: None,
+        load_balance_strategy: None,
     };
     let updated = db
         .update_host(created.id, update)

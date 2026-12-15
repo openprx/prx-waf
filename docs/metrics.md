@@ -117,38 +117,55 @@ Two known properties of the bound, both by design for now:
 
 | Metric | Label combinations | Series each | Total |
 |---|--:|--:|--:|
-| `prxwaf_requests_total` | `(H+3) × 4` actions | 1 | `4H + 12` |
+| `prxwaf_requests_total` | `(H+3) × 5` actions | 1 | `5H + 15` |
 | `prxwaf_responses_total` | `(H+3) × 5` classes | 1 | `5H + 15` |
 | `prxwaf_request_duration_seconds` | `H+3` hosts | 19 (16 buckets + `+Inf` + sum + count) | `19H + 57` |
-| `prxwaf_detections_total` | 26 phases × 3 actions | 1 | 78 |
+| `prxwaf_detections_total` | 27 phases × 4 actions | 1 | 108 |
 | `prxwaf_degraded_requests_total` | — | 1 | 1 |
 | `prxwaf_inspection_duration_seconds` | 3 lanes | 21 (18 buckets + `+Inf` + sum + count) | 63 |
-| `prxwaf_budget_events_total` | 78 `(subsystem, limit)` pairs | 1 | 78 |
+| `prxwaf_budget_events_total` | 79 `(subsystem, limit)` pairs | 1 | 79 |
 | `prxwaf_request_body_bytes_total` | 5 classes | 1 | 5 |
 | `prxwaf_queue_depth` | 5 queues | 1 | 5 |
 | `prxwaf_db_pool` | 2 states | 1 | 2 |
+| `prxwaf_challenge_events_total` | 4 events | 1 | 4 |
+| `prxwaf_challenge_clearance_checks_total` | 3 results | 1 | 3 |
+| `prxwaf_challenge_solve_seconds` | — | 12 (9 buckets + `+Inf` + sum + count) | 12 |
+| `prxwaf_storage_write_duration_seconds` | 5 queues | 17 (14 buckets + `+Inf` + sum + count) | 85 |
+| `prxwaf_storage_write_rows_total` | 5 queues × 2 results | 1 | 10 |
+| `prxwaf_queue_capacity` | 5 queues | 1 | 5 |
+| `prxwaf_retention_deleted_rows_total` | 9 tables | 1 | 9 |
+| `prxwaf_storage_alert` | 4 alerts | 1 | 4 |
 
-Total = **`28H + 316`**, where `H` = `max_host_labels`: 28 series for each of
+Total = **`29H + 482`**, where `H` = `max_host_labels`: 29 series for each of
 the `H` host slots and for each of the three fixed values `__other__`,
-`__unrouted__` and `__invalid__`, plus 232 without a host label.
+`__unrouted__` and `__invalid__`, plus 395 without a host label. The two
+numbers are `waf_common::metrics::SERIES_PER_HOST` and `SERIES_FIXED`, and
+`docs/capabilities.json` carries them (`metrics`), so
+`scripts/capabilities.py check` fails when this page or the README quotes
+another formula.
 
 | `max_host_labels` | Series |
 |--:|--:|
-| 0 (fold everything) | 316 |
-| 4 | 428 |
-| 16 | 764 |
-| **128 (default)** | **3 900** |
-| 4096 (the clamp) | 115 004 |
+| 0 (fold everything) | 482 |
+| 4 | 598 |
+| 16 | 946 |
+| **128 (default)** | **4 194** |
+| 4096 (the clamp) | 119 266 |
+
+Not in the formula: `prxwaf_tls_certificate_not_after_seconds`, one series
+per certificate the TLS listeners serve (at most 1024), which scales with
+certificates rather than with hosts or traffic and is empty when no TLS
+listener runs.
 
 The rows up to 128 are measured, not only calculated: the `waf-common` unit
 test `the_documented_series_count_is_the_exposition` builds the registry in
 process with each bound, resolves three more hostnames than the bound admits,
-and counts the sample lines of the exposition — **exactly 316, 428, 764 and
-3 900 series**, the host label values plus the three fixed values, with the
+and counts the sample lines of the exposition — **exactly 482, 598, 946 and
+4 194 series**, the host label values plus the three fixed values, with the
 extra hostnames folded into `__other__`. A family, label value or bucket added
 without updating the formula there fails that test.
 
-A **100-host deployment at the default** produces about **3 100 series** — the
+A **100-host deployment at the default** produces about **3 380 series** — the
 order of magnitude of a single small exporter, and roughly what one `node_exporter`
 emits. Nothing in that number moves with request rate, attack volume, distinct
 client IPs, distinct paths or rule-set size.
@@ -174,7 +191,7 @@ capped setting rather than as an allocation.
 ### RED
 
 ```
-prxwaf_requests_total{host, action}      action = allow | block | log_only | redirect
+prxwaf_requests_total{host, action}      action = allow | block | log_only | redirect | challenge
 prxwaf_responses_total{host, status}     status = 1xx | 2xx | 3xx | 4xx | 5xx
 prxwaf_request_duration_seconds{host}    histogram, 0.5 ms … 60 s
 ```
@@ -229,8 +246,8 @@ Block rate: `sum(rate(prxwaf_requests_total{action="block"}[5m])) / sum(rate(prx
 prxwaf_detections_total{phase, action}
 ```
 
-26 phases (`sql_injection`, `xss`, `rce`, `owasp`, `crowdsec`, `nosql_injection`,
-`ssti`, …) × 3 actions. This is the mix — what is being caught, by which layer,
+27 phases (`sql_injection`, `xss`, `rce`, `owasp`, `crowdsec`, `nosql_injection`,
+`ssti`, …) × 4 actions (`block`, `log_only`, `redirect`, `challenge`). This is the mix — what is being caught, by which layer,
 and whether it is being blocked or only recorded.
 
 Reading it against `prxwaf_requests_total` is the intended use: Lane 2 ships in
@@ -355,6 +372,36 @@ unguarded call such as `query.parse_int()` on an empty query. A steady rate of
 `class=missing_name` or `class=result_type` means part of the script never
 takes effect.
 
+### Rate-limit policies
+
+`{subsystem="rate_limit", limit="key_evicted"}` counts keys (clients or
+identities) a rate-limit policy dropped because it already tracked `max_keys`
+of them. An evicted key starts again with a full bucket, so a steady rate
+during an attack means some clients' limits are being reset: raise `max_keys`
+for that policy, or look for a client minting keys. See
+[`docs/rate-limits.md`](rate-limits.md).
+
+### Interactive challenge
+
+```
+prxwaf_challenge_events_total{event}             event = issued | solved | failed | non_interactive
+prxwaf_challenge_clearance_checks_total{result}  result = valid | expired | rejected
+prxwaf_challenge_solve_seconds                   histogram, 0.25 s to 300 s
+```
+
+`issued` counts challenge pages answered, `solved` verified solutions (each
+sets a clearance cookie), `failed` refused solutions, and `non_interactive`
+matching requests that got the site's non-interactive policy instead of the
+page. The completion rate is `solved / issued`; a falling rate with steady
+`issued` means browsers are not finishing (difficulty too high, JavaScript
+blocked) or the traffic is not browsers. `clearance_checks` counts cookies
+checked on requests that matched a challenge rule: `rejected` rising is
+replayed or forged cookies (another network, another user agent, another
+site). `solve_seconds` is the time from the page to its verified solution,
+the delay a real visitor pays. A request answered with the page or the
+verification counts as `prxwaf_requests_total{action="challenge"}`. See
+[`docs/challenge.md`](challenge.md).
+
 ### The write path behind the detection
 
 ```
@@ -386,6 +433,60 @@ detecting and cannot write it down", and those two states must never look alike.
 `db_pool` is sampled once a second by a background task rather than recorded at
 a call site, because occupancy is a level and not an event. A scrape therefore
 reads a value at most one second old.
+
+### Storage capacity
+
+```
+prxwaf_storage_write_duration_seconds{queue}       histogram, 0.5 ms .. 10 s
+prxwaf_storage_write_rows_total{queue, result}     result = ok | error
+prxwaf_queue_capacity{queue}                       gauge
+prxwaf_retention_deleted_rows_total{table}         table = the 9 retention tables
+prxwaf_storage_alert{alert}                        alert = queue_backlog | queue_drops
+                                                         | write_errors | database_size
+```
+
+Per event type (the same five `queue` values as `queue_depth`), how long one
+write takes — a multi-row insert of up to 256 rows for `attack_log` and
+`security_event`, one row for the two semantic queues, one append for the
+audit-log file — and how many rows were written or lost. A write latency that
+climbs is the early warning; `queue_depth` over `queue_capacity` is how much
+room is left before `prxwaf_budget_events_total{subsystem="queue"}` starts
+counting drops. `queue_capacity` is `0` for a queue that is not built (the
+audit-log file writer when `[audit_log]` is off).
+
+`retention_deleted_rows_total` counts what the retention pruner removed per
+table (`[storage] *_retention_days`), so "is retention keeping up" is a rate
+next to the table's insert rate rather than a log grep.
+
+`storage_alert` is `1` while an alert is raised. A monitor evaluates them every
+`[storage] storage_monitor_interval_secs` (60): `queue_backlog` when a queue
+holds at least `alert_queue_backlog_percent` (80) of its capacity,
+`queue_drops` and `write_errors` when rows were dropped or failed since the
+previous check, `database_size` when the database is at least
+`alert_database_size_mb` (off by default). The same alerts are the `warnings`
+of `GET /api/system/readiness`; they never change the readiness verdict. A
+raised alert logs one WARN and a cleared one an INFO. With `[metrics] enabled
+= false` only `database_size` can be evaluated, because the other three read
+these counters.
+
+The disk side is an admin endpoint, `GET /api/system/storage/capacity`, not a
+series: per table, rows, bytes, average row size, rows in the last hour,
+events per second and the projected bytes per day and at the retention
+window's steady state. See [`docs/storage.md`](storage.md).
+
+### TLS certificates
+
+```
+prxwaf_tls_certificate_not_after_seconds{name, source}
+    source = proxy_files | http3_files | site_files | certificates_table
+```
+
+A **gauge**: the notAfter of each certificate the TLS listeners serve, in Unix
+seconds, refreshed whenever the certificate index is reloaded. `name` is the
+site host for a site's own files, else the first name the leaf covers.
+`prxwaf_tls_certificate_not_after_seconds - time() < 14 * 86400` is an expiry
+alert that also covers certificates no ACME renews. See
+[tls-certificates.md](tls-certificates.md).
 
 ---
 

@@ -178,6 +178,7 @@ fn outcome(decision: &WafDecision) -> String {
         WafAction::Block { status, .. } => format!("{status} {rule}"),
         WafAction::LogOnly => format!("log {rule}"),
         WafAction::Redirect { .. } => "redirect".to_string(),
+        WafAction::Respond { status, .. } => format!("respond {status}"),
     }
 }
 

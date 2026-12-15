@@ -74,7 +74,7 @@
           class="px-4 py-2 text-sm font-medium"
         >
           {{ $t(tab.i18nKey) }}
-          <span class="ml-1 text-xs bg-gray-100 text-gray-600 px-1.5 py-0.5 rounded-full">
+          <span class="ms-1 text-xs bg-gray-100 text-gray-600 px-1.5 py-0.5 rounded-full">
             {{ patternsByTab(tab.key).length }}
           </span>
         </button>
@@ -91,12 +91,12 @@
           <table class="min-w-full divide-y divide-gray-200">
             <thead class="bg-gray-50">
               <tr>
-                <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">{{ $t('botManagement.id') }}</th>
-                <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">{{ $t('botManagement.name') }}</th>
-                <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">{{ $t('botManagement.pattern') }}</th>
-                <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">{{ $t('botManagement.action') }}</th>
-                <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">{{ $t('botManagement.status') }}</th>
-                <th class="px-4 py-3 text-right text-xs font-medium text-gray-500 uppercase">{{ $t('common.actions') }}</th>
+                <th class="px-4 py-3 text-start text-xs font-medium text-gray-500 uppercase">{{ $t('botManagement.id') }}</th>
+                <th class="px-4 py-3 text-start text-xs font-medium text-gray-500 uppercase">{{ $t('botManagement.name') }}</th>
+                <th class="px-4 py-3 text-start text-xs font-medium text-gray-500 uppercase">{{ $t('botManagement.pattern') }}</th>
+                <th class="px-4 py-3 text-start text-xs font-medium text-gray-500 uppercase">{{ $t('botManagement.action') }}</th>
+                <th class="px-4 py-3 text-start text-xs font-medium text-gray-500 uppercase">{{ $t('botManagement.status') }}</th>
+                <th class="px-4 py-3 text-end text-xs font-medium text-gray-500 uppercase">{{ $t('common.actions') }}</th>
               </tr>
             </thead>
             <tbody class="divide-y divide-gray-100">
@@ -124,9 +124,9 @@
                   </button>
                   <span v-else class="text-xs text-gray-400">{{ $t('botManagement.enabled') }}</span>
                 </td>
-                <td class="px-4 py-3 text-right whitespace-nowrap">
+                <td class="px-4 py-3 text-end whitespace-nowrap">
                   <template v-if="p.source === 'user'">
-                    <button @click="openEdit(p)" class="text-xs text-blue-600 hover:underline mr-3">{{ $t('common.edit') }}</button>
+                    <button @click="openEdit(p)" class="text-xs text-blue-600 hover:underline me-3">{{ $t('common.edit') }}</button>
                     <button @click="removePattern(p)" class="text-xs text-red-600 hover:underline">{{ $t('common.delete') }}</button>
                   </template>
                   <span v-else class="text-xs text-gray-300">{{ $t('botManagement.readOnly') }}</span>
@@ -179,6 +179,8 @@
           </div>
         </div>
       </div>
+
+      <ChallengeSettings />
     </div>
   </Layout>
 </template>
@@ -187,6 +189,7 @@
 import { ref, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import Layout from '../components/Layout.vue'
+import ChallengeSettings from '../components/ChallengeSettings.vue'
 import { botPatternsApi, type BotPattern, type BotPatternLimits, type BotTestResult } from '../api'
 
 const { t } = useI18n()

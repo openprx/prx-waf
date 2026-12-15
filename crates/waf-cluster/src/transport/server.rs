@@ -408,6 +408,11 @@ async fn dispatch_message(msg: ClusterMessage, node_state: &NodeState, auth_id: 
 
         // ── Data-plane sync ────────────────────────────────────────────────
         ClusterMessage::RuleSyncRequest(req) => {
+            // B08: every node remembers the acknowledgement, so a node that later
+            // wins an election continues past the highest generation it heard.
+            if let Some(ack) = &req.policy {
+                node_state.observe_peer_policy(auth_id, ack).await;
+            }
             // Only the authoritative Main serves rules. A non-Main node dropping
             // the request avoids handing out a stale rule view; the worker will
             // retry and its response filter (H-9) would reject a non-Main answer
@@ -416,12 +421,7 @@ async fn dispatch_message(msg: ClusterMessage, node_state: &NodeState, auth_id: 
                 debug!(%auth_id, "Ignoring RuleSyncRequest: this node is not the Main");
                 return None;
             }
-            let rules: Vec<waf_engine::Rule> = {
-                let reg = node_state.rule_registry.read();
-                reg.list().into_iter().cloned().collect()
-            };
-            let changelog = node_state.rule_changelog.lock().await;
-            match crate::sync::rules::handle_sync_request(&changelog, &req, &rules) {
+            match node_state.answer_rule_sync(&req).await {
                 Ok(response) => Some(ClusterMessage::RuleSyncResponse(response)),
                 Err(e) => {
                     warn!("Failed to build rule sync response: {e}");

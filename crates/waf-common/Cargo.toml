@@ -28,6 +28,10 @@ rand = { workspace = true }
 # The per-host overrides of `DefenseConfig` report a value of the wrong
 # type at ERROR when they read it, instead of failing the whole host config.
 tracing = { workspace = true }
+# The served-certificate table behind the TLS expiry gauge (`metrics`).
+parking_lot = { workspace = true }
+# Redaction of stored and exported event JSON (`privacy`).
+serde_json = { workspace = true }
 
 [lints]
 workspace = true

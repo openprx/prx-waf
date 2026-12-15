@@ -114,6 +114,10 @@ const fn compute_confidence(phase: Phase) -> f64 {
         // `report_community_signal` — so the arm exists to make wiring it up
         // later a deliberate decision rather than an inherited default.
         Phase::ResponseHeaders | Phase::ResponseBody => 0.20,
+        // A request that breaks a site's own API contract says the client
+        // does not know (or ignores) that API; it is no evidence of an
+        // attack anywhere else. The engine never reports it.
+        Phase::ApiSchema => 0.10,
     }
 }
 

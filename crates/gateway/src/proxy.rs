@@ -12,7 +12,7 @@ use pingora_http::{RequestHeader, ResponseHeader};
 use pingora_proxy::{ProxyHttp, Session};
 
 use waf_common::metrics::{self, BudgetEvent, HostSlot, RequestAction};
-use waf_common::{HostConfig, RequestCtx, WafAction};
+use waf_common::{HostConfig, RequestCtx, WafAction, WafDecision};
 use waf_engine::WafEngine;
 use waf_engine::checks::ResponseCheckSet;
 
@@ -31,6 +31,7 @@ use crate::response::{
 use crate::router::HostRouter;
 use crate::ssl::ChallengeStore;
 use crate::upgrade::{declares_body, is_websocket_upgrade, relays_switch};
+use crate::upstream_addr;
 use crate::upstream_timeout::{UpstreamTimeouts, is_streaming_request};
 
 /// Pingora-based reverse proxy with WAF integration
@@ -551,7 +552,7 @@ fn redirect_response_header(location: &str) -> pingora_core::Result<Box<Response
 /// Hop-by-hop headers (RFC 7230 §6.1) that must not be forwarded from a cached
 /// response, plus `set-cookie` which is already rejected at store time. These
 /// are connection-specific and would corrupt a replayed response.
-fn is_uncacheable_header(name: &str) -> bool {
+pub(crate) fn is_uncacheable_header(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
         "connection"
@@ -574,7 +575,7 @@ fn is_uncacheable_header(name: &str) -> bool {
 /// stored. Every line is kept, repeated names included, so the store decision
 /// sees every `Cache-Control`, `Vary` and `Set-Cookie` line rather than the
 /// first.
-fn storable_headers(headers: &http::HeaderMap) -> Option<Vec<(String, String)>> {
+pub(crate) fn storable_headers(headers: &http::HeaderMap) -> Option<Vec<(String, String)>> {
     headers
         .iter()
         .map(|(name, value)| {
@@ -583,6 +584,17 @@ fn storable_headers(headers: &http::HeaderMap) -> Option<Vec<(String, String)>> 
                 .map(|v| (name.as_str().to_string(), v.to_string()))
         })
         .collect()
+}
+
+/// The largest response body worth buffering for the cache: the global
+/// per-request bound, or the cache's own per-entry admission cap when that is
+/// smaller (a small `cache.max_size_mb` makes it smaller). Accumulating past
+/// the cap only to have `ResponseCache::put` refuse the entry is per-request
+/// memory spent for nothing. Shared with the HTTP/3 forwarder.
+pub(crate) fn cache_body_limit(cache: &ResponseCache) -> usize {
+    usize::try_from(cache.max_entry_bytes())
+        .unwrap_or(CACHE_BODY_LIMIT)
+        .min(CACHE_BODY_LIMIT)
 }
 
 /// Body value that withholds the current chunk from the upstream.
@@ -618,7 +630,43 @@ pub(crate) const fn request_action_of(action: &WafAction) -> Option<RequestActio
         WafAction::Block { .. } => Some(RequestAction::Block),
         WafAction::LogOnly => Some(RequestAction::LogOnly),
         WafAction::Redirect { .. } => Some(RequestAction::Redirect),
+        WafAction::Respond { .. } => Some(RequestAction::Challenge),
     }
+}
+
+/// Build the header of a response the WAF answers itself (B07): `status`,
+/// every header as the engine gave it, and the body's length.
+fn waf_answer_header(
+    status: u16,
+    headers: &[(String, String)],
+    body_len: usize,
+) -> pingora_core::Result<Box<ResponseHeader>> {
+    let mut response = ResponseHeader::build(status, Some(headers.len() + 1))?;
+    for (name, value) in headers {
+        response.append_header(name.clone(), value.as_str())?;
+    }
+    response.insert_header(http::header::CONTENT_LENGTH, body_len.to_string())?;
+    Ok(Box::new(response))
+}
+
+/// Write a response the WAF answers itself (B07); a `HEAD` gets the header
+/// only.
+async fn write_waf_answer(
+    session: &mut Session,
+    status: u16,
+    headers: &[(String, String)],
+    body: &str,
+) -> pingora_core::Result<()> {
+    let head_only = session.req_header().method == http::Method::HEAD || body.is_empty();
+    session
+        .write_response_header(waf_answer_header(status, headers, body.len())?, head_only)
+        .await?;
+    if !head_only {
+        session
+            .write_response_body(Some(Bytes::copy_from_slice(body.as_bytes())), true)
+            .await?;
+    }
+    Ok(())
 }
 
 /// Whether Pingora will retry after `e`. Read off the field rather than with
@@ -694,13 +742,19 @@ impl ProxyHttp for WafProxy {
         // Multi-backend path: if this host has a registered load balancer, pick a
         // backend from the pool. The client IP (already resolved in
         // `request_filter`) feeds the IpHash strategy for sticky sessions.
+        //
+        // Every peer is built from a resolved `SocketAddr`, never from a name:
+        // `HttpPeer::new` resolves a name itself and panics when it does not
+        // resolve. The pick is the one the HTTP/3 forwarder makes too
+        // (`LoadBalancer::pick`), so a site splits the same way on every
+        // protocol.
         if let Some(lb) = self.lb_registry.get(&host_config.code) {
             let client_ip = ctx
                 .request_ctx
                 .as_ref()
                 .map_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), |c| c.client_ip);
 
-            if let Some(backend) = lb.select_backend(client_ip) {
+            if let Some((backend, peer_addr)) = lb.pick(client_ip).await {
                 // Track the active connection for Least-Connections accounting;
                 // released in `logging`. Guard against a retry re-entering this
                 // callback by releasing any previously selected backend first.
@@ -708,28 +762,39 @@ impl ProxyHttp for WafProxy {
                     prev.release_connection();
                 }
                 backend.acquire_connection();
-                let upstream_addr = backend.addr();
                 let sni = backend.host.clone();
                 ctx.selected_backend = Some(backend);
 
                 // Per request, so `debug`: at `info` (what the shipped unit
                 // runs) a request flood becomes a log flood as well.
-                debug!("Proxying {} → {} (load-balanced)", host_config.host, upstream_addr);
-                let mut peer = HttpPeer::new(&upstream_addr, use_tls, sni);
+                debug!("Proxying {} → {} (load-balanced)", host_config.host, peer_addr);
+                let mut peer = HttpPeer::new(peer_addr, use_tls, sni);
                 self.upstream_timeouts.apply(&mut peer, streaming);
                 return Ok(Box::new(peer));
             }
-            // Empty / fully-drained pool → fall through to the single backend.
-            warn!(
+            // Empty pool, or no member resolves → fall through to the single
+            // backend. Per request, so `debug`; an unresolvable member is
+            // reported (rate-limited) by the pick.
+            debug!(
                 "Load balancer for host {} returned no backend; using single upstream",
                 host_config.host
             );
         }
 
-        // Single-backend path (unchanged, backward compatible).
-        let upstream_addr = format!("{}:{}", host_config.remote_host, host_config.remote_port);
-        debug!("Proxying {} → {}", host_config.host, upstream_addr);
-        let mut peer = HttpPeer::new(&upstream_addr, use_tls, host_config.remote_host.clone());
+        // Single-backend path (unchanged, backward compatible). A name is looked
+        // up here, asynchronously; one that does not resolve is a failed
+        // upstream (502), not a panic.
+        let Some(peer_addr) = upstream_addr::resolve(&host_config.remote_host, host_config.remote_port).await else {
+            upstream_addr::report_unresolvable(&host_config.remote_host, "Upstream");
+            // `HTTPStatus(502)`: a bare error type would be answered 500, and
+            // this is an upstream that cannot be reached, not a fault here.
+            return Err(pingora_core::Error::explain(
+                pingora_core::ErrorType::HTTPStatus(502),
+                "upstream host does not resolve",
+            ));
+        };
+        debug!("Proxying {} → {}", host_config.host, peer_addr);
+        let mut peer = HttpPeer::new(peer_addr, use_tls, host_config.remote_host.clone());
         self.upstream_timeouts.apply(&mut peer, streaming);
         Ok(Box::new(peer))
     }
@@ -1030,7 +1095,18 @@ impl ProxyHttp for WafProxy {
                         .await?;
                     return Ok(true);
                 }
-                _ => {}
+                WafAction::Respond { status, headers, body } => {
+                    // The challenge page or its verification (B07): answered
+                    // here, never forwarded.
+                    debug!(
+                        action = RequestAction::Challenge.label(),
+                        phase = detected_phase,
+                        "WAF answered a challenge step: ip={client_ip} path={path} host={host} status={status}"
+                    );
+                    write_waf_answer(session, *status, headers, body).await?;
+                    return Ok(true);
+                }
+                WafAction::Allow | WafAction::LogOnly => {}
             }
         }
 
@@ -1224,10 +1300,13 @@ impl ProxyHttp for WafProxy {
             );
         }
 
-        let Some(window) = step.window() else {
+        let window = step.window();
+        // C02: the end of a body the API schema validator waits for.
+        let finish_api_body = end_of_stream && ctx.content_inspection.api_body_pending();
+        if window.is_none() && !finish_api_body {
             *body = release_body(step.forward, end_of_stream);
             return Ok(());
-        };
+        }
 
         // A RequestCtx clone whose body is this window.
         let Some(mut request_ctx) = ctx.request_ctx.clone() else {
@@ -1240,9 +1319,27 @@ impl ProxyHttp for WafProxy {
         // Shares the header phase's Lane 2 budget (plan §12.3). The window
         // carries its offset, which lets the structured-body scanner skip the
         // replayed overlap and carry one JSON/XML parse across the whole body.
-        let decision = window
-            .inspect(&self.engine, &mut request_ctx, &mut ctx.content_inspection)
-            .await;
+        let mut decision = match window {
+            Some(window) => {
+                window
+                    .inspect(&self.engine, &mut request_ctx, &mut ctx.content_inspection)
+                    .await
+            }
+            None => WafDecision::allow(),
+        };
+
+        // C02: once the whole body has been seen, validate it against the
+        // route's schema, before the last window is released upstream. The
+        // same call ends the HTTP/3 body phase.
+        if finish_api_body && decision.is_allowed() {
+            if let Some(action) = request_action_of(&decision.action) {
+                ctx.metric_action = Some(action);
+            }
+            let total = u64::try_from(ctx.body_inspector.total()).unwrap_or(u64::MAX);
+            decision = self
+                .engine
+                .finish_body(&request_ctx, &mut ctx.content_inspection, total);
+        }
 
         if let Some(action) = request_action_of(&decision.action) {
             ctx.metric_action = Some(action);
@@ -1296,7 +1393,17 @@ impl ProxyHttp for WafProxy {
                         "WAF redirected request",
                     ));
                 }
-                _ => {}
+                WafAction::Respond { status, headers, body } => {
+                    // The engine answers body-phase challenge matches with the
+                    // non-interactive policy; written as given if it ever
+                    // does not.
+                    write_waf_answer(session, *status, headers, body).await?;
+                    return Err(pingora_core::Error::explain(
+                        pingora_core::ErrorType::HTTPStatus(*status),
+                        "WAF answered the request",
+                    ));
+                }
+                WafAction::Allow | WafAction::LogOnly => {}
             }
         }
 
@@ -1458,16 +1565,8 @@ impl ProxyHttp for WafProxy {
             return Ok(None);
         }
 
-        // Buffer only up to what is actually cacheable: the global per-request
-        // bound, or the cache's own per-entry admission cap when that is
-        // smaller (a small `cache.max_size_mb` makes it smaller). Accumulating
-        // past the cap only to have `ResponseCache::put` refuse the entry is
-        // per-request memory spent for nothing.
-        let body_limit = self.cache.as_ref().map_or(CACHE_BODY_LIMIT, |cache| {
-            usize::try_from(cache.max_entry_bytes())
-                .unwrap_or(CACHE_BODY_LIMIT)
-                .min(CACHE_BODY_LIMIT)
-        });
+        // Buffer only up to what is actually cacheable.
+        let body_limit = self.cache.as_deref().map_or(CACHE_BODY_LIMIT, cache_body_limit);
 
         if let Some(chunk) = body {
             if ctx.cache_body.len().saturating_add(chunk.len()) > body_limit {

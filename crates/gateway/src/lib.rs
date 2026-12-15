@@ -1,5 +1,6 @@
 pub mod authority;
 pub mod cache;
+pub mod cert_index;
 pub mod context;
 pub mod http3;
 pub mod lb;
@@ -13,6 +14,7 @@ pub mod ssl;
 pub mod tls_listener;
 pub mod tunnel;
 pub mod upgrade;
+pub mod upstream_addr;
 pub mod upstream_timeout;
 
 pub use cache::{CacheStatsSnapshot, ResponseCache};

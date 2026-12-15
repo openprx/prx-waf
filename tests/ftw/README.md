@@ -17,11 +17,11 @@ runs the suite; prints a classified report; and tears everything down again.
 
 ## Where we stand
 
-CRS v4.25.0, go-ftw v1.3.0, 4674 tests, CRS check only. PL1 and PL2 were
-recorded on 2026-12-09 for the 0.3.1 release from two identical full runs; PL4
-is carried over from the 2026-07-26 recording and has not been re-measured. The
-same numbers are the CI gate in `baseline.json`, which is the authority — this
-table used to drift from it and is now transcribed from it.
+<!-- ftw-baseline:begin -->
+<!-- Generated from tests/ftw/baseline.json by scripts/capabilities.py render; do not edit. -->
+
+CRS v4.25.0, go-ftw v1.3.0, 4674 tests, CRS check only, recorded 2026-12-15: B04 (first CRS false-positive batch) on feat/audit-1412: PL1 and PL2 of both modes from one local run of the branch head in four jobs, set-diffed per test id against the B62 CI reports; every other figure from the earlier recording, B61 round 4 merged with next at 01e2239 (B62): the B61 request-charset figures of 1e163c2 (two full runs in four jobs, identical per test id, set-diffed against the B59 CI run of 1af3506) plus B62's cloud PL2 change recorded from 3a32d13; every other figure from 3a696c8 - the B59 content-type policy branch. PL4 is carried over from the 2026-07-26 recording.
+These are the figures the CI gate reads from `baseline.json`; the tables below are generated from it, and what moved at each recording is in its `_comment`.
 **A pass rate is meaningless without its mode and its paranoia level — always
 quote all three.**
 
@@ -32,12 +32,12 @@ the posture ModSecurity v2 + CRS and Coraza are measured in.
 
 | | PL1 | PL2 | PL4 |
 |---|---|---|---|
-| passed | 2904 | 3873 | 4301 |
-| **pass rate** | **62.13%** | **82.86%** | **92.02%** |
-| not-implemented | 197 | 197 | 196 |
+| passed | 2950 | 3925 | 4301 |
+| **pass rate** | **63.12%** | **83.98%** | **92.02%** |
+| not-implemented | 164 | 164 | 196 |
 | paranoia-scope | 1516 | 497 | 0 |
-| over-block | 25 | 31 | 33 |
-| missed-detection | 31 | 75 | 143 |
+| over-block | 0 | 0 | 33 |
+| missed-detection | 43 | 87 | 143 |
 | harness | 1 | 1 | 1 |
 
 ### cloud mode — the blocking decision
@@ -46,30 +46,14 @@ WAF enforcing, verdicts from HTTP status codes.
 
 | | PL1 | PL2 | PL4 |
 |---|---|---|---|
-| passed | 3228 | 3756 | 4063 |
-| **pass rate** | **69.06%** | **80.36%** | **86.93%** |
-| not-implemented | 194 | 186 | 180 |
-| paranoia-scope | 1071 | 384 | 0 |
-| over-block | 90 | 240 | 301 |
-| missed-detection | 90 | 107 | 129 |
+| passed | 3287 | 3817 | 4063 |
+| **pass rate** | **70.33%** | **81.66%** | **86.93%** |
+| not-implemented | 150 | 145 | 180 |
+| paranoia-scope | 1068 | 384 | 0 |
+| over-block | 68 | 210 | 301 |
+| missed-detection | 100 | 117 | 129 |
 | harness | 1 | 1 | 1 |
-
-Delta of the 0.3.1 recording against the one below, PL1 / PL2: log
-`2850 / 3814` -> `2904 / 3873` and cloud `3182 / 3717` -> `3228 / 3756`. The
-PL4 column is still the recording described next.
-
-Previous recording, for the delta: log `2782 / 3746 / 4229` and cloud
-`3122 / 3657 / 3999` at `a3b7647`, re-measured the same way on the same host and
-identical to the figures `baseline.json` stored. The by-name header accessor is
-**+68 / +68 / +72** in log mode with **zero** tests going from pass to fail at
-any level, and **+60 / +60 / +64** in cloud mode. Cloud gains four fewer at every
-level for one reason, named in `baseline.json`: 920310-2/-5/-6 and 920311-2 send
-an *empty* `Accept:` header, CRS-920600 now rejects it (the RFC media-type
-grammar it asserts has no empty alternative, and upstream scores the same 5
-points), and cloud mode cannot tell that 403 apart from the rule under test —
-the `collateral` artefact described below, not a false positive. Log mode passes
-all four before and after, because what the corpus asserts is that 920310 and
-920311 must not fire, and they do not.
+<!-- ftw-baseline:end -->
 
 PL4 is the level CRS runs its own regression suite at
 (`BLOCKING_PARANOIA: 4` in coreruleset `tests/docker-compose.yml`), so it is
@@ -423,9 +407,17 @@ meaningfully — never for tests that merely fail.
 
 `.github/workflows/crs-regression.yml` runs **both modes at PL1 and PL2** — four
 independent jobs — on every PR that touches the rules, the engine, the gateway
-or this directory. It gates on `baseline.json`: a job goes red only when *more*
-tests fail than the recorded baseline for that mode and level, plus its
-tolerance. The baseline is a file, not a workflow constant, so raising or
+or this directory. It gates on `baseline.json` per failure bucket
+(`baseline_gate.py`): a job goes red when any one bucket — over-block,
+missed-detection, not-implemented, paranoia-scope, harness — holds more tests
+than the recorded baseline for that mode and level plus that bucket's
+tolerance (`bucket_tolerance`: 2 / 2 / 0 / 0 / 1), or when the total exceeds
+the baseline total plus `tolerance`. A new over-block is never paid for by a
+fixed missed detection. When the baseline records the failing test ids
+(`failed_ids`), the report also lists every new failure, new pass and bucket
+move by test id; `python3 tests/ftw/baseline_gate.py record --baseline
+tests/ftw/baseline.json report-pl*.json` writes them from the CI report
+artifacts. The baseline is a file, not a workflow constant, so raising or
 lowering it is a reviewable diff in the PR that earned it.
 
 Both modes run because neither is a superset of the other. Log mode is the

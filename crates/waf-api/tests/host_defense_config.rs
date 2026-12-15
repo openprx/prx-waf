@@ -116,6 +116,8 @@ fn stored_host(defense_json: Option<Value>) -> Host {
         log_only_mode: false,
         created_at: Utc::now(),
         updated_at: Utc::now(),
+        rate_limit_json: None,
+        challenge_json: None,
     }
 }
 
@@ -172,7 +174,7 @@ fn assert_kept(config: &DefenseConfig, but: &str) {
 /// written to the log.
 #[test]
 fn a_stored_config_with_one_bad_field_keeps_the_others() {
-    let (whole, log) = logged(|| host_runtime_config(&stored_host(Some(stored_defense()))));
+    let (whole, log) = logged(|| host_runtime_config(&stored_host(Some(stored_defense())), &[]));
     assert_kept(&whole.defense_config, "-");
     assert!(log.is_empty(), "a readable row logs nothing: {log}");
 
@@ -184,7 +186,7 @@ fn a_stored_config_with_one_bad_field_keeps_the_others() {
         ("allowed_request_content_types", json!("SECRET/x")),
     ] {
         let row = stored_defense_with(field, bad);
-        let (config, log) = logged(|| host_runtime_config(&stored_host(Some(row))));
+        let (config, log) = logged(|| host_runtime_config(&stored_host(Some(row)), &[]));
         assert_kept(&config.defense_config, field);
         assert!(log.contains("ERROR"), "{field}: {log}");
         assert!(log.contains(field), "{field} is named: {log}");
@@ -197,7 +199,8 @@ fn a_stored_config_with_one_bad_field_keeps_the_others() {
 /// rest: `{"sqli": false}` is a host with `sqli` off, not a reset.
 #[test]
 fn a_stored_config_missing_fields_keeps_the_fields_it_has() {
-    let (config, _) = logged(|| host_runtime_config(&stored_host(Some(json!({"sqli": false, "owasp_paranoia": 2})))));
+    let (config, _) =
+        logged(|| host_runtime_config(&stored_host(Some(json!({"sqli": false, "owasp_paranoia": 2}))), &[]));
     let config = config.defense_config;
     assert!(!config.sqli);
     assert_eq!(config.owasp_paranoia, 2);
@@ -206,11 +209,11 @@ fn a_stored_config_missing_fields_keeps_the_fields_it_has() {
         "the missing toggles are on"
     );
 
-    let (none, log) = logged(|| host_runtime_config(&stored_host(None)));
+    let (none, log) = logged(|| host_runtime_config(&stored_host(None), &[]));
     assert!(none.defense_config.sqli && log.is_empty());
-    let (null, log) = logged(|| host_runtime_config(&stored_host(Some(Value::Null))));
+    let (null, log) = logged(|| host_runtime_config(&stored_host(Some(Value::Null)), &[]));
     assert!(null.defense_config.sqli && log.is_empty(), "{log}");
-    let (array, log) = logged(|| host_runtime_config(&stored_host(Some(json!(["SECRET"])))));
+    let (array, log) = logged(|| host_runtime_config(&stored_host(Some(json!(["SECRET"]))), &[]));
     assert!(array.defense_config.sqli, "not an object: the defaults");
     assert!(log.contains("not a JSON object") && !log.contains("SECRET"), "{log}");
 }
@@ -218,10 +221,12 @@ fn a_stored_config_missing_fields_keeps_the_fields_it_has() {
 /// Application state over `db`, with nothing else configured.
 fn state(db: Arc<Database>) -> Arc<AppState> {
     let engine = Arc::new(WafEngine::new(Arc::clone(&db), WafEngineConfig::default()));
+    let router = Arc::new(HostRouter::new());
     Arc::new(AppState {
         db,
         engine,
-        router: Arc::new(HostRouter::new()),
+        sites: Arc::new(waf_api::sites::SiteRuntime::new(Arc::clone(&router))),
+        router,
         request_counter: Arc::new(AtomicU64::new(0)),
         blocked_counter: Arc::new(AtomicU64::new(0)),
         ws_connections: Arc::new(AtomicU32::new(0)),
@@ -239,6 +244,8 @@ fn state(db: Arc<Database>) -> Arc<AppState> {
         security_config: waf_common::config::SecurityConfig::default(),
         rate_limiter: None,
         login_rate_limiter: None,
+        certs: None,
+        governance: Arc::default(),
     })
 }
 
@@ -468,7 +475,7 @@ async fn unknown_keys_are_ignored_and_named_at_warn() -> TestResult {
     let (_guard, logs) = capture_warnings();
 
     let every = serde_json::to_value(every_field())?;
-    let config = host_runtime_config(&stored_host(Some(every)));
+    let config = host_runtime_config(&stored_host(Some(every)), &[]);
     assert_eq!(config.defense_config.cc_rps, every_field().cc_rps);
     assert!(!logs.text().contains(UNKNOWN), "every field is known: {}", logs.text());
 
@@ -476,7 +483,7 @@ async fn unknown_keys_are_ignored_and_named_at_warn() -> TestResult {
     if let Value::Object(fields) = &mut row {
         fields.insert("x-vendor-flag".to_owned(), json!({"SECRET": 2}));
     }
-    let config = host_runtime_config(&stored_host(Some(row.clone())));
+    let config = host_runtime_config(&stored_host(Some(row.clone())), &[]);
     assert_kept(&config.defense_config, "-");
     let log = logs.text();
     assert!(log.contains("WARN") && log.contains(UNKNOWN), "{log}");
@@ -486,7 +493,7 @@ async fn unknown_keys_are_ignored_and_named_at_warn() -> TestResult {
         "{log}"
     );
     assert!(!log.contains("SECRET"), "no value is logged: {log}");
-    let config = host_runtime_config(&stored_host(Some(row.clone())));
+    let config = host_runtime_config(&stored_host(Some(row.clone())), &[]);
     assert_kept(&config.defense_config, "-");
     assert_eq!(logs.text().matches(UNKNOWN).count(), 1, "held back: {}", logs.text());
 
@@ -532,7 +539,7 @@ async fn a_refused_update_leaves_the_stored_config_unchanged() -> TestResult {
         .ok_or("no id")?
         .parse()?;
     let before = db.get_host(id).await?.ok_or("created host missing")?;
-    assert_kept(&host_runtime_config(&before).defense_config, "-");
+    assert_kept(&host_runtime_config(&before, &[]).defense_config, "-");
 
     let uri = format!("/api/hosts/{id}");
     for (defense, named) in invalid_writes() {
@@ -551,7 +558,7 @@ async fn a_refused_update_leaves_the_stored_config_unchanged() -> TestResult {
     assert_eq!(status, StatusCode::OK, "a valid update is stored: {body}");
     let updated = db.get_host(id).await?.ok_or("host missing")?;
     assert_eq!(
-        host_runtime_config(&updated)
+        host_runtime_config(&updated, &[])
             .defense_config
             .allowed_request_content_types,
         Some(vec!["application/json".to_owned()])

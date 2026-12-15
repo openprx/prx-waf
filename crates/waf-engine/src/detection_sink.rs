@@ -54,12 +54,12 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
-use waf_common::metrics::{self, BudgetEvent, QueueGauge};
+use waf_common::metrics::{self, BudgetEvent, QueueGauge, WriteResult};
 use waf_storage::StorageError;
 use waf_storage::{
     Database,
@@ -154,6 +154,8 @@ impl DetectionLogSink {
     pub fn new(attack_capacity: usize, event_capacity: usize) -> Self {
         let (attack_tx, attack_rx) = mpsc::channel(attack_capacity.max(1));
         let (event_tx, event_rx) = mpsc::channel(event_capacity.max(1));
+        metrics::set_queue_capacity(QueueGauge::AttackLog, attack_capacity.max(1));
+        metrics::set_queue_capacity(QueueGauge::SecurityEvent, event_capacity.max(1));
         Self {
             attack_tx,
             event_tx,
@@ -271,9 +273,15 @@ impl DetectionLogWorker {
     /// reported by the `warn!`, not by leaving a gauge permanently high.
     async fn flush_attack_logs<W: DetectionSinkWriter>(writer: &W, batch: Vec<AttackLog>) {
         let n = batch.len();
-        if let Err(e) = writer.write_attack_logs(batch).await {
-            warn!(rows = n, "Failed to persist attack log batch: {e}");
-        }
+        let started = Instant::now();
+        let result = match writer.write_attack_logs(batch).await {
+            Ok(()) => WriteResult::Ok,
+            Err(e) => {
+                warn!(rows = n, "Failed to persist attack log batch: {e}");
+                WriteResult::Error
+            }
+        };
+        metrics::record_storage_write(QueueGauge::AttackLog, n, started.elapsed(), result);
         for _ in 0..n {
             metrics::queue_depth_dec(QueueGauge::AttackLog);
         }
@@ -282,9 +290,15 @@ impl DetectionLogWorker {
     /// Insert one batch of security events and settle the depth gauge for it.
     async fn flush_security_events<W: DetectionSinkWriter>(writer: &W, batch: Vec<CreateSecurityEvent>) {
         let n = batch.len();
-        if let Err(e) = writer.write_security_events(batch).await {
-            warn!(rows = n, "Failed to persist security event batch: {e}");
-        }
+        let started = Instant::now();
+        let result = match writer.write_security_events(batch).await {
+            Ok(()) => WriteResult::Ok,
+            Err(e) => {
+                warn!(rows = n, "Failed to persist security event batch: {e}");
+                WriteResult::Error
+            }
+        };
+        metrics::record_storage_write(QueueGauge::SecurityEvent, n, started.elapsed(), result);
         for _ in 0..n {
             metrics::queue_depth_dec(QueueGauge::SecurityEvent);
         }

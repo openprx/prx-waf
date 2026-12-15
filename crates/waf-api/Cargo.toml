@@ -36,9 +36,14 @@ axum = { workspace = true }
 futures-util = { workspace = true }
 ipnet = { workspace = true }
 parking_lot = { workspace = true }
+# The approval of a held admin request runs it through the router.
+tower = { workspace = true }
+url = { workspace = true }
 
 [dev-dependencies]
-tower = { workspace = true, features = ["util"] }
+# Test-only: rule packs signed with a key made at test time in
+# `tests/cluster_rule_pack.rs`.
+ed25519-dalek = { workspace = true }
 base64 = { workspace = true }
 bytes = { workspace = true }
 # Test-only: build a real `sqlx::Error` to prove database detail never reaches
@@ -50,9 +55,15 @@ rustls = { workspace = true }
 # Test-only: the never-connecting `Database` behind the host write handlers
 # in `tests/host_defense_config.rs`.
 waf-storage = { path = "../waf-storage", features = ["test-support"] }
+# Test-only: certificates minted at test time for `tests/db_certificate_activation.rs`.
+rcgen = { workspace = true }
 # Test-only: `tests/host_defense_config.rs` reads the ERROR lines a stored
 # `defense_json` field that cannot be read produces.
 tracing-subscriber = { workspace = true }
+# Test-only: `tests/db_backend_pools.rs` runs the real Pingora proxy service
+# in front of loopback origins.
+pingora-core = { workspace = true }
+pingora-proxy = { workspace = true }
 
 [lints]
 workspace = true

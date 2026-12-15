@@ -312,9 +312,23 @@ pub fn is_opaque_content_encoding(content_encoding: Option<&str>) -> bool {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WafAction {
     Allow,
-    Block { status: u16, body: Option<String> },
+    Block {
+        status: u16,
+        body: Option<String>,
+    },
     LogOnly,
-    Redirect { url: String },
+    Redirect {
+        url: String,
+    },
+    /// A complete answer the WAF gives itself instead of forwarding: the
+    /// interactive challenge page and its verification (B07). Every header
+    /// in `headers` is written as given; the gateway adds nothing but the
+    /// framing.
+    Respond {
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: String,
+    },
 }
 
 /// WAF decision with context
@@ -394,6 +408,10 @@ pub enum Phase {
     /// Response-body phase — `ModSecurity` `phase:4`. The (bounded, possibly
     /// truncated) response body is available alongside the headers.
     ResponseBody = 26,
+    /// API contract (C02): the request against its site's imported OpenAPI
+    /// document — unknown endpoints, parameters and fields, types, required
+    /// values and constraints.
+    ApiSchema = 27,
 }
 
 impl Phase {
@@ -403,7 +421,7 @@ impl Phase {
     /// name every `phase` series even at zero — a detection counter that only
     /// appears once it has fired is a counter no dashboard can be built on
     /// ahead of the incident. `phase_list_is_exhaustive` keeps this honest.
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 27] = [
         Self::IpWhitelist,
         Self::IpBlacklist,
         Self::UrlWhitelist,
@@ -430,11 +448,12 @@ impl Phase {
         Self::Deserialization,
         Self::ResponseHeaders,
         Self::ResponseBody,
+        Self::ApiSchema,
     ];
 
     /// Largest value [`Self::index`] can return. Discriminants start at 1, so a
     /// table indexed by phase needs `MAX_INDEX + 1` slots.
-    pub const MAX_INDEX: usize = Self::ResponseBody as usize;
+    pub const MAX_INDEX: usize = Self::ApiSchema as usize;
 
     /// Dense index for table lookup. This is the discriminant, so it is stable
     /// as long as the discriminants are — and they are already load-bearing
@@ -480,6 +499,7 @@ impl Phase {
             Self::Deserialization => "deserialization",
             Self::ResponseHeaders => "response_headers",
             Self::ResponseBody => "response_body",
+            Self::ApiSchema => "api_schema",
         }
     }
 }
@@ -513,6 +533,7 @@ impl std::fmt::Display for Phase {
             Self::Deserialization => write!(f, "Unsafe Deserialization"),
             Self::ResponseHeaders => write!(f, "Response Headers"),
             Self::ResponseBody => write!(f, "Response Body"),
+            Self::ApiSchema => write!(f, "API Schema"),
         }
     }
 }
@@ -595,6 +616,14 @@ pub struct HostConfig {
     /// the listed backends according to `load_balance_strategy`.
     #[serde(default)]
     pub backends: Vec<BackendConfig>,
+    /// Rate-limit policies per route template and verified identity (B06),
+    /// enforced next to the site-wide CC bucket of `defense_config`.
+    #[serde(default, skip_serializing_if = "crate::rate_limit::RateLimitConfig::is_empty")]
+    pub rate_limit: crate::rate_limit::RateLimitConfig,
+    /// Interactive challenge settings (B07), read when a custom rule with
+    /// action `challenge` matches.
+    #[serde(default, skip_serializing_if = "crate::challenge::ChallengeConfig::is_default")]
+    pub challenge: crate::challenge::ChallengeConfig,
 }
 
 /// A single upstream backend in a load-balanced pool.
@@ -673,12 +702,14 @@ impl Default for HostConfig {
             log_only_mode: false,
             block_page_template: None,
             backends: Vec::new(),
+            rate_limit: crate::rate_limit::RateLimitConfig::default(),
+            challenge: crate::challenge::ChallengeConfig::default(),
         }
     }
 }
 
 /// Load balancing strategy
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum LoadBalanceStrategy {
     #[default]
@@ -687,6 +718,39 @@ pub enum LoadBalanceStrategy {
     WeightedRoundRobin,
     LeastConnections,
 }
+
+impl LoadBalanceStrategy {
+    /// The value stored for this strategy in the `hosts.load_balance_stage`
+    /// column: 0 round robin (the default of every row), 1 weighted round
+    /// robin, 2 IP hash, 3 least connections.
+    #[must_use]
+    pub const fn stage(self) -> i32 {
+        match self {
+            Self::RoundRobin => 0,
+            Self::WeightedRoundRobin => 1,
+            Self::IpHash => 2,
+            Self::LeastConnections => 3,
+        }
+    }
+
+    /// The strategy a stored `hosts.load_balance_stage` names, `None` for a
+    /// value no strategy is stored as.
+    #[must_use]
+    pub const fn from_stage(stage: i32) -> Option<Self> {
+        match stage {
+            0 => Some(Self::RoundRobin),
+            1 => Some(Self::WeightedRoundRobin),
+            2 => Some(Self::IpHash),
+            3 => Some(Self::LeastConnections),
+            _ => None,
+        }
+    }
+}
+
+/// The largest backend weight the admin API accepts. Weighted round robin
+/// sums the weights of a pool in a `u32`, so an unbounded weight could
+/// overflow that sum.
+pub const MAX_BACKEND_WEIGHT: u32 = 10_000;
 
 /// Defense configuration per host.
 ///
@@ -719,11 +783,11 @@ pub struct DefenseConfig {
     pub dir_traversal: bool,
     /// Enable the OWASP Core Rule Set check. Default: `true` at paranoia 1.
     ///
-    /// Low false-positive: paranoia 1 only, and it degrades gracefully — if the
-    /// `rules/owasp-crs/` directory is absent, a minimal embedded rule set is
-    /// used (`OWASPCheck::new` logs a `warn!`); if even that yields no rules the
-    /// check simply iterates an empty set and no-ops. Never blocks legitimate
-    /// traffic on a fresh install.
+    /// Low false-positive: paranoia 1 only. The rules come from the pack
+    /// `[owasp] rule_pack` / `rules_dir` select; a missing pack leaves the
+    /// check with an empty set (it no-ops, the startup log says so at ERROR
+    /// and `GET /ready` answers 503). Never blocks legitimate traffic on a
+    /// fresh install.
     pub owasp_set: bool,
     /// CC / rate-limit protection enabled
     #[serde(default = "bool_true")]

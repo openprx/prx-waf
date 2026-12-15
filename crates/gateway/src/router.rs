@@ -27,24 +27,56 @@ impl HostRouter {
     /// request. A no-op while metrics are off.
     pub fn register(&self, config: &Arc<HostConfig>) {
         let _slot = waf_common::metrics::resolve_host(config);
-
-        // Register by "host:port"
-        let key = format!("{}:{}", config.host, config.port);
-        self.routes.insert(key, Arc::clone(config));
-
-        // Also register by bare hostname for default ports (80/443)
-        if config.port == 80 || config.port == 443 {
-            self.routes.insert(config.host.clone(), Arc::clone(config));
+        for key in Self::route_keys(&config.host, config.port) {
+            self.routes.insert(key, Arc::clone(config));
         }
+    }
+
+    /// The keys [`Self::register`] files a site under: `"host:port"` first,
+    /// and the bare hostname as well for the default ports (80/443).
+    pub fn route_keys(host: &str, port: u16) -> Vec<String> {
+        let mut keys = vec![format!("{host}:{port}")];
+        if port == 80 || port == 443 {
+            keys.push(host.to_owned());
+        }
+        keys
+    }
+
+    /// [`Self::register`], leaving every key in `reserved` to whoever holds it.
+    ///
+    /// Returns the keys that were registered. Used for sites of a lower
+    /// precedence (database sites against config-file sites): a reserved key
+    /// stays with the site that reserved it.
+    pub fn register_except(&self, config: &Arc<HostConfig>, reserved: &HashSet<String>) -> Vec<String> {
+        let keys: Vec<String> = Self::route_keys(&config.host, config.port)
+            .into_iter()
+            .filter(|key| !reserved.contains(key))
+            .collect();
+        if keys.is_empty() {
+            return keys;
+        }
+        let _slot = waf_common::metrics::resolve_host(config);
+        for key in &keys {
+            self.routes.insert(key.clone(), Arc::clone(config));
+        }
+        keys
     }
 
     /// Remove a host configuration
     pub fn unregister(&self, host: &str, port: u16) {
-        let key = format!("{host}:{port}");
-        self.routes.remove(&key);
-        if port == 80 || port == 443 {
-            self.routes.remove(host);
+        for key in Self::route_keys(host, port) {
+            self.routes.remove(&key);
         }
+    }
+
+    /// Remove every route held by the site `code`, except the keys in `keep`.
+    ///
+    /// A key another site holds (a config-file site, or another site that
+    /// took the route later) is left alone, so taking one site off, or moving
+    /// it, never takes another site's route with it.
+    pub fn unregister_code(&self, code: &str, keep: &[String]) {
+        self.routes
+            .retain(|key, held| held.code != code || keep.iter().any(|k| k == key));
     }
 
     /// Resolve a request to a host config using the Host header value.
@@ -177,5 +209,48 @@ mod tests {
         assert!(router.resolve("[::1]:443").is_some());
         assert!(router.resolve("[::1]").is_some());
         assert!(router.resolve("[::1]:31337").is_none());
+    }
+
+    #[test]
+    fn register_except_leaves_reserved_keys_alone() {
+        let router = HostRouter::new();
+        let file_site = cfg("a.com", 80);
+        router.register(&file_site);
+        let reserved: HashSet<String> = HostRouter::route_keys("a.com", 80).into_iter().collect();
+
+        let db_same_route = Arc::new(HostConfig {
+            code: "db".into(),
+            ..(*cfg("a.com", 80)).clone()
+        });
+        assert_eq!(router.register_except(&db_same_route, &reserved), Vec::<String>::new());
+        assert_eq!(router.resolve("a.com:80").unwrap().code, "a.com:80");
+
+        // Same hostname on 443: its own key registers, the bare hostname stays
+        // with the reserved site.
+        let db_tls = Arc::new(HostConfig {
+            code: "db-tls".into(),
+            ..(*cfg("a.com", 443)).clone()
+        });
+        assert_eq!(
+            router.register_except(&db_tls, &reserved),
+            vec!["a.com:443".to_string()]
+        );
+        assert_eq!(router.resolve("a.com:443").unwrap().code, "db-tls");
+        assert_eq!(router.resolve("a.com").unwrap().code, "a.com:80");
+    }
+
+    #[test]
+    fn unregister_code_removes_only_the_named_sites_keys() {
+        let router = HostRouter::new();
+        router.register(&cfg("a.com", 80));
+        router.register(&cfg("b.com", 8080));
+        router.unregister_code("someone-else", &[]);
+        assert!(router.resolve("a.com").is_some(), "another site's route is kept");
+        router.unregister_code("a.com:80", &["a.com:80".to_string()]);
+        assert!(router.resolve("a.com").is_none(), "the bare key is released");
+        assert!(router.resolve("a.com:80").is_some(), "a kept key stays");
+        router.unregister_code("a.com:80", &[]);
+        assert!(router.resolve("a.com:80").is_none());
+        assert!(router.resolve("b.com:8080").is_some());
     }
 }

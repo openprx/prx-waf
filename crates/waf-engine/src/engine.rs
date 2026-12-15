@@ -15,9 +15,14 @@ use waf_storage::{
     models::{AttackLog, CreateSecurityEvent, CreateSemanticObservation},
 };
 
+mod api;
+
 use crate::audit_log::{AuditLogSink, spawn_worker_if_runtime as spawn_audit_worker_if_runtime};
 use crate::block_page::render_block_page;
-use crate::checker::{RuleStore, check_ip_blacklist, check_ip_whitelist, check_url_blacklist, check_url_whitelist};
+use crate::checker::{
+    RuleStore, check_ip_blacklist, check_ip_feed_blocklist, check_ip_whitelist, check_url_blacklist,
+    check_url_whitelist,
+};
 use crate::checks::body_policy::{
     BODY_LIMIT_STATUS, BodyAdmission, BodyClass, BodyWindowFacts, OverDataLimit, WindowOutcome, Withheld,
     body_limit_result, is_post, record_data_limit,
@@ -32,9 +37,9 @@ use crate::checks::content_security::config::UninspectableBodyPolicy;
 use crate::checks::multipart::{self, Boundary};
 use crate::checks::owasp::multipart_strict_detection;
 use crate::checks::{
-    AntiHotlinkCheck, BotAction, BotCheck, CcCheck, Check, ContentInspectionState, ContentSecuritySubsystem,
-    ContentVerdict, GeoCheck, InspectionScope, OWASPCheck, OverrideLoadReport, RuleOverrideSpec, RuleState,
-    RuntimeContentSecurityConfig, ScannerCheck, SemanticAction, SensitiveCheck, UserBotPattern,
+    AntiHotlinkCheck, BotCheck, CcCheck, Check, ContentInspectionState, ContentSecuritySubsystem, ContentVerdict,
+    GeoCheck, InspectionScope, OWASPCheck, OverrideLoadReport, RuntimeContentSecurityConfig, ScannerCheck,
+    SemanticAction, SensitiveCheck,
 };
 use crate::community::{CommunityChecker, CommunityReporter, RequestInfo};
 use crate::crowdsec::{AppSecClient, AppSecResult, CrowdSecChecker, FallbackAction, appsec_to_detection};
@@ -44,7 +49,7 @@ use crate::detection_sink::{
 };
 use crate::geoip::GeoIpService;
 use crate::rules::cluster_sync::{SyncedRuleStore, SyncedSemanticConfig};
-use crate::rules::engine::{CustomRuleMatch, CustomRulesEngine, RuleAction, from_db_rule, warn_not_loaded};
+use crate::rules::engine::{CustomRuleMatch, CustomRulesEngine, RuleAction};
 use crate::rules::registry::RuleRegistry;
 use crate::semantic_sink::{
     EVENT_CHANNEL_CAPACITY, OBSERVATION_CHANNEL_CAPACITY, SemanticObservationSink, spawn_worker_if_runtime,
@@ -113,11 +118,6 @@ pub struct BodyWindow {
     pub offset: u64,
 }
 
-/// The only `bot_patterns.pattern_type` the bot checker inspects. The 0007
-/// schema also reserves `ip` and `behavior`; IP-based blocking is the IP rule
-/// lists' job and behavioural detection is CC's, so neither belongs here.
-const BOT_PATTERN_TYPE_UA: &str = "ua";
-
 /// WAF engine configuration
 #[derive(Debug, Clone, Default)]
 pub struct WafEngineConfig {
@@ -134,6 +134,8 @@ pub struct WafEngineConfig {
     /// no writer task is started and the request path is byte-for-byte the one
     /// that existed before the log did.
     pub audit_log: AuditLogConfig,
+    /// API schema validation and endpoint inventory limits (C02).
+    pub api_security: waf_common::api_security::ApiSecurityConfig,
 }
 
 /// Main WAF engine — runs all detection phases.
@@ -161,6 +163,10 @@ pub struct WafEngine {
     /// preventing the double-counting that would otherwise occur when a request
     /// with a body is inspected again in [`inspect_body`].
     cc_check: CcCheck,
+    /// Rate-limit policies per route template and verified identity (B06).
+    rate_limit_check: crate::checks::RateLimitCheck,
+    /// The interactive challenge's signing keys (B07).
+    challenge: crate::challenge::ChallengeService,
     /// Bot checker handle, held **in addition to** the copy inside
     /// `header_checkers`.
     ///
@@ -191,7 +197,22 @@ pub struct WafEngine {
     /// subsystem it would otherwise rebuild anchors the restart shadow latch and
     /// the circuit breaker, both measured in minutes.
     semantic_payload: ArcSwapOption<String>,
-    owasp: Arc<OWASPCheck>,
+    /// The CRS pack in force (B03: swapped atomically by a reload, an
+    /// approval or a rollback). Shared with the response phase through
+    /// [`Self::crs_response_check`].
+    crs: Arc<ArcSwap<crate::rule_pack::live::CrsSlot>>,
+    /// A pack evaluated instead of the one in force on the requests its split
+    /// selects (B03).
+    crs_canary: ArcSwapOption<crate::rule_pack::live::CanarySlot>,
+    /// The operator override specs last applied, applied again to every pack
+    /// swapped in.
+    override_specs: ArcSwap<Vec<crate::checks::RuleOverrideSpec>>,
+    /// Installs and switches signed rule packs (B03); set once at start when
+    /// `[rule_packs] store_dir` is configured.
+    rule_packs: OnceLock<Arc<crate::rule_pack::RulePackManager>>,
+    /// Whether the "cluster publishes rule packs but no store" warning was
+    /// logged.
+    rule_pack_unsynced_warned: std::sync::atomic::AtomicBool,
     /// GeoIP-based access control check (Phase 17).
     geo_check: Arc<GeoCheck>,
     // ── Phase 6: `CrowdSec` ───────────────────────────────────────────────────
@@ -220,6 +241,16 @@ pub struct WafEngine {
     /// on a standalone (non-cluster) node it stays `None`, so the request path is
     /// byte-for-byte unchanged.
     synced: ArcSwapOption<SyncedRuleStore>,
+    /// Payload of the cluster-synced rule-override set currently applied, so a
+    /// sync tick that carries the same set does not rebuild the layer (B08).
+    synced_overrides_payload: ArcSwapOption<String>,
+    /// Payload of the cluster-synced bot-pattern set currently applied (B08).
+    synced_bots_payload: ArcSwapOption<String>,
+    /// The operator's staged semantic enforcement per site and family (B05),
+    /// from `semantic_policy_versions` or, on a worker, the Main's policy.
+    semantic_policy: ArcSwap<crate::checks::SemanticSitePolicy>,
+    /// Payload of the cluster-synced semantic policy currently applied (B05).
+    synced_semantic_policy_payload: ArcSwapOption<String>,
     /// Bounded, back-pressured sink for Lane 2 semantic observations (codex A-1).
     /// The hot path only `try_send`s here; a single background worker (started in
     /// [`Self::new`] when a runtime is present) drains a bounded batch, then
@@ -243,6 +274,12 @@ pub struct WafEngine {
     /// default). Held here as well as inside the OWASP check because the marker
     /// line has to be written once per *request*, not once per rule match.
     audit_log: Option<Arc<AuditLogSink>>,
+    /// The compiled API policy of every site and the endpoint inventory
+    /// (C02).
+    api: crate::api_schema::ApiRuntime,
+    /// Payloads of the cluster-synced API policies currently applied, by
+    /// site (C02).
+    synced_api_payloads: ArcSwap<std::collections::BTreeMap<String, String>>,
 }
 
 /// Count one detection against the phase that produced it.
@@ -274,6 +311,7 @@ fn record_detection_metric(decision: &WafDecision, result: &DetectionResult) {
         WafAction::Block { .. } => metrics::VerdictAction::Block,
         WafAction::LogOnly => metrics::VerdictAction::LogOnly,
         WafAction::Redirect { .. } => metrics::VerdictAction::Redirect,
+        WafAction::Respond { .. } => metrics::VerdictAction::Challenge,
     };
     metrics::record_detection(result.phase, action);
 }
@@ -293,11 +331,9 @@ impl WafEngine {
             sink
         });
 
-        let owasp = Arc::new(
-            OWASPCheck::new()
-                .with_config(&config.owasp)
-                .with_audit_log(audit_log.clone()),
-        );
+        let owasp = Arc::new(OWASPCheck::from_config(&config.owasp).with_audit_log(audit_log.clone()));
+        let api = crate::api_schema::ApiRuntime::new(config.api_security.clone());
+        let crs = Arc::new(ArcSwap::from_pointee(crate::rule_pack::live::CrsSlot::new(owasp)));
         let geo_check = Arc::new(GeoCheck::new());
 
         // CC is a dedicated field (single counting point — see field docs).
@@ -349,11 +385,17 @@ impl WafEngine {
             db,
             config,
             cc_check,
+            rate_limit_check: crate::checks::RateLimitCheck::new(),
+            challenge: crate::challenge::ChallengeService::default(),
             bot_check,
             header_checkers,
             content_security: ArcSwap::from_pointee(content_security),
             semantic_payload: ArcSwapOption::empty(),
-            owasp,
+            crs,
+            crs_canary: ArcSwapOption::empty(),
+            override_specs: ArcSwap::from_pointee(Vec::new()),
+            rule_packs: OnceLock::new(),
+            rule_pack_unsynced_warned: std::sync::atomic::AtomicBool::new(false),
             geo_check,
             crowdsec_checker: OnceLock::new(),
             appsec_client: OnceLock::new(),
@@ -362,9 +404,15 @@ impl WafEngine {
             geoip: OnceLock::new(),
             synced_registry: OnceLock::new(),
             synced: ArcSwapOption::empty(),
+            synced_overrides_payload: ArcSwapOption::empty(),
+            synced_bots_payload: ArcSwapOption::empty(),
+            semantic_policy: ArcSwap::from_pointee(crate::checks::SemanticSitePolicy::default()),
+            synced_semantic_policy_payload: ArcSwapOption::empty(),
             semantic_sink,
             detection_sink,
             audit_log,
+            api,
+            synced_api_payloads: ArcSwap::from_pointee(std::collections::BTreeMap::new()),
         }
     }
 
@@ -397,20 +445,141 @@ impl WafEngine {
         let _ = self.geoip.set(service);
     }
 
+    /// Sign clearance cookies and challenge tokens with `keyring` (B07). An
+    /// engine starts with a random key until this is called.
+    pub fn set_challenge_keyring(&self, keyring: crate::challenge::ChallengeKeyring) {
+        self.challenge.set_keyring(keyring);
+    }
+
+    /// The challenge keys in force (B07).
+    pub fn challenge_keyring(&self) -> Arc<crate::challenge::ChallengeKeyring> {
+        self.challenge.keyring()
+    }
+
     /// Return a reference to the `GeoCheck` so callers can load rules.
     pub const fn geo_check(&self) -> &Arc<GeoCheck> {
         &self.geo_check
     }
 
-    /// The CRS check, so the gateway can register it as a response-phase
-    /// detector.
-    ///
-    /// The **same** instance the request phase uses, deliberately: it carries
-    /// the compiled rule set, the configured scoring model and the audit-log
-    /// sink, and a second load would give the response phase a private copy of
-    /// all three.
-    pub const fn owasp_check(&self) -> &Arc<OWASPCheck> {
-        &self.owasp
+    /// The CRS pack in force: the rules, the scoring model and the audit
+    /// sink the request phase runs now. A reload, an approval or a rollback
+    /// replaces it (B03); a caller holding this keeps the pack it was handed.
+    pub fn owasp_check(&self) -> Arc<OWASPCheck> {
+        Arc::clone(&self.crs.load().check)
+    }
+
+    /// The CRS for the response phase: always the pack in force, read at
+    /// each response, so a swap reaches the response phase too.
+    pub fn crs_response_check(&self) -> crate::rule_pack::live::LiveCrsResponse {
+        crate::rule_pack::live::LiveCrsResponse::new(Arc::clone(&self.crs))
+    }
+
+    /// The pack in force with its counters (B03).
+    pub fn crs_active(&self) -> Arc<crate::rule_pack::live::CrsSlot> {
+        self.crs.load_full()
+    }
+
+    /// The canary pack with its split and counters, when one runs (B03).
+    pub fn crs_canary(&self) -> Option<Arc<crate::rule_pack::live::CanarySlot>> {
+        self.crs_canary.load_full()
+    }
+
+    /// What compiles a CRS pack the way this engine runs one: its scoring
+    /// model, policy settings and audit sink. Owned, for a blocking task.
+    pub fn crs_builder(&self) -> crate::rule_pack::CrsBuilder {
+        crate::rule_pack::CrsBuilder::new(self.config.owasp.clone(), self.audit_log.clone())
+    }
+
+    /// Put `check` in force (B03): the operator overrides in force are
+    /// applied to it first, then it is swapped in atomically. Requests in
+    /// flight finish on the pack they started with.
+    pub fn activate_crs(&self, check: OWASPCheck) {
+        let specs = self.override_specs.load();
+        if !specs.is_empty() {
+            check.load_overrides(&specs);
+        }
+        let slot = crate::rule_pack::live::CrsSlot::new(Arc::new(check));
+        info!(
+            digest = slot.digest.as_deref().unwrap_or("-"),
+            request_rules = slot.check.request_rule_count(),
+            response_rules = slot.check.response_rule_count(),
+            "CRS rule pack in force"
+        );
+        self.crs.store(Arc::new(slot));
+    }
+
+    /// Run `canary` (a pack and the requests it takes) beside the pack in
+    /// force, or stop the canary with `None` (B03).
+    pub fn set_crs_canary(&self, canary: Option<(OWASPCheck, crate::rule_pack::live::CanarySplit)>) {
+        let slot = canary.map(|(check, split)| {
+            let specs = self.override_specs.load();
+            if !specs.is_empty() {
+                check.load_overrides(&specs);
+            }
+            Arc::new(crate::rule_pack::live::CanarySlot {
+                slot: crate::rule_pack::live::CrsSlot::new(Arc::new(check)),
+                split,
+            })
+        });
+        self.crs_canary.store(slot);
+    }
+
+    /// Apply `specs` to the pack in force and the canary, and remember them
+    /// for every pack swapped in later.
+    fn load_override_specs(&self, specs: Vec<crate::checks::RuleOverrideSpec>) -> OverrideLoadReport {
+        let report = self.crs.load().check.load_overrides(&specs);
+        if let Some(canary) = self.crs_canary.load().as_ref() {
+            canary.slot.check.load_overrides(&specs);
+        }
+        self.override_specs.store(Arc::new(specs));
+        report
+    }
+
+    /// Install the rule pack manager (B03); a second call is ignored.
+    pub fn set_rule_pack_manager(&self, manager: Arc<crate::rule_pack::RulePackManager>) {
+        if self.rule_packs.set(manager).is_err() {
+            warn!("rule pack manager already set; ignoring");
+        }
+    }
+
+    /// The rule pack manager, when `[rule_packs] store_dir` is configured.
+    pub fn rule_pack_manager(&self) -> Option<Arc<crate::rule_pack::RulePackManager>> {
+        self.rule_packs.get().cloned()
+    }
+
+    /// Adopt the rule pack the cluster Main publishes (worker side, B03).
+    pub async fn apply_synced_rule_pack(&self) {
+        let Some(registry) = self.synced_registry.get() else {
+            return;
+        };
+        let Some((active, canary)) = crate::rules::cluster_policy::synced_rule_pack(&registry.read()) else {
+            return;
+        };
+        match self.rule_pack_manager() {
+            Some(manager) => manager.apply_synced(self, active, canary).await,
+            None => {
+                if !self
+                    .rule_pack_unsynced_warned
+                    .swap(true, std::sync::atomic::Ordering::Relaxed)
+                {
+                    warn!(
+                        "the cluster Main publishes CRS rule packs; set [rule_packs] store_dir and trusted_keys on \
+                         this node to run them (it keeps its own pack)"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Whether the loaded CRS rule pack lets the process report ready (A10):
+    /// complete or explicitly minimal, or degraded with `[owasp]
+    /// ready_when_degraded = true`. A missing pack never is.
+    pub fn rule_pack_ready(&self) -> bool {
+        self.crs
+            .load()
+            .check
+            .pack()
+            .is_ready(self.config.owasp.ready_when_degraded)
     }
 
     /// Reload all rules from the database
@@ -419,20 +588,16 @@ impl WafEngine {
         self.store.reload_all().await?;
 
         // Reload custom rules
+        // A02: a stored rule that no longer converts is logged with its id and
+        // name and recorded as not applied, which the list API shows.
         let custom_rules = self.db.list_custom_rules(None).await?;
-        {
-            let mut by_host: std::collections::HashMap<String, Vec<_>> = std::collections::HashMap::new();
-            for row in &custom_rules {
-                match from_db_rule(row) {
-                    Ok(rule) => {
-                        by_host.entry(row.host_code.clone()).or_default().push(rule);
-                    }
-                    Err(e) => warn_not_loaded(row, &e),
-                }
-            }
-            for (host_code, rules) in by_host {
-                self.custom_rules.load_host(&host_code, rules);
-            }
+        let refused = self.custom_rules.load_rows(&custom_rules);
+        if refused > 0 {
+            warn!(
+                "{refused} of {} stored custom rule(s) are not enforced; GET /api/custom-rules shows each with \
+                 runtime.applied = false and the reason",
+                custom_rules.len()
+            );
         }
 
         // Reload sensitive patterns
@@ -475,7 +640,69 @@ impl WafEngine {
         // Reload the per-CRS-rule override layer
         self.reload_rule_overrides().await?;
 
+        // Reload the staged semantic policy (B05)
+        self.reload_semantic_policy().await?;
+
+        // Reload every site's API policy (C02)
+        self.reload_api_policies().await?;
+
         Ok(())
+    }
+
+    /// Load the semantic policy in force from `semantic_policy_versions` and
+    /// publish it to the request path (B05). No version: nothing is staged.
+    ///
+    /// # Errors
+    ///
+    /// The database. A stored version that does not compile (written around
+    /// the API) is logged and leaves the policy in force unchanged.
+    pub async fn reload_semantic_policy(&self) -> anyhow::Result<()> {
+        let Some(row) = self.db.latest_semantic_policy().await? else {
+            return Ok(());
+        };
+        let entries: Vec<waf_common::semantic_policy::SemanticPolicyEntry> = match serde_json::from_value(row.entries) {
+            Ok(entries) => entries,
+            Err(e) => {
+                warn!(
+                    "semantic policy version {} does not decode: {e}; keeping the policy in force",
+                    row.id
+                );
+                return Ok(());
+            }
+        };
+        if let Err(e) = self.install_semantic_policy(row.id, &entries) {
+            warn!(
+                "semantic policy version {} is not valid: {e}; keeping the policy in force",
+                row.id
+            );
+        }
+        Ok(())
+    }
+
+    /// Compile and publish semantic policy `version` (B05).
+    ///
+    /// # Errors
+    ///
+    /// A malformed entry or an unknown family; the policy in force stays.
+    pub fn install_semantic_policy(
+        &self,
+        version: i64,
+        entries: &[waf_common::semantic_policy::SemanticPolicyEntry],
+    ) -> Result<(), String> {
+        let policy = crate::checks::SemanticSitePolicy::compile(version, entries)?;
+        info!(version, entries = entries.len(), "semantic policy in force");
+        self.semantic_policy.store(Arc::new(policy));
+        Ok(())
+    }
+
+    /// The semantic policy the request path reads (B05).
+    pub fn semantic_policy(&self) -> Arc<crate::checks::SemanticSitePolicy> {
+        self.semantic_policy.load_full()
+    }
+
+    /// The Lane 2 runtime config in force.
+    pub fn content_security_config(&self) -> crate::checks::RuntimeContentSecurityConfig {
+        self.content_security.load().config().clone()
     }
 
     /// Rebuild the OWASP per-rule override layer from `rule_overrides` and
@@ -495,26 +722,9 @@ impl WafEngine {
     pub async fn reload_rule_overrides(&self) -> anyhow::Result<OverrideLoadReport> {
         let rows = self.db.list_rule_overrides().await?;
         let total = rows.len();
-        let mut specs = Vec::with_capacity(total);
-        for row in rows {
-            if row.host_id.is_some() && row.host_code.is_none() {
-                warn!(
-                    "ignoring rule override {} for {}: it is scoped to a host that no longer exists",
-                    row.id, row.rule_id
-                );
-                continue;
-            }
-            match RuleState::from_row(row.enabled, row.action_override.as_deref()) {
-                Ok(state) => specs.push(RuleOverrideSpec {
-                    rule_id: row.rule_id,
-                    host_code: row.host_code,
-                    state,
-                }),
-                Err(e) => warn!("ignoring rule override {} for {}: {e}", row.id, row.rule_id),
-            }
-        }
+        let specs = crate::rules::cluster_policy::override_specs(rows);
 
-        let report = self.owasp.load_overrides(&specs);
+        let report = self.load_override_specs(specs);
         debug!(
             "OWASP rule overrides reloaded: {} applied, {} unknown rule id(s), {} rows read",
             report.applied,
@@ -537,31 +747,7 @@ impl WafEngine {
     pub async fn reload_bot_patterns(&self) -> anyhow::Result<()> {
         let rows = self.db.list_bot_patterns(true).await?;
         let total = rows.len();
-        let patterns: Vec<UserBotPattern> = rows
-            .into_iter()
-            .filter_map(|row| {
-                if row.pattern_type != BOT_PATTERN_TYPE_UA {
-                    warn!(
-                        "ignoring bot pattern {} ({:?}): pattern_type {:?} is not inspected by the bot checker",
-                        row.id, row.name, row.pattern_type
-                    );
-                    return None;
-                }
-                let Some(action) = BotAction::parse(&row.action) else {
-                    warn!(
-                        "ignoring bot pattern {} ({:?}): action {:?} is not one the request path can carry out",
-                        row.id, row.name, row.action
-                    );
-                    return None;
-                };
-                Some(UserBotPattern {
-                    id: row.id,
-                    name: row.name,
-                    pattern: row.pattern,
-                    action,
-                })
-            })
-            .collect();
+        let patterns = crate::rules::cluster_policy::user_bot_patterns(rows);
 
         let report = self.bot_check.load_user_patterns(patterns);
         debug!(
@@ -592,6 +778,18 @@ impl WafEngine {
         }
     }
 
+    /// What this node did with stored custom rule `id` (A02): the status from
+    /// the database-loaded rules, else from the cluster-synced ones a worker
+    /// runs, else `None` (this node was never handed the rule).
+    pub fn custom_rule_status(&self, id: &str) -> Option<crate::rules::engine::CustomRuleStatus> {
+        self.custom_rules.status(id).or_else(|| {
+            self.synced
+                .load()
+                .as_ref()
+                .and_then(|store| store.custom_rules.status(id))
+        })
+    }
+
     /// Returns `true` when a cluster synced registry has been attached.
     pub fn has_synced_registry(&self) -> bool {
         self.synced_registry.get().is_some()
@@ -606,12 +804,105 @@ impl WafEngine {
         let Some(registry) = self.synced_registry.get() else {
             return;
         };
-        let store = {
+        let (store, overrides, bots, semantic_policy, api_policies) = {
             let guard = registry.read();
-            SyncedRuleStore::from_registry(&guard)
+            (
+                SyncedRuleStore::from_registry(&guard),
+                crate::rules::cluster_policy::synced_overrides(&guard),
+                crate::rules::cluster_policy::synced_bot_patterns(&guard),
+                crate::rules::cluster_policy::synced_semantic_policy(&guard),
+                crate::rules::cluster_policy::synced_api_policies(&guard),
+            )
         };
         self.apply_synced_semantic_config(store.semantic.as_ref());
         self.synced.store(Some(Arc::new(store)));
+        self.apply_synced_overrides(overrides);
+        self.apply_synced_bot_patterns(bots);
+        self.apply_synced_semantic_policy(semantic_policy);
+        self.apply_synced_api_policies(api_policies);
+    }
+
+    /// Adopt the Main's staged semantic policy when it differs from the one
+    /// already applied (B05). `None` keeps this node's own policy.
+    fn apply_synced_semantic_policy(&self, incoming: Option<crate::rules::cluster_policy::SyncedSemanticPolicy>) {
+        let Some(incoming) = incoming else {
+            return;
+        };
+        if self
+            .synced_semantic_policy_payload
+            .load()
+            .as_deref()
+            .is_some_and(|live| *live == incoming.payload)
+        {
+            return;
+        }
+        match self.install_semantic_policy(incoming.version, &incoming.entries) {
+            Ok(()) => {
+                info!(
+                    version = incoming.version,
+                    "adopting the cluster-synced semantic policy"
+                );
+                self.synced_semantic_policy_payload
+                    .store(Some(Arc::new(incoming.payload)));
+            }
+            Err(e) => {
+                warn!(
+                    "the cluster-synced semantic policy {} is not valid: {e}; keeping the policy in force",
+                    incoming.version
+                );
+                // Remembered so the same payload is not reported on every sync tick.
+                self.synced_semantic_policy_payload
+                    .store(Some(Arc::new(incoming.payload)));
+            }
+        }
+    }
+
+    /// Adopt the Main's CRS rule-override set when it differs from the one
+    /// already applied (B08). `None` (the Main sent no set) keeps the layer this
+    /// node loaded from its own database. The set replaces the layer whole, as
+    /// a database reload does.
+    fn apply_synced_overrides(&self, incoming: Option<crate::rules::cluster_policy::SyncedOverrides>) {
+        let Some(incoming) = incoming else {
+            return;
+        };
+        if self
+            .synced_overrides_payload
+            .load()
+            .as_deref()
+            .is_some_and(|live| *live == incoming.payload)
+        {
+            return;
+        }
+        let report = self.load_override_specs(incoming.specs);
+        info!(
+            applied = report.applied,
+            unknown = report.unknown_rule_ids.len(),
+            "adopting the cluster-synced CRS rule override set"
+        );
+        self.synced_overrides_payload.store(Some(Arc::new(incoming.payload)));
+    }
+
+    /// Adopt the Main's operator bot-pattern set when it differs from the one
+    /// already applied (B08). `None` keeps this node's own set.
+    fn apply_synced_bot_patterns(&self, incoming: Option<crate::rules::cluster_policy::SyncedBotPatterns>) {
+        let Some(incoming) = incoming else {
+            return;
+        };
+        if self
+            .synced_bots_payload
+            .load()
+            .as_deref()
+            .is_some_and(|live| *live == incoming.payload)
+        {
+            return;
+        }
+        let report = self.bot_check.load_user_patterns(incoming.patterns);
+        info!(
+            loaded = report.loaded,
+            rejected = report.rejected,
+            "adopting the cluster-synced operator bot pattern set"
+        );
+        self.synced_bots_payload.store(Some(Arc::new(incoming.payload)));
     }
 
     /// Adopt a cluster-synced Lane 2 config, if the Main sent one and it differs
@@ -684,6 +975,17 @@ impl WafEngine {
 
     /// Current synced-rule snapshot, if any. Cheap (an `Arc` clone) so it is safe
     /// to call once per request phase.
+    ///
+    /// While there is one, this node follows the cluster Main (a worker after
+    /// its first sync, or an elected Main enforcing the replicated policy), and
+    /// the synced custom rules, IP and URL lists and sensitive patterns are the
+    /// ones in force: the copy of those kinds this node loaded from its own
+    /// database is not evaluated. That copy is read at start (and on this
+    /// node's own admin writes), so on a worker sharing the Main's database it
+    /// still holds rows the Main deleted or rolled back since. Without a
+    /// snapshot (a standalone node, a configured Main, a worker before its
+    /// first sync, a promoted Main) the database copy is in force. The threat
+    /// feed blocklist is not cluster policy and is always evaluated.
     fn synced_snapshot(&self) -> Option<Arc<SyncedRuleStore>> {
         self.synced.load_full()
     }
@@ -821,16 +1123,18 @@ impl WafEngine {
         let synced = self.synced_snapshot();
 
         // ── Phase 12: Custom rules engine (dispatch on the rule action, M-7) ──
-        // Database-backed custom rules first, then cluster-synced ones. Both go
+        // Database-backed custom rules, or on a node following the Main the
+        // cluster-synced ones instead (see `Self::synced_snapshot`). Both go
         // through the same dispatch so a synced rule behaves identically.
-        if let Some(m) = self.custom_rules.check(ctx)
-            && let Some(decision) = self.dispatch_custom_match(ctx, m)
+        if synced.is_none()
+            && let Some(m) = self.custom_rules.check(ctx)
+            && let Some(decision) = self.dispatch_custom_match(ctx, m, scope)
         {
             return Some(decision);
         }
         if let Some(synced) = &synced
             && let Some(m) = synced.custom_rules.check(ctx)
-            && let Some(decision) = self.dispatch_custom_match(ctx, m)
+            && let Some(decision) = self.dispatch_custom_match(ctx, m, scope)
         {
             return Some(decision);
         }
@@ -895,7 +1199,9 @@ impl WafEngine {
         };
 
         // ── Phase 14: Sensitive data ───────────────────────────────────────────
-        if let Some(result) = self.sensitive.check(ctx) {
+        if synced.is_none()
+            && let Some(result) = self.sensitive.check(ctx)
+        {
             return Some(self.record_block(ctx, result, true));
         }
         if let Some(synced) = &synced
@@ -937,13 +1243,9 @@ impl WafEngine {
     ) -> Option<WafDecision> {
         // Shadow persistence (plan §13.1): whenever the semantic lane produced any
         // signal — even sub-threshold or on a degraded (fail-open) request —
-        // persist de-identified detection evidence so real-attack target practice
-        // can read detection / false-positive rates from the DB. Independent of the
-        // resolved action (a real Block is persisted too).
-        if !verdict.signals.is_empty() {
-            self.persist_semantic_observation(ctx, scope, &verdict);
-        }
-
+        // de-identified detection evidence is persisted (below, once the action
+        // is resolved) so real-attack target practice can read detection /
+        // false-positive rates from the DB. A real Block is persisted too.
         // A degraded verdict means part of this request was never inspected —
         // either a Lane 2 work budget ran out or the Lane 1 body budget withheld
         // the body. `docs/dos-budget.md` calls this the `degrade` exceed
@@ -993,7 +1295,10 @@ impl WafEngine {
         //   addresses, for about a day — the same churn an IPv4 DHCP lease has
         //   always given this bucketing.
         let request_key = ctx.client_ip.to_string();
-        let effective = self.content_security.load().resolve_enforced_action(
+        // B05: the operator's staged decision for this site and family, if
+        // any, replaces the config file's mode and rollout width.
+        let stage = self.semantic_policy.load().lookup(&ctx.host_config.code, family);
+        let effective = self.content_security.load().resolve_staged_action(
             verdict.recommendation,
             family,
             verdict.enforce_safe,
@@ -1001,7 +1306,15 @@ impl WafEngine {
             &request_key,
             ctx.host_config.log_only_mode,
             Instant::now(),
+            stage,
         );
+
+        // Persisted after the resolution so the row says what the request path
+        // did with it (B05: the tuning page tells shadow hits from enforced
+        // blocks and replays candidate policies against these rows).
+        if !verdict.signals.is_empty() {
+            self.persist_semantic_observation(ctx, scope, &verdict, family, effective);
+        }
 
         match effective {
             SemanticAction::Block => verdict
@@ -1029,6 +1342,8 @@ impl WafEngine {
         ctx: &RequestCtx,
         scope: InspectionScope,
         verdict: &crate::checks::SemanticVerdict,
+        family: Option<crate::checks::AttackKind>,
+        effective: SemanticAction,
     ) {
         let observations = serde_json::Value::Array(
             verdict
@@ -1047,11 +1362,7 @@ impl WafEngine {
                 })
                 .collect(),
         );
-        let recommendation = match verdict.recommendation {
-            SemanticAction::Block => "block",
-            SemanticAction::Log => "log",
-            SemanticAction::None => "none",
-        };
+        let recommendation = crate::checks::content_security::site_policy::action_name(verdict.recommendation);
         let obs = CreateSemanticObservation {
             host_code: ctx.host_config.code.clone(),
             client_ip: ctx.client_ip.to_string(),
@@ -1071,6 +1382,9 @@ impl WafEngine {
             pipeline: "semantic".to_string(),
             schema_version: 1,
             observations,
+            primary_family: family.map(|f| f.as_config_key().to_owned()),
+            enforce_safe: verdict.enforce_safe,
+            effective_action: crate::checks::content_security::site_policy::action_name(effective).to_owned(),
         };
         // Bounded, back-pressured enqueue (codex A-1). Never awaits, never spawns
         // per-observation; a full channel drops + counts rather than growing
@@ -1130,7 +1444,12 @@ impl WafEngine {
     /// block / challenge) and `None` when the rule only logged and the pipeline
     /// should continue. Shared by the database-backed and cluster-synced custom
     /// rule engines so both behave identically.
-    fn dispatch_custom_match(&self, ctx: &RequestCtx, m: CustomRuleMatch) -> Option<WafDecision> {
+    fn dispatch_custom_match(
+        &self,
+        ctx: &RequestCtx,
+        m: CustomRuleMatch,
+        scope: InspectionScope,
+    ) -> Option<WafDecision> {
         match m.action {
             // Allow acts as an explicit exception: short-circuit and allow,
             // which skips CRS and the sensitive-data check. The rules engine
@@ -1148,10 +1467,125 @@ impl WafEngine {
                 self.report_community_signal(ctx, &decision);
                 None
             }
-            // Block / Challenge deny using the rule's configured status code
-            // (Challenge has no interactive backend yet, so it denies too).
-            RuleAction::Block | RuleAction::Challenge => {
+            // Block denies using the rule's configured status code.
+            RuleAction::Block => Some(self.record_block_status(ctx, m.result, m.action_status, m.action_msg, true)),
+            // Challenge (B07): a clearance passes the rule, a browser
+            // navigation gets the page, anything else the site's
+            // non-interactive policy.
+            RuleAction::Challenge => self.challenge_match(ctx, m, scope),
+        }
+    }
+
+    /// A `challenge` rule matched (B07).
+    ///
+    /// A valid clearance cookie lets the request continue the pipeline. A
+    /// browser navigation in the header phase is answered with the
+    /// proof-of-work page. Any other request (another method, no HTML in
+    /// `Accept`, a path under the site's API prefixes, a match on the body)
+    /// gets the site's non-interactive policy: blocked with the rule's
+    /// status, refused with 429, or logged and let through. A `log_only`
+    /// site records the match and serves no page.
+    fn challenge_match(&self, ctx: &RequestCtx, m: CustomRuleMatch, scope: InspectionScope) -> Option<WafDecision> {
+        use crate::challenge as ch;
+        let cfg = &ctx.host_config.challenge;
+        let keys = self.challenge.keyring();
+        let binding = ch::Binding::of(ctx);
+        let now = std::time::SystemTime::now();
+        if let Some(cookies) = ctx.headers.get("cookie")
+            && let Some(check) = ch::check_cookie_header(&keys, cfg, &binding, cookies, ch::unix_secs(now))
+        {
+            metrics::record_clearance_check(check);
+            if check == metrics::ClearanceCheck::Valid {
+                return None;
+            }
+        }
+        if ctx.host_config.log_only_mode {
+            return Some(self.record_block_status(ctx, m.result, m.action_status, m.action_msg, true));
+        }
+        if scope == InspectionScope::Header && ch::is_browser_navigation(ctx, cfg) {
+            let token = ch::issue_token(&keys, cfg, &binding, ch::unix_millis(now));
+            let (status, headers, body) = ch::page_response(&token, cfg.difficulty, &ch::return_target(ctx));
+            let decision = WafDecision {
+                action: WafAction::Respond { status, headers, body },
+                result: Some(m.result),
+            };
+            metrics::record_challenge_event(metrics::ChallengeEvent::Issued);
+            self.log_security_event(ctx, &decision);
+            return Some(decision);
+        }
+        metrics::record_challenge_event(metrics::ChallengeEvent::NonInteractive);
+        match cfg.non_interactive {
+            waf_common::challenge::NonInteractivePolicy::Block => {
                 Some(self.record_block_status(ctx, m.result, m.action_status, m.action_msg, true))
+            }
+            waf_common::challenge::NonInteractivePolicy::TooManyRequests => {
+                Some(self.record_block_status(ctx, m.result, 429, m.action_msg, true))
+            }
+            waf_common::challenge::NonInteractivePolicy::Log => {
+                let decision = WafDecision {
+                    action: WafAction::LogOnly,
+                    result: Some(m.result),
+                };
+                self.log_security_event(ctx, &decision);
+                None
+            }
+        }
+    }
+
+    /// Answer a request to the challenge verification path (B07): a `POST`
+    /// carrying a token, a counter and the original path. A verified
+    /// solution earns the clearance cookie and a `303` back; anything else is
+    /// refused without reaching the origin.
+    fn challenge_verify(&self, ctx: &RequestCtx) -> WafDecision {
+        use crate::challenge as ch;
+        let respond = |(status, headers, body): (u16, Vec<(String, String)>, String)| WafDecision {
+            action: WafAction::Respond { status, headers, body },
+            result: None,
+        };
+        if !ctx.method.eq_ignore_ascii_case("POST") {
+            let (status, mut headers, body) = ch::failed_response(405, "the verification takes a POST");
+            headers.push(("allow".to_owned(), "POST".to_owned()));
+            return respond((status, headers, body));
+        }
+        let Some(submission) = ch::parse_submission(&ctx.query) else {
+            metrics::record_challenge_event(metrics::ChallengeEvent::Failed);
+            return respond(ch::failed_response(400, "malformed request"));
+        };
+        let cfg = &ctx.host_config.challenge;
+        let keys = self.challenge.keyring();
+        let binding = ch::Binding::of(ctx);
+        let now = std::time::SystemTime::now();
+        match ch::verify_solution(
+            &keys,
+            cfg,
+            &binding,
+            &submission.token,
+            &submission.counter,
+            ch::unix_millis(now),
+        ) {
+            Ok(elapsed) => {
+                metrics::record_challenge_event(metrics::ChallengeEvent::Solved);
+                metrics::record_challenge_solve(elapsed);
+                let target = ch::validate_return_path(&submission.return_path).unwrap_or("/");
+                let cookie = ch::issue_clearance(&keys, cfg, &binding, ch::unix_secs(now));
+                respond(ch::solved_response(
+                    target,
+                    ch::set_cookie_value(&cookie, cfg, ctx.is_tls),
+                ))
+            }
+            Err(e) => {
+                metrics::record_challenge_event(metrics::ChallengeEvent::Failed);
+                debug!(
+                    "Challenge solution refused ({e:?}): ip={} host={}",
+                    ctx.client_ip, ctx.host_config.code
+                );
+                let reason = match e {
+                    ch::SolveError::Expired => "the challenge expired",
+                    ch::SolveError::BadToken | ch::SolveError::TooEasy | ch::SolveError::InsufficientWork => {
+                        "the solution was not accepted"
+                    }
+                };
+                respond(ch::failed_response(403, reason))
             }
         }
     }
@@ -1194,24 +1628,33 @@ impl WafEngine {
             return WafDecision::allow();
         }
 
+        // ── Challenge verification (B07): the WAF's own endpoint ─────────────
+        if ctx.path == waf_common::challenge::CHALLENGE_PATH {
+            return self.challenge_verify(ctx);
+        }
+
         // ── GeoIP enrichment — populate ctx.geo before any checks ────────────
         if let Some(geoip) = self.geoip.get() {
             ctx.geo = Some(geoip.lookup(ctx.client_ip));
         }
 
         // Cluster-synced IP/URL rules live in a separate, DB-isolated store.
-        // Snapshot once for this pipeline; `None` on a standalone node.
+        // Snapshot once for this pipeline; `None` on a standalone node. While
+        // there is one, it replaces the database lists (`Self::synced_snapshot`).
         let synced = self.synced_snapshot();
+        let db_lists = synced.is_none();
         let host_code = ctx.host_config.code.clone();
 
         // ── Phase 1: IP Whitelist — allow immediately if matched ──────────────
-        let ip_whitelist = check_ip_whitelist(ctx, &self.store);
-        if let Some(ref result) = ip_whitelist.result
-            && matches!(ip_whitelist.action, WafAction::Allow)
-            && result.phase == waf_common::Phase::IpWhitelist
-        {
-            debug!("Request allowed by IP whitelist: {}", ctx.client_ip);
-            return ip_whitelist;
+        if db_lists {
+            let ip_whitelist = check_ip_whitelist(ctx, &self.store);
+            if let Some(ref result) = ip_whitelist.result
+                && matches!(ip_whitelist.action, WafAction::Allow)
+                && result.phase == waf_common::Phase::IpWhitelist
+            {
+                debug!("Request allowed by IP whitelist: {}", ctx.client_ip);
+                return ip_whitelist;
+            }
         }
         if let Some(s) = &synced
             && s.allow_ips.matches(&host_code, ctx.client_ip)
@@ -1229,7 +1672,13 @@ impl WafEngine {
         }
 
         // ── Phase 2: IP Blacklist — block if matched ───────────────────────────
-        let ip_blacklist = check_ip_blacklist(ctx, &self.store);
+        // The database list (then the threat feeds), or the synced list then
+        // the threat feeds: an explicit rule's detail wins either way.
+        let ip_blacklist = if db_lists {
+            check_ip_blacklist(ctx, &self.store)
+        } else {
+            WafDecision::allow()
+        };
         if !ip_blacklist.is_allowed() {
             self.log_attack(ctx, &ip_blacklist);
             self.report_community_signal(ctx, &ip_blacklist);
@@ -1252,6 +1701,14 @@ impl WafEngine {
             self.report_community_signal(ctx, &decision);
             return decision;
         }
+        if !db_lists {
+            let feed = check_ip_feed_blocklist(ctx, &self.store);
+            if !feed.is_allowed() {
+                self.log_attack(ctx, &feed);
+                self.report_community_signal(ctx, &feed);
+                return feed;
+            }
+        }
 
         // ── Phase 3: URL Whitelist ─────────────────────────────────────────────
         // A whitelist hit is an *exemption from content inspection*, not a
@@ -1261,7 +1718,11 @@ impl WafEngine {
         // in a *client*, so it must not switch off IP reputation, geo control
         // or rate limiting — that would turn any whitelisted prefix into a free
         // DoS / blocklist-evasion channel.
-        let mut url_whitelist = check_url_whitelist(ctx, &self.store);
+        let mut url_whitelist = if db_lists {
+            check_url_whitelist(ctx, &self.store)
+        } else {
+            None
+        };
         if url_whitelist.is_none()
             && let Some(s) = &synced
             && let Some(rule_id) = crate::checker::match_url_whitelist(&s.allow_urls, &host_code, &ctx.path)
@@ -1279,7 +1740,11 @@ impl WafEngine {
 
         // ── Phase 4: URL Blacklist — block if matched ──────────────────────────
         if url_whitelist.is_none() {
-            let url_bl = check_url_blacklist(ctx, &self.store);
+            let url_bl = if db_lists {
+                check_url_blacklist(ctx, &self.store)
+            } else {
+                WafDecision::allow()
+            };
             if !url_bl.is_allowed() {
                 self.log_attack(ctx, &url_bl);
                 self.report_community_signal(ctx, &url_bl);
@@ -1362,6 +1827,32 @@ impl WafEngine {
         // ── Phase 11: CC / rate limit — single counting point ─────────────────
         if let Some(result) = self.cc_check.check(ctx) {
             return self.record_block(ctx, result, true);
+        }
+
+        // ── Phase 11b: rate-limit policies per route and identity (B06) ───────
+        // The most specific matching policy of the site counts the request; a
+        // `block` policy refuses it with 429, a `log` policy records it and
+        // lets it continue.
+        if let Some(hit) = self.rate_limit_check.check(ctx) {
+            match hit.action {
+                waf_common::rate_limit::RateLimitAction::Block => {
+                    return self.record_block_status(ctx, hit.result, 429, None, true);
+                }
+                waf_common::rate_limit::RateLimitAction::Log => {
+                    let decision = WafDecision {
+                        action: WafAction::LogOnly,
+                        result: Some(hit.result),
+                    };
+                    self.log_security_event(ctx, &decision);
+                }
+            }
+        }
+
+        // ── Phase 27: API contract and endpoint inventory (C02) ───────────────
+        // Counted for every request of a site with an API policy; validated
+        // unless the URL whitelist exempts the request from inspection.
+        if let Some(decision) = self.inspect_api_head(ctx, state, url_whitelist.is_some()) {
+            return decision;
         }
 
         // ── Phase 3 (deferred): URL whitelist exemption ───────────────────────
@@ -1455,6 +1946,11 @@ impl WafEngine {
             ctx.geo = Some(geoip.lookup(ctx.client_ip));
         }
 
+        // C02: the API schema validator keeps the body it is to validate.
+        if let Some(capture) = state.api_capture_mut() {
+            capture.feed(&ctx.body_preview, window.offset);
+        }
+
         if let Some(decision) = self
             .inspect_content(ctx, InspectionScope::Body, state, Some(window))
             .await
@@ -1509,7 +2005,7 @@ impl WafEngine {
             return ControlFlow::Continue(AdmittedBody::default());
         };
         let lane1_reads = lane1 && !state.body_account_mut().passed();
-        let fed = feed_structured_body(ctx, state, window, lane1_reads, crs);
+        let mut fed = feed_structured_body(ctx, state, window, lane1_reads, crs);
         let media = content_type.map(body_processors::media_type).unwrap_or_default();
         let scanner = state.structured_mut();
         let facts = BodyWindowFacts {
@@ -1528,6 +2024,12 @@ impl WafEngine {
             state
                 .body_account_mut()
                 .window(&facts, limit, &config.body.opaque_types, config.lane1_body_budget);
+        // A body without a `Content-Type` that is text, not opaque and not a
+        // document, is read by the CRS as one anonymous parameter too, so the
+        // rules that read only parameters see it.
+        if let Some(members) = fed.crs.as_mut() {
+            members.undeclared_text = media.is_empty() && state.body_account_mut().class() == Some(BodyClass::Text);
+        }
         let admission = match outcome {
             WindowOutcome::Admitted(admission) => admission,
             WindowOutcome::OverLimit { data, class } => match policy {
@@ -1747,11 +2249,20 @@ impl WafEngine {
     ) -> CrsVerdict {
         let limits =
             CrsBodyLimits::from_config(&self.config.owasp).at_paranoia(ctx.host_config.defense_config.owasp_paranoia);
+        // B03: the canary pack when its split selects this request, else the
+        // pack in force; the same for every phase of one request.
+        let active = self.crs.load_full();
+        let canary = self.crs_canary.load_full();
+        let slot = crate::rule_pack::live::select(&active, canary.as_ref(), ctx);
+        let counted = ctx.host_config.defense_config.owasp_set;
         if body_window.is_none() || limits.is_off() || !ctx.host_config.defense_config.owasp_set {
-            return self
-                .owasp
-                .check_with_body(ctx, structured, body_window, Some(state.crs_head_mut()))
-                .map_or(CrsVerdict::Pass, CrsVerdict::Detected);
+            let result = slot
+                .check
+                .check_with_body(ctx, structured, body_window, Some(state.crs_head_mut()));
+            if counted {
+                slot.count(result.is_some());
+            }
+            return result.map_or(CrsVerdict::Pass, CrsVerdict::Detected);
         }
         if state.crs_body_budget_expired() {
             state.mark_degraded();
@@ -1771,9 +2282,10 @@ impl WafEngine {
             ctx.body_preview.len(),
             readings,
         );
-        let result = self
-            .owasp
+        let result = slot
+            .check
             .check_with_body_deadline(ctx, structured, body_window, Some(memo), Some(&mut deadline));
+        slot.count(result.is_some());
         let refused = deadline.finish();
         match result {
             Some(result) if refused => {

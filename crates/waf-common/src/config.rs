@@ -1,3 +1,5 @@
+use std::path::{Component, Path, PathBuf};
+
 use serde::{Deserialize, Serialize};
 
 /// Top-level application configuration
@@ -48,6 +50,12 @@ pub struct AppConfig {
     /// [`crate::content_security_config::ContentSecurityConfig`].
     #[serde(default)]
     pub content_security: crate::content_security_config::ContentSecurityConfig,
+    /// Whether the configuration file has a `[content_security]` section.
+    /// Not a config key: set by [`load_config`]. A cluster Main publishes its
+    /// Lane 2 config only when it is configured here, so a Main without the
+    /// section never pushes the built-in default to its workers (B08).
+    #[serde(skip)]
+    pub content_security_configured: bool,
     /// OWASP CRS anomaly-scoring model (severity weights + blocking threshold).
     ///
     /// Defaults reproduce upstream CRS v4.25.0 exactly, so a zero-config
@@ -76,6 +84,30 @@ pub struct AppConfig {
     /// off-by-default.
     #[serde(default)]
     pub metrics: crate::metrics::MetricsConfig,
+    /// Signed CRS rule packs installed while the process runs (B03). Off
+    /// unless `store_dir` is set. See [`crate::rule_packs::RulePacksConfig`].
+    #[serde(default)]
+    pub rule_packs: crate::rule_packs::RulePacksConfig,
+    /// Admin sign-in through an `OpenID` Connect provider (C01). Off by
+    /// default. See [`crate::access_config::OidcConfig`].
+    #[serde(default)]
+    pub oidc: crate::access_config::OidcConfig,
+    /// Two-person approval of high-risk admin changes (C01). Off by default.
+    /// See [`crate::access_config::ApprovalsConfig`].
+    #[serde(default)]
+    pub approvals: crate::access_config::ApprovalsConfig,
+    /// Redaction of sensitive fields at export and, optionally, at storage
+    /// (C04). See [`crate::privacy::PrivacyConfig`].
+    #[serde(default)]
+    pub privacy: crate::privacy::PrivacyConfig,
+    /// API schema validation and endpoint inventory limits (C02). See
+    /// [`crate::api_security::ApiSecurityConfig`].
+    #[serde(default)]
+    pub api_security: crate::api_security::ApiSecurityConfig,
+    /// Assisted tuning suggestions (C06). See
+    /// [`crate::tuning::TuningConfig`].
+    #[serde(default)]
+    pub tuning: crate::tuning::TuningConfig,
 }
 
 /// Runtime settings for operator-notification delivery.
@@ -189,7 +221,36 @@ impl AppConfig {
         self.notifications.validate()?;
         self.proxy.http2.validate()?;
         self.cache.validate()?;
+        self.validate_protocol_matrix()?;
+        self.rule_packs.validate()?;
+        self.oidc.validate()?;
+        self.approvals.validate()?;
+        self.privacy.validate()?;
+        self.api_security.validate()?;
+        self.tuning.validate()?;
         self.audit_log.validate()
+    }
+
+    /// Refuse every combination `docs/protocol-matrix.md` lists as
+    /// unsupported, so none of them is ever silently half-applied.
+    ///
+    /// HTTP/1.1, h2 and HTTP/3 serve a site with the same runtime (routing,
+    /// detection, pools, cache, response checks, timeouts, logging). The one
+    /// setting that cannot hold on HTTP/3 is a per-write upstream timeout: the
+    /// HTTP/3 forwarder dials upstreams with `reqwest`, which has none, so a
+    /// configured `write_ms` would bound HTTP/1.1 and h2 and quietly not bound
+    /// HTTP/3.
+    fn validate_protocol_matrix(&self) -> Result<(), String> {
+        if self.http3.is_enabled() && self.proxy.upstream_timeouts.write_ms > 0 {
+            return Err(format!(
+                "[proxy.upstream_timeouts] write_ms = {} cannot be enforced on HTTP/3, which is enabled ([http3] \
+                 enabled, or cert_pem and key_pem both set): the HTTP/3 forwarder has no per-write upstream timer. \
+                 Remove write_ms (read_ms and connect_ms bound a stalled upstream on every protocol), or turn \
+                 HTTP/3 off. See docs/protocol-matrix.md.",
+                self.proxy.upstream_timeouts.write_ms
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -245,7 +306,7 @@ pub struct AuditLogConfig {
     #[serde(default)]
     pub enabled: bool,
     /// Path of the live log file. Relative paths resolve against the working
-    /// directory, like `rules.dir`.
+    /// directory.
     #[serde(default = "default_audit_log_path")]
     pub path: String,
     /// Rotate the live file once it exceeds this many megabytes. `0` disables
@@ -480,7 +541,56 @@ pub struct OwaspConfig {
     /// [`crate::content_type_policy::DEFAULT_ALLOWED_REQUEST_CONTENT_TYPE_CHARSETS`].
     #[serde(default = "default_allowed_request_content_type_charsets")]
     pub allowed_request_content_type_charsets: Vec<String>,
+    /// Which CRS rule pack the engine loads (A10). `"crs"` (the default) is
+    /// the directory pack at [`Self::rules_dir`]; `"minimal"` is the
+    /// three-rule pack compiled into the binary, and is only ever used when
+    /// selected here. A missing or broken directory pack is never replaced by
+    /// it.
+    #[serde(default)]
+    pub rule_pack: RulePack,
+    /// The directory of the CRS rule pack. A relative value is resolved
+    /// against the directory holding the configuration file, never against
+    /// the working directory; unset means `../rules/owasp-crs` from there,
+    /// which is where the release tarball, both container images and every
+    /// compose file put it. [`load_config`] stores the resolved, absolute
+    /// path back here. `PRXWAF_OWASP_RULES_DIR` (absolute) overrides it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules_dir: Option<PathBuf>,
+    /// Report the process ready (`GET /ready`) while the rule pack is
+    /// degraded — a source failed to load, a rule failed for a defect of the
+    /// pack, or the pack holds fewer rules than its manifest states. Default
+    /// `false`: a degraded pack is not ready. A missing pack is never ready.
+    #[serde(default)]
+    pub ready_when_degraded: bool,
 }
+
+/// The CRS rule pack selection of [`OwaspConfig::rule_pack`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RulePack {
+    /// The rule pack directory at [`OwaspConfig::rules_dir`].
+    #[default]
+    Crs,
+    /// The minimal pack compiled into the binary: three rules, no CRS
+    /// coverage. For tests and for deployments that run without the CRS on
+    /// purpose.
+    Minimal,
+}
+
+impl RulePack {
+    /// The configuration spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Crs => "crs",
+            Self::Minimal => "minimal",
+        }
+    }
+}
+
+/// Where the CRS rule pack lives when `[owasp] rules_dir` is not set,
+/// relative to the directory of the configuration file.
+pub const DEFAULT_OWASP_RULES_DIR: &str = "../rules/owasp-crs";
 
 fn default_allowed_request_content_types() -> Vec<String> {
     crate::content_type_policy::DEFAULT_ALLOWED_REQUEST_CONTENT_TYPES
@@ -568,11 +678,31 @@ impl Default for OwaspConfig {
             allowed_request_content_types: default_allowed_request_content_types(),
             refused_request_content_types: default_refused_request_content_types(),
             allowed_request_content_type_charsets: default_allowed_request_content_type_charsets(),
+            rule_pack: RulePack::Crs,
+            rules_dir: None,
+            ready_when_degraded: false,
         }
     }
 }
 
 impl OwaspConfig {
+    /// Resolve [`Self::rules_dir`] against the configuration file at
+    /// `config_path` and store the absolute result (A10).
+    ///
+    /// A relative `rules_dir`, and the [`DEFAULT_OWASP_RULES_DIR`] used when
+    /// it is unset, are taken from the directory holding the configuration
+    /// file. The working directory only matters for turning a relative
+    /// `config_path` into an absolute one, which is what `--config` means
+    /// anyway; once resolved, no later change of directory moves the pack.
+    pub fn resolve_rules_dir(&mut self, config_path: &Path) {
+        let config_dir = config_dir_of(config_path);
+        let configured = self
+            .rules_dir
+            .take()
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_OWASP_RULES_DIR));
+        self.rules_dir = Some(resolve_against(&config_dir, configured));
+    }
+
     /// Reject a scoring model that cannot express a decision, a CRS body
     /// budget outside its range, and an invalid content-type policy list.
     ///
@@ -811,9 +941,16 @@ const fn default_update_interval() -> u64 {
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RulesConfig {
-    /// Directory to watch for rule files
-    #[serde(default = "default_rules_dir")]
-    pub dir: String,
+    /// Directory of the rule files outside the CRS pack (`rules validate`,
+    /// [`crate::config::RulesConfig`] consumers). A relative value is resolved
+    /// against the directory holding the configuration file, never against
+    /// the working directory; unset means [`DEFAULT_RULES_DIR`] from there,
+    /// which is where the release tarball, both container images and every
+    /// compose file put it. [`load_config`] stores the resolved, absolute
+    /// path back here. `PRXWAF_RULES_DIR` (absolute) overrides it. `None`
+    /// only when the process runs without a configuration file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir: Option<PathBuf>,
     /// Enable file-system hot-reload
     #[serde(default = "default_hot_reload")]
     pub hot_reload: bool,
@@ -834,9 +971,10 @@ pub struct RulesConfig {
     pub sources: Vec<RuleSourceEntry>,
 }
 
-fn default_rules_dir() -> String {
-    "rules/".to_string()
-}
+/// Where the rule directory lives when `[rules] dir` is not set, relative to
+/// the directory of the configuration file.
+pub const DEFAULT_RULES_DIR: &str = "../rules";
+
 const fn default_hot_reload() -> bool {
     true
 }
@@ -850,7 +988,7 @@ const fn default_true() -> bool {
 impl Default for RulesConfig {
     fn default() -> Self {
         Self {
-            dir: default_rules_dir(),
+            dir: None,
             hot_reload: default_hot_reload(),
             reload_debounce_ms: default_debounce_ms(),
             enable_builtin_owasp: true,
@@ -859,6 +997,51 @@ impl Default for RulesConfig {
             sources: Vec::new(),
         }
     }
+}
+
+impl RulesConfig {
+    /// Resolve [`Self::dir`] and every relative `[[rules.sources]]` `path`
+    /// against the configuration file at `config_path`, the same way
+    /// [`OwaspConfig::resolve_rules_dir`] places the CRS pack.
+    ///
+    /// The working directory only turns a relative `config_path` into an
+    /// absolute one; it never moves the rule directory.
+    pub fn resolve_paths(&mut self, config_path: &Path) {
+        let config_dir = config_dir_of(config_path);
+        let configured = self.dir.take().unwrap_or_else(|| PathBuf::from(DEFAULT_RULES_DIR));
+        self.dir = Some(resolve_against(&config_dir, configured));
+        for source in &mut self.sources {
+            let Some(path) = source.path.as_deref() else {
+                continue;
+            };
+            let resolved = resolve_against(&config_dir, PathBuf::from(path));
+            // A path that is not valid UTF-8 cannot come out of TOML, so the
+            // join of two UTF-8 paths always converts back.
+            if let Some(text) = resolved.to_str() {
+                source.path = Some(text.to_owned());
+            }
+        }
+    }
+
+    /// Why [`Self::dir`] cannot be read, naming the resolved path, or `None`
+    /// when it is a directory or not configured (no configuration file).
+    #[must_use]
+    pub fn dir_problem(&self) -> Option<String> {
+        let dir = self.dir.as_deref()?;
+        if dir.is_dir() {
+            None
+        } else if dir.exists() {
+            Some(format!("[rules] dir {} is not a directory", dir.display()))
+        } else {
+            Some(format!("[rules] dir {} does not exist", dir.display()))
+        }
+    }
+}
+
+/// `path` as written when absolute, else joined onto `base`; normalized.
+fn resolve_against(base: &Path, path: PathBuf) -> PathBuf {
+    let joined = if path.is_absolute() { path } else { base.join(path) };
+    normalize_lexically(&joined)
 }
 
 /// `CrowdSec` integration configuration.
@@ -957,40 +1140,42 @@ pub struct ProxyConfig {
     /// Where the proxy terminates TLS. Set to the empty string to run no TLS
     /// listener at all.
     ///
-    /// A certificate is required before this can bind, and the default install
-    /// has none, so the listener is created only when one can be resolved —
-    /// from [`Self::tls_cert_pem`] if configured, otherwise from the newest
-    /// usable row in the `certificates` table, which is what ACME issues into.
-    /// When neither yields a certificate the address is not bound and the
-    /// reason is logged at WARN; the plaintext listener is unaffected.
+    /// The listener is bound when at least one certificate loads at startup,
+    /// or when `[acme] enabled = true` (the first issuance then arrives while
+    /// it runs). Otherwise the address is not bound, the reason is logged at
+    /// WARN, and the plaintext listener is unaffected.
     ///
-    /// **One certificate, no SNI.** This listener builds its acceptor with
-    /// `with_single_cert` (`pingora-core-0.9.0/src/listeners/tls/rustls/mod.rs:87`).
-    /// Pingora 0.9's rustls backend does expose a per-ClientHello hook —
-    /// `TlsSettings::set_cert_resolver` (`:127`) — but prx-waf does not wire
-    /// one, so one certificate serves every hostname that
-    /// arrives on this port. Hosts not covered by it get a name-mismatch
-    /// failure in the client. Cover several names with one SAN or wildcard
-    /// certificate, or terminate their TLS elsewhere.
+    /// **A certificate per name (SNI).** The listener picks the certificate for
+    /// each handshake from one index built from [`Self::tls_cert_pem`],
+    /// `[http3] cert_pem`, every site's `cert_file` / `key_file` and the
+    /// `certificates` table (ACME and uploads): an exact name, else a
+    /// one-label wildcard, else the default certificate. The HTTP/3 listener
+    /// serves the same index. The policy is documented in
+    /// `gateway::cert_index` and in the README.
     pub listen_addr_tls: String,
     /// PEM certificate chain file for [`Self::listen_addr_tls`], leaf first.
     ///
-    /// Set together with [`Self::tls_key_pem`] to serve a specific certificate
-    /// instead of whatever the `certificates` table currently holds. That is
-    /// the way to pin one host when several are provisioned, to run TLS with
-    /// no ACME at all, and to make the TCP listener serve the same file
-    /// `[http3] cert_pem` does — HTTP/3 reads only from configured paths and
-    /// never from the database, so leaving this unset while HTTP/3 is enabled
-    /// means the two protocols can present different certificates.
+    /// Set together with [`Self::tls_key_pem`]. The certificate is served for
+    /// the names it covers and is the **default certificate**: the one a client
+    /// gets without SNI or for a name no certificate covers. Without it the
+    /// default is `[http3] cert_pem`, else the certificate that sorts first.
     ///
-    /// Renewal is not this file's business: whatever writes it is responsible
-    /// for keeping it current, and a change is picked up on restart.
+    /// The files are read again every [`Self::tls_reload_interval_secs`]; a
+    /// changed pair is served from then on, and a pair that no longer loads
+    /// keeps the previous certificate serving and is logged at ERROR.
     #[serde(default)]
     pub tls_cert_pem: Option<String>,
     /// PEM private key file for [`Self::tls_cert_pem`]. Both must be set for
     /// either to take effect.
     #[serde(default)]
     pub tls_key_pem: Option<String>,
+    /// Seconds between two reads of every certificate source (configured
+    /// files, site files, the `certificates` table). Unchanged bytes are not
+    /// parsed again. An ACME issuance or renewal and an admin API certificate
+    /// or site write reload at once whatever this says. `0` turns the timer
+    /// off. Default 60.
+    #[serde(default = "default_tls_reload_interval_secs")]
+    pub tls_reload_interval_secs: u64,
     /// Worker threads for the Pingora proxy data plane — the runtime every
     /// request is accepted, inspected and relayed on.
     ///
@@ -1104,6 +1289,11 @@ const fn default_drain_timeout_secs() -> u64 {
     30
 }
 
+/// See [`ProxyConfig::tls_reload_interval_secs`].
+const fn default_tls_reload_interval_secs() -> u64 {
+    60
+}
+
 /// `[proxy] request_content_encoding`: what the gateway does with a request
 /// body in a content coding (`Content-Encoding: gzip`, `deflate`, `br`, ...).
 ///
@@ -1135,6 +1325,7 @@ impl Default for ProxyConfig {
             listen_addr_tls: "0.0.0.0:443".to_string(),
             tls_cert_pem: None,
             tls_key_pem: None,
+            tls_reload_interval_secs: default_tls_reload_interval_secs(),
             worker_threads: None,
             trust_proxy_headers: false,
             trusted_proxies: Vec::new(),
@@ -1458,6 +1649,46 @@ pub struct StorageConfig {
     /// rows at once. Clamped to `1..=100000`; `0` falls back to the default.
     #[serde(default = "default_retention_prune_batch_size")]
     pub retention_prune_batch_size: i64,
+    /// Raise the `queue_backlog` storage alert when a background-writer queue
+    /// holds at least this percentage of its capacity (B09). `0` switches the
+    /// alert off; values above 100 are read as 100.
+    #[serde(default = "default_alert_queue_backlog_percent")]
+    pub alert_queue_backlog_percent: u8,
+    /// Raise the `database_size` storage alert when the database is at least
+    /// this many MiB. `0` (the default) switches the alert off.
+    #[serde(default)]
+    pub alert_database_size_mb: u64,
+    /// How often the storage monitor reads the database size and evaluates the
+    /// storage alerts, in seconds. Clamped to `5..=3600`.
+    #[serde(default = "default_storage_monitor_interval_secs")]
+    pub storage_monitor_interval_secs: u64,
+}
+
+impl StorageConfig {
+    /// The alert thresholds in the form the evaluator takes.
+    #[must_use]
+    pub fn alert_thresholds(&self) -> crate::metrics::StorageAlertThresholds {
+        crate::metrics::StorageAlertThresholds {
+            queue_backlog_percent: self.alert_queue_backlog_percent.min(100),
+            database_max_bytes: self.alert_database_size_mb.saturating_mul(1024 * 1024),
+        }
+    }
+
+    /// The storage monitor interval, clamped.
+    #[must_use]
+    pub fn storage_monitor_interval(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.storage_monitor_interval_secs.clamp(5, 3600))
+    }
+}
+
+/// Default backlog alert: a queue 80% full.
+const fn default_alert_queue_backlog_percent() -> u8 {
+    80
+}
+
+/// Default storage monitor interval: one minute.
+const fn default_storage_monitor_interval_secs() -> u64 {
+    60
 }
 
 /// Default `semantic_observations` retention: 30 days.
@@ -1598,6 +1829,9 @@ impl Default for StorageConfig {
             request_stats_retention_days: default_request_stats_retention_days(),
             retention_prune_interval_hours: default_retention_prune_interval_hours(),
             retention_prune_batch_size: default_retention_prune_batch_size(),
+            alert_queue_backlog_percent: default_alert_queue_backlog_percent(),
+            alert_database_size_mb: 0,
+            storage_monitor_interval_secs: default_storage_monitor_interval_secs(),
         }
     }
 }
@@ -1699,6 +1933,63 @@ pub struct HostEntry {
     /// writing the `hosts` row by hand.
     #[serde(default)]
     pub block_page_template: Option<String>,
+    /// Rate-limit policies per route template and verified identity
+    /// (`[hosts.rate_limit]`, B06). See [`crate::rate_limit`].
+    #[serde(default)]
+    pub rate_limit: crate::rate_limit::RateLimitConfig,
+    /// Interactive challenge settings (`[hosts.challenge]`, B07). See
+    /// [`crate::challenge`].
+    #[serde(default)]
+    pub challenge: crate::challenge::ChallengeConfig,
+}
+
+impl HostEntry {
+    /// The runtime site a config-file `[[hosts]]` entry serves, under `code`.
+    ///
+    /// The config-file counterpart of the admin API's database projection
+    /// (`waf_api::handlers::host_runtime_config`). Both produce the same
+    /// [`HostConfig`](crate::types::HostConfig) shape, and the backend pool in
+    /// particular means the same thing on both: a non-empty `backends` list
+    /// turns load balancing on with `load_balance_strategy`, an empty one
+    /// leaves the single `remote_host`/`remote_port` upstream.
+    #[must_use]
+    pub fn runtime_config(&self, code: String) -> crate::types::HostConfig {
+        crate::types::HostConfig {
+            code,
+            host: self.host.clone(),
+            port: self.port,
+            ssl: self.ssl.unwrap_or(false),
+            // Absent → None → `upstream_uses_tls()` falls back to `ssl`, the
+            // behaviour of every config file written before the key existed.
+            upstream_ssl: self.upstream_ssl,
+            guard_status: self.guard_status.unwrap_or(true),
+            remote_host: self.remote_host.clone(),
+            remote_port: self.remote_port,
+            cert_file: self.cert_file.clone(),
+            key_file: self.key_file.clone(),
+            // Multi-backend load balancing (empty → single-backend, unchanged).
+            is_enable_load_balance: !self.backends.is_empty(),
+            load_balance_strategy: self.load_balance_strategy,
+            backends: self.backends.clone(),
+            // Per-host Lane1 detector toggles from the config file (defaults to
+            // every detector on when the key is absent).
+            defense_config: self.defense_config.clone(),
+            // Detect-only posture from the config file (defaults to enforce).
+            log_only_mode: self.log_only_mode,
+            // Administrative on/off from the config file (defaults to serving).
+            // Without this line the `..HostConfig::default()` below would force
+            // `start_status = true` and a config-file `start_status = false`
+            // would be a no-op — the site would keep serving while the operator
+            // believed they had closed it.
+            start_status: self.start_status,
+            // Custom block page from the config file. `None` keeps the built-in
+            // template, which is what every config file has rendered so far.
+            block_page_template: self.block_page_template.clone(),
+            rate_limit: self.rate_limit.clone(),
+            challenge: self.challenge.clone(),
+            ..crate::types::HostConfig::default()
+        }
+    }
 }
 
 /// Response caching configuration (`[cache]`).
@@ -1838,15 +2129,28 @@ pub struct Http3Config {
     /// on a non-default port has always obeyed it. It is documented here because
     /// HTTP/3 is the first listener commonly run off-port.
     pub listen_addr: String,
-    /// Path to TLS certificate PEM (required when enabled)
+    /// Path to a TLS certificate PEM. Optional: the HTTP/3 listener serves the
+    /// same certificate index as `[proxy] listen_addr_tls` (SNI selection,
+    /// live updates), and this pair is one more source of it, the default
+    /// certificate when `[proxy] tls_cert_pem` is unset. Setting both this
+    /// and `key_pem` enables HTTP/3 as `enabled = true` does.
     pub cert_pem: Option<String>,
-    /// Path to TLS key PEM (required when enabled)
+    /// Path to the TLS key PEM for [`Self::cert_pem`].
     pub key_pem: Option<String>,
     /// Verify upstream TLS certificates.
     /// When `true` (default), invalid/self-signed upstream certs are rejected.
     /// Set to `false` only for development/testing with self-signed upstreams.
     #[serde(default = "default_true")]
     pub upstream_tls_verify: bool,
+}
+
+impl Http3Config {
+    /// Whether the HTTP/3 listener is asked for: `enabled`, or both
+    /// `cert_pem` and `key_pem` set.
+    #[must_use]
+    pub const fn is_enabled(&self) -> bool {
+        self.enabled || (self.cert_pem.is_some() && self.key_pem.is_some())
+    }
 }
 
 impl Default for Http3Config {
@@ -2040,6 +2344,45 @@ impl Default for CommunityConfig {
     }
 }
 
+/// The absolute directory holding the configuration file at `path`.
+///
+/// Symlinks in the directory part are resolved when the directory exists, so
+/// a `..` that follows names the parent on disk; otherwise the path is only
+/// made absolute.
+/// `path` as written when absolute, else placed in the directory of the
+/// configuration file at `config_path`; normalized.
+#[must_use]
+pub fn resolve_config_path(config_path: &Path, path: PathBuf) -> PathBuf {
+    resolve_against(&config_dir_of(config_path), path)
+}
+
+fn config_dir_of(path: &Path) -> PathBuf {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    std::fs::canonicalize(&parent)
+        .or_else(|_| std::path::absolute(&parent))
+        .unwrap_or(parent)
+}
+
+/// Drop `.` and fold `..` into its parent without touching the filesystem.
+fn normalize_lexically(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(component);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 /// Load and validate configuration from a TOML file.
 ///
 /// Distinguishes three outcomes so the caller can react correctly (plan §14.1):
@@ -2058,9 +2401,20 @@ pub fn load_config(path: &str) -> Result<AppConfig, ConfigError> {
         }
         Err(e) => return Err(ConfigError::Parse(format!("{path}: {e}"))),
     };
-    let config: AppConfig = toml::from_str(&content).map_err(|e| ConfigError::Parse(e.to_string()))?;
+    let mut config: AppConfig = toml::from_str(&content).map_err(|e| ConfigError::Parse(e.to_string()))?;
+    config.content_security_configured = content_security_section_present(&content);
     config.validate().map_err(ConfigError::Validate)?;
+    config.owasp.resolve_rules_dir(Path::new(path));
+    config.rules.resolve_paths(Path::new(path));
+    config.rule_packs.resolve_paths(Path::new(path));
     Ok(config)
+}
+
+/// Whether a TOML document has a top-level `[content_security]` table.
+fn content_security_section_present(content: &str) -> bool {
+    content
+        .parse::<toml::Table>()
+        .is_ok_and(|table| table.contains_key("content_security"))
 }
 
 // --- Environment-variable override layer ---
@@ -2138,6 +2492,9 @@ fn parse_env_list(raw: &str) -> Vec<String> {
 /// | `PRXWAF_TRUST_PROXY_HEADERS` | `proxy.trust_proxy_headers` | bool |
 /// | `PRXWAF_TRUSTED_PROXIES` | `proxy.trusted_proxies` | comma-separated CIDRs |
 /// | `PRXWAF_WORKER_THREADS` | `proxy.worker_threads` | integer, `0` = follow available CPUs |
+/// | `PRXWAF_OWASP_RULES_DIR` | `owasp.rules_dir` | absolute path |
+/// | `PRXWAF_OWASP_RULE_PACK` | `owasp.rule_pack` | `crs` or `minimal` |
+/// | `PRXWAF_RULES_DIR` | `rules.dir` | absolute path |
 /// | `PRXWAF_CLUSTER_JOIN_TOKEN` | `cluster.join_token` | string |
 /// | `PRXWAF_CLUSTER_MEMBERS` | `cluster.members` | comma-separated node ids |
 /// | `PRXWAF_CLUSTER_MAIN_ELIGIBLE` | `cluster.main_eligible` | comma-separated node ids |
@@ -2213,6 +2570,41 @@ where
     }
     if let Some(v) = get("PRXWAF_METRICS_MAX_HOST_LABELS") {
         config.metrics.max_host_labels = parse_env_usize("PRXWAF_METRICS_MAX_HOST_LABELS", &v)?;
+    }
+
+    // Where the rule pack is installed is a property of the deployment (a
+    // package puts it under /opt, an image under /app). The value has to be
+    // absolute: there is no configuration file to resolve it against, and the
+    // working directory is exactly what the location must not depend on.
+    if let Some(v) = get("PRXWAF_OWASP_RULES_DIR") {
+        let dir = PathBuf::from(v.trim());
+        if !dir.is_absolute() {
+            anyhow::bail!(
+                "environment variable PRXWAF_OWASP_RULES_DIR must be an absolute path, got '{}'",
+                dir.display()
+            );
+        }
+        config.owasp.rules_dir = Some(normalize_lexically(&dir));
+    }
+    // The non-CRS rule directory follows the same rule as the pack above.
+    if let Some(v) = get("PRXWAF_RULES_DIR") {
+        let dir = PathBuf::from(v.trim());
+        if !dir.is_absolute() {
+            anyhow::bail!(
+                "environment variable PRXWAF_RULES_DIR must be an absolute path, got '{}'",
+                dir.display()
+            );
+        }
+        config.rules.dir = Some(normalize_lexically(&dir));
+    }
+    if let Some(v) = get("PRXWAF_OWASP_RULE_PACK") {
+        config.owasp.rule_pack = match v.trim().to_ascii_lowercase().as_str() {
+            "crs" => RulePack::Crs,
+            "minimal" => RulePack::Minimal,
+            other => anyhow::bail!(
+                "environment variable PRXWAF_OWASP_RULE_PACK has invalid value '{other}' (expected crs or minimal)"
+            ),
+        };
     }
 
     // Cluster overrides only when a [cluster] section is present.
@@ -2348,6 +2740,15 @@ pub struct ClusterSyncConfig {
     /// Maximum events in the worker queue before dropping oldest
     #[serde(default = "default_events_queue_size")]
     pub events_queue_size: usize,
+    /// How often a worker pulls policy from the Main and acknowledges what it
+    /// applied, in milliseconds (B08). Floor 200. A worker also pulls at once
+    /// after joining, after a Main change and after applying a new generation.
+    #[serde(default = "default_policy_pull_interval_ms")]
+    pub policy_pull_interval_ms: u64,
+}
+
+const fn default_policy_pull_interval_ms() -> u64 {
+    5_000
 }
 
 const fn default_rules_interval() -> u64 {
@@ -2378,6 +2779,7 @@ impl Default for ClusterSyncConfig {
             events_flush_interval_secs: default_events_flush_interval(),
             stats_interval_secs: default_stats_interval(),
             events_queue_size: default_events_queue_size(),
+            policy_pull_interval_ms: default_policy_pull_interval_ms(),
         }
     }
 }
@@ -2643,6 +3045,26 @@ mod load_config_tests {
             Err(ConfigError::Validate(msg)) => assert!(msg.contains("sum to 1.0"), "unexpected msg: {msg}"),
             other => panic!("expected Validate, got {other:?}"),
         }
+    }
+
+    /// A per-write upstream timeout cannot be enforced on HTTP/3, so the two
+    /// together are refused; either alone loads.
+    #[test]
+    fn write_timeout_with_http3_is_refused() {
+        let mut cfg = AppConfig::default();
+        cfg.proxy.upstream_timeouts.write_ms = 5_000;
+        assert!(cfg.validate().is_ok(), "write_ms alone is fine");
+        cfg.http3.enabled = true;
+        let err = cfg.validate().expect_err("write_ms with HTTP/3 must be refused");
+        assert!(err.contains("write_ms") && err.contains("protocol-matrix"), "{err}");
+        // HTTP/3 switched on by its certificate pair counts too.
+        cfg.http3.enabled = false;
+        cfg.http3.cert_pem = Some("/c.pem".to_owned());
+        cfg.http3.key_pem = Some("/k.pem".to_owned());
+        assert!(cfg.validate().is_err());
+        cfg.proxy.upstream_timeouts.write_ms = 0;
+        cfg.proxy.upstream_timeouts.read_ms = 5_000;
+        assert!(cfg.validate().is_ok(), "read_ms is enforced on every protocol");
     }
 
     /// A valid file (a serialized default config) loads cleanly with the
@@ -2989,6 +3411,45 @@ mod env_override_tests {
         // Without a declared membership there is nothing to check against.
         c.members.clear();
         assert!(c.validate().is_ok());
+    }
+
+    /// A10: the rule pack location and selection come from the environment
+    /// too; the location must be absolute and the selection must be a known
+    /// name, so a typo fails startup instead of loading something else.
+    #[test]
+    fn rules_dir_env_override_applies_and_must_be_absolute() {
+        let mut cfg = AppConfig::default();
+        apply_env_overrides_from(&mut cfg, getter(&[("PRXWAF_RULES_DIR", "/opt/prx-waf/./rules")]))
+            .expect("override should apply");
+        assert_eq!(cfg.rules.dir, Some(PathBuf::from("/opt/prx-waf/rules")));
+        let err = apply_env_overrides_from(&mut cfg, getter(&[("PRXWAF_RULES_DIR", "rules")]))
+            .expect_err("a relative directory is refused");
+        assert!(err.to_string().contains("PRXWAF_RULES_DIR"), "{err}");
+    }
+
+    #[test]
+    fn owasp_rule_pack_env_overrides_apply_and_refuse_bad_values() {
+        let mut cfg = AppConfig::default();
+        apply_env_overrides_from(
+            &mut cfg,
+            getter(&[
+                ("PRXWAF_OWASP_RULES_DIR", "/opt/prx-waf/rules/./owasp-crs"),
+                ("PRXWAF_OWASP_RULE_PACK", "Minimal"),
+            ]),
+        )
+        .expect("override should apply");
+        assert_eq!(cfg.owasp.rules_dir, Some(PathBuf::from("/opt/prx-waf/rules/owasp-crs")));
+        assert_eq!(cfg.owasp.rule_pack, RulePack::Minimal);
+
+        let mut cfg = AppConfig::default();
+        let err = apply_env_overrides_from(&mut cfg, getter(&[("PRXWAF_OWASP_RULES_DIR", "rules/owasp-crs")]))
+            .expect_err("a relative pack directory must be refused");
+        assert!(err.to_string().contains("absolute"), "unhelpful: {err}");
+
+        let mut cfg = AppConfig::default();
+        let err = apply_env_overrides_from(&mut cfg, getter(&[("PRXWAF_OWASP_RULE_PACK", "full")]))
+            .expect_err("an unknown pack name must be refused");
+        assert!(err.to_string().contains("PRXWAF_OWASP_RULE_PACK"), "unhelpful: {err}");
     }
 
     /// `PRXWAF_WORKER_THREADS` sizes the data plane from the environment, so
@@ -3502,5 +3963,160 @@ mod content_type_policy_tests {
         assert_eq!(parsed.refused_request_content_types, Vec::<String>::new());
         assert_eq!(parsed.allowed_request_content_type_charsets, ["utf-8"]);
         assert!(toml::from_str::<OwaspConfig>("allowed_request_content_types = \"*/*\"\n").is_err());
+    }
+}
+
+#[cfg(test)]
+mod rule_pack_location_tests {
+    use super::*;
+
+    fn repo_root() -> PathBuf {
+        normalize_lexically(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+    }
+
+    /// The default pack location is `../rules/owasp-crs` from the directory
+    /// of the configuration file: the shipped config finds the shipped pack.
+    #[test]
+    fn the_default_pack_is_found_next_to_the_config_directory() {
+        let config = repo_root().join("configs/default.toml");
+        let loaded = load_config(config.to_str().expect("utf-8 path")).expect("shipped config loads");
+        let dir = loaded.owasp.rules_dir.expect("load_config resolves the pack directory");
+        let expected = std::fs::canonicalize(repo_root().join("rules/owasp-crs")).expect("shipped pack exists");
+        assert_eq!(std::fs::canonicalize(&dir).expect("resolved pack exists"), expected);
+        assert!(dir.is_absolute(), "{}", dir.display());
+        assert_eq!(loaded.owasp.rule_pack, RulePack::Crs);
+        assert!(
+            !loaded.owasp.ready_when_degraded,
+            "a degraded pack is not ready by default"
+        );
+    }
+
+    /// A relative `rules_dir` is taken from the config directory, an absolute
+    /// one as written, and neither reads the working directory.
+    #[test]
+    fn relative_and_absolute_rules_dir_resolution() {
+        let config = Path::new("/srv/waf/etc/prx-waf.toml");
+        let mut owasp = OwaspConfig {
+            rules_dir: Some(PathBuf::from("packs/./crs")),
+            ..OwaspConfig::default()
+        };
+        owasp.resolve_rules_dir(config);
+        assert_eq!(owasp.rules_dir, Some(PathBuf::from("/srv/waf/etc/packs/crs")));
+
+        let mut owasp = OwaspConfig {
+            rules_dir: Some(PathBuf::from("/opt/prx-waf/rules/owasp-crs")),
+            ..OwaspConfig::default()
+        };
+        owasp.resolve_rules_dir(config);
+        assert_eq!(owasp.rules_dir, Some(PathBuf::from("/opt/prx-waf/rules/owasp-crs")));
+
+        let mut owasp = OwaspConfig::default();
+        owasp.resolve_rules_dir(config);
+        assert_eq!(owasp.rules_dir, Some(PathBuf::from("/srv/waf/rules/owasp-crs")));
+    }
+
+    /// `[rules] dir` defaults to `../rules` from the config directory: the
+    /// shipped config finds the shipped rule directory.
+    #[test]
+    fn the_default_rules_dir_is_found_next_to_the_config_directory() {
+        let config = repo_root().join("configs/default.toml");
+        let loaded = load_config(config.to_str().expect("utf-8 path")).expect("shipped config loads");
+        let dir = loaded.rules.dir.expect("load_config resolves the rule directory");
+        assert!(dir.is_absolute(), "{}", dir.display());
+        let expected = std::fs::canonicalize(repo_root().join("rules")).expect("shipped rules exist");
+        assert_eq!(std::fs::canonicalize(&dir).expect("resolved dir exists"), expected);
+    }
+
+    /// A relative `[rules] dir` and relative source paths are taken from the
+    /// config directory; absolute ones are kept; URLs are untouched.
+    #[test]
+    fn relative_and_absolute_rules_dir_and_source_resolution() {
+        let config = Path::new("/srv/waf/etc/prx-waf.toml");
+        let mut rules: RulesConfig = toml::from_str(
+            "dir = \"local/./rules\"\n\
+             [[sources]]\nname = \"a\"\npath = \"../extra/a.yaml\"\n\
+             [[sources]]\nname = \"b\"\npath = \"/var/rules/b\"\n\
+             [[sources]]\nname = \"c\"\nurl = \"https://example.com/r.yaml\"\n",
+        )
+        .expect("parses");
+        rules.resolve_paths(config);
+        assert_eq!(rules.dir, Some(PathBuf::from("/srv/waf/etc/local/rules")));
+        let paths: Vec<Option<&str>> = rules.sources.iter().map(|s| s.path.as_deref()).collect();
+        assert_eq!(paths, [Some("/srv/waf/extra/a.yaml"), Some("/var/rules/b"), None]);
+
+        let mut rules = RulesConfig {
+            dir: Some(PathBuf::from("/opt/prx-waf/rules")),
+            ..RulesConfig::default()
+        };
+        rules.resolve_paths(config);
+        assert_eq!(rules.dir, Some(PathBuf::from("/opt/prx-waf/rules")));
+
+        let mut rules = RulesConfig::default();
+        assert_eq!(rules.dir, None, "no configuration file, no directory");
+        rules.resolve_paths(config);
+        assert_eq!(rules.dir, Some(PathBuf::from("/srv/waf/rules")));
+    }
+
+    /// A missing or non-directory `[rules] dir` is named with its path.
+    #[test]
+    fn a_rules_dir_that_cannot_be_read_is_named() {
+        let tmp = std::env::temp_dir();
+        let present = RulesConfig {
+            dir: Some(tmp.clone()),
+            ..RulesConfig::default()
+        };
+        assert_eq!(present.dir_problem(), None);
+        assert_eq!(RulesConfig::default().dir_problem(), None, "no configuration file");
+
+        let missing = tmp.join("prx-waf-no-such-rules-dir-4f1c");
+        let problem = RulesConfig {
+            dir: Some(missing.clone()),
+            ..RulesConfig::default()
+        }
+        .dir_problem()
+        .expect("missing");
+        assert!(problem.contains(&missing.display().to_string()), "{problem}");
+        assert!(problem.ends_with("does not exist"), "{problem}");
+
+        let file = tmp.join(format!("prx-waf-rules-dir-file-{}", std::process::id()));
+        std::fs::write(&file, b"x").expect("write");
+        let problem = RulesConfig {
+            dir: Some(file.clone()),
+            ..RulesConfig::default()
+        }
+        .dir_problem()
+        .expect("a file");
+        std::fs::remove_file(&file).expect("remove");
+        assert!(problem.ends_with("is not a directory"), "{problem}");
+    }
+
+    /// The `[owasp]` keys parse from TOML; the pack name is lowercase.
+    #[test]
+    fn rule_pack_keys_parse() {
+        let owasp: OwaspConfig =
+            toml::from_str("rule_pack = \"minimal\"\nrules_dir = \"/x\"\nready_when_degraded = true\n")
+                .expect("parses");
+        assert_eq!(owasp.rule_pack, RulePack::Minimal);
+        assert_eq!(owasp.rules_dir, Some(PathBuf::from("/x")));
+        assert!(owasp.ready_when_degraded);
+        assert!(toml::from_str::<OwaspConfig>("rule_pack = \"full\"\n").is_err());
+    }
+}
+
+#[cfg(test)]
+mod content_security_section_tests {
+    use super::content_security_section_present;
+
+    #[test]
+    fn only_a_top_level_section_counts() {
+        assert!(content_security_section_present("[content_security]\nenabled = true\n"));
+        assert!(content_security_section_present("[content_security.weights]\nx = 1\n"));
+        assert!(!content_security_section_present(
+            "[proxy]\nlisten_addr = \"0.0.0.0:80\"\n"
+        ));
+        assert!(!content_security_section_present(
+            "[proxy]\nnote = \"content_security\"\n"
+        ));
+        assert!(!content_security_section_present("not toml ["));
     }
 }

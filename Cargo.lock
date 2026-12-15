@@ -637,15 +637,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ade8366b8bd5ba243f0a58f036cc0ca8a2f069cff1a2351ef1cac6b083e16fc0"
 
 [[package]]
-name = "castaway"
-version = "0.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dec551ab6e7578819132c713a93c022a05d60159dc86e7a7050223577484c55a"
-dependencies = [
- "rustversion",
-]
-
-[[package]]
 name = "cc"
 version = "1.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -783,20 +774,6 @@ checksum = "4356eba6976435498d05a311ee9fc486da3bc81c200d3f0d7dd9703b41913f92"
 dependencies = [
  "bytes",
  "memchr",
-]
-
-[[package]]
-name = "compact_str"
-version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "79fcda08c33bb58b97008b2cdada6622500e949e060f5913361763121abd2416"
-dependencies = [
- "castaway",
- "cfg-if",
- "itoa",
- "serde",
- "static_assertions",
- "zmij",
 ]
 
 [[package]]
@@ -3490,8 +3467,6 @@ dependencies = [
 [[package]]
 name = "pingora-proxy"
 version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8e3d5670490740405ecc8c6f75c3fcbce4d24f7adaffb355ca44550e7918e358"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3695,16 +3670,24 @@ name = "prx-waf"
 version = "0.3.2"
 dependencies = [
  "anyhow",
+ "axum",
  "bytes",
+ "chrono",
  "clap",
  "gateway",
+ "hex",
  "ipnet",
  "nix",
  "pingora-core",
  "pingora-proxy",
  "rustls",
+ "serde",
  "serde_json",
+ "serde_yaml_ng",
+ "sha2 0.11.3",
+ "sqlx",
  "tokio",
+ "tower",
  "tracing",
  "tracing-subscriber",
  "uuid",
@@ -4034,13 +4017,12 @@ dependencies = [
 
 [[package]]
 name = "rhai"
-version = "1.27.0"
+version = "1.26.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3925b784c0bee6542637e425ed7511a63257bf11b7ecf51ffd845e2d24d9163"
+checksum = "0334639972c0ea5a3fd366aa36116754a11431b619fec3ed559b3f73bcbcebf5"
 dependencies = [
  "ahash",
  "bitflags",
- "compact_str",
  "no-std-compat",
  "num-traits",
  "once_cell",
@@ -5645,6 +5627,7 @@ dependencies = [
  "chrono",
  "dashmap 6.2.1",
  "data-encoding",
+ "ed25519-dalek",
  "futures-util",
  "gateway",
  "hex",
@@ -5652,7 +5635,10 @@ dependencies = [
  "jsonwebtoken",
  "lettre",
  "parking_lot",
+ "pingora-core",
+ "pingora-proxy",
  "rand 0.8.8",
+ "rcgen",
  "reqwest",
  "rust-embed",
  "rustls",
@@ -5667,6 +5653,7 @@ dependencies = [
  "tower-http 0.7.1",
  "tracing",
  "tracing-subscriber",
+ "url",
  "uuid",
  "waf-cluster",
  "waf-common",
@@ -5714,9 +5701,11 @@ dependencies = [
  "argon2",
  "base64 0.23.1",
  "bytes",
+ "parking_lot",
  "prometheus-client",
  "rand 0.8.8",
  "serde",
+ "serde_json",
  "sha2 0.11.3",
  "thiserror 2.0.21",
  "tokio",
@@ -5743,9 +5732,11 @@ dependencies = [
  "ed25519-dalek",
  "futures-util",
  "hex",
+ "hmac 0.13.0",
  "html5ever",
  "ip2region",
  "ipnet",
+ "jsonwebtoken",
  "libinjectionrs",
  "memchr",
  "multer",
@@ -5756,6 +5747,7 @@ dependencies = [
  "pollster",
  "quick-xml",
  "rand 0.8.8",
+ "rcgen",
  "regex",
  "regex-automata",
  "regex-syntax",
@@ -5766,9 +5758,11 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml_ng",
+ "sha2 0.11.3",
  "sqlparser",
  "string_cache",
  "tokio",
+ "toml",
  "tracing",
  "tracing-subscriber",
  "uuid",

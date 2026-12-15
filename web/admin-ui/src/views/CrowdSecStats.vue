@@ -61,7 +61,7 @@
                   :style="{ width: maxTypeCount > 0 ? (Number(count) / maxTypeCount * 100) + '%' : '0%' }"
                 ></div>
               </div>
-              <span class="text-sm font-medium text-gray-600 w-12 text-right">{{ count }}</span>
+              <span class="text-sm font-medium text-gray-600 w-12 text-end">{{ count }}</span>
             </div>
           </div>
         </div>
@@ -77,7 +77,7 @@
               class="flex items-center justify-between"
             >
               <span class="text-sm text-gray-700 truncate max-w-xs" :title="scenario">{{ scenario }}</span>
-              <span class="text-sm font-medium text-gray-500 ml-2">{{ count }}</span>
+              <span class="text-sm font-medium text-gray-500 ms-2">{{ count }}</span>
             </div>
           </div>
         </div>
@@ -93,7 +93,7 @@
           </span>
           <span v-else>{{ $t('crowdsec.stats.syncNotRunning') }}</span>
         </div>
-        <div class="ml-auto text-xs text-gray-400">{{ $t('crowdsec.stats.lastRefresh') }} {{ lastRefresh }}</div>
+        <div class="ms-auto text-xs text-gray-400">{{ $t('crowdsec.stats.lastRefresh') }} {{ lastRefresh }}</div>
       </div>
     </div>
   </Layout>

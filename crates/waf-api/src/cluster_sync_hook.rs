@@ -11,11 +11,11 @@
 //! Recording a change is only meaningful on the **Main** node — it owns the
 //! authoritative changelog that workers pull from. A worker that recorded its
 //! own change would bump its local registry version and push to its Main peer,
-//! corrupting the sync direction. Admin writes on a worker should instead be
-//! write-forwarded to the Main (the `cluster_forward` machinery); until that is
-//! wired into the API layer, this hook simply **skips** the broadcast on a
-//! worker so a local edit never triggers an erroneous push. The local database
-//! write itself is unaffected.
+//! corrupting the sync direction. Management writes on a node that is not the
+//! Main are refused before they reach a handler (`crate::cluster_write`, A09),
+//! so this hook is not reached on a worker in normal operation; it still
+//! **skips** the broadcast there, as defence in depth (a role change between
+//! the guard and the hook), so a local edit never triggers an erroneous push.
 //!
 //! On a standalone (non-cluster) node `cluster_state` is `None` and every call
 //! is a no-op, so single-node behaviour is unchanged.

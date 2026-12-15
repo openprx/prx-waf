@@ -40,6 +40,16 @@ libinjectionrs = "0.1"
 ed25519-dalek = { workspace = true }
 zstd = { workspace = true }
 hex = { workspace = true }
+# Digest of the loaded CRS rule pack (A10).
+sha2 = { workspace = true }
+# B06: verified identities for rate-limit keys (signed API keys, JWT).
+hmac = { workspace = true }
+# B07: challenge nonces and the fallback challenge secret. Already in the tree
+# (waf-common, waf-cluster).
+rand = { workspace = true }
+jsonwebtoken = { workspace = true }
+# The rule pack manifest, `pack.toml` (A10).
+toml = { workspace = true }
 base64 = { workspace = true }
 # AST SQLi detector (Lane 2, P2). `default-features = false` drops the
 # `recursive-protection` feature and its `psm` dependency (C build + unsafe),
@@ -88,7 +98,6 @@ test-support = []
 [dev-dependencies]
 # Test-only: the never-connecting `Database` used by the engine smoke tests.
 waf-storage = { path = "../waf-storage", features = ["test-support"] }
-rand = { workspace = true }
 # Test-only: install the process-level rustls `ring` CryptoProvider before the
 # reqwest-backed AppSec / community paths build a client (production does this in
 # `prx-waf` main.rs; reqwest is built with `rustls-no-provider`).
@@ -113,6 +122,9 @@ phf_shared = { version = "=0.13.1", default-features = false }
 # Test-only, already in Cargo.lock for the gateway and the binary: captures
 # the warning a rule skipped at load logs, to check that it names the rule.
 tracing-subscriber = { workspace = true }
+# Test-only, already a dependency of the gateway and the cluster: an EC key
+# pair for the JWK-verified JWT identity test.
+rcgen = { workspace = true }
 
 [lints]
 workspace = true

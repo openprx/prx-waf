@@ -21,7 +21,7 @@
             </div>
           </div>
         </div>
-        <div v-if="status.cache_stats" class="text-right text-sm text-green-700">
+        <div v-if="status.cache_stats" class="text-end text-sm text-green-700">
           <div>{{ status.cache_stats.total_cached }} {{ $t('crowdsec.decisionsCached') }}</div>
           <div>{{ status.cache_stats.hit_rate_pct.toFixed(1) }}% {{ $t('crowdsec.hitRate') }}</div>
         </div>
@@ -63,7 +63,7 @@
           <div>
             <label class="block text-sm font-medium text-gray-700 mb-1">
               {{ $t('crowdsec.apiKey') }}
-              <span v-if="config.api_key_set" class="text-xs text-green-600 ml-2">{{ $t('crowdsec.keyIsSet') }}</span>
+              <span v-if="config.api_key_set" class="text-xs text-green-600 ms-2">{{ $t('crowdsec.keyIsSet') }}</span>
             </label>
             <input
               v-model="form.api_key"
@@ -112,7 +112,7 @@
                 <div>
                   <label class="block text-sm font-medium text-gray-700 mb-1">
                     {{ $t('crowdsec.appsecKey') }}
-                    <span v-if="config.appsec_key_set" class="text-xs text-green-600 ml-2">{{ $t('crowdsec.keyIsSet') }}</span>
+                    <span v-if="config.appsec_key_set" class="text-xs text-green-600 ms-2">{{ $t('crowdsec.keyIsSet') }}</span>
                   </label>
                   <input
                     v-model="form.appsec_key"

@@ -17,6 +17,27 @@ pub enum ApiError {
     #[error("Unauthorized: {0}")]
     Unauthorized(String),
 
+    /// `403`: authenticated, but this account may not do this here. The
+    /// message is authored by the handler and safe to return.
+    #[error("Forbidden: {0}")]
+    Forbidden(String),
+
+    /// `401` from login after a correct password on an account with
+    /// two-factor enabled: the code is missing or wrong. The body carries
+    /// `"totp_required": true` so the client asks for the code.
+    #[error("Second factor required: {0}")]
+    SecondFactorRequired(String),
+
+    /// The request conflicts with the stored state (a stale version). The
+    /// message is authored by the handler and safe to return.
+    #[error("Conflict: {0}")]
+    Conflict(String),
+
+    /// The request is well-formed but the server cannot apply it. The message
+    /// is authored by the handler and safe to return.
+    #[error("Unprocessable: {0}")]
+    Unprocessable(String),
+
     #[error("Too many requests: {0}")]
     TooManyRequests(String),
 
@@ -52,6 +73,18 @@ impl IntoResponse for ApiError {
                 (StatusCode::BAD_REQUEST, msg.clone())
             }
             Self::Unauthorized(msg) => (StatusCode::UNAUTHORIZED, msg.clone()),
+            Self::Forbidden(msg) => (StatusCode::FORBIDDEN, msg.clone()),
+            Self::SecondFactorRequired(msg) => {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({ "error": msg, "totp_required": true })),
+                )
+                    .into_response();
+            }
+            Self::Conflict(msg) | Self::Storage(waf_storage::StorageError::Conflict(msg)) => {
+                (StatusCode::CONFLICT, msg.clone())
+            }
+            Self::Unprocessable(msg) => (StatusCode::UNPROCESSABLE_ENTITY, msg.clone()),
             Self::TooManyRequests(msg) => (StatusCode::TOO_MANY_REQUESTS, msg.clone()),
             Self::ServiceUnavailable(msg) => (StatusCode::SERVICE_UNAVAILABLE, msg.clone()),
             Self::Upstream(e) => {
@@ -95,6 +128,13 @@ mod tests {
         waf_storage::StorageError::Database(sqlx::Error::Protocol(
             "column notification_configs.config_json does not exist".to_owned(),
         ))
+    }
+
+    #[tokio::test]
+    async fn second_factor_required_tells_the_client_to_ask_for_the_code() {
+        let (status, body) = render(ApiError::SecondFactorRequired("Two-factor code required".into())).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(body, r#"{"error":"Two-factor code required","totp_required":true}"#);
     }
 
     #[tokio::test]

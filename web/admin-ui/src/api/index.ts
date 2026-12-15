@@ -1,4 +1,5 @@
 import axios from 'axios'
+import { ref } from 'vue'
 
 const api = axios.create({
   baseURL: '/',
@@ -14,11 +15,28 @@ api.interceptors.request.use((config) => {
   return config
 })
 
+// Requests whose 401 is an answer for the form that sent it, not an expired
+// session: a wrong password or two-factor code on the login page must stay on
+// that page (and keep the second-factor step) instead of reloading it.
+const ANSWERS_401_ITSELF = ['/api/auth/login', '/api/auth/oidc/callback', '/api/account/password']
+
+/**
+ * Set when the server held a change for a second person's approval (202 with
+ * `approval_required`); the layout shows it until dismissed.
+ */
+export const approvalNotice = ref<string | null>(null)
+
 // Auto-logout on 401
 api.interceptors.response.use(
-  (r) => r,
+  (r) => {
+    if (r.status === 202 && r.data?.approval_required) {
+      approvalNotice.value = r.data?.data?.id ?? ''
+    }
+    return r
+  },
   (err) => {
-    if (err.response?.status === 401) {
+    const url: string = err.config?.url || ''
+    if (err.response?.status === 401 && !ANSWERS_401_ITSELF.includes(url)) {
       localStorage.removeItem('access_token')
       localStorage.removeItem('refresh_token')
       window.location.href = '/ui/login'
@@ -31,12 +49,114 @@ export default api
 
 // ─── Auth ─────────────────────────────────────────────────────────────────────
 export const authApi = {
-  login: (username: string, password: string) =>
-    api.post('/api/auth/login', { username, password }),
+  login: (username: string, password: string, totpCode?: string) =>
+    api.post('/api/auth/login', totpCode ? { username, password, totp_code: totpCode } : { username, password }),
   logout: (refreshToken: string) =>
     api.post('/api/auth/logout', { refresh_token: refreshToken }),
   refresh: (refreshToken: string) =>
     api.post('/api/auth/refresh', { refresh_token: refreshToken }),
+}
+
+// ─── Single sign-on (OIDC) ────────────────────────────────────────────────────
+export const oidcApi = {
+  info: () => api.get('/api/auth/oidc'),
+  start: () => api.post('/api/auth/oidc/start'),
+  callback: (code: string, state: string) => api.post('/api/auth/oidc/callback', { code, state }),
+}
+
+// ─── Accounts, teams and approvals (access control) ──────────────────────────
+export interface AdminUser {
+  id: string
+  username: string
+  email: string | null
+  role: string
+  is_active: boolean
+  totp_enabled: boolean
+  auth_source: 'local' | 'oidc'
+  oidc_issuer: string | null
+  last_login: string | null
+  created_at: string
+}
+
+export interface TeamMember {
+  team_id: string
+  user_id: string
+  username: string
+  role: string
+  source: 'local' | 'oidc'
+}
+
+export interface Team {
+  id: string
+  name: string
+  description: string | null
+  members: TeamMember[]
+  sites: string[]
+}
+
+export interface Approval {
+  id: string
+  action: string
+  method: string
+  path: string
+  host_code: string | null
+  body: string | null
+  requested_by_name: string
+  requested_ip: string | null
+  status: string
+  decided_by_name: string | null
+  decided_at: string | null
+  decision_note: string | null
+  result_status: number | null
+  executed_at: string | null
+  created_at: string
+  expires_at: string
+  may_decide: boolean
+}
+
+/** Global roles, weakest first; `member` holds no global right. */
+export const GLOBAL_ROLES = ['member', 'viewer', 'operator', 'site_admin', 'admin'] as const
+/** Roles a team member holds on the team's sites. */
+export const TEAM_ROLES = ['viewer', 'operator', 'site_admin'] as const
+
+export const accessApi = {
+  me: () => api.get('/api/auth/me'),
+  matrix: () => api.get('/api/access/matrix'),
+  changePassword: (current_password: string, new_password: string) =>
+    api.post('/api/account/password', { current_password, new_password }),
+  listUsers: () => api.get('/api/users'),
+  createUser: (username: string, email?: string) => api.post('/api/users', { username, email }),
+  updateUser: (id: string, body: { email?: string; role?: string; is_active?: boolean }) =>
+    api.put(`/api/users/${id}`, body),
+  deleteUser: (id: string) => api.delete(`/api/users/${id}`),
+  resetPassword: (id: string) => api.post(`/api/users/${id}/password`),
+  listTeams: () => api.get('/api/teams'),
+  createTeam: (name: string, description?: string) => api.post('/api/teams', { name, description }),
+  updateTeam: (id: string, body: { name?: string; description?: string }) => api.put(`/api/teams/${id}`, body),
+  deleteTeam: (id: string) => api.delete(`/api/teams/${id}`),
+  putMember: (teamId: string, userId: string, role: string) =>
+    api.put(`/api/teams/${teamId}/members/${userId}`, { role }),
+  deleteMember: (teamId: string, userId: string) => api.delete(`/api/teams/${teamId}/members/${userId}`),
+  putSite: (teamId: string, hostCode: string) =>
+    api.put(`/api/teams/${teamId}/sites/${encodeURIComponent(hostCode)}`),
+  deleteSite: (teamId: string, hostCode: string) =>
+    api.delete(`/api/teams/${teamId}/sites/${encodeURIComponent(hostCode)}`),
+  listApprovals: (status?: string) => api.get('/api/approvals', { params: { status: status || undefined } }),
+  approve: (id: string, note?: string) => api.post(`/api/approvals/${id}/approve`, note ? { note } : {}),
+  reject: (id: string, note?: string) => api.post(`/api/approvals/${id}/reject`, note ? { note } : {}),
+  cancel: (id: string) => api.post(`/api/approvals/${id}/cancel`, {}),
+}
+
+// ─── Account: two-factor authentication ───────────────────────────────────────
+// `enable` and `disable` revoke every refresh token of the account and answer
+// with a fresh token pair for this session, which the caller must store.
+export const accountApi = {
+  totpStatus: () => api.get('/api/account/totp'),
+  totpSetup: () => api.post('/api/account/totp/setup'),
+  totpVerify: (code: string) => api.post('/api/account/totp/verify', { code }),
+  totpDisable: (body: { code?: string; password?: string }) => api.post('/api/account/totp/disable', body),
+  // Admin only: clear another account's two-factor setup (recovery).
+  totpReset: (username: string) => api.post('/api/admin/users/totp-reset', { username }),
 }
 
 // ─── Hosts ────────────────────────────────────────────────────────────────────
@@ -72,6 +192,9 @@ export const urlRulesApi = {
 export const eventsApi = {
   listAttackLogs: (params?: any) => api.get('/api/attack-logs', { params }),
   listSecurityEvents: (params?: any) => api.get('/api/security-events', { params }),
+  labelSecurityEvent: (id: string, label: 'true_positive' | 'false_positive', note = '') =>
+    api.put(`/api/security-events/${id}/label`, { label, note }),
+  unlabelSecurityEvent: (id: string) => api.delete(`/api/security-events/${id}/label`),
 }
 
 // ─── Semantic Observations (Lane 2 shadow telemetry) ──────────────────────────
@@ -118,10 +241,327 @@ export const observationsApi = {
   stats: (hours?: number) => api.get('/api/observations/stats', { params: { hours } }),
 }
 
+// ─── API contract (C02) ────────────────────────────────────────────────────────
+
+export type ApiSchemaMode = 'off' | 'observe' | 'enforce'
+export interface ApiRouteMode {
+  method: string
+  path: string
+  mode: ApiSchemaMode
+}
+export interface ApiPolicy {
+  spec_id: number | null
+  inventory: boolean
+  default_mode: ApiSchemaMode
+  unknown_endpoint: ApiSchemaMode
+  routes: ApiRouteMode[]
+}
+export interface ApiSiteRow {
+  host_code: string
+  host: string
+  log_only_mode: boolean
+  policy_version: number | null
+  policy: ApiPolicy | null
+  spec: { title: string; api_version: string; openapi: string; operations: number; base_path: string } | null
+  enforcing: boolean
+}
+export interface ApiUnsupported {
+  pointer: string
+  feature: string
+}
+export interface ApiSpecSummary {
+  id: number
+  version: number
+  title: string
+  api_version: string
+  openapi: string
+  source_format: string
+  base_path: string | null
+  sha256: string
+  operations: number
+  unsupported: ApiUnsupported[]
+  note: string
+  created_by: string
+  created_at: string
+}
+export interface ApiOperation {
+  method: string
+  path: string
+  operation_id: string | null
+  path_params: string[]
+  query: string[]
+  headers: string[]
+  body: string[] | null
+  body_required: boolean
+}
+export interface ApiPolicyVersion {
+  id: number
+  host_code: string
+  parent_id: number
+  spec_id: number | null
+  policy: ApiPolicy
+  action: string
+  reason: string
+  created_by: string
+  rolled_back_to: number | null
+  created_at: string
+}
+export interface ApiSiteDetail {
+  host_code: string
+  version: ApiPolicyVersion | null
+  applied_version: number | null
+  policy: ApiPolicy
+  spec: ApiSpecSummary | null
+  operations: { operation: ApiOperation; mode: ApiSchemaMode }[]
+  stale_routes: ApiRouteMode[]
+}
+export interface ApiImportReport {
+  openapi: string
+  title: string
+  api_version: string
+  base_path: string
+  source_format: string
+  operations: ApiOperation[]
+  unsupported: ApiUnsupported[]
+  unsupported_not_listed: number
+}
+export interface ApiInventoryRoute {
+  method: string
+  route: string
+  documented: boolean
+  hits: number
+  violations: number
+  first_seen: string
+  last_seen: string
+}
+export interface ApiInventory {
+  window_hours: number
+  has_spec: boolean
+  inventory: boolean
+  flush_interval_secs: number
+  routes: ApiInventoryRoute[]
+  undocumented: number
+  documented_unseen: { method: string; route: string }[]
+}
+export interface ApiModeChange {
+  default_mode?: ApiSchemaMode
+  unknown_endpoint?: ApiSchemaMode
+  inventory?: boolean
+  routes?: ApiRouteMode[]
+}
+export interface ApiImportRequest {
+  document: string
+  format?: string
+  base_path?: string
+  note?: string
+  activate?: boolean
+  reason?: string
+}
+
+const apiSec = (code: string) => `/api/api-security/${encodeURIComponent(code)}`
+
+export const apiSecurityApi = {
+  sites: () => api.get('/api/api-security'),
+  site: (code: string) => api.get(apiSec(code)),
+  versions: (code: string, limit = 50) => api.get(`${apiSec(code)}/versions`, { params: { limit } }),
+  specs: (code: string, limit = 50) => api.get(`${apiSec(code)}/specs`, { params: { limit } }),
+  spec: (code: string, id: number) => api.get(`${apiSec(code)}/specs/${id}`),
+  validate: (code: string, body: ApiImportRequest) => api.post(`${apiSec(code)}/specs/validate`, body, { timeout: 60000 }),
+  importSpec: (code: string, body: ApiImportRequest) => api.post(`${apiSec(code)}/specs`, body, { timeout: 60000 }),
+  activate: (code: string, specId: number, reason: string) =>
+    api.post(`${apiSec(code)}/activate`, { spec_id: specId, reason }),
+  setModes: (code: string, change: ApiModeChange, reason: string) =>
+    api.post(`${apiSec(code)}/modes`, { ...change, reason }),
+  enforce: (code: string, change: ApiModeChange, reason: string) =>
+    api.post(`${apiSec(code)}/enforce`, { ...change, reason }),
+  rollback: (code: string, toVersion: number | null, reason: string) =>
+    api.post(`${apiSec(code)}/rollback`, toVersion === null ? { reason } : { to_version: toVersion, reason }),
+  inventory: (code: string, hours: number) => api.get(`${apiSec(code)}/inventory`, { params: { hours } }),
+}
+
+// ─── Assisted tuning (C06) ─────────────────────────────────────────────────────
+
+export type TuningStatus = 'open' | 'applied' | 'dismissed' | 'reverted'
+export type TuningKind = 'crs_rule_override' | 'custom_rule_narrow' | 'api_add_route'
+export interface TuningSuggestion {
+  id: string
+  host_code: string
+  kind: TuningKind
+  fingerprint: string
+  status: TuningStatus
+  title: string
+  evidence: Record<string, any>
+  impact: Record<string, any>
+  change: Record<string, any>
+  advisor_note: string | null
+  applied: Record<string, any> | null
+  decided_by: string | null
+  decided_at: string | null
+  reason: string
+  created_at: string
+  updated_at: string
+}
+export interface TuningFilters {
+  host_code?: string
+  status?: string
+  kind?: string
+  page?: number
+  page_size?: number
+}
+
+export const tuningApi = {
+  list: (params: TuningFilters) => api.get('/api/tuning/suggestions', { params }),
+  get: (id: string) => api.get(`/api/tuning/suggestions/${id}`),
+  generate: (hostCode: string | null) =>
+    api.post('/api/tuning/generate', hostCode ? { host_code: hostCode } : {}, { timeout: 120000 }),
+  apply: (id: string, reason: string) => api.post(`/api/tuning/suggestions/${id}/apply`, { reason }),
+  dismiss: (id: string, reason: string) => api.post(`/api/tuning/suggestions/${id}/dismiss`, { reason }),
+  revert: (id: string, reason: string) => api.post(`/api/tuning/suggestions/${id}/revert`, { reason }),
+}
+
+// ─── Semantic policy tuning (B05) ─────────────────────────────────────────────
+// Reads need a login; labels, the preview, stage and rollback are admin-only.
+export interface SemanticPolicyEntry {
+  host_code: string
+  family: string
+  mode: string
+  rollout_bps: number
+}
+export interface SemanticPolicyVersion {
+  id: number
+  parent_id: number
+  action: string
+  reason: string
+  created_by: string
+  rolled_back_to: number | null
+  created_at: string
+  entries: SemanticPolicyEntry[]
+}
+export interface SemanticSite {
+  code: string
+  host: string
+  log_only_mode: boolean
+}
+export interface SemanticPolicyState {
+  version: number
+  applied_version: number
+  entries: SemanticPolicyEntry[]
+  lane: {
+    enabled: boolean
+    enforcement_mode: string
+    rollout_bps: number
+    enforcement_overrides: { family: string; mode: string }[]
+  }
+  families: string[]
+  modes: string[]
+  sites: SemanticSite[]
+}
+export interface SemanticHit {
+  id: string
+  host_code: string
+  client_ip: string
+  req_id: string
+  scope: string
+  request_score: number
+  recommendation: string
+  degraded: boolean
+  family: string | null
+  enforce_safe: boolean | null
+  effective_action: string | null
+  outcome: 'shadow' | 'enforced'
+  label: string | null
+  label_note: string | null
+  labelled_by: string | null
+  labelled_at: string | null
+  created_at: string
+  signals: ObservationSignal[]
+}
+export interface SemanticHitFilters {
+  host_code?: string
+  family?: string
+  label?: string
+  outcome?: string
+  hours?: number
+  page?: number
+  page_size?: number
+}
+export interface SemanticSummaryRow {
+  host_code: string
+  family: string
+  hits: number
+  recommended_block: number
+  enforced: number
+  shadow: number
+  true_positive: number
+  false_positive: number
+  precision: number | null
+  mode: string
+  rollout_bps: number
+}
+export interface SemanticStageChange {
+  family: string
+  mode: string
+  rollout_bps: number
+  sites: string[]
+}
+export interface SemanticReplayGroup {
+  host_code: string
+  family: string
+  rows: number
+  to_block: number
+  to_log: number
+  to_none: number
+  false_positive_to_block: number
+  true_positive_unblocked: number
+}
+export interface SemanticPreview {
+  from_version: number
+  candidate_entries: SemanticPolicyEntry[]
+  window_hours: number
+  lane_runs: boolean
+  assumptions: string[]
+  report: {
+    rows: number
+    approximated_rows: number
+    changed: number
+    transitions: Record<string, number>
+    blocks_now: number
+    blocks_candidate: number
+    groups: SemanticReplayGroup[]
+    samples: { id: string; host_code: string; family: string | null; from: string; to: string; label: string | null; created_at: string }[]
+  }
+}
+export const semanticPolicyApi = {
+  get: () => api.get('/api/semantic-policy'),
+  versions: (limit = 50) => api.get('/api/semantic-policy/versions', { params: { limit } }),
+  hits: (params: SemanticHitFilters) => api.get('/api/semantic-policy/hits', { params }),
+  summary: (hostCode: string | undefined, hours: number) =>
+    api.get('/api/semantic-policy/summary', { params: { host_code: hostCode || undefined, hours } }),
+  label: (id: string, label: string, note: string) =>
+    api.put(`/api/semantic-policy/hits/${id}/label`, { label, note }),
+  unlabel: (id: string) => api.delete(`/api/semantic-policy/hits/${id}/label`),
+  previewChange: (change: SemanticStageChange, hours: number) =>
+    api.post('/api/semantic-policy/preview', { change, hours }),
+  previewVersion: (version: number, hours: number) =>
+    api.post('/api/semantic-policy/preview', { version, hours }),
+  stage: (change: SemanticStageChange, reason: string) =>
+    api.post('/api/semantic-policy/stage', { ...change, reason }),
+  rollback: (toVersion: number | null, reason: string) =>
+    api.post('/api/semantic-policy/rollback', { to_version: toVersion ?? undefined, reason }),
+}
+
 // ─── Custom Rules ─────────────────────────────────────────────────────────────
+// `update` takes the complete definition plus `expected_version`: a stale
+// version is a 409, an invalid rule a 400 with the validator's message, and an
+// unchanged definition answers `changed: false` without a write. `dryRun`
+// validates a definition and evaluates it against a sample request without
+// storing anything.
 export const customRulesApi = {
   list: (hostCode?: string) => api.get('/api/custom-rules', { params: { host_code: hostCode } }),
   create: (data: any) => api.post('/api/custom-rules', data),
+  update: (id: string, data: any, expectedVersion: number) =>
+    api.put(`/api/custom-rules/${id}`, { ...data, expected_version: expectedVersion }),
+  dryRun: (rule: any, request: any) => api.post('/api/custom-rules/dry-run', { rule, request }),
   delete: (id: string) => api.delete(`/api/custom-rules/${id}`),
 }
 
@@ -286,12 +726,21 @@ export const certsApi = {
 }
 
 // ─── CC Protection ────────────────────────────────────────────────────────────
+// Interactive challenge settings of one site (B07).
+export const challengeApi = {
+  get: (hostCode: string) => api.get(`/api/challenge/${encodeURIComponent(hostCode)}`),
+  put: (hostCode: string, data: any) => api.put(`/api/challenge/${encodeURIComponent(hostCode)}`, data),
+}
+
 export const ccApi = {
   getHotlink: (hostCode: string) => api.get('/api/hotlink-config', { params: { host_code: hostCode } }),
   upsertHotlink: (data: any) => api.post('/api/hotlink-config', data),
   listBackends: (hostCode?: string) => api.get('/api/lb-backends', { params: { host_code: hostCode } }),
   createBackend: (data: any) => api.post('/api/lb-backends', data),
   deleteBackend: (id: string) => api.delete(`/api/lb-backends/${id}`),
+  // Rate-limit policies of one site (B06); secrets come back masked.
+  getRateLimits: (hostCode: string) => api.get(`/api/rate-limits/${encodeURIComponent(hostCode)}`),
+  putRateLimits: (hostCode: string, data: any) => api.put(`/api/rate-limits/${encodeURIComponent(hostCode)}`, data),
 }
 
 // ─── Statistics ───────────────────────────────────────────────────────────────
@@ -334,6 +783,17 @@ export const auditApi = {
 export const systemApi = {
   status: () => api.get('/api/status'),
   reload: () => api.post('/api/reload'),
+  // Features that do not act on traffic yet, with what they really do (A06).
+  features: () => api.get('/api/system/features'),
+}
+
+export interface FeatureStatus {
+  key: string
+  name: string
+  state: 'experimental' | 'not_implemented'
+  applied_to_traffic: boolean
+  summary: string
+  next_step: string
 }
 
 // ─── CrowdSec ─────────────────────────────────────────────────────────────────
@@ -370,6 +830,34 @@ export const crowdsecApi = {
   listDecisions: () => api.get('/api/crowdsec/decisions'),
   deleteDecision: (id: number) => api.delete(`/api/crowdsec/decisions/${id}`),
   test: (data: CrowdSecTestReq) => api.post('/api/crowdsec/test', data),
+}
+
+// ─── Declarative configuration (C03) ─────────────────────────────────────────
+export interface ConfigRevision {
+  id: number
+  sha256: string
+  name: string
+  revision: string
+  prune: boolean
+  summary: Record<string, number>
+  applied_by: string
+  created_at: string
+}
+export interface ConfigChange {
+  kind: string
+  key: string
+  op: 'create' | 'update' | 'delete'
+  fields?: string[]
+}
+export interface ConfigDriftReport {
+  revision: ConfigRevision | null
+  in_sync: boolean | null
+  summary: { create: number; update: number; delete: number; unchanged: number } | null
+  plan: { changes: ConfigChange[]; unchanged: number; conflicts?: string[] } | null
+}
+export const configApi = {
+  drift: () => api.get('/api/config/drift'),
+  revisions: (limit = 20) => api.get('/api/config/revisions', { params: { limit } }),
 }
 
 // ─── Cluster ──────────────────────────────────────────────────────────────────

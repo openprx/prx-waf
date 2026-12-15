@@ -78,6 +78,8 @@ import pathlib
 import re
 import sys
 
+import gate as lane2_gate  # same directory; per-family / per-bucket gate (A07)
+
 # The ten families, in the order configs/default.toml declares them, so the
 # report reads in the same order as the config an operator is about to edit.
 FAMILIES = [
@@ -543,47 +545,14 @@ def main() -> int:
             json.dump(report, fh, indent=1, sort_keys=True)
 
     # ── gate ──────────────────────────────────────────────────────────────────
+    # Per family and per false-positive bucket, with no offsets, plus the
+    # totals; and the per-case diff against the baseline. See gate.py (A07).
     if not args.baseline:
         return 0
-    baseline = load_json(args.baseline)
-    recorded = (baseline.get("modes") or {}).get(args.mode)
-    if not recorded:
-        print(f"\nBASELINE: no '{args.mode}' entry in {args.baseline} — nothing to gate on", file=sys.stderr)
-        return 0
-
-    failures = []
-    exp = recorded["attack"]
-    if n_detected < exp["detected"]:
-        failures.append(
-            f"attack detections regressed: {n_detected} < baseline {exp['detected']}"
-        )
-    exp = recorded["benign"]
-    if n_fp > exp["false_positives"]:
-        failures.append(
-            f"false positives regressed: {n_fp} > baseline {exp['false_positives']}"
-        )
-    if n_fp_block > exp["fp_block"]:
-        failures.append(
-            f"blocking false positives regressed: {n_fp_block} > baseline {exp['fp_block']}"
-        )
-    # A corpus that shrank would make every count above look better for free.
-    if len(attacks) < recorded["attack"]["n"] or len(benign) < recorded["benign"]["n"]:
-        failures.append(
-            f"corpus shrank: attack {len(attacks)} (baseline {recorded['attack']['n']}), "
-            f"benign {len(benign)} (baseline {recorded['benign']['n']})"
-        )
-
+    result = lane2_gate.gate(report, load_json(args.baseline))
     print("-" * 78)
-    if failures:
-        print(f"  GATE FAILED ({args.mode} mode)")
-        for f in failures:
-            print(f"    * {f}")
-        return 1
-    print(f"  GATE PASSED ({args.mode} mode) — "
-          f"detected {n_detected} >= {recorded['attack']['detected']}, "
-          f"FP {n_fp} <= {recorded['benign']['false_positives']}, "
-          f"block-FP {n_fp_block} <= {recorded['benign']['fp_block']}")
-    return 0
+    print("\n".join(result.lines))
+    return 1 if result.regressed else 0
 
 
 if __name__ == "__main__":

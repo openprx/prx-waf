@@ -25,12 +25,12 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
-use waf_common::metrics::{self, BudgetEvent, QueueGauge};
+use waf_common::metrics::{self, BudgetEvent, QueueGauge, WriteResult};
 use waf_storage::StorageError;
 use waf_storage::{
     Database,
@@ -115,6 +115,8 @@ impl SemanticObservationSink {
     pub fn new(obs_capacity: usize, event_capacity: usize) -> Self {
         let (obs_tx, obs_rx) = mpsc::channel(obs_capacity.max(1));
         let (event_tx, event_rx) = mpsc::channel(event_capacity.max(1));
+        metrics::set_queue_capacity(QueueGauge::SemanticObservation, obs_capacity.max(1));
+        metrics::set_queue_capacity(QueueGauge::SemanticEvent, event_capacity.max(1));
         Self {
             obs_tx,
             event_tx,
@@ -174,6 +176,34 @@ impl SemanticObservationSink {
     }
 }
 
+/// Write one observation, time it, and settle the depth gauge for it.
+async fn write_observation<W: SemanticSinkWriter>(writer: &W, obs: CreateSemanticObservation) {
+    let started = Instant::now();
+    let result = match writer.write_observation(obs).await {
+        Ok(()) => WriteResult::Ok,
+        Err(e) => {
+            warn!("Failed to persist semantic observation: {e}");
+            WriteResult::Error
+        }
+    };
+    metrics::record_storage_write(QueueGauge::SemanticObservation, 1, started.elapsed(), result);
+    metrics::queue_depth_dec(QueueGauge::SemanticObservation);
+}
+
+/// Write one shadow security event, time it, and settle the depth gauge.
+async fn write_event<W: SemanticSinkWriter>(writer: &W, event: CreateSecurityEvent) {
+    let started = Instant::now();
+    let result = match writer.write_event(event).await {
+        Ok(()) => WriteResult::Ok,
+        Err(e) => {
+            warn!("Failed to persist shadow security event: {e}");
+            WriteResult::Error
+        }
+    };
+    metrics::record_storage_write(QueueGauge::SemanticEvent, 1, started.elapsed(), result);
+    metrics::queue_depth_dec(QueueGauge::SemanticEvent);
+}
+
 impl SemanticObservationWorker {
     /// Drain both channels in bounded batches and insert into
     /// `semantic_observations` / `security_events`, mirroring the community flush
@@ -206,10 +236,7 @@ impl SemanticObservationWorker {
                         }
                     }
                     for obs in batch {
-                        if let Err(e) = writer.write_observation(obs).await {
-                            warn!("Failed to persist semantic observation: {e}");
-                        }
-                        metrics::queue_depth_dec(QueueGauge::SemanticObservation);
+                        write_observation(&writer, obs).await;
                     }
                 }
                 maybe = self.event_rx.recv() => {
@@ -228,10 +255,7 @@ impl SemanticObservationWorker {
                         }
                     }
                     for event in batch {
-                        if let Err(e) = writer.write_event(event).await {
-                            warn!("Failed to persist shadow security event: {e}");
-                        }
-                        metrics::queue_depth_dec(QueueGauge::SemanticEvent);
+                        write_event(&writer, event).await;
                     }
                 }
             }
@@ -241,10 +265,7 @@ impl SemanticObservationWorker {
     /// Drain any observations still buffered after the event channel closed.
     async fn drain_observations<W: SemanticSinkWriter>(&mut self, writer: &W) {
         while let Ok(obs) = self.obs_rx.try_recv() {
-            if let Err(e) = writer.write_observation(obs).await {
-                warn!("Failed to persist semantic observation: {e}");
-            }
-            metrics::queue_depth_dec(QueueGauge::SemanticObservation);
+            write_observation(writer, obs).await;
         }
     }
 
@@ -252,10 +273,7 @@ impl SemanticObservationWorker {
     /// channel closed.
     async fn drain_events<W: SemanticSinkWriter>(&mut self, writer: &W) {
         while let Ok(event) = self.event_rx.try_recv() {
-            if let Err(e) = writer.write_event(event).await {
-                warn!("Failed to persist shadow security event: {e}");
-            }
-            metrics::queue_depth_dec(QueueGauge::SemanticEvent);
+            write_event(writer, event).await;
         }
     }
 
@@ -319,6 +337,9 @@ mod tests {
             pipeline: "semantic".to_string(),
             schema_version: 1,
             observations: serde_json::Value::Array(Vec::new()),
+            primary_family: None,
+            enforce_safe: false,
+            effective_action: "log".to_string(),
         }
     }
 

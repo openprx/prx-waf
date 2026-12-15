@@ -54,10 +54,10 @@
         <table class="w-full text-sm">
           <thead class="bg-gray-50 border-b">
             <tr>
-              <th class="text-left px-4 py-3 font-medium text-gray-600">{{ $t('notifications.name') }}</th>
-              <th class="text-left px-4 py-3 font-medium text-gray-600">{{ $t('notifications.event') }}</th>
-              <th class="text-left px-4 py-3 font-medium text-gray-600">{{ $t('notifications.channel') }}</th>
-              <th class="text-left px-4 py-3 font-medium text-gray-600">{{ $t('notifications.lastTriggered') }}</th>
+              <th class="text-start px-4 py-3 font-medium text-gray-600">{{ $t('notifications.name') }}</th>
+              <th class="text-start px-4 py-3 font-medium text-gray-600">{{ $t('notifications.event') }}</th>
+              <th class="text-start px-4 py-3 font-medium text-gray-600">{{ $t('notifications.channel') }}</th>
+              <th class="text-start px-4 py-3 font-medium text-gray-600">{{ $t('notifications.lastTriggered') }}</th>
               <th class="px-4 py-3"></th>
             </tr>
           </thead>
@@ -71,7 +71,7 @@
               <td class="px-4 py-3 text-gray-400 text-xs">
                 {{ n.last_triggered ? new Date(n.last_triggered).toLocaleString() : $t('common.never') }}
               </td>
-              <td class="px-4 py-3 text-right space-x-2">
+              <td class="px-4 py-3 text-end space-x-2 rtl:space-x-reverse">
                 <button @click="testNotif(n.id)" class="text-blue-500 hover:text-blue-700 text-xs">{{ $t('common.test') }}</button>
                 <button @click="deleteNotif(n.id)" class="text-red-500 hover:text-red-700 text-xs">{{ $t('common.delete') }}</button>
               </td>

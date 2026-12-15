@@ -17,7 +17,11 @@
 //!   the char behind the name (an argument, a flag or path, shape 5's line)
 //!   read the prefixed value with its `)`, so where only the dropped `)` let
 //!   them read what follows as an argument (`(id) 2>&1` as `id 2>&1`), the
-//!   unprefixed side has no match to keep.
+//!   unprefixed side has no match to keep;
+//! * with a subshell and a follower that starts with a brace expansion glued
+//!   to the name, which the subshell's guard and tails take with blanks and
+//!   an argument behind it (since B114), the prefixed value matches exactly
+//!   where the same value with only `( ` in front of the name does.
 //!
 //! The one exception is deviation 1: behind a head that is value-like or opens
 //! the value but is not RCE-001's token head, a lone pipe and the prefixes ask
@@ -30,6 +34,17 @@
 //! rotated, so that each cell meets every name and every follower class and
 //! each follower is met across the cells. `B111_SWEEP_FULL=1` runs the full
 //! product.
+//!
+//! A second sweep (B114) puts long runs of prefixes behind each head, blank
+//! run, separator run and blank behind it, around the bounds within which the
+//! prefixes were read up to B114: as many prefixes as were read, prefixes
+//! ending with their blanks as far in as they were read, and prefixes holding
+//! as many separator chars as were read, each then one prefix, byte or
+//! separator char more, or many more. Since B114 the prefixes are read at any
+//! count and length, so every run asks what its twin asks, as above
+//! (deviation 1 aside). The default run rotates the runs, names and followers
+//! across the cells; `B111_SWEEP_FULL=1` takes every name with one follower of
+//! each class.
 
 #![allow(clippy::print_stdout)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -94,6 +109,9 @@ const PREFIXES: &[(&str, bool)] = &[
     ("time ", false),
     ("nohup ", false),
     ("env x=1 ", false),
+    ("sudo -u root ", false),
+    ("timeout 5 ", false),
+    ("then ", false),
     ("( x=1 ", true),
     ("{ (", true),
 ];
@@ -124,7 +142,7 @@ const FOLLOWERS: &[&[(&str, bool)]] = &[
         ("?)", false),
     ],
     &[(".x", false), ("-x", false), ("=1", false)],
-    &[("{,} .env", false)],
+    &[("{,} .env", true)],
 ];
 
 /// Text that matches behind the prefixes because the same text without them
@@ -145,6 +163,194 @@ const KNOWN_CLASSES: &[(&str, &str)] = &[
     ("obs;(id$) => id$.pipe(map(f))", "obs;id$ => id$.pipe(map(f))"),
 ];
 
+/// Prefixes of one token each, none of them a subshell, none holding a
+/// separator char, none a command RCE-001 matches on its own: runs around the
+/// token bound are written from them.
+const SINGLE_PREFIXES: &[&str] = &[
+    "x=1 ",
+    "time ",
+    "nohup ",
+    "env ",
+    "command ",
+    "builtin ",
+    "nice ",
+    "setsid ",
+    "do ",
+    "{ ",
+    "! ",
+    ">x ",
+    "2>/dev/null ",
+    "PATH=/bin ",
+    "y='a b' ",
+];
+
+/// Prefixes of one token each that hold one separator char, where no prefix
+/// follows it in the same token: runs around the separator bound are written
+/// from them.
+const HOLDING_PREFIXES: &[&str] = &["2>&1 ", ">&2 ", "x='a;b' ", "z=\"a|b\" ", "u='a&b' "];
+
+/// What the runs past a bound start with: an assignment past the token bound,
+/// a redirection holding a separator char past the separator bound.
+const PAST_ONLY_PREFIXES: (&str, &str) = ("x=1 ", "2>&1 ");
+
+/// How many prefixes were read up to B114, how far in they ended with their
+/// blanks, and how many separator chars they held, at most.
+const B111_TOKENS: usize = 16;
+const B111_BYTES: usize = 512;
+const B111_SEPARATORS: usize = 8;
+
+/// Which bound a run of prefixes is written around.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum Bound {
+    Tokens,
+    Bytes,
+    Separators,
+}
+
+/// A run of prefixes around a bound, and whether it runs on past it.
+struct LongRun {
+    run: String,
+    bound: Bound,
+    past: bool,
+}
+
+/// The runs of a cell: one within each bound and one past it, written in
+/// turn from the prefixes by `rotation`. Past the token bound there are 17,
+/// 32 or 100 prefixes, a subshell first in every other cell.
+fn long_runs(rotation: usize) -> Vec<LongRun> {
+    let single = |k: usize| nth(SINGLE_PREFIXES, rotation + k);
+    let holding = |k: usize| nth(HOLDING_PREFIXES, rotation + k);
+    let tokens = |count: usize| (0..count).map(single).collect::<String>();
+    let past_tokens = nth(&[B111_TOKENS + 1, 32, 100], rotation);
+    let subshell = if rotation.is_multiple_of(2) { "( " } else { "" };
+    let mut past_token_run = subshell.to_owned();
+    past_token_run.push_str(PAST_ONLY_PREFIXES.0);
+    past_token_run.push_str(&tokens(past_tokens - 1 - usize::from(!subshell.is_empty())));
+    // A few short prefixes, then an assignment whose value fills the run to
+    // `len` bytes with its blank: plain chars, or a quoted part with spaces.
+    let bytes = |len: usize| {
+        let mut run = tokens(rotation % 4);
+        let fill = len - run.len() - "x= ".len();
+        run.push_str("x=");
+        if rotation.is_multiple_of(2) {
+            run.push_str(&"a".repeat(fill));
+        } else {
+            run.push('"');
+            run.extend((0..fill - 2).map(|k| if k % 5 == 4 { ' ' } else { 'a' }));
+            run.push('"');
+        }
+        run.push(' ');
+        run
+    };
+    let separators = |count: usize| (0..count).map(holding).collect::<String>();
+    let past_separator_run = format!("{}{}", PAST_ONLY_PREFIXES.1, separators(B111_SEPARATORS));
+    vec![
+        LongRun {
+            run: tokens(B111_TOKENS),
+            bound: Bound::Tokens,
+            past: false,
+        },
+        LongRun {
+            run: past_token_run,
+            bound: Bound::Tokens,
+            past: true,
+        },
+        LongRun {
+            run: bytes(B111_BYTES),
+            bound: Bound::Bytes,
+            past: false,
+        },
+        LongRun {
+            run: bytes(B111_BYTES + 1),
+            bound: Bound::Bytes,
+            past: true,
+        },
+        LongRun {
+            run: separators(B111_SEPARATORS),
+            bound: Bound::Separators,
+            past: false,
+        },
+        LongRun {
+            run: past_separator_run,
+            bound: Bound::Separators,
+            past: true,
+        },
+    ]
+}
+
+/// The item of `items` at `k`, counted round.
+fn nth<T: Copy>(items: &[T], k: usize) -> T {
+    *items.get(k % items.len()).unwrap()
+}
+
+/// One value of the long-run sweep and its twin.
+struct LongCase {
+    prefixed: String,
+    twin: String,
+    bound: Bound,
+    past: bool,
+    deviation_1: bool,
+    cell: [usize; 4],
+}
+
+/// The long-run sweep: every head, blank run, separator run and blank behind
+/// it with each run of [`long_runs`], followed by one name and follower,
+/// rotated (or, `full`, by every name with the first follower of each class).
+/// The twin of a run that starts with a subshell keeps it, since a command is
+/// read more strictly inside one (B111).
+fn long_cases(full: bool) -> Vec<LongCase> {
+    let dims = [HEADS.len(), BLANKS.len(), SEPARATORS.len(), AFTER.len()];
+    let cells: usize = dims.iter().product();
+    let mut out = Vec::new();
+    for rotation in 0..cells {
+        let mut rest = rotation;
+        let mut cell = [0; 4];
+        for (slot, &dim) in cell.iter_mut().zip(&dims).rev() {
+            *slot = rest % dim;
+            rest /= dim;
+        }
+        let [head_at, blank_at, separator_at, after_at] = cell;
+        let &(head, kind) = HEADS.get(head_at).unwrap();
+        let blank = BLANKS.get(blank_at).unwrap();
+        let separator = SEPARATORS.get(separator_at).unwrap();
+        let after = AFTER.get(after_at).unwrap();
+        let front = format!("{head}{blank}{separator}{after}");
+        let deviation_1 = *separator == "|"
+            && match kind {
+                Kind::ValueLike => !blank.contains(char::is_whitespace),
+                Kind::Empty => blank.is_empty(),
+                Kind::TokenAndValueLike | Kind::Token | Kind::Words => false,
+            };
+        for (run_at, run) in long_runs(rotation).into_iter().enumerate() {
+            let pairs: Vec<(usize, &str)> = if full {
+                (0..NAMES.len())
+                    .flat_map(|name| FOLLOWERS.iter().map(move |class| (name, nth(class, 0).0)))
+                    .collect()
+            } else {
+                let class = nth(FOLLOWERS, rotation + run_at);
+                let follower = nth(class, rotation / FOLLOWERS.len()).0;
+                vec![((rotation * 7 + run_at) % NAMES.len(), follower)]
+            };
+            for (name_at, follower) in pairs {
+                let name = nth(NAMES, name_at);
+                out.push(LongCase {
+                    prefixed: format!("{front}{}{name}{follower}", run.run),
+                    twin: if run.run.starts_with("( ") {
+                        format!("{front}( {name}{follower}")
+                    } else {
+                        format!("{front}{name}{follower}")
+                    },
+                    bound: run.bound,
+                    past: run.past,
+                    deviation_1,
+                    cell,
+                });
+            }
+        }
+    }
+    out
+}
+
 /// One value of the sweep and the values it is compared with.
 struct Case {
     prefixed: String,
@@ -153,6 +359,9 @@ struct Case {
     twin: String,
     /// Without the prefixes only.
     twin_with_paren: String,
+    /// With only `( ` in front of the name, for a subshell among the prefixes
+    /// and a follower that starts with a brace expansion.
+    subshell_twin: Option<String>,
     subshell: bool,
     subshell_ok: bool,
     deviation_1: bool,
@@ -272,6 +481,8 @@ fn push_cell(out: &mut Vec<Case>, cell: [usize; 5], rotation: usize, full: bool)
                     prefixed: format!("{front}{prefix}{name}{follower}"),
                     twin: format!("{front}{name}{twin_follower}"),
                     twin_with_paren: format!("{front}{name}{follower}"),
+                    subshell_twin: (subshell && follower.starts_with('{'))
+                        .then(|| format!("{front}( {name}{follower}")),
                     subshell,
                     subshell_ok,
                     deviation_1,
@@ -305,12 +516,18 @@ fn rce_001_asks_the_same_behind_the_prefixes() {
     let mut matched = 0_usize;
     for case in &cases {
         let prefixed = rce.matched_rules(&case.prefixed).contains(&RCE_001);
-        let twin = rce_001(&rce, &mut memo, &case.twin);
         matched += usize::from(prefixed);
-        let gain = prefixed && !twin && !case.deviation_1;
-        let loss = !prefixed
-            && twin
-            && (!case.subshell || (case.subshell_ok && rce_001(&rce, &mut memo, &case.twin_with_paren)));
+        let (twin_value, gain, loss) = if let Some(subshell_twin) = &case.subshell_twin {
+            let twin = rce_001(&rce, &mut memo, subshell_twin);
+            (subshell_twin, prefixed && !twin, !prefixed && twin)
+        } else {
+            let twin = rce_001(&rce, &mut memo, &case.twin);
+            let gain = prefixed && !twin && !case.deviation_1;
+            let loss = !prefixed
+                && twin
+                && (!case.subshell || (case.subshell_ok && rce_001(&rce, &mut memo, &case.twin_with_paren)));
+            (&case.twin, gain, loss)
+        };
         if gain || loss {
             let what = if gain {
                 "matches only with the prefixes"
@@ -320,7 +537,7 @@ fn rce_001_asks_the_same_behind_the_prefixes() {
             mismatches
                 .entry(cell_name(case.cell))
                 .or_default()
-                .push(format!("{what}: {:?} / {:?}", case.prefixed, case.twin));
+                .push(format!("{what}: {:?} / {:?}", case.prefixed, twin_value));
         }
     }
     let total: usize = mismatches.values().map(Vec::len).sum();
@@ -342,6 +559,84 @@ fn rce_001_asks_the_same_behind_the_prefixes() {
         }
     }
     assert_eq!(total, 0, "RCE-001 asks differently behind the prefixes");
+}
+
+#[test]
+fn rce_001_reads_the_prefixes_at_any_count_and_length() {
+    let full = std::env::var_os("B111_SWEEP_FULL").is_some();
+    let rce = RceCheck::new();
+    let mut memo = HashMap::new();
+    let cases = long_cases(full);
+    let mut mismatches: BTreeMap<(Bound, bool), Vec<String>> = BTreeMap::new();
+    let mut counts: BTreeMap<(Bound, bool), (usize, usize)> = BTreeMap::new();
+    for case in &cases {
+        let prefixed = rce.matched_rules(&case.prefixed).contains(&RCE_001);
+        let count = counts.entry((case.bound, case.past)).or_default();
+        count.0 += 1;
+        count.1 += usize::from(prefixed);
+        let twin = rce_001(&rce, &mut memo, &case.twin);
+        let what = if prefixed && !twin && !case.deviation_1 {
+            Some("matches only with the prefixes")
+        } else if !prefixed && twin {
+            Some("matches only without the prefixes")
+        } else {
+            None
+        };
+        if let Some(what) = what {
+            let [h, b, s, _] = case.cell;
+            mismatches.entry((case.bound, case.past)).or_default().push(format!(
+                "{} {what}: {:?} / {:?}",
+                cell_name([h, b, s, 0, 0]),
+                case.prefixed,
+                case.twin
+            ));
+        }
+    }
+    let total: usize = mismatches.values().map(Vec::len).sum();
+    println!(
+        "long prefix runs: {} values, {total} mismatches; values and matches by bound and side {counts:?}",
+        cases.len()
+    );
+    for (key, rows) in &mismatches {
+        println!("{key:?}: {} mismatches", rows.len());
+        for row in rows.iter().take(6) {
+            println!("  {row}");
+        }
+    }
+    assert_eq!(counts.len(), 6, "every bound is met within and past it");
+    assert!(
+        counts
+            .values()
+            .all(|&(values, matches)| matches > 0 && matches < values),
+        "every bound has runs that match and runs that do not"
+    );
+    assert_eq!(total, 0, "RCE-001 asks differently behind long prefix runs");
+}
+
+#[test]
+fn the_long_runs_end_around_the_bounds() {
+    let blank_end = |run: &str| run.ends_with(' ');
+    let separators = |run: &str| run.chars().filter(|c| ";&|`\r\n".contains(*c)).count();
+    for rotation in 0..12 {
+        for run in long_runs(rotation) {
+            assert!(blank_end(&run.run), "{:?}", run.run);
+            let past = usize::from(run.past);
+            match run.bound {
+                Bound::Tokens => {
+                    let tokens = run.run.split(' ').filter(|t| !t.is_empty()).count();
+                    let spaces_in_values = run.run.matches("'a b'").count();
+                    let count = tokens - spaces_in_values;
+                    if run.past {
+                        assert!([B111_TOKENS + 1, 32, 100].contains(&count), "{count} in {:?}", run.run);
+                    } else {
+                        assert_eq!(count, B111_TOKENS, "{:?}", run.run);
+                    }
+                }
+                Bound::Bytes => assert_eq!(run.run.len(), B111_BYTES + past),
+                Bound::Separators => assert_eq!(separators(&run.run), B111_SEPARATORS + past),
+            }
+        }
+    }
 }
 
 #[test]

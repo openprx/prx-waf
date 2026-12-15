@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Query, State},
 };
 use serde::{Deserialize, Serialize};
@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 
 use waf_storage::models::{SemanticObservation, SemanticObservationFilter};
 
+use crate::authz::Access;
 use crate::error::ApiResult;
 use crate::state::AppState;
 
@@ -92,8 +93,10 @@ impl From<SemanticObservation> for ObservationDto {
 /// parameterised storage query.
 pub async fn list_observations(
     State(state): State<Arc<AppState>>,
-    Query(filter): Query<SemanticObservationFilter>,
+    Extension(access): Extension<Access>,
+    Query(mut filter): Query<SemanticObservationFilter>,
 ) -> ApiResult<Json<Value>> {
+    filter.host_codes = access.sites().host_codes();
     let page = filter.page.unwrap_or(1);
     let page_size = filter.page_size.unwrap_or(50);
     let (rows, total) = state.db.query_semantic_observations(&filter).await?;
@@ -153,6 +156,9 @@ mod tests {
             schema_version: 1,
             observations,
             created_at: Utc::now(),
+            primary_family: None,
+            enforce_safe: None,
+            effective_action: None,
         }
     }
 

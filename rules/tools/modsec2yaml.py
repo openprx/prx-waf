@@ -96,6 +96,9 @@ ENGINE_FIELDS = {
     "all",
     "method",
     "path",
+    # `REQUEST_FILENAME` of a rule tagged `xss-perf-disable`: see
+    # XSS_PERF_DISABLE_TAG.
+    "path_xss",
     "path_raw",
     "query",
     "body",
@@ -179,6 +182,7 @@ ENGINE_TRANSFORMS = {
 # that really are one string (`QUERY_STRING`, `REQUEST_BODY`).
 SURFACE_ORDER = [
     "path",
+    "path_xss",
     "path_raw",
     "query",
     "args_get",
@@ -210,6 +214,7 @@ SURFACE_AGGREGATES = [
 # `content_length`, ...) never take part in a composite and are absent.
 FIELD_SURFACES = {
     "path":              ("path",),
+    "path_xss":          ("path_xss",),
     "path_raw":          ("path_raw",),
     "query":             ("query",),
     "body":              ("body",),
@@ -343,8 +348,22 @@ def _sentinel(var: str) -> str:
     return UNMAPPED_PREFIX + (slug or "variable")
 
 
-def map_variables(var_str: str) -> str:
-    """Map a ModSecurity variable list to a single prx-waf field name."""
+# Upstream rule 941010 (`pass,nolog`, so not converted itself) removes
+# `REQUEST_FILENAME` from every rule tagged `xss-perf-disable` when the path
+# holds only letters, digits, `-./_` (`ctl:ruleRemoveTargetByTag`). The engine
+# spells that conditional target `path_xss` and applies the byte test itself
+# (`Surfaces::PATH_XSS` in owasp.rs); the other spellings of the path
+# (`REQUEST_URI`, `REQUEST_BASENAME`, ...) are not removed upstream and stay
+# `path`.
+XSS_PERF_DISABLE_TAG = "xss-perf-disable"
+
+
+def map_variables(var_str: str, filename_field: str = "path") -> str:
+    """Map a ModSecurity variable list to a single prx-waf field name.
+
+    `filename_field` is the field `REQUEST_FILENAME` maps to: `path_xss` for a
+    rule tagged `xss-perf-disable`, `path` otherwise.
+    """
     parts = [p.strip() for p in var_str.strip().strip('"').split("|") if p.strip()]
 
     # `!VAR` removes members from the collection being scanned.  It can only
@@ -355,9 +374,9 @@ def map_variables(var_str: str) -> str:
         return _sentinel(var_str)
 
     if len(positives) == 1:
-        return _single_var_map(positives[0])
+        return _single_var_map(positives[0], filename_field)
 
-    fields = [_single_var_map(p) for p in positives]
+    fields = [_single_var_map(p, filename_field) for p in positives]
 
     # A rule that touches any TX/IP/GEO collection is a CRS bookkeeping rule;
     # the caller drops it wholesale.
@@ -396,7 +415,7 @@ def _var_category(v: str) -> str:
     return FIELD_SURFACE.get(_single_var_map(v), "other")
 
 
-def _single_var_map(v: str) -> str:
+def _single_var_map(v: str, filename_field: str = "path") -> str:
     """Map one ModSecurity variable to an engine field, or to a sentinel."""
     v = v.strip().upper()
 
@@ -418,7 +437,9 @@ def _single_var_map(v: str) -> str:
     # legal, and CRS-930100's pattern is a catalogue of `%2f` / `%c0%af`
     # spellings that only exist before decoding.  Mapping both onto one field
     # forced the engine to pick a single answer for two opposite requirements.
-    if v in ("REQUEST_URI", "REQUEST_FILENAME", "REQUEST_BASENAME", "PATH_INFO"):
+    if v == "REQUEST_FILENAME":
+        return filename_field
+    if v in ("REQUEST_URI", "REQUEST_BASENAME", "PATH_INFO"):
         return "path"
     if v in ("REQUEST_URI_RAW", "REQUEST_LINE"):
         return "path_raw"
@@ -1308,7 +1329,8 @@ def extract_rule(variables: str, operator_str: str, opts: dict,
                 break
 
     # field mapping
-    field = map_variables(variables)
+    perf_disable = any(tag.lower() == XSS_PERF_DISABLE_TAG for tag in tags)
+    field = map_variables(variables, "path_xss" if perf_disable else "path")
 
     # Skip TX-only fields (internal ModSec vars, not request data)
     if field == "tx":

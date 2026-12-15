@@ -281,7 +281,7 @@ impl Event {
                 assert_eq!(status, 403, "{decision:?}");
                 true
             }
-            WafAction::LogOnly | WafAction::Redirect { .. } => false,
+            WafAction::LogOnly | WafAction::Redirect { .. } | WafAction::Respond { .. } => false,
         };
         let result = decision.result.as_ref();
         Some(Self {

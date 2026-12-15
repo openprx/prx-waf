@@ -2,10 +2,10 @@
 
 > ## NOT LOADED — this directory is documentation, not configuration
 >
-> The running proxy loads exactly one rule directory, `rules/owasp-crs/`, from a
-> hardcoded path (`crates/waf-engine/src/checks/owasp.rs:53`). **A YAML file
-> you drop here will never be evaluated**, and there is no setting that changes
-> that. `example.yaml` is an annotated illustration of the rule schema for a
+> The running proxy loads exactly one rule directory, the `[owasp] rules_dir`
+> pack (by default `rules/owasp-crs/`). **A YAML file you drop here will never
+> be evaluated**: `rules_dir` names one pack, and this directory is not one.
+> `example.yaml` is an annotated illustration of the rule schema for a
 > hypothetical shop; it has no `enabled` key, so if the directory ever were
 > loaded, those seven example rules would be enforced on your traffic
 > (`CUSTOM-APP-002` is `critical` on any `.sh` under `/assets/`, and

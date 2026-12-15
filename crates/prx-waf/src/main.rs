@@ -1,7 +1,10 @@
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
+mod backup_cli;
+mod declarative_cli;
 mod upgrade;
 
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -9,11 +12,8 @@ use clap::{Parser, Subcommand};
 use tracing::info;
 use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 
-use gateway::{
-    ChallengeStore, HostRouter, LoadBalancer, LoadBalancerRegistry, ResponseCache, SslManager, TunnelConfig, WafProxy,
-    spawn_health_checker,
-};
-use waf_api::notify_runtime::{MonitoredPool, NotifyRuntime};
+use gateway::{ChallengeStore, HostRouter, LoadBalancerRegistry, ResponseCache, SslManager, TunnelConfig, WafProxy};
+use waf_api::notify_runtime::NotifyRuntime;
 use waf_api::{AppState, start_api_server};
 use waf_common::config::{
     ApiConfig, AppConfig, ConfigError, Http2Config, SecurityConfig, WorkerThreadPlan, WorkerThreadSource,
@@ -24,15 +24,25 @@ use waf_engine::checks::ResponseCheckSet;
 use waf_engine::{
     BUILTIN_BAD_BOTS, BUILTIN_GOOD_BOTS, BotAction, BotCheck, CrowdSecClient, CrowdSecConfig, EnforcementMode,
     ExportFormat, GeoIpService, IpFeedFormat, IpFeedSource, MAX_USER_PATTERNS, OWASPCheck, RuleDescriptor, RuleManager,
-    RuleOverrideSpec, RuleState, RuleToggles, RuntimeContentSecurityConfig, UserBotPattern, WafEngine, WafEngineConfig,
-    XdbUpdater, cache_policy_from_str, export_registry, init_community, init_crowdsec, semantic_rule_inventory,
-    spawn_auto_updater, spawn_ip_feed_sync, validate_user_pattern,
+    RuleOverrideSpec, RulePackStatus, RuleState, RuleToggles, RuntimeContentSecurityConfig, UserBotPattern, WafEngine,
+    WafEngineConfig, XdbUpdater, cache_policy_from_str, export_registry, init_community, init_crowdsec,
+    semantic_rule_inventory, spawn_auto_updater, spawn_ip_feed_sync, validate_user_pattern,
 };
 use waf_storage::Database;
 
+/// `--version`: the workspace version and the commit the binary was built
+/// from (A01).
+static LONG_VERSION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    format!(
+        "{} (commit {})",
+        waf_api::build_info::VERSION,
+        waf_api::build_info::GIT_SHA
+    )
+});
+
 /// PRX-WAF — High-performance Pingora-based Web Application Firewall
 #[derive(Parser, Debug)]
-#[command(name = "prx-waf", version, about)]
+#[command(name = "prx-waf", version = LONG_VERSION.as_str(), about)]
 struct Cli {
     /// Path to configuration file
     #[arg(short, long, default_value = "configs/default.toml")]
@@ -72,7 +82,7 @@ enum Commands {
     /// stats, export, enable, disable, validate)
     #[command(subcommand)]
     Rules(RulesCommands),
-    /// Rule source management (add, remove, sync, …)
+    /// Approved rule pack sources (list, add, remove, update, sync)
     #[command(subcommand)]
     Sources(SourcesCommands),
     /// Bot detection management (list, add, remove, test)
@@ -87,6 +97,99 @@ enum Commands {
     /// Cluster management (status, nodes, token, promote/demote/remove)
     #[command(subcommand)]
     Cluster(ClusterCommands),
+    /// Apply a declarative configuration (sites, backends, rate limits, API
+    /// policy, custom rules, rule overrides, semantic policy) through the
+    /// admin API. Idempotent: a second run changes nothing. Admin API, see
+    /// docs/declarative-config.md
+    Apply {
+        /// A YAML or JSON file, or a directory of them (merged in name order)
+        #[arg(short = 'f', long = "file")]
+        file: PathBuf,
+        /// Also delete what is live but not declared, for every list the
+        /// document has
+        #[arg(long)]
+        prune: bool,
+        /// Show the plan and change nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Write the rate limits of every site whose document carries a
+        /// secret in clear even when nothing else changed (secret rotation)
+        #[arg(long)]
+        rewrite_secrets: bool,
+    },
+    /// Show what `apply` would change and what is live but not declared.
+    /// Admin API, see docs/declarative-config.md
+    Diff {
+        /// A YAML or JSON file, or a directory of them (merged in name order)
+        #[arg(short = 'f', long = "file")]
+        file: PathBuf,
+        /// Output format: text (default) or json
+        #[arg(long, default_value = "text")]
+        format: String,
+        /// Mark undeclared objects as deletions, as `apply --prune` would
+        #[arg(long)]
+        prune: bool,
+        /// Exit with status 2 when the live state is not the document
+        #[arg(long)]
+        exit_code: bool,
+    },
+    /// Print the live configuration as a declarative document (secrets
+    /// masked). Admin API, see docs/declarative-config.md
+    Export {
+        /// Output format: yaml (default) or json
+        #[arg(long, default_value = "yaml")]
+        format: String,
+    },
+    /// Back up the database (a consistent snapshot of every configuration
+    /// table, events on request), the rule pack store and the cluster
+    /// certificates into a new directory with a manifest and SHA-256 digests.
+    /// See docs/disaster-recovery.md
+    Backup {
+        /// The directory to create (must not exist, or be empty)
+        #[arg(short = 'o', long = "output")]
+        output: PathBuf,
+        /// Also back up request and event data (attack logs, security events,
+        /// statistics, observations)
+        #[arg(long)]
+        include_events: bool,
+        /// Database only: no rule pack store, no cluster certificates
+        #[arg(long)]
+        skip_files: bool,
+    },
+    /// Restore a backup made by `prx-waf backup`: verify every digest, refuse a
+    /// schema that is not this binary's, then load every table in one
+    /// transaction. Stop the WAF nodes first. See docs/disaster-recovery.md
+    Restore {
+        /// The backup directory
+        #[arg(short = 'i', long = "input")]
+        input: PathBuf,
+        /// Restore into a database that already holds data: the backed-up
+        /// tables and the sessions are replaced, files are moved aside
+        #[arg(long)]
+        replace: bool,
+        /// Restore a backup of an older schema into an empty database and run
+        /// this binary's newer migrations afterwards
+        #[arg(long)]
+        allow_migrate: bool,
+        /// Restore although `MASTER_KEY` is not the key of the backup (encrypted
+        /// secrets must then be re-entered)
+        #[arg(long)]
+        allow_other_master_key: bool,
+        /// Database only: leave the rule pack store and cluster files alone
+        #[arg(long)]
+        skip_files: bool,
+        /// Verify and show the plan; change nothing
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Print the version and capability manifest: version, commit, CRS rule
+    /// counts, Lane 2 rule keys and mode, and the status of unfinished
+    /// features, for the configuration given with --config
+    Info {
+        /// Output format: text (default) or json
+        #[arg(long, default_value = "text")]
+        format: String,
+    },
 }
 
 // ── Community sub-commands ────────────────────────────────────────────────────
@@ -107,8 +210,15 @@ enum CommunityCommands {
 /// Cluster management sub-commands
 #[derive(Subcommand, Debug)]
 enum ClusterCommands {
-    /// Show cluster status (role, term, nodes, health)
-    Status,
+    /// Show cluster status: the configuration, and with an admin token the
+    /// live policy view of the running node (every node's acknowledged policy
+    /// generation and digest per kind, from `GET /api/cluster/policy`)
+    Status {
+        /// Admin API token (JWT). Defaults to the `PRX_WAF_ADMIN_TOKEN`
+        /// environment variable, which keeps it out of the process list.
+        #[arg(long)]
+        token: Option<String>,
+    },
     /// List cluster nodes and their roles
     Nodes,
     /// Cluster join-token management
@@ -239,18 +349,19 @@ enum RulesCommands {
         #[arg(long)]
         log_only: bool,
     },
-    /// Not implemented — prints how to make an override take effect and exits
-    /// non-zero
+    /// Compile the CRS pack in force again from disk and swap it in, on the
+    /// running process (admin API; `PRX_WAF_ADMIN_TOKEN`)
     Reload,
     /// Validate a rule file without loading it
     Validate {
         /// Path to the rule file
         path: PathBuf,
     },
-    /// Not implemented — prints where a rule can actually be added and exits
-    /// non-zero
+    /// Install a signed rule pack on the running process: a directory, a
+    /// `.tar` / `.tar.zst` file, or an approved source URL. Prints the diff;
+    /// nothing changes until `rules approve` (admin API; `PRX_WAF_ADMIN_TOKEN`)
     Import {
-        /// File path or HTTP(S) URL
+        /// Pack directory, archive file, or approved source URL
         source: String,
     },
     /// Write the enforced rule inventory to stdout as YAML or JSON — the same
@@ -264,9 +375,39 @@ enum RulesCommands {
         #[arg(long)]
         host: Option<String>,
     },
-    /// Not implemented — prints why remote rule feeds are refused and exits
-    /// non-zero
-    Update,
+    /// Fetch and install the pack of an approved source, or of every source
+    /// (admin API; `PRX_WAF_ADMIN_TOKEN`)
+    Update {
+        /// Source name (all sources when omitted)
+        source: Option<String>,
+    },
+    /// Show the pack in force, the canary, installed packs and the history
+    /// (admin API; `PRX_WAF_ADMIN_TOKEN`)
+    Packs,
+    /// Put an installed pack in force (admin API; `PRX_WAF_ADMIN_TOKEN`)
+    Approve {
+        /// The pack's digest (`sha256:…` or the hex)
+        digest: String,
+    },
+    /// Run an installed pack on a share of requests or on chosen sites
+    /// before approving it (admin API; `PRX_WAF_ADMIN_TOKEN`)
+    Canary {
+        /// The pack's digest (`sha256:…` or the hex)
+        digest: String,
+        /// Share of requests, 0 to 100
+        #[arg(long, default_value_t = 0)]
+        percent: u8,
+        /// Host code whose every request runs the canary (repeatable)
+        #[arg(long = "site")]
+        sites: Vec<String>,
+    },
+    /// Put the canary in force (admin API; `PRX_WAF_ADMIN_TOKEN`)
+    Promote,
+    /// Stop the canary (admin API; `PRX_WAF_ADMIN_TOKEN`)
+    Abort,
+    /// Put back the pack in force before the last approval (admin API;
+    /// `PRX_WAF_ADMIN_TOKEN`)
+    Rollback,
     /// Search the enforced rules by id, name, category, or source file
     Search {
         /// Case-insensitive substring, matched against id, CRS id, name,
@@ -300,32 +441,31 @@ enum RulesCommands {
 
 // ── Sources sub-commands ──────────────────────────────────────────────────────
 
-/// Rule source sub-commands
+/// Approved rule pack sources (B03). Every sub-command but a `list` without
+/// a token calls the admin API of the running process with the admin JWT in
+/// `PRX_WAF_ADMIN_TOKEN`.
 #[derive(Subcommand, Debug)]
 enum SourcesCommands {
-    /// List configured rule sources
+    /// List the approved sources
     List,
-    /// Add a remote rule source
+    /// Approve a source URL (https, or http to a loopback address)
     Add {
-        /// Source name
+        /// Source name, `[A-Za-z0-9_-]`
         name: String,
-        /// Remote URL
+        /// The exact URL a pack is fetched from
         url: String,
-        /// Format: yaml | modsec | json
-        #[arg(long, default_value = "yaml")]
-        format: String,
     },
-    /// Remove a rule source by name
+    /// Withdraw a source added through the API
     Remove {
         /// Source name
         name: String,
     },
-    /// Fetch latest rules from a source (or all sources)
+    /// Fetch and install the pack of one source (or of every source)
     Update {
-        /// Source name (optional — all sources if omitted)
+        /// Source name (all sources when omitted)
         name: Option<String>,
     },
-    /// Sync all configured sources
+    /// Fetch and install the pack of every source
     Sync,
 }
 
@@ -411,6 +551,15 @@ fn main() -> anyhow::Result<()> {
     // stderr. Every other command keeps logging to stdout.
     if matches!(&cli.command, Commands::Rules(RulesCommands::Export { .. }))
         || matches!(&cli.command, Commands::Rules(RulesCommands::Semantic { format, .. }) if format.trim().eq_ignore_ascii_case("json"))
+        || matches!(&cli.command, Commands::Info { .. })
+        || matches!(
+            &cli.command,
+            Commands::Apply { .. }
+                | Commands::Diff { .. }
+                | Commands::Export { .. }
+                | Commands::Backup { .. }
+                | Commands::Restore { .. }
+        )
     {
         tracing_subscriber::registry()
             .with(
@@ -500,6 +649,79 @@ fn main() -> anyhow::Result<()> {
         }
         Commands::Cluster(sub) => {
             run_cluster_cmd(sub, &config)?;
+        }
+        Commands::Info { format } => {
+            print_manifest(&config, &cli.config, &format)?;
+        }
+        Commands::Apply {
+            file,
+            prune,
+            dry_run,
+            rewrite_secrets,
+        } => {
+            declarative_cli::run_apply(
+                &config,
+                &file,
+                declarative_cli::ApplyOptions {
+                    prune,
+                    dry_run,
+                    rewrite_secrets,
+                },
+            )?;
+        }
+        Commands::Diff {
+            file,
+            format,
+            prune,
+            exit_code,
+        } => {
+            let in_sync = declarative_cli::run_diff(&config, &file, &format, prune)?;
+            if exit_code && !in_sync {
+                std::process::exit(2);
+            }
+        }
+        Commands::Export { format } => {
+            declarative_cli::run_export(&config, &format)?;
+        }
+        Commands::Backup {
+            output,
+            include_events,
+            skip_files,
+        } => {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(backup_cli::run_backup(
+                    &config,
+                    &backup_cli::BackupOptions {
+                        output,
+                        include_events,
+                        skip_files,
+                    },
+                ))?;
+        }
+        Commands::Restore {
+            input,
+            replace,
+            allow_migrate,
+            allow_other_master_key,
+            skip_files,
+            dry_run,
+        } => {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(backup_cli::run_restore(
+                    &config,
+                    &backup_cli::RestoreOptions {
+                        input,
+                        replace,
+                        allow_migrate,
+                        allow_other_master_key,
+                        skip_files,
+                        dry_run,
+                    },
+                ))?;
         }
     }
 
@@ -696,23 +918,21 @@ async fn run_rules_cmd(cmd: RulesCommands, config: &AppConfig) -> anyhow::Result
         }
 
         RulesCommands::Reload => {
-            let api = admin_api_origin(&config.api.listen_addr);
-            anyhow::bail!(
-                "`rules reload` is not implemented — nothing was reloaded, and no running process \
-                 was contacted.\n\
-                 There is nothing here to reload. A serving `prx-waf run` compiles its OWASP CRS \
-                 set once at startup from `rules/owasp-crs/` and never re-reads those files, and \
-                 it keeps its operator overrides in its own memory, rebuilt from the database. \
-                 This command holds neither.\n\n\
-                 To apply `rules enable` / `rules disable` (or any out-of-band edit of \
-                 `rule_overrides`) to a running proxy:\n\
-                 \x20 curl -X POST {api}/api/rules/reload -H 'Authorization: Bearer <admin JWT>'\n\
-                 That endpoint rebuilds the override layer in place, with no dropped connections, \
-                 and reports how many rules ended up disabled or log-only. The Admin UI does the \
-                 same on every rule change.\n\n\
-                 To pick up an edited file under `rules/owasp-crs/`, restart the process: the CRS \
-                 automata are built at startup and are not rebuilt under live traffic.\n\n\
-                 {RULE_SOURCES_ARE_CLI_ONLY}"
+            let body = admin_call(config, "POST", "/api/rule-packs/reload", None)?;
+            let data = body.get("data").cloned().unwrap_or_default();
+            println!(
+                "CRS pack in force recompiled from disk: {} ({} request + {} response rules).",
+                json_str(&data, "digest"),
+                data.get("request_rules")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0),
+                data.get("response_rules")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0),
+            );
+            println!(
+                "Operator overrides are kept. To apply `rules enable` / `rules disable` alone, \
+                 POST /api/rules/reload."
             );
         }
 
@@ -731,26 +951,21 @@ async fn run_rules_cmd(cmd: RulesCommands, config: &AppConfig) -> anyhow::Result
         }
 
         RulesCommands::Import { source } => {
-            let api = admin_api_origin(&config.api.listen_addr);
-            anyhow::bail!(
-                "`rules import` is not implemented — nothing was imported, nothing was written to \
-                 disk or to the database, and no running process was contacted.\n\
-                 What it did was parse {source} into a rule registry this command owned, print a \
-                 count, and exit, discarding every rule it had just read. There is no store behind \
-                 it: `[rules]`, the section it read, is not consulted by the serving process at \
-                 all.\n\n\
-                 To check that a rule file parses — which is all this command ever really did:\n\
-                 \x20 prx-waf rules validate {source}\n\n\
-                 To add a detection this WAF actually enforces:\n\
-                 \x20 * an OWASP CRS rule: put the YAML file under `rules/owasp-crs/` on every \
-                 node and restart. That directory is a hardcoded path compiled once at startup — \
-                 there is no import step for it and no live reload.\n\
-                 \x20 * anything operator-managed (custom rules, IP/URL lists, bot patterns, \
-                 sensitive-data patterns): POST it to the admin API, which stores it and applies \
-                 it immediately, e.g.\n\
-                 \x20     curl -X POST {api}/api/custom-rules -H 'Authorization: Bearer <admin \
-                 JWT>' -H 'Content-Type: application/json' -d @rule.json\n\n\
-                 {RULE_SOURCES_ARE_CLI_ONLY}"
+            let body = if source.starts_with("https://") || source.starts_with("http://") {
+                let request = serde_json::json!({ "url": source });
+                admin_call(
+                    config,
+                    "POST",
+                    "/api/rule-packs/fetch",
+                    Some(JsonOrBytes::Json(&request)),
+                )?
+            } else {
+                let archive = read_pack_source(std::path::Path::new(&source))?;
+                admin_call(config, "POST", "/api/rule-packs", Some(JsonOrBytes::Bytes(&archive)))?
+            };
+            print!(
+                "{}",
+                render_stage_report(body.get("data").unwrap_or(&serde_json::Value::Null))
             );
         }
 
@@ -784,48 +999,41 @@ async fn run_rules_cmd(cmd: RulesCommands, config: &AppConfig) -> anyhow::Result
             }
         }
 
-        RulesCommands::Update => {
-            let api = admin_api_origin(&config.api.listen_addr);
-            let configured = if config.rules.sources.is_empty() {
-                "There are no `[[rules.sources]]` entries in this config, so it had nothing to \
-                 fetch in any case."
-                    .to_owned()
-            } else {
-                let rows: Vec<String> = config
-                    .rules
-                    .sources
-                    .iter()
-                    .map(|src| {
-                        let location = src.url.as_deref().or(src.path.as_deref()).unwrap_or("(none)");
-                        format!("   {:<20} {location}", src.name)
-                    })
-                    .collect();
-                format!(
-                    "The entries it would have fetched (inert — nothing but this message and \
-                     `sources list` reads them):\n{}",
-                    rows.join("\n")
-                )
-            };
-            anyhow::bail!(
-                "`rules update` is not implemented — nothing was fetched, nothing was written, and \
-                 no running process was contacted.\n\
-                 What it did was download every `[[rules.sources]]` URL into a rule registry this \
-                 command owned, print a count per source, and exit, discarding all of it. \
-                 {configured}\n\n\
-                 It is withheld rather than merely unfinished. A remote rule feed is a supply \
-                 chain: whoever controls that URL controls what this WAF detects, and a single \
-                 fetched rule is enough to turn it into a deny-all (a `.*` pattern on every \
-                 request) or to quietly retire a detection class. Pinning, signature verification \
-                 and review-before-apply are not designed yet, so the fetch does not happen at all \
-                 rather than happening unchecked.\n\n\
-                 To change what this WAF enforces today:\n\
-                 \x20 * OWASP CRS: edit or add YAML under `rules/owasp-crs/` and restart.\n\
-                 \x20 * operator-managed rules: use the admin API at {api} (or the Admin UI) — \
-                 those take effect immediately.\n\
-                 \x20 * to switch one CRS rule off or down: `prx-waf rules disable <id>` \
-                 [--log-only], then `curl -X POST {api}/api/rules/reload`.\n\n\
-                 {RULE_SOURCES_ARE_CLI_ONLY}"
+        RulesCommands::Update { source } => {
+            fetch_sources(config, source.as_deref())?;
+        }
+
+        RulesCommands::Packs => {
+            let body = admin_call(config, "GET", "/api/rule-packs", None)?;
+            print!(
+                "{}",
+                render_rule_packs(body.get("data").unwrap_or(&serde_json::Value::Null))
             );
+        }
+
+        RulesCommands::Approve { digest } => {
+            let path = format!("/api/rule-packs/{}/approve", digest_path(&digest)?);
+            let body = admin_call(config, "POST", &path, None)?;
+            print_action(&body);
+        }
+
+        RulesCommands::Canary { digest, percent, sites } => {
+            let path = format!("/api/rule-packs/{}/canary", digest_path(&digest)?);
+            let request = serde_json::json!({ "percent": percent, "sites": sites });
+            let body = admin_call(config, "POST", &path, Some(JsonOrBytes::Json(&request)))?;
+            print_action(&body);
+        }
+
+        RulesCommands::Promote => {
+            print_action(&admin_call(config, "POST", "/api/rule-packs/canary/promote", None)?);
+        }
+
+        RulesCommands::Abort => {
+            print_action(&admin_call(config, "POST", "/api/rule-packs/canary/abort", None)?);
+        }
+
+        RulesCommands::Rollback => {
+            print_action(&admin_call(config, "POST", "/api/rule-packs/rollback", None)?);
         }
 
         RulesCommands::Search { query, host } => {
@@ -861,10 +1069,27 @@ async fn run_rules_cmd(cmd: RulesCommands, config: &AppConfig) -> anyhow::Result
 
             println!("Rule statistics — scope: {}", scope_label(host.as_deref()));
             println!("{}", "-".repeat(60));
+            let pack = checker.pack();
             println!(
-                "  Declared:  {:>5}  (rules read from rules/owasp-crs/)",
-                summary.attempted
+                "  Pack:      {} ({}, {}, status {})",
+                pack.path
+                    .as_ref()
+                    .map_or_else(|| pack.source.as_str().to_owned(), |p| p.display().to_string()),
+                pack.digest.as_deref().unwrap_or("no digest"),
+                pack.manifest
+                    .as_ref()
+                    .map_or("no manifest", |m| m.upstream.as_deref().unwrap_or(m.name.as_str())),
+                pack.status
             );
+            match config.rules.dir_problem() {
+                Some(problem) => println!("  Rules dir: {problem}"),
+                None => {
+                    if let Some(dir) = &config.rules.dir {
+                        println!("  Rules dir: {}", dir.display());
+                    }
+                }
+            }
+            println!("  Declared:  {:>5}  (rules read from the rule pack)", summary.attempted);
             println!(
                 "  Enforced:  {:>5}  (compiled into a matcher this WAF runs)",
                 rules.len()
@@ -873,7 +1098,7 @@ async fn run_rules_cmd(cmd: RulesCommands, config: &AppConfig) -> anyhow::Result
                 "  Rejected:  {:>5}  (declared but not enforced){}",
                 summary.rejected.len(),
                 if summary.used_embedded_fallback {
-                    "; the minimal embedded rule set was substituted"
+                    "; the minimal embedded rule pack is selected"
                 } else {
                     ""
                 }
@@ -910,6 +1135,72 @@ async fn run_rules_cmd(cmd: RulesCommands, config: &AppConfig) -> anyhow::Result
         }
     }
 
+    Ok(())
+}
+
+// ── Version and capability manifest ───────────────────────────────────────────
+
+/// The manifest of this build for `config` (A01), as `prx-waf info` prints it
+/// and `GET /api/system/manifest` answers it.
+fn build_manifest(config: &AppConfig, config_path: &str) -> anyhow::Result<waf_engine::CapabilityManifest> {
+    let owasp = OWASPCheck::from_config(&config.owasp);
+    let content_security = RuntimeContentSecurityConfig::compile(&config.content_security)
+        .map_err(|e| anyhow::anyhow!("[content_security] does not compile: {e}"))?;
+    Ok(waf_engine::CapabilityManifest::build(
+        waf_api::build_info::VERSION,
+        waf_api::build_info::git_sha(),
+        config_path,
+        &owasp,
+        &content_security,
+    ))
+}
+
+fn print_manifest(config: &AppConfig, config_path: &str, format: &str) -> anyhow::Result<()> {
+    let manifest = build_manifest(config, config_path)?;
+    match format.trim().to_ascii_lowercase().as_str() {
+        "json" => println!("{}", serde_json::to_string_pretty(&manifest)?),
+        "text" => {
+            let crs = &manifest.crs;
+            let lane2 = &manifest.lane2;
+            let mode = |m: &waf_engine::Lane2Mode| {
+                format!(
+                    "{}, {}, rollout {} bps, {} rule keys on",
+                    if m.enabled { "enabled" } else { "disabled" },
+                    m.enforcement_mode,
+                    m.rollout_bps,
+                    m.rules_on
+                )
+            };
+            println!("prx-waf {} (commit {})", manifest.version, waf_api::build_info::GIT_SHA);
+            println!();
+            println!(
+                "OWASP CRS pack: {} — {} declared, {} compiled ({} request, {} response), {} not enforced",
+                crs.upstream.as_deref().unwrap_or("no pack.toml"),
+                crs.declared,
+                crs.compiled,
+                crs.request_rules,
+                crs.response_rules,
+                crs.rejected
+            );
+            if let (Some(declared), Some(request), Some(response)) =
+                (crs.pack_declared, crs.pack_request_rules, crs.pack_response_rules)
+            {
+                println!("  pack.toml expects at least {declared} declared, {request} request, {response} response");
+            }
+            println!(
+                "Lane 2 semantic rules: {} keys in {} families, {} on / {} off as shipped",
+                lane2.rule_keys, lane2.families, lane2.default_on, lane2.default_off
+            );
+            println!("  without [content_security]: {}", mode(&lane2.compiled_default));
+            println!("  {}: {}", manifest.config_source, mode(&lane2.configured));
+            println!();
+            println!("Not finished (GET /api/system/features):");
+            for feature in &manifest.features {
+                println!("  {}: {}", feature.name, feature.summary);
+            }
+        }
+        other => anyhow::bail!("--format must be text or json, got '{other}'"),
+    }
     Ok(())
 }
 
@@ -1047,59 +1338,403 @@ fn print_semantic_rules(
 fn run_sources_cmd(cmd: SourcesCommands, config: &AppConfig) -> anyhow::Result<()> {
     match cmd {
         SourcesCommands::List => {
-            println!("{:<20} {:<12} URL/Path", "Name", "Type");
+            println!("{:<20} {:<11} URL", "Name", "Origin");
             println!("{}", "-".repeat(80));
-            for src in &config.rules.sources {
-                let type_str = if src.url.is_some() { "remote_url" } else { "local" };
-                let location = src.url.as_deref().or(src.path.as_deref()).unwrap_or("-");
-                println!("{:<20} {:<12} {}", src.name, type_str, location);
-            }
-            if config.rules.enable_builtin_owasp {
-                println!("{:<20} {:<12} (compiled-in)", "builtin-owasp", "builtin");
-            }
-            if config.rules.enable_builtin_bot {
-                println!("{:<20} {:<12} (compiled-in)", "builtin-bot", "builtin");
-            }
-            if config.rules.enable_builtin_scanner {
-                println!("{:<20} {:<12} (compiled-in)", "builtin-scanner", "builtin");
+            if admin_token().is_some() {
+                let body = admin_call(config, "GET", "/api/rule-packs", None)?;
+                let sources = body
+                    .pointer("/data/sources")
+                    .and_then(serde_json::Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                for source in &sources {
+                    let origin = if source.get("configured").and_then(serde_json::Value::as_bool) == Some(true) {
+                        "config"
+                    } else {
+                        "api"
+                    };
+                    println!(
+                        "{:<20} {origin:<11} {}",
+                        json_str(source, "name"),
+                        json_str(source, "url")
+                    );
+                }
+            } else {
+                for source in &config.rule_packs.sources {
+                    println!("{:<20} {:<11} {}", source.name, "config", source.url);
+                }
+                println!();
+                println!(
+                    "Configured sources only. Set PRX_WAF_ADMIN_TOKEN to an admin JWT to list the \
+                     sources the running process approves, those added through the API included."
+                );
             }
         }
-        SourcesCommands::Add { name, url, format } => {
-            anyhow::bail!(
-                "`sources add` is not implemented — nothing was written.\n\
-                 There is no writable rule-source store; `[[rules.sources]]` lives in the config \
-                 file only. Add the entry yourself and restart:\n\n\
-                 \x20 [[rules.sources]]\n\
-                 \x20 name   = \"{name}\"\n\
-                 \x20 url    = \"{url}\"\n\
-                 \x20 format = \"{format}\"\n\n\
-                 {RULE_SOURCES_ARE_CLI_ONLY}"
+        SourcesCommands::Add { name, url } => {
+            let request = serde_json::json!({ "name": name, "url": url });
+            admin_call(
+                config,
+                "POST",
+                "/api/rule-packs/sources",
+                Some(JsonOrBytes::Json(&request)),
+            )?;
+            println!("Source {name} approved: {url}");
+            println!(
+                "Fetch its pack with `prx-waf sources update {name}`; a pack is still installed only when signed by a trusted key."
             );
         }
         SourcesCommands::Remove { name } => {
-            anyhow::bail!(
-                "`sources remove` is not implemented — source '{name}' was not touched.\n\
-                 Delete its `[[rules.sources]]` entry from the config file and restart.\n\n\
-                 {RULE_SOURCES_ARE_CLI_ONLY}"
-            );
+            let path = format!("/api/rule-packs/sources/{}", url_segment(&name)?);
+            admin_call(config, "DELETE", &path, None)?;
+            println!("Source {name} withdrawn. Packs installed from it stay installed.");
         }
-        SourcesCommands::Update { name } => {
-            let which = name.as_deref().unwrap_or("all sources");
-            anyhow::bail!(
-                "`sources update` is not implemented — '{which}' was not fetched.\n\
-                 {NO_REMOTE_RULE_FETCH}\n\n\
-                 {RULE_SOURCES_ARE_CLI_ONLY}"
-            );
-        }
-        SourcesCommands::Sync => {
-            anyhow::bail!(
-                "`sources sync` is not implemented — nothing was fetched.\n\
-                 {NO_REMOTE_RULE_FETCH}\n\n\
-                 {RULE_SOURCES_ARE_CLI_ONLY}"
-            );
-        }
+        SourcesCommands::Update { name } => fetch_sources(config, name.as_deref())?,
+        SourcesCommands::Sync => fetch_sources(config, None)?,
     }
     Ok(())
+}
+
+// ── Rule pack helpers (B03) ───────────────────────────────────────────────────
+
+/// The admin JWT the pack commands send: `PRX_WAF_ADMIN_TOKEN`. Read from
+/// the environment only, so it never appears in a process listing.
+fn admin_token() -> Option<String> {
+    std::env::var("PRX_WAF_ADMIN_TOKEN").ok().filter(|t| !t.is_empty())
+}
+
+/// The admin API to call: `PRX_WAF_ADMIN_URL` (an `http://host:port`
+/// origin, for a job that runs next to the cluster rather than in the WAF's
+/// own pod), else the `[api] listen_addr` of the configuration.
+fn admin_origin(config: &AppConfig) -> anyhow::Result<String> {
+    match std::env::var("PRX_WAF_ADMIN_URL").ok().filter(|u| !u.trim().is_empty()) {
+        Some(url) => {
+            let url = url.trim().trim_end_matches('/');
+            if !url.starts_with("http://") || url["http://".len()..].contains('/') {
+                anyhow::bail!("PRX_WAF_ADMIN_URL must be an origin like http://prx-waf-admin:9527, without a path");
+            }
+            Ok(url.to_owned())
+        }
+        None => Ok(admin_api_origin(&config.api.listen_addr)),
+    }
+}
+
+/// Without `PRX_WAF_ADMIN_TOKEN`: sign in once with `PRX_WAF_ADMIN_USER` and
+/// `PRX_WAF_ADMIN_PASSWORD` (a scheduled job whose token would expire) and
+/// keep the access token for the rest of the run.
+fn login_token(api: &str) -> anyhow::Result<String> {
+    static SESSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    if let Some(token) = SESSION.get() {
+        return Ok(token.clone());
+    }
+    let user = std::env::var("PRX_WAF_ADMIN_USER").ok().filter(|u| !u.is_empty());
+    let password = std::env::var("PRX_WAF_ADMIN_PASSWORD").ok().filter(|p| !p.is_empty());
+    let (Some(user), Some(password)) = (user, password) else {
+        anyhow::bail!(
+            "this command calls the admin API of the running process: set PRX_WAF_ADMIN_TOKEN to an admin JWT \
+             (POST /api/auth/login), or PRX_WAF_ADMIN_USER and PRX_WAF_ADMIN_PASSWORD"
+        );
+    };
+    let body = serde_json::to_vec(&serde_json::json!({ "username": user, "password": password }))?;
+    let answer = http_json(api, "POST", "/api/auth/login", "", Some(("application/json", &body)))
+        .map_err(|e| anyhow::anyhow!("sign-in as {user} failed: {e}"))?;
+    let token = answer
+        .pointer("/data/access_token")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("sign-in as {user} answered no access token"))?
+        .to_owned();
+    Ok(SESSION.get_or_init(|| token).clone())
+}
+
+/// A request body for [`admin_call`].
+#[derive(Clone, Copy)]
+enum JsonOrBytes<'a> {
+    Json(&'a serde_json::Value),
+    Bytes(&'a [u8]),
+}
+
+/// Call the admin API of the process configured in `config`.
+fn admin_call(
+    config: &AppConfig,
+    method: &str,
+    path: &str,
+    body: Option<JsonOrBytes<'_>>,
+) -> anyhow::Result<serde_json::Value> {
+    let api = admin_origin(config)?;
+    let token = match admin_token() {
+        Some(token) => token,
+        None => login_token(&api)?,
+    };
+    let encoded;
+    let body = match body {
+        Some(JsonOrBytes::Json(value)) => {
+            encoded = serde_json::to_vec(value)?;
+            Some(("application/json", encoded.as_slice()))
+        }
+        Some(JsonOrBytes::Bytes(bytes)) => Some(("application/octet-stream", bytes)),
+        None => None,
+    };
+    http_json(&api, method, path, &token, body)
+}
+
+/// A pack path as an archive: a directory is packed as a tar archive of its
+/// files (top level and `data/`), a file is sent as it is.
+fn read_pack_source(path: &std::path::Path) -> anyhow::Result<Vec<u8>> {
+    let max = waf_common::rule_packs::MAX_MAX_PACK_BYTES;
+    if path.is_dir() {
+        let files = waf_engine::rule_pack::archive::read_directory(path, max)
+            .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+        return waf_engine::rule_pack::archive::write_tar(&files).map_err(|e| anyhow::anyhow!("{e}"));
+    }
+    let bytes = std::fs::read(path).map_err(|e| anyhow::anyhow!("cannot read {}: {e}", path.display()))?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max {
+        anyhow::bail!("{} is larger than {max} bytes", path.display());
+    }
+    Ok(bytes)
+}
+
+/// The path segment of a digest given as `sha256:<hex>` or as the hex.
+fn digest_path(digest: &str) -> anyhow::Result<String> {
+    let hex = digest.strip_prefix("sha256:").unwrap_or(digest);
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        anyhow::bail!("{digest:?} is not a pack digest (sha256: and 64 hex characters)");
+    }
+    Ok(hex.to_ascii_lowercase())
+}
+
+/// A source name as a path segment.
+fn url_segment(name: &str) -> anyhow::Result<&str> {
+    waf_common::rule_packs::validate_source_name(name).map_err(|e| anyhow::anyhow!(e))?;
+    Ok(name)
+}
+
+/// Fetch and install the pack of source `name`, or of every source.
+fn fetch_sources(config: &AppConfig, name: Option<&str>) -> anyhow::Result<()> {
+    let names: Vec<String> = if let Some(name) = name {
+        vec![name.to_owned()]
+    } else {
+        let body = admin_call(config, "GET", "/api/rule-packs", None)?;
+        body.pointer("/data/sources")
+            .and_then(serde_json::Value::as_array)
+            .map(|list| list.iter().map(|s| json_str(s, "name")).collect())
+            .unwrap_or_default()
+    };
+    if names.is_empty() {
+        println!("No approved source. Add one with `prx-waf sources add <name> <url>` or [[rule_packs.sources]].");
+        return Ok(());
+    }
+    let mut failed = 0usize;
+    for name in &names {
+        let request = serde_json::json!({ "source": name });
+        match admin_call(
+            config,
+            "POST",
+            "/api/rule-packs/fetch",
+            Some(JsonOrBytes::Json(&request)),
+        ) {
+            Ok(body) => {
+                println!("== {name}");
+                print!(
+                    "{}",
+                    render_stage_report(body.get("data").unwrap_or(&serde_json::Value::Null))
+                );
+            }
+            Err(e) => {
+                failed = failed.saturating_add(1);
+                eprintln!("== {name}: {e}");
+            }
+        }
+    }
+    if failed > 0 {
+        anyhow::bail!(
+            "{failed} of {} source(s) failed; the pack in force is unchanged",
+            names.len()
+        );
+    }
+    Ok(())
+}
+
+fn json_str(value: &serde_json::Value, key: &str) -> String {
+    match value.get(key) {
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(serde_json::Value::Null) | None => "-".to_owned(),
+        Some(other) => other.to_string(),
+    }
+}
+
+/// The answer of an install, for the terminal.
+fn render_stage_report(data: &serde_json::Value) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let pack = data.get("pack").unwrap_or(&serde_json::Value::Null);
+    let diff = data.get("diff").unwrap_or(&serde_json::Value::Null);
+    let count = |v: &serde_json::Value, k: &str| v.get(k).and_then(serde_json::Value::as_u64).unwrap_or(0);
+    let _ = writeln!(
+        out,
+        "Installed {} {} ({}), signed by {}, waiting for approval.",
+        json_str(pack, "name"),
+        json_str(pack, "version"),
+        json_str(pack, "digest"),
+        pack.get("signer")
+            .and_then(serde_json::Value::as_str)
+            .map_or_else(|| "NO TRUSTED KEY (allow_unsigned)".to_owned(), |k| format!("key {k}")),
+    );
+    if data.get("already_installed").and_then(serde_json::Value::as_bool) == Some(true) {
+        let _ = writeln!(out, "  (this pack was installed before)");
+    }
+    let current = diff.get("current").unwrap_or(&serde_json::Value::Null);
+    let candidate = diff.get("candidate").unwrap_or(&serde_json::Value::Null);
+    let _ = writeln!(
+        out,
+        "  Compiled: {} request + {} response rules (in force: {} + {}).",
+        count(candidate, "request_rules"),
+        count(candidate, "response_rules"),
+        count(current, "request_rules"),
+        count(current, "response_rules"),
+    );
+    for (label, list, total) in [
+        ("added", "added", "added_count"),
+        ("removed", "removed", "removed_count"),
+        ("changed", "changed", "changed_count"),
+    ] {
+        let ids: Vec<String> = diff
+            .get(list)
+            .and_then(serde_json::Value::as_array)
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+            .unwrap_or_default();
+        let shown = ids.iter().take(20).cloned().collect::<Vec<_>>().join(", ");
+        let more = if ids.len() > 20 { ", …" } else { "" };
+        let _ = writeln!(out, "  {label}: {} {shown}{more}", count(diff, total));
+    }
+    if let Some(data_changed) = diff.get("data_changed").and_then(serde_json::Value::as_array)
+        && !data_changed.is_empty()
+    {
+        let names: Vec<&str> = data_changed.iter().filter_map(serde_json::Value::as_str).collect();
+        let _ = writeln!(out, "  wordlists changed: {}", names.join(", "));
+    }
+    if let Some(ignored) = data.get("ignored").and_then(serde_json::Value::as_array)
+        && !ignored.is_empty()
+    {
+        let names: Vec<&str> = ignored.iter().filter_map(serde_json::Value::as_str).collect();
+        let _ = writeln!(out, "  not installed (not in the manifest): {}", names.join(", "));
+    }
+    let _ = writeln!(
+        out,
+        "Next: `prx-waf rules approve {0}`, or `prx-waf rules canary {0} --percent 10` first.",
+        json_str(pack, "digest")
+    );
+    out
+}
+
+/// `GET /api/rule-packs`, for the terminal.
+fn render_rule_packs(data: &serde_json::Value) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let count = |v: &serde_json::Value, k: &str| v.get(k).and_then(serde_json::Value::as_u64).unwrap_or(0);
+    let running = |out: &mut String, label: &str, v: &serde_json::Value| {
+        let _ = writeln!(
+            out,
+            "{label}: {} {} {} [{}] — {} request + {} response rules, {} evaluations, {} detections",
+            json_str(v, "digest"),
+            json_str(v, "name"),
+            json_str(v, "version"),
+            json_str(v, "origin"),
+            count(v, "request_rules"),
+            count(v, "response_rules"),
+            count(v, "evaluations"),
+            count(v, "detections"),
+        );
+    };
+    running(
+        &mut out,
+        "In force",
+        data.get("active").unwrap_or(&serde_json::Value::Null),
+    );
+    if data.get("enabled").and_then(serde_json::Value::as_bool) != Some(true) {
+        let _ = writeln!(
+            out,
+            "Installing packs is off: set [rule_packs] store_dir and trusted_keys."
+        );
+        return out;
+    }
+    match data.get("canary").and_then(serde_json::Value::as_array) {
+        Some(pair) => {
+            if let Some(slot) = pair.first() {
+                running(&mut out, "Canary", slot);
+            }
+            if let Some(split) = pair.get(1) {
+                let _ = writeln!(out, "  split: {split}");
+            }
+        }
+        None => {
+            let _ = writeln!(out, "Canary: none");
+        }
+    }
+    match data.get("rollback_to") {
+        Some(serde_json::Value::Null) | None => {
+            let _ = writeln!(out, "Rollback: nothing to roll back to");
+        }
+        Some(serde_json::Value::String(d)) => {
+            let _ = writeln!(out, "Rollback to: {d}");
+        }
+        Some(_) => {
+            let _ = writeln!(out, "Rollback to: the [owasp] rules_dir pack");
+        }
+    }
+    let _ = writeln!(out, "Installed packs:");
+    for pack in data
+        .get("packs")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let _ = writeln!(
+            out,
+            "  {} {} {} [{}] by {} from {}",
+            json_str(pack, "digest"),
+            json_str(pack, "name"),
+            json_str(pack, "version"),
+            json_str(pack, "state"),
+            json_str(pack, "installed_by"),
+            json_str(pack, "origin"),
+        );
+    }
+    let _ = writeln!(out, "Recent actions:");
+    for event in data
+        .get("history")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .take(10)
+    {
+        let _ = writeln!(
+            out,
+            "  {} {} {} {} {}",
+            count(event, "at"),
+            json_str(event, "actor"),
+            json_str(event, "action"),
+            json_str(event, "digest"),
+            json_str(event, "detail"),
+        );
+    }
+    out
+}
+
+/// The answer of approve, canary, promote, abort or rollback.
+fn print_action(body: &serde_json::Value) {
+    let data = body.get("data").unwrap_or(&serde_json::Value::Null);
+    let pack = |k: &str| match data.get(k) {
+        Some(serde_json::Value::String(d)) => d.clone(),
+        _ => "the [owasp] rules_dir pack".to_owned(),
+    };
+    println!(
+        "{}: in force now {} (before: {}).",
+        json_str(data, "action"),
+        pack("active"),
+        pack("previous")
+    );
+    if let Some(canary) = data.get("canary").and_then(serde_json::Value::as_str) {
+        println!("Canary: {canary}");
+    }
 }
 
 /// What every mutating `rules` sub-command has to say.
@@ -1109,9 +1744,11 @@ fn run_sources_cmd(cmd: SourcesCommands, config: &AppConfig) -> anyhow::Result<(
 /// Saying "disabled" without saying this is how an operator ends up believing a
 /// rule is off when it is still blocking.
 const RULE_OVERRIDE_RELOAD_NOTE: &str = "A running proxy keeps its current override snapshot until it reloads. Apply it with \
-     `POST /api/rules/reload` (or `POST /api/reload`), or restart the process. Changes made \
-     through the Admin UI / `POST /api/rules/overrides` take effect immediately and need none of \
-     this.";
+     `POST /api/rules/reload` (or `POST /api/reload`) with an administrator's token, or restart \
+     the process. Changes made through the Admin UI / `POST /api/rules/overrides` take effect \
+     immediately and need none of this. In a cluster only the main node accepts these routes (a \
+     worker answers 409), and overrides are not synced to workers: a worker reads them from its \
+     own database when it restarts.";
 
 /// Which scope a `rules` read is reporting on, spelled the one way.
 fn scope_label(host: Option<&str>) -> String {
@@ -1207,20 +1844,33 @@ where
 /// operator thinks it is. `None` when the whole declared set is enforced.
 fn degraded_warning(checker: &OWASPCheck) -> Option<String> {
     let summary = checker.load_summary();
-    if !summary.is_degraded() {
+    let pack = checker.pack();
+    if !summary.is_degraded() && pack.status == RulePackStatus::Complete {
         return None;
     }
-    Some(format!(
+    let mut text = format!(
         "WARNING: {} of {} declared rule(s) are NOT enforced ({} unreadable source(s)){}.",
         summary.rejected.len(),
         summary.attempted,
         summary.source_errors.len(),
         if summary.used_embedded_fallback {
-            "; the minimal embedded rule set was substituted"
+            "; the minimal embedded rule pack is selected ([owasp] rule_pack = \"minimal\")"
         } else {
             ""
         }
-    ))
+    );
+    if matches!(pack.status, RulePackStatus::Degraded | RulePackStatus::Missing) {
+        let _ = write!(
+            text,
+            "\nWARNING: rule pack {} is {}: {}",
+            pack.path
+                .as_ref()
+                .map_or_else(|| "-".to_owned(), |p| p.display().to_string()),
+            pack.status,
+            pack.problems.join("; ")
+        );
+    }
+    Some(text)
 }
 
 /// [`degraded_warning`] on stdout, for the reads that print a report there.
@@ -1252,17 +1902,17 @@ fn admin_api_origin(listen_addr: &str) -> String {
 /// `info`, `search`, `stats` — answers "what is this WAF enforcing" and not
 /// "what is in some file".
 ///
-/// [`OWASPCheck::new`] reads `rules/owasp-crs/` relative to the working
-/// directory — the same hardcoded path the serving process uses — so running
-/// the CLI from the deployment root gives the deployment's rule set. The
-/// overrides are then layered on from the database.
+/// [`OWASPCheck::from_config`] reads the rule pack `[owasp]` selects, at the
+/// location `load_config` resolved against the configuration file — the same
+/// pack the serving process loads, from whatever directory the CLI runs in.
+/// The overrides are then layered on from the database.
 ///
 /// The second return value is a warning to print when the database could not be
 /// consulted: the listing is still useful (it is the whole declared rule set),
 /// but the *state* column would then be the declared one rather than the
 /// effective one, and an operator has to be told which they are looking at.
 async fn live_rule_registry(config: &AppConfig) -> (OWASPCheck, Option<String>) {
-    let checker = OWASPCheck::new().with_config(&config.owasp);
+    let checker = OWASPCheck::from_config(&config.owasp);
     let db = match waf_storage::Database::connect(&config.storage.database_url, config.storage.max_connections).await {
         Ok(db) => db,
         Err(e) => {
@@ -1328,11 +1978,11 @@ async fn write_rule_override(
     write: RuleOverrideWrite,
 ) -> anyhow::Result<()> {
     let rule_id = rule_id.trim();
-    let checker = OWASPCheck::new();
+    let checker = OWASPCheck::from_config(&config.owasp);
     if !checker.knows_rule(rule_id) {
         anyhow::bail!(
             "unknown rule id {rule_id:?} — nothing was written. It is not in the rule set this \
-             build loads from `rules/owasp-crs/` (run this command from the deployment root). \
+             build loads from the `[owasp] rules_dir` pack (resolved against the configuration file). \
              `prx-waf rules list` shows every enforced rule; ids are accepted as \"CRS-942100\" or \
              as the bare upstream number \"942100\"."
         );
@@ -1408,31 +2058,6 @@ async fn write_rule_override(
     Ok(())
 }
 
-/// The one fact every `sources` / `rules` failure message has to carry.
-///
-/// `[rules]` — `dir`, `sources`, `enable_builtin_*`, `hot_reload` — is read by
-/// `rules validate` (which builds a [`RuleManager`] to parse one file) and by
-/// `sources list` / the `rules update` refusal (which print `[[rules.sources]]`
-/// back). Nothing else reads it: the daemon never constructs a `RuleManager`,
-/// and the `rules` reads (`list` / `info` / `search` / `stats` / `export`) go to
-/// the enforced set instead. Telling an operator to edit `[[rules.sources]]`
-/// without saying so would trade one false promise for another.
-const RULE_SOURCES_ARE_CLI_ONLY: &str = "Note: `[rules]` (dir / sources / builtin toggles) is consulted by `rules validate` and by \
-     `sources list` only, and changes nothing about what is enforced. The running proxy compiles \
-     its OWASP CRS set from `rules/owasp-crs/` at startup and takes every operator-managed rule \
-     (hosts, IP/URL lists, custom Rhai rules, sensitive patterns, bot patterns) from the database.";
-
-/// Why no `sources` / `rules` sub-command fetches a remote feed.
-///
-/// `sources update` / `sources sync` used to redirect to `rules update` as the
-/// one that "really does fetch"; it fetched into a registry it then threw away,
-/// and is now withheld outright. Three commands pointing at each other in a
-/// circle is how an operator concludes the feature exists somewhere.
-const NO_REMOTE_RULE_FETCH: &str = "No sub-command fetches a remote rule feed: `rules update` is withheld too. A feed URL is a \
-     supply chain — whoever controls it controls what this WAF detects — and pinning, signature \
-     verification and review-before-apply are not designed yet, so the fetch does not happen \
-     rather than happening unchecked.";
-
 // ── Bot commands ──────────────────────────────────────────────────────────────
 
 /// What every mutating `bot` sub-command has to say.
@@ -1442,9 +2067,11 @@ const NO_REMOTE_RULE_FETCH: &str = "No sub-command fetches a remote rule feed: `
 /// Saying "added" without saying this is how an operator ends up believing a
 /// rule is live when it is not.
 const BOT_RELOAD_NOTE: &str = "A running proxy keeps its current snapshot until it reloads. \
-     Apply it with `POST /api/reload` (Admin UI → any rule change triggers one) or restart the \
-     process. Changes made through the Admin UI / `POST /api/bot-patterns` take effect \
-     immediately and need none of this.";
+     Apply it with `POST /api/reload` (an administrator's token; Admin UI → any rule change \
+     triggers one) or restart the process. Changes made through the Admin UI / \
+     `POST /api/bot-patterns` take effect immediately and need none of this. In a cluster only \
+     the main node accepts these routes (a worker answers 409), and bot patterns are not synced \
+     to workers: a worker reads them from its own database when it restarts.";
 
 /// Load the operator bot patterns into a detached [`BotCheck`], the way the
 /// engine does at startup, so `bot list` / `bot test` report the *running*
@@ -1607,16 +2234,223 @@ async fn run_bot_cmd(cmd: BotCommands, config: &AppConfig) -> anyhow::Result<()>
 
 // ── Cluster commands ──────────────────────────────────────────────────────────
 
+/// `GET {origin}{path}` on the admin API with a bearer token, over plain HTTP
+/// (the admin API listener), answering the JSON body of a `200`.
+fn http_get_json(origin: &str, path: &str, token: &str) -> anyhow::Result<serde_json::Value> {
+    http_json(origin, "GET", path, token, None)
+}
+
+/// `{method} {origin}{path}` on the admin API with a bearer token and an
+/// optional `(content type, body)`, over plain HTTP, answering the JSON body
+/// of a 2xx.
+fn http_json(
+    origin: &str,
+    method: &str,
+    path: &str,
+    token: &str,
+    body: Option<(&str, &[u8])>,
+) -> anyhow::Result<serde_json::Value> {
+    use std::io::{Read as _, Write as _};
+    let authority = origin
+        .strip_prefix("http://")
+        .ok_or_else(|| anyhow::anyhow!("the admin API origin {origin} is not plain http"))?;
+    let addr = std::net::ToSocketAddrs::to_socket_addrs(authority)
+        .map_err(|e| anyhow::anyhow!("cannot resolve the admin API at {authority}: {e}"))?
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("the admin API address {authority} resolves to nothing"))?;
+    // Installing a pack compiles it twice on the server.
+    let timeout = std::time::Duration::from_secs(120);
+    let mut stream = std::net::TcpStream::connect_timeout(&addr, timeout)
+        .map_err(|e| anyhow::anyhow!("cannot reach the admin API at {authority}: {e}"))?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    let content = body.map_or_else(String::new, |(kind, bytes)| {
+        format!("Content-Type: {kind}\r\nContent-Length: {}\r\n", bytes.len())
+    });
+    // An empty token is a sign-in: no Authorization header.
+    let auth = if token.is_empty() {
+        String::new()
+    } else {
+        format!("Authorization: Bearer {token}\r\n")
+    };
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {authority}\r\n{auth}Accept: application/json\r\n{content}Connection: \
+         close\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes())?;
+    if let Some((_, bytes)) = body {
+        stream.write_all(bytes)?;
+    }
+    let mut raw = Vec::new();
+    stream.take(16 * 1024 * 1024).read_to_end(&mut raw)?;
+    let text = String::from_utf8_lossy(&raw);
+    let (head, body) = text
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| anyhow::anyhow!("the admin API answered with no HTTP header"))?;
+    let status = head.split_whitespace().nth(1).unwrap_or_default();
+    let chunked = head.lines().any(|l| {
+        l.to_ascii_lowercase().starts_with("transfer-encoding:") && l.to_ascii_lowercase().contains("chunked")
+    });
+    let body = if chunked { dechunk(body) } else { body.to_owned() };
+    if !status.starts_with('2') {
+        anyhow::bail!("{method} {path} answered {status}: {}", body.trim());
+    }
+    serde_json::from_str(&body).map_err(|e| anyhow::anyhow!("{method} {path} did not answer JSON: {e}"))
+}
+
+/// Decode an HTTP/1.1 chunked body.
+fn dechunk(mut body: &str) -> String {
+    let mut out = String::new();
+    while let Some((size, rest)) = body.split_once("\r\n") {
+        let Ok(size) = usize::from_str_radix(size.trim(), 16) else {
+            break;
+        };
+        if size == 0 {
+            break;
+        }
+        let Some(chunk) = rest.get(..size) else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(chunk);
+        body = rest.get(size..).unwrap_or_default().trim_start_matches("\r\n");
+    }
+    out
+}
+
+/// Render `GET /api/cluster/policy` as the `cluster status` table.
+fn render_policy_status(body: &serde_json::Value) -> String {
+    use std::fmt::Write as _;
+    let str_of = |v: &serde_json::Value, k: &str| v.get(k).and_then(serde_json::Value::as_str).unwrap_or("").to_owned();
+    let mut out = String::new();
+    let is_main = body
+        .get("is_main")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let _ = writeln!(out, "Cluster Policy (live, from the running node)");
+    let _ = writeln!(out, "============================================");
+    let _ = writeln!(
+        out,
+        "  Node: {}  role: {}  session: {}",
+        str_of(body, "node_id"),
+        if is_main { "main" } else { "not main" },
+        str_of(body, "session")
+    );
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "  {:<20} {:>10}  {:<16}  {:>7}",
+        "KIND", "GENERATION", "DIGEST", "HISTORY"
+    );
+    for kind in body
+        .get("kinds")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let digest = str_of(kind, "digest");
+        let _ = writeln!(
+            out,
+            "  {:<20} {:>10}  {:<16}  {:>7}",
+            str_of(kind, "kind"),
+            kind.get("generation").and_then(serde_json::Value::as_u64).unwrap_or(0),
+            digest.get(..16).unwrap_or(&digest),
+            kind.get("history").and_then(serde_json::Value::as_u64).unwrap_or(0),
+        );
+    }
+    let nodes = body.get("nodes").and_then(serde_json::Value::as_array);
+    if !is_main {
+        let _ = writeln!(
+            out,
+            "\n  This node is not the Main: it shows what it applied. Run this on the Main to see every node."
+        );
+        return out;
+    }
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "  {:<24} {:<8} {:<8} BEHIND (kind: acknowledged/expected)",
+        "NODE", "IN SYNC", "SESSION"
+    );
+    for node in nodes.into_iter().flatten() {
+        let in_sync = node
+            .get("in_sync")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let current = node
+            .get("session_current")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let behind: Vec<String> = node
+            .get("kinds")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|k| !k.get("in_sync").and_then(serde_json::Value::as_bool).unwrap_or(false))
+            .map(|k| {
+                let acked = k
+                    .get("acknowledged_generation")
+                    .and_then(serde_json::Value::as_u64)
+                    .map_or_else(|| "-".to_owned(), |g| g.to_string());
+                let expected = k
+                    .get("expected_generation")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                let digest_only =
+                    k.get("acknowledged_generation").and_then(serde_json::Value::as_u64) == Some(expected);
+                format!(
+                    "{}: {acked}/{expected}{}",
+                    str_of(k, "kind"),
+                    if digest_only { " (digest differs)" } else { "" }
+                )
+            })
+            .collect();
+        let mut name = str_of(node, "node_id");
+        if node
+            .get("is_self")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+        {
+            name.push_str(" (self)");
+        }
+        let _ = writeln!(
+            out,
+            "  {:<24} {:<8} {:<8} {}",
+            name,
+            if in_sync { "yes" } else { "no" },
+            if current { "current" } else { "stale" },
+            behind.join(", ")
+        );
+    }
+    out
+}
+
+/// A `--ttl` such as `30m`, `24h` or `7d`, in milliseconds.
+fn parse_ttl_ms(ttl: &str) -> Option<u64> {
+    let ttl = ttl.trim();
+    let split = ttl.find(|c: char| !c.is_ascii_digit())?;
+    let (number, unit) = ttl.split_at(split);
+    let unit_ms: u64 = match unit {
+        "s" => 1_000,
+        "m" => 60_000,
+        "h" => 3_600_000,
+        "d" => 86_400_000,
+        _ => return None,
+    };
+    number.parse::<u64>().ok().filter(|n| *n > 0)?.checked_mul(unit_ms)
+}
+
 fn run_cluster_cmd(cmd: ClusterCommands, config: &AppConfig) -> anyhow::Result<()> {
+    let api = admin_api_origin(&config.api.listen_addr);
     let cluster_addr = config
         .cluster
         .as_ref()
         .map_or("(not configured)", |c| c.listen_addr.as_str());
 
     match cmd {
-        ClusterCommands::Status => {
-            println!("Cluster Status");
-            println!("==============");
+        ClusterCommands::Status { token } => {
+            println!("Cluster Status (from the configuration file)");
+            println!("============================================");
             println!();
             if let Some(cluster) = &config.cluster {
                 println!("  Enabled:    {}", cluster.enabled);
@@ -1624,14 +2458,28 @@ fn run_cluster_cmd(cmd: ClusterCommands, config: &AppConfig) -> anyhow::Result<(
                 println!("  Role:       {}", cluster.role);
                 println!("  Node ID:    {}", cluster.node_id);
                 println!("  Seeds:      {}", cluster.seeds.join(", "));
+                println!();
+                println!("  The live role, term and node health come from the running node:");
+                println!("    curl {api}/api/cluster/status -H 'Authorization: Bearer <JWT>'");
+                println!("  (any signed-in user).");
             } else {
                 println!("  [INFO] Cluster is not configured. Add a [cluster] section to your config.");
+            }
+            let token = token.or_else(|| std::env::var("PRX_WAF_ADMIN_TOKEN").ok().filter(|t| !t.is_empty()));
+            if let Some(token) = token {
+                let body = http_get_json(&api, "/api/cluster/policy", &token)?;
+                println!();
+                print!("{}", render_policy_status(&body));
+            } else {
+                println!();
+                println!("  Policy generations per node (B08): pass --token or set PRX_WAF_ADMIN_TOKEN, or");
+                println!("    curl {api}/api/cluster/policy -H 'Authorization: Bearer <JWT>'");
             }
         }
 
         ClusterCommands::Nodes => {
-            println!("Cluster Nodes");
-            println!("=============");
+            println!("Cluster Nodes (from the configuration file)");
+            println!("===========================================");
             println!();
             if let Some(cluster) = &config.cluster {
                 println!("  This node:  {} ({})", cluster.node_id, cluster.listen_addr);
@@ -1644,37 +2492,63 @@ fn run_cluster_cmd(cmd: ClusterCommands, config: &AppConfig) -> anyhow::Result<(
                     }
                 }
                 println!();
-                println!("  Note: live node list is only available through the running cluster API.");
+                println!("  The live node list comes from the running node:");
+                println!("    curl {api}/api/cluster/nodes -H 'Authorization: Bearer <JWT>'");
+                println!("  (any signed-in user).");
             } else {
                 println!("  [INFO] Cluster is not configured.");
             }
         }
 
         ClusterCommands::Token(ClusterTokenCommands::Generate { ttl }) => {
-            println!("Cluster Join Token");
-            println!("==================");
-            println!();
-            println!("  Listen addr: {cluster_addr}");
-            println!("  TTL:         {ttl}");
-            println!();
-            println!("  Note: token generation requires a running cluster node.");
-            println!("  Use the management API to generate tokens:");
-            println!("    POST /api/v1/cluster/tokens  {{ \"ttl\": \"{ttl}\" }}");
+            let Some(ttl_ms) = parse_ttl_ms(&ttl) else {
+                anyhow::bail!(
+                    "invalid --ttl {ttl:?}: use a number with a unit, e.g. 30m, 24h or 7d \
+                     (s, m, h, d)"
+                );
+            };
+            anyhow::bail!(
+                "`cluster token generate` does not generate a token itself — nothing was \
+                 created. A join token is signed with the cluster CA key, which only the running \
+                 main node holds. Ask the main node's admin API (an administrator's token; a \
+                 worker answers 409, and a node without the CA key answers 404):\n\n\
+                 \x20 curl -X POST {api}/api/cluster/token -H 'Authorization: Bearer <admin JWT>' \
+                 -H 'Content-Type: application/json' -d '{{\"ttl_ms\": {ttl_ms}}}'\n\n\
+                 Cluster listen address in this configuration: {cluster_addr}. Run the command \
+                 against the main node's API address, not a worker's."
+            );
         }
 
         ClusterCommands::Promote { node_id } => {
-            println!("Promote node '{node_id}' to Main");
-            println!("Note: use the management API: POST /api/v1/cluster/nodes/{node_id}/promote");
+            anyhow::bail!(
+                "`cluster promote` is not implemented — node '{node_id}' was not promoted, and \
+                 no API route does it either. The main node is the one configured with \
+                 `role = \"main\"` or, with `role = \"auto\"`, the one the cluster elects. To \
+                 move the main role, change the `[cluster] role` settings and restart the nodes; \
+                 `curl {api}/api/cluster/status` shows the current main."
+            );
         }
 
         ClusterCommands::Demote { node_id } => {
-            println!("Demote node '{node_id}' to Worker");
-            println!("Note: use the management API: POST /api/v1/cluster/nodes/{node_id}/demote");
+            anyhow::bail!(
+                "`cluster demote` is not implemented — node '{node_id}' was not demoted, and no \
+                 API route does it either. The main node is the one configured with \
+                 `role = \"main\"` or, with `role = \"auto\"`, the one the cluster elects. To \
+                 move the main role, change the `[cluster] role` settings and restart the nodes; \
+                 `curl {api}/api/cluster/status` shows the current main."
+            );
         }
 
         ClusterCommands::Remove { node_id } => {
-            println!("Remove node '{node_id}' from cluster");
-            println!("Note: use the management API: DELETE /api/v1/cluster/nodes/{node_id}");
+            anyhow::bail!(
+                "`cluster remove` does not remove a node itself — '{node_id}' was not touched. \
+                 Ask the main node's admin API (an administrator's token; a worker answers 409):\n\n\
+                 \x20 curl -X POST {api}/api/cluster/nodes/remove -H 'Authorization: Bearer \
+                 <admin JWT>' -H 'Content-Type: application/json' -d '{{\"node_id\": \
+                 \"{node_id}\"}}'\n\n\
+                 That drops the node from the main's peer list; a node that is still running \
+                 and holds a valid certificate joins again, so stop it first."
+            );
         }
 
         ClusterCommands::CertInit {
@@ -1898,7 +2772,13 @@ async fn run_seed_admin(config: &AppConfig) -> anyhow::Result<()> {
     let db = Arc::new(Database::connect(&config.storage.database_url, config.storage.max_connections).await?);
     db.migrate().await?;
 
-    let engine = Arc::new(WafEngine::new(Arc::clone(&db), WafEngineConfig::default()));
+    let engine = Arc::new(WafEngine::new(
+        Arc::clone(&db),
+        WafEngineConfig {
+            owasp: config.owasp.clone(),
+            ..WafEngineConfig::default()
+        },
+    ));
     let router = Arc::new(HostRouter::new());
     let state = Arc::new(AppState::new(Arc::clone(&db), engine, router)?);
 
@@ -2080,6 +2960,16 @@ fn run_server(config: &AppConfig, taking_over: bool) -> anyhow::Result<()> {
     use pingora_core::server::Server;
     use pingora_core::server::configuration::Opt;
 
+    // The proxy itself enforces the CRS pack (`[owasp] rules_dir`), not the
+    // files of `[rules] dir`; a directory that cannot be read is still a
+    // configuration error the operator has to see, with the path it resolved to.
+    if let Some(problem) = config.rules.dir_problem() {
+        tracing::error!(
+            "{problem}: no rule file kept there is found (`rules validate`, rule files outside the CRS pack). Set \
+             [rules] dir relative to the configuration file, or PRXWAF_RULES_DIR, to an existing directory"
+        );
+    }
+
     // Settled before anything expensive happens. On a handover launch an
     // unusable socket directory is fatal, and discovering that after a database
     // pool is open and the rule set is loaded would leave a half-started
@@ -2157,8 +3047,17 @@ fn run_server(config: &AppConfig, taking_over: bool) -> anyhow::Result<()> {
     // `_shutdown_guards` holds the watch senders that signal background workers
     // to stop.  They are dropped automatically when `run_server` returns (after
     // `server.run_forever()` exits), which sends the shutdown signal.
-    let (engine, router, api_state, acme_challenges, lb_registry, response_cache, _shutdown_guards, cluster_node_state) =
-        rt.block_on(init_async(config))?;
+    let (
+        engine,
+        router,
+        api_state,
+        acme_challenges,
+        lb_registry,
+        response_cache,
+        _shutdown_guards,
+        cluster_node_state,
+        cert_reloader,
+    ) = rt.block_on(init_async(config))?;
 
     // Pingora carries the proxy listener across an upgrade, and nothing else.
     // The admin API, the metrics endpoint and the HTTP/3 listener each own a
@@ -2175,12 +3074,12 @@ fn run_server(config: &AppConfig, taking_over: bool) -> anyhow::Result<()> {
         .then(|| upgrade::handover_bind_window(std::time::Duration::from_secs(config.proxy.drain_timeout_secs)));
 
     // What `[proxy] listen_addr_tls` will actually do on this launch. Resolved
-    // here rather than beside the other startup broadcasts because the shipped
-    // answer comes out of the database, which does not exist until `init_async`
-    // has run; and before the HTTP/3 thread is spawned so its own certificate
-    // line can be compared with this one in the log without scrolling.
-    let tls_listener = rt.block_on(resolve_tls_listener(&config.proxy, &api_state.db));
-    for line in tls_listener.startup_broadcast(&config.http3) {
+    // here rather than beside the other startup broadcasts because the
+    // certificate index is loaded by `init_async` (part of it comes out of the
+    // database); and before the HTTP/3 thread is spawned, which serves the same
+    // index.
+    let tls_listener = resolve_tls_listener(&config.proxy, config.acme.enabled, cert_reloader.as_deref());
+    for line in tls_listener.startup_broadcast(&config.http3, cert_reloader.as_deref()) {
         match line.level {
             BroadcastLevel::Info => info!("{}", line.text),
             BroadcastLevel::Warn => tracing::warn!("{}", line.text),
@@ -2254,26 +3153,61 @@ fn run_server(config: &AppConfig, taking_over: bool) -> anyhow::Result<()> {
         });
     }
 
-    // Category ③ (external dependency): HTTP/3 needs a TLS cert + key, so it is
-    // off for a zero-config single node. Rather than hard-enabling it (which
-    // would fail without certificates), treat "both cert_pem and key_pem are
-    // configured" as intent to enable — an operator who points HTTP/3 at a
-    // keypair clearly wants it. With no certs it stays disabled.
-    let http3_enabled = http3_is_enabled(&config.http3);
+    // ── Response-phase detectors ──────────────────────────────────────────────
+    // The CRS check is registered here, and only when it actually has
+    // response-phase rules loaded. That condition is the whole contract of the
+    // response path: `ResponseCheckSet::is_empty()` gates every response-phase
+    // action in the gateway, so a deployment whose rule directory carries no
+    // `RESPONSE-95x` file keeps the exact response path it had before response
+    // inspection existed — nothing gated, nothing folded, nothing buffered.
+    //
+    // Built before the HTTP/3 listener starts, which serves the same set.
+    let response_checks = Arc::new({
+        let count = engine.owasp_check().response_rule_count();
+        if count == 0 {
+            info!("Response-phase WAF: no CRS response rules loaded — response inspection stays off");
+            ResponseCheckSet::new()
+        } else {
+            let policy = gateway::response_inspection_policy();
+            info!(
+                "Response-phase WAF: {count} CRS response rule(s) armed in {:?} mode \
+                 (PRXWAF_RESPONSE_INSPECT_MODE), inspecting up to {} body bytes per response",
+                policy.mode, policy.max_total_bytes,
+            );
+            // The pack in force, read at every response (B03).
+            ResponseCheckSet::from_checks(vec![Box::new(engine.crs_response_check())])
+        }
+    });
 
-    // Optionally start HTTP/3 listener
-    if http3_enabled {
-        let h3_config = config.http3.clone();
-        let h3_smuggling_detection = config.proxy.smuggling_detection;
-        // Same `[proxy.upstream_timeouts]` the Pingora path resolves below; the
-        // H3 forwarder maps it onto reqwest (see `UpstreamTimeouts::apply_to_reqwest`).
-        let h3_upstream_timeouts = gateway::UpstreamTimeouts::from_config(&config.proxy.upstream_timeouts);
-        // The same request head ceiling HTTP/2 enforces: h3 defaults to none.
-        let h3_max_head_bytes = config.proxy.http2.max_header_list_size_bytes;
-        // The same forwarding-header and content-coding rules as the Pingora path.
-        let h3_request_hygiene = gateway::RequestHygiene::from_config(&config.proxy);
-        let h3_engine = Arc::clone(&engine);
-        let h3_router = Arc::clone(&router);
+    // HTTP/3 is off for a zero-config single node. `[http3] enabled = true`
+    // turns it on, and so does configuring both `cert_pem` and `key_pem` — an
+    // operator who points HTTP/3 at a keypair clearly wants it. It serves the
+    // same certificate index as the TCP TLS listener, so it is started only
+    // when that index holds a certificate or ACME is about to issue one.
+    let http3_certs = http3_certificates(&config.http3, config.acme.enabled, cert_reloader.as_deref());
+    let http3_enabled = http3_certs.is_some();
+
+    if let Some(h3_certs) = http3_certs {
+        let h3_listen = config.http3.listen_addr.clone();
+        let h3_service = gateway::http3::Http3Service {
+            upstream_tls_verify: config.http3.upstream_tls_verify,
+            smuggling_detection: config.proxy.smuggling_detection,
+            // Same `[proxy.upstream_timeouts]` the Pingora path resolves below;
+            // the H3 forwarder maps it onto reqwest (see
+            // `UpstreamTimeouts::apply_to_reqwest`).
+            upstream_timeouts: gateway::UpstreamTimeouts::from_config(&config.proxy.upstream_timeouts),
+            // The same request head ceiling HTTP/2 enforces: h3 defaults to none.
+            max_head_bytes: config.proxy.http2.max_header_list_size_bytes,
+            // The same forwarding-header and content-coding rules as the
+            // Pingora path.
+            request_hygiene: gateway::RequestHygiene::from_config(&config.proxy),
+            // The site runtime the Pingora path below is given: the same pools,
+            // cache and response-phase detectors (docs/protocol-matrix.md).
+            lb_registry: Arc::clone(&lb_registry),
+            cache: response_cache.clone(),
+            response_checks: Arc::clone(&response_checks),
+            ..gateway::http3::Http3Service::new(Arc::clone(&engine), Arc::clone(&router))
+        };
         std::thread::spawn(move || {
             let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
                 Ok(rt) => rt,
@@ -2283,31 +3217,7 @@ fn run_server(config: &AppConfig, taking_over: bool) -> anyhow::Result<()> {
                 }
             };
             rt.block_on(async move {
-                let cert_pem = if let Some(p) = h3_config.cert_pem.as_deref() {
-                    match std::fs::read_to_string(p) {
-                        Ok(s) => s,
-                        Err(e) => {
-                            tracing::error!("HTTP/3 cert read error: {e}");
-                            return;
-                        }
-                    }
-                } else {
-                    tracing::error!("HTTP/3 cert_pem not configured");
-                    return;
-                };
-                let key_pem = if let Some(p) = h3_config.key_pem.as_deref() {
-                    match std::fs::read_to_string(p) {
-                        Ok(s) => s,
-                        Err(e) => {
-                            tracing::error!("HTTP/3 key read error: {e}");
-                            return;
-                        }
-                    }
-                } else {
-                    tracing::error!("HTTP/3 key_pem not configured");
-                    return;
-                };
-                let addr: std::net::SocketAddr = match h3_config.listen_addr.parse() {
+                let addr: std::net::SocketAddr = match h3_listen.parse() {
                     Ok(a) => a,
                     Err(e) => {
                         tracing::error!("HTTP/3 listen_addr parse error: {e}");
@@ -2327,18 +3237,7 @@ fn run_server(config: &AppConfig, taking_over: bool) -> anyhow::Result<()> {
                 // dropped at the handover and reconnect; only HTTP/1.1 and
                 // HTTP/2 over the Pingora listener survive it.
                 let served = upgrade::serve_through_handover("HTTP/3 listener", handover_window, || {
-                    gateway::http3::start_http3_server(
-                        addr,
-                        cert_pem.clone(),
-                        key_pem.clone(),
-                        h3_config.upstream_tls_verify,
-                        h3_smuggling_detection,
-                        Arc::clone(&h3_engine),
-                        Arc::clone(&h3_router),
-                        h3_upstream_timeouts,
-                        h3_max_head_bytes,
-                        h3_request_hygiene,
-                    )
+                    gateway::http3::start_http3_server(addr, h3_certs.clone(), h3_service.clone())
                 })
                 .await;
                 if let Err(e) = served {
@@ -2354,8 +3253,20 @@ fn run_server(config: &AppConfig, taking_over: bool) -> anyhow::Result<()> {
     {
         // Cluster↔engine wiring: applied rule syncs notify the running WafEngine
         // (which implements RuleReloader) so the data plane refreshes.
-        let engine_reloader = Arc::clone(&engine);
-        let cluster_reloader: Arc<dyn waf_cluster::RuleReloader> = engine_reloader;
+        //
+        // B08: the applier hands every applied sync to the engine first, then
+        // installs the synced sites (with their backend pools) and serves the
+        // synced certificates.
+        let engine_reloader: Arc<dyn waf_cluster::RuleReloader> = Arc::clone(&engine) as _;
+        let cluster_reloader: Option<Arc<dyn waf_cluster::RuleReloader>> = cluster_node_state.as_ref().map(|state| {
+            Arc::new(waf_api::cluster_policy::ClusterPolicyApplier::new(
+                Some(Arc::clone(&engine_reloader)),
+                Arc::clone(&state.rule_registry),
+                Arc::clone(&api_state.sites),
+                cert_reloader.clone(),
+            )) as Arc<dyn waf_cluster::RuleReloader>
+        });
+        let cluster_reloader = cluster_reloader.unwrap_or(engine_reloader);
         // Run on the SAME node state shared with the API layer + engine (built in
         // init_async), so both rule-sync hooks operate on one instance.
         let shared_node_state = cluster_node_state;
@@ -2423,32 +3334,8 @@ fn run_server(config: &AppConfig, taking_over: bool) -> anyhow::Result<()> {
     // was taken, and the process being replaced is untouched.
     server.bootstrap();
 
-    // ── Response-phase detectors ──────────────────────────────────────────────
-    // The CRS check is registered here, and only when it actually has
-    // response-phase rules loaded. That condition is the whole contract of the
-    // response path: `ResponseCheckSet::is_empty()` gates every response-phase
-    // action in the gateway, so a deployment whose rule directory carries no
-    // `RESPONSE-95x` file keeps the exact response path it had before response
-    // inspection existed — nothing gated, nothing folded, nothing buffered.
-    let response_checks = {
-        let owasp = Arc::clone(engine.owasp_check());
-        let count = owasp.response_rule_count();
-        if count == 0 {
-            info!("Response-phase WAF: no CRS response rules loaded — response inspection stays off");
-            ResponseCheckSet::new()
-        } else {
-            let policy = gateway::response_inspection_policy();
-            info!(
-                "Response-phase WAF: {count} CRS response rule(s) armed in {:?} mode \
-                 (PRXWAF_RESPONSE_INSPECT_MODE), inspecting up to {} body bytes per response",
-                policy.mode, policy.max_total_bytes,
-            );
-            ResponseCheckSet::from_checks(vec![Box::new(owasp)])
-        }
-    };
-
     let mut proxy = WafProxy::new(router, engine);
-    proxy.response_checks = Arc::new(response_checks);
+    proxy.response_checks = response_checks;
     proxy.acme_challenges = acme_challenges;
     proxy.lb_registry = lb_registry;
     proxy.cache = response_cache;
@@ -2516,7 +3403,7 @@ fn run_server(config: &AppConfig, taking_over: bool) -> anyhow::Result<()> {
 
     let mut proxy_service = pingora_proxy::http_proxy_service(&server.configuration, proxy);
     proxy_service.add_tcp(&config.proxy.listen_addr);
-    add_tls_endpoint(&mut proxy_service, &tls_listener);
+    add_tls_endpoint(&mut proxy_service, &tls_listener, cert_reloader.as_deref());
     // HTTP/2 is only reachable over the TLS listener's ALPN, so its frame-layer
     // limits are only worth setting — and only worth announcing — when that
     // listener actually bound. The options themselves are harmless otherwise;
@@ -2574,14 +3461,34 @@ impl BroadcastLine {
     }
 }
 
-/// Whether the HTTP/3 listener will run.
-///
-/// A function rather than an expression at its one former call site because the
-/// TLS listener's startup broadcast asks the same question — whether a second
-/// certificate is about to be served on the same port from a different source —
-/// and two copies of "or both paths are configured" would drift.
-const fn http3_is_enabled(http3: &waf_common::config::Http3Config) -> bool {
-    http3.enabled || (http3.cert_pem.is_some() && http3.key_pem.is_some())
+/// Whether any TLS listener is asked for, and so a certificate index is
+/// needed.
+fn tls_wanted(proxy: &waf_common::config::ProxyConfig, http3: &waf_common::config::Http3Config) -> bool {
+    !proxy.listen_addr_tls.trim().is_empty() || http3.is_enabled()
+}
+
+/// The certificate resolver the HTTP/3 listener serves, or `None` when it does
+/// not start: not asked for, or asked for with no certificate to serve and no
+/// ACME to issue one (said at ERROR).
+fn http3_certificates(
+    http3: &waf_common::config::Http3Config,
+    acme_enabled: bool,
+    certs: Option<&gateway::cert_index::CertReloader>,
+) -> Option<Arc<dyn rustls::server::ResolvesServerCert>> {
+    if !http3.is_enabled() {
+        return None;
+    }
+    let store = certs.map(|c| Arc::clone(c.store()))?;
+    if store.snapshot().is_empty() && !acme_enabled {
+        tracing::error!(
+            "HTTP/3 is enabled but NOT started: no certificate loads from any source ([proxy] tls_cert_pem, \
+             [http3] cert_pem, a site's cert_file, the certificates table) and ACME is off. The ERROR lines \
+             above name each source that failed. Restart once a certificate is in place."
+        );
+        return None;
+    }
+    let resolver: Arc<dyn rustls::server::ResolvesServerCert> = store;
+    Some(resolver)
 }
 
 /// What `[proxy] listen_addr_tls` resolved to on this launch.
@@ -2592,11 +3499,8 @@ const fn http3_is_enabled(http3: &waf_common::config::Http3Config) -> bool {
 enum TlsListener {
     /// `[proxy] listen_addr_tls` is empty. Nothing was asked for.
     NotRequested,
-    /// The address will be bound and this certificate served on it.
-    Ready {
-        addr: String,
-        material: Box<gateway::tls_listener::TlsMaterial>,
-    },
+    /// The address will be bound and served from the certificate index.
+    Ready { addr: String },
     /// The address was asked for and will not be bound.
     Unavailable { addr: String, reason: String },
 }
@@ -2607,7 +3511,11 @@ impl TlsListener {
     /// `listen_addr_tls` has shipped with a default of `0.0.0.0:443` since long
     /// before anything listened on it, so silence here is indistinguishable
     /// from the bug this replaces. Every branch emits a line.
-    fn startup_broadcast(&self, http3: &waf_common::config::Http3Config) -> Vec<BroadcastLine> {
+    fn startup_broadcast(
+        &self,
+        http3: &waf_common::config::Http3Config,
+        certs: Option<&gateway::cert_index::CertReloader>,
+    ) -> Vec<BroadcastLine> {
         let mut lines = Vec::new();
         match self {
             Self::NotRequested => {
@@ -2625,53 +3533,45 @@ impl TlsListener {
                      {reason}"
                 )));
             }
-            Self::Ready { addr, material } => {
+            Self::Ready { addr } => {
+                let index = certs.map(|c| c.store().snapshot());
+                let served = index.as_ref().map_or(0, |i| i.served().len());
+                let names = index.as_ref().map_or_else(Vec::new, |i| i.names());
+                let default = index
+                    .as_ref()
+                    .and_then(|i| {
+                        i.default_cert()
+                            .map(|c| format!("{} ({})", c.primary_name(), c.kind.label()))
+                    })
+                    .unwrap_or_else(|| "none".to_owned());
                 lines.push(BroadcastLine::info(format!(
-                    "TLS termination active on {addr}, certificate from {}. TLS 1.2 and 1.3 only — Pingora's rustls \
-                     backend builds the acceptor with exactly those two protocol versions and the ring provider's \
-                     cipher suites, so 1.0/1.1, export and null suites cannot be negotiated. ALPN advertises h2 then \
-                     http/1.1, in that order, so a client offering both negotiates HTTP/2; a client offering neither \
-                     still gets HTTP/1.1. Both versions run the same routing, detection and body-inspection path.",
-                    material.origin.describe()
+                    "TLS termination active on {addr}: {served} certificate(s) serve {} name(s) ({}); default \
+                     certificate {default}. The certificate is chosen per handshake by SNI (exact name, then a \
+                     one-label wildcard, then the default) and the index is updated live: ACME issuance and \
+                     renewal, management-API certificate and site writes, and file changes are served without a \
+                     restart. TLS 1.2 and 1.3 only — Pingora's rustls backend builds the acceptor with exactly \
+                     those two protocol versions and the ring provider's cipher suites, so 1.0/1.1, export and null \
+                     suites cannot be negotiated. ALPN advertises h2 then http/1.1, in that order, so a client \
+                     offering both negotiates HTTP/2; a client offering neither still gets HTTP/1.1. Both versions \
+                     run the same routing, detection and body-inspection path.",
+                    names.len(),
+                    if names.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        names.join(", ")
+                    },
                 )));
-                if !material.unserved_domains.is_empty() {
-                    lines.push(BroadcastLine::warn(format!(
-                        "One certificate serves this port and {} other active certificate(s) in the store will NOT be \
-                         presented: {}. This TLS listener has one certificate per endpoint and no SNI selection, so \
-                         clients asking for those names get a certificate-name mismatch. Cover them with \
-                         one SAN or wildcard certificate, pin the right one with [proxy] tls_cert_pem / tls_key_pem, \
-                         or terminate their TLS elsewhere.",
-                        material.unserved_domains.len(),
-                        material.unserved_domains.join(", ")
-                    )));
-                }
-                // Renewal writes to the database and to nothing else. The
-                // acceptor holds certificates rustls parsed once, at listener
-                // construction (`listeners/tls/rustls/mod.rs:49-83`), and
-                // Pingora exposes no way to replace them on a running endpoint.
-                if matches!(material.origin, gateway::tls_listener::CertOrigin::AcmeStore { .. }) {
-                    lines.push(BroadcastLine::info(
-                        "This certificate was read once, at startup. ACME renewal updates the certificates table but \
-                         cannot reach the running listener — Pingora's rustls acceptor parses its certificate when \
-                         the endpoint is built and offers no way to swap it afterwards — so a renewed certificate is \
-                         served only after a restart. `prx-waf run --upgrade` does that without dropping connections."
-                            .to_string(),
-                    ));
-                }
-                if http3_is_enabled(http3) && material.origin == gateway::tls_listener::CertOrigin::ConfiguredFiles {
-                    lines.push(BroadcastLine::info(
-                        "HTTP/3 reads [http3] cert_pem / key_pem and this listener reads [proxy] tls_cert_pem / \
-                         tls_key_pem. Point both pairs at the same files unless the two protocols are meant to \
-                         present different certificates."
-                            .to_string(),
-                    ));
-                } else if http3_is_enabled(http3) {
+                if served == 0 {
                     lines.push(BroadcastLine::warn(
-                        "HTTP/3 is enabled and the two TLS listeners have different certificate sources: this one \
-                         serves the certificates table, HTTP/3 serves the files named in [http3] cert_pem / key_pem \
-                         and never reads the database. A client that negotiates h3 over the Alt-Svc advertisement can \
-                         therefore be shown a different certificate from the one it got over TCP. Set [proxy] \
-                         tls_cert_pem / tls_key_pem to the same files [http3] uses to make the two agree."
+                        "No certificate is loaded yet, so every TLS handshake on this port fails until one is. \
+                         ACME is enabled: the first certificate it issues is served as soon as it is stored."
+                            .to_string(),
+                    ));
+                }
+                if http3.is_enabled() {
+                    lines.push(BroadcastLine::info(
+                        "HTTP/3 serves the same certificate index, so a client is shown the same certificate for a \
+                         name over TCP and over QUIC."
                             .to_string(),
                     ));
                 }
@@ -2682,7 +3582,11 @@ impl TlsListener {
 }
 
 /// Decide what `[proxy] listen_addr_tls` does on this launch.
-async fn resolve_tls_listener(proxy: &waf_common::config::ProxyConfig, db: &Database) -> TlsListener {
+fn resolve_tls_listener(
+    proxy: &waf_common::config::ProxyConfig,
+    acme_enabled: bool,
+    certs: Option<&gateway::cert_index::CertReloader>,
+) -> TlsListener {
     let addr = proxy.listen_addr_tls.trim();
     if addr.is_empty() {
         return TlsListener::NotRequested;
@@ -2710,25 +3614,28 @@ async fn resolve_tls_listener(proxy: &waf_common::config::ProxyConfig, db: &Data
         };
     }
 
-    let plan = gateway::tls_listener::resolve(
-        proxy.tls_cert_pem.as_deref(),
-        proxy.tls_key_pem.as_deref(),
-        db,
-        upgrade::private_tls_dir,
-    )
-    .await;
-
-    match plan {
-        gateway::tls_listener::TlsPlan::Ready(material) => TlsListener::Ready { addr, material },
-        gateway::tls_listener::TlsPlan::Unavailable { reason } => TlsListener::Unavailable { addr, reason },
+    let loaded = certs.is_some_and(|c| !c.store().snapshot().is_empty());
+    if !loaded && !acme_enabled {
+        return TlsListener::Unavailable {
+            reason: "No certificate loads from any source: [proxy] tls_cert_pem / tls_key_pem, [http3] cert_pem / \
+                     key_pem, a site's cert_file / key_file, or the certificates table (an upload through the \
+                     management API). The ERROR lines above name each source that failed to load. Provide one, or \
+                     enable [acme]; the port is bound at the next start."
+                .to_string(),
+            addr,
+        };
     }
+    TlsListener::Ready { addr }
 }
 
 /// Attach the TLS endpoint to the proxy service, when there is one to attach.
 ///
-/// The certificate and key have already been parsed and paired by
-/// `gateway::tls_listener::validate`, which is what keeps the `panic!`/`unwrap`
-/// inside Pingora's own `TlsSettings::build` out of reach.
+/// The endpoint has no certificate of its own: rustls asks the certificate
+/// index ([`gateway::cert_index::CertStore`]) for one per handshake, by SNI.
+/// Pingora's `TlsSettings::build` then never loads a file, so its
+/// `panic!`/`unwrap` on a bad certificate file is out of reach, and a broken
+/// certificate is refused by the index instead (the previous one keeps
+/// serving).
 ///
 /// **ALPN advertises `h2` then `http/1.1`.** That order is server preference —
 /// rustls picks the first entry of *this* list that the client also offered
@@ -2746,22 +3653,28 @@ async fn resolve_tls_listener(proxy: &waf_common::config::ProxyConfig, db: &Data
 /// contradicting a `Host` creates, which `h2` 0.4 does not check for itself and
 /// which Pingora 0.9 also refuses at stream accept (`v2/server.rs:476`), one
 /// layer below the resolver.
-fn add_tls_endpoint<SV>(service: &mut pingora_core::services::listening::Service<SV>, listener: &TlsListener) {
-    let TlsListener::Ready { addr, material } = listener else {
+fn add_tls_endpoint<SV>(
+    service: &mut pingora_core::services::listening::Service<SV>,
+    listener: &TlsListener,
+    certs: Option<&gateway::cert_index::CertReloader>,
+) {
+    let (TlsListener::Ready { addr }, Some(certs)) = (listener, certs) else {
         return;
     };
-    let (cert, key) = (material.cert_path.display(), material.key_path.display());
-    match pingora_core::listeners::tls::TlsSettings::intermediate(&cert.to_string(), &key.to_string()) {
+    // `intermediate` only records the two paths, which `build` ignores once a
+    // resolver is set.
+    match pingora_core::listeners::tls::TlsSettings::intermediate("", "") {
         Ok(mut settings) => {
+            settings.set_cert_resolver(Arc::clone(certs.store()) as Arc<dyn rustls::server::ResolvesServerCert>);
             settings.enable_h2();
             service.add_tls_with_settings(addr, None, settings);
         }
         // Unreachable with the rustls backend, whose `intermediate` only ever
         // returns Ok. Reported rather than ignored so that swapping the backend
         // cannot turn TLS off in silence.
-        Err(e) => tracing::error!(
-            "TLS listener on {addr} could not be created from {cert} / {key}: {e}. The plaintext listener is unaffected."
-        ),
+        Err(e) => {
+            tracing::error!("TLS listener on {addr} could not be created: {e}. The plaintext listener is unaffected.");
+        }
     }
 }
 
@@ -2874,6 +3787,10 @@ fn content_security_startup_broadcast(
 
     let warmup_secs = rt.breaker.window.as_secs();
     let rollout_pct = f64::from(rt.rollout_bps) / 100.0;
+    // `[content_security] enabled = true` without any enabled
+    // `[content_security.attacks.*]` table runs the lane and scores nothing:
+    // the compiled default has no families, only the shipped file lists them.
+    let nothing_scored = enforcing.is_empty() && shadow.is_empty() && no_action.is_empty();
 
     let mut lines = vec![
         BroadcastLine::info(format!(
@@ -2885,6 +3802,14 @@ fn content_security_startup_broadcast(
             render_family_list(&shadow)
         )),
     ];
+    if nothing_scored {
+        lines.push(BroadcastLine::warn(
+            "Lane 2 has NO enabled attack family: [content_security] is enabled but no [content_security.attacks.*] \
+             table is enabled, so nothing is scored, no shadow hit is logged and nothing can be enforced. A \
+             configuration file that omits the tables gets none (the compiled default lists no family); copy the \
+             [content_security.attacks.*] tables from configs/default.toml.",
+        ));
+    }
     if !no_action.is_empty() || !disabled.is_empty() {
         lines.push(BroadcastLine::info(format!(
             "Lane 2 families — off (still detected + persisted as an observation, but no security event and no block): {}; disabled in [content_security.attacks.*] (never scored at all): {}",
@@ -3587,6 +4512,7 @@ type InitResult = (
     Option<Arc<ResponseCache>>,
     ShutdownGuards,
     Option<Arc<waf_cluster::NodeState>>,
+    Option<Arc<gateway::cert_index::CertReloader>>,
 );
 
 async fn init_async(config: &AppConfig) -> anyhow::Result<InitResult> {
@@ -3603,6 +4529,26 @@ async fn init_async(config: &AppConfig) -> anyhow::Result<InitResult> {
     // when the incident is. The task holds a `Weak` and exits when the pool
     // does, so the handle is deliberately dropped.
     drop(db.spawn_pool_gauge_sampler());
+
+    // Storage alerts (B09): the retention windows and thresholds go on the
+    // database handle for the capacity estimate, and the monitor evaluates the
+    // alerts on a clock (queue backlog, drops, write errors, database size).
+    // Same lifetime rule as the pool sampler: it holds a `Weak`.
+    db.install_storage_settings(waf_storage::StorageSettings {
+        retention: retention_policies(&config.storage),
+        thresholds: config.storage.alert_thresholds(),
+    });
+    drop(db.spawn_storage_monitor(
+        config.storage.alert_thresholds(),
+        config.storage.storage_monitor_interval(),
+    ));
+
+    // C04: with `[privacy] at_storage = true`, events are redacted before
+    // they are written. Installed before any writer starts.
+    db.install_storage_redaction(waf_common::privacy::Redactor::new(&config.privacy));
+    if config.privacy.at_storage {
+        info!("Event redaction at storage is on ([privacy] at_storage)");
+    }
 
     // Compile the (already-validated) Lane 2 semantic config into the immutable
     // runtime form. `load_config` already ran strict validation; this resolves
@@ -3623,10 +4569,73 @@ async fn init_async(config: &AppConfig) -> anyhow::Result<InitResult> {
             content_security,
             owasp: config.owasp.clone(),
             audit_log: config.audit_log.clone(),
+            api_security: config.api_security.clone(),
             ..WafEngineConfig::default()
         },
     ));
     engine.reload_rules().await?;
+
+    // C02: the endpoint inventory is counted in memory and written on a
+    // clock; undocumented routes unseen for 30 days are pruned once a day.
+    drop(spawn_api_inventory_flusher(
+        Arc::clone(&engine),
+        Arc::clone(&db),
+        config.api_security.flush_interval_secs,
+    ));
+
+    // B07: the secret challenge clearances are signed with. From the
+    // environment, the same on every cluster node; without it a random
+    // secret is used, so clearances end with the process and other nodes do
+    // not honour them.
+    match waf_engine::challenge::ChallengeKeyring::from_env() {
+        Ok(Some(keyring)) => {
+            info!(
+                key = keyring.current_key_id(),
+                "Challenge clearances are signed with the configured secret"
+            );
+            engine.set_challenge_keyring(keyring);
+        }
+        Ok(None) => {
+            let cluster = config.cluster.as_ref().is_some_and(|c| c.enabled);
+            tracing::warn!(
+                "{} is not set: challenge clearances are signed with a random secret made at startup, so they \
+                 end when this process does{}",
+                waf_engine::challenge::SECRET_ENV,
+                if cluster {
+                    ", and other cluster nodes do not honour them: set the same secret on every node"
+                } else {
+                    ""
+                }
+            );
+        }
+        Err(e) => anyhow::bail!("challenge secret: {e}"),
+    }
+
+    // B03: signed CRS rule packs. With a store configured, the pinned pack
+    // (and canary) replace the `[owasp] rules_dir` pack loaded above, after
+    // verification; a pinned pack that no longer verifies is logged and the
+    // rules_dir pack stays.
+    match waf_engine::rule_pack::RulePackManager::open(&config.rule_packs) {
+        Ok(Some(manager)) => {
+            let manager = Arc::new(manager);
+            manager.restore(&engine).await;
+            info!(
+                store = %manager.store_dir().display(),
+                trusted_keys = config.rule_packs.trusted_keys.len(),
+                "Rule pack installation enabled"
+            );
+            engine.set_rule_pack_manager(manager);
+        }
+        Ok(None) => {}
+        Err(e) => anyhow::bail!("[rule_packs]: {e}"),
+    }
+    if !config.rules.sources.is_empty() {
+        tracing::warn!(
+            count = config.rules.sources.len(),
+            "[[rules.sources]] is not read by the proxy; CRS packs fetched from a URL are signed rule packs \
+             with sources in [[rule_packs.sources]] (docs/rule-packs.md)"
+        );
+    }
 
     // GeoIP service
     if config.geoip.enabled {
@@ -3665,59 +4674,51 @@ async fn init_async(config: &AppConfig) -> anyhow::Result<InitResult> {
     // to init_async so the wiring lives beside the other background spawns.
     spawn_ip_feeds(config, &engine);
 
-    // Host router
+    // Host router, and the live site table over it. The site table is the
+    // admin API's (`AppState::sites`), so the API's site and backend writes
+    // change the very routes and pools the proxy reads.
     let router = Arc::new(HostRouter::new());
-
-    // Load hosts from database
-    let hosts = db.list_hosts().await?;
-    info!("Loading {} hosts from database", hosts.len());
-    for host in &hosts {
-        // Reuse the same Host -> HostConfig projection the API's create_host /
-        // update_host handlers use, so the startup path can never drift from
-        // the hot path (e.g. silently dropping log_only_mode on restart).
-        let cfg = Arc::new(waf_api::handlers::host_runtime_config(host));
-        router.register(&cfg);
+    let mut api_state = AppState::new(Arc::clone(&db), Arc::clone(&engine), Arc::clone(&router))?;
+    // C01: single sign-on and two-person approval of the admin API.
+    api_state.governance = Arc::new(waf_api::state::Governance {
+        oidc: waf_api::oidc::OidcClient::from_config(&config.oidc)?.map(Arc::new),
+        approvals: config.approvals.clone(),
+        privacy: Arc::new(waf_common::privacy::Redactor::new(&config.privacy)),
+        tuning: config.tuning.clone(),
+    });
+    if config.oidc.enabled {
+        info!("Admin single sign-on through OIDC issuer {}", config.oidc.issuer);
+    }
+    if config.approvals.enabled {
+        info!(
+            "Two-person approval required for: {}",
+            config.approvals.actions.join(", ")
+        );
     }
 
-    // Register hosts from config file
+    // Sites from the config file and from the database, each with its backend
+    // pool. A config-file site owns its route: a database site on the same
+    // `host:port` is not served, and is named in a WARN (see
+    // `waf_api::sites`).
+    // B06: a config-file site's rate-limit policies are validated here, so a
+    // mistake stops the start instead of leaving the limits unenforced.
     for entry in &config.hosts {
-        use waf_common::HostConfig;
-        let code = format!("cfg-{}", &uuid::Uuid::new_v4().to_string().replace('-', "")[..8]);
-        let cfg = Arc::new(HostConfig {
-            code,
-            host: entry.host.clone(),
-            port: entry.port,
-            ssl: entry.ssl.unwrap_or(false),
-            // Absent → None → `upstream_uses_tls()` falls back to `ssl`, the
-            // behaviour of every config file written before the key existed.
-            upstream_ssl: entry.upstream_ssl,
-            guard_status: entry.guard_status.unwrap_or(true),
-            remote_host: entry.remote_host.clone(),
-            remote_port: entry.remote_port,
-            cert_file: entry.cert_file.clone(),
-            key_file: entry.key_file.clone(),
-            // Multi-backend load balancing (empty → single-backend, unchanged).
-            is_enable_load_balance: !entry.backends.is_empty(),
-            load_balance_strategy: entry.load_balance_strategy.clone(),
-            backends: entry.backends.clone(),
-            // Per-host Lane1 detector toggles from the config file (defaults to
-            // every detector on when the key is absent).
-            defense_config: entry.defense_config.clone(),
-            // Detect-only posture from the config file (defaults to enforce).
-            log_only_mode: entry.log_only_mode,
-            // Administrative on/off from the config file (defaults to serving).
-            // Without this line the `..HostConfig::default()` below would force
-            // `start_status = true` and a config-file `start_status = false`
-            // would be a no-op — the site would keep serving while the operator
-            // believed they had closed it.
-            start_status: entry.start_status,
-            // Custom block page from the config file. `None` keeps the built-in
-            // template, which is what every config file has rendered so far.
-            block_page_template: entry.block_page_template.clone(),
-            ..HostConfig::default()
-        });
-        router.register(&cfg);
+        if let Err(e) = waf_engine::checks::rate_limit::CompiledRateLimits::compile(&entry.rate_limit) {
+            anyhow::bail!("[[hosts]] {}:{} rate_limit: {e}", entry.host, entry.port);
+        }
+        if let Err(e) = entry.challenge.validate() {
+            anyhow::bail!("[[hosts]] {}:{} challenge: {e}", entry.host, entry.port);
+        }
     }
+    let config_sites: Vec<waf_common::HostConfig> = config
+        .hosts
+        .iter()
+        .map(|entry| {
+            let code = format!("cfg-{}", &uuid::Uuid::new_v4().to_string().replace('-', "")[..8]);
+            entry.runtime_config(code)
+        })
+        .collect();
+    api_state.sites.load(&db, config_sites).await?;
 
     info!("Registered {} host routes", router.len());
 
@@ -3744,40 +4745,37 @@ async fn init_async(config: &AppConfig) -> anyhow::Result<InitResult> {
         }
     }
 
-    // Build a load balancer for every host that declares a multi-backend pool.
-    // Hosts without `backends` are absent from the registry and continue to use
-    // their single `remote_host`/`remote_port` upstream (backward compatible).
-    let lb_registry = Arc::new(LoadBalancerRegistry::new());
-    // The same `Arc`s are handed to the notification runtime so `backend_down`
-    // alerts observe the health flags this checker maintains, instead of opening
-    // a second set of probes against the operator's upstreams.
-    let mut monitored_pools: Vec<MonitoredPool> = Vec::new();
-    for host in router.list() {
-        if host.backends.is_empty() {
-            continue;
-        }
-        let lb = Arc::new(LoadBalancer::from_backend_configs(
-            host.load_balance_strategy.clone(),
-            &host.backends,
-        ));
-        // Spawn a background TCP health checker for this pool (every 10s).
-        let handle = spawn_health_checker(Arc::clone(&lb), std::time::Duration::from_secs(10));
-        std::mem::forget(handle);
-        monitored_pools.push(MonitoredPool {
-            host_code: host.code.clone(),
-            lb: Arc::clone(&lb),
-        });
-        lb_registry.register_arc(&host.code, lb);
-        info!(
-            "Load balancer active for host {} ({} backends, strategy {:?})",
-            host.host,
-            host.backends.len(),
-            host.load_balance_strategy,
-        );
-    }
+    // Every load-balanced pool, config-file and database alike, lives in the
+    // site table's registry; the proxy and the backend-health notifier read
+    // that registry, so pools an admin API write installs later are used and
+    // watched as well.
+    let lb_registry = api_state.sites.pools();
 
-    // Build app state
-    let mut api_state = AppState::new(Arc::clone(&db), Arc::clone(&engine), Arc::clone(&router))?;
+    // The certificate index the TLS listeners serve (SNI selection, live
+    // updates). Built only when a TLS listener can run: `[proxy]
+    // listen_addr_tls` or HTTP/3. Loaded once here, so the startup line about
+    // the TLS port reports what is actually served, then kept current by a
+    // timer, by ACME (below) and by the admin API.
+    let cert_reloader = tls_wanted(&config.proxy, &config.http3).then(|| {
+        gateway::cert_index::CertReloader::new(
+            gateway::cert_index::CertStore::new(),
+            gateway::cert_index::CertSources {
+                proxy_files: (config.proxy.tls_cert_pem.clone(), config.proxy.tls_key_pem.clone()),
+                http3_files: (config.http3.cert_pem.clone(), config.http3.key_pem.clone()),
+                router: Some(Arc::clone(&router)),
+                db: Some(Arc::clone(&db)),
+            },
+            config.notifications.cert_expiry_warn_days,
+        )
+    });
+    if let Some(reloader) = &cert_reloader {
+        reloader.reload_now().await;
+        let interval = (config.proxy.tls_reload_interval_secs > 0)
+            .then(|| std::time::Duration::from_secs(config.proxy.tls_reload_interval_secs));
+        // Runs for the process lifetime, like the other background tasks here.
+        drop(reloader.spawn(interval));
+        api_state.certs = Some(Arc::clone(reloader));
+    }
 
     // Response cache. Built from config so the proxy and the management API
     // (cache stats / purge endpoints) share a single instance. The cache is
@@ -3995,7 +4993,7 @@ async fn init_async(config: &AppConfig) -> anyhow::Result<InitResult> {
     // ACME / Let's Encrypt automatic TLS (M-3). Returns the shared challenge
     // store injected into the proxy so HTTP-01 probes can be answered; an empty
     // store when ACME is disabled.
-    let acme_challenges = setup_acme(config, Arc::clone(&db), Arc::clone(&router)).await;
+    let acme_challenges = setup_acme(config, Arc::clone(&db), Arc::clone(&router), cert_reloader.clone()).await;
 
     // Phase 7: Cluster node state (shared with the API layer and the data plane).
     //
@@ -4013,7 +5011,35 @@ async fn init_async(config: &AppConfig) -> anyhow::Result<InitResult> {
             Ok(state) => {
                 let state = Arc::new(state);
                 engine.attach_synced_registry(Arc::clone(&state.rule_registry));
-                publish_semantic_config_if_main(&state, &config.content_security).await;
+                // B08: whenever this node becomes Main (at start when it is the
+                // configured Main, on an election win otherwise) it publishes
+                // its database policy — or, when it has synced from an earlier
+                // Main, the replicated policy — plus its own Lane 2 config when
+                // its configuration file sets one.
+                state.attach_policy_source(Arc::new(waf_api::cluster_policy::DbPolicySource::new(Arc::clone(&db))));
+                state.set_local_main_policy(local_main_policy(
+                    &config.content_security,
+                    config.content_security_configured,
+                ));
+                // B03: the rollback history of custom rules and overrides is
+                // kept in the database, and the rule pack in force (with its
+                // canary) is published whenever this node is Main.
+                state.attach_policy_history(Arc::new(waf_api::cluster_policy::DbPolicyHistory::new(Arc::clone(&db))));
+                if let Some(manager) = engine.rule_pack_manager() {
+                    match manager.cluster_state().await {
+                        Ok((active, canary)) => {
+                            match waf_engine::cluster_policy::rule_pack_rules(&active, canary.as_ref()) {
+                                Ok(rules) => state.set_local_main_kind(waf_engine::PolicyKind::RulePack, rules),
+                                Err(e) => tracing::error!("Cannot encode the rule pack for the cluster: {e}"),
+                            }
+                        }
+                        Err(e) => tracing::error!("Cannot read the rule pack to publish it to the cluster: {e}"),
+                    }
+                }
+                std::mem::forget(waf_api::cluster_policy::spawn_certificate_publisher(
+                    Arc::clone(&state),
+                    Arc::clone(&db),
+                ));
                 api_state.cluster_state = Some(Arc::clone(&state));
                 info!("Cluster node state shared with API layer and data plane");
                 Some(state)
@@ -4028,13 +5054,21 @@ async fn init_async(config: &AppConfig) -> anyhow::Result<InitResult> {
 
     let api_state = Arc::new(api_state);
 
+    // C06: tuning suggestions are made on a clock when `[tuning] enabled`.
+    if waf_api::tuning::spawn_scheduler(Arc::clone(&api_state)).is_some() {
+        info!(
+            "Tuning suggestions every {} minutes over the last {} hours",
+            config.tuning.interval_mins, config.tuning.window_hours
+        );
+    }
+
     // Notification delivery. Until this call the admin UI could configure alert
     // channels and successfully "test send" them, but no real event ever reached
     // `dispatch_notification` — the channels were connected to nothing. Starting
     // the runtime installs the bus on the database (so blocked requests raise
     // `attack_detected` from the existing security-event write path) and spawns
     // the certificate-expiry and backend-health producers.
-    let notify_guard = waf_api::notify_runtime::start(&config.notifications, &api_state, &db, monitored_pools);
+    let notify_guard = waf_api::notify_runtime::start(&config.notifications, &api_state, &db, Arc::clone(&lb_registry));
 
     let guards = ShutdownGuards {
         _crowdsec: crowdsec_shutdown_guard,
@@ -4052,52 +5086,47 @@ async fn init_async(config: &AppConfig) -> anyhow::Result<InitResult> {
         response_cache,
         guards,
         cluster_node_state,
+        cert_reloader,
     ))
 }
 
-/// Publish this node's Lane 2 semantic config to the cluster, when it is the Main.
+/// The entries this node publishes whenever it becomes the cluster Main: its
+/// Lane 2 semantic config, and only when its configuration file has a
+/// `[content_security]` section.
 ///
-/// Lane 2 config has no database representation, so unlike the six rule kinds
-/// there is no admin write for the sync hook to fire on — the Main's own config
-/// file *is* the authoritative copy, and this is the point at which it becomes
-/// visible to anyone else. Publishing it into the rule registry both makes it
-/// available to workers pulling a snapshot and broadcasts it to those already
-/// connected; a worker whose own file says nothing about `[content_security]`
-/// then runs the Main's posture instead of the compiled default of "lane off".
-///
-/// Main-only, and the role check is the whole safety argument. A worker that
-/// published here would seed its registry with its own local config, which the
-/// Main's incremental pushes would never overwrite — so the node would keep
-/// enforcing a posture nobody in the cluster asked for, exactly the divergence
-/// this is meant to end. A worker later promoted to Main re-publishes on its
-/// next start; until then it serves what it last pulled.
-async fn publish_semantic_config_if_main(
-    state: &waf_cluster::NodeState,
+/// Lane 2 config has no database representation, so the Main's own config
+/// file is its source. A worker whose file says nothing about
+/// `[content_security]` then runs the Main's posture instead of the compiled
+/// default of "lane off". A Main whose file has no such section publishes
+/// nothing for it: pushing the built-in default would switch the lane off on
+/// every worker that configured it, and after a failover the replicated config
+/// of the previous Main stays in force instead.
+fn local_main_policy(
     cfg: &waf_common::content_security_config::ContentSecurityConfig,
-) {
-    if state.current_role().await != waf_cluster::NodeRole::Main {
-        return;
+    configured: bool,
+) -> Vec<waf_engine::Rule> {
+    if !configured {
+        return Vec::new();
     }
     match waf_engine::cluster_sync::semantic_config_to_rule(cfg) {
         Ok(rule) => {
-            let id = rule.id.clone();
-            state
-                .record_rule_change(waf_cluster::ChangeOp::Upsert, id, Some(rule))
-                .await;
             info!(
                 enabled = cfg.enabled,
                 enforcement_mode = %cfg.enforcement_mode,
                 rollout_bps = cfg.rollout_bps,
-                "Published Lane 2 semantic config to the cluster"
+                "Lane 2 semantic config will be published to the cluster whenever this node is Main"
             );
+            vec![rule]
         }
         // Unreachable short of a serde bug — every field of the struct is a
         // plain scalar, map or vec — but the alternative to saying so is a
-        // cluster that silently never learns its semantic posture, which is the
-        // failure this function exists to fix.
-        Err(e) => tracing::error!(
-            "Failed to encode Lane 2 semantic config for cluster sync: {e}; workers will keep their own posture"
-        ),
+        // cluster that silently never learns its semantic posture.
+        Err(e) => {
+            tracing::error!(
+                "Failed to encode Lane 2 semantic config for cluster sync: {e}; workers will keep their own posture"
+            );
+            Vec::new()
+        }
     }
 }
 
@@ -4140,7 +5169,12 @@ fn spawn_ip_feeds(config: &AppConfig, engine: &Arc<WafEngine>) {
 /// this is where the `Database` handle and populated `HostRouter` are in scope;
 /// the background tasks are spawned on the caller's multi-threaded runtime,
 /// which outlives `init_async` for the process lifetime.
-async fn setup_acme(config: &AppConfig, db: Arc<Database>, router: Arc<HostRouter>) -> Arc<ChallengeStore> {
+async fn setup_acme(
+    config: &AppConfig,
+    db: Arc<Database>,
+    router: Arc<HostRouter>,
+    cert_reload: Option<Arc<gateway::cert_index::CertReloader>>,
+) -> Arc<ChallengeStore> {
     if !config.acme.enabled {
         return Arc::new(ChallengeStore::new());
     }
@@ -4150,10 +5184,12 @@ async fn setup_acme(config: &AppConfig, db: Arc<Database>, router: Arc<HostRoute
     }
 
     let manager = Arc::new(
-        SslManager::new(Arc::clone(&db), config.acme.email.clone(), config.acme.staging).with_directory(
-            config.acme.directory_url.clone(),
-            config.acme.ca_root_pem.as_ref().map(std::path::PathBuf::from),
-        ),
+        SslManager::new(Arc::clone(&db), config.acme.email.clone(), config.acme.staging)
+            .with_directory(
+                config.acme.directory_url.clone(),
+                config.acme.ca_root_pem.as_ref().map(std::path::PathBuf::from),
+            )
+            .with_cert_reload(cert_reload),
     );
     let challenges = Arc::clone(&manager.challenges);
 
@@ -4205,6 +5241,39 @@ async fn setup_acme(config: &AppConfig, db: Arc<Database>, router: Arc<HostRoute
     }
 
     challenges
+}
+
+/// How long an undocumented inventory route is kept without traffic.
+const API_INVENTORY_KEEP_DAYS: i32 = 30;
+
+/// Write the endpoint inventory every `interval_secs` and prune stale
+/// undocumented routes once a day (C02).
+fn spawn_api_inventory_flusher(
+    engine: Arc<WafEngine>,
+    db: Arc<waf_storage::Database>,
+    interval_secs: u64,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(interval_secs.max(1)));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut last_prune = std::time::Instant::now();
+        loop {
+            tick.tick().await;
+            match engine.flush_api_inventory().await {
+                Ok(0) => {}
+                Ok(n) => tracing::debug!(routes = n, "API inventory written"),
+                Err(e) => tracing::warn!("API inventory write failed, kept for the next flush: {e}"),
+            }
+            if last_prune.elapsed() >= std::time::Duration::from_hours(24) {
+                last_prune = std::time::Instant::now();
+                match db.prune_api_inventory(API_INVENTORY_KEEP_DAYS).await {
+                    Ok(0) => {}
+                    Ok(n) => info!(rows = n, "pruned stale undocumented API inventory routes"),
+                    Err(e) => tracing::warn!("API inventory prune failed: {e}"),
+                }
+            }
+        }
+    })
 }
 
 #[cfg(test)]
@@ -4282,6 +5351,26 @@ mod tests {
             "a disabled rule is a detection this WAF stopped performing"
         );
         assert!(switch.text.contains("sql.union_select"), "{}", switch.text);
+    }
+
+    #[test]
+    fn an_enabled_lane_without_attack_families_says_it_scores_nothing() {
+        let cfg = ContentSecurityConfig {
+            enabled: true,
+            ..ContentSecurityConfig::default()
+        };
+        let lines = broadcast(&cfg);
+        let warn = lines
+            .iter()
+            .find(|l| l.text.contains("NO enabled attack family"))
+            .expect("an enabled lane with no family must say it scores nothing");
+        assert_eq!(warn.level, BroadcastLevel::Warn);
+        assert!(
+            !broadcast(&shipped_content_security())
+                .iter()
+                .any(|l| l.text.contains("NO enabled attack family")),
+            "the shipped families are scored"
+        );
     }
 
     #[test]
@@ -4648,6 +5737,66 @@ mod tests {
         assert_eq!(shipped, MetricsConfig::default());
     }
 
+    // ── TLS listener binding ─────────────────────────────────────────────────
+
+    fn tls_proxy(tls: &str) -> waf_common::config::ProxyConfig {
+        waf_common::config::ProxyConfig {
+            listen_addr: "0.0.0.0:80".to_owned(),
+            listen_addr_tls: tls.to_owned(),
+            ..waf_common::config::ProxyConfig::default()
+        }
+    }
+
+    fn empty_index() -> Arc<gateway::cert_index::CertReloader> {
+        gateway::cert_index::CertReloader::new(
+            gateway::cert_index::CertStore::new(),
+            gateway::cert_index::CertSources {
+                proxy_files: (None, None),
+                http3_files: (None, None),
+                router: None,
+                db: None,
+            },
+            30,
+        )
+    }
+
+    #[test]
+    fn the_tls_port_is_bound_with_a_certificate_or_acme_and_refused_otherwise() {
+        let certs = empty_index();
+        assert!(matches!(
+            resolve_tls_listener(&tls_proxy(""), true, Some(&certs)),
+            TlsListener::NotRequested
+        ));
+        // Nothing loaded and no ACME: not bound, and the reason names the sources.
+        match resolve_tls_listener(&tls_proxy("0.0.0.0:443"), false, Some(&certs)) {
+            TlsListener::Unavailable { reason, .. } => assert!(reason.contains("cert_file"), "{reason}"),
+            _ => panic!("expected Unavailable"),
+        }
+        // ACME will issue: bound now, served once the first certificate lands.
+        assert!(matches!(
+            resolve_tls_listener(&tls_proxy("0.0.0.0:443"), true, Some(&certs)),
+            TlsListener::Ready { .. }
+        ));
+        // A clash with the plaintext address or a typo is refused either way.
+        for bad in ["0.0.0.0:80", "not-an-addr"] {
+            assert!(
+                matches!(
+                    resolve_tls_listener(&tls_proxy(bad), true, Some(&certs)),
+                    TlsListener::Unavailable { .. }
+                ),
+                "{bad}"
+            );
+        }
+        // HTTP/3 asked for with nothing to serve and no ACME does not start.
+        let http3 = waf_common::config::Http3Config {
+            enabled: true,
+            ..waf_common::config::Http3Config::default()
+        };
+        assert!(http3_certificates(&http3, false, Some(&certs)).is_none());
+        assert!(http3_certificates(&http3, true, Some(&certs)).is_some());
+        assert!(http3_certificates(&http3_off(), true, Some(&certs)).is_none());
+    }
+
     // ── IPv4-mapped config broadcast ─────────────────────────────────────────
 
     fn proxy_cfg(listen: &str, trusted: &[&str]) -> waf_common::config::ProxyConfig {
@@ -4955,7 +6104,7 @@ mod tests {
     //     cargo test -p prx-waf -- --ignored --nocapture
     use std::collections::HashMap;
     use uuid::Uuid;
-    use waf_common::{RequestCtx, WafAction};
+    use waf_common::{Phase, RequestCtx, WafAction};
     use waf_storage::models::{CreateHost, Host};
 
     fn database_url() -> String {
@@ -4985,6 +6134,7 @@ mod tests {
             start_status: true,
             log_only_mode,
             defense_config,
+            load_balance_strategy: None,
         }
     }
 
@@ -5029,9 +6179,39 @@ mod tests {
         }
     }
 
+    /// The CRS rule pack an engine under test loads (A10). Named, so a test
+    /// states which pack its expectation holds for instead of inheriting
+    /// whatever the working directory used to supply.
+    #[derive(Clone, Copy)]
+    enum TestPack {
+        /// The three-rule minimal pack: no CRS `SQLi` rule, so a verdict on a
+        /// `SQLi` request is the Lane 1 detector's alone.
+        Minimal,
+        /// The shipped `rules/owasp-crs` pack.
+        FullCrs,
+    }
+
+    fn engine_config(pack: TestPack) -> WafEngineConfig {
+        let owasp = match pack {
+            TestPack::Minimal => waf_common::OwaspConfig {
+                rule_pack: waf_common::RulePack::Minimal,
+                ..waf_common::OwaspConfig::default()
+            },
+            TestPack::FullCrs => waf_common::OwaspConfig {
+                rules_dir: Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../rules/owasp-crs")),
+                ..waf_common::OwaspConfig::default()
+            },
+        };
+        WafEngineConfig {
+            owasp,
+            ..WafEngineConfig::default()
+        }
+    }
+
     /// Seed a host, then reload it exactly the way `init_async` does at
     /// process startup (`list_hosts` + the shared projection helper +
-    /// `HostRouter::register`), and drive a live `WafEngine` with it.
+    /// `HostRouter::register`), and drive a live `WafEngine` (minimal pack)
+    /// with it.
     async fn restart_and_inspect(log_only_mode: bool) -> WafAction {
         let db = Database::connect(&database_url(), 5).await.expect("connect Postgres");
         db.migrate().await.expect("migrate");
@@ -5047,7 +6227,7 @@ mod tests {
             .clone();
 
         let router = HostRouter::new();
-        let cfg = Arc::new(waf_api::handlers::host_runtime_config(&persisted));
+        let cfg = Arc::new(waf_api::handlers::host_runtime_config(&persisted, &[]));
         router.register(&cfg);
 
         let resolved = router
@@ -5059,7 +6239,7 @@ mod tests {
         );
 
         let engine_db = Arc::new(Database::connect(&database_url(), 5).await.expect("connect Postgres"));
-        let engine = WafEngine::new(engine_db, WafEngineConfig::default());
+        let engine = WafEngine::new(engine_db, engine_config(TestPack::Minimal));
         let mut ctx = malicious_ctx(resolved);
         let decision = engine.inspect(&mut ctx).await;
 
@@ -5113,8 +6293,9 @@ mod tests {
     }
 
     /// Reload a `defense_json`-carrying host the way `init_async` does at
-    /// startup and drive a live `WafEngine` with the resolved config.
-    async fn restart_and_inspect_defense(sqli: bool) -> WafAction {
+    /// startup and drive a live `WafEngine` on `pack` with the resolved
+    /// config. Returns the action and the phase that decided it.
+    async fn restart_and_inspect_defense(sqli: bool, pack: TestPack) -> (WafAction, Option<Phase>) {
         let db = Database::connect(&database_url(), 5).await.expect("connect Postgres");
         db.migrate().await.expect("migrate");
         let seeded = seed_host_with_sqli(&db, sqli).await;
@@ -5127,7 +6308,7 @@ mod tests {
             .clone();
 
         let router = HostRouter::new();
-        let cfg = Arc::new(waf_api::handlers::host_runtime_config(&persisted));
+        let cfg = Arc::new(waf_api::handlers::host_runtime_config(&persisted, &[]));
         router.register(&cfg);
 
         let resolved = router
@@ -5139,18 +6320,22 @@ mod tests {
         );
 
         let engine_db = Arc::new(Database::connect(&database_url(), 5).await.expect("connect Postgres"));
-        let engine = WafEngine::new(engine_db, WafEngineConfig::default());
+        let engine = WafEngine::new(engine_db, engine_config(pack));
         let mut ctx = malicious_ctx(resolved);
         let decision = engine.inspect(&mut ctx).await;
 
         let _ = db.delete_host(seeded.id).await;
-        decision.action
+        (decision.action, decision.result.map(|r| r.phase))
     }
 
+    /// Minimal pack: the CRS has no `SQLi` rule, so switching the host's Lane 1
+    /// `sqli` detector off lets the request through. Before A10 this held only
+    /// when the test ran from a crate directory (where the minimal pack was
+    /// substituted); from the repository root the full CRS blocked it.
     #[tokio::test]
     #[ignore = "requires live Postgres; run with --ignored"]
-    async fn restart_reload_of_sqli_disabled_allows_sqli_request() {
-        let action = restart_and_inspect_defense(false).await;
+    async fn minimal_pack_restart_reload_of_sqli_disabled_allows_sqli_request() {
+        let (action, _) = restart_and_inspect_defense(false, TestPack::Minimal).await;
         assert!(
             matches!(action, WafAction::Allow),
             "sqli-disabled host reloaded at startup must ALLOW the SQLi request, got {action:?}"
@@ -5159,12 +6344,35 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires live Postgres; run with --ignored"]
-    async fn restart_reload_of_sqli_enabled_blocks_sqli_request() {
-        let action = restart_and_inspect_defense(true).await;
+    async fn minimal_pack_restart_reload_of_sqli_enabled_blocks_sqli_request() {
+        let (action, phase) = restart_and_inspect_defense(true, TestPack::Minimal).await;
         assert!(
             matches!(action, WafAction::Block { status: 403, .. }),
             "sqli-enabled host reloaded at startup must BLOCK the SQLi request, got {action:?}"
         );
+        assert_eq!(phase, Some(Phase::SqlInjection), "the Lane 1 detector decides");
+    }
+
+    /// Full CRS: the host's `sqli` toggle gates the Lane 1 detector only (the
+    /// A3 contract in `DefenseConfig`), so with it off the CRS `SQLi` rules
+    /// still block the request — after the restart as before it.
+    #[tokio::test]
+    #[ignore = "requires live Postgres; run with --ignored"]
+    async fn full_crs_restart_reload_of_sqli_disabled_still_blocks_by_crs() {
+        let (action, phase) = restart_and_inspect_defense(false, TestPack::FullCrs).await;
+        assert!(
+            matches!(action, WafAction::Block { status: 403, .. }),
+            "the full CRS blocks the SQLi request whatever the Lane 1 toggle, got {action:?}"
+        );
+        assert_eq!(phase, Some(Phase::Owasp), "the CRS decides once Lane 1 sqli is off");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres; run with --ignored"]
+    async fn full_crs_restart_reload_of_sqli_enabled_blocks_by_lane1() {
+        let (action, phase) = restart_and_inspect_defense(true, TestPack::FullCrs).await;
+        assert!(matches!(action, WafAction::Block { status: 403, .. }), "{action:?}");
+        assert_eq!(phase, Some(Phase::SqlInjection), "Lane 1 runs before the CRS");
     }
 
     // ── CrowdSec bouncer startup broadcast ───────────────────────────────────
@@ -5390,6 +6598,196 @@ mod tests {
 
     /// `rules reload` prints a command an operator can run. A bind address is
     /// not always a connectable one, so the wildcard binds resolve to loopback.
+    /// A01: `prx-waf info` for the shipped configuration prints the committed
+    /// manifest, plus the commit.
+    #[test]
+    fn info_for_the_shipped_config_is_the_committed_manifest() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let config_path = root.join("configs/default.toml");
+        let config = waf_common::load_config(config_path.to_str().expect("utf-8 path")).expect("shipped config loads");
+        let manifest = build_manifest(&config, "configs/default.toml").expect("manifest builds");
+        let mut live = serde_json::to_value(&manifest).expect("serializes");
+        let committed: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(root.join("docs/capabilities.json")).expect("docs/capabilities.json"),
+        )
+        .expect("valid JSON");
+        assert_eq!(
+            live.get("git_sha").and_then(|v| v.as_str()),
+            waf_api::build_info::git_sha()
+        );
+        if let Some(object) = live.as_object_mut() {
+            object.remove("git_sha");
+        }
+        assert_eq!(live, committed);
+        assert!(LONG_VERSION.starts_with(env!("CARGO_PKG_VERSION")));
+        assert!(LONG_VERSION.contains(waf_api::build_info::GIT_SHA));
+    }
+
+    #[test]
+    fn cluster_token_ttl_is_parsed_into_milliseconds() {
+        assert_eq!(parse_ttl_ms("24h"), Some(86_400_000));
+        assert_eq!(parse_ttl_ms("7d"), Some(604_800_000));
+        assert_eq!(parse_ttl_ms("30m"), Some(1_800_000));
+        assert_eq!(parse_ttl_ms(" 90s "), Some(90_000));
+        for bad in ["", "24", "h", "0h", "24w", "-1h", "1.5h"] {
+            assert_eq!(parse_ttl_ms(bad), None, "{bad:?}");
+        }
+    }
+
+    /// A09: every cluster hint names a route that exists, with its real
+    /// method, body and permission, and a command that does nothing exits
+    /// non-zero.
+    #[test]
+    fn cluster_cli_hints_name_the_real_routes() {
+        let config = AppConfig::default();
+        let error = |cmd| {
+            run_cluster_cmd(cmd, &config)
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default()
+        };
+
+        let token = error(ClusterCommands::Token(ClusterTokenCommands::Generate {
+            ttl: "2h".to_owned(),
+        }));
+        assert!(
+            token.contains("curl -X POST http://127.0.0.1:9527/api/cluster/token"),
+            "{token}"
+        );
+        assert!(token.contains(r#"{"ttl_ms": 7200000}"#), "{token}");
+        assert!(token.contains("admin JWT") && token.contains("409"), "{token}");
+
+        let remove = error(ClusterCommands::Remove {
+            node_id: "node-b".to_owned(),
+        });
+        assert!(remove.contains("/api/cluster/nodes/remove"), "{remove}");
+        assert!(remove.contains(r#"{"node_id": "node-b"}"#), "{remove}");
+
+        for cmd in [
+            ClusterCommands::Promote {
+                node_id: "node-b".to_owned(),
+            },
+            ClusterCommands::Demote {
+                node_id: "node-b".to_owned(),
+            },
+        ] {
+            let text = error(cmd);
+            assert!(
+                text.contains("not implemented") && text.contains("no API route"),
+                "{text}"
+            );
+        }
+        for text in [&token, &remove] {
+            assert!(!text.contains("/api/v1/"), "{text}");
+        }
+        assert!(
+            error(ClusterCommands::Token(ClusterTokenCommands::Generate {
+                ttl: "soon".to_owned()
+            }))
+            .contains("invalid --ttl")
+        );
+        assert!(run_cluster_cmd(ClusterCommands::Status { token: None }, &config).is_ok());
+    }
+
+    /// B08: `cluster status --token` reads the live policy view and names
+    /// every node that is behind, per kind.
+    #[test]
+    fn cluster_status_renders_the_live_policy_view() {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let body = serde_json::json!({
+            "node_id": "a", "is_main": true, "session": "s1",
+            "kinds": [{"kind": "custom_rules", "generation": 4, "digest": "0123456789abcdef0123", "history": 2}],
+            "nodes": [
+                {"node_id": "a", "is_self": true, "in_sync": true, "session_current": true, "kinds": []},
+                {"node_id": "b", "is_self": false, "in_sync": false, "session_current": true, "kinds": [
+                    {"kind": "custom_rules", "expected_generation": 4, "acknowledged_generation": 3, "in_sync": false}
+                ]},
+                {"node_id": "c", "is_self": false, "in_sync": false, "session_current": false, "kinds": [
+                    {"kind": "custom_rules", "expected_generation": 4, "acknowledged_generation": null, "in_sync": false}
+                ]}
+            ]
+        })
+        .to_string();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("accept");
+            let mut request = Vec::new();
+            let mut buf = [0u8; 512];
+            while !request.ends_with(b"\r\n\r\n") {
+                let n = conn.read(&mut buf).expect("read request");
+                assert!(n > 0, "request ended early");
+                request.extend_from_slice(buf.get(..n).unwrap_or_default());
+            }
+            let request = String::from_utf8_lossy(&request).into_owned();
+            let half = body.len() / 2;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n{:x}\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+                half,
+                &body[..half],
+                body.len() - half,
+                &body[half..]
+            );
+            conn.write_all(reply.as_bytes()).expect("write");
+            request
+        });
+        let json = http_get_json(&format!("http://127.0.0.1:{port}"), "/api/cluster/policy", "tok-123").expect("fetch");
+        let request = server.join().expect("server thread");
+        assert!(request.starts_with("GET /api/cluster/policy HTTP/1.1"), "{request}");
+        assert!(request.contains("Authorization: Bearer tok-123"), "{request}");
+        let text = render_policy_status(&json);
+        assert!(!text.contains("tok-123"));
+        assert!(
+            text.contains("custom_rules") && text.contains("0123456789abcdef"),
+            "{text}"
+        );
+        assert!(text.contains("custom_rules: 3/4"), "{text}");
+        assert!(text.contains("custom_rules: -/4") && text.contains("stale"), "{text}");
+    }
+
+    #[test]
+    fn a_pack_digest_is_taken_in_either_spelling_and_nothing_else() {
+        let hex = "AB".repeat(32);
+        assert_eq!(digest_path(&format!("sha256:{hex}")).ok(), Some("ab".repeat(32)));
+        assert_eq!(digest_path(&hex).ok(), Some("ab".repeat(32)));
+        assert!(digest_path("sha256:abc").is_err());
+        assert!(digest_path(&"zz".repeat(32)).is_err());
+        assert!(digest_path("../../etc").is_err());
+    }
+
+    #[test]
+    fn an_install_report_names_the_pack_its_signer_and_the_diff() {
+        let data = serde_json::json!({
+            "pack": {"digest": "sha256:00", "name": "crs", "version": "4.25.0", "signer": "0011223344556677"},
+            "diff": {
+                "added": ["A"], "added_count": 1, "removed": [], "removed_count": 0,
+                "changed": ["C"], "changed_count": 1, "data_changed": ["data/x.data"],
+                "current": {"request_rules": 2, "response_rules": 0},
+                "candidate": {"request_rules": 3, "response_rules": 1},
+            },
+            "ignored": ["README.md"],
+            "already_installed": false,
+        });
+        let text = render_stage_report(&data);
+        assert!(
+            text.contains("crs 4.25.0 (sha256:00), signed by key 0011223344556677"),
+            "{text}"
+        );
+        assert!(
+            text.contains("3 request + 1 response rules (in force: 2 + 0)"),
+            "{text}"
+        );
+        assert!(text.contains("added: 1 A") && text.contains("changed: 1 C"), "{text}");
+        assert!(text.contains("wordlists changed: data/x.data"), "{text}");
+        assert!(
+            text.contains("not installed (not in the manifest): README.md"),
+            "{text}"
+        );
+        assert!(text.contains("prx-waf rules approve sha256:00"), "{text}");
+        let unsigned = render_stage_report(&serde_json::json!({"pack": {"signer": null}}));
+        assert!(unsigned.contains("NO TRUSTED KEY"), "{unsigned}");
+    }
+
     #[test]
     fn admin_api_origin_turns_a_bind_address_into_a_reachable_one() {
         assert_eq!(admin_api_origin("0.0.0.0:9527"), "http://127.0.0.1:9527");

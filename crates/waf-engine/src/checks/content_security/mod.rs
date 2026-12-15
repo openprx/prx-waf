@@ -49,6 +49,7 @@ pub mod detectors;
 mod pickle;
 pub mod preprocess;
 pub mod scoring;
+pub mod site_policy;
 mod struct_extract;
 pub mod types;
 pub mod xss_dom;
@@ -86,6 +87,7 @@ pub use detectors::{
 };
 pub use preprocess::{PreprocessCtx, SemanticDetector, View, semantic_preprocessor};
 pub use scoring::{RuntimeAttackConfig, RuntimeScoringConfig, score};
+pub use site_policy::{SemanticSitePolicy, StageDecision};
 pub use types::{
     AttackKind, Confidence, DetectionFinding, DetectionSignal, DetectorId, InspectionScope, Provenance, SemanticAction,
     SemanticVerdict,
@@ -1125,18 +1127,11 @@ impl ContentSecuritySubsystem {
         }
     }
 
-    /// The **effective** enforcement mode for a verdict's primary `family` (E0).
-    /// A per-family override (`enforcement_overrides`) wins over the global
-    /// [`RuntimeContentSecurityConfig::enforcement_mode`]; a family with no
-    /// override (or `None`, i.e. no primary) inherits the global mode. The shipped
-    /// empty override map therefore reproduces the pure-global posture exactly.
-    #[must_use]
-    fn effective_enforcement_mode(&self, family: Option<AttackKind>) -> EnforcementMode {
-        family
-            .and_then(|f| self.config.enforcement_overrides.get(&f).copied())
-            .unwrap_or(self.config.enforcement_mode)
-    }
-
+    /// The **effective** enforcement mode for a verdict's primary `family` (E0)
+    /// is [`site_policy::effective_stage`]: a staged entry (B05), else a
+    /// per-family override (`enforcement_overrides`), else the global
+    /// [`RuntimeContentSecurityConfig::enforcement_mode`].
+    ///
     /// The block-capable enforcement resolver — **the resolver the engine dispatch
     /// calls in E0** (plan §13.3 / §13.4 double log-only table). It resolves the
     /// effective per-family mode, then applies the four shadow guardrails in order:
@@ -1159,7 +1154,12 @@ impl ContentSecuritySubsystem {
     /// posture (and empty overrides) it can only ever return `Log`/`None`, so the
     /// engine dispatch is a no-op on the final action — the zero-behaviour-change
     /// guarantee.
+    ///
+    /// The engine calls [`Self::resolve_staged_action`]; this form, with no
+    /// staged decision, is what the resolver tests drive.
+    #[cfg(test)]
     #[must_use]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn resolve_enforced_action(
         &self,
         rec: SemanticAction,
@@ -1170,49 +1170,58 @@ impl ContentSecuritySubsystem {
         host_log_only: bool,
         now: Instant,
     ) -> SemanticAction {
-        if rec == SemanticAction::None {
-            return SemanticAction::None;
-        }
-        match self.effective_enforcement_mode(family) {
-            EnforcementMode::Off => SemanticAction::None,
-            // Shadow: at most log, never block.
-            EnforcementMode::LogOnly => SemanticAction::Log,
-            EnforcementMode::Enforce => {
-                // Restart shadow latch: enforcement stays shadow until the health
-                // warmup window has elapsed since process start (codex A-4).
+        self.resolve_staged_action(
+            rec,
+            family,
+            enforce_safe,
+            host_code,
+            request_key,
+            host_log_only,
+            now,
+            None,
+        )
+    }
+
+    /// [`Self::resolve_enforced_action`] with the operator's staged decision
+    /// for this site and family (B05): when `stage` is `Some` its mode and
+    /// rollout width replace the config file's for this request; every
+    /// guardrail still applies.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resolve_staged_action(
+        &self,
+        rec: SemanticAction,
+        family: Option<AttackKind>,
+        enforce_safe: bool,
+        host_code: &str,
+        request_key: &str,
+        host_log_only: bool,
+        now: Instant,
+        stage: Option<StageDecision>,
+    ) -> SemanticAction {
+        let stage = site_policy::effective_stage(&self.config, family, stage);
+        site_policy::decide(
+            stage,
+            &self.config.rollout_salt,
+            rec,
+            enforce_safe,
+            host_code,
+            request_key,
+            host_log_only,
+            || {
+                // Restart shadow latch: enforcement stays shadow until the
+                // health warmup window has elapsed since process start (codex
+                // A-4). Then the circuit breaker; a block outcome counts as an
+                // anomaly sample (plan §13.3, pending real-traffic calibration).
                 if !self.enforcement_warmed_up(now) {
-                    return SemanticAction::Log;
+                    return false;
                 }
-                let bucket = canary_bucket(host_code, request_key, &self.config.rollout_salt);
-                if !in_canary(bucket, self.config.rollout_bps) {
-                    // Not selected for enforcement → shadow-log only.
-                    return SemanticAction::Log;
-                }
-                let allowed = {
-                    let mut br = self.breaker.lock();
-                    let allowed = br.allows_enforcement(now);
-                    // Anomaly proxy pending real-traffic calibration (plan §13.3):
-                    // a block outcome counts as an anomaly sample.
-                    br.record(matches!(rec, SemanticAction::Block), now);
-                    allowed
-                };
-                if !allowed {
-                    return SemanticAction::Log;
-                }
-                if host_log_only {
-                    return SemanticAction::Log;
-                }
-                // A2 blind guard: a Block reached SOLELY through blind/synthetic
-                // views is held to shadow Log. blind provenance can never
-                // single-handedly enforce (it may not hard-veto either) — a
-                // base64/hex-wrapped payload the backend never parses raw must not
-                // auto-block on its own.
-                if rec == SemanticAction::Block && !enforce_safe {
-                    return SemanticAction::Log;
-                }
-                rec
-            }
-        }
+                let mut br = self.breaker.lock();
+                let allowed = br.allows_enforcement(now);
+                br.record(matches!(rec, SemanticAction::Block), now);
+                allowed
+            },
+        )
     }
 }
 

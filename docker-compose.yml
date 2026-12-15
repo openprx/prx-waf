@@ -45,7 +45,7 @@ services:
     # see docs/RELEASING.md for how to verify it before running it.
     #
     # `latest` never points at a pre-release. Pin a version in production:
-    #   PRX_WAF_VERSION=v0.2.60 docker compose up -d
+    #   PRX_WAF_VERSION=v0.3.2 docker compose up -d
     #
     # To run your own build instead of the published one:
     #   cargo build --release

@@ -688,11 +688,29 @@ pub fn request_key(
     site: &HostConfig,
     head: &RequestHeader,
 ) -> Result<CacheKey, RequestBypass> {
-    let method = head.method.as_str();
-    let bucket = cacheable_request(method, &head.headers)?;
+    // Judged before the target, as it always was: a request that may not use
+    // the cache says why by its method and headers first.
+    cacheable_request(head.method.as_str(), &head.headers)?;
     if !head.raw_path_is_utf8() {
         return Err(RequestBypass::Target);
     }
+    request_key_parts(scheme, authority, site, head.method.as_str(), &head.headers, &head.uri)
+}
+
+/// [`request_key`] for a request held as its parts rather than a Pingora head.
+///
+/// The HTTP/3 forwarder's: its target is an [`http::Uri`] and so always valid
+/// UTF-8. The same rules, so a page is one entry whichever protocol stored it
+/// and whichever protocol asks.
+pub fn request_key_parts(
+    scheme: &str,
+    authority: &str,
+    site: &HostConfig,
+    method: &str,
+    headers: &HeaderMap,
+    uri: &http::Uri,
+) -> Result<CacheKey, RequestBypass> {
+    let bucket = cacheable_request(method, headers)?;
     let default_port = if scheme == "https" { 443 } else { 80 };
     if !authority_names_site(authority, default_port, &site.host, site.port) {
         return Err(RequestBypass::Authority);
@@ -702,8 +720,8 @@ pub fn request_key(
         method,
         &site.host,
         site.port,
-        head.uri.path(),
-        head.uri.query().unwrap_or(""),
+        uri.path(),
+        uri.query().unwrap_or(""),
         bucket,
     ))
 }

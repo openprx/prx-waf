@@ -1,0 +1,183 @@
+//! The CRS the request path runs: the pack in force and an optional canary,
+//! each swapped atomically, with per-pack detection counters.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use arc_swap::ArcSwap;
+use serde::{Deserialize, Serialize};
+use waf_common::{DetectionResult, RequestCtx, ResponseCtx};
+
+use crate::checks::{OWASPCheck, ResponseCheck};
+
+/// Most sites a canary may name.
+pub const MAX_CANARY_SITES: usize = 256;
+
+/// One compiled pack the request path can run.
+pub struct CrsSlot {
+    pub check: Arc<OWASPCheck>,
+    /// The pack's digest (`sha256:…`), `None` when nothing was loaded.
+    pub digest: Option<String>,
+    /// Requests and windows this pack evaluated.
+    pub evaluations: AtomicU64,
+    /// Detections this pack made.
+    pub detections: AtomicU64,
+}
+
+impl CrsSlot {
+    /// A slot for `check`, its counters at zero.
+    #[must_use]
+    pub fn new(check: Arc<OWASPCheck>) -> Self {
+        let digest = check.pack().digest.clone();
+        Self {
+            check,
+            digest,
+            evaluations: AtomicU64::new(0),
+            detections: AtomicU64::new(0),
+        }
+    }
+
+    /// Count one evaluation and, when `detected`, one detection.
+    pub fn count(&self, detected: bool) {
+        self.evaluations.fetch_add(1, Ordering::Relaxed);
+        if detected {
+            self.detections.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// `(evaluations, detections)`.
+    #[must_use]
+    pub fn counters(&self) -> (u64, u64) {
+        (
+            self.evaluations.load(Ordering::Relaxed),
+            self.detections.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// Which requests a canary pack evaluates instead of the pack in force.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CanarySplit {
+    /// Share of requests, 0 to 100, chosen by a hash of the request id.
+    #[serde(default)]
+    pub percent: u8,
+    /// Host codes whose every request runs the canary.
+    #[serde(default)]
+    pub sites: Vec<String>,
+}
+
+impl CanarySplit {
+    /// Check the bounds: a percentage of at most 100, at most
+    /// [`MAX_CANARY_SITES`] sites, and something selected.
+    ///
+    /// # Errors
+    ///
+    /// A message naming the problem.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.percent > 100 {
+            return Err(format!("percent must be 0 to 100, got {}", self.percent));
+        }
+        if self.sites.len() > MAX_CANARY_SITES {
+            return Err(format!("at most {MAX_CANARY_SITES} sites"));
+        }
+        if self.sites.iter().any(|s| s.is_empty() || s.len() > 64) {
+            return Err("a site is named by its host code (1 to 64 characters)".to_owned());
+        }
+        if self.percent == 0 && self.sites.is_empty() {
+            return Err("a canary needs a percent above 0 or at least one site".to_owned());
+        }
+        Ok(())
+    }
+
+    /// Whether the request with `req_id` on site `host_code` runs the canary.
+    /// The same request id always gives the same answer, so the header and
+    /// body phases of one request run the same pack.
+    #[must_use]
+    pub fn selects(&self, req_id: &str, host_code: &str) -> bool {
+        if self.sites.iter().any(|s| s == host_code) {
+            return true;
+        }
+        self.percent > 0 && bucket(req_id) < u64::from(self.percent)
+    }
+}
+
+/// `req_id` → 0..100, FNV-1a 64: stable across processes and builds.
+#[must_use]
+pub fn bucket(req_id: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in req_id.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash % 100
+}
+
+/// A pack evaluated on a share of the traffic.
+pub struct CanarySlot {
+    pub slot: CrsSlot,
+    pub split: CanarySplit,
+}
+
+/// The CRS used by the response phase: always the pack in force, read at
+/// each response, so a swap reaches the response phase too.
+pub struct LiveCrsResponse {
+    active: Arc<ArcSwap<CrsSlot>>,
+}
+
+impl LiveCrsResponse {
+    #[must_use]
+    pub const fn new(active: Arc<ArcSwap<CrsSlot>>) -> Self {
+        Self { active }
+    }
+}
+
+impl ResponseCheck for LiveCrsResponse {
+    fn check(&self, ctx: &ResponseCtx) -> Option<DetectionResult> {
+        ResponseCheck::check(&*self.active.load().check, ctx)
+    }
+}
+
+/// The slot a request runs: the canary when it selects the request, else
+/// the pack in force.
+#[must_use]
+pub fn select<'a>(active: &'a Arc<CrsSlot>, canary: Option<&'a Arc<CanarySlot>>, ctx: &RequestCtx) -> &'a CrsSlot {
+    match canary {
+        Some(c) if c.split.selects(&ctx.req_id, &ctx.host_config.code) => &c.slot,
+        _ => active,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_split_is_deterministic_and_close_to_its_share() {
+        let split = CanarySplit {
+            percent: 20,
+            sites: vec!["shop".to_owned()],
+        };
+        let chosen = (0..10_000)
+            .filter(|i| split.selects(&format!("req-{i}"), "other"))
+            .count();
+        assert!((1_700..=2_300).contains(&chosen), "{chosen}");
+        for i in 0..100 {
+            let id = format!("req-{i}");
+            assert_eq!(split.selects(&id, "other"), split.selects(&id, "other"));
+        }
+        assert!(split.selects("anything", "shop"), "a listed site always runs it");
+        assert_eq!(bucket("req-1"), bucket("req-1"));
+        let none = CanarySplit::default();
+        assert!(none.validate().is_err());
+        assert!(!none.selects("req-1", "shop"));
+        assert!(
+            CanarySplit {
+                percent: 101,
+                sites: Vec::new()
+            }
+            .validate()
+            .is_err()
+        );
+    }
+}

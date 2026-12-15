@@ -32,11 +32,11 @@
         <table class="w-full text-sm">
           <thead class="bg-gray-50 border-b">
             <tr>
-              <th class="text-left px-4 py-3 font-medium text-gray-600">{{ $t('hosts.hostname') }}</th>
-              <th class="text-left px-4 py-3 font-medium text-gray-600">{{ $t('hosts.upstream') }}</th>
-              <th class="text-left px-4 py-3 font-medium text-gray-600">{{ $t('hosts.ssl') }}</th>
-              <th class="text-left px-4 py-3 font-medium text-gray-600">{{ $t('hosts.guard') }}</th>
-              <th class="text-left px-4 py-3 font-medium text-gray-600">{{ $t('hosts.status') }}</th>
+              <th class="text-start px-4 py-3 font-medium text-gray-600">{{ $t('hosts.hostname') }}</th>
+              <th class="text-start px-4 py-3 font-medium text-gray-600">{{ $t('hosts.upstream') }}</th>
+              <th class="text-start px-4 py-3 font-medium text-gray-600">{{ $t('hosts.ssl') }}</th>
+              <th class="text-start px-4 py-3 font-medium text-gray-600">{{ $t('hosts.guard') }}</th>
+              <th class="text-start px-4 py-3 font-medium text-gray-600">{{ $t('hosts.status') }}</th>
               <th class="px-4 py-3"></th>
             </tr>
           </thead>
@@ -47,7 +47,7 @@
               <td class="px-4 py-3"><Badge :active="h.ssl" :yes="$t('hosts.ssl')" :no="$t('hosts.http')" /></td>
               <td class="px-4 py-3"><Badge :active="h.guard_status" :yes="$t('hosts.on')" :no="$t('hosts.off')" /></td>
               <td class="px-4 py-3"><Badge :active="h.start_status" :yes="$t('hosts.active')" :no="$t('hosts.stopped')" /></td>
-              <td class="px-4 py-3 text-right">
+              <td class="px-4 py-3 text-end">
                 <button @click="deleteHost(h.id)" class="text-red-500 hover:text-red-700 text-xs">{{ $t('common.delete') }}</button>
               </td>
             </tr>

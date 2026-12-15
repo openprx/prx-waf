@@ -28,6 +28,16 @@ ipnet = { workspace = true }
 # diff. Already in the tree via waf-common/waf-engine, so this is a link, not a
 # new supply-chain edge.
 serde_json = { workspace = true }
+# `apply`/`diff`/`export` (C03) read and write YAML documents and hash the
+# OpenAPI files they name. All three are already in the tree via waf-engine
+# and waf-api.
+serde_yaml = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+# `backup`/`restore` (C05) write a typed manifest with timestamps. Both are
+# already in the tree via every other crate.
+serde = { workspace = true }
+chrono = { workspace = true }
 rustls = { workspace = true }
 nix = { workspace = true }
 
@@ -36,6 +46,11 @@ pingora-proxy = { workspace = true }
 
 [dev-dependencies]
 bytes = { workspace = true }
+# The DB-gated `apply` test serves the admin API in process and gives itself
+# a database of its own.
+axum = { workspace = true }
+tower = { workspace = true }
+sqlx = { workspace = true }
 
 [lints]
 workspace = true

@@ -45,13 +45,13 @@
         <table v-else class="min-w-full divide-y divide-gray-200">
           <thead class="bg-gray-50">
             <tr>
-              <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">{{ $t('crowdsec.decisions.value') }}</th>
-              <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">{{ $t('crowdsec.decisions.type') }}</th>
-              <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">{{ $t('crowdsec.decisions.scenario') }}</th>
-              <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">{{ $t('crowdsec.decisions.origin') }}</th>
-              <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">{{ $t('crowdsec.decisions.scope') }}</th>
-              <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">{{ $t('crowdsec.decisions.duration') }}</th>
-              <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">{{ $t('crowdsec.decisions.actions') }}</th>
+              <th class="px-4 py-3 text-start text-xs font-medium text-gray-500 uppercase">{{ $t('crowdsec.decisions.value') }}</th>
+              <th class="px-4 py-3 text-start text-xs font-medium text-gray-500 uppercase">{{ $t('crowdsec.decisions.type') }}</th>
+              <th class="px-4 py-3 text-start text-xs font-medium text-gray-500 uppercase">{{ $t('crowdsec.decisions.scenario') }}</th>
+              <th class="px-4 py-3 text-start text-xs font-medium text-gray-500 uppercase">{{ $t('crowdsec.decisions.origin') }}</th>
+              <th class="px-4 py-3 text-start text-xs font-medium text-gray-500 uppercase">{{ $t('crowdsec.decisions.scope') }}</th>
+              <th class="px-4 py-3 text-start text-xs font-medium text-gray-500 uppercase">{{ $t('crowdsec.decisions.duration') }}</th>
+              <th class="px-4 py-3 text-start text-xs font-medium text-gray-500 uppercase">{{ $t('crowdsec.decisions.actions') }}</th>
             </tr>
           </thead>
           <tbody class="divide-y divide-gray-200">

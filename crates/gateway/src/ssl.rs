@@ -103,6 +103,10 @@ pub struct SslManager {
     /// HTTPS endpoint. `None` means the platform trust store, which is what any
     /// publicly trusted CA needs.
     acme_root_pem: Option<PathBuf>,
+    /// The TLS listeners' certificate index, reloaded after every issuance so
+    /// a new or renewed certificate is served at once. `None` when the process
+    /// runs no TLS listener.
+    cert_reload: Option<Arc<crate::cert_index::CertReloader>>,
 }
 
 impl SslManager {
@@ -114,7 +118,15 @@ impl SslManager {
             acme_staging,
             acme_directory_url: None,
             acme_root_pem: None,
+            cert_reload: None,
         }
+    }
+
+    /// Reload `reloader` after every certificate this manager stores.
+    #[must_use]
+    pub fn with_cert_reload(mut self, reloader: Option<Arc<crate::cert_index::CertReloader>>) -> Self {
+        self.cert_reload = reloader;
+        self
     }
 
     /// Point issuance at an ACME server other than Let's Encrypt.
@@ -395,6 +407,19 @@ impl SslManager {
             "Certificate issued for domain {} (id={}) by {}, valid until {}",
             domain, cert_id, facts.issuer, facts.not_after
         );
+
+        // Serve it now: the listeners' index reads the table again, and the
+        // new row outranks the one it renews (it expires later).
+        if let Some(reloader) = &self.cert_reload {
+            let report = reloader.reload_now().await;
+            if let Some(reason) = report.failed(&format!("store:{cert_id}")) {
+                error!(
+                    "Certificate for {domain} (id={cert_id}) is stored but the TLS listeners do not serve it: {reason}"
+                );
+            } else {
+                info!("Certificate for {domain} (id={cert_id}) is loaded by the TLS listeners");
+            }
+        }
         Ok(cert_id)
     }
 
@@ -414,19 +439,9 @@ impl SslManager {
             let host_code = cert.host_code;
             tokio::spawn(async move {
                 match mgr.request_certificate(&host_code, &domain).await {
-                    // The renewal has reached the database, and that is as far
-                    // as it goes on its own. The TLS listener parsed its
-                    // certificate when Pingora built the endpoint and Pingora
-                    // offers no way to replace it on a running one, so the old
-                    // certificate stays on the wire until the process is
-                    // replaced. Said here, at the moment it becomes true,
-                    // rather than left for an expiry alert to reveal.
-                    Ok(_) => info!(
-                        "Renewed certificate for {} and stored it. The TLS listener still serves the previous \
-                         certificate: it is read once at startup. Run `prx-waf run --upgrade` to pick the new one up \
-                         without dropping connections.",
-                        domain
-                    ),
+                    // `request_certificate` has already reloaded the listeners'
+                    // index, so the renewed certificate is the one served.
+                    Ok(_) => info!("Renewed certificate for {}", domain),
                     Err(e) => error!("Failed to renew certificate for {}: {}", domain, e),
                 }
             });

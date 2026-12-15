@@ -26,6 +26,11 @@ ReadWritePaths=/opt/prx-waf/certs /var/log/prx-waf
 
 # Environment
 Environment=RUST_LOG=info
+# The CRS rule pack is resolved against the config file's directory
+# (/etc/prx-waf), so a package that installs the pack under /opt names it here.
+Environment=PRXWAF_OWASP_RULES_DIR=/opt/prx-waf/rules/owasp-crs
+# [rules] dir follows the same rule.
+Environment=PRXWAF_RULES_DIR=/opt/prx-waf/rules
 EnvironmentFile=-/etc/prx-waf/env
 
 # Resource limits

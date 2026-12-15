@@ -2620,7 +2620,7 @@ Pingora path uses (`crates/prx-waf/src/main.rs`, H3 spawn block).
 | `total_connect_ms` | `connect_timeout` | **Exact.** reqwest wraps the whole connector — DNS + TCP + TLS — in one `TimeoutLayer` (`reqwest-0.13.4/src/connect.rs:141-155`), which is what `total_connection_timeout` means. |
 | `connect_ms` | `connect_timeout`, **only when `total_connect_ms` is `0`** | **Approximate, in the strict direction.** reqwest has no per-TCP-attempt timer, so in the fallback `connect_ms` also covers DNS and TLS. When both keys are set `total_connect_ms` wins; taking the minimum was rejected because `connect_ms=1s, total_connect_ms=5s` authorises five seconds of setup and cutting at one would break a slow-TLS origin the operator explicitly allowed for. |
 | `read_ms` | `read_timeout` | **Exact.** Per-read, re-armed on success — the same inactivity semantics as Pingora's. |
-| `write_ms` | — | **Not enforced.** reqwest 0.13 has no write timeout, on `ClientBuilder` or `RequestBuilder`. Setting it emits a `WARN` at H3 startup naming the stage, so the gap is visible rather than assumed closed. |
+| `write_ms` | — | **Refused with HTTP/3 enabled.** reqwest 0.13 has no write timeout, on `ClientBuilder` or `RequestBuilder`, so the config fails to load (`AppConfig::validate`) instead of bounding HTTP/1.1 and h2 and not HTTP/3. See [protocol-matrix.md](protocol-matrix.md). |
 | `idle_ms` | `pool_idle_timeout` | **Exact when set — but `0` is not "unlimited" here.** See below. |
 | `stream_exempt` | a second client | Applies to `read_ms` only; there is no write timer to exempt. |
 
@@ -2655,7 +2655,7 @@ previously dropped the H3 stream with no response at all.
 | What | Value | On expiry | Tunable |
 |---|---|---|---|
 | Upstream connect / total-connect / read / write / idle (HTTP/1.1 + HTTP/2) | **none** (0 = unlimited) | 502 + `WARN waf.upstream_timeout` | `proxy.upstream_timeouts.*` (§5.1) |
-| Upstream connect / read / idle (**HTTP/3**) | **none**, except a 90 s reqwest connection-pool idle default | 502 + `WARN waf.upstream_timeout` | same block; `write_ms` not enforced (§5.1) |
+| Upstream connect / read / idle (**HTTP/3**) | **none**, except a 90 s reqwest connection-pool idle default | 502 + `WARN waf.upstream_timeout` | same block; `write_ms` refused with HTTP/3 on (§5.1) |
 | CrowdSec AppSec (**on the request path**) | 500 ms | `Unavailable` → `appsec_failure_action`, default **allow** (fail-open) | `crowdsec.appsec_timeout_ms` |
 | CrowdSec LAPI client (background) | 10 s | poll retried at the same cadence | no |
 | CrowdSec mirror restore at startup | 10 s | start with empty cache (fail-open), logged | no |
@@ -2767,10 +2767,10 @@ are recorded here as findings; none has been changed by this document.
 2. ~~**HTTP/3 upstream client has no timeout at all.**~~ **Now covered by the
    same `[proxy.upstream_timeouts]`** (§5.1), and so it inherits entry 1's
    caveat: off by default, therefore still unbounded for anyone who leaves it
-   alone. Two residual gaps are specific to H3 and remain even when the block
-   *is* set: `write_ms` has no reqwest equivalent and is not enforced (a startup
-   `WARN` says so), and `idle_ms = 0` means reqwest's 90 s pool default rather
-   than unlimited.
+   alone. One residual difference is specific to H3 even when the block *is*
+   set: `idle_ms = 0` means reqwest's 90 s pool default rather than unlimited.
+   `write_ms` has no reqwest equivalent, so it is refused at config load while
+   HTTP/3 is enabled.
 3. ~~**Proxy is single-threaded and not configurable** (§5.3).~~ **Now sized by
    `[proxy] worker_threads`**, defaulting to the CPUs the process may use
    (§5.3). The count is static — chosen at startup, never adjusted — and each
@@ -2897,6 +2897,7 @@ counters and need none: they bound peak memory, not coverage, and cannot be
 | `MAX_PART_HEADER_LINES` | `BODY-200003` | `multipart` | `part_header_lines` |
 | custom-rule script sandbox (`MAX_SCRIPT_STRING_BYTES`, `MAX_SCRIPT_ARRAY_LEN`, `MAX_SCRIPT_MAP_LEN`, `MAX_SCRIPT_OPERATIONS`) or a script error the request data may cause | a Block, Challenge or Log rule matches (fail closed); an Allow rule does not | `custom_rule` | `script_failure` |
 | custom-rule script missing name (function, arity, variable, property, data race) or non-boolean result | no match, as before | `custom_rule` | `script_failure` |
+| rate-limit policy key table full (`max_keys`, default 10,000 per policy) | a refilled key, else the oldest, is evicted; it starts again with a full bucket | `rate_limit` | `key_evicted` |
 | JSON syntax error inside the first value (routed) | fail-closed | `structured_body` | `json_syntax` |
 | `JSON_MAX_DEPTH` (routed) | fail-closed | `structured_body` | `json_depth` |
 | `charset` off the allowlist, given twice, or disagreeing with the bytes, or a JSON zero-byte pattern without a BOM or a UTF-16/32 `charset` (routed) | fail-closed | `structured_body` | `charset` |

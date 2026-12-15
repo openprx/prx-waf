@@ -1,0 +1,63 @@
+{
+  "version": "0.3.2",
+  "config_source": "configs/default.toml",
+  "crs": {
+    "upstream": "OWASP CRS v4.25.0",
+    "pack_declared": 297,
+    "pack_request_rules": 235,
+    "pack_response_rules": 59,
+    "declared": 297,
+    "compiled": 294,
+    "request_rules": 235,
+    "response_rules": 59,
+    "rejected": 3
+  },
+  "lane2": {
+    "rule_keys": 115,
+    "default_on": 81,
+    "default_off": 34,
+    "families": 10,
+    "compiled_default": {
+      "enabled": false,
+      "enforcement_mode": "log_only",
+      "rollout_bps": 0,
+      "rules_on": 81
+    },
+    "configured": {
+      "enabled": true,
+      "enforcement_mode": "log_only",
+      "rollout_bps": 0,
+      "rules_on": 81
+    }
+  },
+  "metrics": {
+    "series_per_host": 29,
+    "series_fixed": 482
+  },
+  "features": [
+    {
+      "key": "wasm_plugins",
+      "name": "WASM plugins",
+      "state": "experimental",
+      "applied_to_traffic": false,
+      "summary": "Stored plugins are compiled and listed at startup, but the gateway request path never calls them, so no plugin inspects, blocks or changes a request.",
+      "next_step": "Uploading and enabling plugins is refused so nothing is stored that would not run. Existing plugins stay listed and can be disabled or deleted. Use custom rules (conditions or a Rhai script) for request logic."
+    },
+    {
+      "key": "tunnels",
+      "name": "Reverse tunnels",
+      "state": "experimental",
+      "applied_to_traffic": false,
+      "summary": "A tunnel client can register over /ws/tunnel and is kept alive, but no proxied request is forwarded through a tunnel.",
+      "next_step": "Creating tunnels is refused. Existing tunnels stay listed, their clients can still connect, and they can be deleted. Point the site's upstream at an address the proxy can reach directly."
+    },
+    {
+      "key": "cluster_rate_limit_quota",
+      "name": "Cluster-wide rate-limit quotas",
+      "state": "not_implemented",
+      "applied_to_traffic": true,
+      "summary": "Rate-limit policies and the site-wide CC limit count requests on each node separately; nodes share no counters. A client whose requests reach n nodes can make up to n times a policy's limit.",
+      "next_step": "Policies sync to every node; size each limit per node, or route a client to one node (sticky load balancing) where the limit must hold exactly."
+    }
+  ]
+}

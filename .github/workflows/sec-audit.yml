@@ -32,6 +32,8 @@ on:
       - "**/Cargo.toml"
       - "deny.toml"
       - '.cargo/audit.toml'
+      - "vendor/**"
+      - "scripts/vendored-as-registry-lock.py"
   pull_request:
     branches: [main, next]
     paths:
@@ -40,6 +42,8 @@ on:
       - "**/Cargo.toml"
       - "deny.toml"
       - '.cargo/audit.toml'
+      - "vendor/**"
+      - "scripts/vendored-as-registry-lock.py"
   schedule:
     - cron: "0 6 * * 1"
 
@@ -68,6 +72,17 @@ jobs:
       - uses: rustsec/audit-check@v2.0.0
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
+      # Cargo.lock lists a [patch.crates-io] path crate (vendor/*) without a
+      # `source`, and cargo-audit and cargo-deny match advisories only against
+      # registry crates, so neither sees an advisory for the release a vendored
+      # copy was cut from. Audit a copy of the lock file in which those crates
+      # carry their crates.io source again; .cargo/audit.toml still applies.
+      - name: Audit vendored crates as their crates.io releases
+        run: |
+          set -euo pipefail
+          command -v cargo-audit >/dev/null || cargo install cargo-audit --locked
+          python3 -I scripts/vendored-as-registry-lock.py . "$RUNNER_TEMP/vendored-as-registry.lock"
+          cargo audit --file "$RUNNER_TEMP/vendored-as-registry.lock"
 
   deny:
     name: License & Supply Chain

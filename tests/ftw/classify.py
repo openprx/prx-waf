@@ -89,6 +89,8 @@ import socket
 import sys
 from collections import Counter, defaultdict
 
+import baseline_gate  # same directory; per-bucket gate and per-test diff (A07)
+
 try:
     import yaml
 except ImportError:  # pragma: no cover
@@ -625,23 +627,15 @@ def main() -> int:
     if args.baseline and os.path.exists(args.baseline):
         with open(args.baseline, encoding="utf-8") as fh:
             base = json.load(fh)
-        key = f"PL{args.paranoia}"
-        # A baseline is only meaningful within one mode — the two modes ask the
-        # WAF different questions and their failure counts are not comparable —
-        # so the file is keyed by mode first.
-        mode_block = (base.get("modes") or {}).get(args.mode) or {}
-        expected = (mode_block.get("results") or {}).get(key)
-        if expected is None:
-            print(f"BASELINE: no entry for {args.mode}/{key} in {args.baseline} — not gating.")
-        else:
-            allowed = expected["failed"] + base.get("tolerance", 0)
-            print(f"BASELINE {args.mode}/{key}: failed={len(failed)} allowed<={allowed} "
-                  f"(baseline {expected['failed']} + tolerance {base.get('tolerance', 0)})")
-            if len(failed) > allowed:
-                print("BASELINE REGRESSION — more tests fail than the recorded baseline allows.")
-                return 1
-            if len(failed) < expected["failed"]:
-                print("Baseline improved. Update tests/ftw/baseline.json in the same PR.")
+        # Per failure bucket, with no offset between buckets, plus the total;
+        # and the per-test diff when the baseline records test ids. A baseline
+        # is only meaningful within one mode — the two modes ask the WAF
+        # different questions — so the file is keyed by mode first. See
+        # baseline_gate.py.
+        result = baseline_gate.gate(report, base)
+        print("\n".join(result.lines))
+        if result.regressed:
+            return 1
     return 0
 
 

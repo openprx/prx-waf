@@ -1,0 +1,18 @@
+PRX-WAF {{ .Chart.AppVersion }} is deployed as release {{ .Release.Name }}.
+
+{{- if .Values.cluster.enabled }}
+Topology: Main {{ include "prx-waf.fullname" . }}-main-0 and {{ .Values.cluster.workers }} workers.
+{{- else }}
+Topology: one standalone node, {{ include "prx-waf.fullname" . }}-main-0.
+{{- end }}
+
+Readiness:
+  kubectl -n {{ .Release.Namespace }} get pods -l app.kubernetes.io/instance={{ .Release.Name }}
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "prx-waf.fullname" . }}-admin 9527:{{ .Values.adminService.port }}
+  curl -s http://127.0.0.1:9527/ready
+
+Admin UI: http://127.0.0.1:9527/ui/ through the port-forward above.
+Proxy:    service {{ include "prx-waf.fullname" . }} ({{ .Values.service.type }}), ports {{ .Values.service.httpPort }}/{{ .Values.service.httpsPort }}.
+
+Declarative configuration: prx-waf apply -f <dir> with PRX_WAF_ADMIN_URL=http://127.0.0.1:9527
+(docs/declarative-config.md). Upgrade, rollback and backup: docs/kubernetes.md.

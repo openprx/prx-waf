@@ -33,6 +33,28 @@
         </div>
       </div>
 
+      <!-- Feature status: what is in the code but does not act on traffic -->
+      <div class="bg-white rounded-xl shadow-sm p-4 mb-6">
+        <h3 class="text-sm font-semibold text-gray-700 mb-1">{{ $t('settings.featureStatus') }}</h3>
+        <p class="text-xs text-gray-500 mb-3">{{ $t('settings.featureStatusIntro') }}</p>
+        <p v-if="featuresError" class="text-sm text-red-600">{{ $t('settings.featureStatusError') }}</p>
+        <ul v-else class="divide-y divide-gray-100 text-sm">
+          <li v-for="f in features" :key="f.key" class="py-2">
+            <div class="flex flex-wrap items-center gap-2">
+              <span class="font-medium text-gray-800">{{ featureText(f, 'name') }}</span>
+              <span class="px-2 py-0.5 rounded text-xs bg-amber-100 text-amber-800">
+                {{ f.state === 'experimental' ? $t('settings.stateExperimental') : $t('settings.stateNotImplemented') }}
+              </span>
+              <span class="px-2 py-0.5 rounded text-xs" :class="f.applied_to_traffic ? 'bg-red-100 text-red-700' : 'bg-gray-100 text-gray-600'">
+                {{ f.applied_to_traffic ? $t('settings.affectsTraffic') : $t('settings.noTrafficEffect') }}
+              </span>
+            </div>
+            <p class="text-gray-600 mt-1">{{ featureText(f, 'summary') }}</p>
+            <p class="text-gray-500 text-xs mt-1">{{ featureText(f, 'next') }}</p>
+          </li>
+        </ul>
+      </div>
+
       <!-- Info -->
       <div class="bg-white rounded-xl shadow-sm p-4">
         <h3 class="text-sm font-semibold text-gray-700 mb-3">{{ $t('settings.configuration') }}</h3>
@@ -54,12 +76,32 @@
 
 <script setup lang="ts">
 import { ref, onMounted } from 'vue'
-import { systemApi } from '../api'
+import { systemApi, type FeatureStatus } from '../api'
 import { useI18n } from 'vue-i18n'
 import Layout from '../components/Layout.vue'
 
-const { t } = useI18n()
+const { t, te } = useI18n()
 const status = ref<any>(null)
+const features = ref<FeatureStatus[]>([])
+const featuresError = ref(false)
+
+// The server text is English; a translation keyed by the feature's key is
+// shown when the locale has one.
+function featureText(f: FeatureStatus, part: 'name' | 'summary' | 'next'): string {
+  const key = `settings.features.${f.key}.${part}`
+  if (te(key)) return t(key)
+  return part === 'name' ? f.name : part === 'summary' ? f.summary : f.next_step
+}
+
+async function loadFeatures() {
+  try {
+    const r = await systemApi.features()
+    features.value = r.data.data ?? []
+    featuresError.value = false
+  } catch {
+    featuresError.value = true
+  }
+}
 
 async function loadStatus() {
   const r = await systemApi.status()
@@ -71,7 +113,10 @@ async function reloadRules() {
   alert(t('settings.rulesReloaded'))
 }
 
-onMounted(loadStatus)
+onMounted(() => {
+  loadStatus()
+  loadFeatures()
+})
 </script>
 
 <style scoped>

@@ -30,9 +30,12 @@ deliberately; this is the same instrument pointed at the other lane.
 
 ## Where we stand
 
+<!-- lane2-baseline:begin -->
+<!-- Generated from tests/lane2/baseline.json by scripts/capabilities.py render; do not edit. -->
+
 Recorded on 2026-07-31 from the corpus in `corpus/`, at the shipped
-`configs/default.toml` posture. The same numbers are the CI gate in
-`baseline.json`, which is the authority — this table is transcribed from it.
+`configs/default.toml` posture. These are the figures the CI gate reads from
+`baseline.json` (`gate.py`); the tables are generated from it.
 
 **A detection rate is meaningless without its mode — always quote both.**
 
@@ -50,6 +53,7 @@ from the `semantic_observations` rows the lane persists.
 | sub-threshold | 1 | 3 |
 | misattributed / wrong-family | 2 / 2 | — |
 | blind | 26 | — |
+| harness | 0 | 0 |
 
 ### enforce mode — the blocking decision
 
@@ -61,6 +65,7 @@ codes. This is what actually happens to traffic.
 | **blocked** | **75 (44.12%)** | **2 (0.91%)** |
 | passed | 95 | 217 |
 | harness | 0 | 1 |
+<!-- lane2-baseline:end -->
 
 ### By family
 
@@ -346,8 +351,16 @@ today, `ssti-011`, which puts a SpEL expression in `x-api-version`.
 
 `.github/workflows/lane2-corpus.yml` runs **both modes** on every PR touching
 the semantic engine, its config, this directory or `Cargo.lock`. It gates on
-`baseline.json`: a job goes red when fewer attacks are detected or more benign
-requests are flagged than recorded, or when the corpus shrinks.
+`baseline.json` (`gate.py`) without offsets: a job goes red when any one attack
+family detects fewer cases than recorded (`by_family`), when either
+false-positive bucket (`fp-log`, `fp-block`) holds more benign cases than
+recorded, when a total moves the wrong way, or when the corpus shrinks. A lost
+`rce` detection is never paid for by a gained `xss` one, nor a new `fp-block`
+by a cleared `fp-log`. The report also lists, by case id, the benign cases that
+entered or left a false-positive bucket and, once the baseline records
+`attack.detected_ids` (`python3 tests/lane2/gate.py record --baseline
+tests/lane2/baseline.json <report.json>...`), the attacks newly detected or
+newly missed.
 
 **Why this gates and `tests/perf/` does not.** `tests/perf/` deliberately has no
 gate, because a latency number on a shared runner is noise and a noisy gate
