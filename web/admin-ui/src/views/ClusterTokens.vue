@@ -54,7 +54,7 @@
                 <Copy :size="14" />
                 {{ copied ? $t('cluster.tokenCopied') : $t('cluster.copyToken') }}
               </button>
-              <span class="text-xs text-gray-400">TTL: {{ ttlHours }}h</span>
+              <span class="text-xs text-gray-400">{{ $t('cluster.ttlShort', { h: ttlHours }) }}</span>
             </div>
             <p class="mt-3 text-xs text-gray-500 bg-gray-50 border border-gray-200 rounded p-3 font-mono">
               {{ $t('cluster.tokenHint') }}

@@ -17,7 +17,7 @@
               {{ status.enabled ? $t('crowdsec.active') : $t('crowdsec.inactive') }}
             </div>
             <div class="text-sm" :class="status.enabled ? 'text-green-600' : 'text-yellow-600'">
-              {{ status.enabled ? `LAPI: ${status.lapi_url}` : (status.connection_msg || $t('crowdsec.enableBelow')) }}
+              {{ status.enabled ? `LAPI: ${status.lapi_url}` : `${$t('crowdsec.notEnabled')} ${$t('crowdsec.enableBelow')}` }}
             </div>
           </div>
         </div>
@@ -68,7 +68,7 @@
             <input
               v-model="form.api_key"
               type="password"
-              :placeholder="config.api_key_set ? '(unchanged)' : 'Enter bouncer API key'"
+              :placeholder="config.api_key_set ? $t('crowdsec.keyUnchanged') : $t('crowdsec.enterApiKey')"
               class="w-full border border-gray-300 rounded px-3 py-2 focus:ring-2 focus:ring-blue-500"
             />
           </div>
@@ -157,10 +157,10 @@
       <!-- Setup wizard hint -->
       <div class="bg-blue-50 border border-blue-200 rounded-lg p-4">
         <div class="font-semibold text-blue-800 mb-1">{{ $t('crowdsec.cliWizard') }}</div>
-        <div class="text-sm text-blue-700">
-          Run <code class="bg-blue-100 px-1 rounded">prx-waf crowdsec setup</code> for an interactive setup guide,
-          or <code class="bg-blue-100 px-1 rounded">prx-waf crowdsec test</code> to verify connectivity from the command line.
-        </div>
+        <i18n-t keypath="crowdsec.cliHint" tag="div" class="text-sm text-blue-700">
+          <template #cmd1><code class="bg-blue-100 px-1 rounded">prx-waf crowdsec setup</code></template>
+          <template #cmd2><code class="bg-blue-100 px-1 rounded">prx-waf crowdsec test</code></template>
+        </i18n-t>
       </div>
     </div>
   </Layout>
@@ -168,9 +168,12 @@
 
 <script setup lang="ts">
 import { ref, onMounted } from 'vue'
+import { useI18n } from 'vue-i18n'
 import Layout from '../components/Layout.vue'
 import { crowdsecApi, type CrowdSecConfigReq, type CrowdSecTestReq } from '../api'
 import { ShieldCheck, AlertTriangle } from 'lucide-vue-next'
+
+const { t } = useI18n()
 
 const status = ref<any>({ enabled: false })
 const config = ref<any>({ api_key_set: false, appsec_key_set: false })
@@ -229,7 +232,7 @@ async function saveConfig() {
     if (form.value.appsec_key) payload.appsec_key = form.value.appsec_key
 
     await crowdsecApi.updateConfig(payload)
-    saveMsg.value = 'Configuration saved. Restart prx-waf to apply changes.'
+    saveMsg.value = t('crowdsec.savedRestart')
     await loadConfig()
     await loadStatus()
   } catch (e: any) {

@@ -64,13 +64,20 @@
             <span class="text-gray-600">{{ $t('ccProtection.site') }}</span>
             <select v-model="rlHost" @change="loadRateLimits" class="input text-sm" :aria-label="$t('ccProtection.site')">
               <option value="">{{ $t('ccProtection.selectSite') }}</option>
-              <option v-for="h in hosts" :key="h.code" :value="h.code">{{ h.host }}:{{ h.port }} ({{ h.code }})</option>
+              <option v-for="h in hosts" :key="h.host_code" :value="h.host_code">
+                {{ h.host }}:{{ h.port }} ({{ h.host_code }}){{ h.source === 'config_file' ? ` · ${$t('ccProtection.sourceConfigFile')}` : '' }}
+              </option>
             </select>
           </label>
         </div>
         <p class="text-xs text-gray-500 mb-3">{{ $t('ccProtection.rateLimitsIntro') }}</p>
 
         <template v-if="rlHost">
+          <p v-if="rlReadOnly" role="note" class="flex flex-wrap items-center gap-2 text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 mb-3">
+            <span class="font-semibold">{{ $t('ccProtection.sourceConfigFile') }}</span>
+            <span>{{ $t('ccProtection.configFileReadOnly') }}</span>
+          </p>
+          <fieldset :disabled="rlReadOnly" class="min-w-0">
           <div class="overflow-x-auto">
             <table class="w-full text-xs">
               <thead>
@@ -120,7 +127,7 @@
             </table>
             <p v-if="!policies.length" class="text-xs text-gray-400 text-center py-2">{{ $t('ccProtection.noPolicies') }}</p>
           </div>
-          <button @click="addPolicy" class="text-xs text-blue-600 mt-2">{{ $t('ccProtection.addPolicy') }}</button>
+          <button v-if="!rlReadOnly" @click="addPolicy" class="text-xs text-blue-600 mt-2">{{ $t('ccProtection.addPolicy') }}</button>
 
           <h4 class="text-xs font-semibold text-gray-700 mt-4 mb-2">{{ $t('ccProtection.identity') }}</h4>
           <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -137,7 +144,7 @@
                   <X :size="14" />
                 </button>
               </div>
-              <button @click="apiKeys.push({ id: '', sha256: '', key: '' })" class="text-xs text-blue-600">{{ $t('ccProtection.addApiKey') }}</button>
+              <button v-if="!rlReadOnly" @click="apiKeys.push({ id: '', sha256: '', key: '' })" class="text-xs text-blue-600">{{ $t('ccProtection.addApiKey') }}</button>
               <label class="block text-xs text-gray-600">{{ $t('ccProtection.hmacSecret') }}
                 <input v-model="identity.api_key_hmac_secret" type="password" autocomplete="new-password" class="input text-sm w-full" />
               </label>
@@ -164,7 +171,9 @@
             </div>
           </div>
 
-          <div class="flex items-center gap-3 mt-4">
+          </fieldset>
+
+          <div v-if="!rlReadOnly" class="flex items-center gap-3 mt-4">
             <button type="button" @click="saveRateLimits" :disabled="rlSaving" class="btn-primary text-sm">{{ $t('ccProtection.saveRateLimits') }}</button>
             <span v-if="rlMessage" role="status" :class="rlError ? 'text-red-600' : 'text-green-600'" class="text-xs">{{ rlMessage }}</span>
           </div>
@@ -178,7 +187,7 @@
 import { ref, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { X } from 'lucide-vue-next'
-import { ccApi, hostsApi } from '../api'
+import { ccApi } from '../api'
 import Layout from '../components/Layout.vue'
 
 const { t } = useI18n()
@@ -225,8 +234,11 @@ interface PolicyRow {
 interface ApiKeyRow { id: string; sha256: string; key: string }
 
 const jwtAlgorithms = ['HS256', 'HS384', 'HS512', 'RS256', 'RS384', 'RS512', 'PS256', 'PS384', 'PS512', 'ES256', 'ES384', 'EdDSA']
+/** Sites from `GET /api/rate-limits`: `host_code`, `host`, `port`, `source`, `read_only`. */
 const hosts = ref<any[]>([])
 const rlHost = ref('')
+/** The selected site is defined in the config file: shown, not editable. */
+const rlReadOnly = ref(false)
 const policies = ref<PolicyRow[]>([])
 const apiKeys = ref<ApiKeyRow[]>([])
 const identity = ref({ api_key_header: '', api_key_hmac_secret: '' })
@@ -243,14 +255,16 @@ function addPolicy() {
 }
 
 async function loadHosts() {
-  const r = await hostsApi.list()
+  const r = await ccApi.listRateLimitSites()
   hosts.value = r.data.data ?? []
 }
 
 async function loadRateLimits() {
   rlMessage.value = ''
+  rlReadOnly.value = false
   if (!rlHost.value) return
   const r = await ccApi.getRateLimits(rlHost.value)
+  rlReadOnly.value = r.data.data?.read_only === true
   const cfg = r.data.data?.rate_limit ?? {}
   policies.value = (cfg.policies ?? []).map((p: any): PolicyRow => ({
     name: p.name,

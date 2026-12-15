@@ -41,7 +41,7 @@
         </div>
         <div>
           <div class="text-gray-500 text-xs">{{ $t('semanticTuning.configMode') }}</div>
-          <div class="font-medium font-mono">{{ policy.lane.enforcement_mode }} · {{ percent(policy.lane.rollout_bps) }}</div>
+          <div class="font-medium">{{ modeLabel(policy.lane.enforcement_mode) }} · {{ percent(policy.lane.rollout_bps) }}</div>
         </div>
         <div>
           <div class="text-gray-500 text-xs">{{ $t('semanticTuning.version') }}</div>
@@ -86,7 +86,7 @@
               <td class="td text-end">{{ r.true_positive }}</td>
               <td class="td text-end">{{ r.false_positive }}</td>
               <td class="td text-end">{{ r.precision === null ? '—' : (r.precision * 100).toFixed(1) + '%' }}</td>
-              <td class="td font-mono text-xs">{{ r.mode }} · {{ percent(r.rollout_bps) }}</td>
+              <td class="td text-xs">{{ modeLabel(r.mode) }} · {{ percent(r.rollout_bps) }}</td>
               <td class="td text-end">
                 <button class="link" @click="prefill(r.host_code, r.family)">{{ $t('semanticTuning.stageThis') }}</button>
               </td>
@@ -274,7 +274,7 @@
             <tr v-for="e in policy?.entries ?? []" :key="e.host_code + e.family">
               <td class="td font-mono text-xs">{{ e.host_code === '*' ? $t('semanticTuning.allSites') : e.host_code }}</td>
               <td class="td font-mono text-xs">{{ e.family }}</td>
-              <td class="td font-mono text-xs">{{ e.mode }}</td>
+              <td class="td text-xs">{{ modeLabel(e.mode) }}</td>
               <td class="td text-end">{{ e.mode === 'enforce' ? percent(e.rollout_bps) : '—' }}</td>
             </tr>
             <tr v-if="!(policy?.entries ?? []).length">
@@ -373,6 +373,17 @@ const falsePositivesBlocked = computed(() =>
 
 function apiError(e: any): string {
   return e?.response?.data?.error || e?.message || t('semanticTuning.requestFailed')
+}
+
+/** The label of a lane mode as the API names it; an unknown value is shown as is. */
+function modeLabel(mode: string): string {
+  const keys: Record<string, string> = {
+    log_only: 'semanticTuning.modeShadow',
+    enforce: 'semanticTuning.modeEnforce',
+    off: 'semanticTuning.modeOff',
+  }
+  const key = keys[mode]
+  return key ? t(key) : mode
 }
 
 function percent(bps: number): string {

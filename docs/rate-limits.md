@@ -151,3 +151,14 @@ Answers carry `api_key_hmac_secret` and an `HS*` JWT key as `********`; send
 `********` back to keep the stored secret. `PUT` with `{}` removes every
 policy. A config that does not compile answers `422` with the reason; an
 unknown field answers `400`.
+
+`GET /api/rate-limits` lists the sites whose policies can be read, each with
+`host_code`, `host`, `port`, `source` and `read_only`. Every answer about one
+site carries `source` and `read_only` too:
+
+- `"source": "database"`: a site of the admin API; `PUT` replaces its policies.
+- `"source": "config_file"`, `"read_only": true`: a `[[hosts]]` entry of the
+  config file. `GET` answers the policies the running site enforces (secrets
+  masked as above); `PUT` answers `409` and changes nothing, because the config
+  file defines them: edit `[hosts.rate_limit]` there and restart. The admin UI
+  shows such a site marked "Defined in config file", read-only.

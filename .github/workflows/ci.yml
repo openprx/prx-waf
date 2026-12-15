@@ -97,7 +97,8 @@ jobs:
     name: Test
     needs: lint
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # Workspace debug tests take ~30 min and more on ubuntu-latest since the audit-1412 merge; 30 cancelled them.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
