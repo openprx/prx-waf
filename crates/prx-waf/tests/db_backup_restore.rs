@@ -313,6 +313,15 @@ async fn round_trip(tag: &str, names: &[String; 4]) -> Fallible<()> {
     // changes made since are put back and a changed rule pack file is moved
     // aside.
     refused(&run(&dst, &dst_url, KEY, &["restore", "-i", input]), "--replace");
+    // A dry run against it still shows the whole plan, and lists every
+    // refusal rather than stopping at the first.
+    let out = run(&dst, &dst_url, OTHER_KEY, &["restore", "-i", input, "--dry-run"]);
+    refused(&out, "needs --replace");
+    refused(&out, "MASTER_KEY is not the key");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("plan: replace"),
+        "the dry run prints the plan"
+    );
     sqlx::query("UPDATE hosts SET remote_host = 'changed' WHERE code = 'c05a'")
         .execute(&dst_pool)
         .await?;

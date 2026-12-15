@@ -90,6 +90,13 @@ What happens, in order, before anything is written:
    files on this host also need `--replace`; they are moved aside
    (`<name>.before-restore-<unix time>`), never deleted.
 
+A failed verification (step 1) stops at once. Steps 2 to 4 are all checked
+before the restore stops: it prints the plan, then refuses with every
+finding listed (for example `needs --replace` and a `MASTER_KEY` mismatch
+together). `--dry-run` runs the same checks and prints the same plan and
+findings without writing anything; it exits non-zero exactly when the real
+restore with the same options would be refused.
+
 Then every table of the backup, and the session table, is emptied and loaded
 in **one transaction**, parents before children, sequences moved past the
 restored rows; either the whole backup is in the database or nothing changed.

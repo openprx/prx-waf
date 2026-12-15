@@ -583,6 +583,90 @@ pub fn schema_compat(backup: &[SchemaMigration], binary: &[SchemaMigration]) -> 
 
 // ── Restore ─────────────────────────────────────────────────────────────────
 
+/// The database a restore writes into.
+#[derive(Debug, Clone, Copy)]
+struct TargetState {
+    /// Tables it already holds; 0 is an empty database.
+    tables: usize,
+    /// Whether its applied migrations are the backup's (true when empty).
+    schema_matches: bool,
+}
+
+/// What the checks before a restore found.
+#[derive(Debug, Default)]
+struct Preflight {
+    /// Printed and let through.
+    notes: Vec<String>,
+    /// Each one refuses the restore; a dry run lists them all.
+    refusals: Vec<String>,
+}
+
+/// Every check a restore makes before it writes, collected rather than
+/// stopping at the first, so a dry run shows the whole plan and everything
+/// that would refuse it. `key` is this host's `MASTER_KEY` check value.
+fn preflight(
+    manifest: &Manifest,
+    compat: &SchemaCompat,
+    options: &RestoreOptions,
+    key: Option<&str>,
+    target: &TargetState,
+    conflicts: &[&FileTarget],
+) -> Preflight {
+    let mut out = Preflight::default();
+    match compat {
+        SchemaCompat::Same => {}
+        SchemaCompat::Older { missing } if options.allow_migrate => out.notes.push(format!(
+            "the backup's schema is {missing} migration(s) behind this binary: they run after the load"
+        )),
+        SchemaCompat::Older { missing } => out.refusals.push(format!(
+            "the backup's schema is {missing} migration(s) behind this binary (schema {} of prx-waf {}, this binary \
+             {} at schema {}); restore it with the version that made it, or pass --allow-migrate to load it and \
+             migrate the database afterwards",
+            manifest.database.migrations.last().map_or(0, |m| m.version),
+            manifest.app_version,
+            env!("CARGO_PKG_VERSION"),
+            snapshot::embedded_migrations().last().map_or(0, |m| m.version)
+        )),
+        SchemaCompat::Incompatible(why) => out
+            .refusals
+            .push(format!("this binary cannot restore the backup: {why}")),
+    }
+    match master_key_verdict(manifest, key, options.allow_other_master_key) {
+        Ok(Some(note)) => out.notes.push(note),
+        Ok(None) => {}
+        Err(e) => out.refusals.push(e.to_string()),
+    }
+    if target.tables > 0 {
+        if !options.replace {
+            out.refusals.push(format!(
+                "needs --replace: the target database already holds {} tables; --replace makes it the backup \
+                 (every row of the backed-up tables and every session is replaced)",
+                target.tables
+            ));
+        }
+        if *compat != SchemaCompat::Same {
+            out.refusals.push(
+                "an older backup is restored only into an empty database (it is migrated after the load)".to_owned(),
+            );
+        } else if !target.schema_matches {
+            out.refusals.push(
+                "the target database's schema is not the backup's; restore into an empty database instead".to_owned(),
+            );
+        }
+    }
+    if !conflicts.is_empty() && !options.replace {
+        out.refusals.push(format!(
+            "needs --replace: {} file(s) would replace different files on this host (first: {}); --replace moves \
+             them aside, it does not delete them",
+            conflicts.len(),
+            conflicts
+                .first()
+                .map_or_else(String::new, |t| t.to.display().to_string())
+        ));
+    }
+    out
+}
+
 /// Compare the backup's `MASTER_KEY` with this host's (`ours`, its check
 /// value, `None` when no key is set). A different key, or a key on one side
 /// only, is refused unless `allow` (`--allow-other-master-key`): secrets
@@ -651,59 +735,30 @@ pub async fn run_restore(config: &AppConfig, options: &RestoreOptions) -> anyhow
     );
 
     let compat = schema_compat(&manifest.database.migrations, &snapshot::embedded_migrations());
-    match &compat {
-        SchemaCompat::Same => {}
-        SchemaCompat::Older { missing } if options.allow_migrate => {
-            println!("the backup's schema is {missing} migration(s) behind this binary: they run after the load");
-        }
-        SchemaCompat::Older { missing } => bail!(
-            "the backup's schema is {missing} migration(s) behind this binary (schema {} of prx-waf {}, this binary \
-             {} at schema {}); restore it with the version that made it, or pass --allow-migrate to load it and \
-             migrate the database afterwards",
-            manifest.database.migrations.last().map_or(0, |m| m.version),
-            manifest.app_version,
-            env!("CARGO_PKG_VERSION"),
-            snapshot::embedded_migrations().last().map_or(0, |m| m.version)
-        ),
-        SchemaCompat::Incompatible(why) => bail!("this binary cannot restore the backup: {why}"),
-    }
-    if let Some(note) = master_key_verdict(&manifest, master_key_check().as_deref(), options.allow_other_master_key)? {
-        println!("note: {note}");
-    }
-
     let pool = connect(config).await?;
     let target_tables = snapshot::table_names(&pool).await?;
-    let fresh = target_tables.is_empty();
-    if !fresh {
-        if !options.replace {
-            bail!(
-                "the target database already holds {} tables; --replace makes it the backup (every row of the \
-                 backed-up tables and every session is replaced)",
-                target_tables.len()
-            );
-        }
-        if compat != SchemaCompat::Same {
-            bail!("an older backup is restored only into an empty database (it is migrated after the load)");
-        }
-        if snapshot::applied_migrations(&pool).await?.as_deref() != Some(manifest.database.migrations.as_slice()) {
-            bail!("the target database's schema is not the backup's; restore into an empty database instead");
-        }
-    }
+    let target = TargetState {
+        tables: target_tables.len(),
+        schema_matches: target_tables.is_empty()
+            || snapshot::applied_migrations(&pool).await?.as_deref() == Some(manifest.database.migrations.as_slice()),
+    };
+    let fresh = target.tables == 0;
     let targets = if options.skip_files {
         Vec::new()
     } else {
         file_targets(config, &manifest)
     };
     let conflicts: Vec<&FileTarget> = targets.iter().filter(|t| t.conflict).collect();
-    if !conflicts.is_empty() && !options.replace {
-        bail!(
-            "{} file(s) would replace different files on this host (first: {}); pass --replace (they are moved \
-             aside, not deleted)",
-            conflicts.len(),
-            conflicts
-                .first()
-                .map_or_else(String::new, |t| t.to.display().to_string())
-        );
+    let checks = preflight(
+        &manifest,
+        &compat,
+        options,
+        master_key_check().as_deref(),
+        &target,
+        &conflicts,
+    );
+    for note in &checks.notes {
+        println!("note: {note}");
     }
 
     let tables: Vec<&FileEntry> = manifest.files.iter().filter(|f| f.kind == FileKind::Table).collect();
@@ -720,6 +775,15 @@ pub async fn run_restore(config: &AppConfig, options: &RestoreOptions) -> anyhow
         targets.len(),
         if options.skip_files { "skip" } else { "restore" }
     );
+    if !checks.refusals.is_empty() {
+        let list = checks.refusals.join("\n  - ");
+        bail!(
+            "{}a restore with these options is refused ({} finding(s)){}:\n  - {list}",
+            if options.dry_run { "dry run: " } else { "" },
+            checks.refusals.len(),
+            if options.dry_run { ", nothing was changed" } else { "" }
+        );
+    }
     if options.dry_run {
         println!("dry run: nothing was changed");
         return Ok(());
@@ -998,6 +1062,72 @@ mod tests {
         m.master_key_check = None;
         assert!(master_key_verdict(&m, Some("bbbb"), false).unwrap().is_some());
         assert!(master_key_verdict(&m, None, false).unwrap().is_some());
+    }
+
+    fn restore_options(replace: bool) -> RestoreOptions {
+        RestoreOptions {
+            input: PathBuf::new(),
+            replace,
+            allow_migrate: false,
+            allow_other_master_key: false,
+            skip_files: false,
+            dry_run: true,
+        }
+    }
+
+    #[test]
+    fn every_reason_to_refuse_a_restore_is_listed_not_only_the_first() {
+        let dir = Dir::new("preflight");
+        let m = sample(&dir.0);
+        let populated = TargetState {
+            tables: 42,
+            schema_matches: true,
+        };
+        // A populated database without --replace and a key on this host only:
+        // both are listed, the --replace one by name.
+        let found = preflight(
+            &m,
+            &SchemaCompat::Same,
+            &restore_options(false),
+            Some("aaaa"),
+            &populated,
+            &[],
+        );
+        assert_eq!(found.refusals.len(), 2, "{:?}", found.refusals);
+        assert!(
+            found
+                .refusals
+                .iter()
+                .any(|r| r.starts_with("needs --replace") && r.contains("42 tables"))
+        );
+        assert!(found.refusals.iter().any(|r| r.contains("without a MASTER_KEY")));
+        // With --replace and the same (absent) key nothing refuses.
+        let found = preflight(&m, &SchemaCompat::Same, &restore_options(true), None, &populated, &[]);
+        assert!(found.refusals.is_empty(), "{:?}", found.refusals);
+        // An older backup into a populated database, and a foreign schema.
+        let older = SchemaCompat::Older { missing: 1 };
+        let found = preflight(&m, &older, &restore_options(true), None, &populated, &[]);
+        assert_eq!(found.refusals.len(), 2, "{:?}", found.refusals);
+        let other_schema = TargetState {
+            tables: 42,
+            schema_matches: false,
+        };
+        let found = preflight(
+            &m,
+            &SchemaCompat::Same,
+            &restore_options(true),
+            None,
+            &other_schema,
+            &[],
+        );
+        assert_eq!(found.refusals.len(), 1, "{:?}", found.refusals);
+        // An empty database takes the backup as it is.
+        let empty = TargetState {
+            tables: 0,
+            schema_matches: true,
+        };
+        let found = preflight(&m, &SchemaCompat::Same, &restore_options(false), None, &empty, &[]);
+        assert!(found.refusals.is_empty() && found.notes.is_empty(), "{found:?}");
     }
 
     #[test]
