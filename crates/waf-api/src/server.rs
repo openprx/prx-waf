@@ -116,6 +116,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/security-events", get(list_security_events))
         .route("/api/observations", get(list_observations))
         .route("/api/observations/stats", get(observation_stats))
+        // Semantic policy tuning (B05): reads.
+        .route("/api/semantic-policy", get(crate::semantic_policy::get_policy))
+        .route("/api/semantic-policy/versions", get(crate::semantic_policy::list_versions))
+        .route("/api/semantic-policy/hits", get(crate::semantic_policy::list_hits))
+        .route("/api/semantic-policy/summary", get(crate::semantic_policy::hit_summary))
         .route("/api/status", get(get_status))
         // What the unfinished features really do (A06).
         .route("/api/system/features", get(crate::feature_status::list_features))
@@ -294,6 +299,15 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/cluster/policy/{kind}/rollback",
             post(crate::cluster_policy::rollback_policy),
         )
+        // Semantic policy tuning (B05): labels, the replay preview, staged
+        // enablement and rollback.
+        .route(
+            "/api/semantic-policy/hits/{id}/label",
+            put(crate::semantic_policy::label_hit).delete(crate::semantic_policy::unlabel_hit),
+        )
+        .route("/api/semantic-policy/preview", post(crate::semantic_policy::preview))
+        .route("/api/semantic-policy/stage", post(crate::semantic_policy::stage))
+        .route("/api/semantic-policy/rollback", post(crate::semantic_policy::rollback))
         // CrowdSec management
         .route("/api/crowdsec/decisions/{id}", delete(delete_crowdsec_decision))
         .route("/api/crowdsec/test", post(test_crowdsec_connection))

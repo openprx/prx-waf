@@ -153,6 +153,9 @@ mod tests {
             schema_version: 1,
             observations,
             created_at: Utc::now(),
+            primary_family: None,
+            enforce_safe: None,
+            effective_action: None,
         }
     }
 

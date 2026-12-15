@@ -319,6 +319,9 @@ mod tests {
             pipeline: "semantic".to_string(),
             schema_version: 1,
             observations: serde_json::Value::Array(Vec::new()),
+            primary_family: None,
+            enforce_safe: false,
+            effective_action: "log".to_string(),
         }
     }
 

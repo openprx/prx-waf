@@ -448,6 +448,15 @@ pub struct SemanticObservation {
     pub schema_version: i32,
     pub observations: serde_json::Value,
     pub created_at: DateTime<Utc>,
+    /// The family that decided the verdict (B05; `None` before 0022).
+    #[sqlx(default)]
+    pub primary_family: Option<String>,
+    /// Whether a block could enforce (B05; `None` before 0022).
+    #[sqlx(default)]
+    pub enforce_safe: Option<bool>,
+    /// What the request path did: `block` / `log` / `none` (B05).
+    #[sqlx(default)]
+    pub effective_action: Option<String>,
 }
 
 /// Create-request for a [`SemanticObservation`].
@@ -464,6 +473,12 @@ pub struct CreateSemanticObservation {
     pub pipeline: String,
     pub schema_version: i32,
     pub observations: serde_json::Value,
+    /// The family that decided the verdict, if any (B05).
+    pub primary_family: Option<String>,
+    /// Whether a block could enforce (B05).
+    pub enforce_safe: bool,
+    /// What the request path did: `block` / `log` / `none` (B05).
+    pub effective_action: String,
 }
 
 /// Query parameters for listing [`SemanticObservation`] rows.
@@ -495,6 +510,86 @@ pub struct SemanticObservationFilter {
     pub to: Option<DateTime<Utc>>,
     pub page: Option<i64>,
     pub page_size: Option<i64>,
+}
+
+/// Filter of the semantic tuning hit list (B05): observations the lane
+/// recommended acting on (`block` or `log`), with their label.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SemanticHitFilter {
+    pub host_code: Option<String>,
+    pub family: Option<String>,
+    /// `true_positive`, `false_positive` or `unlabelled`.
+    pub label: Option<String>,
+    /// `shadow` (the request was not blocked) or `enforced` (it was).
+    pub outcome: Option<String>,
+    /// Look-back window in hours (default 24, at most 2160).
+    pub hours: Option<i64>,
+    pub page: Option<i64>,
+    pub page_size: Option<i64>,
+}
+
+/// One semantic hit with its label (B05).
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct SemanticHit {
+    pub id: Uuid,
+    pub host_code: String,
+    pub client_ip: String,
+    pub req_id: String,
+    pub scope: String,
+    pub request_score: i16,
+    pub recommendation: String,
+    pub degraded: bool,
+    pub observations: serde_json::Value,
+    pub created_at: DateTime<Utc>,
+    pub family: Option<String>,
+    pub enforce_safe: Option<bool>,
+    pub effective_action: Option<String>,
+    pub label: Option<String>,
+    pub label_note: Option<String>,
+    pub labelled_by: Option<String>,
+    pub labelled_at: Option<DateTime<Utc>>,
+}
+
+/// Hits of one site and family over a window, with their labels (B05).
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct SemanticHitSummary {
+    pub host_code: String,
+    pub family: String,
+    pub hits: i64,
+    /// The lane recommended a block.
+    pub recommended_block: i64,
+    /// The request path blocked.
+    pub enforced: i64,
+    /// Recommended a block or a log, and the request went through.
+    pub shadow: i64,
+    pub true_positive: i64,
+    pub false_positive: i64,
+}
+
+/// The fields of a stored observation the policy replay reads (B05).
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct SemanticReplayRow {
+    pub id: Uuid,
+    pub host_code: String,
+    pub client_ip: String,
+    pub recommendation: String,
+    pub family: Option<String>,
+    pub enforce_safe: Option<bool>,
+    pub label: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// One version of the staged semantic policy (B05).
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct SemanticPolicyVersion {
+    pub id: i64,
+    pub parent_id: i64,
+    pub entries: serde_json::Value,
+    pub action: String,
+    pub reason: String,
+    pub created_by: String,
+    pub rolled_back_to: Option<i64>,
+    pub created_at: DateTime<Utc>,
 }
 
 /// A grouped `(label, count)` tally used by the observation panel's shadow

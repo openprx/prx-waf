@@ -75,7 +75,9 @@ impl IntoResponse for ApiError {
                 )
                     .into_response();
             }
-            Self::Conflict(msg) => (StatusCode::CONFLICT, msg.clone()),
+            Self::Conflict(msg) | Self::Storage(waf_storage::StorageError::Conflict(msg)) => {
+                (StatusCode::CONFLICT, msg.clone())
+            }
             Self::Unprocessable(msg) => (StatusCode::UNPROCESSABLE_ENTITY, msg.clone()),
             Self::TooManyRequests(msg) => (StatusCode::TOO_MANY_REQUESTS, msg.clone()),
             Self::ServiceUnavailable(msg) => (StatusCode::SERVICE_UNAVAILABLE, msg.clone()),

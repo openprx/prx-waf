@@ -3,6 +3,7 @@ pub mod error;
 pub mod models;
 pub mod repo;
 pub mod retention;
+pub mod semantic_tuning;
 
 pub use db::Database;
 pub use error::StorageError;

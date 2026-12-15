@@ -880,8 +880,9 @@ impl Database {
         sqlx::query(
             r"INSERT INTO semantic_observations
                (host_code, client_ip, req_id, scope, request_score, recommendation,
-                degraded, exhausted, pipeline, schema_version, observations)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+                degraded, exhausted, pipeline, schema_version, observations,
+                primary_family, enforce_safe, effective_action)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
         )
         .bind(&req.host_code)
         .bind(&req.client_ip)
@@ -894,6 +895,9 @@ impl Database {
         .bind(&req.pipeline)
         .bind(req.schema_version)
         .bind(&req.observations)
+        .bind(&req.primary_family)
+        .bind(req.enforce_safe)
+        .bind(&req.effective_action)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -1058,7 +1062,7 @@ impl Database {
     /// Compute a `now() - window_hours` cutoff, clamping the window to
     /// `1..=2160` hours (90 days) and rejecting an overflowing value instead of
     /// panicking.
-    fn window_cutoff(window_hours: i64) -> Result<DateTime<Utc>, StorageError> {
+    pub(crate) fn window_cutoff(window_hours: i64) -> Result<DateTime<Utc>, StorageError> {
         let window_hours = window_hours.clamp(1, 24 * 90);
         let delta = chrono::TimeDelta::try_hours(window_hours)
             .ok_or_else(|| StorageError::InvalidInput(format!("window_hours {window_hours} is out of range")))?;

@@ -617,7 +617,7 @@ pub fn score<'a>(signals: &'a [DetectionSignal], cfg: &RuntimeScoringConfig, deg
     //
     //     One downstream consequence, stated rather than hidden: the engine reads
     //     `primary_result.phase` back as the family key for
-    //     `enforcement_overrides` (`engine.rs`, `effective_enforcement_mode`). With
+    //     `enforcement_overrides` (`site_policy::effective_stage`). With
     //     the shipped empty override map every family resolves to the global mode,
     //     so a corrected label cannot move an action. With overrides configured it
     //     can — and that is the intended reading: an override for `rce` should

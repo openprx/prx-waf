@@ -239,6 +239,11 @@ pub struct WafEngine {
     synced_overrides_payload: ArcSwapOption<String>,
     /// Payload of the cluster-synced bot-pattern set currently applied (B08).
     synced_bots_payload: ArcSwapOption<String>,
+    /// The operator's staged semantic enforcement per site and family (B05),
+    /// from `semantic_policy_versions` or, on a worker, the Main's policy.
+    semantic_policy: ArcSwap<crate::checks::SemanticSitePolicy>,
+    /// Payload of the cluster-synced semantic policy currently applied (B05).
+    synced_semantic_policy_payload: ArcSwapOption<String>,
     /// Bounded, back-pressured sink for Lane 2 semantic observations (codex A-1).
     /// The hot path only `try_send`s here; a single background worker (started in
     /// [`Self::new`] when a runtime is present) drains a bounded batch, then
@@ -387,6 +392,8 @@ impl WafEngine {
             synced: ArcSwapOption::empty(),
             synced_overrides_payload: ArcSwapOption::empty(),
             synced_bots_payload: ArcSwapOption::empty(),
+            semantic_policy: ArcSwap::from_pointee(crate::checks::SemanticSitePolicy::default()),
+            synced_semantic_policy_payload: ArcSwapOption::empty(),
             semantic_sink,
             detection_sink,
             audit_log,
@@ -617,7 +624,66 @@ impl WafEngine {
         // Reload the per-CRS-rule override layer
         self.reload_rule_overrides().await?;
 
+        // Reload the staged semantic policy (B05)
+        self.reload_semantic_policy().await?;
+
         Ok(())
+    }
+
+    /// Load the semantic policy in force from `semantic_policy_versions` and
+    /// publish it to the request path (B05). No version: nothing is staged.
+    ///
+    /// # Errors
+    ///
+    /// The database. A stored version that does not compile (written around
+    /// the API) is logged and leaves the policy in force unchanged.
+    pub async fn reload_semantic_policy(&self) -> anyhow::Result<()> {
+        let Some(row) = self.db.latest_semantic_policy().await? else {
+            return Ok(());
+        };
+        let entries: Vec<waf_common::semantic_policy::SemanticPolicyEntry> = match serde_json::from_value(row.entries) {
+            Ok(entries) => entries,
+            Err(e) => {
+                warn!(
+                    "semantic policy version {} does not decode: {e}; keeping the policy in force",
+                    row.id
+                );
+                return Ok(());
+            }
+        };
+        if let Err(e) = self.install_semantic_policy(row.id, &entries) {
+            warn!(
+                "semantic policy version {} is not valid: {e}; keeping the policy in force",
+                row.id
+            );
+        }
+        Ok(())
+    }
+
+    /// Compile and publish semantic policy `version` (B05).
+    ///
+    /// # Errors
+    ///
+    /// A malformed entry or an unknown family; the policy in force stays.
+    pub fn install_semantic_policy(
+        &self,
+        version: i64,
+        entries: &[waf_common::semantic_policy::SemanticPolicyEntry],
+    ) -> Result<(), String> {
+        let policy = crate::checks::SemanticSitePolicy::compile(version, entries)?;
+        info!(version, entries = entries.len(), "semantic policy in force");
+        self.semantic_policy.store(Arc::new(policy));
+        Ok(())
+    }
+
+    /// The semantic policy the request path reads (B05).
+    pub fn semantic_policy(&self) -> Arc<crate::checks::SemanticSitePolicy> {
+        self.semantic_policy.load_full()
+    }
+
+    /// The Lane 2 runtime config in force.
+    pub fn content_security_config(&self) -> crate::checks::RuntimeContentSecurityConfig {
+        self.content_security.load().config().clone()
     }
 
     /// Rebuild the OWASP per-rule override layer from `rule_overrides` and
@@ -719,18 +785,55 @@ impl WafEngine {
         let Some(registry) = self.synced_registry.get() else {
             return;
         };
-        let (store, overrides, bots) = {
+        let (store, overrides, bots, semantic_policy) = {
             let guard = registry.read();
             (
                 SyncedRuleStore::from_registry(&guard),
                 crate::rules::cluster_policy::synced_overrides(&guard),
                 crate::rules::cluster_policy::synced_bot_patterns(&guard),
+                crate::rules::cluster_policy::synced_semantic_policy(&guard),
             )
         };
         self.apply_synced_semantic_config(store.semantic.as_ref());
         self.synced.store(Some(Arc::new(store)));
         self.apply_synced_overrides(overrides);
         self.apply_synced_bot_patterns(bots);
+        self.apply_synced_semantic_policy(semantic_policy);
+    }
+
+    /// Adopt the Main's staged semantic policy when it differs from the one
+    /// already applied (B05). `None` keeps this node's own policy.
+    fn apply_synced_semantic_policy(&self, incoming: Option<crate::rules::cluster_policy::SyncedSemanticPolicy>) {
+        let Some(incoming) = incoming else {
+            return;
+        };
+        if self
+            .synced_semantic_policy_payload
+            .load()
+            .as_deref()
+            .is_some_and(|live| *live == incoming.payload)
+        {
+            return;
+        }
+        match self.install_semantic_policy(incoming.version, &incoming.entries) {
+            Ok(()) => {
+                info!(
+                    version = incoming.version,
+                    "adopting the cluster-synced semantic policy"
+                );
+                self.synced_semantic_policy_payload
+                    .store(Some(Arc::new(incoming.payload)));
+            }
+            Err(e) => {
+                warn!(
+                    "the cluster-synced semantic policy {} is not valid: {e}; keeping the policy in force",
+                    incoming.version
+                );
+                // Remembered so the same payload is not reported on every sync tick.
+                self.synced_semantic_policy_payload
+                    .store(Some(Arc::new(incoming.payload)));
+            }
+        }
     }
 
     /// Adopt the Main's CRS rule-override set when it differs from the one
@@ -1104,13 +1207,9 @@ impl WafEngine {
     ) -> Option<WafDecision> {
         // Shadow persistence (plan §13.1): whenever the semantic lane produced any
         // signal — even sub-threshold or on a degraded (fail-open) request —
-        // persist de-identified detection evidence so real-attack target practice
-        // can read detection / false-positive rates from the DB. Independent of the
-        // resolved action (a real Block is persisted too).
-        if !verdict.signals.is_empty() {
-            self.persist_semantic_observation(ctx, scope, &verdict);
-        }
-
+        // de-identified detection evidence is persisted (below, once the action
+        // is resolved) so real-attack target practice can read detection /
+        // false-positive rates from the DB. A real Block is persisted too.
         // A degraded verdict means part of this request was never inspected —
         // either a Lane 2 work budget ran out or the Lane 1 body budget withheld
         // the body. `docs/dos-budget.md` calls this the `degrade` exceed
@@ -1160,7 +1259,10 @@ impl WafEngine {
         //   addresses, for about a day — the same churn an IPv4 DHCP lease has
         //   always given this bucketing.
         let request_key = ctx.client_ip.to_string();
-        let effective = self.content_security.load().resolve_enforced_action(
+        // B05: the operator's staged decision for this site and family, if
+        // any, replaces the config file's mode and rollout width.
+        let stage = self.semantic_policy.load().lookup(&ctx.host_config.code, family);
+        let effective = self.content_security.load().resolve_staged_action(
             verdict.recommendation,
             family,
             verdict.enforce_safe,
@@ -1168,7 +1270,15 @@ impl WafEngine {
             &request_key,
             ctx.host_config.log_only_mode,
             Instant::now(),
+            stage,
         );
+
+        // Persisted after the resolution so the row says what the request path
+        // did with it (B05: the tuning page tells shadow hits from enforced
+        // blocks and replays candidate policies against these rows).
+        if !verdict.signals.is_empty() {
+            self.persist_semantic_observation(ctx, scope, &verdict, family, effective);
+        }
 
         match effective {
             SemanticAction::Block => verdict
@@ -1196,6 +1306,8 @@ impl WafEngine {
         ctx: &RequestCtx,
         scope: InspectionScope,
         verdict: &crate::checks::SemanticVerdict,
+        family: Option<crate::checks::AttackKind>,
+        effective: SemanticAction,
     ) {
         let observations = serde_json::Value::Array(
             verdict
@@ -1214,11 +1326,7 @@ impl WafEngine {
                 })
                 .collect(),
         );
-        let recommendation = match verdict.recommendation {
-            SemanticAction::Block => "block",
-            SemanticAction::Log => "log",
-            SemanticAction::None => "none",
-        };
+        let recommendation = crate::checks::content_security::site_policy::action_name(verdict.recommendation);
         let obs = CreateSemanticObservation {
             host_code: ctx.host_config.code.clone(),
             client_ip: ctx.client_ip.to_string(),
@@ -1238,6 +1346,9 @@ impl WafEngine {
             pipeline: "semantic".to_string(),
             schema_version: 1,
             observations,
+            primary_family: family.map(|f| f.as_config_key().to_owned()),
+            enforce_safe: verdict.enforce_safe,
+            effective_action: crate::checks::content_security::site_policy::action_name(effective).to_owned(),
         };
         // Bounded, back-pressured enqueue (codex A-1). Never awaits, never spawns
         // per-observation; a full channel drops + counts rather than growing

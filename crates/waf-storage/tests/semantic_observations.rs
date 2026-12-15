@@ -50,6 +50,9 @@ async fn migration_applies_and_roundtrips_an_observation() {
         pipeline: "semantic".to_string(),
         schema_version: 1,
         observations: signals.clone(),
+        primary_family: None,
+        enforce_safe: false,
+        effective_action: "log".to_string(),
     })
     .await
     .expect("insert semantic observation");
@@ -98,6 +101,9 @@ async fn check_constraints_reject_illegal_rows() {
         pipeline: "semantic".to_string(),
         schema_version: ver,
         observations: obs,
+        primary_family: None,
+        enforce_safe: false,
+        effective_action: "log".to_string(),
     };
 
     // 1) request_score out of 0..=100 (would overflow the documented domain).
@@ -175,6 +181,9 @@ async fn prune_removes_old_rows_and_keeps_recent() {
         pipeline: "semantic".to_string(),
         schema_version: 1,
         observations: signals.clone(),
+        primary_family: None,
+        enforce_safe: false,
+        effective_action: "log".to_string(),
     };
 
     // A recent row (created_at defaults to now()) and an old row backdated 30

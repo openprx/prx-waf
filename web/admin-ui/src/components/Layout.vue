@@ -13,6 +13,7 @@
         <NavItem to="/url-rules" :icon="LinkIcon">{{ $t('nav.urlRules') }}</NavItem>
         <NavItem to="/security-events" :icon="AlertTriangle">{{ $t('nav.securityEvents') }}</NavItem>
         <NavItem to="/observations" :icon="Eye">{{ $t('nav.observations') }}</NavItem>
+        <NavItem to="/semantic-tuning" :icon="SlidersHorizontal">{{ $t('nav.semanticTuning') }}</NavItem>
         <NavItem to="/custom-rules" :icon="FileEdit">{{ $t('nav.customRules') }}</NavItem>
         <NavItem to="/certificates" :icon="Lock">{{ $t('nav.certificates') }}</NavItem>
         <NavItem to="/cc-protection" :icon="ShieldCheck">{{ $t('nav.ccProtection') }}</NavItem>
@@ -105,6 +106,7 @@ import {
   Key,
   RefreshCw,
   UserCog,
+  SlidersHorizontal,
 } from 'lucide-vue-next'
 
 const auth = useAuthStore()

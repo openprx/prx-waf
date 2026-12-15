@@ -136,6 +136,137 @@ export const observationsApi = {
   stats: (hours?: number) => api.get('/api/observations/stats', { params: { hours } }),
 }
 
+// ─── Semantic policy tuning (B05) ─────────────────────────────────────────────
+// Reads need a login; labels, the preview, stage and rollback are admin-only.
+export interface SemanticPolicyEntry {
+  host_code: string
+  family: string
+  mode: string
+  rollout_bps: number
+}
+export interface SemanticPolicyVersion {
+  id: number
+  parent_id: number
+  action: string
+  reason: string
+  created_by: string
+  rolled_back_to: number | null
+  created_at: string
+  entries: SemanticPolicyEntry[]
+}
+export interface SemanticSite {
+  code: string
+  host: string
+  log_only_mode: boolean
+}
+export interface SemanticPolicyState {
+  version: number
+  applied_version: number
+  entries: SemanticPolicyEntry[]
+  lane: {
+    enabled: boolean
+    enforcement_mode: string
+    rollout_bps: number
+    enforcement_overrides: { family: string; mode: string }[]
+  }
+  families: string[]
+  modes: string[]
+  sites: SemanticSite[]
+}
+export interface SemanticHit {
+  id: string
+  host_code: string
+  client_ip: string
+  req_id: string
+  scope: string
+  request_score: number
+  recommendation: string
+  degraded: boolean
+  family: string | null
+  enforce_safe: boolean | null
+  effective_action: string | null
+  outcome: 'shadow' | 'enforced'
+  label: string | null
+  label_note: string | null
+  labelled_by: string | null
+  labelled_at: string | null
+  created_at: string
+  signals: ObservationSignal[]
+}
+export interface SemanticHitFilters {
+  host_code?: string
+  family?: string
+  label?: string
+  outcome?: string
+  hours?: number
+  page?: number
+  page_size?: number
+}
+export interface SemanticSummaryRow {
+  host_code: string
+  family: string
+  hits: number
+  recommended_block: number
+  enforced: number
+  shadow: number
+  true_positive: number
+  false_positive: number
+  precision: number | null
+  mode: string
+  rollout_bps: number
+}
+export interface SemanticStageChange {
+  family: string
+  mode: string
+  rollout_bps: number
+  sites: string[]
+}
+export interface SemanticReplayGroup {
+  host_code: string
+  family: string
+  rows: number
+  to_block: number
+  to_log: number
+  to_none: number
+  false_positive_to_block: number
+  true_positive_unblocked: number
+}
+export interface SemanticPreview {
+  from_version: number
+  candidate_entries: SemanticPolicyEntry[]
+  window_hours: number
+  lane_runs: boolean
+  assumptions: string[]
+  report: {
+    rows: number
+    approximated_rows: number
+    changed: number
+    transitions: Record<string, number>
+    blocks_now: number
+    blocks_candidate: number
+    groups: SemanticReplayGroup[]
+    samples: { id: string; host_code: string; family: string | null; from: string; to: string; label: string | null; created_at: string }[]
+  }
+}
+export const semanticPolicyApi = {
+  get: () => api.get('/api/semantic-policy'),
+  versions: (limit = 50) => api.get('/api/semantic-policy/versions', { params: { limit } }),
+  hits: (params: SemanticHitFilters) => api.get('/api/semantic-policy/hits', { params }),
+  summary: (hostCode: string | undefined, hours: number) =>
+    api.get('/api/semantic-policy/summary', { params: { host_code: hostCode || undefined, hours } }),
+  label: (id: string, label: string, note: string) =>
+    api.put(`/api/semantic-policy/hits/${id}/label`, { label, note }),
+  unlabel: (id: string) => api.delete(`/api/semantic-policy/hits/${id}/label`),
+  previewChange: (change: SemanticStageChange, hours: number) =>
+    api.post('/api/semantic-policy/preview', { change, hours }),
+  previewVersion: (version: number, hours: number) =>
+    api.post('/api/semantic-policy/preview', { version, hours }),
+  stage: (change: SemanticStageChange, reason: string) =>
+    api.post('/api/semantic-policy/stage', { ...change, reason }),
+  rollback: (toVersion: number | null, reason: string) =>
+    api.post('/api/semantic-policy/rollback', { to_version: toVersion ?? undefined, reason }),
+}
+
 // ─── Custom Rules ─────────────────────────────────────────────────────────────
 // `update` takes the complete definition plus `expected_version`: a stale
 // version is a 409, an invalid rule a 400 with the validator's message, and an

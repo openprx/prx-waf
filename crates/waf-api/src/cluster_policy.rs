@@ -125,6 +125,14 @@ pub async fn encode_kind(db: &Database, kind: PolicyKind) -> anyhow::Result<Vec<
             .iter()
             .filter_map(certificate_to_rule)
             .collect(),
+        PolicyKind::SemanticPolicy => match db.latest_semantic_policy().await? {
+            Some(row) => {
+                let entries: Vec<waf_common::semantic_policy::SemanticPolicyEntry> =
+                    serde_json::from_value(row.entries)?;
+                vec![waf_engine::cluster_policy::semantic_policy_to_rule(row.id, &entries)?]
+            }
+            None => Vec::new(),
+        },
         // Not stored: the Main's configuration file, or its rule pack store,
         // is the source (published through the local Main policy).
         PolicyKind::SemanticConfig | PolicyKind::RulePack => Vec::new(),

@@ -13,6 +13,7 @@
 //! | bot patterns      | `cluster-bot-patterns`   | `cluster-bot-patterns:all`         | every `bot_patterns` row     |
 //! | certificate       | `cluster-certificate`    | `cluster-certificate:<row id>`     | PEM chain + PEM private key  |
 //! | CRS rule pack     | `cluster-rule-pack`      | `cluster-rule-pack:active\|canary` | the signed pack's files      |
+//! | semantic policy   | `cluster-semantic-policy`| `cluster-semantic-policy:all`      | version + staged entries     |
 //!
 //! Overrides and bot patterns are each one set-valued entry: the request path
 //! loads them as a whole set, and a whole set is what a rollback restores.
@@ -56,6 +57,8 @@ pub const CAT_BOT_PATTERNS: &str = "cluster-bot-patterns";
 pub const CAT_CERTIFICATE: &str = "cluster-certificate";
 /// `category` of the synced CRS rule pack in force and its canary (B03).
 pub const CAT_RULE_PACK: &str = "cluster-rule-pack";
+/// `category` of the synced staged semantic policy (B05).
+pub const CAT_SEMANTIC_POLICY: &str = "cluster-semantic-policy";
 
 /// Key of the set-valued entries (overrides, bot patterns).
 const SET_KEY: &str = "all";
@@ -81,11 +84,12 @@ pub enum PolicyKind {
     BotPatterns,
     Certificates,
     RulePack,
+    SemanticPolicy,
 }
 
 impl PolicyKind {
     /// Every kind, in the order status output lists them.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::CustomRules,
         Self::IpLists,
         Self::UrlLists,
@@ -96,6 +100,7 @@ impl PolicyKind {
         Self::BotPatterns,
         Self::Certificates,
         Self::RulePack,
+        Self::SemanticPolicy,
     ];
 
     /// The wire and API name.
@@ -112,6 +117,7 @@ impl PolicyKind {
             Self::BotPatterns => "bot_patterns",
             Self::Certificates => "certificates",
             Self::RulePack => "rule_pack",
+            Self::SemanticPolicy => "semantic_policy",
         }
     }
 
@@ -135,6 +141,7 @@ impl PolicyKind {
             CAT_BOT_PATTERNS => Self::BotPatterns,
             CAT_CERTIFICATE => Self::Certificates,
             CAT_RULE_PACK => Self::RulePack,
+            CAT_SEMANTIC_POLICY => Self::SemanticPolicy,
             _ => return None,
         })
     }
@@ -486,6 +493,65 @@ fn synced_pack_entry(registry: &RuleRegistry, key: &str) -> Option<SyncedRulePac
 pub fn synced_rule_pack(registry: &RuleRegistry) -> Option<(SyncedRulePack, Option<SyncedRulePack>)> {
     let active = synced_pack_entry(registry, "active")?;
     Some((active, synced_pack_entry(registry, "canary")))
+}
+
+// ─── Semantic policy (B05) ──────────────────────────────────────────────────────
+
+#[derive(Serialize, Deserialize)]
+struct SemanticPolicyPayload {
+    version: i64,
+    entries: Vec<waf_common::semantic_policy::SemanticPolicyEntry>,
+}
+
+/// The registry id of the staged semantic policy.
+#[must_use]
+pub fn semantic_policy_registry_id() -> String {
+    format!("{CAT_SEMANTIC_POLICY}:{SET_KEY}")
+}
+
+/// Encode semantic policy `version` as one set entry.
+///
+/// # Errors
+///
+/// The `serde_json` error when an entry cannot be serialised.
+pub fn semantic_policy_to_rule(
+    version: i64,
+    entries: &[waf_common::semantic_policy::SemanticPolicyEntry],
+) -> Result<Rule, serde_json::Error> {
+    let mut entries = entries.to_vec();
+    entries.sort();
+    Ok(payload_rule(
+        CAT_SEMANTIC_POLICY,
+        SET_KEY,
+        format!("semantic policy v{version} ({})", entries.len()),
+        canonical_json(&SemanticPolicyPayload { version, entries })?,
+    ))
+}
+
+/// A synced semantic policy, with the payload that identifies it.
+pub struct SyncedSemanticPolicy {
+    pub payload: String,
+    pub version: i64,
+    pub entries: Vec<waf_common::semantic_policy::SemanticPolicyEntry>,
+}
+
+/// The synced semantic policy in `registry`, or `None` when the Main sent
+/// none (this node then keeps its own).
+#[must_use]
+pub fn synced_semantic_policy(registry: &RuleRegistry) -> Option<SyncedSemanticPolicy> {
+    let rule = registry.get(&semantic_policy_registry_id())?;
+    let payload = payload_of(rule, CAT_SEMANTIC_POLICY)?;
+    match serde_json::from_str::<SemanticPolicyPayload>(payload) {
+        Ok(decoded) => Some(SyncedSemanticPolicy {
+            payload: payload.to_owned(),
+            version: decoded.version,
+            entries: decoded.entries,
+        }),
+        Err(e) => {
+            warn!("failed to decode the synced semantic policy: {e}; keeping the local policy");
+            None
+        }
+    }
 }
 
 // ─── Bot patterns ───────────────────────────────────────────────────────────────

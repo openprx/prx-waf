@@ -23,6 +23,7 @@ pub mod rate_limits;
 pub mod rule_packs;
 pub mod rules;
 pub mod security;
+pub mod semantic_policy;
 pub mod server;
 pub mod sites;
 pub mod state;

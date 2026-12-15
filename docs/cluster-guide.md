@@ -650,6 +650,7 @@ database of their own.
 | Bot patterns (`bot_patterns`) | `/api/bot-patterns` | Synced | the bot check's user patterns |
 | TLS certificates (`certificates`) | `/api/certificates`, ACME | Synced (republished every 60 s for ACME renewals) | the TLS certificate index, source `cluster:<id>` |
 | CRS rule pack (`rule_pack`) | `/api/rule-packs` | Synced from the Main's pack store (pack in force and canary, files included) | the worker's own pack store, after it verifies the signature with its own `trusted_keys` |
+| Staged semantic policy (`semantic_policy`) | `/api/semantic-policy` | Synced (the version in force; its history stays in the Main's database) | the engine's staged semantic policy |
 | Hotlink protection | `/api/hotlink-config` | Not synced | each node reads its database at start |
 | CrowdSec settings, notifications, plugins, tunnels, users, cache flushes | various | Not synced (node-local) | — |
 
@@ -688,6 +689,12 @@ Notes:
   refused pack is logged at ERROR and the worker keeps what it runs. A worker
   without `[rule_packs] store_dir` keeps its own pack and logs a WARN once.
   Set the same `trusted_keys` on every node (`docs/rule-packs.md`, "Clusters").
+- **Staged semantic policy** (B05). The Main publishes the version in force
+  of `semantic_policy_versions` (version number and entries); a worker
+  compiles it and applies it to its request path, and refuses (logs and
+  keeps its own) a version that names a family it does not know. Labels and
+  the hit list stay in each node's database; previews, stages and rollbacks
+  are made on the Main.
 - **Shared database.** Workers that share the Main's database already load
   the same rows at start; the synced copy is the same policy and the engine
   evaluates both, which is harmless (the outcome is identical) and keeps a
