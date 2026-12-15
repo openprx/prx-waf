@@ -120,7 +120,7 @@ Two known properties of the bound, both by design for now:
 | `prxwaf_requests_total` | `(H+3) × 5` actions | 1 | `5H + 15` |
 | `prxwaf_responses_total` | `(H+3) × 5` classes | 1 | `5H + 15` |
 | `prxwaf_request_duration_seconds` | `H+3` hosts | 19 (16 buckets + `+Inf` + sum + count) | `19H + 57` |
-| `prxwaf_detections_total` | 26 phases × 4 actions | 1 | 104 |
+| `prxwaf_detections_total` | 27 phases × 4 actions | 1 | 108 |
 | `prxwaf_degraded_requests_total` | — | 1 | 1 |
 | `prxwaf_inspection_duration_seconds` | 3 lanes | 21 (18 buckets + `+Inf` + sum + count) | 63 |
 | `prxwaf_budget_events_total` | 79 `(subsystem, limit)` pairs | 1 | 79 |
@@ -136,9 +136,9 @@ Two known properties of the bound, both by design for now:
 | `prxwaf_retention_deleted_rows_total` | 9 tables | 1 | 9 |
 | `prxwaf_storage_alert` | 4 alerts | 1 | 4 |
 
-Total = **`29H + 478`**, where `H` = `max_host_labels`: 29 series for each of
+Total = **`29H + 482`**, where `H` = `max_host_labels`: 29 series for each of
 the `H` host slots and for each of the three fixed values `__other__`,
-`__unrouted__` and `__invalid__`, plus 391 without a host label. The two
+`__unrouted__` and `__invalid__`, plus 395 without a host label. The two
 numbers are `waf_common::metrics::SERIES_PER_HOST` and `SERIES_FIXED`, and
 `docs/capabilities.json` carries them (`metrics`), so
 `scripts/capabilities.py check` fails when this page or the README quotes
@@ -146,11 +146,11 @@ another formula.
 
 | `max_host_labels` | Series |
 |--:|--:|
-| 0 (fold everything) | 478 |
-| 4 | 594 |
-| 16 | 942 |
-| **128 (default)** | **4 190** |
-| 4096 (the clamp) | 119 262 |
+| 0 (fold everything) | 482 |
+| 4 | 598 |
+| 16 | 946 |
+| **128 (default)** | **4 194** |
+| 4096 (the clamp) | 119 266 |
 
 Not in the formula: `prxwaf_tls_certificate_not_after_seconds`, one series
 per certificate the TLS listeners serve (at most 1024), which scales with
@@ -160,8 +160,8 @@ listener runs.
 The rows up to 128 are measured, not only calculated: the `waf-common` unit
 test `the_documented_series_count_is_the_exposition` builds the registry in
 process with each bound, resolves three more hostnames than the bound admits,
-and counts the sample lines of the exposition — **exactly 478, 594, 942 and
-4 190 series**, the host label values plus the three fixed values, with the
+and counts the sample lines of the exposition — **exactly 482, 598, 946 and
+4 194 series**, the host label values plus the three fixed values, with the
 extra hostnames folded into `__other__`. A family, label value or bucket added
 without updating the formula there fails that test.
 
@@ -246,7 +246,7 @@ Block rate: `sum(rate(prxwaf_requests_total{action="block"}[5m])) / sum(rate(prx
 prxwaf_detections_total{phase, action}
 ```
 
-26 phases (`sql_injection`, `xss`, `rce`, `owasp`, `crowdsec`, `nosql_injection`,
+27 phases (`sql_injection`, `xss`, `rce`, `owasp`, `crowdsec`, `nosql_injection`,
 `ssti`, …) × 4 actions (`block`, `log_only`, `redirect`, `challenge`). This is the mix — what is being caught, by which layer,
 and whether it is being blocked or only recorded.
 

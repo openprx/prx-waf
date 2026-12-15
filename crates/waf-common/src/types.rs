@@ -408,6 +408,10 @@ pub enum Phase {
     /// Response-body phase — `ModSecurity` `phase:4`. The (bounded, possibly
     /// truncated) response body is available alongside the headers.
     ResponseBody = 26,
+    /// API contract (C02): the request against its site's imported OpenAPI
+    /// document — unknown endpoints, parameters and fields, types, required
+    /// values and constraints.
+    ApiSchema = 27,
 }
 
 impl Phase {
@@ -417,7 +421,7 @@ impl Phase {
     /// name every `phase` series even at zero — a detection counter that only
     /// appears once it has fired is a counter no dashboard can be built on
     /// ahead of the incident. `phase_list_is_exhaustive` keeps this honest.
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 27] = [
         Self::IpWhitelist,
         Self::IpBlacklist,
         Self::UrlWhitelist,
@@ -444,11 +448,12 @@ impl Phase {
         Self::Deserialization,
         Self::ResponseHeaders,
         Self::ResponseBody,
+        Self::ApiSchema,
     ];
 
     /// Largest value [`Self::index`] can return. Discriminants start at 1, so a
     /// table indexed by phase needs `MAX_INDEX + 1` slots.
-    pub const MAX_INDEX: usize = Self::ResponseBody as usize;
+    pub const MAX_INDEX: usize = Self::ApiSchema as usize;
 
     /// Dense index for table lookup. This is the discriminant, so it is stable
     /// as long as the discriminants are — and they are already load-bearing
@@ -494,6 +499,7 @@ impl Phase {
             Self::Deserialization => "deserialization",
             Self::ResponseHeaders => "response_headers",
             Self::ResponseBody => "response_body",
+            Self::ApiSchema => "api_schema",
         }
     }
 }
@@ -527,6 +533,7 @@ impl std::fmt::Display for Phase {
             Self::Deserialization => write!(f, "Unsafe Deserialization"),
             Self::ResponseHeaders => write!(f, "Response Headers"),
             Self::ResponseBody => write!(f, "Response Body"),
+            Self::ApiSchema => write!(f, "API Schema"),
         }
     }
 }

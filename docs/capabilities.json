@@ -32,7 +32,7 @@
   },
   "metrics": {
     "series_per_host": 29,
-    "series_fixed": 478
+    "series_fixed": 482
   },
   "features": [
     {

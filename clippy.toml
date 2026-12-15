@@ -26,4 +26,4 @@ disallowed-types = [
     { path = "std::sync::RwLock", reason = "Use parking_lot::RwLock" },
 ]
 
-doc-valid-idents = ["LLM", "AI", "API", "PRX", "OpenPRX", "SDK", "UUID", "URL", "WASM", "MCP", "WAF", "YARA", "HTTP", "HTTPS", "TLS", "QUIC", "CORS", ".."]
+doc-valid-idents = ["OpenAPI", "LLM", "AI", "API", "PRX", "OpenPRX", "SDK", "UUID", "URL", "WASM", "MCP", "WAF", "YARA", "HTTP", "HTTPS", "TLS", "QUIC", "CORS", ".."]

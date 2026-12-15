@@ -100,6 +100,10 @@ pub struct AppConfig {
     /// (C04). See [`crate::privacy::PrivacyConfig`].
     #[serde(default)]
     pub privacy: crate::privacy::PrivacyConfig,
+    /// API schema validation and endpoint inventory limits (C02). See
+    /// [`crate::api_security::ApiSecurityConfig`].
+    #[serde(default)]
+    pub api_security: crate::api_security::ApiSecurityConfig,
 }
 
 /// Runtime settings for operator-notification delivery.
@@ -218,6 +222,7 @@ impl AppConfig {
         self.oidc.validate()?;
         self.approvals.validate()?;
         self.privacy.validate()?;
+        self.api_security.validate()?;
         self.audit_log.validate()
     }
 

@@ -133,6 +133,14 @@ pub async fn encode_kind(db: &Database, kind: PolicyKind) -> anyhow::Result<Vec<
             }
             None => Vec::new(),
         },
+        PolicyKind::ApiPolicy => {
+            let mut rules = Vec::new();
+            for row in db.api_policies_in_force().await? {
+                let source = waf_engine::api_schema::SitePolicySource::from_stored(&row)?;
+                rules.push(waf_engine::cluster_policy::api_policy_to_rule(&source)?);
+            }
+            rules
+        }
         // Not stored: the Main's configuration file, or its rule pack store,
         // is the source (published through the local Main policy).
         PolicyKind::SemanticConfig | PolicyKind::RulePack => Vec::new(),

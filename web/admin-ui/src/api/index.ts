@@ -238,6 +238,144 @@ export const observationsApi = {
   stats: (hours?: number) => api.get('/api/observations/stats', { params: { hours } }),
 }
 
+// ─── API contract (C02) ────────────────────────────────────────────────────────
+
+export type ApiSchemaMode = 'off' | 'observe' | 'enforce'
+export interface ApiRouteMode {
+  method: string
+  path: string
+  mode: ApiSchemaMode
+}
+export interface ApiPolicy {
+  spec_id: number | null
+  inventory: boolean
+  default_mode: ApiSchemaMode
+  unknown_endpoint: ApiSchemaMode
+  routes: ApiRouteMode[]
+}
+export interface ApiSiteRow {
+  host_code: string
+  host: string
+  log_only_mode: boolean
+  policy_version: number | null
+  policy: ApiPolicy | null
+  spec: { title: string; api_version: string; openapi: string; operations: number; base_path: string } | null
+  enforcing: boolean
+}
+export interface ApiUnsupported {
+  pointer: string
+  feature: string
+}
+export interface ApiSpecSummary {
+  id: number
+  version: number
+  title: string
+  api_version: string
+  openapi: string
+  source_format: string
+  base_path: string | null
+  sha256: string
+  operations: number
+  unsupported: ApiUnsupported[]
+  note: string
+  created_by: string
+  created_at: string
+}
+export interface ApiOperation {
+  method: string
+  path: string
+  operation_id: string | null
+  path_params: string[]
+  query: string[]
+  headers: string[]
+  body: string[] | null
+  body_required: boolean
+}
+export interface ApiPolicyVersion {
+  id: number
+  host_code: string
+  parent_id: number
+  spec_id: number | null
+  policy: ApiPolicy
+  action: string
+  reason: string
+  created_by: string
+  rolled_back_to: number | null
+  created_at: string
+}
+export interface ApiSiteDetail {
+  host_code: string
+  version: ApiPolicyVersion | null
+  applied_version: number | null
+  policy: ApiPolicy
+  spec: ApiSpecSummary | null
+  operations: { operation: ApiOperation; mode: ApiSchemaMode }[]
+  stale_routes: ApiRouteMode[]
+}
+export interface ApiImportReport {
+  openapi: string
+  title: string
+  api_version: string
+  base_path: string
+  source_format: string
+  operations: ApiOperation[]
+  unsupported: ApiUnsupported[]
+  unsupported_not_listed: number
+}
+export interface ApiInventoryRoute {
+  method: string
+  route: string
+  documented: boolean
+  hits: number
+  violations: number
+  first_seen: string
+  last_seen: string
+}
+export interface ApiInventory {
+  window_hours: number
+  has_spec: boolean
+  inventory: boolean
+  flush_interval_secs: number
+  routes: ApiInventoryRoute[]
+  undocumented: number
+  documented_unseen: { method: string; route: string }[]
+}
+export interface ApiModeChange {
+  default_mode?: ApiSchemaMode
+  unknown_endpoint?: ApiSchemaMode
+  inventory?: boolean
+  routes?: ApiRouteMode[]
+}
+export interface ApiImportRequest {
+  document: string
+  format?: string
+  base_path?: string
+  note?: string
+  activate?: boolean
+  reason?: string
+}
+
+const apiSec = (code: string) => `/api/api-security/${encodeURIComponent(code)}`
+
+export const apiSecurityApi = {
+  sites: () => api.get('/api/api-security'),
+  site: (code: string) => api.get(apiSec(code)),
+  versions: (code: string, limit = 50) => api.get(`${apiSec(code)}/versions`, { params: { limit } }),
+  specs: (code: string, limit = 50) => api.get(`${apiSec(code)}/specs`, { params: { limit } }),
+  spec: (code: string, id: number) => api.get(`${apiSec(code)}/specs/${id}`),
+  validate: (code: string, body: ApiImportRequest) => api.post(`${apiSec(code)}/specs/validate`, body, { timeout: 60000 }),
+  importSpec: (code: string, body: ApiImportRequest) => api.post(`${apiSec(code)}/specs`, body, { timeout: 60000 }),
+  activate: (code: string, specId: number, reason: string) =>
+    api.post(`${apiSec(code)}/activate`, { spec_id: specId, reason }),
+  setModes: (code: string, change: ApiModeChange, reason: string) =>
+    api.post(`${apiSec(code)}/modes`, { ...change, reason }),
+  enforce: (code: string, change: ApiModeChange, reason: string) =>
+    api.post(`${apiSec(code)}/enforce`, { ...change, reason }),
+  rollback: (code: string, toVersion: number | null, reason: string) =>
+    api.post(`${apiSec(code)}/rollback`, toVersion === null ? { reason } : { to_version: toVersion, reason }),
+  inventory: (code: string, hours: number) => api.get(`${apiSec(code)}/inventory`, { params: { hours } }),
+}
+
 // ─── Semantic policy tuning (B05) ─────────────────────────────────────────────
 // Reads need a login; labels, the preview, stage and rollback are admin-only.
 export interface SemanticPolicyEntry {

@@ -1,3 +1,4 @@
+pub mod api_schema;
 pub mod audit_log;
 pub mod block_page;
 pub mod challenge;

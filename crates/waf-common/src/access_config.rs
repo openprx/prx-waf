@@ -226,7 +226,7 @@ impl OidcConfig {
 
 /// The admin changes two-person approval can cover. The route table in
 /// `waf_api::authz` tags each high-risk route with one of these.
-pub const APPROVAL_ACTIONS: [&str; 9] = [
+pub const APPROVAL_ACTIONS: [&str; 10] = [
     "site.delete",
     "rule_pack.approve",
     "user.update",
@@ -236,6 +236,7 @@ pub const APPROVAL_ACTIONS: [&str; 9] = [
     "team.sites",
     "storage.erase",
     "cluster.node_remove",
+    "api_schema.enforce",
 ];
 
 /// `[approvals]`: changes that need a second person.

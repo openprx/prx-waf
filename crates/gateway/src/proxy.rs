@@ -12,7 +12,7 @@ use pingora_http::{RequestHeader, ResponseHeader};
 use pingora_proxy::{ProxyHttp, Session};
 
 use waf_common::metrics::{self, BudgetEvent, HostSlot, RequestAction};
-use waf_common::{HostConfig, RequestCtx, WafAction};
+use waf_common::{HostConfig, RequestCtx, WafAction, WafDecision};
 use waf_engine::WafEngine;
 use waf_engine::checks::ResponseCheckSet;
 
@@ -1300,10 +1300,13 @@ impl ProxyHttp for WafProxy {
             );
         }
 
-        let Some(window) = step.window() else {
+        let window = step.window();
+        // C02: the end of a body the API schema validator waits for.
+        let finish_api_body = end_of_stream && ctx.content_inspection.api_body_pending();
+        if window.is_none() && !finish_api_body {
             *body = release_body(step.forward, end_of_stream);
             return Ok(());
-        };
+        }
 
         // A RequestCtx clone whose body is this window.
         let Some(mut request_ctx) = ctx.request_ctx.clone() else {
@@ -1316,9 +1319,27 @@ impl ProxyHttp for WafProxy {
         // Shares the header phase's Lane 2 budget (plan §12.3). The window
         // carries its offset, which lets the structured-body scanner skip the
         // replayed overlap and carry one JSON/XML parse across the whole body.
-        let decision = window
-            .inspect(&self.engine, &mut request_ctx, &mut ctx.content_inspection)
-            .await;
+        let mut decision = match window {
+            Some(window) => {
+                window
+                    .inspect(&self.engine, &mut request_ctx, &mut ctx.content_inspection)
+                    .await
+            }
+            None => WafDecision::allow(),
+        };
+
+        // C02: once the whole body has been seen, validate it against the
+        // route's schema, before the last window is released upstream. The
+        // same call ends the HTTP/3 body phase.
+        if finish_api_body && decision.is_allowed() {
+            if let Some(action) = request_action_of(&decision.action) {
+                ctx.metric_action = Some(action);
+            }
+            let total = u64::try_from(ctx.body_inspector.total()).unwrap_or(u64::MAX);
+            decision = self
+                .engine
+                .finish_body(&request_ctx, &mut ctx.content_inspection, total);
+        }
 
         if let Some(action) = request_action_of(&decision.action) {
             ctx.metric_action = Some(action);

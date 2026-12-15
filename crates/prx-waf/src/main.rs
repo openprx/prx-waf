@@ -4327,10 +4327,19 @@ async fn init_async(config: &AppConfig) -> anyhow::Result<InitResult> {
             content_security,
             owasp: config.owasp.clone(),
             audit_log: config.audit_log.clone(),
+            api_security: config.api_security.clone(),
             ..WafEngineConfig::default()
         },
     ));
     engine.reload_rules().await?;
+
+    // C02: the endpoint inventory is counted in memory and written on a
+    // clock; undocumented routes unseen for 30 days are pruned once a day.
+    drop(spawn_api_inventory_flusher(
+        Arc::clone(&engine),
+        Arc::clone(&db),
+        config.api_security.flush_interval_secs,
+    ));
 
     // B07: the secret challenge clearances are signed with. From the
     // environment, the same on every cluster node; without it a random
@@ -4981,6 +4990,39 @@ async fn setup_acme(
     }
 
     challenges
+}
+
+/// How long an undocumented inventory route is kept without traffic.
+const API_INVENTORY_KEEP_DAYS: i32 = 30;
+
+/// Write the endpoint inventory every `interval_secs` and prune stale
+/// undocumented routes once a day (C02).
+fn spawn_api_inventory_flusher(
+    engine: Arc<WafEngine>,
+    db: Arc<waf_storage::Database>,
+    interval_secs: u64,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(interval_secs.max(1)));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut last_prune = std::time::Instant::now();
+        loop {
+            tick.tick().await;
+            match engine.flush_api_inventory().await {
+                Ok(0) => {}
+                Ok(n) => tracing::debug!(routes = n, "API inventory written"),
+                Err(e) => tracing::warn!("API inventory write failed, kept for the next flush: {e}"),
+            }
+            if last_prune.elapsed() >= std::time::Duration::from_hours(24) {
+                last_prune = std::time::Instant::now();
+                match db.prune_api_inventory(API_INVENTORY_KEEP_DAYS).await {
+                    Ok(0) => {}
+                    Ok(n) => info!(rows = n, "pruned stale undocumented API inventory routes"),
+                    Err(e) => tracing::warn!("API inventory prune failed: {e}"),
+                }
+            }
+        }
+    })
 }
 
 #[cfg(test)]

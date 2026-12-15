@@ -14,6 +14,7 @@
 //! | certificate       | `cluster-certificate`    | `cluster-certificate:<row id>`     | PEM chain + PEM private key  |
 //! | CRS rule pack     | `cluster-rule-pack`      | `cluster-rule-pack:active\|canary` | the signed pack's files      |
 //! | semantic policy   | `cluster-semantic-policy`| `cluster-semantic-policy:all`      | version + staged entries     |
+//! | API policy (C02)  | `cluster-api-policy`     | `cluster-api-policy:<host code>`   | policy version + its spec    |
 //!
 //! Overrides and bot patterns are each one set-valued entry: the request path
 //! loads them as a whole set, and a whole set is what a rollback restores.
@@ -60,6 +61,9 @@ pub const CAT_RULE_PACK: &str = "cluster-rule-pack";
 /// `category` of the synced staged semantic policy (B05).
 pub const CAT_SEMANTIC_POLICY: &str = "cluster-semantic-policy";
 
+/// `category` of a site's synced API policy and spec (C02).
+pub const CAT_API_POLICY: &str = "cluster-api-policy";
+
 /// Key of the set-valued entries (overrides, bot patterns).
 const SET_KEY: &str = "all";
 
@@ -85,11 +89,12 @@ pub enum PolicyKind {
     Certificates,
     RulePack,
     SemanticPolicy,
+    ApiPolicy,
 }
 
 impl PolicyKind {
     /// Every kind, in the order status output lists them.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::CustomRules,
         Self::IpLists,
         Self::UrlLists,
@@ -101,6 +106,7 @@ impl PolicyKind {
         Self::Certificates,
         Self::RulePack,
         Self::SemanticPolicy,
+        Self::ApiPolicy,
     ];
 
     /// The wire and API name.
@@ -118,6 +124,7 @@ impl PolicyKind {
             Self::Certificates => "certificates",
             Self::RulePack => "rule_pack",
             Self::SemanticPolicy => "semantic_policy",
+            Self::ApiPolicy => "api_policy",
         }
     }
 
@@ -142,6 +149,7 @@ impl PolicyKind {
             CAT_CERTIFICATE => Self::Certificates,
             CAT_RULE_PACK => Self::RulePack,
             CAT_SEMANTIC_POLICY => Self::SemanticPolicy,
+            CAT_API_POLICY => Self::ApiPolicy,
             _ => return None,
         })
     }
@@ -552,6 +560,52 @@ pub fn synced_semantic_policy(registry: &RuleRegistry) -> Option<SyncedSemanticP
             None
         }
     }
+}
+
+// ─── API policy (C02) ───────────────────────────────────────────────────────────
+
+/// The registry id of site `host_code`'s API policy.
+#[must_use]
+pub fn api_policy_registry_id(host_code: &str) -> String {
+    format!("{CAT_API_POLICY}:{host_code}")
+}
+
+/// Encode a site's API policy in force, with the document it names.
+///
+/// # Errors
+///
+/// The `serde_json` error when it cannot be serialised.
+pub fn api_policy_to_rule(source: &crate::api_schema::SitePolicySource) -> Result<Rule, serde_json::Error> {
+    Ok(payload_rule(
+        CAT_API_POLICY,
+        &source.host_code,
+        format!("API policy v{} of {}", source.version, source.host_code),
+        canonical_json(source)?,
+    ))
+}
+
+/// Every synced API policy in `registry`, by host code with its payload,
+/// or `None` when the Main sent none (this node then keeps its own). An
+/// entry that does not decode is skipped with a warning.
+#[must_use]
+pub fn synced_api_policies(
+    registry: &RuleRegistry,
+) -> Option<BTreeMap<String, (String, crate::api_schema::SitePolicySource)>> {
+    let mut out = BTreeMap::new();
+    let mut any = false;
+    for rule in registry.rules.values() {
+        let Some(payload) = payload_of(rule, CAT_API_POLICY) else {
+            continue;
+        };
+        any = true;
+        match serde_json::from_str::<crate::api_schema::SitePolicySource>(payload) {
+            Ok(source) => {
+                out.insert(source.host_code.clone(), (payload.to_owned(), source));
+            }
+            Err(e) => warn!("failed to decode synced API policy {}: {e}", rule.id),
+        }
+    }
+    any.then_some(out)
 }
 
 // ─── Bot patterns ───────────────────────────────────────────────────────────────

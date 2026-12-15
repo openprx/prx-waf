@@ -346,6 +346,9 @@ pub struct ContentInspectionState {
     /// request, and what it reads of a multipart envelope on a host without
     /// the CRS.
     charset_floor: CharsetFloor,
+    /// The request body the API schema validator still has to read (C02),
+    /// set by the header phase when the route's body is validated.
+    api_body: Option<Box<crate::api_schema::BodyCapture>>,
 }
 
 /// What the engine's charset floor knows of one request (B61).
@@ -371,6 +374,29 @@ enum FloorBoundary {
     /// No boundary error.
     Sound,
     Refused(StrictError),
+}
+
+impl ContentInspectionState {
+    /// Hand the API schema validator's body capture to the body phase (C02).
+    pub fn set_api_capture(&mut self, capture: crate::api_schema::BodyCapture) {
+        self.api_body = Some(Box::new(capture));
+    }
+
+    /// The API body capture in progress, if any (C02).
+    pub fn api_capture_mut(&mut self) -> Option<&mut crate::api_schema::BodyCapture> {
+        self.api_body.as_deref_mut()
+    }
+
+    /// Take the API body capture to validate the complete body (C02).
+    pub fn take_api_capture(&mut self) -> Option<crate::api_schema::BodyCapture> {
+        self.api_body.take().map(|b| *b)
+    }
+
+    /// Whether the API schema validator waits for the end of the body (C02).
+    #[must_use]
+    pub const fn api_body_pending(&self) -> bool {
+        self.api_body.is_some()
+    }
 }
 
 impl Default for ContentInspectionState {
@@ -404,6 +430,7 @@ impl ContentInspectionState {
                 members: Lane1Members::NotFed,
             },
             body: BodyAccount::new(),
+            api_body: None,
             charset_floor: CharsetFloor {
                 decided: false,
                 strict: None,

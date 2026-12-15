@@ -15,6 +15,8 @@ use waf_storage::{
     models::{AttackLog, CreateSecurityEvent, CreateSemanticObservation},
 };
 
+mod api;
+
 use crate::audit_log::{AuditLogSink, spawn_worker_if_runtime as spawn_audit_worker_if_runtime};
 use crate::block_page::render_block_page;
 use crate::checker::{RuleStore, check_ip_blacklist, check_ip_whitelist, check_url_blacklist, check_url_whitelist};
@@ -129,6 +131,8 @@ pub struct WafEngineConfig {
     /// no writer task is started and the request path is byte-for-byte the one
     /// that existed before the log did.
     pub audit_log: AuditLogConfig,
+    /// API schema validation and endpoint inventory limits (C02).
+    pub api_security: waf_common::api_security::ApiSecurityConfig,
 }
 
 /// Main WAF engine — runs all detection phases.
@@ -267,6 +271,12 @@ pub struct WafEngine {
     /// default). Held here as well as inside the OWASP check because the marker
     /// line has to be written once per *request*, not once per rule match.
     audit_log: Option<Arc<AuditLogSink>>,
+    /// The compiled API policy of every site and the endpoint inventory
+    /// (C02).
+    api: crate::api_schema::ApiRuntime,
+    /// Payloads of the cluster-synced API policies currently applied, by
+    /// site (C02).
+    synced_api_payloads: ArcSwap<std::collections::BTreeMap<String, String>>,
 }
 
 /// Count one detection against the phase that produced it.
@@ -319,6 +329,7 @@ impl WafEngine {
         });
 
         let owasp = Arc::new(OWASPCheck::from_config(&config.owasp).with_audit_log(audit_log.clone()));
+        let api = crate::api_schema::ApiRuntime::new(config.api_security.clone());
         let crs = Arc::new(ArcSwap::from_pointee(crate::rule_pack::live::CrsSlot::new(owasp)));
         let geo_check = Arc::new(GeoCheck::new());
 
@@ -397,6 +408,8 @@ impl WafEngine {
             semantic_sink,
             detection_sink,
             audit_log,
+            api,
+            synced_api_payloads: ArcSwap::from_pointee(std::collections::BTreeMap::new()),
         }
     }
 
@@ -627,6 +640,9 @@ impl WafEngine {
         // Reload the staged semantic policy (B05)
         self.reload_semantic_policy().await?;
 
+        // Reload every site's API policy (C02)
+        self.reload_api_policies().await?;
+
         Ok(())
     }
 
@@ -785,13 +801,14 @@ impl WafEngine {
         let Some(registry) = self.synced_registry.get() else {
             return;
         };
-        let (store, overrides, bots, semantic_policy) = {
+        let (store, overrides, bots, semantic_policy, api_policies) = {
             let guard = registry.read();
             (
                 SyncedRuleStore::from_registry(&guard),
                 crate::rules::cluster_policy::synced_overrides(&guard),
                 crate::rules::cluster_policy::synced_bot_patterns(&guard),
                 crate::rules::cluster_policy::synced_semantic_policy(&guard),
+                crate::rules::cluster_policy::synced_api_policies(&guard),
             )
         };
         self.apply_synced_semantic_config(store.semantic.as_ref());
@@ -799,6 +816,7 @@ impl WafEngine {
         self.apply_synced_overrides(overrides);
         self.apply_synced_bot_patterns(bots);
         self.apply_synced_semantic_policy(semantic_policy);
+        self.apply_synced_api_policies(api_policies);
     }
 
     /// Adopt the Main's staged semantic policy when it differs from the one
@@ -1786,6 +1804,13 @@ impl WafEngine {
             }
         }
 
+        // ── Phase 27: API contract and endpoint inventory (C02) ───────────────
+        // Counted for every request of a site with an API policy; validated
+        // unless the URL whitelist exempts the request from inspection.
+        if let Some(decision) = self.inspect_api_head(ctx, state, url_whitelist.is_some()) {
+            return decision;
+        }
+
         // ── Phase 3 (deferred): URL whitelist exemption ───────────────────────
         // Every client-scoped phase above has now run and cleared the request.
         // The whitelist exempts what remains — scanner / bot fingerprinting,
@@ -1875,6 +1900,11 @@ impl WafEngine {
             && ctx.geo.is_none()
         {
             ctx.geo = Some(geoip.lookup(ctx.client_ip));
+        }
+
+        // C02: the API schema validator keeps the body it is to validate.
+        if let Some(capture) = state.api_capture_mut() {
+            capture.feed(&ctx.body_preview, window.offset);
         }
 
         if let Some(decision) = self

@@ -651,6 +651,7 @@ database of their own.
 | TLS certificates (`certificates`) | `/api/certificates`, ACME | Synced (republished every 60 s for ACME renewals) | the TLS certificate index, source `cluster:<id>` |
 | CRS rule pack (`rule_pack`) | `/api/rule-packs` | Synced from the Main's pack store (pack in force and canary, files included) | the worker's own pack store, after it verifies the signature with its own `trusted_keys` |
 | Staged semantic policy (`semantic_policy`) | `/api/semantic-policy` | Synced (the version in force; its history stays in the Main's database) | the engine's staged semantic policy |
+| API contract policy (`api_policy`) | `/api/api-security` | Synced (each site's version in force with its OpenAPI document; history and inventory stay in the Main's database) | the engine's API contract runtime |
 | Hotlink protection | `/api/hotlink-config` | Not synced | each node reads its database at start |
 | CrowdSec settings, notifications, plugins, tunnels, users, cache flushes | various | Not synced (node-local) | — |
 
@@ -695,6 +696,13 @@ Notes:
   keeps its own) a version that names a family it does not know. Labels and
   the hit list stay in each node's database; previews, stages and rollbacks
   are made on the Main.
+- **API contract policies** (C02). The Main publishes, per site, the
+  version in force of `api_policy_versions` with the document it names; a
+  worker compiles the document and applies the route modes to its request
+  path. A document that does not compile on the worker is logged and the
+  worker keeps the policy it runs. The endpoint inventory is counted and
+  stored on each node; imports, mode changes and rollbacks are made on the
+  Main.
 - **Shared database.** Workers that share the Main's database already load
   the same rows at start; the synced copy is the same policy and the engine
   evaluates both, which is harmless (the outcome is identical) and keeps a

@@ -1,4 +1,5 @@
 pub mod access;
+pub mod api_security;
 pub mod capacity;
 pub mod db;
 pub mod ecs;
@@ -12,6 +13,9 @@ pub mod retention;
 pub mod semantic_tuning;
 
 pub use access::{Approval, NewApproval, SiteRowTable, StoredGrants, Team, TeamMember, TeamSite};
+pub use api_security::{
+    ApiInventoryRow, ApiPolicyInForce, ApiPolicyVersion, ApiSpecRow, ApiSpecSummary, NewApiPolicyVersion, NewApiSpec,
+};
 pub use capacity::{CapacityReport, StorageSettings};
 pub use db::Database;
 pub use erasure::{DataDeletion, ErasableTable, EraseRequester, EraseSelector, ErasedTable};

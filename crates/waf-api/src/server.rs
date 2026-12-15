@@ -48,6 +48,10 @@ use crate::observations::{list_observations, observation_stats};
 /// the configured limit.
 const RULE_PACK_UPLOAD_MAX: usize = 10 * 1024 * 1024 + 64 * 1024;
 
+/// Largest OpenAPI import the route reads: the largest configurable
+/// `[api_security] max_spec_bytes` (16 MiB) as a JSON string, plus slack.
+const API_SPEC_UPLOAD_MAX: usize = 2 * 16 * 1024 * 1024 + 64 * 1024;
+
 use crate::plugins::{WASM_UPLOAD_MAX, delete_plugin, disable_plugin, enable_plugin, list_plugins, upload_plugin};
 use crate::rules::{
     create_rule_override, delete_rule_override, list_rule_overrides, reload_rules_overrides, rules_registry,
@@ -157,6 +161,22 @@ fn protected_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/security-events", get(list_security_events))
         .route("/api/observations", get(list_observations))
         .route("/api/observations/stats", get(observation_stats))
+        // API contract (C02): reads.
+        .route("/api/api-security", get(crate::api_security::list_sites))
+        .route("/api/api-security/{host_code}", get(crate::api_security::get_site))
+        .route(
+            "/api/api-security/{host_code}/versions",
+            get(crate::api_security::list_versions),
+        )
+        .route("/api/api-security/{host_code}/specs", get(crate::api_security::list_specs))
+        .route(
+            "/api/api-security/{host_code}/specs/{id}",
+            get(crate::api_security::get_spec),
+        )
+        .route(
+            "/api/api-security/{host_code}/inventory",
+            get(crate::api_security::inventory),
+        )
         // Semantic policy tuning (B05): reads.
         .route("/api/semantic-policy", get(crate::semantic_policy::get_policy))
         .route("/api/semantic-policy/versions", get(crate::semantic_policy::list_versions))
@@ -369,6 +389,21 @@ fn protected_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/semantic-policy/preview", post(crate::semantic_policy::preview))
         .route("/api/semantic-policy/stage", post(crate::semantic_policy::stage))
         .route("/api/semantic-policy/rollback", post(crate::semantic_policy::rollback))
+        // API contract (C02): import, modes, rollback. The import routes take
+        // a document up to the largest configurable `max_spec_bytes`; the
+        // handler enforces the configured one.
+        .route(
+            "/api/api-security/{host_code}/specs",
+            post(crate::api_security::import_spec).layer(DefaultBodyLimit::max(API_SPEC_UPLOAD_MAX)),
+        )
+        .route(
+            "/api/api-security/{host_code}/specs/validate",
+            post(crate::api_security::validate_spec).layer(DefaultBodyLimit::max(API_SPEC_UPLOAD_MAX)),
+        )
+        .route("/api/api-security/{host_code}/activate", post(crate::api_security::activate))
+        .route("/api/api-security/{host_code}/modes", post(crate::api_security::set_modes))
+        .route("/api/api-security/{host_code}/enforce", post(crate::api_security::enforce))
+        .route("/api/api-security/{host_code}/rollback", post(crate::api_security::rollback))
         // CrowdSec management
         .route("/api/crowdsec/decisions/{id}", delete(delete_crowdsec_decision))
         .route("/api/crowdsec/test", post(test_crowdsec_connection))

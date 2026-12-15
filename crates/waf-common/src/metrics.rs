@@ -112,7 +112,7 @@ pub const SERIES_PER_HOST: usize = 29;
 /// worst case is `SERIES_PER_HOST x max_host_labels + SERIES_FIXED`; the test
 /// `the_documented_series_count_is_the_exposition` counts it on the real
 /// exposition, and the capability manifest carries both numbers.
-pub const SERIES_FIXED: usize = 478;
+pub const SERIES_FIXED: usize = 482;
 
 impl Default for MetricsConfig {
     fn default() -> Self {
@@ -3355,7 +3355,7 @@ mod tests {
     /// so the documented figures and the code cannot drift apart.
     #[test]
     fn the_documented_series_count_is_the_exposition() {
-        for (bound, documented) in [(0, 478), (4, 594), (16, 942), (128, 4_190)] {
+        for (bound, documented) in [(0, 482), (4, 598), (16, 946), (128, 4_194)] {
             let m = Metrics::new(bound);
             for i in 0..bound + 3 {
                 m.state.hosts.resolve(&format!("host-{i}.example"));

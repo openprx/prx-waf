@@ -1117,6 +1117,23 @@ where
         }
     }
 
+    // ── API contract: the complete body (C02) ───────────────────────────────
+    // The same end-of-body validation the HTTP/1.1 and h2 path runs, over
+    // the whole buffered body (an empty one included, so a required body
+    // that is missing is seen).
+    if content_inspection.api_body_pending() {
+        let total = u64::try_from(body_buf.len()).unwrap_or(u64::MAX);
+        let decision = engine.finish_body(&request_ctx, &mut content_inspection, total);
+        if let Some(recorded) = request_action_of(&decision.action) {
+            outcome.action = Some(recorded);
+        }
+        if !decision.is_allowed()
+            && let Some(handled) = respond_waf_action(&mut stream, &decision.action, &request_ctx, outcome).await?
+        {
+            return handled;
+        }
+    }
+
     // ── Response cache lookup ───────────────────────────────────────────────
     // After every detection, as on the Pingora path: a hit still had to pass
     // them, it only skips the upstream. A request that sent a body bypasses
