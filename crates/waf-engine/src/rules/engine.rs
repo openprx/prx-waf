@@ -309,6 +309,13 @@ fn sandbox(strict_variables: bool) -> rhai::Engine {
     engine.set_strict_variables(strict_variables);
     // `eval` would parse request data as code on every request.
     engine.disable_symbol("eval");
+    // `try`/`catch` is not part of the custom-rule language: a script that
+    // fails stops there, and its rule fails as a whole.
+    engine.disable_symbol("try");
+    // A2.2: every native registered below follows the registration rule stated
+    // before `parse_json`; it is what keeps the `rhai` pin in the workspace
+    // `Cargo.toml` safe. Check it for any native added here.
+    //
     // `sleep` from Rhai's core package holds the worker thread for as long as
     // the script asks, outside the operation limit, and `sleep(1e300)` panics.
     // These overloads shadow both forms however they are reached, by name or
@@ -324,10 +331,11 @@ fn sandbox(strict_variables: bool) -> rhai::Engine {
     // `Fn("parse_json")`, a name built at run time.
     //
     // Every native function registered here follows one rule: one whose first
-    // parameter is not `&mut` neither panics (it catches its own panics) nor
-    // calls back into the interpreter, and a `&mut` method does not call back
-    // into the interpreter. Rhai 1.26 aborts the process when a panic unwinds
-    // through a by-value call (rhai #1188).
+    // parameter is not `&mut` neither panics (it catches its own panics),
+    // sleeps, nor calls back into the interpreter, and a `&mut` method does not
+    // call back into the interpreter. Rhai 1.26 aborts the process when a panic
+    // unwinds through a by-value call whose first argument is a variable
+    // (rhai #1188), and `catch_unwind` cannot contain that.
     engine.register_fn("parse_json", parse_json_strict);
     engine.register_fn("to_json", to_json_standard);
     // `print` and `debug` write to stdout by default: one line per request,
@@ -2239,6 +2247,77 @@ mod tests {
         assert!(engine.check(&ctx2).is_none());
     }
 
+    /// Natives called on request-field variables, the call shape the workspace
+    /// pin of `rhai` guards (see the comment on it in `Cargo.toml`): method,
+    /// function and property syntax, on string and integer fields. Rhai hands
+    /// such a native a copy of the variable; each script also reads
+    /// the variable again after the call, so a copy that is not restored, or a
+    /// variable consumed by the call, fails the match. A failing script fails
+    /// closed, so a match is checked by its exact detail, not by its presence.
+    /// Run this under Miri before lifting the pin.
+    #[test]
+    fn test_rhai_string_methods_on_request_fields() {
+        let engine = CustomRulesEngine::new();
+        let scripts = [
+            r#"user_agent.contains("sqlmap") && user_agent == "sqlmap/1.8""#,
+            r#"path.ends_with(".php") && path.starts_with("/admin") && path == "/admin/login.php""#,
+            r#"query.contains("id=") && query.len() == 8 && query == "id=1%27x""#,
+            r#"host.starts_with("example") && host.ends_with(".com")"#,
+            r#"contains(user_agent, "sqlmap") && user_agent == "sqlmap/1.8""#,
+            r#"path.len == 16 && path == "/admin/login.php""#,
+            "content_length.max(5) == 5 && content_length == 3",
+        ];
+        // The scripts that read `user_agent`.
+        let reads_user_agent = [0, 4];
+        for (i, script) in scripts.into_iter().enumerate() {
+            engine.add_rule(CustomRule {
+                id: format!("s{i}"),
+                host_code: format!("h{i}"),
+                name: format!("string method {i}"),
+                priority: 1,
+                enabled: true,
+                condition_op: ConditionOp::And,
+                conditions: vec![],
+                action: RuleAction::Block,
+                action_status: 403,
+                action_msg: None,
+                script: Some(RuleScript::compile(script).expect("valid script")),
+                regex_cache: Vec::new(),
+            });
+        }
+        let matched = |i: usize| Some(format!("Custom rule 'string method {i}' matched"));
+
+        let request = |host_code: &str, user_agent: &str| {
+            let mut ctx = make_ctx("/admin/login.php", "GET", "1.2.3.4");
+            ctx.query = "id=1%27x".into();
+            ctx.content_length = 3;
+            ctx.headers.insert("user-agent".into(), user_agent.into());
+            ctx.host_config = Arc::new(HostConfig {
+                code: host_code.into(),
+                host: "example.com".into(),
+                ..HostConfig::default()
+            });
+            ctx
+        };
+
+        for i in 0..scripts.len() {
+            let hit = verdict(&engine, &request(&format!("h{i}"), "sqlmap/1.8"));
+            assert_eq!(hit, matched(i), "script {i} must match");
+        }
+
+        // The user-agent rules do not fire for another client, and the others,
+        // which never read `user_agent`, still do.
+        for i in 0..scripts.len() {
+            let hit = verdict(&engine, &request(&format!("h{i}"), "Mozilla/5.0"));
+            let expected = if reads_user_agent.contains(&i) {
+                None
+            } else {
+                matched(i)
+            };
+            assert_eq!(hit, expected, "script {i} with another client");
+        }
+    }
+
     #[test]
     fn test_match_carries_action_and_status() {
         // M-7: the match must surface the rule's action + status for dispatch.
@@ -2839,6 +2918,26 @@ mod tests {
         assert!(SANDBOX.is_symbol_disabled("eval"));
         // Every scope string must fit, so input size alone never fails a script.
         const { assert!(MAX_SCRIPT_STRING_BYTES >= (1 << 20) - 1) };
+    }
+
+    /// `try`/`catch` is not part of the custom-rule language: a new rule whose
+    /// script uses it is refused at validation, and a stored one is skipped
+    /// at load. `try` can be a closure's body, which an expression may hold.
+    #[test]
+    fn try_catch_is_unavailable() {
+        assert!(SANDBOX.is_symbol_disabled("try"));
+        assert!(SANDBOX_LENIENT.is_symbol_disabled("try"));
+        for script in [
+            r#"path.split("/").map(|s| try { s.len } catch { 0 }).len() > 0"#,
+            r#"path.split("/").some(|s| try { s.parse_int() > 0 } catch (e) { false }) || path == "/""#,
+        ] {
+            let refused = validate_custom_rule(&create(serde_json::Value::Null, Some(script)));
+            assert!(
+                matches!(refused, Err(CustomRuleError::Script(_))),
+                "{script}: {refused:?}"
+            );
+            assert!(from_db_rule(&script_row("block", script)).is_err(), "{script}");
+        }
     }
 
     #[test]
@@ -3947,7 +4046,7 @@ mod tests {
     }
 
     /// T-11: `pad` with an empty padding string returns, leaving the string as
-    /// it is (on Rhai 1.27 it never returned); other padding is unchanged.
+    /// it is (Rhai's own `pad`, on 1.26 and 1.27, never returns); other padding is unchanged.
     #[test]
     fn padding_with_an_empty_string_returns() {
         for (script, query, path) in [

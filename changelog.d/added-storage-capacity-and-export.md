@@ -11,7 +11,7 @@
   the previous check, and a database size threshold (`alert_database_size_mb`,
   off by default); the raised alerts are the new `warnings` of
   `GET /api/system/readiness` and never change the readiness verdict. The
-  series bound is now `29 × max_host_labels + 478` (4 190 at the default), and
+  series bound is now `29 × max_host_labels + 482` (4 194 at the default), and
   the capability manifest carries it. `GET /api/system/storage/capacity`
   estimates per table the rows, bytes, average row size, events per second and
   the projected disk per day and at the retention window's steady state.

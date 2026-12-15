@@ -7,10 +7,11 @@
   not counting the calls a closure makes for each element of an array (`filter`,
   `some`, `map` and similar), so such a script's time grows with the arrays it
   builds. Scripts cannot build a string over 1 MiB or an array or map over
-  65,536 entries, `eval` is unavailable, `sleep` does nothing, `pad` with an
-  empty padding string leaves the string unchanged (it never returned before),
-  and `print` and `debug` output is discarded. When a script fails on a request,
-  a Block, Challenge or Log rule now matches instead of letting the request
+  65,536 entries, `eval` and `try`/`catch` are unavailable, `sleep` does
+  nothing, `pad` with an empty padding string leaves the string unchanged (it
+  never returned before), and `print` and `debug` output is discarded. When a
+  script fails on a request, a Block, Challenge or Log rule now matches instead
+  of letting the request
   through. The causes include a sandbox limit, a number that does not parse, an
   index past the end, a method or property of a missing value, a function given
   arguments of the wrong type, and `parse_json` on text that is not standard
@@ -36,9 +37,9 @@
   variable or property, returns something other than a boolean or `()`, fails as
   a Block, Challenge or Log rule, exceeds the validation budget of 100,000 steps
   or 50 ms, or stops the scripting library with an internal error. Stored rules
-  load unless they are malformed, over 64 KiB, use `eval`, or do not compile; a
-  stored script that reads a misspelt variable still loads. Every failing
-  evaluation is counted in
+  load unless they are malformed, over 64 KiB, use `eval` or `try`, or do not
+  compile; a stored script that reads a misspelt variable still loads. Every
+  failing evaluation is counted in
   `prxwaf_budget_events_total{subsystem="custom_rule",limit="script_failure"}`
   and logged at most once a minute per rule, with its class, the number of
   failures since the last warning and an escaped excerpt of the error. An empty

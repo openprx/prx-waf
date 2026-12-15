@@ -7,8 +7,9 @@
   with an empty script now take effect through their conditions. A stored script
   longer than the 4 KiB allowed for new rules still loads, with a warning, up to
   64 KiB; a longer one is skipped with a warning naming the rule. A stored
-  script that names `eval` is skipped the same way. Stored scripts are compiled
-  at load but not run. A script with a misspelt variable such as `paht` still
+  script that names `eval` or uses `try` is skipped the same way. Stored
+  scripts are compiled at load but not run. A script with a misspelt variable
+  such as `paht` still
   loads and, like a misspelt function, does not match on the requests that reach
   it, as before. **Behaviour change:** on every request where a Block, Challenge
   or Log script fails for a reason other than a misspelt function or variable,

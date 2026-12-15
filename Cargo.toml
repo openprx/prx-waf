@@ -101,7 +101,24 @@ nix = { version = "0.31", features = ["user"] }
 # `internals` gives the sandbox its function table
 # (`Engine::collect_fn_metadata`); `serde` lets the sandbox's own `parse_json`
 # and `to_json` use serde_json.
-rhai = { version = "1", features = ["sync", "internals", "serde"] }
+#
+# Pinned to 1.26.1: 1.27.0 has an upstream soundness regression (an aliasing
+# violation when a variable is passed to a function that does not take its
+# first argument by `&mut`, e.g. `path.contains("x")` in a custom-rule script).
+# It is fixed upstream (rhaiscript/rhai#1215) but unreleased. Lift the pin to the
+# first release that carries that fix (expected 1.28.0) once custom-rule
+# scripts are clean under Miri on it, and drop the matching `rhai` ignore in
+# `.github/dependabot.yml` with it.
+#
+# While pinned, the registration rule in `sandbox()`
+# (`crates/waf-engine/src/rules/engine.rs`) is load-bearing. On 1.26.1, a
+# registered native whose first parameter is not `&mut` (a by-value native)
+# that panics while its first argument is a script variable aborts the process
+# from rhai's `ArgBackup` `Drop` (rhaiscript/rhai#1188), and `catch_unwind`
+# cannot contain that. So no registered by-value native may panic (it catches
+# its own panics), sleep or call back into the interpreter, and no registered
+# `&mut` method may call back into the interpreter.
+rhai = { version = "=1.26.1", features = ["sync", "internals", "serde"] }
 aho-corasick = "1"
 serde_yaml = { package = "serde_yaml_ng", version = "0.10" }
 instant-acme = "0.8"
