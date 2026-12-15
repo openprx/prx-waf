@@ -34,6 +34,10 @@ serde_json = { workspace = true }
 serde_yaml = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
+# `backup`/`restore` (C05) write a typed manifest with timestamps. Both are
+# already in the tree via every other crate.
+serde = { workspace = true }
+chrono = { workspace = true }
 rustls = { workspace = true }
 nix = { workspace = true }
 

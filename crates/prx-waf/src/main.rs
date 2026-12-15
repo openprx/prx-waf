@@ -1,5 +1,6 @@
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
+mod backup_cli;
 mod declarative_cli;
 mod upgrade;
 
@@ -138,6 +139,48 @@ enum Commands {
         /// Output format: yaml (default) or json
         #[arg(long, default_value = "yaml")]
         format: String,
+    },
+    /// Back up the database (a consistent snapshot of every configuration
+    /// table, events on request), the rule pack store and the cluster
+    /// certificates into a new directory with a manifest and SHA-256 digests.
+    /// See docs/disaster-recovery.md
+    Backup {
+        /// The directory to create (must not exist, or be empty)
+        #[arg(short = 'o', long = "output")]
+        output: PathBuf,
+        /// Also back up request and event data (attack logs, security events,
+        /// statistics, observations)
+        #[arg(long)]
+        include_events: bool,
+        /// Database only: no rule pack store, no cluster certificates
+        #[arg(long)]
+        skip_files: bool,
+    },
+    /// Restore a backup made by `prx-waf backup`: verify every digest, refuse a
+    /// schema that is not this binary's, then load every table in one
+    /// transaction. Stop the WAF nodes first. See docs/disaster-recovery.md
+    Restore {
+        /// The backup directory
+        #[arg(short = 'i', long = "input")]
+        input: PathBuf,
+        /// Restore into a database that already holds data: the backed-up
+        /// tables and the sessions are replaced, files are moved aside
+        #[arg(long)]
+        replace: bool,
+        /// Restore a backup of an older schema into an empty database and run
+        /// this binary's newer migrations afterwards
+        #[arg(long)]
+        allow_migrate: bool,
+        /// Restore although `MASTER_KEY` is not the key of the backup (encrypted
+        /// secrets must then be re-entered)
+        #[arg(long)]
+        allow_other_master_key: bool,
+        /// Database only: leave the rule pack store and cluster files alone
+        #[arg(long)]
+        skip_files: bool,
+        /// Verify and show the plan; change nothing
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Print the version and capability manifest: version, commit, CRS rule
     /// counts, Lane 2 rule keys and mode, and the status of unfinished
@@ -511,7 +554,11 @@ fn main() -> anyhow::Result<()> {
         || matches!(&cli.command, Commands::Info { .. })
         || matches!(
             &cli.command,
-            Commands::Apply { .. } | Commands::Diff { .. } | Commands::Export { .. }
+            Commands::Apply { .. }
+                | Commands::Diff { .. }
+                | Commands::Export { .. }
+                | Commands::Backup { .. }
+                | Commands::Restore { .. }
         )
     {
         tracing_subscriber::registry()
@@ -635,6 +682,46 @@ fn main() -> anyhow::Result<()> {
         }
         Commands::Export { format } => {
             declarative_cli::run_export(&config, &format)?;
+        }
+        Commands::Backup {
+            output,
+            include_events,
+            skip_files,
+        } => {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(backup_cli::run_backup(
+                    &config,
+                    &backup_cli::BackupOptions {
+                        output,
+                        include_events,
+                        skip_files,
+                    },
+                ))?;
+        }
+        Commands::Restore {
+            input,
+            replace,
+            allow_migrate,
+            allow_other_master_key,
+            skip_files,
+            dry_run,
+        } => {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(backup_cli::run_restore(
+                    &config,
+                    &backup_cli::RestoreOptions {
+                        input,
+                        replace,
+                        allow_migrate,
+                        allow_other_master_key,
+                        skip_files,
+                        dry_run,
+                    },
+                ))?;
         }
     }
 

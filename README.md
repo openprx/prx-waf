@@ -200,11 +200,17 @@ Commands:
                (-f <dir|file>, --dry-run, --prune); see docs/declarative-config.md
   diff         What apply would change, and what is live but not declared (--exit-code)
   export       The live configuration as a declarative document (secrets masked)
+  backup       Consistent backup of the database, rule pack store and cluster certificates
+               (-o <dir>, --include-events); manifest with SHA-256 digests
+  restore      Verify and restore a backup (-i <dir>, --dry-run, --replace, --allow-migrate);
+               see docs/disaster-recovery.md
 ```
 
 Kubernetes: the Helm chart in `deploy/helm/prx-waf` installs a standalone node
 or a Main with workers, with GitOps apply jobs; see
-[docs/kubernetes.md](docs/kubernetes.md).
+[docs/kubernetes.md](docs/kubernetes.md). Backup, restore, Compose upgrade and
+the RTO/RPO model: [docs/disaster-recovery.md](docs/disaster-recovery.md);
+capacity and service limits: [docs/capacity.md](docs/capacity.md).
 
 ### Cluster Commands
 

@@ -122,7 +122,10 @@ one at a time.
 ## Upgrade
 
 ```bash
-# 1. Back up first: migrations are forward only (pg_dump of the database).
+# 1. Back up first: migrations are forward only (docs/disaster-recovery.md).
+kubectl -n waf exec waf-prx-waf-main-0 -- \
+  prx-waf --config /app/configs/waf-prx-waf-main-0.toml backup -o /app/data/backups/pre-upgrade
+kubectl -n waf cp waf-prx-waf-main-0:/app/data/backups/pre-upgrade ./pre-upgrade   # then store it encrypted
 # 2. Read the release notes for migrations and breaking changes.
 helm upgrade waf deploy/helm/prx-waf -n waf --reuse-values --set image.tag=v0.3.3
 kubectl -n waf rollout status statefulset/waf-prx-waf-main
@@ -148,7 +151,10 @@ refuses to start on a newer schema (it does not know the newer migrations),
 and migrations are not reversed. To go back across one:
 
 1. scale the StatefulSets to 0 (`kubectl -n waf scale statefulset --all --replicas=0`);
-2. restore the backup taken before the upgrade into the database;
+2. restore the backup taken before the upgrade into the database with the
+   older image (`prx-waf restore -i <dir> --replace`, for example from a
+   one-off pod of the older image with the chart's Secret and the backup on a
+   volume; docs/disaster-recovery.md);
 3. `helm rollback waf <revision> -n waf`.
 
 Changes made between the upgrade and the restore are lost; re-apply the

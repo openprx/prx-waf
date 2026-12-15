@@ -86,7 +86,7 @@ impl Database {
     /// Run embedded migrations
     pub async fn migrate(&self) -> Result<(), StorageError> {
         info!("Running database migrations");
-        sqlx::migrate!("../../migrations").run(&self.pool).await?;
+        crate::snapshot::MIGRATOR.run(&self.pool).await?;
         info!("Migrations completed");
         Ok(())
     }
