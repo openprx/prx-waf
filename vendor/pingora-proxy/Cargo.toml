@@ -258,3 +258,8 @@ version = "0.9"
 level = "warn"
 priority = 0
 check-cfg = ["cfg(doc_async_trait)"]
+
+# Only used when this crate is built on its own, for its tests: the workspaces
+# that use it patch pingora-core themselves.
+[patch.crates-io.pingora-core]
+path = "../pingora-core"

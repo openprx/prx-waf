@@ -33,7 +33,7 @@ never silently half-applied. Everything else in the table is supported.
 | Response-phase detectors (observe) | yes | yes | yes | Same checks, gate and windows |
 | Response-phase detectors (enforce) | 403, or the connection is cut when the head has already been sent | same | always 403 | HTTP/3 buffers the whole response, so nothing of a flagged response is sent |
 | Response relay | streamed | streamed | buffered | |
-| WebSocket | yes | not offered | not offered | `Upgrade` exists only in HTTP/1.1; extended CONNECT (RFC 8441 / RFC 9220) is not served. Known limitation: with several megabytes in flight, a connection can stall for good, open but silent, when one endpoint does not read while its own write is blocked; endpoints that read and write independently are not affected ([dos-budget.md](dos-budget.md) §5.1) |
+| WebSocket | yes | not offered | not offered | `Upgrade` exists only in HTTP/1.1; extended CONNECT (RFC 8441 / RFC 9220) is not served. The two directions do not wait for each other ([dos-budget.md](dos-budget.md) §5.1) |
 | ACME HTTP-01 | plaintext only | — | — | The challenge is plain HTTP by definition |
 | `GET /health` | 200 | 200 | 200 | Answered before routing |
 | Request metrics (`prxwaf_requests_total` and family) | yes | yes | yes | Same series; no protocol label |

@@ -14,7 +14,7 @@
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock, mpsc};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use gateway::proxy::WafProxy;
@@ -287,9 +287,11 @@ pub fn head_value(head: &[u8], name: &str) -> Option<String> {
 ///
 /// - an `Upgrade: websocket` request: `101` with the RFC 6455 handshake
 ///   answer, then every byte it reads is echoed back until the client closes,
-///   one read and one write at a time; on [`DUPLEX_TARGET`] it reads and writes
-///   independently, and on [`TURNS_TARGET`] it echoes in turns of
-///   [`TURN_BYTES`];
+///   one read and one write at a time; on [`TURNS_TARGET`] it echoes in turns
+///   of [`TURN_BYTES`], on [`PUSH_TARGET`] it sends two turns of its own while
+///   it reads, and on [`DEAF_TARGET`] it never reads;
+/// - [`ANSWER_FIRST_TARGET`] and [`STREAMS_BOTH_TARGET`]: a response of
+///   [`TURN_BYTES`] that does not wait for the request body;
 /// - `/forged/…`, whatever the request: a `101` that does not complete a
 ///   WebSocket handshake (see [`forged_switch`]), then each later read is
 ///   recorded under [`TUNNEL_TARGET`] and answered as if it were HTTP;
@@ -352,6 +354,15 @@ fn serve_one(mut stream: TcpStream, log: &Mutex<Vec<Received>>) {
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(0);
     let upgrade = head_value(&head, "upgrade").is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+    let target = String::from_utf8_lossy(&head)
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or_default()
+        .to_owned();
+    if !upgrade && (target == ANSWER_FIRST_TARGET || target == STREAMS_BOTH_TARGET) {
+        answer_while_uploading(stream, head, body, target == ANSWER_FIRST_TARGET, log);
+        return;
+    }
     while !upgrade && body.len() < declared {
         match stream.read(&mut chunk) {
             Ok(0) | Err(_) => break,
@@ -367,8 +378,12 @@ fn serve_one(mut stream: TcpStream, log: &Mutex<Vec<Received>>) {
     }
     if upgrade {
         match received.target().as_str() {
-            DUPLEX_TARGET => echo_duplex(stream, &received.body),
             TURNS_TARGET => echo_in_turns(stream, &received.body),
+            PUSH_TARGET => push_turns(stream, &received.body),
+            DEAF_TARGET => {
+                let _ = stream.write_all(ACCEPT_WEBSOCKET);
+                std::thread::sleep(2 * CLIENT_TIMEOUT);
+            }
             _ => echo_websocket(stream, &received.body),
         }
         return;
@@ -440,9 +455,6 @@ fn forge_a_switch(mut stream: TcpStream, request: &Received, log: &Mutex<Vec<Rec
     }
 }
 
-/// The WebSocket upgrade target whose origin reads and writes independently.
-pub const DUPLEX_TARGET: &str = "/ws/duplex";
-
 /// The WebSocket upgrade target whose origin reads [`TURN_BYTES`], then writes
 /// them back, and reads nothing while it writes.
 pub const TURNS_TARGET: &str = "/ws/turns";
@@ -474,30 +486,6 @@ fn echo_websocket(mut stream: TcpStream, early: &[u8]) {
     }
 }
 
-/// [`echo_websocket`] with the writes on a thread of their own, so this origin
-/// keeps reading while a write of its own is blocked.
-fn echo_duplex(stream: TcpStream, early: &[u8]) {
-    let Ok(mut writer) = stream.try_clone() else { return };
-    if writer.write_all(ACCEPT_WEBSOCKET).is_err() {
-        return;
-    }
-    let (echo, pending) = mpsc::channel::<Vec<u8>>();
-    std::thread::spawn(move || {
-        for chunk in pending {
-            if writer.write_all(&chunk).is_err() {
-                return;
-            }
-        }
-    });
-    let mut input = early.chain(stream);
-    let mut chunk = [0_u8; 16 * 1024];
-    while let Ok(n) = input.read(&mut chunk) {
-        if n == 0 || echo.send(chunk.get(..n).unwrap_or_default().to_vec()).is_err() {
-            return;
-        }
-    }
-}
-
 /// Accept the upgrade, then read one turn of [`TURN_BYTES`] and write it back,
 /// on one thread, until the client closes.
 fn echo_in_turns(stream: TcpStream, early: &[u8]) {
@@ -508,6 +496,90 @@ fn echo_in_turns(stream: TcpStream, early: &[u8]) {
     let mut input = early.chain(stream);
     let mut turn = vec![0_u8; TURN_BYTES];
     while input.read_exact(&mut turn).is_ok() && writer.write_all(&turn).is_ok() {}
+}
+
+/// The WebSocket upgrade target whose origin sends two turns of
+/// [`TURN_BYTES`] and reads independently. Once as many bytes have come back
+/// it sends [`PUSH_RECEIPT`].
+pub const PUSH_TARGET: &str = "/ws/push";
+
+/// The WebSocket upgrade target whose origin accepts and then neither reads nor
+/// closes.
+pub const DEAF_TARGET: &str = "/ws/deaf";
+
+/// What [`PUSH_TARGET`] sends when the client's last byte has arrived.
+pub const PUSH_RECEIPT: u8 = b'!';
+
+/// Accept the upgrade, send two turns on a thread of their own, and
+/// acknowledge the two turns that come back.
+fn push_turns(stream: TcpStream, early: &[u8]) {
+    let Ok(mut writer) = stream.try_clone() else { return };
+    if writer.write_all(ACCEPT_WEBSOCKET).is_err() {
+        return;
+    }
+    let pushing = std::thread::spawn(move || {
+        let turn = vec![0x5a_u8; TURN_BYTES];
+        (writer.write_all(&turn).is_ok() && writer.write_all(&turn).is_ok()).then_some(writer)
+    });
+    let mut input = early.chain(stream);
+    let mut chunk = vec![0_u8; 64 * 1024];
+    let mut left = 2 * TURN_BYTES;
+    while left > 0 {
+        match input.read(&mut chunk) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => left = left.saturating_sub(n),
+        }
+    }
+    if let Ok(Some(mut writer)) = pushing.join() {
+        let _ = writer.write_all(&[PUSH_RECEIPT]);
+    }
+}
+
+/// An HTTP target whose origin writes all of its [`TURN_BYTES`] response
+/// before it reads any more of the request body.
+pub const ANSWER_FIRST_TARGET: &str = "/stream/answer-first";
+
+/// An HTTP target whose origin writes its [`TURN_BYTES`] response and reads
+/// the request body independently.
+pub const STREAMS_BOTH_TARGET: &str = "/stream/both";
+
+/// Serve [`ANSWER_FIRST_TARGET`] or [`STREAMS_BOTH_TARGET`] and record the
+/// request once its whole body has arrived. A chunked body is recorded with
+/// its framing.
+fn answer_while_uploading(
+    mut stream: TcpStream,
+    head: Vec<u8>,
+    mut body: Vec<u8>,
+    answer_first: bool,
+    log: &Mutex<Vec<Received>>,
+) {
+    let Ok(mut writer) = stream.try_clone() else { return };
+    let answering = std::thread::spawn(move || {
+        // This origin closes after one exchange. Unless it says so, the gateway
+        // may send the next request on the connection that is being closed.
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {TURN_BYTES}\r\n\
+             Connection: close\r\n\r\n"
+        );
+        writer.write_all(head.as_bytes()).is_ok() && writer.write_all(&vec![0x5a_u8; TURN_BYTES]).is_ok()
+    });
+    // Joining before the first read is what makes this origin answer first.
+    let mut answering = Some(answering);
+    if answer_first && !answering.take().is_some_and(|a| a.join().unwrap_or(false)) {
+        return;
+    }
+    let declared = head_value(&head, "content-length").and_then(|v| v.parse::<usize>().ok());
+    let mut chunk = vec![0_u8; 64 * 1024];
+    while declared.map_or_else(|| !body.ends_with(b"0\r\n\r\n"), |declared| body.len() < declared) {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => body.extend_from_slice(chunk.get(..n).unwrap_or_default()),
+        }
+    }
+    log.lock().push(Received { head, body });
+    if let Some(answering) = answering {
+        let _ = answering.join();
+    }
 }
 
 fn reply_for(request: &Received) -> Vec<u8> {

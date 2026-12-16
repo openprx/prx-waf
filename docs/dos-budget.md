@@ -2601,13 +2601,18 @@ stream's heartbeat interval; reach for `stream_exempt` only when you cannot,
 and understand that it reopens this section's DoS surface to anyone who asks
 for it by name.
 
-**Known limitation: a WebSocket connection can stall for good**, open but
-silent, when one endpoint does not read while its own write is blocked and
-several megabytes are in flight. `write_ms` alone does not end such a stall and
-loses the rest of the client's bytes; `write_ms` with `read_ms` (and
-`stream_exempt` off) closes a connection that stalled towards the origin, and
-idle WebSocket connections with it. Nothing here ends a stall towards the
-client.
+**A connection does not stall because one endpoint stops reading while its own
+write is blocked.** For HTTP/1.1 (WebSocket included) and HTTP/2 clients, the
+request and the response are relayed independently: the gateway goes on reading
+a side while a write to that side is blocked, until its buffers for that
+direction are full (about 640 KiB towards the client and 450 KiB towards the
+origin). Each direction then waits for its own receiver only, so an exchange
+that completes between two endpoints directly also completes through the
+gateway. Two endpoints that both write and never read block each other with or
+without the gateway. That wait has no bound towards the client. Towards the
+origin `write_ms` bounds it; on an upgraded connection its expiry closes the
+connection and writes the `WARN` above, because the bytes that were not
+written are lost.
 
 Scope is **global**, not per-host. The precise answer is per-host — a 2-second
 `read_ms` for an API backend and none for an SSE backend — but host records live

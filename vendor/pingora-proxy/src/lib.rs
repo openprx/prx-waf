@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Modified in the copy vendored with prx-waf: `queue_response_tasks` (vendor/pingora-proxy/README.md).
+
 //! # pingora-proxy
 //!
 //! Programmable HTTP proxy built on top of [pingora_core].
@@ -36,7 +38,7 @@
 //! See `examples/load_balancer.rs` for a detailed example.
 
 use async_trait::async_trait;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures::future::BoxFuture;
 use futures::future::FutureExt;
 use http::{header, version::Version, Method};
@@ -79,6 +81,9 @@ use pingora_core::upstreams::peer::{HttpPeer, Peer};
 use pingora_error::{Error, ErrorSource, ErrorType::*, OrErr, Result};
 
 const TASK_BUFFER_SIZE: usize = 4;
+
+/// The largest body [`merge_body_tasks`] builds: one read of an HTTP/1 body.
+const MERGED_BODY_SIZE: usize = 64 * 1024;
 
 /// Caps per-proxy padding and one-time shutdown fan-out on very large hosts.
 const MAX_SHUTDOWN_NOTIFY_SHARDS: usize = 256;
@@ -906,6 +911,24 @@ impl Session {
         self.downstream_session.response_duplex_vec(tasks).await
     }
 
+    /// [`Self::write_response_tasks`] for a session that can resume a write: run the filters and
+    /// queue the tasks for [`HttpSession::write_downstream_proxy_tasks`].
+    async fn queue_response_tasks(&mut self, mut tasks: Vec<HttpTask>) -> Result<()> {
+        let mut seen_upgraded = self.downstream_task_seen_upgraded || self.was_upgraded();
+        for task in tasks.iter_mut() {
+            self.downstream_response_task_filter(task, &mut seen_upgraded)
+                .await?;
+        }
+        self.downstream_task_seen_upgraded = seen_upgraded;
+        if self.downstream_session.as_http1().is_some() {
+            tasks = merge_body_tasks(tasks);
+        }
+        for task in tasks {
+            self.downstream_session.send_downstream_proxy_task(task);
+        }
+        Ok(())
+    }
+
     /// Mark the upstream headers as modified by caching. This should lead to range filters being
     /// skipped when responding to the downstream.
     pub fn mark_upstream_headers_mutated_for_cache(&mut self) {
@@ -1099,6 +1122,53 @@ fn reject_unexpected_upgraded_body_before_h1_upgrade(
         ),
     )
     .map_err(|e| e.into_in())
+}
+
+/// Join body tasks that follow each other up to [`MERGED_BODY_SIZE`], so that small ones do not
+/// cost a write each.
+fn merge_body_tasks(tasks: Vec<HttpTask>) -> Vec<HttpTask> {
+    let body_len = |task: &HttpTask| match task {
+        HttpTask::Body(Some(data), _) | HttpTask::UpgradedBody(Some(data), _) => data.len(),
+        _ => 0,
+    };
+    let total = tasks.iter().map(body_len).sum::<usize>();
+    let mut merged: Vec<HttpTask> = Vec::with_capacity(tasks.len());
+    // What was joined to the last task of `merged`
+    let mut joined = BytesMut::new();
+    for task in tasks {
+        if let (Some(HttpTask::Body(Some(head), head_end)), HttpTask::Body(Some(next), end))
+        | (
+            Some(HttpTask::UpgradedBody(Some(head), head_end)),
+            HttpTask::UpgradedBody(Some(next), end),
+        ) = (merged.last_mut(), &task)
+        {
+            let head_len = head.len() + joined.len();
+            if !*head_end && head_len + next.len() <= MERGED_BODY_SIZE {
+                if joined.is_empty() {
+                    joined.reserve(total.min(MERGED_BODY_SIZE));
+                    joined.extend_from_slice(&std::mem::take(head));
+                }
+                joined.extend_from_slice(next);
+                *head_end = *end;
+                continue;
+            }
+        }
+        finish_merge(&mut merged, &mut joined);
+        merged.push(task);
+    }
+    finish_merge(&mut merged, &mut joined);
+    merged
+}
+
+/// Put the joined data, if any, into the last task of `merged`.
+fn finish_merge(merged: &mut [HttpTask], joined: &mut BytesMut) {
+    if let Some(HttpTask::Body(Some(head), _) | HttpTask::UpgradedBody(Some(head), _)) =
+        merged.last_mut()
+    {
+        if !joined.is_empty() {
+            *head = joined.split().freeze();
+        }
+    }
 }
 
 impl AsRef<HttpSession> for Session {
@@ -2015,6 +2085,30 @@ mod tests {
         session.enable_retry_buffering();
         while session.read_request_body().await.unwrap().is_some() {}
         session
+    }
+
+    #[test]
+    fn body_tasks_are_merged_in_order_and_up_to_one_read() {
+        let body = |data: &'static str, end| {
+            HttpTask::Body(Some(Bytes::from_static(data.as_bytes())), end)
+        };
+        let merged = merge_body_tasks(vec![body("a", false), body("bc", false), body("d", true)]);
+        assert!(
+            matches!(&merged[..], [HttpTask::Body(Some(data), true)] if data == "abcd"),
+            "{merged:?}"
+        );
+
+        // Nothing joins an end, another kind of task or a body that is large already.
+        let large = Bytes::from(vec![b'x'; MERGED_BODY_SIZE]);
+        let apart = merge_body_tasks(vec![
+            HttpTask::Body(Some(large.clone()), false),
+            body("a", false),
+            HttpTask::UpgradedBody(Some(Bytes::from_static(b"b")), false),
+            HttpTask::UpgradedBody(None, true),
+            body("c", true),
+            body("d", false),
+        ]);
+        assert_eq!(apart.len(), 6, "{apart:?}");
     }
 
     #[tokio::test]

@@ -12,10 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Modified in the copy vendored with prx-waf: upstream's 8f6abe2f and 69b58ed4 (vendor/pingora-proxy/README.md).
+// Modified in the copy vendored with prx-waf: upstream's 8f6abe2f and 69b58ed4, and a blocked write
+// to one side no longer stops reading that side (vendor/pingora-proxy/README.md).
 
 use futures::future::OptionFuture;
 use futures::StreamExt;
+
+use std::pin::pin;
 
 use super::*;
 use crate::proxy_cache::{range_filter::RangeBodyFilter, ServeFromCache};
@@ -263,13 +266,25 @@ where
         let mut upstream_can_reuse = true;
         let mut send_error = None;
         let mut upgraded = false;
+        // whether the request body write in progress is the end of the request's own body
+        let mut pre_upgrade_end = false;
 
-        /* duplex mode, wait for either to complete */
+        /* duplex mode, wait for either to complete
+         * The two directions must not wait for each other: an upstream that does not read while its
+         * own write is blocked would otherwise never be read again. So the response is read while a
+         * request body write is blocked, and the request body is written while the pipe towards
+         * the downstream is full. Each direction still waits for its own receiver. */
         while !request_done || !response_done {
+            let writing = client_session.has_pending_body_task();
+            // Take the room before reading, so that waiting for it does not hold up the request.
+            let send_permit = tx.try_reserve();
+            let pipe_full = matches!(send_permit, Err(mpsc::error::TrySendError::Full(())));
+            let reading = !response_done && !pipe_full;
+
             tokio::select! {
-                res = client_session.read_response_task(), if !response_done => {
-                    match res {
-                        Ok(task) => {
+                event = upstream_io(client_session, reading), if reading || writing => {
+                    match event {
+                        UpstreamIo::Read(Ok(task)) => {
                             response_done = task.is_end();
                             if !upgraded && client_session.was_upgraded() {
                                 // upgrade can only happen once
@@ -280,12 +295,18 @@ where
                                 }
                             }
                             let type_str = task.type_str();
-                            let result = tx.send(task)
-                                .await.or_err_with(
+                            // A permit taken before the pipe closed would drop the task silently.
+                            let result = match send_permit {
+                                Ok(permit) if !tx.is_closed() => {
+                                    permit.send(task);
+                                    Ok(())
+                                }
+                                _ => Error::e_explain(
                                     InternalError,
-                                    || format!("Failed to send upstream task {type_str}{} to pipe",
+                                    format!("Failed to send upstream task {type_str}{} to pipe",
                                         if response_done { " (end)" } else {""})
-                                );
+                                ),
+                            };
                             // If the request is upgraded, the downstream pipe can early exit
                             // when the downstream connection is closed.
                             // In that case, this function should ignore that the pipe is closed.
@@ -314,29 +335,17 @@ where
                                 return Err(result.expect_err("send failure already checked via is_err() above"));
                             }
                         },
-                        Err(e) => {
+                        UpstreamIo::Read(Err(e)) => {
                             // Push the error to downstream and then quit
                             // Don't care if send fails: downstream already gone
-                            let _ = tx.send(HttpTask::Failed(send_error.unwrap_or(e).into_up())).await;
+                            if let Ok(permit) = send_permit {
+                                permit.send(HttpTask::Failed(send_error.unwrap_or(e).into_up()));
+                            }
                             // A response read error means the HTTP/1 message boundary was not
                             // established successfully, so the connection cannot be reused.
                             return Ok(false)
                         }
-                    }
-                },
-
-                body = rx.recv(), if !request_done => {
-                    // Only the end of the upgraded body (`UpgradedBody`), the downstream going
-                    // away (a dropped sender) or an unexpected task ends the request direction
-                    // of an upgraded connection. A plain `Body` task is the request's own
-                    // (pre-upgrade) body. For an empty request (a websocket GET) the downstream
-                    // queues its end before this loop starts, so the 101 can be read first. The
-                    // same holds for a body that is still being sent when the 101 arrives. That
-                    // end must not be taken for the end of the upgraded stream, or the
-                    // connection closes right after the 101.
-                    let pre_upgrade_end = matches!(body, Some(HttpTask::Body(_, true)));
-                    match send_body_to1(client_session, body).await {
-                        Ok(send_done) => {
+                        UpstreamIo::Written(Ok(send_done)) => {
                             request_done = send_done;
                             // An upgraded request is terminated when either side is done
                             if request_done && client_session.was_upgraded() {
@@ -348,22 +357,44 @@ where
                                     response_done = true;
                                 }
                             }
-                        },
-                        Err(e) => {
-                           warn!("send error, draining read buf: {e}");
-                           request_done = true;
+                        }
+                        UpstreamIo::Written(Err(e)) => {
+                            let e = e.into_up();
+                            // The upstream is still there but has lost bytes of the upgraded
+                            // stream: close the connection instead of going on without them.
+                            if client_session.was_upgraded() && e.etype() == &WriteTimedout {
+                                return Err(e);
+                            }
+                            warn!("send error, draining read buf: {e}");
+                            request_done = true;
 
-                           // Built-in HTTP downstream sessions are expected to reject
-                           // incomplete bodies before reaching this state. A downstream
-                           // session that does not report such an error or an upstream request
-                           // mutation that creates inconsistent framing can still reach it.
-                           // A complete response can be forwarded, but the partially written
-                           // HTTP/1 request makes this connection unsafe to reuse.
-                           upstream_can_reuse = false;
-                           send_error = Some(e);
-                           continue
+                            // Built-in HTTP downstream sessions are expected to reject
+                            // incomplete bodies before reaching this state. A downstream
+                            // session that does not report such an error or an upstream request
+                            // mutation that creates inconsistent framing can still reach it.
+                            // A complete response can be forwarded, but the partially written
+                            // HTTP/1 request makes this connection unsafe to reuse.
+                            upstream_can_reuse = false;
+                            send_error = Some(e);
                         }
                     }
+                },
+
+                _ = tx.reserve(), if !response_done && pipe_full => {
+                    // There is room in the pipe again (or it closed): loop back and read on.
+                },
+
+                body = rx.recv(), if !request_done && !writing => {
+                    // Only the end of the upgraded body (`UpgradedBody`), the downstream going
+                    // away (a dropped sender) or an unexpected task ends the request direction
+                    // of an upgraded connection. A plain `Body` task is the request's own
+                    // (pre-upgrade) body. For an empty request (a websocket GET) the downstream
+                    // queues its end before this loop starts, so the 101 can be read first. The
+                    // same holds for a body that is still being sent when the 101 arrives. That
+                    // end must not be taken for the end of the upgraded stream, or the
+                    // connection closes right after the 101.
+                    pre_upgrade_end = matches!(body, Some(HttpTask::Body(_, true)));
+                    queue_body_to1(client_session, body);
                 },
 
                 else => {
@@ -386,6 +417,8 @@ where
         serve_from_cache: &mut ServeFromCache,
         range_body_filter: &mut proxy_cache::range_filter::RangeBodyFilter,
         response_state: &mut ResponseStateMachine,
+        downstream_state: &mut DownstreamStateMachine,
+        tx: &mpsc::Sender<HttpTask>,
     ) -> Result<Option<bool>>
     where
         SV: ProxyHttp + Send + Sync,
@@ -450,9 +483,150 @@ where
             return Ok(None);
         }
 
-        let response_done = session.write_response_tasks(filtered_tasks).await?;
+        let response_done = self
+            .write_response_tasks_duplex(
+                session,
+                ctx,
+                filtered_tasks,
+                serve_from_cache,
+                response_state,
+                downstream_state,
+                tx,
+            )
+            .await?;
 
         Ok(Some(response_done))
+    }
+
+    /// Write response tasks to the downstream and relay the request body meanwhile.
+    ///
+    /// A downstream that does not read while its own write is blocked would otherwise never be read
+    /// again: this write waits for it to read, and it waits for this proxy to read.
+    #[allow(clippy::too_many_arguments)]
+    async fn write_response_tasks_duplex(
+        &self,
+        session: &mut Session,
+        ctx: &mut SV::CTX,
+        tasks: Vec<HttpTask>,
+        serve_from_cache: &ServeFromCache,
+        response_state: &mut ResponseStateMachine,
+        downstream_state: &mut DownstreamStateMachine,
+        tx: &mpsc::Sender<HttpTask>,
+    ) -> Result<bool>
+    where
+        SV: ProxyHttp + Send + Sync,
+        SV::CTX: Send + Sync,
+    {
+        let mut upgraded = session.was_upgraded();
+        // Only these two sessions can always resume a write.
+        let resumable = session.downstream_session.as_http1().is_some()
+            || session.downstream_session.as_http2().is_some();
+        let mut written = if resumable {
+            session.queue_response_tasks(tasks).await?;
+            None
+        } else {
+            Some(session.write_response_tasks(tasks).await?)
+        };
+
+        loop {
+            if !upgraded && session.was_upgraded() {
+                upgraded = true;
+                // just upgraded, the downstream state should be reset to continue to
+                // poll body
+                trace!("reset downstream state on upgrade");
+                downstream_state.reset();
+            }
+            if let Some(response_done) = written {
+                return Ok(response_done);
+            }
+
+            let send_permit = tx.try_reserve();
+            let reading = downstream_state.is_reading();
+            tokio::select! {
+                event = downstream_io(session, reading && send_permit.is_ok()) => match event {
+                    DownstreamIo::Written(res) => written = Some(res?),
+                    DownstreamIo::Upgraded => {}
+                    DownstreamIo::Read(body) => if let Ok(permit) = send_permit {
+                        self.process_downstream_body(
+                            session,
+                            ctx,
+                            body,
+                            permit,
+                            serve_from_cache,
+                            response_state,
+                            downstream_state,
+                        )
+                        .await?;
+                    }
+                },
+                _ = tx.reserve(), if reading && send_permit.is_err() => {
+                    // Room for more of the body, or the upstream has already finished its job.
+                    downstream_state.maybe_finished(tx.is_closed());
+                }
+            }
+        }
+    }
+
+    /// Handle what was read from the downstream: the next part of the request body, its end
+    /// or an error.
+    #[allow(clippy::too_many_arguments)]
+    async fn process_downstream_body(
+        &self,
+        session: &mut Session,
+        ctx: &mut SV::CTX,
+        body: Result<Option<Bytes>>,
+        send_permit: mpsc::Permit<'_, HttpTask>,
+        serve_from_cache: &ServeFromCache,
+        response_state: &mut ResponseStateMachine,
+        downstream_state: &mut DownstreamStateMachine,
+    ) -> Result<()>
+    where
+        SV: ProxyHttp + Send + Sync,
+        SV::CTX: Send + Sync,
+    {
+        debug!("downstream event");
+        let body = match body {
+            Ok(b) => b,
+            Err(e) => {
+                let support_cache_partial_read =
+                    session.cache.support_streaming_partial_write() == Some(true);
+                let wait_for_cache_fill = (!serve_from_cache.is_on() && support_cache_partial_read)
+                    || serve_from_cache.is_miss();
+                if !wait_for_cache_fill {
+                    return Err(e.into_down());
+                }
+                // ignore downstream error so that upstream can continue to write cache
+                downstream_state.to_errored();
+                if !self.inner.suppress_proxy_warn_log(
+                    session,
+                    ctx,
+                    &e,
+                    ProxyWarnLogContext::DownstreamCache,
+                ) {
+                    warn!(
+                        "Downstream Error ignored during caching: {}, {}",
+                        e,
+                        self.inner.request_summary(session, ctx)
+                    );
+                }
+                // This will not be treated as a final error, but we should signal to
+                // downstream session regardless
+                session.downstream_session.on_proxy_failure(e);
+                return Ok(());
+            }
+        };
+        // If the request is websocket, `None` body means the request is closed.
+        // Set the response to be done as well so that the request completes normally.
+        if body.is_none() && session.was_upgraded() {
+            response_state.maybe_set_upstream_done(true);
+        }
+        // TODO: consider just drain this if serve_from_cache is set
+        let is_body_done = session.is_body_done();
+        let request_done = self
+            .send_body_to_pipe(session, body, is_body_done, send_permit, ctx)
+            .await?;
+        downstream_state.maybe_finished(request_done);
+        Ok(())
     }
 
     // todo use this function to replace bidirection_1to2()
@@ -562,9 +736,6 @@ where
                 .map(|reader| reader.next())
                 .into();
 
-            // partial read support, this check will also be false if cache is disabled.
-            let support_cache_partial_read =
-                session.cache.support_streaming_partial_write() == Some(true);
             let upgraded = session.was_upgraded();
 
             tokio::select! {
@@ -574,52 +745,16 @@ where
                 body = session.downstream_session.read_body_or_idle(downstream_state.is_done()),
                     if downstream_state.can_poll() && send_permit.is_ok() => {
 
-                    debug!("downstream event");
-                    let body = match body {
-                        Ok(b) => b,
-                        Err(e) => {
-                            let wait_for_cache_fill = (!serve_from_cache.is_on() && support_cache_partial_read)
-                                || serve_from_cache.is_miss();
-                            if wait_for_cache_fill {
-                                // ignore downstream error so that upstream can continue to write cache
-                                downstream_state.to_errored();
-                                if !self.inner.suppress_proxy_warn_log(
-                                    session,
-                                    ctx,
-                                    &e,
-                                    ProxyWarnLogContext::DownstreamCache,
-                                ) {
-                                    warn!(
-                                        "Downstream Error ignored during caching: {}, {}",
-                                        e,
-                                        self.inner.request_summary(session, ctx)
-                                    );
-                                }
-                                // This will not be treated as a final error, but we should signal to
-                                // downstream session regardless
-                                session.downstream_session.on_proxy_failure(e);
-                                continue;
-                           } else {
-                                return Err(e.into_down());
-                           }
-                        }
-                    };
-                    // If the request is websocket, `None` body means the request is closed.
-                    // Set the response to be done as well so that the request completes normally.
-                    if body.is_none() && session.was_upgraded() {
-                        response_state.maybe_set_upstream_done(true);
-                    }
-                    // TODO: consider just drain this if serve_from_cache is set
-                    let is_body_done = session.is_body_done();
-                    let request_done = self.send_body_to_pipe(
+                    self.process_downstream_body(
                         session,
-                        body,
-                        is_body_done,
-                        send_permit.unwrap(), // safe because we checked is_ok()
                         ctx,
+                        body,
+                        send_permit.unwrap(), // safe because we checked is_ok()
+                        &serve_from_cache,
+                        &mut response_state,
+                        &mut downstream_state,
                     )
                     .await?;
-                    downstream_state.maybe_finished(request_done);
                 },
 
                 _ = tx.reserve(), if downstream_state.is_reading() && send_permit.is_err() => {
@@ -645,6 +780,8 @@ where
                             &mut serve_from_cache,
                             &mut range_body_filter,
                             &mut response_state,
+                            &mut downstream_state,
+                            &tx,
                         ).await? else {
                             // nothing sent downstream e.g. serve_from_cache
                             continue;
@@ -661,7 +798,6 @@ where
                 task = rx.recv(), if !response_state.upstream_done() && next_upstream_task.is_none() => {
                     debug!("upstream event: {:?}", task);
                     if let Some(t) = task {
-                        let upgraded = session.was_upgraded();
                         let Some(response_done) = self.process_upstream_tasks(
                             session,
                             ctx,
@@ -670,17 +806,12 @@ where
                             &mut serve_from_cache,
                             &mut range_body_filter,
                             &mut response_state,
+                            &mut downstream_state,
+                            &tx,
                         ).await? else {
                             // nothing sent downstream e.g. serve_from_cache
                             continue;
                         };
-                        if !upgraded && session.was_upgraded() && downstream_state.can_poll() {
-                            // TODO: write can happen async now
-                            // just upgraded, the downstream state should be reset to continue to
-                            // poll body
-                            trace!("reset downstream state on upgrade");
-                            downstream_state.reset();
-                        }
                         response_state.maybe_set_upstream_done(response_done);
                         // unsuccessful upgrade response (or end of upstream upgraded conn,
                         // which forces the body reader to complete) may force the request done
@@ -1089,88 +1220,88 @@ where
     }
 }
 
-pub(crate) async fn send_body_to1(
-    client_session: &mut HttpSessionV1,
-    recv_task: Option<HttpTask>,
-) -> Result<bool> {
-    let body_done;
+enum UpstreamIo {
+    /// The next response task, or the error reading it
+    Read(Result<HttpTask>),
+    /// The request body write in progress ended; whether the body is finished
+    Written(Result<bool>),
+}
 
-    if let Some(task) = recv_task {
-        match task {
-            HttpTask::Body(data, end) => {
-                body_done = end;
-                if let Some(d) = data {
-                    let m = client_session.write_body(&d).await;
-                    match m {
-                        Ok(m) => match m {
-                            Some(n) => {
-                                debug!("Write {} bytes body to upstream", n);
-                            }
-                            None => {
-                                warn!("Upstream body is already finished. Nothing to write");
-                            }
-                        },
-                        Err(e) => {
-                            return e.into_up().into_err();
-                        }
-                    }
-                }
-            }
-            HttpTask::UpgradedBody(data, end) => {
-                client_session.maybe_upgrade_body_writer();
+/// Progress the request body write in progress, if any, and read the response if `read` is set.
+async fn upstream_io(client_session: &mut HttpSessionV1, read: bool) -> UpstreamIo {
+    if !client_session.has_pending_body_task() {
+        return UpstreamIo::Read(client_session.read_response_task().await);
+    }
+    // Both need the whole session and both are cancel-safe, so each poll starts them anew.
+    poll_fn(|cx| {
+        if let Poll::Ready(res) = pin!(client_session.write_body_task()).poll(cx) {
+            return Poll::Ready(UpstreamIo::Written(res));
+        }
+        if !read {
+            return Poll::Pending;
+        }
+        // As before, the read timeout does not run while a write is in progress: the write
+        // timeout does.
+        let read_timeout = client_session.read_timeout.take();
+        let res = pin!(client_session.read_response_task()).poll(cx);
+        client_session.read_timeout = read_timeout;
+        res.map(UpstreamIo::Read)
+    })
+    .await
+}
 
-                body_done = end;
-                if let Some(d) = data {
-                    let m = client_session.write_body(&d).await;
-                    match m {
-                        Ok(m) => {
-                            match m {
-                                Some(n) => {
-                                    debug!("Write {} bytes upgraded body to upstream", n);
-                                }
-                                None => {
-                                    warn!("Upstream upgraded body is already finished. Nothing to write");
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            return e.into_up().into_err();
-                        }
-                    }
-                }
-            }
-            _ => {
+enum DownstreamIo {
+    /// The next part of the request body, or the error reading it
+    Read(Result<Option<Bytes>>),
+    /// All queued response tasks are written; whether the response is finished
+    Written(Result<bool>),
+    /// The response being written switched protocols
+    Upgraded,
+}
+
+/// Progress the queued response writes and read the request body if `read` is set.
+async fn downstream_io(session: &mut Session, read: bool) -> DownstreamIo {
+    let upgraded = session.was_upgraded();
+    // Both need the whole session and both are cancel-safe, so each poll starts them anew. The
+    // session's read timeout therefore does not run while a write is in progress, as before.
+    poll_fn(|cx| {
+        let downstream = &mut session.downstream_session;
+        if let Poll::Ready(res) = pin!(downstream.write_downstream_proxy_tasks()).poll(cx) {
+            return Poll::Ready(DownstreamIo::Written(res));
+        }
+        if !upgraded && downstream.was_upgraded() {
+            return Poll::Ready(DownstreamIo::Upgraded);
+        }
+        if !read {
+            return Poll::Pending;
+        }
+        pin!(downstream.read_body_or_idle(false))
+            .poll(cx)
+            .map(DownstreamIo::Read)
+    })
+    .await
+}
+
+/// Queue a task from the downstream for the next [`upstream_io`].
+fn queue_body_to1(client_session: &mut HttpSessionV1, recv_task: Option<HttpTask>) {
+    match recv_task {
+        Some(HttpTask::Body(data, end)) => client_session.send_body_task(data, end),
+        Some(HttpTask::UpgradedBody(data, end)) => {
+            client_session.maybe_upgrade_body_writer();
+            client_session.send_body_task(data, end);
+        }
+        other => {
+            if other.is_some() {
                 // should never happen, sender only sends body
                 warn!("Unexpected task sent to upstream");
-                body_done = true;
-                // error here,
-                // for client sessions that received upgrade but didn't
-                // receive any UpgradedBody,
-                // no more data is arriving so we should consider this
-                // as downstream finalizing its upgrade payload
-                client_session.maybe_upgrade_body_writer();
-            }
+            } // else: sender dropped
+            // for client sessions that received upgrade but didn't
+            // receive any UpgradedBody,
+            // no more data is arriving so we should consider this
+            // as downstream finalizing its upgrade payload
+            client_session.maybe_upgrade_body_writer();
+            client_session.send_body_task(None, true);
         }
-    } else {
-        // sender dropped
-        body_done = true;
-        // for client sessions that received upgrade but didn't
-        // receive any UpgradedBody,
-        // no more data is arriving so we should consider this
-        // as downstream finalizing its upgrade payload
-        client_session.maybe_upgrade_body_writer();
-    }
-
-    if body_done {
-        match client_session.finish_body().await {
-            Ok(_) => {
-                debug!("finish sending body to upstream");
-                Ok(true)
-            }
-            Err(e) => e.into_up().into_err(),
-        }
-    } else {
-        Ok(false)
     }
 }
 
@@ -1284,6 +1415,133 @@ mod tests {
 
         assert_eq!(err.etype(), &InvalidHTTPHeader);
         assert_eq!(err.esource(), &ErrorSource::Upstream);
+    }
+
+    /// The upstream half with a request head already on its way, over pipes of 1 KiB.
+    async fn connected_upstream(
+        headers: &[(&'static str, &'static str)],
+    ) -> (HttpSessionV1, tokio::io::DuplexStream) {
+        let (stream, mut upstream) = tokio::io::duplex(1024);
+        let mut client = HttpSessionV1::new(Box::new(stream));
+        let mut req = RequestHeader::build("POST", b"/", None).unwrap();
+        for (name, value) in headers {
+            req.insert_header(*name, *value).unwrap();
+        }
+        client.write_request_header(Box::new(req)).await.unwrap();
+        read_until_head_end(&mut upstream).await;
+        (client, upstream)
+    }
+
+    /// An upstream that writes its whole response before it reads the request body, while the
+    /// write of that body is blocked.
+    #[tokio::test]
+    async fn the_response_is_read_while_the_request_body_write_is_blocked() {
+        use tokio::io::AsyncReadExt;
+        const BODY: usize = 100_000;
+        let proxy = HttpProxy::new(ResponseFilter101, Arc::new(ServerConf::default()));
+        let (mut client, mut upstream) = connected_upstream(&[("Content-Length", "100000")]).await;
+        let (to_downstream, mut from_upstream) = mpsc::channel(TASK_BUFFER_SIZE);
+        let (to_upstream, from_downstream) = mpsc::channel(TASK_BUFFER_SIZE);
+        let pipe_state = Arc::new(AtomicU8::new(PipeState::Active as u8));
+        let upstream_half =
+            proxy.proxy_handle_upstream(&mut client, to_downstream, from_downstream, pipe_state);
+        let request = to_upstream.send(HttpTask::Body(Some(Bytes::from(vec![b'q'; BODY])), true));
+        let origin = async {
+            upstream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n")
+                .await
+                .unwrap();
+            upstream.write_all(&[b'r'; BODY]).await.unwrap();
+            upstream.read_exact(&mut [0; BODY]).await.unwrap();
+        };
+        let downstream = async {
+            let mut received = 0;
+            while received < BODY {
+                if let Some(HttpTask::Body(Some(data), _)) = from_upstream.recv().await {
+                    received += data.len();
+                }
+            }
+        };
+        let all = async { tokio::join!(upstream_half, request, origin, downstream) };
+        let (reusable, ..) = time::timeout(Duration::from_secs(5), all)
+            .await
+            .expect("the two directions wait for each other");
+        assert!(reusable.unwrap(), "both messages were complete");
+    }
+
+    /// The request body still goes out while nobody takes the response from the pipe.
+    #[tokio::test]
+    async fn the_request_body_is_written_while_the_response_pipe_is_full() {
+        use tokio::io::AsyncReadExt;
+        const CHUNKS: usize = 100;
+        let proxy = HttpProxy::new(ResponseFilter101, Arc::new(ServerConf::default()));
+        let (mut client, upstream) = connected_upstream(&[("Content-Length", "100000")]).await;
+        let (to_downstream, from_upstream) = mpsc::channel(1);
+        let (to_upstream, from_downstream) = mpsc::channel(TASK_BUFFER_SIZE);
+        let pipe_state = Arc::new(AtomicU8::new(PipeState::Active as u8));
+        let upstream_half =
+            proxy.proxy_handle_upstream(&mut client, to_downstream, from_downstream, pipe_state);
+        let (mut origin_read, mut origin_write) = tokio::io::split(upstream);
+        let exchange = async {
+            let answer = async {
+                let head = b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n";
+                origin_write.write_all(head).await.unwrap();
+                // More than the pipe and the stream hold: this write stays blocked.
+                origin_write.write_all(&[b'r'; 1_000_000]).await
+            };
+            let upload = async {
+                for n in 1..=CHUNKS {
+                    let chunk = Bytes::from(vec![b'q'; 1000]);
+                    to_upstream
+                        .send(HttpTask::Body(Some(chunk), n == CHUNKS))
+                        .await
+                        .unwrap();
+                }
+            };
+            let arrival = async { origin_read.read_exact(&mut vec![0; CHUNKS * 1000]).await };
+            tokio::select! {
+                _ = answer => panic!("the response went through a full pipe"),
+                (_, received) = async { tokio::join!(upload, arrival) } => received.unwrap(),
+            }
+        };
+        tokio::select! {
+            res = upstream_half => panic!("the upstream half ended: {res:?}"),
+            received = time::timeout(Duration::from_secs(5), exchange) => {
+                received.expect("the request body waits for the response");
+            }
+        }
+        drop(from_upstream);
+    }
+
+    /// Bytes of an upgraded stream were lost: going on without them would corrupt it.
+    #[tokio::test]
+    async fn an_upgraded_write_that_times_out_ends_the_connection() {
+        let proxy = HttpProxy::new(ResponseFilter101, Arc::new(ServerConf::default()));
+        let (mut client, mut upstream) =
+            connected_upstream(&[("Upgrade", "websocket"), ("Connection", "Upgrade")]).await;
+        client.write_timeout = Some(Duration::from_millis(100));
+        upstream
+            .write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+            .await
+            .unwrap();
+        let (to_downstream, mut from_upstream) = mpsc::channel(TASK_BUFFER_SIZE);
+        let (to_upstream, from_downstream) = mpsc::channel(TASK_BUFFER_SIZE);
+        let pipe_state = Arc::new(AtomicU8::new(PipeState::Active as u8));
+        let upstream_half =
+            proxy.proxy_handle_upstream(&mut client, to_downstream, from_downstream, pipe_state);
+        let driver = async {
+            from_upstream.recv().await.expect("the 101");
+            let data = Some(Bytes::from(vec![b'q'; 10_000]));
+            to_upstream
+                .send(HttpTask::UpgradedBody(data, false))
+                .await
+                .unwrap();
+        };
+        let both = async { tokio::join!(upstream_half, driver) };
+        let (ended, ()) = time::timeout(Duration::from_secs(5), both)
+            .await
+            .expect("the connection stays open without the lost bytes");
+        assert_eq!(ended.unwrap_err().etype(), &WriteTimedout);
     }
 
     async fn read_until_head_end(stream: &mut tokio::io::DuplexStream) {

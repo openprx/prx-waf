@@ -22,14 +22,14 @@
 
 mod common;
 
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::sync::Arc;
 use std::time::Duration;
 
 use common::{
-    BROWSER_UA, DUPLEX_TARGET, Fallible, HOST, Origin, TUNNEL_TARGET, TURN_BYTES, TURNS_TARGET, TestResult,
-    budget_events, find, plain_engine, shipped_engine, start_proxy,
+    BROWSER_UA, DEAF_TARGET, Fallible, HOST, Origin, PUSH_RECEIPT, PUSH_TARGET, TUNNEL_TARGET, TURN_BYTES,
+    TURNS_TARGET, TestResult, budget_events, find, plain_engine, shipped_engine, start_proxy,
 };
 use waf_engine::WafEngine;
 
@@ -173,35 +173,29 @@ fn echo_in_bulk(port: u16, target: &str, total: usize) -> Fallible<usize> {
 /// against: the connection used to be cut there with a `413` written into the
 /// tunnel.
 ///
-/// The origin reads and writes independently. The relay stops reading the
-/// origin while a write to it is blocked, so an origin that in turn stops
-/// reading while its own write is blocked can stall the connection for good.
-/// That is a known defect of its own, shown by
-/// [`an_origin_that_echoes_in_turns_does_not_stall_the_relay`]; it says
-/// nothing about the ceiling, and here it would fail the test at random.
+/// The origin echoes on one thread, as many real ones do: it reads nothing
+/// while its own write is blocked.
 #[test]
 fn a_long_lived_connection_outlasts_the_body_ceiling() -> TestResult {
     const TOTAL: usize = 11 * 1024 * 1024;
     let (_origin, gateway) = start(&plain_engine()?)?;
-    let seen = echo_in_bulk(gateway.port, DUPLEX_TARGET, TOTAL)?;
+    let seen = echo_in_bulk(gateway.port, "/ws", TOTAL)?;
     assert_eq!(seen, TOTAL, "every byte came back");
     Ok(())
 }
 
-/// Fails today: the known limitation "a WebSocket connection can stall" of
-/// 0.4.0 (`CHANGELOG.md`). Remove the `ignore` with the fix.
+/// Neither side may have to read for the other one's sake.
 ///
 /// The client reads and writes independently; the origin reads one turn, then
 /// writes it back and reads nothing meanwhile. While it writes the first turn
 /// the client is already sending the second, which fills the buffers towards
-/// the origin. The relay then waits for that write and stops reading the
-/// origin, whose own write never ends. A turn is larger than all the socket
-/// buffers in between, so this needs no unlucky timing.
+/// the origin. The relay used to wait for that write without reading the
+/// origin, whose own write then never ended. A turn is larger than all the
+/// socket buffers in between, so this needs no unlucky timing.
 ///
 /// The same exchange without the gateway comes first: it completes, so the two
 /// endpoints do not block each other by themselves.
 #[test]
-#[ignore = "known stall in the relay: it stops reading one side while its write to that side is blocked"]
 fn an_origin_that_echoes_in_turns_does_not_stall_the_relay() -> TestResult {
     const TOTAL: usize = 2 * TURN_BYTES;
     let (origin, gateway) = start(&plain_engine()?)?;
@@ -209,6 +203,63 @@ fn an_origin_that_echoes_in_turns_does_not_stall_the_relay() -> TestResult {
     assert_eq!(direct, TOTAL, "every byte came back without the gateway");
     let relayed = echo_in_bulk(gateway.port, TURNS_TARGET, TOTAL).map_err(|e| format!("through the gateway: {e}"))?;
     assert_eq!(relayed, TOTAL, "every byte came back through the gateway");
+    Ok(())
+}
+
+/// The same for the other side: the origin pushes two turns and reads
+/// independently, the client reads one turn, then writes it back on one thread
+/// and reads nothing meanwhile. While the client writes the first turn the
+/// second fills the buffers towards it, so the relay's write to the client is
+/// blocked until the client has sent all of its turn.
+#[test]
+fn a_client_that_echoes_in_turns_does_not_stall_the_relay() -> TestResult {
+    fn echo_the_push(port: u16) -> TestResult {
+        let (mut stream, head) = upgrade_to(port, "GET", PUSH_TARGET, WEBSOCKET, "", b"")?;
+        assert!(head.starts_with("HTTP/1.1 101"), "the upgrade is accepted: {head}");
+        stream.set_write_timeout(Some(ECHO_TIMEOUT))?;
+        let mut turn = vec![0_u8; TURN_BYTES];
+        for n in 1..=2 {
+            stream
+                .read_exact(&mut turn)
+                .map_err(|e| format!("reading turn {n}: {e}"))?;
+            stream
+                .write_all(&turn)
+                .map_err(|e| format!("writing turn {n} back: {e}"))?;
+        }
+        let receipt = read_exactly(&mut stream, 1).map_err(|e| format!("the origin misses bytes: {e}"))?;
+        assert_eq!(receipt, [PUSH_RECEIPT], "the origin has every byte of both turns");
+        Ok(())
+    }
+    let (origin, gateway) = start(&plain_engine()?)?;
+    echo_the_push(origin.port).map_err(|e| format!("without the gateway: {e}"))?;
+    echo_the_push(gateway.port).map_err(|e| format!("through the gateway: {e}"))?;
+    Ok(())
+}
+
+/// `write_ms` on an upgraded connection: an origin that takes no more bytes
+/// ends the connection, with the log line and the counter of an upstream
+/// timeout. The relay used to drop the client's bytes and stay open.
+#[test]
+fn an_origin_that_never_reads_ends_the_connection_after_the_write_timeout() -> TestResult {
+    let origin = Origin::start()?;
+    let gateway = start_proxy(&plain_engine()?, origin.port, |proxy| {
+        proxy.upstream_timeouts.write = Some(Duration::from_millis(500));
+    })?;
+    let before = budget_events("upstream_timeout", "write")?;
+    let (mut stream, head) = upgrade_to(gateway.port, "GET", DEAF_TARGET, WEBSOCKET, "", b"")?;
+    assert!(head.starts_with("HTTP/1.1 101"), "the upgrade is accepted: {head}");
+    stream.set_write_timeout(Some(ECHO_TIMEOUT))?;
+    let chunk = vec![0x5a_u8; 64 * 1024];
+    let cut = (0..1024).find_map(|_| stream.write_all(&chunk).err());
+    let cut = cut.ok_or("64 MiB went to an origin that reads nothing")?;
+    assert!(
+        matches!(cut.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset),
+        "the gateway closes the connection: {cut}"
+    );
+    assert!(
+        budget_events("upstream_timeout", "write")? > before,
+        "the timeout is counted"
+    );
     Ok(())
 }
 

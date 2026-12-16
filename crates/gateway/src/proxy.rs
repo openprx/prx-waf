@@ -649,6 +649,19 @@ fn waf_answer_header(
     Ok(Box::new(response))
 }
 
+/// Whether the origin's response is already on its way to the client, so the
+/// WAF cannot answer this request any more.
+///
+/// An origin may answer while the request body is still arriving. A refusal
+/// written then would land inside the origin's response; the connection is cut
+/// instead, and the client sees an incomplete response.
+fn response_started(session: &Session) -> bool {
+    session
+        .response_written()
+        .is_some_and(|response| !response.status.is_informational())
+        || session.has_pending_downstream_proxy_tasks()
+}
+
 /// Write a response the WAF answers itself (B07); a `HEAD` gets the header
 /// only.
 async fn write_waf_answer(
@@ -1270,12 +1283,14 @@ impl ProxyHttp for WafProxy {
                 policy.max_total_bytes,
                 excerpt(&path),
             );
-            session
-                .write_response_header(refusal_response_header(413)?, false)
-                .await?;
-            session
-                .write_response_body(Some(Bytes::from_static(b"Payload Too Large")), true)
-                .await?;
+            if !response_started(session) {
+                session
+                    .write_response_header(refusal_response_header(413)?, false)
+                    .await?;
+                session
+                    .write_response_body(Some(Bytes::from_static(b"Payload Too Large")), true)
+                    .await?;
+            }
             return Err(pingora_core::Error::explain(
                 pingora_core::ErrorType::HTTPStatus(413),
                 "request body exceeds the WAF inspection ceiling",
@@ -1362,13 +1377,14 @@ impl ProxyHttp for WafProxy {
                         request_ctx.host,
                     );
                     let status_code = *status;
-                    let body_str = block_body.clone().unwrap_or_else(|| "Access Denied".to_string());
-
-                    session
-                        .write_response_header(block_response_header(status_code)?, false)
-                        .await?;
-                    let body_bytes = Bytes::from(body_str);
-                    session.write_response_body(Some(body_bytes), true).await?;
+                    if !response_started(session) {
+                        let body_str = block_body.clone().unwrap_or_else(|| "Access Denied".to_string());
+                        session
+                            .write_response_header(block_response_header(status_code)?, false)
+                            .await?;
+                        let body_bytes = Bytes::from(body_str);
+                        session.write_response_body(Some(body_bytes), true).await?;
+                    }
 
                     return Err(pingora_core::Error::explain(
                         pingora_core::ErrorType::HTTPStatus(status_code),
@@ -1384,9 +1400,11 @@ impl ProxyHttp for WafProxy {
                         excerpt(&request_ctx.path),
                         request_ctx.host,
                     );
-                    session
-                        .write_response_header(redirect_response_header(url)?, true)
-                        .await?;
+                    if !response_started(session) {
+                        session
+                            .write_response_header(redirect_response_header(url)?, true)
+                            .await?;
+                    }
 
                     return Err(pingora_core::Error::explain(
                         pingora_core::ErrorType::HTTPStatus(302),
@@ -1397,7 +1415,9 @@ impl ProxyHttp for WafProxy {
                     // The engine answers body-phase challenge matches with the
                     // non-interactive policy; written as given if it ever
                     // does not.
-                    write_waf_answer(session, *status, headers, body).await?;
+                    if !response_started(session) {
+                        write_waf_answer(session, *status, headers, body).await?;
+                    }
                     return Err(pingora_core::Error::explain(
                         pingora_core::ErrorType::HTTPStatus(*status),
                         "WAF answered the request",

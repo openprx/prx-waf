@@ -6,11 +6,11 @@
 # - A [patch.crates-io] entry whose version no longer matches the requirement
 #   is only warned about ("was not used in the crate graph") and recorded in
 #   the lock file as `[[patch.unused]]`. Checked in every lock file given.
-# - While the requirement is `0.9`, the vendored pingora-proxy 0.9.1 wins over
-#   every later 0.9.x release without a warning, so `cargo update` moves the
-#   other pingora crates and leaves pingora-proxy behind. Pingora releases its
-#   crates in lockstep, so the locked pingora-proxy must be the locked
-#   pingora-core version. Checked in the main lock file only: a lock file
+# - While the requirement is `0.9`, the vendored pingora-core and pingora-proxy
+#   0.9.1 win over every later 0.9.x release without a warning, so `cargo update`
+#   moves the other pingora crates and leaves these two behind. Pingora releases
+#   its crates in lockstep, so every locked pingora crate, vendored or not, must
+#   have the same version. Checked in the main lock file only: a lock file
 #   resolved afresh (the fuzz workspace has no committed one) would fail as soon
 #   as upstream publishes, while the committed one fails on the update itself.
 #
@@ -34,15 +34,19 @@ def unused_patches(path, lock):
 
 
 def pingora_mismatch(path, lock):
-    versions = {}
+    vendored, registry = set(), set()
     for package in lock.get("package", []):
-        versions.setdefault(package["name"], set()).add(package["version"])
-    proxy = sorted(versions.get("pingora-proxy", ()))
-    core = sorted(versions.get("pingora-core", ()))
-    if proxy != core:
+        if package["name"].startswith("pingora"):
+            versions = registry if "source" in package else vendored
+            versions.add((package["version"], package["name"]))
+    if len({version for version, _ in vendored | registry}) > 1:
+        listed = [
+            ", ".join(f"{name} {version}" for version, name in sorted(versions))
+            for versions in (vendored, registry)
+        ]
         return [
-            f"{path}: pingora-proxy {proxy} is not the pingora-core version {core}: "
-            "vendor/pingora-proxy stayed behind a pingora update"
+            f"{path}: the pingora crates are not one version: vendored {listed[0]}; "
+            f"from the registry {listed[1]}: a crate under vendor/ stayed behind a pingora update"
         ]
     return []
 

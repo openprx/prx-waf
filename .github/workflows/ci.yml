@@ -76,7 +76,7 @@ jobs:
 
       # The crates under vendor/ replace their registry releases through
       # [patch.crates-io], and cargo fails neither when one stops applying nor
-      # when pingora-proxy stays behind a pingora update (see the script). The
+      # when a pingora crate stays behind a pingora update (see the script). The
       # fuzz workspace patches them too and has no committed lock file, so
       # resolve one first.
       - name: Vendored patches in use
