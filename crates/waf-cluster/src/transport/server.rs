@@ -80,7 +80,7 @@ impl ClusterServer {
     }
 
     /// The QUIC server configuration: mTLS with the cluster CA.
-    fn server_config(&self) -> Result<quinn::ServerConfig> {
+    pub(super) fn server_config(&self) -> Result<quinn::ServerConfig> {
         let tls_config = self.build_tls_config()?;
         let quic_config = quinn::crypto::rustls::QuicServerConfig::try_from(tls_config)
             .map_err(|e| anyhow::anyhow!("QUIC server TLS config error: {e:?}"))?;
@@ -124,7 +124,7 @@ impl ClusterServer {
 }
 
 /// Accept inbound connections on `endpoint` until it closes.
-async fn accept_loop(endpoint: quinn::Endpoint, node_state: Arc<NodeState>) -> Result<()> {
+pub(super) async fn accept_loop(endpoint: quinn::Endpoint, node_state: Arc<NodeState>) -> Result<()> {
     while let Some(incoming) = endpoint.accept().await {
         let state = Arc::clone(&node_state);
         tokio::spawn(async move {

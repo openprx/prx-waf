@@ -7,6 +7,8 @@
 
 use std::sync::Arc;
 
+use rustls::pki_types::CertificateDer;
+
 use crate::crypto::ca::CertificateAuthority;
 use crate::crypto::node_cert::NodeCertificate;
 use crate::crypto::vote::{ClusterIdentity, EpochId};
@@ -26,10 +28,20 @@ impl TestPki {
         }
     }
 
+    /// The CA certificate (DER).
+    pub fn ca_der(&self) -> CertificateDer<'static> {
+        self.ca.cert_der().expect("CA DER")
+    }
+
+    /// Mint a node certificate under this CA.
+    pub fn node_cert(&self, node_id: &str) -> NodeCertificate {
+        NodeCertificate::generate(node_id, &self.ca, 365).expect("node cert")
+    }
+
     /// Mint a signing identity for `node_id` under this CA.
     pub fn identity(&self, node_id: &str) -> Arc<ClusterIdentity> {
-        let cert = NodeCertificate::generate(node_id, &self.ca, 365).expect("node cert");
-        let ca_der = self.ca.cert_der().expect("CA DER");
+        let cert = self.node_cert(node_id);
+        let ca_der = self.ca_der();
         Arc::new(ClusterIdentity::new(&cert.cert_pem, &cert.key_pem, &ca_der).expect("cluster identity"))
     }
 

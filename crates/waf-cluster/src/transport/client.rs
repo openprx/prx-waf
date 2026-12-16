@@ -5,6 +5,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use base64::Engine as _;
@@ -58,6 +59,10 @@ const fn ephemeral_bind_for(peer: SocketAddr) -> SocketAddr {
 const BACKOFF_MIN_MS: u64 = 500;
 /// Maximum reconnect back-off delay (ms).
 const BACKOFF_MAX_MS: u64 = 30_000;
+/// How long a link must have been up for its loss to start the back-off again.
+/// A link that is lost sooner counts as a failed attempt, so a peer that keeps
+/// accepting and dropping the link is still dialled less and less often.
+const STABLE_LINK: Duration = Duration::from_secs(10);
 
 /// QUIC mTLS client that maintains a persistent connection to one cluster peer.
 ///
@@ -83,6 +88,35 @@ enum LinkEnd {
     Closed,
     /// The seed is this node itself; stop dialling it.
     SelfDial,
+}
+
+/// The delays between connection attempts: doubled after every failure, up to
+/// [`BACKOFF_MAX_MS`], and started again by a link that was up and stable.
+struct Backoff {
+    next_ms: u64,
+}
+
+impl Backoff {
+    const fn new() -> Self {
+        Self {
+            next_ms: BACKOFF_MIN_MS,
+        }
+    }
+
+    const fn reset(&mut self) {
+        self.next_ms = BACKOFF_MIN_MS;
+    }
+
+    /// The delay (ms) before the next attempt, after one whose link was up for
+    /// `up_for`, or that never had a link.
+    fn after_failure(&mut self, up_for: Option<Duration>) -> u64 {
+        if up_for.is_some_and(|up| up >= STABLE_LINK) {
+            self.reset();
+        }
+        let delay_ms = self.next_ms;
+        self.next_ms = delay_ms.saturating_mul(2).min(BACKOFF_MAX_MS);
+        delay_ms
+    }
 }
 
 /// Per-connection state shared by the send and receive loops (B11).
@@ -214,11 +248,14 @@ impl ClusterClient {
 
     /// Establish one QUIC connection to the peer and run the control stream loop.
     ///
-    /// Returns how the link ended, or an error on failure.
+    /// Returns how the link ended, or an error on failure. `up_since` is set
+    /// once the link is authenticated and open, so that the caller can tell a
+    /// lost link from one that never came up.
     async fn connect_and_run(
         &self,
         node_state: &Arc<NodeState>,
         msg_rx: &mut mpsc::Receiver<ClusterMessage>,
+        up_since: &mut Option<Instant>,
     ) -> Result<LinkEnd> {
         let tls_config = self.build_tls_config()?;
         let quic_config = quinn::crypto::rustls::QuicClientConfig::try_from(tls_config)
@@ -281,6 +318,7 @@ impl ClusterClient {
 
         let (mut send, mut recv) = conn.open_bi().await.context("failed to open cluster control stream")?;
         let _registered = DialledLinkGuard::new(node_state, &auth_id, version);
+        *up_since = Some(Instant::now());
         let carried = drain_stale(msg_rx);
         let link = LinkState::new(version);
 
@@ -306,7 +344,8 @@ impl ClusterClient {
         }
     }
 
-    /// Connect to the peer and reconnect on failure with exponential back-off.
+    /// Connect to the peer and reconnect on failure with exponential back-off,
+    /// which starts again after a link that was up for [`STABLE_LINK`].
     ///
     /// Runs until the process exits — or, when the seed turns out to be this
     /// node itself, returns `Ok(())` so the task ends and its channel closes;
@@ -316,22 +355,24 @@ impl ClusterClient {
         node_state: Arc<NodeState>,
         mut msg_rx: mpsc::Receiver<ClusterMessage>,
     ) -> Result<()> {
-        let mut delay_ms = BACKOFF_MIN_MS;
+        let mut backoff = Backoff::new();
         loop {
-            match self.connect_and_run(&node_state, &mut msg_rx).await {
+            let mut up_since = None;
+            match self.connect_and_run(&node_state, &mut msg_rx, &mut up_since).await {
                 Ok(LinkEnd::SelfDial) => return Ok(()),
                 Ok(LinkEnd::Closed) => {
                     debug!(peer = %self.peer_addr, "Cluster peer closed cleanly; reconnecting");
-                    delay_ms = BACKOFF_MIN_MS;
+                    backoff.reset();
                 }
                 Err(e) => {
+                    // The loss of a link always ends up here: the stream fails.
+                    let delay_ms = backoff.after_failure(up_since.map(|since| since.elapsed()));
                     warn!(
                         peer = %self.peer_addr,
                         delay_ms,
                         "Cluster connection error: {e}; reconnecting"
                     );
-                    tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms)).await;
-                    delay_ms = delay_ms.saturating_mul(2).min(BACKOFF_MAX_MS);
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                 }
             }
         }
@@ -1117,6 +1158,68 @@ mod tests {
         let kept = drain_stale(&mut rx);
         assert_eq!(kept.len(), 1);
         assert!(matches!(kept.first(), Some(ClusterMessage::NodeLeave { .. })));
+    }
+
+    #[test]
+    fn a_stable_link_starts_the_backoff_again_and_a_short_one_does_not() {
+        let mut backoff = Backoff::new();
+        let unreachable: Vec<u64> = (0..8).map(|_| backoff.after_failure(None)).collect();
+        assert_eq!(unreachable, [500, 1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000]);
+
+        // The peer came back and stayed: its next loss is redialled at once.
+        assert_eq!(backoff.after_failure(Some(STABLE_LINK)), 500);
+        // Then it flaps: every link is lost again before it is stable.
+        let flap = Some(STABLE_LINK.saturating_sub(Duration::from_millis(1)));
+        let flapping: Vec<u64> = (0..7).map(|_| backoff.after_failure(flap)).collect();
+        assert_eq!(flapping, [1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000]);
+        assert_eq!(backoff.after_failure(Some(Duration::from_secs(3_600))), 500);
+    }
+
+    /// Serve `n` on a socket of its own until the returned endpoint is closed.
+    fn serve_node(n: &Arc<NodeState>, pki: &TestPki) -> quinn::Endpoint {
+        let cert = pki.node_cert(&n.node_id);
+        let server =
+            crate::transport::server::ClusterServer::new(peer_addr(), pki.ca_der(), cert.cert_pem, cert.key_pem);
+        let endpoint = quinn::Endpoint::server(
+            server.server_config().expect("server config"),
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+        )
+        .expect("endpoint");
+        tokio::spawn(crate::transport::server::accept_loop(endpoint.clone(), Arc::clone(n)));
+        endpoint
+    }
+
+    fn client_of(id: &str, peer: SocketAddr, pki: &TestPki) -> ClusterClient {
+        let cert = pki.node_cert(id);
+        ClusterClient::new(peer, id.to_string(), pki.ca_der(), cert.cert_pem, cert.key_pem)
+    }
+
+    /// The back-off only knows a link was up because `connect_and_run` says so
+    /// when it fails, which is how the loss of every link is reported.
+    #[tokio::test]
+    async fn a_lost_link_is_told_from_one_that_never_came_up() {
+        let pki = TestPki::new();
+        let (a, b) = (node("a"), node("b"));
+        let endpoint = serve_node(&b, &pki);
+        let addr = endpoint.local_addr().expect("address");
+        let (_tx, mut rx) = mpsc::channel(4);
+
+        // Refused: the seed is pinned to another node.
+        let mut up_since = None;
+        let pinned = client_of("a", addr, &pki).with_expected_peer("c".to_string());
+        assert!(pinned.connect_and_run(&a, &mut rx, &mut up_since).await.is_err());
+        assert!(up_since.is_none(), "a refused peer is not a link");
+
+        let closer = async {
+            while !a.has_dialled_link() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            endpoint.close(quinn::VarInt::from_u32(0), b"restart");
+        };
+        let client = client_of("a", addr, &pki);
+        let (ended, ()) = tokio::join!(client.connect_and_run(&a, &mut rx, &mut up_since), closer);
+        assert!(ended.is_err(), "a lost link is an error: {ended:?}");
+        assert!(up_since.is_some(), "the link was up");
     }
 
     #[test]
