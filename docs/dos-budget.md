@@ -2601,6 +2601,14 @@ stream's heartbeat interval; reach for `stream_exempt` only when you cannot,
 and understand that it reopens this section's DoS surface to anyone who asks
 for it by name.
 
+**Known limitation: a WebSocket connection can stall for good**, open but
+silent, when one endpoint does not read while its own write is blocked and
+several megabytes are in flight. `write_ms` alone does not end such a stall and
+loses the rest of the client's bytes; `write_ms` with `read_ms` (and
+`stream_exempt` off) closes a connection that stalled towards the origin, and
+idle WebSocket connections with it. Nothing here ends a stall towards the
+client.
+
 Scope is **global**, not per-host. The precise answer is per-host — a 2-second
 `read_ms` for an API backend and none for an SSE backend — but host records live
 in the database and the admin UI, so that is a schema and interface change;

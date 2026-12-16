@@ -18,7 +18,7 @@ a merge conflict that was committed to `main` with its markers intact. See
 
 ---
 
-## [0.4.0] — 2026-12-15
+## [0.4.0] — 2026-12-16
 
 This release fixes two command-injection detection vulnerabilities, each published as a GitHub Security Advisory and listed under Security below, and adds the management features that running the WAF for several teams needs: roles scoped per site with teams, OpenID Connect sign-in and optional two-person approval; an OpenAPI contract per site; rate-limit policies per route and verified identity; an interactive challenge; signed CRS rule packs installed without a restart; a certificate per name (SNI) with reload; declarative configuration with drift reports and a Helm chart; backup and restore; cluster policy generations with acknowledgement and rollback; and tuning tools for the OWASP CRS and the semantic lane. Every deployment of 0.3.2 or earlier should upgrade.
 
@@ -1044,6 +1044,26 @@ In detail:
   got from sending the request to relaying, most likely with a nearby origin on
   a busy or CPU-throttled host. pingora-proxy carries the fix upstream merged
   on its main branch (from cloudflare/pingora#1051) until a release does.
+
+### Known limitations
+
+- **A WebSocket connection can stall when several megabytes are in flight and
+  one endpoint does not read while its own write is blocked.** The connection
+  then stays open but silent for good: no more bytes pass, and by default no
+  timeout ends it. An origin or client that reads a message, writes the answer
+  and only then reads again can run into this once enough unanswered data has
+  piled up. Endpoints that read and write independently are not affected.
+  While the gateway waits for a write to one side to finish, it does not read
+  from that side, so each can end up waiting for the other. In our
+  measurements over loopback, connections with at most 4 MiB in flight did not
+  stall and some with up to 8 MiB did; other networks and socket buffer sizes
+  will give other figures. 0.3.2 behaves the same. The
+  `[proxy.upstream_timeouts]` settings help only in part. `write_ms` alone
+  does not help: the connection stays open and the rest of the client's bytes
+  are lost. `write_ms` together with `read_ms`, with `stream_exempt` off,
+  closes a connection that stalled towards the origin, but also closes
+  WebSocket connections that are idle for longer than `read_ms`. Neither ends
+  a stall towards the client. A fix is planned for a later release.
 
 ---
 

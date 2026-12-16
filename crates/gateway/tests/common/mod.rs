@@ -14,7 +14,7 @@
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use gateway::proxy::WafProxy;
@@ -286,7 +286,10 @@ pub fn head_value(head: &[u8], name: &str) -> Option<String> {
 /// An origin that records every request and answers by path:
 ///
 /// - an `Upgrade: websocket` request: `101` with the RFC 6455 handshake
-///   answer, then every byte it reads is echoed back until the client closes;
+///   answer, then every byte it reads is echoed back until the client closes,
+///   one read and one write at a time; on [`DUPLEX_TARGET`] it reads and writes
+///   independently, and on [`TURNS_TARGET`] it echoes in turns of
+///   [`TURN_BYTES`];
 /// - `/forged/…`, whatever the request: a `101` that does not complete a
 ///   WebSocket handshake (see [`forged_switch`]), then each later read is
 ///   recorded under [`TUNNEL_TARGET`] and answered as if it were HTTP;
@@ -363,7 +366,11 @@ fn serve_one(mut stream: TcpStream, log: &Mutex<Vec<Received>>) {
         return;
     }
     if upgrade {
-        echo_websocket(stream, &received.body);
+        match received.target().as_str() {
+            DUPLEX_TARGET => echo_duplex(stream, &received.body),
+            TURNS_TARGET => echo_in_turns(stream, &received.body),
+            _ => echo_websocket(stream, &received.body),
+        }
         return;
     }
     let reply = reply_for(&received);
@@ -433,12 +440,25 @@ fn forge_a_switch(mut stream: TcpStream, request: &Received, log: &Mutex<Vec<Rec
     }
 }
 
+/// The WebSocket upgrade target whose origin reads and writes independently.
+pub const DUPLEX_TARGET: &str = "/ws/duplex";
+
+/// The WebSocket upgrade target whose origin reads [`TURN_BYTES`], then writes
+/// them back, and reads nothing while it writes.
+pub const TURNS_TARGET: &str = "/ws/turns";
+
+/// One turn of [`TURNS_TARGET`]: more than the socket buffers on both sides of
+/// the gateway hold.
+pub const TURN_BYTES: usize = 64 * 1024 * 1024;
+
+/// The complete answer to the WebSocket handshake the tests send.
+const ACCEPT_WEBSOCKET: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+                                  Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
+
 /// Accept the upgrade, then echo every byte read (and any read before the
 /// switch) until the client closes.
 fn echo_websocket(mut stream: TcpStream, early: &[u8]) {
-    let switch = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
-                   Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
-    if stream.write_all(switch).is_err() || stream.write_all(early).is_err() {
+    if stream.write_all(ACCEPT_WEBSOCKET).is_err() || stream.write_all(early).is_err() {
         return;
     }
     let mut chunk = [0_u8; 16 * 1024];
@@ -452,6 +472,42 @@ fn echo_websocket(mut stream: TcpStream, early: &[u8]) {
             }
         }
     }
+}
+
+/// [`echo_websocket`] with the writes on a thread of their own, so this origin
+/// keeps reading while a write of its own is blocked.
+fn echo_duplex(stream: TcpStream, early: &[u8]) {
+    let Ok(mut writer) = stream.try_clone() else { return };
+    if writer.write_all(ACCEPT_WEBSOCKET).is_err() {
+        return;
+    }
+    let (echo, pending) = mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        for chunk in pending {
+            if writer.write_all(&chunk).is_err() {
+                return;
+            }
+        }
+    });
+    let mut input = early.chain(stream);
+    let mut chunk = [0_u8; 16 * 1024];
+    while let Ok(n) = input.read(&mut chunk) {
+        if n == 0 || echo.send(chunk.get(..n).unwrap_or_default().to_vec()).is_err() {
+            return;
+        }
+    }
+}
+
+/// Accept the upgrade, then read one turn of [`TURN_BYTES`] and write it back,
+/// on one thread, until the client closes.
+fn echo_in_turns(stream: TcpStream, early: &[u8]) {
+    let Ok(mut writer) = stream.try_clone() else { return };
+    if writer.write_all(ACCEPT_WEBSOCKET).is_err() {
+        return;
+    }
+    let mut input = early.chain(stream);
+    let mut turn = vec![0_u8; TURN_BYTES];
+    while input.read_exact(&mut turn).is_ok() && writer.write_all(&turn).is_ok() {}
 }
 
 fn reply_for(request: &Received) -> Vec<u8> {

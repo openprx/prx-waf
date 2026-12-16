@@ -28,8 +28,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::{
-    BROWSER_UA, Fallible, HOST, Origin, TUNNEL_TARGET, TestResult, budget_events, find, plain_engine, shipped_engine,
-    start_proxy,
+    BROWSER_UA, DUPLEX_TARGET, Fallible, HOST, Origin, TUNNEL_TARGET, TURN_BYTES, TURNS_TARGET, TestResult,
+    budget_events, find, plain_engine, shipped_engine, start_proxy,
 };
 use waf_engine::WafEngine;
 
@@ -132,22 +132,19 @@ fn a_five_byte_text_frame_is_echoed_without_waiting_for_a_window() -> TestResult
     Ok(())
 }
 
-/// Past the 10 MiB request-body ceiling, which upgraded bytes used to count
-/// against: the connection used to be cut there with a `413` written into the
-/// tunnel.
-#[test]
-fn a_long_lived_connection_outlasts_the_body_ceiling() -> TestResult {
-    const TOTAL: usize = 11 * 1024 * 1024;
+/// Open a WebSocket to `target` on `port`, send `total` bytes while a second
+/// thread reads the echo, and return how many came back. An echo or a write
+/// that makes no progress for [`ECHO_TIMEOUT`] is an error.
+fn echo_in_bulk(port: u16, target: &str, total: usize) -> Fallible<usize> {
     const CHUNK: usize = 64 * 1024;
-    let (_origin, gateway) = start(&plain_engine()?)?;
-    let (mut stream, head) = upgrade(gateway.port, "GET", "", b"")?;
+    let (mut stream, head) = upgrade_to(port, "GET", target, WEBSOCKET, "", b"")?;
     assert!(head.starts_with("HTTP/1.1 101"), "the upgrade is accepted: {head}");
 
     let mut reader = stream.try_clone()?;
     let echo = std::thread::spawn(move || -> Result<usize, String> {
         let mut seen = 0_usize;
         let mut buf = vec![0_u8; CHUNK];
-        while seen < TOTAL {
+        while seen < total {
             match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => seen = seen.saturating_add(n),
@@ -161,7 +158,7 @@ fn a_long_lived_connection_outlasts_the_body_ceiling() -> TestResult {
     stream.set_write_timeout(Some(ECHO_TIMEOUT))?;
     let chunk = vec![0x5a_u8; CHUNK];
     let mut written = Ok(());
-    for _ in 0..TOTAL / CHUNK {
+    for _ in 0..total / CHUNK {
         written = stream.write_all(&chunk);
         if written.is_err() {
             break;
@@ -169,7 +166,49 @@ fn a_long_lived_connection_outlasts_the_body_ceiling() -> TestResult {
     }
     let seen = echo.join().map_err(|_| "the echo reader panicked")??;
     written?;
+    Ok(seen)
+}
+
+/// Past the 10 MiB request-body ceiling, which upgraded bytes used to count
+/// against: the connection used to be cut there with a `413` written into the
+/// tunnel.
+///
+/// The origin reads and writes independently. The relay stops reading the
+/// origin while a write to it is blocked, so an origin that in turn stops
+/// reading while its own write is blocked can stall the connection for good.
+/// That is a known defect of its own, shown by
+/// [`an_origin_that_echoes_in_turns_does_not_stall_the_relay`]; it says
+/// nothing about the ceiling, and here it would fail the test at random.
+#[test]
+fn a_long_lived_connection_outlasts_the_body_ceiling() -> TestResult {
+    const TOTAL: usize = 11 * 1024 * 1024;
+    let (_origin, gateway) = start(&plain_engine()?)?;
+    let seen = echo_in_bulk(gateway.port, DUPLEX_TARGET, TOTAL)?;
     assert_eq!(seen, TOTAL, "every byte came back");
+    Ok(())
+}
+
+/// Fails today: the known limitation "a WebSocket connection can stall" of
+/// 0.4.0 (`CHANGELOG.md`). Remove the `ignore` with the fix.
+///
+/// The client reads and writes independently; the origin reads one turn, then
+/// writes it back and reads nothing meanwhile. While it writes the first turn
+/// the client is already sending the second, which fills the buffers towards
+/// the origin. The relay then waits for that write and stops reading the
+/// origin, whose own write never ends. A turn is larger than all the socket
+/// buffers in between, so this needs no unlucky timing.
+///
+/// The same exchange without the gateway comes first: it completes, so the two
+/// endpoints do not block each other by themselves.
+#[test]
+#[ignore = "known stall in the relay: it stops reading one side while its write to that side is blocked"]
+fn an_origin_that_echoes_in_turns_does_not_stall_the_relay() -> TestResult {
+    const TOTAL: usize = 2 * TURN_BYTES;
+    let (origin, gateway) = start(&plain_engine()?)?;
+    let direct = echo_in_bulk(origin.port, TURNS_TARGET, TOTAL).map_err(|e| format!("without the gateway: {e}"))?;
+    assert_eq!(direct, TOTAL, "every byte came back without the gateway");
+    let relayed = echo_in_bulk(gateway.port, TURNS_TARGET, TOTAL).map_err(|e| format!("through the gateway: {e}"))?;
+    assert_eq!(relayed, TOTAL, "every byte came back through the gateway");
     Ok(())
 }
 
