@@ -10,8 +10,16 @@
 #      node-c, no `Rejecting JoinRequest` for them), not from the peer count:
 #      a declared member that heartbeats is counted as a peer even when its join
 #      was rejected.
-#   2. Rule created on main (node-a) is synced to workers (node-b, node-c)
-#   3. Stopping node-a triggers election; a new main is elected
+#   2. The per-node certificate volumes: no worker holds the CA key or another
+#      node's key.
+#   3. node-a answers `GET /api/cluster/status` and holds the Main role.
+#   4. Rule sync: a custom rule made on node-a with `POST /api/custom-rules`
+#      blocks the matching request on both workers, `GET /api/cluster/policy` on
+#      node-a reports both in sync, and deleting the rule lets the request pass
+#      again. All nodes share one Postgres; see step 5 for what keeps a rule
+#      that a worker read from the database from passing this check.
+#   5. Stopping node-a triggers election; a new main is elected.
+#   6. node-a starts again and becomes healthy (its role is logged, not checked).
 #
 # Prerequisites:
 #   - cargo build --release (binary must exist at target/release/prx-waf)
@@ -215,6 +223,107 @@ wait_members() {
     return 1
 }
 
+# ── Rule sync ─────────────────────────────────────────────────────────────────
+
+SYNC_SITE="rulesync.test"
+SYNC_STATUS=418     # nothing else in the path answers this, so a block is the rule's
+SYNC_WAIT="${SYNC_WAIT:-30}"   # bounded wait (s); a worker also pulls every 5 s
+
+# Call the admin API of node-a: METHOD PATH [JSON body].
+node_a_api() {
+    if [ $# -gt 2 ]; then
+        auth_curl -sf --max-time 10 -X "$1" "$NODE_A_API$2" -H "Content-Type: application/json" -d "$3" 2>/dev/null
+    else
+        auth_curl -sf --max-time 10 -X "$1" "$NODE_A_API$2" 2>/dev/null
+    fi
+}
+
+# First string value of JSON field $1 on stdin.
+json_string() { grep -o "\"$1\":\"[^\"]*\"" | head -1 | cut -d'"' -f4 || true; }
+
+# Status that the proxy of worker $1 gives the request the test rule matches.
+# The compose file publishes no proxy port for the workers, so ask inside.
+worker_status() {
+    $COMPOSE_CMD -f "$COMPOSE_FILE" exec -T "$1" \
+        curl -s -o /dev/null -w 'status=%{http_code}' --max-time 5 \
+        -A 'Mozilla/5.0 (X11; Linux x86_64) rule-sync-check' -H "Host: $SYNC_SITE" \
+        'http://localhost:80/ui/index.html?m=rulesync.' 2>/dev/null \
+        | grep -o 'status=[0-9]*' | cut -d= -f2 || true
+}
+
+# Does node-a's policy view ($2) show worker $1 at the Main's state, in the
+# Main's current session, for every policy kind?
+worker_in_sync() {
+    local node
+    node="$(grep -o "\"node_id\":\"$1\"[^[]*" <<<"$2" | head -1 || true)"
+    grep -q '"session_current":true' <<<"$node" && grep -q '"in_sync":true' <<<"$node"
+}
+
+# Wait until both workers answer $1 and node-a reports them in sync; $2 says
+# what that shows. One PASS or FAIL per worker.
+wait_workers() {
+    local want="$1" what="$2" started=$SECONDS
+    local pending="node-b node-c" left w got policy sync
+
+    while :; do
+        policy="$(node_a_api GET /api/cluster/policy || true)"
+        left=""
+        for w in $pending; do
+            got="$(worker_status "$w")"
+            if [ "$got" = "$want" ] && worker_in_sync "$w" "$policy"; then
+                pass "$w: $what (status $got, in sync after $((SECONDS - started))s)"
+            else
+                left="$left $w"
+            fi
+        done
+        pending="$left"
+        [ -n "$pending" ] || return 0
+        [ "$((SECONDS - started))" -lt "$SYNC_WAIT" ] || break
+        sleep 1
+    done
+    for w in $pending; do
+        got="$(worker_status "$w")"
+        sync="not in sync"
+        if worker_in_sync "$w" "$policy"; then sync="in sync"; fi
+        fail "$w: not so within ${SYNC_WAIT}s: $what (status '${got:-none}', expected $want; $sync)"
+    done
+    return 1
+}
+
+test_rule_sync() {
+    local site_code rule_id
+
+    # Only the custom rule may decide: the bot and rate detectors would answer
+    # a client that polls.
+    site_code="$(node_a_api POST /api/hosts "{
+        \"host\":\"$SYNC_SITE\",\"port\":80,\"ssl\":false,\"guard_status\":true,
+        \"remote_host\":\"node-a\",\"remote_port\":9527,\"start_status\":true,\"log_only_mode\":false,
+        \"defense_config\":{\"bot\":false,\"cc\":false,\"scan\":false,\"sqli\":true,\"xss\":true,\"rce\":true,
+            \"sensitive\":true,\"dir_traversal\":true,\"owasp_set\":true}}" | json_string code)"
+    if [ -z "$site_code" ]; then
+        fail "POST /api/hosts on node-a returned no site code"
+        return 1
+    fi
+    wait_workers 200 "the request passes before the rule exists" || true
+
+    rule_id="$(node_a_api POST /api/custom-rules "{
+        \"host_code\":\"$site_code\",\"name\":\"e2e rule sync\",\"priority\":1,\"enabled\":true,
+        \"condition_op\":\"and\",\"action\":\"block\",\"action_status\":$SYNC_STATUS,
+        \"conditions\":[{\"field\":\"query\",\"operator\":\"contains\",\"value\":\"m=rulesync.\"}]}" \
+        | json_string id)"
+    if [ -z "$rule_id" ]; then
+        fail "POST /api/custom-rules on node-a returned no rule id"
+        return 1
+    fi
+    wait_workers "$SYNC_STATUS" "a rule created on node-a blocks the request" || true
+
+    if ! node_a_api DELETE "/api/custom-rules/$rule_id" >/dev/null; then
+        fail "DELETE /api/custom-rules/$rule_id on node-a failed"
+        return 1
+    fi
+    wait_workers 200 "deleting the rule on node-a lets the request pass again" || true
+}
+
 get_cluster_role() {
     cluster_status "$1" | grep -o '"role":"[^"]*"' | head -1 | cut -d'"' -f4 || echo "unknown"
 }
@@ -362,17 +471,18 @@ log ""
 
 # ── Step 5: Rule sync ─────────────────────────────────────────────────────────
 
-log "Step 5: Testing rule sync (create rule on main, verify on workers)..."
+log "Step 5: Testing rule sync (create and delete a rule on the main, ask the workers)..."
 
-# Not exercised. This step was written against `/api/v1/auth/login` and
-# `/api/v1/rules`, neither of which the admin API has; the custom-rule API is
-# `POST /api/custom-rules` with a `CreateCustomRule` body, and all three nodes
-# in docker-compose.cluster.yml share one Postgres, so "the rule is visible on
-# node-b" would be true with or without cluster sync. A rule-sync assertion
-# needs to read the workers' engine state (rules_version in
-# `/api/cluster/status`, or a request that the rule blocks) and is a separate
-# piece of work. Left as a visible note rather than a PASS.
-log "  Not exercised: the rule-sync step targets endpoints that do not exist (/api/v1/rules); see the comment in this script"
+# All three nodes use one Postgres, so a rule that a worker has in its own
+# listing proves nothing: the row is there with or without cluster sync. This
+# step asks the workers' proxies instead, and the order of the checks rules out
+# the copy a worker reads from the database:
+#   - it reads that copy once, at start. The rule is created after both workers
+#     are up, so it cannot have been in it.
+#   - it stops evaluating that copy once it has applied a sync of the Main's
+#     current session, which the first check here waits for ("in sync").
+# The deletion is the same check the other way round.
+test_rule_sync || true
 log ""
 
 # ── Step 6: Election test ─────────────────────────────────────────────────────

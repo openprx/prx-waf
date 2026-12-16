@@ -178,6 +178,11 @@ The Cluster section (sidebar) shows:
 ./tests/e2e-cluster.sh
 ```
 
+It starts the three nodes, checks the joins, the per-node key separation and the
+roles, checks that a custom rule made on the Main takes effect on both workers and
+stops doing so when it is deleted, and then stops the Main and expects a new one to
+be elected.
+
 ---
 
 ## Configuration Reference
