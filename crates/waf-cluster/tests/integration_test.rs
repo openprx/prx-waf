@@ -130,7 +130,7 @@ async fn two_node_heartbeat_exchange() {
     let (msg_tx, msg_rx) = mpsc::channel::<ClusterMessage>(64);
 
     let client = ClusterClient::new(
-        server_addr,
+        &server_addr,
         "node-b".to_string(),
         ca_der,
         node_b_cert.cert_pem,
@@ -196,7 +196,7 @@ async fn mtls_rejects_unknown_cert() {
 
     // Rogue client uses its own CA as trust anchor (so the server cert fails too)
     let rogue_client = ClusterClient::new(
-        server_addr,
+        &server_addr,
         "rogue".to_string(),
         rogue_ca_der,
         rogue_cert.cert_pem,

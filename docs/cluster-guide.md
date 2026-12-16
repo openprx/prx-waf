@@ -239,8 +239,13 @@ seeds       = ["node-a@[2001:db8::1]:16851"]   # brackets are required
 * `seeds` entries are resolved with `getaddrinfo`, so a bracketed IPv6 literal,
   an IPv4 literal or a hostname are all accepted. **Use the brackets.**
   Unbracketed `2001:db8::1:16851` is ambiguous with `host:port`; glibc happens
-  to split it at the last colon, other resolvers reject it and the seed is
-  skipped with a warning.
+  to split it at the last colon, other resolvers reject it and the seed stays
+  unreachable, with a warning.
+* A seed name is looked up before every connection attempt, so the nodes may
+  start in any order and a node may come back under another address. A name that
+  does not resolve is looked up again after 0.5 s, then less often, up to every
+  5 s; the log says so once, and again every hour. When the lookup of a name
+  that resolved before fails, the node dials its last known address.
 * The outbound QUIC socket binds to the address family of the seed being
   dialled — `0.0.0.0:0` for an IPv4 peer, `[::]:0` for an IPv6 one. Each seed
   gets its own client and its own socket, so a cluster whose members are split
@@ -505,7 +510,9 @@ firewall or private network to prevent external access.
 2. **Check seeds configuration:** Workers need at least one seed pointing to the main;
    failover needs a pinned seed for every other member. A WARN "Pinned cluster seed
    answered with another identity" means the address of a pinned seed reaches a
-   different node: fix the address.
+   different node: fix the address. A WARN "Cannot resolve cluster seed" names a
+   seed that the node's resolver does not know (yet): the node keeps trying and
+   logs "Cluster seed resolves now" when it succeeds.
 3. **Verify certificates:** All nodes must use certificates signed by the same CA.
    - `auto_generate = false` must point to cert files from `cert-init`
    - CA cert must be the same `cluster-ca.pem` across all nodes

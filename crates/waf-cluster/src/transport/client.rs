@@ -64,12 +64,22 @@ const BACKOFF_MAX_MS: u64 = 30_000;
 /// accepting and dropping the link is still dialled less and less often.
 const STABLE_LINK: Duration = Duration::from_secs(10);
 
+/// Longest delay (ms) between two lookups of a seed name that has never
+/// resolved. Shorter than [`BACKOFF_MAX_MS`]: a lookup is cheap, and the peer
+/// may be a container that starts seconds after this node.
+const RESOLVE_RETRY_MAX_MS: u64 = 5_000;
+/// How often an unresolved seed name is reported again.
+const UNRESOLVED_WARN_EVERY: Duration = Duration::from_secs(3_600);
+
 /// QUIC mTLS client that maintains a persistent connection to one cluster peer.
 ///
 /// Call [`ClusterClient::run_with_reconnect`] to start the client loop which
-/// will reconnect automatically with exponential back-off on failure.
+/// will reconnect automatically with exponential back-off on failure. The peer
+/// is looked up by name before every connection attempt, so it may start after
+/// this node and may come back under another address.
 pub struct ClusterClient {
-    peer_addr: SocketAddr,
+    /// `host:port` of the peer, as configured.
+    peer: String,
     node_id: String,
     /// DER-encoded cluster CA cert — used as the only trust anchor
     ca_cert_der: CertificateDer<'static>,
@@ -107,6 +117,13 @@ impl Backoff {
         self.next_ms = BACKOFF_MIN_MS;
     }
 
+    /// The delay (ms) before the next lookup of a name that has never resolved.
+    fn after_unresolved(&mut self) -> u64 {
+        let delay_ms = self.next_ms.min(RESOLVE_RETRY_MAX_MS);
+        self.next_ms = delay_ms.saturating_mul(2);
+        delay_ms
+    }
+
     /// The delay (ms) before the next attempt, after one whose link was up for
     /// `up_for`, or that never had a link.
     fn after_failure(&mut self, up_for: Option<Duration>) -> u64 {
@@ -117,6 +134,56 @@ impl Backoff {
         self.next_ms = delay_ms.saturating_mul(2).min(BACKOFF_MAX_MS);
         delay_ms
     }
+}
+
+/// What is known about the address of a seed, across connection attempts.
+#[derive(Default)]
+struct SeedAddress {
+    /// The last address the name resolved to.
+    last: Option<SocketAddr>,
+    /// When the current series of failed lookups was last reported.
+    warned_at: Option<Instant>,
+}
+
+impl SeedAddress {
+    /// The address to dial after a lookup of `peer` gave `found`, or `None`
+    /// when the name has never resolved.
+    ///
+    /// A failed lookup of a name that resolved before keeps the last address:
+    /// the link must survive an outage of the resolver. A series of failures
+    /// is reported once, and again every [`UNRESOLVED_WARN_EVERY`].
+    fn update(&mut self, peer: &str, found: std::io::Result<Option<SocketAddr>>) -> Option<SocketAddr> {
+        let reason = match found {
+            Ok(Some(addr)) => {
+                match self.last {
+                    Some(last) if last != addr => info!(peer, %last, %addr, "Cluster seed has a new address"),
+                    None if self.warned_at.is_some() => info!(peer, %addr, "Cluster seed resolves now"),
+                    _ => {}
+                }
+                self.last = Some(addr);
+                self.warned_at = None;
+                return self.last;
+            }
+            Ok(None) => "no addresses".to_string(),
+            Err(e) => e.to_string(),
+        };
+        if self.warned_at.is_none_or(|at| at.elapsed() >= UNRESOLVED_WARN_EVERY) {
+            self.warned_at = Some(Instant::now());
+            if let Some(last) = self.last {
+                warn!(peer, error = %reason, %last, "Cannot resolve cluster seed; using its last address");
+            } else {
+                warn!(peer, error = %reason, "Cannot resolve cluster seed; retrying in the background");
+            }
+        } else {
+            debug!(peer, error = %reason, "Cannot resolve cluster seed");
+        }
+        self.last
+    }
+}
+
+/// Look up a `host:port` seed with the system resolver.
+async fn lookup(peer: String) -> std::io::Result<Option<SocketAddr>> {
+    Ok(tokio::net::lookup_host(peer).await?.next())
 }
 
 /// Per-connection state shared by the send and receive loops (B11).
@@ -195,16 +262,16 @@ fn drain_stale(msg_rx: &mut mpsc::Receiver<ClusterMessage>) -> Vec<ClusterMessag
 }
 
 impl ClusterClient {
-    /// Create a new cluster client.
-    pub const fn new(
-        peer_addr: SocketAddr,
+    /// Create a client of `peer`: a `host:port` name or an address.
+    pub fn new(
+        peer: &impl ToString,
         node_id: String,
         ca_cert_der: CertificateDer<'static>,
         node_cert_pem: String,
         node_key_pem: String,
     ) -> Self {
         Self {
-            peer_addr,
+            peer: peer.to_string(),
             node_id,
             ca_cert_der,
             node_cert_pem,
@@ -246,13 +313,14 @@ impl ClusterClient {
         Ok(tls_config)
     }
 
-    /// Establish one QUIC connection to the peer and run the control stream loop.
+    /// Establish one QUIC connection to the peer at `peer_addr` and run the control stream loop.
     ///
     /// Returns how the link ended, or an error on failure. `up_since` is set
     /// once the link is authenticated and open, so that the caller can tell a
     /// lost link from one that never came up.
     async fn connect_and_run(
         &self,
+        peer_addr: SocketAddr,
         node_state: &Arc<NodeState>,
         msg_rx: &mut mpsc::Receiver<ClusterMessage>,
         up_since: &mut Option<Instant>,
@@ -262,13 +330,13 @@ impl ClusterClient {
             .map_err(|e| anyhow::anyhow!("QUIC client TLS config error: {e:?}"))?;
         let client_config = quinn::ClientConfig::new(Arc::new(quic_config));
 
-        let bind_addr = ephemeral_bind_for(self.peer_addr);
+        let bind_addr = ephemeral_bind_for(peer_addr);
         let mut endpoint = quinn::Endpoint::client(bind_addr)
             .with_context(|| format!("failed to bind QUIC client endpoint on {bind_addr}"))?;
         endpoint.set_default_client_config(client_config);
 
         let conn = endpoint
-            .connect(self.peer_addr, CLUSTER_SERVER_NAME)
+            .connect(peer_addr, CLUSTER_SERVER_NAME)
             .context("QUIC connect initiation failed")?
             .await
             .context("QUIC connect to cluster peer failed")?;
@@ -289,27 +357,24 @@ impl ClusterClient {
             conn.close(quinn::VarInt::from_u32(0), b"unexpected peer identity");
             if node_state.warn_allowed(&auth_id, "pinned_seed_mismatch") {
                 warn!(
-                    peer = %self.peer_addr,
+                    peer = %peer_addr,
                     expected,
                     authenticated = %auth_id,
                     "Pinned cluster seed answered with another identity; link closed"
                 );
             }
-            anyhow::bail!(
-                "pinned seed {} authenticated as '{auth_id}', expected '{expected}'",
-                self.peer_addr
-            );
+            anyhow::bail!("pinned seed {peer_addr} authenticated as '{auth_id}', expected '{expected}'");
         }
         // B11: an unpinned seed that resolves to this host is this node.
         if auth_id == node_state.node_id {
             conn.close(quinn::VarInt::from_u32(0), b"self-dial");
-            info!(peer = %self.peer_addr, "Cluster seed is this node itself; no longer dialling it");
+            info!(peer = %peer_addr, "Cluster seed is this node itself; no longer dialling it");
             return Ok(LinkEnd::SelfDial);
         }
 
         let version = link_version(&conn);
         info!(
-            peer = %self.peer_addr,
+            peer = %peer_addr,
             node_id = %self.node_id,
             authenticated = %auth_id,
             version = ?version,
@@ -340,7 +405,7 @@ impl ClusterClient {
         let state = Arc::clone(node_state);
         tokio::select! {
             r = send_loop(&mut send, msg_rx, &link, carried) => r.map(|()| LinkEnd::Closed),
-            r = recv_loop(&mut recv, &state, &auth_id, &link, self.peer_addr) => r.map(|()| LinkEnd::Closed),
+            r = recv_loop(&mut recv, &state, &auth_id, &link, peer_addr) => r.map(|()| LinkEnd::Closed),
         }
     }
 
@@ -353,22 +418,49 @@ impl ClusterClient {
     pub async fn run_with_reconnect(
         self,
         node_state: Arc<NodeState>,
-        mut msg_rx: mpsc::Receiver<ClusterMessage>,
+        msg_rx: mpsc::Receiver<ClusterMessage>,
     ) -> Result<()> {
+        self.run_with_lookup(node_state, msg_rx, lookup).await
+    }
+
+    /// [`Self::run_with_reconnect`] with the lookup of the peer's name given.
+    async fn run_with_lookup<F, Fut>(
+        self,
+        node_state: Arc<NodeState>,
+        mut msg_rx: mpsc::Receiver<ClusterMessage>,
+        mut lookup: F,
+    ) -> Result<()>
+    where
+        F: FnMut(String) -> Fut,
+        Fut: Future<Output = std::io::Result<Option<SocketAddr>>>,
+    {
         let mut backoff = Backoff::new();
+        let mut address = SeedAddress::default();
         loop {
+            let known = address.last.is_some();
+            let Some(peer_addr) = address.update(&self.peer, lookup(self.peer.clone()).await) else {
+                tokio::time::sleep(Duration::from_millis(backoff.after_unresolved())).await;
+                continue;
+            };
+            if !known {
+                // The waits so far were for the name, not for the peer.
+                backoff.reset();
+            }
             let mut up_since = None;
-            match self.connect_and_run(&node_state, &mut msg_rx, &mut up_since).await {
+            match self
+                .connect_and_run(peer_addr, &node_state, &mut msg_rx, &mut up_since)
+                .await
+            {
                 Ok(LinkEnd::SelfDial) => return Ok(()),
                 Ok(LinkEnd::Closed) => {
-                    debug!(peer = %self.peer_addr, "Cluster peer closed cleanly; reconnecting");
+                    debug!(peer = %peer_addr, "Cluster peer closed cleanly; reconnecting");
                     backoff.reset();
                 }
                 Err(e) => {
                     // The loss of a link always ends up here: the stream fails.
                     let delay_ms = backoff.after_failure(up_since.map(|since| since.elapsed()));
                     warn!(
-                        peer = %self.peer_addr,
+                        peer = %peer_addr,
                         delay_ms,
                         "Cluster connection error: {e}; reconnecting"
                     );
@@ -376,11 +468,6 @@ impl ClusterClient {
                 }
             }
         }
-    }
-
-    /// Peer address this client dials.
-    pub const fn peer_addr(&self) -> SocketAddr {
-        self.peer_addr
     }
 }
 
@@ -1189,7 +1276,7 @@ mod tests {
         endpoint
     }
 
-    fn client_of(id: &str, peer: SocketAddr, pki: &TestPki) -> ClusterClient {
+    fn client_of(id: &str, peer: &impl ToString, pki: &TestPki) -> ClusterClient {
         let cert = pki.node_cert(id);
         ClusterClient::new(peer, id.to_string(), pki.ca_der(), cert.cert_pem, cert.key_pem)
     }
@@ -1206,8 +1293,8 @@ mod tests {
 
         // Refused: the seed is pinned to another node.
         let mut up_since = None;
-        let pinned = client_of("a", addr, &pki).with_expected_peer("c".to_string());
-        assert!(pinned.connect_and_run(&a, &mut rx, &mut up_since).await.is_err());
+        let pinned = client_of("a", &addr, &pki).with_expected_peer("c".to_string());
+        assert!(pinned.connect_and_run(addr, &a, &mut rx, &mut up_since).await.is_err());
         assert!(up_since.is_none(), "a refused peer is not a link");
 
         let closer = async {
@@ -1216,10 +1303,118 @@ mod tests {
             }
             endpoint.close(quinn::VarInt::from_u32(0), b"restart");
         };
-        let client = client_of("a", addr, &pki);
-        let (ended, ()) = tokio::join!(client.connect_and_run(&a, &mut rx, &mut up_since), closer);
+        let client = client_of("a", &addr, &pki);
+        let (ended, ()) = tokio::join!(client.connect_and_run(addr, &a, &mut rx, &mut up_since), closer);
         assert!(ended.is_err(), "a lost link is an error: {ended:?}");
         assert!(up_since.is_some(), "the link was up");
+    }
+
+    fn unresolved() -> std::io::Result<Option<SocketAddr>> {
+        Err(std::io::Error::other("name or service not known"))
+    }
+
+    /// B's name does not resolve when A starts, then resolves, and after a
+    /// restart B has another address. A must reach it each time.
+    #[tokio::test]
+    async fn a_seed_is_dialled_once_it_resolves_and_at_its_new_address() {
+        let pki = TestPki::new();
+        let (a, b) = (node("a"), node("b"));
+        let (first, second) = (serve_node(&b, &pki), serve_node(&b, &pki));
+        let first_addr = first.local_addr().expect("address");
+        let second_addr = second.local_addr().expect("address");
+        assert_ne!(first_addr, second_addr);
+
+        let current = Arc::new(ParkingMutex::new(None));
+        let lookups = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let lookup = {
+            let (current, lookups) = (Arc::clone(&current), Arc::clone(&lookups));
+            move |peer: String| {
+                assert_eq!(peer, "node-b:16851", "the configured name is looked up");
+                lookups.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let found = *current.lock();
+                std::future::ready(found.map_or_else(unresolved, |addr| Ok(Some(addr))))
+            }
+        };
+        let (_tx, rx) = mpsc::channel(4);
+        let client = client_of("a", &"node-b:16851", &pki).with_expected_peer("b".to_string());
+        let dialler = tokio::spawn(client.run_with_lookup(Arc::clone(&a), rx, lookup));
+
+        let linked = async |want: bool| {
+            let reached = async {
+                while a.has_dialled_link() != want {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), reached)
+                .await
+                .unwrap_or_else(|_| panic!("has_dialled_link() did not become {want}"));
+        };
+
+        while lookups.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!a.has_dialled_link());
+        *current.lock() = Some(first_addr);
+        linked(true).await;
+        assert_eq!(first.open_connections(), 1);
+
+        *current.lock() = Some(second_addr);
+        first.close(quinn::VarInt::from_u32(0), b"restart");
+        linked(false).await;
+        linked(true).await;
+        assert_eq!(second.open_connections(), 1, "the new address is dialled");
+        dialler.abort();
+    }
+
+    #[test]
+    fn a_failed_lookup_keeps_the_last_address_and_is_reported_once() {
+        let (one, two) = (peer_addr(), SocketAddr::from(([127, 0, 0, 2], 16851)));
+        let mut seed = SeedAddress::default();
+        assert_eq!(seed.update("b:1", unresolved()), None);
+        let reported = seed.warned_at;
+        assert!(reported.is_some());
+        assert_eq!(seed.update("b:1", Ok(None)), None);
+        assert_eq!(seed.warned_at, reported, "the same outage is not reported again");
+
+        assert_eq!(seed.update("b:1", Ok(Some(one))), Some(one));
+        assert!(seed.warned_at.is_none(), "the next outage is a new one");
+        assert_eq!(seed.update("b:1", Ok(Some(two))), Some(two));
+        assert_eq!(
+            seed.update("b:1", unresolved()),
+            Some(two),
+            "dial the last known address"
+        );
+        assert!(seed.warned_at.is_some());
+    }
+
+    /// Seeds are resolved with `tokio::net::lookup_host`, which accepts a
+    /// bracketed v6 literal as well as a hostname.
+    #[tokio::test]
+    async fn seed_resolution_accepts_bracketed_ipv6_literals() {
+        assert_eq!(
+            lookup("[2001:db8::1]:16851".to_string()).await.ok().flatten(),
+            Some("[2001:db8::1]:16851".parse().expect("v6 seed"))
+        );
+        assert_eq!(
+            lookup("10.0.0.2:16851".to_string()).await.ok().flatten(),
+            Some("10.0.0.2:16851".parse().expect("v4 seed"))
+        );
+        // An unbracketed v6 literal is *resolver-dependent*: glibc's
+        // `getaddrinfo` splits at the last colon and happens to accept
+        // `2001:db8::1:16851`, other resolvers reject it. Do not assert which —
+        // assert only that it can never resolve to some *other* address, so an
+        // operator who omits the brackets is either served correctly or told
+        // by a warning, never silently pointed somewhere else.
+        if let Ok(Some(addr)) = lookup("2001:db8::1:16851".to_string()).await {
+            assert_eq!(addr, "[2001:db8::1]:16851".parse().expect("v6 seed"));
+        }
+    }
+
+    #[test]
+    fn an_unresolved_name_is_looked_up_at_least_every_five_seconds() {
+        let mut backoff = Backoff::new();
+        let delays: Vec<u64> = (0..7).map(|_| backoff.after_unresolved()).collect();
+        assert_eq!(delays, [500, 1_000, 2_000, 4_000, 5_000, 5_000, 5_000]);
     }
 
     #[test]

@@ -277,13 +277,9 @@ async fn run_services(
             debug!(seed = %seed.addr, "Skipping a seed pinned to this node itself");
             continue;
         }
-        // Resolve hostname+port to SocketAddr (supports DNS names used in docker etc.)
-        let Some(seed_addr) = resolve_seed_addr(&seed.addr).await else {
-            continue;
-        };
-
-        if seed_addr == listen_addr {
-            // Never dial ourselves.
+        if seed.addr.parse() == Ok(listen_addr) {
+            // Never dial ourselves. A name of this host is found out by the
+            // identity that answers (`ClusterClient`).
             continue;
         }
 
@@ -297,8 +293,10 @@ async fn run_services(
         // never received the last ElectionResult (H-12) — re-learns the Main
         // identity instead of never joining again.
 
+        // The client looks the name up before every attempt: a peer may start
+        // after this node, and may come back under another address.
         let mut client = ClusterClient::new(
-            seed_addr,
+            &seed.addr,
             node_state.node_id.clone(),
             ca_cert_der.clone(),
             node_cert.cert_pem.clone(),
@@ -311,7 +309,7 @@ async fn run_services(
         let state_clone = Arc::clone(&node_state);
         tokio::spawn(async move {
             if let Err(e) = client.run_with_reconnect(state_clone, rx).await {
-                tracing::error!("Cluster client for {seed_addr} failed: {e}");
+                tracing::error!("Cluster client for {} failed: {e}", seed.addr);
             }
         });
     }
@@ -566,22 +564,6 @@ fn validate_crypto_topology(config: &ClusterConfig) -> Result<()> {
     Ok(())
 }
 
-/// Resolve a seed address string (hostname:port or ip:port) to a `SocketAddr`.
-///
-/// Returns `None` and logs a warning if resolution fails or yields no addresses.
-async fn resolve_seed_addr(seed_str: &str) -> Option<SocketAddr> {
-    match tokio::net::lookup_host(seed_str).await {
-        Ok(mut addrs) => addrs.next().or_else(|| {
-            warn!(addr = %seed_str, "Cluster seed resolved to no addresses; skipping");
-            None
-        }),
-        Err(e) => {
-            warn!(addr = %seed_str, error = %e, "Cannot resolve cluster seed address; skipping");
-            None
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -626,29 +608,6 @@ mod tests {
         }
         // Unbracketed v6 is correctly refused rather than silently mis-parsed.
         assert!("2001:db8::1:16851".parse::<SocketAddr>().is_err());
-    }
-
-    /// Seeds are resolved with `tokio::net::lookup_host`, which accepts a
-    /// bracketed v6 literal as well as a hostname.
-    #[tokio::test]
-    async fn seed_resolution_accepts_bracketed_ipv6_literals() {
-        assert_eq!(
-            resolve_seed_addr("[2001:db8::1]:16851").await,
-            Some("[2001:db8::1]:16851".parse().expect("v6 seed"))
-        );
-        assert_eq!(
-            resolve_seed_addr("10.0.0.2:16851").await,
-            Some("10.0.0.2:16851".parse().expect("v4 seed"))
-        );
-        // An unbracketed v6 literal is *resolver-dependent*: glibc's
-        // `getaddrinfo` splits at the last colon and happens to accept
-        // `2001:db8::1:16851`, other resolvers reject it. Do not assert which —
-        // assert only that it can never resolve to some *other* address, so an
-        // operator who omits the brackets is either served correctly or skipped
-        // with a warning, never silently pointed somewhere else.
-        if let Some(addr) = resolve_seed_addr("2001:db8::1:16851").await {
-            assert_eq!(addr, "[2001:db8::1]:16851".parse().expect("v6 seed"));
-        }
     }
 
     /// A peer address survives the round trip the cluster actually performs:

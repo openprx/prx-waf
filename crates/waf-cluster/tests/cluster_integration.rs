@@ -152,7 +152,7 @@ async fn two_nodes_connect_and_exchange_heartbeat() {
     let (tx, rx) = mpsc::channel::<ClusterMessage>(16);
 
     let client = ClusterClient::new(
-        server_addr,
+        &server_addr,
         "integration-client".to_string(),
         ca_cert_der,
         client_cert.cert_pem,
@@ -605,7 +605,7 @@ async fn e2e_rule_sync_applied_only_from_authenticated_main() {
     let worker_state = make_signing_node_state("e2e-worker", minimal_config(client_addr), &pki);
     let (tx, rx) = mpsc::channel::<ClusterMessage>(16);
     let client = ClusterClient::new(
-        server_addr,
+        &server_addr,
         "e2e-worker".to_string(),
         ca_cert_der,
         worker_cert.cert_pem,
@@ -701,7 +701,7 @@ async fn e2e_forged_election_result_cannot_hijack_the_rule_registry() {
     let rogue_state = make_signing_node_state("rogue", minimal_config(free_addr()), &pki);
     let (tx, rx) = mpsc::channel::<ClusterMessage>(16);
     let client = ClusterClient::new(
-        victim_addr,
+        &victim_addr,
         "rogue".to_string(),
         ca_cert_der,
         rogue_cert.cert_pem,
@@ -812,7 +812,7 @@ async fn e2e_minority_usurper_cannot_forge_a_quorum() {
     let rogue_state = make_signing_node_state("rogue", rogue_cfg, &pki);
     let (tx, rx) = mpsc::channel::<ClusterMessage>(16);
     let client = ClusterClient::new(
-        victim_addr,
+        &victim_addr,
         "rogue".to_string(),
         ca_cert_der,
         rogue_cert.cert_pem,
@@ -935,7 +935,7 @@ async fn e2e_proven_quorum_installs_the_new_main() {
     let winner_state = make_signing_node_state("winner", winner_cfg, &pki);
     let (tx, rx) = mpsc::channel::<ClusterMessage>(16);
     let client = ClusterClient::new(
-        victim_addr,
+        &victim_addr,
         "winner".to_string(),
         ca_cert_der,
         winner_cert.cert_pem,
@@ -1050,7 +1050,7 @@ async fn e2e_worker_joins_main_with_a_token_and_syncs_rules() {
 
     let (tx, rx) = mpsc::channel::<ClusterMessage>(16);
     let client = ClusterClient::new(
-        main_addr,
+        &main_addr,
         "join-worker".to_string(),
         ca_cert_der,
         worker_cert.cert_pem,

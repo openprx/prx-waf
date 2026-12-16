@@ -73,7 +73,7 @@ fn rogue_link(pki: &TestPki, rogue: &Arc<NodeState>, target: SocketAddr) -> mpsc
     let (tx, rx) = mpsc::channel::<ClusterMessage>(64);
     let cert = pki.node_cert(&rogue.node_id);
     let client = ClusterClient::new(
-        target,
+        &target,
         rogue.node_id.clone(),
         pki.ca().cert_der().expect("CA DER"),
         cert.cert_pem,
@@ -1169,7 +1169,7 @@ async fn p9_self_dial_ends_the_client_task() {
     let (tx, rx) = mpsc::channel::<ClusterMessage>(8);
     a.add_peer_channel(tx.clone());
     let client = ClusterClient::new(
-        addr,
+        &addr,
         "a".to_string(),
         pki.ca().cert_der().expect("CA DER"),
         cert.cert_pem,
@@ -1977,7 +1977,7 @@ async fn p3_5_a_pinned_seed_answering_as_this_node_is_retried() {
     let a = bare_node(&pki, "a", &["a", "b"]);
     let cert = pki.node_cert("a");
     let client = ClusterClient::new(
-        mirror.addr,
+        &mirror.addr,
         "b".to_string(),
         pki.ca().cert_der().expect("CA DER"),
         cert.cert_pem,
