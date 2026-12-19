@@ -2601,18 +2601,20 @@ stream's heartbeat interval; reach for `stream_exempt` only when you cannot,
 and understand that it reopens this section's DoS surface to anyone who asks
 for it by name.
 
-**A connection does not stall because one endpoint stops reading while its own
-write is blocked.** For HTTP/1.1 (WebSocket included) and HTTP/2 clients, the
-request and the response are relayed independently: the gateway goes on reading
-a side while a write to that side is blocked, until its buffers for that
-direction are full (about 640 KiB towards the client and 450 KiB towards the
-origin). Each direction then waits for its own receiver only, so an exchange
-that completes between two endpoints directly also completes through the
-gateway. Two endpoints that both write and never read block each other with or
-without the gateway. That wait has no bound towards the client. Towards the
-origin `write_ms` bounds it; on an upgraded connection its expiry closes the
-connection and writes the `WARN` above, because the bytes that were not
-written are lost.
+**A connection does not stall in the proxy relay because one endpoint stops
+reading while its own write is blocked.** For HTTP/1.1 (WebSocket included) and
+HTTP/2 clients, the request and the response are relayed independently: the
+gateway goes on reading a side while a write to that side is blocked, until its
+buffers for that direction are full (about 640 KiB towards the client and
+450 KiB towards the origin). Each direction then waits for its own receiver
+only, so the proxy adds only bounded buffering rather than cross-direction
+blocking. Two endpoints that both write and never read still block each other,
+and an endpoint that stops reading while more bytes arrive than its OS TCP
+receive-buffer limit allows (such as Linux `net.ipv4.tcp_rmem`) can still wedge
+at the kernel TCP layer with or without the gateway. That wait has no bound
+towards the client. Towards the origin `write_ms` bounds it; on an upgraded
+connection its expiry closes the connection and writes the `WARN` above,
+because the bytes that were not written are lost.
 
 Scope is **global**, not per-host. The precise answer is per-host — a 2-second
 `read_ms` for an API backend and none for an SSE backend — but host records live

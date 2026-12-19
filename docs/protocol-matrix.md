@@ -32,7 +32,7 @@ never silently half-applied. Everything else in the table is supported.
 | Response cache | yes | yes | yes | One key space: an HTTPS client of any protocol hits a page another stored (`x-cache: HIT`). Plaintext HTTP/1.1 and h2c use the `http` scheme in the key |
 | Response-phase detectors (observe) | yes | yes | yes | Same checks, gate and windows |
 | Response-phase detectors (enforce) | 403, or the connection is cut when the head has already been sent | same | always 403 | HTTP/3 buffers the whole response, so nothing of a flagged response is sent |
-| Response relay | streamed | streamed | buffered | |
+| Response relay | streamed | streamed | buffered | HTTP/1.1 and HTTP/2 relay the request and response independently ([dos-budget.md](dos-budget.md) §5.1) |
 | WebSocket | yes | not offered | not offered | `Upgrade` exists only in HTTP/1.1; extended CONNECT (RFC 8441 / RFC 9220) is not served. The two directions do not wait for each other ([dos-budget.md](dos-budget.md) §5.1) |
 | ACME HTTP-01 | plaintext only | — | — | The challenge is plain HTTP by definition |
 | `GET /health` | 200 | 200 | 200 | Answered before routing |
