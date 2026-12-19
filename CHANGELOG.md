@@ -18,6 +18,63 @@ a merge conflict that was committed to `main` with its markers intact. See
 
 ---
 
+## [0.4.1] — 2026-12-19
+
+This patch release fixes the proxy relay stall for WebSocket, HTTP/1.1, and HTTP/2 connections when an endpoint writes before it reads, fixes cluster seed resolution and redial backoff so the Main reconnects to peers started later or moved to a new address, adds a live rule-sync check to `tests/e2e-cluster.sh`, and updates `wasmtime` to `48.0.12` to resolve three upstream advisories. There are no database migrations or breaking configuration changes; 0.4.0 and 0.4.1 nodes interoperate during rolling upgrades.
+
+### Security
+
+- **Updated `wasmtime` from `48.0.11` to `48.0.12`.** Addresses upstream advisories `RUSTSEC-2026-0691`, `RUSTSEC-2026-0692`, and `RUSTSEC-2026-0693` in the WebAssembly plugin runtime.
+
+### Fixed
+
+- **WebSocket, HTTP/1.1, and HTTP/2 connections no longer stall in the proxy
+  relay when an endpoint writes before it reads.** The proxy stopped reading a
+  side while a write to that side was blocked. An origin or a client that does
+  not read while its own write is blocked then waited for the proxy and the
+  proxy for it, and with more in flight than the buffers hold the connection
+  stayed open and silent for good. While 0.4.0's Known Limitations entry named
+  WebSocket only, ordinary HTTP/1.1 and HTTP/2 uploads whose origin streams its
+  response during the upload (or where the client finishes uploading before
+  reading the response) hit the same stall. The two directions are now relayed
+  independently, with the same bounded buffers as before, for WebSocket,
+  HTTP/1.1 and HTTP/2 clients (subject to the OS TCP receive-buffer limit on an
+  endpoint that stops reading, such as Linux `net.ipv4.tcp_rmem`). Two
+  behaviours change with it: an expired `[proxy.upstream_timeouts] write_ms`
+  now closes a WebSocket connection, where it used to drop the client's bytes
+  and leave the connection open; and a request body refused after the origin's
+  response has started cuts the connection, so that the refusal page cannot end
+  up inside that response.
+
+- **A cluster node connects to seeds whose names resolve only after it
+  started.** Seed names were looked up once, at startup, and a name that did
+  not resolve then was skipped for good. With `docker-compose.cluster.yml` the
+  Main starts first, so it never dialled its workers: its pushes did not reach
+  them, and rule and policy changes waited for the workers' periodic pull (5
+  seconds). A node now looks a seed up before every connection attempt. It
+  keeps trying a name that does not resolve, without filling the log, and it
+  follows a peer that comes back under another address, which used to take a
+  restart of every other node.
+
+- **A cluster node redials a lost peer after half a second again.** The delay
+  before a redial doubled with every lost link, up to 30 seconds, and nothing
+  took it back: a node whose peers had been restarted a few times waited 30
+  seconds after every later loss, however long the link had been healthy.
+  Until it reconnected, changes reached that peer through its periodic pull
+  only. A link that was up for 10 seconds now starts the delay at half a second
+  again. A peer whose links keep failing sooner is still dialled less and less
+  often.
+
+- **`tests/e2e-cluster.sh` tests rule sync.** Its header listed the check, but
+  the step only printed that it was not exercised, and the script still ended
+  with "ALL TESTS PASSED". It now creates a custom rule on the Main, requires
+  that the rule blocks the matching request on both workers and that
+  `GET /api/cluster/policy` reports both in sync, deletes the rule and requires
+  that the request passes again. The nodes share one database, so the step is
+  ordered such that a rule a worker read from the database cannot pass it.
+
+---
+
 ## [0.4.0] — 2026-12-16
 
 This release fixes two command-injection detection vulnerabilities, each published as a GitHub Security Advisory and listed under Security below, and adds the management features that running the WAF for several teams needs: roles scoped per site with teams, OpenID Connect sign-in and optional two-person approval; an OpenAPI contract per site; rate-limit policies per route and verified identity; an interactive challenge; signed CRS rule packs installed without a restart; a certificate per name (SNI) with reload; declarative configuration with drift reports and a Helm chart; backup and restore; cluster policy generations with acknowledgement and rollback; and tuning tools for the OWASP CRS and the semantic lane. Every deployment of 0.3.2 or earlier should upgrade.
