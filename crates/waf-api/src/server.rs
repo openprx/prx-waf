@@ -224,6 +224,9 @@ fn protected_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/approvals/{id}/approve", post(crate::approvals::approve))
         .route("/api/approvals/{id}/reject", post(crate::approvals::reject))
         .route("/api/approvals/{id}/cancel", post(crate::approvals::cancel))
+        // Unified change receipts across restarts and cluster nodes.
+        .route("/api/operations", get(crate::operations::list_operations))
+        .route("/api/operations/{id}", get(crate::operations::get_operation))
         // A09: the account writes above are refused on a cluster worker like
         // every admin write below; reads pass.
         .route_layer(middleware::from_fn_with_state(

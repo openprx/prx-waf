@@ -461,6 +461,9 @@ pub static ROUTES: &[RouteRule] = &[
     r("POST", "/api/approvals/{id}/cancel", P::Authenticated, Site::None),
     // Teams: a non-admin sees its own teams.
     r("GET", "/api/teams", P::Authenticated, Site::None),
+    // Change receipts: global roles see all, site roles see their sites only.
+    r("GET", "/api/operations", P::SiteRead, Site::None),
+    r("GET", "/api/operations/{id}", P::SiteRead, Site::None),
     // ── Sites ──
     r("GET", "/api/hosts", P::SiteRead, Site::None),
     r("POST", "/api/hosts", P::SiteCreate, Site::None),

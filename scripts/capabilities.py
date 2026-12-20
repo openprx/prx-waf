@@ -102,7 +102,7 @@ def render_block(manifest: dict) -> str:
         "",
         "| | |",
         "|---|---|",
-        f"| OWASP CRS pack | {crs['upstream'] or 'no pack.toml'}: {crs['declared']} rules declared,"
+        f"| OWASP CRS pack | {crs['upstream'] or 'no pack.toml'} ({crs.get('pack_type', 'full')}, {crs.get('pack_status', 'complete')}): {crs['declared']} rules declared,"
         f" {crs['compiled']} compiled ({crs['request_rules']} request, {crs['response_rules']} response),"
         f" {crs['rejected']} not enforced (listed by `GET /api/rules/registry`) |",
         f"| Lane 2 semantic rules | {lane2['rule_keys']} rule keys in {lane2['families']} attack families;"
@@ -110,6 +110,18 @@ def render_block(manifest: dict) -> str:
         f"| Lane 2 as shipped | {mode(lane2['configured'])} |",
         f"| Lane 2 without `[content_security]` | {mode(lane2['compiled_default'])} |",
     ]
+    protocols = manifest.get("protocols") or []
+    if protocols:
+        lines += [
+            "",
+            "| Protocol | Compiled | Enabled in default config | Notes |",
+            "|---|---|---|---|",
+        ]
+        for proto in protocols:
+            lines.append(
+                f"| `{proto['protocol']}` | {'yes' if proto['compiled'] else 'no'} |"
+                f" {'yes' if proto['enabled'] else 'no'} | {proto.get('notes') or ''} |"
+            )
     lines += [
         "",
         "Not finished (see [Feature status](#feature-status)):",

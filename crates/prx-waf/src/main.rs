@@ -1152,6 +1152,12 @@ fn build_manifest(config: &AppConfig, config_path: &str) -> anyhow::Result<waf_e
         config_path,
         &owasp,
         &content_security,
+    )
+    .with_build_provenance(
+        waf_api::build_info::BUILD_CHANNEL,
+        waf_api::build_info::GIT_DIRTY,
+        waf_api::build_info::UI_DIGEST,
+        waf_api::build_info::build_id(),
     ))
 }
 

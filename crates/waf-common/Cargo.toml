@@ -32,6 +32,8 @@ tracing = { workspace = true }
 parking_lot = { workspace = true }
 # Redaction of stored and exported event JSON (`privacy`).
 serde_json = { workspace = true }
+uuid = { workspace = true }
+chrono = { workspace = true }
 
 [lints]
 workspace = true

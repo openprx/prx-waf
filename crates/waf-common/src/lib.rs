@@ -10,6 +10,7 @@ pub mod features;
 pub mod metrics;
 pub mod net;
 pub mod notify;
+pub mod operations;
 pub mod privacy;
 pub mod rate_limit;
 pub mod rule_packs;

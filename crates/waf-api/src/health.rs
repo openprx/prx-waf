@@ -107,13 +107,32 @@ pub async fn readiness_detail(State(state): State<Arc<AppState>>) -> ApiResult<J
 /// configuration, without the commit.
 pub async fn system_manifest(State(state): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
     let (content_security, _) = state.engine.live_semantic_config();
+    let cluster_enabled = state.cluster_state.is_some();
+    let tls_serving = state.certs.is_some();
     let manifest = waf_engine::CapabilityManifest::build(
         crate::build_info::VERSION,
         crate::build_info::git_sha(),
         "running",
         &state.engine.owasp_check(),
         &content_security,
-    );
+    )
+    .with_build_provenance(
+        crate::build_info::BUILD_CHANNEL,
+        crate::build_info::GIT_DIRTY,
+        crate::build_info::UI_DIGEST,
+        crate::build_info::build_id(),
+    )
+    .with_live_context(waf_engine::LiveCapabilityContext {
+        proxy_serving: true,
+        tls_serving,
+        http2_serving: tls_serving,
+        http3_enabled: false,
+        http3_serving: false,
+        cluster_enabled,
+        cluster_serving: cluster_enabled,
+        wasm_enabled: false,
+        tunnels_connected: 0,
+    });
     Ok(Json(json!({ "success": true, "data": manifest })))
 }
 

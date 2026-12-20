@@ -23,6 +23,7 @@ pub mod notifications;
 pub mod notify_runtime;
 pub mod observations;
 pub mod oidc;
+pub mod operations;
 pub mod plugins;
 pub mod rate_limits;
 #[cfg(test)]

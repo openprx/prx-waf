@@ -53,6 +53,9 @@ pub async fn security_headers_middleware(req: Request<Body>, next: Next) -> impl
         "Referrer-Policy",
         HeaderValue::from_static("strict-origin-when-cross-origin"),
     );
+    if let Ok(build_id) = HeaderValue::from_str(&crate::build_info::build_id()) {
+        headers.insert("X-PRX-Build-Id", build_id);
+    }
 
     response
 }

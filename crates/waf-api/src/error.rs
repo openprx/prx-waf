@@ -33,6 +33,10 @@ pub enum ApiError {
     #[error("Conflict: {0}")]
     Conflict(String),
 
+    /// Structured optimistic-concurrency conflict with current version details.
+    #[error("Version conflict: {}", .0.message)]
+    VersionConflict(waf_common::operations::VersionConflict),
+
     /// The request is well-formed but the server cannot apply it. The message
     /// is authored by the handler and safe to return.
     #[error("Unprocessable: {0}")]
@@ -83,6 +87,18 @@ impl IntoResponse for ApiError {
             }
             Self::Conflict(msg) | Self::Storage(waf_storage::StorageError::Conflict(msg)) => {
                 (StatusCode::CONFLICT, msg.clone())
+            }
+            Self::VersionConflict(vc) => {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "error": vc.message,
+                        "conflict": vc,
+                        "current_version": vc.current_version,
+                        "expected_version": vc.expected_version,
+                    })),
+                )
+                    .into_response();
             }
             Self::Unprocessable(msg) => (StatusCode::UNPROCESSABLE_ENTITY, msg.clone()),
             Self::TooManyRequests(msg) => (StatusCode::TOO_MANY_REQUESTS, msg.clone()),

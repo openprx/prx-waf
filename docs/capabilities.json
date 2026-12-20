@@ -3,6 +3,9 @@
   "config_source": "configs/default.toml",
   "crs": {
     "upstream": "OWASP CRS v4.25.0",
+    "pack_type": "full",
+    "pack_status": "complete",
+    "pack_digest": "sha256:e194aaf6853a69044e7946704c288557eece403462934462a29615293d27afb7",
     "pack_declared": 297,
     "pack_request_rules": 235,
     "pack_response_rules": 59,
@@ -34,6 +37,178 @@
     "series_per_host": 29,
     "series_fixed": 482
   },
+  "capabilities": [
+    {
+      "key": "owasp_crs",
+      "name": "OWASP CRS rule engine",
+      "state": "enabled",
+      "compiled": true,
+      "configurable": true,
+      "enabled": true,
+      "serving": false,
+      "restricted": false,
+      "sync_mode": "independent"
+    },
+    {
+      "key": "lane2_semantic",
+      "name": "Lane 2 semantic detection",
+      "state": "enabled",
+      "compiled": true,
+      "configurable": true,
+      "enabled": true,
+      "serving": false,
+      "restricted": false,
+      "sync_mode": "independent"
+    },
+    {
+      "key": "custom_rules",
+      "name": "Custom rules (conditions and Rhai)",
+      "state": "enabled",
+      "compiled": true,
+      "configurable": true,
+      "enabled": true,
+      "serving": false,
+      "restricted": false,
+      "sync_mode": "independent"
+    },
+    {
+      "key": "rate_limiting",
+      "name": "Per-route and identity rate limiting",
+      "state": "enabled",
+      "compiled": true,
+      "configurable": true,
+      "enabled": true,
+      "serving": false,
+      "restricted": false,
+      "sync_mode": "with_parent"
+    },
+    {
+      "key": "interactive_challenge",
+      "name": "Interactive browser challenge",
+      "state": "configurable",
+      "compiled": true,
+      "configurable": true,
+      "enabled": false,
+      "serving": false,
+      "restricted": false,
+      "sync_mode": "with_parent",
+      "reason": "Enabled per site via challenge configuration."
+    },
+    {
+      "key": "api_schema",
+      "name": "OpenAPI contract validation",
+      "state": "configurable",
+      "compiled": true,
+      "configurable": true,
+      "enabled": false,
+      "serving": false,
+      "restricted": false,
+      "sync_mode": "independent",
+      "reason": "Enabled per site after importing an OpenAPI spec."
+    },
+    {
+      "key": "cluster_sync",
+      "name": "Cluster mTLS policy sync and leader failover",
+      "state": "configurable",
+      "compiled": true,
+      "configurable": true,
+      "enabled": false,
+      "serving": false,
+      "restricted": false,
+      "sync_mode": "independent",
+      "reason": "Disabled in standalone mode; enable [cluster] in configuration."
+    },
+    {
+      "key": "http3",
+      "name": "HTTP/3 (QUIC)",
+      "state": "configurable",
+      "compiled": true,
+      "configurable": true,
+      "enabled": false,
+      "serving": false,
+      "restricted": false,
+      "sync_mode": "node_local",
+      "reason": "Requires TLS certificates and [proxy] enable_http3 = true."
+    },
+    {
+      "key": "cluster_rate_limit_quota",
+      "name": "Cluster-wide rate-limit quotas",
+      "state": "restricted",
+      "compiled": true,
+      "configurable": false,
+      "enabled": false,
+      "serving": false,
+      "restricted": true,
+      "sync_mode": "independent",
+      "reason": "Per-node counters only until cluster quota coordinator is enabled."
+    },
+    {
+      "key": "wasm_plugins",
+      "name": "WASM plugins",
+      "state": "restricted",
+      "compiled": true,
+      "configurable": false,
+      "enabled": false,
+      "serving": false,
+      "restricted": true,
+      "sync_mode": "independent",
+      "reason": "Plugin request-path integration pending activation."
+    },
+    {
+      "key": "tunnels",
+      "name": "Reverse tunnels",
+      "state": "restricted",
+      "compiled": true,
+      "configurable": false,
+      "enabled": false,
+      "serving": false,
+      "restricted": true,
+      "sync_mode": "node_local",
+      "reason": "Managed tunnel forwarding pending activation."
+    }
+  ],
+  "protocols": [
+    {
+      "protocol": "http/1.1",
+      "compiled": true,
+      "configurable": true,
+      "enabled": true,
+      "serving": false,
+      "notes": "Plaintext and TLS reverse proxy, WebSocket Upgrade, SSE."
+    },
+    {
+      "protocol": "http/2",
+      "compiled": true,
+      "configurable": true,
+      "enabled": false,
+      "serving": false,
+      "notes": "TLS ALPN h2 when TLS listener is active; h2c on plaintext when enabled."
+    },
+    {
+      "protocol": "http/3",
+      "compiled": true,
+      "configurable": true,
+      "enabled": false,
+      "serving": false,
+      "notes": "QUIC listener over UDP when TLS certificates are available and enable_http3 = true."
+    },
+    {
+      "protocol": "websocket",
+      "compiled": true,
+      "configurable": true,
+      "enabled": true,
+      "serving": false,
+      "notes": "HTTP/1.1 Upgrade passthrough with connection limits and drain."
+    },
+    {
+      "protocol": "sse",
+      "compiled": true,
+      "configurable": true,
+      "enabled": true,
+      "serving": false,
+      "notes": "Incremental streaming across HTTP/1.1, HTTP/2, and HTTP/3."
+    }
+  ],
   "features": [
     {
       "key": "wasm_plugins",

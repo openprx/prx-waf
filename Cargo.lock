@@ -5699,6 +5699,7 @@ dependencies = [
  "argon2",
  "base64 0.23.1",
  "bytes",
+ "chrono",
  "parking_lot",
  "prometheus-client",
  "rand 0.8.8",
@@ -5710,6 +5711,7 @@ dependencies = [
  "toml",
  "tracing",
  "url",
+ "uuid",
 ]
 
 [[package]]

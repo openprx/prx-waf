@@ -8,6 +8,7 @@ pub mod erasure;
 pub mod error;
 pub mod export;
 pub mod models;
+pub mod operations;
 mod redaction;
 pub mod repo;
 pub mod retention;
@@ -25,6 +26,7 @@ pub use db::Database;
 pub use erasure::{DataDeletion, ErasableTable, EraseRequester, EraseSelector, ErasedTable};
 pub use error::StorageError;
 pub use export::{ExportCursor, ExportFormat, ExportKind, ExportRow};
+pub use operations::{NewChangeOperation, NewOutboxEntry, OperationFilter, OutboxRow, StoredOperationResponse};
 pub use retention::{
     DEFAULT_DELETE_BATCH_SIZE, RetentionConfig, RetentionTable, TableRetention, spawn_retention_pruner,
 };

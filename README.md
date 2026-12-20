@@ -50,10 +50,18 @@ What version 0.4.1 enforces with the shipped `configs/default.toml` (`prx-waf in
 
 | | |
 |---|---|
-| OWASP CRS pack | OWASP CRS v4.25.0: 297 rules declared, 294 compiled (235 request, 59 response), 3 not enforced (listed by `GET /api/rules/registry`) |
+| OWASP CRS pack | OWASP CRS v4.25.0 (full, complete): 297 rules declared, 294 compiled (235 request, 59 response), 3 not enforced (listed by `GET /api/rules/registry`) |
 | Lane 2 semantic rules | 115 rule keys in 10 attack families; 81 ship on, 34 off |
 | Lane 2 as shipped | enabled, `log_only`, `rollout_bps = 0`, 81 rule keys on |
 | Lane 2 without `[content_security]` | disabled, `log_only`, `rollout_bps = 0`, 81 rule keys on |
+
+| Protocol | Compiled | Enabled in default config | Notes |
+|---|---|---|---|
+| `http/1.1` | yes | yes | Plaintext and TLS reverse proxy, WebSocket Upgrade, SSE. |
+| `http/2` | yes | no | TLS ALPN h2 when TLS listener is active; h2c on plaintext when enabled. |
+| `http/3` | yes | no | QUIC listener over UDP when TLS certificates are available and enable_http3 = true. |
+| `websocket` | yes | yes | HTTP/1.1 Upgrade passthrough with connection limits and drain. |
+| `sse` | yes | yes | Incremental streaming across HTTP/1.1, HTTP/2, and HTTP/3. |
 
 Not finished (see [Feature status](#feature-status)):
 
@@ -471,9 +479,11 @@ naming it, and its writes answer `"applied": false`. A database site on the same
 hostname but another port is served on its own `host:port`; the bare hostname
 (ports 80 and 443) stays with the config-file site.
 
-**Cluster.** Site and backend changes are not pushed to cluster workers. A
-worker reads the sites and pools from the database when it starts, so restart
-the workers after changing a pool on the main.
+**Cluster.** Site, backend pool, and policy changes on the main node are pushed
+to cluster workers over mTLS via the transactional publish outbox and verified
+against per-node effective runtime digests (`GET /api/cluster/policy` and
+`GET /api/operations`). Local config-file overrides remain explicit and are
+reported as shadowed rather than silently marked consistent.
 
 ### Site TLS vs upstream TLS
 
