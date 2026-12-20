@@ -190,6 +190,22 @@ enum Commands {
         #[arg(long, default_value = "text")]
         format: String,
     },
+    /// Verify tenant ownership readiness across all database tables before or
+    /// after upgrading to multi-tenant mode
+    MigrateCheckTenants,
+    /// Run a reverse-tunnel origin connector that dials a WAF `/ws/tunnel`
+    /// endpoint and forwards post-WAF HTTP traffic to a local upstream
+    Connector {
+        /// WebSocket URL of the WAF tunnel endpoint (e.g. `<ws://waf:9090/ws/tunnel>`)
+        #[arg(long)]
+        url: String,
+        /// Tunnel bearer token (defaults to `PRX_WAF_TUNNEL_TOKEN` env var)
+        #[arg(long)]
+        token: Option<String>,
+        /// Pre-registered local upstream base URL (e.g. `<http://127.0.0.1:8080>`)
+        #[arg(long)]
+        upstream: String,
+    },
 }
 
 // ── Community sub-commands ────────────────────────────────────────────────────
@@ -722,6 +738,31 @@ fn main() -> anyhow::Result<()> {
                         dry_run,
                     },
                 ))?;
+        }
+        Commands::MigrateCheckTenants => {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(async {
+                    let db = Database::connect(&config.storage.database_url, 4).await?;
+                    db.migrate().await?;
+                    let report = db.check_tenant_migration_readiness().await?;
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                    if !report.ready {
+                        anyhow::bail!("tenant migration readiness check found unowned rows");
+                    }
+                    Ok::<(), anyhow::Error>(())
+                })?;
+        }
+        Commands::Connector { url, token, upstream } => {
+            let token = token
+                .or_else(|| std::env::var("PRX_WAF_TUNNEL_TOKEN").ok())
+                .filter(|t| !t.trim().is_empty())
+                .ok_or_else(|| anyhow::anyhow!("tunnel token required (--token or PRX_WAF_TUNNEL_TOKEN)"))?;
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?
+                .block_on(gateway::tunnel::run_connector(&url, &token, &upstream))?;
         }
     }
 
@@ -3212,6 +3253,7 @@ fn run_server(config: &AppConfig, taking_over: bool) -> anyhow::Result<()> {
             lb_registry: Arc::clone(&lb_registry),
             cache: response_cache.clone(),
             response_checks: Arc::clone(&response_checks),
+            tunnel_registry: Some(Arc::clone(&api_state.tunnel_registry)),
             ..gateway::http3::Http3Service::new(Arc::clone(&engine), Arc::clone(&router))
         };
         std::thread::spawn(move || {
@@ -3345,6 +3387,7 @@ fn run_server(config: &AppConfig, taking_over: bool) -> anyhow::Result<()> {
     proxy.acme_challenges = acme_challenges;
     proxy.lb_registry = lb_registry;
     proxy.cache = response_cache;
+    proxy.tunnel_registry = Some(Arc::clone(&api_state.tunnel_registry));
     proxy.trust_proxy_headers = config.proxy.trust_proxy_headers;
     proxy.smuggling_detection = config.proxy.smuggling_detection;
 
@@ -4904,10 +4947,15 @@ async fn init_async(config: &AppConfig) -> anyhow::Result<InitResult> {
         }
     }
 
-    // Phase 5: load WASM plugins from DB
+    // Phase 5: wire WASM plugin manager into WafEngine and load plugins from DB
+    engine.set_plugin_manager(Arc::clone(&api_state.plugin_manager));
     let plugins = db.list_wasm_plugins().await.unwrap_or_default();
     info!("Loading {} WASM plugins", plugins.len());
     for p in &plugins {
+        let failure_policy = waf_engine::plugins::PluginFailurePolicy::parse(&p.failure_policy).unwrap_or_default();
+        let max_memory_bytes =
+            usize::try_from(p.max_memory_bytes).unwrap_or(waf_engine::plugins::DEFAULT_MAX_MEMORY_BYTES);
+        let max_exec_ms = u32::try_from(p.max_exec_ms).unwrap_or(waf_engine::plugins::DEFAULT_MAX_EXEC_MS);
         if let Err(e) = api_state
             .plugin_manager
             .load(waf_engine::plugins::manager::LoadPluginParams {
@@ -4917,6 +4965,11 @@ async fn init_async(config: &AppConfig) -> anyhow::Result<InitResult> {
                 description: p.description.clone().unwrap_or_default(),
                 author: p.author.clone().unwrap_or_default(),
                 enabled: p.enabled,
+                host_codes: p.host_codes.clone(),
+                failure_policy,
+                max_memory_bytes,
+                max_exec_ms,
+                revision: p.revision,
                 wasm_bytes: &p.wasm_binary,
             })
             .await
@@ -4934,9 +4987,13 @@ async fn init_async(config: &AppConfig) -> anyhow::Result<InitResult> {
             id: t.id,
             name: t.name.clone(),
             token_hash: t.token_hash.clone(),
+            host_code: t.host_code.clone(),
             target_host: t.target_host.clone(),
             target_port: t.target_port as u16,
             enabled: t.enabled,
+            revoked: t.revoked_at.is_some(),
+            max_concurrent_streams: usize::try_from(t.max_concurrent_streams).unwrap_or(128),
+            request_timeout_ms: u64::try_from(t.request_timeout_ms).unwrap_or(30_000),
         };
         api_state.tunnel_registry.register(tunnel_cfg).await;
     }

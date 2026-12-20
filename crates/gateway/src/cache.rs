@@ -464,6 +464,34 @@ impl ResponseCache {
         }
     }
 
+    /// Build a tenant-scoped cache key so separate tenants can never share or
+    /// collide on cached responses.
+    #[must_use]
+    pub fn make_tenant_key(
+        tenant_id: &str,
+        scheme: &str,
+        method: &str,
+        host: &str,
+        port: u16,
+        path: &str,
+        query: &str,
+        bucket: EncodingBucket,
+    ) -> CacheKey {
+        let ae = bucket.as_str();
+        CacheKey {
+            text: format!("tenant={tenant_id}|{scheme}|{method}|{host}|{port}|{path}?{query}|ae={ae}"),
+            bucket,
+        }
+    }
+
+    /// Invalidate every cached entry belonging to `tenant_id` without touching
+    /// any other tenant's cached responses.
+    pub async fn flush_tenant(&self, tenant_id: &str) {
+        let prefix = format!("tenant={tenant_id}|");
+        let _ = self.inner.invalidate_entries_if(move |k, _| k.starts_with(&prefix));
+        self.inner.run_pending_tasks().await;
+    }
+
     /// Look up a cached response.  Returns `None` on miss.
     pub async fn get(&self, key: &CacheKey) -> Option<Arc<CachedResponse>> {
         let key = key.as_str();

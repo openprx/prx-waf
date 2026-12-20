@@ -38,6 +38,7 @@ pub mod state;
 pub mod static_files;
 pub mod stats;
 pub mod storage_ops;
+pub mod tenants;
 pub mod totp;
 pub mod tuning;
 pub mod tunnels;

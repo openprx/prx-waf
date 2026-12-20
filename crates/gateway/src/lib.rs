@@ -29,5 +29,8 @@ pub use response::{
 };
 pub use router::HostRouter;
 pub use ssl::{ChallengeStore, SslManager};
-pub use tunnel::{TunnelConfig, TunnelConnection, TunnelRegistry, TunnelStatus, generate_token, hash_token};
+pub use tunnel::{
+    FRAME_REQ_PREFIX, FRAME_RSP_PREFIX, TunnelConfig, TunnelConnection, TunnelForwardError, TunnelHttpRequest,
+    TunnelHttpResponse, TunnelRegistry, TunnelStatus, connector_execute_local, generate_token, hash_token,
+};
 pub use upstream_timeout::UpstreamTimeouts;

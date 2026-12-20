@@ -3147,10 +3147,18 @@ impl Database {
     pub async fn create_wasm_plugin(&self, req: CreateWasmPlugin) -> Result<WasmPluginRow, StorageError> {
         let id = Uuid::new_v4();
         let now = chrono::Utc::now();
+        let failure_policy = req.failure_policy.as_deref().unwrap_or("fail_open");
+        let max_memory_bytes = req.max_memory_bytes.unwrap_or(16 * 1024 * 1024);
+        let max_exec_ms = req.max_exec_ms.unwrap_or(50);
+        let sha256 = req
+            .sha256
+            .unwrap_or_else(|| waf_common::operations::sha256_hex(&req.wasm_binary));
         Ok(sqlx::query_as::<_, WasmPluginRow>(
             r"INSERT INTO wasm_plugins
-               (id, name, version, description, author, wasm_binary, enabled, config_json, created_at, updated_at)
-               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$9) RETURNING *",
+               (id, name, version, description, author, wasm_binary, enabled, config_json,
+                host_codes, failure_policy, max_memory_bytes, max_exec_ms, sha256, revision,
+                created_at, updated_at)
+               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,1,$14,$14) RETURNING *",
         )
         .bind(id)
         .bind(&req.name)
@@ -3163,8 +3171,41 @@ impl Database {
             req.config_json
                 .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::default())),
         )
+        .bind(&req.host_codes)
+        .bind(failure_policy)
+        .bind(max_memory_bytes)
+        .bind(max_exec_ms)
+        .bind(sha256)
         .bind(now)
         .fetch_one(&self.pool)
+        .await?)
+    }
+
+    pub async fn update_wasm_plugin_policy(
+        &self,
+        id: Uuid,
+        host_codes: &[String],
+        failure_policy: &str,
+        max_memory_bytes: i64,
+        max_exec_ms: i32,
+    ) -> Result<Option<WasmPluginRow>, StorageError> {
+        Ok(sqlx::query_as::<_, WasmPluginRow>(
+            r"UPDATE wasm_plugins
+                 SET host_codes = $2,
+                     failure_policy = $3,
+                     max_memory_bytes = $4,
+                     max_exec_ms = $5,
+                     revision = revision + 1,
+                     updated_at = NOW()
+               WHERE id = $1
+               RETURNING *",
+        )
+        .bind(id)
+        .bind(host_codes)
+        .bind(failure_policy)
+        .bind(max_memory_bytes)
+        .bind(max_exec_ms)
+        .fetch_optional(&self.pool)
         .await?)
     }
 
@@ -3203,30 +3244,69 @@ impl Database {
     }
 
     pub async fn get_tunnel_by_token_hash(&self, token_hash: &str) -> Result<Option<TunnelRow>, StorageError> {
-        Ok(
-            sqlx::query_as::<_, TunnelRow>("SELECT * FROM tunnels WHERE token_hash = $1 AND enabled = true")
-                .bind(token_hash)
-                .fetch_optional(&self.pool)
-                .await?,
+        Ok(sqlx::query_as::<_, TunnelRow>(
+            "SELECT * FROM tunnels WHERE token_hash = $1 AND enabled = true AND revoked_at IS NULL",
         )
+        .bind(token_hash)
+        .fetch_optional(&self.pool)
+        .await?)
     }
 
     pub async fn create_tunnel(&self, req: &CreateTunnel, token_hash: &str) -> Result<TunnelRow, StorageError> {
         let id = Uuid::new_v4();
         let now = chrono::Utc::now();
+        let max_streams = req.max_concurrent_streams.unwrap_or(128).clamp(1, 4096);
+        let timeout_ms = req.request_timeout_ms.unwrap_or(30_000).clamp(500, 300_000);
         Ok(sqlx::query_as::<_, TunnelRow>(
             r"INSERT INTO tunnels
-               (id, name, token_hash, target_host, target_port, enabled, status, created_at, updated_at)
-               VALUES ($1,$2,$3,$4,$5,$6,'disconnected',$7,$7) RETURNING *",
+               (id, name, token_hash, target_host, target_port, host_code, enabled, status,
+                max_concurrent_streams, request_timeout_ms, created_at, updated_at)
+               VALUES ($1,$2,$3,$4,$5,$6,$7,'disconnected',$8,$9,$10,$10) RETURNING *",
         )
         .bind(id)
         .bind(&req.name)
         .bind(token_hash)
         .bind(&req.target_host)
         .bind(req.target_port)
+        .bind(&req.host_code)
         .bind(req.enabled.unwrap_or(true))
+        .bind(max_streams)
+        .bind(timeout_ms)
         .bind(now)
         .fetch_one(&self.pool)
+        .await?)
+    }
+
+    pub async fn set_tunnel_enabled(&self, id: Uuid, enabled: bool) -> Result<Option<TunnelRow>, StorageError> {
+        Ok(sqlx::query_as::<_, TunnelRow>(
+            r"UPDATE tunnels
+                 SET enabled = $2,
+                     version = version + 1,
+                     updated_at = NOW()
+               WHERE id = $1 AND revoked_at IS NULL
+               RETURNING *",
+        )
+        .bind(id)
+        .bind(enabled)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    pub async fn revoke_tunnel(&self, id: Uuid, reason: Option<&str>) -> Result<Option<TunnelRow>, StorageError> {
+        Ok(sqlx::query_as::<_, TunnelRow>(
+            r"UPDATE tunnels
+                 SET enabled = FALSE,
+                     status = 'revoked',
+                     revoked_at = NOW(),
+                     revoked_reason = $2,
+                     version = version + 1,
+                     updated_at = NOW()
+               WHERE id = $1
+               RETURNING *",
+        )
+        .bind(id)
+        .bind(reason)
+        .fetch_optional(&self.pool)
         .await?)
     }
 

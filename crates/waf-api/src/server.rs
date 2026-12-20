@@ -54,7 +54,9 @@ const RULE_PACK_UPLOAD_MAX: usize = 10 * 1024 * 1024 + 64 * 1024;
 /// `[api_security] max_spec_bytes` (16 MiB) as a JSON string, plus slack.
 const API_SPEC_UPLOAD_MAX: usize = 2 * 16 * 1024 * 1024 + 64 * 1024;
 
-use crate::plugins::{WASM_UPLOAD_MAX, delete_plugin, disable_plugin, enable_plugin, list_plugins, upload_plugin};
+use crate::plugins::{
+    WASM_UPLOAD_MAX, delete_plugin, disable_plugin, enable_plugin, list_plugins, update_plugin, upload_plugin,
+};
 use crate::rules::{
     create_rule_override, delete_rule_override, list_rule_overrides, reload_rules_overrides, rules_registry,
     update_rule_override,
@@ -63,7 +65,9 @@ use crate::security::{admin_ip_check_middleware, list_audit_log, rate_limit_midd
 use crate::state::AppState;
 use crate::static_files::static_handler;
 use crate::stats::{stats_geo, stats_overview, stats_timeseries};
-use crate::tunnels::{create_tunnel, delete_tunnel, list_tunnels, ws_tunnel};
+use crate::tunnels::{
+    create_tunnel, delete_tunnel, disable_tunnel, enable_tunnel, list_tunnels, revoke_tunnel, ws_tunnel,
+};
 use crate::websocket::{ws_events, ws_logs};
 
 /// Build the Axum router with all API routes
@@ -366,12 +370,41 @@ fn protected_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
             "/api/plugins",
             post(upload_plugin).layer(DefaultBodyLimit::max(WASM_UPLOAD_MAX + 1024 * 1024)),
         )
-        .route("/api/plugins/{id}", delete(delete_plugin))
+        .route(
+            "/api/plugins/{id}",
+            put(update_plugin).delete(delete_plugin),
+        )
         .route("/api/plugins/{id}/enable", post(enable_plugin))
         .route("/api/plugins/{id}/disable", post(disable_plugin))
         // Tunnels
         .route("/api/tunnels", post(create_tunnel))
         .route("/api/tunnels/{id}", delete(delete_tunnel))
+        .route("/api/tunnels/{id}/enable", post(enable_tunnel))
+        .route("/api/tunnels/{id}/disable", post(disable_tunnel))
+        .route("/api/tunnels/{id}/revoke", post(revoke_tunnel))
+        // Multi-tenant lifecycle & isolation
+        .route(
+            "/api/tenants",
+            get(crate::tenants::list_tenants).post(crate::tenants::create_tenant),
+        )
+        .route(
+            "/api/tenants/migration-check",
+            get(crate::tenants::tenant_migration_check),
+        )
+        .route(
+            "/api/tenants/{id}",
+            get(crate::tenants::get_tenant)
+                .put(crate::tenants::update_tenant)
+                .delete(crate::tenants::delete_tenant),
+        )
+        .route(
+            "/api/tenants/{id}/members",
+            get(crate::tenants::list_tenant_members).post(crate::tenants::upsert_tenant_member),
+        )
+        .route(
+            "/api/tenants/{id}/members/{user_id}",
+            delete(crate::tenants::remove_tenant_member),
+        )
         // Cache flush
         .route("/api/cache", delete(cache_flush))
         .route("/api/cache/host/{host}", delete(cache_flush_host))

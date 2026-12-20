@@ -109,6 +109,15 @@ pub async fn system_manifest(State(state): State<Arc<AppState>>) -> ApiResult<Js
     let (content_security, _) = state.engine.live_semantic_config();
     let cluster_enabled = state.cluster_state.is_some();
     let tls_serving = state.certs.is_some();
+    let plugins = state.plugin_manager.list().await;
+    let wasm_enabled = plugins.iter().any(|p| p.enabled);
+    let tunnels_connected = state
+        .tunnel_registry
+        .list_status()
+        .await
+        .into_iter()
+        .filter(|t| t.connected)
+        .count();
     let manifest = waf_engine::CapabilityManifest::build(
         crate::build_info::VERSION,
         crate::build_info::git_sha(),
@@ -130,8 +139,8 @@ pub async fn system_manifest(State(state): State<Arc<AppState>>) -> ApiResult<Js
         http3_serving: false,
         cluster_enabled,
         cluster_serving: cluster_enabled,
-        wasm_enabled: false,
-        tunnels_connected: 0,
+        wasm_enabled,
+        tunnels_connected,
     });
     Ok(Json(json!({ "success": true, "data": manifest })))
 }

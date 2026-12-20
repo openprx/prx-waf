@@ -86,6 +86,9 @@ pub struct WafProxy {
     /// the safe answer to each (`[proxy] forward_client_host_headers = false`,
     /// `request_content_encoding = "refuse"`); see [`crate::request_hygiene`].
     pub request_hygiene: RequestHygiene,
+    /// Optional reverse-tunnel registry for sites routing through authorized
+    /// connector tunnels.
+    pub tunnel_registry: Option<Arc<crate::tunnel::TunnelRegistry>>,
 }
 
 /// Which authority `request_filter` routes on, or which refusal it owes.
@@ -123,6 +126,7 @@ impl WafProxy {
             response_checks: Arc::new(ResponseCheckSet::new()),
             upstream_timeouts: UpstreamTimeouts::default(),
             request_hygiene: RequestHygiene::default(),
+            tunnel_registry: None,
         }
     }
 
@@ -1222,6 +1226,82 @@ impl ProxyHttp for WafProxy {
             }
             // Miss: remember the key so the response phase can store the result.
             ctx.cache_key = Some(key);
+        }
+
+        // ── Authorized reverse-tunnel origin forwarding (D24) ─────────────────
+        if let Some(tunnels) = &self.tunnel_registry
+            && let Some(req_ctx) = ctx.request_ctx.as_ref()
+            && tunnels.tunnel_for_host(&req_ctx.host_config.code).await.is_some()
+        {
+            let mut body_bytes = Vec::new();
+            if req_ctx.content_length > 0 || req_ctx.headers.contains_key("transfer-encoding") {
+                const MAX_TUNNEL_BODY: usize = 1024 * 1024;
+                while body_bytes.len() < MAX_TUNNEL_BODY {
+                    match tokio::time::timeout(std::time::Duration::from_secs(5), session.read_request_body()).await {
+                        Ok(Ok(Some(chunk))) if !chunk.is_empty() => {
+                            let rem = MAX_TUNNEL_BODY.saturating_sub(body_bytes.len());
+                            let take = chunk.len().min(rem);
+                            if let Some(s) = chunk.get(..take) {
+                                body_bytes.extend_from_slice(s);
+                            }
+                            if req_ctx.content_length > 0
+                                && u64::try_from(body_bytes.len()).unwrap_or(u64::MAX) >= req_ctx.content_length
+                            {
+                                break;
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+            }
+            let path_and_query = if req_ctx.query.is_empty() {
+                req_ctx.path.clone()
+            } else {
+                format!("{}?{}", req_ctx.path, req_ctx.query)
+            };
+            let fwd_headers: Vec<(String, String)> =
+                req_ctx.headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            let tunnel_req = crate::tunnel::TunnelHttpRequest::from_parts(
+                req_ctx.req_id.clone(),
+                req_ctx.method.clone(),
+                path_and_query,
+                fwd_headers,
+                &body_bytes,
+            );
+            if let Some(result) = tunnels.forward_for_host(&req_ctx.host_config.code, tunnel_req).await {
+                match result {
+                    Ok(resp) => {
+                        let status = if (100..=599).contains(&resp.status) {
+                            resp.status
+                        } else {
+                            502
+                        };
+                        let mut header = ResponseHeader::build(status, None)?;
+                        for (k, v) in &resp.headers {
+                            let _ = header.append_header(k.clone(), v.clone());
+                        }
+                        let _ = header.insert_header("x-prx-tunnel", "forwarded");
+                        let resp_body = resp.decode_body().unwrap_or_default();
+                        session.write_response_header(Box::new(header), false).await?;
+                        session.write_response_body(Some(Bytes::from(resp_body)), true).await?;
+                        return Ok(true);
+                    }
+                    Err(err) => {
+                        let status = match err {
+                            crate::tunnel::TunnelForwardError::Timeout => 504,
+                            crate::tunnel::TunnelForwardError::Overloaded => 429,
+                            _ => 503,
+                        };
+                        warn!(host = %req_ctx.host_config.code, error = %err, "Tunnel forwarding failed");
+                        let header = ResponseHeader::build(status, None)?;
+                        session.write_response_header(Box::new(header), false).await?;
+                        session
+                            .write_response_body(Some(Bytes::from(format!("Tunnel unavailable: {err}"))), true)
+                            .await?;
+                        return Ok(true);
+                    }
+                }
+            }
         }
 
         Ok(false)

@@ -78,6 +78,11 @@ async fn manager_loads_valid_and_refuses_invalid_upload() {
         description: String::new(),
         author: String::new(),
         enabled: true,
+        host_codes: Vec::new(),
+        failure_policy: waf_engine::plugins::PluginFailurePolicy::FailOpen,
+        max_memory_bytes: waf_engine::plugins::DEFAULT_MAX_MEMORY_BYTES,
+        max_exec_ms: waf_engine::plugins::DEFAULT_MAX_EXEC_MS,
+        revision: 1,
         wasm_bytes: bytes,
     };
     assert!(mgr.load(mk(b"not wasm")).await.is_err());

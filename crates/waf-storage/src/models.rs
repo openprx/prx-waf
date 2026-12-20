@@ -1101,6 +1101,7 @@ pub struct UpdateNotificationConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct WasmPluginRow {
     pub id: Uuid,
+    pub tenant_id: Uuid,
     pub name: String,
     pub version: String,
     pub description: Option<String>,
@@ -1108,6 +1109,12 @@ pub struct WasmPluginRow {
     pub wasm_binary: Vec<u8>,
     pub enabled: bool,
     pub config_json: serde_json::Value,
+    pub host_codes: Vec<String>,
+    pub failure_policy: String,
+    pub max_memory_bytes: i64,
+    pub max_exec_ms: i32,
+    pub sha256: Option<String>,
+    pub revision: i64,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -1122,6 +1129,16 @@ pub struct CreateWasmPlugin {
     pub wasm_binary: Vec<u8>,
     pub enabled: Option<bool>,
     pub config_json: Option<serde_json::Value>,
+    #[serde(default)]
+    pub host_codes: Vec<String>,
+    #[serde(default)]
+    pub failure_policy: Option<String>,
+    #[serde(default)]
+    pub max_memory_bytes: Option<i64>,
+    #[serde(default)]
+    pub max_exec_ms: Option<i32>,
+    #[serde(default)]
+    pub sha256: Option<String>,
 }
 
 // ─── Phase 5: Tunnels ─────────────────────────────────────────────────────────
@@ -1130,12 +1147,21 @@ pub struct CreateWasmPlugin {
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct TunnelRow {
     pub id: Uuid,
+    pub tenant_id: Uuid,
     pub name: String,
     pub token_hash: String,
     pub target_host: String,
     pub target_port: i32,
+    pub host_code: Option<String>,
     pub enabled: bool,
     pub status: String,
+    pub revoked_at: Option<DateTime<Utc>>,
+    pub revoked_reason: Option<String>,
+    pub max_concurrent_streams: i32,
+    pub request_timeout_ms: i32,
+    pub active_streams: i32,
+    pub last_error: Option<String>,
+    pub version: i64,
     pub last_seen: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -1149,7 +1175,13 @@ pub struct CreateTunnel {
     pub token: String,
     pub target_host: String,
     pub target_port: i32,
+    #[serde(default)]
+    pub host_code: Option<String>,
     pub enabled: Option<bool>,
+    #[serde(default)]
+    pub max_concurrent_streams: Option<i32>,
+    #[serde(default)]
+    pub request_timeout_ms: Option<i32>,
 }
 
 // ─── Phase 5: Audit Log ───────────────────────────────────────────────────────

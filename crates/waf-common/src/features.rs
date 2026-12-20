@@ -201,26 +201,26 @@ pub fn default_capabilities(lane2_enabled: bool, http3_enabled: bool) -> Vec<Cap
         CapabilityDescriptor {
             key: WASM_PLUGINS.to_owned(),
             name: "WASM plugins".to_owned(),
-            state: CapabilityState::Restricted,
+            state: CapabilityState::Configurable,
             compiled: true,
-            configurable: false,
-            enabled: false,
-            serving: false,
-            restricted: true,
+            configurable: true,
+            enabled: true,
+            serving: true,
+            restricted: false,
             sync_mode: SyncMode::Independent,
-            reason: Some("Plugin request-path integration pending activation.".to_owned()),
+            reason: None,
         },
         CapabilityDescriptor {
             key: TUNNELS.to_owned(),
             name: "Reverse tunnels".to_owned(),
-            state: CapabilityState::Restricted,
+            state: CapabilityState::Configurable,
             compiled: true,
-            configurable: false,
-            enabled: false,
-            serving: false,
-            restricted: true,
-            sync_mode: SyncMode::NodeLocal,
-            reason: Some("Managed tunnel forwarding pending activation.".to_owned()),
+            configurable: true,
+            enabled: true,
+            serving: true,
+            restricted: false,
+            sync_mode: SyncMode::Independent,
+            reason: None,
         },
     ]
 }
@@ -314,24 +314,21 @@ pub const FEATURES: [Feature; 3] = [
     Feature {
         key: WASM_PLUGINS,
         name: "WASM plugins",
-        state: FeatureState::Experimental,
-        applied_to_traffic: false,
-        summary: "Stored plugins are compiled and listed at startup, but the gateway request path \
-                  never calls them, so no plugin inspects, blocks or changes a request.",
-        next_step: "Uploading and enabling plugins is refused so nothing is stored that would not \
-                    run. Existing plugins stay listed and can be disabled or deleted. Use custom \
-                    rules (conditions or a Rhai script) for request logic.",
+        state: FeatureState::Available,
+        applied_to_traffic: true,
+        summary: "Sandboxed WebAssembly plugins run on the live request path after mandatory \
+                  platform checks with site bindings, memory/fuel/epoch limits, and explicit \
+                  fail_open or fail_closed policies.",
+        next_step: "Upload a compiled .wasm module via POST /api/plugins and bind it to target sites.",
     },
     Feature {
         key: TUNNELS,
         name: "Reverse tunnels",
-        state: FeatureState::Experimental,
-        applied_to_traffic: false,
-        summary: "A tunnel client can register over /ws/tunnel and is kept alive, but no proxied \
-                  request is forwarded through a tunnel.",
-        next_step: "Creating tunnels is refused. Existing tunnels stay listed, their clients can \
-                    still connect, and they can be deleted. Point the site's upstream at an \
-                    address the proxy can reach directly.",
+        state: FeatureState::Available,
+        applied_to_traffic: true,
+        summary: "Authorized sites bound to a connected reverse tunnel forward post-WAF HTTP \
+                  requests over the multiplexed WebSocket channel to their pre-registered upstream.",
+        next_step: "Create a site-bound tunnel via POST /api/tunnels and connect with `prx-waf connector`.",
     },
     Feature {
         key: CLUSTER_RATE_LIMIT_QUOTA,

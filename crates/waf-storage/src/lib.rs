@@ -14,6 +14,7 @@ pub mod repo;
 pub mod retention;
 pub mod semantic_tuning;
 pub mod snapshot;
+pub mod tenants;
 pub mod tuning;
 
 pub use access::{Approval, NewApproval, SiteRowTable, StoredGrants, Team, TeamMember, TeamSite};

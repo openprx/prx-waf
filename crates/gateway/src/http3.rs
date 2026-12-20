@@ -399,6 +399,8 @@ pub struct Http3Service {
     /// How responses are inspected: `PRXWAF_RESPONSE_INSPECT_*`, as on the
     /// Pingora path ([`response_inspection_policy`]).
     pub response_policy: ResponseInspectionPolicy,
+    /// Optional reverse-tunnel registry for sites forwarding through a tunnel connector.
+    pub tunnel_registry: Option<Arc<crate::tunnel::TunnelRegistry>>,
 }
 
 impl Http3Service {
@@ -416,6 +418,7 @@ impl Http3Service {
             cache: None,
             response_checks: Arc::new(ResponseCheckSet::new()),
             response_policy: *response_inspection_policy(),
+            tunnel_registry: None,
         }
     }
 }
@@ -1241,6 +1244,65 @@ where
         && let Some(hit) = cache.get(key).await
     {
         return respond_cached(&mut stream, &hit, outcome).await;
+    }
+
+    // ── Site-bound reverse tunnel forwarding (after WAF inspection) ─────────
+    if let Some(tunnels) = &service.tunnel_registry {
+        let fwd_headers: Vec<(String, String)> = request_ctx
+            .headers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let tunnel_req = crate::tunnel::TunnelHttpRequest::from_parts(
+            request_ctx.req_id.clone(),
+            request_ctx.method.clone(),
+            path_and_query.clone(),
+            fwd_headers,
+            &body_buf,
+        );
+        if let Some(tunnel_result) = tunnels.forward_for_host(&host_config.code, tunnel_req).await {
+            match tunnel_result {
+                Ok(resp) => {
+                    let status = http::StatusCode::from_u16(resp.status).unwrap_or(http::StatusCode::BAD_GATEWAY);
+                    let resp_body = resp.decode_body().unwrap_or_default();
+                    let mut builder = http::Response::builder()
+                        .status(status)
+                        .header("content-length", resp_body.len().to_string())
+                        .header("x-prx-tunnel", "forwarded");
+                    for (name, value) in &resp.headers {
+                        if is_hop_by_hop(name) || name.eq_ignore_ascii_case("content-length") {
+                            continue;
+                        }
+                        builder = builder.header(name.as_str(), value.as_str());
+                    }
+                    let response = builder
+                        .body(())
+                        .map_err(|e| anyhow::anyhow!("failed to build H3 tunnel response: {e}"))?;
+                    stream.send_response(response).await.context("h3 send_response")?;
+                    outcome.status = Some(status.as_u16());
+                    if !resp_body.is_empty() {
+                        stream.send_data(Bytes::from(resp_body)).await.context("h3 send_data")?;
+                    }
+                    stream.finish().await.context("h3 finish")?;
+                    return Ok(());
+                }
+                Err(err) => {
+                    let status = match err {
+                        crate::tunnel::TunnelForwardError::Timeout => http::StatusCode::GATEWAY_TIMEOUT,
+                        crate::tunnel::TunnelForwardError::Overloaded => http::StatusCode::TOO_MANY_REQUESTS,
+                        _ => http::StatusCode::SERVICE_UNAVAILABLE,
+                    };
+                    return respond_simple(
+                        &mut stream,
+                        status,
+                        "text/plain; charset=utf-8",
+                        Bytes::from(err.to_string()),
+                        outcome,
+                    )
+                    .await;
+                }
+            }
+        }
     }
 
     // ── Forward the request to the per-host upstream ────────────────────────

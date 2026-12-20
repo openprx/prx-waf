@@ -65,8 +65,8 @@ What version 0.4.1 enforces with the shipped `configs/default.toml` (`prx-waf in
 
 Not finished (see [Feature status](#feature-status)):
 
-- **WASM plugins** (experimental): Stored plugins are compiled and listed at startup, but the gateway request path never calls them, so no plugin inspects, blocks or changes a request.
-- **Reverse tunnels** (experimental): A tunnel client can register over /ws/tunnel and is kept alive, but no proxied request is forwarded through a tunnel.
+- **WASM plugins** (available): Sandboxed WebAssembly plugins run on the live request path after mandatory platform checks with site bindings, memory/fuel/epoch limits, and explicit fail_open or fail_closed policies.
+- **Reverse tunnels** (available): Authorized sites bound to a connected reverse tunnel forward post-WAF HTTP requests over the multiplexed WebSocket channel to their pre-registered upstream.
 - **Cluster-wide rate-limit quotas** (available): Rate-limit policies declare scope = "node" or "cluster". Cluster-scoped policies coordinate budgets via the cluster Main with req_id idempotency and non-amplifying partition fallback.
 
 These are the CRS rules this build compiles, not a count of every detection: the native detectors, bot signatures, GeoIP, CrowdSec, IP intelligence and custom rules are separate mechanisms with their own sources and conditions, and adding them up would mislead.

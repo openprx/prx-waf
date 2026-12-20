@@ -167,6 +167,8 @@ pub struct WafEngine {
     rate_limit_check: crate::checks::RateLimitCheck,
     /// Optional cluster-wide rate-limit quota backend (wired in cluster mode).
     cluster_quota: OnceLock<Arc<dyn crate::checks::rate_limit::ClusterQuotaBackend>>,
+    /// Sandboxed WASM plugin manager wired into the live request pipeline.
+    plugins: OnceLock<Arc<crate::plugins::PluginManager>>,
     /// The interactive challenge's signing keys (B07).
     challenge: crate::challenge::ChallengeService,
     /// Bot checker handle, held **in addition to** the copy inside
@@ -389,6 +391,7 @@ impl WafEngine {
             cc_check,
             rate_limit_check: crate::checks::RateLimitCheck::new(),
             cluster_quota: OnceLock::new(),
+            plugins: OnceLock::new(),
             challenge: crate::challenge::ChallengeService::default(),
             bot_check,
             header_checkers,
@@ -479,6 +482,16 @@ impl WafEngine {
     /// Non-mutating dry-run of rate-limit policies for `ctx`.
     pub fn preview_rate_limit(&self, ctx: &RequestCtx) -> crate::checks::rate_limit::RateLimitPreview {
         self.rate_limit_check.preview(ctx)
+    }
+
+    /// Attach the sandboxed WASM plugin manager to the live request path.
+    pub fn set_plugin_manager(&self, manager: Arc<crate::plugins::PluginManager>) {
+        let _ = self.plugins.set(manager);
+    }
+
+    /// The attached WASM plugin manager, if configured.
+    pub fn plugin_manager(&self) -> Option<&Arc<crate::plugins::PluginManager>> {
+        self.plugins.get()
     }
 
     /// Return a reference to the `GeoCheck` so callers can load rules.
@@ -1960,6 +1973,41 @@ impl WafEngine {
         // ── Phase 15: Anti-hotlinking ──────────────────────────────────────────
         if let Some(result) = self.hotlink.check(ctx) {
             return self.record_block(ctx, result, true);
+        }
+
+        // ── Phase 16: Sandboxed WASM plugins ──────────────────────────────────
+        // Runs after every mandatory platform check so a plugin can never relax
+        // a platform block.
+        if let Some(pm) = self.plugins.get()
+            && let Some(hit) = pm
+                .run_request_for_site(
+                    &ctx.host_config.code,
+                    &ctx.method,
+                    &ctx.path,
+                    &ctx.client_ip.to_string(),
+                    &ctx.host,
+                )
+                .await
+        {
+            let result = DetectionResult {
+                rule_id: Some(format!("WASM-{}", hit.plugin_id)),
+                rule_name: format!("WASM plugin {}", hit.plugin_name),
+                phase: Phase::CustomRule,
+                detail: hit.detail,
+            };
+            match hit.action {
+                crate::plugins::PluginAction::Block => {
+                    return self.record_block_status(ctx, result, 403, None, true);
+                }
+                crate::plugins::PluginAction::Log => {
+                    let decision = WafDecision {
+                        action: WafAction::LogOnly,
+                        result: Some(result),
+                    };
+                    self.log_security_event(ctx, &decision);
+                }
+                crate::plugins::PluginAction::Allow => {}
+            }
         }
 
         WafDecision::allow()

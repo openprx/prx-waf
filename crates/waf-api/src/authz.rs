@@ -57,13 +57,22 @@ pub enum Role {
     /// Also changes a site's configuration (upstreams, certificates),
     /// deletes it, reads its audit trail and erases its event data.
     SiteAdmin,
-    /// Everything, including accounts, teams and the cluster.
+    /// Full administration within one or more assigned tenants (sites, teams,
+    /// policies, plugins, tunnels, exports), without global platform/cluster admin.
+    TenantAdmin,
+    /// Everything, including accounts, teams, tenants, and the cluster.
     Admin,
 }
 
 impl Role {
     /// Every role, weakest first.
-    pub const ALL: [Self; 4] = [Self::Viewer, Self::Operator, Self::SiteAdmin, Self::Admin];
+    pub const ALL: [Self; 5] = [
+        Self::Viewer,
+        Self::Operator,
+        Self::SiteAdmin,
+        Self::TenantAdmin,
+        Self::Admin,
+    ];
 
     /// The stored name.
     #[must_use]
@@ -72,6 +81,7 @@ impl Role {
             Self::Viewer => "viewer",
             Self::Operator => "operator",
             Self::SiteAdmin => "site_admin",
+            Self::TenantAdmin => "tenant_admin",
             Self::Admin => "admin",
         }
     }
@@ -842,11 +852,29 @@ pub static ROUTES: &[RouteRule] = &[
     r("DELETE", "/api/notifications/{id}", P::SystemAdmin, Site::None),
     r("POST", "/api/notifications/{id}/test", P::SystemAdmin, Site::None),
     r("POST", "/api/plugins", P::SystemAdmin, Site::None),
+    r("PUT", "/api/plugins/{id}", P::SystemAdmin, Site::None),
     r("DELETE", "/api/plugins/{id}", P::SystemAdmin, Site::None),
     r("POST", "/api/plugins/{id}/enable", P::SystemAdmin, Site::None),
     r("POST", "/api/plugins/{id}/disable", P::SystemAdmin, Site::None),
     r("POST", "/api/tunnels", P::SystemAdmin, Site::None),
     r("DELETE", "/api/tunnels/{id}", P::SystemAdmin, Site::None),
+    r("POST", "/api/tunnels/{id}/enable", P::SystemAdmin, Site::None),
+    r("POST", "/api/tunnels/{id}/disable", P::SystemAdmin, Site::None),
+    r("POST", "/api/tunnels/{id}/revoke", P::SystemAdmin, Site::None),
+    r("GET", "/api/tenants", P::SystemAdmin, Site::None),
+    r("POST", "/api/tenants", P::SystemAdmin, Site::None),
+    r("GET", "/api/tenants/migration-check", P::SystemAdmin, Site::None),
+    r("GET", "/api/tenants/{id}", P::SystemAdmin, Site::None),
+    r("PUT", "/api/tenants/{id}", P::SystemAdmin, Site::None),
+    r("DELETE", "/api/tenants/{id}", P::SystemAdmin, Site::None),
+    r("GET", "/api/tenants/{id}/members", P::SystemAdmin, Site::None),
+    r("POST", "/api/tenants/{id}/members", P::SystemAdmin, Site::None),
+    r(
+        "DELETE",
+        "/api/tenants/{id}/members/{user_id}",
+        P::SystemAdmin,
+        Site::None,
+    ),
     r("POST", "/api/cluster/token", P::SystemAdmin, Site::None),
     gated(
         "POST",
