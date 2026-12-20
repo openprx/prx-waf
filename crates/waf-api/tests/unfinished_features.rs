@@ -23,7 +23,7 @@ use gateway::{HostRouter, ResponseCache, TunnelRegistry, hash_token};
 use serde_json::{Value, json};
 use waf_api::AppState;
 use waf_api::feature_status::list_features;
-use waf_api::handlers::{CustomRuleDryRun, create_custom_rule, dry_run_custom_rule};
+use waf_api::handlers::{CustomRuleDryRun, create_custom_rule, dry_run_custom_rule_with_engine};
 use waf_api::plugins::{delete_plugin, disable_plugin, enable_plugin, list_plugins, upload_plugin};
 use waf_api::sites::SiteRuntime;
 use waf_api::tunnels::{create_tunnel, delete_tunnel, list_tunnels};
@@ -106,7 +106,8 @@ async fn a_challenge_rule_is_tested_with_a_note_on_who_gets_the_page() -> Fallib
         },
         "request": {"path": "/login"},
     }))?;
-    let (status, body) = answer(dry_run_custom_rule(Json(request)).await).await?;
+    let engine = waf_engine::CustomRulesEngine::new();
+    let (status, body) = answer(dry_run_custom_rule_with_engine(&engine, request)).await?;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["data"]["matched"], true);
     let warning = body["data"]["warnings"][0].as_str().ok_or("one warning")?;
@@ -118,7 +119,7 @@ async fn a_challenge_rule_is_tested_with_a_note_on_who_gets_the_page() -> Fallib
                  "script": "true"},
         "request": {},
     }))?;
-    let (_, body) = answer(dry_run_custom_rule(Json(block)).await).await?;
+    let (_, body) = answer(dry_run_custom_rule_with_engine(&engine, block)).await?;
     assert_eq!(body["data"]["warnings"], json!([]));
     Ok(())
 }

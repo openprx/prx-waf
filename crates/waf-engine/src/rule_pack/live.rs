@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use serde::{Deserialize, Serialize};
 use waf_common::{DetectionResult, RequestCtx, ResponseCtx};
 
@@ -22,6 +22,10 @@ pub struct CrsSlot {
     pub evaluations: AtomicU64,
     /// Detections this pack made.
     pub detections: AtomicU64,
+    /// Responses this pack evaluated.
+    pub response_evaluations: AtomicU64,
+    /// Response-phase detections this pack made.
+    pub response_detections: AtomicU64,
 }
 
 impl CrsSlot {
@@ -34,6 +38,8 @@ impl CrsSlot {
             digest,
             evaluations: AtomicU64::new(0),
             detections: AtomicU64::new(0),
+            response_evaluations: AtomicU64::new(0),
+            response_detections: AtomicU64::new(0),
         }
     }
 
@@ -45,12 +51,29 @@ impl CrsSlot {
         }
     }
 
+    /// Count one response-phase evaluation and, when `detected`, one detection.
+    pub fn count_response(&self, detected: bool) {
+        self.response_evaluations.fetch_add(1, Ordering::Relaxed);
+        if detected {
+            self.response_detections.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// `(evaluations, detections)`.
     #[must_use]
     pub fn counters(&self) -> (u64, u64) {
         (
             self.evaluations.load(Ordering::Relaxed),
             self.detections.load(Ordering::Relaxed),
+        )
+    }
+
+    /// `(response_evaluations, response_detections)`.
+    #[must_use]
+    pub fn response_counters(&self) -> (u64, u64) {
+        (
+            self.response_evaluations.load(Ordering::Relaxed),
+            self.response_detections.load(Ordering::Relaxed),
         )
     }
 }
@@ -119,22 +142,52 @@ pub struct CanarySlot {
     pub split: CanarySplit,
 }
 
-/// The CRS used by the response phase: always the pack in force, read at
-/// each response, so a swap reaches the response phase too.
+/// A per-request pinned CRS slot so header, body, and response phases of an
+/// in-flight request evaluate against a consistent pack generation even during
+/// concurrent hot swaps.
+#[derive(Clone)]
+pub struct RequestPolicyPin {
+    pub slot: Arc<CrsSlot>,
+    pub is_canary: bool,
+}
+
+/// Response-phase CRS evaluator reading the live active and canary slots.
+///
+/// Selects the exact same pack as the request phase so hot-loaded packs and
+/// canary splits apply consistently across both phases.
 pub struct LiveCrsResponse {
     active: Arc<ArcSwap<CrsSlot>>,
+    canary: Arc<ArcSwapOption<CanarySlot>>,
 }
 
 impl LiveCrsResponse {
     #[must_use]
-    pub const fn new(active: Arc<ArcSwap<CrsSlot>>) -> Self {
-        Self { active }
+    pub const fn new(active: Arc<ArcSwap<CrsSlot>>, canary: Arc<ArcSwapOption<CanarySlot>>) -> Self {
+        Self { active, canary }
     }
 }
 
 impl ResponseCheck for LiveCrsResponse {
     fn check(&self, ctx: &ResponseCtx) -> Option<DetectionResult> {
-        ResponseCheck::check(&*self.active.load().check, ctx)
+        let active = self.active.load_full();
+        let canary = self.canary.load_full();
+        let slot = select(&active, canary.as_ref(), &ctx.request);
+        if slot.check.response_rule_count() == 0 {
+            return None;
+        }
+        let result = ResponseCheck::check(&*slot.check, ctx);
+        slot.count_response(result.is_some());
+        result
+    }
+
+    fn is_active(&self) -> bool {
+        if self.active.load().check.response_rule_count() > 0 {
+            return true;
+        }
+        self.canary
+            .load()
+            .as_ref()
+            .is_some_and(|c| c.slot.check.response_rule_count() > 0)
     }
 }
 

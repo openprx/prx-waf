@@ -150,6 +150,8 @@ fn import(document: &str, activate: bool) -> ImportRequest {
         note: "from the repository".to_owned(),
         activate,
         reason: String::new(),
+        expected_version: None,
+        strict: false,
     }
 }
 
@@ -157,9 +159,12 @@ fn modes(routes: Vec<RouteMode>, unknown_endpoint: Option<SchemaMode>, reason: &
     ModesRequest {
         default_mode: None,
         unknown_endpoint,
+        unknown_fields: None,
         inventory: None,
         routes,
         reason: reason.to_owned(),
+        expected_version: None,
+        strict: false,
     }
 }
 
@@ -317,6 +322,8 @@ async fn a_contract_is_imported_enforced_versioned_and_rolled_back() -> Fallible
             Json(ActivateRequest {
                 spec_id: spec2,
                 reason: "  ".to_owned(),
+                expected_version: None,
+                strict: false,
             }),
         )
         .await,
@@ -331,6 +338,8 @@ async fn a_contract_is_imported_enforced_versioned_and_rolled_back() -> Fallible
             Json(ActivateRequest {
                 spec_id: spec2,
                 reason: "release 2".to_owned(),
+                expected_version: None,
+                strict: false,
             }),
         )
         .await,

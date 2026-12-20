@@ -47,21 +47,32 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
 use dashmap::DashMap;
 use hmac::{Hmac, KeyInit, Mac};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use parking_lot::Mutex;
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tracing::error;
 use waf_common::metrics::{self, BudgetEvent};
 use waf_common::net::RateLimitKey;
 use waf_common::rate_limit::{
-    DEFAULT_MAX_KEYS, MAX_API_KEYS, MAX_KEYS_LIMIT, MAX_POLICIES_PER_SITE, RateLimitAction, RateLimitConfig,
-    RateLimitIdentity, RateLimitKeyBy, RateLimitPolicy,
+    ClusterQuotaDecision, ClusterQuotaRequest, ClusterQuotaStats, DEFAULT_MAX_KEYS, MAX_API_KEYS, MAX_KEYS_LIMIT,
+    MAX_POLICIES_PER_SITE, MissingIdentityFallback, QuotaConsistency, QuotaDegradedPolicy, QuotaScope, RateLimitAction,
+    RateLimitConfig, RateLimitIdentity, RateLimitKeyBy, RateLimitPolicy,
 };
 use waf_common::{DetectionResult, HostConfig, Phase, RequestCtx};
+
+/// Distributed quota backend implemented by `waf-cluster` for `scope = "cluster"`
+/// rate-limit policies.
+#[async_trait]
+pub trait ClusterQuotaBackend: Send + Sync {
+    async fn acquire(&self, req: ClusterQuotaRequest) -> ClusterQuotaDecision;
+    fn stats(&self) -> ClusterQuotaStats;
+}
 
 /// Rule id of a request refused or logged by a rate-limit policy.
 pub const RULE_ID: &str = "RL-001";
@@ -244,14 +255,30 @@ impl Bucket {
         self.last = now;
     }
 
-    fn take(&mut self, rate: f64, burst: f64, now: Instant) -> bool {
+    fn take_cost(&mut self, cost: f64, rate: f64, burst: f64, now: Instant) -> (bool, u32, u32) {
         self.refill(rate, burst, now);
-        if self.tokens >= 1.0 {
-            self.tokens -= 1.0;
-            true
+        if self.tokens >= cost {
+            self.tokens -= cost;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let remaining = self.tokens.floor().max(0.0) as u32;
+            let deficit = (burst - self.tokens).max(0.0);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let reset_secs = if rate > 0.0 { (deficit / rate).ceil() as u32 } else { 0 };
+            (true, remaining, reset_secs)
         } else {
-            false
+            let needed = (cost - self.tokens).max(0.0);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let retry_after = if rate > 0.0 {
+                (needed / rate).ceil().max(1.0) as u32
+            } else {
+                1
+            };
+            (false, 0, retry_after)
         }
+    }
+
+    fn is_expired(&self, ttl: Option<Duration>, now: Instant) -> bool {
+        ttl.is_some_and(|d| now.saturating_duration_since(self.last) >= d)
     }
 
     /// Whether the bucket would be full by `now`: it then carries no state
@@ -265,6 +292,7 @@ impl Bucket {
 /// The buckets of one policy, at most `cap` of them.
 struct KeyTable {
     cap: usize,
+    ttl: Option<Duration>,
     buckets: DashMap<LimitKey, Bucket>,
     /// Keys in insertion order (second chance on eviction). Taken only when a
     /// key is new, never on the path of a known key.
@@ -273,24 +301,33 @@ struct KeyTable {
 }
 
 impl KeyTable {
-    fn new(cap: usize) -> Self {
+    fn new(cap: usize, ttl: Option<Duration>) -> Self {
         Self {
             cap,
+            ttl,
             buckets: DashMap::new(),
             order: Mutex::new(VecDeque::new()),
             evictions: AtomicU64::new(0),
         }
     }
 
-    /// Spend one token of `key`; `false` when its bucket is empty.
-    fn take(&self, key: LimitKey, rate: f64, burst: f64, now: Instant) -> bool {
+    /// Spend `cost` tokens of `key`; returns `(allowed, remaining, reset_or_retry_secs)`.
+    fn take_cost(&self, key: LimitKey, cost: f64, rate: f64, burst: f64, now: Instant) -> (bool, u32, u32) {
         if let Some(mut bucket) = self.buckets.get_mut(&key) {
-            return bucket.take(rate, burst, now);
+            if bucket.is_expired(self.ttl, now) {
+                bucket.tokens = burst;
+                bucket.last = now;
+            }
+            return bucket.take_cost(cost, rate, burst, now);
         }
         let mut order = self.order.lock();
         // Another thread may have inserted it meanwhile.
         if let Some(mut bucket) = self.buckets.get_mut(&key) {
-            return bucket.take(rate, burst, now);
+            if bucket.is_expired(self.ttl, now) {
+                bucket.tokens = burst;
+                bucket.last = now;
+            }
+            return bucket.take_cost(cost, rate, burst, now);
         }
         while self.buckets.len() >= self.cap {
             if !self.evict_one(&mut order, rate, burst, now) {
@@ -301,13 +338,30 @@ impl KeyTable {
             tokens: burst,
             last: now,
         };
-        let allowed = bucket.take(rate, burst, now);
+        let result = bucket.take_cost(cost, rate, burst, now);
         self.buckets.insert(key.clone(), bucket);
         order.push_back(key);
-        allowed
+        result
     }
 
-    /// Evict one key: the first refilled one among the next
+    fn peek_remaining(&self, key: &LimitKey, rate: f64, burst: f64, now: Instant) -> u32 {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let full = burst.floor().max(0.0) as u32;
+        let Some(bucket) = self.buckets.get(key) else {
+            return full;
+        };
+        if bucket.is_expired(self.ttl, now) {
+            return full;
+        }
+        let elapsed = now.saturating_duration_since(bucket.last).as_secs_f64();
+        let current = elapsed.mul_add(rate, bucket.tokens).min(burst);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        {
+            current.floor().max(0.0) as u32
+        }
+    }
+
+    /// Evict one key: the first refilled or TTL-expired one among the next
     /// [`SECOND_CHANCES`], others going to the back of the queue, else the
     /// oldest. `false` when the queue is empty.
     fn evict_one(&self, order: &mut VecDeque<LimitKey>, rate: f64, burst: f64, now: Instant) -> bool {
@@ -315,8 +369,11 @@ impl KeyTable {
             let Some(key) = order.pop_front() else {
                 return false;
             };
-            let refilled = self.buckets.get(&key).map(|b| b.is_refilled(rate, burst, now));
-            match refilled {
+            let evictable = self
+                .buckets
+                .get(&key)
+                .map(|b| b.is_expired(self.ttl, now) || b.is_refilled(rate, burst, now));
+            match evictable {
                 // Not tracked any more: nothing to evict for it.
                 None => {}
                 Some(true) => {
@@ -567,6 +624,13 @@ struct Policy {
     key_by: RateLimitKeyBy,
     requests: u32,
     window_secs: u32,
+    burst_u32: u32,
+    cost: u32,
+    priority: Option<i32>,
+    missing_identity_fallback: MissingIdentityFallback,
+    scope: QuotaScope,
+    consistency: QuotaConsistency,
+    degraded: QuotaDegradedPolicy,
     rate: f64,
     burst: f64,
     action: RateLimitAction,
@@ -600,10 +664,20 @@ impl Policy {
         if burst == 0 || burst > 1_000_000 {
             return Err(format!("policy {name:?}: burst must be 1 to 1000000"));
         }
+        if p.cost == 0 || p.cost > 1_000 {
+            return Err(format!("policy {name:?}: cost must be 1 to 1000"));
+        }
+        if p.cost > burst {
+            return Err(format!(
+                "policy {name:?}: cost ({}) cannot exceed burst ({burst})",
+                p.cost
+            ));
+        }
         let cap = p.max_keys.unwrap_or(DEFAULT_MAX_KEYS);
         if cap == 0 || cap > MAX_KEYS_LIMIT {
             return Err(format!("policy {name:?}: max_keys must be 1 to {MAX_KEYS_LIMIT}"));
         }
+        let ttl = p.key_ttl_secs.filter(|&s| s > 0).map(Duration::from_secs);
         Ok(Self {
             name: name.to_owned(),
             path: p.path.trim().to_owned(),
@@ -612,10 +686,17 @@ impl Policy {
             key_by: p.key,
             requests: p.requests,
             window_secs: p.window_secs,
+            burst_u32: burst,
+            cost: p.cost,
+            priority: p.priority,
+            missing_identity_fallback: p.missing_identity_fallback,
+            scope: p.scope,
+            consistency: p.consistency,
+            degraded: p.degraded_policy,
             rate: f64::from(p.requests) / f64::from(p.window_secs),
             burst: f64::from(burst),
             action: p.action,
-            table: KeyTable::new(cap),
+            table: KeyTable::new(cap, ttl),
         })
     }
 
@@ -666,9 +747,22 @@ impl CompiledRateLimits {
             }
         }
         policies.sort_by(|(ao, a), (bo, b)| {
-            let ka = (a.template.specificity(), !a.methods.is_empty());
-            let kb = (b.template.specificity(), !b.methods.is_empty());
-            kb.cmp(&ka).then(ao.cmp(bo))
+            // Explicit priority (lower integer runs first) overrides specificity;
+            // policies without explicit priority follow specificity order.
+            match (a.priority, b.priority) {
+                (Some(pa), Some(pb)) => pa.cmp(&pb).then_with(|| {
+                    let ka = (a.template.specificity(), !a.methods.is_empty());
+                    let kb = (b.template.specificity(), !b.methods.is_empty());
+                    kb.cmp(&ka).then(ao.cmp(bo))
+                }),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => {
+                    let ka = (a.template.specificity(), !a.methods.is_empty());
+                    let kb = (b.template.specificity(), !b.methods.is_empty());
+                    kb.cmp(&ka).then(ao.cmp(bo))
+                }
+            }
         });
         Ok(Self {
             policies: policies.into_iter().map(|(_, p)| p).collect(),
@@ -715,47 +809,289 @@ impl CompiledRateLimits {
             .map(|p| p.table.buckets.len())
     }
 
-    fn check(&self, ctx: &RequestCtx, now: Instant) -> Option<RateLimitHit> {
-        let segments = normalise_path(&ctx.path);
-        let policy = self.select(&ctx.method, &segments)?;
-        let (key, keyed_by) = match policy.key_by {
+    fn resolve_key(&self, policy: &Policy, ctx: &RequestCtx) -> ResolvedKey {
+        match policy.key_by {
             RateLimitKeyBy::Identity => self.identity.verify(ctx).map_or_else(
-                || {
-                    (
+                || match policy.missing_identity_fallback {
+                    MissingIdentityFallback::Ip => ResolvedKey::Bucket(
                         LimitKey::Client(RateLimitKey::from_client_ip(ctx.client_ip)),
                         "client address (no verified identity)",
-                    )
+                    ),
+                    MissingIdentityFallback::Reject => ResolvedKey::RejectMissingIdentity,
+                    MissingIdentityFallback::Skip => ResolvedKey::Skip,
                 },
-                |id| (LimitKey::Identity(id), "verified identity"),
+                |id| ResolvedKey::Bucket(LimitKey::Identity(id), "verified identity"),
             ),
-            RateLimitKeyBy::Ip => (
+            RateLimitKeyBy::Ip => ResolvedKey::Bucket(
                 LimitKey::Client(RateLimitKey::from_client_ip(ctx.client_ip)),
                 "client address",
             ),
+        }
+    }
+
+    fn key_string(key: &LimitKey) -> String {
+        match key {
+            LimitKey::Client(ip) => format!("ip:{ip:?}"),
+            LimitKey::Identity(id) => format!("id:{id}"),
+        }
+    }
+
+    /// Non-mutating dry-run showing which policy matches `ctx`, what key and
+    /// scope apply, and the currently available token budget.
+    #[must_use]
+    pub fn preview(&self, ctx: &RequestCtx) -> RateLimitPreview {
+        let now = Instant::now();
+        let segments = normalise_path(&ctx.path);
+        let Some(policy) = self.select(&ctx.method, &segments) else {
+            return RateLimitPreview {
+                matched: false,
+                policy_name: None,
+                path_template: None,
+                scope: None,
+                cost: None,
+                limit: None,
+                window_secs: None,
+                burst: None,
+                key_source: None,
+                resolved_key: None,
+                remaining_estimate: None,
+                would_allow: true,
+                note: Some("no rate-limit policy matched this method and path".to_owned()),
+            };
         };
-        if policy.table.take(key, policy.rate, policy.burst, now) {
+        match self.resolve_key(policy, ctx) {
+            ResolvedKey::Skip => RateLimitPreview {
+                matched: true,
+                policy_name: Some(policy.name.clone()),
+                path_template: Some(policy.path.clone()),
+                scope: Some(policy.scope),
+                cost: Some(policy.cost),
+                limit: Some(policy.requests),
+                window_secs: Some(policy.window_secs),
+                burst: Some(policy.burst_u32),
+                key_source: Some("skipped (missing verified identity)".to_owned()),
+                resolved_key: None,
+                remaining_estimate: None,
+                would_allow: true,
+                note: Some("missing_identity_fallback = skip".to_owned()),
+            },
+            ResolvedKey::RejectMissingIdentity => RateLimitPreview {
+                matched: true,
+                policy_name: Some(policy.name.clone()),
+                path_template: Some(policy.path.clone()),
+                scope: Some(policy.scope),
+                cost: Some(policy.cost),
+                limit: Some(policy.requests),
+                window_secs: Some(policy.window_secs),
+                burst: Some(policy.burst_u32),
+                key_source: Some("missing verified identity".to_owned()),
+                resolved_key: None,
+                remaining_estimate: Some(0),
+                would_allow: false,
+                note: Some("missing_identity_fallback = reject".to_owned()),
+            },
+            ResolvedKey::Bucket(key, source) => {
+                let remaining = policy.table.peek_remaining(&key, policy.rate, policy.burst, now);
+                RateLimitPreview {
+                    matched: true,
+                    policy_name: Some(policy.name.clone()),
+                    path_template: Some(policy.path.clone()),
+                    scope: Some(policy.scope),
+                    cost: Some(policy.cost),
+                    limit: Some(policy.requests),
+                    window_secs: Some(policy.window_secs),
+                    burst: Some(policy.burst_u32),
+                    key_source: Some(source.to_owned()),
+                    resolved_key: Some(Self::key_string(&key)),
+                    remaining_estimate: Some(remaining),
+                    would_allow: remaining >= policy.cost,
+                    note: None,
+                }
+            }
+        }
+    }
+
+    fn check(&self, ctx: &RequestCtx, now: Instant) -> Option<RateLimitHit> {
+        let segments = normalise_path(&ctx.path);
+        let policy = self.select(&ctx.method, &segments)?;
+        let (key, keyed_by) = match self.resolve_key(policy, ctx) {
+            ResolvedKey::Bucket(k, src) => (k, src),
+            ResolvedKey::Skip => return None,
+            ResolvedKey::RejectMissingIdentity => {
+                return Some(RateLimitHit {
+                    action: policy.action,
+                    limit: policy.requests,
+                    remaining: 0,
+                    reset_secs: policy.window_secs,
+                    retry_after_secs: 1,
+                    scope: policy.scope,
+                    degraded: false,
+                    result: DetectionResult {
+                        rule_id: Some(RULE_ID.to_owned()),
+                        rule_name: format!("Rate limit policy {}", policy.name),
+                        phase: Phase::RateLimit,
+                        detail: format!(
+                            "Policy {} ({}) requires a verified identity (missing_identity_fallback = reject)",
+                            policy.name, policy.path
+                        ),
+                    },
+                });
+            }
+        };
+        let (allowed, remaining, reset_or_retry) =
+            policy
+                .table
+                .take_cost(key, f64::from(policy.cost), policy.rate, policy.burst, now);
+        if allowed {
             return None;
         }
         Some(RateLimitHit {
             action: policy.action,
+            limit: policy.requests,
+            remaining,
+            reset_secs: reset_or_retry,
+            retry_after_secs: reset_or_retry.max(1),
+            scope: policy.scope,
+            degraded: false,
             result: DetectionResult {
                 rule_id: Some(RULE_ID.to_owned()),
                 rule_name: format!("Rate limit policy {}", policy.name),
                 phase: Phase::RateLimit,
                 detail: format!(
-                    "Policy {} ({}) allows {} request(s) per {} s per {keyed_by}; exceeded",
-                    policy.name, policy.path, policy.requests, policy.window_secs
+                    "Policy {} ({}) allows {} request(s) per {} s (cost {}) per {keyed_by}; exceeded",
+                    policy.name, policy.path, policy.requests, policy.window_secs, policy.cost
+                ),
+            },
+        })
+    }
+
+    async fn check_async(
+        &self,
+        ctx: &RequestCtx,
+        now: Instant,
+        cluster_quota: Option<&Arc<dyn ClusterQuotaBackend>>,
+    ) -> Option<RateLimitHit> {
+        let segments = normalise_path(&ctx.path);
+        let policy = self.select(&ctx.method, &segments)?;
+        if policy.scope == QuotaScope::Node || cluster_quota.is_none() {
+            return self.check(ctx, now);
+        }
+        let (key, keyed_by) = match self.resolve_key(policy, ctx) {
+            ResolvedKey::Bucket(k, src) => (k, src),
+            ResolvedKey::Skip => return None,
+            ResolvedKey::RejectMissingIdentity => {
+                return Some(RateLimitHit {
+                    action: policy.action,
+                    limit: policy.requests,
+                    remaining: 0,
+                    reset_secs: policy.window_secs,
+                    retry_after_secs: 1,
+                    scope: policy.scope,
+                    degraded: false,
+                    result: DetectionResult {
+                        rule_id: Some(RULE_ID.to_owned()),
+                        rule_name: format!("Rate limit policy {}", policy.name),
+                        phase: Phase::RateLimit,
+                        detail: format!(
+                            "Policy {} ({}) requires a verified identity (missing_identity_fallback = reject)",
+                            policy.name, policy.path
+                        ),
+                    },
+                });
+            }
+        };
+        let backend = cluster_quota?;
+        let decision = backend
+            .acquire(ClusterQuotaRequest {
+                req_id: ctx.req_id.clone(),
+                host_code: ctx.host_config.code.clone(),
+                policy_name: policy.name.clone(),
+                key: Self::key_string(&key),
+                cost: policy.cost,
+                requests: policy.requests,
+                window_secs: policy.window_secs,
+                burst: policy.burst_u32,
+                consistency: policy.consistency,
+                degraded_policy: policy.degraded,
+            })
+            .await;
+        if decision.allowed {
+            return None;
+        }
+        Some(RateLimitHit {
+            action: policy.action,
+            limit: policy.requests,
+            remaining: decision.remaining,
+            reset_secs: decision.reset_secs,
+            retry_after_secs: decision.reset_secs.max(1),
+            scope: QuotaScope::Cluster,
+            degraded: decision.degraded,
+            result: DetectionResult {
+                rule_id: Some(RULE_ID.to_owned()),
+                rule_name: format!("Rate limit policy {}", policy.name),
+                phase: Phase::RateLimit,
+                detail: format!(
+                    "Cluster policy {} ({}) allows {} request(s) per {} s (cost {}) per {keyed_by}; exceeded{}",
+                    policy.name,
+                    policy.path,
+                    policy.requests,
+                    policy.window_secs,
+                    policy.cost,
+                    if decision.degraded { " (degraded)" } else { "" }
                 ),
             },
         })
     }
 }
 
+enum ResolvedKey {
+    Bucket(LimitKey, &'static str),
+    RejectMissingIdentity,
+    Skip,
+}
+
+/// Non-mutating rate-limit match preview returned by `POST /api/rate-limits/{host_code}/preview`.
+#[derive(Debug, Clone, Serialize)]
+pub struct RateLimitPreview {
+    pub matched: bool,
+    pub policy_name: Option<String>,
+    pub path_template: Option<String>,
+    pub scope: Option<QuotaScope>,
+    pub cost: Option<u32>,
+    pub limit: Option<u32>,
+    pub window_secs: Option<u32>,
+    pub burst: Option<u32>,
+    pub key_source: Option<String>,
+    pub resolved_key: Option<String>,
+    pub remaining_estimate: Option<u32>,
+    pub would_allow: bool,
+    pub note: Option<String>,
+}
+
 /// A request over a policy's limit.
 #[derive(Debug, Clone)]
 pub struct RateLimitHit {
     pub action: RateLimitAction,
+    pub limit: u32,
+    pub remaining: u32,
+    pub reset_secs: u32,
+    pub retry_after_secs: u32,
+    pub scope: QuotaScope,
+    pub degraded: bool,
     pub result: DetectionResult,
+}
+
+impl RateLimitHit {
+    /// Standard `RateLimit-*` and `Retry-After` HTTP response headers.
+    #[must_use]
+    pub fn response_headers(&self) -> Vec<(String, String)> {
+        vec![
+            ("ratelimit-limit".to_owned(), self.limit.to_string()),
+            ("ratelimit-remaining".to_owned(), self.remaining.to_string()),
+            ("ratelimit-reset".to_owned(), self.reset_secs.to_string()),
+            ("retry-after".to_owned(), self.retry_after_secs.to_string()),
+        ]
+    }
 }
 
 /// The compiled policies of one site, and the config they came from.
@@ -780,10 +1116,51 @@ impl RateLimitCheck {
         Self::default()
     }
 
-    /// The policy hit by `ctx`, if any.
+    /// The policy hit by `ctx`, if any (synchronous local-node path).
     #[must_use]
     pub fn check(&self, ctx: &RequestCtx) -> Option<RateLimitHit> {
         self.check_at(ctx, Instant::now())
+    }
+
+    /// Async check that coordinates `scope = "cluster"` policies against
+    /// `cluster_quota` when attached.
+    pub async fn check_async(
+        &self,
+        ctx: &RequestCtx,
+        cluster_quota: Option<&Arc<dyn ClusterQuotaBackend>>,
+    ) -> Option<RateLimitHit> {
+        let cfg = &ctx.host_config.rate_limit;
+        if cfg.policies.is_empty() {
+            if self.sites.contains_key(&ctx.host_config.code) {
+                self.sites.remove(&ctx.host_config.code);
+            }
+            return None;
+        }
+        let compiled = self.compiled_for(&ctx.host_config)?;
+        compiled.check_async(ctx, Instant::now(), cluster_quota).await
+    }
+
+    /// Non-mutating match preview against the live compiled policies of `ctx`.
+    #[must_use]
+    pub fn preview(&self, ctx: &RequestCtx) -> RateLimitPreview {
+        let Some(compiled) = self.compiled_for(&ctx.host_config) else {
+            return RateLimitPreview {
+                matched: false,
+                policy_name: None,
+                path_template: None,
+                scope: None,
+                cost: None,
+                limit: None,
+                window_secs: None,
+                burst: None,
+                key_source: None,
+                resolved_key: None,
+                remaining_estimate: None,
+                would_allow: true,
+                note: Some("no rate-limit policies configured for this site".to_owned()),
+            };
+        };
+        compiled.preview(ctx)
     }
 
     fn check_at(&self, ctx: &RequestCtx, now: Instant) -> Option<RateLimitHit> {
@@ -854,6 +1231,13 @@ mod tests {
             requests,
             window_secs: 60,
             burst: None,
+            cost: 1,
+            priority: None,
+            missing_identity_fallback: MissingIdentityFallback::Ip,
+            key_ttl_secs: None,
+            scope: QuotaScope::Node,
+            consistency: QuotaConsistency::Strict,
+            degraded_policy: QuotaDegradedPolicy::PartitionShare,
             action: RateLimitAction::Block,
             max_keys: None,
         }
@@ -1221,18 +1605,22 @@ mod tests {
 
     #[test]
     fn eviction_prefers_keys_that_carry_no_state() {
-        let table = KeyTable::new(2);
+        let table = KeyTable::new(2, None);
         let now = Instant::now();
         let a = LimitKey::Identity("a".to_owned());
         let b = LimitKey::Identity("b".to_owned());
         // `a` spends its only token; `b` has burst 2 and keeps one.
-        assert!(table.take(a.clone(), 0.001, 1.0, now));
-        assert!(table.take(b.clone(), 0.001, 2.0, now));
+        assert!(table.take_cost(a.clone(), 1.0, 0.001, 1.0, now).0);
+        assert!(table.take_cost(b.clone(), 1.0, 0.001, 2.0, now).0);
         let later = now + Duration::from_secs(1);
         // Refilled-ness is judged with the new key's policy rate and burst
         // (one policy, one table, so they are the same in practice); with
         // burst 1 `b` (one token left) is full, `a` is not.
-        assert!(table.take(LimitKey::Identity("c".to_owned()), 0.001, 1.0, later));
+        assert!(
+            table
+                .take_cost(LimitKey::Identity("c".to_owned()), 1.0, 0.001, 1.0, later)
+                .0
+        );
         assert!(table.buckets.contains_key(&a), "the spent key keeps its state");
         assert!(!table.buckets.contains_key(&b));
     }

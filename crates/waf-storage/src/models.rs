@@ -196,11 +196,26 @@ pub struct CustomRule {
     pub script: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
-    /// Incremented by every write that changes the rule (A02). Defaults to 1
-    /// when absent, so a row serialised by a node from before the column (a
-    /// cluster payload) still decodes.
+    /// Incremented by every write that changes the rule.
     #[serde(default = "first_custom_rule_version")]
     pub version: i32,
+    /// Persistent deterministic tie-breaker for equal-priority rules.
+    #[sqlx(default)]
+    #[serde(default)]
+    pub sort_order: i64,
+}
+
+/// Persisted snapshot of one custom rule revision for diffing and rollback.
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct CustomRuleRevision {
+    pub id: Uuid,
+    pub rule_id: Uuid,
+    pub host_code: String,
+    pub version: i64,
+    pub snapshot: serde_json::Value,
+    pub changed_by: Option<String>,
+    pub change_reason: Option<String>,
+    pub created_at: DateTime<Utc>,
 }
 
 const fn first_custom_rule_version() -> i32 {
@@ -626,6 +641,9 @@ pub struct SemanticHitFilter {
     pub hours: Option<i64>,
     pub page: Option<i64>,
     pub page_size: Option<i64>,
+    /// Optional server-side site allow-list enforced for site-scoped callers.
+    #[serde(skip)]
+    pub allowed_sites: Option<Vec<String>>,
 }
 
 /// One semantic hit with its label (B05).
@@ -689,6 +707,24 @@ pub struct SemanticPolicyVersion {
     pub reason: String,
     pub created_by: String,
     pub rolled_back_to: Option<i64>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// A persisted, expiring semantic policy preview bound to a base version and
+/// candidate digest so `stage` can verify the preview has not gone stale.
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct SemanticPolicyPreview {
+    pub id: Uuid,
+    pub tenant_id: Uuid,
+    pub host_code: Option<String>,
+    pub base_version: i64,
+    pub candidate_digest: String,
+    pub replay_mode: String,
+    pub sample_window_secs: i64,
+    pub result_json: serde_json::Value,
+    pub created_by: Option<String>,
+    pub expires_at: DateTime<Utc>,
+    pub consumed_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
 }
 

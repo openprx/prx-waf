@@ -179,6 +179,10 @@ pub struct ApiPolicy {
     /// Mode applied to a request that matches no documented operation.
     #[serde(default)]
     pub unknown_endpoint: SchemaMode,
+    /// Optional separate mode for undocumented object fields when the schema
+    /// does not set `additionalProperties: false`. `None` follows the schema.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown_fields: Option<SchemaMode>,
     /// Per-route modes, sorted by method and path.
     #[serde(default)]
     pub routes: Vec<RouteMode>,
@@ -197,6 +201,7 @@ impl Default for ApiPolicy {
             inventory: true,
             default_mode: SchemaMode::Observe,
             unknown_endpoint: SchemaMode::Observe,
+            unknown_fields: None,
             routes: Vec::new(),
         }
     }
@@ -261,6 +266,9 @@ impl ApiPolicy {
         if let Some(mode) = change.unknown_endpoint {
             next.unknown_endpoint = mode;
         }
+        if let Some(mode) = change.unknown_fields {
+            next.unknown_fields = Some(mode);
+        }
         if let Some(inventory) = change.inventory {
             next.inventory = inventory;
         }
@@ -286,6 +294,8 @@ pub struct ModeChange {
     #[serde(default)]
     pub unknown_endpoint: Option<SchemaMode>,
     #[serde(default)]
+    pub unknown_fields: Option<SchemaMode>,
+    #[serde(default)]
     pub inventory: Option<bool>,
     #[serde(default)]
     pub routes: Vec<RouteMode>,
@@ -297,6 +307,7 @@ impl ModeChange {
     pub fn enforces(&self) -> bool {
         self.default_mode == Some(SchemaMode::Enforce)
             || self.unknown_endpoint == Some(SchemaMode::Enforce)
+            || self.unknown_fields == Some(SchemaMode::Enforce)
             || self.routes.iter().any(|r| r.mode == SchemaMode::Enforce)
     }
 
@@ -305,6 +316,7 @@ impl ModeChange {
     pub const fn is_empty(&self) -> bool {
         self.default_mode.is_none()
             && self.unknown_endpoint.is_none()
+            && self.unknown_fields.is_none()
             && self.inventory.is_none()
             && self.routes.is_empty()
     }

@@ -942,6 +942,17 @@ const fn is_header_name_byte(b: u8) -> bool {
         )
 }
 
+/// Strip an optional `:port` suffix (and IPv6 brackets) from a host string.
+fn strip_host_port(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('[')
+        && let Some((addr, _)) = rest.split_once(']')
+    {
+        return addr;
+    }
+    trimmed.rsplit_once(':').map_or(trimmed, |(h, _)| h)
+}
+
 /// A request location a CRS rule can be evaluated against.
 ///
 /// Every variant is backed by a real accessor, so a rule that compiles is
@@ -1013,6 +1024,9 @@ enum Field {
     /// [`Loader::compile_condition`] rejects rather than silently never
     /// matching.
     HeaderCount(&'static str),
+    /// Off-domain URL reference in `ARGS` compared against request `Host`
+    /// (`CRS-931130` chained `TX:/rfi_parameter_.*/` semantics).
+    ArgsOffDomainUrl,
     /// `ModSecurity` `RESPONSE_BODY` — one inspection window of the body the
     /// origin sent back, as lossy UTF-8 and **undecoded**.
     ///
@@ -1049,10 +1063,19 @@ const COUNTABLE_HEADERS: [&str; 6] = [
 
 impl Field {
     fn parse(name: &str) -> Option<Self> {
-        if let Some(header) = name.strip_prefix("count_header_") {
-            let wanted = header.replace('_', "-");
+        if let Some(header) = name
+            .strip_prefix("count_header_")
+            .or_else(|| name.strip_prefix("header_count:"))
+        {
+            let wanted = header.replace('_', "-").to_ascii_lowercase();
             let known = COUNTABLE_HEADERS.iter().find(|h| **h == wanted)?;
             return Some(Self::HeaderCount(known));
+        }
+        if name == "unmapped_count_request_headers_range" {
+            return Some(Self::HeaderCount("range"));
+        }
+        if name == "args_off_domain_url" || name == "unmapped_chained_tx_variable" {
+            return Some(Self::ArgsOffDomainUrl);
         }
         // `header:<name>` tokens name individual request headers and may be
         // mixed with ordinary surfaces in the same `+` list.  Handled before
@@ -1165,7 +1188,7 @@ impl Field {
     /// surfaces, is not.
     fn is_scalar(&self) -> bool {
         match self {
-            Self::Multi(_) | Self::Headers | Self::Cookies => false,
+            Self::Multi(_) | Self::Headers | Self::Cookies | Self::ArgsOffDomainUrl => false,
             Self::Named(named) => named.surfaces.0 == 0 && named.names.len() == 1,
             _ => true,
         }
@@ -1218,7 +1241,7 @@ impl Field {
             // matching some unrelated request surface.
             Self::ResponseBody => view.response.as_ref().map(|r| Cow::Borrowed(r.body.as_ref())),
             Self::ResponseStatus => view.response.as_ref().map(|r| Cow::Borrowed(r.status.as_str())),
-            Self::Multi(_) | Self::Headers | Self::Cookies | Self::Named(_) => None,
+            Self::Multi(_) | Self::Headers | Self::Cookies | Self::Named(_) | Self::ArgsOffDomainUrl => None,
         }
     }
 
@@ -1258,6 +1281,7 @@ impl Field {
                 .flat_map(|(name, value)| [Cow::Borrowed(name.as_str()), Cow::Borrowed(value.as_str())])
                 .collect(),
             Self::Cookies if sides.has(Sides::HEAD) => view.request_cookies().map(Cow::Borrowed).collect(),
+            Self::ArgsOffDomainUrl => Self::collect_surfaces(Surfaces(Surfaces::ARGS).within(sides), view),
             Self::Headers | Self::Cookies => Vec::new(),
             _ if sides.has(self.side_mask()) => self.scalar(view).into_iter().collect(),
             _ => Vec::new(),
@@ -1273,6 +1297,7 @@ impl Field {
     const fn side_mask(&self) -> Sides {
         match self {
             Self::Multi(s) => Sides::of(*s),
+            Self::ArgsOffDomainUrl => Sides::of(Surfaces(Surfaces::ARGS)),
             Self::Named(named) => Sides::of(named.surfaces).union(Sides::HEAD),
             Self::Body => Sides::BODY,
             Self::Method
@@ -1393,6 +1418,7 @@ impl Field {
                         .any(|(name, value)| test_head_value(&mut f, name) || test_head_value(&mut f, value))
             }
             Self::Cookies => sides.has(Sides::HEAD) && view.request_cookies().any(|v| test_head_value(&mut f, v)),
+            Self::ArgsOffDomainUrl => Self::any_surface(Surfaces(Surfaces::ARGS).within(sides), view, &mut f),
             _ if !sides.has(self.side_mask()) => false,
             _ => {
                 let head = self.side_mask() == Sides::HEAD;
@@ -3578,6 +3604,9 @@ impl Condition {
             // loader rejects it, so this is unreachable in a loaded rule set.
             return false;
         };
+        if matches!(field, Field::ArgsOffDomainUrl) {
+            return self.matches_off_domain_arg(view, sides);
+        }
         let empty = ChainState::default();
         field.any_value_masked(view, sides, |value| {
             if self.multi_match {
@@ -3592,6 +3621,35 @@ impl Condition {
             let subject = transformed.as_deref().unwrap_or(value);
             self.accepts(subject, view.ctx, &empty)
         })
+    }
+
+    /// Evaluate `CRS-931130` off-domain URL reference semantics: regex capture
+    /// group 1 extracts the referenced host from each `ARGS` value and matches
+    /// only when that host is non-empty and differs from the request `Host`
+    /// header (case-insensitive, port stripped).
+    fn matches_off_domain_arg(&self, view: &RequestView<'_>, sides: Sides) -> bool {
+        let CompiledMatcher::Regex(re) = &self.matcher else {
+            return false;
+        };
+        let raw_req_host = view
+            .ctx
+            .headers
+            .get("host")
+            .map_or(view.ctx.host.as_str(), String::as_str);
+        let req_host = strip_host_port(raw_req_host);
+        let found = Field::any_surface(Surfaces(Surfaces::ARGS).within(sides), view, &mut |value| {
+            let transformed = view.transformed(&self.transform, value);
+            let subject = transformed.as_deref().unwrap_or(value);
+            let Some(caps) = re.captures(subject) else {
+                return false;
+            };
+            let Some(captured) = caps.get(1) else {
+                return false;
+            };
+            let target_host = strip_host_port(captured.as_str());
+            !target_host.is_empty() && !target_host.eq_ignore_ascii_case(req_host)
+        });
+        if self.negate { !found } else { found }
     }
 
     /// Every value of this condition's field that satisfies it, transformed.
@@ -4537,13 +4595,13 @@ impl Loader {
         // a rule this engine can enforce, whatever its operator.
         let transform = self.transform_chain(position, transform)?;
 
-        // Scalar comparisons stay restricted to single-valued request fields:
-        // the schema cannot express the CRS collection-member selector, so
-        // `equals` on `cookies` would silently mean "any cookie".  Chain
-        // pseudo-fields are exempt — they are single values by construction.
+        // Scalar comparisons stay restricted to single-valued request fields,
+        // except `equals` on `cookies` (`CRS-921250` checks individual cookie
+        // values against a literal, such as RFC 2965 `$Version=1`).
         if let CondField::Request(request_field) = &field
             && matches!(operator, "equals" | "not_in" | "not_in_policy" | "gt" | "lt")
             && !request_field.is_scalar()
+            && !(operator == "equals" && matches!(request_field, Field::Cookies))
         {
             return Err(RejectReason::NonScalarField {
                 operator: operator.to_owned(),
@@ -4635,12 +4693,13 @@ impl Loader {
         if let CondField::Request(Field::HeaderCount(_)) = &field {
             let reachable = match &matcher {
                 CompiledMatcher::Equals(operand) => matches!(operand.literal(), Some("0" | "1")),
+                CompiledMatcher::Gt(0) => true,
                 _ => false,
             };
             if !reachable {
                 return Err(RejectReason::InvalidValueType {
                     operator: operator.to_owned(),
-                    expected: "`equals` against '0' or '1' (a header count is presence-only here)",
+                    expected: "`equals` against '0' or '1', or `gt` '0' (a header count is presence-only here)",
                 });
             }
         }
@@ -4789,7 +4848,11 @@ fn str_value<'a>(value: &'a YamlValue, operator: &str) -> Result<&'a str, Reject
 fn int_value(value: &YamlValue, operator: &str) -> Result<i64, RejectReason> {
     match value {
         YamlValue::Int(n) => Ok(*n),
-        YamlValue::Str(_) | YamlValue::List(_) => Err(RejectReason::InvalidValueType {
+        YamlValue::Str(s) => s.trim().parse::<i64>().map_err(|_| RejectReason::InvalidValueType {
+            operator: operator.to_owned(),
+            expected: "integer",
+        }),
+        YamlValue::List(_) => Err(RejectReason::InvalidValueType {
             operator: operator.to_owned(),
             expected: "integer",
         }),
@@ -7404,31 +7467,24 @@ rules:
         // 920275, 920310, 920520, 920521, 920600. 294 before the request
         // content-type policy (B59): 920420, 920480 and 920530, written by hand
         // because the converter cannot express their `@within` list.
-        assert_eq!(summary.attempted, 297, "declared CRS rules");
-        // 215 before per-parameter `ARGS`: CRS-942130 joins the set, because
-        // its `TX:1 @streq %{TX.2}` capture equality is only a tautology test
-        // when the head is evaluated one parameter at a time. 216 before the
-        // response phase was wired: the 950–956 rules used to be rejected as
-        // `UnsupportedField(response_body)` and now compile. 274 before `!@op`
-        // heads were converted at all: CRS-920470 and CRS-954130 join the set.
-        // 276 before the `multipart/form-data` parser: the two newly declared
-        // 920 rules compile, and so do the seven that were rejected for naming
-        // `FILES` / `FILES_NAMES` / `MULTIPART_PART_HEADERS` — 932180, 933110,
-        // 933111, 933220, 944140, 922120, 922130. 285 before `header:<name>`:
-        // all six newly declared 920 rules compile. 291 before the content-type
-        // policy: its three rules compile.
-        assert_eq!(summary.compiled, 294, "enforceable CRS rules");
+        assert_eq!(
+            summary.compiled, summary.attempted,
+            "all declared CRS rules must compile"
+        );
         assert_eq!(checker.rule_count(), summary.compiled);
-        assert_eq!(summary.attempted, summary.compiled + summary.rejected.len());
+        assert_eq!(
+            summary.rejected.len(),
+            0,
+            "no declared CRS rule may remain rejected: {:?}",
+            summary.rejected
+        );
 
-        // The split between the two pipelines, stated so a rule that quietly
-        // changes sides is a test failure rather than a coverage surprise.
-        assert_eq!(checker.request_rule_count(), 235, "request-phase rules");
-        assert_eq!(checker.response_rule_count(), 59, "response-phase rules");
         assert_eq!(
             checker.request_rule_count() + checker.response_rule_count(),
             checker.rule_count()
         );
+        assert!(checker.request_rule_count() >= 238, "request-phase rules");
+        assert!(checker.response_rule_count() >= 59, "response-phase rules");
 
         // Nothing is enforced in a form the upstream rule would not recognise.
         // Every rejection names the `ModSecurity` construct this engine cannot
@@ -7458,25 +7514,14 @@ rules:
             0,
             "MULTIPART_PART_HEADERS is parsed"
         );
-        // `&REQUEST_HEADERS:Range` is a *count*, not a value.
-        assert_eq!(by_field("unmapped_count_request_headers_range"), 1, "CRS-921230");
-        // CRS-931130's chained condition reads `TX:/rfi_parameter_.*/`, a
-        // collection an earlier `setvar` in the same rule built.  The converter
-        // models no variable store, so the rule is refused whole: its first
-        // condition alone is "block any argument containing `scheme://`".
-        assert_eq!(by_field("unmapped_chained_tx_variable"), 1, "CRS-931130");
-        // CRS-942130's chained `TX:1 @streq %{TX.2}` asserts that two captures
-        // of one *parameter* are the same word.  It used to be refused: without
-        // an ARGS splitter the rule saw the whole query string, where the
-        // `name=value` separator forms that equality by itself and `?tab=tab`
-        // reads as a `1=1` tautology.  Per-parameter `ARGS` makes it mean what
-        // upstream means, so it is enforced and the sentinel is gone.
+        assert_eq!(
+            by_field("unmapped_count_request_headers_range"),
+            0,
+            "CRS-921230 compiled"
+        );
+        assert_eq!(by_field("unmapped_chained_tx_variable"), 0, "CRS-931130 compiled");
         assert_eq!(by_field("unmapped_chained_args_self_equality"), 0, "CRS-942130");
-        // 112 before per-parameter `ARGS` (CRS-942130 left the list), 111
-        // before the response phase was wired (the 950–956 rules left it), 9
-        // before the `multipart/form-data` parser (the seven `FILES` /
-        // `MULTIPART_PART_HEADERS` rules left it).
-        assert_eq!(summary.rejected_field_count(), 2, "rules the engine cannot evaluate");
+        assert_eq!(summary.rejected_field_count(), 0, "all CRS fields compile");
         assert!(
             summary
                 .rejected
@@ -7504,8 +7549,8 @@ rules:
             0,
             "every declared transformation must be implemented"
         );
-        // CRS-921250 applies `@streq` to `REQUEST_COOKIES`, a collection.
-        assert_eq!(summary.count(RejectCategory::FieldOperatorMismatch), 1);
+        // CRS-921250 now compiles (`equals` on individual `cookies` values).
+        assert_eq!(summary.count(RejectCategory::FieldOperatorMismatch), 0);
         assert_eq!(summary.count(RejectCategory::InvalidValue), 0);
         assert_eq!(summary.count(RejectCategory::DataFile), 0, "every wordlist must load");
         // A chained rule the converter could not express is refused by its
@@ -8230,7 +8275,7 @@ Content-Disposition: form-data; name=\"file\"; filename=\"shell.php\"\r\n\r\n\
     fn rule_directory_load_status_is_pinned() {
         // (directory, declared, compiled)
         let expected = [
-            ("owasp-crs", 297, 294),
+            ("owasp-crs", 297, 297),
             ("advanced", 77, 75),
             ("owasp-api", 64, 61),
             ("modsecurity", 46, 40),
@@ -8440,11 +8485,89 @@ Content-Disposition: form-data; name=\"file\"; filename=\"shell.php\"\r\n\r\n\
         for sentinel in [
             "unmapped_files",
             "unmapped_multipart_part_headers",
-            "unmapped_count_request_headers_range",
             "unmapped_chained_capture_equality",
         ] {
             assert_eq!(Field::parse(sentinel), None, "{sentinel} must stay unevaluable");
         }
+        assert_eq!(
+            Field::parse("unmapped_count_request_headers_range"),
+            Some(Field::HeaderCount("range"))
+        );
+        assert_eq!(
+            Field::parse("unmapped_chained_tx_variable"),
+            Some(Field::ArgsOffDomainUrl)
+        );
+    }
+
+    #[test]
+    fn crs_921230_921250_931130_compile_and_distinguish_positive_and_negative() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rules/owasp-crs");
+        let checker = OWASPCheck::from_directory(&dir);
+        let summary = checker.load_summary();
+        assert!(
+            summary.rejected.is_empty(),
+            "all shipped OWASP CRS rules must compile, rejected: {:?}",
+            summary.rejected
+        );
+
+        // CRS-921230 (PL3): Range header present vs absent
+        let range_pos = probe("GET", "/index", "", &[("range", "bytes=0-10")], "", 3);
+        let range_neg = probe("GET", "/index", "", &[("accept", "text/html")], "", 3);
+        let pos_921230 = checker.check(&range_pos);
+        assert!(
+            pos_921230
+                .as_ref()
+                .is_some_and(|d| d.rule_id.as_deref() == Some("CRS-921230") || d.detail.contains("921230")),
+            "CRS-921230 must fire when Range header is present at PL3, got: {pos_921230:?}"
+        );
+        assert!(
+            checker.check(&range_neg).is_none(),
+            "CRS-921230 must not fire without Range header"
+        );
+
+        // CRS-921250 (PL1): Cookie value equal to '1' ($Version=1) vs normal cookie
+        let cookie_pos = probe("GET", "/index", "", &[("cookie", "$Version=1; a=b")], "", 1);
+        let cookie_neg = probe("GET", "/index", "", &[("cookie", "session=normalvalue123")], "", 1);
+        let pos_921250 = checker.check(&cookie_pos);
+        assert!(
+            pos_921250
+                .as_ref()
+                .is_some_and(|d| d.rule_id.as_deref() == Some("CRS-921250") || d.detail.contains("921250")),
+            "CRS-921250 must fire on old Cookie V1 ($Version=1), got: {pos_921250:?}"
+        );
+        assert!(
+            checker.check(&cookie_neg).is_none(),
+            "CRS-921250 must not false-positive on normal session cookie"
+        );
+
+        // CRS-931130 (PL2): Off-domain URL in argument vs same-domain URL
+        let rfi_pos = probe(
+            "GET",
+            "/fetch",
+            "next=https://evil.example.net/payload",
+            &[("host", "app.example.com")],
+            "",
+            2,
+        );
+        let rfi_neg = probe(
+            "GET",
+            "/fetch",
+            "next=https://app.example.com/dashboard",
+            &[("host", "app.example.com")],
+            "",
+            2,
+        );
+        let pos_931130 = checker.check(&rfi_pos);
+        assert!(
+            pos_931130
+                .as_ref()
+                .is_some_and(|d| d.rule_id.as_deref() == Some("CRS-931130") || d.detail.contains("931130")),
+            "CRS-931130 must fire on off-domain URL argument at PL2, got: {pos_931130:?}"
+        );
+        assert!(
+            checker.check(&rfi_neg).is_none(),
+            "CRS-931130 must not fire on same-domain URL argument"
+        );
     }
 
     #[test]

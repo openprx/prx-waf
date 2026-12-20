@@ -39,6 +39,7 @@ fn live_of(doc: &ConfigDocument) -> LiveState {
             inventory: a.inventory,
             default_mode: a.default_mode,
             unknown_endpoint: a.unknown_endpoint,
+            unknown_fields: None,
             routes: normalized_routes(a.default_mode, &a.routes),
         });
         let sha = site.api_policy.as_ref().and_then(|a| a.spec_sha256.clone());

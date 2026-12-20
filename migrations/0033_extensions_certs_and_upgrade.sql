@@ -61,6 +61,10 @@ CREATE TABLE IF NOT EXISTS semantic_policy_previews (
 CREATE INDEX IF NOT EXISTS idx_semantic_policy_previews_expires
     ON semantic_policy_previews (expires_at DESC);
 
+ALTER TABLE semantic_policy_versions DROP CONSTRAINT IF EXISTS semantic_policy_versions_action_domain;
+ALTER TABLE semantic_policy_versions ADD CONSTRAINT semantic_policy_versions_action_domain
+    CHECK (action IN ('stage', 'rollback', 'pause'));
+
 CREATE TABLE IF NOT EXISTS upgrade_runs (
     id                   UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
     from_version         VARCHAR(64),

@@ -125,6 +125,7 @@ fn script_row(script: &str) -> DbCustomRule {
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
         version: 1,
+        sort_order: 0,
     }
 }
 

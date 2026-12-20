@@ -503,6 +503,22 @@ async fn dispatch_message(msg: ClusterMessage, node_state: &NodeState, auth_id: 
             None
         }
 
+        ClusterMessage::QuotaAcquire(req) => {
+            if node_state.is_current_main(&node_state.node_id).await {
+                let term = node_state.current_term().await;
+                let decision = node_state.quota.acquire_authoritative(&req, term);
+                Some(ClusterMessage::QuotaAcquireResponse(decision))
+            } else {
+                // Only the current Main answers quota acquire RPCs.
+                None
+            }
+        }
+
+        ClusterMessage::QuotaAcquireResponse(decision) => {
+            node_state.quota.resolve_response(decision);
+            None
+        }
+
         ClusterMessage::NodeLeave { node_id } => {
             // H-9: a node may only announce its own departure.
             if node_id != auth_id {

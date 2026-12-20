@@ -25,7 +25,8 @@ use gateway::{HostRouter, ResponseCache, TunnelRegistry};
 use serde_json::{Value, json};
 use waf_api::AppState;
 use waf_api::handlers::{
-    CustomRuleDryRun, HostCodeFilter, create_custom_rule, dry_run_custom_rule, list_custom_rules, update_custom_rule,
+    CustomRuleDryRun, HostCodeFilter, create_custom_rule, dry_run_custom_rule_with_engine, list_custom_rules,
+    update_custom_rule,
 };
 use waf_api::sites::SiteRuntime;
 use waf_engine::{PluginManager, WafEngine, WafEngineConfig};
@@ -44,7 +45,8 @@ async fn answer(result: impl IntoResponse) -> Fallible<(StatusCode, Value)> {
 /// Dry-run `rule` against `request`.
 async fn dry_run(rule: Value, request: Value) -> Fallible<(StatusCode, Value)> {
     let body: CustomRuleDryRun = serde_json::from_value(json!({ "rule": rule, "request": request }))?;
-    answer(dry_run_custom_rule(Json(body)).await).await
+    let engine = waf_engine::CustomRulesEngine::new();
+    answer(dry_run_custom_rule_with_engine(&engine, body)).await
 }
 
 fn rule(conditions: Value) -> Value {

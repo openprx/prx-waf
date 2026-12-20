@@ -10,10 +10,10 @@
     "pack_request_rules": 235,
     "pack_response_rules": 59,
     "declared": 297,
-    "compiled": 294,
-    "request_rules": 235,
+    "compiled": 297,
+    "request_rules": 238,
     "response_rules": 59,
-    "rejected": 3
+    "rejected": 0
   },
   "lane2": {
     "rule_keys": 115,
@@ -133,14 +133,13 @@
     {
       "key": "cluster_rate_limit_quota",
       "name": "Cluster-wide rate-limit quotas",
-      "state": "restricted",
+      "state": "configurable",
       "compiled": true,
-      "configurable": false,
-      "enabled": false,
-      "serving": false,
-      "restricted": true,
-      "sync_mode": "independent",
-      "reason": "Per-node counters only until cluster quota coordinator is enabled."
+      "configurable": true,
+      "enabled": true,
+      "serving": true,
+      "restricted": false,
+      "sync_mode": "independent"
     },
     {
       "key": "wasm_plugins",
@@ -229,10 +228,10 @@
     {
       "key": "cluster_rate_limit_quota",
       "name": "Cluster-wide rate-limit quotas",
-      "state": "not_implemented",
+      "state": "available",
       "applied_to_traffic": true,
-      "summary": "Rate-limit policies and the site-wide CC limit count requests on each node separately; nodes share no counters. A client whose requests reach n nodes can make up to n times a policy's limit.",
-      "next_step": "Policies sync to every node; size each limit per node, or route a client to one node (sticky load balancing) where the limit must hold exactly."
+      "summary": "Rate-limit policies declare scope = \"node\" or \"cluster\". Cluster-scoped policies coordinate budgets via the cluster Main with req_id idempotency and non-amplifying partition fallback.",
+      "next_step": "Set scope = \"cluster\" on rate-limit policies that require a global cap across nodes, and inspect live reconciliation counters at GET /api/cluster/quotas."
     }
   ]
 }

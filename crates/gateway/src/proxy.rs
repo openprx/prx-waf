@@ -1036,6 +1036,37 @@ impl ProxyHttp for WafProxy {
 
         // ── WAF header-phase inspection ───────────────────────────────────────
         let mut request_ctx = self.build_request_ctx(session, host_config, headers);
+        // For interactive challenge verification POSTs with a body, read the
+        // bounded application/x-www-form-urlencoded body here so tokens stay
+        // out of the URL query string. Skip when no body is declared so Pingora
+        // never blocks on a bodyless POST.
+        if request_ctx.path == waf_common::challenge::CHALLENGE_PATH
+            && request_ctx.method.eq_ignore_ascii_case("POST")
+            && (request_ctx.content_length > 0 || request_ctx.headers.contains_key("transfer-encoding"))
+        {
+            const MAX_CHALLENGE_BODY: usize = 4096;
+            let mut body_buf = Vec::new();
+            while body_buf.len() < MAX_CHALLENGE_BODY {
+                match tokio::time::timeout(std::time::Duration::from_secs(2), session.read_request_body()).await {
+                    Ok(Ok(Some(chunk))) if !chunk.is_empty() => {
+                        let remaining = MAX_CHALLENGE_BODY.saturating_sub(body_buf.len());
+                        let take = chunk.len().min(remaining);
+                        if let Some(slice) = chunk.get(..take) {
+                            body_buf.extend_from_slice(slice);
+                        }
+                        if request_ctx.content_length > 0
+                            && u64::try_from(body_buf.len()).unwrap_or(u64::MAX) >= request_ctx.content_length
+                        {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            if !body_buf.is_empty() {
+                request_ctx.body_preview = Bytes::from(body_buf);
+            }
+        }
         let client_ip = request_ctx.client_ip;
         // Logged only, and the client's choice: bounded and escaped.
         let path_text = request_ctx.path.clone();

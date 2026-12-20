@@ -575,6 +575,12 @@ impl SyncedRuleStore {
             }
         }
 
+        custom_rows.sort_by(|a, b| {
+            a.priority
+                .cmp(&b.priority)
+                .then_with(|| a.sort_order.cmp(&b.sort_order))
+                .then_with(|| a.id.cmp(&b.id))
+        });
         custom_rules.load_rows(&custom_rows);
         for (host, cidrs) in allow_ip_by_host {
             allow_ips.load(&host, &cidrs);
@@ -657,6 +663,7 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
             version: 1,
+            sort_order: 0,
         }
     }
 

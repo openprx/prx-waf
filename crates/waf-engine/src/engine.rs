@@ -165,6 +165,8 @@ pub struct WafEngine {
     cc_check: CcCheck,
     /// Rate-limit policies per route template and verified identity (B06).
     rate_limit_check: crate::checks::RateLimitCheck,
+    /// Optional cluster-wide rate-limit quota backend (wired in cluster mode).
+    cluster_quota: OnceLock<Arc<dyn crate::checks::rate_limit::ClusterQuotaBackend>>,
     /// The interactive challenge's signing keys (B07).
     challenge: crate::challenge::ChallengeService,
     /// Bot checker handle, held **in addition to** the copy inside
@@ -202,8 +204,8 @@ pub struct WafEngine {
     /// [`Self::crs_response_check`].
     crs: Arc<ArcSwap<crate::rule_pack::live::CrsSlot>>,
     /// A pack evaluated instead of the one in force on the requests its split
-    /// selects (B03).
-    crs_canary: ArcSwapOption<crate::rule_pack::live::CanarySlot>,
+    /// selects (B03). Shared with [`Self::crs_response_check`].
+    crs_canary: Arc<ArcSwapOption<crate::rule_pack::live::CanarySlot>>,
     /// The operator override specs last applied, applied again to every pack
     /// swapped in.
     override_specs: ArcSwap<Vec<crate::checks::RuleOverrideSpec>>,
@@ -386,13 +388,14 @@ impl WafEngine {
             config,
             cc_check,
             rate_limit_check: crate::checks::RateLimitCheck::new(),
+            cluster_quota: OnceLock::new(),
             challenge: crate::challenge::ChallengeService::default(),
             bot_check,
             header_checkers,
             content_security: ArcSwap::from_pointee(content_security),
             semantic_payload: ArcSwapOption::empty(),
             crs,
-            crs_canary: ArcSwapOption::empty(),
+            crs_canary: Arc::new(ArcSwapOption::empty()),
             override_specs: ArcSwap::from_pointee(Vec::new()),
             rule_packs: OnceLock::new(),
             rule_pack_unsynced_warned: std::sync::atomic::AtomicBool::new(false),
@@ -456,6 +459,28 @@ impl WafEngine {
         self.challenge.keyring()
     }
 
+    /// Snapshot of interactive challenge counters for `host_code`.
+    pub fn challenge_stats(&self, host_code: &str) -> crate::challenge::ChallengeStats {
+        self.challenge.stats(host_code)
+    }
+
+    /// Attach the cluster-wide rate-limit quota coordinator (called once at
+    /// startup when cluster mode is enabled).
+    pub fn set_cluster_quota(&self, backend: Arc<dyn crate::checks::rate_limit::ClusterQuotaBackend>) {
+        let _ = self.cluster_quota.set(backend);
+    }
+
+    /// Operational statistics for cluster-wide rate-limit quotas, or `None` in
+    /// standalone mode.
+    pub fn cluster_quota_stats(&self) -> Option<waf_common::rate_limit::ClusterQuotaStats> {
+        self.cluster_quota.get().map(|b| b.stats())
+    }
+
+    /// Non-mutating dry-run of rate-limit policies for `ctx`.
+    pub fn preview_rate_limit(&self, ctx: &RequestCtx) -> crate::checks::rate_limit::RateLimitPreview {
+        self.rate_limit_check.preview(ctx)
+    }
+
     /// Return a reference to the `GeoCheck` so callers can load rules.
     pub const fn geo_check(&self) -> &Arc<GeoCheck> {
         &self.geo_check
@@ -468,10 +493,28 @@ impl WafEngine {
         Arc::clone(&self.crs.load().check)
     }
 
-    /// The CRS for the response phase: always the pack in force, read at
-    /// each response, so a swap reaches the response phase too.
+    /// The CRS for the response phase: reads both active and canary slots at
+    /// each response, so hot-loaded packs and canary splits take effect in the
+    /// response phase too.
     pub fn crs_response_check(&self) -> crate::rule_pack::live::LiveCrsResponse {
-        crate::rule_pack::live::LiveCrsResponse::new(Arc::clone(&self.crs))
+        crate::rule_pack::live::LiveCrsResponse::new(Arc::clone(&self.crs), Arc::clone(&self.crs_canary))
+    }
+
+    /// Pin the CRS pack slot selected for `(req_id, host_code)` so an
+    /// in-flight request can keep a consistent pack generation across phases.
+    pub fn pin_request_policy(&self, req_id: &str, host_code: &str) -> crate::rule_pack::live::RequestPolicyPin {
+        if let Some(canary) = self.crs_canary.load_full()
+            && canary.split.selects(req_id, host_code)
+        {
+            return crate::rule_pack::live::RequestPolicyPin {
+                slot: Arc::new(crate::rule_pack::live::CrsSlot::new(Arc::clone(&canary.slot.check))),
+                is_canary: true,
+            };
+        }
+        crate::rule_pack::live::RequestPolicyPin {
+            slot: self.crs.load_full(),
+            is_canary: false,
+        }
     }
 
     /// The pack in force with its counters (B03).
@@ -1510,10 +1553,12 @@ impl WafEngine {
                 result: Some(m.result),
             };
             metrics::record_challenge_event(metrics::ChallengeEvent::Issued);
+            self.challenge.record_issued(&ctx.host_config.code);
             self.log_security_event(ctx, &decision);
             return Some(decision);
         }
         metrics::record_challenge_event(metrics::ChallengeEvent::NonInteractive);
+        self.challenge.record_non_interactive(&ctx.host_config.code);
         match cfg.non_interactive {
             waf_common::challenge::NonInteractivePolicy::Block => {
                 Some(self.record_block_status(ctx, m.result, m.action_status, m.action_msg, true))
@@ -1542,30 +1587,57 @@ impl WafEngine {
             action: WafAction::Respond { status, headers, body },
             result: None,
         };
+        let wants_html = ctx
+            .headers
+            .get("accept")
+            .is_some_and(|a| a.to_ascii_lowercase().contains("text/html"));
+        let fail = |status: u16, reason: &str, return_path: &str| {
+            if wants_html {
+                respond(ch::failed_response_html(status, reason, return_path))
+            } else {
+                respond(ch::failed_response(status, reason))
+            }
+        };
         if !ctx.method.eq_ignore_ascii_case("POST") {
             let (status, mut headers, body) = ch::failed_response(405, "the verification takes a POST");
             headers.push(("allow".to_owned(), "POST".to_owned()));
             return respond((status, headers, body));
         }
-        let Some(submission) = ch::parse_submission(&ctx.query) else {
+        let raw_payload = if ctx.body_preview.is_empty() {
+            Some(ctx.query.as_str())
+        } else {
+            std::str::from_utf8(&ctx.body_preview).ok()
+        };
+        let Some(submission) = raw_payload.and_then(ch::parse_submission) else {
             metrics::record_challenge_event(metrics::ChallengeEvent::Failed);
-            return respond(ch::failed_response(400, "malformed request"));
+            self.challenge.record_malformed(&ctx.host_config.code);
+            return fail(400, "malformed request", "/");
         };
         let cfg = &ctx.host_config.challenge;
         let keys = self.challenge.keyring();
         let binding = ch::Binding::of(ctx);
         let now = std::time::SystemTime::now();
-        match ch::verify_solution(
-            &keys,
-            cfg,
-            &binding,
-            &submission.token,
-            &submission.counter,
-            ch::unix_millis(now),
-        ) {
+        let now_ms = ch::unix_millis(now);
+        match ch::verify_solution(&keys, cfg, &binding, &submission.token, &submission.counter, now_ms) {
             Ok(elapsed) => {
+                let ttl_ms = u64::try_from(ch::TOKEN_TTL.as_millis()).unwrap_or(300_000);
+                if let Some(nonce) = ch::token_nonce(&submission.token)
+                    && !self
+                        .challenge
+                        .consume_nonce(nonce, now_ms, now_ms.saturating_add(ttl_ms))
+                {
+                    metrics::record_challenge_event(metrics::ChallengeEvent::Failed);
+                    self.challenge
+                        .record_solve_error(&ctx.host_config.code, ch::SolveError::Replay);
+                    return fail(
+                        403,
+                        "this challenge token has already been used; reload to request a new one",
+                        &submission.return_path,
+                    );
+                }
                 metrics::record_challenge_event(metrics::ChallengeEvent::Solved);
                 metrics::record_challenge_solve(elapsed);
+                self.challenge.record_solved(&ctx.host_config.code);
                 let target = ch::validate_return_path(&submission.return_path).unwrap_or("/");
                 let cookie = ch::issue_clearance(&keys, cfg, &binding, ch::unix_secs(now));
                 respond(ch::solved_response(
@@ -1575,17 +1647,19 @@ impl WafEngine {
             }
             Err(e) => {
                 metrics::record_challenge_event(metrics::ChallengeEvent::Failed);
+                self.challenge.record_solve_error(&ctx.host_config.code, e);
                 debug!(
                     "Challenge solution refused ({e:?}): ip={} host={}",
                     ctx.client_ip, ctx.host_config.code
                 );
                 let reason = match e {
-                    ch::SolveError::Expired => "the challenge expired",
+                    ch::SolveError::Expired => "the challenge expired; please try again",
+                    ch::SolveError::Replay => "this challenge token was already used",
                     ch::SolveError::BadToken | ch::SolveError::TooEasy | ch::SolveError::InsufficientWork => {
                         "the solution was not accepted"
                     }
                 };
-                respond(ch::failed_response(403, reason))
+                fail(403, reason, &submission.return_path)
             }
         }
     }
@@ -1829,11 +1903,11 @@ impl WafEngine {
             return self.record_block(ctx, result, true);
         }
 
-        // ── Phase 11b: rate-limit policies per route and identity (B06) ───────
-        // The most specific matching policy of the site counts the request; a
-        // `block` policy refuses it with 429, a `log` policy records it and
-        // lets it continue.
-        if let Some(hit) = self.rate_limit_check.check(ctx) {
+        // ── Phase 11b: rate-limit policies per route and identity ─────────────
+        // The most specific (or highest-priority) matching policy of the site
+        // counts the request (per-node or cluster-wide); a `block` policy
+        // refuses it with 429, a `log` policy records it and lets it continue.
+        if let Some(hit) = self.rate_limit_check.check_async(ctx, self.cluster_quota.get()).await {
             match hit.action {
                 waf_common::rate_limit::RateLimitAction::Block => {
                     return self.record_block_status(ctx, hit.result, 429, None, true);

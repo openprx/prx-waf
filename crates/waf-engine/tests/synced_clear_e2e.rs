@@ -153,6 +153,7 @@ fn custom_rule(path: &str) -> CustomRule {
         created_at: Utc::now(),
         updated_at: Utc::now(),
         version: 1,
+        sort_order: 0,
     }
 }
 

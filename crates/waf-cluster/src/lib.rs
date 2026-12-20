@@ -5,6 +5,7 @@ pub mod election;
 pub mod health;
 pub mod node;
 pub mod protocol;
+pub mod quota;
 pub mod sync;
 #[cfg(test)]
 mod test_support;
@@ -13,6 +14,7 @@ pub mod transport;
 pub use cluster_forward::PendingForwards;
 pub use node::{NodeState, PeerInfo, PolicyChange, RollbackOutcome, StorageMode};
 pub use protocol::{ChangeOp, ClusterMessage};
+pub use quota::{ClusterQuotaCoordinator, ClusterQuotaHandle};
 pub use sync::policy::{HistoryEntry, PolicyHistoryStore, PolicySource, PolicyStatus};
 pub use sync::{ApiForwardHandler, NoopRuleReloader};
 pub use waf_common::config::{ClusterConfig, NodeRole};

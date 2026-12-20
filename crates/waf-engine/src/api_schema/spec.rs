@@ -34,7 +34,7 @@ const PATTERN_SIZE_LIMIT: usize = 1 << 20;
 const MAX_PATTERN_LEN: usize = 2048;
 
 /// Keywords a schema may carry that describe rather than constrain.
-const ANNOTATIONS: [&str; 18] = [
+const ANNOTATIONS: [&str; 17] = [
     "title",
     "description",
     "default",
@@ -45,7 +45,6 @@ const ANNOTATIONS: [&str; 18] = [
     "writeOnly",
     "xml",
     "externalDocs",
-    "discriminator",
     "$schema",
     "$id",
     "$comment",
@@ -91,6 +90,19 @@ pub struct Unsupported {
     pub feature: String,
 }
 
+/// Parameter serialization style supported by the validator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ParamStyle {
+    #[default]
+    Form,
+    Simple,
+    SpaceDelimited,
+    PipeDelimited,
+    Matrix,
+    Label,
+    DeepObject,
+}
+
 /// One documented parameter.
 #[derive(Debug, Clone)]
 pub struct ParamSpec {
@@ -100,10 +112,26 @@ pub struct ParamSpec {
     /// The value's schema; `None` accepts any value.
     pub schema: Option<NodeId>,
     /// Query arrays: repeated names (`true`, the default) or one
-    /// comma-separated value.
+    /// delimited value.
     pub explode: bool,
     /// `style: deepObject`: keys `name[...]` belong to this parameter.
     pub deep_object: bool,
+    /// Serialization style of the parameter.
+    pub style: ParamStyle,
+}
+
+/// Untruncated validation coverage summary for a single operation.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct OperationCoverage {
+    pub method: &'static str,
+    pub path: String,
+    pub operation_id: Option<String>,
+    pub params_total: usize,
+    pub params_validated: usize,
+    pub cookies_validated: usize,
+    pub body_present: bool,
+    pub body_validated: bool,
+    pub fully_validated: bool,
 }
 
 /// One documented request body.
@@ -126,6 +154,7 @@ pub struct Operation {
     pub path_params: Vec<ParamSpec>,
     pub query: Vec<ParamSpec>,
     pub headers: Vec<ParamSpec>,
+    pub cookies: Vec<ParamSpec>,
     pub body: Option<BodySpec>,
 }
 
@@ -205,6 +234,42 @@ impl CompiledSpec {
         self.operations
             .iter()
             .any(|op| op.method == method && op.template == template)
+    }
+
+    /// Untruncated per-operation validation coverage matrix.
+    #[must_use]
+    pub fn coverage_matrix(&self) -> Vec<OperationCoverage> {
+        self.operations
+            .iter()
+            .map(|op| {
+                let all_params = op
+                    .path_params
+                    .iter()
+                    .chain(op.query.iter())
+                    .chain(op.headers.iter())
+                    .chain(op.cookies.iter());
+                let params_total = all_params.clone().count();
+                let params_validated = all_params.filter(|p| p.schema.is_some()).count();
+                let cookies_validated = op.cookies.iter().filter(|p| p.schema.is_some()).count();
+                let body_present = op.body.is_some();
+                let body_validated = op
+                    .body
+                    .as_ref()
+                    .is_none_or(|b| b.other.is_empty() && b.json.iter().all(|(_, s)| s.is_some()));
+                let fully_validated = params_validated == params_total && body_validated;
+                OperationCoverage {
+                    method: op.method,
+                    path: op.template.clone(),
+                    operation_id: op.operation_id.clone(),
+                    params_total,
+                    params_validated,
+                    cookies_validated,
+                    body_present,
+                    body_validated,
+                    fully_validated,
+                }
+            })
+            .collect()
     }
 }
 
@@ -532,6 +597,58 @@ impl<'d> Compiler<'d> {
         None
     }
 
+    /// Resolve a local JSON pointer (`#/components/schemas/Foo` or bare schema
+    /// name `Foo` under `#/components/schemas/`).
+    fn resolve_pointer(&self, target: &str) -> Option<&'d Value> {
+        if let Some(local) = target.strip_prefix('#') {
+            return self.doc.pointer(local);
+        }
+        let by_name = format!("/components/schemas/{}", escape_pointer(target));
+        self.doc.pointer(&by_name)
+    }
+
+    fn compile_discriminator(
+        &mut self,
+        value: &'d Value,
+        at: &str,
+        depth: usize,
+    ) -> Option<super::schema::Discriminator> {
+        let Some(prop) = value
+            .as_object()
+            .and_then(|obj| obj.get("propertyName"))
+            .and_then(Value::as_str)
+        else {
+            self.note(at, "discriminator missing propertyName; ignored");
+            return None;
+        };
+        let mut mapping = HashMap::new();
+        if let Some(map_obj) = value.get("mapping").and_then(Value::as_object) {
+            for (tag, target) in map_obj {
+                let Some(ref_str) = target.as_str() else {
+                    continue;
+                };
+                if let Some(resolved) = self.resolve_pointer(ref_str) {
+                    let m_at = format!("{at}/mapping/{}", escape_pointer(tag));
+                    let target_id = self.schema(resolved, &m_at, depth + 1);
+                    mapping.insert(tag.clone(), target_id);
+                } else {
+                    self.note(
+                        at,
+                        format!(
+                            "discriminator mapping '{}' target '{}' could not be resolved",
+                            truncate(tag),
+                            truncate(ref_str)
+                        ),
+                    );
+                }
+            }
+        }
+        Some(super::schema::Discriminator {
+            property_name: prop.to_owned(),
+            mapping,
+        })
+    }
+
     fn path_item(
         &mut self,
         spec: &mut CompiledSpec,
@@ -623,6 +740,7 @@ impl<'d> Compiler<'d> {
             path_params: Vec::new(),
             query: Vec::new(),
             headers: Vec::new(),
+            cookies: Vec::new(),
             body: None,
         };
         for (location, param) in params {
@@ -630,6 +748,7 @@ impl<'d> Compiler<'d> {
                 "path" => operation.path_params.push(param),
                 "query" => operation.query.push(param),
                 "header" => operation.headers.push(param),
+                "cookie" => operation.cookies.push(param),
                 _ => {}
             }
         }
@@ -682,11 +801,7 @@ impl<'d> Compiler<'d> {
             return None;
         };
         match location {
-            "path" | "query" | "header" => {}
-            "cookie" => {
-                self.note(at, format!("cookie parameter '{}' is not validated", truncate(name)));
-                return None;
-            }
+            "path" | "query" | "header" | "cookie" => {}
             other => {
                 self.note(
                     at,
@@ -701,18 +816,34 @@ impl<'d> Compiler<'d> {
             // OpenAPI: such a header parameter definition is ignored.
             return None;
         }
-        let default_style = if location == "query" { "form" } else { "simple" };
-        let style = param.get("style").and_then(Value::as_str).unwrap_or(default_style);
-        let explode = param.get("explode").and_then(Value::as_bool).unwrap_or(style == "form");
-        let deep_object = style == "deepObject";
-        let style_ok = style == default_style;
-        let schema = if !style_ok {
+        let default_style = if location == "query" || location == "cookie" {
+            "form"
+        } else {
+            "simple"
+        };
+        let style_str = param.get("style").and_then(Value::as_str).unwrap_or(default_style);
+        let explode = param
+            .get("explode")
+            .and_then(Value::as_bool)
+            .unwrap_or(style_str == "form");
+        let parsed_style = match style_str {
+            "form" => Some(ParamStyle::Form),
+            "simple" => Some(ParamStyle::Simple),
+            "spaceDelimited" => Some(ParamStyle::SpaceDelimited),
+            "pipeDelimited" => Some(ParamStyle::PipeDelimited),
+            "matrix" => Some(ParamStyle::Matrix),
+            "label" => Some(ParamStyle::Label),
+            "deepObject" => Some(ParamStyle::DeepObject),
+            _ => None,
+        };
+        let deep_object = parsed_style == Some(ParamStyle::DeepObject);
+        let schema = if parsed_style.is_none() {
             self.note(
                 at,
                 format!(
                     "parameter '{}' style '{}' is not validated (its presence is)",
                     truncate(name),
-                    truncate(style)
+                    truncate(style_str)
                 ),
             );
             None
@@ -744,6 +875,7 @@ impl<'d> Compiler<'d> {
                 schema,
                 explode,
                 deep_object,
+                style: parsed_style.unwrap_or(ParamStyle::Form),
             },
         ))
     }
@@ -961,6 +1093,12 @@ impl<'d> Compiler<'d> {
                         _ => node.one_of = ids,
                     }
                 }
+                "not" => {
+                    node.not = Some(self.schema(value, &k_at, depth + 1));
+                }
+                "discriminator" => {
+                    node.discriminator = self.compile_discriminator(value, &k_at, depth);
+                }
                 k if ANNOTATIONS.contains(&k) || k.starts_with("x-") => {}
                 other => self.note(&k_at, format!("schema keyword '{}' is not validated", truncate(other))),
             }
@@ -1136,11 +1274,11 @@ components:
         let features: Vec<&str> = spec.unsupported.iter().map(|u| u.feature.as_str()).collect();
         let has = |needle: &str| features.iter().any(|f| f.contains(needle));
         assert!(has("security requirements"), "{features:?}");
-        assert!(has("cookie parameter 'session'"));
+        assert_eq!(get.cookies.len(), 1, "cookie parameter 'session' must be compiled");
         assert!(has("multipart/form-data"));
         assert!(has("look-around"));
         assert!(has("format 'credit-card'"));
-        assert!(has("schema keyword 'not'"));
+        assert!(!has("schema keyword 'not'"), "`not` keyword is now enforced");
         assert!(has("mixes a parameter"));
         assert!(has("responses are not validated"));
     }

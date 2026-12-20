@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "crs_version": "4.25.0",
+  "generated_by": "prx-waf-crs-audit",
+  "compiled_coverage": {
+    "declared": 297,
+    "compiled": 297,
+    "rejected": 0,
+    "notes": "CRS-921230 (header_count:range gt 0), CRS-921250 (cookies equals), and CRS-931130 (off-domain ARGS URL host comparison) are compiled and enforced."
+  },
+  "buckets": {
+    "impl_bug": "Defect in PRX-WAF field extraction, operator, transform, or anomaly scoring — must be fixed with unit positive/negative tests.",
+    "paranoia_scope": "Rule belongs to a higher paranoia level than the mode under test.",
+    "intentional_policy": "Deliberate engine policy difference documented in docs/protocol-matrix.md or CRS architecture.",
+    "harness": "Test harness transport or go-ftw stage mismatch, not an engine detection error."
+  },
+  "entries": [
+    {
+      "rule_id": "CRS-921230",
+      "category": "impl_bug",
+      "status": "fixed",
+      "reason": "Added header_count:<name> with gt 0 evaluation for HTTP Range header presence at PL3."
+    },
+    {
+      "rule_id": "CRS-921250",
+      "category": "impl_bug",
+      "status": "fixed",
+      "reason": "Enabled Operator::Equals on individual cookie values for RFC 2965 V1 cookie detection."
+    },
+    {
+      "rule_id": "CRS-931130",
+      "category": "impl_bug",
+      "status": "fixed",
+      "reason": "Implemented off-domain ARGS URL host extraction compared against request Host header."
+    },
+    {
+      "rule_id": "CRS-920120",
+      "category": "intentional_policy",
+      "status": "tracked",
+      "reason": "Multipart filename strictness evaluated within bounded request body inspection window."
+    },
+    {
+      "rule_id": "CRS-920420",
+      "category": "intentional_policy",
+      "status": "tracked",
+      "reason": "Allowed Content-Type policy governed by configurable [proxy.content_types] allowlist."
+    },
+    {
+      "rule_id": "CRS-949110",
+      "category": "paranoia_scope",
+      "status": "tracked",
+      "reason": "Inbound anomaly threshold depends on configured paranoia_level (PL1/PL2/PL4) and inbound_threshold."
+    }
+  ]
+}

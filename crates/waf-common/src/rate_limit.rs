@@ -140,6 +140,30 @@ pub struct RateLimitPolicy {
     /// `requests`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub burst: Option<u32>,
+    /// Token cost consumed per matching request (default 1, `1..=1000`).
+    #[serde(default = "default_cost")]
+    pub cost: u32,
+    /// Explicit evaluation priority (lower runs first, overriding route
+    /// specificity when set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<i32>,
+    /// Behaviour when `key = "identity"` and the request carries no verified
+    /// identity (default: fall back to client IP bucket).
+    #[serde(default)]
+    pub missing_identity_fallback: MissingIdentityFallback,
+    /// Optional idle TTL (seconds) after which a tracked key may be expired.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_ttl_secs: Option<u64>,
+    /// Counting scope: `node` (local bucket) or `cluster` (global coordinated
+    /// budget across cluster nodes).
+    #[serde(default)]
+    pub scope: QuotaScope,
+    /// Consistency mode for `scope = "cluster"` policies.
+    #[serde(default)]
+    pub consistency: QuotaConsistency,
+    /// Behaviour when `scope = "cluster"` cannot reach the quota coordinator.
+    #[serde(default)]
+    pub degraded_policy: QuotaDegradedPolicy,
     /// What happens to a request over the limit.
     #[serde(default)]
     pub action: RateLimitAction,
@@ -147,6 +171,108 @@ pub struct RateLimitPolicy {
     /// active are evicted past it. Defaults to [`DEFAULT_MAX_KEYS`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_keys: Option<usize>,
+}
+
+const fn default_cost() -> u32 {
+    1
+}
+
+/// What happens when an identity-keyed policy sees a request without a verified
+/// identity.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MissingIdentityFallback {
+    /// Count the request in a per-client-IP bucket (default).
+    #[default]
+    Ip,
+    /// Immediately trigger the policy's action (`block` or `log`).
+    Reject,
+    /// Skip this policy for unauthenticated requests.
+    Skip,
+}
+
+/// Whether a policy's budget is counted per node or shared across the cluster.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaScope {
+    #[default]
+    Node,
+    Cluster,
+}
+
+/// Consistency mode for cluster-scoped rate-limit quotas.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaConsistency {
+    /// Every request deducts from the authoritative coordinator before allowing.
+    #[default]
+    Strict,
+    /// Bounded local lease with periodic reconciliation.
+    BoundedEventual,
+}
+
+/// Fallback behaviour for cluster-scoped quotas when the coordinator is
+/// unreachable or partitioned.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaDegradedPolicy {
+    /// Enforce a local share `max(1, limit / active_nodes)` so partitions
+    /// never amplify the global budget.
+    #[default]
+    PartitionShare,
+    /// Deny requests until the coordinator is reachable again.
+    FailClosed,
+    /// Allow requests while recording degraded-allow counters.
+    FailOpen,
+}
+
+/// Request sent to a cluster quota coordinator for one matching HTTP request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterQuotaRequest {
+    pub req_id: String,
+    pub host_code: String,
+    pub policy_name: String,
+    pub key: String,
+    pub cost: u32,
+    pub requests: u32,
+    pub window_secs: u32,
+    pub burst: u32,
+    pub consistency: QuotaConsistency,
+    pub degraded_policy: QuotaDegradedPolicy,
+}
+
+/// Decision returned by the cluster quota coordinator (or degraded fallback).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterQuotaDecision {
+    pub req_id: String,
+    pub allowed: bool,
+    pub remaining: u32,
+    pub reset_secs: u32,
+    pub term: u64,
+    pub degraded: bool,
+    pub idempotent_replay: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Operational statistics reported by `GET /api/cluster/quotas`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterQuotaStats {
+    pub mode: String,
+    pub node_id: String,
+    pub is_coordinator: bool,
+    pub term: u64,
+    pub active_nodes: u32,
+    pub buckets_tracked: usize,
+    pub idempotency_entries: usize,
+    pub coordinator_requests: u64,
+    pub coordinator_allows: u64,
+    pub coordinator_denies: u64,
+    pub idempotent_replays: u64,
+    pub degraded_fallbacks: u64,
+    pub degraded_allows: u64,
+    pub degraded_denies: u64,
+    pub rpc_errors: u64,
 }
 
 /// What a policy counts requests per.

@@ -907,6 +907,8 @@ async fn apply_api_route(state: &AppState, claims: &Claims, row: &TuningSuggesti
             note,
             activate: true,
             reason: reason.to_owned(),
+            expected_version: None,
+            strict: false,
         },
     )
     .await?;

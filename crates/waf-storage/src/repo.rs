@@ -454,7 +454,7 @@ impl Database {
         rate_limit: Option<&serde_json::Value>,
     ) -> Result<Option<Host>, StorageError> {
         let sql = format!(
-            "UPDATE hosts SET rate_limit_json = $2, updated_at = NOW() WHERE code = $1 RETURNING {HOST_COLUMNS}"
+            "UPDATE hosts SET rate_limit_json = $2, version = version + 1, updated_at = NOW() WHERE code = $1 RETURNING {HOST_COLUMNS}"
         );
         // `HOST_COLUMNS` is a fixed column-list constant, not caller input.
         let row = sqlx::query_as::<_, Host>(sqlx::AssertSqlSafe(sql))
@@ -473,7 +473,7 @@ impl Database {
         challenge: Option<&serde_json::Value>,
     ) -> Result<Option<Host>, StorageError> {
         let sql = format!(
-            "UPDATE hosts SET challenge_json = $2, updated_at = NOW() WHERE code = $1 RETURNING {HOST_COLUMNS}"
+            "UPDATE hosts SET challenge_json = $2, version = version + 1, updated_at = NOW() WHERE code = $1 RETURNING {HOST_COLUMNS}"
         );
         // `HOST_COLUMNS` is a fixed column-list constant, not caller input.
         let row = sqlx::query_as::<_, Host>(sqlx::AssertSqlSafe(sql))
@@ -1465,19 +1465,51 @@ impl Database {
         let rows = match host_code {
             Some(code) => {
                 sqlx::query_as::<_, CustomRule>(
-                    "SELECT * FROM custom_rules WHERE host_code = $1 ORDER BY priority, created_at",
+                    "SELECT * FROM custom_rules WHERE host_code = $1 ORDER BY priority ASC, sort_order ASC, id ASC",
                 )
                 .bind(code)
                 .fetch_all(&self.pool)
                 .await?
             }
             None => {
-                sqlx::query_as::<_, CustomRule>("SELECT * FROM custom_rules ORDER BY priority, created_at")
-                    .fetch_all(&self.pool)
-                    .await?
+                sqlx::query_as::<_, CustomRule>(
+                    "SELECT * FROM custom_rules ORDER BY priority ASC, sort_order ASC, id ASC",
+                )
+                .fetch_all(&self.pool)
+                .await?
             }
         };
         Ok(rows)
+    }
+
+    pub async fn list_custom_rule_revisions(
+        &self,
+        rule_id: Uuid,
+    ) -> Result<Vec<crate::models::CustomRuleRevision>, StorageError> {
+        let rows = sqlx::query_as::<_, crate::models::CustomRuleRevision>(
+            "SELECT id, rule_id, host_code, version, snapshot, changed_by, change_reason, created_at \
+             FROM custom_rule_revisions WHERE rule_id = $1 ORDER BY version DESC",
+        )
+        .bind(rule_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn get_custom_rule_revision(
+        &self,
+        rule_id: Uuid,
+        version: i64,
+    ) -> Result<Option<crate::models::CustomRuleRevision>, StorageError> {
+        let row = sqlx::query_as::<_, crate::models::CustomRuleRevision>(
+            "SELECT id, rule_id, host_code, version, snapshot, changed_by, change_reason, created_at \
+             FROM custom_rule_revisions WHERE rule_id = $1 AND version = $2",
+        )
+        .bind(rule_id)
+        .bind(version)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
     }
 
     pub async fn get_custom_rule(&self, id: Uuid) -> Result<Option<CustomRule>, StorageError> {
@@ -1527,17 +1559,25 @@ impl Database {
     ) -> Result<Result<CustomRule, E>, StorageError> {
         let mut tx = self.pool.begin().await?;
         let now = chrono::Utc::now();
+        let priority = req.priority.unwrap_or(100);
+        let next_sort: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(sort_order), 0) + 1000 FROM custom_rules WHERE host_code = $1 AND priority = $2",
+        )
+        .bind(&req.host_code)
+        .bind(priority)
+        .fetch_one(&mut *tx)
+        .await?;
         let row = sqlx::query_as::<_, CustomRule>(
             r"INSERT INTO custom_rules
-               (id, host_code, name, description, priority, enabled, condition_op, conditions,
+               (id, host_code, name, description, priority, sort_order, enabled, condition_op, conditions,
                 action, action_status, action_msg, script, created_at, updated_at, version)
-               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$13,1) RETURNING *",
+               VALUES ($1,$2,$3,$4,$5,$14,$6,$7,$8,$9,$10,$11,$12,$13,$13,1) RETURNING *",
         )
         .bind(Uuid::new_v4())
         .bind(&req.host_code)
         .bind(&req.name)
         .bind(&req.description)
-        .bind(req.priority.unwrap_or(100))
+        .bind(priority)
         .bind(req.enabled.unwrap_or(true))
         .bind(req.condition_op.as_deref().unwrap_or("and"))
         .bind(&req.conditions)
@@ -1546,12 +1586,24 @@ impl Database {
         .bind(&req.action_msg)
         .bind(&req.script)
         .bind(now)
+        .bind(next_sort)
         .fetch_one(&mut *tx)
         .await?;
         if let Err(e) = check(&row) {
             tx.rollback().await?;
             return Ok(Err(e));
         }
+        let snapshot = serde_json::to_value(&row).unwrap_or_else(|_| serde_json::json!({}));
+        sqlx::query(
+            "INSERT INTO custom_rule_revisions (rule_id, host_code, version, snapshot, change_reason) \
+             VALUES ($1, $2, $3, $4, 'create') ON CONFLICT (rule_id, version) DO NOTHING",
+        )
+        .bind(row.id)
+        .bind(&row.host_code)
+        .bind(i64::from(row.version))
+        .bind(snapshot)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(Ok(row))
     }
@@ -1611,6 +1663,17 @@ impl Database {
             tx.rollback().await?;
             return Ok(CustomRuleWrite::Refused(e));
         }
+        let snapshot = serde_json::to_value(&row).unwrap_or_else(|_| serde_json::json!({}));
+        sqlx::query(
+            "INSERT INTO custom_rule_revisions (rule_id, host_code, version, snapshot, change_reason) \
+             VALUES ($1, $2, $3, $4, 'update') ON CONFLICT (rule_id, version) DO NOTHING",
+        )
+        .bind(row.id)
+        .bind(&row.host_code)
+        .bind(i64::from(row.version))
+        .bind(snapshot)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(CustomRuleWrite::Written(Box::new(row)))
     }

@@ -50,7 +50,7 @@ What version 0.4.1 enforces with the shipped `configs/default.toml` (`prx-waf in
 
 | | |
 |---|---|
-| OWASP CRS pack | OWASP CRS v4.25.0 (full, complete): 297 rules declared, 294 compiled (235 request, 59 response), 3 not enforced (listed by `GET /api/rules/registry`) |
+| OWASP CRS pack | OWASP CRS v4.25.0 (full, complete): 297 rules declared, 297 compiled (238 request, 59 response), 0 not enforced (listed by `GET /api/rules/registry`) |
 | Lane 2 semantic rules | 115 rule keys in 10 attack families; 81 ship on, 34 off |
 | Lane 2 as shipped | enabled, `log_only`, `rollout_bps = 0`, 81 rule keys on |
 | Lane 2 without `[content_security]` | disabled, `log_only`, `rollout_bps = 0`, 81 rule keys on |
@@ -67,7 +67,7 @@ Not finished (see [Feature status](#feature-status)):
 
 - **WASM plugins** (experimental): Stored plugins are compiled and listed at startup, but the gateway request path never calls them, so no plugin inspects, blocks or changes a request.
 - **Reverse tunnels** (experimental): A tunnel client can register over /ws/tunnel and is kept alive, but no proxied request is forwarded through a tunnel.
-- **Cluster-wide rate-limit quotas** (not implemented): Rate-limit policies and the site-wide CC limit count requests on each node separately; nodes share no counters. A client whose requests reach n nodes can make up to n times a policy's limit.
+- **Cluster-wide rate-limit quotas** (available): Rate-limit policies declare scope = "node" or "cluster". Cluster-scoped policies coordinate budgets via the cluster Main with req_id idempotency and non-amplifying partition fallback.
 
 These are the CRS rules this build compiles, not a count of every detection: the native detectors, bot signatures, GeoIP, CrowdSec, IP intelligence and custom rules are separate mechanisms with their own sources and conditions, and adding them up would mislead.
 <!-- capabilities:end -->

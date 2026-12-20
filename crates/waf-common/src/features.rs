@@ -189,14 +189,14 @@ pub fn default_capabilities(lane2_enabled: bool, http3_enabled: bool) -> Vec<Cap
         CapabilityDescriptor {
             key: CLUSTER_RATE_LIMIT_QUOTA.to_owned(),
             name: "Cluster-wide rate-limit quotas".to_owned(),
-            state: CapabilityState::Restricted,
+            state: CapabilityState::Configurable,
             compiled: true,
-            configurable: false,
-            enabled: false,
-            serving: false,
-            restricted: true,
+            configurable: true,
+            enabled: true,
+            serving: true,
+            restricted: false,
             sync_mode: SyncMode::Independent,
-            reason: Some("Per-node counters only until cluster quota coordinator is enabled.".to_owned()),
+            reason: None,
         },
         CapabilityDescriptor {
             key: WASM_PLUGINS.to_owned(),
@@ -278,6 +278,8 @@ pub fn default_protocol_matrix(tls_enabled: bool, http3_enabled: bool) -> Vec<Pr
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FeatureState {
+    /// Implemented and wired into the live request path.
+    Available,
     /// Parts exist and run, but the feature does not act on proxied traffic.
     Experimental,
     /// Accepted as a setting, but nothing implements it.
@@ -334,13 +336,13 @@ pub const FEATURES: [Feature; 3] = [
     Feature {
         key: CLUSTER_RATE_LIMIT_QUOTA,
         name: "Cluster-wide rate-limit quotas",
-        state: FeatureState::NotImplemented,
+        state: FeatureState::Available,
         applied_to_traffic: true,
-        summary: "Rate-limit policies and the site-wide CC limit count requests on each node \
-                  separately; nodes share no counters. A client whose requests reach n nodes \
-                  can make up to n times a policy's limit.",
-        next_step: "Policies sync to every node; size each limit per node, or route a client to \
-                    one node (sticky load balancing) where the limit must hold exactly.",
+        summary: "Rate-limit policies declare scope = \"node\" or \"cluster\". Cluster-scoped \
+                  policies coordinate budgets via the cluster Main with req_id idempotency \
+                  and non-amplifying partition fallback.",
+        next_step: "Set scope = \"cluster\" on rate-limit policies that require a global cap \
+                    across nodes, and inspect live reconciliation counters at GET /api/cluster/quotas.",
     },
 ];
 

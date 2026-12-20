@@ -301,6 +301,13 @@ pub struct ImportRequest {
     pub activate: bool,
     #[serde(default)]
     pub reason: String,
+    /// Optional optimistic concurrency guard on the active policy version.
+    #[serde(default)]
+    pub expected_version: Option<i64>,
+    /// Strict publish gate: refuse import/activation with `422` when any
+    /// operation or schema feature is unsupported or unvalidated.
+    #[serde(default)]
+    pub strict: bool,
 }
 
 const fn default_true() -> bool {
@@ -339,9 +346,32 @@ fn report_json(spec: &CompiledSpec, format: SourceFormat) -> Value {
         "base_path": spec.base_path,
         "source_format": format.as_str(),
         "operations": spec.summaries(),
+        "coverage": spec.coverage_matrix(),
         "unsupported": spec.unsupported,
         "unsupported_not_listed": spec.unsupported_dropped,
     })
+}
+
+fn check_strict_gate(spec: &CompiledSpec, strict: bool) -> ApiResult<()> {
+    if !strict {
+        return Ok(());
+    }
+    let unvalidated: Vec<String> = spec
+        .coverage_matrix()
+        .into_iter()
+        .filter(|c| !c.fully_validated)
+        .map(|c| format!("{} {}", c.method, c.path))
+        .collect();
+    let total_unsupported = spec.unsupported.len() + spec.unsupported_dropped;
+    if total_unsupported > 0 || !unvalidated.is_empty() {
+        return Err(ApiError::Unprocessable(format!(
+            "strict publish gate refused spec: {} unsupported feature(s), {} partially validated operation(s) ({})",
+            total_unsupported,
+            unvalidated.len(),
+            unvalidated.join(", ")
+        )));
+    }
+    Ok(())
 }
 
 /// `POST /api/api-security/{host_code}/specs/validate`.
@@ -414,9 +444,22 @@ pub async fn import_spec(
 ) -> ApiResult<Json<Value>> {
     ensure_site(&state, &host)?;
     let (row, spec, format) = store_spec(&state, &claims, &host, &body).await?;
+    check_strict_gate(&spec, body.strict)?;
     let spec_id = row.summary.id;
     let version = if body.activate {
         let (parent, policy) = current(&state, &host).await?;
+        if let Some(expected) = body.expected_version
+            && expected != parent
+        {
+            return Err(ApiError::VersionConflict(waf_common::operations::VersionConflict {
+                resource_kind: "api_policy".to_owned(),
+                resource_id: host.clone(),
+                expected_version: expected,
+                current_version: parent,
+                current_digest: None,
+                message: format!("API policy for '{host}' is at version {parent}, not {expected}"),
+            }));
+        }
         let next = ApiPolicy {
             spec_id: Some(spec_id),
             ..policy
@@ -521,6 +564,10 @@ pub(crate) async fn commit(
 pub struct ActivateRequest {
     pub spec_id: i64,
     pub reason: String,
+    #[serde(default)]
+    pub expected_version: Option<i64>,
+    #[serde(default)]
+    pub strict: bool,
 }
 
 /// `POST /api/api-security/{host_code}/activate`.
@@ -538,6 +585,22 @@ pub async fn activate(
         ));
     }
     let (parent, policy) = current(&state, &host).await?;
+    if let Some(expected) = body.expected_version
+        && expected != parent
+    {
+        return Err(ApiError::VersionConflict(waf_common::operations::VersionConflict {
+            resource_kind: "api_policy".to_owned(),
+            resource_id: host.clone(),
+            expected_version: expected,
+            current_version: parent,
+            current_digest: None,
+            message: format!("API policy for '{host}' is at version {parent}, not {expected}"),
+        }));
+    }
+    if body.strict {
+        let spec = compiled_spec(&state, &host, body.spec_id).await?;
+        check_strict_gate(&spec, true)?;
+    }
     if policy.spec_id == Some(body.spec_id) {
         return Err(ApiError::Conflict(format!("spec {} is already in force", body.spec_id)));
     }
@@ -572,11 +635,17 @@ pub struct ModesRequest {
     #[serde(default)]
     pub unknown_endpoint: Option<SchemaMode>,
     #[serde(default)]
+    pub unknown_fields: Option<SchemaMode>,
+    #[serde(default)]
     pub inventory: Option<bool>,
     #[serde(default)]
     pub routes: Vec<waf_common::api_security::RouteMode>,
     #[serde(default)]
     pub reason: String,
+    #[serde(default)]
+    pub expected_version: Option<i64>,
+    #[serde(default)]
+    pub strict: bool,
 }
 
 impl ModesRequest {
@@ -584,6 +653,7 @@ impl ModesRequest {
         ModeChange {
             default_mode: self.default_mode,
             unknown_endpoint: self.unknown_endpoint,
+            unknown_fields: self.unknown_fields,
             inventory: self.inventory,
             routes: self.routes.clone(),
         }
@@ -610,10 +680,27 @@ async fn change_modes(
         ));
     }
     let (parent, policy) = current(state, host).await?;
+    if let Some(expected) = body.expected_version
+        && expected != parent
+    {
+        return Err(ApiError::VersionConflict(waf_common::operations::VersionConflict {
+            resource_kind: "api_policy".to_owned(),
+            resource_id: host.to_owned(),
+            expected_version: expected,
+            current_version: parent,
+            current_digest: None,
+            message: format!("API policy for '{host}' is at version {parent}, not {expected}"),
+        }));
+    }
     let spec = match policy.spec_id {
         Some(id) => Some(compiled_spec(state, host, id).await?),
         None => None,
     };
+    if body.strict
+        && let Some(spec) = spec.as_ref()
+    {
+        check_strict_gate(spec, true)?;
+    }
     if let Some(unknown) = change
         .routes
         .iter()
@@ -687,6 +774,7 @@ const fn empty_policy() -> ApiPolicy {
         inventory: true,
         default_mode: SchemaMode::Off,
         unknown_endpoint: SchemaMode::Off,
+        unknown_fields: None,
         routes: Vec::new(),
     }
 }

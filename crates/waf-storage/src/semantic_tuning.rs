@@ -11,7 +11,9 @@ use uuid::Uuid;
 
 use crate::db::Database;
 use crate::error::StorageError;
-use crate::models::{SemanticHit, SemanticHitFilter, SemanticHitSummary, SemanticPolicyVersion, SemanticReplayRow};
+use crate::models::{
+    SemanticHit, SemanticHitFilter, SemanticHitSummary, SemanticPolicyPreview, SemanticPolicyVersion, SemanticReplayRow,
+};
 
 /// The labels an operator can set.
 pub const LABELS: [&str; 2] = ["true_positive", "false_positive"];
@@ -33,7 +35,7 @@ macro_rules! family_sql {
     };
 }
 
-/// The hit-list predicate, binding `$1`..`$5`.
+/// The hit-list predicate, binding `$1`..`$6`.
 macro_rules! hit_predicate {
     () => {
         concat!(
@@ -48,7 +50,8 @@ macro_rules! hit_predicate {
                     OR l.label = $4)
                AND ($5::text IS NULL
                     OR ($5 = 'enforced' AND s.effective_action = 'block')
-                    OR ($5 = 'shadow' AND COALESCE(s.effective_action, 'log') <> 'block'))"
+                    OR ($5 = 'shadow' AND COALESCE(s.effective_action, 'log') <> 'block'))
+               AND ($6::text[] IS NULL OR s.host_code = ANY($6))"
         )
     };
 }
@@ -104,6 +107,7 @@ impl Database {
             .bind(&filter.family)
             .bind(label)
             .bind(outcome)
+            .bind(&filter.allowed_sites)
             .fetch_one(&self.pool)
             .await?;
         let rows_sql = concat!(
@@ -117,7 +121,7 @@ impl Database {
               WHERE ",
             hit_predicate!(),
             " ORDER BY s.created_at DESC
-              LIMIT $6 OFFSET $7"
+              LIMIT $7 OFFSET $8"
         );
         let rows = sqlx::query_as::<_, SemanticHit>(rows_sql)
             .bind(since)
@@ -125,6 +129,7 @@ impl Database {
             .bind(&filter.family)
             .bind(label)
             .bind(outcome)
+            .bind(&filter.allowed_sites)
             .bind(page_size)
             .bind(offset)
             .fetch_all(&self.pool)
@@ -348,5 +353,58 @@ impl Database {
             ))),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// Persist a semantic policy preview bound to `base_version` and
+    /// `candidate_digest`, expiring at `expires_at`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_semantic_policy_preview(
+        &self,
+        host_code: Option<&str>,
+        base_version: i64,
+        candidate_digest: &str,
+        replay_mode: &str,
+        sample_window_secs: i64,
+        result_json: &serde_json::Value,
+        created_by: Option<&str>,
+        expires_at: DateTime<Utc>,
+    ) -> Result<SemanticPolicyPreview, StorageError> {
+        let row = sqlx::query_as::<_, SemanticPolicyPreview>(
+            r"INSERT INTO semantic_policy_previews
+                (host_code, base_version, candidate_digest, replay_mode, sample_window_secs,
+                 result_json, created_by, expires_at)
+              VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+              RETURNING *",
+        )
+        .bind(host_code)
+        .bind(base_version)
+        .bind(candidate_digest)
+        .bind(replay_mode)
+        .bind(sample_window_secs)
+        .bind(result_json)
+        .bind(created_by)
+        .bind(expires_at)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    /// Look up a persisted semantic policy preview by id.
+    pub async fn get_semantic_policy_preview(&self, id: Uuid) -> Result<Option<SemanticPolicyPreview>, StorageError> {
+        Ok(
+            sqlx::query_as::<_, SemanticPolicyPreview>("SELECT * FROM semantic_policy_previews WHERE id = $1")
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await?,
+        )
+    }
+
+    /// Mark a semantic policy preview as consumed when its candidate is staged.
+    pub async fn consume_semantic_policy_preview(&self, id: Uuid) -> Result<(), StorageError> {
+        sqlx::query("UPDATE semantic_policy_previews SET consumed_at = NOW() WHERE id = $1 AND consumed_at IS NULL")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 }

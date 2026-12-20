@@ -32,13 +32,16 @@
 //! is as long as any cookie it signed can live; after that it is ignored.
 
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use dashmap::DashMap;
 use hmac::{Hmac, KeyInit, Mac};
 use rand::RngCore;
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use waf_common::RequestCtx;
 use waf_common::challenge::{CHALLENGE_PATH, CLEARANCE_COOKIE, ChallengeConfig, IpBinding};
@@ -224,9 +227,60 @@ impl ChallengeKeyring {
     }
 }
 
-/// The installation's challenge keys, swappable at runtime.
+/// Maximum number of consumed challenge nonces retained in memory before
+/// opportunistic expiry pruning runs.
+const MAX_USED_NONCES: usize = 65_536;
+
+/// Snapshot of per-site challenge counters returned by the admin stats API.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ChallengeStats {
+    pub issued: u64,
+    pub solved: u64,
+    pub non_interactive: u64,
+    pub failed_expired: u64,
+    pub failed_bad_pow: u64,
+    pub failed_replay: u64,
+    pub failed_bad_token: u64,
+    pub failed_too_easy: u64,
+    pub failed_malformed: u64,
+}
+
+#[derive(Default)]
+struct SiteCounters {
+    issued: AtomicU64,
+    solved: AtomicU64,
+    non_interactive: AtomicU64,
+    failed_expired: AtomicU64,
+    failed_bad_pow: AtomicU64,
+    failed_replay: AtomicU64,
+    failed_bad_token: AtomicU64,
+    failed_too_easy: AtomicU64,
+    failed_malformed: AtomicU64,
+}
+
+impl SiteCounters {
+    fn snapshot(&self) -> ChallengeStats {
+        ChallengeStats {
+            issued: self.issued.load(Ordering::Relaxed),
+            solved: self.solved.load(Ordering::Relaxed),
+            non_interactive: self.non_interactive.load(Ordering::Relaxed),
+            failed_expired: self.failed_expired.load(Ordering::Relaxed),
+            failed_bad_pow: self.failed_bad_pow.load(Ordering::Relaxed),
+            failed_replay: self.failed_replay.load(Ordering::Relaxed),
+            failed_bad_token: self.failed_bad_token.load(Ordering::Relaxed),
+            failed_too_easy: self.failed_too_easy.load(Ordering::Relaxed),
+            failed_malformed: self.failed_malformed.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// The installation's challenge keys, replay guard, and per-site stats.
 pub struct ChallengeService {
     keyring: ArcSwap<ChallengeKeyring>,
+    /// Consumed token nonces mapped to their expiry timestamp (Unix ms).
+    used_nonces: DashMap<String, u64>,
+    /// Per-host challenge event counters.
+    site_stats: DashMap<String, SiteCounters>,
 }
 
 impl Default for ChallengeService {
@@ -240,6 +294,8 @@ impl ChallengeService {
     pub fn new(keyring: ChallengeKeyring) -> Self {
         Self {
             keyring: ArcSwap::from_pointee(keyring),
+            used_nonces: DashMap::new(),
+            site_stats: DashMap::new(),
         }
     }
 
@@ -252,6 +308,79 @@ impl ChallengeService {
     #[must_use]
     pub fn keyring(&self) -> std::sync::Arc<ChallengeKeyring> {
         self.keyring.load_full()
+    }
+
+    /// Mark `nonce` as consumed until `expires_ms`. Returns `false` if this
+    /// nonce was already consumed and has not yet expired (replay attempt).
+    pub fn consume_nonce(&self, nonce: &str, now_ms: u64, expires_ms: u64) -> bool {
+        if self.used_nonces.len() >= MAX_USED_NONCES {
+            self.used_nonces.retain(|_, exp| *exp > now_ms);
+            if self.used_nonces.len() >= MAX_USED_NONCES {
+                self.used_nonces.clear();
+            }
+        }
+        let mut fresh = true;
+        self.used_nonces
+            .entry(nonce.to_owned())
+            .and_modify(|existing_exp| {
+                if *existing_exp > now_ms {
+                    fresh = false;
+                } else {
+                    *existing_exp = expires_ms;
+                }
+            })
+            .or_insert(expires_ms);
+        fresh
+    }
+
+    pub fn record_issued(&self, host_code: &str) {
+        self.site_stats
+            .entry(host_code.to_owned())
+            .or_default()
+            .issued
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_solved(&self, host_code: &str) {
+        self.site_stats
+            .entry(host_code.to_owned())
+            .or_default()
+            .solved
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_non_interactive(&self, host_code: &str) {
+        self.site_stats
+            .entry(host_code.to_owned())
+            .or_default()
+            .non_interactive
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_malformed(&self, host_code: &str) {
+        self.site_stats
+            .entry(host_code.to_owned())
+            .or_default()
+            .failed_malformed
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_solve_error(&self, host_code: &str, err: SolveError) {
+        let entry = self.site_stats.entry(host_code.to_owned()).or_default();
+        match err {
+            SolveError::Expired => entry.failed_expired.fetch_add(1, Ordering::Relaxed),
+            SolveError::InsufficientWork => entry.failed_bad_pow.fetch_add(1, Ordering::Relaxed),
+            SolveError::Replay => entry.failed_replay.fetch_add(1, Ordering::Relaxed),
+            SolveError::BadToken => entry.failed_bad_token.fetch_add(1, Ordering::Relaxed),
+            SolveError::TooEasy => entry.failed_too_easy.fetch_add(1, Ordering::Relaxed),
+        };
+    }
+
+    #[must_use]
+    pub fn stats(&self, host_code: &str) -> ChallengeStats {
+        self.site_stats
+            .get(host_code)
+            .map_or_else(ChallengeStats::default, |c| c.snapshot())
     }
 }
 
@@ -456,6 +585,26 @@ pub enum SolveError {
     TooEasy,
     /// The counter does not reach the difficulty.
     InsufficientWork,
+    /// The token's single-use nonce was already redeemed.
+    Replay,
+}
+
+/// Extract the nonce component of a v1 challenge token without re-verifying.
+#[must_use]
+pub fn token_nonce(token: &str) -> Option<&str> {
+    let mut parts = token.split('.');
+    match (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) {
+        (Some("1"), Some(_), Some(_), Some(nonce), Some(_), Some(_), None) if !nonce.is_empty() => Some(nonce),
+        _ => None,
+    }
 }
 
 /// Verify a posted solution; the time since the token was issued on success.
@@ -534,9 +683,8 @@ pub fn validate_return_path(path: &str) -> Option<&str> {
     Some(path)
 }
 
-/// Strict percent-decoding of a query value: `None` on a malformed escape
-/// or text that is not UTF-8. `+` stays `+` (the page encodes with
-/// `encodeURIComponent`).
+/// Strict percent-decoding of a form/query value: `None` on a malformed escape
+/// or text that is not UTF-8. Decodes `+` to space for `application/x-www-form-urlencoded`.
 fn percent_decode(value: &str) -> Option<String> {
     let bytes = value.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -547,6 +695,9 @@ fn percent_decode(value: &str) -> Option<String> {
             let text = std::str::from_utf8(hex).ok()?;
             out.push(u8::from_str_radix(text, 16).ok()?);
             i += 3;
+        } else if b == b'+' {
+            out.push(b' ');
+            i += 1;
         } else {
             out.push(b);
             i += 1;
@@ -585,15 +736,48 @@ pub fn parse_submission(query: &str) -> Option<Submission> {
 
 // ─── Who gets the page ────────────────────────────────────────────────────────
 
-/// Whether `ctx` is a browser navigation that can be shown the page.
+/// Whether `ctx` is an interactive top-level browser `GET` navigation that can
+/// safely be shown the proof-of-work page.
+///
+/// Rejects `HEAD`, side-effecting methods (`POST`/`PUT`/`DELETE`/`PATCH`),
+/// `XMLHttpRequest`, non-navigate `Sec-Fetch-Mode` (`cors`, `no-cors`,
+/// `same-origin`), and non-document `Sec-Fetch-Dest` so programmatic API /
+/// fetch calls follow the deterministic `non_interactive` policy instead of
+/// receiving HTML or triggering side-effect replays.
 #[must_use]
 pub fn is_browser_navigation(ctx: &RequestCtx, cfg: &ChallengeConfig) -> bool {
-    let method_ok = ctx.method.eq_ignore_ascii_case("GET") || ctx.method.eq_ignore_ascii_case("HEAD");
+    if !ctx.method.eq_ignore_ascii_case("GET") {
+        return false;
+    }
     let accepts_html = ctx
         .headers
         .get("accept")
         .is_some_and(|a| a.to_ascii_lowercase().contains("text/html"));
-    method_ok && accepts_html && !cfg.is_api_path(&ctx.path) && ctx.path != CHALLENGE_PATH
+    if !accepts_html {
+        return false;
+    }
+    if ctx
+        .headers
+        .get("x-requested-with")
+        .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"))
+    {
+        return false;
+    }
+    if ctx
+        .headers
+        .get("sec-fetch-mode")
+        .is_some_and(|v| !v.trim().eq_ignore_ascii_case("navigate"))
+    {
+        return false;
+    }
+    if ctx
+        .headers
+        .get("sec-fetch-dest")
+        .is_some_and(|v| !v.trim().eq_ignore_ascii_case("document"))
+    {
+        return false;
+    }
+    !cfg.is_api_path(&ctx.path) && ctx.path != CHALLENGE_PATH
 }
 
 /// The original target of `ctx` (path and query), when it is a valid return
@@ -689,6 +873,24 @@ pub fn failed_response(status: u16, reason: &str) -> (u16, Vec<(String, String)>
     )
 }
 
+/// HTML retry page for browsers when a challenge submission expires or fails,
+/// with a safe link back to the validated original path.
+#[must_use]
+pub fn failed_response_html(status: u16, reason: &str, return_path: &str) -> (u16, Vec<(String, String)>, String) {
+    let safe_target = validate_return_path(return_path).unwrap_or("/");
+    let escaped_reason = html_escape(reason);
+    let escaped_target = html_escape(safe_target);
+    let body = format!(
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+         <meta name=\"robots\" content=\"noindex, nofollow\">\
+         <title>Verification Failed</title></head><body>\
+         <main><h1>Verification failed</h1><p>{escaped_reason}</p>\
+         <p><a href=\"{escaped_target}\">Try again</a></p></main></body></html>\n"
+    );
+    (status, common_headers(Some("text/html; charset=utf-8"), None), body)
+}
+
 /// Seconds since the Unix epoch.
 #[must_use]
 pub fn unix_secs(now: SystemTime) -> u64 {
@@ -760,10 +962,13 @@ var el=document.getElementById('prxwaf-challenge');
 if(!el){return;}
 var tok=el.getAttribute('data-token'),bits=+el.getAttribute('data-difficulty'),ret=el.getAttribute('data-return'),act=el.getAttribute('data-action');
 var n=0;
+function addField(f,name,val){var i=document.createElement('input');i.type='hidden';i.name=name;i.value=val;f.appendChild(i);}
 function done(){
 var f=document.createElement('form');
 f.method='POST';
-f.action=act+'?t='+encodeURIComponent(tok)+'&n='+n+'&r='+encodeURIComponent(ret);
+f.action=act;
+f.enctype='application/x-www-form-urlencoded';
+addField(f,'t',tok);addField(f,'n',String(n));addField(f,'r',ret);
 document.body.appendChild(f);f.submit();}
 function step(){
 for(var end=n+20000;n<end;n++){if(Math.clz32(h0(tok+':'+n))>=bits){done();return;}}

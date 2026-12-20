@@ -1033,6 +1033,41 @@ where
         excerpt(&request_ctx.path)
     ));
 
+    // For interactive challenge verification POSTs with a body, read the
+    // bounded form body before header-phase inspection so tokens stay out of
+    // the URL query string.
+    if request_ctx.path == waf_common::challenge::CHALLENGE_PATH
+        && request_ctx.method.eq_ignore_ascii_case("POST")
+        && (request_ctx.content_length > 0 || request_ctx.headers.contains_key("transfer-encoding"))
+    {
+        const MAX_CHALLENGE_BODY: usize = 4096;
+        let mut body_buf = Vec::new();
+        while body_buf.len() < MAX_CHALLENGE_BODY {
+            match tokio::time::timeout(std::time::Duration::from_secs(2), stream.recv_data()).await {
+                Ok(Ok(Some(mut chunk))) => {
+                    use bytes::Buf as _;
+                    while chunk.has_remaining() && body_buf.len() < MAX_CHALLENGE_BODY {
+                        let slice = chunk.chunk();
+                        let take = slice.len().min(MAX_CHALLENGE_BODY.saturating_sub(body_buf.len()));
+                        if let Some(bytes) = slice.get(..take) {
+                            body_buf.extend_from_slice(bytes);
+                        }
+                        chunk.advance(take);
+                    }
+                    if request_ctx.content_length > 0
+                        && u64::try_from(body_buf.len()).unwrap_or(u64::MAX) >= request_ctx.content_length
+                    {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        if !body_buf.is_empty() {
+            request_ctx.body_preview = Bytes::from(body_buf);
+        }
+    }
+
     // ── WAF header-phase inspection ─────────────────────────────────────────
     // HTTP/3 has no GatewayCtx, so the Lane 2 budget lives in a local instance
     // reused across the header and body phases (plan §12.3).

@@ -151,9 +151,20 @@ async fn hits_are_labelled_previewed_staged_and_rolled_back() -> Fallible<()> {
     observe(&state.db, &code, "block", "log").await?;
     observe(&state.db, &code, "none", "none").await?;
 
+    let admin_access = || waf_api::authz::Access {
+        grants: Arc::new(waf_api::authz::Grants {
+            user_id: uuid::Uuid::new_v4(),
+            username: "tuner".to_owned(),
+            global: Some(waf_api::authz::Role::Admin),
+            sites: std::collections::BTreeMap::new(),
+        }),
+        permission: waf_api::authz::Permission::SystemRead,
+    };
+
     let (status, body) = answer(
         list_hits(
             State(Arc::clone(&state)),
+            Extension(admin_access()),
             Query(SemanticHitFilter {
                 host_code: Some(code.clone()),
                 outcome: Some("shadow".to_owned()),
@@ -216,6 +227,7 @@ async fn hits_are_labelled_previewed_staged_and_rolled_back() -> Fallible<()> {
     let (_, body) = answer(
         hit_summary(
             State(Arc::clone(&state)),
+            Extension(admin_access()),
             Query(SummaryQuery {
                 host_code: Some(code.clone()),
                 hours: Some(1),
@@ -234,6 +246,7 @@ async fn hits_are_labelled_previewed_staged_and_rolled_back() -> Fallible<()> {
     let (status, body) = answer(
         preview(
             State(Arc::clone(&state)),
+            Extension(admin("tuner")),
             Json(serde_json::from_value::<PreviewRequest>(
                 json!({ "change": change, "hours": 1 }),
             )?),
@@ -457,10 +470,20 @@ async fn post_form(engine: &WafEngine, host: &Arc<HostConfig>, client: u8, paylo
 
 /// The site's shadow hits, once the observation writer has stored `n`.
 async fn wait_for_hits(state: &Arc<AppState>, code: &str, n: u64) -> Fallible<Value> {
+    let admin_access = waf_api::authz::Access {
+        grants: Arc::new(waf_api::authz::Grants {
+            user_id: uuid::Uuid::new_v4(),
+            username: "tuner".to_owned(),
+            global: Some(waf_api::authz::Role::Admin),
+            sites: std::collections::BTreeMap::new(),
+        }),
+        permission: waf_api::authz::Permission::SystemRead,
+    };
     for _ in 0..100 {
         let (_, body) = answer(
             list_hits(
                 State(Arc::clone(state)),
+                Extension(admin_access.clone()),
                 Query(SemanticHitFilter {
                     host_code: Some(code.to_owned()),
                     hours: Some(1),
@@ -528,6 +551,7 @@ async fn a_shadow_hit_is_previewed_staged_and_then_blocked_by_the_engine() -> Fa
     let (status, body) = answer(
         preview(
             State(Arc::clone(&state)),
+            Extension(admin("tuner")),
             Json(serde_json::from_value::<PreviewRequest>(
                 json!({ "change": change, "hours": 1 }),
             )?),

@@ -90,6 +90,7 @@ pub async fn get_rate_limits(
             "success": true,
             "data": {
                 "host_code": host.code,
+                "version": host.version,
                 "rate_limit": stored.masked(),
                 "source": SOURCE_DATABASE,
                 "read_only": false,
@@ -104,6 +105,7 @@ pub async fn get_rate_limits(
         "success": true,
         "data": {
             "host_code": site.code,
+            "version": Value::Null,
             "rate_limit": site.rate_limit.masked(),
             "source": SOURCE_CONFIG_FILE,
             "read_only": true,
@@ -111,12 +113,13 @@ pub async fn get_rate_limits(
     })))
 }
 
-/// `PUT /api/rate-limits/{host_code}` with a [`RateLimitConfig`]. A
-/// config-file site is refused with `409` before the body is read.
+/// `PUT /api/rate-limits/{host_code}` with a [`RateLimitConfig`] (and optional
+/// `expected_version` optimistic concurrency guard). A config-file site is
+/// refused with `409` before the body is read.
 pub async fn put_rate_limits(
     State(state): State<Arc<AppState>>,
     Path(host_code): Path<String>,
-    Json(body): Json<Value>,
+    Json(mut body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
     let Some(host) = state.db.get_host_by_code(&host_code).await? else {
         if state.sites.config_site(&host_code).is_some() {
@@ -124,6 +127,22 @@ pub async fn put_rate_limits(
         }
         return Err(ApiError::NotFound(format!("site {host_code} not found")));
     };
+    let expected_version = body
+        .as_object_mut()
+        .and_then(|obj| obj.remove("expected_version"))
+        .and_then(|v| v.as_i64());
+    if let Some(expected) = expected_version
+        && expected != host.version
+    {
+        return Err(ApiError::VersionConflict(waf_common::operations::VersionConflict {
+            resource_kind: "rate_limit".to_owned(),
+            resource_id: host.code.clone(),
+            expected_version: expected,
+            current_version: host.version,
+            current_digest: None,
+            message: format!("site {} is at version {}, not {expected}", host.code, host.version),
+        }));
+    }
     let mut config: RateLimitConfig =
         serde_json::from_value(body).map_err(|e| ApiError::BadRequest(format!("invalid rate-limit config: {e}")))?;
     let stored = stored_rate_limit(&host.code, host.rate_limit_json.as_ref());
@@ -134,7 +153,7 @@ pub async fn put_rate_limits(
     } else {
         Some(serde_json::to_value(&config).map_err(|e| ApiError::Internal(e.into()))?)
     };
-    state
+    let updated = state
         .db
         .set_host_rate_limit(&host.code, document.as_ref())
         .await?
@@ -144,10 +163,85 @@ pub async fn put_rate_limits(
         "success": true,
         "data": {
             "host_code": host.code,
+            "version": updated.version,
             "rate_limit": config.masked(),
             "source": SOURCE_DATABASE,
             "read_only": false,
             "runtime": runtime,
         },
     })))
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct RateLimitPreviewRequest {
+    #[serde(default = "default_preview_method")]
+    pub method: String,
+    #[serde(default = "default_preview_path")]
+    pub path: String,
+    #[serde(default)]
+    pub client_ip: Option<std::net::IpAddr>,
+    #[serde(default)]
+    pub headers: std::collections::HashMap<String, String>,
+}
+
+fn default_preview_method() -> String {
+    "GET".to_owned()
+}
+
+fn default_preview_path() -> String {
+    "/".to_owned()
+}
+
+/// `POST /api/rate-limits/{host_code}/preview` — non-mutating match and key
+/// resolution preview against the site's active rate-limit policies.
+pub async fn preview_rate_limits(
+    State(state): State<Arc<AppState>>,
+    Path(host_code): Path<String>,
+    Json(req): Json<RateLimitPreviewRequest>,
+) -> ApiResult<Json<Value>> {
+    let host_config = state
+        .router
+        .list()
+        .into_iter()
+        .find(|h| h.code == host_code)
+        .ok_or_else(|| ApiError::NotFound(format!("site {host_code} not found")))?;
+    let headers: std::collections::HashMap<String, String> = req
+        .headers
+        .into_iter()
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v))
+        .collect();
+    let ctx = waf_common::RequestCtx {
+        req_id: "rate-limit-preview".to_owned(),
+        client_ip: req.client_ip.unwrap_or_else(|| std::net::IpAddr::from([192, 0, 2, 10])),
+        client_port: 0,
+        method: req.method.to_ascii_uppercase(),
+        host: host_config.host.clone(),
+        port: host_config.port,
+        path: req.path,
+        query: String::new(),
+        headers,
+        body_preview: axum::body::Bytes::new(),
+        content_length: 0,
+        is_tls: false,
+        host_config,
+        geo: None,
+    };
+    let preview = state.engine.preview_rate_limit(&ctx);
+    Ok(Json(json!({ "success": true, "data": preview })))
+}
+
+/// `GET /api/cluster/quotas` — operational statistics for cluster-wide
+/// distributed rate-limit quotas (or explicit standalone status).
+pub async fn cluster_quota_status(State(state): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
+    let report = state
+        .engine
+        .cluster_quota_stats()
+        .unwrap_or_else(|| waf_common::rate_limit::ClusterQuotaStats {
+            mode: "standalone".to_owned(),
+            node_id: "local".to_owned(),
+            is_coordinator: true,
+            active_nodes: 1,
+            ..Default::default()
+        });
+    Ok(Json(json!({ "success": true, "data": report })))
 }

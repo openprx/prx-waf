@@ -1102,7 +1102,10 @@ pub async fn create_custom_rule(
             ApiError::Unprocessable(format!("the engine refused the rule, nothing was stored: {reason}"))
         })?;
     if let Some(rule) = compiled {
-        state.engine.custom_rules.upsert_rule(rule, row.version);
+        state
+            .engine
+            .custom_rules
+            .upsert_rule_with_order(rule, row.version, row.sort_order);
     }
     // Cluster: broadcast so workers pick up the new rule on their request path.
     state
@@ -1133,9 +1136,10 @@ pub async fn update_custom_rule(
     Json(req): Json<UpdateCustomRule>,
 ) -> ApiResult<Json<Value>> {
     let expected_version = req.expected_version;
+    let rule = without_blank_script(req.rule);
     if let Some(stored) = state.db.get_custom_rule(id).await?
         && expected_version.is_none_or(|v| v == stored.version)
-        && same_definition(&stored, &req.rule)
+        && same_definition(&stored, &rule)
     {
         return Ok(Json(json!({
             "success": true,
@@ -1143,7 +1147,6 @@ pub async fn update_custom_rule(
             "data": custom_rule_json(&state, &stored),
         })));
     }
-    let rule = without_blank_script(req.rule);
     precheck_custom_rule(&rule)?;
     let mut compiled = None;
     let row = match state
@@ -1157,10 +1160,17 @@ pub async fn update_custom_rule(
         CustomRuleWrite::Written(row) => *row,
         CustomRuleWrite::NotFound => return Err(ApiError::NotFound(format!("Rule {id} not found"))),
         CustomRuleWrite::VersionConflict { current } => {
-            return Err(ApiError::Conflict(format!(
-                "rule {id} is at version {current}, not {}; reload it and apply the change again",
-                expected_version.unwrap_or_default()
-            )));
+            return Err(ApiError::VersionConflict(waf_common::operations::VersionConflict {
+                resource_kind: "custom_rule".to_owned(),
+                resource_id: id.to_string(),
+                expected_version: i64::from(expected_version.unwrap_or_default()),
+                current_version: i64::from(current),
+                current_digest: None,
+                message: format!(
+                    "rule {id} is at version {current}, not {}; reload it and apply the change again",
+                    expected_version.unwrap_or_default()
+                ),
+            }));
         }
         CustomRuleWrite::Refused(reason) => {
             return Err(ApiError::Unprocessable(format!(
@@ -1170,7 +1180,10 @@ pub async fn update_custom_rule(
         }
     };
     if let Some(rule) = compiled {
-        state.engine.custom_rules.upsert_rule(rule, row.version);
+        state
+            .engine
+            .custom_rules
+            .upsert_rule_with_order(rule, row.version, row.sort_order);
     }
     state
         .cluster_broadcast_upsert(waf_engine::cluster_sync::custom_rule_to_rule(&row))
@@ -1248,7 +1261,19 @@ pub struct CustomRuleDryRun {
 /// with the rule's `enabled` flag ignored. Nothing is stored, loaded or
 /// broadcast, and a script failure is not counted in the metrics. `GeoIP`
 /// fields are empty: the sample has no looked-up location.
-pub async fn dry_run_custom_rule(Json(req): Json<CustomRuleDryRun>) -> ApiResult<Json<Value>> {
+pub async fn dry_run_custom_rule(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CustomRuleDryRun>,
+) -> ApiResult<Json<Value>> {
+    dry_run_custom_rule_with_engine(&state.engine.custom_rules, req)
+}
+
+/// Core dry-run implementation usable both by the HTTP handler (with the live
+/// rule set for in-context shadowing checks) and by DB-free unit tests.
+pub fn dry_run_custom_rule_with_engine(
+    engine: &waf_engine::CustomRulesEngine,
+    req: CustomRuleDryRun,
+) -> ApiResult<Json<Value>> {
     let rule = without_blank_script(req.rule);
     precheck_custom_rule(&rule)?;
     let sample = req.request;
@@ -1275,11 +1300,13 @@ pub async fn dry_run_custom_rule(Json(req): Json<CustomRuleDryRun>) -> ApiResult
         created_at: now,
         updated_at: now,
         version: 0,
+        sort_order: 0,
     };
     let compiled = engine_form(&row)
         .map_err(|reason| ApiError::Unprocessable(format!("the engine refused the rule: {reason}")))?;
     let ctx = dry_run_ctx(&rule.host_code, sample);
     let outcome = waf_engine::CustomRulesEngine::dry_run(&compiled, &ctx);
+    let in_context = engine.evaluate_in_context(&compiled, &ctx);
     Ok(Json(json!({
         "success": true,
         "data": {
@@ -1290,7 +1317,144 @@ pub async fn dry_run_custom_rule(Json(req): Json<CustomRuleDryRun>) -> ApiResult
             "action_status": row.action_status,
             "warnings": action_warnings(&row.action),
             "action": row.action,
+            "in_context": in_context,
         },
+    })))
+}
+
+/// `GET /api/custom-rules/{id}/revisions` — list recorded version snapshots for a rule.
+pub async fn list_custom_rule_revisions(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<Value>> {
+    let revisions = state.db.list_custom_rule_revisions(id).await?;
+    Ok(Json(json!({ "success": true, "data": revisions })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RollbackCustomRuleRequest {
+    pub version: i32,
+    pub expected_version: Option<i32>,
+}
+
+/// `POST /api/custom-rules/{id}/rollback` — restore a prior recorded revision of a custom rule.
+pub async fn rollback_custom_rule(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<RollbackCustomRuleRequest>,
+) -> ApiResult<Json<Value>> {
+    let Some(rev) = state.db.get_custom_rule_revision(id, i64::from(req.version)).await? else {
+        return Err(ApiError::NotFound(format!(
+            "Revision {} for rule {id} not found",
+            req.version
+        )));
+    };
+    let snap = &rev.snapshot;
+    let create_req = CreateCustomRule {
+        host_code: snap
+            .get("host_code")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ApiError::Internal(anyhow::anyhow!("revision snapshot missing host_code")))?
+            .to_owned(),
+        name: snap
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ApiError::Internal(anyhow::anyhow!("revision snapshot missing name")))?
+            .to_owned(),
+        description: snap.get("description").and_then(Value::as_str).map(ToOwned::to_owned),
+        priority: snap
+            .get("priority")
+            .and_then(Value::as_i64)
+            .and_then(|v| i32::try_from(v).ok()),
+        enabled: snap.get("enabled").and_then(Value::as_bool),
+        condition_op: snap.get("condition_op").and_then(Value::as_str).map(ToOwned::to_owned),
+        conditions: snap
+            .get("conditions")
+            .cloned()
+            .unwrap_or_else(|| Value::Array(Vec::new())),
+        action: snap.get("action").and_then(Value::as_str).map(ToOwned::to_owned),
+        action_status: snap
+            .get("action_status")
+            .and_then(Value::as_i64)
+            .and_then(|v| i32::try_from(v).ok()),
+        action_msg: snap.get("action_msg").and_then(Value::as_str).map(ToOwned::to_owned),
+        script: snap.get("script").and_then(Value::as_str).map(ToOwned::to_owned),
+    };
+    let create_req = without_blank_script(create_req);
+    precheck_custom_rule(&create_req)?;
+    let mut compiled = None;
+    let row = match state
+        .db
+        .update_custom_rule_checked(id, &create_req, req.expected_version, |row| {
+            compiled = Some(engine_form(row)?);
+            Ok::<(), String>(())
+        })
+        .await?
+    {
+        CustomRuleWrite::Written(row) => *row,
+        CustomRuleWrite::NotFound => return Err(ApiError::NotFound(format!("Rule {id} not found"))),
+        CustomRuleWrite::VersionConflict { current } => {
+            return Err(ApiError::VersionConflict(waf_common::operations::VersionConflict {
+                resource_kind: "custom_rule".to_owned(),
+                resource_id: id.to_string(),
+                expected_version: i64::from(req.expected_version.unwrap_or_default()),
+                current_version: i64::from(current),
+                current_digest: None,
+                message: format!("rule {id} is at version {current}"),
+            }));
+        }
+        CustomRuleWrite::Refused(reason) => {
+            return Err(ApiError::Unprocessable(format!(
+                "the engine refused the rolled-back definition: {reason}"
+            )));
+        }
+    };
+    if let Some(rule) = compiled {
+        state
+            .engine
+            .custom_rules
+            .upsert_rule_with_order(rule, row.version, row.sort_order);
+    }
+    state
+        .cluster_broadcast_upsert(waf_engine::cluster_sync::custom_rule_to_rule(&row))
+        .await;
+    Ok(Json(json!({
+        "success": true,
+        "rolled_back_to": req.version,
+        "data": custom_rule_json(&state, &row),
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ConvertToRhaiRequest {
+    #[serde(default)]
+    pub condition_op: Option<String>,
+    pub conditions: Value,
+}
+
+/// `POST /api/custom-rules/convert-to-rhai` — convert structured conditions into a Rhai script.
+pub async fn convert_custom_rule_to_rhai(Json(req): Json<ConvertToRhaiRequest>) -> ApiResult<Json<Value>> {
+    let op = match req
+        .condition_op
+        .as_deref()
+        .unwrap_or("and")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "and" => waf_engine::ConditionOp::And,
+        "or" => waf_engine::ConditionOp::Or,
+        other => {
+            return Err(ApiError::BadRequest(format!(
+                "condition_op must be \"and\" or \"or\", got {other:?}"
+            )));
+        }
+    };
+    let conditions: Vec<waf_engine::Condition> =
+        serde_json::from_value(req.conditions).map_err(|e| ApiError::BadRequest(format!("invalid conditions: {e}")))?;
+    let script = waf_engine::conditions_to_rhai(&op, &conditions);
+    Ok(Json(json!({
+        "success": true,
+        "data": { "script": script },
     })))
 }
 

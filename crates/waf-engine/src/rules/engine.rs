@@ -1110,8 +1110,10 @@ pub struct DryRunOutcome {
 /// global rules that apply to every host.
 pub struct CustomRulesEngine {
     rules: DashMap<String, Vec<CustomRule>>,
-    /// What this engine did with each stored rule it was handed, by rule id
-    /// (A02): the version it holds, or why it holds none.
+    /// Persistent deterministic tie-breaker per rule ID for equal-priority sorting.
+    sort_orders: DashMap<String, i64>,
+    /// What this engine did with each stored rule it was handed, by rule id:
+    /// the version it holds, or why it holds none.
     statuses: DashMap<String, CustomRuleStatus>,
 }
 
@@ -1134,8 +1136,20 @@ impl CustomRulesEngine {
     pub fn new() -> Self {
         Self {
             rules: DashMap::new(),
+            sort_orders: DashMap::new(),
             statuses: DashMap::new(),
         }
+    }
+
+    fn sort_bucket(&self, bucket: &mut [CustomRule]) {
+        bucket.sort_by(|a, b| {
+            let ord_a = self.sort_orders.get(&a.id).map_or(i64::MAX, |v| *v);
+            let ord_b = self.sort_orders.get(&b.id).map_or(i64::MAX, |v| *v);
+            a.priority
+                .cmp(&b.priority)
+                .then_with(|| ord_a.cmp(&ord_b))
+                .then_with(|| a.id.cmp(&b.id))
+        });
     }
 
     /// Build the engine form of a stored rule, or say why it cannot be
@@ -1145,11 +1159,16 @@ impl CustomRulesEngine {
         from_db_rule(row)
     }
 
-    /// Hold `rule`, built from stored version `version`, in place of any
-    /// earlier version of it (in whichever host bucket that one was), and
-    /// record it as applied.
-    pub fn upsert_rule(&self, rule: CustomRule, version: i32) {
+    /// Hold `rule`, built from stored version `version` and persistent
+    /// `sort_order`, rejecting stale versions (`version < current`).
+    pub fn upsert_rule_with_order(&self, rule: CustomRule, version: i32, sort_order: i64) {
         let id = rule.id.clone();
+        if let Some(existing) = self.statuses.get(&id)
+            && version < existing.version
+        {
+            return;
+        }
+        self.sort_orders.insert(id.clone(), sort_order);
         for mut bucket in self.rules.iter_mut() {
             bucket.value_mut().retain(|r| r.id != id);
         }
@@ -1164,19 +1183,30 @@ impl CustomRulesEngine {
         );
     }
 
-    /// Replace every held rule with the stored `rows` (A02).
-    ///
-    /// Each row goes through [`Self::prepare`]. A row that does not convert —
-    /// typically one stored under older semantics that the engine no longer
-    /// accepts — is logged with its id and name, recorded as not applied with
-    /// the reason, and left out; the others are held. Host buckets that no
-    /// longer have a rule are emptied, so a reload drops rules deleted behind
-    /// the engine's back. Returns the number of rows not applied.
+    /// Hold `rule`, built from stored version `version`, preserving any
+    /// previously assigned `sort_order` so renaming never changes tie order.
+    pub fn upsert_rule(&self, rule: CustomRule, version: i32) {
+        let existing_order = self.sort_orders.get(&rule.id).map(|v| *v);
+        let order = existing_order.unwrap_or_else(|| {
+            self.sort_orders
+                .iter()
+                .map(|e| *e.value())
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1000)
+        });
+        self.upsert_rule_with_order(rule, version, order);
+    }
+
+    /// Replace every held rule with the stored `rows`, preserving persistent
+    /// `(priority, sort_order, id)` order deterministically.
     pub fn load_rows<'a>(&self, rows: impl IntoIterator<Item = &'a DbCustomRule>) -> usize {
         let mut by_host: HashMap<String, Vec<CustomRule>> = HashMap::new();
         let mut statuses = HashMap::new();
+        let mut orders = HashMap::new();
         let mut refused = 0usize;
         for row in rows {
+            orders.insert(row.id.to_string(), row.sort_order);
             match Self::prepare(row) {
                 Ok(rule) => {
                     by_host.entry(row.host_code.clone()).or_default().push(rule);
@@ -1203,6 +1233,10 @@ impl CustomRulesEngine {
                 }
             }
         }
+        self.sort_orders.retain(|id, _| orders.contains_key(id));
+        for (id, order) in orders {
+            self.sort_orders.insert(id, order);
+        }
         self.rules.retain(|host, _| by_host.contains_key(host));
         for (host, rules) in by_host {
             self.load_host(&host, rules);
@@ -1219,19 +1253,35 @@ impl CustomRulesEngine {
         self.statuses.get(id).map(|s| s.value().clone())
     }
 
-    /// Replace all rules for a host (sorted by priority).
+    /// Replace all rules for a host (sorted deterministically by priority, `sort_order`, id).
     pub fn load_host(&self, host_code: &str, mut rules: Vec<CustomRule>) {
         rules.retain(|r| r.enabled);
-        rules.sort_by_key(|r| r.priority);
+        for (idx, rule) in rules.iter().enumerate() {
+            self.sort_orders
+                .entry(rule.id.clone())
+                .or_insert_with(|| i64::try_from(idx + 1).unwrap_or(1) * 1000);
+        }
+        self.sort_bucket(&mut rules);
         self.rules.insert(host_code.to_string(), rules);
     }
 
-    /// Append a single rule (hot-add).
+    /// Append a single rule (hot-add), preserving deterministic tie order.
+    #[allow(clippy::significant_drop_tightening)]
     pub fn add_rule(&self, rule: CustomRule) {
         let host_code = rule.host_code.clone();
+        if !self.sort_orders.contains_key(&rule.id) {
+            let next_order = self
+                .sort_orders
+                .iter()
+                .map(|e| *e.value())
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1000);
+            self.sort_orders.entry(rule.id.clone()).or_insert(next_order);
+        }
         let mut entry = self.rules.entry(host_code).or_default();
         entry.push(rule);
-        entry.sort_by_key(|r| r.priority);
+        self.sort_bucket(&mut entry);
     }
 
     /// Remove a rule by ID.
@@ -1240,6 +1290,69 @@ impl CustomRulesEngine {
             rules.retain(|r| r.id != rule_id);
         }
         self.statuses.remove(rule_id);
+        self.sort_orders.remove(rule_id);
+    }
+
+    /// Evaluate a candidate rule in the context of the live site's existing
+    /// rules without mutating live state or counters.
+    ///
+    /// Mirrors [`Self::check`] evaluation order (host-specific bucket first,
+    /// then `"*"` wildcard bucket, sorted by `(priority, sort_order, id)`) and
+    /// reports whether an existing higher-precedence rule would shadow the
+    /// candidate on the sample request.
+    #[must_use]
+    pub fn evaluate_in_context(&self, candidate: &CustomRule, ctx: &RequestCtx) -> InContextDryRun {
+        let readings = RequestReadings::new(ctx);
+        let candidate_matched = Self::eval_list(&readings, std::slice::from_ref(candidate)).is_some();
+
+        let eval_bucket = |scope: &str| -> Option<CustomRuleMatch> {
+            let mut rules: Vec<(i64, CustomRule)> = self
+                .rules
+                .get(scope)
+                .map(|existing| {
+                    existing
+                        .value()
+                        .iter()
+                        .filter(|r| r.id != candidate.id)
+                        .map(|r| (self.sort_orders.get(&r.id).map_or(i64::MAX, |v| *v), r.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if candidate.host_code == scope && candidate.enabled {
+                let ord = self.sort_orders.get(&candidate.id).map_or(i64::MAX - 1, |v| *v);
+                rules.push((ord, candidate.clone()));
+            }
+            rules.sort_by(|(ord_a, a), (ord_b, b)| {
+                a.priority
+                    .cmp(&b.priority)
+                    .then_with(|| ord_a.cmp(ord_b))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            let ordered: Vec<CustomRule> = rules.into_iter().map(|(_, r)| r).collect();
+            Self::eval_list(&readings, &ordered)
+        };
+
+        let host_code = &ctx.host_config.code;
+        let first_match = eval_bucket(host_code).or_else(|| if host_code == "*" { None } else { eval_bucket("*") });
+
+        let effective_rule_id = first_match.as_ref().and_then(|m| m.result.rule_id.clone());
+        let effective_rule_name = first_match.as_ref().map(|m| m.result.rule_name.clone());
+        let effective_action = first_match.as_ref().map(|m| match m.action {
+            RuleAction::Block => "block".to_owned(),
+            RuleAction::Allow => "allow".to_owned(),
+            RuleAction::Log => "log".to_owned(),
+            RuleAction::Challenge => "challenge".to_owned(),
+        });
+        let shadowed_by_existing =
+            candidate_matched && effective_rule_id.as_deref().is_some_and(|id| id != candidate.id);
+
+        InContextDryRun {
+            candidate_matched,
+            effective_rule_id,
+            effective_rule_name,
+            effective_action,
+            shadowed_by_existing,
+        }
     }
 
     /// Total number of cached rules.
@@ -1525,6 +1638,110 @@ impl Default for CustomRulesEngine {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Result of evaluating a candidate custom rule alongside the live site's
+/// existing rules without mutating runtime state.
+#[derive(Debug, Clone, Serialize)]
+pub struct InContextDryRun {
+    pub candidate_matched: bool,
+    pub effective_rule_id: Option<String>,
+    pub effective_rule_name: Option<String>,
+    pub effective_action: Option<String>,
+    pub shadowed_by_existing: bool,
+}
+
+/// Convert structured rule conditions into an equivalent Rhai expression so
+/// operators can graduate a condition-based rule into a script without
+/// rewriting it by hand.
+#[must_use]
+pub fn conditions_to_rhai(condition_op: &ConditionOp, conditions: &[Condition]) -> String {
+    if conditions.is_empty() {
+        return "false".to_owned();
+    }
+    let joiner = match condition_op {
+        ConditionOp::And => " && ",
+        ConditionOp::Or => " || ",
+    };
+    let parts: Vec<String> = conditions
+        .iter()
+        .map(|cond| {
+            let lhs = match &cond.field {
+                ConditionField::Ip => "client_ip".to_owned(),
+                ConditionField::Method => "method".to_owned(),
+                ConditionField::Host => "host".to_owned(),
+                ConditionField::Path => "path".to_owned(),
+                ConditionField::Query => "query".to_owned(),
+                ConditionField::UserAgent => "header(\"user-agent\")".to_owned(),
+                ConditionField::ContentType => "header(\"content-type\")".to_owned(),
+                ConditionField::Body => "body".to_owned(),
+                ConditionField::Header(name) => {
+                    format!(
+                        "header({})",
+                        serde_json::to_string(&name.to_ascii_lowercase()).unwrap_or_default()
+                    )
+                }
+                ConditionField::Cookie => "header(\"cookie\")".to_owned(),
+                ConditionField::GeoCountry => "geo_country".to_owned(),
+                ConditionField::GeoIso => "geo_iso".to_owned(),
+                ConditionField::GeoProvince => "geo_province".to_owned(),
+                ConditionField::GeoCity => "geo_city".to_owned(),
+                ConditionField::GeoIsp => "geo_isp".to_owned(),
+                ConditionField::ContentLength => "content_length".to_owned(),
+            };
+            let quote = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_owned());
+            match (&cond.operator, &cond.value) {
+                (Operator::Eq, ConditionValue::Str(v)) => {
+                    format!("{lhs}.to_lower() == {}.to_lower()", quote(v))
+                }
+                (Operator::Ne, ConditionValue::Str(v)) => {
+                    format!("{lhs}.to_lower() != {}.to_lower()", quote(v))
+                }
+                (Operator::Contains, ConditionValue::Str(v)) => format!("{lhs}.contains({})", quote(v)),
+                (Operator::NotContains, ConditionValue::Str(v)) => format!("!{lhs}.contains({})", quote(v)),
+                (Operator::StartsWith, ConditionValue::Str(v)) => format!("{lhs}.starts_with({})", quote(v)),
+                (Operator::EndsWith, ConditionValue::Str(v)) => format!("{lhs}.ends_with({})", quote(v)),
+                (Operator::ContainsCi, ConditionValue::Str(v)) => {
+                    format!("{lhs}.to_lower().contains({}.to_lower())", quote(v))
+                }
+                (Operator::NotContainsCi, ConditionValue::Str(v)) => {
+                    format!("!{lhs}.to_lower().contains({}.to_lower())", quote(v))
+                }
+                (Operator::StartsWithCi, ConditionValue::Str(v)) => {
+                    format!("{lhs}.to_lower().starts_with({}.to_lower())", quote(v))
+                }
+                (Operator::EndsWithCi, ConditionValue::Str(v)) => {
+                    format!("{lhs}.to_lower().ends_with({}.to_lower())", quote(v))
+                }
+                (Operator::Regex, ConditionValue::Str(v)) => format!("regex_match({}, {lhs})", quote(v)),
+                (Operator::CidrMatch, ConditionValue::Str(v)) => format!("cidr_match(client_ip, {})", quote(v)),
+                (Operator::InList, ConditionValue::List(l)) => {
+                    let items = serde_json::to_string(l).unwrap_or_else(|_| "[]".to_owned());
+                    format!("{items}.contains({lhs})")
+                }
+                (Operator::NotInList, ConditionValue::List(l)) => {
+                    let items = serde_json::to_string(l).unwrap_or_else(|_| "[]".to_owned());
+                    format!("!{items}.contains({lhs})")
+                }
+                (Operator::InListCi, ConditionValue::List(l)) => {
+                    let lower: Vec<String> = l.iter().map(|s| s.to_ascii_lowercase()).collect();
+                    let items = serde_json::to_string(&lower).unwrap_or_else(|_| "[]".to_owned());
+                    format!("{items}.contains({lhs}.to_lower())")
+                }
+                (Operator::NotInListCi, ConditionValue::List(l)) => {
+                    let lower: Vec<String> = l.iter().map(|s| s.to_ascii_lowercase()).collect();
+                    let items = serde_json::to_string(&lower).unwrap_or_else(|_| "[]".to_owned());
+                    format!("!{items}.contains({lhs}.to_lower())")
+                }
+                (Operator::Gt, ConditionValue::Number(n)) => format!("parse_int({lhs}) > {n}"),
+                (Operator::Lt, ConditionValue::Number(n)) => format!("parse_int({lhs}) < {n}"),
+                (Operator::Gte, ConditionValue::Number(n)) => format!("parse_int({lhs}) >= {n}"),
+                (Operator::Lte, ConditionValue::Number(n)) => format!("parse_int({lhs}) <= {n}"),
+                _ => "false".to_owned(),
+            }
+        })
+        .collect();
+    parts.join(joiner)
 }
 
 // ── Validation and loading ────────────────────────────────────────────────────
@@ -2422,6 +2639,7 @@ mod tests {
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
             version: 1,
+            sort_order: 0,
         }
     }
 
@@ -2475,6 +2693,53 @@ mod tests {
 
         engine.remove_rule("test", &v2.id.to_string());
         assert!(engine.status(&v2.id.to_string()).is_none());
+    }
+
+    #[test]
+    fn renaming_equal_priority_rule_preserves_first_match_order() {
+        let engine = CustomRulesEngine::new();
+        let mut r1 = db_rule(serde_json::json!([{"field": "path", "operator": "starts_with", "value": "/api"}]));
+        r1.id = uuid::Uuid::from_u128(1);
+        r1.name = "alpha-allow".into();
+        r1.priority = 10;
+        r1.sort_order = 1;
+        r1.action = "allow".into();
+
+        let mut r2 = db_rule(serde_json::json!([{"field": "path", "operator": "starts_with", "value": "/api"}]));
+        r2.id = uuid::Uuid::from_u128(2);
+        r2.name = "beta-block".into();
+        r2.priority = 10;
+        r2.sort_order = 2;
+        r2.action = "block".into();
+
+        assert_eq!(engine.load_rows([&r1, &r2]), 0);
+        let before = engine.check(&make_ctx("/api/v1", "GET", "1.2.3.4")).expect("match");
+        assert_eq!(before.result.rule_id.as_deref(), Some(r1.id.to_string().as_str()));
+
+        // Rename r1 so its name sorts alphabetically AFTER r2 — sort_order must
+        // keep r1 first instead of silently flipping allow->block!
+        r1.name = "zzz-allow".into();
+        r1.version = 2;
+        engine.upsert_rule_with_order(
+            CustomRulesEngine::prepare(&r1).expect("r1 v2"),
+            r1.version,
+            r1.sort_order,
+        );
+
+        let after = engine.check(&make_ctx("/api/v1", "GET", "1.2.3.4")).expect("match");
+        assert_eq!(after.result.rule_id.as_deref(), Some(r1.id.to_string().as_str()));
+        assert!(matches!(after.action, RuleAction::Allow));
+
+        // Stale version update must be ignored.
+        r1.action = "block".into();
+        r1.version = 1;
+        engine.upsert_rule_with_order(
+            CustomRulesEngine::prepare(&r1).expect("stale"),
+            r1.version,
+            r1.sort_order,
+        );
+        let after_stale = engine.check(&make_ctx("/api/v1", "GET", "1.2.3.4")).expect("match");
+        assert!(matches!(after_stale.action, RuleAction::Allow));
     }
 
     /// A02: a stored rule that no longer converts is recorded as not applied

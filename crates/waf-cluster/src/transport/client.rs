@@ -739,6 +739,10 @@ async fn dispatch_incoming(
             node_state.pending_forwards.resolve(response).await;
         }
 
+        ClusterMessage::QuotaAcquireResponse(decision) => {
+            node_state.quota.resolve_response(decision);
+        }
+
         ClusterMessage::NodeLeave { node_id } => {
             // H-9: a node may only announce its own departure.
             if node_id != auth_id {

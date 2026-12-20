@@ -42,7 +42,10 @@ pub use manifest::{CapabilityManifest, CrsCounts, Lane2Counts, Lane2Mode, LiveCa
 pub use plugins::{PluginAction, PluginInfo, PluginManager, WasmPlugin};
 pub use rules::cluster_policy::{self, PolicyKind};
 pub use rules::cluster_sync::{self, SyncedRuleStore, SyncedSemanticConfig};
-pub use rules::engine::{CustomRule, CustomRuleStatus, CustomRulesEngine, DryRunKind, DryRunOutcome};
+pub use rules::engine::{
+    Condition, ConditionOp, CustomRule, CustomRuleStatus, CustomRulesEngine, DryRunKind, DryRunOutcome,
+    InContextDryRun, conditions_to_rhai,
+};
 pub use rules::formats::{ExportFormat, RuleFormat, ValidationError, export_registry};
 pub use rules::ip_feed::{IpFeedFormat, IpFeedSource, spawn_ip_feed_sync};
 pub use rules::manager::RuleManager;

@@ -217,18 +217,32 @@ fn a_browser_solves_the_challenge_and_passes() -> TestResult {
     );
     assert_eq!(send(port, &get("/api/v1/orders", &api_with_cookie))?.status, 200);
 
-    // 6. The verification refuses a bogus solution and an open redirect.
+    // 6. The verification refuses a bogus solution, rejects replaying a used
+    //    token, and accepts a fresh POST-body solution while clamping an open
+    //    redirect to `/`.
     let bogus = format!("{CHALLENGE_PATH}?t={}&n=x&r=%2F", encode(&token));
     assert_eq!(
         send(port, &request("POST", &bogus, &from(browser, HTML), b""))?.status,
         403
     );
-    let offsite = format!(
-        "{CHALLENGE_PATH}?t={}&n={n}&r={}",
-        encode(&token),
-        encode("//evil.example/")
+    let replay = format!("{CHALLENGE_PATH}?t={}&n={n}&r=%2F", encode(&token));
+    assert_eq!(
+        send(port, &request("POST", &replay, &from(browser, HTML), b""))?.status,
+        403,
+        "replaying a solved token nonce must be refused"
     );
-    let redirected = send(port, &request("POST", &offsite, &from(browser, HTML), b""))?;
+    let fresh_page = send(port, &get("/shop?fresh=1", &from(browser, HTML)))?;
+    let fresh_token = page_attr(&String::from_utf8(fresh_page.body)?, "token").ok_or("no fresh token on page")?;
+    let fresh_n = solve(&fresh_token, 8);
+    let form_body = format!("t={}&n={fresh_n}&r={}", encode(&fresh_token), encode("//evil.example/"));
+    let form_headers = from(
+        browser,
+        b"Accept: text/html\r\nContent-Type: application/x-www-form-urlencoded\r\n",
+    );
+    let redirected = send(
+        port,
+        &request("POST", CHALLENGE_PATH, &form_headers, form_body.as_bytes()),
+    )?;
     assert_eq!(redirected.status, 303);
     assert_eq!(
         redirected.header("location").as_deref(),

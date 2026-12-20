@@ -132,7 +132,12 @@ impl ApiSite {
         if mode == SchemaMode::Off || !validate {
             return check;
         }
-        let mut v = Validator::new(&spec.arena, MAX_PARAM_STEPS, limits.max_depth);
+        let deny_unknown = matches!(
+            self.policy.unknown_fields,
+            Some(SchemaMode::Enforce | SchemaMode::Observe)
+        );
+        let mut v =
+            Validator::new(&spec.arena, MAX_PARAM_STEPS, limits.max_depth).with_deny_unknown_fields(deny_unknown);
         // Path parameters, by the position of their segment.
         for (k, name) in item.param_names.iter().enumerate() {
             let (Some(name), Some(pos)) = (name, found.param_positions.get(k)) else {
@@ -144,12 +149,13 @@ impl ApiSite {
             if let Some(param) = op.path_params.iter().find(|p| &p.name == name)
                 && let Some(schema) = param.schema
             {
-                let value = param_value(&spec.arena, schema, &[raw.as_str()], false);
+                let value = param_value(&spec.arena, schema, &[raw.as_str()], param.explode, param.style);
                 v.validate(schema, &value, &format!("path.{}", sanitize(name, 64)));
             }
         }
         check_query(&spec.arena, op, query, &mut v);
         check_headers(&spec.arena, op, headers, &mut v);
+        check_cookies(&spec.arena, op, headers, &mut v);
         check.violations = v.violations;
         check.capture = self.body_capture(op_index, op, headers, mode, limits, &mut check.violations);
         check
@@ -267,8 +273,25 @@ fn check_query(arena: &SchemaArena, op: &Operation, query: &str, v: &mut Validat
             }),
             (Some(raw), Some(schema)) => {
                 let refs: Vec<&str> = raw.iter().map(String::as_str).collect();
-                let value = param_value(arena, schema, &refs, param.explode);
+                let value = param_value(arena, schema, &refs, param.explode, param.style);
                 v.validate(schema, &value, &format!("query.{}", sanitize(&param.name, 64)));
+            }
+            (None, Some(schema)) if deep => {
+                let mut obj = serde_json::Map::new();
+                let prefix = format!("{}[", param.name);
+                for (k, vals) in &values {
+                    if let Some(inner) = k.strip_prefix(&prefix).and_then(|s| s.strip_suffix(']'))
+                        && obj.len() < MAX_QUERY_PARAMS
+                    {
+                        let val = vals.first().map_or(Value::Null, |s| Value::String(s.clone()));
+                        obj.insert(inner.to_owned(), val);
+                    }
+                }
+                v.validate(
+                    schema,
+                    &Value::Object(obj),
+                    &format!("query.{}", sanitize(&param.name, 64)),
+                );
             }
             _ => {}
         }
@@ -311,7 +334,7 @@ fn check_headers(arena: &SchemaArena, op: &Operation, headers: &HashMap<String, 
                 }
             }
             (Some(raw), Some(schema)) => {
-                let value = param_value(arena, schema, &[raw.as_str()], false);
+                let value = param_value(arena, schema, &[raw.as_str()], param.explode, param.style);
                 v.validate(schema, &value, &format!("header.{}", sanitize(&param.name, 64)));
             }
             _ => {}
@@ -319,22 +342,87 @@ fn check_headers(arena: &SchemaArena, op: &Operation, headers: &HashMap<String, 
     }
 }
 
-/// The JSON value of a parameter's text, read as its schema's type: an
-/// array from repeated values (`explode`) or one comma-separated value, a
-/// number or boolean when the text is one and the schema allows it, else a
-/// string (which a number-only schema then refuses as a type mismatch).
-fn param_value(arena: &SchemaArena, schema: NodeId, raw: &[&str], explode: bool) -> Value {
+fn check_cookies(arena: &SchemaArena, op: &Operation, headers: &HashMap<String, String>, v: &mut Validator<'_>) {
+    if op.cookies.is_empty() {
+        return;
+    }
+    let mut cookies: HashMap<String, String> = HashMap::new();
+    if let Some(raw_cookie) = headers.get("cookie") {
+        for (i, part) in raw_cookie.split(';').enumerate() {
+            if i >= MAX_QUERY_PARAMS {
+                break;
+            }
+            if let Some((name, val)) = part.split_once('=') {
+                let name = name.trim();
+                if !name.is_empty() {
+                    cookies
+                        .entry(name.to_owned())
+                        .or_insert_with(|| val.trim().trim_matches('"').to_owned());
+                }
+            }
+        }
+    }
+    for param in &op.cookies {
+        match (cookies.get(&param.name), param.schema) {
+            (None, _) if param.required => {
+                if v.violations.len() < MAX_VIOLATIONS {
+                    v.violations.push(Violation {
+                        kind: ViolationKind::MissingRequired,
+                        location: format!("cookie.{}", sanitize(&param.name, 64)),
+                        detail: "required cookie is missing".to_owned(),
+                    });
+                }
+            }
+            (Some(raw), Some(schema)) => {
+                let value = param_value(arena, schema, &[raw.as_str()], param.explode, param.style);
+                v.validate(schema, &value, &format!("cookie.{}", sanitize(&param.name, 64)));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The JSON value of a parameter's text, read as its schema's type and style.
+fn param_value(
+    arena: &SchemaArena,
+    schema: NodeId,
+    raw: &[&str],
+    explode: bool,
+    style: super::spec::ParamStyle,
+) -> Value {
+    use super::spec::ParamStyle;
+    let first = raw.first().copied().unwrap_or_default();
+    let stripped = match style {
+        ParamStyle::Label => first.strip_prefix('.').unwrap_or(first),
+        ParamStyle::Matrix => first
+            .strip_prefix(';')
+            .and_then(|s| s.split_once('=').map(|(_, v)| v))
+            .unwrap_or(first),
+        _ => first,
+    };
     let types = arena.declared_types(schema);
     if types.contains(JsonType::Array) {
         let items = arena.items_of(schema);
-        let parts: Vec<&str> = if explode {
-            raw.to_vec()
-        } else {
-            raw.first().map(|r| r.split(',').collect()).unwrap_or_default()
+        let parts: Vec<&str> = match style {
+            ParamStyle::SpaceDelimited => stripped.split(' ').take(MAX_QUERY_PARAMS).collect(),
+            ParamStyle::PipeDelimited => stripped.split('|').take(MAX_QUERY_PARAMS).collect(),
+            ParamStyle::Label if explode => stripped.split('.').take(MAX_QUERY_PARAMS).collect(),
+            ParamStyle::Matrix if explode => first
+                .split(';')
+                .filter(|s| !s.is_empty())
+                .map(|s| s.split_once('=').map_or(s, |(_, v)| v))
+                .take(MAX_QUERY_PARAMS)
+                .collect(),
+            _ if explode => raw.iter().copied().take(MAX_QUERY_PARAMS).collect(),
+            _ => stripped.split(',').take(MAX_QUERY_PARAMS).collect(),
         };
         return Value::Array(parts.into_iter().map(|p| scalar(arena, items, p)).collect());
     }
-    raw.first().map_or(Value::Null, |r| scalar(arena, Some(schema), r))
+    if raw.is_empty() {
+        Value::Null
+    } else {
+        scalar(arena, Some(schema), stripped)
+    }
 }
 
 fn scalar(arena: &SchemaArena, schema: Option<NodeId>, raw: &str) -> Value {
@@ -489,7 +577,12 @@ impl BodyCapture {
         let (Some(id), Some(spec)) = (schema, self.site.spec.as_ref()) else {
             return Vec::new();
         };
-        let mut v = Validator::new(&spec.arena, MAX_BODY_STEPS, self.limits.max_depth);
+        let deny_unknown = matches!(
+            self.site.policy.unknown_fields,
+            Some(SchemaMode::Enforce | SchemaMode::Observe)
+        );
+        let mut v =
+            Validator::new(&spec.arena, MAX_BODY_STEPS, self.limits.max_depth).with_deny_unknown_fields(deny_unknown);
         v.validate(id, &value, "body");
         v.violations
     }

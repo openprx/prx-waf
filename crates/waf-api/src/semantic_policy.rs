@@ -34,9 +34,13 @@ use waf_engine::checks::{AttackKind, SemanticSitePolicy};
 use waf_storage::models::{SemanticHit, SemanticHitFilter, SemanticPolicyVersion};
 
 use crate::auth::Claims;
+use crate::authz::Access;
 use crate::error::{ApiError, ApiResult};
 use crate::observations::ObservationSignalDto;
 use crate::state::AppState;
+
+/// Default preview validity window, in seconds (15 minutes).
+const PREVIEW_TTL_SECS: i64 = 15 * 60;
 
 /// Default and largest replay window, in hours.
 const DEFAULT_PREVIEW_HOURS: i64 = 24;
@@ -221,8 +225,10 @@ impl From<SemanticHit> for HitDto {
 /// `GET /api/semantic-policy/hits`.
 pub async fn list_hits(
     State(state): State<Arc<AppState>>,
-    Query(filter): Query<SemanticHitFilter>,
+    Extension(access): Extension<Access>,
+    Query(mut filter): Query<SemanticHitFilter>,
 ) -> ApiResult<Json<Value>> {
+    filter.allowed_sites = access.sites().host_codes();
     let (rows, total) = state.db.list_semantic_hits(&filter).await?;
     let data: Vec<HitDto> = rows.into_iter().map(HitDto::from).collect();
     Ok(Json(json!({
@@ -242,7 +248,12 @@ pub struct SummaryQuery {
 }
 
 /// `GET /api/semantic-policy/summary`.
-pub async fn hit_summary(State(state): State<Arc<AppState>>, Query(q): Query<SummaryQuery>) -> ApiResult<Json<Value>> {
+pub async fn hit_summary(
+    State(state): State<Arc<AppState>>,
+    Extension(access): Extension<Access>,
+    Query(q): Query<SummaryQuery>,
+) -> ApiResult<Json<Value>> {
+    let site_filter = access.sites();
     let rows = state
         .db
         .semantic_hit_summary(q.host_code.as_deref().filter(|h| !h.is_empty()), q.hours.unwrap_or(24))
@@ -251,6 +262,7 @@ pub async fn hit_summary(State(state): State<Arc<AppState>>, Query(q): Query<Sum
     let config = state.engine.content_security_config();
     let data: Vec<Value> = rows
         .into_iter()
+        .filter(|row| site_filter.allows(&row.host_code))
         .map(|row| {
             let family = AttackKind::from_config_key(&row.family);
             let posture = site_policy::effective_stage(&config, family, live.lookup(&row.host_code, family));
@@ -382,7 +394,11 @@ pub struct PreviewRequest {
 }
 
 /// `POST /api/semantic-policy/preview`.
-pub async fn preview(State(state): State<Arc<AppState>>, Json(body): Json<PreviewRequest>) -> ApiResult<Json<Value>> {
+pub async fn preview(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+    Json(body): Json<PreviewRequest>,
+) -> ApiResult<Json<Value>> {
     let (version, entries) = current(&state).await?;
     let (candidate_entries, sites_filter, family_filter) = match (&body.change, body.version) {
         (Some(change), None) => {
@@ -436,10 +452,39 @@ pub async fn preview(State(state): State<Arc<AppState>>, Json(body): Json<Previe
     let (_, _, log_only) = sites(&state);
     let report = site_policy::replay(&config, &current_policy, &candidate, &log_only, &inputs);
     let lane_runs = config.enabled && config.enforcement_mode != waf_engine::checks::EnforcementMode::Off;
+
+    let candidate_json = serde_json::to_value(&candidate_entries).map_err(|e| ApiError::Internal(e.into()))?;
+    let candidate_digest = waf_common::operations::canonical_json_sha256(&candidate_json);
+    let replay_mode = "historical_recompute";
+    let expires_at = chrono::Utc::now() + chrono::TimeDelta::seconds(PREVIEW_TTL_SECS);
+    let report_json = serde_json::to_value(&report).map_err(|e| ApiError::Internal(e.into()))?;
+    let single_site = sites_filter
+        .as_deref()
+        .filter(|s| s.len() == 1)
+        .and_then(|s| s.first().map(String::as_str));
+    let stored_preview = state
+        .db
+        .create_semantic_policy_preview(
+            single_site,
+            version,
+            &candidate_digest,
+            replay_mode,
+            hours.saturating_mul(3600),
+            &report_json,
+            Some(&claims.username),
+            expires_at,
+        )
+        .await?;
+
     Ok(Json(json!({
         "success": true,
         "data": {
+            "preview_id": stored_preview.id,
+            "base_version": version,
             "from_version": version,
+            "candidate_digest": candidate_digest,
+            "replay_mode": replay_mode,
+            "expires_at": expires_at.to_rfc3339(),
             "candidate_entries": candidate_entries,
             "window_hours": hours,
             "lane_runs": lane_runs,
@@ -466,6 +511,13 @@ pub struct StageRequest {
     pub sites: Vec<String>,
     #[serde(default)]
     pub reason: String,
+    /// Optional optimistic concurrency guard; returns `409` if the policy moved.
+    #[serde(default)]
+    pub expected_version: Option<i64>,
+    /// Optional persisted preview id; verified for freshness, base version and
+    /// candidate digest before committing.
+    #[serde(default)]
+    pub preview_id: Option<Uuid>,
 }
 
 impl StageRequest {
@@ -519,10 +571,58 @@ pub async fn stage(
     Json(body): Json<StageRequest>,
 ) -> ApiResult<Json<Value>> {
     let (version, entries) = current(&state).await?;
+    if let Some(expected) = body.expected_version
+        && expected != version
+    {
+        return Err(ApiError::VersionConflict(waf_common::operations::VersionConflict {
+            resource_kind: "semantic_policy".to_owned(),
+            resource_id: "global".to_owned(),
+            expected_version: expected,
+            current_version: version,
+            current_digest: None,
+            message: format!("semantic policy is at version {version}, not {expected}; reload and preview again"),
+        }));
+    }
     let change = body.change();
     let next = check_change(&state, &change, &entries)?;
     if next == entries {
         return Err(ApiError::Conflict("the change leaves the policy as it is".to_owned()));
+    }
+    if let Some(preview_id) = body.preview_id {
+        let Some(preview) = state.db.get_semantic_policy_preview(preview_id).await? else {
+            return Err(ApiError::NotFound(format!("semantic policy preview {preview_id}")));
+        };
+        if preview.expires_at < chrono::Utc::now() {
+            return Err(ApiError::Conflict(format!(
+                "preview {preview_id} expired at {}; run a fresh preview before staging",
+                preview.expires_at.to_rfc3339()
+            )));
+        }
+        if preview.consumed_at.is_some() {
+            return Err(ApiError::Conflict(format!(
+                "preview {preview_id} has already been applied"
+            )));
+        }
+        if preview.base_version != version {
+            return Err(ApiError::VersionConflict(waf_common::operations::VersionConflict {
+                resource_kind: "semantic_policy".to_owned(),
+                resource_id: "global".to_owned(),
+                expected_version: preview.base_version,
+                current_version: version,
+                current_digest: None,
+                message: format!(
+                    "preview {preview_id} was computed against version {}, but version {version} is now active",
+                    preview.base_version
+                ),
+            }));
+        }
+        let next_json = serde_json::to_value(&next).map_err(|e| ApiError::Internal(e.into()))?;
+        let next_digest = waf_common::operations::canonical_json_sha256(&next_json);
+        if preview.candidate_digest != next_digest {
+            return Err(ApiError::Conflict(format!(
+                "preview {preview_id} does not match the staged candidate policy; run a fresh preview"
+            )));
+        }
     }
     let reason = body.reason.trim();
     let row = commit(
@@ -538,6 +638,74 @@ pub async fn stage(
             "family": change.family,
             "mode": change.mode,
             "rollout_bps": change.rollout_bps,
+            "sites": change.sites,
+            "reason": reason,
+            "preview_id": body.preview_id,
+        }),
+    )
+    .await?;
+    if let Some(preview_id) = body.preview_id {
+        let _ = state.db.consume_semantic_policy_preview(preview_id).await;
+    }
+    Ok(Json(json!({ "success": true, "data": version_json(&row) })))
+}
+
+/// Body of [`pause`]: halt enforcement for a family on selected sites (or all
+/// sites) immediately by switching to `log_only` with `rollout_bps = 0`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PauseRequest {
+    pub family: String,
+    #[serde(default)]
+    pub sites: Vec<String>,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub expected_version: Option<i64>,
+}
+
+/// `POST /api/semantic-policy/pause`.
+pub async fn pause(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+    Json(body): Json<PauseRequest>,
+) -> ApiResult<Json<Value>> {
+    let (version, entries) = current(&state).await?;
+    if let Some(expected) = body.expected_version
+        && expected != version
+    {
+        return Err(ApiError::VersionConflict(waf_common::operations::VersionConflict {
+            resource_kind: "semantic_policy".to_owned(),
+            resource_id: "global".to_owned(),
+            expected_version: expected,
+            current_version: version,
+            current_digest: None,
+            message: format!("semantic policy is at version {version}, not {expected}"),
+        }));
+    }
+    let change = SemanticStageChange {
+        family: body.family.clone(),
+        mode: "log_only".to_owned(),
+        rollout_bps: 0,
+        sites: body.sites.clone(),
+    };
+    let next = check_change(&state, &change, &entries)?;
+    let reason = if body.reason.trim().is_empty() {
+        "paused enforcement"
+    } else {
+        body.reason.trim()
+    };
+    let row = commit(
+        &state,
+        &claims,
+        version,
+        &next,
+        "pause",
+        reason,
+        None,
+        json!({
+            "from_version": version,
+            "family": change.family,
             "sites": change.sites,
             "reason": reason,
         }),

@@ -28,6 +28,10 @@ pub enum ClusterMessage {
     /// Non-binding pre-vote (B11). Only ever written on a `prx-cluster/2` link:
     /// a v1 peer tears the stream down on an enum tag it does not know.
     PreVote(PreVote),
+    /// Distributed cluster rate-limit quota acquire RPC (worker -> main).
+    QuotaAcquire(waf_common::rate_limit::ClusterQuotaRequest),
+    /// Distributed cluster rate-limit quota verdict (main -> worker).
+    QuotaAcquireResponse(waf_common::rate_limit::ClusterQuotaDecision),
 }
 
 /// Periodic liveness + stats message sent by every node

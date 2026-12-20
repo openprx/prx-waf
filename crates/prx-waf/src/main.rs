@@ -3160,19 +3160,20 @@ fn run_server(config: &AppConfig, taking_over: bool) -> anyhow::Result<()> {
     }
 
     // ── Response-phase detectors ──────────────────────────────────────────────
-    // The CRS check is registered here, and only when it actually has
-    // response-phase rules loaded. That condition is the whole contract of the
-    // response path: `ResponseCheckSet::is_empty()` gates every response-phase
-    // action in the gateway, so a deployment whose rule directory carries no
-    // `RESPONSE-95x` file keeps the exact response path it had before response
-    // inspection existed — nothing gated, nothing folded, nothing buffered.
+    // Always register `LiveCrsResponse`. Its `is_active()` inspects the live
+    // active and canary packs dynamically, so when zero response-phase rules are
+    // loaded `ResponseCheckSet::is_empty()` returns `true` (zero buffering
+    // overhead), and hot-loading or canarying a pack with response rules arms
+    // response inspection immediately without restarting.
     //
     // Built before the HTTP/3 listener starts, which serves the same set.
     let response_checks = Arc::new({
         let count = engine.owasp_check().response_rule_count();
         if count == 0 {
-            info!("Response-phase WAF: no CRS response rules loaded — response inspection stays off");
-            ResponseCheckSet::new()
+            info!(
+                "Response-phase WAF: 0 CRS response rules at startup — dynamic hook registered; \
+                 inspection stays off until a pack with response rules is activated"
+            );
         } else {
             let policy = gateway::response_inspection_policy();
             info!(
@@ -3180,9 +3181,8 @@ fn run_server(config: &AppConfig, taking_over: bool) -> anyhow::Result<()> {
                  (PRXWAF_RESPONSE_INSPECT_MODE), inspecting up to {} body bytes per response",
                 policy.mode, policy.max_total_bytes,
             );
-            // The pack in force, read at every response (B03).
-            ResponseCheckSet::from_checks(vec![Box::new(engine.crs_response_check())])
         }
+        ResponseCheckSet::from_checks(vec![Box::new(engine.crs_response_check())])
     });
 
     // HTTP/3 is off for a zero-config single node. `[http3] enabled = true`
@@ -5091,6 +5091,7 @@ async fn init_async(config: &AppConfig) -> anyhow::Result<InitResult> {
             Ok(state) => {
                 let state = Arc::new(state);
                 engine.attach_synced_registry(Arc::clone(&state.rule_registry));
+                engine.set_cluster_quota(state.quota_backend());
                 // B08: whenever this node becomes Main (at start when it is the
                 // configured Main, on an election win otherwise) it publishes
                 // its database policy — or, when it has synced from an earlier

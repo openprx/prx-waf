@@ -28,14 +28,15 @@ use crate::crowdsec::{
     list_crowdsec_events, test_crowdsec_connection, update_crowdsec_config,
 };
 use crate::handlers::{
-    create_allow_ip, create_allow_url, create_block_ip, create_block_url, create_custom_rule, create_host,
-    create_lb_backend, create_sensitive_pattern, delete_allow_ip, delete_allow_url, delete_block_ip, delete_block_url,
-    delete_certificate, delete_custom_rule, delete_host, delete_lb_backend, delete_sensitive_pattern,
-    dry_run_custom_rule, get_host, get_hotlink_config, get_status, list_allow_ips, list_allow_urls, list_attack_logs,
-    list_block_ips, list_block_urls, list_certificates, list_custom_rules, list_host_conflicts, list_hosts,
-    list_lb_backends, list_lb_backends_live, list_security_events, list_sensitive_patterns, pin_certificate,
-    reload_rules, resolve_host_conflict, revoke_certificate, update_custom_rule, update_host, update_lb_backend,
-    upgrade_status, upload_certificate, upsert_hotlink_config,
+    convert_custom_rule_to_rhai, create_allow_ip, create_allow_url, create_block_ip, create_block_url,
+    create_custom_rule, create_host, create_lb_backend, create_sensitive_pattern, delete_allow_ip, delete_allow_url,
+    delete_block_ip, delete_block_url, delete_certificate, delete_custom_rule, delete_host, delete_lb_backend,
+    delete_sensitive_pattern, dry_run_custom_rule, get_host, get_hotlink_config, get_status, list_allow_ips,
+    list_allow_urls, list_attack_logs, list_block_ips, list_block_urls, list_certificates, list_custom_rule_revisions,
+    list_custom_rules, list_host_conflicts, list_hosts, list_lb_backends, list_lb_backends_live, list_security_events,
+    list_sensitive_patterns, pin_certificate, reload_rules, resolve_host_conflict, revoke_certificate,
+    rollback_custom_rule, update_custom_rule, update_host, update_lb_backend, upgrade_status, upload_certificate,
+    upsert_hotlink_config,
 };
 use crate::health::{health_check, readiness_check, readiness_detail, system_manifest};
 use crate::middleware::require_auth;
@@ -191,6 +192,7 @@ fn protected_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
         // What the unfinished features really do (A06).
         .route("/api/system/features", get(crate::feature_status::list_features))
         .route("/api/custom-rules", get(list_custom_rules))
+        .route("/api/custom-rules/{id}/revisions", get(list_custom_rule_revisions))
         .route("/api/sensitive-patterns", get(list_sensitive_patterns))
         .route("/api/hotlink-config", get(get_hotlink_config))
         .route("/api/lb-backends", get(list_lb_backends))
@@ -203,6 +205,7 @@ fn protected_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/tunnels", get(list_tunnels))
         .route("/api/cache/stats", get(cache_stats))
         .route("/api/cluster/status", get(cluster_status))
+        .route("/api/cluster/quotas", get(crate::rate_limits::cluster_quota_status))
         .route("/api/cluster/policy", get(crate::cluster_policy::policy_status))
         .route("/api/cluster/nodes", get(list_cluster_nodes))
         .route("/api/cluster/nodes/{id}", get(get_cluster_node))
@@ -260,10 +263,18 @@ fn protected_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
             "/api/rate-limits/{host_code}",
             get(crate::rate_limits::get_rate_limits).put(crate::rate_limits::put_rate_limits),
         )
+        .route(
+            "/api/rate-limits/{host_code}/preview",
+            post(crate::rate_limits::preview_rate_limits),
+        )
         // Interactive challenge settings of a site (B07).
         .route(
             "/api/challenge/{host_code}",
             get(crate::challenge::get_challenge).put(crate::challenge::put_challenge),
+        )
+        .route(
+            "/api/challenge/{host_code}/stats",
+            get(crate::challenge::get_challenge_stats),
         )
         // IP / URL lists
         .route("/api/allow-ips", post(create_allow_ip))
@@ -280,7 +291,9 @@ fn protected_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/custom-rules", post(create_custom_rule))
         // Validate and evaluate a rule against a sample request; stores nothing.
         .route("/api/custom-rules/dry-run", post(dry_run_custom_rule))
+        .route("/api/custom-rules/convert-to-rhai", post(convert_custom_rule_to_rhai))
         .route("/api/custom-rules/{id}", put(update_custom_rule).delete(delete_custom_rule))
+        .route("/api/custom-rules/{id}/rollback", post(rollback_custom_rule))
         // Bot detection patterns — reads are admin-only too, deliberately: the
         // list is a detection signature set plus every whitelist that lets a
         // request skip bot detection, which is an evasion recipe in the hands of
@@ -413,6 +426,7 @@ fn protected_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
         )
         .route("/api/semantic-policy/preview", post(crate::semantic_policy::preview))
         .route("/api/semantic-policy/stage", post(crate::semantic_policy::stage))
+        .route("/api/semantic-policy/pause", post(crate::semantic_policy::pause))
         .route("/api/semantic-policy/rollback", post(crate::semantic_policy::rollback))
         // API contract (C02): import, modes, rollback. The import routes take
         // a document up to the largest configurable `max_spec_bytes`; the

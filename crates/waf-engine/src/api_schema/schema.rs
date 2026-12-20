@@ -289,6 +289,14 @@ pub enum Additional {
     Schema(NodeId),
 }
 
+/// OpenAPI `discriminator` object: picks the concrete variant schema by
+/// reading `property_name` on an object.
+#[derive(Debug, Clone)]
+pub struct Discriminator {
+    pub property_name: String,
+    pub mapping: HashMap<String, NodeId>,
+}
+
 /// One compiled schema.
 #[derive(Debug, Clone, Default)]
 pub struct SchemaNode {
@@ -316,6 +324,10 @@ pub struct SchemaNode {
     pub all_of: Vec<NodeId>,
     pub any_of: Vec<NodeId>,
     pub one_of: Vec<NodeId>,
+    /// JSON Schema `not`: value must NOT match this subschema.
+    pub not: Option<NodeId>,
+    /// OpenAPI `discriminator`: routes object validation by property value.
+    pub discriminator: Option<Discriminator>,
 }
 
 /// Every compiled schema of one document.
@@ -433,6 +445,7 @@ pub struct Validator<'a> {
     arena: &'a SchemaArena,
     steps_left: u32,
     max_depth: usize,
+    pub deny_unknown_fields: bool,
     pub violations: Vec<Violation>,
     /// The step budget ran out; the rest of the value was not validated.
     pub exhausted: bool,
@@ -445,9 +458,18 @@ impl<'a> Validator<'a> {
             arena,
             steps_left: max_steps,
             max_depth,
+            deny_unknown_fields: false,
             violations: Vec::new(),
             exhausted: false,
         }
+    }
+
+    /// Enable reporting undocumented properties on objects that declare
+    /// `properties` even when `additionalProperties` was omitted.
+    #[must_use]
+    pub const fn with_deny_unknown_fields(mut self, deny: bool) -> Self {
+        self.deny_unknown_fields = deny;
+        self
     }
 
     /// Validate `value` against node `id`; violations are recorded with
@@ -740,6 +762,21 @@ impl<'a> Validator<'a> {
             }
             let schema = match (node.properties.get(key).copied(), node.additional) {
                 (Some(id), _) | (None, Additional::Schema(id)) => id,
+                (None, Additional::Any) if self.deny_unknown_fields && !node.properties.is_empty() => {
+                    loc.push(Seg::Key(key));
+                    ok = self.fail(
+                        record,
+                        ViolationKind::UnknownField,
+                        root,
+                        loc,
+                        "property not in the schema".to_owned(),
+                    );
+                    loc.pop();
+                    if !record {
+                        return false;
+                    }
+                    continue;
+                }
                 (None, Additional::Any) => continue,
                 (None, Additional::Deny) => {
                     loc.push(Seg::Key(key));
@@ -823,6 +860,56 @@ impl<'a> Validator<'a> {
                     loc,
                     format!("matches {matched} of oneOf, not exactly one"),
                 );
+            }
+        }
+        if let Some(not_id) = node.not {
+            let matched = self.check(not_id, value, root, loc, depth + 1, false);
+            if self.exhausted {
+                return false;
+            }
+            if matched {
+                ok = self.fail(
+                    record,
+                    ViolationKind::Constraint,
+                    root,
+                    loc,
+                    "matches forbidden `not` schema".to_owned(),
+                );
+            }
+        }
+        if let Some(disc) = &node.discriminator
+            && let Some(obj) = value.as_object()
+        {
+            match obj.get(&disc.property_name).and_then(Value::as_str) {
+                None => {
+                    ok = self.fail(
+                        record,
+                        ViolationKind::MissingRequired,
+                        root,
+                        loc,
+                        format!(
+                            "discriminator property '{}' is missing or not a string",
+                            sanitize(&disc.property_name, 64)
+                        ),
+                    );
+                }
+                Some(tag) => {
+                    if let Some(&target_id) = disc.mapping.get(tag) {
+                        ok &= self.check(target_id, value, root, loc, depth + 1, record);
+                    } else if !disc.mapping.is_empty() {
+                        ok = self.fail(
+                            record,
+                            ViolationKind::Constraint,
+                            root,
+                            loc,
+                            format!(
+                                "discriminator '{}' value '{}' is not mapped",
+                                sanitize(&disc.property_name, 64),
+                                sanitize(tag, 64)
+                            ),
+                        );
+                    }
+                }
             }
         }
         ok

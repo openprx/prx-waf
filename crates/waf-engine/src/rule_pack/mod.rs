@@ -217,6 +217,8 @@ pub struct RunningPack {
     pub response_rules: usize,
     pub evaluations: u64,
     pub detections: u64,
+    pub response_evaluations: u64,
+    pub response_detections: u64,
 }
 
 /// One approved source.
@@ -561,27 +563,34 @@ impl RulePackManager {
             return Err(PackError::Conflict(format!("{digest} is already in force")));
         }
         let check = self.load_installed(engine, digest).await?;
-        engine.activate_crs(check);
-        let previous = state.active.replace(digest.to_owned());
-        state.rollback.push(previous.clone());
-        let overflow = state.rollback.len().saturating_sub(self.config.keep);
-        state.rollback.drain(..overflow);
-        if let Some(record) = state.packs.iter_mut().find(|p| p.digest == digest) {
+        let mut next = state.clone();
+        let previous = next.active.replace(digest.to_owned());
+        next.rollback.push(previous.clone());
+        let overflow = next.rollback.len().saturating_sub(self.config.keep);
+        next.rollback.drain(..overflow);
+        if let Some(record) = next.packs.iter_mut().find(|p| p.digest == digest) {
             record.state = PackState::Approved;
         }
-        if state.canary.as_ref().is_some_and(|c| c.digest == digest) {
-            engine.set_crs_canary(None);
-            state.canary = None;
+        let clear_canary = next.canary.as_ref().is_some_and(|c| c.digest == digest);
+        if clear_canary {
+            next.canary = None;
         }
         push_history(
-            state,
+            &mut next,
             actor,
             action,
             Some(digest.to_owned()),
             format!("replaced {}", label(previous.as_deref())),
         );
+        // Write-ahead durability: persist and fsync BEFORE swapping live engine state.
+        // If persistence fails, keep the previous active pack intact and fail closed.
+        self.persist(&next)?;
+        *state = next;
+        engine.activate_crs(check);
+        if clear_canary {
+            engine.set_crs_canary(None);
+        }
         self.prune(state);
-        self.persist_after_swap(state);
         info!(digest, actor, previous = %label(previous.as_deref()), "CRS rule pack {action}d: now in force");
         Ok(ActionReport {
             action,
@@ -614,16 +623,19 @@ impl RulePackManager {
             return Err(PackError::Conflict(format!("{digest} is already in force")));
         }
         let check = self.load_installed(engine, digest).await?;
-        engine.set_crs_canary(Some((check, split.clone())));
         let detail = format!("{}% of requests, sites [{}]", split.percent, split.sites.join(", "));
-        state.canary = Some(CanaryRecord {
+        let mut next = state.clone();
+        next.canary = Some(CanaryRecord {
             digest: digest.to_owned(),
-            split,
+            split: split.clone(),
             started_at: now(),
             started_by: actor.to_owned(),
         });
-        push_history(&mut state, actor, "canary", Some(digest.to_owned()), detail);
-        self.persist_after_swap(&state);
+        push_history(&mut next, actor, "canary", Some(digest.to_owned()), detail);
+        // Persist before swapping live canary so restarts agree with reported state.
+        self.persist(&next)?;
+        *state = next;
+        engine.set_crs_canary(Some((check, split)));
         info!(digest, actor, "CRS rule pack canary started");
         Ok(ActionReport {
             action: "canary",
@@ -655,13 +667,15 @@ impl RulePackManager {
     /// [`PackError::NotFound`] without a canary.
     pub async fn abort(&self, engine: &WafEngine, actor: &str) -> Result<ActionReport, PackError> {
         let mut state = self.state.lock().await;
-        let canary = state
+        let mut next = state.clone();
+        let canary = next
             .canary
             .take()
             .ok_or_else(|| PackError::NotFound("no canary is running".to_owned()))?;
+        push_history(&mut next, actor, "abort", Some(canary.digest.clone()), String::new());
+        self.persist(&next)?;
+        *state = next;
         engine.set_crs_canary(None);
-        push_history(&mut state, actor, "abort", Some(canary.digest.clone()), String::new());
-        self.persist_after_swap(&state);
         info!(digest = %canary.digest, actor, "CRS rule pack canary aborted");
         Ok(ActionReport {
             action: "abort",
@@ -686,17 +700,19 @@ impl RulePackManager {
             Some(digest) => self.load_installed(engine, digest).await?,
             None => compile_base(engine.crs_builder()).await?,
         };
-        engine.activate_crs(check);
-        state.rollback.pop();
-        let previous = std::mem::replace(&mut state.active, target.clone());
+        let mut next = state.clone();
+        next.rollback.pop();
+        let previous = std::mem::replace(&mut next.active, target.clone());
         push_history(
-            &mut state,
+            &mut next,
             actor,
             "rollback",
             target.clone(),
             format!("from {} to {}", label(previous.as_deref()), label(target.as_deref())),
         );
-        self.persist_after_swap(&state);
+        self.persist(&next)?;
+        *state = next;
+        engine.activate_crs(check);
         warn!(actor, to = %label(target.as_deref()), from = %label(previous.as_deref()), "CRS rule pack rolled back");
         Ok(ActionReport {
             action: "rollback",
@@ -719,9 +735,9 @@ impl RulePackManager {
             None => compile_base(engine.crs_builder()).await?,
         };
         let digest = check.pack().digest.clone();
-        engine.activate_crs(check);
+        let mut next = state.clone();
         push_history(
-            &mut state,
+            &mut next,
             actor,
             "reload",
             active.clone(),
@@ -731,7 +747,9 @@ impl RulePackManager {
                 digest.as_deref().unwrap_or("-")
             ),
         );
-        self.persist_after_swap(&state);
+        self.persist(&next)?;
+        *state = next;
+        engine.activate_crs(check);
         Ok(ActionReport {
             action: "reload",
             active: active.clone(),
@@ -816,6 +834,7 @@ impl RulePackManager {
                 .and_then(|d| state.packs.iter().find(|p| p.digest == d));
             let manifest = slot.check.pack().manifest.as_ref();
             let (evaluations, detections) = slot.counters();
+            let (response_evaluations, response_detections) = slot.response_counters();
             RunningPack {
                 digest: slot.digest.clone(),
                 origin: if installed { "installed" } else { "config" },
@@ -829,6 +848,8 @@ impl RulePackManager {
                 response_rules: slot.check.response_rule_count(),
                 evaluations,
                 detections,
+                response_evaluations,
+                response_detections,
             }
         };
         let active = engine.crs_active();
@@ -1033,20 +1054,23 @@ impl RulePackManager {
 
     /// Record a change already in force. A failed write does not undo it: it
     /// is logged, and the change is lost only at the next restart.
-    fn persist_after_swap(&self, state: &StoreState) {
-        if let Err(e) = self.persist(state) {
-            error!("{e}; the change is in force but will not survive a restart");
-        }
-    }
-
     fn persist(&self, state: &StoreState) -> Result<(), PackError> {
+        use std::io::Write as _;
         let path = self.store_dir.join(STATE_FILE);
         let tmp = self.store_dir.join(format!("{STATE_FILE}.tmp"));
         let bytes =
             serde_json::to_vec_pretty(state).map_err(|e| PackError::Io(format!("cannot encode the state: {e}")))?;
-        std::fs::write(&tmp, bytes)
-            .and_then(|()| std::fs::rename(&tmp, &path))
-            .map_err(|e| PackError::Io(format!("cannot write {}: {e}", path.display())))
+        let mut file =
+            std::fs::File::create(&tmp).map_err(|e| PackError::Io(format!("cannot create {}: {e}", tmp.display())))?;
+        file.write_all(&bytes)
+            .and_then(|()| file.sync_all())
+            .map_err(|e| PackError::Io(format!("cannot sync {}: {e}", tmp.display())))?;
+        drop(file);
+        std::fs::rename(&tmp, &path).map_err(|e| PackError::Io(format!("cannot write {}: {e}", path.display())))?;
+        if let Ok(dir) = std::fs::File::open(&self.store_dir) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
     }
 }
 

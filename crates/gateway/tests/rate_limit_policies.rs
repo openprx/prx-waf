@@ -29,6 +29,13 @@ fn policy(name: &str, path: &str, requests: u32, key: RateLimitKeyBy) -> RateLim
         // Long enough that nothing refills during the test.
         window_secs: 3600,
         burst: None,
+        cost: 1,
+        priority: None,
+        missing_identity_fallback: waf_common::rate_limit::MissingIdentityFallback::Ip,
+        key_ttl_secs: None,
+        scope: waf_common::rate_limit::QuotaScope::Node,
+        consistency: waf_common::rate_limit::QuotaConsistency::Strict,
+        degraded_policy: waf_common::rate_limit::QuotaDegradedPolicy::PartitionShare,
         action: RateLimitAction::Block,
         max_keys: None,
     }

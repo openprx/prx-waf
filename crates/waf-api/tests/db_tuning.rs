@@ -493,6 +493,8 @@ async fn a_steady_undocumented_route_is_added_to_the_document_and_rolled_back() 
                 note: String::new(),
                 activate: true,
                 reason: String::new(),
+                expected_version: None,
+                strict: false,
             }),
         )
         .await,

@@ -107,6 +107,15 @@ pub(crate) trait Lane1Detector: Send + Sync {
 pub trait ResponseCheck: Send + Sync {
     /// Inspect one response context. `None` means "nothing found".
     fn check(&self, ctx: &ResponseCtx) -> Option<DetectionResult>;
+
+    /// Whether this checker currently has any active response-phase rules.
+    ///
+    /// Dynamic checkers (such as [`crate::rule_pack::live::LiveCrsResponse`])
+    /// override this so hot-loaded response rules activate immediately without
+    /// buffering responses when zero response rules are loaded.
+    fn is_active(&self) -> bool {
+        true
+    }
 }
 
 /// Forward through a shared handle, so a checker the engine already owns behind
@@ -120,6 +129,10 @@ pub trait ResponseCheck: Send + Sync {
 impl<T: ResponseCheck + ?Sized> ResponseCheck for std::sync::Arc<T> {
     fn check(&self, ctx: &ResponseCtx) -> Option<DetectionResult> {
         (**self).check(ctx)
+    }
+
+    fn is_active(&self) -> bool {
+        (**self).is_active()
     }
 }
 
@@ -155,10 +168,11 @@ impl ResponseCheckSet {
         self.checks.push(check);
     }
 
-    /// `true` when no checker is registered — the gateway's fast path.
+    /// `true` when no checker currently has active response rules — the
+    /// gateway's fast path.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.checks.is_empty()
+        !self.checks.iter().any(|check| check.is_active())
     }
 
     /// Number of registered checkers.

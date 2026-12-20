@@ -343,6 +343,8 @@ pub struct NodeState {
     config_broadcast: ParkingMutex<Option<ConfigSync>>,
     /// In-flight API write forwards awaiting a response (worker side).
     pub pending_forwards: PendingForwards,
+    /// Cluster-wide rate-limit quota coordinator and worker RPC waiter table.
+    pub quota: Arc<crate::quota::ClusterQuotaCoordinator>,
     /// The verified Main this node follows (B11). Rule/config pushes are
     /// accepted only from this identity (H-9). Written only by
     /// [`Self::adopt_main`], by the startup of a configured Main, and by a lone
@@ -480,6 +482,7 @@ impl NodeState {
             sync_apply: TokioMutex::new(()),
             config_broadcast: ParkingMutex::new(None),
             pending_forwards: PendingForwards::new(),
+            quota: Arc::new(crate::quota::ClusterQuotaCoordinator::new()),
             main: RwLock::new(main),
             own_proof: ParkingRwLock::new(None),
             pending_claim: ParkingMutex::new(None),
@@ -579,6 +582,36 @@ impl NodeState {
     /// Read the value of the status-only term field (see [`Self::term`]).
     pub async fn current_term(&self) -> u64 {
         *self.term.read().await
+    }
+
+    /// Number of currently tracked peers (excluding self).
+    pub async fn peer_count(&self) -> usize {
+        self.peers.read().await.len()
+    }
+
+    /// Non-blocking role snapshot for synchronous status reporters.
+    #[must_use]
+    pub fn role_sync(&self) -> Option<NodeRole> {
+        self.role.try_read().ok().map(|r| *r)
+    }
+
+    /// Non-blocking term snapshot for synchronous status reporters.
+    #[must_use]
+    pub fn term_sync(&self) -> Option<u64> {
+        self.term.try_read().ok().map(|t| *t)
+    }
+
+    /// Non-blocking peer count snapshot for synchronous status reporters.
+    #[must_use]
+    pub fn peer_count_sync(&self) -> usize {
+        self.peers.try_read().map_or(0, |p| p.len())
+    }
+
+    /// Build a [`crate::quota::ClusterQuotaHandle`] bound to this node state
+    /// for `WafEngine::set_cluster_quota`.
+    #[must_use]
+    pub fn quota_backend(self: &Arc<Self>) -> Arc<crate::quota::ClusterQuotaHandle> {
+        Arc::new(crate::quota::ClusterQuotaHandle::new(self))
     }
 
     // ── Fencing ───────────────────────────────────────────────────────────────
