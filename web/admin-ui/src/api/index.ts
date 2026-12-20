@@ -26,9 +26,22 @@ const ANSWERS_401_ITSELF = ['/api/auth/login', '/api/auth/oidc/callback', '/api/
  */
 export const approvalNotice = ref<string | null>(null)
 
-// Auto-logout on 401
+/**
+ * Tracks the server `X-PRX-Build-Id` header so upgrades prompt a cache-busted reload.
+ */
+export const serverBuildId = ref<string | null>(null)
+export const upgradeAvailable = ref(false)
+
+// Auto-logout on 401 and detect build upgrades
 api.interceptors.response.use(
   (r) => {
+    const incomingBuild = r.headers?.['x-prx-build-id']
+    if (typeof incomingBuild === 'string' && incomingBuild.length > 0) {
+      if (serverBuildId.value && serverBuildId.value !== incomingBuild) {
+        upgradeAvailable.value = true
+      }
+      serverBuildId.value = incomingBuild
+    }
     if (r.status === 202 && r.data?.approval_required) {
       approvalNotice.value = r.data?.data?.id ?? ''
     }
@@ -39,7 +52,7 @@ api.interceptors.response.use(
     if (err.response?.status === 401 && !ANSWERS_401_ITSELF.includes(url)) {
       localStorage.removeItem('access_token')
       localStorage.removeItem('refresh_token')
-      window.location.href = '/ui/login'
+      window.location.href = '/ui/#/login'
     }
     return Promise.reject(err)
   }
@@ -55,6 +68,7 @@ export const authApi = {
     api.post('/api/auth/logout', { refresh_token: refreshToken }),
   refresh: (refreshToken: string) =>
     api.post('/api/auth/refresh', { refresh_token: refreshToken }),
+  me: () => api.get('/api/auth/me'),
 }
 
 // ─── Single sign-on (OIDC) ────────────────────────────────────────────────────
@@ -151,9 +165,12 @@ export const accessApi = {
 // `enable` and `disable` revoke every refresh token of the account and answer
 // with a fresh token pair for this session, which the caller must store.
 export const accountApi = {
+  changePassword: (current_password: string, new_password: string) =>
+    api.post('/api/account/password', { current_password, new_password }),
   totpStatus: () => api.get('/api/account/totp'),
   totpSetup: () => api.post('/api/account/totp/setup'),
   totpVerify: (code: string) => api.post('/api/account/totp/verify', { code }),
+  totpCancel: () => api.post('/api/account/totp/cancel'),
   totpDisable: (body: { code?: string; password?: string }) => api.post('/api/account/totp/disable', body),
   // Admin only: clear another account's two-factor setup (recovery).
   totpReset: (username: string) => api.post('/api/admin/users/totp-reset', { username }),
@@ -728,21 +745,29 @@ export const certsApi = {
 // ─── CC Protection ────────────────────────────────────────────────────────────
 // Interactive challenge settings of one site (B07).
 export const challengeApi = {
-  get: (hostCode: string) => api.get(`/api/challenge/${encodeURIComponent(hostCode)}`),
+  get: (hostCode: string, signal?: AbortSignal) =>
+    api.get(`/api/challenge/${encodeURIComponent(hostCode)}`, { signal }),
   put: (hostCode: string, data: any) => api.put(`/api/challenge/${encodeURIComponent(hostCode)}`, data),
+  stats: (hostCode: string, signal?: AbortSignal) =>
+    api.get(`/api/challenge/${encodeURIComponent(hostCode)}/stats`, { signal }),
 }
 
 export const ccApi = {
-  getHotlink: (hostCode: string) => api.get('/api/hotlink-config', { params: { host_code: hostCode } }),
+  getHotlink: (hostCode: string, signal?: AbortSignal) =>
+    api.get('/api/hotlink-config', { params: { host_code: hostCode }, signal }),
   upsertHotlink: (data: any) => api.post('/api/hotlink-config', data),
   listBackends: (hostCode?: string) => api.get('/api/lb-backends', { params: { host_code: hostCode } }),
+  liveBackends: (hostCode?: string) => api.get('/api/lb-backends/live', { params: { host_code: hostCode } }),
   createBackend: (data: any) => api.post('/api/lb-backends', data),
   deleteBackend: (id: string) => api.delete(`/api/lb-backends/${id}`),
   // Sites whose rate-limit policies can be read, each with its `source`
   // (`database`, or `config_file`, which is read-only).
   listRateLimitSites: () => api.get('/api/rate-limits'),
   // Rate-limit policies of one site (B06); secrets come back masked.
-  getRateLimits: (hostCode: string) => api.get(`/api/rate-limits/${encodeURIComponent(hostCode)}`),
+  getRateLimits: (hostCode: string, signal?: AbortSignal) =>
+    api.get(`/api/rate-limits/${encodeURIComponent(hostCode)}`, { signal }),
+  previewRateLimits: (hostCode: string, data: any) =>
+    api.post(`/api/rate-limits/${encodeURIComponent(hostCode)}/preview`, data),
   putRateLimits: (hostCode: string, data: any) => api.put(`/api/rate-limits/${encodeURIComponent(hostCode)}`, data),
 }
 
@@ -866,8 +891,93 @@ export const configApi = {
 // ─── Cluster ──────────────────────────────────────────────────────────────────
 export const clusterApi = {
   status: () => api.get('/api/cluster/status'),
+  leader: () => api.get('/api/cluster/leader'),
+  quotas: () => api.get('/api/cluster/quotas'),
+  policy: () => api.get('/api/cluster/policy'),
+  outbox: () => api.get('/api/cluster/policy/outbox'),
+  reconcile: () => api.post('/api/cluster/policy/reconcile'),
+  rollbackPreview: (kind: string) => api.get(`/api/cluster/policy/${encodeURIComponent(kind)}/rollback-preview`),
+  rollback: (kind: string) => api.post(`/api/cluster/policy/${encodeURIComponent(kind)}/rollback`),
   listNodes: () => api.get('/api/cluster/nodes'),
   getNode: (id: string) => api.get(`/api/cluster/nodes/${id}`),
   generateToken: (ttl_ms?: number) => api.post('/api/cluster/token', { ttl_ms }),
   removeNode: (node_id: string) => api.post('/api/cluster/nodes/remove', { node_id }),
+}
+
+// ─── Rule Packs ───────────────────────────────────────────────────────────────
+export const rulePacksApi = {
+  list: () => api.get('/api/rule-packs'),
+  approve: (digest: string) => api.post(`/api/rule-packs/${encodeURIComponent(digest)}/approve`),
+  canary: (digest: string, hosts: string[]) =>
+    api.post(`/api/rule-packs/${encodeURIComponent(digest)}/canary`, { hosts }),
+  activate: (digest: string) => api.post(`/api/rule-packs/${encodeURIComponent(digest)}/activate`),
+  rollback: () => api.post('/api/rule-packs/rollback'),
+  listSources: () => api.get('/api/rule-packs/sources'),
+  addSource: (data: any) => api.post('/api/rule-packs/sources', data),
+  removeSource: (id: string) => api.delete(`/api/rule-packs/sources/${encodeURIComponent(id)}`),
+}
+
+// ─── WASM Plugins ─────────────────────────────────────────────────────────────
+export const pluginsApi = {
+  list: () => api.get('/api/plugins'),
+  upload: (data: {
+    name: string
+    version?: string
+    description?: string
+    author?: string
+    enabled?: boolean
+    host_codes?: string[]
+    failure_policy?: 'fail_open' | 'fail_closed'
+    max_memory_bytes?: number
+    max_exec_ms?: number
+    wasm_base64: string
+  }) => api.post('/api/plugins', data),
+  update: (id: string, data: any) => api.put(`/api/plugins/${encodeURIComponent(id)}`, data),
+  enable: (id: string) => api.post(`/api/plugins/${encodeURIComponent(id)}/enable`),
+  disable: (id: string) => api.post(`/api/plugins/${encodeURIComponent(id)}/disable`),
+  delete: (id: string) => api.delete(`/api/plugins/${encodeURIComponent(id)}`),
+}
+
+// ─── Reverse Tunnels ──────────────────────────────────────────────────────────
+export const tunnelsApi = {
+  list: () => api.get('/api/tunnels'),
+  create: (data: {
+    name: string
+    host_code?: string
+    target_host: string
+    target_port: number
+    max_concurrent_streams?: number
+    request_timeout_ms?: number
+  }) => api.post('/api/tunnels', data),
+  enable: (id: string) => api.post(`/api/tunnels/${encodeURIComponent(id)}/enable`),
+  disable: (id: string) => api.post(`/api/tunnels/${encodeURIComponent(id)}/disable`),
+  revoke: (id: string, reason?: string) => api.post(`/api/tunnels/${encodeURIComponent(id)}/revoke`, { reason }),
+  delete: (id: string) => api.delete(`/api/tunnels/${encodeURIComponent(id)}`),
+}
+
+// ─── Tenants ──────────────────────────────────────────────────────────────────
+export const tenantsApi = {
+  list: () => api.get('/api/tenants'),
+  create: (data: { slug: string; name: string; max_hosts?: number; max_custom_rules?: number; max_plugins?: number; max_tunnels?: number }) =>
+    api.post('/api/tenants', data),
+  update: (id: string, data: any) => api.put(`/api/tenants/${encodeURIComponent(id)}`, data),
+  delete: (id: string) => api.delete(`/api/tenants/${encodeURIComponent(id)}`),
+  migrationCheck: () => api.get('/api/tenants/migration-check'),
+}
+
+// ─── Operations / Change Receipts ─────────────────────────────────────────────
+export const operationsApi = {
+  list: (params?: { resource_kind?: string; status?: string; limit?: number }) =>
+    api.get('/api/operations', { params }),
+  get: (id: string) => api.get(`/api/operations/${encodeURIComponent(id)}`),
+}
+
+// ─── Tuning Effectiveness & Notification Replay ───────────────────────────────
+export const tuningEffectivenessApi = {
+  get: (windowHours?: number) =>
+    api.get('/api/tuning/effectiveness', { params: windowHours ? { window_hours: windowHours } : undefined }),
+}
+
+export const notificationReplayApi = {
+  replay: (id: string) => api.post(`/api/notifications/log/${encodeURIComponent(id)}/replay`),
 }

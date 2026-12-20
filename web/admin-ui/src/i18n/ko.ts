@@ -58,6 +58,14 @@ export default {
     },
   },
   nav: {
+    challenge: 'Challenge',
+    operations: 'Operations',
+    tenants: 'Tenants',
+    extensions: 'Extensions',
+    plugins: 'WASM Plugins',
+    tunnels: 'Reverse Tunnels',
+    clusterQuotas: 'Cluster Quotas',
+    rulePacks: 'Rule Packs',
     access: '접근 제어',
     users: '사용자',
     teams: '팀',
@@ -93,6 +101,8 @@ export default {
     botDetection: '봇 탐지',
   },
   common: {
+    upgradeAvailable: 'A newer version of PRX-WAF is running. Reload to refresh the console.',
+    reloadNow: 'Reload now',
     save: '저장',
     cancel: '취소',
     delete: '삭제',
@@ -635,6 +645,8 @@ export default {
     active: '활성',
   },
   ccProtection: {
+    allowedDomains: 'Allowed referer domains (comma or newline separated)',
+    confirmClearDomains: 'Confirm clearing all allowed referer domains',
     title: 'CC 보호 및 속도 제한',
     backends: '로드 밸런서 백엔드',
     hotlink: '핫링크 방지 설정',
@@ -961,6 +973,14 @@ export default {
     reset: '초기화',
   },
   account: {
+    passwordTitle: 'Change Password',
+    passwordIntro: 'Updating your password revokes all existing refresh tokens across other sessions.',
+    currentPassword: 'Current password',
+    newPassword: 'New password (min 12 chars)',
+    confirmPassword: 'Confirm new password',
+    updatePassword: 'Update password',
+    passwordMismatch: 'New password and confirmation do not match',
+    passwordUpdated: 'Password updated and other sessions revoked.',
     title: '계정',
     totpTitle: '2단계 인증',
     totpIntro: '인증 앱의 일회용 코드로 이 계정을 보호합니다.',
@@ -1099,4 +1119,24 @@ export default {
       semantic_policy: '시맨틱 정책',
     },
   },
+  rulePacks: {
+    installed: 'Installed Rule Packs',
+    sources: 'Rule Pack Sources',
+    approve: 'Approve',
+    activate: 'Activate',
+    rollback: 'Rollback Active Pack',
+  },
+  plugins: {
+    uploadTitle: 'Upload Sandboxed WASM Plugin',
+    upload: 'Compile & Upload',
+  },
+  tunnels: {
+    createTitle: 'Create Authorized Reverse Tunnel',
+    create: 'Create Tunnel',
+  },
+  tenants: {
+    createTitle: 'Create Tenant',
+    create: 'Create Tenant',
+  },
+
 }

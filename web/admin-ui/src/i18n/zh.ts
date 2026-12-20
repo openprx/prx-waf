@@ -58,6 +58,14 @@ export default {
     },
   },
   nav: {
+    challenge: '交互验证',
+    operations: '变更回执',
+    tenants: '多租户',
+    extensions: '扩展与回源',
+    plugins: 'WASM 插件',
+    tunnels: '反向隧道',
+    clusterQuotas: '集群配额',
+    rulePacks: '规则包',
     access: '访问控制',
     users: '用户',
     teams: '团队',
@@ -93,6 +101,8 @@ export default {
     botDetection: '机器人检测',
   },
   common: {
+    upgradeAvailable: '检测到 PRX-WAF 已升级到新版本，请刷新页面加载最新控制台。',
+    reloadNow: '立即刷新',
     save: '保存',
     cancel: '取消',
     delete: '删除',
@@ -635,6 +645,8 @@ export default {
     active: '有效',
   },
   ccProtection: {
+    allowedDomains: '允许的 Referer 域名（逗号或换行分隔）',
+    confirmClearDomains: '确认清空所有允许的 Referer 域名',
     title: 'CC防护与限速',
     backends: '负载均衡后端',
     hotlink: '防盗链配置',
@@ -961,6 +973,14 @@ export default {
     reset: '重置',
   },
   account: {
+    passwordTitle: '修改密码',
+    passwordIntro: '修改密码将立即撤销其他会话的所有刷新令牌。',
+    currentPassword: '当前密码',
+    newPassword: '新密码（至少 12 位）',
+    confirmPassword: '确认新密码',
+    updatePassword: '更新密码',
+    passwordMismatch: '两次输入的新密码不一致',
+    passwordUpdated: '密码已更新，其他会话已失效。',
     title: '账户',
     totpTitle: '双因素认证',
     totpIntro: '使用身份验证器应用生成的动态验证码保护此账户。',
@@ -1099,4 +1119,24 @@ export default {
       semantic_policy: '语义策略',
     },
   },
+  rulePacks: {
+    installed: '已安装规则包',
+    sources: '规则包来源',
+    approve: '审批',
+    activate: '激活',
+    rollback: '回退当前规则包',
+  },
+  plugins: {
+    uploadTitle: '上传沙箱 WASM 插件',
+    upload: '编译并上传',
+  },
+  tunnels: {
+    createTitle: '创建授权反向隧道',
+    create: '创建隧道',
+  },
+  tenants: {
+    createTitle: '创建租户',
+    create: '创建租户',
+  },
+
 }

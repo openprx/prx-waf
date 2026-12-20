@@ -132,6 +132,26 @@ pub struct RefreshRequest {
 
 // ─── Handlers ─────────────────────────────────────────────────────────────────
 
+/// Encrypt a TOTP secret with `MASTER_KEY` when available (stored with `"enc:"` prefix).
+fn seal_totp_secret(plain: &str) -> String {
+    waf_common::crypto::master_key()
+        .ok()
+        .and_then(|key| waf_common::crypto::encrypt_field(&key, plain).ok())
+        .map_or_else(|| plain.to_owned(), |sealed| format!("enc:{sealed}"))
+}
+
+/// Decrypt an encrypted TOTP secret (`"enc:"` prefix) or return legacy plaintext Base32.
+fn unseal_totp_secret(stored: &str) -> Result<String, ApiError> {
+    if let Some(ciphertext) = stored.strip_prefix("enc:") {
+        let key = waf_common::crypto::master_key()
+            .map_err(|_| ApiError::Unauthorized("MASTER_KEY required to decrypt two-factor secret".into()))?;
+        waf_common::crypto::decrypt_field(&key, ciphertext)
+            .map_err(|_| ApiError::Unauthorized("Two-factor secret could not be decrypted".into()))
+    } else {
+        Ok(stored.to_owned())
+    }
+}
+
 pub async fn login(
     State(state): State<Arc<AppState>>,
     axum::extract::ConnectInfo(peer_addr): axum::extract::ConnectInfo<SocketAddr>,
@@ -172,15 +192,16 @@ pub async fn login(
     // caller who gave the right password learns that a code is needed.
     let ip = crate::security::canonical_peer_ip(peer_addr).to_string();
     if user.totp_enabled {
-        let secret = user
+        let raw_secret = user
             .totp_secret
             .as_deref()
             .ok_or_else(|| ApiError::Unauthorized("Two-factor authentication is misconfigured".into()))?;
+        let secret = unseal_totp_secret(raw_secret)?;
         let code = req.totp_code.as_deref().map(str::trim).unwrap_or_default();
         if code.is_empty() {
             return Err(ApiError::SecondFactorRequired("Two-factor code required".into()));
         }
-        check_second_factor(&state, &user, secret, code, SecondFactorUse::Login, &ip, || {
+        check_second_factor(&state, &user, &secret, code, SecondFactorUse::Login, &ip, || {
             ApiError::SecondFactorRequired("Invalid two-factor code".into())
         })
         .await?;
@@ -504,7 +525,8 @@ pub async fn totp_setup(
         ));
     }
     let secret = crate::totp::generate_secret();
-    state.db.set_admin_user_totp_secret(user.id, Some(&secret)).await?;
+    let sealed = seal_totp_secret(&secret);
+    state.db.set_admin_user_totp_secret(user.id, Some(&sealed)).await?;
     state.db.update_admin_user_totp_last_step(user.id, 0).await?;
     let ip = crate::security::canonical_peer_ip(peer_addr).to_string();
     audit_totp(
@@ -546,12 +568,13 @@ pub async fn totp_verify(
             "Two-factor authentication is already enabled".into(),
         ));
     }
-    let secret = user
+    let raw_secret = user
         .totp_secret
         .as_deref()
         .ok_or_else(|| ApiError::BadRequest("Run TOTP setup before verifying".into()))?;
+    let secret = unseal_totp_secret(raw_secret)?;
     let ip = crate::security::canonical_peer_ip(peer_addr).to_string();
-    check_second_factor(&state, &user, secret, &req.code, SecondFactorUse::Enrol, &ip, || {
+    check_second_factor(&state, &user, &secret, &req.code, SecondFactorUse::Enrol, &ip, || {
         ApiError::BadRequest("Invalid two-factor code".into())
     })
     .await?;
@@ -609,14 +632,15 @@ pub async fn totp_disable(
         ));
     }
 
-    let secret = user
+    let raw_secret = user
         .totp_secret
         .as_deref()
         .ok_or_else(|| ApiError::Unauthorized("Two-factor authentication is misconfigured".into()))?;
+    let secret = unseal_totp_secret(raw_secret)?;
     let code = req.code.as_deref().map(str::trim).unwrap_or_default();
     let password = req.password.as_deref().unwrap_or_default();
     let proof = if !code.is_empty() {
-        check_second_factor(&state, &user, secret, code, SecondFactorUse::Disable, &ip, || {
+        check_second_factor(&state, &user, &secret, code, SecondFactorUse::Disable, &ip, || {
             ApiError::BadRequest("Invalid two-factor code".into())
         })
         .await?;
@@ -653,6 +677,36 @@ pub async fn totp_disable(
         object.insert("enabled".to_owned(), serde_json::Value::Bool(false));
     }
     Ok(Json(serde_json::json!({ "success": true, "data": data })))
+}
+
+/// POST /api/account/totp/cancel — discard a pending unverified TOTP enrolment.
+pub async fn totp_cancel(
+    State(state): State<Arc<AppState>>,
+    axum::extract::ConnectInfo(peer_addr): axum::extract::ConnectInfo<SocketAddr>,
+    axum::Extension(claims): axum::Extension<Claims>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let user = current_user(&state, &claims).await?;
+    if user.totp_enabled {
+        return Err(ApiError::Conflict(
+            "Two-factor authentication is already enabled; use disable instead".into(),
+        ));
+    }
+    if user.totp_secret.is_some() {
+        state.db.clear_admin_user_totp(user.id).await?;
+        let ip = crate::security::canonical_peer_ip(peer_addr).to_string();
+        audit_totp(
+            &state,
+            &user.username,
+            "totp_enrol_cancelled",
+            &user.username,
+            serde_json::json!({}),
+            &ip,
+        )
+        .await;
+    }
+    Ok(Json(
+        serde_json::json!({ "success": true, "data": { "cancelled": true } }),
+    ))
 }
 
 /// POST /api/admin/users/totp-reset — recovery of another account's second factor.

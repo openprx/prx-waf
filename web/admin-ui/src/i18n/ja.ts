@@ -58,6 +58,14 @@ export default {
     },
   },
   nav: {
+    challenge: 'Challenge',
+    operations: 'Operations',
+    tenants: 'Tenants',
+    extensions: 'Extensions',
+    plugins: 'WASM Plugins',
+    tunnels: 'Reverse Tunnels',
+    clusterQuotas: 'Cluster Quotas',
+    rulePacks: 'Rule Packs',
     access: 'アクセス管理',
     users: 'ユーザー',
     teams: 'チーム',
@@ -93,6 +101,8 @@ export default {
     botDetection: 'ボット検出',
   },
   common: {
+    upgradeAvailable: 'A newer version of PRX-WAF is running. Reload to refresh the console.',
+    reloadNow: 'Reload now',
     save: '保存',
     cancel: 'キャンセル',
     delete: '削除',
@@ -635,6 +645,8 @@ export default {
     active: '有効',
   },
   ccProtection: {
+    allowedDomains: 'Allowed referer domains (comma or newline separated)',
+    confirmClearDomains: 'Confirm clearing all allowed referer domains',
     title: 'CC保護・レート制限',
     backends: 'ロードバランサーバックエンド',
     hotlink: 'ホットリンク防止設定',
@@ -961,6 +973,14 @@ export default {
     reset: 'リセット',
   },
   account: {
+    passwordTitle: 'Change Password',
+    passwordIntro: 'Updating your password revokes all existing refresh tokens across other sessions.',
+    currentPassword: 'Current password',
+    newPassword: 'New password (min 12 chars)',
+    confirmPassword: 'Confirm new password',
+    updatePassword: 'Update password',
+    passwordMismatch: 'New password and confirmation do not match',
+    passwordUpdated: 'Password updated and other sessions revoked.',
     title: 'アカウント',
     totpTitle: '二要素認証',
     totpIntro: '認証アプリのワンタイムコードでこのアカウントを保護します。',
@@ -1099,4 +1119,24 @@ export default {
       semantic_policy: 'セマンティックポリシー',
     },
   },
+  rulePacks: {
+    installed: 'Installed Rule Packs',
+    sources: 'Rule Pack Sources',
+    approve: 'Approve',
+    activate: 'Activate',
+    rollback: 'Rollback Active Pack',
+  },
+  plugins: {
+    uploadTitle: 'Upload Sandboxed WASM Plugin',
+    upload: 'Compile & Upload',
+  },
+  tunnels: {
+    createTitle: 'Create Authorized Reverse Tunnel',
+    create: 'Create Tunnel',
+  },
+  tenants: {
+    createTitle: 'Create Tenant',
+    create: 'Create Tenant',
+  },
+
 }

@@ -233,6 +233,7 @@ fn protected_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/account/totp", get(totp_status))
         .route("/api/account/totp/setup", post(totp_setup))
         .route("/api/account/totp/verify", post(totp_verify))
+        .route("/api/account/totp/cancel", post(crate::auth::totp_cancel))
         .route("/api/account/totp/disable", post(totp_disable))
         // C01: the caller, the permission matrix, one's own password, and
         // the approvals (each handler checks the right to decide).

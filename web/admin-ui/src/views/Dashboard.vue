@@ -79,27 +79,51 @@ const auth = useAuthStore()
 const stats = ref<any>({})
 const liveEvents = ref<any[]>([])
 const wsConnected = ref(false)
+
 let ws: WebSocket | null = null
+let reconnectTimer: ReturnType<typeof setTimeout> | null = null
+let statsTimer: ReturnType<typeof setInterval> | null = null
+let disposed = false
+let reconnectFailures = 0
 
 async function loadStats() {
+  if (disposed) return
   try {
     const resp = await statsApi.overview()
-    stats.value = resp.data.data
+    if (!disposed) {
+      stats.value = resp.data.data
+    }
   } catch (_) {}
 }
 
 function connectWs() {
+  if (disposed || !auth.isLoggedIn || !auth.can('system.read')) return
   const token = auth.accessToken
   if (!token) return
   const proto = location.protocol === 'https:' ? 'wss' : 'ws'
   const host = location.host
-  ws = new WebSocket(`${proto}://${host}/ws/events?token=${token}`)
-  ws.onopen = () => { wsConnected.value = true }
-  ws.onclose = () => {
-    wsConnected.value = false
-    setTimeout(connectWs, 5000)
+  const sock = new WebSocket(`${proto}://${host}/ws/events?token=${encodeURIComponent(token)}`)
+  ws = sock
+  sock.onopen = () => {
+    if (disposed) {
+      sock.close()
+      return
+    }
+    reconnectFailures = 0
+    wsConnected.value = true
   }
-  ws.onmessage = (e) => {
+  sock.onclose = (ev) => {
+    wsConnected.value = false
+    if (disposed) return
+    // Do not retry on explicit auth/policy denials or repeated immediate disconnects.
+    if (ev.code === 1008 || ev.code === 4001 || ev.code === 4003) return
+    reconnectFailures += 1
+    if (reconnectFailures > 5) return
+    const delayMs = Math.min(30000, 3000 * reconnectFailures)
+    reconnectTimer = setTimeout(connectWs, delayMs)
+  }
+  sock.onmessage = (e) => {
+    if (disposed) return
     try {
       const data = JSON.parse(e.data)
       liveEvents.value.unshift(data)
@@ -109,12 +133,17 @@ function connectWs() {
 }
 
 onMounted(() => {
+  disposed = false
   loadStats()
   connectWs()
-  const interval = setInterval(loadStats, 30000)
-  onUnmounted(() => {
-    clearInterval(interval)
-    ws?.close()
-  })
+  statsTimer = setInterval(loadStats, 30000)
+})
+
+onUnmounted(() => {
+  disposed = true
+  if (statsTimer) clearInterval(statsTimer)
+  if (reconnectTimer) clearTimeout(reconnectTimer)
+  ws?.close()
+  ws = null
 })
 </script>

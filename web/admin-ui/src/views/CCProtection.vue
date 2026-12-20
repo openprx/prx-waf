@@ -35,23 +35,68 @@
           </div>
         </section>
 
-        <!-- Hotlink Config -->
+        <!-- Hotlink Config (site-editor guarded: cancels stale GETs, preserves allowed_domains) -->
         <section aria-labelledby="cc-hotlink-title" class="bg-white rounded-xl shadow-sm p-4">
-          <h3 id="cc-hotlink-title" class="text-sm font-semibold text-gray-700 mb-3">{{ $t('ccProtection.hotlink') }}</h3>
+          <div class="flex items-center justify-between gap-2 mb-3">
+            <h3 id="cc-hotlink-title" class="text-sm font-semibold text-gray-700">{{ $t('ccProtection.hotlink') }}</h3>
+            <span v-if="hotlinkEditor.loading.value" class="text-xs text-gray-400">{{ $t('common.loading') }}</span>
+          </div>
+          <div v-if="hotlinkEditor.loadError.value" role="alert" class="mb-2 text-xs text-red-700 bg-red-50 rounded p-2">
+            {{ hotlinkEditor.loadError.value }}
+          </div>
+          <div v-if="hotlinkEditor.saveError.value" role="alert" class="mb-2 text-xs text-red-700 bg-red-50 rounded p-2">
+            {{ hotlinkEditor.saveError.value }}
+          </div>
+          <div v-if="hotlinkEditor.receipt.value" role="status" class="mb-2 text-xs text-green-700 bg-green-50 rounded p-2">
+            {{ $t('ccProtection.hotlinkSaved') }} ({{ hotlinkEditor.receipt.value.status ?? 'applied' }})
+          </div>
           <div class="space-y-3">
-            <input v-model="hotlinkForm.host_code" :placeholder="$t('ccProtection.hostCode')" :aria-label="$t('ccProtection.hostCode')" class="input text-sm w-full" />
+            <select
+              :value="hotlinkEditor.siteCode.value"
+              @change="onHotlinkSiteChange(($event.target as HTMLSelectElement).value)"
+              :aria-label="$t('ccProtection.hostCode')"
+              class="input text-sm w-full"
+            >
+              <option value="">{{ $t('ccProtection.selectSite') }}</option>
+              <option v-for="s in hosts" :key="s.host_code" :value="s.host_code">{{ s.host }} ({{ s.host_code }})</option>
+            </select>
             <div class="flex items-center gap-3">
               <label class="flex items-center gap-1 text-sm">
-                <input type="checkbox" v-model="hotlinkForm.enabled" />
+                <input type="checkbox" v-model="hotlinkEditor.draft.value.enabled" @change="hotlinkEditor.markDirty()" />
                 {{ $t('ccProtection.enabled') }}
               </label>
               <label class="flex items-center gap-1 text-sm">
-                <input type="checkbox" v-model="hotlinkForm.allow_empty_referer" />
+                <input type="checkbox" v-model="hotlinkEditor.draft.value.allow_empty_referer" @change="hotlinkEditor.markDirty()" />
                 {{ $t('ccProtection.allowEmptyReferer') }}
               </label>
             </div>
-            <input v-model="hotlinkForm.redirect_url" :placeholder="$t('ccProtection.redirectUrl')" :aria-label="$t('ccProtection.redirectUrl')" class="input text-sm w-full" />
-            <button type="button" @click="saveHotlink" class="btn-primary text-sm">{{ $t('common.save') }}</button>
+            <div>
+              <label class="block text-xs text-gray-600 mb-1">{{ $t('ccProtection.allowedDomains') }}</label>
+              <textarea
+                v-model="hotlinkEditor.draft.value.allowed_domains_text"
+                @input="hotlinkEditor.markDirty()"
+                rows="3"
+                placeholder="example.com, cdn.example.com"
+                class="input text-sm w-full font-mono"
+              />
+            </div>
+            <label v-if="!hotlinkEditor.draft.value.allowed_domains_text.trim()" class="flex items-center gap-1 text-xs text-amber-700">
+              <input type="checkbox" v-model="hotlinkEditor.draft.value.confirm_clear" />
+              {{ $t('ccProtection.confirmClearDomains') }}
+            </label>
+            <input
+              v-model="hotlinkEditor.draft.value.redirect_url"
+              @input="hotlinkEditor.markDirty()"
+              :placeholder="$t('ccProtection.redirectUrl')"
+              :aria-label="$t('ccProtection.redirectUrl')"
+              class="input text-sm w-full"
+            />
+            <button
+              type="button"
+              @click="saveHotlink"
+              :disabled="!hotlinkEditor.siteCode.value || hotlinkEditor.loading.value || !!hotlinkEditor.loadError.value || hotlinkEditor.saving.value"
+              class="btn-primary text-sm disabled:opacity-50"
+            >{{ $t('common.save') }}</button>
           </div>
         </section>
       </div>
@@ -184,18 +229,33 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
+import { ref, onMounted, onUnmounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { X } from 'lucide-vue-next'
 import { ccApi } from '../api'
+import { useSiteEditor } from '../composables/useSiteEditor'
 import Layout from '../components/Layout.vue'
 
 const { t } = useI18n()
 
+interface HotlinkDraft {
+  enabled: boolean
+  allow_empty_referer: boolean
+  allowed_domains_text: string
+  confirm_clear: boolean
+  redirect_url: string
+}
+
 const backends = ref<any[]>([])
 const showBackendForm = ref(false)
 const backendForm = ref({ host_code: '', backend_host: '', backend_port: 8080 })
-const hotlinkForm = ref({ host_code: '', enabled: true, allow_empty_referer: true, redirect_url: '' })
+const hotlinkEditor = useSiteEditor<HotlinkDraft>(() => ({
+  enabled: false,
+  allow_empty_referer: true,
+  allowed_domains_text: '',
+  confirm_clear: false,
+  redirect_url: '',
+}))
 
 async function load() {
   const r = await ccApi.listBackends()
@@ -212,10 +272,52 @@ async function deleteBackend(id: string) {
   load()
 }
 
-async function saveHotlink() {
-  await ccApi.upsertHotlink(hotlinkForm.value)
-  alert(t('ccProtection.hotlinkSaved'))
+async function onHotlinkSiteChange(code: string) {
+  await hotlinkEditor.selectSite(code, async (hostCode, signal) => {
+    const resp = await ccApi.getHotlink(hostCode, signal)
+    const row = resp.data?.data
+    const domains: string[] = Array.isArray(row?.allowed_domains) ? row.allowed_domains : []
+    return {
+      data: {
+        enabled: Boolean(row?.enabled),
+        allow_empty_referer: row?.allow_empty_referer ?? true,
+        allowed_domains_text: domains.join(', '),
+        confirm_clear: false,
+        redirect_url: row?.redirect_url ?? '',
+      },
+      version: typeof row?.version === 'number' ? row.version : null,
+    }
+  })
 }
+
+async function saveHotlink() {
+  await hotlinkEditor.submit(async (hostCode, draft, expectedVersion) => {
+    const allowedDomains = draft.allowed_domains_text
+      .split(/[\n,]/)
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0)
+    const payload: Record<string, any> = {
+      host_code: hostCode,
+      enabled: draft.enabled,
+      allow_empty_referer: draft.allow_empty_referer,
+      redirect_url: draft.redirect_url.trim() || null,
+    }
+    if (allowedDomains.length > 0) {
+      payload.allowed_domains = allowedDomains
+    } else if (draft.confirm_clear) {
+      payload.allowed_domains = []
+      payload.confirm_clear = true
+    }
+    if (expectedVersion !== null) {
+      payload.expected_version = expectedVersion
+    }
+    return ccApi.upsertHotlink(payload)
+  })
+}
+
+onUnmounted(() => {
+  hotlinkEditor.dispose()
+})
 
 // ─── Rate-limit policies (B06) ───────────────────────────────────────────────
 

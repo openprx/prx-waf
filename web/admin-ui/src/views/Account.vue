@@ -6,6 +6,50 @@
       <div v-if="notice" role="status" class="mb-4 text-sm text-green-700 bg-green-50 rounded p-3">{{ notice }}</div>
       <div v-if="error" role="alert" class="mb-4 text-sm text-red-600 bg-red-50 rounded p-3">{{ error }}</div>
 
+      <!-- Password change (local accounts only) -->
+      <div v-if="auth.authSource === 'local'" class="bg-white rounded-xl shadow-sm p-4 mb-6">
+        <h3 class="text-sm font-semibold text-gray-700 mb-1">{{ $t('account.passwordTitle') }}</h3>
+        <p class="text-sm text-gray-500 mb-4">{{ $t('account.passwordIntro') }}</p>
+        <form @submit.prevent="changePassword" class="space-y-3 max-w-md">
+          <div>
+            <label for="cur-pass" class="block text-xs text-gray-600 mb-1">{{ $t('account.currentPassword') }}</label>
+            <input
+              id="cur-pass"
+              v-model="currentPassword"
+              type="password"
+              autocomplete="current-password"
+              required
+              class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+            />
+          </div>
+          <div>
+            <label for="new-pass" class="block text-xs text-gray-600 mb-1">{{ $t('account.newPassword') }}</label>
+            <input
+              id="new-pass"
+              v-model="newPassword"
+              type="password"
+              autocomplete="new-password"
+              minlength="12"
+              required
+              class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+            />
+          </div>
+          <div>
+            <label for="confirm-pass" class="block text-xs text-gray-600 mb-1">{{ $t('account.confirmPassword') }}</label>
+            <input
+              id="confirm-pass"
+              v-model="confirmPassword"
+              type="password"
+              autocomplete="new-password"
+              minlength="12"
+              required
+              class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+            />
+          </div>
+          <button type="submit" :disabled="busy" class="btn-primary text-sm">{{ $t('account.updatePassword') }}</button>
+        </form>
+      </div>
+
       <!-- Two-factor authentication of the signed-in account -->
       <div class="bg-white rounded-xl shadow-sm p-4 mb-6">
         <h3 class="text-sm font-semibold text-gray-700 mb-1">{{ $t('account.totpTitle') }}</h3>
@@ -154,6 +198,9 @@ const confirmCode = ref('')
 const disableWith = ref<'code' | 'password'>('code')
 const disableSecret = ref('')
 const resetUsername = ref('')
+const currentPassword = ref('')
+const newPassword = ref('')
+const confirmPassword = ref('')
 const busy = ref(false)
 const copied = ref(false)
 const error = ref('')
@@ -222,10 +269,36 @@ async function confirmEnrolment() {
   }
 }
 
-function cancelEnrolment() {
+async function changePassword() {
+  reset()
+  if (newPassword.value !== confirmPassword.value) {
+    error.value = t('account.passwordMismatch')
+    return
+  }
+  busy.value = true
+  try {
+    const resp = await accountApi.changePassword(currentPassword.value, newPassword.value)
+    adoptTokens(resp.data.data)
+    currentPassword.value = ''
+    newPassword.value = ''
+    confirmPassword.value = ''
+    notice.value = t('account.passwordUpdated')
+  } catch (e: any) {
+    error.value = messageFor(e)
+  } finally {
+    busy.value = false
+  }
+}
+
+async function cancelEnrolment() {
+  reset()
+  busy.value = true
+  try {
+    await accountApi.totpCancel()
+  } catch (_) {}
   enrolment.value = null
   confirmCode.value = ''
-  reset()
+  busy.value = false
 }
 
 async function copyUri() {

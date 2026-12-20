@@ -58,6 +58,14 @@ export default {
     },
   },
   nav: {
+    challenge: 'Challenge',
+    operations: 'Operations',
+    tenants: 'Tenants',
+    extensions: 'Extensions',
+    plugins: 'WASM Plugins',
+    tunnels: 'Reverse Tunnels',
+    clusterQuotas: 'Cluster Quotas',
+    rulePacks: 'Rule Packs',
     access: 'Доступ',
     users: 'Пользователи',
     teams: 'Команды',
@@ -93,6 +101,8 @@ export default {
     botDetection: 'Обнаружение ботов',
   },
   common: {
+    upgradeAvailable: 'A newer version of PRX-WAF is running. Reload to refresh the console.',
+    reloadNow: 'Reload now',
     save: 'Сохранить',
     cancel: 'Отмена',
     delete: 'Удалить',
@@ -635,6 +645,8 @@ export default {
     active: 'активен',
   },
   ccProtection: {
+    allowedDomains: 'Allowed referer domains (comma or newline separated)',
+    confirmClearDomains: 'Confirm clearing all allowed referer domains',
     title: 'CC-защита и ограничение скорости',
     backends: 'Бэкенды балансировщика нагрузки',
     hotlink: 'Защита от хотлинкинга',
@@ -961,6 +973,14 @@ export default {
     reset: 'Сбросить',
   },
   account: {
+    passwordTitle: 'Change Password',
+    passwordIntro: 'Updating your password revokes all existing refresh tokens across other sessions.',
+    currentPassword: 'Current password',
+    newPassword: 'New password (min 12 chars)',
+    confirmPassword: 'Confirm new password',
+    updatePassword: 'Update password',
+    passwordMismatch: 'New password and confirmation do not match',
+    passwordUpdated: 'Password updated and other sessions revoked.',
     title: 'Учётная запись',
     totpTitle: 'Двухфакторная аутентификация',
     totpIntro: 'Защитите учётную запись одноразовым кодом из приложения-аутентификатора.',
@@ -1099,4 +1119,24 @@ export default {
       semantic_policy: 'Семантическая политика',
     },
   },
+  rulePacks: {
+    installed: 'Installed Rule Packs',
+    sources: 'Rule Pack Sources',
+    approve: 'Approve',
+    activate: 'Activate',
+    rollback: 'Rollback Active Pack',
+  },
+  plugins: {
+    uploadTitle: 'Upload Sandboxed WASM Plugin',
+    upload: 'Compile & Upload',
+  },
+  tunnels: {
+    createTitle: 'Create Authorized Reverse Tunnel',
+    create: 'Create Tunnel',
+  },
+  tenants: {
+    createTitle: 'Create Tenant',
+    create: 'Create Tenant',
+  },
+
 }

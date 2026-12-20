@@ -465,6 +465,7 @@ pub static ROUTES: &[RouteRule] = &[
     r("GET", "/api/account/totp", P::Authenticated, Site::None),
     r("POST", "/api/account/totp/setup", P::Authenticated, Site::None),
     r("POST", "/api/account/totp/verify", P::Authenticated, Site::None),
+    r("POST", "/api/account/totp/cancel", P::Authenticated, Site::None),
     r("POST", "/api/account/totp/disable", P::Authenticated, Site::None),
     r("GET", "/api/system/features", P::Authenticated, Site::None),
     // Approvals: each handler checks the right to decide.

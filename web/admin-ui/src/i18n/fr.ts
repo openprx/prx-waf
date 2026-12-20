@@ -58,6 +58,14 @@ export default {
     },
   },
   nav: {
+    challenge: 'Challenge',
+    operations: 'Operations',
+    tenants: 'Tenants',
+    extensions: 'Extensions',
+    plugins: 'WASM Plugins',
+    tunnels: 'Reverse Tunnels',
+    clusterQuotas: 'Cluster Quotas',
+    rulePacks: 'Rule Packs',
     access: 'Accès',
     users: 'Utilisateurs',
     teams: 'Équipes',
@@ -93,6 +101,8 @@ export default {
     botDetection: 'Detection de bots',
   },
   common: {
+    upgradeAvailable: 'A newer version of PRX-WAF is running. Reload to refresh the console.',
+    reloadNow: 'Reload now',
     save: 'Enregistrer',
     cancel: 'Annuler',
     delete: 'Supprimer',
@@ -635,6 +645,8 @@ export default {
     active: 'actif',
   },
   ccProtection: {
+    allowedDomains: 'Allowed referer domains (comma or newline separated)',
+    confirmClearDomains: 'Confirm clearing all allowed referer domains',
     title: 'Protection CC et limitation de debit',
     backends: 'Backends du repartiteur de charge',
     hotlink: 'Configuration anti-hotlink',
@@ -961,6 +973,14 @@ export default {
     reset: 'Réinitialiser',
   },
   account: {
+    passwordTitle: 'Change Password',
+    passwordIntro: 'Updating your password revokes all existing refresh tokens across other sessions.',
+    currentPassword: 'Current password',
+    newPassword: 'New password (min 12 chars)',
+    confirmPassword: 'Confirm new password',
+    updatePassword: 'Update password',
+    passwordMismatch: 'New password and confirmation do not match',
+    passwordUpdated: 'Password updated and other sessions revoked.',
     title: 'Compte',
     totpTitle: 'Authentification à deux facteurs',
     totpIntro: 'Protégez ce compte avec un code à usage unique d\'une application d\'authentification.',
@@ -1099,4 +1119,24 @@ export default {
       semantic_policy: 'Politique sémantique',
     },
   },
+  rulePacks: {
+    installed: 'Installed Rule Packs',
+    sources: 'Rule Pack Sources',
+    approve: 'Approve',
+    activate: 'Activate',
+    rollback: 'Rollback Active Pack',
+  },
+  plugins: {
+    uploadTitle: 'Upload Sandboxed WASM Plugin',
+    upload: 'Compile & Upload',
+  },
+  tunnels: {
+    createTitle: 'Create Authorized Reverse Tunnel',
+    create: 'Create Tunnel',
+  },
+  tenants: {
+    createTitle: 'Create Tenant',
+    create: 'Create Tenant',
+  },
+
 }
