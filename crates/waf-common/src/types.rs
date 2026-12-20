@@ -626,6 +626,37 @@ pub struct HostConfig {
     pub challenge: crate::challenge::ChallengeConfig,
 }
 
+/// Health probe transport for a load-balanced backend.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum BackendProbeType {
+    #[default]
+    Tcp,
+    Http,
+    Https,
+}
+
+impl BackendProbeType {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Http => "http",
+            Self::Https => "https",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "tcp" => Some(Self::Tcp),
+            "http" => Some(Self::Http),
+            "https" => Some(Self::Https),
+            _ => None,
+        }
+    }
+}
+
 /// A single upstream backend in a load-balanced pool.
 ///
 /// This is the *serializable* configuration counterpart of the runtime
@@ -640,10 +671,89 @@ pub struct BackendConfig {
     /// strategies that do not consider weight.
     #[serde(default = "default_backend_weight")]
     pub weight: u32,
+    /// Probe transport (`tcp`, `http`, `https`).
+    #[serde(default)]
+    pub probe_type: BackendProbeType,
+    /// Optional HTTP/HTTPS health probe path (bound strictly to `host:port`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_check_url: Option<String>,
+    /// Seconds between health probes for this backend.
+    #[serde(default = "default_health_interval_secs")]
+    pub health_check_interval_secs: u32,
+    /// Per-probe timeout in milliseconds.
+    #[serde(default = "default_probe_timeout_ms")]
+    pub probe_timeout_ms: u32,
+    /// Consecutive successes required to mark a backend healthy.
+    #[serde(default = "default_healthy_threshold")]
+    pub healthy_threshold: u32,
+    /// Consecutive failures required to mark a backend unhealthy.
+    #[serde(default = "default_unhealthy_threshold")]
+    pub unhealthy_threshold: u32,
+    /// Minimum acceptable HTTP status code for HTTP/HTTPS probes.
+    #[serde(default = "default_expected_status_min")]
+    pub expected_status_min: u16,
+    /// Maximum acceptable HTTP status code for HTTP/HTTPS probes.
+    #[serde(default = "default_expected_status_max")]
+    pub expected_status_max: u16,
+}
+
+impl Default for BackendConfig {
+    fn default() -> Self {
+        Self {
+            host: String::new(),
+            port: 80,
+            weight: default_backend_weight(),
+            probe_type: BackendProbeType::Tcp,
+            health_check_url: None,
+            health_check_interval_secs: default_health_interval_secs(),
+            probe_timeout_ms: default_probe_timeout_ms(),
+            healthy_threshold: default_healthy_threshold(),
+            unhealthy_threshold: default_unhealthy_threshold(),
+            expected_status_min: default_expected_status_min(),
+            expected_status_max: default_expected_status_max(),
+        }
+    }
+}
+
+impl BackendConfig {
+    /// Build a default TCP-probed backend config with the given address and weight.
+    #[must_use]
+    pub fn simple(host: impl Into<String>, port: u16, weight: u32) -> Self {
+        Self {
+            host: host.into(),
+            port,
+            weight,
+            ..Self::default()
+        }
+    }
 }
 
 const fn default_backend_weight() -> u32 {
     1
+}
+
+const fn default_health_interval_secs() -> u32 {
+    10
+}
+
+const fn default_probe_timeout_ms() -> u32 {
+    5000
+}
+
+const fn default_healthy_threshold() -> u32 {
+    1
+}
+
+const fn default_unhealthy_threshold() -> u32 {
+    2
+}
+
+const fn default_expected_status_min() -> u16 {
+    200
+}
+
+const fn default_expected_status_max() -> u16 {
+    399
 }
 
 impl HostConfig {

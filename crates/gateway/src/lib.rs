@@ -2,6 +2,8 @@ pub mod authority;
 pub mod cache;
 pub mod cert_index;
 pub mod context;
+pub mod drain;
+pub mod dynamic_tls;
 pub mod http3;
 pub mod lb;
 pub mod log_excerpt;

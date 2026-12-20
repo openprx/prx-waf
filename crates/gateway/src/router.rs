@@ -2,10 +2,12 @@ use dashmap::DashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 use waf_common::HostConfig;
+use waf_common::net::canonicalize_route_host;
 
-/// Routes incoming requests to the correct upstream based on Host header
+/// Routes incoming requests to the correct upstream based on canonicalized
+/// `Host` / `:authority` and listener port.
 pub struct HostRouter {
-    /// key: "host:port" or just "host" (for default port)
+    /// Key: canonical `"host:port"` or bare `"host"` (for default ports 80/443).
     routes: DashMap<String, Arc<HostConfig>>,
 }
 
@@ -20,11 +22,17 @@ impl HostRouter {
         Self::default()
     }
 
-    /// Register a host configuration
+    /// Canonicalize a route's primary key (`"<canonical_host>:<port>"`).
+    #[must_use]
+    pub fn primary_key(host: &str, port: u16) -> String {
+        let norm = canonicalize_route_host(host);
+        format!("{norm}:{port}")
+    }
+
+    /// Register a host configuration.
     ///
-    /// Also interns the host's `host` metrics label, so a configured site holds
-    /// its slot, and its series, from the first scrape, before its first
-    /// request. A no-op while metrics are off.
+    /// Also interns the host's `host` metrics label so a configured site holds
+    /// its slot from the first scrape.
     pub fn register(&self, config: &Arc<HostConfig>) {
         let _slot = waf_common::metrics::resolve_host(config);
         for key in Self::route_keys(&config.host, config.port) {
@@ -32,21 +40,19 @@ impl HostRouter {
         }
     }
 
-    /// The keys [`Self::register`] files a site under: `"host:port"` first,
-    /// and the bare hostname as well for the default ports (80/443).
+    /// The keys [`Self::register`] files a site under: canonical `"host:port"`
+    /// first, and the canonical bare hostname as well for default ports 80/443.
+    #[must_use]
     pub fn route_keys(host: &str, port: u16) -> Vec<String> {
-        let mut keys = vec![format!("{host}:{port}")];
+        let norm = canonicalize_route_host(host);
+        let mut keys = vec![format!("{norm}:{port}")];
         if port == 80 || port == 443 {
-            keys.push(host.to_owned());
+            keys.push(norm);
         }
         keys
     }
 
     /// [`Self::register`], leaving every key in `reserved` to whoever holds it.
-    ///
-    /// Returns the keys that were registered. Used for sites of a lower
-    /// precedence (database sites against config-file sites): a reserved key
-    /// stays with the site that reserved it.
     pub fn register_except(&self, config: &Arc<HostConfig>, reserved: &HashSet<String>) -> Vec<String> {
         let keys: Vec<String> = Self::route_keys(&config.host, config.port)
             .into_iter()
@@ -62,7 +68,7 @@ impl HostRouter {
         keys
     }
 
-    /// Remove a host configuration
+    /// Remove a host configuration.
     pub fn unregister(&self, host: &str, port: u16) {
         for key in Self::route_keys(host, port) {
             self.routes.remove(&key);
@@ -70,51 +76,74 @@ impl HostRouter {
     }
 
     /// Remove every route held by the site `code`, except the keys in `keep`.
-    ///
-    /// A key another site holds (a config-file site, or another site that
-    /// took the route later) is left alone, so taking one site off, or moving
-    /// it, never takes another site's route with it.
     pub fn unregister_code(&self, code: &str, keep: &[String]) {
         self.routes
             .retain(|key, held| held.code != code || keep.iter().any(|k| k == key));
     }
 
-    /// Resolve a request to a host config using the Host header value.
+    /// Resolve a request to a host config using the `Host` header value without
+    /// a listener-port hint.
+    #[must_use]
+    pub fn resolve(&self, host_header: &str) -> Option<Arc<HostConfig>> {
+        self.resolve_for_listener(host_header, None)
+    }
+
+    /// Resolve a request to a host config using the `Host` header value and an
+    /// optional listener port (`80` for HTTP, `443` for TLS/QUIC, or custom).
     ///
     /// Resolution order:
-    /// 1. Exact match on the full `Host` value (covers `host:port` keys and any
-    ///    verbatim-registered bracketed IPv6 literals).
-    /// 2. Bare-hostname fallback — but *only* when the port component is absent
-    ///    or one of the default ports (80/443). This mirrors [`register`], which
-    ///    only inserts the bare-host key for ports 80/443, so a request for
-    ///    `a.com:31337` no longer silently matches the `a.com:80` policy.
-    pub fn resolve(&self, host_header: &str) -> Option<Arc<HostConfig>> {
-        // Try exact match first
-        if let Some(entry) = self.routes.get(host_header) {
-            let cfg: Arc<HostConfig> = Arc::clone(&*entry);
-            return Some(cfg);
-        }
-
-        let (bare_host, port) = split_host_port(host_header);
-
-        // Bare-hostname fallback is only valid for default ports. A non-default
-        // port must not fall through to the bare-host policy → return None.
-        let port_allowed = port.is_none_or(|p| p == "80" || p == "443");
-        if !port_allowed {
+    /// 1. Exact canonical `host:port` when `host_header` includes an explicit port.
+    /// 2. Canonical `host:<listener_port>` when `host_header` omits the port and
+    ///    `listener_port` is known (prevents port-80 and port-443 sites on the
+    ///    same hostname from clobbering each other's bare-host fallback).
+    /// 3. Bare-hostname fallback only when the port is absent or default (80/443).
+    #[must_use]
+    pub fn resolve_for_listener(&self, host_header: &str, listener_port: Option<u16>) -> Option<Arc<HostConfig>> {
+        let trimmed = host_header.trim();
+        if trimmed.is_empty() {
             return None;
         }
 
-        if bare_host != host_header
-            && let Some(entry) = self.routes.get(bare_host)
-        {
-            let cfg: Arc<HostConfig> = Arc::clone(&*entry);
-            return Some(cfg);
+        let (raw_host, explicit_port) = split_host_port(trimmed);
+        let norm_host = canonicalize_route_host(raw_host);
+        if norm_host.is_empty() {
+            return None;
+        }
+
+        // 1. Explicit port present in Host/:authority.
+        if let Some(port_str) = explicit_port {
+            let exact = format!("{norm_host}:{port_str}");
+            if let Some(entry) = self.routes.get(&exact) {
+                return Some(Arc::clone(&*entry));
+            }
+            // Non-default explicit port must not fall back to bare hostname.
+            if port_str != "80" && port_str != "443" {
+                return None;
+            }
+            if let Some(entry) = self.routes.get(&norm_host) {
+                return Some(Arc::clone(&*entry));
+            }
+            return None;
+        }
+
+        // 2. No explicit port: prefer listener-port-specific entry first.
+        if let Some(lp) = listener_port {
+            let scoped = format!("{norm_host}:{lp}");
+            if let Some(entry) = self.routes.get(&scoped) {
+                return Some(Arc::clone(&*entry));
+            }
+        }
+
+        // 3. Bare-hostname key (registered only for default ports 80/443).
+        if let Some(entry) = self.routes.get(&norm_host) {
+            return Some(Arc::clone(&*entry));
         }
 
         None
     }
 
-    /// List all registered host configs (deduplicated by code)
+    /// List all registered host configs (deduplicated by code).
+    #[must_use]
     pub fn list(&self) -> Vec<Arc<HostConfig>> {
         let mut seen: HashSet<String> = HashSet::new();
         let mut result: Vec<Arc<HostConfig>> = Vec::new();
@@ -130,35 +159,29 @@ impl HostRouter {
         result
     }
 
+    #[must_use]
     pub fn len(&self) -> usize {
         self.routes.len()
     }
 
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.routes.is_empty()
     }
 }
 
 /// Split a `Host` header value into `(host, Option<port>)`.
-///
-/// Handles bracketed IPv6 literals (`[::1]`, `[::1]:8080`) so the port is not
-/// mistaken for part of the address, and treats an empty/trailing port
-/// (`a.com:`) as "no port". Unbracketed multi-colon inputs (malformed per
-/// RFC 7230) are split on the last colon, which harmlessly fails to resolve.
 fn split_host_port(host_header: &str) -> (&str, Option<&str>) {
     if let Some(rest) = host_header.strip_prefix('[') {
-        // IPv6 literal: `[addr]` or `[addr]:port`
         if let Some((addr, tail)) = rest.split_once(']') {
             let port = tail.strip_prefix(':').filter(|p| !p.is_empty());
             return (addr, port);
         }
-        // Malformed (missing closing bracket) — treat as opaque host.
         return (host_header, None);
     }
 
     match host_header.rsplit_once(':') {
         Some((host, port)) if !port.is_empty() => (host, Some(port)),
-        // Trailing colon with empty port behaves like "no port".
         Some((host, _)) => (host, None),
         None => (host_header, None),
     }
@@ -189,16 +212,47 @@ mod tests {
     }
 
     #[test]
+    fn canonicalizes_case_and_trailing_dot() {
+        let router = HostRouter::new();
+        router.register(&cfg("Shop.Example.COM.", 80));
+
+        assert_eq!(router.resolve("shop.example.com").unwrap().code, "Shop.Example.COM.:80");
+        assert_eq!(
+            router.resolve("SHOP.EXAMPLE.COM:80").unwrap().code,
+            "Shop.Example.COM.:80"
+        );
+        assert_eq!(
+            router.resolve("shop.example.com.").unwrap().code,
+            "Shop.Example.COM.:80"
+        );
+    }
+
+    #[test]
+    fn listener_port_separates_port_80_and_443_on_same_host() {
+        let router = HostRouter::new();
+        router.register(&cfg("dual.example", 80));
+        router.register(&cfg("dual.example", 443));
+
+        assert_eq!(
+            router.resolve_for_listener("dual.example", Some(80)).unwrap().code,
+            "dual.example:80"
+        );
+        assert_eq!(
+            router.resolve_for_listener("dual.example", Some(443)).unwrap().code,
+            "dual.example:443"
+        );
+        assert_eq!(router.resolve("dual.example:80").unwrap().code, "dual.example:80");
+        assert_eq!(router.resolve("dual.example:443").unwrap().code, "dual.example:443");
+    }
+
+    #[test]
     fn non_default_port_does_not_match_bare_host() {
         let router = HostRouter::new();
         router.register(&cfg("a.com", 80));
 
-        // Exact and default-port equivalents resolve.
         assert!(router.resolve("a.com").is_some());
         assert!(router.resolve("a.com:80").is_some());
         assert!(router.resolve("a.com:443").is_some());
-
-        // A non-default port must NOT fall through to the a.com:80 policy.
         assert!(router.resolve("a.com:31337").is_none());
     }
 
@@ -225,8 +279,6 @@ mod tests {
         assert_eq!(router.register_except(&db_same_route, &reserved), Vec::<String>::new());
         assert_eq!(router.resolve("a.com:80").unwrap().code, "a.com:80");
 
-        // Same hostname on 443: its own key registers, the bare hostname stays
-        // with the reserved site.
         let db_tls = Arc::new(HostConfig {
             code: "db-tls".into(),
             ..(*cfg("a.com", 443)).clone()

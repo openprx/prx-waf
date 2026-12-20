@@ -466,7 +466,9 @@ pub static ROUTES: &[RouteRule] = &[
     r("GET", "/api/operations/{id}", P::SiteRead, Site::None),
     // ── Sites ──
     r("GET", "/api/hosts", P::SiteRead, Site::None),
+    r("GET", "/api/hosts/conflicts", P::SystemAdmin, Site::None),
     r("POST", "/api/hosts", P::SiteCreate, Site::None),
+    r("POST", "/api/hosts/conflicts/{id}/resolve", P::SystemAdmin, Site::None),
     r("GET", "/api/hosts/{id}", P::SiteRead, Site::Row(T::Hosts)),
     r("PUT", "/api/hosts/{id}", P::SiteConfigWrite, Site::Row(T::Hosts)),
     gated(
@@ -559,6 +561,7 @@ pub static ROUTES: &[RouteRule] = &[
     r("GET", "/api/hotlink-config", P::SiteRead, Site::Query),
     r("POST", "/api/hotlink-config", P::SitePolicyWrite, Site::Body),
     r("GET", "/api/lb-backends", P::SiteRead, Site::Query),
+    r("GET", "/api/lb-backends/live", P::SiteRead, Site::Query),
     r("POST", "/api/lb-backends", P::SiteConfigWrite, Site::Body),
     r(
         "PUT",
@@ -577,6 +580,18 @@ pub static ROUTES: &[RouteRule] = &[
     r(
         "DELETE",
         "/api/certificates/{id}",
+        P::SiteConfigWrite,
+        Site::Row(T::Certificates),
+    ),
+    r(
+        "POST",
+        "/api/certificates/{id}/revoke",
+        P::SiteConfigWrite,
+        Site::Row(T::Certificates),
+    ),
+    r(
+        "POST",
+        "/api/certificates/{id}/pin",
         P::SiteConfigWrite,
         Site::Row(T::Certificates),
     ),
@@ -786,6 +801,7 @@ pub static ROUTES: &[RouteRule] = &[
     // ── System administration ──
     r("GET", "/api/system/readiness", P::SystemAdmin, Site::None),
     r("GET", "/api/system/manifest", P::SystemAdmin, Site::None),
+    r("GET", "/api/system/upgrade-status", P::SystemAdmin, Site::None),
     r("GET", "/api/system/storage/capacity", P::SystemAdmin, Site::None),
     r("GET", "/api/notifications", P::SystemAdmin, Site::None),
     r("POST", "/api/notifications", P::SystemAdmin, Site::None),

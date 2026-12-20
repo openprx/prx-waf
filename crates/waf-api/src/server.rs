@@ -32,9 +32,10 @@ use crate::handlers::{
     create_lb_backend, create_sensitive_pattern, delete_allow_ip, delete_allow_url, delete_block_ip, delete_block_url,
     delete_certificate, delete_custom_rule, delete_host, delete_lb_backend, delete_sensitive_pattern,
     dry_run_custom_rule, get_host, get_hotlink_config, get_status, list_allow_ips, list_allow_urls, list_attack_logs,
-    list_block_ips, list_block_urls, list_certificates, list_custom_rules, list_hosts, list_lb_backends,
-    list_security_events, list_sensitive_patterns, reload_rules, update_custom_rule, update_host, update_lb_backend,
-    upload_certificate, upsert_hotlink_config,
+    list_block_ips, list_block_urls, list_certificates, list_custom_rules, list_host_conflicts, list_hosts,
+    list_lb_backends, list_lb_backends_live, list_security_events, list_sensitive_patterns, pin_certificate,
+    reload_rules, resolve_host_conflict, revoke_certificate, update_custom_rule, update_host, update_lb_backend,
+    upgrade_status, upload_certificate, upsert_hotlink_config,
 };
 use crate::health::{health_check, readiness_check, readiness_detail, system_manifest};
 use crate::middleware::require_auth;
@@ -152,6 +153,7 @@ fn protected_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
     // declared in `authz::ROUTES`. ──
     let readonly_routes = Router::new()
         .route("/api/hosts", get(list_hosts))
+        .route("/api/hosts/conflicts", get(list_host_conflicts))
         .route("/api/hosts/{id}", get(get_host))
         .route("/api/allow-ips", get(list_allow_ips))
         .route("/api/block-ips", get(list_block_ips))
@@ -192,6 +194,7 @@ fn protected_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/sensitive-patterns", get(list_sensitive_patterns))
         .route("/api/hotlink-config", get(get_hotlink_config))
         .route("/api/lb-backends", get(list_lb_backends))
+        .route("/api/lb-backends/live", get(list_lb_backends_live))
         .route("/api/certificates", get(list_certificates))
         .route("/api/stats/overview", get(stats_overview))
         .route("/api/stats/timeseries", get(stats_timeseries))
@@ -247,6 +250,7 @@ fn protected_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/audit-log", get(list_audit_log))
         // Hosts
         .route("/api/hosts", post(create_host))
+        .route("/api/hosts/conflicts/{id}/resolve", post(resolve_host_conflict))
         .route("/api/hosts/{id}", put(update_host).delete(delete_host))
         // Rate-limit policies of a site (B06). Reads are admin-only too: they
         // map where the limits are and list API key digests. The list names
@@ -297,6 +301,7 @@ fn protected_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/system/readiness", get(readiness_detail))
         // Version, commit, rule counts and feature status (A01).
         .route("/api/system/manifest", get(system_manifest))
+        .route("/api/system/upgrade-status", get(upgrade_status))
         // Storage capacity estimate and event export (B09). The export is
         // audit-logged by its handler: a GET is not seen by the audit layer.
         .route("/api/system/storage/capacity", get(crate::storage_ops::capacity))
@@ -327,6 +332,8 @@ fn protected_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
         // Certificates
         .route("/api/certificates", post(upload_certificate))
         .route("/api/certificates/{id}", delete(delete_certificate))
+        .route("/api/certificates/{id}/revoke", post(revoke_certificate))
+        .route("/api/certificates/{id}/pin", post(pin_certificate))
         // Notifications — reads are admin-only too: even with credentials
         // redacted, a channel row exposes the alerting topology (webhook
         // endpoints, Telegram chat IDs, SMTP relays and recipients), which is

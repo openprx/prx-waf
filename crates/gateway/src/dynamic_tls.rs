@@ -1,0 +1,602 @@
+//! Dynamic TLS and QUIC listener activation after startup.
+//!
+//! When the process starts with zero certificates and ACME disabled, static
+//! listeners cannot bind at boot. [`DynamicListenerManager`] retains the
+//! configured TLS and QUIC bind addresses and genuinely binds and starts them
+//! as soon as the first valid certificate is loaded, without restarting the
+//! process. Bind failures are recorded explicitly (never reported as `served`)
+//! and retried cleanly until resolved.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use http_body_util::{BodyExt, Full};
+use hyper::body::{Bytes, Incoming};
+use hyper::service::service_fn;
+use hyper::{Request, Response, StatusCode};
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
+use parking_lot::RwLock;
+use serde::{Deserialize, Serialize};
+use tokio::net::TcpListener;
+use tokio_rustls::TlsAcceptor;
+use tracing::{info, warn};
+
+use crate::cert_index::CertStore;
+use crate::drain::ConnectionRegistry;
+use crate::http3::Http3Service;
+use crate::lb::LoadBalancerRegistry;
+use crate::router::HostRouter;
+use waf_engine::WafEngine;
+
+/// Operational state of one dynamic listener socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListenerStatus {
+    /// Not configured in `default.toml` / config file.
+    Disabled,
+    /// Configured, waiting for at least one valid certificate.
+    InactiveNoCerts,
+    /// Bound and actively accepting connections.
+    Listening,
+    /// Bind failed (for example port in use); retrying in background.
+    BindFailed,
+}
+
+/// Truthful status of configured TLS and QUIC listeners.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DynamicListenerSnapshot {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_configured_addr: Option<String>,
+    pub tls_status: ListenerStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_last_error: Option<String>,
+    pub tls_retries: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quic_configured_addr: Option<String>,
+    pub quic_status: ListenerStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quic_last_error: Option<String>,
+    pub quic_retries: u32,
+    pub any_listening: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ListenerSlot {
+    addr: Option<SocketAddr>,
+    status: ListenerStatus,
+    last_error: Option<String>,
+    retries: u32,
+}
+
+impl ListenerSlot {
+    const fn new(addr: Option<SocketAddr>, already_bound: bool) -> Self {
+        let status = match (addr, already_bound) {
+            (None, _) => ListenerStatus::Disabled,
+            (Some(_), true) => ListenerStatus::Listening,
+            (Some(_), false) => ListenerStatus::InactiveNoCerts,
+        };
+        Self {
+            addr,
+            status,
+            last_error: None,
+            retries: 0,
+        }
+    }
+}
+
+/// Manages runtime binding of configured TLS (HTTP/1.1 + HTTP/2 ALPN) and
+/// QUIC (HTTP/3) listeners once certificates become available.
+pub struct DynamicListenerManager {
+    cert_store: Arc<CertStore>,
+    router: Arc<HostRouter>,
+    engine: Arc<WafEngine>,
+    lb_registry: Arc<LoadBalancerRegistry>,
+    connections: Arc<ConnectionRegistry>,
+    h3_service: Option<Http3Service>,
+    tls: RwLock<ListenerSlot>,
+    quic: RwLock<ListenerSlot>,
+    start_lock: tokio::sync::Mutex<()>,
+}
+
+impl DynamicListenerManager {
+    /// Create a manager describing which listeners are configured and whether
+    /// any were already bound at boot.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        cert_store: Arc<CertStore>,
+        router: Arc<HostRouter>,
+        engine: Arc<WafEngine>,
+        lb_registry: Arc<LoadBalancerRegistry>,
+        connections: Arc<ConnectionRegistry>,
+        tls_addr: Option<SocketAddr>,
+        tls_bound_at_boot: bool,
+        quic_addr: Option<SocketAddr>,
+        quic_bound_at_boot: bool,
+        h3_service: Option<Http3Service>,
+    ) -> Self {
+        Self {
+            cert_store,
+            router,
+            engine,
+            lb_registry,
+            connections,
+            h3_service,
+            tls: RwLock::new(ListenerSlot::new(tls_addr, tls_bound_at_boot)),
+            quic: RwLock::new(ListenerSlot::new(quic_addr, quic_bound_at_boot)),
+            start_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    /// Snapshot current listener bind state (used by certificate activation,
+    /// readiness probes, and capability manifests).
+    #[must_use]
+    pub fn snapshot(&self) -> DynamicListenerSnapshot {
+        let tls = self.tls.read().clone();
+        let quic = self.quic.read().clone();
+        let any_listening = tls.status == ListenerStatus::Listening || quic.status == ListenerStatus::Listening;
+        DynamicListenerSnapshot {
+            tls_configured_addr: tls.addr.map(|a| a.to_string()),
+            tls_status: tls.status,
+            tls_last_error: tls.last_error,
+            tls_retries: tls.retries,
+            quic_configured_addr: quic.addr.map(|a| a.to_string()),
+            quic_status: quic.status,
+            quic_last_error: quic.last_error,
+            quic_retries: quic.retries,
+            any_listening,
+        }
+    }
+
+    /// Attempt to start any configured-but-inactive TLS or QUIC listener when
+    /// at least one valid certificate is loaded in [`CertStore`].
+    ///
+    /// Safe to call repeatedly; already-listening sockets are untouched, and
+    /// failed binds record their error cleanly without panicking or reporting
+    /// `Listening`.
+    pub async fn ensure_started(self: &Arc<Self>) -> DynamicListenerSnapshot {
+        let _guard = self.start_lock.lock().await;
+        let has_cert = !self.cert_store.snapshot().served().is_empty();
+        if !has_cert {
+            return self.snapshot();
+        }
+
+        // 1. Dynamic TLS (HTTP/1.1 + HTTP/2 via ALPN) listener.
+        let tls_target = {
+            let slot = self.tls.read();
+            if matches!(
+                slot.status,
+                ListenerStatus::InactiveNoCerts | ListenerStatus::BindFailed
+            ) {
+                slot.addr
+            } else {
+                None
+            }
+        };
+        if let Some(addr) = tls_target {
+            match self.bind_dynamic_tls(addr).await {
+                Ok(()) => {
+                    let mut slot = self.tls.write();
+                    slot.status = ListenerStatus::Listening;
+                    slot.last_error = None;
+                    drop(slot);
+                    info!(%addr, "Dynamic TLS listener started after certificate activation");
+                }
+                Err(err) => {
+                    let mut slot = self.tls.write();
+                    slot.status = ListenerStatus::BindFailed;
+                    slot.retries = slot.retries.saturating_add(1);
+                    slot.last_error = Some(err.clone());
+                    warn!(%addr, retries = slot.retries, error = %err, "Dynamic TLS listener bind failed");
+                }
+            }
+        }
+
+        // 2. Dynamic QUIC (HTTP/3) listener.
+        let quic_target = {
+            let slot = self.quic.read();
+            if matches!(
+                slot.status,
+                ListenerStatus::InactiveNoCerts | ListenerStatus::BindFailed
+            ) {
+                slot.addr
+            } else {
+                None
+            }
+        };
+        if let Some(addr) = quic_target {
+            match self.bind_dynamic_quic(addr) {
+                Ok(()) => {
+                    let mut slot = self.quic.write();
+                    slot.status = ListenerStatus::Listening;
+                    slot.last_error = None;
+                    drop(slot);
+                    info!(%addr, "Dynamic HTTP/3 QUIC listener started after certificate activation");
+                }
+                Err(err) => {
+                    let mut slot = self.quic.write();
+                    slot.status = ListenerStatus::BindFailed;
+                    slot.retries = slot.retries.saturating_add(1);
+                    slot.last_error = Some(err.clone());
+                    warn!(%addr, retries = slot.retries, error = %err, "Dynamic HTTP/3 QUIC listener bind failed");
+                }
+            }
+        }
+
+        self.snapshot()
+    }
+
+    /// Spawn a background retry loop that retries failed dynamic binds every
+    /// `retry_interval` once a certificate is present.
+    pub fn spawn_retry_loop(self: &Arc<Self>, retry_interval: Duration) -> tokio::task::JoinHandle<()> {
+        let me = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(retry_interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                let snap = me.snapshot();
+                let needs_work = matches!(snap.tls_status, ListenerStatus::BindFailed)
+                    || matches!(snap.quic_status, ListenerStatus::BindFailed);
+                if needs_work {
+                    let _ = me.ensure_started().await;
+                }
+            }
+        })
+    }
+
+    async fn bind_dynamic_tls(&self, addr: SocketAddr) -> Result<(), String> {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let resolver: Arc<dyn rustls::server::ResolvesServerCert> = self.cert_store.clone();
+        let mut tls_cfg =
+            rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS12, &rustls::version::TLS13])
+                .with_no_client_auth()
+                .with_cert_resolver(resolver);
+        tls_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+
+        let listener = TcpListener::bind(addr)
+            .await
+            .map_err(|e| format!("failed to bind TLS listener on {addr}: {e}"))?;
+        let acceptor = TlsAcceptor::from(Arc::new(tls_cfg));
+        let router = Arc::clone(&self.router);
+        let engine = Arc::clone(&self.engine);
+        let lb_registry = Arc::clone(&self.lb_registry);
+        let mut drain_rx = self.connections.subscribe_drain();
+        let listen_port = addr.port();
+
+        tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    res = listener.accept() => res,
+                    _ = drain_rx.changed() => {
+                        if *drain_rx.borrow() {
+                            info!(%addr, "Dynamic TLS listener stopping for graceful drain");
+                            break;
+                        }
+                        continue;
+                    }
+                };
+                let Ok((tcp, peer)) = accepted else {
+                    continue;
+                };
+                let acceptor = acceptor.clone();
+                let router = Arc::clone(&router);
+                let engine = Arc::clone(&engine);
+                let lb_registry = Arc::clone(&lb_registry);
+                tokio::spawn(serve_dynamic_tls_conn(
+                    tcp,
+                    peer,
+                    listen_port,
+                    acceptor,
+                    router,
+                    engine,
+                    lb_registry,
+                ));
+            }
+        });
+        Ok(())
+    }
+
+    fn bind_dynamic_quic(&self, addr: SocketAddr) -> Result<(), String> {
+        let Some(h3_service) = self.h3_service.clone() else {
+            return Err("HTTP/3 service configuration is not attached".to_owned());
+        };
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let resolver: Arc<dyn rustls::server::ResolvesServerCert> = self.cert_store.clone();
+        let mut tls_cfg = rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+            .with_no_client_auth()
+            .with_cert_resolver(resolver);
+        tls_cfg.alpn_protocols = vec![b"h3".to_vec()];
+        let quic_cfg = quinn::crypto::rustls::QuicServerConfig::try_from(tls_cfg)
+            .map_err(|e| format!("QUIC TLS config error: {e:?}"))?;
+        let server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_cfg));
+        let endpoint = quinn::Endpoint::server(server_cfg, addr)
+            .map_err(|e| format!("failed to bind QUIC listener on {addr}: {e}"))?;
+        let drain_rx = self.connections.subscribe_drain();
+        tokio::spawn(async move {
+            crate::http3::serve_http3_endpoint(endpoint, h3_service, Some(drain_rx)).await;
+        });
+        Ok(())
+    }
+}
+
+async fn handle_dynamic_tls_request(
+    req: Request<Incoming>,
+    peer: SocketAddr,
+    listen_port: u16,
+    router: Arc<HostRouter>,
+    engine: Arc<WafEngine>,
+    lb_registry: Arc<LoadBalancerRegistry>,
+) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
+    let authority = req
+        .uri()
+        .authority()
+        .map(ToString::to_string)
+        .or_else(|| {
+            req.headers()
+                .get(http::header::HOST)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+
+    let protocol = if req.version() == http::Version::HTTP_2 {
+        waf_common::metrics::TrafficProtocol::Http2
+    } else {
+        waf_common::metrics::TrafficProtocol::Http1
+    };
+
+    let Some(host_cfg) = router.resolve_for_listener(&authority, Some(listen_port)) else {
+        waf_common::metrics::record_traffic_completion(
+            "__unrouted__",
+            waf_common::metrics::RequestAction::Allow,
+            protocol,
+            Some(404),
+            false,
+            false,
+        );
+        return Ok(simple_response(StatusCode::NOT_FOUND, "Host not configured"));
+    };
+
+    if !host_cfg.start_status {
+        return Ok(simple_response(StatusCode::SERVICE_UNAVAILABLE, "Site is stopped"));
+    }
+
+    let method = req.method().as_str().to_owned();
+    let path_and_query = req
+        .uri()
+        .path_and_query()
+        .map_or("/", http::uri::PathAndQuery::as_str)
+        .to_owned();
+    let (path, query) = match path_and_query.split_once('?') {
+        Some((p, q)) => (p.to_owned(), q.to_owned()),
+        None => (path_and_query.clone(), String::new()),
+    };
+
+    let mut headers_map = std::collections::HashMap::new();
+    for (k, v) in req.headers() {
+        if let Ok(val) = v.to_str() {
+            headers_map.insert(k.as_str().to_ascii_lowercase(), val.to_owned());
+        }
+    }
+
+    let client_ip = waf_common::net::canonicalize_client_ip(peer.ip());
+    let mut req_ctx = waf_common::RequestCtx {
+        req_id: uuid::Uuid::new_v4().to_string(),
+        client_ip,
+        client_port: peer.port(),
+        method: method.clone(),
+        host: host_cfg.host.clone(),
+        port: listen_port,
+        path,
+        query,
+        headers: headers_map,
+        body_preview: Bytes::new(),
+        content_length: req
+            .headers()
+            .get(http::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0),
+        is_tls: true,
+        host_config: Arc::clone(&host_cfg),
+        geo: None,
+    };
+
+    if host_cfg.guard_status {
+        let decision = engine.inspect(&mut req_ctx).await;
+        if let waf_common::WafAction::Block { status, body } = decision.action {
+            let code = StatusCode::from_u16(status).unwrap_or(StatusCode::FORBIDDEN);
+            waf_common::metrics::record_traffic_completion(
+                &host_cfg.code,
+                waf_common::metrics::RequestAction::Block,
+                protocol,
+                Some(code.as_u16()),
+                false,
+                false,
+            );
+            return Ok(simple_response(code, body.as_deref().unwrap_or("Access Denied")));
+        }
+    }
+
+    let (upstream_host, upstream_port) = if let Some(lb) = lb_registry.get(&host_cfg.code)
+        && let Some((backend, _)) = lb.pick(client_ip).await
+    {
+        (backend.host, backend.port)
+    } else {
+        (host_cfg.remote_host.clone(), host_cfg.remote_port)
+    };
+    let scheme = if host_cfg.upstream_uses_tls() { "https" } else { "http" };
+    let url = format!("{scheme}://{upstream_host}:{upstream_port}{path_and_query}");
+
+    let req_headers = req.headers().clone();
+    let req_method = req.method().clone();
+    let body_bytes = match req.into_body().collect().await {
+        Ok(collected) => collected.to_bytes(),
+        Err(_) => return Ok(simple_response(StatusCode::BAD_REQUEST, "Invalid request body")),
+    };
+
+    let Ok(client) = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    else {
+        return Ok(simple_response(StatusCode::BAD_GATEWAY, "Upstream client error"));
+    };
+
+    let mut builder = client.request(req_method, &url);
+    for (k, v) in &req_headers {
+        let name = k.as_str();
+        if name.eq_ignore_ascii_case("connection")
+            || name.eq_ignore_ascii_case("transfer-encoding")
+            || name.eq_ignore_ascii_case("host")
+        {
+            continue;
+        }
+        builder = builder.header(k, v);
+    }
+    if !authority.is_empty() {
+        builder = builder.header(http::header::HOST, &authority);
+    }
+    if !body_bytes.is_empty() {
+        builder = builder.body(body_bytes);
+    }
+
+    if let Ok(up) = builder.send().await {
+        let status = StatusCode::from_u16(up.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+        let up_headers = up.headers().clone();
+        let bytes = up.bytes().await.unwrap_or_default();
+        let mut resp = Response::builder().status(status);
+        for (k, v) in &up_headers {
+            let name = k.as_str();
+            if name.eq_ignore_ascii_case("transfer-encoding") || name.eq_ignore_ascii_case("connection") {
+                continue;
+            }
+            resp = resp.header(k, v);
+        }
+        waf_common::metrics::record_traffic_completion(
+            &host_cfg.code,
+            waf_common::metrics::RequestAction::Allow,
+            protocol,
+            Some(status.as_u16()),
+            false,
+            false,
+        );
+        Ok(resp
+            .body(Full::new(bytes))
+            .unwrap_or_else(|_| simple_response(StatusCode::BAD_GATEWAY, "Response build error")))
+    } else {
+        waf_common::metrics::record_traffic_completion(
+            &host_cfg.code,
+            waf_common::metrics::RequestAction::Allow,
+            protocol,
+            Some(502),
+            false,
+            false,
+        );
+        Ok(simple_response(StatusCode::BAD_GATEWAY, "Bad Gateway"))
+    }
+}
+
+async fn serve_dynamic_tls_conn(
+    tcp: tokio::net::TcpStream,
+    peer: SocketAddr,
+    listen_port: u16,
+    acceptor: TlsAcceptor,
+    router: Arc<HostRouter>,
+    engine: Arc<WafEngine>,
+    lb_registry: Arc<LoadBalancerRegistry>,
+) {
+    let Ok(tls_stream) = acceptor.accept(tcp).await else {
+        return;
+    };
+    let io = TokioIo::new(tls_stream);
+    let service = service_fn(move |req: Request<Incoming>| {
+        let router = Arc::clone(&router);
+        let engine = Arc::clone(&engine);
+        let lb_registry = Arc::clone(&lb_registry);
+        async move { handle_dynamic_tls_request(req, peer, listen_port, router, engine, lb_registry).await }
+    });
+    let _ = AutoServerBuilder::new(TokioExecutor::new())
+        .serve_connection(io, service)
+        .await;
+}
+
+fn simple_response(status: StatusCode, body: &str) -> Response<Full<Bytes>> {
+    Response::builder()
+        .status(status)
+        .header(http::header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .body(Full::new(Bytes::from(body.to_owned())))
+        .unwrap_or_else(|_| Response::new(Full::new(Bytes::from_static(b"error"))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use waf_engine::WafEngineConfig;
+    use waf_storage::Database;
+
+    #[tokio::test]
+    async fn dynamic_tls_starts_on_first_cert_and_reports_bind_failure_honestly() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let db = Arc::new(Database::connect_lazy_for_tests().expect("lazy db"));
+        let engine = Arc::new(WafEngine::new(Arc::clone(&db), WafEngineConfig::default()));
+        let router = Arc::new(HostRouter::new());
+        let lbs = Arc::new(LoadBalancerRegistry::new());
+        let conns = Arc::new(ConnectionRegistry::default());
+        let store = crate::cert_index::CertStore::new();
+
+        // Grab an occupied port to test honest BindFailed reporting.
+        let occupied = TcpListener::bind("127.0.0.1:0").await.expect("bind occupied");
+        let busy_addr = occupied.local_addr().expect("local addr");
+
+        let mgr = Arc::new(DynamicListenerManager::new(
+            Arc::clone(&store),
+            Arc::clone(&router),
+            Arc::clone(&engine),
+            Arc::clone(&lbs),
+            Arc::clone(&conns),
+            Some(busy_addr),
+            false,
+            None,
+            false,
+            None,
+        ));
+        // Before any cert is loaded, status is InactiveNoCerts and any_listening is false.
+        let snap0 = mgr.ensure_started().await;
+        assert_eq!(snap0.tls_status, ListenerStatus::InactiveNoCerts);
+        assert!(!snap0.any_listening);
+
+        // Load a real self-signed cert into CertStore.
+        let key_pair = rcgen::KeyPair::generate().expect("keypair");
+        let params = rcgen::CertificateParams::new(vec!["dyn.test".to_owned()]).expect("params");
+        let cert = params.self_signed(&key_pair).expect("self-signed");
+        let candidate = crate::cert_index::CertCandidate {
+            id: "store:first".to_owned(),
+            kind: crate::cert_index::SourceKind::Store,
+            bind: Vec::new(),
+            material: Ok((cert.pem(), key_pair.serialize_pem())),
+        };
+        store.apply(
+            &crate::cert_index::Gathered {
+                candidates: vec![candidate],
+                store_unavailable: None,
+            },
+            chrono::Utc::now(),
+        );
+
+        // While the port is occupied, ensure_started MUST report BindFailed (never Listening!).
+        let snap1 = mgr.ensure_started().await;
+        assert_eq!(snap1.tls_status, ListenerStatus::BindFailed);
+        assert!(!snap1.any_listening);
+        assert!(snap1.tls_last_error.is_some());
+
+        // Release the occupied port and retry — now it binds and listens without restart!
+        drop(occupied);
+        let snap2 = mgr.ensure_started().await;
+        assert_eq!(snap2.tls_status, ListenerStatus::Listening);
+        assert!(snap2.any_listening);
+        assert!(snap2.tls_last_error.is_none());
+    }
+}

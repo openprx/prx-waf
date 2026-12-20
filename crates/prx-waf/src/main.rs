@@ -4686,11 +4686,16 @@ async fn init_async(config: &AppConfig) -> anyhow::Result<InitResult> {
     let router = Arc::new(HostRouter::new());
     let mut api_state = AppState::new(Arc::clone(&db), Arc::clone(&engine), Arc::clone(&router))?;
     // C01: single sign-on and two-person approval of the admin API.
+    let connections = Arc::new(gateway::drain::ConnectionRegistry::default());
+    let oidc_client = waf_api::oidc::OidcClient::from_config(&config.oidc)?.map(Arc::new);
+    let privacy_redactor = Arc::new(waf_common::privacy::Redactor::new(&config.privacy));
     api_state.governance = Arc::new(waf_api::state::Governance {
-        oidc: waf_api::oidc::OidcClient::from_config(&config.oidc)?.map(Arc::new),
+        oidc: oidc_client.clone(),
         approvals: config.approvals.clone(),
-        privacy: Arc::new(waf_common::privacy::Redactor::new(&config.privacy)),
+        privacy: Arc::clone(&privacy_redactor),
         tuning: config.tuning.clone(),
+        dynamic_listeners: None,
+        connections: Arc::clone(&connections),
     });
     if config.oidc.enabled {
         info!("Admin single sign-on through OIDC issuer {}", config.oidc.issuer);
@@ -4781,6 +4786,75 @@ async fn init_async(config: &AppConfig) -> anyhow::Result<InitResult> {
         // Runs for the process lifetime, like the other background tasks here.
         drop(reloader.spawn(interval));
         api_state.certs = Some(Arc::clone(reloader));
+
+        let tls_addr = config
+            .proxy
+            .listen_addr_tls
+            .trim()
+            .parse::<std::net::SocketAddr>()
+            .ok()
+            .filter(|_| config.proxy.listen_addr_tls.trim() != config.proxy.listen_addr.trim());
+        let tls_bound_at_boot = matches!(
+            resolve_tls_listener(&config.proxy, config.acme.enabled, Some(reloader)),
+            TlsListener::Ready { .. }
+        );
+        let quic_addr = config
+            .http3
+            .is_enabled()
+            .then(|| config.http3.listen_addr.trim().parse::<std::net::SocketAddr>().ok())
+            .flatten();
+        let quic_bound_at_boot = http3_certificates(&config.http3, config.acme.enabled, Some(reloader)).is_some();
+
+        let dyn_mgr = Arc::new(gateway::dynamic_tls::DynamicListenerManager::new(
+            Arc::clone(reloader.store()),
+            Arc::clone(&router),
+            Arc::clone(&engine),
+            Arc::clone(&lb_registry),
+            Arc::clone(&connections),
+            tls_addr,
+            tls_bound_at_boot,
+            quic_addr,
+            quic_bound_at_boot,
+            None,
+        ));
+        drop(dyn_mgr.spawn_retry_loop(std::time::Duration::from_secs(5)));
+        api_state.governance = Arc::new(waf_api::state::Governance {
+            oidc: oidc_client,
+            approvals: config.approvals.clone(),
+            privacy: privacy_redactor,
+            tuning: config.tuning.clone(),
+            dynamic_listeners: Some(dyn_mgr),
+            connections: Arc::clone(&connections),
+        });
+    }
+
+    // Periodic traffic completion bucket flusher into `traffic_stats_buckets`.
+    {
+        let db_stats = Arc::clone(&db);
+        let node_id_stats = config
+            .cluster
+            .as_ref()
+            .map_or_else(|| "local".to_owned(), |c| c.node_id.clone());
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(15));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                let deltas = waf_common::metrics::drain_host_traffic_deltas();
+                if deltas.is_empty() {
+                    continue;
+                }
+                let now = chrono::Utc::now();
+                let ts = now.timestamp() - (now.timestamp() % 60);
+                let bucket_start = chrono::DateTime::from_timestamp(ts, 0).unwrap_or(now);
+                if let Err(err) = db_stats
+                    .flush_traffic_stats_buckets(&node_id_stats, bucket_start, &deltas)
+                    .await
+                {
+                    tracing::warn!(error = %err, "failed to flush traffic_stats_buckets");
+                }
+            }
+        });
     }
 
     // Response cache. Built from config so the proxy and the management API

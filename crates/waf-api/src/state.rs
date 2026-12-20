@@ -81,6 +81,10 @@ pub struct Governance {
     pub privacy: Arc<waf_common::privacy::Redactor>,
     /// Assisted tuning (C06); the defaults when `[tuning]` is absent.
     pub tuning: waf_common::tuning::TuningConfig,
+    /// Dynamic TLS / QUIC listener manager activated on first valid certificate.
+    pub dynamic_listeners: Option<Arc<gateway::dynamic_tls::DynamicListenerManager>>,
+    /// Long-lived connection accounting, limits, and graceful drain state.
+    pub connections: Arc<gateway::drain::ConnectionRegistry>,
     /// Grants of test accounts, so a unit test can walk the route table
     /// without a database.
     #[cfg(test)]
@@ -239,11 +243,25 @@ impl AppState {
     }
 
     pub fn total_requests(&self) -> u64 {
-        self.request_counter.load(Ordering::Relaxed)
+        let manual = self.request_counter.load(Ordering::Relaxed);
+        let live = waf_common::metrics::traffic_snapshot().total_requests;
+        manual.max(live)
     }
 
     pub fn total_blocked(&self) -> u64 {
-        self.blocked_counter.load(Ordering::Relaxed)
+        let manual = self.blocked_counter.load(Ordering::Relaxed);
+        let live = waf_common::metrics::traffic_snapshot().blocked_requests;
+        manual.max(live)
+    }
+
+    #[must_use]
+    pub fn dynamic_listeners(&self) -> Option<&Arc<gateway::dynamic_tls::DynamicListenerManager>> {
+        self.governance.dynamic_listeners.as_ref()
+    }
+
+    #[must_use]
+    pub fn connections(&self) -> &Arc<gateway::drain::ConnectionRegistry> {
+        &self.governance.connections
     }
 }
 

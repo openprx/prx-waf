@@ -6,21 +6,178 @@
 //!   - **Weighted Round Robin** — backends with higher weight receive more traffic
 //!   - **Least Connections** — always pick the backend with the fewest active connections
 //!
-//! Health checks run as a background Tokio task (TCP connect).
+//! Health checks support per-backend TCP, HTTP, and HTTPS probes bound strictly
+//! to the registered backend address (`host:port`), with configurable interval,
+//! timeout, and healthy/unhealthy thresholds.
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use parking_lot::RwLock;
-
+use chrono::{DateTime, Utc};
 use dashmap::DashMap;
+use parking_lot::RwLock;
+use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
-use waf_common::{BackendConfig, LoadBalanceStrategy};
+use waf_common::{BackendConfig, BackendProbeType, LoadBalanceStrategy};
 
 use crate::upstream_addr;
+
+// ── Health State & Snapshot ───────────────────────────────────────────────────
+
+/// Observed health state of a backend in a live pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackendHealthState {
+    /// No probe has completed yet; eligible for routing until probed.
+    Unknown,
+    /// Last probe(s) met `healthy_threshold`.
+    Healthy,
+    /// Consecutive probe failures met `unhealthy_threshold`; evicted from pool.
+    Unhealthy,
+}
+
+impl BackendHealthState {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Healthy => "healthy",
+            Self::Unhealthy => "unhealthy",
+        }
+    }
+}
+
+/// Per-backend probe configuration derived from [`BackendConfig`].
+#[derive(Debug, Clone)]
+pub struct BackendProbeSpec {
+    pub probe_type: BackendProbeType,
+    pub path: String,
+    pub interval: Duration,
+    pub timeout: Duration,
+    pub healthy_threshold: u32,
+    pub unhealthy_threshold: u32,
+    pub expected_status_min: u16,
+    pub expected_status_max: u16,
+}
+
+impl Default for BackendProbeSpec {
+    fn default() -> Self {
+        Self {
+            probe_type: BackendProbeType::Tcp,
+            path: "/".to_owned(),
+            interval: Duration::from_secs(10),
+            timeout: Duration::from_secs(5),
+            healthy_threshold: 1,
+            unhealthy_threshold: 2,
+            expected_status_min: 200,
+            expected_status_max: 399,
+        }
+    }
+}
+
+impl BackendProbeSpec {
+    /// Validate and normalize a health probe path bound strictly to the
+    /// backend's own host and port.
+    #[must_use]
+    pub fn sanitize_probe_path(raw: Option<&str>, backend_host: &str, backend_port: u16) -> String {
+        let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return "/".to_owned();
+        };
+        if raw.starts_with('/') && !raw.starts_with("//") {
+            return raw.to_owned();
+        }
+        // Accept full URLs only when host and port match the registered backend.
+        if let Ok(parsed) = reqwest::Url::parse(raw) {
+            let same_host = parsed.host_str().is_some_and(|h| h.eq_ignore_ascii_case(backend_host));
+            let same_port = parsed.port_or_known_default().is_none_or(|p| p == backend_port);
+            if same_host && same_port {
+                let mut out = parsed.path().to_owned();
+                if let Some(q) = parsed.query() {
+                    out.push('?');
+                    out.push_str(q);
+                }
+                return if out.is_empty() { "/".to_owned() } else { out };
+            }
+        }
+        "/".to_owned()
+    }
+
+    #[must_use]
+    pub fn from_config(cfg: &BackendConfig) -> Self {
+        let probe_type = if cfg.probe_type == BackendProbeType::Tcp
+            && let Some(url) = cfg.health_check_url.as_deref().map(str::trim)
+            && !url.is_empty()
+        {
+            if url.starts_with("https://") {
+                BackendProbeType::Https
+            } else {
+                BackendProbeType::Http
+            }
+        } else {
+            cfg.probe_type
+        };
+        Self {
+            probe_type,
+            path: Self::sanitize_probe_path(cfg.health_check_url.as_deref(), &cfg.host, cfg.port),
+            interval: Duration::from_secs(u64::from(cfg.health_check_interval_secs.clamp(1, 3600))),
+            timeout: Duration::from_millis(u64::from(cfg.probe_timeout_ms.clamp(100, 60_000))),
+            healthy_threshold: cfg.healthy_threshold.clamp(1, 20),
+            unhealthy_threshold: cfg.unhealthy_threshold.clamp(1, 20),
+            expected_status_min: cfg.expected_status_min.clamp(100, 599),
+            expected_status_max: cfg.expected_status_max.clamp(100, 599),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ProbeObservation {
+    state: BackendHealthState,
+    last_checked_at: Option<DateTime<Utc>>,
+    last_reason: Option<String>,
+    consecutive_successes: u32,
+    consecutive_failures: u32,
+}
+
+impl Default for ProbeObservation {
+    fn default() -> Self {
+        Self {
+            state: BackendHealthState::Unknown,
+            last_checked_at: None,
+            last_reason: None,
+            consecutive_successes: 0,
+            consecutive_failures: 0,
+        }
+    }
+}
+
+/// Live health snapshot of one backend returned by API/WS/alerting.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackendHealthSnapshot {
+    pub id: String,
+    pub host: String,
+    pub port: u16,
+    pub weight: u32,
+    pub state: BackendHealthState,
+    pub is_healthy: bool,
+    pub probe_type: BackendProbeType,
+    pub probe_path: String,
+    pub probe_interval_secs: u64,
+    pub probe_timeout_ms: u64,
+    pub healthy_threshold: u32,
+    pub unhealthy_threshold: u32,
+    pub active_connections: usize,
+    pub consecutive_successes: u32,
+    pub consecutive_failures: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_checked_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub freshness_secs: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_reason: Option<String>,
+}
 
 // ── Backend ───────────────────────────────────────────────────────────────────
 
@@ -30,18 +187,31 @@ pub struct Backend {
     pub host: String,
     pub port: u16,
     pub weight: u32,
-    pub is_healthy: Arc<std::sync::atomic::AtomicBool>,
-    /// Active connection counter (Least Connections strategy)
+    /// Routing eligibility bit (`true` for `Healthy` and initial `Unknown`,
+    /// `false` once marked `Unhealthy`).
+    pub is_healthy: Arc<AtomicBool>,
+    /// Active connection counter (Least Connections strategy).
     pub active_connections: Arc<AtomicUsize>,
-    /// The address `host` last resolved to: set at once for an IP literal,
-    /// refreshed by every health check for a name, so the request path dials
-    /// an address instead of looking the name up. `None` until a name first
-    /// resolves, and again once it stops resolving.
+    /// Probe configuration for this backend.
+    pub probe: BackendProbeSpec,
+    /// Detailed live probe observation (state, timestamp, reason, streaks).
+    observation: Arc<RwLock<ProbeObservation>>,
+    /// Cached resolved socket address refreshed on health probes.
     resolved: Arc<RwLock<Option<SocketAddr>>>,
 }
 
 impl Backend {
     pub fn new(id: impl Into<String>, host: impl Into<String>, port: u16, weight: u32) -> Self {
+        Self::with_probe(id, host, port, weight, BackendProbeSpec::default())
+    }
+
+    pub fn with_probe(
+        id: impl Into<String>,
+        host: impl Into<String>,
+        port: u16,
+        weight: u32,
+        probe: BackendProbeSpec,
+    ) -> Self {
         let host = host.into();
         let resolved = upstream_addr::ip_literal(&host).map(|ip| SocketAddr::new(ip, port));
         Self {
@@ -49,8 +219,10 @@ impl Backend {
             host,
             port,
             weight,
-            is_healthy: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            is_healthy: Arc::new(AtomicBool::new(true)),
             active_connections: Arc::new(AtomicUsize::new(0)),
+            probe,
+            observation: Arc::new(RwLock::new(ProbeObservation::default())),
             resolved: Arc::new(RwLock::new(resolved)),
         }
     }
@@ -80,12 +252,91 @@ impl Backend {
         addr
     }
 
+    /// Whether this backend is currently eligible for request routing
+    /// (`Healthy` or initial `Unknown`, `false` when `Unhealthy`).
     pub fn is_healthy(&self) -> bool {
         self.is_healthy.load(Ordering::Relaxed)
     }
 
+    /// Current observed probe state (`Unknown`, `Healthy`, or `Unhealthy`).
+    pub fn health_state(&self) -> BackendHealthState {
+        self.observation.read().state
+    }
+
+    /// Directly set health (used by manual overrides, pool handoff, and tests).
     pub fn set_healthy(&self, healthy: bool) {
         self.is_healthy.store(healthy, Ordering::Relaxed);
+        let mut obs = self.observation.write();
+        obs.state = if healthy {
+            BackendHealthState::Healthy
+        } else {
+            BackendHealthState::Unhealthy
+        };
+        if healthy {
+            obs.last_reason = None;
+        }
+    }
+
+    /// Copy live probe observation from an earlier pool instance of the same backend.
+    fn inherit_observation_from(&self, previous: &Self) {
+        self.is_healthy.store(previous.is_healthy(), Ordering::Relaxed);
+        let prev = previous.observation.read().clone();
+        *self.observation.write() = prev;
+    }
+
+    /// Apply one completed probe outcome using the backend's thresholds.
+    ///
+    /// Returns `(previous_state, new_state)`.
+    pub fn record_probe_result(&self, ok: bool, reason: Option<String>) -> (BackendHealthState, BackendHealthState) {
+        let now = Utc::now();
+        let mut obs = self.observation.write();
+        let prev = obs.state;
+        obs.last_checked_at = Some(now);
+        if ok {
+            obs.consecutive_successes = obs.consecutive_successes.saturating_add(1);
+            obs.consecutive_failures = 0;
+            obs.last_reason = None;
+            if obs.consecutive_successes >= self.probe.healthy_threshold {
+                obs.state = BackendHealthState::Healthy;
+                self.is_healthy.store(true, Ordering::Relaxed);
+            }
+        } else {
+            obs.consecutive_failures = obs.consecutive_failures.saturating_add(1);
+            obs.consecutive_successes = 0;
+            obs.last_reason = reason;
+            if obs.consecutive_failures >= self.probe.unhealthy_threshold {
+                obs.state = BackendHealthState::Unhealthy;
+                self.is_healthy.store(false, Ordering::Relaxed);
+            }
+        }
+        (prev, obs.state)
+    }
+
+    /// Capture a serializable live health snapshot for API/WS/alerting.
+    #[must_use]
+    pub fn health_snapshot(&self) -> BackendHealthSnapshot {
+        let obs = self.observation.read().clone();
+        let freshness_secs = obs.last_checked_at.map(|ts| (Utc::now() - ts).num_seconds().max(0));
+        BackendHealthSnapshot {
+            id: self.id.clone(),
+            host: self.host.clone(),
+            port: self.port,
+            weight: self.weight,
+            state: obs.state,
+            is_healthy: self.is_healthy(),
+            probe_type: self.probe.probe_type,
+            probe_path: self.probe.path.clone(),
+            probe_interval_secs: self.probe.interval.as_secs(),
+            probe_timeout_ms: u64::try_from(self.probe.timeout.as_millis()).unwrap_or(u64::MAX),
+            healthy_threshold: self.probe.healthy_threshold,
+            unhealthy_threshold: self.probe.unhealthy_threshold,
+            active_connections: self.active_connections.load(Ordering::Relaxed),
+            consecutive_successes: obs.consecutive_successes,
+            consecutive_failures: obs.consecutive_failures,
+            last_checked_at: obs.last_checked_at,
+            freshness_secs,
+            last_reason: obs.last_reason,
+        }
     }
 
     pub fn acquire_connection(&self) {
@@ -94,7 +345,6 @@ impl Backend {
 
     pub fn release_connection(&self) {
         let prev = self.active_connections.fetch_sub(1, Ordering::Relaxed);
-        // Guard against underflow
         if prev == 0 {
             self.active_connections.store(0, Ordering::Relaxed);
         }
@@ -107,7 +357,6 @@ impl Backend {
 pub struct LoadBalancer {
     backends: Arc<RwLock<Vec<Backend>>>,
     strategy: LoadBalanceStrategy,
-    /// Round-robin / weighted round-robin counter
     rr_counter: AtomicUsize,
 }
 
@@ -121,20 +370,22 @@ impl LoadBalancer {
     }
 
     /// Build a load balancer from a list of serializable [`BackendConfig`]s.
-    ///
-    /// Each backend id is derived from `host:port`. Weights are clamped to a
-    /// minimum of 1 so a mis-configured `weight = 0` never starves a backend
-    /// entirely under weighted round-robin.
     pub fn from_backend_configs(strategy: LoadBalanceStrategy, configs: &[BackendConfig]) -> Self {
         let lb = Self::new(strategy);
         for cfg in configs {
             let id = format!("{}:{}", cfg.host, cfg.port);
-            lb.add_backend(Backend::new(id, cfg.host.clone(), cfg.port, cfg.weight.max(1)));
+            let probe = BackendProbeSpec::from_config(cfg);
+            lb.add_backend(Backend::with_probe(
+                id,
+                cfg.host.clone(),
+                cfg.port,
+                cfg.weight.max(1),
+                probe,
+            ));
         }
         lb
     }
 
-    /// Add or update a backend.
     pub fn add_backend(&self, backend: Backend) {
         let mut backends = self.backends.write();
         if let Some(existing) = backends.iter_mut().find(|b| b.id == backend.id) {
@@ -144,17 +395,15 @@ impl LoadBalancer {
         }
     }
 
-    /// Remove a backend by ID.
     pub fn remove_backend(&self, id: &str) {
         self.backends.write().retain(|b| b.id != id);
     }
 
-    /// Replace all backends.
     pub fn set_backends(&self, backends: Vec<Backend>) {
         *self.backends.write() = backends;
     }
 
-    /// Get healthy backends only.
+    /// Get routing-eligible backends (`Healthy` or `Unknown`).
     pub fn healthy_backends(&self) -> Vec<Backend> {
         self.backends
             .read()
@@ -168,28 +417,16 @@ impl LoadBalancer {
         self.backends.read().clone()
     }
 
-    /// Pick the next backend address according to the strategy.
-    ///
-    /// Returns `None` if the pool is empty. Prefer [`select_backend`] when the
-    /// caller needs to track the connection lifecycle (Least Connections).
-    ///
-    /// [`select_backend`]: LoadBalancer::select_backend
+    /// Live health snapshots of every backend in this pool.
+    #[must_use]
+    pub fn health_snapshots(&self) -> Vec<BackendHealthSnapshot> {
+        self.backends.read().iter().map(Backend::health_snapshot).collect()
+    }
+
     pub fn next_backend(&self, client_ip: IpAddr) -> Option<String> {
         self.select_backend(client_ip).map(|b| b.addr())
     }
 
-    /// Pick the member one request is sent to, with the address to dial.
-    ///
-    /// The one selection every protocol uses (the Pingora path's
-    /// `upstream_peer` and the HTTP/3 forwarder), so a site splits its traffic
-    /// the same way whichever protocol the client speaks. A member whose host
-    /// does not resolve is marked unhealthy (the health check marks it healthy
-    /// again once it resolves), reported, and the next one is tried, at most
-    /// once per member. `None` when the pool is empty or nothing resolves.
-    ///
-    /// The caller holds the member's Least-Connections slot:
-    /// [`Backend::acquire_connection`] when it starts using it and
-    /// [`Backend::release_connection`] when the request ends.
     pub async fn pick(&self, client_ip: IpAddr) -> Option<(Backend, SocketAddr)> {
         for _ in 0..self.all_backends().len() {
             let backend = self.select_backend(client_ip)?;
@@ -203,13 +440,6 @@ impl LoadBalancer {
         None
     }
 
-    /// Pick the next backend according to the strategy, returning the full
-    /// [`Backend`] so the caller can `acquire_connection` / `release_connection`
-    /// (required for correct Least-Connections accounting).
-    ///
-    /// Healthy backends are preferred; if none are healthy the whole pool is
-    /// used as a last resort so traffic is not black-holed during an outage.
-    /// Returns `None` only when the pool is completely empty.
     pub fn select_backend(&self, client_ip: IpAddr) -> Option<Backend> {
         let healthy = self.healthy_backends();
         let pool = if healthy.is_empty() {
@@ -230,18 +460,16 @@ impl LoadBalancer {
         pool.get(idx).cloned()
     }
 
-    // ── Strategy index selection ───────────────────────────────────────────────
-
     fn round_robin_index(&self, len: usize) -> usize {
         self.rr_counter.fetch_add(1, Ordering::Relaxed) % len
     }
 
-    #[allow(clippy::cast_possible_truncation)] // hash truncation is intentional for index selection
+    #[allow(clippy::cast_possible_truncation)]
     fn ip_hash_index(ip: IpAddr, len: usize) -> usize {
         (fnv_hash_ip(ip) as usize) % len
     }
 
-    #[allow(clippy::cast_possible_truncation)] // counter truncation to u32 is intentional
+    #[allow(clippy::cast_possible_truncation)]
     fn weighted_round_robin_index(&self, backends: &[Backend]) -> usize {
         let total_weight: u32 = backends.iter().map(|b| b.weight.max(1)).sum();
         if total_weight == 0 {
@@ -291,12 +519,6 @@ fn fnv_hash_ip(ip: IpAddr) -> u64 {
 
 // ── LoadBalancerRegistry ──────────────────────────────────────────────────────
 
-/// One registered pool and the health-check task that watches it.
-///
-/// The task is aborted when the entry is dropped, which is what happens when the
-/// pool is replaced ([`LoadBalancerRegistry::replace_pool`]) or removed
-/// ([`LoadBalancerRegistry::remove`]): a pool that no longer serves traffic must
-/// not keep probing its backends, nor keep itself alive through the task.
 struct PoolEntry {
     lb: Arc<LoadBalancer>,
     health: Option<tokio::task::AbortHandle>,
@@ -311,10 +533,6 @@ impl Drop for PoolEntry {
 }
 
 /// Global registry mapping `host_code` to `LoadBalancer`.
-///
-/// The proxy reads a pool per request ([`Self::get`]); the control plane swaps
-/// a whole pool at once ([`Self::replace_pool`]), so a request sees either the
-/// old pool or the new one, never a half-edited one.
 pub struct LoadBalancerRegistry {
     lbs: DashMap<String, PoolEntry>,
 }
@@ -332,36 +550,24 @@ impl LoadBalancerRegistry {
         self.register_arc(host_code, Arc::new(lb));
     }
 
-    /// Register an already-`Arc`-wrapped load balancer, without a health check.
-    ///
-    /// Replaces (and stops the health check of) any pool already registered
-    /// for `host_code`.
     pub fn register_arc(&self, host_code: &str, lb: Arc<LoadBalancer>) {
         self.lbs.insert(host_code.to_string(), PoolEntry { lb, health: None });
     }
 
-    /// Install `lb` as the pool of `host_code`, with a TCP health check every
-    /// `health_interval`, and retire the pool it replaces.
-    ///
-    /// The swap is one map insert: a request picks either the old pool or the
-    /// new one. A backend present in both (same `host:port`) starts with the
-    /// health the old pool last observed, so rebuilding a pool to change one
-    /// weight does not send traffic to a backend already known to be down. The
-    /// old pool's health-check task is aborted once the new pool is live.
-    ///
-    /// Must be called within a Tokio runtime (the health check is spawned).
+    /// Install `lb` as the pool of `host_code`, carrying over live health
+    /// observations for backends present in both pools, and spawn its health
+    /// checker.
     pub fn replace_pool(&self, host_code: &str, lb: Arc<LoadBalancer>, health_interval: Duration) {
         if let Some(old) = self.lbs.get(host_code) {
             let previous = old.lb.all_backends();
             drop(old);
             for backend in lb.all_backends() {
                 if let Some(seen) = previous.iter().find(|b| b.id == backend.id) {
-                    backend.set_healthy(seen.is_healthy());
+                    backend.inherit_observation_from(seen);
                 }
             }
         }
         let health = spawn_health_checker(Arc::clone(&lb), health_interval).abort_handle();
-        // The entry this replaces is dropped here, which aborts its task.
         self.lbs.insert(
             host_code.to_string(),
             PoolEntry {
@@ -371,16 +577,31 @@ impl LoadBalancerRegistry {
         );
     }
 
-    /// Remove the pool of `host_code` and stop its health check.
     pub fn remove(&self, host_code: &str) {
         self.lbs.remove(host_code);
     }
 
-    /// Every registered pool with its host code, for observers such as the
-    /// backend-health notifier. A snapshot: pools swapped afterwards are not
-    /// reflected in it.
     pub fn snapshot(&self) -> Vec<(String, Arc<LoadBalancer>)> {
         self.lbs.iter().map(|e| (e.key().clone(), Arc::clone(&e.lb))).collect()
+    }
+
+    /// Live backend health snapshots for one site (`host_code`), or all sites when `None`.
+    #[must_use]
+    pub fn health_snapshots(&self, host_code: Option<&str>) -> Vec<(String, Vec<BackendHealthSnapshot>)> {
+        host_code.map_or_else(
+            || {
+                self.lbs
+                    .iter()
+                    .map(|entry| (entry.key().clone(), entry.lb.health_snapshots()))
+                    .collect()
+            },
+            |code| {
+                self.lbs
+                    .get(code)
+                    .map(|entry| vec![(code.to_owned(), entry.lb.health_snapshots())])
+                    .unwrap_or_default()
+            },
+        )
     }
 
     pub fn len(&self) -> usize {
@@ -401,62 +622,126 @@ impl Default for LoadBalancerRegistry {
 // ── Health checker ────────────────────────────────────────────────────────────
 
 /// Run a TCP health check against `host:port`.
-///
-/// Returns `true` if the host resolves and the connection succeeds within
-/// `timeout`. A host that does not resolve is unhealthy, never a panic.
 pub async fn tcp_health_check(host: &str, port: u16, timeout: Duration) -> bool {
     let Some(addr) = upstream_addr::resolve(host, port).await else {
         debug!("Health check {host}:{port}: host does not resolve");
         return false;
     };
-    tcp_connect_check(addr, timeout).await
+    tcp_connect_check(addr, timeout).await.is_ok()
 }
 
-async fn tcp_connect_check(addr: SocketAddr, timeout: Duration) -> bool {
+async fn tcp_connect_check(addr: SocketAddr, timeout: Duration) -> Result<(), String> {
     match tokio::time::timeout(timeout, tokio::net::TcpStream::connect(addr)).await {
-        Ok(Ok(_)) => true,
+        Ok(Ok(_)) => Ok(()),
         Ok(Err(e)) => {
             debug!("Health check {addr} failed: {e}");
-            false
+            Err(format!("tcp connect failed: {e}"))
         }
         Err(_) => {
             debug!("Health check {addr} timed out");
-            false
+            Err(format!("tcp connect timed out after {}ms", timeout.as_millis()))
         }
     }
 }
 
-/// One health check of `backend`: resolve its host again (refreshing the
-/// address the request path dials), then connect to it.
-async fn check_backend(backend: &Backend, timeout: Duration) -> bool {
+async fn http_probe_check(backend: &Backend, addr: SocketAddr, scheme: &str, timeout: Duration) -> Result<(), String> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .resolve(&backend.host, addr)
+        .connect_timeout(timeout)
+        .timeout(timeout)
+        .user_agent("prx-waf-healthcheck")
+        .build()
+        .map_err(|e| format!("probe client build error: {e}"))?;
+
+    let path = if backend.probe.path.starts_with('/') {
+        backend.probe.path.as_str()
+    } else {
+        "/"
+    };
+    let url = format!("{scheme}://{}:{}{path}", backend.host, backend.port);
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("{scheme} probe failed: {e}"))?;
+    let status = resp.status().as_u16();
+    if (backend.probe.expected_status_min..=backend.probe.expected_status_max).contains(&status) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{scheme} probe returned HTTP {status} (expected {}..={})",
+            backend.probe.expected_status_min, backend.probe.expected_status_max
+        ))
+    }
+}
+
+/// Run one configured probe (TCP, HTTP, or HTTPS) against `backend`.
+pub async fn probe_backend_once(backend: &Backend) -> Result<(), String> {
     let Some(addr) = backend.refresh_addr().await else {
         upstream_addr::report_unresolvable(&backend.host, "Backend");
-        return false;
+        return Err(format!("host {} does not resolve", backend.host));
     };
-    tcp_connect_check(addr, timeout).await
+    let timeout = backend.probe.timeout;
+    match backend.probe.probe_type {
+        BackendProbeType::Tcp => tcp_connect_check(addr, timeout).await,
+        BackendProbeType::Http => http_probe_check(backend, addr, "http", timeout).await,
+        BackendProbeType::Https => http_probe_check(backend, addr, "https", timeout).await,
+    }
 }
 
 /// Spawn a background health-check task for a `LoadBalancer`.
 ///
-/// Periodically checks each backend and updates the `is_healthy` flag.
-pub fn spawn_health_checker(lb: Arc<LoadBalancer>, interval: Duration) -> tokio::task::JoinHandle<()> {
+/// Honors each backend's configured probe interval (`probe.interval`), bounded
+/// by `pool_interval` when the caller requests a shorter cadence (such as tests).
+pub fn spawn_health_checker(lb: Arc<LoadBalancer>, pool_interval: Duration) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let timeout = Duration::from_secs(5);
+        use std::collections::HashMap;
+        use tokio::time::Instant;
+
+        let mut next_due: HashMap<String, Instant> = HashMap::new();
         loop {
-            tokio::time::sleep(interval).await;
-
+            let now = Instant::now();
             let backends = lb.all_backends();
-            for backend in &backends {
-                let healthy = check_backend(backend, timeout).await;
-                let was_healthy = backend.is_healthy();
-                backend.set_healthy(healthy);
+            let mut soonest = now + pool_interval;
 
-                if was_healthy && !healthy {
-                    warn!("Backend {}:{} is now UNHEALTHY", backend.host, backend.port);
-                } else if !was_healthy && healthy {
-                    info!("Backend {}:{} is now HEALTHY", backend.host, backend.port);
+            for backend in &backends {
+                let cadence = backend.probe.interval.min(pool_interval).max(Duration::from_millis(10));
+                let due = next_due.get(&backend.id).copied().unwrap_or(now);
+                if now >= due {
+                    let result = probe_backend_once(backend).await;
+                    let (ok, reason) = match result {
+                        Ok(()) => (true, None),
+                        Err(err) => (false, Some(err)),
+                    };
+                    let (prev, curr) = backend.record_probe_result(ok, reason.clone());
+                    if prev != BackendHealthState::Unhealthy && curr == BackendHealthState::Unhealthy {
+                        warn!(
+                            backend = %backend.addr(),
+                            probe = backend.probe.probe_type.as_str(),
+                            reason = reason.as_deref().unwrap_or("probe failed"),
+                            "Backend is now UNHEALTHY"
+                        );
+                    } else if prev == BackendHealthState::Unhealthy && curr == BackendHealthState::Healthy {
+                        info!(
+                            backend = %backend.addr(),
+                            probe = backend.probe.probe_type.as_str(),
+                            "Backend is now HEALTHY"
+                        );
+                    }
+                    let next = Instant::now() + cadence;
+                    next_due.insert(backend.id.clone(), next);
+                    if next < soonest {
+                        soonest = next;
+                    }
+                } else if due < soonest {
+                    soonest = due;
                 }
             }
+
+            let sleep_for = soonest.saturating_duration_since(Instant::now());
+            tokio::time::sleep(sleep_for.max(Duration::from_millis(10))).await;
         }
     })
 }
@@ -464,6 +749,7 @@ pub fn spawn_health_checker(lb: Arc<LoadBalancer>, interval: Duration) -> tokio:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn make_lb(strategy: LoadBalanceStrategy) -> LoadBalancer {
         let lb = LoadBalancer::new(strategy);
@@ -474,28 +760,114 @@ mod tests {
     }
 
     #[test]
+    fn new_backend_starts_unknown_before_first_probe() {
+        let b = Backend::new("b1", "127.0.0.1", 8080, 1);
+        assert_eq!(b.health_state(), BackendHealthState::Unknown);
+        assert!(b.is_healthy(), "Unknown remains eligible until first probe completes");
+        let snap = b.health_snapshot();
+        assert_eq!(snap.state, BackendHealthState::Unknown);
+        assert!(snap.last_checked_at.is_none());
+    }
+
+    #[test]
+    fn thresholds_control_healthy_unhealthy_transitions() {
+        let probe = BackendProbeSpec {
+            healthy_threshold: 2,
+            unhealthy_threshold: 2,
+            ..BackendProbeSpec::default()
+        };
+        let b = Backend::with_probe("b1", "127.0.0.1", 8080, 1, probe);
+        // 1 failure is not yet enough when unhealthy_threshold = 2.
+        b.record_probe_result(false, Some("fail 1".to_owned()));
+        assert_eq!(b.health_state(), BackendHealthState::Unknown);
+        assert!(b.is_healthy());
+        // 2nd consecutive failure evicts it.
+        b.record_probe_result(false, Some("fail 2".to_owned()));
+        assert_eq!(b.health_state(), BackendHealthState::Unhealthy);
+        assert!(!b.is_healthy());
+        // 1 success is not yet enough to recover when healthy_threshold = 2.
+        b.record_probe_result(true, None);
+        assert_eq!(b.health_state(), BackendHealthState::Unhealthy);
+        assert!(!b.is_healthy());
+        // 2nd consecutive success restores it.
+        b.record_probe_result(true, None);
+        assert_eq!(b.health_state(), BackendHealthState::Healthy);
+        assert!(b.is_healthy());
+    }
+
+    #[test]
+    fn probe_path_rejects_cross_host_ssrf_urls() {
+        assert_eq!(
+            BackendProbeSpec::sanitize_probe_path(Some("/healthz?ok=1"), "127.0.0.1", 8080),
+            "/healthz?ok=1"
+        );
+        assert_eq!(
+            BackendProbeSpec::sanitize_probe_path(Some("http://169.254.169.254/latest/meta-data"), "127.0.0.1", 8080),
+            "/"
+        );
+        assert_eq!(
+            BackendProbeSpec::sanitize_probe_path(Some("http://127.0.0.1:8080/ready"), "127.0.0.1", 8080),
+            "/ready"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_probe_detects_200_and_503_on_registered_backend() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let status_code = Arc::new(std::sync::atomic::AtomicU16::new(200));
+        let status_srv = Arc::clone(&status_code);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let code = status_srv.load(Ordering::Relaxed);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    let _ = stream.read(&mut buf).await;
+                    let resp = format!("HTTP/1.1 {code} OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let cfg = BackendConfig {
+            host: "127.0.0.1".to_owned(),
+            port,
+            weight: 1,
+            probe_type: BackendProbeType::Http,
+            health_check_url: Some("/healthz".to_owned()),
+            health_check_interval_secs: 1,
+            probe_timeout_ms: 2000,
+            healthy_threshold: 1,
+            unhealthy_threshold: 1,
+            expected_status_min: 200,
+            expected_status_max: 299,
+        };
+        let backend = Backend::with_probe("b", cfg.host.clone(), cfg.port, 1, BackendProbeSpec::from_config(&cfg));
+        assert!(probe_backend_once(&backend).await.is_ok());
+
+        status_code.store(503, Ordering::Relaxed);
+        let err = probe_backend_once(&backend).await.unwrap_err();
+        assert!(err.contains("503"), "expected 503 reason, got: {err}");
+        server.abort();
+    }
+
+    #[test]
     #[allow(clippy::indexing_slicing)]
     fn test_round_robin() {
         let lb = make_lb(LoadBalanceStrategy::RoundRobin);
         let ip: IpAddr = "1.2.3.4".parse().unwrap();
         let backends: std::collections::HashSet<String> = (0..6).map(|_| lb.next_backend(ip).unwrap()).collect();
-        // Should hit all 3 backends over 6 requests
         assert_eq!(backends.len(), 3);
     }
 
     #[test]
     fn from_backend_configs_builds_pool_and_round_robins() {
         let configs = vec![
-            BackendConfig {
-                host: "10.0.0.1".to_string(),
-                port: 8080,
-                weight: 1,
-            },
-            BackendConfig {
-                host: "10.0.0.2".to_string(),
-                port: 8080,
-                weight: 1,
-            },
+            BackendConfig::simple("10.0.0.1", 8080, 1),
+            BackendConfig::simple("10.0.0.2", 8080, 1),
         ];
         let lb = LoadBalancer::from_backend_configs(LoadBalanceStrategy::RoundRobin, &configs);
         let ip: IpAddr = "1.2.3.4".parse().unwrap();
@@ -508,17 +880,13 @@ mod tests {
         let lb = make_lb(LoadBalanceStrategy::LeastConnections);
         let ip: IpAddr = "1.2.3.4".parse().unwrap();
 
-        // Acquire on the first pick; the counter must be visible via the pool
-        // (Backend clones share the same atomic through an Arc).
         let first = lb.select_backend(ip).expect("a backend");
         first.acquire_connection();
         let first_addr = first.addr();
 
-        // With one backend now busy, Least-Connections must avoid it.
         let second = lb.select_backend(ip).expect("a backend");
         assert_ne!(second.addr(), first_addr, "should pick a less-loaded backend");
 
-        // Release restores the count so the backend is selectable again.
         first.release_connection();
         assert_eq!(first.active_connections.load(Ordering::Relaxed), 0);
     }
@@ -539,13 +907,11 @@ mod tests {
         let lb = make_lb(LoadBalanceStrategy::LeastConnections);
         let ip: IpAddr = "1.2.3.4".parse().unwrap();
 
-        // Simulate b1 having many connections
         let backends = lb.all_backends();
         for _ in 0..10 {
             backends[0].acquire_connection();
         }
 
-        // Next picks b2 or b3 (both have 0 connections)
         let next = lb.next_backend(ip).unwrap();
         assert!(
             next == "10.0.0.2:8080" || next == "10.0.0.3:8080",
@@ -565,8 +931,6 @@ mod tests {
             *counts.entry(addr).or_insert(0) += 1;
         }
 
-        // b2 has weight 2, b1 and b3 have weight 1
-        // Expected distribution: b2 ≈ 50%, b1 ≈ 25%, b3 ≈ 25%
         let b2 = counts.get("10.0.0.2:8080").copied().unwrap_or(0);
         let b1 = counts.get("10.0.0.1:8080").copied().unwrap_or(0);
         assert!(b2 > b1, "b2 (weight 2) should get more traffic than b1 (weight 1)");
@@ -576,7 +940,6 @@ mod tests {
     #[allow(clippy::indexing_slicing)]
     fn test_unhealthy_backend_skipped() {
         let lb = make_lb(LoadBalanceStrategy::RoundRobin);
-        // Mark b1 and b3 unhealthy
         let backends = lb.all_backends();
         backends[0].set_healthy(false);
         backends[2].set_healthy(false);
@@ -591,11 +954,7 @@ mod tests {
     fn pool(addrs: &[(&str, u16)]) -> Arc<LoadBalancer> {
         let configs: Vec<BackendConfig> = addrs
             .iter()
-            .map(|(host, port)| BackendConfig {
-                host: (*host).to_string(),
-                port: *port,
-                weight: 1,
-            })
+            .map(|(host, port)| BackendConfig::simple(*host, *port, 1))
             .collect();
         Arc::new(LoadBalancer::from_backend_configs(
             LoadBalanceStrategy::RoundRobin,
@@ -603,8 +962,6 @@ mod tests {
         ))
     }
 
-    /// Yield until `weak` is gone (the aborted task has dropped its `Arc`), or
-    /// give up after a bounded number of scheduler turns.
     async fn released(weak: &std::sync::Weak<LoadBalancer>) -> bool {
         for _ in 0..1000 {
             if weak.upgrade().is_none() {
@@ -664,7 +1021,7 @@ mod tests {
         assert_eq!(
             health,
             vec![("127.0.0.1:1".to_string(), false), ("127.0.0.1:3".to_string(), true)],
-            "a kept backend keeps its observed health; a new one starts healthy"
+            "a kept backend keeps its observed health; a new one starts eligible"
         );
     }
 

@@ -1175,6 +1175,7 @@ impl ProxyHttp for WafProxy {
             && let Some(key) = self.cacheable_request_key(session, ctx, cache)
         {
             if let Some(hit) = cache.get(&key).await {
+                ctx.cache_hit = true;
                 let mut response = ResponseHeader::build(hit.status, None)?;
                 for (name, value) in &hit.headers {
                     // `append`, not `insert`: a repeated header (several `Link`
@@ -1675,14 +1676,31 @@ impl ProxyHttp for WafProxy {
         //
         // The default is `Allow`, because reaching here with no stashed decision
         // means nothing refused the request.
+        let action = ctx.metric_action.unwrap_or(RequestAction::Allow);
+        let written_status = session.response_written().map(|r| r.status.as_u16());
+        let protocol = if session.is_http2() {
+            metrics::TrafficProtocol::Http2
+        } else {
+            metrics::TrafficProtocol::Http1
+        };
+        let host_code = ctx.host_config.as_ref().map_or("__unrouted__", |hc| hc.code.as_str());
+        metrics::record_traffic_completion(
+            host_code,
+            action,
+            protocol,
+            written_status,
+            ctx.cache_hit,
+            error.is_some() && written_status.is_none(),
+        );
+
         if metrics::enabled() {
             let host = ctx.metric_host;
-            metrics::record_request(host, ctx.metric_action.unwrap_or(RequestAction::Allow));
+            metrics::record_request(host, action);
             // The status actually written downstream, not the one the WAF
             // intended: an upstream 502 and a WAF 403 are both interesting and
             // only this reads the real one.
-            if let Some(written) = session.response_written() {
-                metrics::record_response(host, written.status.as_u16());
+            if let Some(status) = written_status {
+                metrics::record_response(host, status);
             }
             if let Some(started) = ctx.started_at {
                 metrics::record_request_duration(host, started.elapsed());

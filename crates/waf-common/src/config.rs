@@ -221,7 +221,6 @@ impl AppConfig {
         self.notifications.validate()?;
         self.proxy.http2.validate()?;
         self.cache.validate()?;
-        self.validate_protocol_matrix()?;
         self.rule_packs.validate()?;
         self.oidc.validate()?;
         self.approvals.validate()?;
@@ -229,28 +228,6 @@ impl AppConfig {
         self.api_security.validate()?;
         self.tuning.validate()?;
         self.audit_log.validate()
-    }
-
-    /// Refuse every combination `docs/protocol-matrix.md` lists as
-    /// unsupported, so none of them is ever silently half-applied.
-    ///
-    /// HTTP/1.1, h2 and HTTP/3 serve a site with the same runtime (routing,
-    /// detection, pools, cache, response checks, timeouts, logging). The one
-    /// setting that cannot hold on HTTP/3 is a per-write upstream timeout: the
-    /// HTTP/3 forwarder dials upstreams with `reqwest`, which has none, so a
-    /// configured `write_ms` would bound HTTP/1.1 and h2 and quietly not bound
-    /// HTTP/3.
-    fn validate_protocol_matrix(&self) -> Result<(), String> {
-        if self.http3.is_enabled() && self.proxy.upstream_timeouts.write_ms > 0 {
-            return Err(format!(
-                "[proxy.upstream_timeouts] write_ms = {} cannot be enforced on HTTP/3, which is enabled ([http3] \
-                 enabled, or cert_pem and key_pem both set): the HTTP/3 forwarder has no per-write upstream timer. \
-                 Remove write_ms (read_ms and connect_ms bound a stalled upstream on every protocol), or turn \
-                 HTTP/3 off. See docs/protocol-matrix.md.",
-                self.proxy.upstream_timeouts.write_ms
-            ));
-        }
-        Ok(())
     }
 }
 
@@ -3127,21 +3104,18 @@ mod load_config_tests {
         }
     }
 
-    /// A per-write upstream timeout cannot be enforced on HTTP/3, so the two
-    /// together are refused; either alone loads.
+    /// Per-write upstream timeouts are enforced across HTTP/1.1, HTTP/2, and HTTP/3.
     #[test]
-    fn write_timeout_with_http3_is_refused() {
+    fn write_timeout_with_http3_is_accepted() {
         let mut cfg = AppConfig::default();
         cfg.proxy.upstream_timeouts.write_ms = 5_000;
         assert!(cfg.validate().is_ok(), "write_ms alone is fine");
         cfg.http3.enabled = true;
-        let err = cfg.validate().expect_err("write_ms with HTTP/3 must be refused");
-        assert!(err.contains("write_ms") && err.contains("protocol-matrix"), "{err}");
-        // HTTP/3 switched on by its certificate pair counts too.
+        assert!(cfg.validate().is_ok(), "write_ms with HTTP/3 is now supported");
         cfg.http3.enabled = false;
         cfg.http3.cert_pem = Some("/c.pem".to_owned());
         cfg.http3.key_pem = Some("/k.pem".to_owned());
-        assert!(cfg.validate().is_err());
+        assert!(cfg.validate().is_ok());
         cfg.proxy.upstream_timeouts.write_ms = 0;
         cfg.proxy.upstream_timeouts.read_ms = 5_000;
         assert!(cfg.validate().is_ok(), "read_ms is enforced on every protocol");

@@ -81,6 +81,19 @@ pub const fn canonicalize_client_ip(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// Normalize a host name for route keys, database uniqueness, and SNI lookup.
+///
+/// Trims whitespace, strips trailing DNS root dots and IPv6 brackets, and lowercases ASCII.
+#[must_use]
+pub fn canonicalize_route_host(host: &str) -> String {
+    let trimmed = host.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    unbracketed.trim_end_matches('.').to_ascii_lowercase()
+}
+
 /// Prefix length at which IPv6 client addresses are aggregated into a single
 /// rate-limit bucket.
 ///

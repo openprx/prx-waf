@@ -21,15 +21,39 @@ pub struct TimeseriesQuery {
 /// GET /api/stats/overview
 pub async fn stats_overview(State(state): State<Arc<AppState>>) -> ApiResult<Json<serde_json::Value>> {
     let overview = state.db.get_stats_overview().await?;
+    let process = waf_common::metrics::traffic_snapshot();
+    let window = state.db.get_traffic_window_summary(24, None).await?;
+
+    let served_sites = state.sites.router().list().len();
+    let config_sites = state.sites.config_sites().len();
+    let db_sites = usize::try_from(overview.hosts_count).unwrap_or(0);
+    let effective_hosts_count = served_sites.max(db_sites);
+
     let total_requests_live = state.total_requests();
+    let total_allowed = process.allowed_requests.max(window.allowed_requests);
+    let total_blocked = process.blocked_requests.max(window.blocked_requests);
+
     Ok(Json(serde_json::json!({
         "success": true,
         "data": {
-            "total_requests_db": overview.total_requests,
+            // Backward-compatible top-level fields backed by real gateway completions.
+            "total_requests_db": window.total_requests,
             "total_requests_live": total_requests_live,
-            "total_blocked": overview.total_blocked,
-            "total_allowed": overview.total_allowed,
-            "hosts_count": overview.hosts_count,
+            "total_blocked": total_blocked,
+            "total_allowed": total_allowed,
+            "hosts_count": effective_hosts_count,
+            // Separated dimensions so audit rows are never conflated with gateway traffic.
+            "process_totals": process,
+            "window_stats": window,
+            "audit_events": {
+                "blocked_events": overview.total_blocked,
+                "recorded_requests": overview.total_requests,
+            },
+            "active_sites": {
+                "served": served_sites,
+                "config_file": config_sites,
+                "database": db_sites,
+            },
             "top_ips": overview.top_ips,
             "top_rules": overview.top_rules,
             "top_countries": overview.top_countries,

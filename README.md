@@ -516,10 +516,8 @@ way silences it.
 
 HTTP/3 serves a site with the same runtime as HTTP/1.1 and HTTP/2: the same
 backend pool pick, response cache, response-phase detectors, upstream timeouts
-and logs. Where it differs (it buffers bodies, never reads `X-Forwarded-For`,
-and drops its connections on a graceful upgrade), and the one combination
-refused at config load (`[proxy.upstream_timeouts] write_ms` with HTTP/3
-enabled), are listed in [docs/protocol-matrix.md](docs/protocol-matrix.md).
+(including `write_ms`), incremental SSE streaming, graceful drain, and logs.
+Protocol details are listed in [docs/protocol-matrix.md](docs/protocol-matrix.md).
 
 ### HTTP/3 on a non-default port
 

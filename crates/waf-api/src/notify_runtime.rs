@@ -858,11 +858,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(30)).await;
         let lb = Arc::new(LoadBalancer::from_backend_configs(
             LoadBalanceStrategy::RoundRobin,
-            &[BackendConfig {
-                host: "127.0.0.1".to_owned(),
-                port: 9,
-                weight: 1,
-            }],
+            &[BackendConfig::simple("127.0.0.1", 9, 1)],
         ));
         registry.register_arc("late", Arc::clone(&lb));
         tokio::time::sleep(Duration::from_millis(30)).await;

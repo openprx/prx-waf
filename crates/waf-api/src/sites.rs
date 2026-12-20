@@ -104,6 +104,28 @@ pub struct LoadSummary {
     pub pools: usize,
 }
 
+/// Where a live or shadowed site originated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SiteSource {
+    ConfigFile,
+    Database,
+    ClusterSync,
+}
+
+/// Snapshot of one site's effective routing status and provenance.
+#[derive(Debug, Clone, Serialize)]
+pub struct SiteProvenance {
+    pub code: String,
+    pub route_key: String,
+    pub source: SiteSource,
+    pub served: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shadowed_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// The live site table shared by the admin API and the proxy.
 pub struct SiteRuntime {
     router: Arc<HostRouter>,
@@ -112,6 +134,13 @@ pub struct SiteRuntime {
     config_routes: parking_lot::RwLock<HashSet<String>>,
     /// Codes of the config-file sites, which the admin API shows read-only.
     config_codes: parking_lot::RwLock<HashSet<String>>,
+    /// Config-file sites retained by code so overrides can be removed and rebuilt cleanly.
+    config_entries: parking_lot::RwLock<HashMap<String, HostConfig>>,
+    /// Database/synced sites retained by code (including currently shadowed ones) so
+    /// removing a config-file override automatically promotes them without rewriting policy.
+    dynamic_entries: parking_lot::RwLock<HashMap<String, (SiteSource, HostConfig)>>,
+    /// Per-code provenance and shadow state for truthful reporting and cluster acks.
+    provenance: parking_lot::RwLock<HashMap<String, SiteProvenance>>,
     health_interval: Duration,
     /// Serialises applies, so two writes for one site cannot install their
     /// reads in the opposite order and leave the older state live.
@@ -131,8 +160,54 @@ impl SiteRuntime {
             pools: Arc::new(LoadBalancerRegistry::new()),
             config_routes: parking_lot::RwLock::new(HashSet::new()),
             config_codes: parking_lot::RwLock::new(HashSet::new()),
+            config_entries: parking_lot::RwLock::new(HashMap::new()),
+            dynamic_entries: parking_lot::RwLock::new(HashMap::new()),
+            provenance: parking_lot::RwLock::new(HashMap::new()),
             health_interval,
             apply_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    /// Return provenance and shadow state for every known site (served and shadowed).
+    #[must_use]
+    pub fn provenance_snapshot(&self) -> Vec<SiteProvenance> {
+        let mut entries: Vec<SiteProvenance> = self.provenance.read().values().cloned().collect();
+        entries.sort_by(|a, b| a.route_key.cmp(&b.route_key).then_with(|| a.code.cmp(&b.code)));
+        entries
+    }
+
+    /// Return provenance for one site code, if known.
+    #[must_use]
+    pub fn provenance_for(&self, code: &str) -> Option<SiteProvenance> {
+        self.provenance.read().get(code).cloned()
+    }
+
+    /// Replace the active config-file site set and atomically rebuild routes and
+    /// pools so removing a config-file override immediately promotes any shadowed
+    /// database or synced site without re-writing policy.
+    pub async fn replace_config_sites(&self, new_config_sites: Vec<HostConfig>) {
+        let _apply = self.apply_lock.lock().await;
+        // Release old config-file sites from router and pools.
+        let old_codes: Vec<String> = self.config_codes.read().iter().cloned().collect();
+        for code in &old_codes {
+            self.take_off(code);
+        }
+        self.config_routes.write().clear();
+        self.config_codes.write().clear();
+        self.config_entries.write().clear();
+        self.provenance
+            .write()
+            .retain(|_, p| p.source != SiteSource::ConfigFile);
+
+        // Install the new config-file sites first.
+        for site in new_config_sites {
+            self.install_config_site(site);
+        }
+
+        // Re-apply every known database/synced site against the updated reserved set.
+        let dynamic: Vec<(SiteSource, HostConfig)> = self.dynamic_entries.read().values().cloned().collect();
+        for (source, site) in dynamic {
+            let _ = self.install_dynamic_site(source, site);
         }
     }
 
@@ -250,24 +325,28 @@ impl SiteRuntime {
         Ok(outcome)
     }
 
-    /// Install a site the cluster Main publishes (B08), exactly as a database
+    /// Install a site the cluster Main publishes, exactly as a database
     /// site: the precedence rule against this node's config-file sites
     /// applies, the route is replaced in place and the pool rebuilt.
     pub async fn install_synced_site(&self, site: HostConfig) -> RuntimeApply {
         let _apply = self.apply_lock.lock().await;
-        self.install_db_site(site)
+        self.install_dynamic_site(SiteSource::ClusterSync, site)
     }
 
     /// Take database site `code` off the proxy: its routes (those it still
     /// holds) and its pool, whose health check stops.
     pub async fn remove_db_site(&self, code: &str) {
         let _apply = self.apply_lock.lock().await;
+        self.dynamic_entries.write().remove(code);
+        self.provenance.write().remove(code);
         self.take_off(code);
     }
 
     /// Install a config-file site: reserve its routes, register it and build
     /// its pool.
     fn install_config_site(&self, site: HostConfig) {
+        let primary = HostRouter::primary_key(&site.host, site.port);
+        self.config_entries.write().insert(site.code.clone(), site.clone());
         let site = Arc::new(site);
         self.config_routes
             .write()
@@ -275,15 +354,30 @@ impl SiteRuntime {
         self.config_codes.write().insert(site.code.clone());
         self.router.register(&site);
         self.install_pool(&site);
+        self.provenance.write().insert(
+            site.code.clone(),
+            SiteProvenance {
+                code: site.code.clone(),
+                route_key: primary,
+                source: SiteSource::ConfigFile,
+                served: true,
+                shadowed_by: None,
+                reason: None,
+            },
+        );
     }
 
-    /// Install a database site under the precedence rule (module docs).
+    /// Install a database site under the precedence rule.
     fn install_db_site(&self, site: HostConfig) -> RuntimeApply {
+        self.install_dynamic_site(SiteSource::Database, site)
+    }
+
+    fn install_dynamic_site(&self, source: SiteSource, site: HostConfig) -> RuntimeApply {
+        self.dynamic_entries
+            .write()
+            .insert(site.code.clone(), (source, site.clone()));
         let site = Arc::new(site);
-        let primary = HostRouter::route_keys(&site.host, site.port)
-            .into_iter()
-            .next()
-            .unwrap_or_default();
+        let primary = HostRouter::primary_key(&site.host, site.port);
         let registered = {
             let reserved = self.config_routes.read();
             if reserved.contains(&primary) {
@@ -297,15 +391,35 @@ impl SiteRuntime {
         self.router.unregister_code(&site.code, &registered);
         if registered.is_empty() {
             self.pools.remove(&site.code);
-            return RuntimeApply::not_applied(
-                &site.code,
-                format!(
-                    "the config file defines a site on {primary}; a config-file site takes precedence over a \
-                     database site on the same route"
-                ),
+            let reason = format!(
+                "the config file defines a site on {primary}; a config-file site takes precedence over a \
+                 database site on the same route"
             );
+            self.provenance.write().insert(
+                site.code.clone(),
+                SiteProvenance {
+                    code: site.code.clone(),
+                    route_key: primary,
+                    source,
+                    served: false,
+                    shadowed_by: Some("config_file".to_owned()),
+                    reason: Some(reason.clone()),
+                },
+            );
+            return RuntimeApply::not_applied(&site.code, reason);
         }
         self.install_pool(&site);
+        self.provenance.write().insert(
+            site.code.clone(),
+            SiteProvenance {
+                code: site.code.clone(),
+                route_key: primary,
+                source,
+                served: true,
+                shadowed_by: None,
+                reason: None,
+            },
+        );
         RuntimeApply::applied(&site)
     }
 
@@ -358,11 +472,7 @@ mod tests {
     use waf_common::BackendConfig;
 
     fn backend(port: u16) -> BackendConfig {
-        BackendConfig {
-            host: "127.0.0.1".to_owned(),
-            port,
-            weight: 1,
-        }
+        BackendConfig::simple("127.0.0.1", port, 1)
     }
 
     fn site(code: &str, host: &str, port: u16, backends: Vec<BackendConfig>) -> HostConfig {
@@ -468,11 +578,7 @@ mod tests {
     async fn unresolvable_upstreams_and_members_are_named() {
         let mut bad = site("cfg-1", "bad.test", 80, vec![backend(2)]);
         bad.remote_host = "origin.invalid".to_owned();
-        bad.backends.push(BackendConfig {
-            host: "pool.invalid".to_owned(),
-            port: 8080,
-            weight: 1,
-        });
+        bad.backends.push(BackendConfig::simple("pool.invalid", 8080, 1));
         let good = site("db1", "good.test", 80, vec![backend(3)]);
         let named = unresolvable_hosts(&[Arc::new(bad), Arc::new(good)]).await;
         assert_eq!(
@@ -482,5 +588,21 @@ mod tests {
                 ("bad.test:80".to_owned(), "pool.invalid".to_owned()),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn removing_config_override_auto_activates_shadowed_db_site() {
+        let sites = runtime();
+        sites.install_config_site(site("cfg-1", "shop.test", 80, vec![backend(1)]));
+        let outcome = sites.install_db_site(site("db1", "shop.test", 80, vec![backend(2), backend(3)]));
+        assert!(!outcome.applied);
+        assert_eq!(sites.router.resolve("shop.test").unwrap().code, "cfg-1");
+        assert!(!sites.provenance_for("db1").unwrap().served);
+
+        // Remove the config-file override without rewriting the DB site.
+        sites.replace_config_sites(Vec::new()).await;
+        assert_eq!(sites.router.resolve("shop.test").unwrap().code, "db1");
+        assert!(sites.provenance_for("db1").unwrap().served);
+        assert_eq!(sites.pools.get("db1").unwrap().all_backends().len(), 2);
     }
 }

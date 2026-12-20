@@ -2402,6 +2402,203 @@ pub fn resolve_host(host: &HostConfig) -> HostSlot {
     metrics().map_or(HostSlot::OTHER, |m| m.state.hosts.resolve(&host.host))
 }
 
+/// Protocol of a completed proxy request for internal traffic accounting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrafficProtocol {
+    Http1,
+    Http2,
+    Http3,
+}
+
+/// Process-lifetime atomic request completion counters, updated unconditionally
+/// on every proxy completion regardless of whether `[metrics] enabled` is true.
+struct ProcessTrafficCounters {
+    total_requests: AtomicU64,
+    allowed_requests: AtomicU64,
+    blocked_requests: AtomicU64,
+    challenged_requests: AtomicU64,
+    cached_requests: AtomicU64,
+    error_requests: AtomicU64,
+    early_terminated_requests: AtomicU64,
+    protocol_h1: AtomicU64,
+    protocol_h2: AtomicU64,
+    protocol_h3: AtomicU64,
+}
+
+impl ProcessTrafficCounters {
+    const fn new() -> Self {
+        Self {
+            total_requests: AtomicU64::new(0),
+            allowed_requests: AtomicU64::new(0),
+            blocked_requests: AtomicU64::new(0),
+            challenged_requests: AtomicU64::new(0),
+            cached_requests: AtomicU64::new(0),
+            error_requests: AtomicU64::new(0),
+            early_terminated_requests: AtomicU64::new(0),
+            protocol_h1: AtomicU64::new(0),
+            protocol_h2: AtomicU64::new(0),
+            protocol_h3: AtomicU64::new(0),
+        }
+    }
+}
+
+static PROCESS_TRAFFIC: ProcessTrafficCounters = ProcessTrafficCounters::new();
+
+/// Snapshot of process-wide completed traffic counters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrafficSnapshot {
+    pub total_requests: u64,
+    pub allowed_requests: u64,
+    pub blocked_requests: u64,
+    pub challenged_requests: u64,
+    pub cached_requests: u64,
+    pub error_requests: u64,
+    pub early_terminated_requests: u64,
+    pub protocol_h1: u64,
+    pub protocol_h2: u64,
+    pub protocol_h3: u64,
+}
+
+/// Per-host traffic delta accumulated since the previous bucket flush.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostTrafficDelta {
+    pub host_code: String,
+    pub total_requests: u64,
+    pub allowed_requests: u64,
+    pub blocked_requests: u64,
+    pub challenged_requests: u64,
+    pub cached_requests: u64,
+    pub error_requests: u64,
+    pub early_terminated_requests: u64,
+    pub protocol_h1: u64,
+    pub protocol_h2: u64,
+    pub protocol_h3: u64,
+}
+
+static HOST_TRAFFIC_DELTAS: OnceLock<parking_lot::Mutex<std::collections::HashMap<String, HostTrafficDelta>>> =
+    OnceLock::new();
+
+fn host_deltas() -> &'static parking_lot::Mutex<std::collections::HashMap<String, HostTrafficDelta>> {
+    HOST_TRAFFIC_DELTAS.get_or_init(|| parking_lot::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Read the exact process-wide request completion counters.
+#[must_use]
+pub fn traffic_snapshot() -> TrafficSnapshot {
+    TrafficSnapshot {
+        total_requests: PROCESS_TRAFFIC.total_requests.load(Ordering::Relaxed),
+        allowed_requests: PROCESS_TRAFFIC.allowed_requests.load(Ordering::Relaxed),
+        blocked_requests: PROCESS_TRAFFIC.blocked_requests.load(Ordering::Relaxed),
+        challenged_requests: PROCESS_TRAFFIC.challenged_requests.load(Ordering::Relaxed),
+        cached_requests: PROCESS_TRAFFIC.cached_requests.load(Ordering::Relaxed),
+        error_requests: PROCESS_TRAFFIC.error_requests.load(Ordering::Relaxed),
+        early_terminated_requests: PROCESS_TRAFFIC.early_terminated_requests.load(Ordering::Relaxed),
+        protocol_h1: PROCESS_TRAFFIC.protocol_h1.load(Ordering::Relaxed),
+        protocol_h2: PROCESS_TRAFFIC.protocol_h2.load(Ordering::Relaxed),
+        protocol_h3: PROCESS_TRAFFIC.protocol_h3.load(Ordering::Relaxed),
+    }
+}
+
+/// Drain accumulated per-host deltas for persistence into `traffic_stats_buckets`.
+#[must_use]
+pub fn drain_host_traffic_deltas() -> Vec<HostTrafficDelta> {
+    let taken = {
+        let mut map = host_deltas().lock();
+        if map.is_empty() {
+            return Vec::new();
+        }
+        std::mem::take(&mut *map)
+    };
+    taken.into_values().collect()
+}
+
+/// Record one completed gateway request unconditionally (independent of
+/// `[metrics] enabled`), covering protocol, decision, cache hit, HTTP error,
+/// and early termination.
+pub fn record_traffic_completion(
+    host_code: &str,
+    action: RequestAction,
+    protocol: TrafficProtocol,
+    status: Option<u16>,
+    cached: bool,
+    early_terminated: bool,
+) {
+    PROCESS_TRAFFIC.total_requests.fetch_add(1, Ordering::Relaxed);
+    match action {
+        RequestAction::Allow | RequestAction::LogOnly | RequestAction::Redirect => {
+            PROCESS_TRAFFIC.allowed_requests.fetch_add(1, Ordering::Relaxed);
+        }
+        RequestAction::Block => {
+            PROCESS_TRAFFIC.blocked_requests.fetch_add(1, Ordering::Relaxed);
+        }
+        RequestAction::Challenge => {
+            PROCESS_TRAFFIC.challenged_requests.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    if cached {
+        PROCESS_TRAFFIC.cached_requests.fetch_add(1, Ordering::Relaxed);
+    }
+    let is_error = status.is_some_and(|code| code >= 500);
+    if is_error {
+        PROCESS_TRAFFIC.error_requests.fetch_add(1, Ordering::Relaxed);
+    }
+    if early_terminated {
+        PROCESS_TRAFFIC
+            .early_terminated_requests
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    match protocol {
+        TrafficProtocol::Http1 => {
+            PROCESS_TRAFFIC.protocol_h1.fetch_add(1, Ordering::Relaxed);
+        }
+        TrafficProtocol::Http2 => {
+            PROCESS_TRAFFIC.protocol_h2.fetch_add(1, Ordering::Relaxed);
+        }
+        TrafficProtocol::Http3 => {
+            PROCESS_TRAFFIC.protocol_h3.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let key = if host_code.is_empty() {
+        "__unrouted__"
+    } else {
+        host_code
+    };
+    let mut map = host_deltas().lock();
+    let entry = map.entry(key.to_owned()).or_insert_with(|| HostTrafficDelta {
+        host_code: key.to_owned(),
+        ..HostTrafficDelta::default()
+    });
+    entry.total_requests = entry.total_requests.saturating_add(1);
+    match action {
+        RequestAction::Allow | RequestAction::LogOnly | RequestAction::Redirect => {
+            entry.allowed_requests = entry.allowed_requests.saturating_add(1);
+        }
+        RequestAction::Block => {
+            entry.blocked_requests = entry.blocked_requests.saturating_add(1);
+        }
+        RequestAction::Challenge => {
+            entry.challenged_requests = entry.challenged_requests.saturating_add(1);
+        }
+    }
+    if cached {
+        entry.cached_requests = entry.cached_requests.saturating_add(1);
+    }
+    if is_error {
+        entry.error_requests = entry.error_requests.saturating_add(1);
+    }
+    if early_terminated {
+        entry.early_terminated_requests = entry.early_terminated_requests.saturating_add(1);
+    }
+    match protocol {
+        TrafficProtocol::Http1 => entry.protocol_h1 = entry.protocol_h1.saturating_add(1),
+        TrafficProtocol::Http2 => entry.protocol_h2 = entry.protocol_h2.saturating_add(1),
+        TrafficProtocol::Http3 => entry.protocol_h3 = entry.protocol_h3.saturating_add(1),
+    }
+    drop(map);
+}
+
 /// One request reached a decision.
 #[inline]
 pub fn record_request(host: HostSlot, action: RequestAction) {

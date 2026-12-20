@@ -193,10 +193,21 @@ pub fn backend_pool(host_code: &str, rows: &[LbBackend]) -> Vec<BackendConfig> {
             continue;
         }
         let weight = u32::try_from(row.weight).unwrap_or(1).clamp(1, MAX_BACKEND_WEIGHT);
+        let probe_type = waf_common::BackendProbeType::parse(&row.probe_type).unwrap_or_default();
         pool.push(BackendConfig {
             host: host.to_owned(),
             port,
             weight,
+            probe_type,
+            health_check_url: row.health_check_url.clone(),
+            health_check_interval_secs: u32::try_from(row.health_check_interval_secs)
+                .unwrap_or(10)
+                .clamp(1, 3600),
+            probe_timeout_ms: u32::try_from(row.probe_timeout_ms).unwrap_or(5000).clamp(100, 60_000),
+            healthy_threshold: u32::try_from(row.healthy_threshold).unwrap_or(1).clamp(1, 20),
+            unhealthy_threshold: u32::try_from(row.unhealthy_threshold).unwrap_or(2).clamp(1, 20),
+            expected_status_min: u16::try_from(row.expected_status_min).unwrap_or(200).clamp(100, 599),
+            expected_status_max: u16::try_from(row.expected_status_max).unwrap_or(399).clamp(100, 599),
         });
     }
     pool
@@ -490,7 +501,23 @@ pub async fn get_host(State(state): State<Arc<AppState>>, Path(id): Path<Uuid>) 
     Ok(Json(json!({ "success": true, "data": host })))
 }
 
-pub async fn create_host(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> ApiResult<Json<Value>> {
+pub async fn create_host(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<Value>,
+) -> ApiResult<axum::response::Response> {
+    use axum::response::IntoResponse as _;
+    let idempotency_key = crate::operations::extract_idempotency_key(&headers)?;
+    if let Some(replayed) = crate::operations::check_idempotent_replay(
+        &state,
+        waf_common::operations::DEFAULT_TENANT_ID,
+        idempotency_key.as_deref(),
+    )
+    .await?
+    {
+        return Ok(replayed);
+    }
+
     let req: CreateHost = host_write(body)?;
     // Validate port ranges before DB write to prevent i32→u16 truncation
     if !(1..=65535).contains(&req.port) {
@@ -503,14 +530,68 @@ pub async fn create_host(State(state): State<Arc<AppState>>, Json(body): Json<Va
 
     let host = state.db.create_host(req).await?;
     let runtime = apply_site(&state, &host.code).await;
-    Ok(Json(json!({ "success": true, "data": host, "runtime": runtime })))
+    let shadowed = !runtime.applied;
+    let receipt = crate::operations::record_change_receipt(
+        &state,
+        crate::operations::RecordReceiptInput {
+            idempotency_key,
+            tenant_id: waf_common::operations::DEFAULT_TENANT_ID,
+            host_code: Some(host.code.clone()),
+            resource_kind: "host".to_owned(),
+            resource_id: host.id.to_string(),
+            action: "create".to_owned(),
+            actor: None,
+            source: crate::operations::extract_operation_source(&headers),
+            parent_version: None,
+            expected_version: None,
+            target_version: Some(host.version),
+            payload_value: json!(&host),
+            applied: runtime.applied,
+            served: runtime.applied,
+            shadowed,
+            effective_source: if shadowed { "toml" } else { "db" }.to_owned(),
+            reason: runtime.reason.clone(),
+            recoverable_action: shadowed.then(|| "Remove the conflicting config-file [[hosts]] entry".to_owned()),
+        },
+    )
+    .await?;
+    let body = json!({ "success": true, "data": host, "runtime": runtime, "operation": receipt });
+    let _ = state
+        .db
+        .update_operation_state(
+            receipt.operation_id,
+            receipt.status,
+            receipt.delivered,
+            receipt.applied,
+            receipt.served,
+            receipt.shadowed,
+            receipt.reason.as_deref(),
+            receipt.recoverable_action.as_deref(),
+            Some(200),
+            Some(&body),
+        )
+        .await;
+    Ok(Json(body).into_response())
 }
 
 pub async fn update_host(
     State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
     Path(id): Path<Uuid>,
     Json(body): Json<Value>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<axum::response::Response> {
+    use axum::response::IntoResponse as _;
+    let idempotency_key = crate::operations::extract_idempotency_key(&headers)?;
+    if let Some(replayed) = crate::operations::check_idempotent_replay(
+        &state,
+        waf_common::operations::DEFAULT_TENANT_ID,
+        idempotency_key.as_deref(),
+    )
+    .await?
+    {
+        return Ok(replayed);
+    }
+
     let req: UpdateHost = host_write(body)?;
     // Validate port ranges before DB write to prevent i32→u16 truncation
     if let Some(port) = req.port
@@ -527,16 +608,93 @@ pub async fn update_host(
         check_resolves("remote_host", remote_host).await?;
     }
 
+    let existing = state
+        .db
+        .get_host(id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("Host {id} not found")))?;
+    crate::operations::ensure_expected_version("host", &id.to_string(), req.expected_version, existing.version, None)?;
+    let parent_version = existing.version;
+    let expected_version = req.expected_version;
+
     let host = state
         .db
         .update_host(id, req)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("Host {id} not found")))?;
-    // Re-installs the site from what is now stored: the route moves with it
-    // (the old one is released) and the pool is rebuilt under the stored
-    // strategy.
     let runtime = apply_site(&state, &host.code).await;
-    Ok(Json(json!({ "success": true, "data": host, "runtime": runtime })))
+    let shadowed = !runtime.applied;
+    let receipt = crate::operations::record_change_receipt(
+        &state,
+        crate::operations::RecordReceiptInput {
+            idempotency_key,
+            tenant_id: waf_common::operations::DEFAULT_TENANT_ID,
+            host_code: Some(host.code.clone()),
+            resource_kind: "host".to_owned(),
+            resource_id: host.id.to_string(),
+            action: "update".to_owned(),
+            actor: None,
+            source: crate::operations::extract_operation_source(&headers),
+            parent_version: Some(parent_version),
+            expected_version,
+            target_version: Some(host.version),
+            payload_value: json!(&host),
+            applied: runtime.applied,
+            served: runtime.applied,
+            shadowed,
+            effective_source: if shadowed { "toml" } else { "db" }.to_owned(),
+            reason: runtime.reason.clone(),
+            recoverable_action: shadowed.then(|| "Remove the conflicting config-file [[hosts]] entry".to_owned()),
+        },
+    )
+    .await?;
+    let body = json!({ "success": true, "data": host, "runtime": runtime, "operation": receipt });
+    let _ = state
+        .db
+        .update_operation_state(
+            receipt.operation_id,
+            receipt.status,
+            receipt.delivered,
+            receipt.applied,
+            receipt.served,
+            receipt.shadowed,
+            receipt.reason.as_deref(),
+            receipt.recoverable_action.as_deref(),
+            Some(200),
+            Some(&body),
+        )
+        .await;
+    Ok(Json(body).into_response())
+}
+
+/// `GET /api/hosts/conflicts` — list unresolved and resolved migration route conflicts.
+pub async fn list_host_conflicts(State(state): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
+    let conflicts = state.db.list_route_conflicts().await?;
+    Ok(Json(json!({ "success": true, "data": conflicts })))
+}
+
+#[derive(Deserialize)]
+pub struct ResolveRouteConflictRequest {
+    pub chosen_host_id: Uuid,
+    #[serde(default)]
+    pub delete_others: bool,
+}
+
+/// `POST /api/hosts/conflicts/{id}/resolve` — explicitly choose the surviving site for a route conflict.
+pub async fn resolve_host_conflict(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<ResolveRouteConflictRequest>,
+) -> ApiResult<Json<Value>> {
+    let resolved = state
+        .db
+        .resolve_route_conflict(id, req.chosen_host_id, "admin", req.delete_others)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("Route conflict {id} not found")))?;
+    if let Some(host) = state.db.get_host(req.chosen_host_id).await? {
+        let _ = apply_site(&state, &host.code).await;
+    }
+    Ok(Json(json!({ "success": true, "data": resolved })))
 }
 
 pub async fn delete_host(State(state): State<Arc<AppState>>, Path(id): Path<Uuid>) -> ApiResult<Json<Value>> {
@@ -572,14 +730,13 @@ pub async fn delete_host(State(state): State<Arc<AppState>>, Path(id): Path<Uuid
 /// says whether it is also live. A failure to read the site back is reported
 /// as not applied, never as applied.
 pub(crate) async fn apply_site(state: &AppState, code: &str) -> RuntimeApply {
-    // A site's `cert_file` / `key_file` are a certificate source of the TLS
-    // listeners; the reload runs in the background and is cheap when nothing
-    // changed.
+    let outcome = state.sites.apply_db_site(&state.db, code).await;
+    // Reload certificates AFTER the router holds the updated site routes/files so
+    // the cert index reads the committed site state instead of racing ahead of it.
     if let Some(certs) = &state.certs {
         certs.request_reload();
     }
-    let outcome = state.sites.apply_db_site(&state.db, code).await;
-    // B08: the Main publishes the stored site to the cluster, served or not.
+    // Publish the stored site to the cluster, served or not.
     crate::cluster_policy::publish_kind(state, waf_engine::PolicyKind::Sites).await;
     match outcome {
         Ok(outcome) => outcome,
@@ -1270,19 +1427,69 @@ pub async fn get_hotlink_config(
 
 pub async fn upsert_hotlink_config(
     State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<UpsertHotlinkConfig>,
 ) -> ApiResult<Json<Value>> {
+    let clearing = req.allowed_domains.as_ref().is_some_and(Vec::is_empty) && req.confirm_clear;
+    let existing = state.db.get_hotlink_config(&req.host_code).await?;
+    if let Some(expected) = req.expected_version {
+        let current = existing.as_ref().map_or(0, |r| r.version);
+        crate::operations::ensure_expected_version("hotlink_config", &req.host_code, Some(expected), current, None)?;
+    }
+
     let row = state.db.upsert_hotlink_config(req.clone()).await?;
-    // Hot-update engine
-    let domains = req.allowed_domains.unwrap_or_default();
+    // Always reload the engine from the committed database row, never from raw request fields.
+    let committed_domains: Vec<String> = serde_json::from_value(row.allowed_domains.clone()).unwrap_or_default();
     let config = waf_engine::checks::anti_hotlink::HotlinkConfig {
         enabled: row.enabled,
         allow_empty_referer: row.allow_empty_referer,
-        allowed_domains: domains,
+        allowed_domains: committed_domains,
         redirect_url: row.redirect_url.clone(),
     };
     state.engine.hotlink.set_config(&row.host_code, config);
-    Ok(Json(json!({ "success": true, "data": row })))
+
+    if clearing {
+        let _ = state
+            .db
+            .create_site_audit_log(
+                None,
+                "hotlink.clear_allowed_domains",
+                Some("hotlink_config"),
+                Some(&row.host_code),
+                Some(json!({ "confirm_clear": true, "version": row.version })),
+                None,
+                Some(row.host_code.as_str()),
+            )
+            .await;
+    }
+
+    let receipt = crate::operations::record_change_receipt(
+        &state,
+        crate::operations::RecordReceiptInput {
+            idempotency_key: crate::operations::extract_idempotency_key(&headers)?,
+            tenant_id: waf_common::operations::DEFAULT_TENANT_ID,
+            host_code: Some(row.host_code.clone()),
+            resource_kind: "hotlink_config".to_owned(),
+            resource_id: row.host_code.clone(),
+            action: if clearing { "clear_domains" } else { "upsert" }.to_owned(),
+            actor: None,
+            source: crate::operations::extract_operation_source(&headers),
+            parent_version: existing.as_ref().map(|r| r.version),
+            expected_version: req.expected_version,
+            target_version: Some(row.version),
+            payload_value: json!(&row),
+            applied: true,
+            served: true,
+            shadowed: false,
+            effective_source: "db".to_owned(),
+            reason: None,
+            recoverable_action: None,
+        },
+    )
+    .await?;
+
+    crate::cluster_policy::publish_kind(&state, waf_engine::PolicyKind::Sites).await;
+    Ok(Json(json!({ "success": true, "data": row, "operation": receipt })))
 }
 
 // ─── LB Backends ─────────────────────────────────────────────────────────────
@@ -1295,7 +1502,59 @@ pub async fn list_lb_backends(
     let sites = access.sites();
     let mut rows = state.db.list_lb_backends(filter.host_code.as_deref()).await?;
     rows.retain(|r| sites.allows(&r.host_code));
-    Ok(Json(json!({ "success": true, "data": rows })))
+    let pools = state.sites.pools();
+    let enriched: Vec<Value> = rows
+        .into_iter()
+        .map(|row| {
+            let live = pools.get(&row.host_code).and_then(|lb| {
+                let target_id = format!("{}:{}", row.backend_host.trim(), row.backend_port);
+                lb.health_snapshots().into_iter().find(|s| s.id == target_id)
+            });
+            let mut obj = serde_json::to_value(&row).unwrap_or_else(|_| json!({}));
+            if let Value::Object(ref mut map) = obj {
+                if let Some(snap) = live {
+                    map.insert("is_healthy".to_owned(), json!(snap.is_healthy));
+                    map.insert("health_state".to_owned(), json!(snap.state));
+                    map.insert("last_health_check".to_owned(), json!(snap.last_checked_at));
+                    map.insert("last_health_reason".to_owned(), json!(snap.last_reason));
+                    map.insert("live".to_owned(), json!(snap));
+                } else {
+                    // No live pool observation on this node: report unknown, never stale healthy.
+                    map.insert("health_state".to_owned(), json!("unknown"));
+                    map.insert("live".to_owned(), Value::Null);
+                }
+            }
+            obj
+        })
+        .collect();
+    Ok(Json(json!({ "success": true, "data": enriched })))
+}
+
+/// `GET /api/lb-backends/live` — read live in-memory pool health snapshots on this node.
+pub async fn list_lb_backends_live(
+    State(state): State<Arc<AppState>>,
+    Extension(access): Extension<Access>,
+    Query(filter): Query<HostCodeFilter>,
+) -> ApiResult<Json<Value>> {
+    let sites = access.sites();
+    let node_id = state
+        .cluster_state
+        .as_ref()
+        .map_or_else(|| "local".to_owned(), |c| c.node_id.clone());
+    let pools = state.sites.pools();
+    let entries: Vec<Value> = pools
+        .health_snapshots(filter.host_code.as_deref())
+        .into_iter()
+        .filter(|(hc, _)| sites.allows(hc))
+        .map(|(host_code, backends)| {
+            json!({
+                "node_id": node_id,
+                "host_code": host_code,
+                "backends": backends,
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "success": true, "data": entries })))
 }
 
 pub async fn create_lb_backend(
@@ -1620,41 +1879,124 @@ pub async fn upload_certificate(
     })))
 }
 
-/// Reload the TLS certificate index after a certificate write and say what
-/// the listeners serve now.
+/// Reload the TLS certificate index after a certificate write, attempt to
+/// start configured dynamic TLS/QUIC listeners if inactive, and report
+/// `cert_selected`, `listeners`, and `served` separately.
 ///
-/// `served` is true when the stored row now serves at least one name (or the
-/// default); a row another certificate outranks for every name it covers is
-/// stored and loaded but not served, and `reason` says which.
+/// `served` is `true` only when the certificate is selected in the index AND
+/// at least one configured TLS or QUIC listener is actually bound and listening.
 async fn activation(state: &AppState, source_id: &str) -> Value {
     let Some(certs) = &state.certs else {
         return json!({
+            "cert_selected": false,
             "served": false,
+            "listeners": null,
             "reason": "this process runs no TLS listener ([proxy] listen_addr_tls is empty and HTTP/3 is off)",
         });
     };
     let report = certs.reload_now().await;
     if let Some(reason) = report.failed(source_id) {
-        return json!({ "served": false, "reason": reason });
+        return json!({
+            "cert_selected": false,
+            "served": false,
+            "listeners": state.dynamic_listeners().map(|m| m.snapshot()),
+            "reason": reason,
+        });
     }
     let index = certs.store().snapshot();
-    let served = index.served().into_iter().find(|c| c.id == source_id);
-    served.map_or_else(
+    let selected = index.served().into_iter().find(|c| c.id == source_id);
+    let listener_snap = match state.dynamic_listeners() {
+        Some(mgr) => Some(mgr.ensure_started().await),
+        None => None,
+    };
+    let listener_active = listener_snap.as_ref().is_none_or(|s| s.any_listening);
+
+    selected.map_or_else(
         || {
             json!({
+                "cert_selected": false,
                 "served": false,
+                "listeners": listener_snap,
                 "reason": "another certificate is preferred for every name this one covers (one that expires \
-                           later, or a configured file)",
+                           later, is pinned, or is a configured file)",
             })
         },
         |cert| {
+            let served = listener_active;
+            let reason = if served {
+                None
+            } else {
+                Some(
+                    listener_snap
+                        .as_ref()
+                        .and_then(|s| s.tls_last_error.clone().or_else(|| s.quic_last_error.clone()))
+                        .unwrap_or_else(|| "certificate selected, but no TLS/QUIC listener is bound".to_owned()),
+                )
+            };
             json!({
-                "served": true,
+                "cert_selected": true,
+                "served": served,
+                "listeners": listener_snap,
                 "names": cert.covers,
                 "default": index.default_cert().is_some_and(|d| d.id == source_id),
+                "reason": reason,
             })
         },
     )
+}
+
+#[derive(Deserialize, Default)]
+pub struct RevokeCertificateRequest {
+    pub reason: Option<String>,
+}
+
+/// `POST /api/certificates/{id}/revoke` — revoke a certificate and immediately reload SNI index.
+pub async fn revoke_certificate(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+    body: Option<Json<RevokeCertificateRequest>>,
+) -> ApiResult<Json<Value>> {
+    let reason = body.and_then(|Json(r)| r.reason);
+    let revoked = state.db.revoke_certificate(id, reason.as_deref()).await?;
+    if !revoked {
+        return Err(ApiError::NotFound(format!(
+            "Certificate {id} not found or already revoked"
+        )));
+    }
+    if let Some(certs) = &state.certs {
+        certs.reload_now().await;
+    }
+    crate::cluster_policy::publish_kind(&state, waf_engine::PolicyKind::Certificates).await;
+    Ok(Json(
+        json!({ "success": true, "data": { "id": id, "status": "revoked" } }),
+    ))
+}
+
+/// `POST /api/certificates/{id}/pin` — pin an active certificate for its domain (rollback target).
+pub async fn pin_certificate(State(state): State<Arc<AppState>>, Path(id): Path<Uuid>) -> ApiResult<Json<Value>> {
+    let Some(cert) = state.db.pin_certificate(id).await? else {
+        return Err(ApiError::NotFound(format!(
+            "Active non-revoked certificate {id} not found"
+        )));
+    };
+    let act = activation(&state, &format!("store:{id}")).await;
+    crate::cluster_policy::publish_kind(&state, waf_engine::PolicyKind::Certificates).await;
+    Ok(Json(json!({ "success": true, "data": cert, "activation": act })))
+}
+
+/// `GET /api/system/upgrade-status` — live long-lived connection counts, drain
+/// state, and the most recent graceful-upgrade receipt.
+pub async fn upgrade_status(State(state): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
+    let connections = state.connections();
+    Ok(Json(json!({
+        "success": true,
+        "data": {
+            "connections": connections.snapshot(),
+            "limits": connections.limits(),
+            "last_upgrade": connections.last_upgrade_receipt(),
+            "listeners": state.dynamic_listeners().map(|m| m.snapshot()),
+        }
+    })))
 }
 
 pub async fn delete_certificate(State(state): State<Arc<AppState>>, Path(id): Path<Uuid>) -> ApiResult<Json<Value>> {
@@ -1863,6 +2205,9 @@ mod tests {
             updated_at: Utc::now(),
             rate_limit_json: None,
             challenge_json: None,
+            version: 1,
+            normalized_host: "example.com".to_string(),
+            conflict_group_id: None,
         }
     }
 
@@ -1967,6 +2312,9 @@ mod backend_projection_tests {
             updated_at: Utc::now(),
             rate_limit_json: None,
             challenge_json: None,
+            version: 1,
+            normalized_host: "shop.test".to_owned(),
+            conflict_group_id: None,
         }
     }
 
@@ -1981,20 +2329,25 @@ mod backend_projection_tests {
             weight,
             enabled,
             health_check_url: None,
-            health_check_interval_secs: 30,
+            health_check_interval_secs: 10,
             last_health_check: None,
             is_healthy: true,
+            probe_type: "tcp".to_owned(),
+            probe_timeout_ms: 5000,
+            healthy_threshold: 1,
+            unhealthy_threshold: 2,
+            expected_status_min: 200,
+            expected_status_max: 399,
+            health_state: "unknown".to_owned(),
+            last_health_reason: None,
+            version: 1,
             created_at: at,
             updated_at: at,
         }
     }
 
     fn backend(port: u16, weight: u32) -> BackendConfig {
-        BackendConfig {
-            host: "127.0.0.1".to_owned(),
-            port,
-            weight,
-        }
+        BackendConfig::simple("127.0.0.1", port, weight)
     }
 
     #[test]

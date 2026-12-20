@@ -13,10 +13,10 @@ use crate::models::{
     CreateSecurityEvent, CreateSemanticObservation, CreateSensitivePattern, CreateTunnel, CreateUrlRule,
     CreateWasmPlugin, CrowdSecConfigRow, CrowdSecDecisionRow, CrowdSecEventQuery, CrowdSecEventRow, CustomRule,
     GeoDistEntry, GeoStats, Host, HotlinkConfig, LabeledCount, LbBackend, NotificationConfig, NotificationLog,
-    PolicyHistoryRow, RefreshToken, RuleOverride, SecurityEvent, SecurityEventQuery, SemanticObservation,
-    SemanticObservationFilter, SemanticObservationQuery, SensitivePattern, StatsOverview, TimeSeriesPoint, TopEntry,
-    TunnelRow, UpdateBotPattern, UpdateCertificatePem, UpdateHost, UpdateLbBackend, UpdateNotificationConfig,
-    UpdateRuleOverride, UpsertCrowdSecConfig, UpsertHotlinkConfig, WasmPluginRow,
+    PolicyHistoryRow, RefreshToken, RouteMigrationConflict, RuleOverride, SecurityEvent, SecurityEventQuery,
+    SemanticObservation, SemanticObservationFilter, SemanticObservationQuery, SensitivePattern, StatsOverview,
+    TimeSeriesPoint, TopEntry, TunnelRow, UpdateBotPattern, UpdateCertificatePem, UpdateHost, UpdateLbBackend,
+    UpdateNotificationConfig, UpdateRuleOverride, UpsertCrowdSecConfig, UpsertHotlinkConfig, WasmPluginRow,
 };
 use crate::retention::{DEFAULT_DELETE_BATCH_SIZE, RetentionTable, prune_in_batches};
 use waf_common::LoadBalanceStrategy;
@@ -93,7 +93,7 @@ fn attack_event(host_code: &str, client_ip: &str, method: &str, path: &str, rule
 const HOST_COLUMNS: &str = "id, code, host, port, ssl, guard_status, remote_host, remote_port, \
      host(remote_ip) AS remote_ip, cert_file, key_file, remarks, start_status, exclude_url_log, \
      is_enable_load_balance, load_balance_stage, defense_json, log_only_mode, created_at, updated_at, \
-     rate_limit_json, challenge_json";
+     rate_limit_json, challenge_json, version, normalized_host, conflict_group_id";
 
 /// Column projection for every `attack_logs` read.
 ///
@@ -198,12 +198,96 @@ impl Database {
     // ─── Hosts ───────────────────────────────────────────────────────────────
 
     pub async fn list_hosts(&self) -> Result<Vec<Host>, StorageError> {
-        // `HOST_COLUMNS` is a fixed column-list constant, not caller input.
-        let sql = format!("SELECT {HOST_COLUMNS} FROM hosts ORDER BY created_at DESC");
+        // Deterministic oldest-first order ensures startup loading is reproducible across restarts.
+        let sql = format!("SELECT {HOST_COLUMNS} FROM hosts ORDER BY created_at ASC, id ASC");
         let rows = sqlx::query_as::<_, Host>(sqlx::AssertSqlSafe(sql))
             .fetch_all(&self.pool)
             .await?;
         Ok(rows)
+    }
+
+    pub async fn list_route_conflicts(&self) -> Result<Vec<RouteMigrationConflict>, StorageError> {
+        let rows = sqlx::query_as::<_, RouteMigrationConflict>(
+            "SELECT id, conflict_key, normalized_host, port, host_ids, host_codes, \
+                    resolution_status, chosen_host_id, resolved_by, resolved_at, created_at \
+             FROM route_migration_conflicts \
+             ORDER BY created_at DESC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    /// Resolve a migration route conflict by explicitly selecting `chosen_host_id`
+    /// to own the `(normalized_host, port)` route and deleting or archiving the
+    /// remaining duplicate rows as requested (`delete_others`).
+    pub async fn resolve_route_conflict(
+        &self,
+        conflict_id: Uuid,
+        chosen_host_id: Uuid,
+        resolved_by: &str,
+        delete_others: bool,
+    ) -> Result<Option<RouteMigrationConflict>, StorageError> {
+        let mut tx = self.pool.begin().await?;
+        let conflict: Option<RouteMigrationConflict> = sqlx::query_as(
+            "SELECT id, conflict_key, normalized_host, port, host_ids, host_codes, \
+                    resolution_status, chosen_host_id, resolved_by, resolved_at, created_at \
+             FROM route_migration_conflicts \
+             WHERE id = $1 FOR UPDATE",
+        )
+        .bind(conflict_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(conflict) = conflict else {
+            return Ok(None);
+        };
+        if !conflict.host_ids.contains(&chosen_host_id) {
+            return Err(StorageError::InvalidInput(
+                "chosen_host_id does not belong to this route conflict".to_owned(),
+            ));
+        }
+
+        if delete_others {
+            sqlx::query("DELETE FROM hosts WHERE conflict_group_id = $1 AND id <> $2")
+                .bind(conflict_id)
+                .bind(chosen_host_id)
+                .execute(&mut *tx)
+                .await?;
+        } else {
+            // Keep non-chosen rows parked with disabled status and unique conflict_group_id
+            // so no legacy record is silently dropped.
+            sqlx::query(
+                "UPDATE hosts SET start_status = FALSE, updated_at = NOW() \
+                 WHERE conflict_group_id = $1 AND id <> $2",
+            )
+            .bind(conflict_id)
+            .bind(chosen_host_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        sqlx::query(
+            "UPDATE hosts SET conflict_group_id = NULL, version = version + 1, updated_at = NOW() WHERE id = $1",
+        )
+        .bind(chosen_host_id)
+        .execute(&mut *tx)
+        .await?;
+
+        let updated: RouteMigrationConflict = sqlx::query_as(
+            "UPDATE route_migration_conflicts \
+             SET resolution_status = 'resolved', chosen_host_id = $2, resolved_by = $3, resolved_at = NOW() \
+             WHERE id = $1 \
+             RETURNING id, conflict_key, normalized_host, port, host_ids, host_codes, \
+                       resolution_status, chosen_host_id, resolved_by, resolved_at, created_at",
+        )
+        .bind(conflict_id)
+        .bind(chosen_host_id)
+        .bind(resolved_by)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(Some(updated))
     }
 
     pub async fn get_host(&self, id: Uuid) -> Result<Option<Host>, StorageError> {
@@ -227,6 +311,10 @@ impl Database {
     pub async fn create_host(&self, req: CreateHost) -> Result<Host, StorageError> {
         validate_remote_ip(req.remote_ip.as_deref())?;
         let defense = defense_json(req.defense_config.as_ref())?;
+        let normalized_host = waf_common::net::canonicalize_route_host(&req.host);
+        if normalized_host.is_empty() {
+            return Err(StorageError::InvalidInput("host must not be empty".to_owned()));
+        }
 
         let id = Uuid::new_v4();
         let code = Uuid::new_v4().to_string().replace('-', "")[..16].to_string();
@@ -234,20 +322,20 @@ impl Database {
 
         let sql = format!(
             "INSERT INTO hosts (
-                id, code, host, port, ssl, guard_status,
+                id, code, host, normalized_host, port, ssl, guard_status,
                 remote_host, remote_port, remote_ip, cert_file, key_file,
                 remarks, start_status, log_only_mode, defense_json,
-                is_enable_load_balance, load_balance_stage,
+                is_enable_load_balance, load_balance_stage, version,
                 created_at, updated_at
             ) VALUES (
-                $1, $2, $3, $4, $5, $6,
+                $1, $2, $3, $18, $4, $5, $6,
                 $7, $8, $9::inet, $10, $11,
                 $12, $13, $14, $15::jsonb,
-                false, $17,
+                false, $17, 1,
                 $16, $16
             ) RETURNING {HOST_COLUMNS}"
         );
-        let row = sqlx::query_as::<_, Host>(sqlx::AssertSqlSafe(sql))
+        let res = sqlx::query_as::<_, Host>(sqlx::AssertSqlSafe(sql))
             .bind(id)
             .bind(&code)
             .bind(&req.host)
@@ -265,8 +353,20 @@ impl Database {
             .bind(defense)
             .bind(now)
             .bind(req.load_balance_strategy.unwrap_or_default().stage())
+            .bind(&normalized_host)
             .fetch_one(&self.pool)
-            .await?;
+            .await;
+
+        let row = match res {
+            Ok(row) => row,
+            Err(sqlx::Error::Database(db_err)) if db_err.code().as_deref() == Some("23505") => {
+                return Err(StorageError::Conflict(format!(
+                    "A site already owns route {normalized_host}:{}",
+                    req.port
+                )));
+            }
+            Err(err) => return Err(err.into()),
+        };
 
         debug!("Created host: {} (code={})", req.host, code);
         Ok(row)
@@ -275,12 +375,17 @@ impl Database {
     pub async fn update_host(&self, id: Uuid, req: UpdateHost) -> Result<Option<Host>, StorageError> {
         validate_remote_ip(req.remote_ip.as_deref())?;
         let defense = defense_json(req.defense_config.as_ref())?;
+        let normalized_host = req.host.as_deref().map(waf_common::net::canonicalize_route_host);
+        if normalized_host.as_deref() == Some("") {
+            return Err(StorageError::InvalidInput("host must not be empty".to_owned()));
+        }
 
         let now = chrono::Utc::now();
 
         let sql = format!(
             "UPDATE hosts SET
                 host = COALESCE($2, host),
+                normalized_host = COALESCE($17, normalized_host),
                 port = COALESCE($3, port),
                 ssl = COALESCE($4, ssl),
                 guard_status = COALESCE($5, guard_status),
@@ -294,11 +399,13 @@ impl Database {
                 log_only_mode = COALESCE($13, log_only_mode),
                 defense_json = COALESCE($14::jsonb, defense_json),
                 updated_at = $15,
-                load_balance_stage = COALESCE($16, load_balance_stage)
+                load_balance_stage = COALESCE($16, load_balance_stage),
+                version = version + 1
             WHERE id = $1
+              AND ($18::bigint IS NULL OR version = $18)
             RETURNING {HOST_COLUMNS}"
         );
-        let row = sqlx::query_as::<_, Host>(sqlx::AssertSqlSafe(sql))
+        let res = sqlx::query_as::<_, Host>(sqlx::AssertSqlSafe(sql))
             .bind(id)
             .bind(req.host)
             .bind(req.port)
@@ -315,8 +422,26 @@ impl Database {
             .bind(defense)
             .bind(now)
             .bind(req.load_balance_strategy.map(LoadBalanceStrategy::stage))
+            .bind(&normalized_host)
+            .bind(req.expected_version)
             .fetch_optional(&self.pool)
-            .await?;
+            .await;
+
+        let row = match res {
+            Ok(row) => row,
+            Err(sqlx::Error::Database(db_err)) if db_err.code().as_deref() == Some("23505") => {
+                return Err(StorageError::Conflict(
+                    "Another site already owns this canonical host and port".to_owned(),
+                ));
+            }
+            Err(err) => return Err(err.into()),
+        };
+
+        if row.is_none() && req.expected_version.is_some() && self.get_host(id).await?.is_some() {
+            return Err(StorageError::Conflict(format!(
+                "Host {id} was modified concurrently; reload the latest version before retrying"
+            )));
+        }
 
         Ok(row)
     }
@@ -1226,10 +1351,12 @@ impl Database {
     }
 
     pub async fn update_certificate_pem(&self, params: &UpdateCertificatePem<'_>) -> Result<(), StorageError> {
+        let fingerprint = waf_common::operations::sha256_hex(params.cert_pem.as_bytes());
         sqlx::query(
             r"UPDATE certificates SET cert_pem=$2, key_pem=$3, chain_pem=$4,
                not_before=$5, not_after=$6, issuer=$7, subject=$8,
-               status='active', error_msg=NULL, updated_at=NOW() WHERE id=$1",
+               fingerprint_sha256=$9,
+               status='active', error_msg=NULL, version=version+1, updated_at=NOW() WHERE id=$1",
         )
         .bind(params.id)
         .bind(params.cert_pem)
@@ -1239,9 +1366,54 @@ impl Database {
         .bind(params.not_after)
         .bind(params.issuer)
         .bind(params.subject)
+        .bind(fingerprint)
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// Mark a certificate revoked so it is excluded from active SNI serving immediately.
+    pub async fn revoke_certificate(&self, id: Uuid, reason: Option<&str>) -> Result<bool, StorageError> {
+        let res = sqlx::query(
+            "UPDATE certificates \
+             SET status = 'revoked', revoked_at = NOW(), revoked_reason = $2, \
+                 pinned_active = FALSE, version = version + 1, updated_at = NOW() \
+             WHERE id = $1 AND revoked_at IS NULL",
+        )
+        .bind(id)
+        .bind(reason)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// Pin a non-revoked active certificate as the preferred active certificate
+    /// for its domain (rollback / explicit selection), unpinning siblings for the same domain.
+    pub async fn pin_certificate(&self, id: Uuid) -> Result<Option<Certificate>, StorageError> {
+        let mut tx = self.pool.begin().await?;
+        let target: Option<Certificate> = sqlx::query_as(
+            "SELECT * FROM certificates WHERE id = $1 AND revoked_at IS NULL AND status = 'active' FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(target) = target else {
+            return Ok(None);
+        };
+        sqlx::query("UPDATE certificates SET pinned_active = FALSE WHERE LOWER(domain) = LOWER($1) AND id <> $2")
+            .bind(&target.domain)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        let pinned: Certificate = sqlx::query_as(
+            "UPDATE certificates SET pinned_active = TRUE, version = version + 1, updated_at = NOW() \
+             WHERE id = $1 RETURNING *",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(Some(pinned))
     }
 
     pub async fn list_certificates_due_renewal(&self, days_before: i64) -> Result<Vec<Certificate>, StorageError> {
@@ -1901,23 +2073,73 @@ impl Database {
     }
 
     pub async fn upsert_hotlink_config(&self, req: UpsertHotlinkConfig) -> Result<HotlinkConfig, StorageError> {
+        let existing = self.get_hotlink_config(&req.host_code).await?;
+        if let Some(expected) = req.expected_version {
+            let current = existing.as_ref().map_or(0, |row| row.version);
+            if expected != current {
+                return Err(StorageError::Conflict(format!(
+                    "hotlink_config for {} has version {current}, expected {expected}",
+                    req.host_code
+                )));
+            }
+        }
+
+        // Preserve existing allowed_domains when the caller omits the field.
+        // Only clear an existing non-empty list when explicitly confirmed.
+        let existing_domains: Vec<String> = existing
+            .as_ref()
+            .and_then(|row| serde_json::from_value(row.allowed_domains.clone()).ok())
+            .unwrap_or_default();
+
+        let next_domains: Vec<String> = match req.allowed_domains {
+            None => existing_domains,
+            Some(ref list) if list.is_empty() && !existing_domains.is_empty() && !req.confirm_clear => {
+                return Err(StorageError::InvalidInput(
+                    "Clearing non-empty allowed_domains requires confirm_clear = true".to_owned(),
+                ));
+            }
+            Some(list) => list
+                .into_iter()
+                .map(|d| d.trim().to_ascii_lowercase())
+                .filter(|d| !d.is_empty())
+                .collect(),
+        };
+
+        let enabled = req
+            .enabled
+            .unwrap_or_else(|| existing.as_ref().is_none_or(|r| r.enabled));
+        let allow_empty_referer = req
+            .allow_empty_referer
+            .unwrap_or_else(|| existing.as_ref().is_none_or(|r| r.allow_empty_referer));
+        let redirect_url = req
+            .redirect_url
+            .or_else(|| existing.as_ref().and_then(|r| r.redirect_url.clone()));
+
         let id = Uuid::new_v4();
         let now = chrono::Utc::now();
-        let domains = serde_json::to_value(req.allowed_domains.unwrap_or_default())
-            .unwrap_or_else(|_| serde_json::Value::Array(vec![]));
+        let domains = serde_json::to_value(next_domains).unwrap_or_else(|_| serde_json::Value::Array(vec![]));
         let row = sqlx::query_as::<_, HotlinkConfig>(
-            r"INSERT INTO hotlink_configs (id, host_code, enabled, allow_empty_referer, allowed_domains, redirect_url, created_at, updated_at)
-               VALUES ($1,$2,$3,$4,$5,$6,$7,$7)
+            r"INSERT INTO hotlink_configs
+               (id, host_code, enabled, allow_empty_referer, allowed_domains, redirect_url, version, created_at, updated_at)
+               VALUES ($1,$2,$3,$4,$5,$6,1,$7,$7)
                ON CONFLICT (host_code) DO UPDATE SET
-                 enabled=EXCLUDED.enabled, allow_empty_referer=EXCLUDED.allow_empty_referer,
-                 allowed_domains=EXCLUDED.allowed_domains, redirect_url=EXCLUDED.redirect_url,
+                 enabled=EXCLUDED.enabled,
+                 allow_empty_referer=EXCLUDED.allow_empty_referer,
+                 allowed_domains=EXCLUDED.allowed_domains,
+                 redirect_url=EXCLUDED.redirect_url,
+                 version=hotlink_configs.version + 1,
                  updated_at=NOW()
-               RETURNING *"
+               RETURNING *",
         )
-        .bind(id).bind(&req.host_code).bind(req.enabled.unwrap_or(true))
-        .bind(req.allow_empty_referer.unwrap_or(true))
-        .bind(domains).bind(&req.redirect_url).bind(now)
-        .fetch_one(&self.pool).await?;
+        .bind(id)
+        .bind(&req.host_code)
+        .bind(enabled)
+        .bind(allow_empty_referer)
+        .bind(domains)
+        .bind(redirect_url)
+        .bind(now)
+        .fetch_one(&self.pool)
+        .await?;
         Ok(row)
     }
 
@@ -1945,17 +2167,45 @@ impl Database {
     pub async fn create_lb_backend(&self, req: CreateLbBackend) -> Result<LbBackend, StorageError> {
         let id = Uuid::new_v4();
         let now = chrono::Utc::now();
+        let probe_type = req
+            .probe_type
+            .as_deref()
+            .unwrap_or_else(|| {
+                if let Some(url) = req.health_check_url.as_deref().map(str::trim)
+                    && !url.is_empty()
+                {
+                    if url.starts_with("https://") { "https" } else { "http" }
+                } else {
+                    "tcp"
+                }
+            })
+            .to_ascii_lowercase();
         let row = sqlx::query_as::<_, LbBackend>(
             r"INSERT INTO lb_backends
-               (id, host_code, backend_host, backend_port, weight, enabled, health_check_url, health_check_interval_secs, created_at, updated_at)
-               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$9) RETURNING *"
+               (id, host_code, backend_host, backend_port, weight, enabled,
+                health_check_url, health_check_interval_secs,
+                probe_type, probe_timeout_ms, healthy_threshold, unhealthy_threshold,
+                expected_status_min, expected_status_max, health_state, version,
+                created_at, updated_at)
+               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'unknown',1,$15,$15) RETURNING *",
         )
-        .bind(id).bind(&req.host_code).bind(&req.backend_host).bind(req.backend_port)
-        .bind(req.weight.unwrap_or(1)).bind(req.enabled.unwrap_or(true))
+        .bind(id)
+        .bind(&req.host_code)
+        .bind(&req.backend_host)
+        .bind(req.backend_port)
+        .bind(req.weight.unwrap_or(1))
+        .bind(req.enabled.unwrap_or(true))
         .bind(&req.health_check_url)
-        .bind(req.health_check_interval_secs.unwrap_or(30))
+        .bind(req.health_check_interval_secs.unwrap_or(10))
+        .bind(probe_type)
+        .bind(req.probe_timeout_ms.unwrap_or(5000))
+        .bind(req.healthy_threshold.unwrap_or(1))
+        .bind(req.unhealthy_threshold.unwrap_or(2))
+        .bind(req.expected_status_min.unwrap_or(200))
+        .bind(req.expected_status_max.unwrap_or(399))
         .bind(now)
-        .fetch_one(&self.pool).await?;
+        .fetch_one(&self.pool)
+        .await?;
         Ok(row)
     }
 
@@ -1977,8 +2227,16 @@ impl Database {
                 enabled = COALESCE($5, enabled),
                 health_check_url = COALESCE($6, health_check_url),
                 health_check_interval_secs = COALESCE($7, health_check_interval_secs),
+                probe_type = COALESCE($8, probe_type),
+                probe_timeout_ms = COALESCE($9, probe_timeout_ms),
+                healthy_threshold = COALESCE($10, healthy_threshold),
+                unhealthy_threshold = COALESCE($11, unhealthy_threshold),
+                expected_status_min = COALESCE($12, expected_status_min),
+                expected_status_max = COALESCE($13, expected_status_max),
+                version = version + 1,
                 updated_at = NOW()
               WHERE id = $1
+                AND ($14::bigint IS NULL OR version = $14)
               RETURNING *",
         )
         .bind(id)
@@ -1988,8 +2246,20 @@ impl Database {
         .bind(req.enabled)
         .bind(req.health_check_url)
         .bind(req.health_check_interval_secs)
+        .bind(req.probe_type)
+        .bind(req.probe_timeout_ms)
+        .bind(req.healthy_threshold)
+        .bind(req.unhealthy_threshold)
+        .bind(req.expected_status_min)
+        .bind(req.expected_status_max)
+        .bind(req.expected_version)
         .fetch_optional(&self.pool)
         .await?;
+        if row.is_none() && req.expected_version.is_some() && self.get_lb_backend(id).await?.is_some() {
+            return Err(StorageError::Conflict(format!(
+                "Backend {id} was modified concurrently; reload before retrying"
+            )));
+        }
         Ok(row)
     }
 
@@ -2215,21 +2485,155 @@ impl Database {
 
     // ─── Phase 4: Statistics ──────────────────────────────────────────────────
 
-    pub async fn get_stats_overview(&self) -> Result<StatsOverview, StorageError> {
-        let total_blocked_logs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM attack_logs WHERE action = 'block'")
-            .fetch_one(&self.pool)
+    /// Persist a batch of per-host traffic deltas into the 60-second
+    /// `traffic_stats_buckets` table and update this node's heartbeat.
+    pub async fn flush_traffic_stats_buckets(
+        &self,
+        node_id: &str,
+        bucket_start: DateTime<Utc>,
+        deltas: &[waf_common::metrics::HostTrafficDelta],
+    ) -> Result<(), StorageError> {
+        let mut tx = self.pool.begin().await?;
+        for delta in deltas {
+            sqlx::query(
+                "INSERT INTO traffic_stats_buckets ( \
+                    node_id, host_code, bucket_start, bucket_secs, \
+                    total_requests, allowed_requests, blocked_requests, challenged_requests, \
+                    cached_requests, error_requests, early_terminated_requests, \
+                    protocol_h1, protocol_h2, protocol_h3, updated_at \
+                 ) VALUES ($1,$2,$3,60,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,NOW()) \
+                 ON CONFLICT (node_id, host_code, bucket_start, bucket_secs) DO UPDATE SET \
+                    total_requests = traffic_stats_buckets.total_requests + EXCLUDED.total_requests, \
+                    allowed_requests = traffic_stats_buckets.allowed_requests + EXCLUDED.allowed_requests, \
+                    blocked_requests = traffic_stats_buckets.blocked_requests + EXCLUDED.blocked_requests, \
+                    challenged_requests = traffic_stats_buckets.challenged_requests + EXCLUDED.challenged_requests, \
+                    cached_requests = traffic_stats_buckets.cached_requests + EXCLUDED.cached_requests, \
+                    error_requests = traffic_stats_buckets.error_requests + EXCLUDED.error_requests, \
+                    early_terminated_requests = traffic_stats_buckets.early_terminated_requests + EXCLUDED.early_terminated_requests, \
+                    protocol_h1 = traffic_stats_buckets.protocol_h1 + EXCLUDED.protocol_h1, \
+                    protocol_h2 = traffic_stats_buckets.protocol_h2 + EXCLUDED.protocol_h2, \
+                    protocol_h3 = traffic_stats_buckets.protocol_h3 + EXCLUDED.protocol_h3, \
+                    updated_at = NOW()",
+            )
+            .bind(node_id)
+            .bind(&delta.host_code)
+            .bind(bucket_start)
+            .bind(i64::try_from(delta.total_requests).unwrap_or(i64::MAX))
+            .bind(i64::try_from(delta.allowed_requests).unwrap_or(i64::MAX))
+            .bind(i64::try_from(delta.blocked_requests).unwrap_or(i64::MAX))
+            .bind(i64::try_from(delta.challenged_requests).unwrap_or(i64::MAX))
+            .bind(i64::try_from(delta.cached_requests).unwrap_or(i64::MAX))
+            .bind(i64::try_from(delta.error_requests).unwrap_or(i64::MAX))
+            .bind(i64::try_from(delta.early_terminated_requests).unwrap_or(i64::MAX))
+            .bind(i64::try_from(delta.protocol_h1).unwrap_or(i64::MAX))
+            .bind(i64::try_from(delta.protocol_h2).unwrap_or(i64::MAX))
+            .bind(i64::try_from(delta.protocol_h3).unwrap_or(i64::MAX))
+            .execute(&mut *tx)
             .await?;
+        }
+        sqlx::query(
+            "INSERT INTO traffic_stats_heartbeats (node_id, started_at, last_flush_at, last_flush_error, dropped_flushes) \
+             VALUES ($1, NOW(), NOW(), NULL, 0) \
+             ON CONFLICT (node_id) DO UPDATE SET last_flush_at = NOW(), last_flush_error = NULL",
+        )
+        .bind(node_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Aggregate persisted gateway request completions over the last `hours`.
+    pub async fn get_traffic_window_summary(
+        &self,
+        hours: i64,
+        host_code: Option<&str>,
+    ) -> Result<crate::models::TrafficWindowSummary, StorageError> {
+        use sqlx::Row as _;
+
+        let clamped_hours = hours.clamp(1, 720);
+        let since = Utc::now() - chrono::Duration::hours(clamped_hours);
+        let row = sqlx::query(
+            "SELECT \
+                COALESCE(SUM(total_requests), 0)::bigint AS total_requests, \
+                COALESCE(SUM(allowed_requests), 0)::bigint AS allowed_requests, \
+                COALESCE(SUM(blocked_requests), 0)::bigint AS blocked_requests, \
+                COALESCE(SUM(challenged_requests), 0)::bigint AS challenged_requests, \
+                COALESCE(SUM(cached_requests), 0)::bigint AS cached_requests, \
+                COALESCE(SUM(error_requests), 0)::bigint AS error_requests, \
+                COALESCE(SUM(early_terminated_requests), 0)::bigint AS early_terminated_requests, \
+                COALESCE(SUM(protocol_h1), 0)::bigint AS protocol_h1, \
+                COALESCE(SUM(protocol_h2), 0)::bigint AS protocol_h2, \
+                COALESCE(SUM(protocol_h3), 0)::bigint AS protocol_h3, \
+                COUNT(*)::bigint AS buckets_present \
+             FROM traffic_stats_buckets \
+             WHERE bucket_start >= $1 \
+               AND ($2::text IS NULL OR host_code = $2)",
+        )
+        .bind(since)
+        .bind(host_code)
+        .fetch_one(&self.pool)
+        .await?;
+
+        let hb = sqlx::query(
+            "SELECT MAX(last_flush_at) AS last_flush_at, \
+                    MAX(last_flush_error) AS last_flush_error, \
+                    COALESCE(SUM(dropped_flushes), 0)::bigint AS dropped_flushes \
+             FROM traffic_stats_heartbeats",
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+
+        let (last_flush_at, last_flush_error, dropped_flushes): (Option<DateTime<Utc>>, Option<String>, i64) = hb
+            .map_or((None, None, 0), |h| {
+                (
+                    h.get("last_flush_at"),
+                    h.get("last_flush_error"),
+                    h.get("dropped_flushes"),
+                )
+            });
+        let missing_windows = dropped_flushes > 0 || last_flush_error.is_some();
+
+        Ok(crate::models::TrafficWindowSummary {
+            hours: clamped_hours,
+            total_requests: u64::try_from(row.get::<i64, _>("total_requests")).unwrap_or(0),
+            allowed_requests: u64::try_from(row.get::<i64, _>("allowed_requests")).unwrap_or(0),
+            blocked_requests: u64::try_from(row.get::<i64, _>("blocked_requests")).unwrap_or(0),
+            challenged_requests: u64::try_from(row.get::<i64, _>("challenged_requests")).unwrap_or(0),
+            cached_requests: u64::try_from(row.get::<i64, _>("cached_requests")).unwrap_or(0),
+            error_requests: u64::try_from(row.get::<i64, _>("error_requests")).unwrap_or(0),
+            early_terminated_requests: u64::try_from(row.get::<i64, _>("early_terminated_requests")).unwrap_or(0),
+            protocol_h1: u64::try_from(row.get::<i64, _>("protocol_h1")).unwrap_or(0),
+            protocol_h2: u64::try_from(row.get::<i64, _>("protocol_h2")).unwrap_or(0),
+            protocol_h3: u64::try_from(row.get::<i64, _>("protocol_h3")).unwrap_or(0),
+            buckets_present: row.get("buckets_present"),
+            missing_windows,
+            last_flush_at,
+            last_flush_error,
+        })
+    }
+
+    pub async fn get_stats_overview(&self) -> Result<StatsOverview, StorageError> {
+        use sqlx::Row as _;
+
+        // Use security_events for audit-event block counts rather than summing
+        // attack_logs + security_events (which double-counted blocked events).
         let total_blocked_events: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM security_events WHERE action = 'block'")
                 .fetch_one(&self.pool)
                 .await?;
-        let total_blocked = total_blocked_logs + total_blocked_events;
-
-        let total_allowed: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM attack_logs WHERE action = 'allow'")
-            .fetch_one(&self.pool)
-            .await?;
-
-        let total_requests = total_blocked + total_allowed;
+        let bucket_totals = sqlx::query(
+            "SELECT COALESCE(SUM(total_requests), 0)::bigint AS total_requests, \
+                    COALESCE(SUM(allowed_requests), 0)::bigint AS allowed_requests, \
+                    COALESCE(SUM(blocked_requests), 0)::bigint AS blocked_requests \
+             FROM traffic_stats_buckets",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        let total_requests: i64 = bucket_totals.get("total_requests");
+        let total_allowed: i64 = bucket_totals.get("allowed_requests");
+        let bucket_blocked: i64 = bucket_totals.get("blocked_requests");
+        let total_blocked = bucket_blocked.max(total_blocked_events);
 
         let hosts_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM hosts")
             .fetch_one(&self.pool)

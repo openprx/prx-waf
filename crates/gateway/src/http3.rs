@@ -429,20 +429,25 @@ impl Http3Service {
 ///
 /// Every request goes through the same WAF inspection pipeline and per-host
 /// routing as HTTP/1.1 traffic handled by Pingora; see [`Http3Service`].
+/// Maximum buffered upstream response size when pre-header inspection is active.
+const MAX_H3_BUFFERED_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Explicit response buffering policy for HTTP/3 forwarding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResponseBufferPolicy {
+    /// Forward headers immediately and stream body chunks incrementally (SSE and standard streams).
+    StreamingWindow,
+    /// Buffer up to `max_bytes` before headers so enforce-mode response rules can return 403 cleanly.
+    BufferedBeforeHeaders { max_bytes: usize },
+}
+
+/// Start the HTTP/3 server on `listen_addr` using Quinn + h3.
 pub async fn start_http3_server(
     listen_addr: SocketAddr,
     certs: Arc<dyn rustls::server::ResolvesServerCert>,
     service: Http3Service,
 ) -> anyhow::Result<()> {
     let timeouts = service.upstream_timeouts;
-    // `AppConfig::validate` refuses a stage reqwest cannot enforce while
-    // HTTP/3 is on; a caller that builds the service by hand is refused here.
-    if let Some(stage) = timeouts.reqwest_unenforced() {
-        anyhow::bail!(
-            "[proxy.upstream_timeouts] {stage} cannot be enforced on HTTP/3 (the forwarder has no per-write \
-             timer); see docs/protocol-matrix.md"
-        );
-    }
     if !timeouts.is_unlimited() {
         info!("HTTP/3 upstream timeouts: {}", timeouts.reqwest_summary());
     }
@@ -455,14 +460,42 @@ pub async fn start_http3_server(
     let endpoint = quinn::Endpoint::server(server_config, listen_addr).context("failed to bind QUIC endpoint")?;
 
     info!("HTTP/3 listener on {}", listen_addr);
+    serve_http3_endpoint(endpoint, service, None).await;
+    Ok(())
+}
 
+/// Serve an already-bound QUIC endpoint with optional graceful drain (`GOAWAY`).
+pub async fn serve_http3_endpoint(
+    endpoint: quinn::Endpoint,
+    service: Http3Service,
+    mut drain_rx: Option<tokio::sync::watch::Receiver<bool>>,
+) {
     let service = Arc::new(service);
-    while let Some(incoming) = endpoint.accept().await {
+    loop {
+        let incoming = match drain_rx.as_mut() {
+            Some(rx) => {
+                tokio::select! {
+                    inc = endpoint.accept() => inc,
+                    _ = rx.changed() => {
+                        if *rx.borrow() {
+                            info!("HTTP/3 listener received graceful drain signal; stopping accept");
+                            break;
+                        }
+                        continue;
+                    }
+                }
+            }
+            None => endpoint.accept().await,
+        };
+        let Some(incoming) = incoming else {
+            break;
+        };
         let service = Arc::clone(&service);
+        let conn_drain = drain_rx.clone();
         tokio::spawn(async move {
             match incoming.await {
                 Ok(conn) => {
-                    if let Err(e) = handle_quic_connection(conn, service).await {
+                    if let Err(e) = handle_quic_connection(conn, service, conn_drain).await {
                         warn!("HTTP/3 connection error: {}", peer_error_text(&e));
                     }
                 }
@@ -470,12 +503,15 @@ pub async fn start_http3_server(
             }
         });
     }
-
-    Ok(())
+    endpoint.wait_idle().await;
 }
 
 /// Handle a single QUIC connection — serve all HTTP/3 requests on it.
-async fn handle_quic_connection(conn: quinn::Connection, service: Arc<Http3Service>) -> anyhow::Result<()> {
+async fn handle_quic_connection(
+    conn: quinn::Connection,
+    service: Arc<Http3Service>,
+    mut drain_rx: Option<tokio::sync::watch::Receiver<bool>>,
+) -> anyhow::Result<()> {
     let peer = conn.remote_address();
     debug!(%peer, "HTTP/3 connection accepted");
     // The bare canonical address every other HTTP/3 refusal logs as `ip=`.
@@ -494,7 +530,22 @@ async fn handle_quic_connection(conn: quinn::Connection, service: Arc<Http3Servi
     )?);
 
     loop {
-        match server_conn.accept().await {
+        let next = match drain_rx.as_mut() {
+            Some(rx) => {
+                tokio::select! {
+                    res = server_conn.accept() => res,
+                    _ = rx.changed() => {
+                        if *rx.borrow() {
+                            let _ = server_conn.shutdown(0).await;
+                            break;
+                        }
+                        continue;
+                    }
+                }
+            }
+            None => server_conn.accept().await,
+        };
+        match next {
             Ok(Some(resolver)) => {
                 let clients = Arc::clone(&clients);
                 let service = Arc::clone(&service);
@@ -716,10 +767,19 @@ where
 /// default, the response series existing only when a header went out, the shared
 /// host table — is exactly where a divergence from HTTP/1.1 would hide.
 fn record_h3_outcome(outcome: &H3Outcome, started: Option<std::time::Instant>) {
+    let action = outcome.action.unwrap_or(RequestAction::Allow);
+    metrics::record_traffic_completion(
+        "",
+        action,
+        metrics::TrafficProtocol::Http3,
+        outcome.status,
+        false,
+        outcome.status.is_none(),
+    );
     if !metrics::enabled() {
         return;
     }
-    metrics::record_request(outcome.host, outcome.action.unwrap_or(RequestAction::Allow));
+    metrics::record_request(outcome.host, action);
     if let Some(status) = outcome.status {
         metrics::record_response(outcome.host, status);
     }
@@ -1244,91 +1304,179 @@ where
     // ── Relay the upstream response (status + headers + body) ───────────────
     let status = http::StatusCode::from_u16(resp.status().as_u16()).context("invalid upstream status")?;
     let upstream_headers = resp.headers().clone();
-    // A `read_ms` expiry mid-body lands here. Answer it the same way as a
-    // failed send — one 502, one record — rather than dropping the stream with
-    // no response at all.
-    let body_bytes = match resp.bytes().await {
-        Ok(b) => b,
-        Err(e) => {
-            log_upstream_failure(e, &request_ctx.host, &target, "response body");
-            return respond_simple(
-                &mut stream,
-                http::StatusCode::BAD_GATEWAY,
-                "text/plain; charset=utf-8",
-                Bytes::from_static(b"Bad Gateway"),
-                outcome,
-            )
-            .await;
+    let is_sse = upstream_headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("text/event-stream"));
+    let has_response_checks = !service.response_checks.is_empty();
+    let buffer_policy = if is_sse || !has_response_checks {
+        ResponseBufferPolicy::StreamingWindow
+    } else {
+        ResponseBufferPolicy::BufferedBeforeHeaders {
+            max_bytes: MAX_H3_BUFFERED_RESPONSE_BYTES,
         }
     };
+    let write_timeout = service.upstream_timeouts.write;
 
-    // The pool slot is held until the upstream exchange is over, as the
-    // Pingora path holds it until `logging`.
-    drop(upstream);
+    match buffer_policy {
+        ResponseBufferPolicy::StreamingWindow => {
+            let mut builder = http::Response::builder().status(status);
+            for (name, value) in &upstream_headers {
+                let key = name.as_str();
+                if is_hop_by_hop(key) {
+                    continue;
+                }
+                builder = builder.header(key, value.as_bytes());
+            }
+            let response = builder
+                .body(())
+                .map_err(|e| anyhow::anyhow!("failed to build H3 streaming response: {e}"))?;
+            stream.send_response(response).await.context("h3 send_response")?;
+            outcome.status = Some(status.as_u16());
 
-    // ── Response-phase detectors, over the buffered response ────────────────
-    // The same checks, gate and windows as the Pingora path. The body is
-    // already whole here, so an enforce-mode finding is always a real 403
-    // with nothing of the response sent, where the Pingora path can only cut a
-    // response whose head has already gone out.
-    if let Some(finding) = inspect_buffered_response(
-        &service.response_checks,
-        &service.response_policy,
-        &request_ctx,
-        status.as_u16(),
-        &upstream_headers,
-        &body_bytes,
-    ) {
-        warn!(
-            "WAF blocked upstream response: rule={} phase={} status={} ip={} host={} path={} detail={}",
-            finding.rule_name,
-            finding.phase,
-            status.as_u16(),
-            request_ctx.client_ip,
-            request_ctx.host,
-            excerpt(&request_ctx.path),
-            finding.detail,
-        );
-        return respond_simple(
-            &mut stream,
-            http::StatusCode::FORBIDDEN,
-            "text/html; charset=utf-8",
-            Bytes::from_static(b"Access Denied"),
-            outcome,
-        )
-        .await;
-    }
+            let mut resp = resp;
+            let mut cache_accum = if service.cache.is_some() && cache_key.is_some() && !is_sse {
+                Some(bytes::BytesMut::new())
+            } else {
+                None
+            };
+            while let Some(chunk) = resp.chunk().await.transpose() {
+                let chunk = match chunk {
+                    Ok(c) => c,
+                    Err(e) => {
+                        log_upstream_failure(e, &request_ctx.host, &target, "streaming response body");
+                        drop(upstream);
+                        return Ok(());
+                    }
+                };
+                if chunk.is_empty() {
+                    continue;
+                }
+                if let Some(ref mut buf) = cache_accum {
+                    if buf.len().saturating_add(chunk.len()) <= MAX_H3_BUFFERED_RESPONSE_BYTES {
+                        buf.extend_from_slice(&chunk);
+                    } else {
+                        cache_accum = None;
+                    }
+                }
+                let send_res = match write_timeout {
+                    Some(limit) if !is_sse => tokio::time::timeout(limit, stream.send_data(chunk))
+                        .await
+                        .map_err(|_| anyhow::anyhow!("h3 response write timed out after {}ms", limit.as_millis()))?,
+                    _ => stream.send_data(chunk).await,
+                };
+                if let Err(e) = send_res {
+                    // Client cancelled or reset the stream: drop upstream immediately.
+                    debug!(error = %e, "H3 downstream stream closed; aborting upstream response");
+                    drop(resp);
+                    drop(upstream);
+                    return Ok(());
+                }
+            }
+            drop(upstream);
+            stream.finish().await.context("h3 finish")?;
 
-    let mut builder = http::Response::builder().status(status);
-    for (name, value) in &upstream_headers {
-        let key = name.as_str();
-        // Drop hop-by-hop and length/framing headers; we set content-length
-        // from the buffered body ourselves.
-        if is_hop_by_hop(key) || key.eq_ignore_ascii_case("content-length") {
-            continue;
+            if let (Some(cache), Some(key), Some(buf)) = (&service.cache, cache_key, cache_accum) {
+                store_response(cache, key, status.as_u16(), &upstream_headers, buf.freeze()).await;
+            }
+            Ok(())
         }
-        builder = builder.header(key, value.as_bytes());
-    }
-    let response = builder
-        .header("content-length", body_bytes.len().to_string())
-        .body(())
-        .map_err(|e| anyhow::anyhow!("failed to build H3 response: {e}"))?;
+        ResponseBufferPolicy::BufferedBeforeHeaders { max_bytes } => {
+            let mut resp = resp;
+            let mut body_buf = bytes::BytesMut::new();
+            while let Some(chunk_res) = resp.chunk().await.transpose() {
+                let chunk = match chunk_res {
+                    Ok(c) => c,
+                    Err(e) => {
+                        log_upstream_failure(e, &request_ctx.host, &target, "response body");
+                        drop(upstream);
+                        return respond_simple(
+                            &mut stream,
+                            http::StatusCode::BAD_GATEWAY,
+                            "text/plain; charset=utf-8",
+                            Bytes::from_static(b"Bad Gateway"),
+                            outcome,
+                        )
+                        .await;
+                    }
+                };
+                if body_buf.len().saturating_add(chunk.len()) > max_bytes {
+                    drop(resp);
+                    drop(upstream);
+                    return respond_simple(
+                        &mut stream,
+                        http::StatusCode::BAD_GATEWAY,
+                        "text/plain; charset=utf-8",
+                        Bytes::from_static(b"Upstream response exceeded pre-header inspection buffer bound"),
+                        outcome,
+                    )
+                    .await;
+                }
+                body_buf.extend_from_slice(&chunk);
+            }
+            let body_bytes = body_buf.freeze();
+            drop(upstream);
 
-    stream.send_response(response).await.context("h3 send_response")?;
-    // The upstream's status, not this handler's — an origin 500 relayed intact
-    // must show up as a 5xx even though the WAF's own decision was an allow.
-    outcome.status = Some(status.as_u16());
-    if !body_bytes.is_empty() {
-        stream.send_data(body_bytes.clone()).await.context("h3 send_data")?;
-    }
-    stream.finish().await.context("h3 finish")?;
+            if let Some(finding) = inspect_buffered_response(
+                &service.response_checks,
+                &service.response_policy,
+                &request_ctx,
+                status.as_u16(),
+                &upstream_headers,
+                &body_bytes,
+            ) {
+                warn!(
+                    "WAF blocked upstream response: rule={} phase={} status={} ip={} host={} path={} detail={}",
+                    finding.rule_name,
+                    finding.phase,
+                    status.as_u16(),
+                    request_ctx.client_ip,
+                    request_ctx.host,
+                    excerpt(&request_ctx.path),
+                    finding.detail,
+                );
+                return respond_simple(
+                    &mut stream,
+                    http::StatusCode::FORBIDDEN,
+                    "text/html; charset=utf-8",
+                    Bytes::from_static(b"Access Denied"),
+                    outcome,
+                )
+                .await;
+            }
 
-    // ── Store in the shared cache, after the client has its answer ──────────
-    if let (Some(cache), Some(key)) = (&service.cache, cache_key) {
-        store_response(cache, key, status.as_u16(), &upstream_headers, body_bytes).await;
-    }
+            let mut builder = http::Response::builder().status(status);
+            for (name, value) in &upstream_headers {
+                let key = name.as_str();
+                if is_hop_by_hop(key) || key.eq_ignore_ascii_case("content-length") {
+                    continue;
+                }
+                builder = builder.header(key, value.as_bytes());
+            }
+            let response = builder
+                .header("content-length", body_bytes.len().to_string())
+                .body(())
+                .map_err(|e| anyhow::anyhow!("failed to build H3 response: {e}"))?;
 
-    Ok(())
+            stream.send_response(response).await.context("h3 send_response")?;
+            outcome.status = Some(status.as_u16());
+            if !body_bytes.is_empty() {
+                match write_timeout {
+                    Some(limit) => tokio::time::timeout(limit, stream.send_data(body_bytes.clone()))
+                        .await
+                        .map_err(|_| anyhow::anyhow!("h3 response write timed out"))?
+                        .context("h3 send_data")?,
+                    None => stream.send_data(body_bytes.clone()).await.context("h3 send_data")?,
+                }
+            }
+            stream.finish().await.context("h3 finish")?;
+
+            if let (Some(cache), Some(key)) = (&service.cache, cache_key) {
+                store_response(cache, key, status.as_u16(), &upstream_headers, body_bytes).await;
+            }
+            Ok(())
+        }
+    }
 }
 
 /// The cache key of an HTTP/3 request to an opted-in site, or `None` when it

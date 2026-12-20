@@ -120,6 +120,7 @@ async fn update_changes_remote_ip() {
         log_only_mode: None,
         defense_config: None,
         load_balance_strategy: None,
+        ..Default::default()
     };
     let updated = db
         .update_host(created.id, update)

@@ -712,6 +712,7 @@ fn unresolvable_backends_are_skipped_live_and_after_a_restart() -> TestResult {
         enabled: Some(true),
         health_check_url: None,
         health_check_interval_secs: None,
+        ..Default::default()
     }))?;
     let outcome = rt.block_on(sites.apply_db_site(&db, &code))?;
     assert!(outcome.applied, "{outcome:?}");
@@ -730,11 +731,7 @@ fn unresolvable_backends_are_skipped_live_and_after_a_restart() -> TestResult {
         remote_host: "origin.invalid".into(),
         remote_port: 8080,
         is_enable_load_balance: true,
-        backends: vec![waf_common::BackendConfig {
-            host: "pool.invalid".into(),
-            port: 8080,
-            weight: 1,
-        }],
+        backends: vec![waf_common::BackendConfig::simple("pool.invalid", 8080, 1)],
         ..HostConfig::default()
     };
     let sites = Arc::new(SiteRuntime::with_health_interval(

@@ -11,6 +11,7 @@ waf-engine = { path = "../waf-engine" }
 waf-storage = { path = "../waf-storage" }
 tokio = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }
 async-trait = { workspace = true }
@@ -28,6 +29,10 @@ rcgen = { workspace = true }
 moka = { workspace = true }
 quinn = { workspace = true }
 rustls = { workspace = true }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+hyper = { version = "1", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["server-auto", "tokio"] }
+http-body-util = "0.1"
 h3 = { workspace = true }
 h3-quinn = { workspace = true }
 sha2 = { workspace = true }

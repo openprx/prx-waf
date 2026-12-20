@@ -749,6 +749,7 @@ pub struct CertReloader {
     /// sources (B08). Empty on a standalone node and on the Main.
     cluster: parking_lot::RwLock<Vec<ClusterCertificate>>,
     memory: tokio::sync::Mutex<ReloadMemory>,
+    dirty: std::sync::atomic::AtomicBool,
     wake: tokio::sync::Notify,
     /// Warn this many days before a served certificate expires.
     warn_days: i64,
@@ -761,6 +762,7 @@ impl CertReloader {
             sources,
             cluster: parking_lot::RwLock::new(Vec::new()),
             memory: tokio::sync::Mutex::new(ReloadMemory::default()),
+            dirty: std::sync::atomic::AtomicBool::new(false),
             wake: tokio::sync::Notify::new(),
             warn_days: warn_days.max(0),
         })
@@ -805,23 +807,28 @@ impl CertReloader {
 
     /// Ask the background task for a reload without waiting for it.
     pub fn request_reload(&self) {
+        self.dirty.store(true, std::sync::atomic::Ordering::Release);
         self.wake.notify_one();
     }
 
     /// Reload every `interval` (never when `None`) and whenever
-    /// [`Self::request_reload`] is called.
+    /// [`Self::request_reload`] is called, coalescing rapid requests so no
+    /// reload trigger is ever lost while an earlier reload is in flight.
     pub fn spawn(self: &Arc<Self>, interval: Option<Duration>) -> tokio::task::JoinHandle<()> {
         let me = Arc::clone(self);
         tokio::spawn(async move {
             loop {
-                match interval {
-                    Some(every) => {
-                        tokio::select! {
-                            () = tokio::time::sleep(every) => {}
-                            () = me.wake.notified() => {}
+                if !me.dirty.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                    match interval {
+                        Some(every) => {
+                            tokio::select! {
+                                () = tokio::time::sleep(every) => {}
+                                () = me.wake.notified() => {}
+                            }
                         }
+                        None => me.wake.notified().await,
                     }
-                    None => me.wake.notified().await,
+                    me.dirty.store(false, std::sync::atomic::Ordering::Release);
                 }
                 me.reload_now().await;
             }

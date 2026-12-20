@@ -38,11 +38,7 @@ fn site(remote_host: &str, remote_port: u16) -> Arc<HostConfig> {
 }
 
 fn backend(host: &str, port: u16) -> BackendConfig {
-    BackendConfig {
-        host: host.to_owned(),
-        port,
-        weight: 1,
-    }
+    BackendConfig::simple(host, port, 1)
 }
 
 /// A gateway serving `site`, with `pool` as its load-balanced pool when given.

@@ -689,6 +689,8 @@ pub struct GatewayCtx {
     /// Whether the captured upstream response is eligible to be stored (set in
     /// the response-header phase, before body accumulation).
     pub cache_store: bool,
+    /// Whether this request was answered directly from the response cache.
+    pub cache_hit: bool,
     /// Accumulated upstream response body for the pending cache store.
     pub cache_body: BytesMut,
     // ── Response-phase WAF ─────────────────────────────────────────────────────

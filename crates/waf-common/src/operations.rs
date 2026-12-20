@@ -313,6 +313,14 @@ pub fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
+/// Compute the lowercase hex SHA-256 digest of raw bytes.
+#[must_use]
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex_encode(&hasher.finalize())
+}
+
 /// Compute a deterministic SHA-256 hex digest of any JSON value with object
 /// keys sorted recursively.
 #[must_use]

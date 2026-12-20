@@ -118,6 +118,9 @@ fn stored_host(defense_json: Option<Value>) -> Host {
         updated_at: Utc::now(),
         rate_limit_json: None,
         challenge_json: None,
+        version: 1,
+        normalized_host: "example.com".to_owned(),
+        conflict_group_id: None,
     }
 }
 

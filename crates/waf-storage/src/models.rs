@@ -37,6 +37,38 @@ pub struct Host {
     /// Served through `GET /api/challenge/{host_code}`.
     #[serde(skip_serializing, default)]
     pub challenge_json: Option<serde_json::Value>,
+    /// Optimistic concurrency version incremented on every host write.
+    #[sqlx(default)]
+    #[serde(default = "first_version_i64")]
+    pub version: i64,
+    /// Canonical lowercase route hostname without trailing dot.
+    #[sqlx(default)]
+    #[serde(default)]
+    pub normalized_host: String,
+    /// Non-null when this legacy row belongs to an unresolved migration route conflict.
+    #[sqlx(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict_group_id: Option<Uuid>,
+}
+
+const fn first_version_i64() -> i64 {
+    1
+}
+
+/// Persisted duplicate-route conflict detected during migration from older schemas.
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct RouteMigrationConflict {
+    pub id: Uuid,
+    pub conflict_key: String,
+    pub normalized_host: String,
+    pub port: i32,
+    pub host_ids: Vec<Uuid>,
+    pub host_codes: Vec<String>,
+    pub resolution_status: String,
+    pub chosen_host_id: Option<Uuid>,
+    pub resolved_by: Option<String>,
+    pub resolved_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
 }
 
 /// IP allowlist entry
@@ -313,6 +345,9 @@ pub struct HotlinkConfig {
     pub allow_empty_referer: bool,
     pub allowed_domains: serde_json::Value,
     pub redirect_url: Option<String>,
+    #[sqlx(default)]
+    #[serde(default = "first_version_i64")]
+    pub version: i64,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -330,8 +365,57 @@ pub struct LbBackend {
     pub health_check_interval_secs: i32,
     pub last_health_check: Option<DateTime<Utc>>,
     pub is_healthy: bool,
+    #[sqlx(default)]
+    #[serde(default = "default_probe_type_str")]
+    pub probe_type: String,
+    #[sqlx(default)]
+    #[serde(default = "default_probe_timeout_i32")]
+    pub probe_timeout_ms: i32,
+    #[sqlx(default)]
+    #[serde(default = "default_healthy_threshold_i32")]
+    pub healthy_threshold: i32,
+    #[sqlx(default)]
+    #[serde(default = "default_unhealthy_threshold_i32")]
+    pub unhealthy_threshold: i32,
+    #[sqlx(default)]
+    #[serde(default = "default_expected_status_min_i32")]
+    pub expected_status_min: i32,
+    #[sqlx(default)]
+    #[serde(default = "default_expected_status_max_i32")]
+    pub expected_status_max: i32,
+    #[sqlx(default)]
+    #[serde(default = "default_health_state_str")]
+    pub health_state: String,
+    #[sqlx(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_health_reason: Option<String>,
+    #[sqlx(default)]
+    #[serde(default = "first_version_i64")]
+    pub version: i64,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+fn default_probe_type_str() -> String {
+    "tcp".to_owned()
+}
+fn default_health_state_str() -> String {
+    "unknown".to_owned()
+}
+const fn default_probe_timeout_i32() -> i32 {
+    5000
+}
+const fn default_healthy_threshold_i32() -> i32 {
+    1
+}
+const fn default_unhealthy_threshold_i32() -> i32 {
+    2
+}
+const fn default_expected_status_min_i32() -> i32 {
+    200
+}
+const fn default_expected_status_max_i32() -> i32 {
+    399
 }
 
 // ─── Request / Input types ────────────────────────────────────────────────────
@@ -365,7 +449,7 @@ pub struct CreateHost {
 }
 
 /// Update host request
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UpdateHost {
     pub host: Option<String>,
     pub port: Option<i32>,
@@ -387,6 +471,9 @@ pub struct UpdateHost {
     /// value unchanged.
     #[serde(default)]
     pub load_balance_strategy: Option<LoadBalanceStrategy>,
+    /// Optional optimistic concurrency check.
+    #[serde(default)]
+    pub expected_version: Option<i64>,
 }
 
 /// Create IP rule request
@@ -672,17 +759,25 @@ pub struct CreateSensitivePattern {
 }
 
 /// Create/update hotlink config request
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UpsertHotlinkConfig {
     pub host_code: String,
     pub enabled: Option<bool>,
     pub allow_empty_referer: Option<bool>,
+    /// When `None`, existing `allowed_domains` are preserved unchanged.
+    /// Clearing an existing non-empty list requires `confirm_clear: true`.
     pub allowed_domains: Option<Vec<String>>,
     pub redirect_url: Option<String>,
+    /// Must be explicitly `true` when replacing a non-empty `allowed_domains` list with `[]`.
+    #[serde(default)]
+    pub confirm_clear: bool,
+    /// Optional optimistic concurrency check.
+    #[serde(default)]
+    pub expected_version: Option<i64>,
 }
 
 /// Create LB backend request
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CreateLbBackend {
     pub host_code: String,
     pub backend_host: String,
@@ -691,6 +786,18 @@ pub struct CreateLbBackend {
     pub enabled: Option<bool>,
     pub health_check_url: Option<String>,
     pub health_check_interval_secs: Option<i32>,
+    #[serde(default)]
+    pub probe_type: Option<String>,
+    #[serde(default)]
+    pub probe_timeout_ms: Option<i32>,
+    #[serde(default)]
+    pub healthy_threshold: Option<i32>,
+    #[serde(default)]
+    pub unhealthy_threshold: Option<i32>,
+    #[serde(default)]
+    pub expected_status_min: Option<i32>,
+    #[serde(default)]
+    pub expected_status_max: Option<i32>,
 }
 
 /// Update LB backend request. Every field is optional; `None` leaves the
@@ -704,6 +811,20 @@ pub struct UpdateLbBackend {
     pub enabled: Option<bool>,
     pub health_check_url: Option<String>,
     pub health_check_interval_secs: Option<i32>,
+    #[serde(default)]
+    pub probe_type: Option<String>,
+    #[serde(default)]
+    pub probe_timeout_ms: Option<i32>,
+    #[serde(default)]
+    pub healthy_threshold: Option<i32>,
+    #[serde(default)]
+    pub unhealthy_threshold: Option<i32>,
+    #[serde(default)]
+    pub expected_status_min: Option<i32>,
+    #[serde(default)]
+    pub expected_status_max: Option<i32>,
+    #[serde(default)]
+    pub expected_version: Option<i64>,
 }
 
 /// Update certificate PEM data (issued by ACME or manual upload)
@@ -801,6 +922,28 @@ pub struct RequestStat {
     pub stats_json: Option<serde_json::Value>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+/// Persisted windowed traffic summary aggregated from `traffic_stats_buckets`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TrafficWindowSummary {
+    pub hours: i64,
+    pub total_requests: u64,
+    pub allowed_requests: u64,
+    pub blocked_requests: u64,
+    pub challenged_requests: u64,
+    pub cached_requests: u64,
+    pub error_requests: u64,
+    pub early_terminated_requests: u64,
+    pub protocol_h1: u64,
+    pub protocol_h2: u64,
+    pub protocol_h3: u64,
+    pub buckets_present: i64,
+    pub missing_windows: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_flush_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_flush_error: Option<String>,
 }
 
 /// Stats overview (aggregated from existing tables)

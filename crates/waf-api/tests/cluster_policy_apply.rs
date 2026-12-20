@@ -157,16 +157,8 @@ async fn sites_and_certificates_reach_the_worker() {
         remote_port: 9,
         is_enable_load_balance: true,
         backends: vec![
-            BackendConfig {
-                host: "127.0.0.1".to_owned(),
-                port: 18_001,
-                weight: 1,
-            },
-            BackendConfig {
-                host: "127.0.0.1".to_owned(),
-                port: 18_002,
-                weight: 1,
-            },
+            BackendConfig::simple("127.0.0.1", 18_001, 1),
+            BackendConfig::simple("127.0.0.1", 18_002, 1),
         ],
         ..HostConfig::default()
     };
