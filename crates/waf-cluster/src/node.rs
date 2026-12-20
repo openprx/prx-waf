@@ -52,8 +52,8 @@ use crate::protocol::{
 };
 use crate::sync::config::ConfigSyncer;
 use crate::sync::policy::{
-    HistoryEntry, KindStatus, MAX_HISTORY_PER_KIND, PolicyHistoryStore, PolicyLedger, PolicySource, PolicyStatus,
-    node_status,
+    DEFAULT_POLICY_ACK_TTL_MS, EffectivePolicyReporter, HistoryEntry, KindStatus, MAX_HISTORY_PER_KIND,
+    PolicyHistoryStore, PolicyLedger, PolicySource, PolicyStatus, node_status_with_term,
 };
 use crate::sync::rules::{RuleChangelog, handle_sync_request, snapshot_rules};
 use crate::sync::{ApiForwardHandler, NoopRuleReloader};
@@ -391,6 +391,13 @@ pub struct NodeState {
     /// carrying policy replicated from an earlier Main (B08), which may be the
     /// only copy this node holds.
     enforces_registry: AtomicBool,
+    /// Reports per-kind effective runtime digests and override reasons so
+    /// acknowledgements reflect actual enforced state rather than received state.
+    effective_policy: ParkingMutex<Option<Arc<dyn EffectivePolicyReporter>>>,
+    /// Optional admin HTTP address advertised by this node for leader discovery.
+    admin_addr: ParkingMutex<Option<String>>,
+    /// Known admin HTTP addresses of peers by `node_id`.
+    peer_admin_addrs: ParkingMutex<HashMap<String, String>>,
 }
 
 /// One change of a policy batch: the operation, the registry id and, for an
@@ -499,6 +506,9 @@ impl NodeState {
             policy_history: ParkingMutex::new(None),
             local_main_policy: ParkingMutex::new(Vec::new()),
             enforces_registry: AtomicBool::new(false),
+            effective_policy: ParkingMutex::new(None),
+            admin_addr: ParkingMutex::new(None),
+            peer_admin_addrs: ParkingMutex::new(HashMap::new()),
         })
     }
 
@@ -1702,15 +1712,55 @@ impl NodeState {
         self.enforces_registry.load(Ordering::Acquire)
     }
 
-    /// This node's acknowledgement: applied session and generations, and the
-    /// digest of its effective policy per kind.
+    /// Attach an effective-policy reporter so acknowledgements carry actual
+    /// runtime digests and override reasons.
+    pub fn attach_effective_policy_reporter(&self, reporter: Arc<dyn EffectivePolicyReporter>) {
+        *self.effective_policy.lock() = Some(reporter);
+    }
+
+    /// Advertise this node's admin HTTP address (for stable leader discovery).
+    pub fn set_admin_addr(&self, addr: impl Into<String>) {
+        *self.admin_addr.lock() = Some(addr.into());
+    }
+
+    /// This node's advertised admin HTTP address, if configured.
+    pub fn admin_addr(&self) -> Option<String> {
+        self.admin_addr.lock().clone()
+    }
+
+    /// Record a peer's advertised admin HTTP address.
+    pub fn record_peer_admin_addr(&self, node_id: &str, addr: String) {
+        self.peer_admin_addrs.lock().insert(node_id.to_owned(), addr);
+    }
+
+    /// Advertised admin HTTP address of the currently verified cluster Main.
+    pub async fn leader_admin_addr(&self) -> Option<String> {
+        let main_id = self.main_node_id().await?;
+        if main_id == self.node_id {
+            return self.admin_addr();
+        }
+        self.peer_admin_addrs.lock().get(&main_id).cloned()
+    }
+
+    /// This node's acknowledgement: applied session, term, TTL, generations,
+    /// received digests, and actual effective digests / override reasons.
     pub fn policy_ack(&self) -> PolicyAck {
         let (session, generations) = self.policy.lock().applied();
         let digests = policy_digests(&self.rule_registry.read());
+        let (effective_digests, override_reasons) = self
+            .effective_policy
+            .lock()
+            .as_ref()
+            .map_or_else(Default::default, |r| r.effective_report());
+        let term = self.election.current_term_sync();
         PolicyAck {
             session,
+            term,
+            ttl_ms: DEFAULT_POLICY_ACK_TTL_MS,
             generations,
             digests,
+            effective_digests,
+            override_reasons,
         }
     }
 
@@ -2005,7 +2055,20 @@ impl NodeState {
                     }
                 }
             }
+            // When continuing from a replicated registry after failover, never
+            // let stale boot-time local policy (such as an older initial rule
+            // pack A) overwrite a kind that was already synced from the previous
+            // Main (such as Pack B). Only fill kinds absent from the registry.
             for rule in local {
+                let kind_present = PolicyKind::of_registry_id(&rule.id).is_some_and(|kind| {
+                    let prefix = kind.as_str();
+                    reg.rules
+                        .keys()
+                        .any(|existing_id| kind_name_of_registry_id(existing_id) == prefix)
+                });
+                if continuing && kind_present {
+                    continue;
+                }
                 reg.insert(rule);
             }
         }
@@ -2055,7 +2118,14 @@ impl NodeState {
     /// position against it.
     pub async fn policy_status(&self) -> PolicyStatus {
         let is_main = self.current_role().await == NodeRole::Main;
+        let current_term = self.election.current_term_sync();
+        let now_ms = crate::health::now_unix_ms();
         let digests = policy_digests(&self.rule_registry.read());
+        let (own_effective_digests, own_override_reasons) = self
+            .effective_policy
+            .lock()
+            .as_ref()
+            .map_or_else(Default::default, |r| r.effective_report());
         let peers: Vec<String> = self.peers.read().await.iter().map(|p| p.node_id.clone()).collect();
         let ledger = self.policy.lock();
         let (applied_session, applied) = ledger.applied();
@@ -2085,12 +2155,17 @@ impl NodeState {
             let own = crate::sync::policy::NodeAck {
                 ack: PolicyAck {
                     session: session.clone(),
+                    term: current_term,
+                    ttl_ms: DEFAULT_POLICY_ACK_TTL_MS,
                     generations: applied,
                     digests,
+                    effective_digests: own_effective_digests,
+                    override_reasons: own_override_reasons,
                 },
-                at_ms: crate::health::now_unix_ms(),
+                at_ms: now_ms,
             };
-            let mut own_status = node_status(&self.node_id, true, &kinds, &session, Some(&own));
+            let mut own_status =
+                node_status_with_term(&self.node_id, true, &kinds, &session, current_term, now_ms, Some(&own));
             own_status.last_ack_ms = None;
             nodes.push(own_status);
             let mut ids: Vec<String> = peers;
@@ -2098,7 +2173,15 @@ impl NodeState {
             ids.sort();
             ids.dedup();
             for id in ids.into_iter().filter(|id| *id != self.node_id) {
-                nodes.push(node_status(&id, false, &kinds, &session, ledger.acks().get(&id)));
+                nodes.push(node_status_with_term(
+                    &id,
+                    false,
+                    &kinds,
+                    &session,
+                    current_term,
+                    now_ms,
+                    ledger.acks().get(&id),
+                ));
             }
         }
         drop(ledger);
@@ -2860,5 +2943,61 @@ mod tests {
         assert!(!node.warn_allowed("c", "vote_denied"));
         assert!(node.warn_allowed("c", "role_claim"));
         assert!(node.warn_allowed("b", "vote_denied"));
+    }
+
+    #[tokio::test]
+    async fn failover_preserves_synced_pack_b_over_stale_boot_pack_a() {
+        let worker = NodeState::new(mesh_config("w1", "worker"), StorageMode::Full).unwrap();
+        let pack_a = Rule {
+            id: "cluster-rule-pack:active".to_owned(),
+            name: "pack-a".to_owned(),
+            description: None,
+            category: "cluster-rule-pack".to_owned(),
+            severity: None,
+            pattern: Some("pack-a-digest".to_owned()),
+            action: "config".to_owned(),
+            enabled: true,
+            source: "cluster".to_owned(),
+            tags: Vec::new(),
+            metadata: std::collections::HashMap::from([("pack_version".to_owned(), "A".to_owned())]),
+        };
+        let pack_b = Rule {
+            id: "cluster-rule-pack:active".to_owned(),
+            name: "pack-b".to_owned(),
+            description: None,
+            category: "cluster-rule-pack".to_owned(),
+            severity: None,
+            pattern: Some("pack-b-digest".to_owned()),
+            action: "config".to_owned(),
+            enabled: true,
+            source: "cluster".to_owned(),
+            tags: Vec::new(),
+            metadata: std::collections::HashMap::from([("pack_version".to_owned(), "B".to_owned())]),
+        };
+
+        // Worker booted with Pack A in its local boot-time policy.
+        worker.set_local_main_kind(PolicyKind::RulePack, vec![pack_a]);
+
+        // Then worker synced Pack B from the previous Main.
+        worker.rule_registry.write().insert(pack_b);
+        let stamp = PolicyStamp {
+            session: "old-main-session".to_owned(),
+            generations: std::collections::BTreeMap::from([("rule_pack".to_owned(), 2)]),
+        };
+        assert!(worker.note_applied_policy(&stamp, true));
+
+        // Failover: worker wins election and starts its Main tenure without restarting.
+        worker.transition_to(NodeRole::Main).await;
+        worker.begin_policy_tenure().await;
+
+        let active = worker
+            .rule_registry
+            .read()
+            .rules
+            .get("cluster-rule-pack:active")
+            .cloned()
+            .expect("rule pack must remain in registry");
+        assert_eq!(active.name, "pack-b");
+        assert_eq!(active.metadata.get("pack_version").map(String::as_str), Some("B"));
     }
 }

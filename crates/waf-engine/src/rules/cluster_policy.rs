@@ -63,6 +63,12 @@ pub const CAT_SEMANTIC_POLICY: &str = "cluster-semantic-policy";
 
 /// `category` of a site's synced API policy and spec (C02).
 pub const CAT_API_POLICY: &str = "cluster-api-policy";
+/// `category` of synced WASM plugin metadata and site bindings.
+pub const CAT_WASM_PLUGINS: &str = "cluster-wasm-plugins";
+/// `category` of synced reverse-tunnel site bindings (never includes raw secrets).
+pub const CAT_TUNNELS: &str = "cluster-tunnels";
+/// `category` of synced tenant records and budgets.
+pub const CAT_TENANTS: &str = "cluster-tenants";
 
 /// Key of the set-valued entries (overrides, bot patterns).
 const SET_KEY: &str = "all";
@@ -90,11 +96,14 @@ pub enum PolicyKind {
     RulePack,
     SemanticPolicy,
     ApiPolicy,
+    WasmPlugins,
+    Tunnels,
+    Tenants,
 }
 
 impl PolicyKind {
     /// Every kind, in the order status output lists them.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 15] = [
         Self::CustomRules,
         Self::IpLists,
         Self::UrlLists,
@@ -107,6 +116,9 @@ impl PolicyKind {
         Self::RulePack,
         Self::SemanticPolicy,
         Self::ApiPolicy,
+        Self::WasmPlugins,
+        Self::Tunnels,
+        Self::Tenants,
     ];
 
     /// The wire and API name.
@@ -125,6 +137,9 @@ impl PolicyKind {
             Self::RulePack => "rule_pack",
             Self::SemanticPolicy => "semantic_policy",
             Self::ApiPolicy => "api_policy",
+            Self::WasmPlugins => "wasm_plugins",
+            Self::Tunnels => "tunnels",
+            Self::Tenants => "tenants",
         }
     }
 
@@ -150,6 +165,9 @@ impl PolicyKind {
             CAT_RULE_PACK => Self::RulePack,
             CAT_SEMANTIC_POLICY => Self::SemanticPolicy,
             CAT_API_POLICY => Self::ApiPolicy,
+            CAT_WASM_PLUGINS => Self::WasmPlugins,
+            CAT_TUNNELS => Self::Tunnels,
+            CAT_TENANTS => Self::Tenants,
             _ => return None,
         })
     }
@@ -168,12 +186,26 @@ impl PolicyKind {
         !matches!(self, Self::SemanticConfig | Self::RulePack)
     }
 
-    /// Whether the earlier generations a rollback restores are kept in the
-    /// database, so they survive a restart and a failover (B03): the kinds
-    /// `POST /api/cluster/policy/{kind}/rollback` restores.
+    /// Whether earlier generations are persisted in the database so rollback
+    /// survives a Main restart or failover. Certificates and raw credentials
+    /// are excluded so revoked keys/tokens are never resurrected by rollback.
     #[must_use]
     pub const fn persists_history(self) -> bool {
-        matches!(self, Self::CustomRules | Self::RuleOverrides)
+        matches!(
+            self,
+            Self::CustomRules
+                | Self::RuleOverrides
+                | Self::IpLists
+                | Self::UrlLists
+                | Self::SensitivePatterns
+                | Self::Sites
+                | Self::BotPatterns
+                | Self::SemanticPolicy
+                | Self::ApiPolicy
+                | Self::WasmPlugins
+                | Self::Tunnels
+                | Self::Tenants
+        )
     }
 
     /// Whether the Main keeps earlier generations of this kind for a rollback.

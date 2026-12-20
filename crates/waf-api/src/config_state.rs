@@ -182,7 +182,19 @@ pub async fn live_state(state: &AppState) -> ApiResult<LiveState> {
         let code = (entry.host_code != ALL_SITES).then_some(entry.host_code.as_str());
         objects.push(LiveObject::semantic(code, &spec, version).map_err(internal)?);
     }
-    Ok(LiveState::new(objects))
+    let mut live = LiveState::new(objects);
+    for prov in state.sites.provenance_snapshot() {
+        if !prov.served {
+            live.runtime_overrides.push(waf_common::declarative::RuntimeOverride {
+                kind: waf_common::declarative::Kind::Site,
+                key: prov.route_key,
+                status: "pending_override".to_owned(),
+                reason: prov.reason.unwrap_or_else(|| "local_toml_override".to_owned()),
+                shadowed_by: prov.shadowed_by,
+            });
+        }
+    }
+    Ok(live)
 }
 
 /// The plan from `document` to the live state, or the document's problems
@@ -228,6 +240,7 @@ pub async fn export(State(state): State<Arc<AppState>>) -> ApiResult<Json<Value>
             "document": document,
             "objects": live.objects,
             "conflicts": live.conflicts,
+            "runtime_overrides": live.runtime_overrides,
         }
     })))
 }
@@ -253,7 +266,13 @@ pub async fn diff_document(
     let plan = plan_for(&state, &body.document).await?;
     Ok(Json(json!({
         "success": true,
-        "data": { "summary": plan.summary(), "in_sync": plan.in_sync(), "plan": plan }
+        "data": {
+            "summary": plan.summary(),
+            "in_sync": plan.in_sync(),
+            "deployed": plan.in_sync(),
+            "runtime_overrides": plan.runtime_overrides,
+            "plan": plan,
+        }
     })))
 }
 
@@ -275,6 +294,8 @@ pub async fn drift(State(state): State<Arc<AppState>>) -> ApiResult<Json<Value>>
             "revision": revision_json(&row, false),
             "summary": plan.summary(),
             "in_sync": plan.in_sync(),
+            "deployed": plan.in_sync(),
+            "runtime_overrides": plan.runtime_overrides,
             "plan": plan,
         }
     })))

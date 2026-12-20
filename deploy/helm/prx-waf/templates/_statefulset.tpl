@@ -28,6 +28,7 @@ spec:
       labels:
         {{- include "prx-waf.selectorLabels" $root | nindent 8 }}
         app.kubernetes.io/component: {{ .role }}
+        prx-waf.sylvode.org/cluster-role: {{ .role }}
         prx-waf.sylvode.org/data-plane: "true"
         {{- with $v.podLabels }}
         {{- toYaml . | nindent 8 }}
@@ -40,7 +41,7 @@ spec:
         {{- end }}
     spec:
       serviceAccountName: {{ include "prx-waf.serviceAccountName" $root }}
-      automountServiceAccountToken: false
+      automountServiceAccountToken: {{ $v.cluster.enabled }}
       terminationGracePeriodSeconds: {{ $v.terminationGracePeriodSeconds }}
       {{- with $v.imagePullSecrets }}
       imagePullSecrets:
@@ -77,6 +78,10 @@ spec:
               exec /usr/local/bin/prx-waf --config "/app/configs/${POD_NAME}.toml" run
           env:
             {{- include "prx-waf.serverEnv" $root | nindent 12 }}
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
             {{- if and $v.cluster.enabled $v.cluster.caPassphraseSecret (eq .role "main") }}
             - name: PRXWAF_CLUSTER_CA_PASSPHRASE
               valueFrom:
@@ -104,26 +109,36 @@ spec:
               containerPort: {{ $v.cluster.port }}
               protocol: UDP
             {{- end }}
-          # /ready answers 503 until the rule set is compiled and the
-          # database answers (A10); /health only says the process serves.
+          # /livez checks pure process liveness (zero DB I/O) so a transient
+          # database outage never restarts healthy data-plane pods.
+          # /startupz checks startup completion (listeners + initial rule pack).
+          # /readyz checks full serving readiness (listeners + rule pack + DB +
+          # no active restore).
           startupProbe:
             httpGet:
-              path: /health
+              path: /startupz
               port: admin
             periodSeconds: {{ $v.probes.startup.periodSeconds }}
+            timeoutSeconds: {{ $v.probes.startup.timeoutSeconds | default 3 }}
             failureThreshold: {{ $v.probes.startup.failureThreshold }}
           readinessProbe:
             httpGet:
-              path: /ready
+              path: /readyz
               port: admin
             periodSeconds: {{ $v.probes.readiness.periodSeconds }}
+            timeoutSeconds: {{ $v.probes.readiness.timeoutSeconds | default 3 }}
             failureThreshold: {{ $v.probes.readiness.failureThreshold }}
           livenessProbe:
             httpGet:
-              path: /health
+              path: /livez
               port: admin
             periodSeconds: {{ $v.probes.liveness.periodSeconds }}
+            timeoutSeconds: {{ $v.probes.liveness.timeoutSeconds | default 2 }}
             failureThreshold: {{ $v.probes.liveness.failureThreshold }}
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-c", "sleep {{ $v.preStopSleepSeconds | default 5 }}"]
           resources:
             {{- if and (eq .role "worker") $v.workerResources }}
             {{- toYaml $v.workerResources | nindent 12 }}

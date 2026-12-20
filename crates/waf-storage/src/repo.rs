@@ -2031,6 +2031,39 @@ impl Database {
         Ok(written)
     }
 
+    /// Replace every `bot_patterns` row atomically during a cluster policy rollback.
+    pub async fn replace_bot_patterns(&self, rows: &[BotPattern]) -> Result<u64, StorageError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM bot_patterns").execute(&mut *tx).await?;
+        let mut written = 0u64;
+        for row in rows {
+            let r = sqlx::query(
+                r"INSERT INTO bot_patterns
+                    (id, name, pattern, pattern_type, action, description, enabled, created_at, updated_at)
+                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())",
+            )
+            .bind(row.id)
+            .bind(&row.name)
+            .bind(&row.pattern)
+            .bind(&row.pattern_type)
+            .bind(&row.action)
+            .bind(&row.description)
+            .bind(row.enabled)
+            .bind(row.created_at)
+            .execute(&mut *tx)
+            .await?;
+            written += r.rows_affected();
+        }
+        sqlx::query(
+            "SELECT setval(pg_get_serial_sequence('bot_patterns', 'id'), \
+             GREATEST((SELECT COALESCE(MAX(id), 0) FROM bot_patterns), 1))",
+        )
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(written)
+    }
+
     /// Every kept earlier generation of `kind`, oldest first (B03).
     pub async fn list_policy_history(&self, kind: &str) -> Result<Vec<PolicyHistoryRow>, StorageError> {
         let rows = sqlx::query_as::<_, PolicyHistoryRow>(

@@ -85,6 +85,11 @@ pub struct Governance {
     pub dynamic_listeners: Option<Arc<gateway::dynamic_tls::DynamicListenerManager>>,
     /// Long-lived connection accounting, limits, and graceful drain state.
     pub connections: Arc<gateway::drain::ConnectionRegistry>,
+    /// True while a cross-resource backup restore is in progress; readiness
+    /// probes return 503 while set.
+    pub restore_in_progress: std::sync::atomic::AtomicBool,
+    /// True once required proxy listeners have bound (or in standalone test mode).
+    pub listeners_ready: std::sync::atomic::AtomicBool,
     /// Grants of test accounts, so a unit test can walk the route table
     /// without a database.
     #[cfg(test)]

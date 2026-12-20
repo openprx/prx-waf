@@ -400,6 +400,7 @@ fn join_response(accepted: bool, main: &str, term: u64, proof: Option<MainProof>
                     hostname: format!("p{i}"),
                     version: "rogue".to_string(),
                     listen_addr: format!("127.0.0.{i}:16851"),
+                    admin_addr: None,
                     capabilities: Vec::new(),
                 })
                 .collect(),

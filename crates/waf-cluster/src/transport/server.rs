@@ -572,6 +572,7 @@ async fn build_cluster_state(node_state: &NodeState) -> ClusterState {
                 hostname: p.node_id.clone(),
                 version: env!("CARGO_PKG_VERSION").to_string(),
                 listen_addr: p.addr.to_string(),
+                admin_addr: None,
                 capabilities: vec!["waf".to_string()],
             })
             .collect()
@@ -699,6 +700,7 @@ mod tests {
                 hostname: node_id.to_string(),
                 version: "test".to_string(),
                 listen_addr: "127.0.0.1:9000".to_string(),
+                admin_addr: None,
                 capabilities: vec!["waf".to_string()],
             },
         })

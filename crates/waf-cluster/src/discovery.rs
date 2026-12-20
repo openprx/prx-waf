@@ -114,6 +114,7 @@ pub(crate) fn join_request_for(node_state: &NodeState) -> ClusterMessage {
             hostname: node_state.node_id.clone(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             listen_addr: node_state.config.listen_addr.clone(),
+            admin_addr: node_state.admin_addr(),
             capabilities: vec!["waf".to_string()],
         },
     })

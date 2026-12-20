@@ -205,6 +205,8 @@ fn fetch_live(config: &AppConfig) -> anyhow::Result<(LiveState, Value)> {
             .context("the admin API answered an export this build does not read")?,
         conflicts: serde_json::from_value(data.get("conflicts").cloned().unwrap_or_else(|| json!([])))
             .unwrap_or_default(),
+        runtime_overrides: serde_json::from_value(data.get("runtime_overrides").cloned().unwrap_or_else(|| json!([])))
+            .unwrap_or_default(),
     };
     Ok((live, data.get("document").cloned().unwrap_or(Value::Null)))
 }
@@ -257,6 +259,9 @@ pub fn render_plan(plan: &Plan, prune: bool) -> String {
     for conflict in &plan.conflicts {
         let _ = writeln!(out, "! {conflict}");
     }
+    for ov in &plan.runtime_overrides {
+        let _ = writeln!(out, "! pending_override {} {} ({})", ov.kind, ov.key, ov.reason);
+    }
     for change in &plan.changes {
         let line = match change.op {
             Op::Create => format!("+ {} {}", change.kind, change.key),
@@ -272,7 +277,7 @@ pub fn render_plan(plan: &Plan, prune: bool) -> String {
     let s = plan.summary();
     let _ = writeln!(
         out,
-        "{} to create, {} to change, {} {}, {} unchanged{}",
+        "{} to create, {} to change, {} {}, {} unchanged{}{}",
         s.create,
         s.update,
         s.delete,
@@ -282,6 +287,11 @@ pub fn render_plan(plan: &Plan, prune: bool) -> String {
             String::new()
         } else {
             format!(", {} conflicting keys", plan.conflicts.len())
+        },
+        if plan.runtime_overrides.is_empty() {
+            String::new()
+        } else {
+            format!(", {} pending runtime overrides", plan.runtime_overrides.len())
         }
     );
     out
@@ -391,7 +401,17 @@ pub fn run_apply(config: &AppConfig, path: &Path, options: ApplyOptions) -> anyh
         .iter()
         .filter(|c| c.op != Op::Delete || options.prune)
         .count();
-    println!("applied {done} changes, {held} held for approval, {pending} still pending");
+    println!(
+        "applied {done} changes, {held} held for approval, {pending} still pending, {} runtime overrides",
+        remaining.runtime_overrides.len()
+    );
+    if !remaining.runtime_overrides.is_empty() {
+        print!("{}", render_plan(&remaining, options.prune));
+        bail!(
+            "persisted configuration is shadowed by {} runtime override(s) (not deployed at runtime)",
+            remaining.runtime_overrides.len()
+        );
+    }
     if pending > 0 && held == 0 {
         print!("{}", render_plan(&remaining, options.prune));
         bail!("the live state did not converge on the document; see the changes above");
@@ -996,6 +1016,7 @@ mod tests {
             }],
             unchanged: 2,
             conflicts: Vec::new(),
+            runtime_overrides: Vec::new(),
         };
         assert!(render_plan(&plan, false).contains("? custom_rule */a (live, not declared; --prune deletes it)"));
         assert!(render_plan(&plan, false).contains("1 not declared, 2 unchanged"));

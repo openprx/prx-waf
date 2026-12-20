@@ -87,6 +87,19 @@ pub trait PolicyHistoryStore: Send + Sync {
     async fn raise_generations(&self, generations: &BTreeMap<String, u64>) -> anyhow::Result<()>;
 }
 
+/// Reports per-kind effective runtime digests and override reasons.
+///
+/// Used so a node with a local TOML override, rejected rule pack, or invalid
+/// contract reports its true enforced state rather than claiming convergence on
+/// the received cluster snapshot.
+pub trait EffectivePolicyReporter: Send + Sync {
+    /// Returns `(effective_digests, override_reasons)` keyed by `PolicyKind::as_str()`.
+    fn effective_report(&self) -> (BTreeMap<String, String>, BTreeMap<String, String>);
+}
+
+/// Default TTL for policy acknowledgements (30 seconds).
+pub const DEFAULT_POLICY_ACK_TTL_MS: u64 = 30_000;
+
 /// One earlier state of a kind.
 #[derive(Debug, Clone)]
 pub struct HistoryEntry {
@@ -343,10 +356,18 @@ pub struct NodeKindStatus {
     pub acknowledged_generation: Option<u64>,
     pub expected_digest: String,
     pub acknowledged_digest: Option<String>,
+    /// Digest of what the node is actually enforcing at runtime.
+    pub effective_digest: Option<String>,
+    /// Present when local overrides or compile/verification failures prevent
+    /// the received cluster snapshot from taking effect.
+    pub override_reason: Option<String>,
+    /// True when `override_reason` is set or `effective_digest != acknowledged_digest`.
+    pub overridden: bool,
     pub in_sync: bool,
 }
 
 /// One node's acknowledged position.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct NodePolicyStatus {
     pub node_id: String,
@@ -354,9 +375,16 @@ pub struct NodePolicyStatus {
     /// When the last acknowledgement arrived (Unix ms); `None` for this node
     /// and for a node never heard from.
     pub last_ack_ms: Option<u64>,
+    /// Term attached to the node's latest acknowledgement.
+    pub ack_term: Option<u64>,
     /// The node's acknowledgement is from the Main's current session.
     pub session_current: bool,
-    /// Every kind is acknowledged at the expected generation and digest.
+    /// The node's acknowledgement matches the current cluster term.
+    pub term_current: bool,
+    /// True when the acknowledgement exceeded its declared TTL.
+    pub expired: bool,
+    /// Every kind is acknowledged at the expected generation, received digest,
+    /// and effective digest with zero overrides, on the current session & term.
     pub in_sync: bool,
     pub kinds: Vec<NodeKindStatus>,
 }
@@ -383,20 +411,64 @@ pub fn node_status(
     session: &str,
     ack: Option<&NodeAck>,
 ) -> NodePolicyStatus {
-    let current = ack.filter(|a| a.ack.session == session);
+    node_status_with_term(
+        node_id,
+        is_self,
+        expected,
+        session,
+        0,
+        crate::health::now_unix_ms(),
+        ack,
+    )
+}
+
+/// Compare one node's acknowledgement with the Main's position, enforcing
+/// session, election term, TTL expiry, and effective-vs-received digests.
+#[must_use]
+pub fn node_status_with_term(
+    node_id: &str,
+    is_self: bool,
+    expected: &[KindStatus],
+    session: &str,
+    current_term: u64,
+    now_ms: u64,
+    ack: Option<&NodeAck>,
+) -> NodePolicyStatus {
+    let session_current = ack.is_some_and(|a| a.ack.session == session);
+    let term_current = ack.is_some_and(|a| current_term == 0 || a.ack.term == 0 || a.ack.term == current_term);
+    let expired = !is_self && ack.is_some_and(|a| a.ack.ttl_ms > 0 && now_ms.saturating_sub(a.at_ms) > a.ack.ttl_ms);
+    let valid_ack = ack.filter(|_| session_current && term_current && !expired);
     let kinds: Vec<NodeKindStatus> = expected
         .iter()
         .map(|k| {
-            let acknowledged_generation = current.and_then(|a| a.ack.generations.get(&k.kind).copied());
-            let acknowledged_digest = current.and_then(|a| a.ack.digests.get(&k.kind).cloned());
-            let in_sync = acknowledged_generation == Some(k.generation)
-                && acknowledged_digest.as_deref() == Some(k.digest.as_str());
+            let acknowledged_generation = valid_ack.and_then(|a| a.ack.generations.get(&k.kind).copied());
+            let acknowledged_digest = valid_ack.and_then(|a| a.ack.digests.get(&k.kind).cloned());
+            let override_reason = valid_ack
+                .and_then(|a| a.ack.override_reasons.get(&k.kind))
+                .filter(|r| !r.is_empty())
+                .cloned();
+            let effective_digest = valid_ack.and_then(|a| {
+                a.ack
+                    .effective_digests
+                    .get(&k.kind)
+                    .cloned()
+                    .or_else(|| a.ack.digests.get(&k.kind).cloned())
+            });
+            let overridden =
+                override_reason.is_some() || (acknowledged_digest.is_some() && effective_digest != acknowledged_digest);
+            let in_sync = !overridden
+                && acknowledged_generation == Some(k.generation)
+                && acknowledged_digest.as_deref() == Some(k.digest.as_str())
+                && effective_digest.as_deref() == Some(k.digest.as_str());
             NodeKindStatus {
                 kind: k.kind.clone(),
                 expected_generation: k.generation,
                 acknowledged_generation,
                 expected_digest: k.digest.clone(),
                 acknowledged_digest,
+                effective_digest,
+                override_reason,
+                overridden,
                 in_sync,
             }
         })
@@ -405,8 +477,11 @@ pub fn node_status(
         node_id: node_id.to_owned(),
         is_self,
         last_ack_ms: ack.map(|a| a.at_ms),
-        session_current: current.is_some(),
-        in_sync: kinds.iter().all(|k| k.in_sync),
+        ack_term: ack.map(|a| a.ack.term),
+        session_current,
+        term_current,
+        expired,
+        in_sync: session_current && term_current && !expired && kinds.iter().all(|k| k.in_sync),
         kinds,
     }
 }
@@ -418,8 +493,12 @@ mod tests {
     fn ack(session: &str, gens: &[(&str, u64)]) -> PolicyAck {
         PolicyAck {
             session: session.to_owned(),
+            term: 0,
+            ttl_ms: 0,
             generations: gens.iter().map(|(k, g)| ((*k).to_owned(), *g)).collect(),
             digests: BTreeMap::new(),
+            effective_digests: BTreeMap::new(),
+            override_reasons: BTreeMap::new(),
         }
     }
 
@@ -519,5 +598,65 @@ mod tests {
         let mut drift = node;
         drift.ack.digests.insert("custom_rules".to_owned(), "x".to_owned());
         assert!(!node_status("b", false, &expected, "s", Some(&drift)).in_sync);
+    }
+
+    #[test]
+    fn override_stale_term_and_expired_ttl_never_report_in_sync() {
+        let expected = vec![KindStatus {
+            kind: "sites".to_owned(),
+            generation: 5,
+            digest: "cluster-digest".to_owned(),
+            history: 1,
+        }];
+        let mut base = ack("s", &[("sites", 5)]);
+        base.term = 4;
+        base.ttl_ms = 10_000;
+        base.digests.insert("sites".to_owned(), "cluster-digest".to_owned());
+        base.effective_digests
+            .insert("sites".to_owned(), "cluster-digest".to_owned());
+
+        let healthy = NodeAck {
+            ack: base.clone(),
+            at_ms: 100_000,
+        };
+        let status = node_status_with_term("w1", false, &expected, "s", 4, 105_000, Some(&healthy));
+        assert!(status.in_sync);
+        assert!(status.term_current);
+        assert!(!status.expired);
+
+        // Local TOML override: received matches cluster, effective differs -> NOT in sync.
+        let mut overridden = base.clone();
+        overridden
+            .effective_digests
+            .insert("sites".to_owned(), "local-toml-digest".to_owned());
+        overridden
+            .override_reasons
+            .insert("sites".to_owned(), "local_toml_override".to_owned());
+        let ov_status = node_status_with_term(
+            "w1",
+            false,
+            &expected,
+            "s",
+            4,
+            105_000,
+            Some(&NodeAck {
+                ack: overridden,
+                at_ms: 100_000,
+            }),
+        );
+        assert!(!ov_status.in_sync);
+        let first_kind = ov_status.kinds.first().expect("expected sites kind");
+        assert!(first_kind.overridden);
+        assert_eq!(first_kind.override_reason.as_deref(), Some("local_toml_override"));
+
+        // Stale election term -> NOT in sync.
+        let stale_term = node_status_with_term("w1", false, &expected, "s", 5, 105_000, Some(&healthy));
+        assert!(!stale_term.in_sync);
+        assert!(!stale_term.term_current);
+
+        // Expired TTL -> NOT in sync.
+        let expired = node_status_with_term("w1", false, &expected, "s", 4, 120_000, Some(&healthy));
+        assert!(!expired.in_sync);
+        assert!(expired.expired);
     }
 }

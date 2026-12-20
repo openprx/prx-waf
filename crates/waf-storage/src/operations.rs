@@ -97,7 +97,7 @@ pub struct NewOutboxEntry {
 }
 
 /// Row from `cluster_publish_outbox`.
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, serde::Serialize, sqlx::FromRow)]
 pub struct OutboxRow {
     pub id: i64,
     pub operation_id: Option<Uuid>,
@@ -593,6 +593,23 @@ impl Database {
         Ok(count)
     }
 
+    /// List recent outbox entries (for operator visibility and manual recovery).
+    pub async fn list_outbox_entries(&self, limit: i64) -> Result<Vec<OutboxRow>, StorageError> {
+        let limit = limit.clamp(1, 200);
+        let rows: Vec<OutboxRow> = sqlx::query_as(
+            "SELECT id, operation_id, policy_kind, tenant_id, resource_id, version, \
+                    payload_digest, status, attempts, max_attempts, next_attempt_at, \
+                    last_error, created_at, published_at \
+             FROM cluster_publish_outbox \
+             ORDER BY id DESC \
+             LIMIT $1",
+        )
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
     /// Prune published or superseded outbox rows older than `retention_days`.
     pub async fn prune_outbox(&self, retention_days: i32) -> Result<u64, StorageError> {
         let days = retention_days.clamp(1, 3650);
@@ -606,4 +623,62 @@ impl Database {
         .await?;
         Ok(res.rows_affected())
     }
+
+    /// Upsert the term-fenced cluster leader lease so clients and peers can
+    /// discover the current authoritative Main admin endpoint without split-brain.
+    pub async fn upsert_leader_lease(
+        &self,
+        leader_node_id: &str,
+        leader_admin_addr: &str,
+        term: i64,
+        lease_secs: i32,
+    ) -> Result<bool, StorageError> {
+        let lease_secs = lease_secs.clamp(5, 300);
+        let res = sqlx::query(
+            "INSERT INTO cluster_leader_lease ( \
+                cluster_key, leader_node_id, leader_admin_addr, term, lease_expires_at, updated_at \
+             ) VALUES ( \
+                'default', $1, $2, $3, NOW() + make_interval(secs => $4), NOW() \
+             ) \
+             ON CONFLICT (cluster_key) DO UPDATE SET \
+                leader_node_id = EXCLUDED.leader_node_id, \
+                leader_admin_addr = EXCLUDED.leader_admin_addr, \
+                term = EXCLUDED.term, \
+                lease_expires_at = EXCLUDED.lease_expires_at, \
+                updated_at = NOW() \
+             WHERE cluster_leader_lease.term < EXCLUDED.term \
+                OR (cluster_leader_lease.term = EXCLUDED.term AND cluster_leader_lease.leader_node_id = EXCLUDED.leader_node_id) \
+                OR cluster_leader_lease.lease_expires_at < NOW()",
+        )
+        .bind(leader_node_id)
+        .bind(leader_admin_addr)
+        .bind(term)
+        .bind(lease_secs)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// Return the current cluster leader lease, if any.
+    pub async fn get_leader_lease(&self) -> Result<Option<ClusterLeaderLease>, StorageError> {
+        let row: Option<ClusterLeaderLease> = sqlx::query_as(
+            "SELECT cluster_key, leader_node_id, leader_admin_addr, term, lease_expires_at, updated_at \
+             FROM cluster_leader_lease \
+             WHERE cluster_key = 'default'",
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+}
+
+/// Term-fenced leader lease stored in `cluster_leader_lease`.
+#[derive(Debug, Clone, serde::Serialize, sqlx::FromRow)]
+pub struct ClusterLeaderLease {
+    pub cluster_key: String,
+    pub leader_node_id: String,
+    pub leader_admin_addr: String,
+    pub term: i64,
+    pub lease_expires_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
 }

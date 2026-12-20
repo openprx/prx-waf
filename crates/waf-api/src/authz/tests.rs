@@ -166,7 +166,10 @@ fn only_sign_in_health_streams_and_ui_files_are_public() {
                 || r.path.starts_with("/ws/")
                 || r.path.starts_with("/ui")
                 || r.path == "/health"
-                || r.path == "/ready",
+                || r.path == "/ready"
+                || r.path == "/livez"
+                || r.path == "/startupz"
+                || r.path == "/readyz",
             "{} {} is public",
             r.method,
             r.path

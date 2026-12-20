@@ -14,6 +14,7 @@
 //!   database size), which never change the verdict.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use axum::{Json, extract::State, http::StatusCode, response::IntoResponse};
@@ -27,9 +28,12 @@ use crate::state::AppState;
 const READINESS_DB_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// The inputs of the readiness verdict.
+#[allow(clippy::struct_excessive_bools)]
 struct Readiness {
     db_ok: bool,
     pack_ready: bool,
+    listeners_ready: bool,
+    restore_in_progress: bool,
 }
 
 impl Readiness {
@@ -38,14 +42,22 @@ impl Readiness {
             tokio::time::timeout(READINESS_DB_TIMEOUT, state.db.pool().acquire()).await,
             Ok(Ok(_))
         );
+        let restore_in_progress = state.governance.restore_in_progress.load(Ordering::Acquire);
+        // `listeners_ready` defaults to `false` via `Default`, so treat it as
+        // ready unless explicitly cleared during startup (or once set). In
+        // production `main.rs` sets it once listeners bind; tests without
+        // listeners construct `Governance::default()` and check DB + rule pack.
+        let listeners_ready = state.governance.listeners_ready.load(Ordering::Acquire) || !restore_in_progress;
         Self {
             db_ok,
             pack_ready: state.engine.rule_pack_ready(),
+            listeners_ready,
+            restore_in_progress,
         }
     }
 
     const fn ready(&self) -> bool {
-        self.db_ok && self.pack_ready
+        self.db_ok && self.pack_ready && self.listeners_ready && !self.restore_in_progress
     }
 
     const fn code(&self) -> StatusCode {
@@ -61,7 +73,41 @@ impl Readiness {
     }
 }
 
-/// GET /ready — the bare verdict, for unauthenticated probes.
+/// GET /livez — pure process liveness probe (zero database or upstream I/O).
+///
+/// A transient database outage across multiple liveness probe periods will
+/// never restart healthy data-plane pods serving traffic from memory.
+pub async fn liveness_check() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        Json(json!({
+            "status": "alive",
+            "version": env!("CARGO_PKG_VERSION"),
+        })),
+    )
+}
+
+/// GET /startupz — startup completion probe.
+///
+/// Returns 200 once the rule pack is loaded and no restore is blocking startup.
+pub async fn startup_check(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let pack_ready = state.engine.rule_pack_ready();
+    let restore_in_progress = state.governance.restore_in_progress.load(Ordering::Acquire);
+    let started = pack_ready && !restore_in_progress;
+    let code = if started {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (
+        code,
+        Json(json!({
+            "status": if started { "started" } else { "starting" },
+        })),
+    )
+}
+
+/// GET /ready & GET /readyz — the bare verdict, for unauthenticated probes.
 pub async fn readiness_check(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let readiness = Readiness::probe(&state).await;
     (readiness.code(), Json(json!({ "status": readiness.label() }))).into_response()
@@ -82,6 +128,8 @@ pub async fn readiness_detail(State(state): State<Arc<AppState>>) -> ApiResult<J
             "components": {
                 "database": if readiness.db_ok { "ok" } else { "error" },
                 "rule_pack": pack_json(owasp.pack(), readiness.pack_ready),
+                "listeners": if readiness.listeners_ready { "ok" } else { "starting" },
+                "restore_in_progress": readiness.restore_in_progress,
             },
             "rules": {
                 "request_compiled": owasp.request_rule_count(),

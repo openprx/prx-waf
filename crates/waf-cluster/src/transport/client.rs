@@ -1116,6 +1116,7 @@ mod tests {
                     hostname: String::new(),
                     version: String::new(),
                     listen_addr: format!("127.0.0.{i}:1"),
+                    admin_addr: None,
                     capabilities: Vec::new(),
                 })
                 .collect();

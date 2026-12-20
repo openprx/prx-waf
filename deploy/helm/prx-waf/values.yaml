@@ -163,16 +163,20 @@ securityContext:
 
 # Longer than proxy.drainTimeoutSecs, so in-flight requests finish.
 terminationGracePeriodSeconds: 45
+preStopSleepSeconds: 5
 
 probes:
   startup:
     periodSeconds: 5
+    timeoutSeconds: 3
     failureThreshold: 60
   readiness:
     periodSeconds: 10
+    timeoutSeconds: 3
     failureThreshold: 3
   liveness:
     periodSeconds: 20
+    timeoutSeconds: 2
     failureThreshold: 3
 
 persistence:

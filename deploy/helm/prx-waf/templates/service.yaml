@@ -32,7 +32,8 @@ spec:
       targetPort: https
       protocol: TCP
 ---
-# The admin API and UI: the Main only.
+# The admin API and UI: dynamically follows the active cluster Main via the
+# pod label updated by the leader election state machine.
 apiVersion: v1
 kind: Service
 metadata:
@@ -47,7 +48,7 @@ spec:
   type: {{ .Values.adminService.type }}
   selector:
     {{- include "prx-waf.selectorLabels" . | nindent 4 }}
-    app.kubernetes.io/component: main
+    prx-waf.sylvode.org/cluster-role: main
   ports:
     - name: admin
       port: {{ .Values.adminService.port }}

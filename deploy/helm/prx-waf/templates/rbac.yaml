@@ -1,0 +1,28 @@
+{{- if .Values.cluster.enabled }}
+{{- $full := include "prx-waf.fullname" . }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $full }}-leader-label
+  labels:
+    {{- include "prx-waf.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $full }}-leader-label
+  labels:
+    {{- include "prx-waf.labels" . | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "prx-waf.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $full }}-leader-label
+{{- end }}

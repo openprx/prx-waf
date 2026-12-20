@@ -117,7 +117,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     // ready / not ready; the reasons are on the admin route below.
     let health_route = Router::new()
         .route("/health", get(health_check))
-        .route("/ready", get(readiness_check));
+        .route("/ready", get(readiness_check))
+        .route("/livez", get(crate::health::liveness_check))
+        .route("/startupz", get(crate::health::startup_check))
+        .route("/readyz", get(readiness_check));
 
     let protected_routes = protected_routes(&state);
 
@@ -209,8 +212,14 @@ fn protected_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/tunnels", get(list_tunnels))
         .route("/api/cache/stats", get(cache_stats))
         .route("/api/cluster/status", get(cluster_status))
+        .route("/api/cluster/leader", get(crate::cluster::cluster_leader))
         .route("/api/cluster/quotas", get(crate::rate_limits::cluster_quota_status))
         .route("/api/cluster/policy", get(crate::cluster_policy::policy_status))
+        .route("/api/cluster/policy/outbox", get(crate::cluster_policy::list_policy_outbox))
+        .route(
+            "/api/cluster/policy/{kind}/rollback-preview",
+            get(crate::cluster_policy::rollback_policy_preview),
+        )
         .route("/api/cluster/nodes", get(list_cluster_nodes))
         .route("/api/cluster/nodes/{id}", get(get_cluster_node))
         .route("/api/crowdsec/status", get(crowdsec_status))
@@ -437,6 +446,10 @@ fn protected_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
         // Cluster management
         .route("/api/cluster/token", post(generate_join_token))
         .route("/api/cluster/nodes/remove", post(remove_cluster_node))
+        .route(
+            "/api/cluster/policy/reconcile",
+            post(crate::cluster_policy::reconcile_policy_outbox),
+        )
         .route(
             "/api/cluster/policy/{kind}/rollback",
             post(crate::cluster_policy::rollback_policy),

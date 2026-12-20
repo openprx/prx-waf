@@ -3307,14 +3307,20 @@ fn run_server(config: &AppConfig, taking_over: bool) -> anyhow::Result<()> {
         // synced certificates.
         let engine_reloader: Arc<dyn waf_cluster::RuleReloader> = Arc::clone(&engine) as _;
         let cluster_reloader: Option<Arc<dyn waf_cluster::RuleReloader>> = cluster_node_state.as_ref().map(|state| {
-            Arc::new(waf_api::cluster_policy::ClusterPolicyApplier::new(
+            let applier = Arc::new(waf_api::cluster_policy::ClusterPolicyApplier::new(
                 Some(Arc::clone(&engine_reloader)),
                 Arc::clone(&state.rule_registry),
                 Arc::clone(&api_state.sites),
                 cert_reloader.clone(),
-            )) as Arc<dyn waf_cluster::RuleReloader>
+            ));
+            state.attach_effective_policy_reporter(
+                    Arc::clone(&applier) as Arc<dyn waf_cluster::EffectivePolicyReporter>
+                );
+            applier as Arc<dyn waf_cluster::RuleReloader>
         });
         let cluster_reloader = cluster_reloader.unwrap_or(engine_reloader);
+        let outbox_db = Arc::clone(&api_state.db);
+        let admin_addr = config.api.listen_addr.clone();
         // Run on the SAME node state shared with the API layer + engine (built in
         // init_async), so both rule-sync hooks operate on one instance.
         let shared_node_state = cluster_node_state;
@@ -3327,6 +3333,18 @@ fn run_server(config: &AppConfig, taking_over: bool) -> anyhow::Result<()> {
                 }
             };
             rt.block_on(async move {
+                if let Some(ns) = &shared_node_state {
+                    waf_api::cluster_policy::spawn_outbox_reconciler(
+                        Arc::clone(ns),
+                        Arc::clone(&outbox_db),
+                        std::time::Duration::from_secs(10),
+                    );
+                    waf_api::cluster::spawn_leader_lease_and_label_sync(
+                        Arc::clone(ns),
+                        Arc::clone(&outbox_db),
+                        admin_addr,
+                    );
+                }
                 match waf_cluster::ClusterNode::new(cluster_cfg) {
                     Ok(node) => {
                         let mut node = node.with_rule_reloader(cluster_reloader);
@@ -4739,6 +4757,8 @@ async fn init_async(config: &AppConfig) -> anyhow::Result<InitResult> {
         tuning: config.tuning.clone(),
         dynamic_listeners: None,
         connections: Arc::clone(&connections),
+        restore_in_progress: std::sync::atomic::AtomicBool::new(false),
+        listeners_ready: std::sync::atomic::AtomicBool::new(true),
     });
     if config.oidc.enabled {
         info!("Admin single sign-on through OIDC issuer {}", config.oidc.issuer);
@@ -4868,6 +4888,8 @@ async fn init_async(config: &AppConfig) -> anyhow::Result<InitResult> {
             tuning: config.tuning.clone(),
             dynamic_listeners: Some(dyn_mgr),
             connections: Arc::clone(&connections),
+            restore_in_progress: std::sync::atomic::AtomicBool::new(false),
+            listeners_ready: std::sync::atomic::AtomicBool::new(true),
         });
     }
 

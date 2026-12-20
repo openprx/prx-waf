@@ -305,3 +305,130 @@ pub async fn remove_cluster_node(
 
     Ok(Json(serde_json::json!({ "removed": req.node_id })))
 }
+
+/// GET /api/cluster/leader — return the active authoritative Main node and
+/// advertised admin address (term-fenced against `cluster_leader_lease`).
+pub async fn cluster_leader(State(state): State<Arc<AppState>>) -> ApiResult<Json<serde_json::Value>> {
+    let lease = state.db.get_leader_lease().await.ok().flatten();
+    if let Some(ns) = &state.cluster_state {
+        let role = ns.current_role().await;
+        let term = ns.election.current_term_sync();
+        let main_node_id = ns.main_node_id().await;
+        let leader_admin_addr = ns
+            .leader_admin_addr()
+            .await
+            .or_else(|| lease.as_ref().map(|l| l.leader_admin_addr.clone()));
+        return Ok(Json(serde_json::json!({
+            "success": true,
+            "data": {
+                "cluster_enabled": true,
+                "self_node_id": ns.node_id,
+                "self_role": role,
+                "term": term,
+                "leader_node_id": main_node_id.or_else(|| lease.as_ref().map(|l| l.leader_node_id.clone())),
+                "leader_admin_addr": leader_admin_addr,
+                "lease": lease,
+            }
+        })));
+    }
+    Ok(Json(serde_json::json!({
+        "success": true,
+        "data": {
+            "cluster_enabled": false,
+            "leader_node_id": "standalone",
+            "leader_admin_addr": serde_json::Value::Null,
+            "term": 0,
+            "lease": lease,
+        }
+    })))
+}
+
+/// Keep `cluster_leader_lease` and Kubernetes leader Pod labels synchronized.
+///
+/// Renews `cluster_leader_lease` while Main and patches this Pod's
+/// `prx-waf.sylvode.org/cluster-role` label (`main` / `worker`) when running
+/// inside Kubernetes so the `-admin` Service routes writes to the active Main.
+pub fn spawn_leader_lease_and_label_sync(
+    node: Arc<NodeState>,
+    db: Arc<waf_storage::Database>,
+    admin_addr: String,
+) -> tokio::task::JoinHandle<()> {
+    node.set_admin_addr(admin_addr.clone());
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(5));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut last_label: Option<&'static str> = None;
+        loop {
+            ticker.tick().await;
+            let role = node.current_role().await;
+            let term = i64::try_from(node.election.current_term_sync()).unwrap_or(1).max(1);
+            if role == NodeRole::Main
+                && let Err(e) = db.upsert_leader_lease(&node.node_id, &admin_addr, term, 20).await
+            {
+                warn!(node_id = %node.node_id, "Failed to renew cluster_leader_lease: {e:#}");
+            }
+            let desired_label = if role == NodeRole::Main { "main" } else { "worker" };
+            if last_label != Some(desired_label) && sync_k8s_pod_role_label(desired_label).await {
+                last_label = Some(desired_label);
+            }
+        }
+    })
+}
+
+/// Patch the local Kubernetes Pod's `prx-waf.sylvode.org/cluster-role` label
+/// when running inside a cluster with downward API env vars and a mounted
+/// service-account token. Returns `true` when synced or not running in K8s.
+async fn sync_k8s_pod_role_label(role_label: &str) -> bool {
+    let (Ok(api_host), Ok(pod_name), Ok(pod_ns)) = (
+        std::env::var("KUBERNETES_SERVICE_HOST"),
+        std::env::var("POD_NAME"),
+        std::env::var("POD_NAMESPACE"),
+    ) else {
+        return true;
+    };
+    let token_path = "/var/run/secrets/kubernetes.io/serviceaccount/token";
+    let ca_path = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt";
+    let Ok(token) = tokio::fs::read_to_string(token_path).await else {
+        return true;
+    };
+    let port = std::env::var("KUBERNETES_SERVICE_PORT").unwrap_or_else(|_| "443".to_owned());
+    let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(5));
+    if let Ok(ca_pem) = tokio::fs::read(ca_path).await
+        && let Ok(cert) = reqwest::Certificate::from_pem(&ca_pem)
+    {
+        builder = builder.add_root_certificate(cert);
+    }
+    let Ok(client) = builder.build() else {
+        return false;
+    };
+    let url = format!("https://{api_host}:{port}/api/v1/namespaces/{pod_ns}/pods/{pod_name}");
+    let body = serde_json::json!({
+        "metadata": {
+            "labels": {
+                "prx-waf.sylvode.org/cluster-role": role_label
+            }
+        }
+    });
+    match client
+        .patch(&url)
+        .bearer_auth(token.trim())
+        .header("content-type", "application/merge-patch+json")
+        .json(&body)
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => true,
+        Ok(resp) => {
+            warn!(
+                status = %resp.status(),
+                role_label,
+                "Kubernetes leader pod-label patch returned non-2xx"
+            );
+            false
+        }
+        Err(e) => {
+            warn!(role_label, "Kubernetes leader pod-label patch failed: {e}");
+            false
+        }
+    }
+}

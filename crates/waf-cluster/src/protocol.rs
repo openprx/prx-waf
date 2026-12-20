@@ -248,6 +248,9 @@ pub struct NodeInfo {
     pub hostname: String,
     pub version: String,
     pub listen_addr: String,
+    /// Optional admin HTTP address advertised for stable leader discovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin_addr: Option<String>,
     /// Feature flags: `["waf", "proxy", "api"]`
     pub capabilities: Vec<String>,
 }
@@ -266,19 +269,34 @@ pub struct RuleSyncRequest {
     pub policy: Option<PolicyAck>,
 }
 
-/// A node's applied policy, sent as its acknowledgement (B08).
+/// A node's applied and effective policy, sent as its acknowledgement.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolicyAck {
     /// The Main session the generations were issued in; empty when this node
     /// has applied nothing from any Main.
     #[serde(default)]
     pub session: String,
+    /// Cluster election term when this acknowledgement was emitted.
+    #[serde(default)]
+    pub term: u64,
+    /// Acknowledgement validity window in milliseconds (0 = legacy / no TTL).
+    #[serde(default)]
+    pub ttl_ms: u64,
     /// Applied generation per policy kind.
     #[serde(default)]
     pub generations: BTreeMap<String, u64>,
-    /// SHA-256 (hex) of the effective policy per kind.
+    /// SHA-256 (hex) of the received policy per kind in the replicated registry.
     #[serde(default)]
     pub digests: BTreeMap<String, String>,
+    /// SHA-256 (hex) of the effective runtime policy actually enforced per kind.
+    /// Absent entries fall back to `digests` only when no override reason is set.
+    #[serde(default)]
+    pub effective_digests: BTreeMap<String, String>,
+    /// Per-kind reason why the effective runtime state differs from received
+    /// state (e.g. `"local_toml_override"`, `"rule_pack_rejected"`,
+    /// `"openapi_compile_failed"`). Any non-empty entry marks the kind out of sync.
+    #[serde(default)]
+    pub override_reasons: BTreeMap<String, String>,
 }
 
 /// The Main's policy position stamped on every rule-sync message (B08).

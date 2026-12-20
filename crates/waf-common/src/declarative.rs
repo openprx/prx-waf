@@ -536,6 +536,18 @@ pub struct LiveObject {
     pub version: Option<i64>,
 }
 
+/// A persisted object whose runtime enforcement is currently shadowed or
+/// overridden (for example, by a static TOML route taking precedence over DB).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeOverride {
+    pub kind: Kind,
+    pub key: String,
+    pub status: String,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadowed_by: Option<String>,
+}
+
 /// The live configuration, as the admin API exports it.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LiveState {
@@ -544,6 +556,10 @@ pub struct LiveState {
     /// written by key; `apply` refuses until the duplicates are resolved.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conflicts: Vec<String>,
+    /// Persisted objects that are not actually served at runtime because a
+    /// higher-precedence local override (such as a TOML site) shadows them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runtime_overrides: Vec<RuntimeOverride>,
 }
 
 /// Builders of live objects from what the admin API stores. Each takes the
@@ -717,6 +733,7 @@ impl LiveState {
         Self {
             objects: kept,
             conflicts,
+            runtime_overrides: Vec::new(),
         }
     }
 
@@ -995,6 +1012,9 @@ pub struct Plan {
     /// Live keys more than one row answers to.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conflicts: Vec<String>,
+    /// Declared objects persisted in DB but overridden at runtime (e.g. TOML shadow).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runtime_overrides: Vec<RuntimeOverride>,
 }
 
 /// Counts of a plan by operation.
@@ -1004,14 +1024,16 @@ pub struct PlanSummary {
     pub update: usize,
     pub delete: usize,
     pub unchanged: usize,
+    #[serde(default)]
+    pub pending_override: usize,
 }
 
 impl Plan {
-    /// Whether the live state is the desired one (nothing to create or
-    /// update, nothing undeclared, no conflict).
+    /// Whether the live runtime state matches the desired one (nothing to
+    /// create or update, nothing undeclared, no conflict, and no runtime shadow).
     #[must_use]
     pub const fn in_sync(&self) -> bool {
-        self.changes.is_empty() && self.conflicts.is_empty()
+        self.changes.is_empty() && self.conflicts.is_empty() && self.runtime_overrides.is_empty()
     }
 
     /// Counts by operation.
@@ -1019,6 +1041,7 @@ impl Plan {
     pub fn summary(&self) -> PlanSummary {
         let mut out = PlanSummary {
             unchanged: self.unchanged,
+            pending_override: self.runtime_overrides.len(),
             ..PlanSummary::default()
         };
         for change in &self.changes {
@@ -1088,10 +1111,17 @@ pub fn diff(desired: &DesiredState, live: &LiveState) -> Plan {
         .collect();
     deletes.sort_by(|a, b| (b.kind, &a.key).cmp(&(a.kind, &b.key)));
     changes.extend(deletes);
+    let runtime_overrides: Vec<RuntimeOverride> = live
+        .runtime_overrides
+        .iter()
+        .filter(|ov| desired.get(ov.kind, &ov.key).is_some())
+        .cloned()
+        .collect();
     Plan {
         changes,
         unchanged,
         conflicts: live.conflicts.clone(),
+        runtime_overrides,
     }
 }
 

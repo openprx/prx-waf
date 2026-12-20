@@ -34,17 +34,18 @@ use axum::extract::{Path, State};
 use gateway::cert_index::{CertReloader, ClusterCertificate};
 use parking_lot::RwLock as ParkingRwLock;
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 use tracing::{info, warn};
-use waf_cluster::{HistoryEntry, NodeState, PolicyHistoryStore, PolicySource, PolicyStatus};
+use waf_cluster::{EffectivePolicyReporter, HistoryEntry, NodeState, PolicyHistoryStore, PolicySource, PolicyStatus};
 use waf_common::config::NodeRole;
 use waf_engine::cluster_policy::{
-    PolicyKind, bot_patterns_to_rule, certificate_to_rule, rule_override_rows, rule_overrides_to_rule, site_to_rule,
-    synced_certificates, synced_sites,
+    CAT_TENANTS, CAT_TUNNELS, CAT_WASM_PLUGINS, PolicyKind, bot_patterns_to_rule, certificate_to_rule, policy_digest,
+    rule_override_rows, rule_overrides_to_rule, site_to_rule, synced_certificates, synced_sites,
 };
 use waf_engine::cluster_sync;
 use waf_engine::{Rule, RuleRegistry, RuleReloader};
-use waf_storage::Database;
 use waf_storage::models::{CustomRule, LbBackend};
+use waf_storage::{Database, NewOutboxEntry};
 
 use crate::error::{ApiError, ApiResult};
 use crate::handlers::host_runtime_config;
@@ -140,6 +141,94 @@ pub async fn encode_kind(db: &Database, kind: PolicyKind) -> anyhow::Result<Vec<
                 rules.push(waf_engine::cluster_policy::api_policy_to_rule(&source)?);
             }
             rules
+        }
+        PolicyKind::WasmPlugins => {
+            let mut plugins = db.list_wasm_plugins().await?;
+            plugins.sort_by_key(|p| p.id);
+            let summaries: Vec<Value> = plugins
+                .iter()
+                .map(|p| {
+                    json!({
+                        "id": p.id,
+                        "tenant_id": p.tenant_id,
+                        "name": p.name,
+                        "version": p.version,
+                        "enabled": p.enabled,
+                        "host_codes": p.host_codes,
+                        "failure_policy": p.failure_policy,
+                        "max_memory_bytes": p.max_memory_bytes,
+                        "max_exec_ms": p.max_exec_ms,
+                        "sha256": p.sha256,
+                        "revision": p.revision,
+                    })
+                })
+                .collect();
+            vec![Rule {
+                id: format!("{CAT_WASM_PLUGINS}:all"),
+                name: "wasm_plugins".to_owned(),
+                description: None,
+                category: CAT_WASM_PLUGINS.to_owned(),
+                severity: None,
+                pattern: None,
+                action: "config".to_owned(),
+                enabled: true,
+                source: "cluster".to_owned(),
+                tags: Vec::new(),
+                metadata: std::collections::HashMap::from([("payload".to_owned(), serde_json::to_string(&summaries)?)]),
+            }]
+        }
+        PolicyKind::Tunnels => {
+            let mut tunnels = db.list_tunnels().await?;
+            tunnels.sort_by_key(|t| t.id);
+            // Deliberately exclude token_hash so secrets never enter cluster policy.
+            let summaries: Vec<Value> = tunnels
+                .iter()
+                .map(|t| {
+                    json!({
+                        "id": t.id,
+                        "tenant_id": t.tenant_id,
+                        "name": t.name,
+                        "host_code": t.host_code,
+                        "target_host": t.target_host,
+                        "target_port": t.target_port,
+                        "enabled": t.enabled,
+                        "revoked": t.revoked_at.is_some(),
+                        "max_concurrent_streams": t.max_concurrent_streams,
+                        "request_timeout_ms": t.request_timeout_ms,
+                        "version": t.version,
+                    })
+                })
+                .collect();
+            vec![Rule {
+                id: format!("{CAT_TUNNELS}:all"),
+                name: "tunnels".to_owned(),
+                description: None,
+                category: CAT_TUNNELS.to_owned(),
+                severity: None,
+                pattern: None,
+                action: "config".to_owned(),
+                enabled: true,
+                source: "cluster".to_owned(),
+                tags: Vec::new(),
+                metadata: std::collections::HashMap::from([("payload".to_owned(), serde_json::to_string(&summaries)?)]),
+            }]
+        }
+        PolicyKind::Tenants => {
+            let mut tenants = db.list_tenants().await?;
+            tenants.sort_by_key(|t| t.id);
+            vec![Rule {
+                id: format!("{CAT_TENANTS}:all"),
+                name: "tenants".to_owned(),
+                description: None,
+                category: CAT_TENANTS.to_owned(),
+                severity: None,
+                pattern: None,
+                action: "config".to_owned(),
+                enabled: true,
+                source: "cluster".to_owned(),
+                tags: Vec::new(),
+                metadata: std::collections::HashMap::from([("payload".to_owned(), serde_json::to_string(&tenants)?)]),
+            }]
         }
         // Not stored: the Main's configuration file, or its rule pack store,
         // is the source (published through the local Main policy).
@@ -251,9 +340,9 @@ pub async fn publish_kind(state: &AppState, kind: PolicyKind) {
     publish_kind_on(node, &state.db, kind).await;
 }
 
-async fn publish_kind_on(node: &NodeState, db: &Database, kind: PolicyKind) {
+async fn publish_kind_on(node: &NodeState, db: &Database, kind: PolicyKind) -> bool {
     if node.current_role().await != NodeRole::Main {
-        return;
+        return false;
     }
     match encode_kind(db, kind).await {
         Ok(rules) => {
@@ -263,13 +352,95 @@ async fn publish_kind_on(node: &NodeState, db: &Database, kind: PolicyKind) {
                     generation, "Published a new cluster policy generation"
                 );
             }
+            true
         }
-        Err(e) => warn!(
-            kind = kind.as_str(),
-            "Cannot read the {} to publish them to the cluster: {e:#}",
-            kind.as_str()
-        ),
+        Err(e) => {
+            warn!(
+                kind = kind.as_str(),
+                "Cannot read the {} to publish them to the cluster: {e:#}; enqueuing outbox retry",
+                kind.as_str()
+            );
+            let next_ver = i64::try_from(node.policy_generation(kind).saturating_add(1)).unwrap_or(1);
+            let entry = NewOutboxEntry {
+                operation_id: None,
+                policy_kind: kind.as_str().to_owned(),
+                tenant_id: waf_storage::tenants::DEFAULT_TENANT_ID,
+                resource_id: None,
+                version: next_ver,
+                payload_digest: None,
+            };
+            if let Err(enq_err) = db.enqueue_outbox(&entry).await {
+                warn!(kind = kind.as_str(), "Failed to enqueue outbox retry: {enq_err:#}");
+            }
+            false
+        }
     }
+}
+
+/// Process all due rows in `cluster_publish_outbox` while this node is Main.
+/// Returns `(published_count, failed_count)`.
+pub async fn drain_publish_outbox(node: &NodeState, db: &Database) -> (usize, usize) {
+    if node.current_role().await != NodeRole::Main {
+        return (0, 0);
+    }
+    let due = match db.claim_due_outbox_entries(50).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            warn!("Cannot read cluster_publish_outbox: {e:#}");
+            return (0, 0);
+        }
+    };
+    let mut published = 0usize;
+    let mut failed = 0usize;
+    for row in due {
+        let Some(kind) = PolicyKind::parse(&row.policy_kind) else {
+            let _ = db.mark_outbox_failed(row.id, "unknown policy_kind").await;
+            failed += 1;
+            continue;
+        };
+        match encode_kind(db, kind).await {
+            Ok(rules) => {
+                let _ = node.replace_policy_kind(kind, rules).await;
+                if let Err(e) = db.mark_outbox_published(row.id).await {
+                    warn!(outbox_id = row.id, "Failed to mark outbox row published: {e:#}");
+                }
+                published += 1;
+            }
+            Err(e) => {
+                let _ = db.mark_outbox_failed(row.id, &format!("{e:#}")).await;
+                failed += 1;
+            }
+        }
+    }
+    if let Ok(stalled) = db.count_stalled_outbox(60).await
+        && stalled > 0
+    {
+        warn!(stalled, "Cluster policy publish outbox has stalled items");
+    }
+    (published, failed)
+}
+
+/// Periodically reconcile `cluster_publish_outbox` while this node is Main,
+/// ensuring transient read failures converge automatically without a second
+/// admin write or process restart.
+pub fn spawn_outbox_reconciler(
+    node: Arc<NodeState>,
+    db: Arc<Database>,
+    interval: Duration,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut prune_counter = 0u32;
+        loop {
+            ticker.tick().await;
+            let _ = drain_publish_outbox(&node, &db).await;
+            prune_counter = prune_counter.wrapping_add(1);
+            if prune_counter.is_multiple_of(360) {
+                let _ = db.prune_outbox(14).await;
+            }
+        }
+    })
 }
 
 /// Republish the certificate table every [`CERTIFICATE_PUBLISH_INTERVAL`]
@@ -280,7 +451,7 @@ pub fn spawn_certificate_publisher(node: Arc<NodeState>, db: Arc<Database>) -> t
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             ticker.tick().await;
-            publish_kind_on(&node, &db, PolicyKind::Certificates).await;
+            let _ = publish_kind_on(&node, &db, PolicyKind::Certificates).await;
         }
     })
 }
@@ -370,6 +541,48 @@ impl ClusterPolicyApplier {
     }
 }
 
+impl EffectivePolicyReporter for ClusterPolicyApplier {
+    fn effective_report(&self) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
+        let mut effective_digests = BTreeMap::new();
+        let mut override_reasons = BTreeMap::new();
+
+        let provenance = self.sites.provenance_snapshot();
+        let shadowed: Vec<String> = provenance
+            .iter()
+            .filter(|p| !p.served)
+            .map(|p| {
+                format!(
+                    "{} ({})",
+                    p.route_key,
+                    p.reason.as_deref().unwrap_or("local_toml_override")
+                )
+            })
+            .collect();
+        if !shadowed.is_empty() {
+            override_reasons.insert(
+                PolicyKind::Sites.as_str().to_owned(),
+                format!("local_toml_override: {}", shadowed.join("; ")),
+            );
+            let mut hasher = Sha256::new();
+            for item in &provenance {
+                hasher.update(item.route_key.as_bytes());
+                hasher.update(b":");
+                hasher.update(if item.served {
+                    b"served".as_slice()
+                } else {
+                    b"shadowed".as_slice()
+                });
+                hasher.update(b":");
+                hasher.update(item.code.as_bytes());
+                hasher.update(b"\n");
+            }
+            effective_digests.insert(PolicyKind::Sites.as_str().to_owned(), hex::encode(hasher.finalize()));
+        }
+
+        (effective_digests, override_reasons)
+    }
+}
+
 #[async_trait::async_trait]
 impl RuleReloader for ClusterPolicyApplier {
     async fn on_rules_updated(&self, version: u64) -> anyhow::Result<()> {
@@ -404,13 +617,90 @@ pub async fn policy_status(State(state): State<Arc<AppState>>) -> ApiResult<Json
     Ok(Json(cluster(&state)?.policy_status().await))
 }
 
+/// `GET /api/cluster/policy/outbox` — inspect pending/failed/published outbox rows.
+pub async fn list_policy_outbox(State(state): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
+    let entries = state.db.list_outbox_entries(100).await?;
+    let stalled = state.db.count_stalled_outbox(60).await?;
+    Ok(Json(json!({
+        "success": true,
+        "data": {
+            "stalled": stalled,
+            "entries": entries,
+        }
+    })))
+}
+
+/// `POST /api/cluster/policy/reconcile` — manually drain the outbox and republish
+/// every stored policy kind on the current Main.
+pub async fn reconcile_policy_outbox(State(state): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
+    let node = cluster(&state)?;
+    if node.current_role().await != NodeRole::Main {
+        return Err(ApiError::Conflict("only the cluster Main can reconcile policy".into()));
+    }
+    let (published, failed) = drain_publish_outbox(&node, &state.db).await;
+    let mut refreshed_kinds = Vec::new();
+    for kind in PolicyKind::ALL.into_iter().filter(|k| k.is_stored()) {
+        if publish_kind_on(&node, &state.db, kind).await {
+            refreshed_kinds.push(kind.as_str());
+        }
+    }
+    Ok(Json(json!({
+        "success": true,
+        "data": {
+            "outbox_published": published,
+            "outbox_failed": failed,
+            "refreshed_kinds": refreshed_kinds,
+        }
+    })))
+}
+
+/// `GET /api/cluster/policy/{kind}/rollback-preview` — preview the impact of
+/// rolling back `kind` to its previous kept generation before executing it.
+pub async fn rollback_policy_preview(
+    State(state): State<Arc<AppState>>,
+    Path(kind): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let node = cluster(&state)?;
+    let kind = PolicyKind::parse(&kind).ok_or_else(|| {
+        ApiError::NotFound(format!(
+            "unknown policy kind {kind:?}; kinds: {}",
+            PolicyKind::ALL.map(PolicyKind::as_str).join(", ")
+        ))
+    })?;
+    if matches!(kind, PolicyKind::Certificates | PolicyKind::RulePack) {
+        return Err(ApiError::Unprocessable(format!(
+            "{} cannot be rolled back through policy history (revoked credentials and signed packs use dedicated workflows)",
+            kind.as_str()
+        )));
+    }
+    let current_generation = node.policy_generation(kind);
+    let current_rules = waf_engine::cluster_policy::rules_of_kind(&node.rule_registry.read(), kind.as_str());
+    let current_digest = policy_digest(current_rules.iter());
+    let Some((target_generation, target_rules)) = node.previous_policy(kind) else {
+        return Err(ApiError::Conflict(format!(
+            "no earlier generation of {} is kept on this Main",
+            kind.as_str()
+        )));
+    };
+    let target_digest = policy_digest(target_rules.iter());
+    Ok(Json(json!({
+        "success": true,
+        "data": {
+            "kind": kind.as_str(),
+            "current_generation": current_generation,
+            "current_digest": current_digest,
+            "current_count": current_rules.len(),
+            "target_generation": target_generation,
+            "target_digest": target_digest,
+            "target_count": target_rules.len(),
+            "secrets_excluded": true,
+            "revoked_credentials_protected": true,
+        }
+    })))
+}
+
 /// `POST /api/cluster/policy/{kind}/rollback` — restore the previous
 /// generation of `kind` on the Main and distribute it as a new generation.
-///
-/// Supported for `custom_rules` and `rule_overrides`: the Main's database is
-/// restored first (in one transaction), the Main's own request path reloads
-/// it, and the restored rows are published. Earlier generations are kept in
-/// memory for the last eight changes of a kind since this node became Main.
 pub async fn rollback_policy(State(state): State<Arc<AppState>>, Path(kind): Path<String>) -> ApiResult<Json<Value>> {
     let node = cluster(&state)?;
     let kind = PolicyKind::parse(&kind).ok_or_else(|| {
@@ -419,9 +709,12 @@ pub async fn rollback_policy(State(state): State<Arc<AppState>>, Path(kind): Pat
             PolicyKind::ALL.map(PolicyKind::as_str).join(", ")
         ))
     })?;
-    if !matches!(kind, PolicyKind::CustomRules | PolicyKind::RuleOverrides) {
+    if !matches!(
+        kind,
+        PolicyKind::CustomRules | PolicyKind::RuleOverrides | PolicyKind::BotPatterns
+    ) {
         return Err(ApiError::Unprocessable(format!(
-            "rollback restores custom_rules and rule_overrides; {} cannot be rolled back",
+            "rollback restores custom_rules, rule_overrides, and bot_patterns; {} cannot be rolled back directly",
             kind.as_str()
         )));
     }
@@ -475,6 +768,18 @@ async fn restore_database(state: &AppState, kind: PolicyKind, rules: &[Rule]) ->
             };
             state.db.replace_rule_overrides(&rows).await?;
             state.engine.reload_rule_overrides().await.map_err(ApiError::Internal)?;
+        }
+        PolicyKind::BotPatterns => {
+            let rows: Vec<waf_storage::models::BotPattern> = match rules.first() {
+                Some(rule) => {
+                    let payload = rule.metadata.get("payload").map_or("[]", String::as_str);
+                    serde_json::from_str(payload)
+                        .map_err(|e| ApiError::Internal(anyhow::anyhow!("kept bot pattern set does not decode: {e}")))?
+                }
+                None => Vec::new(),
+            };
+            state.db.replace_bot_patterns(&rows).await?;
+            state.engine.reload_bot_patterns().await.map_err(ApiError::Internal)?;
         }
         _ => {
             return Err(ApiError::Unprocessable(format!(

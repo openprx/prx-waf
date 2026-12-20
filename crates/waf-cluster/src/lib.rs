@@ -15,7 +15,10 @@ pub use cluster_forward::PendingForwards;
 pub use node::{NodeState, PeerInfo, PolicyChange, RollbackOutcome, StorageMode};
 pub use protocol::{ChangeOp, ClusterMessage};
 pub use quota::{ClusterQuotaCoordinator, ClusterQuotaHandle};
-pub use sync::policy::{HistoryEntry, PolicyHistoryStore, PolicySource, PolicyStatus};
+pub use sync::policy::{
+    DEFAULT_POLICY_ACK_TTL_MS, EffectivePolicyReporter, HistoryEntry, PolicyHistoryStore, PolicySource, PolicyStatus,
+    node_status_with_term,
+};
 pub use sync::{ApiForwardHandler, NoopRuleReloader};
 pub use waf_common::config::{ClusterConfig, NodeRole};
 pub use waf_engine::RuleReloader;
