@@ -1,0 +1,25 @@
+{
+  "version": "0.4.1",
+  "format": "prx-waf-backup/v1",
+  "schema_head": 28,
+  "representative_tables": [
+    "admin_users",
+    "hosts",
+    "lb_backends",
+    "custom_rules",
+    "rule_overrides",
+    "hotlink_configs",
+    "certificates",
+    "semantic_policy_versions",
+    "api_specs",
+    "tuning_suggestions",
+    "data_deletions"
+  ],
+  "expected_post_upgrade_invariants": [
+    "default_tenant_owns_all_legacy_rows",
+    "canonical_route_uniqueness_verified_before_migration",
+    "erasure_watermark_replayed_after_restore",
+    "totp_legacy_plaintext_and_encrypted_secrets_both_verify"
+  ],
+  "erasure_watermark_expected": true
+}

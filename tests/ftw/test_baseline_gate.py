@@ -59,10 +59,42 @@ class GateTest(unittest.TestCase):
         grown = dict(BASE_BUCKETS, **{"over-block": 11})
         self.assertTrue(bg.gate(report(grown), base).regressed)
 
-    def test_a_missing_entry_does_not_gate(self):
+    def test_a_missing_entry_fails_closed(self):
         result = bg.gate(report(dict(BASE_BUCKETS), pl=4), baseline())
-        self.assertFalse(result.regressed)
-        self.assertIn("not gating", result.lines[0])
+        self.assertTrue(result.regressed)
+        self.assertIn("BASELINE MISSING", result.lines[0])
+
+    def test_counterexample_four_groups_missing_100_samples_fail(self):
+        base = {
+            "tolerance": 5,
+            "modes": {
+                "log": {"results": {"PL1": {"run": 500, "passed": 480, "failed": 20, "buckets": dict(BASE_BUCKETS)},
+                                    "PL2": {"run": 500, "passed": 470, "failed": 30, "buckets": dict(BASE_BUCKETS)}}},
+                "cloud": {"results": {"PL1": {"run": 500, "passed": 480, "failed": 20, "buckets": dict(BASE_BUCKETS)},
+                                      "PL2": {"run": 500, "passed": 470, "failed": 30, "buckets": dict(BASE_BUCKETS)}}},
+            },
+        }
+        for mode in ("log", "cloud"):
+            for pl in (1, 2):
+                shrunk = report(dict(BASE_BUCKETS), mode=mode, pl=pl)
+                shrunk["run"] = 400
+                res = bg.gate(shrunk, base)
+                self.assertTrue(res.regressed, f"{mode}/PL{pl} shrunk run must fail")
+                self.assertTrue(any("CORPUS SHRANK" in line for line in res.lines))
+
+    def test_counterexample_unjudged_spike_fails(self):
+        for mode in ("log", "cloud"):
+            base = baseline()
+            base["modes"][mode] = copy.deepcopy(base["modes"]["cloud"])
+            rep = report(dict(BASE_BUCKETS, unjudged=10), mode=mode, pl=2)
+            rep["unjudged"] = 10
+            res = bg.gate(rep, base)
+            self.assertTrue(res.regressed, f"{mode} +10 unjudged must fail")
+            self.assertTrue(any("UNJUDGED" in line for line in res.lines))
+
+    def test_counterexample_empty_baseline_fails(self):
+        res = bg.gate(report(dict(BASE_BUCKETS)), {})
+        self.assertTrue(res.regressed)
 
     def test_per_test_diff(self):
         base_ids = {"over-block": ["942100-1", "942100-10"], "missed-detection": ["932100-2"]}

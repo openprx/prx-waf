@@ -1,0 +1,22 @@
+{
+  "version": "0.3.2",
+  "format": "prx-waf-backup/v1",
+  "schema_head": 25,
+  "representative_tables": [
+    "admin_users",
+    "hosts",
+    "lb_backends",
+    "custom_rules",
+    "rule_overrides",
+    "hotlink_configs",
+    "certificates",
+    "data_deletions"
+  ],
+  "expected_post_upgrade_invariants": [
+    "legacy_admin_users_mapped_to_default_tenant",
+    "existing_custom_rule_sort_order_preserved",
+    "existing_hotlink_allowed_domains_intact",
+    "single_node_rate_limit_semantics_preserved"
+  ],
+  "erasure_watermark_expected": true
+}

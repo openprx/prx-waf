@@ -83,6 +83,27 @@ class GateTest(unittest.TestCase):
         smaller["totals"]["benign"]["n"] = 3
         self.assertTrue(gate.gate(smaller, baseline()).regressed)
 
+    def test_counterexample_missing_baseline_fails_closed(self):
+        self.assertTrue(gate.gate(copy.deepcopy(BASE), {}).regressed)
+        base = baseline()
+        other = copy.deepcopy(BASE)
+        other["mode"] = "enforce"
+        self.assertTrue(gate.gate(other, base).regressed)
+
+    def test_counterexample_unjudged_and_family_shrink_fail(self):
+        with_unjudged = copy.deepcopy(BASE)
+        with_unjudged["unjudged"] = 10
+        self.assertTrue(gate.gate(with_unjudged, baseline()).regressed)
+        shrunk_fam = copy.deepcopy(BASE)
+        shrunk_fam["by_family_attack"]["rce"]["n"] = 1
+        self.assertTrue(gate.gate(shrunk_fam, baseline()).regressed)
+
+    def test_semantic_vs_full_pipeline_compare(self):
+        full = copy.deepcopy(BASE)
+        full["totals"]["attack"]["detected"] = 4
+        diff = gate.compare_semantic_vs_full(BASE, full)
+        self.assertEqual(diff["delta_detected"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

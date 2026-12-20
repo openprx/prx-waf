@@ -37,13 +37,14 @@ import json
 import sys
 from dataclasses import dataclass, field
 
-BUCKETS = ["over-block", "missed-detection", "not-implemented", "paranoia-scope", "harness"]
+BUCKETS = ["over-block", "missed-detection", "not-implemented", "paranoia-scope", "harness", "unjudged"]
 DEFAULT_BUCKET_TOLERANCE = {
     "over-block": 2,
     "missed-detection": 2,
     "not-implemented": 0,
     "paranoia-scope": 0,
     "harness": 1,
+    "unjudged": 0,
 }
 
 
@@ -67,15 +68,56 @@ class GateResult:
 
 
 def gate(report: dict, baseline: dict) -> GateResult:
-    """Gate one classify.py report (one mode, one paranoia level)."""
+    """Gate one classify.py report (one mode, one paranoia level). Fail-closed."""
     result = GateResult()
     say = result.lines.append
-    mode = report["mode"]
-    level = f"PL{report['paranoia']}"
+    mode = report.get("mode")
+    paranoia = report.get("paranoia")
+    level = f"PL{paranoia}"
+    if not baseline or not isinstance(baseline, dict) or not baseline.get("modes"):
+        result.regressed = True
+        say(f"BASELINE MISSING: empty or missing baseline for {mode}/{level} — REGRESSED.")
+        return result
     expected = ((baseline.get("modes") or {}).get(mode) or {}).get("results", {}).get(level)
     if expected is None:
-        say(f"BASELINE: no entry for {mode}/{level} — not gating.")
+        result.regressed = True
+        say(f"BASELINE MISSING: no entry for {mode}/{level} — REGRESSED (fail-closed).")
         return result
+
+    # Corpus SHA & sample count lock: a shrunken run must never pass.
+    base_corpus_sha = expected.get("corpus_sha256") or baseline.get("corpus_sha256")
+    now_corpus_sha = report.get("corpus_sha256")
+    if base_corpus_sha and now_corpus_sha and base_corpus_sha != now_corpus_sha:
+        result.regressed = True
+        say(f"CORPUS SHA MISMATCH: now={now_corpus_sha} != baseline={base_corpus_sha} — REGRESSED.")
+
+    expected_run = int(expected.get("run", 0))
+    actual_run = int(report.get("run", 0))
+    if actual_run < expected_run:
+        result.regressed = True
+        say(f"CORPUS SHRANK: run={actual_run} < baseline={expected_run} (missing {expected_run - actual_run}) — REGRESSED.")
+
+    # Exact test-ID set lock when recorded.
+    base_all_ids = expected.get("all_ids")
+    now_all_ids = report.get("all_ids")
+    if base_all_ids is not None and now_all_ids is not None:
+        missing_ids = sorted(set(base_all_ids) - set(now_all_ids), key=test_key)
+        if missing_ids:
+            result.regressed = True
+            say(f"MISSING TEST IDS: {len(missing_ids)} test(s) missing from run (e.g. {missing_ids[:5]}) — REGRESSED.")
+
+    # Hard cap on unjudged & 5xx errors.
+    unjudged_now = int(report.get("unjudged", (report.get("buckets") or {}).get("unjudged", 0)))
+    unjudged_base = int(expected.get("unjudged", (expected.get("buckets") or {}).get("unjudged", 0)))
+    unjudged_cap = int(baseline.get("max_unjudged", unjudged_base))
+    if unjudged_now > unjudged_cap:
+        result.regressed = True
+        say(f"UNJUDGED EXCEEDED: now={unjudged_now} > allowed={unjudged_cap} — REGRESSED.")
+
+    err_5xx = int(report.get("status_5xx", 0))
+    if err_5xx > int(baseline.get("max_5xx", 0)):
+        result.regressed = True
+        say(f"5XX ERRORS: {err_5xx} unexpected 5xx response(s) — REGRESSED.")
 
     tolerance = {**DEFAULT_BUCKET_TOLERANCE, **(baseline.get("bucket_tolerance") or {})}
     actual = report.get("buckets") or {}

@@ -404,9 +404,9 @@ def verdicts(rows: list[dict], total: Window, duration: float, limits: argparse.
     check("transport errors", sent > 0 and errors / sent * 100 <= limits.error_pct,
           f"{errors} of {sent} ({errors / sent * 100 if sent else 0:.3f} %)",
           f"connection errors and timeouts <= {limits.error_pct} %")
-    refused = counts.get("benign.refused", 0)
+    refused = counts.get("benign.refused", 0) + counts.get("benign.404", 0)
     check("benign refused", benign > 0 and refused / benign * 100 <= limits.false_positive_pct,
-          f"{refused} of {benign}", f"benign requests answered 4xx/5xx (not 404) <= {limits.false_positive_pct} %")
+          f"{refused} of {benign}", f"benign requests answered 4xx/5xx (including 404) <= {limits.false_positive_pct} %")
     blocked = counts.get("attack.blocked", 0)
     check("attacks blocked", attacks > 0 and blocked / attacks * 100 >= limits.block_pct,
           f"{blocked} of {attacks}", f"attack requests answered 403 >= {limits.block_pct} %")
@@ -424,15 +424,27 @@ def verdicts(rows: list[dict], total: Window, duration: float, limits: argparse.
               f"median interval p99 {e:.1f} ms (2nd quarter) -> {l:.1f} ms (last quarter)",
               f"last quarter <= {limits.p99_drift}x the second quarter (or +5 ms)")
 
+    # Detect counter resets (process restart masking drops/errors) and scrape gaps.
+    counter_resets = detect_counter_resets(rows)
+    check("counter monotonicity", counter_resets == 0,
+          f"{counter_resets} counter reset(s)",
+          "monotonic counters must never decrease mid-run")
+    scrape_gaps = detect_scrape_gaps(rows)
+    check("scrape continuity", scrape_gaps == 0,
+          f"{scrape_gaps} scrape gap(s)",
+          "no scrape gap exceeding 2.5x median sample interval")
+
     drops = [r["queue_drops_total"] for r in rows if r["queue_drops_total"] is not None]
     if drops:
-        check("queue drops", drops[-1] - drops[0] <= 0, f"{drops[-1] - drops[0]:.0f} during the run",
+        drop_delta = monotonic_delta(drops)
+        check("queue drops", drop_delta <= 0, f"{drop_delta:.0f} during the run",
               "no storage queue drops (prxwaf_budget_events_total{subsystem=\"queue\"})")
     else:
         check("queue drops", None, "no /metrics", "needs --metrics")
     werr = [r["storage_write_errors_total"] for r in rows if r["storage_write_errors_total"] is not None]
     if werr:
-        check("storage write errors", werr[-1] - werr[0] <= 0, f"{werr[-1] - werr[0]:.0f} during the run",
+        werr_delta = monotonic_delta(werr)
+        check("storage write errors", werr_delta <= 0, f"{werr_delta:.0f} during the run",
               "no failed storage writes")
     fill = [r["queue_fill_max"] for r in rows if r["queue_fill_max"] is not None]
     if fill:
@@ -450,6 +462,71 @@ def verdicts(rows: list[dict], total: Window, duration: float, limits: argparse.
     else:
         check("database growth", None, "no capacity report", "needs --admin and credentials")
     return checks
+
+
+def monotonic_delta(values: list[float]) -> float:
+    """Sum positive increments across samples so a counter reset never hides losses."""
+    total = 0.0
+    for prev, cur in zip(values, values[1:]):
+        if cur >= prev:
+            total += cur - prev
+        else:
+            # Counter restarted mid-run; add post-restart value rather than subtracting.
+            total += cur
+    return total
+
+
+def detect_counter_resets(rows: list[dict]) -> int:
+    resets = 0
+    for key in ("queue_drops_total", "storage_write_errors_total"):
+        vals = [r[key] for r in rows if r.get(key) is not None]
+        for prev, cur in zip(vals, vals[1:]):
+            if cur < prev:
+                resets += 1
+    return resets
+
+
+def detect_scrape_gaps(rows: list[dict], factor: float = 2.5) -> int:
+    times = [float(r["elapsed_s"]) for r in rows if r.get("elapsed_s") is not None]
+    if len(times) < 3:
+        return 0
+    deltas = [b - a for a, b in zip(times, times[1:]) if b > a]
+    if not deltas:
+        return 0
+    med = sorted(deltas)[len(deltas) // 2]
+    threshold = max(med * factor, med + 5.0)
+    return sum(1 for d in deltas if d > threshold)
+
+
+def classify_run(
+    rows: list[dict],
+    checks: list[dict],
+    actual_duration_s: float,
+    target_duration_s: float,
+    interrupted: bool = False,
+    short_mode: bool = False,
+) -> dict:
+    """Explicitly separate full_run / short_smoke / interrupted / no_data."""
+    if not rows:
+        return {"classification": "no_data", "full_soak_verdict": "NOT_EXECUTED", "failed_checks": ["no_data"]}
+    failed = [c["check"] for c in checks if c.get("result") == "fail"]
+    if interrupted or actual_duration_s < target_duration_s * 0.95:
+        return {
+            "classification": "interrupted" if interrupted else "short_smoke",
+            "full_soak_verdict": "NOT_EXECUTED" if short_mode else "FAILED",
+            "failed_checks": failed + ["duration_below_target"],
+        }
+    if short_mode:
+        return {
+            "classification": "short_smoke",
+            "full_soak_verdict": "NOT_EXECUTED",
+            "failed_checks": failed,
+        }
+    return {
+        "classification": "full_run",
+        "full_soak_verdict": "PASS" if not failed else "FAILED",
+        "failed_checks": failed,
+    }
 
 
 def write_report(out: str, args: argparse.Namespace, rows: list[dict], checks: list[dict],

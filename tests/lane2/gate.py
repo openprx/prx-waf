@@ -52,15 +52,32 @@ def _cases(report: dict, label: str) -> dict[str, dict]:
 def gate(report: dict, baseline: dict) -> GateResult:
     result = GateResult()
     say = result.lines.append
-    mode = report["mode"]
+    mode = report.get("mode")
+    if not baseline or not isinstance(baseline, dict) or not baseline.get("modes"):
+        result.regressed = True
+        say(f"BASELINE MISSING: empty baseline for '{mode}' — FAILED (fail-closed)")
+        return result
     recorded = (baseline.get("modes") or {}).get(mode)
     if not recorded:
-        say(f"BASELINE: no '{mode}' entry — nothing to gate on")
+        result.regressed = True
+        say(f"BASELINE MISSING: no '{mode}' entry — FAILED (fail-closed)")
         return result
 
     def fail(text: str) -> None:
         result.regressed = True
         say(f"    * {text}")
+
+    # Corpus SHA & unjudged / 5xx guards.
+    base_sha = recorded.get("corpus_sha256") or baseline.get("corpus_sha256")
+    now_sha = report.get("corpus_sha256")
+    if base_sha and now_sha and base_sha != now_sha:
+        fail(f"corpus_sha256 mismatch: {now_sha} != baseline {base_sha}")
+    unjudged = int(report.get("unjudged", 0))
+    if unjudged > int(recorded.get("max_unjudged", 0)):
+        fail(f"unjudged cases regressed: {unjudged} > allowed {int(recorded.get('max_unjudged', 0))}")
+    err_5xx = int(report.get("status_5xx", 0))
+    if err_5xx > int(recorded.get("max_5xx", 0)):
+        fail(f"unexpected 5xx errors: {err_5xx}")
 
     attack = report["totals"]["attack"]
     benign = report["totals"]["benign"]
@@ -69,7 +86,12 @@ def gate(report: dict, baseline: dict) -> GateResult:
         fail(f"attack detections regressed: {attack['detected']} < baseline {recorded['attack']['detected']}")
     families = report.get("by_family_attack") or {}
     for family, expected in sorted((recorded["attack"].get("by_family") or {}).items()):
-        now = (families.get(family) or {}).get("detected", 0)
+        fam_now = families.get(family) or {}
+        now = fam_now.get("detected", 0)
+        now_n = fam_now.get("n", 0)
+        exp_n = expected.get("n", 0)
+        if now_n < exp_n:
+            fail(f"{family}: sample count shrank {now_n} < baseline {exp_n}")
         if now < expected["detected"]:
             fail(f"{family}: detected {now} < baseline {expected['detected']}")
         elif now > expected["detected"]:
@@ -115,6 +137,30 @@ def gate(report: dict, baseline: dict) -> GateResult:
 
     say(f"  GATE {'FAILED' if result.regressed else 'PASSED'} ({mode} mode)")
     return result
+
+
+def compare_semantic_vs_full(semantic_report: dict, full_report: dict) -> dict:
+    """Compare semantic-only vs full-pipeline detection reports without masking."""
+    sem_att = semantic_report.get("totals", {}).get("attack", {})
+    full_att = full_report.get("totals", {}).get("attack", {})
+    sem_ben = semantic_report.get("totals", {}).get("benign", {})
+    full_ben = full_report.get("totals", {}).get("benign", {})
+    return {
+        "semantic_only": {
+            "attack_n": sem_att.get("n", 0),
+            "attack_detected": sem_att.get("detected", 0),
+            "benign_fp": sem_ben.get("false_positives", 0),
+            "unjudged": semantic_report.get("unjudged", 0),
+        },
+        "full_pipeline": {
+            "attack_n": full_att.get("n", 0),
+            "attack_detected": full_att.get("detected", 0),
+            "benign_fp": full_ben.get("false_positives", 0),
+            "unjudged": full_report.get("unjudged", 0),
+        },
+        "delta_detected": int(full_att.get("detected", 0)) - int(sem_att.get("detected", 0)),
+        "delta_fp": int(full_ben.get("false_positives", 0)) - int(sem_ben.get("false_positives", 0)),
+    }
 
 
 def record(baseline: dict, reports: list[dict]) -> list[str]:
