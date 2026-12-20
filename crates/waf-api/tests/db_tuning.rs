@@ -582,5 +582,12 @@ async fn a_steady_undocumented_route_is_added_to_the_document_and_rolled_back() 
         .await?;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].reason, "internal only");
+
+    let eff = state.db.get_tuning_effectiveness(168).await?;
+    assert!(
+        matches!(eff.status.as_str(), "ok" | "no_data"),
+        "unexpected effectiveness status: {}",
+        eff.status
+    );
     Ok(())
 }

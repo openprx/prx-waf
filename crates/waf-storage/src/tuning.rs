@@ -499,7 +499,7 @@ impl Database {
                 COUNT(*) FILTER (WHERE label = 'false_positive')::BIGINT, \
                 COUNT(*) FILTER (WHERE label = 'true_positive')::BIGINT \
              FROM security_event_labels \
-             WHERE created_at >= NOW() - make_interval(hours => $1)",
+             WHERE labelled_at >= NOW() - make_interval(hours => $1)",
         )
         .bind(i32::try_from(hours).unwrap_or(168))
         .fetch_one(&self.pool)
