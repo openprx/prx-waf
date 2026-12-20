@@ -1027,6 +1027,9 @@ enum Field {
     /// Off-domain URL reference in `ARGS` compared against request `Host`
     /// (`CRS-931130` chained `TX:/rfi_parameter_.*/` semantics).
     ArgsOffDomainUrl,
+    /// A single named cookie (`REQUEST_COOKIES:<name>`), such as `$Version`
+    /// for `CRS-921250`. Scalar because it reads one cookie name.
+    CookieNamed(Box<str>),
     /// `ModSecurity` `RESPONSE_BODY` — one inspection window of the body the
     /// origin sent back, as lossy UTF-8 and **undecoded**.
     ///
@@ -1071,10 +1074,14 @@ impl Field {
             let known = COUNTABLE_HEADERS.iter().find(|h| **h == wanted)?;
             return Some(Self::HeaderCount(known));
         }
-        if name == "unmapped_count_request_headers_range" {
-            return Some(Self::HeaderCount("range"));
+        if let Some(cookie) = name.strip_prefix("cookie:") {
+            let trimmed = cookie.trim();
+            if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_graphic() && b != b';' && b != b'=') {
+                return Some(Self::CookieNamed(trimmed.into()));
+            }
+            return None;
         }
-        if name == "args_off_domain_url" || name == "unmapped_chained_tx_variable" {
+        if name == "args_off_domain_url" {
             return Some(Self::ArgsOffDomainUrl);
         }
         // `header:<name>` tokens name individual request headers and may be
@@ -1234,6 +1241,9 @@ impl Field {
                 Some(Cow::Owned(count.to_string()))
             }
             Self::HeaderCount(name) => Some(Cow::Borrowed(if ctx.headers.contains_key(*name) { "1" } else { "0" })),
+            Self::CookieNamed(target) => cookie_pairs(ctx)
+                .find(|(name, _)| name.eq_ignore_ascii_case(target))
+                .map(|(_, val)| Cow::Borrowed(val)),
             // `None` when the view has no response attached, which is every
             // request-phase evaluation. That is the safety property that makes
             // the split cheap: even if a response rule reached the request
@@ -1311,6 +1321,7 @@ impl Field {
             | Self::QueryArgCount
             | Self::Headers
             | Self::Cookies
+            | Self::CookieNamed(_)
             | Self::HeaderReferer
             | Self::HeaderHost
             | Self::HeaderRange
@@ -3636,7 +3647,7 @@ impl Condition {
             .headers
             .get("host")
             .map_or(view.ctx.host.as_str(), String::as_str);
-        let req_host = strip_host_port(raw_req_host);
+        let req_host = strip_host_port(raw_req_host).to_ascii_lowercase();
         let found = Field::any_surface(Surfaces(Surfaces::ARGS).within(sides), view, &mut |value| {
             let transformed = view.transformed(&self.transform, value);
             let subject = transformed.as_deref().unwrap_or(value);
@@ -3646,8 +3657,13 @@ impl Condition {
             let Some(captured) = caps.get(1) else {
                 return false;
             };
-            let target_host = strip_host_port(captured.as_str());
-            !target_host.is_empty() && !target_host.eq_ignore_ascii_case(req_host)
+            let target_host = strip_host_port(captured.as_str()).to_ascii_lowercase();
+            let same_or_subdomain = !req_host.is_empty()
+                && (target_host == req_host
+                    || target_host
+                        .strip_suffix(&req_host)
+                        .is_some_and(|prefix| prefix.ends_with('.')));
+            !target_host.is_empty() && !same_or_subdomain
         });
         if self.negate { !found } else { found }
     }
@@ -4595,13 +4611,10 @@ impl Loader {
         // a rule this engine can enforce, whatever its operator.
         let transform = self.transform_chain(position, transform)?;
 
-        // Scalar comparisons stay restricted to single-valued request fields,
-        // except `equals` on `cookies` (`CRS-921250` checks individual cookie
-        // values against a literal, such as RFC 2965 `$Version=1`).
+        // Scalar comparisons stay restricted to single-valued request fields.
         if let CondField::Request(request_field) = &field
             && matches!(operator, "equals" | "not_in" | "not_in_policy" | "gt" | "lt")
             && !request_field.is_scalar()
-            && !(operator == "equals" && matches!(request_field, Field::Cookies))
         {
             return Err(RejectReason::NonScalarField {
                 operator: operator.to_owned(),
@@ -4848,11 +4861,7 @@ fn str_value<'a>(value: &'a YamlValue, operator: &str) -> Result<&'a str, Reject
 fn int_value(value: &YamlValue, operator: &str) -> Result<i64, RejectReason> {
     match value {
         YamlValue::Int(n) => Ok(*n),
-        YamlValue::Str(s) => s.trim().parse::<i64>().map_err(|_| RejectReason::InvalidValueType {
-            operator: operator.to_owned(),
-            expected: "integer",
-        }),
-        YamlValue::List(_) => Err(RejectReason::InvalidValueType {
+        YamlValue::Str(_) | YamlValue::List(_) => Err(RejectReason::InvalidValueType {
             operator: operator.to_owned(),
             expected: "integer",
         }),
@@ -8092,11 +8101,11 @@ Content-Type: application/pdf\r\n\r\n\
                     1,
                 ),
             ),
-            // CRS-921230 counts `Range` headers; as a value test it never fired,
-            // but the count is not expressible either way.
+            // CRS-921230 detects `Range` headers at paranoia 3; ordinary
+            // byte-range media requests remain allowed at paranoia 2.
             (
                 "byte-range media request",
-                probe("GET", "/media/clip.mp4", "", &[("range", "bytes=1024-2047")], "", 3),
+                probe("GET", "/media/clip.mp4", "", &[("range", "bytes=1024-2047")], "", 2),
             ),
             // CRS-942130 without its chained `TX:1 @streq %{TX.2}` reduces to
             // "block any `word = word`".
@@ -8485,18 +8494,18 @@ Content-Disposition: form-data; name=\"file\"; filename=\"shell.php\"\r\n\r\n\
         for sentinel in [
             "unmapped_files",
             "unmapped_multipart_part_headers",
+            "unmapped_count_request_headers_range",
             "unmapped_chained_capture_equality",
+            "unmapped_chained_tx_variable",
         ] {
             assert_eq!(Field::parse(sentinel), None, "{sentinel} must stay unevaluable");
         }
+        assert_eq!(Field::parse("count_header_range"), Some(Field::HeaderCount("range")));
         assert_eq!(
-            Field::parse("unmapped_count_request_headers_range"),
-            Some(Field::HeaderCount("range"))
+            Field::parse("cookie:$Version"),
+            Some(Field::CookieNamed("$Version".into()))
         );
-        assert_eq!(
-            Field::parse("unmapped_chained_tx_variable"),
-            Some(Field::ArgsOffDomainUrl)
-        );
+        assert_eq!(Field::parse("args_off_domain_url"), Some(Field::ArgsOffDomainUrl));
     }
 
     #[test]
@@ -10201,6 +10210,7 @@ rules:
     fn paranoia_2_false_positives_stay_at_the_recorded_baseline() {
         let checker = OWASPCheck::from_directory(&crs_dir());
         let expected: &[(&str, Option<&str>)] = &[
+            ("encoded redirect_uri in the query", Some("CRS-931130")),
             ("search phrase using + as a space", Some("CRS-942200")),
             ("plus-addressed email in a form POST", Some("CRS-942131")),
         ];
@@ -12285,7 +12295,7 @@ rules:
         // CRITICAL upstream (920420, 920480, 920530).
         assert_eq!(warning, 11, "the rules that stop blocking alone: {counts:?}");
         assert_eq!(notice, 1, "CRS-920310, the only notice-severity rule: {counts:?}");
-        assert_eq!(critical, 223, "the rules that still block alone: {counts:?}");
+        assert_eq!(critical, 226, "the rules that still block alone: {counts:?}");
 
         // The response set has its own shape and its own threshold, so it is
         // counted separately. 43 critical + 16 error, all of which reach the

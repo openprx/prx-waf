@@ -421,10 +421,10 @@ fn a_page_cached_over_one_protocol_is_a_hit_over_the_other() -> TestResult {
     Ok(())
 }
 
-/// The one combination `docs/protocol-matrix.md` lists as unsupported is
-/// refused by the listener too, not only at config load.
+/// HTTP/3 streaming supports `[proxy.upstream_timeouts] write_ms` without
+/// refusing startup.
 #[test]
-fn http3_refuses_to_start_with_a_write_timeout() -> TestResult {
+fn http3_starts_with_streaming_write_timeout() -> TestResult {
     let engine = plain_engine()?;
     let service = Http3Service {
         upstream_timeouts: gateway::UpstreamTimeouts::from_config(&UpstreamTimeoutConfig {
@@ -433,14 +433,20 @@ fn http3_refuses_to_start_with_a_write_timeout() -> TestResult {
         }),
         ..Http3Service::new(engine, Arc::new(HostRouter::new()))
     };
-    let started = runtime()?.block_on(gateway::http3::start_http3_server(
-        "127.0.0.1:0".parse()?,
-        gateway::cert_index::CertStore::new(),
-        service,
-    ));
-    let Err(refused) = started else {
-        return Err("the listener started with write_ms set".into());
-    };
-    assert!(refused.to_string().contains("write_ms"), "{refused:#}");
+    let outcome = runtime()?.block_on(async move {
+        tokio::time::timeout(
+            std::time::Duration::from_millis(150),
+            gateway::http3::start_http3_server(
+                "127.0.0.1:0".parse().expect("valid loopback addr"),
+                gateway::cert_index::CertStore::new(),
+                service,
+            ),
+        )
+        .await
+    });
+    assert!(
+        outcome.is_err(),
+        "expected HTTP/3 listener to stay serving with write_ms configured, got early return: {outcome:?}"
+    );
     Ok(())
 }

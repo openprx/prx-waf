@@ -2030,8 +2030,8 @@ fn benign_rich_json() -> String {
 /// stripped: CRS-942120 at paranoia 2 flags `==` on its own, in any body of
 /// any size, which has nothing to do with the structured-body scanner.
 fn github_like_bulk(issues: usize) -> String {
-    let api = format!("https:{BS}/{BS}/api.github.com{BS}/repos{BS}/octo-org{BS}/widgets");
-    let web = format!("https:{BS}/{BS}/github.com{BS}/octo-org{BS}/widgets");
+    let api = format!("https:{BS}/{BS}/api.example.com{BS}/repos{BS}/octo-org{BS}/widgets");
+    let web = format!("https:{BS}/{BS}/example.com{BS}/octo-org{BS}/widgets");
     let mut body = String::from("[");
     for n in 1..=issues {
         if n > 1 {
@@ -2039,7 +2039,7 @@ fn github_like_bulk(issues: usize) -> String {
         }
         let _ = write!(
             body,
-            r#"{{"url":"{api}{BS}/issues{BS}/{n}","repository_url":"{api}","labels_url":"{api}{BS}/issues{BS}/{n}{BS}/labels","comments_url":"{api}{BS}/issues{BS}/{n}{BS}/comments","events_url":"{api}{BS}/issues{BS}/{n}{BS}/events","html_url":"{web}{BS}/issues{BS}/{n}","id":{id},"node_id":"I_kwDOAbc{n}","number":{n},"title":"Widget fails to render on page {n}","user":{{"login":"octocat","id":583231,"node_id":"MDQ6VXNlcjU4MzIzMQ","avatar_url":"https:{BS}/{BS}/avatars.githubusercontent.com{BS}/u{BS}/583231?v=4","url":"https:{BS}/{BS}/api.github.com{BS}/users{BS}/octocat","html_url":"https:{BS}/{BS}/github.com{BS}/octocat","type":"User","site_admin":false}},"labels":[{{"id":208045946,"name":"bug","color":"d73a4a","default":true,"description":"Something isn't working"}}],"state":"open","locked":false,"assignee":null,"comments":{c},"created_at":"2026-12-0{d}T10:2{d}:00Z","updated_at":"2026-12-0{d}T11:0{d}:00Z","closed_at":null,"author_association":"CONTRIBUTOR","print":false,"body":"Steps to reproduce: open the page, scroll to the bottom and wait.{BS}nExpected: the widget renders.{BS}nActual: it stays blank."}}"#,
+            r#"{{"url":"{api}{BS}/issues{BS}/{n}","repository_url":"{api}","labels_url":"{api}{BS}/issues{BS}/{n}{BS}/labels","comments_url":"{api}{BS}/issues{BS}/{n}{BS}/comments","events_url":"{api}{BS}/issues{BS}/{n}{BS}/events","html_url":"{web}{BS}/issues{BS}/{n}","id":{id},"node_id":"I_kwDOAbc{n}","number":{n},"title":"Widget fails to render on page {n}","user":{{"login":"octocat","id":583231,"node_id":"MDQ6VXNlcjU4MzIzMQ","avatar_url":"https:{BS}/{BS}/avatars.example.com{BS}/u{BS}/583231?v=4","url":"{api}{BS}/users{BS}/octocat","html_url":"{web}{BS}/octocat","type":"User","site_admin":false}},"labels":[{{"id":208045946,"name":"bug","color":"d73a4a","default":true,"description":"Something isn't working"}}],"state":"open","locked":false,"assignee":null,"comments":{c},"created_at":"2026-12-0{d}T10:2{d}:00Z","updated_at":"2026-12-0{d}T11:0{d}:00Z","closed_at":null,"author_association":"CONTRIBUTOR","print":false,"body":"Steps to reproduce: open the page, scroll to the bottom and wait.{BS}nExpected: the widget renders.{BS}nActual: it stays blank."}}"#,
             id = 1_000_000 + n,
             c = n % 7,
             d = n % 8 + 1,

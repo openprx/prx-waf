@@ -6882,8 +6882,26 @@ mod tests {
             live.get("git_sha").and_then(|v| v.as_str()),
             waf_api::build_info::git_sha()
         );
+        assert_eq!(
+            live.get("build_id").and_then(|v| v.as_str()),
+            Some(waf_api::build_info::build_id().as_str())
+        );
+        assert_eq!(
+            live.get("channel").and_then(|v| v.as_str()),
+            Some(waf_api::build_info::BUILD_CHANNEL)
+        );
+        assert_eq!(
+            live.get("git_dirty").and_then(serde_json::Value::as_bool),
+            Some(waf_api::build_info::GIT_DIRTY)
+        );
+        assert_eq!(
+            live.get("ui_digest").and_then(|v| v.as_str()),
+            Some(waf_api::build_info::UI_DIGEST)
+        );
         if let Some(object) = live.as_object_mut() {
-            object.remove("git_sha");
+            for key in ["git_sha", "build_id", "channel", "git_dirty", "ui_digest"] {
+                object.remove(key);
+            }
         }
         assert_eq!(live, committed);
         assert!(LONG_VERSION.starts_with(env!("CARGO_PKG_VERSION")));

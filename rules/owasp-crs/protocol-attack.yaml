@@ -177,7 +177,7 @@ rules:
     category: protocol-attack
     severity: critical
     paranoia: 1
-    field: cookies
+    field: cookie:$Version
     operator: equals
     value: '1'
     transform:
@@ -224,9 +224,9 @@ rules:
     category: protocol-attack
     severity: critical
     paranoia: 3
-    field: unmapped_count_request_headers_range
+    field: count_header_range
     operator: gt
-    value: '0'
+    value: 0
     action: block
     tags:
       - owasp-crs

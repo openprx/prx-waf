@@ -370,8 +370,16 @@ mod tests {
     fn serializes_snake_case_state() {
         let first = FEATURES.first().expect("one feature at least");
         let value = serde_json::to_value(first).expect("serializes");
-        assert_eq!(value.get("state"), Some(&serde_json::json!("experimental")));
+        assert_eq!(value.get("state"), Some(&serde_json::json!("available")));
         assert_eq!(value.get("key"), Some(&serde_json::json!(WASM_PLUGINS)));
+        assert_eq!(
+            serde_json::to_value(FeatureState::Experimental).expect("serializes"),
+            serde_json::json!("experimental")
+        );
+        assert_eq!(
+            serde_json::to_value(FeatureState::NotImplemented).expect("serializes"),
+            serde_json::json!("not_implemented")
+        );
         // B07: the challenge action works and left the list.
         assert!(feature("challenge_action").is_none());
     }

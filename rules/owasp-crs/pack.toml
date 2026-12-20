@@ -10,5 +10,5 @@
 name = "owasp-crs"
 upstream = "OWASP CRS v4.25.0"
 declared = 297
-request_rules = 235
+request_rules = 238
 response_rules = 59

@@ -69,7 +69,7 @@ fn the_rule_pack_does_not_depend_on_the_working_directory() -> Fallible<()> {
     assert_eq!(expected.dir, std::fs::canonicalize(root.join("rules/owasp-crs"))?);
     assert_eq!(
         (expected.request, expected.response),
-        (235, 59),
+        (238, 59),
         "the full shipped pack"
     );
     assert!(expected.digest.is_some());
