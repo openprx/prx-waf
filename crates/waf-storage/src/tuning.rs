@@ -485,7 +485,7 @@ impl Database {
                 COUNT(*) FILTER (WHERE status = 'applied')::BIGINT AS applied_count, \
                 COUNT(*) FILTER (WHERE status = 'dismissed')::BIGINT AS dismissed_count, \
                 COUNT(*) FILTER (WHERE status = 'reverted')::BIGINT AS reverted_count, \
-                AVG(EXTRACT(EPOCH FROM (decided_at - created_at))) FILTER (WHERE decided_at IS NOT NULL) AS avg_decision_secs \
+                (AVG(EXTRACT(EPOCH FROM (decided_at - created_at))) FILTER (WHERE decided_at IS NOT NULL))::DOUBLE PRECISION AS avg_decision_secs \
              FROM tuning_suggestions \
              WHERE created_at >= NOW() - make_interval(hours => $1) \
              GROUP BY 1",
