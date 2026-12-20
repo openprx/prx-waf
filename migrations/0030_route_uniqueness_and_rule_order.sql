@@ -10,7 +10,24 @@ SET normalized_host = LOWER(RTRIM(TRIM(host), '.'))
 WHERE normalized_host IS NULL OR normalized_host = '';
 
 ALTER TABLE hosts
+    ALTER COLUMN normalized_host SET DEFAULT '',
     ALTER COLUMN normalized_host SET NOT NULL;
+
+CREATE OR REPLACE FUNCTION prx_waf_fill_hosts_normalized_host()
+RETURNS TRIGGER AS $$
+BEGIN
+    IF NEW.normalized_host IS NULL OR NEW.normalized_host = '' THEN
+        NEW.normalized_host := LOWER(RTRIM(TRIM(NEW.host), '.'));
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_hosts_fill_normalized_host ON hosts;
+CREATE TRIGGER trg_hosts_fill_normalized_host
+    BEFORE INSERT OR UPDATE OF host, normalized_host ON hosts
+    FOR EACH ROW
+    EXECUTE FUNCTION prx_waf_fill_hosts_normalized_host();
 
 CREATE TABLE IF NOT EXISTS route_migration_conflicts (
     id                UUID         PRIMARY KEY DEFAULT gen_random_uuid(),

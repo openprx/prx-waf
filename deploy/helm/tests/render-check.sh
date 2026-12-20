@@ -65,7 +65,7 @@ check() {
   pods=$(grep -c '^kind: StatefulSet$' "$out" || true)
   [ "$pods" -ge 1 ] || fail "$name: no StatefulSet"
   for want in 'runAsNonRoot: true' 'readOnlyRootFilesystem: true' 'allowPrivilegeEscalation: false' \
-               'path: /ready' 'path: /health' 'automountServiceAccountToken: false' 'kind: PodDisruptionBudget'; do
+               'path: /livez' 'path: /startupz' 'path: /readyz' 'automountServiceAccountToken: false' 'kind: PodDisruptionBudget'; do
     grep -q "$want" "$out" || fail "$name: missing '$want'"
   done
   # Every container drops every capability.

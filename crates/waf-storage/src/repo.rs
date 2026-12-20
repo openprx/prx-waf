@@ -2712,12 +2712,6 @@ impl Database {
     pub async fn get_stats_overview(&self) -> Result<StatsOverview, StorageError> {
         use sqlx::Row as _;
 
-        // Use security_events for audit-event block counts rather than summing
-        // attack_logs + security_events (which double-counted blocked events).
-        let total_blocked_events: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM security_events WHERE action = 'block'")
-                .fetch_one(&self.pool)
-                .await?;
         let bucket_totals = sqlx::query(
             "SELECT COALESCE(SUM(total_requests), 0)::bigint AS total_requests, \
                     COALESCE(SUM(allowed_requests), 0)::bigint AS allowed_requests, \
@@ -2726,10 +2720,33 @@ impl Database {
         )
         .fetch_one(&self.pool)
         .await?;
-        let total_requests: i64 = bucket_totals.get("total_requests");
-        let total_allowed: i64 = bucket_totals.get("allowed_requests");
+        let bucket_total: i64 = bucket_totals.get("total_requests");
+        let bucket_allowed: i64 = bucket_totals.get("allowed_requests");
         let bucket_blocked: i64 = bucket_totals.get("blocked_requests");
-        let total_blocked = bucket_blocked.max(total_blocked_events);
+
+        // When unified proxy traffic buckets are populated, use them as the
+        // authoritative request/allow/block totals (avoiding double-counting
+        // between attack_logs and security_events). Fall back to audit log
+        // counts only when no traffic buckets exist yet.
+        let (total_requests, total_allowed, total_blocked) = if bucket_total > 0 {
+            (bucket_total, bucket_allowed, bucket_blocked)
+        } else {
+            let total_blocked_events: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM security_events WHERE action = 'block'")
+                    .fetch_one(&self.pool)
+                    .await?;
+            let attack_totals = sqlx::query(
+                "SELECT COUNT(*) FILTER (WHERE action = 'block')::bigint AS blocked, \
+                        COUNT(*) FILTER (WHERE action = 'allow')::bigint AS allowed \
+                 FROM attack_logs",
+            )
+            .fetch_one(&self.pool)
+            .await?;
+            let attack_blocked: i64 = attack_totals.get("blocked");
+            let attack_allowed: i64 = attack_totals.get("allowed");
+            let blocked = attack_blocked.saturating_add(total_blocked_events);
+            (blocked.saturating_add(attack_allowed), attack_allowed, blocked)
+        };
 
         let hosts_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM hosts")
             .fetch_one(&self.pool)

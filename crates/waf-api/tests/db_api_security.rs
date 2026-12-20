@@ -222,7 +222,11 @@ async fn a_contract_is_imported_enforced_versioned_and_rolled_back() -> Fallible
     assert_eq!(body["data"]["spec"]["source_format"], "yaml");
     assert_eq!(body["data"]["report"]["operations"].as_array().map(Vec::len), Some(2));
     let unsupported = body["data"]["report"]["unsupported"].to_string();
-    assert!(unsupported.contains("cookie"), "{unsupported}");
+    assert!(
+        !unsupported.contains("cookie"),
+        "cookie parameters are enforced: {unsupported}"
+    );
+    assert!(unsupported.contains("responses"), "{unsupported}");
     let first = body["data"]["policy_version"]["id"].as_i64().ok_or("version id")?;
     assert_eq!(in_engine(&state, &code), Some((first, Some(spec1))), "applied at once");
 
