@@ -24,6 +24,9 @@ use crate::db::Database;
 use crate::error::StorageError;
 use crate::retention::{RetentionTable, TableRetention};
 
+/// Callback invoked on storage alert transitions `(alert_label, message, raised)`.
+pub type StorageAlertHook = Arc<dyn Fn(&str, &str, bool) + Send + Sync>;
+
 /// What the binary configured, installed once on the [`Database`] so the
 /// admin API can report it next to the measurements.
 #[derive(Debug, Clone)]
@@ -94,6 +97,12 @@ pub struct CapacityReport {
     pub unbounded_tables: Vec<&'static str>,
     /// The writer queues of this process (empty counters with metrics off).
     pub queues: Vec<QueueCapacity>,
+    /// Total rows dropped from full queues since process start (`None` when metrics are off).
+    pub queue_drops_total: Option<u64>,
+    /// Explicit observability provenance: `"ok"` when metrics and DB probes are
+    /// live, `"metrics_unavailable"` when queue metrics are disabled so missing
+    /// data is never mistaken for zero.
+    pub data_status: &'static str,
     /// The storage warnings of the latest monitor run.
     pub warnings: Vec<metrics::StorageWarning>,
 }
@@ -198,6 +207,7 @@ impl CapacityReport {
                 rows_failed: metrics::storage_write_rows(*queue, WriteResult::Error),
             })
             .collect();
+        let metrics_on = metrics::metrics_enabled();
         Self {
             database_bytes,
             tables,
@@ -206,6 +216,8 @@ impl CapacityReport {
             projected_steady_bytes,
             unbounded_tables,
             queues,
+            queue_drops_total: metrics_on.then(metrics::queue_drop_total),
+            data_status: if metrics_on { "ok" } else { "metrics_unavailable" },
             warnings: metrics::storage_warnings(),
         }
     }
@@ -262,6 +274,18 @@ impl Database {
         thresholds: StorageAlertThresholds,
         interval: Duration,
     ) -> tokio::task::JoinHandle<()> {
+        self.spawn_storage_monitor_with_hook(thresholds, interval, None)
+    }
+
+    /// Spawn the storage monitor with an optional transition hook invoked on
+    /// every newly raised or cleared storage alert (for dispatching operator
+    /// notifications on alert raise & recovery).
+    pub fn spawn_storage_monitor_with_hook(
+        self: &Arc<Self>,
+        thresholds: StorageAlertThresholds,
+        interval: Duration,
+        on_transition: Option<StorageAlertHook>,
+    ) -> tokio::task::JoinHandle<()> {
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
             let mut evaluator = StorageAlertEvaluator::default();
@@ -282,9 +306,29 @@ impl Database {
                 };
                 drop(db);
                 let warnings = evaluator.evaluate(thresholds, size);
+                if let Some(hook) = &on_transition {
+                    notify_transitions(hook.as_ref(), &raised, &warnings);
+                }
                 raised = log_transitions(&raised, &warnings);
             }
         })
+    }
+}
+
+fn notify_transitions(
+    hook: &(dyn Fn(&str, &str, bool) + Send + Sync),
+    previous: &[StorageAlert],
+    warnings: &[metrics::StorageWarning],
+) {
+    for warning in warnings {
+        if !previous.contains(&warning.alert) {
+            hook(warning.alert.label(), &warning.message, true);
+        }
+    }
+    for alert in previous {
+        if !warnings.iter().any(|w| w.alert == *alert) {
+            hook(alert.label(), "Storage alert cleared and returned to normal", false);
+        }
     }
 }
 

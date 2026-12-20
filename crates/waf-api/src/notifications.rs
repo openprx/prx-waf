@@ -794,7 +794,10 @@ pub async fn dispatch_notification(
                     let _ = state.db.update_notification_last_triggered(cfg.id).await;
                 }
                 Err(e) => {
-                    tracing::warn!("notification send error ({}): {e}", cfg.channel_type);
+                    tracing::warn!(
+                        "notification send error ({}): {e}; scheduling bounded retry",
+                        cfg.channel_type
+                    );
                     let _ = state
                         .db
                         .create_notification_log(
@@ -802,10 +805,49 @@ pub async fn dispatch_notification(
                             &event_type,
                             &cfg.channel_type,
                             "failed",
-                            None,
+                            Some(&payload.message),
                             Some(&e.to_string()),
                         )
                         .await;
+                    let retry_state = Arc::clone(&state);
+                    let retry_cfg_id = cfg.id;
+                    let retry_channel_type = cfg.channel_type.clone();
+                    let retry_event = event_type.clone();
+                    let retry_payload = payload.clone();
+                    let retry_rl_key = rl_key;
+                    tokio::spawn(async move {
+                        for backoff_secs in [2_u64, 8_u64, 20_u64] {
+                            tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                            match chan.send(&retry_payload).await {
+                                Ok(()) => {
+                                    mark_sent(&retry_state.notif_rate_limiter, retry_rl_key);
+                                    let _ = retry_state
+                                        .db
+                                        .create_notification_log(
+                                            Some(retry_cfg_id),
+                                            &retry_event,
+                                            &retry_channel_type,
+                                            "sent",
+                                            Some(&format!(
+                                                "recovered on retry after {backoff_secs}s: {}",
+                                                retry_payload.message
+                                            )),
+                                            None,
+                                        )
+                                        .await;
+                                    let _ = retry_state.db.update_notification_last_triggered(retry_cfg_id).await;
+                                    return;
+                                }
+                                Err(retry_err) => {
+                                    tracing::warn!(
+                                        channel = %retry_channel_type,
+                                        backoff_secs,
+                                        "notification retry failed: {retry_err}"
+                                    );
+                                }
+                            }
+                        }
+                    });
                 }
             },
             Err(e) => {
@@ -975,6 +1017,73 @@ pub async fn test_notification(
     chan.send(&payload).await.map_err(ApiError::Internal)?;
 
     Ok(Json(serde_json::json!({ "success": true, "data": "test sent" })))
+}
+
+/// POST /api/notifications/log/{id}/replay — replay a recorded notification entry.
+pub async fn replay_notification(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let log_row = state
+        .db
+        .get_notification_log(id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("Notification log {id} not found")))?;
+    let cfg_id = log_row
+        .config_id
+        .ok_or_else(|| ApiError::Unprocessable("notification log entry has no channel config_id".into()))?;
+    let cfg = state
+        .db
+        .get_notification_config(cfg_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("Notification config {cfg_id} not found")))?;
+    let plain_cfg = decrypt_config_for_use(&cfg.channel_type, &cfg.config_json).map_err(ApiError::Internal)?;
+    let chan = build_channel(&cfg.channel_type, &plain_cfg)
+        .map_err(|e| ApiError::BadRequest(format!("channel config error: {e}")))?;
+    let msg = log_row
+        .message
+        .unwrap_or_else(|| format!("Replayed {} notification", log_row.event_type));
+    let payload = NotificationPayload {
+        event_type: log_row.event_type.clone(),
+        host_code: cfg.host_code.clone(),
+        title: format!("PRX-WAF Replay: {}", log_row.event_type),
+        message: msg.clone(),
+        timestamp: Utc::now(),
+    };
+    match chan.send(&payload).await {
+        Ok(()) => {
+            let _ = state
+                .db
+                .create_notification_log(
+                    Some(cfg.id),
+                    &log_row.event_type,
+                    &cfg.channel_type,
+                    "sent",
+                    Some(&format!("replayed from {id}: {msg}")),
+                    None,
+                )
+                .await;
+            let _ = state.db.update_notification_last_triggered(cfg.id).await;
+            Ok(Json(serde_json::json!({
+                "success": true,
+                "data": { "replayed_from": id, "status": "sent" }
+            })))
+        }
+        Err(e) => {
+            let _ = state
+                .db
+                .create_notification_log(
+                    Some(cfg.id),
+                    &log_row.event_type,
+                    &cfg.channel_type,
+                    "failed",
+                    Some(&format!("replay failed from {id}: {msg}")),
+                    Some(&e.to_string()),
+                )
+                .await;
+            Err(ApiError::Internal(e))
+        }
+    }
 }
 
 // ─── Tests ────────────────────────────────────────────────────────────────────

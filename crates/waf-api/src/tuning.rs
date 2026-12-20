@@ -554,13 +554,74 @@ async fn endpoint_drafts(
     Ok(drafts)
 }
 
-// ─── Advisor ────────────────────────────────────────────────────────────────
+// ─── Advisor (v1 custom HTTP + PRX remote + Tensvode local) ──────────────────
 
-/// Send a new suggestion's redacted evidence to the advisor and keep its
-/// note. Failures are logged; the suggestion stands as it is.
+/// In-process circuit breaker protecting the tuning loop from slow or failing
+/// external inference endpoints. Never participates in the request decision path.
+struct AdvisorCircuitBreaker {
+    consecutive_failures: std::sync::atomic::AtomicU32,
+    open_until_epoch_secs: std::sync::atomic::AtomicU64,
+}
+
+impl AdvisorCircuitBreaker {
+    const fn new() -> Self {
+        Self {
+            consecutive_failures: std::sync::atomic::AtomicU32::new(0),
+            open_until_epoch_secs: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn now_secs() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+    }
+
+    fn is_open(&self) -> bool {
+        let until = self.open_until_epoch_secs.load(std::sync::atomic::Ordering::Acquire);
+        until > Self::now_secs()
+    }
+
+    fn record_success(&self) {
+        self.consecutive_failures.store(0, std::sync::atomic::Ordering::Release);
+        self.open_until_epoch_secs
+            .store(0, std::sync::atomic::Ordering::Release);
+    }
+
+    fn record_failure(&self, threshold: u32, cooldown_secs: u64) {
+        let fails = self
+            .consecutive_failures
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            .saturating_add(1);
+        if fails >= threshold.max(1) {
+            self.open_until_epoch_secs.store(
+                Self::now_secs().saturating_add(cooldown_secs.max(10)),
+                std::sync::atomic::Ordering::Release,
+            );
+        }
+    }
+}
+
+static ADVISOR_BREAKER: AdvisorCircuitBreaker = AdvisorCircuitBreaker::new();
+
+/// Version identifier recorded with every archived advisor explanation.
+const ADVISOR_ADAPTER_VERSION: &str = "advisor-v2";
+
+/// Send a new suggestion's redacted evidence to the configured advisor and
+/// archive its explanation alongside provider/model metadata. Failures or an
+/// open circuit breaker are logged; the deterministic local suggestion stands.
 async fn advise(state: &AppState, cfg: &TuningConfig, row: &TuningSuggestion) {
+    if ADVISOR_BREAKER.is_open() {
+        warn!(
+            provider = cfg.advisor.provider.as_str(),
+            "tuning advisor circuit breaker is open; keeping local deterministic suggestion"
+        );
+        return;
+    }
     let payload = json!({
         "schema": "prx-waf.tuning.suggestion.v1",
+        "redaction_level": cfg.advisor.redaction_level,
         "kind": row.kind,
         "title": row.title,
         "evidence": row.evidence,
@@ -569,12 +630,95 @@ async fn advise(state: &AppState, cfg: &TuningConfig, row: &TuningSuggestion) {
     });
     match ask_advisor(cfg, &payload).await {
         Ok(Some(note)) => {
-            if let Err(e) = state.db.set_tuning_advisor_note(row.id, &note).await {
+            ADVISOR_BREAKER.record_success();
+            let model = (!cfg.advisor.model.trim().is_empty()).then_some(cfg.advisor.model.trim());
+            if let Err(e) = state
+                .db
+                .set_tuning_advisor_archive(
+                    row.id,
+                    &note,
+                    cfg.advisor.provider.as_str(),
+                    model,
+                    ADVISOR_ADAPTER_VERSION,
+                )
+                .await
+            {
                 warn!("could not store the advisor note: {e}");
             }
         }
-        Ok(None) => {}
-        Err(e) => warn!("tuning advisor did not answer: {e}"),
+        Ok(None) => {
+            ADVISOR_BREAKER.record_success();
+        }
+        Err(e) => {
+            ADVISOR_BREAKER.record_failure(
+                cfg.advisor.circuit_breaker_threshold,
+                cfg.advisor.circuit_breaker_cooldown_secs,
+            );
+            warn!(
+                provider = cfg.advisor.provider.as_str(),
+                "tuning advisor did not answer (local suggestion preserved): {e}"
+            );
+        }
+    }
+}
+
+fn build_inference_body(cfg: &TuningConfig, payload: &Value) -> Value {
+    match cfg.advisor.provider {
+        waf_common::tuning::AdvisorProvider::PrxRemote | waf_common::tuning::AdvisorProvider::TensvodeLocal => {
+            let evidence_str = serde_json::to_string(payload).unwrap_or_default();
+            json!({
+                "model": cfg.advisor.model.trim(),
+                "temperature": 0.0,
+                "max_tokens": 512,
+                "response_format": { "type": "json_object" },
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": "You are a WAF rule-tuning analyst. Review the redacted statistical evidence and respond ONLY with a JSON object {\"note\": \"concise explanation with caveats\"}. Do not invent rules or modify policy directly."
+                    },
+                    {
+                        "role": "user",
+                        "content": evidence_str
+                    }
+                ]
+            })
+        }
+        waf_common::tuning::AdvisorProvider::CustomHttp | waf_common::tuning::AdvisorProvider::None => payload.clone(),
+    }
+}
+
+fn parse_advisor_response(
+    provider: waf_common::tuning::AdvisorProvider,
+    bytes: &[u8],
+) -> anyhow::Result<Option<String>> {
+    match provider {
+        waf_common::tuning::AdvisorProvider::PrxRemote | waf_common::tuning::AdvisorProvider::TensvodeLocal => {
+            let root: Value = serde_json::from_slice(bytes)?;
+            let content = root
+                .pointer("/choices/0/message/content")
+                .and_then(Value::as_str)
+                .or_else(|| root.get("note").and_then(Value::as_str))
+                .ok_or_else(|| anyhow::anyhow!("inference response missing choices[0].message.content or note"))?;
+            let text = serde_json::from_str::<Value>(content).map_or_else(
+                |_| content.to_owned(),
+                |inner| {
+                    inner
+                        .get("note")
+                        .or_else(|| inner.get("summary"))
+                        .and_then(Value::as_str)
+                        .unwrap_or(content)
+                        .to_owned()
+                },
+            );
+            Ok(clean_note(&text))
+        }
+        waf_common::tuning::AdvisorProvider::CustomHttp | waf_common::tuning::AdvisorProvider::None => {
+            let text = serde_json::from_slice::<Value>(bytes).map_or_else(
+                |_| String::from_utf8_lossy(bytes).into_owned(),
+                |v| v.get("note").and_then(Value::as_str).unwrap_or_default().to_owned(),
+            );
+            Ok(clean_note(&text))
+        }
     }
 }
 
@@ -583,7 +727,15 @@ async fn ask_advisor(cfg: &TuningConfig, payload: &Value) -> anyhow::Result<Opti
         .timeout(std::time::Duration::from_secs(cfg.advisor.timeout_secs))
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
-    let response = client.post(cfg.advisor.url.trim()).json(payload).send().await?;
+    let body = build_inference_body(cfg, payload);
+    let mut req = client.post(cfg.advisor.url.trim()).json(&body);
+    if let Some(env_name) = cfg.advisor.api_key_env.as_deref().filter(|s| !s.trim().is_empty())
+        && let Ok(token) = std::env::var(env_name.trim())
+        && !token.trim().is_empty()
+    {
+        req = req.bearer_auth(token.trim());
+    }
+    let response = req.send().await?;
     if !response.status().is_success() {
         anyhow::bail!("status {}", response.status().as_u16());
     }
@@ -591,11 +743,7 @@ async fn ask_advisor(cfg: &TuningConfig, payload: &Value) -> anyhow::Result<Opti
     if bytes.len() > MAX_ADVISOR_BYTES {
         anyhow::bail!("answer larger than {MAX_ADVISOR_BYTES} bytes");
     }
-    let text = serde_json::from_slice::<Value>(&bytes).map_or_else(
-        |_| String::from_utf8_lossy(&bytes).into_owned(),
-        |v| v.get("note").and_then(Value::as_str).unwrap_or_default().to_owned(),
-    );
-    Ok(clean_note(&text))
+    parse_advisor_response(cfg.advisor.provider, &bytes)
 }
 
 /// Advisor text as stored: control characters dropped, bounded.
@@ -627,6 +775,32 @@ async fn audit(state: &AppState, claims: &Claims, host: &str, action: &str, id: 
     {
         warn!(action, "audit_log write failed: {e}");
     }
+}
+
+/// `GET /api/tuning/effectiveness` — controlled A/B comparison of
+/// advisor-assisted vs local-only deterministic tuning suggestions.
+pub async fn effectiveness(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<EffectivenessQuery>,
+) -> ApiResult<Json<Value>> {
+    let hours = query
+        .window_hours
+        .unwrap_or_else(|| i64::from(state.governance.tuning.window_hours));
+    let report = state.db.tuning_effectiveness_report(hours).await?;
+    Ok(Json(json!({
+        "success": true,
+        "data": report,
+        "advisor": {
+            "enabled": state.governance.tuning.advisor.enabled,
+            "provider": state.governance.tuning.advisor.provider.as_str(),
+            "circuit_open": ADVISOR_BREAKER.is_open(),
+        }
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct EffectivenessQuery {
+    pub window_hours: Option<i64>,
 }
 
 /// `GET /api/tuning/suggestions`.

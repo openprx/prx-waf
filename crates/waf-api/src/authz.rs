@@ -713,6 +713,7 @@ pub static ROUTES: &[RouteRule] = &[
     // (a CRS rule override also needs the global `policy_write`, checked by
     // the handler).
     r("GET", "/api/tuning/suggestions", P::SiteEvents, Site::Query),
+    r("GET", "/api/tuning/effectiveness", P::PolicyRead, Site::None),
     r(
         "GET",
         "/api/tuning/suggestions/{id}",
@@ -859,6 +860,7 @@ pub static ROUTES: &[RouteRule] = &[
     r("GET", "/api/notifications", P::SystemAdmin, Site::None),
     r("POST", "/api/notifications", P::SystemAdmin, Site::None),
     r("GET", "/api/notifications/log", P::SystemAdmin, Site::None),
+    r("POST", "/api/notifications/log/{id}/replay", P::SystemAdmin, Site::None),
     r("PUT", "/api/notifications/{id}", P::SystemAdmin, Site::None),
     r("DELETE", "/api/notifications/{id}", P::SystemAdmin, Site::None),
     r("POST", "/api/notifications/{id}/test", P::SystemAdmin, Site::None),

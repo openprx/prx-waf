@@ -189,6 +189,7 @@ fn protected_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
         )
         // Assisted tuning (C06): reads.
         .route("/api/tuning/suggestions", get(crate::tuning::list_suggestions))
+        .route("/api/tuning/effectiveness", get(crate::tuning::effectiveness))
         .route("/api/tuning/suggestions/{id}", get(crate::tuning::get_suggestion))
         // Semantic policy tuning (B05): reads.
         .route("/api/semantic-policy", get(crate::semantic_policy::get_policy))
@@ -369,6 +370,10 @@ fn protected_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
             get(list_notifications).post(create_notification),
         )
         .route("/api/notifications/log", get(notification_log))
+        .route(
+            "/api/notifications/log/{id}/replay",
+            post(crate::notifications::replay_notification),
+        )
         .route(
             "/api/notifications/{id}",
             put(update_notification).delete(delete_notification),

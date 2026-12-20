@@ -3,6 +3,7 @@
 mod backup_cli;
 mod declarative_cli;
 mod upgrade;
+mod upgrade_cli;
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -155,6 +156,12 @@ enum Commands {
         /// Database only: no rule pack store, no cluster certificates
         #[arg(long)]
         skip_files: bool,
+        /// Back up configuration tables only (no event tables)
+        #[arg(long)]
+        config_only: bool,
+        /// Back up event tables only (no configuration tables or files)
+        #[arg(long)]
+        events_only: bool,
     },
     /// Restore a backup made by `prx-waf backup`: verify every digest, refuse a
     /// schema that is not this binary's, then load every table in one
@@ -181,6 +188,29 @@ enum Commands {
         /// Verify and show the plan; change nothing
         #[arg(long)]
         dry_run: bool,
+        /// Restore configuration tables only
+        #[arg(long)]
+        config_only: bool,
+        /// Restore event tables only
+        #[arg(long)]
+        events_only: bool,
+        /// External erasure ledger JSON to replay after restoring an older snapshot
+        #[arg(long)]
+        erasure_ledger: Option<PathBuf>,
+        /// Fail closed if the backup manifest does not carry an erasure watermark
+        #[arg(long)]
+        require_erasure_watermark: bool,
+    },
+    /// Controlled schema/version upgrade workflow (preflight, backup + migrate, rollback)
+    Upgrade {
+        #[command(subcommand)]
+        action: UpgradeCommands,
+    },
+    /// Export the monotonic erasure ledger and watermark for pairing with backups
+    ErasureExport {
+        /// Optional file path to write JSON ledger (defaults to stdout)
+        #[arg(short = 'o', long = "output")]
+        output: Option<PathBuf>,
     },
     /// Print the version and capability manifest: version, commit, CRS rule
     /// counts, Lane 2 rule keys and mode, and the status of unfinished
@@ -209,6 +239,25 @@ enum Commands {
 }
 
 // ── Community sub-commands ────────────────────────────────────────────────────
+
+/// Upgrade workflow sub-commands.
+#[derive(Subcommand, Debug)]
+enum UpgradeCommands {
+    /// Inspect pending migrations, canonical route conflicts, and tenant readiness
+    Preflight,
+    /// Take a pre-upgrade backup, run pending migrations, and record the upgrade run
+    Run {
+        /// Directory where the pre-upgrade backup will be written
+        #[arg(long)]
+        backup_dir: PathBuf,
+    },
+    /// Roll back a previously recorded upgrade run from its stored backup
+    Rollback {
+        /// Upgrade run UUID recorded in `upgrade_runs`
+        #[arg(long)]
+        run_id: uuid::Uuid,
+    },
+}
 
 /// Community threat intelligence sub-commands
 #[derive(Subcommand, Debug)]
@@ -703,6 +752,8 @@ fn main() -> anyhow::Result<()> {
             output,
             include_events,
             skip_files,
+            config_only,
+            events_only,
         } => {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -713,6 +764,8 @@ fn main() -> anyhow::Result<()> {
                         output,
                         include_events,
                         skip_files,
+                        config_only,
+                        events_only,
                     },
                 ))?;
         }
@@ -723,6 +776,10 @@ fn main() -> anyhow::Result<()> {
             allow_other_master_key,
             skip_files,
             dry_run,
+            config_only,
+            events_only,
+            erasure_ledger,
+            require_erasure_watermark,
         } => {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -736,8 +793,46 @@ fn main() -> anyhow::Result<()> {
                         allow_other_master_key,
                         skip_files,
                         dry_run,
+                        config_only,
+                        events_only,
+                        erasure_ledger,
+                        require_erasure_watermark,
                     },
                 ))?;
+        }
+        Commands::Upgrade { action } => {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+            match action {
+                UpgradeCommands::Preflight => {
+                    let report = rt.block_on(upgrade_cli::run_preflight(&config))?;
+                    if !report.ready {
+                        anyhow::bail!("upgrade preflight reported blocking conflicts");
+                    }
+                }
+                UpgradeCommands::Run { backup_dir } => {
+                    rt.block_on(upgrade_cli::run_upgrade(&config, backup_dir))?;
+                }
+                UpgradeCommands::Rollback { run_id } => {
+                    rt.block_on(upgrade_cli::run_upgrade_rollback(&config, run_id))?;
+                }
+            }
+        }
+        Commands::ErasureExport { output } => {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(async {
+                    let db = Database::connect(&config.storage.database_url, 2).await?;
+                    let export = db.export_erasure_ledger().await?;
+                    let json = serde_json::to_string_pretty(&export)?;
+                    if let Some(path) = output {
+                        std::fs::write(&path, json.as_bytes())?;
+                        println!("erasure ledger exported to {}", path.display());
+                    } else {
+                        println!("{json}");
+                    }
+                    Ok::<(), anyhow::Error>(())
+                })?;
         }
         Commands::MigrateCheckTenants => {
             tokio::runtime::Builder::new_current_thread()
@@ -4605,9 +4700,21 @@ async fn init_async(config: &AppConfig) -> anyhow::Result<InitResult> {
         retention: retention_policies(&config.storage),
         thresholds: config.storage.alert_thresholds(),
     });
-    drop(db.spawn_storage_monitor(
+    let storage_alert_db = Arc::clone(&db);
+    let storage_alert_hook: waf_storage::capacity::StorageAlertHook = Arc::new(move |alert, msg, raised| {
+        let db = Arc::clone(&storage_alert_db);
+        let event_type = if raised { "storage_alert" } else { "storage_recovered" };
+        let detail = format!("[{alert}] {msg}");
+        tokio::spawn(async move {
+            let _ = db
+                .create_notification_log(None, event_type, "system", "recorded", Some(&detail), None)
+                .await;
+        });
+    });
+    drop(db.spawn_storage_monitor_with_hook(
         config.storage.alert_thresholds(),
         config.storage.storage_monitor_interval(),
+        Some(storage_alert_hook),
     ));
 
     // C04: with `[privacy] at_storage = true`, events are redacted before

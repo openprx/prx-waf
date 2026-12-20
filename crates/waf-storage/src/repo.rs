@@ -3102,6 +3102,77 @@ impl Database {
         )
     }
 
+    pub async fn get_notification_log(&self, id: Uuid) -> Result<Option<NotificationLog>, StorageError> {
+        Ok(
+            sqlx::query_as::<_, NotificationLog>("SELECT * FROM notification_log WHERE id = $1")
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await?,
+        )
+    }
+
+    /// Return any duplicate canonical `host:port` keys present in `hosts`.
+    pub async fn find_duplicate_canonical_routes(&self) -> Result<Vec<(String, i64)>, StorageError> {
+        let rows: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT lower(trim(host)) || ':' || port::text AS route_key, COUNT(*)::BIGINT AS cnt \
+             FROM hosts \
+             GROUP BY 1 \
+             HAVING COUNT(*) > 1",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    /// Record a completed or failed upgrade run in `upgrade_runs`.
+    pub async fn record_upgrade_run(
+        &self,
+        run_id: Uuid,
+        from_version: Option<&str>,
+        to_version: &str,
+        phase: &str,
+        status: &str,
+        backup_manifest_path: &str,
+        report_json: &serde_json::Value,
+    ) -> Result<(), StorageError> {
+        sqlx::query(
+            "INSERT INTO upgrade_runs \
+                (id, from_version, to_version, phase, status, backup_manifest_path, report_json, completed_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())",
+        )
+        .bind(run_id)
+        .bind(from_version)
+        .bind(to_version)
+        .bind(phase)
+        .bind(status)
+        .bind(backup_manifest_path)
+        .bind(report_json)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Fetch the stored backup path for an upgrade run.
+    pub async fn get_upgrade_run_backup_path(&self, run_id: Uuid) -> Result<Option<String>, StorageError> {
+        let path: Option<Option<String>> =
+            sqlx::query_scalar("SELECT backup_manifest_path FROM upgrade_runs WHERE id = $1")
+                .bind(run_id)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(path.flatten())
+    }
+
+    /// Mark an upgrade run as rolled back.
+    pub async fn mark_upgrade_run_rolled_back(&self, run_id: Uuid) -> Result<(), StorageError> {
+        sqlx::query(
+            "UPDATE upgrade_runs SET phase = 'rolled_back', status = 'rolled_back', updated_at = NOW() WHERE id = $1",
+        )
+        .bind(run_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     pub async fn list_security_events(
         &self,
         query: &SecurityEventQuery,

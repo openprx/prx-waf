@@ -1388,9 +1388,16 @@ pub fn storage_warnings() -> Vec<StorageWarning> {
     STORAGE_WARNINGS.read().clone()
 }
 
+/// Whether the Prometheus metrics registry has been installed in this process.
+#[must_use]
+pub fn metrics_enabled() -> bool {
+    metrics().is_some()
+}
+
 /// Rows dropped from every full queue so far (`subsystem="queue"` budget
 /// events), or `0` with metrics disabled.
-fn queue_drop_total() -> u64 {
+#[must_use]
+pub fn queue_drop_total() -> u64 {
     metrics().map_or(0, |m| {
         BudgetEvent::ALL
             .iter()

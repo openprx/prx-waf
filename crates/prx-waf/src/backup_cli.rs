@@ -35,12 +35,26 @@ use waf_storage::snapshot::{
     self, PgPool, RestoreSession, SchemaMigration, SnapshotInfo, SnapshotReader, TableClass, table_class,
 };
 
-/// The format this binary writes and reads.
+/// Legacy v1 backup format (still readable during restores).
 pub const FORMAT: &str = "prx-waf-backup/v1";
+/// Current v2 backup format with pre/post schema consistency, erasure watermark,
+/// external secret references, and scoped backup/restore support.
+pub const FORMAT_V2: &str = "prx-waf-backup/v2";
 const MANIFEST: &str = "manifest.json";
 const SUMS: &str = "SHA256SUMS";
+const RESTORE_PROGRESS: &str = "restore-progress.json";
 /// Rows per read from the snapshot and per insert on restore.
 const BATCH: u32 = 500;
+
+/// Scope of tables included in a backup or restore operation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupScope {
+    #[default]
+    Full,
+    ConfigOnly,
+    EventsOnly,
+}
 
 /// `manifest.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +73,21 @@ pub struct Manifest {
     /// alone tells "set" from "unknown".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub master_key: Option<MasterKeyState>,
+    /// Backup scope (`full`, `config_only`, `events_only`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<BackupScope>,
+    /// Schema migration head recorded right before opening the snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_snapshot_migration_version: Option<i64>,
+    /// Schema migration head verified right after finishing the snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_snapshot_migration_version: Option<i64>,
+    /// Monotonic erasure watermark over `data_deletions` at snapshot time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub erasure_watermark: Option<waf_storage::erasure::ErasureWatermark>,
+    /// External secret environment references (names only, never secret values).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_secret_refs: Vec<String>,
     pub files: Vec<FileEntry>,
 }
 
@@ -113,10 +142,13 @@ const CLUSTER_ROLES: [&str; 4] = ["ca_cert", "ca_key", "node_cert", "node_key"];
 // ── Backup ──────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct BackupOptions {
     pub output: PathBuf,
     pub include_events: bool,
     pub skip_files: bool,
+    pub config_only: bool,
+    pub events_only: bool,
 }
 
 /// A file being written, with its digest and size kept as it goes.
@@ -210,6 +242,7 @@ pub async fn run_backup(config: &AppConfig, options: &BackupOptions) -> anyhow::
     let migrations = snapshot::applied_migrations(&pool)
         .await?
         .ok_or_else(|| anyhow!("the database has no prx-waf schema (never migrated): nothing to back up"))?;
+    let pre_migration_ver = migrations.last().map(|m| m.version);
     if migrations != snapshot::embedded_migrations() {
         tracing::warn!(
             "the database schema is not this binary's (applied migrations: {}, this binary: {}); the backup \
@@ -219,6 +252,16 @@ pub async fn run_backup(config: &AppConfig, options: &BackupOptions) -> anyhow::
         );
     }
 
+    let scope = if options.events_only {
+        BackupScope::EventsOnly
+    } else if options.config_only {
+        BackupScope::ConfigOnly
+    } else {
+        BackupScope::Full
+    };
+    let include_events = options.events_only || (options.include_events && !options.config_only);
+    let include_config = !options.events_only;
+
     let (mut reader, info) = SnapshotReader::begin(&pool).await?;
     let mut files = Vec::new();
     let tables: Vec<String> = reader.tables().iter().map(|t| t.name.clone()).collect();
@@ -226,7 +269,8 @@ pub async fn run_backup(config: &AppConfig, options: &BackupOptions) -> anyhow::
     for table in tables {
         match table_class(&table) {
             TableClass::Sessions => continue,
-            TableClass::Events if !options.include_events => continue,
+            TableClass::Config if !include_config => continue,
+            TableClass::Events if !include_events => continue,
             TableClass::Config | TableClass::Events => {}
         }
         let path = format!("db/{table}.jsonl");
@@ -260,21 +304,48 @@ pub async fn run_backup(config: &AppConfig, options: &BackupOptions) -> anyhow::
     reader.finish().await?;
     let db_done = started.elapsed();
 
-    if !options.skip_files {
+    let post_migrations = snapshot::applied_migrations(&pool).await?.unwrap_or_default();
+    let post_migration_ver = post_migrations.last().map(|m| m.version);
+    if pre_migration_ver != post_migration_ver {
+        bail!(
+            "schema migration head changed mid-backup (before: {pre_migration_ver:?}, after: {post_migration_ver:?}); retry when no migration is running"
+        );
+    }
+
+    let db_handle = waf_storage::Database::connect(&config.storage.database_url, 2).await?;
+    let erasure_watermark = db_handle.erasure_watermark().await.ok();
+    let mut external_secret_refs = Vec::new();
+    for env_name in ["MASTER_KEY", "JWT_SECRET", "PRX_WAF_TUNNEL_TOKEN"] {
+        if std::env::var(env_name).is_ok_and(|v| !v.trim().is_empty()) {
+            external_secret_refs.push(format!("env:{env_name}"));
+        }
+    }
+    if let Some(advisor_env) = config.tuning.advisor.api_key_env.as_deref()
+        && !advisor_env.trim().is_empty()
+    {
+        external_secret_refs.push(format!("env:{}", advisor_env.trim()));
+    }
+
+    if !options.skip_files && !options.events_only {
         files.extend(backup_files(config, dir)?);
     }
     let manifest = Manifest {
-        format: FORMAT.to_owned(),
+        format: FORMAT_V2.to_owned(),
         created_at: Utc::now(),
         app_version: env!("CARGO_PKG_VERSION").to_owned(),
         git_sha: waf_api::build_info::git_sha().unwrap_or("unknown").to_owned(),
-        database: database_section(&info, migrations, options.include_events),
+        database: database_section(&info, migrations, include_events),
         master_key_check: master_key_check(),
         master_key: Some(if waf_common::crypto::master_key().is_ok() {
             MasterKeyState::Set
         } else {
             MasterKeyState::Unset
         }),
+        scope: Some(scope),
+        pre_snapshot_migration_version: pre_migration_ver,
+        post_snapshot_migration_version: post_migration_ver,
+        erasure_watermark,
+        external_secret_refs,
         files,
     };
     write_manifest(dir, &manifest)?;
@@ -495,8 +566,15 @@ pub fn verify(dir: &Path) -> anyhow::Result<Manifest> {
     }
     let manifest: Manifest = serde_json::from_slice(&std::fs::read(dir.join(MANIFEST))?)
         .with_context(|| format!("{MANIFEST} is not a backup manifest this version reads"))?;
-    if manifest.format != FORMAT {
-        bail!("backup format '{}' is not '{FORMAT}'", manifest.format);
+    if manifest.format != FORMAT && manifest.format != FORMAT_V2 {
+        bail!("backup format '{}' is not '{FORMAT}' or '{FORMAT_V2}'", manifest.format);
+    }
+    if manifest.pre_snapshot_migration_version != manifest.post_snapshot_migration_version {
+        bail!(
+            "backup manifest has mismatched pre/post snapshot schema versions ({:?} vs {:?})",
+            manifest.pre_snapshot_migration_version,
+            manifest.post_snapshot_migration_version
+        );
     }
     let mut seen = BTreeSet::new();
     for entry in &manifest.files {
@@ -712,6 +790,10 @@ pub struct RestoreOptions {
     pub allow_other_master_key: bool,
     pub skip_files: bool,
     pub dry_run: bool,
+    pub config_only: bool,
+    pub events_only: bool,
+    pub erasure_ledger: Option<PathBuf>,
+    pub require_erasure_watermark: bool,
 }
 
 /// Where a file of the backup goes, and whether something else is there.
@@ -761,7 +843,24 @@ pub async fn run_restore(config: &AppConfig, options: &RestoreOptions) -> anyhow
         println!("note: {note}");
     }
 
-    let tables: Vec<&FileEntry> = manifest.files.iter().filter(|f| f.kind == FileKind::Table).collect();
+    let tables: Vec<&FileEntry> = manifest
+        .files
+        .iter()
+        .filter(|f| f.kind == FileKind::Table)
+        .filter(|f| {
+            let name = f.table.as_deref().unwrap_or_default();
+            if options.config_only {
+                table_class(name) == TableClass::Config
+            } else if options.events_only {
+                table_class(name) == TableClass::Events
+            } else {
+                true
+            }
+        })
+        .collect();
+    if options.require_erasure_watermark && manifest.erasure_watermark.is_none() {
+        bail!("restore refused: --require-erasure-watermark set but backup manifest has no erasure watermark");
+    }
     let rows: u64 = tables.iter().filter_map(|t| t.rows).sum();
     println!(
         "plan: {} {} tables ({rows} rows){}, {} file(s) to {}",
@@ -789,24 +888,51 @@ pub async fn run_restore(config: &AppConfig, options: &RestoreOptions) -> anyhow
         return Ok(());
     }
 
+    let progress_path = dir.join(RESTORE_PROGRESS);
+    let write_progress = |phase: &str| {
+        let state = serde_json::json!({
+            "phase": phase,
+            "updated_at": Utc::now().to_rfc3339(),
+            "format": manifest.format,
+        });
+        let _ = std::fs::write(&progress_path, serde_json::to_vec_pretty(&state).unwrap_or_default());
+    };
+    write_progress("schema");
     let schema_started = Instant::now();
     if fresh {
         let version = manifest.database.migrations.last().map_or(0, |m| m.version);
         snapshot::migrate_to(&pool, version).await?;
     }
     let schema_time = schema_started.elapsed();
+    write_progress("load_tables");
     let load_started = Instant::now();
     load_tables(&pool, dir, &tables).await?;
     let load_time = load_started.elapsed();
     if matches!(compat, SchemaCompat::Older { .. }) {
+        write_progress("migrate");
         snapshot::migrate_all(&pool).await?;
         println!("migrated to this binary's schema");
     }
+    if let Some(ledger_path) = &options.erasure_ledger {
+        write_progress("replay_erasure_ledger");
+        let ledger_bytes = std::fs::read(ledger_path)
+            .with_context(|| format!("cannot read erasure ledger {}", ledger_path.display()))?;
+        let ledger: waf_storage::erasure::ErasureLedgerExport = serde_json::from_slice(&ledger_bytes)
+            .with_context(|| format!("invalid erasure ledger JSON in {}", ledger_path.display()))?;
+        let db_handle = waf_storage::Database::connect(&config.storage.database_url, 2).await?;
+        let replay = db_handle.replay_erasure_ledger(&ledger).await?;
+        println!(
+            "  replayed erasure ledger: {}/{} entries checked/replayed, {} rows removed",
+            replay.entries_checked, replay.entries_replayed, replay.rows_deleted
+        );
+    }
+    write_progress("restore_files");
     let files_started = Instant::now();
     let stamp = Utc::now().timestamp();
     for target in &targets {
         restore_file(dir, target, stamp)?;
     }
+    write_progress("completed");
     println!(
         "restored {rows} rows in {} tables and {} file(s)",
         tables.len(),
@@ -941,16 +1067,27 @@ fn restore_file(dir: &Path, target: &FileTarget, stamp: i64) -> anyhow::Result<(
     if target.to.exists() && !target.conflict {
         return Ok(());
     }
+    // Write to a sibling staging file and fsync before atomic rename so an
+    // interrupted restore never leaves a truncated certificate or rule pack.
+    let mut staged = target.to.clone().into_os_string();
+    staged.push(format!(".prx-staging-{}", std::process::id()));
+    let staged_path = PathBuf::from(staged);
+    if staged_path.exists() {
+        let _ = std::fs::remove_file(&staged_path);
+    }
+    let (_, sha256) = copy_hashed(&dir.join(&target.entry.path), &staged_path)?;
+    if sha256 != target.entry.sha256 {
+        let _ = std::fs::remove_file(&staged_path);
+        bail!("{} changed while it was restored", target.entry.path);
+    }
     if target.to.exists() {
         let mut aside = target.to.clone().into_os_string();
         aside.push(format!(".before-restore-{stamp}"));
         std::fs::rename(&target.to, &aside).with_context(|| format!("cannot move {} aside", target.to.display()))?;
         println!("  moved {} aside", target.to.display());
     }
-    let (_, sha256) = copy_hashed(&dir.join(&target.entry.path), &target.to)?;
-    if sha256 != target.entry.sha256 {
-        bail!("{} changed while it was restored", target.entry.path);
-    }
+    std::fs::rename(&staged_path, &target.to)
+        .with_context(|| format!("cannot install staged restore file {}", target.to.display()))?;
     Ok(())
 }
 
@@ -1028,6 +1165,11 @@ mod tests {
             },
             master_key_check: None,
             master_key: Some(MasterKeyState::Unset),
+            scope: Some(BackupScope::Full),
+            pre_snapshot_migration_version: Some(1),
+            post_snapshot_migration_version: Some(1),
+            erasure_watermark: None,
+            external_secret_refs: Vec::new(),
             files,
         };
         write_manifest(dir, &manifest).unwrap();
@@ -1072,6 +1214,10 @@ mod tests {
             allow_other_master_key: false,
             skip_files: false,
             dry_run: true,
+            config_only: false,
+            events_only: false,
+            erasure_ledger: None,
+            require_erasure_watermark: false,
         }
     }
 

@@ -12,7 +12,7 @@
 //! window.
 
 use chrono::{DateTime, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use uuid::Uuid;
 
@@ -301,6 +301,187 @@ impl Database {
                 })
             })
             .collect()
+    }
+}
+
+/// Monotonic erasure watermark summarizing `data_deletions` so backups and
+/// restores can verify no previously erased records reappear from older snapshots.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErasureWatermark {
+    pub latest_deletion_id: Option<i64>,
+    pub latest_deleted_at: Option<DateTime<Utc>>,
+    pub total_deletions: i64,
+    pub ledger_sha256: String,
+}
+
+/// Exportable erasure ledger snapshot for cross-backup replay verification.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ErasureLedgerExport {
+    pub exported_at: DateTime<Utc>,
+    pub watermark: ErasureWatermark,
+    pub entries: Vec<ErasureLedgerEntry>,
+}
+
+/// One serializable deletion ledger row used to replay post-snapshot erasures.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ErasureLedgerEntry {
+    pub id: i64,
+    pub reason: String,
+    pub table_name: String,
+    pub host_codes: Option<Vec<String>>,
+    pub client_ip_sha256: Option<String>,
+    pub time_from: Option<DateTime<Utc>>,
+    pub time_to: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Result of replaying an external erasure ledger after restoring a snapshot.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ErasureReplaySummary {
+    pub entries_checked: usize,
+    pub entries_replayed: usize,
+    pub rows_deleted: i64,
+    pub unreplayable_ip_only: usize,
+}
+
+impl Database {
+    /// Compute the current monotonic erasure watermark over `data_deletions`.
+    pub async fn erasure_watermark(&self) -> Result<ErasureWatermark, StorageError> {
+        let rows = self.list_data_deletions(None, 10_000).await?;
+        let mut canonical = String::new();
+        let mut latest_id: Option<i64> = None;
+        let mut latest_at: Option<DateTime<Utc>> = None;
+        for row in rows.iter().rev() {
+            use std::fmt::Write as _;
+            latest_id = Some(latest_id.map_or(row.id, |cur| cur.max(row.id)));
+            latest_at = Some(latest_at.map_or(row.created_at, |cur| cur.max(row.created_at)));
+            let _ = writeln!(
+                canonical,
+                "{}|{}|{}|{}|{}|{}",
+                row.id,
+                row.table_name,
+                row.reason,
+                row.client_ip_sha256.as_deref().unwrap_or(""),
+                row.time_from.map_or(0, |t| t.timestamp_micros()),
+                row.time_to.map_or(0, |t| t.timestamp_micros()),
+            );
+        }
+        Ok(ErasureWatermark {
+            latest_deletion_id: latest_id,
+            latest_deleted_at: latest_at,
+            total_deletions: i64::try_from(rows.len()).unwrap_or(i64::MAX),
+            ledger_sha256: waf_common::rate_limit::api_key_digest(&canonical),
+        })
+    }
+
+    /// Export the erasure ledger and its monotonic watermark for durable backup pairing.
+    pub async fn export_erasure_ledger(&self) -> Result<ErasureLedgerExport, StorageError> {
+        let watermark = self.erasure_watermark().await?;
+        let rows = self.list_data_deletions(None, 10_000).await?;
+        let entries = rows
+            .into_iter()
+            .rev()
+            .map(|r| ErasureLedgerEntry {
+                id: r.id,
+                reason: r.reason,
+                table_name: r.table_name,
+                host_codes: r.host_codes,
+                client_ip_sha256: r.client_ip_sha256,
+                time_from: r.time_from,
+                time_to: r.time_to,
+                created_at: r.created_at,
+            })
+            .collect();
+        Ok(ErasureLedgerExport {
+            exported_at: Utc::now(),
+            watermark,
+            entries,
+        })
+    }
+
+    /// Replay every deletion entry in `ledger` that occurred after the restored
+    /// database's latest deletion watermark so erased data never resurfaces.
+    pub async fn replay_erasure_ledger(
+        &self,
+        ledger: &ErasureLedgerExport,
+    ) -> Result<ErasureReplaySummary, StorageError> {
+        let current = self.erasure_watermark().await?;
+        let current_max_id = current.latest_deletion_id.unwrap_or(0);
+        let mut summary = ErasureReplaySummary {
+            entries_checked: ledger.entries.len(),
+            entries_replayed: 0,
+            rows_deleted: 0,
+            unreplayable_ip_only: 0,
+        };
+        for entry in &ledger.entries {
+            if entry.id <= current_max_id {
+                continue;
+            }
+            let Some(table) = ErasableTable::parse(&entry.table_name) else {
+                continue;
+            };
+            // Entries keyed strictly by hashed client IP (with no time range)
+            // cannot invert SHA-256 directly; when a time/host selector exists
+            // or SHA-256 matches `encode(digest(client_ip::text, 'sha256'), 'hex')`,
+            // delete matching rows directly via pgcrypto/sha256 match or selector.
+            if let Some(ip_hash) = &entry.client_ip_sha256 {
+                let sql = match table {
+                    ErasableTable::AttackLogs => {
+                        "DELETE FROM attack_logs \
+                         WHERE encode(sha256(convert_to(host(client_ip), 'UTF8')), 'hex') = $1 \
+                           AND ($2::timestamptz IS NULL OR created_at >= $2) \
+                           AND ($3::timestamptz IS NULL OR created_at < $3) \
+                           AND ($4::text[] IS NULL OR host_code = ANY($4::text[]))"
+                    }
+                    ErasableTable::SecurityEvents => {
+                        "DELETE FROM security_events \
+                         WHERE encode(sha256(convert_to(client_ip, 'UTF8')), 'hex') = $1 \
+                           AND ($2::timestamptz IS NULL OR created_at >= $2) \
+                           AND ($3::timestamptz IS NULL OR created_at < $3) \
+                           AND ($4::text[] IS NULL OR host_code = ANY($4::text[]))"
+                    }
+                    ErasableTable::SemanticObservations => {
+                        "DELETE FROM semantic_observations \
+                         WHERE encode(sha256(convert_to(client_ip, 'UTF8')), 'hex') = $1 \
+                           AND ($2::timestamptz IS NULL OR created_at >= $2) \
+                           AND ($3::timestamptz IS NULL OR created_at < $3) \
+                           AND ($4::text[] IS NULL OR host_code = ANY($4::text[]))"
+                    }
+                };
+                let res = sqlx::query(sql)
+                    .bind(ip_hash.trim())
+                    .bind(entry.time_from)
+                    .bind(entry.time_to)
+                    .bind(entry.host_codes.as_deref())
+                    .execute(&self.pool)
+                    .await?;
+                summary.rows_deleted += i64::try_from(res.rows_affected()).unwrap_or(i64::MAX);
+                summary.entries_replayed += 1;
+            } else if entry.time_from.is_some() || entry.time_to.is_some() {
+                let sql = table.erase_sql();
+                let pool = &self.pool;
+                let from = entry.time_from;
+                let to = entry.time_to;
+                let hosts = entry.host_codes.as_deref();
+                let deleted = prune_in_batches(table.name(), DEFAULT_DELETE_BATCH_SIZE, |limit| async move {
+                    let result = sqlx::query(sql)
+                        .bind(None::<&str>)
+                        .bind(from)
+                        .bind(to)
+                        .bind(hosts)
+                        .bind(limit)
+                        .execute(pool)
+                        .await?;
+                    Ok(result.rows_affected())
+                })
+                .await?;
+                summary.rows_deleted += i64::try_from(deleted).unwrap_or(i64::MAX);
+                summary.entries_replayed += 1;
+            } else {
+                summary.unreplayable_ip_only += 1;
+            }
+        }
+        Ok(summary)
     }
 }
 

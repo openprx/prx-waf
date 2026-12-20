@@ -440,6 +440,94 @@ impl Database {
         Ok(())
     }
 
+    /// Persist advisor note alongside provider, model, and adapter version metadata.
+    pub async fn set_tuning_advisor_archive(
+        &self,
+        id: Uuid,
+        note: &str,
+        provider: &str,
+        model: Option<&str>,
+        advisor_version: &str,
+    ) -> Result<(), StorageError> {
+        sqlx::query(
+            "UPDATE tuning_suggestions \
+             SET advisor_note = $2, \
+                 advisor_provider = $3, \
+                 advisor_model = $4, \
+                 advisor_version = $5, \
+                 advisor_archived_at = NOW(), \
+                 updated_at = NOW() \
+             WHERE id = $1",
+        )
+        .bind(id)
+        .bind(note)
+        .bind(provider)
+        .bind(model)
+        .bind(advisor_version)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Compute controlled A/B effectiveness metrics separating advisor-assisted
+    /// suggestions from local-only deterministic suggestions using identical
+    /// formulas, reporting `"no_data"` when operator labels are absent.
+    pub async fn tuning_effectiveness_report(
+        &self,
+        window_hours: i64,
+    ) -> Result<TuningEffectivenessReport, StorageError> {
+        let hours = window_hours.clamp(1, 2160);
+        let rows: Vec<CohortAggregateRow> = sqlx::query_as(
+            "SELECT \
+                (advisor_note IS NOT NULL AND advisor_note <> '') AS has_advisor, \
+                COUNT(*)::BIGINT AS total, \
+                COUNT(*) FILTER (WHERE status = 'open')::BIGINT AS open_count, \
+                COUNT(*) FILTER (WHERE status = 'applied')::BIGINT AS applied_count, \
+                COUNT(*) FILTER (WHERE status = 'dismissed')::BIGINT AS dismissed_count, \
+                COUNT(*) FILTER (WHERE status = 'reverted')::BIGINT AS reverted_count, \
+                AVG(EXTRACT(EPOCH FROM (decided_at - created_at))) FILTER (WHERE decided_at IS NOT NULL) AS avg_decision_secs \
+             FROM tuning_suggestions \
+             WHERE created_at >= NOW() - make_interval(hours => $1) \
+             GROUP BY 1",
+        )
+        .bind(i32::try_from(hours).unwrap_or(168))
+        .fetch_all(&self.pool)
+        .await?;
+
+        let label_counts: (i64, i64) = sqlx::query_as(
+            "SELECT \
+                COUNT(*) FILTER (WHERE label = 'false_positive')::BIGINT, \
+                COUNT(*) FILTER (WHERE label = 'true_positive')::BIGINT \
+             FROM security_event_labels \
+             WHERE created_at >= NOW() - make_interval(hours => $1)",
+        )
+        .bind(i32::try_from(hours).unwrap_or(168))
+        .fetch_one(&self.pool)
+        .await?;
+
+        let mut advisor_assisted = CohortMetrics::empty();
+        let mut local_only = CohortMetrics::empty();
+        for row in rows {
+            let m = CohortMetrics::from_row(&row);
+            if row.has_advisor {
+                advisor_assisted = m;
+            } else {
+                local_only = m;
+            }
+        }
+        let total_labels = label_counts.0.saturating_add(label_counts.1);
+        let status = if total_labels == 0 { "no_data" } else { "ok" };
+        Ok(TuningEffectivenessReport {
+            status,
+            window_hours: hours,
+            false_positive_labels: label_counts.0,
+            true_positive_labels: label_counts.1,
+            total_labels,
+            advisor_assisted,
+            local_only,
+        })
+    }
+
     /// One page of suggestions, newest first, and the total.
     ///
     /// # Errors
@@ -531,4 +619,73 @@ impl Database {
         .fetch_optional(&self.pool)
         .await?)
     }
+}
+
+#[derive(Debug, FromRow)]
+struct CohortAggregateRow {
+    has_advisor: bool,
+    total: i64,
+    open_count: i64,
+    applied_count: i64,
+    dismissed_count: i64,
+    reverted_count: i64,
+    avg_decision_secs: Option<f64>,
+}
+
+/// Metrics for one tuning cohort (`advisor_assisted` or `local_only`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CohortMetrics {
+    pub total: i64,
+    pub open: i64,
+    pub applied: i64,
+    pub dismissed: i64,
+    pub reverted: i64,
+    pub adoption_rate: Option<f64>,
+    pub revert_rate: Option<f64>,
+    pub avg_decision_secs: Option<f64>,
+}
+
+impl CohortMetrics {
+    const fn empty() -> Self {
+        Self {
+            total: 0,
+            open: 0,
+            applied: 0,
+            dismissed: 0,
+            reverted: 0,
+            adoption_rate: None,
+            revert_rate: None,
+            avg_decision_secs: None,
+        }
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn from_row(row: &CohortAggregateRow) -> Self {
+        let decided = row.applied_count + row.dismissed_count + row.reverted_count;
+        let ever_applied = row.applied_count + row.reverted_count;
+        let adoption_rate = (decided > 0).then(|| ever_applied as f64 / decided as f64);
+        let revert_rate = (ever_applied > 0).then(|| row.reverted_count as f64 / ever_applied as f64);
+        Self {
+            total: row.total,
+            open: row.open_count,
+            applied: row.applied_count,
+            dismissed: row.dismissed_count,
+            reverted: row.reverted_count,
+            adoption_rate,
+            revert_rate,
+            avg_decision_secs: row.avg_decision_secs,
+        }
+    }
+}
+
+/// Controlled A/B effectiveness comparison across tuning cohorts.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TuningEffectivenessReport {
+    pub status: &'static str,
+    pub window_hours: i64,
+    pub false_positive_labels: i64,
+    pub true_positive_labels: i64,
+    pub total_labels: i64,
+    pub advisor_assisted: CohortMetrics,
+    pub local_only: CohortMetrics,
 }
