@@ -250,6 +250,10 @@ enum UpgradeCommands {
         /// Directory where the pre-upgrade backup will be written
         #[arg(long)]
         backup_dir: PathBuf,
+        /// Proceed when canonical route duplicates exist (migration 0030 records them
+        /// non-destructively in `route_migration_conflicts` without dropping host rows)
+        #[arg(long, default_value_t = false)]
+        allow_route_conflicts: bool,
     },
     /// Roll back a previously recorded upgrade run from its stored backup
     Rollback {
@@ -797,6 +801,7 @@ fn main() -> anyhow::Result<()> {
                         events_only,
                         erasure_ledger,
                         require_erasure_watermark,
+                        rollback_schema_downgrade: false,
                     },
                 ))?;
         }
@@ -809,8 +814,11 @@ fn main() -> anyhow::Result<()> {
                         anyhow::bail!("upgrade preflight reported blocking conflicts");
                     }
                 }
-                UpgradeCommands::Run { backup_dir } => {
-                    rt.block_on(upgrade_cli::run_upgrade(&config, backup_dir))?;
+                UpgradeCommands::Run {
+                    backup_dir,
+                    allow_route_conflicts,
+                } => {
+                    rt.block_on(upgrade_cli::run_upgrade(&config, backup_dir, allow_route_conflicts))?;
                 }
                 UpgradeCommands::Rollback { run_id } => {
                     rt.block_on(upgrade_cli::run_upgrade_rollback(&config, run_id))?;

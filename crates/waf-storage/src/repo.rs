@@ -3131,7 +3131,7 @@ impl Database {
     /// Return any duplicate canonical `host:port` keys present in `hosts`.
     pub async fn find_duplicate_canonical_routes(&self) -> Result<Vec<(String, i64)>, StorageError> {
         let rows: Vec<(String, i64)> = sqlx::query_as(
-            "SELECT lower(trim(host)) || ':' || port::text AS route_key, COUNT(*)::BIGINT AS cnt \
+            "SELECT lower(rtrim(trim(host), '.')) || ':' || port::text AS route_key, COUNT(*)::BIGINT AS cnt \
              FROM hosts \
              GROUP BY 1 \
              HAVING COUNT(*) > 1",

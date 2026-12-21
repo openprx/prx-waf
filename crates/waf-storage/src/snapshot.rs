@@ -168,6 +168,16 @@ pub async fn migrate_all(pool: &PgPool) -> Result<(), StorageError> {
     Ok(())
 }
 
+/// Drop and recreate the `public` schema so a controlled upgrade rollback can
+/// rebuild the exact pre-upgrade migration schema before loading the backup.
+pub async fn reset_public_schema(pool: &PgPool) -> Result<(), StorageError> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("DROP SCHEMA public CASCADE").execute(&mut *tx).await?;
+    sqlx::query("CREATE SCHEMA public").execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 /// The tables of the current schema, parents before the tables that refer to
 /// them. Partitions are read through their parent.
 async fn schema_tables(tx: &mut Transaction<'static, Postgres>) -> Result<Vec<TableInfo>, StorageError> {

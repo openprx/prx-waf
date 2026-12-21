@@ -147,8 +147,11 @@ impl Database {
             return Ok(None);
         };
         let sites: Vec<(String, String)> = sqlx::query_as(
-            "SELECT ts.host_code, tm.role FROM team_members tm \
-             JOIN team_sites ts ON ts.team_id = tm.team_id WHERE tm.user_id = $1",
+            "SELECT ts.host_code::TEXT, tm.role::TEXT FROM team_members tm \
+             JOIN team_sites ts ON ts.team_id = tm.team_id WHERE tm.user_id = $1 \
+             UNION ALL \
+             SELECT h.code::TEXT, tnm.role::TEXT FROM tenant_members tnm \
+             JOIN hosts h ON h.tenant_id = tnm.tenant_id WHERE tnm.user_id = $1",
         )
         .bind(user_id)
         .fetch_all(&self.pool)

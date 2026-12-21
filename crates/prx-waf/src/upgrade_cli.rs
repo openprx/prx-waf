@@ -39,7 +39,7 @@ pub async fn run_preflight(config: &AppConfig) -> anyhow::Result<UpgradePrefligh
     let route_conflicts: Vec<String> = db
         .find_duplicate_canonical_routes()
         .await
-        .unwrap_or_default()
+        .context("failed to scan hosts for duplicate canonical routes")?
         .into_iter()
         .map(|(key, cnt)| format!("{key} ({cnt} rows)"))
         .collect();
@@ -75,17 +75,24 @@ pub async fn run_preflight(config: &AppConfig) -> anyhow::Result<UpgradePrefligh
 }
 
 /// Execute an audited, recoverable upgrade: preflight -> backup -> migrate -> verify.
-pub async fn run_upgrade(config: &AppConfig, backup_dir: PathBuf) -> anyhow::Result<()> {
+pub async fn run_upgrade(config: &AppConfig, backup_dir: PathBuf, allow_route_conflicts: bool) -> anyhow::Result<()> {
     let report = run_preflight(config).await?;
-    if !report.ready {
-        bail!("upgrade preflight failed: resolve route conflicts or unowned tenant rows first");
+    if !report.unowned_tenant_rows.is_empty() {
+        bail!("upgrade preflight failed: resolve unowned tenant rows first");
+    }
+    if !report.route_conflicts.is_empty() && !allow_route_conflicts {
+        bail!(
+            "upgrade preflight failed: {} canonical route conflict(s) found; resolve them first or pass \
+             --allow-route-conflicts to record them non-destructively in route_migration_conflicts",
+            report.route_conflicts.len()
+        );
     }
 
     run_backup(
         config,
         &BackupOptions {
             output: backup_dir.clone(),
-            include_events: false,
+            include_events: true,
             skip_files: false,
             config_only: false,
             events_only: false,
@@ -138,6 +145,7 @@ pub async fn run_upgrade_rollback(config: &AppConfig, run_id: Uuid) -> anyhow::R
             events_only: false,
             erasure_ledger: None,
             require_erasure_watermark: false,
+            rollback_schema_downgrade: true,
         },
     )
     .await

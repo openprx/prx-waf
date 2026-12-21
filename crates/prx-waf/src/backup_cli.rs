@@ -693,6 +693,9 @@ fn preflight(
     let mut out = Preflight::default();
     match compat {
         SchemaCompat::Same => {}
+        SchemaCompat::Older { missing } if options.rollback_schema_downgrade => out.notes.push(format!(
+            "rolling back database schema by {missing} migration(s) to the pre-upgrade backup head"
+        )),
         SchemaCompat::Older { missing } if options.allow_migrate => out.notes.push(format!(
             "the backup's schema is {missing} migration(s) behind this binary: they run after the load"
         )),
@@ -723,9 +726,12 @@ fn preflight(
             ));
         }
         if *compat != SchemaCompat::Same {
-            out.refusals.push(
-                "an older backup is restored only into an empty database (it is migrated after the load)".to_owned(),
-            );
+            if !options.rollback_schema_downgrade {
+                out.refusals.push(
+                    "an older backup is restored only into an empty database (it is migrated after the load)"
+                        .to_owned(),
+                );
+            }
         } else if !target.schema_matches {
             out.refusals.push(
                 "the target database's schema is not the backup's; restore into an empty database instead".to_owned(),
@@ -794,6 +800,7 @@ pub struct RestoreOptions {
     pub events_only: bool,
     pub erasure_ledger: Option<PathBuf>,
     pub require_erasure_watermark: bool,
+    pub rollback_schema_downgrade: bool,
 }
 
 /// Where a file of the backup goes, and whether something else is there.
@@ -899,7 +906,11 @@ pub async fn run_restore(config: &AppConfig, options: &RestoreOptions) -> anyhow
     };
     write_progress("schema");
     let schema_started = Instant::now();
-    if fresh {
+    if options.rollback_schema_downgrade && matches!(compat, SchemaCompat::Older { .. }) {
+        let version = manifest.database.migrations.last().map_or(0, |m| m.version);
+        snapshot::reset_public_schema(&pool).await?;
+        snapshot::migrate_to(&pool, version).await?;
+    } else if fresh {
         let version = manifest.database.migrations.last().map_or(0, |m| m.version);
         snapshot::migrate_to(&pool, version).await?;
     }
@@ -908,7 +919,7 @@ pub async fn run_restore(config: &AppConfig, options: &RestoreOptions) -> anyhow
     let load_started = Instant::now();
     load_tables(&pool, dir, &tables).await?;
     let load_time = load_started.elapsed();
-    if matches!(compat, SchemaCompat::Older { .. }) {
+    if matches!(compat, SchemaCompat::Older { .. }) && !options.rollback_schema_downgrade {
         write_progress("migrate");
         snapshot::migrate_all(&pool).await?;
         println!("migrated to this binary's schema");
@@ -1218,6 +1229,7 @@ mod tests {
             events_only: false,
             erasure_ledger: None,
             require_erasure_watermark: false,
+            rollback_schema_downgrade: false,
         }
     }
 
