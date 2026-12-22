@@ -446,10 +446,14 @@ def verdicts(rows: list[dict], total: Window, duration: float, limits: argparse.
         werr_delta = monotonic_delta(werr)
         check("storage write errors", werr_delta <= 0, f"{werr_delta:.0f} during the run",
               "no failed storage writes")
+    else:
+        check("storage write errors", None, "no /metrics", "needs --metrics")
     fill = [r["queue_fill_max"] for r in rows if r["queue_fill_max"] is not None]
     if fill:
         check("queue backlog", max(fill) < limits.queue_fill, f"max fill {max(fill) * 100:.1f} %",
               f"no queue above {limits.queue_fill * 100:.0f} % of its capacity")
+    else:
+        check("queue backlog", None, "no /metrics", "needs --metrics")
     db = [(r["elapsed_s"], r["db_bytes"]) for r in rows if r["db_bytes"] is not None]
     if len(db) >= 2:
         per_hour = (db[-1][1] - db[0][1]) / max(1.0, db[-1][0] - db[0][0]) * 3600
@@ -498,6 +502,9 @@ def detect_scrape_gaps(rows: list[dict], factor: float = 2.5) -> int:
     return sum(1 for d in deltas if d > threshold)
 
 
+FULL_SOAK_MIN_DURATION_S = 24 * 3600
+
+
 def classify_run(
     rows: list[dict],
     checks: list[dict],
@@ -510,31 +517,43 @@ def classify_run(
     if not rows:
         return {"classification": "no_data", "full_soak_verdict": "NOT_EXECUTED", "failed_checks": ["no_data"]}
     failed = [c["check"] for c in checks if c.get("result") == "fail"]
+    skipped = [c["check"] for c in checks if c.get("result") == "skip"]
     if interrupted or actual_duration_s < target_duration_s * 0.95:
         return {
             "classification": "interrupted" if interrupted else "short_smoke",
             "full_soak_verdict": "NOT_EXECUTED" if short_mode else "FAILED",
-            "failed_checks": failed + ["duration_below_target"],
+            "failed_checks": failed + [f"missing_telemetry:{s}" for s in skipped] + ["duration_below_target"],
         }
     if short_mode:
         return {
             "classification": "short_smoke",
             "full_soak_verdict": "NOT_EXECUTED",
-            "failed_checks": failed,
+            "failed_checks": failed + [f"missing_telemetry:{s}" for s in skipped],
         }
+    all_failures = failed + [f"missing_telemetry:{s}" for s in skipped]
     return {
         "classification": "full_run",
-        "full_soak_verdict": "PASS" if not failed else "FAILED",
-        "failed_checks": failed,
+        "full_soak_verdict": "PASS" if not all_failures else "FAILED",
+        "failed_checks": all_failures,
     }
 
 
 def write_report(out: str, args: argparse.Namespace, rows: list[dict], checks: list[dict],
-                 total: Window, started: float, ended: float) -> None:
+                 total: Window, started: float, ended: float,
+                 run_classification: dict | None = None) -> dict:
+    actual_duration_s = round(ended - started, 1)
+    if run_classification is None:
+        short_flag = bool(getattr(args, "short", False)) or args.duration < FULL_SOAK_MIN_DURATION_S
+        target_s = max(float(args.duration), float(FULL_SOAK_MIN_DURATION_S))
+        run_classification = classify_run(
+            rows, checks, actual_duration_s, target_s,
+            interrupted=False, short_mode=short_flag,
+        )
+    passed = run_classification["full_soak_verdict"] == "PASS"
     summary = {
         "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(started)),
         "ended": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ended)),
-        "duration_s": round(ended - started, 1),
+        "duration_s": actual_duration_s,
         "planned_s": args.duration,
         "rate_rps": args.rate,
         "attack_percent": args.attack_percent,
@@ -542,7 +561,10 @@ def write_report(out: str, args: argparse.Namespace, rows: list[dict], checks: l
         "latency_ms": {q: total.latency.quantile(v) for q, v in
                        (("p50", 0.5), ("p95", 0.95), ("p99", 0.99), ("p999", 0.999))},
         "checks": checks,
-        "passed": all(c["result"] != "fail" for c in checks),
+        "classification": run_classification["classification"],
+        "full_soak_verdict": run_classification["full_soak_verdict"],
+        "failed_checks": run_classification["failed_checks"],
+        "passed": passed,
     }
     with open(os.path.join(out, "summary.json"), "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2)
@@ -551,11 +573,12 @@ def write_report(out: str, args: argparse.Namespace, rows: list[dict], checks: l
         "",
         f"- window: {summary['started']} .. {summary['ended']} ({summary['duration_s'] / 3600:.2f} h of "
         f"{args.duration / 3600:.2f} h planned)",
+        f"- classification: **{summary['classification']}** (full_soak_verdict: **{summary['full_soak_verdict']}**)",
         f"- traffic: {args.rate} req/s target, {args.attack_percent} % attacks, {args.workers} connections, "
         f"target {args.proxy} (Host: {args.host_header or '-'})",
         f"- requests: {sum(v for k, v in total.counts.items() if k.count('.') == 1)}, "
         f"samples: {len(rows)} every {args.sample_secs} s",
-        f"- result: **{'PASS' if summary['passed'] else 'FAIL'}**",
+        f"- result: **{'PASS' if summary['passed'] else summary['full_soak_verdict']}**",
         "",
         "| check | result | value | rule |",
         "|---|---|---|---|",
@@ -568,6 +591,7 @@ def write_report(out: str, args: argparse.Namespace, rows: list[dict], checks: l
     lines += ["", "Samples: `samples.csv` (one row per interval). Summary: `summary.json`.", ""]
     with open(os.path.join(out, "report.md"), "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
+    return summary
 
 
 FIELDS = ["time", "elapsed_s", "rss_kib", "fds", "requests", "errors", "rps", "p50_ms", "p95_ms", "p99_ms",
@@ -646,13 +670,27 @@ def drive(args: argparse.Namespace) -> int:
         csv_file.close()
     traffic.take_window()
     ended = time.time()
-    checks = verdicts(rows, traffic.total, min(args.duration, time.monotonic() - t0), args)
-    write_report(args.out, args, rows, checks, traffic.total, started, ended)
+    actual_duration_s = min(args.duration, time.monotonic() - t0)
+    checks = verdicts(rows, traffic.total, actual_duration_s, args)
+    short_mode = bool(getattr(args, "short", False)) or args.duration < FULL_SOAK_MIN_DURATION_S
+    target_duration_s = max(float(args.duration), float(FULL_SOAK_MIN_DURATION_S))
+    run_classification = classify_run(
+        rows,
+        checks,
+        actual_duration_s,
+        target_duration_s,
+        interrupted=interrupted,
+        short_mode=short_mode,
+    )
+    summary = write_report(
+        args.out, args, rows, checks, traffic.total, started, ended,
+        run_classification=run_classification,
+    )
     with open(os.path.join(args.out, "report.md"), encoding="utf-8") as f:
         print(f.read())
     if interrupted:
         return 1
-    return 0 if all(c["result"] != "fail" for c in checks) else 1
+    return 0 if summary["passed"] else 1
 
 
 # ── Origin ───────────────────────────────────────────────────────────────────
@@ -718,6 +756,8 @@ def main() -> int:
     d.add_argument("--p99-drift", type=float, default=2.0)
     d.add_argument("--queue-fill", type=float, default=0.8)
     d.add_argument("--db-max-gib", type=float, default=0.0, help="fail when the 72 h projection exceeds it")
+    d.add_argument("--short", action="store_true",
+                   help="mark run as a short smoke test; never yields a full soak PASS verdict")
     o = sub.add_parser("origin", help="serve a 200-for-everything upstream")
     o.add_argument("--bind", default="127.0.0.1")
     o.add_argument("--port", type=int, required=True)

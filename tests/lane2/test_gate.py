@@ -94,6 +94,18 @@ class GateTest(unittest.TestCase):
         with_unjudged = copy.deepcopy(BASE)
         with_unjudged["unjudged"] = 10
         self.assertTrue(gate.gate(with_unjudged, baseline()).regressed)
+        with_benign_harness = copy.deepcopy(BASE)
+        with_benign_harness["totals"]["benign"]["buckets"]["clean"] = 2
+        with_benign_harness["totals"]["benign"]["buckets"]["harness"] = 1
+        res_ben = gate.gate(with_benign_harness, baseline())
+        self.assertTrue(res_ben.regressed, res_ben.lines)
+        self.assertIn("benign harness", "\n".join(res_ben.lines))
+        with_attack_harness = copy.deepcopy(BASE)
+        with_attack_harness["totals"]["attack"]["buckets"]["blind"] = 1
+        with_attack_harness["totals"]["attack"]["buckets"]["harness"] = 1
+        res_att = gate.gate(with_attack_harness, baseline())
+        self.assertTrue(res_att.regressed, res_att.lines)
+        self.assertIn("attack harness", "\n".join(res_att.lines))
         shrunk_fam = copy.deepcopy(BASE)
         shrunk_fam["by_family_attack"]["rce"]["n"] = 1
         self.assertTrue(gate.gate(shrunk_fam, baseline()).regressed)

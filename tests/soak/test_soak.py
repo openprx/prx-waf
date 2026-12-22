@@ -95,6 +95,21 @@ class SoakCounterexampleTests(unittest.TestCase):
         self.assertEqual(no_data["classification"], "no_data")
         self.assertNotEqual(no_data["full_soak_verdict"], "PASS")
 
+    def test_6_missing_telemetry_in_24h_run_fails(self) -> None:
+        r = [{"elapsed_s": float(t), "rss_kib": None, "fds": None, "p99_ms": 5.0,
+              "queue_fill_max": None, "queue_drops_total": None,
+              "storage_write_errors_total": None, "db_bytes": None}
+             for t in range(60, 86401, 60)]
+        total = soak.Window()
+        total.counts["benign.ok"] = 900
+        total.counts["attack.blocked"] = 100
+        total.latency.add(5.0)
+        checks = soak.verdicts(r, total, 86400.0, limits(db_max_gib=2.0))
+        res = soak.classify_run(r, checks, 86400.0, 86400.0, interrupted=False, short_mode=False)
+        self.assertEqual(res["classification"], "full_run")
+        self.assertEqual(res["full_soak_verdict"], "FAILED")
+        self.assertTrue(any(f.startswith("missing_telemetry:") for f in res["failed_checks"]))
+
 
 if __name__ == "__main__":
     unittest.main()

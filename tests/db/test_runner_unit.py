@@ -15,8 +15,27 @@ class DbSuiteGateTest(unittest.TestCase):
         discovered = q02.discover_ignored_tests(repo)
         ok, errors = q02.validate_manifest(discovered)
         self.assertTrue(ok, errors)
-        waf_api_tests = [t for t in discovered if t["crate"] == "waf-api"]
-        self.assertGreaterEqual(len(waf_api_tests), 23)
+        waf_api_integration = [t for t in discovered if t["crate"] == "waf-api" and t["kind"] == "integration"]
+        discovered_targets = sorted({t["target"] for t in waf_api_integration})
+        self.assertEqual(discovered_targets, sorted(q02.REQUIRED_WAF_API_DB_TARGETS))
+        self.assertGreaterEqual(len(waf_api_integration), 42)
+
+    def test_counterexample_partial_ignored_filtered_or_unreported_fails(self) -> None:
+        ignored_v = q02.judge_suite_results(
+            ["db_audit_export"],
+            [{"target": "db_audit_export", "exit_code": 0, "passed": 1, "failed": 0, "ignored": 4, "filtered": 0, "expected_cases": 5}],
+        )
+        self.assertEqual(ignored_v["status"], "FAILED")
+        filtered_v = q02.judge_suite_results(
+            ["db_audit_export"],
+            [{"target": "db_audit_export", "exit_code": 0, "passed": 1, "failed": 0, "ignored": 0, "filtered": 4, "expected_cases": 5}],
+        )
+        self.assertEqual(filtered_v["status"], "FAILED")
+        unreported_v = q02.judge_suite_results(
+            ["db_audit_export"],
+            [{"target": "db_audit_export", "exit_code": 0, "passed": 1, "failed": 0, "ignored": 0, "filtered": 0, "expected_cases": 5}],
+        )
+        self.assertEqual(unreported_v["status"], "FAILED")
 
     def test_counterexample_missing_target_fails(self) -> None:
         verdict = q02.judge_suite_results(

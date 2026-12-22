@@ -53,6 +53,9 @@ def evaluate_drill(evidence: dict) -> dict:
         reasons.append("invalid expected_status in drill specification")
 
     fault_at = evidence.get("fault_injected_at_s")
+    if fault_at is None or isinstance(fault_at, bool) or not isinstance(fault_at, (int, float)):
+        reasons.append("missing or invalid fault_injected_at_s (RTO cannot be verified)")
+        fault_at = None
     first_healthy_after_fault: float | None = None
     valid_business_hits = 0
     malformed_statuses = 0
@@ -64,7 +67,11 @@ def evaluate_drill(evidence: dict) -> dict:
             malformed_statuses += 1
             continue
         body = str(sample.get("body") or "")
-        ready_status = parse_http_status(sample.get("ready_status"))
+        raw_ready = sample.get("ready_status")
+        ready_status = parse_http_status(raw_ready)
+        if raw_ready is not None and ready_status is None:
+            malformed_statuses += 1
+            continue
         if ready_status == 200:
             ready_ok_count += 1
         marker_ok = bool(expected_marker) and (expected_marker in body)
@@ -88,14 +95,25 @@ def evaluate_drill(evidence: dict) -> dict:
 
     # Original write-entry writeback & multi-node readback.
     writeback = evidence.get("writeback")
+    min_readback_nodes = int(evidence.get("min_readback_nodes", 2))
     if not isinstance(writeback, dict) or not writeback.get("succeeded"):
         reasons.append("original-entry writeback missing or failed")
     else:
         readback_nodes = writeback.get("readback_nodes")
-        if not isinstance(readback_nodes, list) or len(readback_nodes) == 0:
-            reasons.append("multi-node readback verification missing")
-        elif any(not n.get("matched") for n in readback_nodes):
-            reasons.append("one or more surviving nodes failed readback of post-failover write")
+        if not isinstance(readback_nodes, list) or len(readback_nodes) < min_readback_nodes:
+            reasons.append(
+                f"multi-node readback requires at least {min_readback_nodes} nodes, got "
+                f"{len(readback_nodes) if isinstance(readback_nodes, list) else 0}"
+            )
+        else:
+            distinct_nodes = {str(n.get("node_id") or "").strip() for n in readback_nodes if isinstance(n, dict)}
+            distinct_nodes.discard("")
+            if len(distinct_nodes) < min_readback_nodes:
+                reasons.append(
+                    f"multi-node readback requires at least {min_readback_nodes} distinct node_ids"
+                )
+            elif any(not n.get("matched") for n in readback_nodes):
+                reasons.append("one or more surviving nodes failed readback of post-failover write")
 
     # Monotonic watermark & real RPO calculation.
     watermark = evidence.get("watermark")

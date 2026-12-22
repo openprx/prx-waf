@@ -90,7 +90,44 @@ def scan_for_secrets(text: str) -> list[str]:
     return hits
 
 
-def aggregate_evidence(candidate_sha: str, evidence_records: list[dict]) -> dict:
+REQUIRED_BATCHES = ("V1", "V2", "V3", "V4", "V5", "V6", "V7", "V8")
+VALID_EVIDENCE_SUFFIXES = {".json", ".jsonl", ".ndjson", ".log", ".txt", ".csv", ".md", ".xml"}
+
+
+def _validate_artifact_file(raw_artifact: str) -> str | None:
+    """Verify raw_artifact references an existing, non-empty, secret-free evidence file."""
+    path = Path(raw_artifact)
+    if not path.is_file():
+        return f"raw_artifact does not exist: {raw_artifact}"
+    if path.suffix.lower() not in VALID_EVIDENCE_SUFFIXES:
+        return f"raw_artifact is not an evidence file (suffix '{path.suffix}'): {raw_artifact}"
+    try:
+        size = path.stat().st_size
+    except OSError as exc:
+        return f"raw_artifact stat failed: {exc}"
+    if size <= 0:
+        return f"raw_artifact is empty: {raw_artifact}"
+    try:
+        sample = path.read_bytes()[:2 * 1024 * 1024].decode("utf-8", errors="replace")
+    except OSError as exc:
+        return f"raw_artifact unreadable: {exc}"
+    if path.suffix.lower() == ".json":
+        try:
+            parsed = json.loads(sample)
+        except json.JSONDecodeError as exc:
+            return f"raw_artifact is invalid JSON: {exc}"
+        if not isinstance(parsed, (dict, list)) or len(parsed) == 0:
+            return f"raw_artifact JSON payload is empty: {raw_artifact}"
+    if scan_for_secrets(sample):
+        return f"secret leak detected in raw_artifact file: {raw_artifact}"
+    return None
+
+
+def aggregate_evidence(
+    candidate_sha: str,
+    evidence_records: list[dict],
+    required_batches: tuple[str, ...] = REQUIRED_BATCHES,
+) -> dict:
     """Aggregate verification batch records strictly by candidate SHA."""
     errors: list[str] = []
     counts = {"PASS": 0, "FAILED": 0, "NOT_EXECUTED": 0}
@@ -101,6 +138,8 @@ def aggregate_evidence(candidate_sha: str, evidence_records: list[dict]) -> dict
             "status": "NOT_EXECUTED",
             "candidate_sha": candidate_sha,
             "counts": counts,
+            "by_batch": by_batch,
+            "missing_batches": list(required_batches),
             "errors": ["no verification evidence records supplied"],
         }
 
@@ -110,13 +149,13 @@ def aggregate_evidence(candidate_sha: str, evidence_records: list[dict]) -> dict
         raw_status = str(rec.get("status") or "").upper()
         raw_artifact = rec.get("raw_artifact")
 
-        if rec_sha != candidate_sha:
-            errors.append(f"{batch}: stale or mixed SHA '{rec_sha}' != candidate '{candidate_sha}'")
+        if batch in by_batch:
+            errors.append(f"{batch}: duplicate batch record")
             counts["FAILED"] += 1
             by_batch[batch] = "FAILED"
             continue
-        if raw_status == "PASS" and not raw_artifact:
-            errors.append(f"{batch}: PASS claimed without raw_artifact reference")
+        if rec_sha != candidate_sha:
+            errors.append(f"{batch}: stale or mixed SHA '{rec_sha}' != candidate '{candidate_sha}'")
             counts["FAILED"] += 1
             by_batch[batch] = "FAILED"
             continue
@@ -130,7 +169,19 @@ def aggregate_evidence(candidate_sha: str, evidence_records: list[dict]) -> dict
         if raw_status in ("NOT_EXECUTED", "SKIPPED", "UNTESTED"):
             counts["NOT_EXECUTED"] += 1
             by_batch[batch] = "NOT_EXECUTED"
-        elif raw_status == "PASS":
+            continue
+        if raw_status == "PASS":
+            if not raw_artifact or not isinstance(raw_artifact, str):
+                errors.append(f"{batch}: PASS claimed without raw_artifact reference")
+                counts["FAILED"] += 1
+                by_batch[batch] = "FAILED"
+                continue
+            artifact_err = _validate_artifact_file(raw_artifact)
+            if artifact_err:
+                errors.append(f"{batch}: {artifact_err}")
+                counts["FAILED"] += 1
+                by_batch[batch] = "FAILED"
+                continue
             counts["PASS"] += 1
             by_batch[batch] = "PASS"
         else:
@@ -138,9 +189,13 @@ def aggregate_evidence(candidate_sha: str, evidence_records: list[dict]) -> dict
             by_batch[batch] = "FAILED"
             errors.append(f"{batch}: status={raw_status or 'MISSING'}")
 
-    if counts["FAILED"] > 0 or errors:
+    missing_batches = [b for b in required_batches if b not in by_batch]
+    if missing_batches:
+        errors.append(f"missing required verification batches: {', '.join(missing_batches)}")
+
+    if counts["FAILED"] > 0:
         overall = "FAILED"
-    elif counts["NOT_EXECUTED"] > 0:
+    elif counts["NOT_EXECUTED"] > 0 or missing_batches:
         overall = "NOT_EXECUTED"
     else:
         overall = "PASS"
@@ -150,6 +205,7 @@ def aggregate_evidence(candidate_sha: str, evidence_records: list[dict]) -> dict
         "candidate_sha": candidate_sha,
         "counts": counts,
         "by_batch": by_batch,
+        "missing_batches": missing_batches,
         "errors": errors,
     }
 

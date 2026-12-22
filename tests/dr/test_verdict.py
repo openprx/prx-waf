@@ -86,6 +86,18 @@ class DrVerdictCounterexampleTests(unittest.TestCase):
         self.assertEqual(res["rpo_lost_writes"], 3)
         self.assertEqual(res["verdict"], "FAILED")
 
+    def test_8_missing_fault_time_fails(self) -> None:
+        d = healthy_drill()
+        del d["fault_injected_at_s"]
+        res = dr.evaluate_drill(d)
+        self.assertEqual(res["verdict"], "FAILED")
+
+    def test_9_single_node_readback_fails(self) -> None:
+        d = healthy_drill()
+        d["writeback"]["readback_nodes"].pop()
+        res = dr.evaluate_drill(d)
+        self.assertEqual(res["verdict"], "FAILED")
+
 
 if __name__ == "__main__":
     unittest.main()

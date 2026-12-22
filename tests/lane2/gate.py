@@ -82,6 +82,14 @@ def gate(report: dict, baseline: dict) -> GateResult:
     attack = report["totals"]["attack"]
     benign = report["totals"]["benign"]
     say(f"BASELINE {mode}, per family and per false-positive bucket (no offsets):")
+    base_attack_harness = int((recorded["attack"].get("buckets") or {}).get("harness", 0))
+    now_attack_harness = int((attack.get("buckets") or {}).get("harness", 0))
+    if now_attack_harness > base_attack_harness:
+        fail(f"attack harness (unjudged) regressed: {now_attack_harness} > baseline {base_attack_harness}")
+    base_benign_harness = int((recorded["benign"].get("buckets") or {}).get("harness", 0))
+    now_benign_harness = int((benign.get("buckets") or {}).get("harness", 0))
+    if now_benign_harness > base_benign_harness:
+        fail(f"benign harness (unjudged) regressed: {now_benign_harness} > baseline {base_benign_harness}")
     if attack["detected"] < recorded["attack"]["detected"]:
         fail(f"attack detections regressed: {attack['detected']} < baseline {recorded['attack']['detected']}")
     families = report.get("by_family_attack") or {}

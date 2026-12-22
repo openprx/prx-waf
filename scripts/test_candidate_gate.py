@@ -25,44 +25,103 @@ class CandidateGateTests(unittest.TestCase):
             res = cg.scope_check(root, m)
             self.assertEqual(res["status"], "FAILED")
 
+    def _write_artifact(self, directory: Path, name: str, content: dict | str | None = None) -> str:
+        p = directory / name
+        if content is None:
+            p.write_text(json.dumps({"ok": True, "batch": name}) + "\n", encoding="utf-8")
+        elif isinstance(content, dict):
+            p.write_text(json.dumps(content) + "\n", encoding="utf-8")
+        else:
+            p.write_text(content, encoding="utf-8")
+        return str(p)
+
+    def test_all_eight_valid_batches_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            records = [
+                {
+                    "batch": f"V{i}",
+                    "sha": "aaaa1111",
+                    "status": "PASS",
+                    "raw_artifact": self._write_artifact(root, f"v{i}.json"),
+                }
+                for i in range(1, 9)
+            ]
+            res = cg.aggregate_evidence("aaaa1111", records)
+            self.assertEqual(res["status"], "PASS", res)
+            self.assertEqual(res["counts"]["PASS"], 8)
+            self.assertEqual(res["missing_batches"], [])
+
+    def test_counterexample_single_batch_never_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            art = self._write_artifact(root, "v1.json")
+            res = cg.aggregate_evidence(
+                "aaaa1111",
+                [{"batch": "V1", "sha": "aaaa1111", "status": "PASS", "raw_artifact": art}],
+            )
+            self.assertNotEqual(res["status"], "PASS")
+            self.assertEqual(len(res["missing_batches"]), 7)
+
+    def test_counterexample_nonexistent_or_non_evidence_artifact_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            missing = cg.aggregate_evidence(
+                "aaaa1111",
+                [{"batch": "V1", "sha": "aaaa1111", "status": "PASS", "raw_artifact": str(root / "missing.json")}],
+            )
+            self.assertEqual(missing["status"], "FAILED")
+            code_file = self._write_artifact(root, "not_evidence.py", "print('hi')\n")
+            non_ev = cg.aggregate_evidence(
+                "aaaa1111",
+                [{"batch": "V1", "sha": "aaaa1111", "status": "PASS", "raw_artifact": code_file}],
+            )
+            self.assertEqual(non_ev["status"], "FAILED")
+
     def test_counterexample_mixed_sha_fails(self) -> None:
-        res = cg.aggregate_evidence(
-            "aaaa1111",
-            [
-                {"batch": "V1", "sha": "aaaa1111", "status": "PASS", "raw_artifact": "v1.json"},
-                {"batch": "V2", "sha": "bbbb2222", "status": "PASS", "raw_artifact": "v2.json"},
-            ],
-        )
-        self.assertEqual(res["status"], "FAILED")
-        self.assertTrue(any("mixed SHA" in e for e in res["errors"]))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            res = cg.aggregate_evidence(
+                "aaaa1111",
+                [
+                    {"batch": "V1", "sha": "aaaa1111", "status": "PASS", "raw_artifact": self._write_artifact(root, "v1.json")},
+                    {"batch": "V2", "sha": "bbbb2222", "status": "PASS", "raw_artifact": self._write_artifact(root, "v2.json")},
+                ],
+            )
+            self.assertEqual(res["status"], "FAILED")
+            self.assertTrue(any("mixed SHA" in e for e in res["errors"]))
 
     def test_counterexample_skipped_or_not_executed_never_counts_as_pass(self) -> None:
-        res = cg.aggregate_evidence(
-            "aaaa1111",
-            [
-                {"batch": "V1", "sha": "aaaa1111", "status": "PASS", "raw_artifact": "v1.json"},
-                {"batch": "V6", "sha": "aaaa1111", "status": "SKIPPED"},
-            ],
-        )
-        self.assertEqual(res["status"], "NOT_EXECUTED")
-        self.assertEqual(res["counts"]["PASS"], 1)
-        self.assertEqual(res["counts"]["NOT_EXECUTED"], 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            res = cg.aggregate_evidence(
+                "aaaa1111",
+                [
+                    {"batch": "V1", "sha": "aaaa1111", "status": "PASS", "raw_artifact": self._write_artifact(root, "v1.json")},
+                    {"batch": "V6", "sha": "aaaa1111", "status": "SKIPPED"},
+                ],
+            )
+            self.assertEqual(res["status"], "NOT_EXECUTED")
+            self.assertEqual(res["counts"]["PASS"], 1)
+            self.assertEqual(res["counts"]["NOT_EXECUTED"], 1)
 
     def test_counterexample_pass_without_raw_artifact_or_with_secret_leak_fails(self) -> None:
         no_raw = cg.aggregate_evidence("aaaa1111", [{"batch": "V1", "sha": "aaaa1111", "status": "PASS"}])
         self.assertEqual(no_raw["status"], "FAILED")
-        leaked = cg.aggregate_evidence(
-            "aaaa1111",
-            [{
-                "batch": "V1",
-                "sha": "aaaa1111",
-                "status": "PASS",
-                "raw_artifact": "v1.log",
-                "raw_text": "-----BEGIN PRIVATE KEY-----\nabc",
-            }],
-        )
-        self.assertEqual(leaked["status"], "FAILED")
-        self.assertTrue(any("secret leak" in e for e in leaked["errors"]))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            leaked_path = self._write_artifact(root, "v1.log", "-----BEGIN PRIVATE KEY-----\nabc\n")
+            leaked = cg.aggregate_evidence(
+                "aaaa1111",
+                [{
+                    "batch": "V1",
+                    "sha": "aaaa1111",
+                    "status": "PASS",
+                    "raw_artifact": leaked_path,
+                }],
+            )
+            self.assertEqual(leaked["status"], "FAILED")
+            self.assertTrue(any("secret leak" in e for e in leaked["errors"]))
 
 
 if __name__ == "__main__":

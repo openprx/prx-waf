@@ -263,17 +263,20 @@ except Exception:
   }
 
   local probes="$WORK/failover-probes.csv"
+  local expected_marker="${EXPECTED_MARKER:-ok}"
+  local write_entry="${ADMIN_WRITE_ENTRY:-$main_api}"
   prober_pid=""
-  echo "t,node,check,status" >"$probes"
+  echo "t,node,check,status,body" >"$probes"
   (
     while true; do
       t="$(now)"
       for w in $workers; do
-        code="$("$CONTAINER_CLI" exec "$w" curl -s -o /dev/null -w '%{http_code}' --max-time 2 \
-          -H "Host: ${PROBE_HOST:-127.0.0.1}" http://127.0.0.1:80/ 2>/dev/null || echo 000)"
-        echo "$t,$w,proxy,$code"
+        resp="$("$CONTAINER_CLI" exec "$w" sh -c "curl -s --max-time 2 -w '\n%{http_code}' -H 'Host: ${PROBE_HOST:-127.0.0.1}' http://127.0.0.1:80/ 2>/dev/null" || printf '\n000')"
+        code="$(printf '%s' "$resp" | tail -n 1 | tr -d '\r\n')"
+        body="$(printf '%s' "$resp" | sed '$d' | tr ',\r\n' '   ' | head -c 200)"
+        echo "$t,$w,proxy,${code:-000},$body"
         code="$("$CONTAINER_CLI" exec "$w" curl -s -o /dev/null -w '%{http_code}' --max-time 2 http://127.0.0.1:9527/ready 2>/dev/null || echo 000)"
-        echo "$t,$w,ready,$code"
+        echo "$t,$w,ready,${code:-000},"
       done
       sleep 1
     done
@@ -296,6 +299,49 @@ except Exception:
     [ -n "$t_elect" ] || { sleep 1; i=$((i + 1)); }
   done
   log "election: ${elected:-none} after $([ -n "$t_elect" ] && secs "$t_kill" "$t_elect" || echo "> $max_wait") s"
+
+  # Post-failover writeback through original write entry or elected leader + multi-node readback.
+  local wb_target="${elected:-$write_entry}" wb_token="${tokens[0]}" wb_ok="false"
+  local wb_key="dr-failover-probe-$(date -u +%s)"
+  local max_written_seq=0 max_recovered_seq=0
+  if [ -n "$elected" ]; then
+    local n=0
+    for api in $worker_apis; do
+      if [ "$api" = "$elected" ]; then wb_token="${tokens[$n]}"; break; fi
+      n=$((n + 1))
+    done
+    if auth_curl "$wb_token" -sf --max-time 5 -X POST "$wb_target/api/ip-allow" \
+        -H 'Content-Type: application/json' \
+        -d "{\"ip\":\"198.51.100.77\",\"remarks\":\"$wb_key\"}" >/dev/null 2>&1; then
+      wb_ok="true"
+      max_written_seq=1
+    fi
+  fi
+
+  local readback_json="[]"
+  if [ "$wb_ok" = "true" ]; then
+    sleep 3
+    readback_json="$(python3 - "$wb_key" "$worker_apis" "${tokens[@]}" <<'PYRB'
+import json, subprocess, sys
+marker = sys.argv[1]
+apis = sys.argv[2].split()
+tokens = sys.argv[3:]
+nodes = []
+matched_all = True
+for idx, (api, tok) in enumerate(zip(apis, tokens)):
+    proc = subprocess.run(
+        ["curl", "-sf", "--max-time", "5", "-H", f"Authorization: Bearer {tok}", f"{api}/api/ip-allow"],
+        capture_output=True, text=True, check=False,
+    )
+    ok = proc.returncode == 0 and marker in proc.stdout
+    matched_all = matched_all and ok
+    nodes.append({"node_id": f"worker-{idx+1}", "api": api, "matched": ok})
+print(json.dumps({"nodes": nodes, "recovered": 1 if (nodes and matched_all) else 0}))
+PYRB
+)"
+    max_recovered_seq="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["recovered"])' "$readback_json")"
+  fi
+
   sleep "$hold"
 
   log "starting $main again"
@@ -315,19 +361,37 @@ except Exception:
   sleep 5
   kill "$prober_pid" 2>/dev/null || true; wait "$prober_pid" 2>/dev/null || true; prober_pid=""
 
-  python3 - "$probes" "$OUT/failover.json" "$t_kill" "${t_elect:-}" "$t_start" "${t_ready:-}" "${t_main:-}" <<'PY'
-import csv, json, sys
-probes, out, t_kill, t_elect, t_start, t_ready, t_main = sys.argv[1:8]
+  # Assemble strict drill evidence and delegate final verdict exclusively to tests/dr/verdict.py.
+  python3 - "$SCRIPT_DIR/verdict.py" "$probes" "$OUT/failover-evidence.json" "$OUT/failover.json" \
+    "$t_kill" "${t_elect:-}" "$t_start" "${t_ready:-}" "${t_main:-}" \
+    "$expected_marker" "$wb_ok" "$wb_target" "$readback_json" "$max_written_seq" "$max_recovered_seq" <<'PY'
+import csv, importlib.util, json, sys
+from pathlib import Path
+
+(
+    verdict_path, probes_path, evidence_out, result_out,
+    t_kill, t_elect, t_start, t_ready, t_main,
+    expected_marker, wb_ok, wb_target, readback_raw, max_written, max_recovered,
+) = sys.argv[1:16]
+
+spec = importlib.util.spec_from_file_location("dr_verdict", verdict_path)
+verdict_mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(verdict_mod)
+
 f = lambda v: float(v) if v else None
 t_kill, t_elect, t_start, t_ready, t_main = map(f, (t_kill, t_elect, t_start, t_ready, t_main))
-rows = list(csv.DictReader(open(probes)))
+rows = list(csv.DictReader(open(probes_path, encoding="utf-8")))
+
+# Pair proxy and ready probes per (timestamp, node) for verdict.py evaluation.
+grouped = {}
 gaps = {}
 for node in sorted({r["node"] for r in rows}):
     for check in ("proxy", "ready"):
         series = [(float(r["t"]), r["status"]) for r in rows if r["node"] == node and r["check"] == check]
         worst, start, fails = 0.0, None, 0
         for t, s in series:
-            bad = s == "000" or s.startswith("5")
+            code = verdict_mod.parse_http_status(s)
+            bad = code is None or code != 200
             if bad:
                 fails += 1
                 start = t if start is None else start
@@ -336,18 +400,51 @@ for node in sorted({r["node"] for r in rows}):
         if start is not None and series:
             worst = max(worst, series[-1][0] - start)
         gaps[f"{node}.{check}"] = {"probes": len(series), "failed": fails, "longest_outage_s": round(worst, 1)}
-data_plane = max((g["longest_outage_s"] for k, g in gaps.items() if k.endswith(".proxy")), default=None)
+
+for r in rows:
+    key = (float(r["t"]), r["node"])
+    slot = grouped.setdefault(key, {"t_s": float(r["t"]), "node": r["node"]})
+    if r["check"] == "proxy":
+        slot["status"] = r["status"]
+        slot["body"] = r.get("body", "")
+    elif r["check"] == "ready":
+        slot["ready_status"] = r["status"]
+
+readback_doc = json.loads(readback_raw) if readback_raw and readback_raw != "[]" else {"nodes": []}
+evidence = {
+    "expected_status": 200,
+    "expected_marker": expected_marker,
+    "fault_injected_at_s": t_kill,
+    "max_rto_secs": 5.0,
+    "max_allowed_lost_writes": 0,
+    "probes": [grouped[k] for k in sorted(grouped)],
+    "writeback": {
+        "succeeded": wb_ok == "true",
+        "entry": wb_target,
+        "readback_nodes": readback_doc.get("nodes", []),
+    },
+    "watermark": {
+        "max_written_seq": int(max_written),
+        "max_recovered_seq": int(max_recovered),
+    },
+}
+Path(evidence_out).write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
+verdict = verdict_mod.evaluate_drill(evidence)
+passed = bool(verdict["verdict"] == "PASS" and t_elect is not None and t_main is not None)
 r = {
     "drill": "failover",
-    "data_plane_rto_seconds": data_plane,
-    "control_plane_rto_seconds": round(t_elect - t_kill, 1) if t_elect else None,
-    "main_back_ready_seconds": round(t_ready - t_start, 1) if t_ready else None,
-    "main_back_main_seconds": round(t_main - t_start, 1) if t_main else None,
-    "rpo_seconds": 0,
+    "verdict": verdict["verdict"],
+    "reasons": verdict["reasons"],
+    "data_plane_rto_seconds": verdict["rto_secs"],
+    "control_plane_rto_seconds": round(t_elect - t_kill, 1) if (t_elect and t_kill) else None,
+    "main_back_ready_seconds": round(t_ready - t_start, 1) if (t_ready and t_start) else None,
+    "main_back_main_seconds": round(t_main - t_start, 1) if (t_main and t_start) else None,
+    "rpo_lost_writes": verdict["rpo_lost_writes"],
+    "rpo_seconds": verdict["rpo_lost_writes"],
     "probes": gaps,
-    "passed": bool(t_elect and t_main and data_plane is not None and data_plane <= 5),
+    "passed": passed,
 }
-json.dump(r, open(out, "w"), indent=2)
+Path(result_out).write_text(json.dumps(r, indent=2) + "\n", encoding="utf-8")
 print(json.dumps(r, indent=2))
 PY
   python3 - "$OUT/failover.json" >"$OUT/failover.md" <<'PY'

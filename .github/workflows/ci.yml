@@ -58,6 +58,14 @@ jobs:
         run: |
           python3 -m unittest discover -s tests/ftw -p 'test_*.py'
           python3 -m unittest discover -s tests/lane2 -p 'test_*.py'
+          python3 -m unittest discover -s tests/db -p 'test_*.py'
+          python3 -m unittest discover -s tests/dr -p 'test_*.py'
+          python3 -m unittest discover -s tests/soak -p 'test_*.py'
+          python3 -m unittest discover -s tests/protocol -p 'test_*.py'
+          python3 -m unittest discover -s tests/cluster -p 'test_*.py'
+          python3 -m unittest discover -s scripts -p 'test_*.py'
+          python3 tests/db/run_db_suite.py --discover-only >/dev/null
+          python3 scripts/candidate_gate.py scope-check >/dev/null
 
   lint:
     name: Lint
@@ -149,76 +157,17 @@ jobs:
           DATABASE_URL: postgresql://prx_waf:prx_waf@127.0.0.1:15432/prx_waf
         run: cargo test -p waf-storage -- --ignored --nocapture --test-threads=1
 
-      # Admin API backend pools on live traffic: a site and its pool written
-      # through the real handlers, 20 requests per step through the real
-      # Pingora proxy to three loopback origins, and a rebuild from the
-      # database. #[ignore]d like the suites above, so this is where it runs.
-      - name: Run DB-gated backend pool test
+      # Discover and execute every #[ignore] waf-api DB integration suite with
+      # zero-skip enforcement (fails closed if any target is missing, skipped, or partial).
+      - name: Run all DB-gated waf-api integration suites
         env:
           DATABASE_URL: postgresql://prx_waf:prx_waf@127.0.0.1:15432/prx_waf
-        run: cargo test -p waf-api --test db_backend_pools -- --ignored --nocapture
-
-      # Per-site challenge settings (B07): validated, stored and applied to the
-      # live site through the real handlers.
-      - name: Run DB-gated challenge settings test
+        run: python3 tests/db/run_db_suite.py --database-url "$DATABASE_URL"
+      # Semantic policy engine DB suite (waf-engine).
+      - name: Run DB-gated waf-engine semantic policy tests
         env:
           DATABASE_URL: postgresql://prx_waf:prx_waf@127.0.0.1:15432/prx_waf
-        run: cargo test -p waf-api --test db_challenge -- --ignored --nocapture
-
-      # Cluster policy rollback history kept in the database (B03): it
-      # survives a restart of the Main, and is bounded per kind.
-      - name: Run DB-gated policy history test
-        env:
-          DATABASE_URL: postgresql://prx_waf:prx_waf@127.0.0.1:15432/prx_waf
-        run: cargo test -p waf-api --test db_policy_history -- --ignored --nocapture --test-threads=1
-
-      # Semantic policy tuning (B05): hits, labels, the replay preview, staged
-      # enablement and rollback through the real handlers, and a staged site
-      # enforcing on the real engine path while another stays in shadow.
-      - name: Run DB-gated semantic policy tests
-        env:
-          DATABASE_URL: postgresql://prx_waf:prx_waf@127.0.0.1:15432/prx_waf
-        run: |
-          cargo test -p waf-api --test db_semantic_policy -- --ignored --nocapture
-          cargo test -p waf-engine --test db_semantic_policy -- --ignored --nocapture
-
-      # Storage capacity estimate and event export (B09): the estimate over
-      # every retention-managed table, NDJSON and CSV pages with a keyset
-      # cursor, and an audit row per export.
-      - name: Run DB-gated storage capacity and export tests
-        env:
-          DATABASE_URL: postgresql://prx_waf:prx_waf@127.0.0.1:15432/prx_waf
-        run: cargo test -p waf-api --test db_storage_ops -- --ignored --nocapture
-      # Access control (C01): team members confined to their sites on reads,
-      # by-id writes and the audit trail; two-person approval end to end;
-      # OIDC sign-in against an in-process provider with a key made at test
-      # time.
-      - name: Run DB-gated access control tests
-        env:
-          DATABASE_URL: postgresql://prx_waf:prx_waf@127.0.0.1:15432/prx_waf
-        run: cargo test -p waf-api --test db_access_control -- --ignored --nocapture --test-threads=1
-      # Audit export and erasure (C04): ECS export redacted and confined to
-      # the caller's sites, erasure by address and time range with the
-      # deletion ledger, retention sweeps in the ledger, redaction at storage.
-      - name: Run DB-gated audit export and erasure tests
-        env:
-          DATABASE_URL: postgresql://prx_waf:prx_waf@127.0.0.1:15432/prx_waf
-        run: cargo test -p waf-api --test db_audit_export -- --ignored --nocapture --test-threads=1
-      # API contract (C02): OpenAPI import with the unsupported report,
-      # observe to enforce route by route, versioned documents, rollback with
-      # a reason, a reload from the database, the cluster encoding, audit
-      # rows, and the endpoint inventory written from the engine.
-      - name: Run DB-gated API contract tests
-        env:
-          DATABASE_URL: postgresql://prx_waf:prx_waf@127.0.0.1:15432/prx_waf
-        run: cargo test -p waf-api --test db_api_security -- --ignored --nocapture --test-threads=1
-      # C06: labels on events, tuning suggestions of every kind with their
-      # evidence, apply through the existing change paths and revert, dismissed
-      # suggestions not made again, audit rows.
-      - name: Run DB-gated tuning suggestion tests
-        env:
-          DATABASE_URL: postgresql://prx_waf:prx_waf@127.0.0.1:15432/prx_waf
-        run: cargo test -p waf-api --test db_tuning -- --ignored --nocapture --test-threads=1
+        run: cargo test -p waf-engine --test db_semantic_policy -- --ignored --nocapture
       # C03: `prx-waf apply/diff/export` against a served admin API: dry run,
       # idempotent re-apply, drift, opt-in prune, export round trip, revisions
       # without secrets, sign-in with a user for a scheduled job.
@@ -324,11 +273,12 @@ jobs:
       # tsconfig also includes vite.config.ts, and without @types/node installed
       # that drags in ~40 `Cannot find module 'node:http'` errors that say
       # nothing about our source.
-      - name: Typecheck admin UI
+      - name: Typecheck and test admin UI
         working-directory: web/admin-ui
         run: |
           npm ci
           npm run typecheck
+          node --test tests/*.test.mjs
 
   build:
     name: Build

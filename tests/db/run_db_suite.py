@@ -3,7 +3,7 @@
 
 Discovers every `#[ignore]` integration test across the workspace, verifies
 that no expected DB test target is missing, runs each target against an
-isolated PostgreSQL database with `--ignored --test-threads=1`, and fails
+isolated PostgreSQL database with `--include-ignored --test-threads=1`, and fails
 closed if any expected test is missing, filtered out, or skipped.
 
 Standard library only.
@@ -21,6 +21,8 @@ import sys
 from pathlib import Path
 
 REQUIRED_WAF_API_DB_TARGETS = [
+    "custom_rule_editor",
+    "custom_rules_apply",
     "db_access_control",
     "db_api_security",
     "db_audit_export",
@@ -33,6 +35,9 @@ REQUIRED_WAF_API_DB_TARGETS = [
     "db_semantic_policy",
     "db_storage_ops",
     "db_tuning",
+    "host_defense_config",
+    "readiness",
+    "totp_flow",
 ]
 
 
@@ -112,8 +117,12 @@ def parse_cargo_test_summary(stdout: str) -> dict:
     }
 
 
-def judge_suite_results(expected_targets: list[str], runs: list[dict]) -> dict:
-    """Evaluate executed DB test records; fail closed on missing or zero-pass targets."""
+def judge_suite_results(
+    expected_targets: list[str],
+    runs: list[dict],
+    expected_counts: dict[str, int] | None = None,
+) -> dict:
+    """Evaluate executed DB test records; fail closed on missing, skipped, filtered, or partial targets."""
     by_target = {r["target"]: r for r in runs}
     failures: list[str] = []
     for target in expected_targets:
@@ -123,10 +132,29 @@ def judge_suite_results(expected_targets: list[str], runs: list[dict]) -> dict:
             continue
         if rec.get("exit_code") != 0:
             failures.append(f"target '{target}' exited with code {rec.get('exit_code')}")
-        elif rec.get("passed", 0) <= 0:
+            continue
+        if rec.get("saw_summary") is False:
+            failures.append(f"target '{target}' emitted no cargo test summary")
+            continue
+        passed = int(rec.get("passed", 0))
+        failed = int(rec.get("failed", 0))
+        ignored = int(rec.get("ignored", 0))
+        filtered = int(rec.get("filtered", 0))
+        if failed > 0:
+            failures.append(f"target '{target}' had {failed} failed test(s)")
+        if passed <= 0:
             failures.append(f"target '{target}' ran 0 tests (silent skip)")
-        elif rec.get("failed", 0) > 0:
-            failures.append(f"target '{target}' had {rec.get('failed')} failed test(s)")
+        if ignored > 0:
+            failures.append(f"target '{target}' left {ignored} test(s) ignored (partial run)")
+        if filtered > 0:
+            failures.append(f"target '{target}' filtered out {filtered} test(s) (partial run)")
+        expected = (expected_counts or {}).get(target)
+        if expected is None and rec.get("expected_cases") is not None:
+            expected = int(rec["expected_cases"])
+        if expected is not None and passed < int(expected):
+            failures.append(
+                f"target '{target}' passed {passed} < expected {expected} test(s) (incomplete/unreported run)"
+            )
     return {
         "status": "PASS" if not failures else "FAILED",
         "expected_count": len(expected_targets),
@@ -179,6 +207,11 @@ def main(argv: list[str]) -> int:
         print("ERROR: --database-url or DATABASE_URL is required to execute DB tests", file=sys.stderr)
         return 2
 
+    discovered_counts: dict[str, int] = {}
+    for row in discovered:
+        if row["crate"] == "waf-api" and row["kind"] == "integration":
+            discovered_counts[row["target"]] = discovered_counts.get(row["target"], 0) + 1
+
     targets = args.targets if args.targets else list(REQUIRED_WAF_API_DB_TARGETS)
     sha = git_sha(repo_root)
     runs: list[dict] = []
@@ -187,7 +220,7 @@ def main(argv: list[str]) -> int:
 
     for target in targets:
         started = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        cmd = ["cargo", "test", "-p", "waf-api", "--test", target, "--", "--ignored", "--test-threads=1"]
+        cmd = ["cargo", "test", "-p", "waf-api", "--test", target, "--", "--include-ignored", "--test-threads=1"]
         proc = subprocess.run(cmd, cwd=repo_root, env=env, capture_output=True, text=True)
         ended = datetime.datetime.now(datetime.timezone.utc).isoformat()
         summary = parse_cargo_test_summary(proc.stdout + "\n" + proc.stderr)
@@ -195,13 +228,14 @@ def main(argv: list[str]) -> int:
             "sha": sha,
             "crate": "waf-api",
             "target": target,
+            "expected_cases": discovered_counts.get(target, 0),
             "started_utc": started,
             "ended_utc": ended,
             "exit_code": proc.returncode,
             **summary,
         })
 
-    verdict = judge_suite_results(targets, runs)
+    verdict = judge_suite_results(targets, runs, expected_counts={t: discovered_counts.get(t, 0) for t in targets})
     report = {"sha": sha, "verdict": verdict, "runs": runs}
     rendered = json.dumps(report, indent=2)
     if args.report:

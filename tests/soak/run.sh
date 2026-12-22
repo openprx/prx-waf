@@ -186,10 +186,15 @@ log "sanity: benign=$benign attack=$attack"
 [ "$benign" = "200" ] || die "a benign request returned $benign, expected 200"
 [ "$attack" = "403" ] || die "a SQL injection returned $attack, expected 403"
 
+EXTRA_SOAK_ARGS=()
+if [ "$SHORT" = "1" ]; then
+  EXTRA_SOAK_ARGS+=(--short)
+fi
+
 PRX_WAF_ADMIN_USER=admin PRX_WAF_ADMIN_PASSWORD="$ADMIN_PASSWORD" \
 python3 "$SCRIPT_DIR/soak.py" drive \
   --proxy "http://127.0.0.1:$WAF_PORT" --host-header "$SITE:$WAF_PORT" \
   --duration "$DURATION" --rate "$RATE" --attack-percent "$ATTACK_PERCENT" --workers "$WORKERS" \
   --sample-secs "$SAMPLE_SECS" \
   --metrics "http://127.0.0.1:$METRICS_PORT/metrics" --admin "http://127.0.0.1:$API_PORT" \
-  --pid "$WAF_PID" --out "$OUT"
+  --pid "$WAF_PID" --out "$OUT" "${EXTRA_SOAK_ARGS[@]}"
