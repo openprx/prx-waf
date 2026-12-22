@@ -147,7 +147,7 @@ pub async fn change_password(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Json(req): Json<PasswordChange>,
 ) -> ApiResult<Json<Value>> {
-    let user = current_user(&state, &claims).await?;
+    let mut user = current_user(&state, &claims).await?;
     if user.auth_source != "local" {
         return Err(ApiError::BadRequest(
             "This account signs in through single sign-on and has no local password".into(),
@@ -163,6 +163,7 @@ pub async fn change_password(
     }
     let hash = hash_password(&req.new_password).map_err(ApiError::Internal)?;
     state.db.set_admin_user_password(user.id, &hash).await?;
+    user.password_hash = hash;
     state.db.revoke_all_user_tokens(user.id).await?;
     let ip = crate::security::canonical_peer_ip(peer).to_string();
     if let Err(e) = state

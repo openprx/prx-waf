@@ -136,6 +136,9 @@
                   <th class="py-1 pe-2">{{ $t('ccProtection.windowSecs') }}</th>
                   <th class="py-1 pe-2">{{ $t('ccProtection.burst') }}</th>
                   <th class="py-1 pe-2">{{ $t('ccProtection.action') }}</th>
+                  <th class="py-1 pe-2">Scope</th>
+                  <th class="py-1 pe-2">Cost</th>
+                  <th class="py-1 pe-2">Priority</th>
                   <th class="py-1 pe-2">{{ $t('ccProtection.maxKeys') }}</th>
                   <th class="py-1"><span class="sr-only">{{ $t('ccProtection.remove') }}</span></th>
                 </tr>
@@ -161,6 +164,14 @@
                       <option value="log">{{ $t('ccProtection.actionLog') }}</option>
                     </select>
                   </td>
+                  <td class="py-1 pe-2">
+                    <select v-model="p.scope" class="input text-xs" aria-label="Scope">
+                      <option value="node">node</option>
+                      <option value="cluster">cluster</option>
+                    </select>
+                  </td>
+                  <td class="py-1 pe-2"><input v-model.number="p.cost" type="number" min="1" max="1000" class="input text-xs w-16" aria-label="Cost" /></td>
+                  <td class="py-1 pe-2"><input v-model.number="p.priority" type="number" class="input text-xs w-16" aria-label="Priority" /></td>
                   <td class="py-1 pe-2"><input v-model.number="p.max_keys" type="number" min="1" class="input text-xs w-24" :aria-label="$t('ccProtection.maxKeys')" /></td>
                   <td class="py-1">
                     <button @click="policies.splice(i, 1)" class="text-red-500 flex items-center" :aria-label="$t('ccProtection.remove')" :title="$t('ccProtection.remove')">
@@ -330,6 +341,13 @@ interface PolicyRow {
   requests: number | null
   window_secs: number | null
   burst: number | null
+  cost: number | null
+  priority: number | null
+  missing_identity_fallback: 'ip' | 'reject' | 'skip'
+  key_ttl_secs: number | null
+  scope: 'node' | 'cluster'
+  consistency: 'strict' | 'bounded_eventual'
+  degraded_policy: 'partition_share' | 'fail_closed' | 'fail_open'
   action: 'block' | 'log'
   max_keys: number | null
 }
@@ -352,7 +370,10 @@ const rlError = ref(false)
 function addPolicy() {
   policies.value.push({
     name: '', enabled: true, methods: '', path: '/', key: 'ip',
-    requests: 60, window_secs: 60, burst: null, action: 'block', max_keys: null,
+    requests: 60, window_secs: 60, burst: null, cost: 1, priority: null,
+    missing_identity_fallback: 'ip', key_ttl_secs: null, scope: 'node',
+    consistency: 'strict', degraded_policy: 'partition_share',
+    action: 'block', max_keys: null,
   })
 }
 
@@ -377,6 +398,13 @@ async function loadRateLimits() {
     requests: p.requests,
     window_secs: p.window_secs ?? 60,
     burst: p.burst ?? null,
+    cost: p.cost ?? 1,
+    priority: p.priority ?? null,
+    missing_identity_fallback: p.missing_identity_fallback ?? 'ip',
+    key_ttl_secs: p.key_ttl_secs ?? null,
+    scope: p.scope ?? 'node',
+    consistency: p.consistency ?? 'strict',
+    degraded_policy: p.degraded_policy ?? 'partition_share',
     action: p.action ?? 'block',
     max_keys: p.max_keys ?? null,
   }))
@@ -404,6 +432,13 @@ function payload() {
       requests: num(p.requests),
       window_secs: num(p.window_secs),
       burst: num(p.burst),
+      cost: num(p.cost),
+      priority: num(p.priority),
+      missing_identity_fallback: p.missing_identity_fallback,
+      key_ttl_secs: num(p.key_ttl_secs),
+      scope: p.scope,
+      consistency: p.consistency,
+      degraded_policy: p.degraded_policy,
       action: p.action,
       max_keys: num(p.max_keys),
     })),

@@ -50,6 +50,8 @@ use crate::rules::registry::{Rule, RuleRegistry};
 
 /// `category` of a synced site (with its backend pool).
 pub const CAT_SITE: &str = "cluster-site";
+/// `category` of a synced per-site hotlink policy (carried under `PolicyKind::Sites`).
+pub const CAT_HOTLINK: &str = "cluster-hotlink";
 /// `category` of the synced CRS rule-override set.
 pub const CAT_RULE_OVERRIDES: &str = "cluster-rule-overrides";
 /// `category` of the synced operator bot-pattern set.
@@ -158,7 +160,7 @@ impl PolicyKind {
             CAT_BLOCK_URL | CAT_ALLOW_URL => Self::UrlLists,
             CAT_SENSITIVE => Self::SensitivePatterns,
             CAT_SEMANTIC => Self::SemanticConfig,
-            CAT_SITE => Self::Sites,
+            CAT_SITE | CAT_HOTLINK => Self::Sites,
             CAT_RULE_OVERRIDES => Self::RuleOverrides,
             CAT_BOT_PATTERNS => Self::BotPatterns,
             CAT_CERTIFICATE => Self::Certificates,
@@ -353,6 +355,56 @@ pub fn synced_sites(registry: &RuleRegistry) -> BTreeMap<String, (String, HostCo
         }
     }
     sites
+}
+
+/// Wire payload of one site's hotlink policy carried under [`PolicyKind::Sites`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HotlinkPayload {
+    pub host_code: String,
+    pub enabled: bool,
+    pub allow_empty_referer: bool,
+    pub allowed_domains: Vec<String>,
+    pub redirect_url: Option<String>,
+}
+
+/// Encode a per-site hotlink policy for cluster sync under [`PolicyKind::Sites`].
+///
+/// # Errors
+///
+/// The `serde_json` error when the payload cannot be serialised.
+pub fn hotlink_to_rule(config: &HotlinkPayload) -> Result<Rule, serde_json::Error> {
+    Ok(payload_rule(
+        CAT_HOTLINK,
+        &config.host_code,
+        format!("hotlink {}", config.host_code),
+        canonical_json(config)?,
+    ))
+}
+
+/// Every synced hotlink policy in `registry`, keyed by `host_code`.
+#[must_use]
+pub fn synced_hotlink_configs(registry: &RuleRegistry) -> BTreeMap<String, crate::checks::anti_hotlink::HotlinkConfig> {
+    let mut configs = BTreeMap::new();
+    for rule in registry.rules.values() {
+        let Some(payload) = payload_of(rule, CAT_HOTLINK) else {
+            continue;
+        };
+        match serde_json::from_str::<HotlinkPayload>(payload) {
+            Ok(item) => {
+                configs.insert(
+                    item.host_code,
+                    crate::checks::anti_hotlink::HotlinkConfig {
+                        enabled: item.enabled,
+                        allow_empty_referer: item.allow_empty_referer,
+                        allowed_domains: item.allowed_domains,
+                        redirect_url: item.redirect_url,
+                    },
+                );
+            }
+            Err(e) => warn!("failed to decode synced hotlink config {}: {e}", rule.id),
+        }
+    }
+    configs
 }
 
 // ─── Rule overrides ─────────────────────────────────────────────────────────────
@@ -734,6 +786,9 @@ pub struct CertificatePayload {
     pub cert_pem: String,
     /// The PEM private key.
     pub key_pem: String,
+    /// Whether an operator explicitly pinned this certificate as preferred.
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 impl std::fmt::Debug for CertificatePayload {
@@ -772,6 +827,7 @@ pub fn certificate_to_rule(row: &Certificate) -> Option<Rule> {
         domain: row.domain.clone(),
         cert_pem,
         key_pem: key_pem.clone(),
+        pinned: row.pinned_active,
     };
     match canonical_json(&payload) {
         Ok(json) => Some(payload_rule(
@@ -933,6 +989,7 @@ mod tests {
             auto_renew: false,
             acme_account: None,
             status: "active".to_owned(),
+            pinned_active: false,
             error_msg: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),

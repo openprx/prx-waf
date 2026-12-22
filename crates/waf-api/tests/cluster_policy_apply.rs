@@ -84,6 +84,7 @@ fn certificate_row(name: &str) -> Certificate {
         auto_renew: false,
         acme_account: None,
         status: "active".to_owned(),
+        pinned_active: false,
         error_msg: None,
         created_at: Utc::now(),
         updated_at: Utc::now(),

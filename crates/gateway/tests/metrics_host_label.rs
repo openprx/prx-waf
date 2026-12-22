@@ -40,6 +40,7 @@ fn cert_store(cert_pem: String, key_pem: String) -> Arc<gateway::cert_index::Cer
                 kind: gateway::cert_index::SourceKind::ProxyFiles,
                 bind: Vec::new(),
                 material: Ok((cert_pem, key_pem)),
+                pinned: false,
             }],
             store_unavailable: None,
         },

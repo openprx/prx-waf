@@ -778,6 +778,7 @@ pub mod tls {
                     kind: gateway::cert_index::SourceKind::ProxyFiles,
                     bind: Vec::new(),
                     material: Ok((cert_pem, key_pem)),
+                    pinned: false,
                 }],
                 store_unavailable: None,
             },

@@ -49,10 +49,18 @@ pub struct Host {
     #[sqlx(default)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conflict_group_id: Option<Uuid>,
+    /// Owning tenant identifier.
+    #[sqlx(default)]
+    #[serde(default = "default_tenant_id_uuid")]
+    pub tenant_id: Uuid,
 }
 
 const fn first_version_i64() -> i64 {
     1
+}
+
+const fn default_tenant_id_uuid() -> Uuid {
+    waf_common::operations::DEFAULT_TENANT_ID
 }
 
 /// Persisted duplicate-route conflict detected during migration from older schemas.
@@ -174,6 +182,8 @@ pub struct Certificate {
     pub auto_renew: bool,
     pub acme_account: Option<serde_json::Value>,
     pub status: String,
+    #[serde(default)]
+    pub pinned_active: bool,
     pub error_msg: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,

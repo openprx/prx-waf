@@ -38,12 +38,34 @@ pub struct Claims {
     pub role: String,
     /// Expiration timestamp (Unix seconds)
     pub exp: i64,
+    /// Truncated SHA-256 fingerprint of the user's password hash at issuance time.
+    /// Used to invalidate existing access tokens immediately on password change or reset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pwh: Option<String>,
+}
+
+/// Short cryptographic fingerprint of a stored password hash for session invalidation.
+#[must_use]
+pub fn password_fingerprint(password_hash: &str) -> String {
+    let digest = Sha256::digest(password_hash.as_bytes());
+    hex::encode(digest.get(..8).unwrap_or(digest.as_slice()))
 }
 
 // ─── Token helpers ────────────────────────────────────────────────────────────
 
 pub fn generate_access_token(user_id: Uuid, username: &str, role: &str, secret: &str) -> anyhow::Result<String> {
     generate_access_token_for(user_id, username, role, secret, chrono::Duration::hours(24))
+}
+
+/// An access token bound to the caller's current password hash fingerprint.
+pub fn generate_access_token_with_pwh(
+    user_id: Uuid,
+    username: &str,
+    role: &str,
+    secret: &str,
+    pwh: Option<String>,
+) -> anyhow::Result<String> {
+    generate_access_token_full(user_id, username, role, secret, chrono::Duration::hours(24), pwh)
 }
 
 /// An access token that expires after `ttl`.
@@ -54,12 +76,24 @@ pub fn generate_access_token_for(
     secret: &str,
     ttl: chrono::Duration,
 ) -> anyhow::Result<String> {
+    generate_access_token_full(user_id, username, role, secret, ttl, None)
+}
+
+fn generate_access_token_full(
+    user_id: Uuid,
+    username: &str,
+    role: &str,
+    secret: &str,
+    ttl: chrono::Duration,
+    pwh: Option<String>,
+) -> anyhow::Result<String> {
     let exp = (Utc::now() + ttl).timestamp();
     let claims = Claims {
         sub: user_id.to_string(),
         username: username.to_string(),
         role: role.to_string(),
         exp,
+        pwh,
     };
     let token = encode(
         &Header::default(),
@@ -216,8 +250,13 @@ pub async fn login(
 /// A new access token and refresh token for `user`, the refresh token stored
 /// (hashed) for seven days.
 pub(crate) async fn issue_session(state: &AppState, user: &AdminUser) -> ApiResult<serde_json::Value> {
-    let access_token =
-        generate_access_token(user.id, &user.username, &user.role, &state.jwt_secret).map_err(ApiError::Internal)?;
+    let pwh = if user.password_hash.is_empty() {
+        None
+    } else {
+        Some(password_fingerprint(&user.password_hash))
+    };
+    let access_token = generate_access_token_with_pwh(user.id, &user.username, &user.role, &state.jwt_secret, pwh)
+        .map_err(ApiError::Internal)?;
 
     // Generate a random refresh token
     let raw_refresh: String = {
@@ -797,6 +836,7 @@ mod tests {
             username: "u".into(),
             role: "admin".into(),
             exp: 0,
+            pwh: None,
         };
         let token = encode(&Header::default(), &claims, &EncodingKey::from_secret(b"secret")).unwrap();
         let result = validate_access_token(&token, "secret");

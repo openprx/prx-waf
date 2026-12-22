@@ -743,6 +743,18 @@ pub fn request_key_parts(
     if !authority_names_site(authority, default_port, &site.host, site.port) {
         return Err(RequestBypass::Authority);
     }
+    if let Some(ref tenant_id) = site.tenant_id {
+        return Ok(ResponseCache::make_tenant_key(
+            tenant_id,
+            scheme,
+            method,
+            &site.host,
+            site.port,
+            uri.path(),
+            uri.query().unwrap_or(""),
+            bucket,
+        ));
+    }
     Ok(ResponseCache::make_key(
         scheme,
         method,

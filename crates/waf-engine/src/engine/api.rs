@@ -149,13 +149,39 @@ impl WafEngine {
         if mode == SchemaMode::Off {
             return None;
         }
+        // Respect explicit `unknown_fields` policy independently of the route's
+        // default mode (e.g. `unknown_fields = observe` on an `enforce` route
+        // logs unknown fields without blocking, while `unknown_fields = enforce`
+        // on an `observe` route blocks unknown fields).
+        let unknown_fields_mode = self
+            .api
+            .site(&ctx.host_config.code)
+            .and_then(|s| s.policy.unknown_fields);
+        let effective_mode = unknown_fields_mode.map_or(mode, |uf_mode| {
+            let has_non_unknown = violations
+                .iter()
+                .any(|v| v.kind != waf_common::api_security::ViolationKind::UnknownField);
+            let has_unknown = violations
+                .iter()
+                .any(|v| v.kind == waf_common::api_security::ViolationKind::UnknownField);
+            if has_unknown && !has_non_unknown {
+                uf_mode
+            } else if has_unknown && uf_mode == SchemaMode::Enforce {
+                SchemaMode::Enforce
+            } else {
+                mode
+            }
+        });
+        if effective_mode == SchemaMode::Off {
+            return None;
+        }
         let result = DetectionResult {
             rule_id: Some(first.kind.rule_id().to_owned()),
             rule_name: format!("API schema: {}", first.kind.as_str()),
             phase: Phase::ApiSchema,
-            detail: detail(route, &ctx.method, version, mode, violations),
+            detail: detail(route, &ctx.method, version, effective_mode, violations),
         };
-        if mode == SchemaMode::Enforce {
+        if effective_mode == SchemaMode::Enforce {
             // Not reported to the community feed: breaking one site's
             // contract says nothing about the client elsewhere.
             return Some(self.record_block_status(ctx, result, 403, None, false));

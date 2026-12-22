@@ -834,6 +834,7 @@ pub static ROUTES: &[RouteRule] = &[
     r("DELETE", "/api/rules/overrides/{id}", P::PolicyWrite, Site::None),
     r("DELETE", "/api/cache", P::PolicyWrite, Site::None),
     r("DELETE", "/api/cache/host/{host}", P::PolicyWrite, Site::None),
+    r("DELETE", "/api/cache/tenant/{tenant_id}", P::PolicyWrite, Site::None),
     r("DELETE", "/api/cache/key", P::PolicyWrite, Site::None),
     r("GET", "/api/rule-packs", P::PolicyRead, Site::None),
     r("GET", "/api/rule-packs/{digest}", P::PolicyRead, Site::None),
@@ -843,6 +844,7 @@ pub static ROUTES: &[RouteRule] = &[
     r("POST", "/api/rule-packs/rollback", P::SystemAdmin, Site::None),
     r("POST", "/api/rule-packs/canary/promote", P::SystemAdmin, Site::None),
     r("POST", "/api/rule-packs/canary/abort", P::SystemAdmin, Site::None),
+    r("GET", "/api/rule-packs/sources", P::PolicyRead, Site::None),
     r("POST", "/api/rule-packs/sources", P::SystemAdmin, Site::None),
     r("DELETE", "/api/rule-packs/sources/{name}", P::SystemAdmin, Site::None),
     gated(
@@ -1008,7 +1010,18 @@ async fn load_grants(state: &AppState, claims: &Claims) -> Result<Grants, Respon
         return Ok(grants.clone());
     }
     match state.db.load_user_grants(user_id).await {
-        Ok(Some(stored)) if stored.is_active => Ok(Grants::from_stored(user_id, &claims.username, &stored)),
+        Ok(Some(stored)) if stored.is_active => {
+            if let Some(ref token_fp) = claims.pwh
+                && !stored.password_hash.is_empty()
+                && *token_fp != crate::auth::password_fingerprint(&stored.password_hash)
+            {
+                return Err(deny(
+                    StatusCode::UNAUTHORIZED,
+                    "Session invalidated by credential change",
+                ));
+            }
+            Ok(Grants::from_stored(user_id, &claims.username, &stored))
+        }
         Ok(Some(_)) => Err(deny(StatusCode::UNAUTHORIZED, "Account disabled")),
         Ok(None) => Err(deny(StatusCode::UNAUTHORIZED, "Account no longer exists")),
         Err(e) => {

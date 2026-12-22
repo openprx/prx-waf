@@ -39,8 +39,9 @@ use tracing::{info, warn};
 use waf_cluster::{EffectivePolicyReporter, HistoryEntry, NodeState, PolicyHistoryStore, PolicySource, PolicyStatus};
 use waf_common::config::NodeRole;
 use waf_engine::cluster_policy::{
-    CAT_TENANTS, CAT_TUNNELS, CAT_WASM_PLUGINS, PolicyKind, bot_patterns_to_rule, certificate_to_rule, policy_digest,
-    rule_override_rows, rule_overrides_to_rule, site_to_rule, synced_certificates, synced_sites,
+    CAT_TENANTS, CAT_TUNNELS, CAT_WASM_PLUGINS, HotlinkPayload, PolicyKind, bot_patterns_to_rule, certificate_to_rule,
+    hotlink_to_rule, policy_digest, rule_override_rows, rule_overrides_to_rule, site_to_rule, synced_certificates,
+    synced_sites,
 };
 use waf_engine::cluster_sync;
 use waf_engine::{Rule, RuleRegistry, RuleReloader};
@@ -111,10 +112,23 @@ pub async fn encode_kind(db: &Database, kind: PolicyKind) -> anyhow::Result<Vec<
             for row in db.list_lb_backends(None).await? {
                 backends.entry(row.host_code.clone()).or_default().push(row);
             }
-            let mut rules = Vec::with_capacity(hosts.len());
+            let mut hotlinks = db.list_hotlink_configs().await?;
+            hotlinks.sort_by(|a, b| a.host_code.cmp(&b.host_code));
+            let mut rules = Vec::with_capacity(hosts.len() + hotlinks.len());
             for host in &hosts {
                 let pool = backends.get(&host.code).map_or(&[][..], Vec::as_slice);
                 rules.push(site_to_rule(&host_runtime_config(host, pool))?);
+            }
+            for row in &hotlinks {
+                let allowed_domains: Vec<String> =
+                    serde_json::from_value(row.allowed_domains.clone()).unwrap_or_default();
+                rules.push(hotlink_to_rule(&HotlinkPayload {
+                    host_code: row.host_code.clone(),
+                    enabled: row.enabled,
+                    allow_empty_referer: row.allow_empty_referer,
+                    allowed_domains,
+                    redirect_url: row.redirect_url.clone(),
+                })?);
             }
             rules
         }
@@ -531,6 +545,7 @@ impl ClusterPolicyApplier {
                 id: c.id,
                 cert_pem: c.cert_pem,
                 key_pem: c.key_pem,
+                pinned: c.pinned,
             })
             .collect();
         let reloaded = certs.set_cluster_certificates(synced).await;

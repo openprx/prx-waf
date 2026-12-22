@@ -362,12 +362,28 @@ pub fn spawn_leader_lease_and_label_sync(
             ticker.tick().await;
             let role = node.current_role().await;
             let term = i64::try_from(node.election.current_term_sync()).unwrap_or(1).max(1);
-            if role == NodeRole::Main
-                && let Err(e) = db.upsert_leader_lease(&node.node_id, &admin_addr, term, 20).await
-            {
-                warn!(node_id = %node.node_id, "Failed to renew cluster_leader_lease: {e:#}");
+            if role == NodeRole::Main {
+                match db.upsert_leader_lease(&node.node_id, &admin_addr, term, 20).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        warn!(
+                            node_id = %node.node_id,
+                            term,
+                            "Cluster leader lease held by higher term or another node; stepping down to Worker"
+                        );
+                        node.demote_to_worker().await;
+                    }
+                    Err(e) => {
+                        warn!(node_id = %node.node_id, "Failed to renew cluster_leader_lease: {e:#}");
+                    }
+                }
             }
-            let desired_label = if role == NodeRole::Main { "main" } else { "worker" };
+            let effective_role = node.current_role().await;
+            let desired_label = if effective_role == NodeRole::Main {
+                "main"
+            } else {
+                "worker"
+            };
             if last_label != Some(desired_label) && sync_k8s_pod_role_label(desired_label).await {
                 last_label = Some(desired_label);
             }

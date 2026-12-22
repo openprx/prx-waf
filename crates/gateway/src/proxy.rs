@@ -89,6 +89,8 @@ pub struct WafProxy {
     /// Optional reverse-tunnel registry for sites routing through authorized
     /// connector tunnels.
     pub tunnel_registry: Option<Arc<crate::tunnel::TunnelRegistry>>,
+    /// Optional connection drain & long-lived limit registry.
+    pub connections: Option<Arc<crate::drain::ConnectionRegistry>>,
 }
 
 /// Which authority `request_filter` routes on, or which refusal it owes.
@@ -127,6 +129,7 @@ impl WafProxy {
             upstream_timeouts: UpstreamTimeouts::default(),
             request_hygiene: RequestHygiene::default(),
             tunnel_registry: None,
+            connections: None,
         }
     }
 
@@ -850,6 +853,35 @@ impl ProxyHttp for WafProxy {
         if is_health {
             let _ = session.respond_error(200).await;
             return Ok(true);
+        }
+
+        // Track active HTTP/1.1, HTTP/2, and WebSocket connections for graceful
+        // drain and per-kind caps (`D11`).
+        if let Some(ref connections) = self.connections {
+            let is_ws = session
+                .req_header()
+                .headers
+                .get("upgrade")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+            let kind = if is_ws {
+                crate::drain::ConnectionKind::WebSocket
+            } else if session.is_http2() {
+                crate::drain::ConnectionKind::Http2
+            } else {
+                crate::drain::ConnectionKind::Http1
+            };
+            if let Ok(guard) = connections.try_acquire(kind) {
+                ctx.connection_guard = Some(guard);
+            } else {
+                session
+                    .write_response_header(refusal_response_header(503)?, false)
+                    .await?;
+                session
+                    .write_response_body(Some(Bytes::from_static(b"Service Unavailable")), true)
+                    .await?;
+                return Ok(true);
+            }
         }
 
         // ── Header folding (must precede routing and inspection) ──────────────

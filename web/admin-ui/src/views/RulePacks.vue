@@ -5,7 +5,7 @@
         <h2 class="text-xl font-semibold text-gray-800">{{ $t('nav.rulePacks') }}</h2>
         <div class="flex gap-2">
           <button @click="load" class="btn-secondary text-sm">{{ $t('common.refresh') }}</button>
-          <button v-if="auth.can('system.admin')" @click="rollbackPack" :disabled="busy" class="btn-danger text-sm">
+          <button v-if="auth.can('system_admin')" @click="rollbackPack" :disabled="busy" class="btn-danger text-sm">
             {{ $t('rulePacks.rollback') }}
           </button>
         </div>
@@ -36,10 +36,10 @@
                   <span v-else class="px-2 py-0.5 rounded text-xs bg-gray-100 text-gray-600">{{ p.state || 'staged' }}</span>
                 </td>
                 <td class="py-2 space-x-2">
-                  <button v-if="auth.can('system.admin') && !p.active" @click="approve(p.digest)" class="text-xs text-blue-600 hover:underline">
+                  <button v-if="auth.can('system_admin') && !p.active" @click="approve(p.digest)" class="text-xs text-blue-600 hover:underline">
                     {{ $t('rulePacks.approve') }}
                   </button>
-                  <button v-if="auth.can('system.admin') && !p.active" @click="activate(p.digest)" class="text-xs text-green-700 hover:underline">
+                  <button v-if="auth.can('system_admin') && p.canary" @click="promoteCanary" class="text-xs text-green-700 hover:underline">
                     {{ $t('rulePacks.activate') }}
                   </button>
                 </td>
@@ -58,7 +58,7 @@
               <span class="font-medium">{{ s.name || s.id }}</span>
               <span class="text-xs text-gray-500 ml-2 font-mono">{{ s.url }}</span>
             </div>
-            <button v-if="auth.can('system.admin')" @click="removeSource(s.id)" class="text-xs text-red-600 hover:underline">
+            <button v-if="auth.can('system_admin')" @click="removeSource(s.name || s.id)" class="text-xs text-red-600 hover:underline">
               {{ $t('common.delete') }}
             </button>
           </div>
@@ -87,7 +87,23 @@ async function load() {
   try {
     const [pResp, sResp] = await Promise.all([rulePacksApi.list(), rulePacksApi.listSources()])
     const pData = pResp.data?.data
-    packs.value = Array.isArray(pData) ? pData : (pData?.packs ?? [])
+    if (Array.isArray(pData)) {
+      packs.value = pData
+    } else if (Array.isArray(pData?.installed)) {
+      const activeDigest = pData?.active?.digest
+      const canaryDigest = pData?.canary?.digest
+      packs.value = pData.installed.map((item: any) => ({
+        ...item,
+        active: item.digest === activeDigest,
+        canary: item.digest === canaryDigest,
+      }))
+    } else if (Array.isArray(pData?.packs)) {
+      packs.value = pData.packs
+    } else if (pData?.active) {
+      packs.value = [{ ...pData.active, active: true }]
+    } else {
+      packs.value = []
+    }
     const sData = sResp.data?.data
     sources.value = Array.isArray(sData) ? sData : (sData?.sources ?? [])
   } catch (e: any) {
@@ -110,16 +126,16 @@ async function approve(digest: string) {
   }
 }
 
-async function activate(digest: string) {
+async function promoteCanary() {
   busy.value = true
   error.value = ''
   notice.value = ''
   try {
-    await rulePacksApi.activate(digest)
-    notice.value = `Activated ${digest.slice(0, 12)}`
+    await rulePacksApi.promoteCanary()
+    notice.value = 'Promoted canary rule pack'
     await load()
   } catch (e: any) {
-    error.value = e?.response?.data?.error || e?.message || 'Activation failed'
+    error.value = e?.response?.data?.error || e?.message || 'Promotion failed'
   } finally {
     busy.value = false
   }

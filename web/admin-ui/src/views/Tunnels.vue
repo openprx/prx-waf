@@ -12,7 +12,7 @@
       </div>
       <div v-if="error" role="alert" class="text-sm text-red-700 bg-red-50 rounded p-3">{{ error }}</div>
 
-      <div v-if="auth.can('system.admin')" class="bg-white rounded-xl shadow-sm p-4 space-y-3">
+      <div v-if="auth.can('system_admin')" class="bg-white rounded-xl shadow-sm p-4 space-y-3">
         <h3 class="text-sm font-semibold text-gray-700">{{ $t('tunnels.createTitle') }}</h3>
         <div class="grid grid-cols-1 md:grid-cols-4 gap-3">
           <input v-model="form.name" placeholder="Tunnel name" class="input text-sm" />
@@ -38,7 +38,7 @@
                 site={{ item.host_code || '-' }} | upstream={{ item.target_host }}:{{ item.target_port }} | active_streams={{ item.active_streams }}/{{ item.max_concurrent_streams }}
               </div>
             </div>
-            <div v-if="auth.can('system.admin')" class="flex gap-2">
+            <div v-if="auth.can('system_admin')" class="flex gap-2">
               <button v-if="!item.enabled && !item.revoked" @click="toggle(item.id, true)" class="btn-secondary text-xs">Enable</button>
               <button v-if="item.enabled && !item.revoked" @click="toggle(item.id, false)" class="btn-secondary text-xs">Disable</button>
               <button v-if="!item.revoked" @click="revoke(item.id)" class="btn-danger text-xs">Revoke</button>

@@ -21,27 +21,49 @@
 
       <div v-if="editor.siteCode.value" class="bg-white rounded-xl shadow-sm p-4 space-y-4">
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
-          <label class="flex items-center gap-2 text-sm">
-            <input type="checkbox" v-model="editor.draft.value.enabled" @change="editor.markDirty()" />
-            Enabled
+          <label class="text-sm">
+            <span class="block text-xs text-gray-500 mb-1">Difficulty (leading zero bits, 4–24)</span>
+            <input v-model.number="editor.draft.value.difficulty" @input="editor.markDirty()" type="number" min="4" max="24" class="input text-sm w-full" />
           </label>
           <label class="text-sm">
-            <span class="block text-xs text-gray-500 mb-1">Difficulty (leading zero bits)</span>
-            <input v-model.number="editor.draft.value.difficulty" @input="editor.markDirty()" type="number" min="1" max="24" class="input text-sm w-full" />
+            <span class="block text-xs text-gray-500 mb-1">Clearance TTL (secs, 60–604800)</span>
+            <input v-model.number="editor.draft.value.clearance_ttl_secs" @input="editor.markDirty()" type="number" min="60" max="604800" class="input text-sm w-full" />
           </label>
           <label class="text-sm">
-            <span class="block text-xs text-gray-500 mb-1">Cookie TTL (secs)</span>
-            <input v-model.number="editor.draft.value.cookie_ttl_secs" @input="editor.markDirty()" type="number" min="60" class="input text-sm w-full" />
+            <span class="block text-xs text-gray-500 mb-1">IP binding</span>
+            <select v-model="editor.draft.value.ip_binding" @change="editor.markDirty()" class="input text-sm w-full">
+              <option value="prefix">prefix</option>
+              <option value="ip">ip</option>
+            </select>
           </label>
           <label class="text-sm">
-            <span class="block text-xs text-gray-500 mb-1">Non-browser policy</span>
-            <select v-model="editor.draft.value.non_browser_action" @change="editor.markDirty()" class="input text-sm w-full">
+            <span class="block text-xs text-gray-500 mb-1">Non-interactive policy</span>
+            <select v-model="editor.draft.value.non_interactive" @change="editor.markDirty()" class="input text-sm w-full">
               <option value="block">block</option>
-              <option value="rate_limit">rate_limit</option>
+              <option value="too_many_requests">too_many_requests</option>
               <option value="log">log</option>
             </select>
           </label>
+          <label v-if="editor.draft.value.ip_binding === 'prefix'" class="text-sm">
+            <span class="block text-xs text-gray-500 mb-1">IPv4 prefix bits (8–32)</span>
+            <input v-model.number="editor.draft.value.ipv4_prefix" @input="editor.markDirty()" type="number" min="8" max="32" class="input text-sm w-full" />
+          </label>
+          <label v-if="editor.draft.value.ip_binding === 'prefix'" class="text-sm">
+            <span class="block text-xs text-gray-500 mb-1">IPv6 prefix bits (16–128)</span>
+            <input v-model.number="editor.draft.value.ipv6_prefix" @input="editor.markDirty()" type="number" min="16" max="128" class="input text-sm w-full" />
+          </label>
         </div>
+
+        <label class="block text-sm">
+          <span class="block text-xs text-gray-500 mb-1">API path prefixes (one per line, starting with /)</span>
+          <textarea
+            v-model="editor.draft.value.api_path_prefixes_text"
+            @input="editor.markDirty()"
+            rows="3"
+            placeholder="/api/&#10;/webhooks/"
+            class="input text-sm w-full font-mono"
+          />
+        </label>
 
         <button
           @click="save"
@@ -65,19 +87,25 @@ import { hostsApi, challengeApi } from '../api'
 import { useSiteEditor } from '../composables/useSiteEditor'
 
 interface ChallengeDraft {
-  enabled: boolean
   difficulty: number
-  cookie_ttl_secs: number
-  non_browser_action: string
+  clearance_ttl_secs: number
+  ip_binding: 'ip' | 'prefix'
+  ipv4_prefix: number
+  ipv6_prefix: number
+  non_interactive: 'block' | 'log' | 'too_many_requests'
+  api_path_prefixes_text: string
 }
 
 const hosts = ref<any[]>([])
 const stats = ref<any>(null)
 const editor = useSiteEditor<ChallengeDraft>(() => ({
-  enabled: false,
   difficulty: 16,
-  cookie_ttl_secs: 1800,
-  non_browser_action: 'block',
+  clearance_ttl_secs: 3600,
+  ip_binding: 'prefix',
+  ipv4_prefix: 24,
+  ipv6_prefix: 64,
+  non_interactive: 'block',
+  api_path_prefixes_text: '',
 }))
 
 async function loadHosts() {
@@ -92,12 +120,20 @@ async function onSiteChange(code: string) {
   const ok = await editor.selectSite(code, async (hostCode, signal) => {
     const resp = await challengeApi.get(hostCode, signal)
     const d = resp.data?.data ?? {}
+    const cfg = d.challenge ?? {}
+    const prefixes: string[] = Array.isArray(cfg.api_path_prefixes) ? cfg.api_path_prefixes : []
     return {
       data: {
-        enabled: Boolean(d.enabled),
-        difficulty: d.difficulty ?? 16,
-        cookie_ttl_secs: d.cookie_ttl_secs ?? 1800,
-        non_browser_action: d.non_browser_action ?? 'block',
+        difficulty: cfg.difficulty ?? 16,
+        clearance_ttl_secs: cfg.clearance_ttl_secs ?? 3600,
+        ip_binding: cfg.ip_binding === 'ip' ? 'ip' : 'prefix',
+        ipv4_prefix: cfg.ipv4_prefix ?? 24,
+        ipv6_prefix: cfg.ipv6_prefix ?? 64,
+        non_interactive:
+          cfg.non_interactive === 'log' || cfg.non_interactive === 'too_many_requests'
+            ? cfg.non_interactive
+            : 'block',
+        api_path_prefixes_text: prefixes.join('\n'),
       },
       version: typeof d.version === 'number' ? d.version : null,
     }
@@ -105,14 +141,26 @@ async function onSiteChange(code: string) {
   if (ok && code) {
     try {
       const sResp = await challengeApi.stats(code)
-      stats.value = sResp.data?.data ?? null
+      stats.value = sResp.data?.data?.stats ?? sResp.data?.data ?? null
     } catch (_) {}
   }
 }
 
 async function save() {
   await editor.submit(async (hostCode, draft, expectedVersion) => {
-    const payload: Record<string, any> = { ...draft }
+    const prefixes = draft.api_path_prefixes_text
+      .split(/[\n,]/)
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0)
+    const payload: Record<string, any> = {
+      difficulty: draft.difficulty,
+      clearance_ttl_secs: draft.clearance_ttl_secs,
+      ip_binding: draft.ip_binding,
+      ipv4_prefix: draft.ipv4_prefix,
+      ipv6_prefix: draft.ipv6_prefix,
+      non_interactive: draft.non_interactive,
+      api_path_prefixes: prefixes,
+    }
     if (expectedVersion !== null) payload.expected_version = expectedVersion
     return challengeApi.put(hostCode, payload)
   })

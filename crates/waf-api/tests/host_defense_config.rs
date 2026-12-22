@@ -121,6 +121,7 @@ fn stored_host(defense_json: Option<Value>) -> Host {
         version: 1,
         normalized_host: "example.com".to_owned(),
         conflict_group_id: None,
+        tenant_id: waf_common::operations::DEFAULT_TENANT_ID,
     }
 }
 

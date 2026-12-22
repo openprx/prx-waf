@@ -902,7 +902,21 @@ pub async fn run_restore(config: &AppConfig, options: &RestoreOptions) -> anyhow
             "updated_at": Utc::now().to_rfc3339(),
             "format": manifest.format,
         });
-        let _ = std::fs::write(&progress_path, serde_json::to_vec_pretty(&state).unwrap_or_default());
+        match serde_json::to_vec_pretty(&state) {
+            Ok(bytes) => {
+                if let Err(err) = std::fs::write(&progress_path, bytes) {
+                    tracing::warn!(
+                        path = %progress_path.display(),
+                        phase,
+                        error = %err,
+                        "failed to write restore progress checkpoint"
+                    );
+                }
+            }
+            Err(err) => {
+                tracing::warn!(phase, error = %err, "failed to serialize restore progress checkpoint");
+            }
+        }
     };
     write_progress("schema");
     let schema_started = Instant::now();
@@ -933,9 +947,15 @@ pub async fn run_restore(config: &AppConfig, options: &RestoreOptions) -> anyhow
         let db_handle = waf_storage::Database::connect(&config.storage.database_url, 2).await?;
         let replay = db_handle.replay_erasure_ledger(&ledger).await?;
         println!(
-            "  replayed erasure ledger: {}/{} entries checked/replayed, {} rows removed",
-            replay.entries_checked, replay.entries_replayed, replay.rows_deleted
+            "  replayed erasure ledger: {}/{} entries checked/replayed, {} rows removed, {} unreplayable IP-only entries",
+            replay.entries_checked, replay.entries_replayed, replay.rows_deleted, replay.unreplayable_ip_only
         );
+        if replay.unreplayable_ip_only > 0 {
+            tracing::warn!(
+                unreplayable_ip_only = replay.unreplayable_ip_only,
+                "erasure ledger contains IP-only entries without a raw IP or time range that cannot be automatically replayed"
+            );
+        }
     }
     write_progress("restore_files");
     let files_started = Instant::now();

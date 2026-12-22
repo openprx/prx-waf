@@ -224,6 +224,7 @@ fn stored_rows_become_grants_and_unknown_roles_grant_nothing() {
     let stored = StoredGrants {
         role: "user".into(),
         is_active: true,
+        password_hash: String::new(),
         sites: vec![
             ("shop".into(), "viewer".into()),
             ("shop".into(), "site_admin".into()),

@@ -89,12 +89,31 @@ pub fn ensure_expected_version(
     Ok(())
 }
 
-/// If `idempotency_key` matches a previously persisted operation, return its
-/// saved HTTP response without executing the mutation again.
+/// Compute a deterministic SHA-256 digest binding an idempotency key to a
+/// specific resource kind, action, target identifier, and request JSON payload.
+#[must_use]
+pub fn idempotency_request_digest(resource_kind: &str, action: &str, target_key: &str, request_body: &Value) -> String {
+    canonical_json_sha256(&json!({
+        "resource_kind": resource_kind,
+        "action": action,
+        "target_key": target_key,
+        "body": request_body,
+    }))
+}
+
+/// Replay a prior idempotent response or reject payload conflicts with `409 Conflict`.
+///
+/// When `idempotency_key` matches a previously persisted operation, verify the
+/// request fingerprint matches; return the saved HTTP response on exact match,
+/// or `409 Conflict` if the same key is reused with a different payload/target.
 pub async fn check_idempotent_replay(
     state: &AppState,
     tenant_id: Uuid,
     idempotency_key: Option<&str>,
+    resource_kind: &str,
+    action: &str,
+    target_key: &str,
+    request_body: &Value,
 ) -> ApiResult<Option<Response>> {
     let Some(key) = idempotency_key else {
         return Ok(None);
@@ -102,6 +121,15 @@ pub async fn check_idempotent_replay(
     let Some(existing) = state.db.find_operation_by_idempotency(tenant_id, key).await? else {
         return Ok(None);
     };
+    let incoming_digest = idempotency_request_digest(resource_kind, action, target_key, request_body);
+    let same_operation = existing.receipt.resource_kind == resource_kind
+        && existing.receipt.action == action
+        && existing.receipt.payload_digest.as_deref() == Some(incoming_digest.as_str());
+    if !same_operation {
+        return Err(ApiError::Conflict(format!(
+            "Idempotency-Key '{key}' was already used with a different request payload or target"
+        )));
+    }
     let status = existing
         .response_status
         .and_then(|code| u16::try_from(code).ok())
@@ -144,7 +172,13 @@ pub struct RecordReceiptInput {
 /// authoritative [`ChangeReceipt`].
 #[allow(clippy::fn_params_excessive_bools)]
 pub async fn record_change_receipt(state: &AppState, input: RecordReceiptInput) -> ApiResult<ChangeReceipt> {
-    let digest = canonical_json_sha256(&input.payload_value);
+    let digest = if input.idempotency_key.is_some()
+        && let Some(raw_digest) = input.payload_value.get("_idempotency_digest").and_then(Value::as_str)
+    {
+        raw_digest.to_owned()
+    } else {
+        canonical_json_sha256(&input.payload_value)
+    };
     let node_id = state
         .cluster_state
         .as_ref()

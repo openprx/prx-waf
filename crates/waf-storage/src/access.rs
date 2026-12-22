@@ -20,6 +20,8 @@ pub struct StoredGrants {
     pub role: String,
     /// `admin_users.is_active`.
     pub is_active: bool,
+    /// `admin_users.password_hash` (used to invalidate old access tokens after password changes).
+    pub password_hash: String,
     /// One pair per site of every team the account belongs to.
     pub sites: Vec<(String, String)>,
 }
@@ -139,11 +141,12 @@ impl Database {
 
     /// The grants of `user_id`, `None` when the account does not exist.
     pub async fn load_user_grants(&self, user_id: Uuid) -> Result<Option<StoredGrants>, StorageError> {
-        let user: Option<(String, bool)> = sqlx::query_as("SELECT role, is_active FROM admin_users WHERE id = $1")
-            .bind(user_id)
-            .fetch_optional(&self.pool)
-            .await?;
-        let Some((role, is_active)) = user else {
+        let user: Option<(String, bool, String)> =
+            sqlx::query_as("SELECT role, is_active, password_hash FROM admin_users WHERE id = $1")
+                .bind(user_id)
+                .fetch_optional(&self.pool)
+                .await?;
+        let Some((role, is_active, password_hash)) = user else {
             return Ok(None);
         };
         let sites: Vec<(String, String)> = sqlx::query_as(
@@ -156,7 +159,12 @@ impl Database {
         .bind(user_id)
         .fetch_all(&self.pool)
         .await?;
-        Ok(Some(StoredGrants { role, is_active, sites }))
+        Ok(Some(StoredGrants {
+            role,
+            is_active,
+            password_hash,
+            sites,
+        }))
     }
 
     /// The site a row of `table` belongs to, `None` when there is no such row.

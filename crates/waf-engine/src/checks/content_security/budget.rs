@@ -349,6 +349,9 @@ pub struct ContentInspectionState {
     /// The request body the API schema validator still has to read (C02),
     /// set by the header phase when the route's body is validated.
     api_body: Option<Box<crate::api_schema::BodyCapture>>,
+    /// Per-request pinned CRS rule pack slot so concurrent promotions/canaries
+    /// never split a single in-flight request across two pack generations.
+    policy_pin: Option<crate::rule_pack::live::RequestPolicyPin>,
 }
 
 /// What the engine's charset floor knows of one request (B61).
@@ -397,6 +400,14 @@ impl ContentInspectionState {
     pub const fn api_body_pending(&self) -> bool {
         self.api_body.is_some()
     }
+
+    /// Return this request's pinned CRS rule pack slot, pinning it on first use.
+    pub fn pin_policy_or_get(
+        &mut self,
+        make: impl FnOnce() -> crate::rule_pack::live::RequestPolicyPin,
+    ) -> &crate::rule_pack::live::RequestPolicyPin {
+        self.policy_pin.get_or_insert_with(make)
+    }
 }
 
 impl Default for ContentInspectionState {
@@ -431,6 +442,7 @@ impl ContentInspectionState {
             },
             body: BodyAccount::new(),
             api_body: None,
+            policy_pin: None,
             charset_floor: CharsetFloor {
                 decided: false,
                 strict: None,

@@ -401,6 +401,8 @@ pub struct Http3Service {
     pub response_policy: ResponseInspectionPolicy,
     /// Optional reverse-tunnel registry for sites forwarding through a tunnel connector.
     pub tunnel_registry: Option<Arc<crate::tunnel::TunnelRegistry>>,
+    /// Optional connection drain & long-lived limit tracker.
+    pub connections: Option<Arc<crate::drain::ConnectionRegistry>>,
 }
 
 impl Http3Service {
@@ -419,6 +421,7 @@ impl Http3Service {
             response_checks: Arc::new(ResponseCheckSet::new()),
             response_policy: *response_inspection_policy(),
             tunnel_registry: None,
+            connections: None,
         }
     }
 }
@@ -463,7 +466,8 @@ pub async fn start_http3_server(
     let endpoint = quinn::Endpoint::server(server_config, listen_addr).context("failed to bind QUIC endpoint")?;
 
     info!("HTTP/3 listener on {}", listen_addr);
-    serve_http3_endpoint(endpoint, service, None).await;
+    let drain_rx = service.connections.as_ref().map(|c| c.subscribe_drain());
+    serve_http3_endpoint(endpoint, service, drain_rx).await;
     Ok(())
 }
 
@@ -496,6 +500,17 @@ pub async fn serve_http3_endpoint(
         let service = Arc::clone(&service);
         let conn_drain = drain_rx.clone();
         tokio::spawn(async move {
+            let _conn_guard = if let Some(ref reg) = service.connections {
+                match reg.try_acquire(crate::drain::ConnectionKind::Http3) {
+                    Ok(g) => Some(g),
+                    Err(reason) => {
+                        debug!(?reason, "HTTP/3 connection rejected by drain/limit registry");
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
             match incoming.await {
                 Ok(conn) => {
                     if let Err(e) = handle_quic_connection(conn, service, conn_drain).await {
@@ -1457,10 +1472,10 @@ where
                     }
                 }
                 let send_res = match write_timeout {
-                    Some(limit) if !is_sse => tokio::time::timeout(limit, stream.send_data(chunk))
+                    Some(limit) => tokio::time::timeout(limit, stream.send_data(chunk))
                         .await
                         .map_err(|_| anyhow::anyhow!("h3 response write timed out after {}ms", limit.as_millis()))?,
-                    _ => stream.send_data(chunk).await,
+                    None => stream.send_data(chunk).await,
                 };
                 if let Err(e) = send_res {
                     // Client cancelled or reset the stream: drop upstream immediately.

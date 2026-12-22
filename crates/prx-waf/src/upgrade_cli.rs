@@ -45,13 +45,19 @@ pub async fn run_preflight(config: &AppConfig) -> anyhow::Result<UpgradePrefligh
         .collect();
 
     let mut unowned_tenant_rows = Vec::new();
-    if let Ok(t) = db.check_tenant_migration_readiness().await
-        && !t.ready
-    {
-        unowned_tenant_rows.push(format!(
-            "unowned rows: hosts={}, teams={}, users={}, plugins={}, tunnels={}",
-            t.hosts_unowned, t.teams_unowned, t.users_unowned, t.plugins_unowned, t.tunnels_unowned
-        ));
+    // Pre-0031 schemas do not yet have the `tenants` table; once migration 0031
+    // is applied, tenant readiness checks must fail closed on DB errors.
+    if current_head.unwrap_or(0) >= 31 {
+        let t = db
+            .check_tenant_migration_readiness()
+            .await
+            .context("failed to verify tenant migration readiness on post-0031 database")?;
+        if !t.ready {
+            unowned_tenant_rows.push(format!(
+                "unowned rows: hosts={}, teams={}, users={}, plugins={}, tunnels={}",
+                t.hosts_unowned, t.teams_unowned, t.users_unowned, t.plugins_unowned, t.tunnels_unowned
+            ));
+        }
     }
 
     let role_changes = vec![

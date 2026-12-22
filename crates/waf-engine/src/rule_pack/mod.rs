@@ -911,39 +911,43 @@ impl RulePackManager {
     /// refused pack is logged and this node keeps what it runs.
     pub async fn apply_synced(&self, engine: &WafEngine, active: SyncedRulePack, canary: Option<SyncedRulePack>) {
         let mut state = self.state.lock().await;
+        let mut next_state = state.clone();
         let mut changed = false;
-        if state.active != active.digest {
+        let mut pending_active: Option<OWASPCheck> = None;
+        let mut pending_canary: Option<Option<(OWASPCheck, CanarySplit)>> = None;
+
+        if next_state.active != active.digest {
             let outcome = match &active.digest {
-                Some(digest) => self.install_synced(engine, &mut state, digest, active.files).await,
+                Some(digest) => self.install_synced(engine, &mut next_state, digest, active.files).await,
                 None => compile_base(engine.crs_builder()).await,
             };
             match outcome {
                 Ok(check) => {
-                    engine.activate_crs(check);
-                    let previous = std::mem::replace(&mut state.active, active.digest.clone());
-                    state.rollback.push(previous);
-                    let overflow = state.rollback.len().saturating_sub(self.config.keep);
-                    state.rollback.drain(..overflow);
+                    let previous = std::mem::replace(&mut next_state.active, active.digest.clone());
+                    next_state.rollback.push(previous);
+                    let overflow = next_state.rollback.len().saturating_sub(self.config.keep);
+                    next_state.rollback.drain(..overflow);
                     push_history(
-                        &mut state,
+                        &mut next_state,
                         "cluster",
                         "approve",
                         active.digest.clone(),
                         "from the cluster Main".to_owned(),
                     );
+                    pending_active = Some(check);
                     changed = true;
-                    info!(digest = %label(active.digest.as_deref()), "Adopted the cluster Main's CRS rule pack");
                 }
                 Err(e) => error!(
                     digest = %label(active.digest.as_deref()),
                     "Refused the cluster Main's CRS rule pack ({e}); this node keeps {}",
-                    label(state.active.as_deref())
+                    label(next_state.active.as_deref())
                 ),
             }
         }
         let wanted = canary.as_ref().and_then(|c| c.digest.clone());
-        let running = state.canary.as_ref().map(|c| c.digest.clone());
-        let split_changed = canary.as_ref().and_then(|c| c.split.as_ref()) != state.canary.as_ref().map(|c| &c.split);
+        let running = next_state.canary.as_ref().map(|c| c.digest.clone());
+        let split_changed =
+            canary.as_ref().and_then(|c| c.split.as_ref()) != next_state.canary.as_ref().map(|c| &c.split);
         if wanted != running || (wanted.is_some() && split_changed) {
             if let Some(SyncedRulePack {
                 digest: Some(digest),
@@ -951,29 +955,42 @@ impl RulePackManager {
                 split: Some(split),
             }) = canary
             {
-                match self.install_synced(engine, &mut state, &digest, files).await {
+                match self.install_synced(engine, &mut next_state, &digest, files).await {
                     Ok(check) => {
-                        engine.set_crs_canary(Some((check, split.clone())));
-                        state.canary = Some(CanaryRecord {
+                        next_state.canary = Some(CanaryRecord {
                             digest: digest.clone(),
-                            split,
+                            split: split.clone(),
                             started_at: now(),
                             started_by: "cluster".to_owned(),
                         });
+                        pending_canary = Some(Some((check, split)));
                         changed = true;
                     }
                     Err(e) => error!(digest = %digest, "Refused the cluster Main's canary rule pack ({e})"),
                 }
             } else {
-                engine.set_crs_canary(None);
-                state.canary = None;
+                next_state.canary = None;
+                pending_canary = Some(None);
                 changed = true;
             }
         }
         if changed {
-            self.prune(&mut state);
-            if let Err(e) = self.persist(&state) {
-                error!("{e}");
+            self.prune(&mut next_state);
+            // Persist and fsync store state BEFORE swapping live in-memory packs so a
+            // disk failure never leaves runtime state ahead of durable state.
+            if let Err(e) = self.persist(&next_state) {
+                error!(
+                    "Failed to persist synced rule pack state before activation ({e}); keeping previous active pack"
+                );
+                return;
+            }
+            *state = next_state;
+            if let Some(check) = pending_active {
+                engine.activate_crs(check);
+                info!(digest = %label(state.active.as_deref()), "Adopted the cluster Main's CRS rule pack");
+            }
+            if let Some(canary_swap) = pending_canary {
+                engine.set_crs_canary(canary_swap);
             }
         }
     }

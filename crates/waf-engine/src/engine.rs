@@ -520,7 +520,7 @@ impl WafEngine {
             && canary.split.selects(req_id, host_code)
         {
             return crate::rule_pack::live::RequestPolicyPin {
-                slot: Arc::new(crate::rule_pack::live::CrsSlot::new(Arc::clone(&canary.slot.check))),
+                slot: Arc::clone(&canary.slot),
                 is_canary: true,
             };
         }
@@ -573,7 +573,7 @@ impl WafEngine {
                 check.load_overrides(&specs);
             }
             Arc::new(crate::rule_pack::live::CanarySlot {
-                slot: crate::rule_pack::live::CrsSlot::new(Arc::new(check)),
+                slot: Arc::new(crate::rule_pack::live::CrsSlot::new(Arc::new(check))),
                 split,
             })
         });
@@ -860,7 +860,7 @@ impl WafEngine {
         let Some(registry) = self.synced_registry.get() else {
             return;
         };
-        let (store, overrides, bots, semantic_policy, api_policies) = {
+        let (store, overrides, bots, semantic_policy, api_policies, hotlinks) = {
             let guard = registry.read();
             (
                 SyncedRuleStore::from_registry(&guard),
@@ -868,6 +868,7 @@ impl WafEngine {
                 crate::rules::cluster_policy::synced_bot_patterns(&guard),
                 crate::rules::cluster_policy::synced_semantic_policy(&guard),
                 crate::rules::cluster_policy::synced_api_policies(&guard),
+                crate::rules::cluster_policy::synced_hotlink_configs(&guard),
             )
         };
         self.apply_synced_semantic_config(store.semantic.as_ref());
@@ -876,6 +877,7 @@ impl WafEngine {
         self.apply_synced_bot_patterns(bots);
         self.apply_synced_semantic_policy(semantic_policy);
         self.apply_synced_api_policies(api_policies);
+        self.hotlink.replace_all(hotlinks);
     }
 
     /// Adopt the Main's staged semantic policy when it differs from the one
@@ -2371,11 +2373,13 @@ impl WafEngine {
     ) -> CrsVerdict {
         let limits =
             CrsBodyLimits::from_config(&self.config.owasp).at_paranoia(ctx.host_config.defense_config.owasp_paranoia);
-        // B03: the canary pack when its split selects this request, else the
-        // pack in force; the same for every phase of one request.
-        let active = self.crs.load_full();
-        let canary = self.crs_canary.load_full();
-        let slot = crate::rule_pack::live::select(&active, canary.as_ref(), ctx);
+        // B03 / D16: pin the CRS pack slot on the first phase of this request so
+        // concurrent pack promotions or canary changes never split one in-flight
+        // request across two pack generations.
+        let pin = state
+            .pin_policy_or_get(|| self.pin_request_policy(&ctx.req_id, &ctx.host_config.code))
+            .clone();
+        let slot = &pin.slot;
         let counted = ctx.host_config.defense_config.owasp_set;
         if body_window.is_none() || limits.is_off() || !ctx.host_config.defense_config.owasp_set {
             let result = slot

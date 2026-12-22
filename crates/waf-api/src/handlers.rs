@@ -107,6 +107,7 @@ pub fn host_runtime_config(host: &Host, backends: &[LbBackend]) -> HostConfig {
         backends,
         rate_limit: stored_rate_limit(&host.code, host.rate_limit_json.as_ref()),
         challenge: stored_challenge(&host.code, host.challenge_json.as_ref()),
+        tenant_id: Some(host.tenant_id.to_string()),
         ..HostConfig::default()
     }
 }
@@ -508,17 +509,23 @@ pub async fn create_host(
 ) -> ApiResult<axum::response::Response> {
     use axum::response::IntoResponse as _;
     let idempotency_key = crate::operations::extract_idempotency_key(&headers)?;
+    let req_digest = crate::operations::idempotency_request_digest("host", "create", "hosts", &body);
     if let Some(replayed) = crate::operations::check_idempotent_replay(
         &state,
         waf_common::operations::DEFAULT_TENANT_ID,
         idempotency_key.as_deref(),
+        "host",
+        "create",
+        "hosts",
+        &body,
     )
     .await?
     {
         return Ok(replayed);
     }
 
-    let req: CreateHost = host_write(body)?;
+    let mut req: CreateHost = host_write(body)?;
+    req.host = waf_common::net::canonicalize_route_host(&req.host);
     // Validate port ranges before DB write to prevent i32→u16 truncation
     if !(1..=65535).contains(&req.port) {
         return Err(ApiError::BadRequest("port must be between 1 and 65535".into()));
@@ -531,6 +538,7 @@ pub async fn create_host(
     let host = state.db.create_host(req).await?;
     let runtime = apply_site(&state, &host.code).await;
     let shadowed = !runtime.applied;
+    let has_idempotency_key = idempotency_key.is_some();
     let receipt = crate::operations::record_change_receipt(
         &state,
         crate::operations::RecordReceiptInput {
@@ -545,7 +553,11 @@ pub async fn create_host(
             parent_version: None,
             expected_version: None,
             target_version: Some(host.version),
-            payload_value: json!(&host),
+            payload_value: if has_idempotency_key {
+                json!({ "_idempotency_digest": req_digest, "host": &host })
+            } else {
+                json!(&host)
+            },
             applied: runtime.applied,
             served: runtime.applied,
             shadowed,
@@ -582,17 +594,26 @@ pub async fn update_host(
 ) -> ApiResult<axum::response::Response> {
     use axum::response::IntoResponse as _;
     let idempotency_key = crate::operations::extract_idempotency_key(&headers)?;
+    let target_key = id.to_string();
+    let req_digest = crate::operations::idempotency_request_digest("host", "update", &target_key, &body);
     if let Some(replayed) = crate::operations::check_idempotent_replay(
         &state,
         waf_common::operations::DEFAULT_TENANT_ID,
         idempotency_key.as_deref(),
+        "host",
+        "update",
+        &target_key,
+        &body,
     )
     .await?
     {
         return Ok(replayed);
     }
 
-    let req: UpdateHost = host_write(body)?;
+    let mut req: UpdateHost = host_write(body)?;
+    if let Some(ref mut h) = req.host {
+        *h = waf_common::net::canonicalize_route_host(h);
+    }
     // Validate port ranges before DB write to prevent i32→u16 truncation
     if let Some(port) = req.port
         && !(1..=65535).contains(&port)
@@ -624,6 +645,7 @@ pub async fn update_host(
         .ok_or_else(|| ApiError::NotFound(format!("Host {id} not found")))?;
     let runtime = apply_site(&state, &host.code).await;
     let shadowed = !runtime.applied;
+    let has_idempotency_key = idempotency_key.is_some();
     let receipt = crate::operations::record_change_receipt(
         &state,
         crate::operations::RecordReceiptInput {
@@ -638,7 +660,11 @@ pub async fn update_host(
             parent_version: Some(parent_version),
             expected_version,
             target_version: Some(host.version),
-            payload_value: json!(&host),
+            payload_value: if has_idempotency_key {
+                json!({ "_idempotency_digest": req_digest, "host": &host })
+            } else {
+                json!(&host)
+            },
             applied: runtime.applied,
             served: runtime.applied,
             shadowed,
@@ -2073,7 +2099,11 @@ async fn activation(state: &AppState, source_id: &str) -> Value {
         Some(mgr) => Some(mgr.ensure_started().await),
         None => None,
     };
-    let listener_active = listener_snap.as_ref().is_none_or(|s| s.any_listening);
+    let listener_active = listener_snap.as_ref().is_none_or(|s| {
+        let tls_failed = matches!(s.tls_status, gateway::dynamic_tls::ListenerStatus::BindFailed);
+        let quic_failed = matches!(s.quic_status, gateway::dynamic_tls::ListenerStatus::BindFailed);
+        s.any_listening && !tls_failed && !quic_failed
+    });
 
     selected.map_or_else(
         || {
@@ -2372,6 +2402,7 @@ mod tests {
             version: 1,
             normalized_host: "example.com".to_string(),
             conflict_group_id: None,
+            tenant_id: waf_common::operations::DEFAULT_TENANT_ID,
         }
     }
 
@@ -2479,6 +2510,7 @@ mod backend_projection_tests {
             version: 1,
             normalized_host: "shop.test".to_owned(),
             conflict_group_id: None,
+            tenant_id: waf_common::operations::DEFAULT_TENANT_ID,
         }
     }
 

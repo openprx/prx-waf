@@ -125,17 +125,20 @@ pub struct CertCandidate {
     /// The PEM chain (leaf first) and the PEM key, or why they could not be
     /// read.
     pub material: Result<(String, String), String>,
+    /// Whether an operator explicitly pinned this certificate as preferred for its domain.
+    pub pinned: bool,
 }
 
 impl CertCandidate {
-    /// What identifies this candidate's input: the PEM bytes and the bound
-    /// names. Unchanged input is not parsed again.
+    /// What identifies this candidate's input: the PEM bytes, bound names, and
+    /// pinned status. Unchanged input is not parsed again.
     fn digest(&self) -> Option<[u8; 32]> {
         let (cert, key) = self.material.as_ref().ok()?;
         let mut hasher = Sha256::new();
         hasher.update(cert.as_bytes());
         hasher.update([0]);
         hasher.update(key.as_bytes());
+        hasher.update([u8::from(self.pinned)]);
         for name in &self.bind {
             hasher.update([0]);
             hasher.update(name.as_bytes());
@@ -165,6 +168,8 @@ pub struct ServedCert {
     /// Names bound by the source (a site's host), lower case.
     pub bound: Vec<String>,
     pub not_after: DateTime<Utc>,
+    /// Operator-pinned certificate takes precedence over unpinned certificates covering the same name.
+    pub pinned: bool,
     digest: [u8; 32],
     key: Arc<CertifiedKey>,
 }
@@ -238,6 +243,7 @@ fn load(candidate: &CertCandidate, digest: [u8; 32]) -> Result<ServedCert, Strin
         covers,
         bound,
         not_after: facts.not_after,
+        pinned: candidate.pinned,
         digest,
         key: Arc::new(certified),
     };
@@ -310,13 +316,14 @@ pub struct CertIndex {
     built_at: DateTime<Utc>,
 }
 
-/// (expired, from the table, latest expiry first, source order, position).
-type Rank = (bool, bool, std::cmp::Reverse<DateTime<Utc>>, SourceKind, usize);
+/// (expired, not pinned, from the table, latest expiry first, source order, position).
+type Rank = (bool, bool, bool, std::cmp::Reverse<DateTime<Utc>>, SourceKind, usize);
 
 /// The ranking key of a certificate for a name it covers; lower wins.
 fn rank(cert: &ServedCert, position: usize, now: DateTime<Utc>) -> Rank {
     (
         cert.is_expired(now),
+        !cert.pinned,
         !cert.kind.is_configured(),
         std::cmp::Reverse(cert.not_after),
         cert.kind,
@@ -361,12 +368,20 @@ impl CertIndex {
                     .copied()
                     .filter_map(|position| loaded.get(position).map(|cert| (position, cert)))
                     .min_by(|(pa, a), (pb, b)| {
-                        (a.is_expired(now), !a.kind.is_configured(), a.primary_name(), pa).cmp(&(
-                            b.is_expired(now),
-                            !b.kind.is_configured(),
-                            b.primary_name(),
-                            pb,
-                        ))
+                        (
+                            a.is_expired(now),
+                            !a.pinned,
+                            !a.kind.is_configured(),
+                            a.primary_name(),
+                            pa,
+                        )
+                            .cmp(&(
+                                b.is_expired(now),
+                                !b.pinned,
+                                !b.kind.is_configured(),
+                                b.primary_name(),
+                                pb,
+                            ))
                     })
                     .map(|(position, _)| position)
             });
@@ -638,6 +653,7 @@ async fn file_candidate(
         kind,
         bind,
         material,
+        pinned: false,
     })
 }
 
@@ -706,6 +722,7 @@ impl CertSources {
                             kind: SourceKind::Store,
                             bind: Vec::new(),
                             material: Ok((cert_pem, key_pem)),
+                            pinned: row.pinned_active,
                         });
                     }
                 }
@@ -739,6 +756,8 @@ pub struct ClusterCertificate {
     pub cert_pem: String,
     /// The PEM private key.
     pub key_pem: String,
+    /// Whether this certificate is explicitly pinned on the Main.
+    pub pinned: bool,
 }
 
 /// Keeps a [`CertStore`] in step with its sources.
@@ -783,6 +802,7 @@ impl CertReloader {
                 kind: SourceKind::Cluster,
                 bind: Vec::new(),
                 material: Ok((cert.cert_pem.clone(), cert.key_pem.clone())),
+                pinned: cert.pinned,
             }));
         let now = Utc::now();
         let report = self.store.apply(&gathered, now);
@@ -943,6 +963,7 @@ mod tests {
             kind,
             bind: Vec::new(),
             material: Ok(cert_for(names)),
+            pinned: false,
         }
     }
 
@@ -1035,13 +1056,22 @@ mod tests {
             kind: SourceKind::Store,
             bind: Vec::new(),
             material: Ok((params.self_signed(&key).expect("cert").pem(), key.serialize_pem())),
+            pinned: false,
         };
-        let report = store.apply(&gathered(vec![renewed, old]), Utc::now());
+        let report = store.apply(&gathered(vec![renewed.clone(), old.clone()]), Utc::now());
         assert!(report.changed);
         assert_eq!(selected(&store, Some("a.example")).as_deref(), Some("store:new"));
         // The renewed certificate is not kept on as the default either.
         assert_eq!(selected(&store, None).as_deref(), Some("store:new"));
         assert_eq!(report.served, 1, "{report:?}");
+
+        // Pinning the older certificate must immediately override the newer expiry.
+        let mut pinned_old = old;
+        pinned_old.pinned = true;
+        let pin_report = store.apply(&gathered(vec![renewed, pinned_old]), Utc::now());
+        assert!(pin_report.changed, "pinning must trigger an index rebuild");
+        assert_eq!(selected(&store, Some("a.example")).as_deref(), Some("store:old"));
+        assert_eq!(selected(&store, None).as_deref(), Some("store:old"));
     }
 
     #[test]
@@ -1059,6 +1089,7 @@ mod tests {
             kind: SourceKind::ProxyFiles,
             bind: Vec::new(),
             material: Ok((cert, other_key)),
+            pinned: false,
         };
         let report = store.apply(&gathered(vec![broken]), Utc::now());
         assert!(!report.changed);
@@ -1073,6 +1104,7 @@ mod tests {
             kind: SourceKind::ProxyFiles,
             bind: Vec::new(),
             material: Err("/nope cannot be read".to_owned()),
+            pinned: false,
         };
         let report = store.apply(&gathered(vec![unreadable]), Utc::now());
         assert_eq!(report.kept_previous.len(), 1);
@@ -1089,6 +1121,7 @@ mod tests {
                 kind: SourceKind::Store,
                 bind: Vec::new(),
                 material: Ok(("garbage".to_owned(), "garbage".to_owned())),
+                pinned: false,
             }]),
             Utc::now(),
         );
@@ -1137,6 +1170,7 @@ mod tests {
             kind: SourceKind::ProxyFiles,
             bind: Vec::new(),
             material: Ok((params.self_signed(&key).expect("cert").pem(), key.serialize_pem())),
+            pinned: false,
         };
         let store = CertStore::new();
         store.apply(

@@ -65,17 +65,55 @@ async function run() {
         await localeSelect.selectOption('en')
       }
 
-      // Verify new management pages mount cleanly without JS uncaught errors
+      // Verify management routes actually stay on target hash, render content, and return clean API responses.
       const pageErrors = []
+      const apiErrors = []
+      const routeFailures = []
       page.on('pageerror', (err) => pageErrors.push(String(err)))
-      for (const route of ['#/account', '#/cc-protection', '#/challenge', '#/rule-packs', '#/plugins', '#/tunnels', '#/tenants', '#/cluster/quotas', '#/operations']) {
-        await page.goto(`${baseUrl}${route}`, { waitUntil: 'domcontentloaded' })
-        await page.waitForTimeout(200)
+      page.on('response', (res) => {
+        const url = res.url()
+        if (url.includes('/api/') && res.status() >= 400) {
+          apiErrors.push(`${res.status()} ${res.request().method()} ${url}`)
+        }
+      })
+      const targetRoutes = [
+        '#/hosts',
+        '#/rules',
+        '#/cc-protection',
+        '#/challenge',
+        '#/rule-packs',
+        '#/plugins',
+        '#/tunnels',
+        '#/tenants',
+        '#/cluster/quotas',
+        '#/operations',
+        '#/account',
+        '#/settings',
+      ]
+      for (const route of targetRoutes) {
+        const beforeApiErrors = apiErrors.length
+        await page.goto(`${baseUrl}${route}`, { waitUntil: 'networkidle' })
+        await page.waitForTimeout(250)
+        const finalHash = new URL(page.url()).hash
+        if (!finalHash.startsWith(route)) {
+          routeFailures.push(`route ${route} redirected unexpectedly to ${finalHash || '(empty)'}`)
+          continue
+        }
+        const bodyText = (await page.locator('main').innerText().catch(() => '')).trim()
+        if (!bodyText) {
+          routeFailures.push(`route ${route} rendered empty main view`)
+        }
+        if (apiErrors.length > beforeApiErrors) {
+          routeFailures.push(`route ${route} triggered API errors: ${apiErrors.slice(beforeApiErrors).join('; ')}`)
+        }
       }
       results.push({
         viewport: vp.name,
-        status: pageErrors.length === 0 ? 'PASS' : 'FAILED',
+        status: pageErrors.length === 0 && routeFailures.length === 0 ? 'PASS' : 'FAILED',
+        routes_checked: targetRoutes.length,
         page_errors: pageErrors,
+        api_errors: apiErrors,
+        route_failures: routeFailures,
       })
       await ctx.close()
     }

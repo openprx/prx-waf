@@ -908,13 +908,14 @@ export const clusterApi = {
 export const rulePacksApi = {
   list: () => api.get('/api/rule-packs'),
   approve: (digest: string) => api.post(`/api/rule-packs/${encodeURIComponent(digest)}/approve`),
-  canary: (digest: string, hosts: string[]) =>
-    api.post(`/api/rule-packs/${encodeURIComponent(digest)}/canary`, { hosts }),
-  activate: (digest: string) => api.post(`/api/rule-packs/${encodeURIComponent(digest)}/activate`),
+  canary: (digest: string, payload: { percent?: number; sites?: string[] }) =>
+    api.post(`/api/rule-packs/${encodeURIComponent(digest)}/canary`, payload),
+  promoteCanary: () => api.post('/api/rule-packs/canary/promote'),
+  abortCanary: () => api.post('/api/rule-packs/canary/abort'),
   rollback: () => api.post('/api/rule-packs/rollback'),
   listSources: () => api.get('/api/rule-packs/sources'),
   addSource: (data: any) => api.post('/api/rule-packs/sources', data),
-  removeSource: (id: string) => api.delete(`/api/rule-packs/sources/${encodeURIComponent(id)}`),
+  removeSource: (name: string) => api.delete(`/api/rule-packs/sources/${encodeURIComponent(name)}`),
 }
 
 // ─── WASM Plugins ─────────────────────────────────────────────────────────────

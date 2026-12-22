@@ -95,6 +95,15 @@ impl AntiHotlinkCheck {
         self.configs.remove(host_code);
     }
 
+    /// Replace all host hotlink configs with a new cluster-synced snapshot.
+    pub fn replace_all(&self, entries: impl IntoIterator<Item = (String, HotlinkConfig)>) {
+        let next: std::collections::HashMap<String, HotlinkConfig> = entries.into_iter().collect();
+        self.configs.retain(|k, _| next.contains_key(k));
+        for (k, v) in next {
+            self.configs.insert(k, v);
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.configs.len()
     }

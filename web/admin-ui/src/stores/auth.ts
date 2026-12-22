@@ -60,9 +60,9 @@ export const useAuthStore = defineStore('auth', () => {
   }
 
   function defaultRoute(): string {
-    if (can('system.read') || can('stats.read') || role.value === 'admin') return '/dashboard'
-    if (can('site.read') || Object.keys(sites.value).length > 0) return '/hosts'
-    if (can('site.events')) return '/security-events'
+    if (can('system_read') || role.value === 'admin') return '/dashboard'
+    if (can('site_read') || Object.keys(sites.value).length > 0) return '/hosts'
+    if (can('site_events')) return '/security-events'
     return '/account'
   }
 

@@ -97,7 +97,7 @@ async function loadStats() {
 }
 
 function connectWs() {
-  if (disposed || !auth.isLoggedIn || !auth.can('system.read')) return
+  if (disposed || !auth.isLoggedIn || !auth.can('system_read')) return
   const token = auth.accessToken
   if (!token) return
   const proto = location.protocol === 'https:' ? 'wss' : 'ws'

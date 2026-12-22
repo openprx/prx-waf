@@ -4,7 +4,7 @@
       <div class="flex items-center justify-between">
         <h2 class="text-xl font-semibold text-gray-800">{{ $t('nav.clusterQuotas') }}</h2>
         <div class="flex gap-2">
-          <button v-if="auth.can('system.admin')" @click="reconcile" :disabled="busy" class="btn-primary text-sm">Reconcile Outbox</button>
+          <button v-if="auth.can('system_admin')" @click="reconcile" :disabled="busy" class="btn-primary text-sm">Reconcile Outbox</button>
           <button @click="load" class="btn-secondary text-sm">{{ $t('common.refresh') }}</button>
         </div>
       </div>

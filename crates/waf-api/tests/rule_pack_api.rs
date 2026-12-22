@@ -143,6 +143,7 @@ fn admin() -> Extension<Claims> {
         username: "admin".to_owned(),
         role: "admin".to_owned(),
         exp: i64::MAX,
+        pwh: None,
     })
 }
 

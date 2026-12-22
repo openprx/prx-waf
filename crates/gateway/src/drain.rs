@@ -307,6 +307,28 @@ impl ConnectionRegistry {
     }
 }
 
+/// Pingora background service that invokes [`ConnectionRegistry::drain_and_record`]
+/// when the server enters graceful shutdown or zero-downtime upgrade handover.
+pub struct ConnectionDrainService {
+    pub connections: Arc<ConnectionRegistry>,
+    pub grace_period: Duration,
+}
+
+#[async_trait::async_trait]
+impl pingora_core::services::background::BackgroundService for ConnectionDrainService {
+    async fn start(&self, mut shutdown: pingora_core::server::ShutdownWatch) {
+        let _ = shutdown.changed().await;
+        let receipt = self.connections.drain_and_record(self.grace_period, None).await;
+        tracing::info!(
+            status = %receipt.status,
+            active_at_start = receipt.active_at_start,
+            remaining_at_end = receipt.remaining_at_end,
+            non_migratable_closed = receipt.non_migratable_closed,
+            "Completed graceful connection drain"
+        );
+    }
+}
+
 /// RAII guard that releases a connection slot and records its termination reason on drop.
 pub struct ConnectionGuard {
     registry: Arc<ConnectionRegistry>,

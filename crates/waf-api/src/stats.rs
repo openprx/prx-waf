@@ -29,14 +29,32 @@ pub async fn stats_overview(State(state): State<Arc<AppState>>) -> ApiResult<Jso
     let db_sites = usize::try_from(overview.hosts_count).unwrap_or(0);
     let effective_hosts_count = served_sites.max(db_sites);
 
-    let total_requests_live = state.total_requests();
-    let total_allowed = process.allowed_requests.max(window.allowed_requests);
-    let total_blocked = process.blocked_requests.max(window.blocked_requests);
+    let total_requests_live = process.total_requests.max(state.total_requests());
+    // Reconcile top-level totals from a single consistent window (never mix
+    // allowed from one window and blocked from another).
+    let (total_requests, total_allowed, total_blocked, window_scope) =
+        if window.total_requests >= process.total_requests {
+            (
+                window.allowed_requests + window.blocked_requests,
+                window.allowed_requests,
+                window.blocked_requests,
+                "window_24h",
+            )
+        } else {
+            (
+                process.allowed_requests + process.blocked_requests,
+                process.allowed_requests,
+                process.blocked_requests,
+                "process_live",
+            )
+        };
 
     Ok(Json(serde_json::json!({
         "success": true,
         "data": {
-            // Backward-compatible top-level fields backed by real gateway completions.
+            // Backward-compatible top-level fields backed by a single consistent window.
+            "window_scope": window_scope,
+            "total_requests": total_requests,
             "total_requests_db": window.total_requests,
             "total_requests_live": total_requests_live,
             "total_blocked": total_blocked,

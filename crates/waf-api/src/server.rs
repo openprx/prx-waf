@@ -20,7 +20,7 @@ use crate::authz::authorize;
 use crate::bot_patterns::{
     create_bot_pattern, delete_bot_pattern, list_bot_patterns, test_bot_pattern, update_bot_pattern,
 };
-use crate::cache_api::{cache_flush, cache_flush_host, cache_flush_key, cache_stats};
+use crate::cache_api::{cache_flush, cache_flush_host, cache_flush_key, cache_flush_tenant, cache_stats};
 use crate::cluster::{cluster_status, generate_join_token, get_cluster_node, list_cluster_nodes, remove_cluster_node};
 use crate::cluster_write::main_only_writes;
 use crate::crowdsec::{
@@ -423,6 +423,7 @@ fn protected_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
         // Cache flush
         .route("/api/cache", delete(cache_flush))
         .route("/api/cache/host/{host}", delete(cache_flush_host))
+        .route("/api/cache/tenant/{tenant_id}", delete(cache_flush_tenant))
         .route("/api/cache/key", delete(cache_flush_key))
         // Signed CRS rule packs (B03). The upload route takes a pack up to
         // the largest configurable size; the manager enforces the configured
@@ -439,7 +440,10 @@ fn protected_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/rule-packs/rollback", post(crate::rule_packs::rollback_rule_pack))
         .route("/api/rule-packs/canary/promote", post(crate::rule_packs::promote_canary))
         .route("/api/rule-packs/canary/abort", post(crate::rule_packs::abort_canary))
-        .route("/api/rule-packs/sources", post(crate::rule_packs::add_rule_pack_source))
+        .route(
+            "/api/rule-packs/sources",
+            get(crate::rule_packs::list_rule_pack_sources).post(crate::rule_packs::add_rule_pack_source),
+        )
         .route(
             "/api/rule-packs/sources/{name}",
             delete(crate::rule_packs::remove_rule_pack_source),

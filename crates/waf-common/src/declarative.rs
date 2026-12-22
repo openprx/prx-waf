@@ -285,10 +285,11 @@ const fn empty_conditions() -> Value {
     Value::Array(Vec::new())
 }
 
-/// The key of a site: its host name in lower case and its port.
+/// The key of a site: its canonical host name (lower-case, trailing DNS dot
+/// stripped) and its port.
 #[must_use]
 pub fn site_key(host: &str, port: u16) -> String {
-    format!("{}:{port}", host.trim().to_ascii_lowercase())
+    format!("{}:{port}", crate::net::canonicalize_route_host(host))
 }
 
 /// A site reference in canonical form: `*`, `code:<code>`, or `host:port`
@@ -303,7 +304,9 @@ pub fn site_ref(reference: &str) -> String {
         return format!("{CODE_PREFIX}{}", code.trim());
     }
     match reference.rsplit_once(':') {
-        Some((host, port)) if port.parse::<u16>().is_ok() => format!("{}:{port}", host.to_ascii_lowercase()),
+        Some((host, port)) if port.parse::<u16>().is_ok() => {
+            format!("{}:{port}", crate::net::canonicalize_route_host(host))
+        }
         _ => site_key(reference, default_port()),
     }
 }
@@ -458,7 +461,7 @@ impl std::fmt::Display for Kind {
 /// The site object of a site: the spec without its nested parts.
 fn site_value(site: &SiteSpec) -> Result<Value, String> {
     let mut site = site.clone();
-    site.host = site.host.trim().to_ascii_lowercase();
+    site.host = crate::net::canonicalize_route_host(&site.host);
     site.backends = None;
     site.rate_limits = None;
     site.api_policy = None;

@@ -115,6 +115,7 @@ fn admin(name: &str) -> Claims {
         username: name.to_owned(),
         role: "admin".to_owned(),
         exp: i64::MAX,
+        pwh: None,
     }
 }
 

@@ -608,6 +608,7 @@ mod tests {
                 Vec::new()
             },
             material: Ok((cert.pem(), key.serialize_pem())),
+            pinned: false,
         }
     }
 

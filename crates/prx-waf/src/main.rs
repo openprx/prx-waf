@@ -3337,28 +3337,33 @@ fn run_server(config: &AppConfig, taking_over: bool) -> anyhow::Result<()> {
     let http3_certs = http3_certificates(&config.http3, config.acme.enabled, cert_reloader.as_deref());
     let http3_enabled = http3_certs.is_some();
 
-    if let Some(h3_certs) = http3_certs {
+    let h3_service_template = config.http3.is_enabled().then(|| gateway::http3::Http3Service {
+        upstream_tls_verify: config.http3.upstream_tls_verify,
+        smuggling_detection: config.proxy.smuggling_detection,
+        // Same `[proxy.upstream_timeouts]` the Pingora path resolves below;
+        // the H3 forwarder maps it onto reqwest (see
+        // `UpstreamTimeouts::apply_to_reqwest`).
+        upstream_timeouts: gateway::UpstreamTimeouts::from_config(&config.proxy.upstream_timeouts),
+        // The same request head ceiling HTTP/2 enforces: h3 defaults to none.
+        max_head_bytes: config.proxy.http2.max_header_list_size_bytes,
+        // The same forwarding-header and content-coding rules as the
+        // Pingora path.
+        request_hygiene: gateway::RequestHygiene::from_config(&config.proxy),
+        // The site runtime the Pingora path below is given: the same pools,
+        // cache and response-phase detectors (docs/protocol-matrix.md).
+        lb_registry: Arc::clone(&lb_registry),
+        cache: response_cache.clone(),
+        response_checks: Arc::clone(&response_checks),
+        tunnel_registry: Some(Arc::clone(&api_state.tunnel_registry)),
+        connections: Some(Arc::clone(api_state.connections())),
+        ..gateway::http3::Http3Service::new(Arc::clone(&engine), Arc::clone(&router))
+    });
+    if let (Some(dyn_mgr), Some(h3_svc)) = (api_state.dynamic_listeners(), h3_service_template.as_ref()) {
+        dyn_mgr.set_h3_service(h3_svc.clone());
+    }
+
+    if let (Some(h3_certs), Some(h3_service)) = (http3_certs, h3_service_template) {
         let h3_listen = config.http3.listen_addr.clone();
-        let h3_service = gateway::http3::Http3Service {
-            upstream_tls_verify: config.http3.upstream_tls_verify,
-            smuggling_detection: config.proxy.smuggling_detection,
-            // Same `[proxy.upstream_timeouts]` the Pingora path resolves below;
-            // the H3 forwarder maps it onto reqwest (see
-            // `UpstreamTimeouts::apply_to_reqwest`).
-            upstream_timeouts: gateway::UpstreamTimeouts::from_config(&config.proxy.upstream_timeouts),
-            // The same request head ceiling HTTP/2 enforces: h3 defaults to none.
-            max_head_bytes: config.proxy.http2.max_header_list_size_bytes,
-            // The same forwarding-header and content-coding rules as the
-            // Pingora path.
-            request_hygiene: gateway::RequestHygiene::from_config(&config.proxy),
-            // The site runtime the Pingora path below is given: the same pools,
-            // cache and response-phase detectors (docs/protocol-matrix.md).
-            lb_registry: Arc::clone(&lb_registry),
-            cache: response_cache.clone(),
-            response_checks: Arc::clone(&response_checks),
-            tunnel_registry: Some(Arc::clone(&api_state.tunnel_registry)),
-            ..gateway::http3::Http3Service::new(Arc::clone(&engine), Arc::clone(&router))
-        };
         std::thread::spawn(move || {
             let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
                 Ok(rt) => rt,
@@ -3509,6 +3514,7 @@ fn run_server(config: &AppConfig, taking_over: bool) -> anyhow::Result<()> {
     proxy.lb_registry = lb_registry;
     proxy.cache = response_cache;
     proxy.tunnel_registry = Some(Arc::clone(&api_state.tunnel_registry));
+    proxy.connections = Some(Arc::clone(api_state.connections()));
     proxy.trust_proxy_headers = config.proxy.trust_proxy_headers;
     proxy.smuggling_detection = config.proxy.smuggling_detection;
 
@@ -3590,6 +3596,13 @@ fn run_server(config: &AppConfig, taking_over: bool) -> anyhow::Result<()> {
         );
     }
     server.add_service(proxy_service);
+    server.add_service(pingora_core::services::background::background_service(
+        "connection_drain",
+        gateway::drain::ConnectionDrainService {
+            connections: Arc::clone(api_state.connections()),
+            grace_period: std::time::Duration::from_secs(config.proxy.drain_timeout_secs),
+        },
+    ));
 
     info!("Proxy listening on {}", config.proxy.listen_addr);
     info!("Management API listening on {}", config.api.listen_addr);

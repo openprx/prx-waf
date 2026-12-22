@@ -105,6 +105,7 @@ fn admin(name: &str) -> (Claims, Access) {
         username: name.to_owned(),
         role: "admin".to_owned(),
         exp: i64::MAX,
+        pwh: None,
     };
     let grants = access_of(name, Some(Role::Admin), BTreeMap::new(), Permission::SitePolicyWrite);
     (claims, grants)

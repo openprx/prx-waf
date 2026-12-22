@@ -624,6 +624,9 @@ pub struct HostConfig {
     /// action `challenge` matches.
     #[serde(default, skip_serializing_if = "crate::challenge::ChallengeConfig::is_default")]
     pub challenge: crate::challenge::ChallengeConfig,
+    /// Owning tenant identifier for tenant-scoped caching and telemetry isolation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
 }
 
 /// Health probe transport for a load-balanced backend.
@@ -814,6 +817,7 @@ impl Default for HostConfig {
             backends: Vec::new(),
             rate_limit: crate::rate_limit::RateLimitConfig::default(),
             challenge: crate::challenge::ChallengeConfig::default(),
+            tenant_id: None,
         }
     }
 }

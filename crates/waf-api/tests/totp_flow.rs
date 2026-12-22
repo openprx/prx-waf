@@ -111,6 +111,7 @@ fn claims(user: &AdminUser) -> Extension<Claims> {
         username: user.username.clone(),
         role: user.role.clone(),
         exp: i64::MAX,
+        pwh: None,
     })
 }
 

@@ -731,6 +731,8 @@ pub struct GatewayCtx {
     /// `Option` test per chunk and behaves exactly as it did before the response
     /// phase existed.
     pub response_inspection: Option<crate::response::ResponseInspector>,
+    /// Active connection-drain slot held for the lifetime of this request/stream.
+    pub connection_guard: Option<crate::drain::ConnectionGuard>,
 }
 
 impl GatewayCtx {

@@ -43,11 +43,17 @@ impl Readiness {
             Ok(Ok(_))
         );
         let restore_in_progress = state.governance.restore_in_progress.load(Ordering::Acquire);
-        // `listeners_ready` defaults to `false` via `Default`, so treat it as
-        // ready unless explicitly cleared during startup (or once set). In
-        // production `main.rs` sets it once listeners bind; tests without
-        // listeners construct `Governance::default()` and check DB + rule pack.
-        let listeners_ready = state.governance.listeners_ready.load(Ordering::Acquire) || !restore_in_progress;
+        let dynamic_failed = state.governance.dynamic_listeners.as_ref().is_some_and(|mgr| {
+            let snap = mgr.snapshot();
+            matches!(snap.tls_status, gateway::dynamic_tls::ListenerStatus::BindFailed)
+                || matches!(snap.quic_status, gateway::dynamic_tls::ListenerStatus::BindFailed)
+        });
+        let listeners_ready = if state.governance.dynamic_listeners.is_some() {
+            state.governance.listeners_ready.load(Ordering::Acquire) && !dynamic_failed
+        } else {
+            // Standalone unit tests construct `Governance::default()` without listeners.
+            !restore_in_progress
+        };
         Self {
             db_ok,
             pack_ready: state.engine.rule_pack_ready(),

@@ -94,7 +94,7 @@ pub struct DynamicListenerManager {
     engine: Arc<WafEngine>,
     lb_registry: Arc<LoadBalancerRegistry>,
     connections: Arc<ConnectionRegistry>,
-    h3_service: Option<Http3Service>,
+    h3_service: RwLock<Option<Http3Service>>,
     tls: RwLock<ListenerSlot>,
     quic: RwLock<ListenerSlot>,
     start_lock: tokio::sync::Mutex<()>,
@@ -123,11 +123,17 @@ impl DynamicListenerManager {
             engine,
             lb_registry,
             connections,
-            h3_service,
+            h3_service: RwLock::new(h3_service),
             tls: RwLock::new(ListenerSlot::new(tls_addr, tls_bound_at_boot)),
             quic: RwLock::new(ListenerSlot::new(quic_addr, quic_bound_at_boot)),
             start_lock: tokio::sync::Mutex::new(()),
         }
+    }
+
+    /// Attach (or replace) the HTTP/3 service configuration used when dynamic
+    /// QUIC activation binds after the first certificate is loaded.
+    pub fn set_h3_service(&self, service: Http3Service) {
+        *self.h3_service.write() = Some(service);
     }
 
     /// Snapshot current listener bind state (used by certificate activation,
@@ -300,7 +306,7 @@ impl DynamicListenerManager {
     }
 
     fn bind_dynamic_quic(&self, addr: SocketAddr) -> Result<(), String> {
-        let Some(h3_service) = self.h3_service.clone() else {
+        let Some(h3_service) = self.h3_service.read().clone() else {
             return Err("HTTP/3 service configuration is not attached".to_owned());
         };
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -577,6 +583,7 @@ mod tests {
             kind: crate::cert_index::SourceKind::Store,
             bind: Vec::new(),
             material: Ok((cert.pem(), key_pair.serialize_pem())),
+            pinned: false,
         };
         store.apply(
             &crate::cert_index::Gathered {

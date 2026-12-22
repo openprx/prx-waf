@@ -365,6 +365,27 @@ pub async fn add_rule_pack_source(
     Ok(Json(json!({ "success": true, "data": source })))
 }
 
+/// `GET /api/rule-packs/sources`.
+pub async fn list_rule_pack_sources(State(state): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
+    let Some(manager) = state.engine.rule_pack_manager() else {
+        return Ok(Json(json!({
+            "success": true,
+            "data": {
+                "enabled": false,
+                "sources": [],
+            }
+        })));
+    };
+    let sources = manager.sources().await;
+    Ok(Json(json!({
+        "success": true,
+        "data": {
+            "enabled": true,
+            "sources": sources,
+        }
+    })))
+}
+
 /// `DELETE /api/rule-packs/sources/{name}`.
 pub async fn remove_rule_pack_source(
     State(state): State<Arc<AppState>>,

@@ -138,7 +138,7 @@ pub fn bucket(req_id: &str) -> u64 {
 
 /// A pack evaluated on a share of the traffic.
 pub struct CanarySlot {
-    pub slot: CrsSlot,
+    pub slot: Arc<CrsSlot>,
     pub split: CanarySplit,
 }
 
@@ -149,6 +149,15 @@ pub struct CanarySlot {
 pub struct RequestPolicyPin {
     pub slot: Arc<CrsSlot>,
     pub is_canary: bool,
+}
+
+impl std::fmt::Debug for RequestPolicyPin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RequestPolicyPin")
+            .field("digest", &self.slot.digest)
+            .field("is_canary", &self.is_canary)
+            .finish()
+    }
 }
 
 /// Response-phase CRS evaluator reading the live active and canary slots.

@@ -51,6 +51,15 @@ pub async fn cache_flush_host(State(state): State<Arc<AppState>>, Path(host): Pa
     (StatusCode::OK, Json(json!({ "flushed_host": host }))).into_response()
 }
 
+/// `DELETE /api/cache/tenant/{tenant_id}` — flush all entries belonging to one tenant.
+pub async fn cache_flush_tenant(
+    State(state): State<Arc<AppState>>,
+    Path(tenant_id): Path<String>,
+) -> impl IntoResponse {
+    state.cache.flush_tenant(&tenant_id).await;
+    (StatusCode::OK, Json(json!({ "flushed_tenant": tenant_id }))).into_response()
+}
+
 /// DELETE /api/cache/key — flush a specific cache key
 ///
 /// Query param: `?key=<encoded-key>`

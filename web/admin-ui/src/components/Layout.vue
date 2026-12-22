@@ -7,40 +7,40 @@
         <p class="text-xs text-gray-400">{{ $t('auth.adminPanel') }}</p>
       </div>
       <nav class="flex-1 px-3 py-4 space-y-1 overflow-y-auto">
-        <NavItem v-if="auth.can('system.read')" to="/dashboard" :icon="LayoutDashboard">{{ $t('nav.dashboard') }}</NavItem>
-        <NavItem v-if="auth.can('site.read')" to="/hosts" :icon="Globe">{{ $t('nav.hosts') }}</NavItem>
-        <NavItem v-if="auth.can('policy.read')" to="/ip-rules" :icon="Shield">{{ $t('nav.ipRules') }}</NavItem>
-        <NavItem v-if="auth.can('policy.read')" to="/url-rules" :icon="LinkIcon">{{ $t('nav.urlRules') }}</NavItem>
-        <NavItem v-if="auth.can('site.events')" to="/security-events" :icon="AlertTriangle">{{ $t('nav.securityEvents') }}</NavItem>
-        <NavItem v-if="auth.can('site.events')" to="/observations" :icon="Eye">{{ $t('nav.observations') }}</NavItem>
-        <NavItem v-if="auth.can('policy.read')" to="/semantic-tuning" :icon="SlidersHorizontal">{{ $t('nav.semanticTuning') }}</NavItem>
-        <NavItem v-if="auth.can('site.read')" to="/api-security" :icon="FileJson">{{ $t('nav.apiSecurity') }}</NavItem>
-        <NavItem v-if="auth.can('site.events')" to="/tuning" :icon="Lightbulb">{{ $t('nav.tuning') }}</NavItem>
-        <NavItem v-if="auth.can('policy.read')" to="/custom-rules" :icon="FileEdit">{{ $t('nav.customRules') }}</NavItem>
-        <NavItem v-if="auth.can('policy.read')" to="/certificates" :icon="Lock">{{ $t('nav.certificates') }}</NavItem>
-        <NavItem v-if="auth.can('site.read')" to="/cc-protection" :icon="ShieldCheck">{{ $t('nav.ccProtection') }}</NavItem>
-        <NavItem v-if="auth.can('site.read')" to="/challenge" :icon="ShieldAlert">{{ $t('nav.challenge') }}</NavItem>
-        <NavItem v-if="auth.can('system.admin')" to="/notifications" :icon="Bell">{{ $t('nav.notifications') }}</NavItem>
-        <NavItem v-if="auth.can('audit.read')" to="/audit-log" :icon="ScrollText">{{ $t('nav.auditLog') }}</NavItem>
-        <NavItem v-if="auth.can('policy.read')" to="/config-drift" :icon="GitCompare">{{ $t('nav.configDrift') }}</NavItem>
-        <NavItem v-if="auth.can('system.read')" to="/operations" :icon="Activity">{{ $t('nav.operations') }}</NavItem>
-        <NavItem v-if="auth.can('system.read')" to="/settings" :icon="Settings">{{ $t('nav.settings') }}</NavItem>
+        <NavItem v-if="auth.can('system_read')" to="/dashboard" :icon="LayoutDashboard">{{ $t('nav.dashboard') }}</NavItem>
+        <NavItem v-if="auth.can('site_read')" to="/hosts" :icon="Globe">{{ $t('nav.hosts') }}</NavItem>
+        <NavItem v-if="auth.can('site_read')" to="/ip-rules" :icon="Shield">{{ $t('nav.ipRules') }}</NavItem>
+        <NavItem v-if="auth.can('site_read')" to="/url-rules" :icon="LinkIcon">{{ $t('nav.urlRules') }}</NavItem>
+        <NavItem v-if="auth.can('site_events')" to="/security-events" :icon="AlertTriangle">{{ $t('nav.securityEvents') }}</NavItem>
+        <NavItem v-if="auth.can('site_events')" to="/observations" :icon="Eye">{{ $t('nav.observations') }}</NavItem>
+        <NavItem v-if="auth.can('system_read')" to="/semantic-tuning" :icon="SlidersHorizontal">{{ $t('nav.semanticTuning') }}</NavItem>
+        <NavItem v-if="auth.can('site_read')" to="/api-security" :icon="FileJson">{{ $t('nav.apiSecurity') }}</NavItem>
+        <NavItem v-if="auth.can('site_events')" to="/tuning" :icon="Lightbulb">{{ $t('nav.tuning') }}</NavItem>
+        <NavItem v-if="auth.can('site_read')" to="/custom-rules" :icon="FileEdit">{{ $t('nav.customRules') }}</NavItem>
+        <NavItem v-if="auth.can('site_read')" to="/certificates" :icon="Lock">{{ $t('nav.certificates') }}</NavItem>
+        <NavItem v-if="auth.can('site_read')" to="/cc-protection" :icon="ShieldCheck">{{ $t('nav.ccProtection') }}</NavItem>
+        <NavItem v-if="auth.can('site_read')" to="/challenge" :icon="ShieldAlert">{{ $t('nav.challenge') }}</NavItem>
+        <NavItem v-if="auth.can('system_admin')" to="/notifications" :icon="Bell">{{ $t('nav.notifications') }}</NavItem>
+        <NavItem v-if="auth.can('site_audit')" to="/audit-log" :icon="ScrollText">{{ $t('nav.auditLog') }}</NavItem>
+        <NavItem v-if="auth.can('policy_read')" to="/config-drift" :icon="GitCompare">{{ $t('nav.configDrift') }}</NavItem>
+        <NavItem v-if="auth.can('site_read')" to="/operations" :icon="Activity">{{ $t('nav.operations') }}</NavItem>
+        <NavItem v-if="auth.can('system_read')" to="/settings" :icon="Settings">{{ $t('nav.settings') }}</NavItem>
         <NavItem to="/account" :icon="UserCog">{{ $t('nav.account') }}</NavItem>
 
         <div class="pt-2 pb-1 px-3 text-xs font-semibold text-gray-500 uppercase tracking-wider">{{ $t('nav.access') }}</div>
-        <NavItem v-if="auth.can('access.admin')" to="/users" :icon="Users">{{ $t('nav.users') }}</NavItem>
-        <NavItem v-if="auth.can('access.read')" to="/teams" :icon="UsersRound">{{ $t('nav.teams') }}</NavItem>
-        <NavItem v-if="auth.can('system.admin')" to="/tenants" :icon="Building2">{{ $t('nav.tenants') }}</NavItem>
+        <NavItem v-if="auth.can('system_admin')" to="/users" :icon="Users">{{ $t('nav.users') }}</NavItem>
+        <NavItem v-if="auth.can('authenticated')" to="/teams" :icon="UsersRound">{{ $t('nav.teams') }}</NavItem>
+        <NavItem v-if="auth.can('system_admin')" to="/tenants" :icon="Building2">{{ $t('nav.tenants') }}</NavItem>
         <NavItem to="/approvals" :icon="Stamp">{{ $t('nav.approvals') }}</NavItem>
 
-        <template v-if="auth.can('system.read')">
+        <template v-if="auth.can('system_read')">
           <div class="pt-2 pb-1 px-3 text-xs font-semibold text-gray-500 uppercase tracking-wider">{{ $t('nav.extensions') }}</div>
           <NavItem to="/plugins" :icon="Cpu">{{ $t('nav.plugins') }}</NavItem>
           <NavItem to="/tunnels" :icon="Cable">{{ $t('nav.tunnels') }}</NavItem>
 
           <div class="pt-2 pb-1 px-3 text-xs font-semibold text-gray-500 uppercase tracking-wider">{{ $t('nav.cluster') }}</div>
           <NavItem to="/cluster" :icon="Network">{{ $t('nav.clusterOverview') }}</NavItem>
-          <NavItem v-if="auth.can('system.admin')" to="/cluster/tokens" :icon="Key">{{ $t('nav.clusterTokens') }}</NavItem>
+          <NavItem v-if="auth.can('system_admin')" to="/cluster/tokens" :icon="Key">{{ $t('nav.clusterTokens') }}</NavItem>
           <NavItem to="/cluster/sync" :icon="RefreshCw">{{ $t('nav.clusterSync') }}</NavItem>
           <NavItem to="/cluster/quotas" :icon="Gauge">{{ $t('nav.clusterQuotas') }}</NavItem>
 
@@ -50,11 +50,11 @@
           <NavItem to="/crowdsec-stats" :icon="BarChart3">{{ $t('nav.csStats') }}</NavItem>
         </template>
 
-        <template v-if="auth.can('policy.read') || auth.can('system.read')">
+        <template v-if="auth.can('policy_read')">
           <div class="pt-2 pb-1 px-3 text-xs font-semibold text-gray-500 uppercase tracking-wider">{{ $t('nav.rules') }}</div>
-          <NavItem v-if="auth.can('policy.read')" to="/bot-management" :icon="BotIcon">{{ $t('nav.botDetection') }}</NavItem>
-          <NavItem v-if="auth.can('policy.read')" to="/rules-management" :icon="ListChecks">{{ $t('nav.ruleManager') }}</NavItem>
-          <NavItem v-if="auth.can('system.read')" to="/rule-packs" :icon="Package">{{ $t('nav.rulePacks') }}</NavItem>
+          <NavItem to="/bot-management" :icon="BotIcon">{{ $t('nav.botDetection') }}</NavItem>
+          <NavItem to="/rules-management" :icon="ListChecks">{{ $t('nav.ruleManager') }}</NavItem>
+          <NavItem to="/rule-packs" :icon="Package">{{ $t('nav.rulePacks') }}</NavItem>
         </template>
       </nav>
       <div class="px-4 py-3 border-t border-gray-700 space-y-2">
