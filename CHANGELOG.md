@@ -238,7 +238,7 @@ In short:
 
 - **High: command injection behind long runs of shell prefixes, and behind
   some forms of them, passed the built-in command-injection detector
-  ([GHSA-j95r-j2pp-h2rr](https://github.com/openprx/prx-waf/security/advisories/GHSA-j95r-j2pp-h2rr)).**
+  ([GHSA-j95r-j2pp-h2rr](https://github.com/sylvode/waf/security/advisories/GHSA-j95r-j2pp-h2rr)).**
   0.3.2 read the prefixes a shell reads in front of a command (subshells,
   assignments, redirections and command-modifier words) only up to a limit on
   their number and length, and not in some of their forms. The detector now
@@ -247,7 +247,7 @@ In short:
 - **High: command injection behind a blank-padded separator, a
   command-running word or a brace-built command name passed the built-in
   command-injection detector
-  ([GHSA-4cx4-4c89-mmf7](https://github.com/openprx/prx-waf/security/advisories/GHSA-4cx4-4c89-mmf7)).**
+  ([GHSA-4cx4-4c89-mmf7](https://github.com/sylvode/waf/security/advisories/GHSA-4cx4-4c89-mmf7)).**
   The detector now recognises a command with a command-like argument behind
   a separator with blanks in front of it, reads past shell builtins, some
   shell keywords, and programs that execute their operands, and reads a
@@ -1367,7 +1367,7 @@ Upgrade steps:
 In short:
 
 - **High: incomplete fix for GHSA-m23v-3hrx-wjfr
-  ([GHSA-38f4-gh2w-97gp](https://github.com/openprx/prx-waf/security/advisories/GHSA-38f4-gh2w-97gp)).**
+  ([GHSA-38f4-gh2w-97gp](https://github.com/sylvode/waf/security/advisories/GHSA-38f4-gh2w-97gp)).**
   In 0.3.1 a command chained behind a value that holds an option, a quote or a
   second word passed the built-in command-injection detector, and the
   built-in detectors skipped request bodies over 64 KiB, so padding a body
@@ -1376,13 +1376,13 @@ In short:
   request body in every window, up to the new data limit.
 - **High: JSON-escaped payloads in query parameters, form fields, cookies and
   multipart fields bypassed the OWASP CRS and the built-in detectors
-  ([GHSA-pxqx-wh45-v4gq](https://github.com/openprx/prx-waf/security/advisories/GHSA-pxqx-wh45-v4gq)).**
+  ([GHSA-pxqx-wh45-v4gq](https://github.com/sylvode/waf/security/advisories/GHSA-pxqx-wh45-v4gq)).**
   An application that JSON-decodes such a value, as GraphQL does with
   `variables` in a query string, read a payload the rules never saw. Each such
   value is now also inspected with its JSON escapes decoded.
 - **High: backslash escapes in cookie values, which Python web frameworks
   decode, bypassed the OWASP CRS and the built-in detectors
-  ([GHSA-2wh9-2gw7-48fg](https://github.com/openprx/prx-waf/security/advisories/GHSA-2wh9-2gw7-48fg)).**
+  ([GHSA-2wh9-2gw7-48fg](https://github.com/sylvode/waf/security/advisories/GHSA-2wh9-2gw7-48fg)).**
   Django, Flask and other Python frameworks decode such escapes before the
   application reads a cookie, and some Python application servers join
   repeated `Cookie` lines differently from the WAF. Cookie values are now also
@@ -1390,13 +1390,13 @@ In short:
   `Cookie` line.
 - **High: multipart form fields in UTF-16 or UTF-32 bypassed the OWASP CRS
   command-injection rules
-  ([GHSA-hhfc-36w5-54gp](https://github.com/openprx/prx-waf/security/advisories/GHSA-hhfc-36w5-54gp)).**
+  ([GHSA-hhfc-36w5-54gp](https://github.com/sylvode/waf/security/advisories/GHSA-hhfc-36w5-54gp)).**
   The WAF read every field as its bytes, while common server frameworks decode
   a field by its declared character set. UTF-16 and UTF-32 fields are now
   decoded and inspected, and character sets the WAF cannot read safely are
   refused.
 - **High: OWASP CRS inspection of a request body had no CPU limit
-  ([GHSA-7r5f-8853-pfph](https://github.com/openprx/prx-waf/security/advisories/GHSA-7r5f-8853-pfph)).**
+  ([GHSA-7r5f-8853-pfph](https://github.com/sylvode/waf/security/advisories/GHSA-7r5f-8853-pfph)).**
   One unauthenticated request could cost seconds of CPU time. The CRS now
   works within a per-request budget and refuses a request that exceeds it, the
   body data it parses is limited to 1 MiB by default, and its regular
@@ -1433,7 +1433,7 @@ sent without a declared length. The comment in the shipped
 `configs/default.toml` also said that the CRS body processors stop at 64 KiB;
 they read up to the 10 MiB inspection ceiling. In 0.3.2 the detectors read
 the data of a request body in every window, up to the new data limit
-([GHSA-38f4-gh2w-97gp](https://github.com/openprx/prx-waf/security/advisories/GHSA-38f4-gh2w-97gp));
+([GHSA-38f4-gh2w-97gp](https://github.com/sylvode/waf/security/advisories/GHSA-38f4-gh2w-97gp));
 0.3.2 also corrects the comment, and the advisory now carries this correction.
 
 In detail:
@@ -1916,24 +1916,24 @@ In this section, in short:
 
 - **Critical: the shipped Docker Compose files exposed the database and shared
   key material
-  ([GHSA-pm33-pg4m-jx4j](https://github.com/openprx/prx-waf/security/advisories/GHSA-pm33-pg4m-jx4j)).**
+  ([GHSA-pm33-pg4m-jx4j](https://github.com/sylvode/waf/security/advisories/GHSA-pm33-pg4m-jx4j)).**
   They published PostgreSQL to the network with a known superuser password,
   and the cluster file gave every node the cluster CA key and every other
   node's key. The files are fixed; existing deployments must also migrate and
   rotate their secrets (see "Before you upgrade").
 - **High: a compromised cluster member could take over the cluster
-  ([GHSA-5mcq-3hc3-p674](https://github.com/openprx/prx-waf/security/advisories/GHSA-5mcq-3hc3-p674)).**
+  ([GHSA-5mcq-3hc3-p674](https://github.com/sylvode/waf/security/advisories/GHSA-5mcq-3hc3-p674)).**
   It could depose the Main and push its own rules to every node. A node now
   follows a Main only on a verifiable proof bound to the current run of the
   cluster.
 - **High: JSON and XML request bodies could bypass CRS and built-in detector
   inspection
-  ([GHSA-4rph-4m4c-76w9](https://github.com/openprx/prx-waf/security/advisories/GHSA-4rph-4m4c-76w9)).**
+  ([GHSA-4rph-4m4c-76w9](https://github.com/sylvode/waf/security/advisories/GHSA-4rph-4m4c-76w9)).**
   Bodies larger than one inspection window, and bodies read differently by
   the origin's parser, escaped part of the inspection. A JSON or XML body that
   cannot be fully inspected is now refused (`403`, rule `BODY-200002`).
 - **High: multipart bodies could bypass CRS upload and form inspection
-  ([GHSA-q2j8-mjr7-m7fm](https://github.com/openprx/prx-waf/security/advisories/GHSA-q2j8-mjr7-m7fm)).**
+  ([GHSA-q2j8-mjr7-m7fm](https://github.com/sylvode/waf/security/advisories/GHSA-q2j8-mjr7-m7fm)).**
   `filename*` and parameter-precedence differences, boundary handling and
   bodies larger than one inspection window let file names and fields escape
   the rules. Reported by [0xkalawy](https://github.com/0xkalawy). A multipart
@@ -1941,13 +1941,13 @@ In this section, in short:
   `BODY-200003`).
 - **High: common encodings and non-UTF-8 header bytes could evade the
   built-in detectors and the converted CRS rules
-  ([GHSA-m23v-3hrx-wjfr](https://github.com/openprx/prx-waf/security/advisories/GHSA-m23v-3hrx-wjfr)).**
+  ([GHSA-m23v-3hrx-wjfr](https://github.com/sylvode/waf/security/advisories/GHSA-m23v-3hrx-wjfr)).**
   Every header line is now inspected, and the command-injection, SQL
   injection, XSS, path-traversal and Node.js-injection signatures catch the
   evasions found.
 - **High: crafted requests could exhaust the proxy's CPU, and with HTTP/3
   enabled its memory
-  ([GHSA-m5x2-jcm9-8g9f](https://github.com/openprx/prx-waf/security/advisories/GHSA-m5x2-jcm9-8g9f)).**
+  ([GHSA-m5x2-jcm9-8g9f](https://github.com/sylvode/waf/security/advisories/GHSA-m5x2-jcm9-8g9f)).**
   The pattern detectors, the HTML analyser, the CRS evaluation and the HTTP/3
   listener now bound their work. The pattern detectors refuse a request they
   cannot finish within their new limits rather than let it through
@@ -1955,18 +1955,18 @@ In this section, in short:
   and CRS still decide the request.
 - **High: the response cache could store and serve private, partial or
   poisoned responses
-  ([GHSA-vcww-2xgg-wp4g](https://github.com/openprx/prx-waf/security/advisories/GHSA-vcww-2xgg-wp4g)).**
+  ([GHSA-vcww-2xgg-wp4g](https://github.com/sylvode/waf/security/advisories/GHSA-vcww-2xgg-wp4g)).**
   It was on for every site. It is now off unless it is enabled for listed
   sites, and it stores only responses that opt in to shared caching.
 - **Medium: with HTTP/3 enabled, the HTTP/3 front end followed upstream
   redirects and rewrote backslashes after inspection
-  ([GHSA-295w-pvvp-hxwr](https://github.com/openprx/prx-waf/security/advisories/GHSA-295w-pvvp-hxwr)).**
+  ([GHSA-295w-pvvp-hxwr](https://github.com/sylvode/waf/security/advisories/GHSA-295w-pvvp-hxwr)).**
   An origin with an open redirect let any client read internal services,
   cloud metadata endpoints included, and `\` in the path passed URL deny
   rules. Redirects are now relayed to the client, and a backslash in the path
   is refused with `400`.
 - **Medium: a client-supplied `Host` could corrupt the `/metrics` exposition
-  ([GHSA-hpcq-7m7v-mxr4](https://github.com/openprx/prx-waf/security/advisories/GHSA-hpcq-7m7v-mxr4)).**
+  ([GHSA-hpcq-7m7v-mxr4](https://github.com/sylvode/waf/security/advisories/GHSA-hpcq-7m7v-mxr4)).**
   One request could make every later scrape unparseable. The `host` label is
   now the configured host a request routed to.
 
@@ -3383,7 +3383,7 @@ In detail:
   image has ever had.** `HEALTHCHECK` is a Docker extension: the OCI image
   configuration reserves the `Healthcheck` key without defining it, buildkit
   exports OCI media types for every image result, and the field is dropped on
-  the way out. `ghcr.io/openprx/prx-waf:v0.2.119` was built from a Dockerfile
+  the way out. `ghcr.io/sylvode/waf:v0.2.119` was built from a Dockerfile
   that declared one, and the config under its
   `application/vnd.oci.image.index.v1+json` holds no healthcheck anywhere.
   Podman is blunter about the same mechanism and prints "HEALTHCHECK is not

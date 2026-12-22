@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ─────────────────────────────────────────────────────────────────────────────
-# PRX-WAF End-to-End HTTP/2 test
+# Sylvode WAF End-to-End HTTP/2 test
 #
 # `e2e-tls-termination.sh` proves the TLS listener terminates and inspects.
 # This proves the *other* protocol that listener now speaks. h2 was held back

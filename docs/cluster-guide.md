@@ -1,8 +1,8 @@
-# PRX-WAF Cluster Guide
+# Sylvode WAF Cluster Guide
 
 ## Overview
 
-PRX-WAF clustering enables multiple WAF instances to form a self-organizing mesh
+Sylvode WAF clustering enables multiple WAF instances to form a self-organizing mesh
 network. Nodes communicate over **QUIC** (TLS 1.3 mTLS) on port 16851.
 
 ```
@@ -593,7 +593,7 @@ significant. Reduce the rule set or increase node memory.
 
 ### Raft-lite Election
 
-PRX-WAF uses a simplified Raft election (no log replication — rules sync handles
+Sylvode WAF uses a simplified Raft election (no log replication — rules sync handles
 consistency separately):
 
 1. Workers run an election timer (random 150-300ms)

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ─────────────────────────────────────────────────────────────────────────────
-# PRX-WAF End-to-End TLS termination test
+# Sylvode WAF End-to-End TLS termination test
 #
 # Drives a real prx-waf process with a real HTTPS client and asserts the whole
 # chain `[proxy] listen_addr_tls` is supposed to close:

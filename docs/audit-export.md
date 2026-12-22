@@ -49,7 +49,7 @@ present in every row (`null` when empty), so CSV columns are stable.
 | `event.action` | `action` | `action` | `recommendation` | `action` |
 | `event.outcome` | `failure` for block, deny, challenge, drop, redirect; else `success` | same | `unknown` | `failure` for a status of 400 or more |
 | `event.risk_score` | — | — | `request_score` | — |
-| `observer.product`, `observer.type` | `PRX-WAF`, `waf` | same | same | same |
+| `observer.product`, `observer.type` | `Sylvode WAF`, `waf` | same | same | same |
 | `client.ip`, `source.ip` | `client_ip` | `client_ip` | `client_ip` | `ip_addr` |
 | `http.request.method` | `method` | `method` | — | — |
 | `http.request.id` | — | — | `req_id` | — |

@@ -16,7 +16,7 @@ What it owns:
     the bold `29H + N` in docs/metrics.md), from the manifest's `metrics` section,
     which the build takes from `waf_common::metrics::SERIES_*`;
   * every pinned-version example (`PRX_WAF_VERSION=vX.Y.Z`,
-    `ghcr.io/openprx/prx-waf:vX.Y.Z`, "a vX.Y.Z image") in README.md and
+    `ghcr.io/sylvode/waf:vX.Y.Z`, "a vX.Y.Z image") in README.md and
     docker-compose.yml, which follow the workspace version;
   * the CRS regression tables in tests/ftw/README.md (between
     `<!-- ftw-baseline:begin -->` and `<!-- ftw-baseline:end -->`), generated
@@ -71,7 +71,7 @@ FTW_MODES = [
 
 VERSION_PATTERNS = [
     re.compile(r"(PRX_WAF_VERSION=)v\d+\.\d+\.\d+"),
-    re.compile(r"(ghcr\.io/openprx/prx-waf:)v\d+\.\d+\.\d+"),
+    re.compile(r"(ghcr\.io/sylvode/waf:)v\d+\.\d+\.\d+"),
     re.compile(r"(\ba )v\d+\.\d+\.\d+( image\b)"),
 ]
 

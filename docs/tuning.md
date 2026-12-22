@@ -1,6 +1,6 @@
 # Assisted tuning: suggestions with evidence, applied on approval
 
-PRX-WAF can suggest tuning changes from what it has already recorded: the
+Sylvode WAF can suggest tuning changes from what it has already recorded: the
 security events (stored as redacted under `[privacy]`), the true- and
 false-positive labels operators put on them, and the API endpoint inventory
 (see `docs/api-security.md`). A suggestion is only a proposal. Nothing

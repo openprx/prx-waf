@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ─────────────────────────────────────────────────────────────────────────────
-# PRX-WAF End-to-End graceful-upgrade test
+# Sylvode WAF End-to-End graceful-upgrade test
 #
 # Replaces a running prx-waf with a second process while traffic is flowing, and
 # asserts the four properties that make that an upgrade rather than an outage:

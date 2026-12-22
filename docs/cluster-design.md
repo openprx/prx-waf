@@ -1,4 +1,4 @@
-# PRX-WAF Cluster Design Document
+# Sylvode WAF Cluster Design Document
 
 **Author:** David (AI CEO)
 **Date:** 2026-03-16

@@ -9,7 +9,7 @@
     "notes": "CRS-921230 (header_count:range gt 0), CRS-921250 (cookies equals), and CRS-931130 (off-domain ARGS URL host comparison) are compiled and enforced."
   },
   "buckets": {
-    "impl_bug": "Defect in PRX-WAF field extraction, operator, transform, or anomaly scoring — must be fixed with unit positive/negative tests.",
+    "impl_bug": "Defect in Sylvode WAF field extraction, operator, transform, or anomaly scoring — must be fixed with unit positive/negative tests.",
     "paranoia_scope": "Rule belongs to a higher paranoia level than the mode under test.",
     "intentional_policy": "Deliberate engine policy difference documented in docs/protocol-matrix.md or CRS architecture.",
     "harness": "Test harness transport or go-ftw stage mismatch, not an engine detection error."

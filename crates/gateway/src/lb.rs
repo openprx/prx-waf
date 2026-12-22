@@ -1,4 +1,4 @@
-//! Enhanced Load Balancer for PRX-WAF
+//! Enhanced Load Balancer for Sylvode WAF
 //!
 //! Strategies:
 //!   - **Round Robin** — default, equal distribution

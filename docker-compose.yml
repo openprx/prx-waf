@@ -38,7 +38,7 @@ services:
     security_opt:
       - no-new-privileges:true
 
-  # ── PRX-WAF ──────────────────────────────────────────────────────────────────
+  # ── Sylvode WAF ──────────────────────────────────────────────────────────────
   prx-waf:
     # The published multi-arch image (amd64 + arm64). It carries the same
     # binary the release tarballs do, cosign-signed and with SLSA provenance;
@@ -50,7 +50,7 @@ services:
     # To run your own build instead of the published one:
     #   cargo build --release
     #   docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
-    image: ghcr.io/openprx/prx-waf:${PRX_WAF_VERSION:-latest}
+    image: ghcr.io/sylvode/waf:${PRX_WAF_VERSION:-latest}
     container_name: prx-waf
     restart: unless-stopped
     depends_on:

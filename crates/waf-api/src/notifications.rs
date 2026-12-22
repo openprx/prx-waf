@@ -1009,8 +1009,8 @@ pub async fn test_notification(
     let payload = NotificationPayload {
         event_type: "test".into(),
         host_code: cfg.host_code.clone(),
-        title: "PRX-WAF Test Notification".into(),
-        message: "This is a test notification from PRX-WAF.".into(),
+        title: "Sylvode WAF Test Notification".into(),
+        message: "This is a test notification from Sylvode WAF.".into(),
         timestamp: Utc::now(),
     };
 
@@ -1046,7 +1046,7 @@ pub async fn replay_notification(
     let payload = NotificationPayload {
         event_type: log_row.event_type.clone(),
         host_code: cfg.host_code.clone(),
-        title: format!("PRX-WAF Replay: {}", log_row.event_type),
+        title: format!("Sylvode WAF Replay: {}", log_row.event_type),
         message: msg.clone(),
         timestamp: Utc::now(),
     };

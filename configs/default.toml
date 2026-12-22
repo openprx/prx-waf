@@ -753,13 +753,13 @@ cors_origins = []
 # max_missed_heartbeats = 3
 
 # ── Community Integration ─────────────────────────────────────────────────────
-# Share threat intelligence with the OpenPRX community network.
+# Share threat intelligence with the Sylvode community network.
 # Enable to report detected attacks and receive the community blocklist.
 # Run `prx-waf community enroll` first to obtain machine_id and api_key.
 #
 # [community]
 # enabled = false
-# server_url = "https://community.openprx.dev"
+# server_url = "https://community.sylvode.org"
 # api_key = ""           # Obtained from: prx-waf community enroll
 # machine_id = ""        # Obtained from: prx-waf community enroll
 # public_key = ""        # Ed25519 hex (64 chars). If set but invalid, init is refused.

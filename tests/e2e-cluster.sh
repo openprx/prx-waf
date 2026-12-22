@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ─────────────────────────────────────────────────────────────────────────────
-# PRX-WAF End-to-End Cluster Test
+# Sylvode WAF End-to-End Cluster Test
 #
 # Spins up a 3-node cluster (1 main + 2 workers) using docker-compose.cluster.yml,
 # then verifies:
@@ -353,7 +353,7 @@ trap cleanup EXIT
 
 # ── Pre-flight checks ─────────────────────────────────────────────────────────
 
-log "=== PRX-WAF Cluster E2E Test ==="
+log "=== Sylvode WAF Cluster E2E Test ==="
 log ""
 
 if [ ! -f "target/release/prx-waf" ]; then

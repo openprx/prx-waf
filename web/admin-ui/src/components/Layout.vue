@@ -3,7 +3,7 @@
     <!-- Sidebar -->
     <aside class="w-64 bg-gray-900 text-white flex flex-col">
       <div class="px-6 py-4 border-b border-gray-700">
-        <h1 class="text-lg font-bold text-white">PRX-WAF</h1>
+        <h1 class="text-lg font-bold text-white">Sylvode WAF</h1>
         <p class="text-xs text-gray-400">{{ $t('auth.adminPanel') }}</p>
       </div>
       <nav class="flex-1 px-3 py-4 space-y-1 overflow-y-auto">

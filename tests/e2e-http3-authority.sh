@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ─────────────────────────────────────────────────────────────────────────────
-# PRX-WAF End-to-End HTTP/3 routing test
+# Sylvode WAF End-to-End HTTP/3 routing test
 #
 # Drives a real prx-waf process with a real HTTP/3 client (curl over QUIC) and
 # asserts the two properties the H3 route resolver has to hold at once:

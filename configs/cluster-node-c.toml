@@ -1,4 +1,4 @@
-# PRX-WAF Cluster Node C — Worker 2
+# Sylvode WAF Cluster Node C — Worker 2
 # Used with docker-compose.cluster.yml
 # Requires pre-generated certs in the cluster_certs volume (run cert-init first).
 

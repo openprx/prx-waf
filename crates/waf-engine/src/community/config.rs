@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 pub struct CommunityConfig {
     /// Enable community threat intelligence sharing.
     pub enabled: bool,
-    /// Community server base URL (e.g. `https://community.openprx.dev`).
+    /// Community server base URL (e.g. `https://community.sylvode.org`).
     #[serde(default = "default_server_url")]
     pub server_url: String,
     /// API key obtained during machine enrollment.
@@ -48,7 +48,7 @@ impl Default for CommunityConfig {
 }
 
 fn default_server_url() -> String {
-    "https://community.openprx.dev".to_string()
+    "https://community.sylvode.org".to_string()
 }
 
 const fn default_batch_size() -> usize {

@@ -392,12 +392,12 @@ fn cert_expiry_event(
     let expiry = not_after.format("%Y-%m-%d %H:%M:%S UTC");
     let (title, lead) = if days_left < 0 {
         (
-            format!("[PRX-WAF] Certificate EXPIRED: {domain}"),
+            format!("[Sylvode WAF] Certificate EXPIRED: {domain}"),
             format!("The TLS certificate for {domain} expired {} day(s) ago.", -days_left),
         )
     } else {
         (
-            format!("[PRX-WAF] Certificate expires in {days_left}d: {domain}"),
+            format!("[Sylvode WAF] Certificate expires in {days_left}d: {domain}"),
             format!("The TLS certificate for {domain} expires in {days_left} day(s)."),
         )
     };
@@ -473,12 +473,12 @@ pub fn spawn_backend_health_monitor(
 fn backend_health_event(host_code: &str, addr: &str, healthy: bool) -> NotificationEvent {
     let (title, body) = if healthy {
         (
-            format!("[PRX-WAF] Backend recovered: {addr}"),
+            format!("[Sylvode WAF] Backend recovered: {addr}"),
             format!("Upstream backend {addr} for host {host_code} is reachable again."),
         )
     } else {
         (
-            format!("[PRX-WAF] Backend DOWN: {addr}"),
+            format!("[Sylvode WAF] Backend DOWN: {addr}"),
             format!(
                 "Upstream backend {addr} for host {host_code} failed its health check and has been \
                  taken out of rotation."

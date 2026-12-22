@@ -54,7 +54,7 @@ EXPOSE 80 443 9527
 # checked against a published image: HEALTHCHECK is a Docker extension, the OCI
 # image configuration only *reserves* the `Healthcheck` key without defining it,
 # and buildkit exports OCI media types for every image result by default. The
-# manifest at ghcr.io/openprx/prx-waf is an
+# manifest at ghcr.io/sylvode/waf is an
 # application/vnd.oci.image.index.v1+json and no config under it has ever held a
 # healthcheck; podman says the same thing out loud ("HEALTHCHECK is not
 # supported for OCI image format and will be ignored"). The one escape hatch,

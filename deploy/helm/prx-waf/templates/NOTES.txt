@@ -1,4 +1,4 @@
-PRX-WAF {{ .Chart.AppVersion }} is deployed as release {{ .Release.Name }}.
+Sylvode WAF {{ .Chart.AppVersion }} is deployed as release {{ .Release.Name }}.
 
 {{- if .Values.cluster.enabled }}
 Topology: Main {{ include "prx-waf.fullname" . }}-main-0 and {{ .Values.cluster.workers }} workers.

@@ -1,13 +1,13 @@
 apiVersion: v2
 name: prx-waf
-description: PRX-WAF, a Pingora-based web application firewall, as a standalone node or a Main with workers
+description: Sylvode WAF, a Pingora-based web application firewall, as a standalone node or a Main with workers
 type: application
 # The chart's own version; appVersion is the image tag deployed by default.
 version: 0.1.0
 appVersion: "0.4.1"
 home: https://sylvode.org
 sources:
-  - https://github.com/openprx/prx-waf
+  - https://github.com/sylvode/waf
 maintainers:
   - name: Sylvode LLC
     email: info@sylvode.org

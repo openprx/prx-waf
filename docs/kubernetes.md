@@ -1,6 +1,6 @@
 # Kubernetes: the Helm chart
 
-`deploy/helm/prx-waf` installs PRX-WAF on Kubernetes as one standalone node or
+`deploy/helm/prx-waf` installs Sylvode WAF on Kubernetes as one standalone node or
 as a Main with workers (the cluster model of `docs/cluster-guide.md`). It is a
 chart for the WAF as a reverse proxy in front of your services. **It is not an
 Ingress Controller**: it does not read `Ingress` or `Gateway` objects. Sites
@@ -203,7 +203,7 @@ spec:
   project: default
   destination: { server: https://kubernetes.default.svc, namespace: waf }
   sources:
-    - repoURL: https://github.com/openprx/prx-waf
+    - repoURL: https://github.com/sylvode/waf
       targetRevision: v0.4.0
       path: deploy/helm/prx-waf
       helm:

@@ -101,7 +101,7 @@ export default {
     botDetection: '봇 탐지',
   },
   common: {
-    upgradeAvailable: 'A newer version of PRX-WAF is running. Reload to refresh the console.',
+    upgradeAvailable: 'A newer version of Sylvode WAF is running. Reload to refresh the console.',
     reloadNow: 'Reload now',
     save: '저장',
     cancel: '취소',
@@ -149,7 +149,7 @@ export default {
     username: '사용자 이름',
     password: '비밀번호',
     loginButton: '로그인',
-    loginTitle: 'PRX-WAF 관리자',
+    loginTitle: 'Sylvode WAF 관리자',
     loginSubtitle: '웹 애플리케이션 방화벽',
     invalidCredentials: '인증 정보가 올바르지 않습니다',
     signingIn: '로그인 중...',

@@ -1,4 +1,4 @@
-# CLAUDE.md — prx-waf Rust Production Code Standards
+# CLAUDE.md — Sylvode WAF Rust Production Code Standards
 
 ## Rust Edition: 2024
 

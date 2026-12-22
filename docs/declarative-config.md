@@ -1,7 +1,7 @@
 # Declarative configuration
 
 `prx-waf apply`, `prx-waf diff` and `prx-waf export` keep the configuration of
-a running PRX-WAF in files, so it can live in Git, be reviewed as a pull
+a running Sylvode WAF in files, so it can live in Git, be reviewed as a pull
 request and be put back after a change made by hand. They cover:
 
 | List | What it holds |

@@ -1,13 +1,13 @@
 # Security Policy
 
-prx-waf is a web application firewall. A flaw in it is not just a flaw in one
+Sylvode WAF is a web application firewall. A flaw in it is not just a flaw in one
 service — it is a flaw in whatever that service was supposed to protect. We
 treat security reports as the highest-priority work in the project and we
 commit to the response times below.
 
 ## Supported Versions
 
-prx-waf is pre-1.0. Security fixes land on `next`, the development branch, and
+Sylvode WAF is pre-1.0. Security fixes land on `next`, the development branch, and
 ship as a new patch release of the current minor series, promoted to `main`
 and tagged there like any other release. When `next` holds unreleased work
 that cannot ship yet, the fix is cherry-picked onto a `hotfix/<version>`
@@ -32,7 +32,7 @@ problem.**
 Report privately through one of two channels. GitHub Security Advisories is
 preferred:
 
-**https://github.com/openprx/prx-waf/security/advisories/new**
+**https://github.com/sylvode/waf/security/advisories/new**
 
 This creates a private thread visible only to you and the maintainers.
 
@@ -78,18 +78,18 @@ already have one, tell us the ID and we will reference it.
 
 ### In scope
 
-Anything that lets an attacker get past prx-waf, take it over, or take it down:
+Anything that lets an attacker get past Sylvode WAF, take it over, or take it down:
 
-- **Detection bypass / evasion** — a request that carries a payload prx-waf
+- **Detection bypass / evasion** — a request that carries a payload Sylvode WAF
   ships a rule for (SQLi, XSS, RCE, path traversal, SSTI, LDAP injection, …)
   but is not detected. This is the flagship class for a WAF; we want these.
   Include the exact request and the rule you expected to fire.
 - **Request smuggling, parser differentials, or normalisation gaps** between
-  prx-waf and common upstreams that let a payload reach the origin unfiltered.
+  Sylvode WAF and common upstreams that let a payload reach the origin unfiltered.
 - **Authentication or authorisation flaws** in the admin API (`waf-api`) or the
   admin UI — session handling, token validation, privilege escalation between
   roles, IDOR on tenant-scoped resources.
-- **Injection into prx-waf itself** — SQL injection in the storage layer,
+- **Injection into Sylvode WAF itself** — SQL injection in the storage layer,
   command injection, unsafe deserialisation, template injection in rules.
 - **Remote crash or unbounded resource consumption** triggered by a single
   well-formed request (an algorithmic-complexity bug, a regex that backtracks
@@ -124,7 +124,7 @@ you, but it will not receive a CVE or credit.
   are merely not preferred, lack of rate limiting on an unauthenticated
   read-only endpoint. Show the impact and it becomes in scope.
 - **Vulnerabilities in third-party dependencies with no reachable path in
-  prx-waf.** Report those upstream; open a normal public issue here so we can
+  Sylvode WAF.** Report those upstream; open a normal public issue here so we can
   bump the dependency. Our `cargo audit` / `cargo deny` gate already tracks
   advisories.
 - **Automated scanner output without a working proof of concept**, or reports
@@ -155,7 +155,7 @@ data belonging to anyone else; you do not degrade service for other users; and
 you keep the finding private until the coordinated disclosure date or 90 days,
 whichever comes first.
 
-This safe harbor covers what the prx-waf maintainers can authorise. It does not
+This safe harbor covers what the Sylvode WAF maintainers can authorise. It does not
 override the terms of any third party whose systems you test, and it does not
 authorise you to break the law.
 

@@ -77,7 +77,7 @@ fn attack_event(host_code: &str, client_ip: &str, method: &str, path: &str, rule
         NotificationEventKind::AttackDetected,
         Some(host_code.to_owned()),
         host_code,
-        &format!("[PRX-WAF] Attack blocked on {host_code}"),
+        &format!("[Sylvode WAF] Attack blocked on {host_code}"),
         &attack_message(host_code, client_ip, method, path, rule_name),
     )
 }

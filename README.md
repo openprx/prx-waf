@@ -1,15 +1,15 @@
-# PRX-WAF
+# Sylvode WAF
 
 > High-performance WAF built on Pingora
 
 <!-- Badges placeholder -->
-[![CI](https://github.com/openprx/prx-waf/actions/workflows/ci.yml/badge.svg?branch=next)](https://github.com/openprx/prx-waf/actions/workflows/ci.yml)
-[![Sec Audit](https://github.com/openprx/prx-waf/actions/workflows/sec-audit.yml/badge.svg?branch=next)](https://github.com/openprx/prx-waf/actions/workflows/sec-audit.yml)
+[![CI](https://github.com/sylvode/waf/actions/workflows/ci.yml/badge.svg?branch=next)](https://github.com/sylvode/waf/actions/workflows/ci.yml)
+[![Sec Audit](https://github.com/sylvode/waf/actions/workflows/sec-audit.yml/badge.svg?branch=next)](https://github.com/sylvode/waf/actions/workflows/sec-audit.yml)
 ![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)
 ![Rust](https://img.shields.io/badge/rust-2024--edition-orange)
 ![PostgreSQL](https://img.shields.io/badge/postgresql-16%2B-blue)
 
-PRX-WAF is a production-ready Web Application Firewall proxy built on [Pingora](https://github.com/cloudflare/pingora) (Cloudflare's Rust HTTP proxy library). It combines multi-phase attack detection, a Rhai scripting engine, ModSecurity rule support, CrowdSec integration, and a Vue 3 admin UI into a single deployable binary. A few features exist in the code but do not act on traffic yet; [Feature status](#feature-status) lists them.
+Sylvode WAF is a production-ready Web Application Firewall proxy built on [Pingora](https://github.com/cloudflare/pingora) (Cloudflare's Rust HTTP proxy library). It combines multi-phase attack detection, a Rhai scripting engine, ModSecurity rule support, CrowdSec integration, and a Vue 3 admin UI into a single deployable binary. A few features exist in the code but do not act on traffic yet; [Feature status](#feature-status) lists them.
 
 ---
 
@@ -39,7 +39,7 @@ PRX-WAF is a production-ready Web Application Firewall proxy built on [Pingora](
 - **Real-time WebSocket monitoring** — live traffic stats and security event stream
 - **Notification system** — Email (SMTP), Webhook, Telegram alerts
 - **AES-256-GCM encryption at rest** — sensitive config values (API keys, passwords) encrypted in PostgreSQL
-- **Docker & systemd deployment** — signed multi-arch images on `ghcr.io/openprx/prx-waf`, Docker Compose files and systemd unit examples included
+- **Docker & systemd deployment** — signed multi-arch images on `ghcr.io/sylvode/waf`, Docker Compose files and systemd unit examples included
 
 ### What this build enforces
 
@@ -79,11 +79,11 @@ These are the CRS rules this build compiles, not a count of every detection: the
 ### Docker Compose
 
 Every tagged release publishes a multi-arch (`linux/amd64` + `linux/arm64`)
-image to `ghcr.io/openprx/prx-waf`, so nothing is compiled here.
+image to `ghcr.io/sylvode/waf`, so nothing is compiled here.
 
 ```bash
-git clone https://github.com/openprx/prx-waf
-cd prx-waf
+git clone https://github.com/sylvode/waf
+cd waf
 
 # Configure secrets in one place: copy the template and fill it in.
 cp .env.example .env
@@ -96,7 +96,7 @@ cp .env.example .env
 # Upgrading an existing database volume? The new passwords do not change it by
 # themselves: follow the upgrade steps in .env.example first.
 
-docker compose up -d          # pulls ghcr.io/openprx/prx-waf:latest
+docker compose up -d          # pulls ghcr.io/sylvode/waf:latest
 
 # Admin UI: http://localhost:16827  (docker-compose.yml maps host 16827 -> container 9527)
 # Default credentials: admin / <ADMIN_PASSWORD, or the random one printed to the
@@ -128,11 +128,11 @@ there is no long-lived signing key — and carries SLSA build provenance. Verify
 before you run it:
 
 ```bash
-cosign verify ghcr.io/openprx/prx-waf:v0.4.1 \
-  --certificate-identity-regexp '^https://github\.com/openprx/prx-waf/\.github/workflows/release\.yml@refs/tags/v.*$' \
+cosign verify ghcr.io/sylvode/waf:v0.4.1 \
+  --certificate-identity-regexp '^https://github\.com/sylvode/waf/\.github/workflows/release\.yml@refs/tags/v.*$' \
   --certificate-oidc-issuer 'https://token.actions.githubusercontent.com'
 
-gh attestation verify oci://ghcr.io/openprx/prx-waf:v0.4.1 --repo openprx/prx-waf
+gh attestation verify oci://ghcr.io/sylvode/waf:v0.4.1 --repo sylvode/waf
 ```
 
 To run your own build instead of the published image:
@@ -160,8 +160,8 @@ binary at compile time, and a checkout ships that directory empty.
 
 ```bash
 # Clone
-git clone https://github.com/openprx/prx-waf
-cd prx-waf
+git clone https://github.com/sylvode/waf
+cd waf
 
 # Build release binary
 cargo build --release
@@ -563,7 +563,7 @@ The enforced rules are the OWASP CRS pack (YAML) and the operator-managed rules 
 
 | Format | Extension | Description |
 |--------|-----------|-------------|
-| YAML | `.yaml`, `.yml` | Native PRX-WAF format |
+| YAML | `.yaml`, `.yml` | Native Sylvode WAF format |
 | ModSecurity | `.conf` | SecRule directives (basic subset) |
 | JSON | `.json` | JSON array of rule objects |
 
@@ -632,7 +632,7 @@ Built-in rules are compiled into the binary and loaded automatically (configurab
 
 ## Architecture
 
-PRX-WAF is organized as a 7-crate Cargo workspace:
+Sylvode WAF is organized as a 7-crate Cargo workspace:
 
 ```
 prx-waf/
@@ -960,13 +960,13 @@ Every parser reachable from a request is fuzzed with [cargo-fuzz](https://github
 
 ## Links
 
-- [Documentation](https://docs.openprx.dev/en/prx-waf/) — Full PRX-WAF documentation (10 languages)
-- [Community](https://community.openprx.dev) — OpenPRX community forum
-- [OpenPRX](https://openprx.dev) — Project homepage
+- [Documentation](https://docs.sylvode.org/waf/) — Full Sylvode WAF documentation (10 languages)
+- [Community](https://community.sylvode.org) — Sylvode community forum
+- [Sylvode](https://sylvode.org) — Project homepage
 
 ## Security
 
-Report vulnerabilities privately through [GitHub Security Advisories](https://github.com/openprx/prx-waf/security/advisories/new) (preferred) or to soc@sylvode.org. Do not open a public issue. See [SECURITY.md](SECURITY.md) for the disclosure process and response times.
+Report vulnerabilities privately through [GitHub Security Advisories](https://github.com/sylvode/waf/security/advisories/new) (preferred) or to soc@sylvode.org. Do not open a public issue. See [SECURITY.md](SECURITY.md) for the disclosure process and response times.
 
 ## License
 

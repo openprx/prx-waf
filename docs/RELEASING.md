@@ -302,7 +302,7 @@ Release is marked as a pre-release.
 | `gate`     | Verifies tag == workspace version, then `cargo fmt --check`, `clippy` (`-D warnings`), `cargo test --workspace --all-features`. Nothing is published if this fails.  |
 | `build`    | Matrix over `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`. Downloads the UI artifact, `cargo build --release --locked -p prx-waf`, strips, tars.        |
 | `publish`  | SBOM, checksums, cosign signatures, SLSA provenance, GitHub Release.                                                                                                 |
-| `publish-image` | Unpacks the same tarballs into a multi-arch image, pushes it to `ghcr.io/openprx/prx-waf`, signs and attests it.                                               |
+| `publish-image` | Unpacks the same tarballs into a multi-arch image, pushes it to `ghcr.io/sylvode/waf`, signs and attests it.                                               |
 
 Published assets, per release:
 
@@ -312,8 +312,8 @@ prx-waf-<version>-aarch64-unknown-linux-gnu.tar.gz       (+ .sig, .pem)
 prx-waf-<version>-sbom.cdx.json                          (+ .sig, .pem)
 SHA256SUMS                                               (+ .sig, .pem)
 
-ghcr.io/openprx/prx-waf:v<version>                       (linux/amd64 + linux/arm64)
-ghcr.io/openprx/prx-waf:latest                           (stable releases only)
+ghcr.io/sylvode/waf:v<version>                       (linux/amd64 + linux/arm64)
+ghcr.io/sylvode/waf:latest                           (stable releases only)
 ```
 
 Each tarball unpacks to `prx-waf-<version>-<target>/` containing the stripped
@@ -379,7 +379,7 @@ assets from the release page:
 ```bash
 VERSION=0.2.28
 TARGET=x86_64-unknown-linux-gnu
-BASE="https://github.com/openprx/prx-waf/releases/download/v${VERSION}"
+BASE="https://github.com/sylvode/waf/releases/download/v${VERSION}"
 
 curl -fLO "${BASE}/prx-waf-${VERSION}-${TARGET}.tar.gz"
 curl -fLO "${BASE}/prx-waf-${VERSION}-${TARGET}.tar.gz.sig"
@@ -405,7 +405,7 @@ pipeline produced it.
 cosign verify-blob \
   --certificate "prx-waf-${VERSION}-${TARGET}.tar.gz.pem" \
   --signature   "prx-waf-${VERSION}-${TARGET}.tar.gz.sig" \
-  --certificate-identity-regexp '^https://github\.com/openprx/prx-waf/\.github/workflows/release\.yml@refs/tags/v.*$' \
+  --certificate-identity-regexp '^https://github\.com/sylvode/waf/\.github/workflows/release\.yml@refs/tags/v.*$' \
   --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
   "prx-waf-${VERSION}-${TARGET}.tar.gz"
 ```
@@ -418,7 +418,7 @@ The same command works for `SHA256SUMS` and the SBOM; swap the three filenames.
 **c. Build provenance (SLSA)**
 
 ```bash
-gh attestation verify "prx-waf-${VERSION}-${TARGET}.tar.gz" --repo openprx/prx-waf
+gh attestation verify "prx-waf-${VERSION}-${TARGET}.tar.gz" --repo sylvode/waf
 ```
 
 This proves which workflow, which commit, and which runner produced the file.
@@ -557,27 +557,27 @@ somewhere else one release from now, and the digest is the only thing a
 signature can be pinned to.
 
 ```bash
-docker pull "ghcr.io/openprx/prx-waf:v${VERSION}"
+docker pull "ghcr.io/sylvode/waf:v${VERSION}"
 
 # cosign v2.x as shown. On cosign v3 add --new-bundle-format=false (see below).
-cosign verify "ghcr.io/openprx/prx-waf:v${VERSION}" \
-  --certificate-identity-regexp '^https://github\.com/openprx/prx-waf/\.github/workflows/release\.yml@refs/tags/v.*$' \
+cosign verify "ghcr.io/sylvode/waf:v${VERSION}" \
+  --certificate-identity-regexp '^https://github\.com/sylvode/waf/\.github/workflows/release\.yml@refs/tags/v.*$' \
   --certificate-oidc-issuer 'https://token.actions.githubusercontent.com'
 
 # SBOM attestation (CycloneDX predicate, same document as the release asset)
-cosign verify-attestation --type cyclonedx "ghcr.io/openprx/prx-waf:v${VERSION}" \
-  --certificate-identity-regexp '^https://github\.com/openprx/prx-waf/\.github/workflows/release\.yml@refs/tags/v.*$' \
+cosign verify-attestation --type cyclonedx "ghcr.io/sylvode/waf:v${VERSION}" \
+  --certificate-identity-regexp '^https://github\.com/sylvode/waf/\.github/workflows/release\.yml@refs/tags/v.*$' \
   --certificate-oidc-issuer 'https://token.actions.githubusercontent.com'
 
 # Build provenance
-gh attestation verify "oci://ghcr.io/openprx/prx-waf:v${VERSION}" --repo openprx/prx-waf
+gh attestation verify "oci://ghcr.io/sylvode/waf:v${VERSION}" --repo sylvode/waf
 
 # Both architectures present in one manifest list
-docker buildx imagetools inspect "ghcr.io/openprx/prx-waf:v${VERSION}"
+docker buildx imagetools inspect "ghcr.io/sylvode/waf:v${VERSION}"
 
 # And it runs. `latest` must not have moved for a pre-release.
-docker run --rm "ghcr.io/openprx/prx-waf:v${VERSION}" /usr/local/bin/prx-waf --version
-docker buildx imagetools inspect ghcr.io/openprx/prx-waf:latest --format '{{.Manifest.Digest}}'
+docker run --rm "ghcr.io/sylvode/waf:v${VERSION}" /usr/local/bin/prx-waf --version
+docker buildx imagetools inspect ghcr.io/sylvode/waf:latest --format '{{.Manifest.Digest}}'
 ```
 
 **cosign version.** The release images are signed with cosign v2.x
@@ -590,13 +590,13 @@ even though nothing is wrong with the image. Add `--new-bundle-format=false` to
 each; cosign v3 prints a deprecation notice for the flag, which is expected:
 
 ```bash
-cosign verify "ghcr.io/openprx/prx-waf:v${VERSION}" --new-bundle-format=false \
-  --certificate-identity-regexp '^https://github\.com/openprx/prx-waf/\.github/workflows/release\.yml@refs/tags/v.*$' \
+cosign verify "ghcr.io/sylvode/waf:v${VERSION}" --new-bundle-format=false \
+  --certificate-identity-regexp '^https://github\.com/sylvode/waf/\.github/workflows/release\.yml@refs/tags/v.*$' \
   --certificate-oidc-issuer 'https://token.actions.githubusercontent.com'
 
 cosign verify-attestation --type cyclonedx --new-bundle-format=false \
-  "ghcr.io/openprx/prx-waf:v${VERSION}" \
-  --certificate-identity-regexp '^https://github\.com/openprx/prx-waf/\.github/workflows/release\.yml@refs/tags/v.*$' \
+  "ghcr.io/sylvode/waf:v${VERSION}" \
+  --certificate-identity-regexp '^https://github\.com/sylvode/waf/\.github/workflows/release\.yml@refs/tags/v.*$' \
   --certificate-oidc-issuer 'https://token.actions.githubusercontent.com'
 ```
 

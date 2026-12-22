@@ -41,7 +41,7 @@ static LONG_VERSION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     )
 });
 
-/// PRX-WAF — High-performance Pingora-based Web Application Firewall
+/// Sylvode WAF — High-performance Pingora-based Web Application Firewall
 #[derive(Parser, Debug)]
 #[command(name = "prx-waf", version = LONG_VERSION.as_str(), about)]
 struct Cli {
@@ -645,7 +645,7 @@ fn main() -> anyhow::Result<()> {
             .init();
     }
 
-    info!("PRX-WAF v{}", env!("CARGO_PKG_VERSION"));
+    info!("Sylvode WAF v{}", env!("CARGO_PKG_VERSION"));
 
     // Distinguish "no config file" (safe to default) from "config exists but is
     // broken" (must be a hard failure). A parse/validation error is never

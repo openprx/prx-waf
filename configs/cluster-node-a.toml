@@ -1,4 +1,4 @@
-# PRX-WAF Cluster Node A — Main Node
+# Sylvode WAF Cluster Node A — Main Node
 # Used with docker-compose.cluster.yml
 # Requires pre-generated certs in the cluster_certs volume (run cert-init first).
 

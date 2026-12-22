@@ -2374,7 +2374,7 @@ pub struct CommunityConfig {
 }
 
 fn default_community_server_url() -> String {
-    "https://community.openprx.dev".to_string()
+    "https://community.sylvode.org".to_string()
 }
 const fn default_community_batch_size() -> usize {
     50

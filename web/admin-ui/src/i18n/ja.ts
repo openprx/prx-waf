@@ -101,7 +101,7 @@ export default {
     botDetection: 'ボット検出',
   },
   common: {
-    upgradeAvailable: 'A newer version of PRX-WAF is running. Reload to refresh the console.',
+    upgradeAvailable: 'A newer version of Sylvode WAF is running. Reload to refresh the console.',
     reloadNow: 'Reload now',
     save: '保存',
     cancel: 'キャンセル',
@@ -149,7 +149,7 @@ export default {
     username: 'ユーザー名',
     password: 'パスワード',
     loginButton: 'サインイン',
-    loginTitle: 'PRX-WAF 管理画面',
+    loginTitle: 'Sylvode WAF 管理画面',
     loginSubtitle: 'Webアプリケーションファイアウォール',
     invalidCredentials: '認証情報が無効です',
     signingIn: 'サインイン中...',

@@ -1,4 +1,4 @@
-# cargo-deny configuration — OpenPRX standard v2
+# cargo-deny configuration — Sylvode standard v2
 
 [graph]
 all-features = true

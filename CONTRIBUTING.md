@@ -1,4 +1,4 @@
-# Contributing to prx-waf
+# Contributing to Sylvode WAF
 
 ## Branches
 

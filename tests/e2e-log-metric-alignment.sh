@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ─────────────────────────────────────────────────────────────────────────────
-# PRX-WAF End-to-End log ↔ metric alignment test
+# Sylvode WAF End-to-End log ↔ metric alignment test
 #
 # The claim under test is the one `docs/logs-and-metrics.md` is written to
 # support: an operator who sees a series move can find the same requests in the

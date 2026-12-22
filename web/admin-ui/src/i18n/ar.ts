@@ -101,7 +101,7 @@ export default {
     botDetection: 'كشف البوتات',
   },
   common: {
-    upgradeAvailable: 'A newer version of PRX-WAF is running. Reload to refresh the console.',
+    upgradeAvailable: 'A newer version of Sylvode WAF is running. Reload to refresh the console.',
     reloadNow: 'Reload now',
     save: 'حفظ',
     cancel: 'الغاء',
@@ -149,7 +149,7 @@ export default {
     username: 'اسم المستخدم',
     password: 'كلمة المرور',
     loginButton: 'تسجيل الدخول',
-    loginTitle: 'PRX-WAF الادارة',
+    loginTitle: 'Sylvode WAF الادارة',
     loginSubtitle: 'جدار حماية تطبيقات الويب',
     invalidCredentials: 'بيانات الاعتماد غير صالحة',
     signingIn: 'جاري تسجيل الدخول...',

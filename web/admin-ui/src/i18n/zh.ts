@@ -101,7 +101,7 @@ export default {
     botDetection: '机器人检测',
   },
   common: {
-    upgradeAvailable: '检测到 PRX-WAF 已升级到新版本，请刷新页面加载最新控制台。',
+    upgradeAvailable: '检测到 Sylvode WAF 已升级到新版本，请刷新页面加载最新控制台。',
     reloadNow: '立即刷新',
     save: '保存',
     cancel: '取消',
@@ -149,7 +149,7 @@ export default {
     username: '用户名',
     password: '密码',
     loginButton: '登录',
-    loginTitle: 'PRX-WAF 管理后台',
+    loginTitle: 'Sylvode WAF 管理后台',
     loginSubtitle: 'Web应用防火墙',
     invalidCredentials: '用户名或密码错误',
     signingIn: '登录中...',

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ─────────────────────────────────────────────────────────────────────────────
-# PRX-WAF End-to-End ACME issuance test
+# Sylvode WAF End-to-End ACME issuance test
 #
 # Issues a real certificate, from a real ACME server, over a real HTTP-01
 # challenge that our own ChallengeStore answers. `SslManager::request_certificate`

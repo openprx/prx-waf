@@ -1,6 +1,6 @@
 [Unit]
-Description=PRX-WAF — High-Performance Web Application Firewall
-Documentation=https://github.com/openprx/prx-waf
+Description=Sylvode WAF — High-Performance Web Application Firewall
+Documentation=https://github.com/sylvode/waf
 After=network.target postgresql.service
 Wants=postgresql.service
 

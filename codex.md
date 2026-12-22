@@ -1,4 +1,4 @@
-# codex.md — prx-waf Production Standards
+# codex.md — Sylvode WAF Production Standards
 
 ## Rust Edition: 2024
 

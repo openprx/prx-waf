@@ -4,7 +4,7 @@
 # Secrets you create yourself (kubectl, External Secrets, Sealed Secrets, SOPS).
 
 image:
-  repository: ghcr.io/openprx/prx-waf
+  repository: ghcr.io/sylvode/waf
   # Defaults to the chart's appVersion (as vX.Y.Z). Pin a version in production.
   tag: ""
   pullPolicy: IfNotPresent

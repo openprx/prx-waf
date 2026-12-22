@@ -108,7 +108,7 @@ pub fn ecs_event(kind: ExportKind, row: &Value) -> Value {
     let common = json!({
         "@timestamp": field(row, "created_at"),
         "ecs": { "version": ECS_VERSION },
-        "observer": { "product": "PRX-WAF", "type": "waf" },
+        "observer": { "product": "Sylvode WAF", "type": "waf" },
         "labels": { "host_code": field(row, "host_code") },
     });
     let specific = match kind {

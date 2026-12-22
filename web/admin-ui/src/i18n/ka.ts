@@ -101,7 +101,7 @@ export default {
     botDetection: 'ბოტების გამოვლენა',
   },
   common: {
-    upgradeAvailable: 'A newer version of PRX-WAF is running. Reload to refresh the console.',
+    upgradeAvailable: 'A newer version of Sylvode WAF is running. Reload to refresh the console.',
     reloadNow: 'Reload now',
     save: 'შენახვა',
     cancel: 'გაუქმება',
@@ -149,7 +149,7 @@ export default {
     username: 'მომხმარებლის სახელი',
     password: 'პაროლი',
     loginButton: 'შესვლა',
-    loginTitle: 'PRX-WAF ადმინი',
+    loginTitle: 'Sylvode WAF ადმინი',
     loginSubtitle: 'ვებ-აპლიკაციის ფარი',
     invalidCredentials: 'არასწორი სახელი ან პაროლი',
     signingIn: 'სისტემაში შესვლა...',

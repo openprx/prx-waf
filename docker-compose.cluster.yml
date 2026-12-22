@@ -1,6 +1,6 @@
 version: "3.9"
 
-# PRX-WAF 3-node cluster setup.
+# Sylvode WAF 3-node cluster setup.
 #
 # USAGE:
 #   1. Build the binary first:
