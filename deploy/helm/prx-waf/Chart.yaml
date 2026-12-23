@@ -4,7 +4,7 @@ description: Sylvode WAF, a Pingora-based web application firewall, as a standal
 type: application
 # The chart's own version; appVersion is the image tag deployed by default.
 version: 0.1.0
-appVersion: "0.4.1"
+appVersion: "0.4.2"
 home: https://sylvode.org
 sources:
   - https://github.com/sylvode/waf

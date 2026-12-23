@@ -1,5 +1,5 @@
 {
-  "version": "0.4.1",
+  "version": "0.4.2",
   "config_source": "configs/default.toml",
   "crs": {
     "upstream": "OWASP CRS v4.25.0",

@@ -353,7 +353,7 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
         with:
-          name: prx-waf ${{ github.ref_name }}
+          name: Sylvode WAF ${{ github.ref_name }}
           body_path: release-notes.md
           generate_release_notes: true
           draft: false
@@ -473,7 +473,7 @@ jobs:
             type=raw,value=${{ github.ref_name }}
             type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
           labels: |
-            org.opencontainers.image.title=prx-waf
+            org.opencontainers.image.title=Sylvode WAF
             org.opencontainers.image.description=High-performance WAF built on Pingora
             org.opencontainers.image.licenses=MIT OR Apache-2.0
 

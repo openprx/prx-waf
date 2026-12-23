@@ -18,6 +18,67 @@ a merge conflict that was committed to `main` with its markers intact. See
 
 ---
 
+## [0.4.2] — 2026-12-23
+
+### Security
+
+- **Updated `vue-i18n` in the admin UI from `9.14.5` to `11.5.2`.** Resolves
+  five upstream advisories (`CVE-2026-144409`, `CVE-2026-144408`,
+  `CVE-2026-118257`, `CVE-2026-144406`, and `CVE-2026-118256`) and clears the
+  corresponding Dependabot alerts; `skipLibCheck` is enabled in
+  `web/admin-ui/tsconfig.app.json` for `vue-i18n`'s declaration compatibility
+  with Vue 3.5 while keeping strict type-checking and locale parity checks on
+  all admin UI sources.
+
+- **Password changes and resets immediately invalidate active access tokens.**
+  JWT claims now carry a SHA-256 fingerprint of the user's password hash and
+  the authorization layer rejects mismatched tokens with `401 Unauthorized`.
+  Idempotent write endpoints also hash request targets and payloads so reusing
+  an `Idempotency-Key` with altered content returns `409 Conflict`.
+
+### Added
+
+- **Added sandboxed WASM plugins, reverse-tunnel forwarding, tenant isolation,
+  and operational lifecycle tooling.** Includes tenant-scoped response cache
+  keys and purge (`DELETE /api/cache/tenant/{tenant_id}`),
+  `GET /api/rule-packs/sources`, change operation receipts with outbox
+  reconciliation, effective cluster policy acknowledgements, failover rule-pack
+  preservation, three-way declarative diff, split liveness/readiness probes,
+  notification and erasure watermark replay, v2 backup/restore and upgrade
+  preflight commands, tuning effectiveness inference, and fail-closed
+  verification gates covering all 17 `waf-api` PostgreSQL integration suites.
+
+### Changed
+
+- **Unified repository, container registry, documentation, and user-facing
+  branding to Sylvode WAF (`sylvode/waf`).** Repository and container image
+  references now point to `github.com/sylvode/waf`, `ghcr.io/sylvode/waf`,
+  `https://sylvode.org`, and `https://docs.sylvode.org/waf/`. The `prx-waf`
+  binary name, crate name, systemd unit, Helm chart name, environment variable
+  prefixes (`PRXWAF_*`, `PRX_WAF_*`), `apiVersion: prx-waf/v1`, Kubernetes
+  label prefix, default database name, and existing SQL migrations remain
+  unchanged for drop-in upgrade compatibility. Workspace dependencies
+  (`sqlparser` 0.63.0, `tokio` 1.55.0, `chrono` 0.4.46, `tracing` 0.1.45,
+  `tracing-subscriber` 0.3.24, `hyper-util` 0.1.22) and Admin UI dependencies
+  (`vue` 3.5.48, `@vitejs/plugin-vue` 6.1.2, `vue-router` 5.7.6,
+  `lucide-vue-next` 1.0.0) were updated alongside the release.
+
+### Fixed
+
+- **Fixed cluster hotlink propagation, dynamic HTTP/3 QUIC startup, Admin UI
+  permission alignment, and runtime wiring.** Hotlink rules now propagate via
+  cluster `Sites` policy sync, leader lease fencing demotes displaced mains,
+  trailing-dot hostnames are canonicalized across declarative diff/apply and
+  site APIs, uploading the first certificate on an empty database starts both
+  TLS and HTTP/3 QUIC listeners (with fail-closed readiness on bind failure),
+  `pinned_active` takes precedence during TLS certificate selection, graceful
+  connection draining, per-request CRS policy pinning, persist-before-swap rule
+  pack updates, OpenAPI observe mode, and single-window stats reconciliation
+  are wired into live request paths, and all 34 Admin UI routes align with
+  backend `Permission::ALL`.
+
+---
+
 ## [0.4.1] — 2026-12-19
 
 This patch release fixes the proxy relay stall for WebSocket, HTTP/1.1, and HTTP/2 connections when an endpoint writes before it reads, fixes cluster seed resolution and redial backoff so the Main reconnects to peers started later or moved to a new address, adds a live rule-sync check to `tests/e2e-cluster.sh`, and updates `wasmtime` to `48.0.12` to resolve three upstream advisories. There are no database migrations or breaking configuration changes; 0.4.0 and 0.4.1 nodes interoperate during rolling upgrades.
