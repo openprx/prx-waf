@@ -1,11 +1,21 @@
 <template>
   <Layout>
     <div class="p-6">
-      <h2 class="text-xl font-semibold text-gray-800 mb-6">{{ $t('dashboard.title') }}</h2>
+      <div class="flex items-center justify-between mb-6">
+        <h2 class="text-xl font-semibold text-gray-800">{{ $t('dashboard.title') }}</h2>
+        <div v-if="stats.window_scope" class="text-xs text-gray-500 flex items-center gap-3">
+          <span class="px-2 py-0.5 rounded bg-gray-100 font-mono">
+            scope={{ stats.window_scope }}
+          </span>
+          <span v-if="stats.total_requests_live !== undefined" class="font-mono">
+            live={{ stats.total_requests_live }}
+          </span>
+        </div>
+      </div>
 
-      <!-- Stats cards -->
+      <!-- Stats cards (all sourced from the same reconciled window so total == allowed + blocked) -->
       <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
-        <StatCard :label="$t('dashboard.totalRequests')" :value="stats.total_requests_live ?? '-'" color="blue" />
+        <StatCard :label="$t('dashboard.totalRequests')" :value="stats.total_requests ?? '-'" color="blue" />
         <StatCard :label="$t('dashboard.blockedRequests')" :value="stats.total_blocked ?? '-'" color="red" />
         <StatCard :label="$t('dashboard.allowedRequests')" :value="stats.total_allowed ?? '-'" color="green" />
         <StatCard :label="$t('dashboard.activeHosts')" :value="stats.hosts_count ?? '-'" color="purple" />

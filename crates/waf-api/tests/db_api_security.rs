@@ -137,6 +137,7 @@ async fn site(state: &AppState) -> Fallible<String> {
             log_only_mode: false,
             defense_config: None,
             load_balance_strategy: None,
+            tenant_id: None,
         })
         .await?;
     state.sites.apply_db_site(&state.db, &host.code).await?;

@@ -98,8 +98,10 @@ import { AlertTriangle, RefreshCw } from 'lucide-vue-next'
 import Layout from '../components/Layout.vue'
 import StatCard from '../components/StatCard.vue'
 import { clusterApi } from '../api/index'
+import { useAuthStore } from '../stores/auth'
 
 const { t } = useI18n()
+const auth = useAuthStore()
 
 const loading = ref(true)
 const disabled = ref(false)
@@ -108,6 +110,14 @@ const status = ref<any>(null)
 async function load() {
   loading.value = true
   disabled.value = false
+  if (!auth.hydrated) {
+    await auth.fetchMe()
+  }
+  if (!auth.clusterEnabled) {
+    disabled.value = true
+    loading.value = false
+    return
+  }
   try {
     const res = await clusterApi.status()
     status.value = res.data

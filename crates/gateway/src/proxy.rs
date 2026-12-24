@@ -1256,7 +1256,9 @@ impl ProxyHttp for WafProxy {
                 session.write_response_body(Some(hit.body.clone()), true).await?;
                 return Ok(true);
             }
-            // Miss: remember the key so the response phase can store the result.
+            // Miss: remember the key and current generation so the response
+            // phase can store the result only if no purge happened in flight.
+            ctx.cache_generation = Some(cache.snapshot_generation(&key));
             ctx.cache_key = Some(key);
         }
 
@@ -1755,11 +1757,16 @@ impl ProxyHttp for WafProxy {
             let status = ctx.cache_status;
             let headers = std::mem::take(&mut ctx.cache_headers);
             let body_bytes = Bytes::copy_from_slice(&ctx.cache_body);
+            let generation = ctx.cache_generation.take();
             ctx.cache_store = false;
             ctx.cache_body.clear();
 
             tokio::spawn(async move {
-                cache.put(key, status, headers, body_bytes).await;
+                if let Some(generation) = generation {
+                    cache.put_if_fresh(key, generation, status, headers, body_bytes).await;
+                } else {
+                    cache.put(key, status, headers, body_bytes).await;
+                }
             });
         }
 

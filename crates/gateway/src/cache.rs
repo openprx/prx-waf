@@ -38,13 +38,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use dashmap::DashMap;
 use http::HeaderMap;
 use http::header;
 use moka::Expiry;
 use moka::future::Cache;
 use moka::notification::RemovalCause;
 use pingora_http::RequestHeader;
-use tracing::{debug, trace};
+use tracing::{debug, trace, warn};
 use waf_common::HostConfig;
 use waf_common::config::CacheConfig;
 
@@ -123,12 +124,42 @@ pub struct CachedResponse {
     /// Seconds until expiry (from insertion time). Enforced per entry (a moka
     /// expiry policy); the cache-wide `max_ttl_secs` is only the ceiling.
     pub max_age: u64,
+    /// Structured tenant ownership of this cached entry (never parsed by string split).
+    tenant_id: Option<String>,
+    /// Normalized lowercase site host that owns this cached entry.
+    host: String,
     /// Precomputed memory footprint in bytes (see [`entry_weight`]).
     ///
     /// Private and computed at construction so the moka weigher — which runs
     /// inside the cache's own bookkeeping on every insert and eviction pass —
     /// is a single field read instead of a walk over the header vector.
     weight: u32,
+}
+
+/// Generation snapshot captured when an origin fill begins on a cache miss.
+///
+/// If a global, tenant, or host purge advances any matching generation before
+/// the origin response finishes, [`ResponseCache::put_if_fresh`] refuses to
+/// store the stale response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheGeneration {
+    global: u64,
+    tenant: u64,
+    host: u64,
+}
+
+/// Structured execution receipt returned by cache invalidation operations.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CachePurgeReceipt {
+    pub operation_id: String,
+    pub scope: String,
+    pub target: String,
+    /// One of `"completed"`, `"no_match"`, or `"failed"`.
+    pub status: String,
+    pub evicted_entries: u64,
+    pub generation: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Cache statistics counters
@@ -235,10 +266,12 @@ impl EncodingBucket {
 pub struct CacheKey {
     text: String,
     bucket: EncodingBucket,
+    tenant_id: Option<String>,
+    host: String,
 }
 
 impl CacheKey {
-    /// The key as stored (`scheme|method|host|port|path?query|ae=<bucket>`).
+    /// The key as stored (`[tenant=<id>|]scheme|method|host|port|path?query|ae=<bucket>`).
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.text
@@ -248,6 +281,18 @@ impl CacheKey {
     #[must_use]
     pub const fn bucket(&self) -> EncodingBucket {
         self.bucket
+    }
+
+    /// The tenant owning this cache key, if tenant-scoped.
+    #[must_use]
+    pub fn tenant_id(&self) -> Option<&str> {
+        self.tenant_id.as_deref()
+    }
+
+    /// The normalized lowercase site host owning this cache key.
+    #[must_use]
+    pub fn host(&self) -> &str {
+        &self.host
     }
 }
 
@@ -295,6 +340,14 @@ pub struct ResponseCache {
     /// Sites whose responses may be cached, lower-cased: `HostConfig::host`
     /// values from `[cache] hosts`. Empty means no site.
     hosts: Box<[String]>,
+    /// Monotonic generation bumped on every full cache flush.
+    global_gen: AtomicU64,
+    /// Per-tenant monotonic generation bumped on every tenant flush.
+    tenant_gens: DashMap<String, u64>,
+    /// Per-host (lowercased) monotonic generation bumped on every host purge.
+    host_gens: DashMap<String, u64>,
+    /// Monotonic sequence for purge receipt operation IDs.
+    op_seq: AtomicU64,
 }
 
 impl ResponseCache {
@@ -366,6 +419,9 @@ impl ResponseCache {
 
         let inner = Cache::builder()
             .max_capacity(max_bytes)
+            // Required so `invalidate_entries_if` (tenant and host purges) works instead
+            // of returning `PredicateError::InvalidationClosuresDisabled`.
+            .support_invalidation_closures()
             // O(1): the weight was computed once, at insert time.
             .weigher(|_key: &String, value: &Arc<CachedResponse>| value.weight)
             .eviction_listener(move |_key, _value, cause| {
@@ -389,6 +445,10 @@ impl ResponseCache {
             max_bytes,
             max_entry_bytes,
             hosts,
+            global_gen: AtomicU64::new(0),
+            tenant_gens: DashMap::new(),
+            host_gens: DashMap::new(),
+            op_seq: AtomicU64::new(0),
         })
     }
 
@@ -461,6 +521,8 @@ impl ResponseCache {
         CacheKey {
             text: format!("{scheme}|{method}|{host}|{port}|{path}?{query}|ae={ae}"),
             bucket,
+            tenant_id: None,
+            host: host.trim().to_ascii_lowercase(),
         }
     }
 
@@ -478,18 +540,104 @@ impl ResponseCache {
         bucket: EncodingBucket,
     ) -> CacheKey {
         let ae = bucket.as_str();
+        let tenant = tenant_id.trim();
         CacheKey {
-            text: format!("tenant={tenant_id}|{scheme}|{method}|{host}|{port}|{path}?{query}|ae={ae}"),
+            text: format!("tenant={tenant}|{scheme}|{method}|{host}|{port}|{path}?{query}|ae={ae}"),
             bucket,
+            tenant_id: Some(tenant.to_owned()),
+            host: host.trim().to_ascii_lowercase(),
+        }
+    }
+
+    /// Snapshot the current invalidation generations for `key` before an
+    /// upstream fetch starts so a concurrent purge fences off stale fills.
+    #[must_use]
+    pub fn snapshot_generation(&self, key: &CacheKey) -> CacheGeneration {
+        let global = self.global_gen.load(Ordering::Acquire);
+        let tenant = key
+            .tenant_id
+            .as_deref()
+            .and_then(|t| self.tenant_gens.get(t).map(|v| *v))
+            .unwrap_or(0);
+        let host = self.host_gens.get(&key.host).map_or(0, |v| *v);
+        CacheGeneration { global, tenant, host }
+    }
+
+    /// Return `true` iff no global, tenant, or host purge has advanced past `generation`.
+    #[must_use]
+    pub fn is_generation_current(&self, key: &CacheKey, generation: CacheGeneration) -> bool {
+        if self.global_gen.load(Ordering::Acquire) != generation.global {
+            return false;
+        }
+        let current_tenant = key
+            .tenant_id
+            .as_deref()
+            .and_then(|t| self.tenant_gens.get(t).map(|v| *v))
+            .unwrap_or(0);
+        if current_tenant != generation.tenant {
+            return false;
+        }
+        let current_host = self.host_gens.get(&key.host).map_or(0, |v| *v);
+        current_host == generation.host
+    }
+
+    fn next_operation_id(&self, scope: &str) -> String {
+        let seq = self.op_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        format!("cache-{scope}-{seq}")
+    }
+
+    /// Invalidate every cached entry belonging to `tenant_id` without touching
+    /// any other tenant's cached responses, returning a truthful receipt.
+    pub async fn flush_tenant_with_receipt(&self, tenant_id: &str) -> CachePurgeReceipt {
+        let target = tenant_id.trim().to_owned();
+        let generation = {
+            let mut entry = self.tenant_gens.entry(target.clone()).or_insert(0);
+            *entry = entry.saturating_add(1);
+            *entry
+        };
+        let op_id = self.next_operation_id("tenant");
+        let evicted = Arc::new(AtomicU64::new(0));
+        let evicted_counter = Arc::clone(&evicted);
+        let match_tenant = target.clone();
+        match self.inner.invalidate_entries_if(move |_k, v| {
+            let matched = v.tenant_id.as_deref() == Some(match_tenant.as_str());
+            if matched {
+                evicted_counter.fetch_add(1, Ordering::Relaxed);
+            }
+            matched
+        }) {
+            Ok(_predicate_id) => {
+                self.inner.run_pending_tasks().await;
+                let count = evicted.load(Ordering::Relaxed);
+                CachePurgeReceipt {
+                    operation_id: op_id,
+                    scope: "tenant".to_owned(),
+                    target,
+                    status: if count > 0 { "completed" } else { "no_match" }.to_owned(),
+                    evicted_entries: count,
+                    generation,
+                    error: None,
+                }
+            }
+            Err(err) => {
+                warn!(tenant_id = %target, error = %err, "tenant cache invalidation failed");
+                CachePurgeReceipt {
+                    operation_id: op_id,
+                    scope: "tenant".to_owned(),
+                    target,
+                    status: "failed".to_owned(),
+                    evicted_entries: 0,
+                    generation,
+                    error: Some(err.to_string()),
+                }
+            }
         }
     }
 
     /// Invalidate every cached entry belonging to `tenant_id` without touching
     /// any other tenant's cached responses.
     pub async fn flush_tenant(&self, tenant_id: &str) {
-        let prefix = format!("tenant={tenant_id}|");
-        let _ = self.inner.invalidate_entries_if(move |k, _| k.starts_with(&prefix));
-        self.inner.run_pending_tasks().await;
+        let _ = self.flush_tenant_with_receipt(tenant_id).await;
     }
 
     /// Look up a cached response.  Returns `None` on miss.
@@ -571,10 +719,23 @@ impl ResponseCache {
     }
 
     /// Store a response if [`Self::store_lifetime`] admits it under the key's
-    /// own [`EncodingBucket`].
+    /// own [`EncodingBucket`] and no purge has invalidated `generation` since
+    /// the upstream fetch started.
     ///
-    /// Returns `false` if the response must not be cached.
-    pub async fn put(&self, key: CacheKey, status: u16, headers: Vec<(String, String)>, body: Bytes) -> bool {
+    /// Returns `false` if the response must not be cached or was fenced out by
+    /// a concurrent purge.
+    pub async fn put_if_fresh(
+        &self,
+        key: CacheKey,
+        generation: CacheGeneration,
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Bytes,
+    ) -> bool {
+        if !self.is_generation_current(&key, generation) {
+            debug!(key = %key.text, "skipping stale cache fill: invalidated while in flight");
+            return false;
+        }
         let ttl = match self.store_lifetime(key.bucket, status, &headers) {
             Ok(ttl) => ttl,
             Err(reason) => {
@@ -604,40 +765,131 @@ impl ResponseCache {
             headers,
             body,
             max_age: ttl.as_secs(),
+            tenant_id: key.tenant_id.clone(),
+            host: key.host.clone(),
             weight,
         });
 
-        self.inner.insert(key.text, entry).await;
+        let key_text = key.text.clone();
+        self.inner.insert(key_text.clone(), entry).await;
+        // Re-check generation after insert to close the narrow race where a
+        // purge ran concurrently with `insert`.
+        if !self.is_generation_current(&key, generation) {
+            self.inner.remove(&key_text).await;
+            self.inner.run_pending_tasks().await;
+            debug!(key = %key_text, "evicted cache fill that raced with purge");
+            return false;
+        }
         self.stats.stores.fetch_add(1, Ordering::Relaxed);
         true
     }
 
+    /// Store a response if [`Self::store_lifetime`] admits it under the key's
+    /// own [`EncodingBucket`].
+    ///
+    /// Returns `false` if the response must not be cached.
+    pub async fn put(&self, key: CacheKey, status: u16, headers: Vec<(String, String)>, body: Bytes) -> bool {
+        let generation = self.snapshot_generation(&key);
+        self.put_if_fresh(key, generation, status, headers, body).await
+    }
+
+    /// Invalidate all entries for a given host using structured entry metadata
+    /// (works for both tenant-scoped and non-tenant keys) and return a receipt.
+    pub async fn purge_host_with_receipt(&self, host: &str) -> CachePurgeReceipt {
+        let target = host.trim().to_ascii_lowercase();
+        let generation = {
+            let mut entry = self.host_gens.entry(target.clone()).or_insert(0);
+            *entry = entry.saturating_add(1);
+            *entry
+        };
+        let op_id = self.next_operation_id("host");
+        let evicted = Arc::new(AtomicU64::new(0));
+        let evicted_counter = Arc::clone(&evicted);
+        let match_host = target.clone();
+        match self.inner.invalidate_entries_if(move |_k, v| {
+            let matched = v.host.eq_ignore_ascii_case(&match_host);
+            if matched {
+                evicted_counter.fetch_add(1, Ordering::Relaxed);
+            }
+            matched
+        }) {
+            Ok(_predicate_id) => {
+                self.inner.run_pending_tasks().await;
+                let count = evicted.load(Ordering::Relaxed);
+                CachePurgeReceipt {
+                    operation_id: op_id,
+                    scope: "host".to_owned(),
+                    target,
+                    status: if count > 0 { "completed" } else { "no_match" }.to_owned(),
+                    evicted_entries: count,
+                    generation,
+                    error: None,
+                }
+            }
+            Err(err) => {
+                warn!(host = %target, error = %err, "host cache invalidation failed");
+                CachePurgeReceipt {
+                    operation_id: op_id,
+                    scope: "host".to_owned(),
+                    target,
+                    status: "failed".to_owned(),
+                    evicted_entries: 0,
+                    generation,
+                    error: Some(err.to_string()),
+                }
+            }
+        }
+    }
+
     /// Invalidate all entries for a given host.
     pub async fn purge_host(&self, host: &str) {
-        // moka doesn't support prefix-based invalidation; collect keys first
-        let keys: Vec<String> = self
-            .inner
-            .iter()
-            .filter(|(k, _)| {
-                // key format: scheme|method|host|port|path?query|ae=...
-                k.split('|').nth(2) == Some(host)
-            })
-            .map(|(k, _)| k.to_string())
-            .collect();
-        for k in keys {
-            self.inner.remove(&k).await;
+        let _ = self.purge_host_with_receipt(host).await;
+    }
+
+    /// Invalidate a single cache key and return a receipt.
+    pub async fn purge_key_with_receipt(&self, key: &str) -> CachePurgeReceipt {
+        let op_id = self.next_operation_id("key");
+        let generation = self.global_gen.load(Ordering::Acquire);
+        let removed = self.inner.remove(key).await.is_some();
+        self.inner.run_pending_tasks().await;
+        CachePurgeReceipt {
+            operation_id: op_id,
+            scope: "key".to_owned(),
+            target: key.to_owned(),
+            status: if removed { "completed" } else { "no_match" }.to_owned(),
+            evicted_entries: u64::from(removed),
+            generation,
+            error: None,
         }
     }
 
     /// Invalidate a single cache key.
     pub async fn purge_key(&self, key: &str) {
-        self.inner.remove(key).await;
+        let _ = self.purge_key_with_receipt(key).await;
+    }
+
+    /// Flush the entire cache and return a receipt.
+    pub async fn flush_with_receipt(&self) -> CachePurgeReceipt {
+        let generation = self.global_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let op_id = self.next_operation_id("global");
+        self.inner.run_pending_tasks().await;
+        let before = self.inner.entry_count();
+        self.inner.invalidate_all();
+        self.inner.run_pending_tasks().await;
+        CachePurgeReceipt {
+            operation_id: op_id,
+            scope: "global".to_owned(),
+            target: "*".to_owned(),
+            status: if before > 0 { "completed" } else { "no_match" }.to_owned(),
+            evicted_entries: before,
+            generation,
+            error: None,
+        }
     }
 
     /// Flush the entire cache.
     pub async fn flush(&self) {
-        self.inner.invalidate_all();
-        self.inner.run_pending_tasks().await;
+        let _ = self.flush_with_receipt().await;
     }
 
     /// Return current statistics.
@@ -1723,5 +1975,129 @@ mod tests {
             ResponseCache::from_config(&config).is_none(),
             "hosts without enabled must cache nothing"
         );
+    }
+
+    #[tokio::test]
+    async fn two_tenant_isolation_and_structured_purge_receipts() {
+        let cache = ResponseCache::new(8, 60, 3600);
+        let headers = shared(&[]);
+
+        let a1 = ResponseCache::make_tenant_key(
+            "tenant-a",
+            "http",
+            "GET",
+            "a1.example",
+            80,
+            "/item",
+            "",
+            EncodingBucket::Identity,
+        );
+        let a2 = ResponseCache::make_tenant_key(
+            "tenant-a",
+            "http",
+            "GET",
+            "a2.example",
+            80,
+            "/item",
+            "",
+            EncodingBucket::Identity,
+        );
+        let b1 = ResponseCache::make_tenant_key(
+            "tenant-b",
+            "http",
+            "GET",
+            "b1.example",
+            80,
+            "/item",
+            "",
+            EncodingBucket::Identity,
+        );
+
+        assert!(
+            cache
+                .put(a1.clone(), 200, headers.clone(), Bytes::from_static(b"a1"))
+                .await
+        );
+        assert!(
+            cache
+                .put(a2.clone(), 200, headers.clone(), Bytes::from_static(b"a2"))
+                .await
+        );
+        assert!(
+            cache
+                .put(b1.clone(), 200, headers.clone(), Bytes::from_static(b"b1"))
+                .await
+        );
+
+        // Purging one tenant-scoped site removes ONLY that host, leaving sibling site & other tenant intact.
+        let host_receipt = cache.purge_host_with_receipt("a1.example").await;
+        assert_eq!(host_receipt.status, "completed");
+        assert_eq!(host_receipt.evicted_entries, 1);
+        assert!(cache.get(&a1).await.is_none());
+        assert!(cache.get(&a2).await.is_some());
+        assert!(cache.get(&b1).await.is_some());
+
+        // Purging tenant-a removes remaining tenant-a entries while preserving tenant-b.
+        let tenant_receipt = cache.flush_tenant_with_receipt("tenant-a").await;
+        assert_eq!(tenant_receipt.status, "completed");
+        assert_eq!(tenant_receipt.evicted_entries, 1);
+        assert!(cache.get(&a2).await.is_none());
+        assert!(cache.get(&b1).await.is_some());
+
+        // Purging an empty/missing tenant returns truthful `no_match`.
+        let empty_receipt = cache.flush_tenant_with_receipt("tenant-missing").await;
+        assert_eq!(empty_receipt.status, "no_match");
+        assert_eq!(empty_receipt.evicted_entries, 0);
+    }
+
+    #[tokio::test]
+    async fn stale_inflight_fill_is_fenced_by_purge_generation() {
+        let cache = ResponseCache::new(8, 60, 3600);
+        let headers = shared(&[]);
+        let key = ResponseCache::make_tenant_key(
+            "tenant-a",
+            "http",
+            "GET",
+            "slow.example",
+            80,
+            "/data",
+            "",
+            EncodingBucket::Identity,
+        );
+
+        // Slow origin fetch begins before purge and captures the pre-purge generation.
+        let pre_purge_gen = cache.snapshot_generation(&key);
+
+        // Operator purges tenant while origin fetch is still in flight.
+        let receipt = cache.flush_tenant_with_receipt("tenant-a").await;
+        assert!(receipt.generation >= 1);
+
+        // Late completion of the pre-purge fetch MUST NOT populate stale content.
+        let stored = cache
+            .put_if_fresh(
+                key.clone(),
+                pre_purge_gen,
+                200,
+                headers.clone(),
+                Bytes::from_static(b"stale-v1"),
+            )
+            .await;
+        assert!(!stored, "stale fill started before purge must be rejected");
+        assert!(cache.get(&key).await.is_none());
+
+        // Fresh fetch started after purge succeeds normally.
+        let post_purge_gen = cache.snapshot_generation(&key);
+        let stored_fresh = cache
+            .put_if_fresh(
+                key.clone(),
+                post_purge_gen,
+                200,
+                headers,
+                Bytes::from_static(b"fresh-v2"),
+            )
+            .await;
+        assert!(stored_fresh);
+        let hit = cache.get(&key).await.expect("fresh entry cached");
+        assert_eq!(hit.body, Bytes::from_static(b"fresh-v2"));
     }
 }

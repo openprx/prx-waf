@@ -543,7 +543,7 @@ pub async fn create_host(
         &state,
         crate::operations::RecordReceiptInput {
             idempotency_key,
-            tenant_id: waf_common::operations::DEFAULT_TENANT_ID,
+            tenant_id: host.tenant_id,
             host_code: Some(host.code.clone()),
             resource_kind: "host".to_owned(),
             resource_id: host.id.to_string(),
@@ -650,7 +650,7 @@ pub async fn update_host(
         &state,
         crate::operations::RecordReceiptInput {
             idempotency_key,
-            tenant_id: waf_common::operations::DEFAULT_TENANT_ID,
+            tenant_id: host.tenant_id,
             host_code: Some(host.code.clone()),
             resource_kind: "host".to_owned(),
             resource_id: host.id.to_string(),

@@ -43,13 +43,13 @@ impl Readiness {
             Ok(Ok(_))
         );
         let restore_in_progress = state.governance.restore_in_progress.load(Ordering::Acquire);
-        let dynamic_failed = state.governance.dynamic_listeners.as_ref().is_some_and(|mgr| {
-            let snap = mgr.snapshot();
-            matches!(snap.tls_status, gateway::dynamic_tls::ListenerStatus::BindFailed)
-                || matches!(snap.quic_status, gateway::dynamic_tls::ListenerStatus::BindFailed)
-        });
+        let dynamic_unhealthy = state
+            .governance
+            .dynamic_listeners
+            .as_ref()
+            .is_some_and(|mgr| mgr.has_unhealthy_required_listener());
         let listeners_ready = if state.governance.dynamic_listeners.is_some() {
-            state.governance.listeners_ready.load(Ordering::Acquire) && !dynamic_failed
+            state.governance.listeners_ready.load(Ordering::Acquire) && !dynamic_unhealthy
         } else {
             // Standalone unit tests construct `Governance::default()` without listeners.
             !restore_in_progress
@@ -95,11 +95,16 @@ pub async fn liveness_check() -> impl IntoResponse {
 
 /// GET /startupz — startup completion probe.
 ///
-/// Returns 200 once the rule pack is loaded and no restore is blocking startup.
+/// Returns 200 once the rule pack is loaded, no restore is blocking startup,
+/// and all required configured listeners (including TLS/QUIC when certificates
+/// are present) are bound rather than failed.
 pub async fn startup_check(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let pack_ready = state.engine.rule_pack_ready();
     let restore_in_progress = state.governance.restore_in_progress.load(Ordering::Acquire);
-    let started = pack_ready && !restore_in_progress;
+    let listeners_ok = state.governance.dynamic_listeners.as_ref().is_none_or(|mgr| {
+        state.governance.listeners_ready.load(Ordering::Acquire) && !mgr.has_unhealthy_required_listener()
+    });
+    let started = pack_ready && !restore_in_progress && listeners_ok;
     let code = if started {
         StatusCode::OK
     } else {
@@ -127,6 +132,7 @@ pub async fn readiness_detail(State(state): State<Arc<AppState>>) -> ApiResult<J
     let readiness = Readiness::probe(&state).await;
     let owasp = state.engine.owasp_check();
     let summary = owasp.load_summary();
+    let listener_snap = state.governance.dynamic_listeners.as_ref().map(|mgr| mgr.snapshot());
     Ok(Json(json!({
         "success": true,
         "data": {
@@ -134,7 +140,8 @@ pub async fn readiness_detail(State(state): State<Arc<AppState>>) -> ApiResult<J
             "components": {
                 "database": if readiness.db_ok { "ok" } else { "error" },
                 "rule_pack": pack_json(owasp.pack(), readiness.pack_ready),
-                "listeners": if readiness.listeners_ready { "ok" } else { "starting" },
+                "listeners": if readiness.listeners_ready { "ok" } else { "degraded" },
+                "listeners_detail": listener_snap,
                 "restore_in_progress": readiness.restore_in_progress,
             },
             "rules": {
@@ -162,7 +169,15 @@ pub async fn readiness_detail(State(state): State<Arc<AppState>>) -> ApiResult<J
 pub async fn system_manifest(State(state): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
     let (content_security, _) = state.engine.live_semantic_config();
     let cluster_enabled = state.cluster_state.is_some();
-    let tls_serving = state.certs.is_some();
+    let listener_snap = state.governance.dynamic_listeners.as_ref().map(|mgr| mgr.snapshot());
+    let tls_serving = listener_snap.as_ref().map_or_else(
+        || state.certs.is_some(),
+        |s| s.tls_status == gateway::dynamic_tls::ListenerStatus::Listening,
+    );
+    let http3_enabled = listener_snap.as_ref().is_some_and(|s| s.quic_configured_addr.is_some());
+    let http3_serving = listener_snap
+        .as_ref()
+        .is_some_and(|s| s.quic_status == gateway::dynamic_tls::ListenerStatus::Listening);
     let plugins = state.plugin_manager.list().await;
     let wasm_enabled = plugins.iter().any(|p| p.enabled);
     let tunnels_connected = state
@@ -189,8 +204,8 @@ pub async fn system_manifest(State(state): State<Arc<AppState>>) -> ApiResult<Js
         proxy_serving: true,
         tls_serving,
         http2_serving: tls_serving,
-        http3_enabled: false,
-        http3_serving: false,
+        http3_enabled,
+        http3_serving,
         cluster_enabled,
         cluster_serving: cluster_enabled,
         wasm_enabled,

@@ -40,7 +40,7 @@ use waf_engine::checks::ResponseCheckSet;
 use waf_engine::{ContentInspectionState, WafEngine};
 
 use crate::authority::{RouteAuthority, route_authority};
-use crate::cache::{CacheKey, CachedResponse, ResponseCache, request_key_parts};
+use crate::cache::{CacheGeneration, CacheKey, CachedResponse, ResponseCache, request_key_parts};
 use crate::context::{
     BodyInspectionPolicy, BodyOverflowAction, BodyWindows, body_inspection_policy, fold_request_headers,
     joined_cookie_lines,
@@ -1255,6 +1255,10 @@ where
         Some(cache) if body_buf.is_empty() => h3_cache_key(service, cache, &host_config, authority, &parts),
         _ => None,
     };
+    let cache_generation = match (&service.cache, &cache_key) {
+        (Some(cache), Some(key)) => Some(cache.snapshot_generation(key)),
+        _ => None,
+    };
     if let (Some(cache), Some(key)) = (&service.cache, &cache_key)
         && let Some(hit) = cache.get(key).await
     {
@@ -1489,7 +1493,15 @@ where
             stream.finish().await.context("h3 finish")?;
 
             if let (Some(cache), Some(key), Some(buf)) = (&service.cache, cache_key, cache_accum) {
-                store_response(cache, key, status.as_u16(), &upstream_headers, buf.freeze()).await;
+                store_response(
+                    cache,
+                    key,
+                    cache_generation,
+                    status.as_u16(),
+                    &upstream_headers,
+                    buf.freeze(),
+                )
+                .await;
             }
             Ok(())
         }
@@ -1584,7 +1596,15 @@ where
             stream.finish().await.context("h3 finish")?;
 
             if let (Some(cache), Some(key)) = (&service.cache, cache_key) {
-                store_response(cache, key, status.as_u16(), &upstream_headers, body_bytes).await;
+                store_response(
+                    cache,
+                    key,
+                    cache_generation,
+                    status.as_u16(),
+                    &upstream_headers,
+                    body_bytes,
+                )
+                .await;
             }
             Ok(())
         }
@@ -1663,7 +1683,14 @@ where
 /// Store an upstream response in the shared cache when the Pingora path would:
 /// replayable header values, a response `store_lifetime` admits, and a body
 /// within [`cache_body_limit`]. Hop-by-hop lines are not stored.
-async fn store_response(cache: &ResponseCache, key: CacheKey, status: u16, headers: &http::HeaderMap, body: Bytes) {
+async fn store_response(
+    cache: &ResponseCache,
+    key: CacheKey,
+    generation: Option<CacheGeneration>,
+    status: u16,
+    headers: &http::HeaderMap,
+    body: Bytes,
+) {
     let Some(lines) = storable_headers(headers) else {
         debug!("Not caching: a response header value is not UTF-8 and could not be replayed verbatim");
         return;
@@ -1682,7 +1709,11 @@ async fn store_response(cache: &ResponseCache, key: CacheKey, status: u16, heade
         .into_iter()
         .filter(|(name, _)| !is_uncacheable_header(name))
         .collect();
-    cache.put(key, status, lines, body).await;
+    if let Some(generation) = generation {
+        cache.put_if_fresh(key, generation, status, lines, body).await;
+    } else {
+        cache.put(key, status, lines, body).await;
+    }
 }
 
 /// The response-phase detectors over a whole upstream response, in the

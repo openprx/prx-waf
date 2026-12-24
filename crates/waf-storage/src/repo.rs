@@ -93,7 +93,7 @@ fn attack_event(host_code: &str, client_ip: &str, method: &str, path: &str, rule
 const HOST_COLUMNS: &str = "id, code, host, port, ssl, guard_status, remote_host, remote_port, \
      host(remote_ip) AS remote_ip, cert_file, key_file, remarks, start_status, exclude_url_log, \
      is_enable_load_balance, load_balance_stage, defense_json, log_only_mode, created_at, updated_at, \
-     rate_limit_json, challenge_json, version, normalized_host, conflict_group_id";
+     rate_limit_json, challenge_json, version, normalized_host, conflict_group_id, tenant_id";
 
 /// Column projection for every `attack_logs` read.
 ///
@@ -316,9 +316,34 @@ impl Database {
             return Err(StorageError::InvalidInput("host must not be empty".to_owned()));
         }
 
+        let tenant_id = req.tenant_id.unwrap_or(crate::tenants::DEFAULT_TENANT_ID);
         let id = Uuid::new_v4();
         let code = Uuid::new_v4().to_string().replace('-', "")[..16].to_string();
         let now = chrono::Utc::now();
+
+        let mut tx = self.pool.begin().await?;
+        let tenant_row: Option<(i32, String)> =
+            sqlx::query_as("SELECT max_sites, status FROM tenants WHERE id = $1 FOR UPDATE")
+                .bind(tenant_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some((max_sites, tenant_status)) = tenant_row else {
+            return Err(StorageError::InvalidInput(format!("tenant {tenant_id} does not exist")));
+        };
+        if tenant_status != "active" {
+            return Err(StorageError::InvalidInput(format!(
+                "tenant {tenant_id} is {tenant_status} and cannot accept new sites"
+            )));
+        }
+        let current_sites: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM hosts WHERE tenant_id = $1")
+            .bind(tenant_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        if current_sites >= i64::from(max_sites) {
+            return Err(StorageError::Conflict(format!(
+                "tenant site quota exceeded ({current_sites}/{max_sites})"
+            )));
+        }
 
         let sql = format!(
             "INSERT INTO hosts (
@@ -326,13 +351,13 @@ impl Database {
                 remote_host, remote_port, remote_ip, cert_file, key_file,
                 remarks, start_status, log_only_mode, defense_json,
                 is_enable_load_balance, load_balance_stage, version,
-                created_at, updated_at
+                tenant_id, created_at, updated_at
             ) VALUES (
                 $1, $2, $3, $18, $4, $5, $6,
                 $7, $8, $9::inet, $10, $11,
                 $12, $13, $14, $15::jsonb,
                 false, $17, 1,
-                $16, $16
+                $19, $16, $16
             ) RETURNING {HOST_COLUMNS}"
         );
         let res = sqlx::query_as::<_, Host>(sqlx::AssertSqlSafe(sql))
@@ -354,7 +379,8 @@ impl Database {
             .bind(now)
             .bind(req.load_balance_strategy.unwrap_or_default().stage())
             .bind(&normalized_host)
-            .fetch_one(&self.pool)
+            .bind(tenant_id)
+            .fetch_one(&mut *tx)
             .await;
 
         let row = match res {
@@ -368,7 +394,8 @@ impl Database {
             Err(err) => return Err(err.into()),
         };
 
-        debug!("Created host: {} (code={})", req.host, code);
+        tx.commit().await?;
+        debug!("Created host: {} (code={}, tenant={})", req.host, code, tenant_id);
         Ok(row)
     }
 

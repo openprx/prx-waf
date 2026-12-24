@@ -50,7 +50,6 @@ pub struct Host {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conflict_group_id: Option<Uuid>,
     /// Owning tenant identifier.
-    #[sqlx(default)]
     #[serde(default = "default_tenant_id_uuid")]
     pub tenant_id: Uuid,
 }
@@ -471,6 +470,9 @@ pub struct CreateHost {
     /// entry. Stored in `load_balance_stage`. `None` stores round robin.
     #[serde(default)]
     pub load_balance_strategy: Option<LoadBalanceStrategy>,
+    /// Owning tenant identifier; defaults to `DEFAULT_TENANT_ID` when omitted.
+    #[serde(default)]
+    pub tenant_id: Option<Uuid>,
 }
 
 /// Update host request

@@ -142,6 +142,7 @@ async fn hits_are_labelled_previewed_staged_and_rolled_back() -> Fallible<()> {
             log_only_mode: false,
             defense_config: None,
             load_balance_strategy: None,
+            tenant_id: None,
         })
         .await?;
     let code = host.code.clone();
@@ -527,6 +528,7 @@ async fn a_shadow_hit_is_previewed_staged_and_then_blocked_by_the_engine() -> Fa
             log_only_mode: false,
             defense_config: None,
             load_balance_strategy: None,
+            tenant_id: None,
         })
         .await?;
     let code = host.code.clone();

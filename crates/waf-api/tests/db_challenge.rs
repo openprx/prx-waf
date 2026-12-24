@@ -99,6 +99,7 @@ async fn challenge_settings_are_validated_stored_and_applied() -> Fallible<()> {
             log_only_mode: false,
             defense_config: None,
             load_balance_strategy: None,
+            tenant_id: None,
         })
         .await?;
     let code = host.code.clone();

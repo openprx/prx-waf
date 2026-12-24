@@ -42,11 +42,15 @@ pub struct Tenant {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreateTenant {
     pub slug: String,
     pub name: String,
     #[serde(default)]
     pub max_sites: Option<i32>,
+    /// Legacy compatibility alias for `max_sites`; rejected if both are provided with conflicting values.
+    #[serde(default)]
+    pub max_hosts: Option<i32>,
     #[serde(default)]
     pub max_cache_bytes: Option<i64>,
     #[serde(default)]
@@ -62,6 +66,7 @@ pub struct CreateTenant {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateTenant {
     #[serde(default)]
     pub name: Option<String>,
@@ -69,6 +74,9 @@ pub struct UpdateTenant {
     pub status: Option<String>,
     #[serde(default)]
     pub max_sites: Option<i32>,
+    /// Legacy compatibility alias for `max_sites`; rejected if both are provided with conflicting values.
+    #[serde(default)]
+    pub max_hosts: Option<i32>,
     #[serde(default)]
     pub max_cache_bytes: Option<i64>,
     #[serde(default)]
@@ -126,6 +134,55 @@ fn validate_slug(slug: &str) -> Result<String, StorageError> {
     Ok(trimmed)
 }
 
+fn resolve_max_sites(max_sites: Option<i32>, max_hosts: Option<i32>, default_value: i32) -> Result<i32, StorageError> {
+    let resolved = match (max_sites, max_hosts) {
+        (Some(s), Some(h)) if s != h => {
+            return Err(StorageError::InvalidInput(format!(
+                "conflicting site limit fields: max_sites ({s}) != max_hosts ({h}); use canonical max_sites"
+            )));
+        }
+        (Some(s), _) => s,
+        (None, Some(h)) => h,
+        (None, None) => default_value,
+    };
+    if !(1..=100_000).contains(&resolved) {
+        return Err(StorageError::InvalidInput(format!(
+            "max_sites must be between 1 and 100000, got {resolved}"
+        )));
+    }
+    Ok(resolved)
+}
+
+fn validate_non_negative_i32(
+    field: &str,
+    value: Option<i32>,
+    max: i32,
+    default_value: i32,
+) -> Result<i32, StorageError> {
+    let v = value.unwrap_or(default_value);
+    if !(0..=max).contains(&v) {
+        return Err(StorageError::InvalidInput(format!(
+            "{field} must be between 0 and {max}, got {v}"
+        )));
+    }
+    Ok(v)
+}
+
+fn validate_non_negative_i64(
+    field: &str,
+    value: Option<i64>,
+    max: i64,
+    default_value: i64,
+) -> Result<i64, StorageError> {
+    let v = value.unwrap_or(default_value);
+    if !(0..=max).contains(&v) {
+        return Err(StorageError::InvalidInput(format!(
+            "{field} must be between 0 and {max}, got {v}"
+        )));
+    }
+    Ok(v)
+}
+
 impl Database {
     pub async fn list_tenants(&self) -> Result<Vec<Tenant>, StorageError> {
         Ok(
@@ -161,10 +218,15 @@ impl Database {
             Some(s) if !s.trim().is_empty() => validate_slug(s)?,
             _ => slug.clone(),
         };
-        let max_sites = req.max_sites.unwrap_or(100).clamp(1, 100_000);
-        let max_cache_bytes = req.max_cache_bytes.unwrap_or(64 * 1024 * 1024).max(0);
-        let max_plugins = req.max_plugins.unwrap_or(16).clamp(0, 1024);
-        let max_tunnels = req.max_tunnels.unwrap_or(16).clamp(0, 1024);
+        let max_sites = resolve_max_sites(req.max_sites, req.max_hosts, 100)?;
+        let max_cache_bytes = validate_non_negative_i64(
+            "max_cache_bytes",
+            req.max_cache_bytes,
+            64 * 1024 * 1024 * 1024,
+            64 * 1024 * 1024,
+        )?;
+        let max_plugins = validate_non_negative_i32("max_plugins", req.max_plugins, 1024, 16)?;
+        let max_tunnels = validate_non_negative_i32("max_tunnels", req.max_tunnels, 1024, 16)?;
         let settings = req.settings_json.clone().unwrap_or_else(|| serde_json::json!({}));
 
         let row = sqlx::query_as::<_, Tenant>(
@@ -220,10 +282,15 @@ impl Database {
                 "tenant name must be 1..=128 characters".to_owned(),
             ));
         }
-        let max_sites = req.max_sites.unwrap_or(existing.max_sites).clamp(1, 100_000);
-        let max_cache_bytes = req.max_cache_bytes.unwrap_or(existing.max_cache_bytes).max(0);
-        let max_plugins = req.max_plugins.unwrap_or(existing.max_plugins).clamp(0, 1024);
-        let max_tunnels = req.max_tunnels.unwrap_or(existing.max_tunnels).clamp(0, 1024);
+        let max_sites = resolve_max_sites(req.max_sites, req.max_hosts, existing.max_sites)?;
+        let max_cache_bytes = validate_non_negative_i64(
+            "max_cache_bytes",
+            req.max_cache_bytes,
+            64 * 1024 * 1024 * 1024,
+            existing.max_cache_bytes,
+        )?;
+        let max_plugins = validate_non_negative_i32("max_plugins", req.max_plugins, 1024, existing.max_plugins)?;
+        let max_tunnels = validate_non_negative_i32("max_tunnels", req.max_tunnels, 1024, existing.max_tunnels)?;
         let key_ref = req.key_ref.clone().or(existing.key_ref);
         let settings = req.settings_json.clone().unwrap_or(existing.settings_json);
 
@@ -240,6 +307,7 @@ impl Database {
                      version = version + 1,
                      updated_at = NOW()
                WHERE id = $1
+                 AND ($10::bigint IS NULL OR version = $10)
                RETURNING *",
         )
         .bind(id)
@@ -251,8 +319,15 @@ impl Database {
         .bind(max_tunnels)
         .bind(&key_ref)
         .bind(&settings)
+        .bind(req.expected_version)
         .fetch_optional(&self.pool)
         .await?;
+        if updated.is_none() && req.expected_version.is_some() {
+            return Err(StorageError::Conflict(format!(
+                "tenant {id} version conflict (expected {})",
+                req.expected_version.unwrap_or_default()
+            )));
+        }
         Ok(updated)
     }
 

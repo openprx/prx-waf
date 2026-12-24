@@ -116,6 +116,7 @@ async fn rate_limits_are_stored_masked_and_applied() -> Fallible<()> {
             log_only_mode: false,
             defense_config: None,
             load_balance_strategy: None,
+            tenant_id: None,
         })
         .await?;
     let code = host.code.clone();
@@ -249,6 +250,7 @@ fn new_host(name: &str) -> CreateHost {
         log_only_mode: false,
         defense_config: None,
         load_balance_strategy: None,
+        tenant_id: None,
     }
 }
 

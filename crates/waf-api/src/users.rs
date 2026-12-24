@@ -128,6 +128,7 @@ pub async fn me(
             "sites": grants.sites,
             "teams": my_teams,
             "permissions": permissions,
+            "cluster_enabled": state.cluster_state.is_some(),
         }
     })))
 }

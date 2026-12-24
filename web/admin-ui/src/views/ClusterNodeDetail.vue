@@ -87,10 +87,12 @@ import { useI18n } from 'vue-i18n'
 import { ArrowLeft, AlertTriangle } from 'lucide-vue-next'
 import Layout from '../components/Layout.vue'
 import { clusterApi } from '../api/index'
+import { useAuthStore } from '../stores/auth'
 
 const { t } = useI18n()
 const route = useRoute()
 const router = useRouter()
+const auth = useAuthStore()
 
 const loading = ref(true)
 const disabled = ref(false)
@@ -103,6 +105,14 @@ async function load() {
   loading.value = true
   disabled.value = false
   notFound.value = false
+  if (!auth.hydrated) {
+    await auth.fetchMe()
+  }
+  if (!auth.clusterEnabled) {
+    disabled.value = true
+    loading.value = false
+    return
+  }
   try {
     const res = await clusterApi.getNode(nodeId)
     node.value = res.data

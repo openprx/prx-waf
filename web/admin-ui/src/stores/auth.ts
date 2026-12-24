@@ -18,6 +18,7 @@ export const useAuthStore = defineStore('auth', () => {
   const globalRole = ref<string | null>(null)
   const sites = ref<Record<string, string>>({})
   const permissions = ref<Record<string, boolean | string | string[]>>({})
+  const clusterEnabled = ref(false)
   const hydrated = ref(false)
 
   const isLoggedIn = computed(() => !!accessToken.value)
@@ -80,6 +81,7 @@ export const useAuthStore = defineStore('auth', () => {
         globalRole.value = data.global_role ?? data.user?.role ?? null
         sites.value = data.sites ?? {}
         permissions.value = data.permissions ?? {}
+        clusterEnabled.value = data.cluster_enabled === true
         hydrated.value = true
       }
     } catch {
@@ -114,6 +116,7 @@ export const useAuthStore = defineStore('auth', () => {
     globalRole.value = null
     sites.value = {}
     permissions.value = {}
+    clusterEnabled.value = false
     hydrated.value = false
     localStorage.removeItem('access_token')
     localStorage.removeItem('refresh_token')
@@ -126,6 +129,7 @@ export const useAuthStore = defineStore('auth', () => {
     globalRole,
     sites,
     permissions,
+    clusterEnabled,
     hydrated,
     isLoggedIn,
     username,

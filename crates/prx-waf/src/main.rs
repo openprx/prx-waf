@@ -3360,47 +3360,13 @@ fn run_server(config: &AppConfig, taking_over: bool) -> anyhow::Result<()> {
     });
     if let (Some(dyn_mgr), Some(h3_svc)) = (api_state.dynamic_listeners(), h3_service_template.as_ref()) {
         dyn_mgr.set_h3_service(h3_svc.clone());
-    }
-
-    if let (Some(h3_certs), Some(h3_service)) = (http3_certs, h3_service_template) {
-        let h3_listen = config.http3.listen_addr.clone();
-        std::thread::spawn(move || {
-            let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
-                Ok(rt) => rt,
-                Err(e) => {
-                    tracing::error!("Failed to build HTTP/3 runtime: {e}");
-                    return;
-                }
-            };
-            rt.block_on(async move {
-                let addr: std::net::SocketAddr = match h3_listen.parse() {
-                    Ok(a) => a,
-                    Err(e) => {
-                        tracing::error!("HTTP/3 listen_addr parse error: {e}");
-                        return;
-                    }
-                };
-                // Upstream is selected per-host via the router inside the H3
-                // server (same source as Pingora's upstream_peer); no hard-coded
-                // backend here (audit H-7).
-                //
-                // Retried through a handover for the same reason as the other
-                // two listeners, with one caveat that no amount of retrying
-                // fixes: this is a UDP socket, and QUIC connection state lives
-                // in the process, not in the kernel. Even if the descriptor
-                // were carried across, the incoming process could not decrypt
-                // a connection the outgoing one negotiated. HTTP/3 clients are
-                // dropped at the handover and reconnect; only HTTP/1.1 and
-                // HTTP/2 over the Pingora listener survive it.
-                let served = upgrade::serve_through_handover("HTTP/3 listener", handover_window, || {
-                    gateway::http3::start_http3_server(addr, h3_certs.clone(), h3_service.clone())
-                })
-                .await;
-                if let Err(e) = served {
-                    tracing::error!("HTTP/3 server error: {e}");
-                }
-            });
-        });
+        if http3_certs.is_some() {
+            // Bind HTTP/3 through the unified listener manager so boot-time
+            // UDP bind conflicts are reported truthfully in `/startupz`,
+            // `/readyz`, and `/api/system/readiness`, and retried with bounded
+            // backoff without restarting the process.
+            let _ = rt.block_on(dyn_mgr.ensure_started());
+        }
     }
 
     // Optionally start cluster node
@@ -4994,7 +4960,9 @@ async fn init_async(config: &AppConfig) -> anyhow::Result<InitResult> {
             .is_enabled()
             .then(|| config.http3.listen_addr.trim().parse::<std::net::SocketAddr>().ok())
             .flatten();
-        let quic_bound_at_boot = http3_certificates(&config.http3, config.acme.enabled, Some(reloader)).is_some();
+        // QUIC is never assumed bound prior to a real `quinn::Endpoint::server`
+        // bind inside `DynamicListenerManager::ensure_started`.
+        let quic_bound_at_boot = false;
 
         let dyn_mgr = Arc::new(gateway::dynamic_tls::DynamicListenerManager::new(
             Arc::clone(reloader.store()),
@@ -5008,7 +4976,7 @@ async fn init_async(config: &AppConfig) -> anyhow::Result<InitResult> {
             quic_bound_at_boot,
             None,
         ));
-        drop(dyn_mgr.spawn_retry_loop(std::time::Duration::from_secs(5)));
+        drop(dyn_mgr.spawn_retry_loop(std::time::Duration::from_secs(1)));
         api_state.governance = Arc::new(waf_api::state::Governance {
             oidc: oidc_client,
             approvals: config.approvals.clone(),
@@ -6423,6 +6391,7 @@ mod tests {
             log_only_mode,
             defense_config,
             load_balance_strategy: None,
+            tenant_id: None,
         }
     }
 

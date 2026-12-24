@@ -41,6 +41,7 @@ fn create_req(remote_ip: Option<&str>) -> CreateHost {
         log_only_mode: false,
         defense_config: None,
         load_balance_strategy: None,
+        tenant_id: None,
     }
 }
 

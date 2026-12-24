@@ -682,6 +682,9 @@ pub struct GatewayCtx {
     /// meaning the upstream response is a store candidate. The key carries the
     /// request's encoding bucket, which the stored response must fit.
     pub cache_key: Option<crate::cache::CacheKey>,
+    /// Cache invalidation generation captured at cache-miss time so a purge
+    /// occurring while the origin fetch is in flight prevents stale resurrection.
+    pub cache_generation: Option<crate::cache::CacheGeneration>,
     /// Upstream status captured for a potential cache store.
     pub cache_status: u16,
     /// Upstream response headers captured for a potential cache store.

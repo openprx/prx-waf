@@ -41,14 +41,50 @@ pub async fn cache_stats(State(state): State<Arc<AppState>>) -> impl IntoRespons
 
 /// DELETE /api/cache — flush the entire cache
 pub async fn cache_flush(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    state.cache.flush().await;
-    (StatusCode::OK, Json(json!({ "flushed": true }))).into_response()
+    let receipt = state.cache.flush_with_receipt().await;
+    let status = if receipt.status == "failed" {
+        StatusCode::INTERNAL_SERVER_ERROR
+    } else {
+        StatusCode::OK
+    };
+    (
+        status,
+        Json(json!({
+            "flushed": receipt.status != "failed",
+            "operation_id": receipt.operation_id,
+            "scope": receipt.scope,
+            "target": receipt.target,
+            "status": receipt.status,
+            "evicted_entries": receipt.evicted_entries,
+            "generation": receipt.generation,
+            "error": receipt.error,
+        })),
+    )
+        .into_response()
 }
 
 /// DELETE /api/cache/host/:host — flush all entries for a given host
 pub async fn cache_flush_host(State(state): State<Arc<AppState>>, Path(host): Path<String>) -> impl IntoResponse {
-    state.cache.purge_host(&host).await;
-    (StatusCode::OK, Json(json!({ "flushed_host": host }))).into_response()
+    let receipt = state.cache.purge_host_with_receipt(&host).await;
+    let status = if receipt.status == "failed" {
+        StatusCode::INTERNAL_SERVER_ERROR
+    } else {
+        StatusCode::OK
+    };
+    (
+        status,
+        Json(json!({
+            "flushed_host": host,
+            "operation_id": receipt.operation_id,
+            "scope": receipt.scope,
+            "target": receipt.target,
+            "status": receipt.status,
+            "evicted_entries": receipt.evicted_entries,
+            "generation": receipt.generation,
+            "error": receipt.error,
+        })),
+    )
+        .into_response()
 }
 
 /// `DELETE /api/cache/tenant/{tenant_id}` — flush all entries belonging to one tenant.
@@ -56,8 +92,26 @@ pub async fn cache_flush_tenant(
     State(state): State<Arc<AppState>>,
     Path(tenant_id): Path<String>,
 ) -> impl IntoResponse {
-    state.cache.flush_tenant(&tenant_id).await;
-    (StatusCode::OK, Json(json!({ "flushed_tenant": tenant_id }))).into_response()
+    let receipt = state.cache.flush_tenant_with_receipt(&tenant_id).await;
+    let status = if receipt.status == "failed" {
+        StatusCode::INTERNAL_SERVER_ERROR
+    } else {
+        StatusCode::OK
+    };
+    (
+        status,
+        Json(json!({
+            "flushed_tenant": tenant_id,
+            "operation_id": receipt.operation_id,
+            "scope": receipt.scope,
+            "target": receipt.target,
+            "status": receipt.status,
+            "evicted_entries": receipt.evicted_entries,
+            "generation": receipt.generation,
+            "error": receipt.error,
+        })),
+    )
+        .into_response()
 }
 
 /// DELETE /api/cache/key — flush a specific cache key
@@ -78,6 +132,24 @@ pub async fn cache_flush_key(
                 .into_response();
         }
     };
-    state.cache.purge_key(&key).await;
-    (StatusCode::OK, Json(json!({ "flushed_key": key }))).into_response()
+    let receipt = state.cache.purge_key_with_receipt(&key).await;
+    let status = if receipt.status == "failed" {
+        StatusCode::INTERNAL_SERVER_ERROR
+    } else {
+        StatusCode::OK
+    };
+    (
+        status,
+        Json(json!({
+            "flushed_key": key,
+            "operation_id": receipt.operation_id,
+            "scope": receipt.scope,
+            "target": receipt.target,
+            "status": receipt.status,
+            "evicted_entries": receipt.evicted_entries,
+            "generation": receipt.generation,
+            "error": receipt.error,
+        })),
+    )
+        .into_response()
 }

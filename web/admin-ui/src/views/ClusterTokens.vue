@@ -72,8 +72,10 @@ import { useI18n } from 'vue-i18n'
 import { AlertTriangle, Copy } from 'lucide-vue-next'
 import Layout from '../components/Layout.vue'
 import { clusterApi } from '../api/index'
+import { useAuthStore } from '../stores/auth'
 
 const { t } = useI18n()
+const auth = useAuthStore()
 
 const disabled = ref(false)
 const generating = ref(false)
@@ -83,6 +85,13 @@ const copied = ref(false)
 const errorMsg = ref('')
 
 async function checkCluster() {
+  if (!auth.hydrated) {
+    await auth.fetchMe()
+  }
+  if (!auth.clusterEnabled) {
+    disabled.value = true
+    return
+  }
   try {
     await clusterApi.status()
   } catch (e: any) {
