@@ -832,7 +832,9 @@ pub async fn run_restore(config: &AppConfig, options: &RestoreOptions) -> anyhow
             || snapshot::applied_migrations(&pool).await?.as_deref() == Some(manifest.database.migrations.as_slice()),
     };
     let fresh = target.tables == 0;
-    let targets = if options.skip_files {
+    // `--events-only` restores only event/audit tables and must never overwrite
+    // configuration files, certificates, keys, or rule packs on disk.
+    let targets = if options.skip_files || options.events_only {
         Vec::new()
     } else {
         file_targets(config, &manifest)
@@ -896,29 +898,23 @@ pub async fn run_restore(config: &AppConfig, options: &RestoreOptions) -> anyhow
     }
 
     let progress_path = dir.join(RESTORE_PROGRESS);
-    let write_progress = |phase: &str| {
+    let write_progress = |phase: &str| -> anyhow::Result<()> {
         let state = serde_json::json!({
             "phase": phase,
             "updated_at": Utc::now().to_rfc3339(),
             "format": manifest.format,
         });
-        match serde_json::to_vec_pretty(&state) {
-            Ok(bytes) => {
-                if let Err(err) = std::fs::write(&progress_path, bytes) {
-                    tracing::warn!(
-                        path = %progress_path.display(),
-                        phase,
-                        error = %err,
-                        "failed to write restore progress checkpoint"
-                    );
-                }
-            }
-            Err(err) => {
-                tracing::warn!(phase, error = %err, "failed to serialize restore progress checkpoint");
-            }
-        }
+        let bytes = serde_json::to_vec_pretty(&state)
+            .with_context(|| format!("failed to serialize restore progress checkpoint for phase '{phase}'"))?;
+        std::fs::write(&progress_path, bytes).with_context(|| {
+            format!(
+                "failed to write restore progress checkpoint {}",
+                progress_path.display()
+            )
+        })?;
+        Ok(())
     };
-    write_progress("schema");
+    write_progress("schema")?;
     let schema_started = Instant::now();
     if options.rollback_schema_downgrade && matches!(compat, SchemaCompat::Older { .. }) {
         let version = manifest.database.migrations.last().map_or(0, |m| m.version);
@@ -929,17 +925,17 @@ pub async fn run_restore(config: &AppConfig, options: &RestoreOptions) -> anyhow
         snapshot::migrate_to(&pool, version).await?;
     }
     let schema_time = schema_started.elapsed();
-    write_progress("load_tables");
+    write_progress("load_tables")?;
     let load_started = Instant::now();
     load_tables(&pool, dir, &tables).await?;
     let load_time = load_started.elapsed();
     if matches!(compat, SchemaCompat::Older { .. }) && !options.rollback_schema_downgrade {
-        write_progress("migrate");
+        write_progress("migrate")?;
         snapshot::migrate_all(&pool).await?;
         println!("migrated to this binary's schema");
     }
     if let Some(ledger_path) = &options.erasure_ledger {
-        write_progress("replay_erasure_ledger");
+        write_progress("replay_erasure_ledger")?;
         let ledger_bytes = std::fs::read(ledger_path)
             .with_context(|| format!("cannot read erasure ledger {}", ledger_path.display()))?;
         let ledger: waf_storage::erasure::ErasureLedgerExport = serde_json::from_slice(&ledger_bytes)
@@ -951,19 +947,19 @@ pub async fn run_restore(config: &AppConfig, options: &RestoreOptions) -> anyhow
             replay.entries_checked, replay.entries_replayed, replay.rows_deleted, replay.unreplayable_ip_only
         );
         if replay.unreplayable_ip_only > 0 {
-            tracing::warn!(
-                unreplayable_ip_only = replay.unreplayable_ip_only,
-                "erasure ledger contains IP-only entries without a raw IP or time range that cannot be automatically replayed"
+            bail!(
+                "restore failed closed: erasure ledger contains {} unreplayable entry/entries without an IP hash or time range",
+                replay.unreplayable_ip_only
             );
         }
     }
-    write_progress("restore_files");
+    write_progress("restore_files")?;
     let files_started = Instant::now();
     let stamp = Utc::now().timestamp();
     for target in &targets {
         restore_file(dir, target, stamp)?;
     }
-    write_progress("completed");
+    write_progress("completed")?;
     println!(
         "restored {rows} rows in {} tables and {} file(s)",
         tables.len(),

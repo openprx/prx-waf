@@ -345,13 +345,61 @@ pub struct ErasureReplaySummary {
 }
 
 impl Database {
-    /// Compute the current monotonic erasure watermark over `data_deletions`.
+    /// Export every deletion ledger row in deterministic ascending `id` order
+    /// using keyset cursor pagination (`<= 1000` rows per page) so large
+    /// ledgers (999, 1000, 1001, 10001+ rows) are never silently truncated.
+    pub async fn list_all_data_deletions_ascending(&self) -> Result<Vec<DataDeletion>, StorageError> {
+        const PAGE_SIZE: i64 = 1000;
+        let mut all = Vec::new();
+        let mut last_id: i64 = 0;
+        loop {
+            let rows = sqlx::query(
+                "SELECT id, reason, table_name, host_codes, client_ip_sha256, time_from, time_to, \
+                        deleted_rows, remaining_rows, requested_by, approval_id, created_at \
+                 FROM data_deletions \
+                 WHERE id > $1 \
+                 ORDER BY id ASC LIMIT $2",
+            )
+            .bind(last_id)
+            .bind(PAGE_SIZE)
+            .fetch_all(&self.pool)
+            .await?;
+            let fetched = rows.len();
+            for row in rows {
+                let id: i64 = row.try_get("id")?;
+                last_id = last_id.max(id);
+                all.push(DataDeletion {
+                    id,
+                    reason: row.try_get("reason")?,
+                    table_name: row.try_get("table_name")?,
+                    host_codes: row.try_get("host_codes")?,
+                    client_ip_sha256: row
+                        .try_get::<Option<String>, _>("client_ip_sha256")?
+                        .map(|s| s.trim().to_owned()),
+                    time_from: row.try_get("time_from")?,
+                    time_to: row.try_get("time_to")?,
+                    deleted_rows: row.try_get("deleted_rows")?,
+                    remaining_rows: row.try_get("remaining_rows")?,
+                    requested_by: row.try_get("requested_by")?,
+                    approval_id: row.try_get("approval_id")?,
+                    created_at: row.try_get("created_at")?,
+                });
+            }
+            if i64::try_from(fetched).unwrap_or(0) < PAGE_SIZE {
+                break;
+            }
+        }
+        Ok(all)
+    }
+
+    /// Compute the current monotonic erasure watermark over every row in
+    /// `data_deletions` (keyset-paginated, never truncated at 1,000 rows).
     pub async fn erasure_watermark(&self) -> Result<ErasureWatermark, StorageError> {
-        let rows = self.list_data_deletions(None, 10_000).await?;
+        let rows = self.list_all_data_deletions_ascending().await?;
         let mut canonical = String::new();
         let mut latest_id: Option<i64> = None;
         let mut latest_at: Option<DateTime<Utc>> = None;
-        for row in rows.iter().rev() {
+        for row in &rows {
             use std::fmt::Write as _;
             latest_id = Some(latest_id.map_or(row.id, |cur| cur.max(row.id)));
             latest_at = Some(latest_at.map_or(row.created_at, |cur| cur.max(row.created_at)));
@@ -374,24 +422,45 @@ impl Database {
         })
     }
 
-    /// Export the erasure ledger and its monotonic watermark for durable backup pairing.
+    /// Export the complete erasure ledger and its monotonic watermark using
+    /// keyset cursor pagination from a single ascending pass.
     pub async fn export_erasure_ledger(&self) -> Result<ErasureLedgerExport, StorageError> {
-        let watermark = self.erasure_watermark().await?;
-        let rows = self.list_data_deletions(None, 10_000).await?;
-        let entries = rows
-            .into_iter()
-            .rev()
-            .map(|r| ErasureLedgerEntry {
-                id: r.id,
-                reason: r.reason,
-                table_name: r.table_name,
-                host_codes: r.host_codes,
-                client_ip_sha256: r.client_ip_sha256,
-                time_from: r.time_from,
-                time_to: r.time_to,
-                created_at: r.created_at,
-            })
-            .collect();
+        let rows = self.list_all_data_deletions_ascending().await?;
+        let mut canonical = String::new();
+        let mut latest_id: Option<i64> = None;
+        let mut latest_at: Option<DateTime<Utc>> = None;
+        let mut entries = Vec::with_capacity(rows.len());
+        for row in rows {
+            use std::fmt::Write as _;
+            latest_id = Some(latest_id.map_or(row.id, |cur| cur.max(row.id)));
+            latest_at = Some(latest_at.map_or(row.created_at, |cur| cur.max(row.created_at)));
+            let _ = writeln!(
+                canonical,
+                "{}|{}|{}|{}|{}|{}",
+                row.id,
+                row.table_name,
+                row.reason,
+                row.client_ip_sha256.as_deref().unwrap_or(""),
+                row.time_from.map_or(0, |t| t.timestamp_micros()),
+                row.time_to.map_or(0, |t| t.timestamp_micros()),
+            );
+            entries.push(ErasureLedgerEntry {
+                id: row.id,
+                reason: row.reason,
+                table_name: row.table_name,
+                host_codes: row.host_codes,
+                client_ip_sha256: row.client_ip_sha256,
+                time_from: row.time_from,
+                time_to: row.time_to,
+                created_at: row.created_at,
+            });
+        }
+        let watermark = ErasureWatermark {
+            latest_deletion_id: latest_id,
+            latest_deleted_at: latest_at,
+            total_deletions: i64::try_from(entries.len()).unwrap_or(i64::MAX),
+            ledger_sha256: waf_common::rate_limit::api_key_digest(&canonical),
+        };
         Ok(ErasureLedgerExport {
             exported_at: Utc::now(),
             watermark,

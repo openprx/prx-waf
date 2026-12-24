@@ -260,7 +260,12 @@ pub async fn generate(state: &AppState, host: Option<&str>) -> anyhow::Result<Ru
                     advise(state, &cfg, &row).await;
                 }
             }
-            Some((_, false)) => report.refreshed += 1,
+            Some((row, false)) => {
+                report.refreshed += 1;
+                if cfg.advisor.enabled {
+                    advise(state, &cfg, &row).await;
+                }
+            }
         }
     }
     if report.created > 0 {
@@ -608,9 +613,63 @@ static ADVISOR_BREAKER: AdvisorCircuitBreaker = AdvisorCircuitBreaker::new();
 /// Version identifier recorded with every archived advisor explanation.
 const ADVISOR_ADAPTER_VERSION: &str = "advisor-v2";
 
+/// Recursively redact sensitive keys before shipping tuning evidence to any
+/// external or local inference advisor (D42 / D43).
+fn redact_advisor_value(value: &Value, strict: bool) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                let lower = k.to_ascii_lowercase();
+                let is_secret = matches!(
+                    lower.as_str(),
+                    "authorization"
+                        | "cookie"
+                        | "set-cookie"
+                        | "token"
+                        | "access_token"
+                        | "refresh_token"
+                        | "api_key"
+                        | "secret"
+                        | "password"
+                        | "private_key"
+                        | "raw_body"
+                );
+                let is_strict_pii = strict && matches!(lower.as_str(), "client_ip" | "ip" | "email" | "user_agent");
+                if is_secret || is_strict_pii {
+                    out.insert(k.clone(), Value::String("[REDACTED]".to_owned()));
+                } else {
+                    out.insert(k.clone(), redact_advisor_value(v, strict));
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(|v| redact_advisor_value(v, strict)).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Enforce provider URL invariants: `tensvode_local` must target loopback only
+/// so local inference traffic never leaks off-host.
+fn validate_advisor_target(cfg: &TuningConfig) -> anyhow::Result<()> {
+    let raw = cfg.advisor.url.trim();
+    let parsed = reqwest::Url::parse(raw).map_err(|e| anyhow::anyhow!("invalid advisor url '{raw}': {e}"))?;
+    if cfg.advisor.provider == waf_common::tuning::AdvisorProvider::TensvodeLocal {
+        let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+        let is_loopback =
+            host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]" || host.starts_with("127.");
+        anyhow::ensure!(
+            is_loopback,
+            "tensvode_local advisor must target a loopback host (127.0.0.1 / ::1 / localhost), got '{host}'"
+        );
+    }
+    Ok(())
+}
+
 /// Send a new suggestion's redacted evidence to the configured advisor and
-/// archive its explanation alongside provider/model metadata. Failures or an
-/// open circuit breaker are logged; the deterministic local suggestion stands.
+/// archive its explanation alongside provider/model/evidence-digest metadata.
+/// Failures or an open circuit breaker are logged; the deterministic local
+/// suggestion stands.
 async fn advise(state: &AppState, cfg: &TuningConfig, row: &TuningSuggestion) {
     if ADVISOR_BREAKER.is_open() {
         warn!(
@@ -619,28 +678,30 @@ async fn advise(state: &AppState, cfg: &TuningConfig, row: &TuningSuggestion) {
         );
         return;
     }
+    let strict = !cfg.advisor.redaction_level.eq_ignore_ascii_case("standard");
+    let redacted_evidence = redact_advisor_value(&row.evidence, strict);
+    let evidence_digest = waf_common::operations::canonical_json_sha256(&redacted_evidence);
     let payload = json!({
         "schema": "prx-waf.tuning.suggestion.v1",
         "redaction_level": cfg.advisor.redaction_level,
+        "evidence_digest": evidence_digest,
         "kind": row.kind,
         "title": row.title,
-        "evidence": row.evidence,
-        "impact": row.impact,
-        "change": row.change,
+        "evidence": redacted_evidence,
+        "impact": redact_advisor_value(&row.impact, strict),
+        "change": redact_advisor_value(&row.change, strict),
     });
     match ask_advisor(cfg, &payload).await {
         Ok(Some(note)) => {
             ADVISOR_BREAKER.record_success();
             let model = (!cfg.advisor.model.trim().is_empty()).then_some(cfg.advisor.model.trim());
+            let version_tag = format!(
+                "{ADVISOR_ADAPTER_VERSION}:sha256:{}",
+                &evidence_digest[..evidence_digest.len().min(16)]
+            );
             if let Err(e) = state
                 .db
-                .set_tuning_advisor_archive(
-                    row.id,
-                    &note,
-                    cfg.advisor.provider.as_str(),
-                    model,
-                    ADVISOR_ADAPTER_VERSION,
-                )
+                .set_tuning_advisor_archive(row.id, &note, cfg.advisor.provider.as_str(), model, &version_tag)
                 .await
             {
                 warn!("could not store the advisor note: {e}");
@@ -723,6 +784,7 @@ fn parse_advisor_response(
 }
 
 async fn ask_advisor(cfg: &TuningConfig, payload: &Value) -> anyhow::Result<Option<String>> {
+    validate_advisor_target(cfg)?;
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(cfg.advisor.timeout_secs))
         .redirect(reqwest::redirect::Policy::none())

@@ -1161,18 +1161,34 @@ impl CustomRulesEngine {
 
     /// Hold `rule`, built from stored version `version` and persistent
     /// `sort_order`, rejecting stale versions (`version < current`).
+    ///
+    /// Updates the target host bucket in place so concurrent request reads
+    /// never observe a transient gap where the rule is missing.
     pub fn upsert_rule_with_order(&self, rule: CustomRule, version: i32, sort_order: i64) {
         let id = rule.id.clone();
+        let target_host = rule.host_code.clone();
         if let Some(existing) = self.statuses.get(&id)
             && version < existing.version
         {
             return;
         }
         self.sort_orders.insert(id.clone(), sort_order);
-        for mut bucket in self.rules.iter_mut() {
-            bucket.value_mut().retain(|r| r.id != id);
+        {
+            let mut bucket = self.rules.entry(target_host.clone()).or_default();
+            if let Some(slot) = bucket.iter_mut().find(|r| r.id == id) {
+                *slot = rule;
+            } else {
+                bucket.push(rule);
+            }
+            self.sort_bucket(&mut bucket);
+            drop(bucket);
         }
-        self.add_rule(rule);
+        // Only remove stale copies if the rule migrated to a different host.
+        for mut bucket in self.rules.iter_mut() {
+            if bucket.key() != &target_host {
+                bucket.value_mut().retain(|r| r.id != id);
+            }
+        }
         self.statuses.insert(
             id,
             CustomRuleStatus {

@@ -61,6 +61,10 @@ pub struct BackendProbeSpec {
     pub unhealthy_threshold: u32,
     pub expected_status_min: u16,
     pub expected_status_max: u16,
+    /// True when the operator explicitly configured a per-backend probe
+    /// interval (via [`Self::from_config`]); false for `Backend::new` defaults
+    /// so pool-level cadence (`pool_interval`) applies.
+    pub custom_interval: bool,
 }
 
 impl Default for BackendProbeSpec {
@@ -74,6 +78,7 @@ impl Default for BackendProbeSpec {
             unhealthy_threshold: 2,
             expected_status_min: 200,
             expected_status_max: 399,
+            custom_interval: false,
         }
     }
 }
@@ -128,6 +133,9 @@ impl BackendProbeSpec {
             unhealthy_threshold: cfg.unhealthy_threshold.clamp(1, 20),
             expected_status_min: cfg.expected_status_min.clamp(100, 599),
             expected_status_max: cfg.expected_status_max.clamp(100, 599),
+            // Treat untouched default (10s) as inheriting pool_interval; any
+            // explicit per-backend override (shorter or longer) is honored directly.
+            custom_interval: cfg.health_check_interval_secs != 10,
         }
     }
 }
@@ -693,8 +701,8 @@ pub async fn probe_backend_once(backend: &Backend) -> Result<(), String> {
 
 /// Spawn a background health-check task for a `LoadBalancer`.
 ///
-/// Honors each backend's configured probe interval (`probe.interval`), bounded
-/// by `pool_interval` when the caller requests a shorter cadence (such as tests).
+/// Honors each backend's configured probe interval (`probe.interval`), falling
+/// back to `pool_interval` only when the backend probe interval is zero.
 pub fn spawn_health_checker(lb: Arc<LoadBalancer>, pool_interval: Duration) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         use std::collections::HashMap;
@@ -707,7 +715,12 @@ pub fn spawn_health_checker(lb: Arc<LoadBalancer>, pool_interval: Duration) -> t
             let mut soonest = now + pool_interval;
 
             for backend in &backends {
-                let cadence = backend.probe.interval.min(pool_interval).max(Duration::from_millis(10));
+                let cadence = if backend.probe.custom_interval && !backend.probe.interval.is_zero() {
+                    backend.probe.interval
+                } else {
+                    pool_interval
+                }
+                .max(Duration::from_millis(10));
                 let due = next_due.get(&backend.id).copied().unwrap_or(now);
                 if now >= due {
                     let result = probe_backend_once(backend).await;

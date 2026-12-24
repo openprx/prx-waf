@@ -355,28 +355,60 @@ pub fn spawn_leader_lease_and_label_sync(
 ) -> tokio::task::JoinHandle<()> {
     node.set_admin_addr(admin_addr.clone());
     tokio::spawn(async move {
+        const LEASE_TTL_SECS: i32 = 20;
+        let lease_ttl = std::time::Duration::from_secs(20);
         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(5));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut last_label: Option<&'static str> = None;
+        let mut last_renewed: Option<std::time::Instant> = None;
+        let mut consecutive_renew_errors: u32 = 0;
         loop {
             ticker.tick().await;
             let role = node.current_role().await;
             let term = i64::try_from(node.election.current_term_sync()).unwrap_or(1).max(1);
             if role == NodeRole::Main {
-                match db.upsert_leader_lease(&node.node_id, &admin_addr, term, 20).await {
-                    Ok(true) => {}
+                match db
+                    .upsert_leader_lease(&node.node_id, &admin_addr, term, LEASE_TTL_SECS)
+                    .await
+                {
+                    Ok(true) => {
+                        last_renewed = Some(std::time::Instant::now());
+                        consecutive_renew_errors = 0;
+                    }
                     Ok(false) => {
                         warn!(
                             node_id = %node.node_id,
                             term,
                             "Cluster leader lease held by higher term or another node; stepping down to Worker"
                         );
+                        last_renewed = None;
+                        consecutive_renew_errors = 0;
                         node.demote_to_worker().await;
                     }
                     Err(e) => {
-                        warn!(node_id = %node.node_id, "Failed to renew cluster_leader_lease: {e:#}");
+                        consecutive_renew_errors = consecutive_renew_errors.saturating_add(1);
+                        let expired = last_renewed.map_or(consecutive_renew_errors >= 4, |t| t.elapsed() >= lease_ttl);
+                        if expired {
+                            warn!(
+                                node_id = %node.node_id,
+                                consecutive_renew_errors,
+                                "Cluster leader lease renewal failed past lease TTL; stepping down to Worker: {e:#}"
+                            );
+                            last_renewed = None;
+                            consecutive_renew_errors = 0;
+                            node.demote_to_worker().await;
+                        } else {
+                            warn!(
+                                node_id = %node.node_id,
+                                consecutive_renew_errors,
+                                "Failed to renew cluster_leader_lease: {e:#}"
+                            );
+                        }
                     }
                 }
+            } else {
+                last_renewed = None;
+                consecutive_renew_errors = 0;
             }
             let effective_role = node.current_role().await;
             let desired_label = if effective_role == NodeRole::Main {

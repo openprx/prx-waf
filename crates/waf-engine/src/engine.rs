@@ -208,6 +208,10 @@ pub struct WafEngine {
     /// A pack evaluated instead of the one in force on the requests its split
     /// selects (B03). Shared with [`Self::crs_response_check`].
     crs_canary: Arc<ArcSwapOption<crate::rule_pack::live::CanarySlot>>,
+    /// Per-request CRS slot pins shared with [`Self::crs_response_check`] so
+    /// header, body, and response phases of an in-flight request evaluate
+    /// against the exact same pack generation even during concurrent swaps.
+    inflight_crs_pins: Arc<dashmap::DashMap<String, Arc<crate::rule_pack::live::CrsSlot>>>,
     /// The operator override specs last applied, applied again to every pack
     /// swapped in.
     override_specs: ArcSwap<Vec<crate::checks::RuleOverrideSpec>>,
@@ -419,6 +423,7 @@ impl WafEngine {
             audit_log,
             api,
             synced_api_payloads: ArcSwap::from_pointee(std::collections::BTreeMap::new()),
+            inflight_crs_pins: Arc::new(dashmap::DashMap::new()),
         }
     }
 
@@ -506,28 +511,36 @@ impl WafEngine {
         Arc::clone(&self.crs.load().check)
     }
 
-    /// The CRS for the response phase: reads both active and canary slots at
-    /// each response, so hot-loaded packs and canary splits take effect in the
-    /// response phase too.
+    /// The CRS for the response phase: evaluates the request's pinned CRS slot
+    /// first, falling back to the live active/canary slots when unpinned.
     pub fn crs_response_check(&self) -> crate::rule_pack::live::LiveCrsResponse {
-        crate::rule_pack::live::LiveCrsResponse::new(Arc::clone(&self.crs), Arc::clone(&self.crs_canary))
+        crate::rule_pack::live::LiveCrsResponse::new(
+            Arc::clone(&self.crs),
+            Arc::clone(&self.crs_canary),
+            Arc::clone(&self.inflight_crs_pins),
+        )
     }
 
     /// Pin the CRS pack slot selected for `(req_id, host_code)` so an
-    /// in-flight request can keep a consistent pack generation across phases.
+    /// in-flight request keeps a consistent pack generation across header,
+    /// body, and response phases.
     pub fn pin_request_policy(&self, req_id: &str, host_code: &str) -> crate::rule_pack::live::RequestPolicyPin {
         if let Some(canary) = self.crs_canary.load_full()
             && canary.split.selects(req_id, host_code)
         {
-            return crate::rule_pack::live::RequestPolicyPin {
-                slot: Arc::clone(&canary.slot),
-                is_canary: true,
-            };
+            return crate::rule_pack::live::RequestPolicyPin::pinned_in_flight(
+                req_id,
+                Arc::clone(&canary.slot),
+                true,
+                Arc::clone(&self.inflight_crs_pins),
+            );
         }
-        crate::rule_pack::live::RequestPolicyPin {
-            slot: self.crs.load_full(),
-            is_canary: false,
-        }
+        crate::rule_pack::live::RequestPolicyPin::pinned_in_flight(
+            req_id,
+            self.crs.load_full(),
+            false,
+            Arc::clone(&self.inflight_crs_pins),
+        )
     }
 
     /// The pack in force with its counters (B03).

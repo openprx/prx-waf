@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
+use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use waf_common::{DetectionResult, RequestCtx, ResponseCtx};
 
@@ -142,6 +143,19 @@ pub struct CanarySlot {
     pub split: CanarySplit,
 }
 
+/// Drop guard that releases an in-flight request's CRS slot pin once the
+/// request finishes (including response-phase inspection).
+pub struct InflightPinGuard {
+    req_id: String,
+    pins: Arc<DashMap<String, Arc<CrsSlot>>>,
+}
+
+impl Drop for InflightPinGuard {
+    fn drop(&mut self) {
+        self.pins.remove(&self.req_id);
+    }
+}
+
 /// A per-request pinned CRS slot so header, body, and response phases of an
 /// in-flight request evaluate against a consistent pack generation even during
 /// concurrent hot swaps.
@@ -149,6 +163,44 @@ pub struct CanarySlot {
 pub struct RequestPolicyPin {
     pub slot: Arc<CrsSlot>,
     pub is_canary: bool,
+    _guard: Option<Arc<InflightPinGuard>>,
+}
+
+impl RequestPolicyPin {
+    #[must_use]
+    pub const fn new(slot: Arc<CrsSlot>, is_canary: bool) -> Self {
+        Self {
+            slot,
+            is_canary,
+            _guard: None,
+        }
+    }
+
+    /// Create a pin registered in `pins` for `req_id` so response-phase checks
+    /// on the same request observe the identical CRS slot until this pin drops.
+    #[must_use]
+    pub fn pinned_in_flight(
+        req_id: &str,
+        slot: Arc<CrsSlot>,
+        is_canary: bool,
+        pins: Arc<DashMap<String, Arc<CrsSlot>>>,
+    ) -> Self {
+        const MAX_INFLIGHT_PINS: usize = 65_536;
+        let guard = if pins.len() < MAX_INFLIGHT_PINS {
+            pins.insert(req_id.to_owned(), Arc::clone(&slot));
+            Some(Arc::new(InflightPinGuard {
+                req_id: req_id.to_owned(),
+                pins,
+            }))
+        } else {
+            None
+        };
+        Self {
+            slot,
+            is_canary,
+            _guard: guard,
+        }
+    }
 }
 
 impl std::fmt::Debug for RequestPolicyPin {
@@ -156,28 +208,49 @@ impl std::fmt::Debug for RequestPolicyPin {
         f.debug_struct("RequestPolicyPin")
             .field("digest", &self.slot.digest)
             .field("is_canary", &self.is_canary)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
-/// Response-phase CRS evaluator reading the live active and canary slots.
+/// Response-phase CRS evaluator reading the request-pinned CRS slot first and
+/// falling back to the live active/canary slots when no request pin exists.
 ///
 /// Selects the exact same pack as the request phase so hot-loaded packs and
-/// canary splits apply consistently across both phases.
+/// canary splits apply consistently across both phases without mid-request
+/// generation drift.
 pub struct LiveCrsResponse {
     active: Arc<ArcSwap<CrsSlot>>,
     canary: Arc<ArcSwapOption<CanarySlot>>,
+    inflight_pins: Arc<DashMap<String, Arc<CrsSlot>>>,
 }
 
 impl LiveCrsResponse {
     #[must_use]
-    pub const fn new(active: Arc<ArcSwap<CrsSlot>>, canary: Arc<ArcSwapOption<CanarySlot>>) -> Self {
-        Self { active, canary }
+    pub const fn new(
+        active: Arc<ArcSwap<CrsSlot>>,
+        canary: Arc<ArcSwapOption<CanarySlot>>,
+        inflight_pins: Arc<DashMap<String, Arc<CrsSlot>>>,
+    ) -> Self {
+        Self {
+            active,
+            canary,
+            inflight_pins,
+        }
     }
 }
 
 impl ResponseCheck for LiveCrsResponse {
     fn check(&self, ctx: &ResponseCtx) -> Option<DetectionResult> {
+        if let Some(pinned) = self.inflight_pins.get(&ctx.request.req_id) {
+            let slot = Arc::clone(pinned.value());
+            drop(pinned);
+            if slot.check.response_rule_count() == 0 {
+                return None;
+            }
+            let result = ResponseCheck::check(&*slot.check, ctx);
+            slot.count_response(result.is_some());
+            return result;
+        }
         let active = self.active.load_full();
         let canary = self.canary.load_full();
         let slot = select(&active, canary.as_ref(), &ctx.request);
@@ -193,10 +266,17 @@ impl ResponseCheck for LiveCrsResponse {
         if self.active.load().check.response_rule_count() > 0 {
             return true;
         }
-        self.canary
+        if self
+            .canary
             .load()
             .as_ref()
             .is_some_and(|c| c.slot.check.response_rule_count() > 0)
+        {
+            return true;
+        }
+        self.inflight_pins
+            .iter()
+            .any(|entry| entry.value().check.response_rule_count() > 0)
     }
 }
 

@@ -126,20 +126,41 @@ export function useSiteEditor<T>(initialDraft: () => T) {
         return false
       }
       const data = resp?.data?.data ?? resp?.data ?? {}
-      const opReceipt = resp?.data?.receipt ?? data?.receipt ?? null
+      const opReceipt =
+        resp?.data?.receipt ??
+        resp?.data?.operation ??
+        data?.receipt ??
+        data?.operation ??
+        null
       if (typeof data?.version === 'number') {
         version.value = data.version
       } else if (typeof opReceipt?.target_version === 'number') {
         version.value = opReceipt.target_version
       }
-      receipt.value = opReceipt ?? {
-        status: data?.runtime?.applied === false ? 'shadowed' : 'applied',
-        saved: true,
-        persisted: true,
-        applied: data?.runtime?.applied ?? true,
-        served: data?.runtime?.applied ?? true,
-        shadowed: data?.runtime?.applied === false,
-        reason: data?.runtime?.reason ?? null,
+      if (opReceipt) {
+        receipt.value = opReceipt
+      } else if (data?.runtime && typeof data.runtime.applied === 'boolean') {
+        receipt.value = {
+          status: data.runtime.applied ? 'applied' : 'shadowed',
+          saved: true,
+          persisted: true,
+          applied: data.runtime.applied,
+          served: data.runtime.applied,
+          shadowed: !data.runtime.applied,
+          reason: data.runtime.reason ?? null,
+        }
+      } else {
+        // Never fabricate `applied=true` when the server returned neither a
+        // ChangeReceipt nor an explicit runtime execution verdict.
+        receipt.value = {
+          status: 'pending_confirmation',
+          saved: true,
+          persisted: true,
+          applied: false,
+          served: false,
+          shadowed: false,
+          reason: 'Saved to database; awaiting explicit runtime execution receipt.',
+        }
       }
       isDirty.value = false
       return true

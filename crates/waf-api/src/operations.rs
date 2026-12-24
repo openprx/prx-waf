@@ -204,6 +204,16 @@ pub async fn record_change_receipt(state: &AppState, input: RecordReceiptInput) 
         OperationStatus::Saved
     };
 
+    let (cluster_term, has_remote_peers) = match state.cluster_state.as_ref() {
+        Some(c) => {
+            let term = i64::try_from(c.election.current_term_sync()).unwrap_or(0);
+            let peers_present = !c.peers.read().await.is_empty();
+            (term, peers_present)
+        }
+        None => (0, false),
+    };
+    let delivered = !has_remote_peers;
+
     let op_id = Uuid::new_v4();
     let new_op = NewChangeOperation {
         operation_id: op_id,
@@ -222,7 +232,7 @@ pub async fn record_change_receipt(state: &AppState, input: RecordReceiptInput) 
         status: initial_status,
         saved: true,
         persisted: true,
-        delivered: true,
+        delivered,
         applied: input.applied,
         served: input.served,
         shadowed: input.shadowed,
@@ -233,7 +243,7 @@ pub async fn record_change_receipt(state: &AppState, input: RecordReceiptInput) 
     let receipt = state.db.create_operation(&new_op).await?;
     let node_receipt = NodeReceipt {
         node_id,
-        term: 0,
+        term: cluster_term,
         generation: input.target_version.unwrap_or(1),
         target_digest: Some(digest.clone()),
         effective_digest: if input.shadowed { None } else { Some(digest) },
