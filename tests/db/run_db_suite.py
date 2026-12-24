@@ -90,14 +90,31 @@ def validate_manifest(discovered: list[dict], required_targets: list[str] | None
     return (len(errors) == 0, errors)
 
 
+def discover_total_integration_tests(repo_root: Path) -> dict[str, int]:
+    """Count all #[test] / #[tokio::test] functions in each crates/waf-api/tests/*.rs file."""
+    totals: dict[str, int] = {}
+    tests_dir = repo_root / "crates" / "waf-api" / "tests"
+    if not tests_dir.is_dir():
+        return totals
+    test_attr_re = re.compile(r"(?m)^\s*#\[(?:tokio::)?test\b")
+    for rs in sorted(tests_dir.glob("*.rs")):
+        totals[rs.stem] = len(test_attr_re.findall(rs.read_text(encoding="utf-8", errors="replace")))
+    return totals
+
+
 def parse_cargo_test_summary(stdout: str) -> dict:
-    """Parse Rust `test result:` summary lines and detect silent skips."""
+    """Parse Rust `test result:` summary lines and per-test `test <name> ... ok` lines."""
     passed = 0
     failed = 0
     ignored = 0
     filtered = 0
     saw_summary = False
+    passed_names: list[str] = []
+    name_re = re.compile(r"^test\s+([a-zA-Z0-9_:]+)\s+\.\.\.\s+ok\s*$")
     for line in stdout.splitlines():
+        nm = name_re.match(line.strip())
+        if nm:
+            passed_names.append(nm.group(1))
         m = re.search(
             r"test result:\s+\w+\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored;\s+\d+\s+measured;\s+(\d+)\s+filtered out",
             line,
@@ -114,6 +131,7 @@ def parse_cargo_test_summary(stdout: str) -> dict:
         "failed": failed,
         "ignored": ignored,
         "filtered": filtered,
+        "passed_names": passed_names,
     }
 
 
@@ -121,6 +139,7 @@ def judge_suite_results(
     expected_targets: list[str],
     runs: list[dict],
     expected_counts: dict[str, int] | None = None,
+    expected_ignored_names: dict[str, list[str]] | None = None,
 ) -> dict:
     """Evaluate executed DB test records; fail closed on missing, skipped, filtered, or partial targets."""
     by_target = {r["target"]: r for r in runs}
@@ -155,6 +174,15 @@ def judge_suite_results(
             failures.append(
                 f"target '{target}' passed {passed} < expected {expected} test(s) (incomplete/unreported run)"
             )
+        req_names = (expected_ignored_names or {}).get(target) or rec.get("expected_ignored_names") or []
+        reported_names = rec.get("passed_names") or []
+        if req_names and reported_names:
+            reported_set = set(reported_names)
+            missing_names = [n for n in req_names if n not in reported_set]
+            if missing_names:
+                failures.append(
+                    f"target '{target}' omitted required DB test(s): {', '.join(missing_names)}"
+                )
     return {
         "status": "PASS" if not failures else "FAILED",
         "expected_count": len(expected_targets),
@@ -208,11 +236,22 @@ def main(argv: list[str]) -> int:
         return 2
 
     discovered_counts: dict[str, int] = {}
+    discovered_names: dict[str, list[str]] = {}
     for row in discovered:
         if row["crate"] == "waf-api" and row["kind"] == "integration":
-            discovered_counts[row["target"]] = discovered_counts.get(row["target"], 0) + 1
+            t = row["target"]
+            discovered_counts[t] = discovered_counts.get(t, 0) + 1
+            discovered_names.setdefault(t, []).append(row["test_name"])
 
-    targets = args.targets if args.targets else list(REQUIRED_WAF_API_DB_TARGETS)
+    total_in_file = discover_total_integration_tests(repo_root)
+    if args.targets:
+        targets = list(args.targets)
+    else:
+        targets = sorted(set(REQUIRED_WAF_API_DB_TARGETS) | set(discovered_counts.keys()))
+    expected_total_counts = {
+        t: max(total_in_file.get(t, 0), discovered_counts.get(t, 0))
+        for t in targets
+    }
     sha = git_sha(repo_root)
     runs: list[dict] = []
     env = dict(os.environ)
@@ -228,14 +267,21 @@ def main(argv: list[str]) -> int:
             "sha": sha,
             "crate": "waf-api",
             "target": target,
-            "expected_cases": discovered_counts.get(target, 0),
+            "expected_cases": expected_total_counts.get(target, 0),
+            "expected_ignored_cases": discovered_counts.get(target, 0),
+            "expected_ignored_names": discovered_names.get(target, []),
             "started_utc": started,
             "ended_utc": ended,
             "exit_code": proc.returncode,
             **summary,
         })
 
-    verdict = judge_suite_results(targets, runs, expected_counts={t: discovered_counts.get(t, 0) for t in targets})
+    verdict = judge_suite_results(
+        targets,
+        runs,
+        expected_counts=expected_total_counts,
+        expected_ignored_names=discovered_names,
+    )
     report = {"sha": sha, "verdict": verdict, "runs": runs}
     rendered = json.dumps(report, indent=2)
     if args.report:

@@ -94,8 +94,13 @@ REQUIRED_BATCHES = ("V1", "V2", "V3", "V4", "V5", "V6", "V7", "V8")
 VALID_EVIDENCE_SUFFIXES = {".json", ".jsonl", ".ndjson", ".log", ".txt", ".csv", ".md", ".xml"}
 
 
-def _validate_artifact_file(raw_artifact: str) -> str | None:
-    """Verify raw_artifact references an existing, non-empty, secret-free evidence file."""
+def _validate_artifact_file(
+    raw_artifact: str,
+    expected_batch: str | None = None,
+    expected_sha: str | None = None,
+) -> str | None:
+    """Verify raw_artifact references an existing, non-empty, secret-free evidence file
+    whose inner JSON metadata (if present) matches expected_batch, expected_sha, and PASS."""
     path = Path(raw_artifact)
     if not path.is_file():
         return f"raw_artifact does not exist: {raw_artifact}"
@@ -118,6 +123,18 @@ def _validate_artifact_file(raw_artifact: str) -> str | None:
             return f"raw_artifact is invalid JSON: {exc}"
         if not isinstance(parsed, (dict, list)) or len(parsed) == 0:
             return f"raw_artifact JSON payload is empty: {raw_artifact}"
+        if isinstance(parsed, dict):
+            inner_batch = parsed.get("batch")
+            if expected_batch and inner_batch is not None and str(inner_batch) != expected_batch:
+                return f"raw_artifact inner batch '{inner_batch}' != '{expected_batch}': {raw_artifact}"
+            inner_sha = parsed.get("sha") if "sha" in parsed else parsed.get("candidate_sha")
+            if expected_sha and inner_sha is not None and str(inner_sha) != expected_sha:
+                return f"raw_artifact inner sha '{inner_sha}' != '{expected_sha}': {raw_artifact}"
+            inner_status = parsed.get("status") if "status" in parsed else parsed.get("verdict")
+            if inner_status is not None and str(inner_status).upper() != "PASS":
+                return f"raw_artifact inner status '{inner_status}' != PASS: {raw_artifact}"
+            if parsed.get("passed") is False:
+                return f"raw_artifact inner passed=false: {raw_artifact}"
     if scan_for_secrets(sample):
         return f"secret leak detected in raw_artifact file: {raw_artifact}"
     return None
@@ -132,6 +149,7 @@ def aggregate_evidence(
     errors: list[str] = []
     counts = {"PASS": 0, "FAILED": 0, "NOT_EXECUTED": 0}
     by_batch: dict[str, str] = {}
+    seen_artifacts: dict[str, str] = {}
 
     if not evidence_records:
         return {
@@ -176,12 +194,24 @@ def aggregate_evidence(
                 counts["FAILED"] += 1
                 by_batch[batch] = "FAILED"
                 continue
-            artifact_err = _validate_artifact_file(raw_artifact)
+            artifact_err = _validate_artifact_file(
+                raw_artifact, expected_batch=batch, expected_sha=candidate_sha
+            )
             if artifact_err:
                 errors.append(f"{batch}: {artifact_err}")
                 counts["FAILED"] += 1
                 by_batch[batch] = "FAILED"
                 continue
+            resolved_artifact = str(Path(raw_artifact).resolve())
+            if resolved_artifact in seen_artifacts:
+                prev_batch = seen_artifacts[resolved_artifact]
+                errors.append(
+                    f"{batch}: raw_artifact '{raw_artifact}' reused from batch '{prev_batch}'"
+                )
+                counts["FAILED"] += 1
+                by_batch[batch] = "FAILED"
+                continue
+            seen_artifacts[resolved_artifact] = batch
             counts["PASS"] += 1
             by_batch[batch] = "PASS"
         else:

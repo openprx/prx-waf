@@ -25,10 +25,21 @@ class CandidateGateTests(unittest.TestCase):
             res = cg.scope_check(root, m)
             self.assertEqual(res["status"], "FAILED")
 
-    def _write_artifact(self, directory: Path, name: str, content: dict | str | None = None) -> str:
+    def _write_artifact(
+        self,
+        directory: Path,
+        name: str,
+        content: dict | str | None = None,
+        batch: str | None = None,
+        sha: str = "aaaa1111",
+    ) -> str:
         p = directory / name
         if content is None:
-            p.write_text(json.dumps({"ok": True, "batch": name}) + "\n", encoding="utf-8")
+            inferred = batch or name.split(".")[0].upper()
+            p.write_text(
+                json.dumps({"ok": True, "batch": inferred, "sha": sha, "status": "PASS"}) + "\n",
+                encoding="utf-8",
+            )
         elif isinstance(content, dict):
             p.write_text(json.dumps(content) + "\n", encoding="utf-8")
         else:
@@ -122,6 +133,31 @@ class CandidateGateTests(unittest.TestCase):
             )
             self.assertEqual(leaked["status"], "FAILED")
             self.assertTrue(any("secret leak" in e for e in leaked["errors"]))
+
+    def test_counterexample_reused_artifact_and_inner_mismatch_fail(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shared = self._write_artifact(root, "v1.json", batch="V1", sha="aaaa1111")
+            reused = cg.aggregate_evidence(
+                "aaaa1111",
+                [{"batch": f"V{i}", "sha": "aaaa1111", "status": "PASS", "raw_artifact": shared} for i in range(1, 9)],
+            )
+            self.assertEqual(reused["status"], "FAILED")
+
+            wrong_records = [
+                {
+                    "batch": f"V{i}",
+                    "sha": "aaaa1111",
+                    "status": "PASS",
+                    "raw_artifact": self._write_artifact(
+                        root, f"bad_v{i}.json", content={"batch": "V0", "sha": "deadbeef", "status": "FAILED"}
+                    ),
+                }
+                for i in range(1, 9)
+            ]
+            wrong = cg.aggregate_evidence("aaaa1111", wrong_records)
+            self.assertEqual(wrong["status"], "FAILED")
+            self.assertEqual(wrong["counts"]["FAILED"], 8)
 
 
 if __name__ == "__main__":

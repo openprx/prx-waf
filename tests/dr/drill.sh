@@ -300,8 +300,8 @@ except Exception:
   done
   log "election: ${elected:-none} after $([ -n "$t_elect" ] && secs "$t_kill" "$t_elect" || echo "> $max_wait") s"
 
-  # Post-failover writeback through original write entry or elected leader + multi-node readback.
-  local wb_target="${elected:-$write_entry}" wb_token="${tokens[0]}" wb_ok="false"
+  # Post-failover writeback through original write entry + multi-node readback.
+  local wb_target="${write_entry:-$elected}" wb_token="${tokens[0]}" wb_ok="false"
   local wb_key="dr-failover-probe-$(date -u +%s)"
   local max_written_seq=0 max_recovered_seq=0
   if [ -n "$elected" ]; then
@@ -310,9 +310,9 @@ except Exception:
       if [ "$api" = "$elected" ]; then wb_token="${tokens[$n]}"; break; fi
       n=$((n + 1))
     done
-    if auth_curl "$wb_token" -sf --max-time 5 -X POST "$wb_target/api/ip-allow" \
+    if auth_curl "$wb_token" -sf --max-time 5 -X POST "$wb_target/api/allow-ips" \
         -H 'Content-Type: application/json' \
-        -d "{\"ip\":\"198.51.100.77\",\"remarks\":\"$wb_key\"}" >/dev/null 2>&1; then
+        -d "{\"host_code\":\"${PROBE_HOST_CODE:-default}\",\"ip_cidr\":\"198.51.100.77/32\",\"comment\":\"$wb_key\"}" >/dev/null 2>&1; then
       wb_ok="true"
       max_written_seq=1
     fi
@@ -330,7 +330,7 @@ nodes = []
 matched_all = True
 for idx, (api, tok) in enumerate(zip(apis, tokens)):
     proc = subprocess.run(
-        ["curl", "-sf", "--max-time", "5", "-H", f"Authorization: Bearer {tok}", f"{api}/api/ip-allow"],
+        ["curl", "-sf", "--max-time", "5", "-H", f"Authorization: Bearer {tok}", f"{api}/api/allow-ips"],
         capture_output=True, text=True, check=False,
     )
     ok = proc.returncode == 0 and marker in proc.stdout
@@ -417,6 +417,8 @@ evidence = {
     "fault_injected_at_s": t_kill,
     "max_rto_secs": 5.0,
     "max_allowed_lost_writes": 0,
+    "min_probed_nodes": 2,
+    "require_continuous_recovery": True,
     "probes": [grouped[k] for k in sorted(grouped)],
     "writeback": {
         "succeeded": wb_ok == "true",
@@ -430,17 +432,23 @@ evidence = {
 }
 Path(evidence_out).write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
 verdict = verdict_mod.evaluate_drill(evidence)
-passed = bool(verdict["verdict"] == "PASS" and t_elect is not None and t_main is not None)
+extra_reasons = list(verdict["reasons"])
+if t_elect is None:
+    extra_reasons.append("no worker was elected Main after fault injection")
+if t_main is None:
+    extra_reasons.append("restarted primary did not reclaim Main role")
+final_verdict = "PASS" if (verdict["verdict"] == "PASS" and not extra_reasons) else "FAILED"
+passed = final_verdict == "PASS"
 r = {
     "drill": "failover",
-    "verdict": verdict["verdict"],
-    "reasons": verdict["reasons"],
+    "verdict": final_verdict,
+    "reasons": extra_reasons,
     "data_plane_rto_seconds": verdict["rto_secs"],
     "control_plane_rto_seconds": round(t_elect - t_kill, 1) if (t_elect and t_kill) else None,
     "main_back_ready_seconds": round(t_ready - t_start, 1) if (t_ready and t_start) else None,
     "main_back_main_seconds": round(t_main - t_start, 1) if (t_main and t_start) else None,
     "rpo_lost_writes": verdict["rpo_lost_writes"],
-    "rpo_seconds": verdict["rpo_lost_writes"],
+    "rpo_seconds": None,
     "probes": gaps,
     "passed": passed,
 }
@@ -455,7 +463,7 @@ print(f"- result: **{'PASS' if r['passed'] else 'FAIL'}**")
 print(f"- data plane: longest run of failed proxy probes on a worker {r['data_plane_rto_seconds']} s")
 print(f"- control plane: a worker reported itself Main {r['control_plane_rto_seconds']} s after the kill")
 print(f"- the killed Main was ready {r['main_back_ready_seconds']} s and Main again {r['main_back_main_seconds']} s after its start")
-print("- RPO: 0 for configuration (shared database, generations continue)")
+print(f"- RPO: {r['rpo_lost_writes']} lost write(s) (measured via monotonic sequence watermark)")
 print()
 print("| probe | probes | failed | longest outage (s) |\n|---|---|---|---|")
 for k, g in r["probes"].items():

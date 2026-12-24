@@ -66,6 +66,49 @@ def evaluate_global_quota_run(limit: int, node_allowed_counts: dict[str, int], d
     return {"status": "PASS" if not errors else "FAILED", "total_allowed": total_allowed, "limit": limit, "errors": errors}
 
 
+def evaluate_listener_conflict_recovery(conflict_probes: dict, recovered_probes: dict) -> dict:
+    """Verify boot/dynamic listener conflict fails startupz+readyz while livez stays 200, then recovers."""
+    errors: list[str] = []
+    if conflict_probes.get("livez") != 200:
+        errors.append(f"during listener conflict livez={conflict_probes.get('livez')} != 200")
+    if conflict_probes.get("startupz") != 503:
+        errors.append(f"during listener conflict startupz={conflict_probes.get('startupz')} != 503")
+    if conflict_probes.get("readyz") != 503:
+        errors.append(f"during listener conflict readyz={conflict_probes.get('readyz')} != 503")
+    if recovered_probes.get("livez") != 200:
+        errors.append(f"after recovery livez={recovered_probes.get('livez')} != 200")
+    if recovered_probes.get("startupz") != 200:
+        errors.append(f"after recovery startupz={recovered_probes.get('startupz')} != 200")
+    if recovered_probes.get("readyz") != 200:
+        errors.append(f"after recovery readyz={recovered_probes.get('readyz')} != 200")
+    if recovered_probes.get("traffic_status") != 200:
+        errors.append(f"after recovery traffic_status={recovered_probes.get('traffic_status')} != 200")
+    return {"status": "PASS" if not errors else "FAILED", "errors": errors}
+
+
+def evaluate_tenant_cache_isolation(
+    after_site_purge: dict[str, str],
+    after_tenant_purge: dict[str, str],
+) -> dict:
+    """Verify site purge clears only the target host and tenant purge clears only the target tenant."""
+    errors: list[str] = []
+    if after_site_purge.get("target_site") != "MISS":
+        errors.append(f"target_site after host purge expected MISS, got {after_site_purge.get('target_site')}")
+    if after_site_purge.get("sibling_site") != "HIT":
+        errors.append(f"sibling_site after host purge expected HIT, got {after_site_purge.get('sibling_site')}")
+    if after_site_purge.get("other_tenant_site") != "HIT":
+        errors.append(
+            f"other_tenant_site after host purge expected HIT, got {after_site_purge.get('other_tenant_site')}"
+        )
+    if after_tenant_purge.get("sibling_site") != "MISS":
+        errors.append(f"sibling_site after tenant purge expected MISS, got {after_tenant_purge.get('sibling_site')}")
+    if after_tenant_purge.get("other_tenant_site") != "HIT":
+        errors.append(
+            f"other_tenant_site after tenant purge expected HIT, got {after_tenant_purge.get('other_tenant_site')}"
+        )
+    return {"status": "PASS" if not errors else "FAILED", "errors": errors}
+
+
 def verify_upgrade_fixtures(repo_root: Path) -> dict:
     errors: list[str] = []
     for ver in ("0.3.2", "0.4.1"):

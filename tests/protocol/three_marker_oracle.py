@@ -113,6 +113,39 @@ def judge_probe_case(case: dict, actual_status: int | None, actual_body: str, ac
     }
 
 
+def judge_sse_streaming(
+    first_event_ms: float,
+    total_duration_ms: float,
+    events_received: int,
+    *,
+    max_first_event_ms: float = 250.0,
+    min_stream_span_ms: float = 1000.0,
+    min_events: int = 3,
+) -> dict:
+    """Strictly judge incremental SSE delivery (rejects full-body buffering)."""
+    reasons: list[str] = []
+    if events_received < min_events:
+        reasons.append(f"received {events_received} SSE events < required {min_events}")
+    if total_duration_ms < min_stream_span_ms:
+        reasons.append(f"SSE stream span {total_duration_ms:.1f}ms < minimum {min_stream_span_ms:.1f}ms")
+    if first_event_ms > max_first_event_ms:
+        reasons.append(
+            f"first SSE event arrived in {first_event_ms:.1f}ms > limit {max_first_event_ms:.1f}ms "
+            "(indicates full-body buffering)"
+        )
+    if total_duration_ms > 0 and first_event_ms >= total_duration_ms * 0.75:
+        reasons.append(
+            f"first event ({first_event_ms:.1f}ms) waited for >=75% of total stream ({total_duration_ms:.1f}ms)"
+        )
+    return {
+        "status": "PASS" if not reasons else "FAILED",
+        "first_event_ms": round(first_event_ms, 2),
+        "total_duration_ms": round(total_duration_ms, 2),
+        "events_received": events_received,
+        "reasons": reasons,
+    }
+
+
 def evaluate_protocol_matrix(results: list[dict], require_http3: bool = True) -> dict:
     """Aggregate protocol parity results; never pass if HTTP/3 was required but not executed."""
     statuses = [r["status"] for r in results]

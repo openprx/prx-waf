@@ -454,15 +454,79 @@ def verdicts(rows: list[dict], total: Window, duration: float, limits: argparse.
               f"no queue above {limits.queue_fill * 100:.0f} % of its capacity")
     else:
         check("queue backlog", None, "no /metrics", "needs --metrics")
+    # Per-metric telemetry coverage & max consecutive missing intervals.
+    if rows:
+        required_metrics = (
+            "rss_kib",
+            "fds",
+            "queue_drops_total",
+            "storage_write_errors_total",
+            "queue_fill_max",
+            "db_bytes",
+        )
+        worst_cov = 1.0
+        worst_streak = 0
+        worst_metric = ""
+        for key in required_metrics:
+            present = sum(1 for r in rows if r.get(key) is not None)
+            cov = present / len(rows)
+            streak = 0
+            max_streak = 0
+            for r in rows:
+                if r.get(key) is None:
+                    streak += 1
+                    if streak > max_streak:
+                        max_streak = streak
+                else:
+                    streak = 0
+            if cov < worst_cov or max_streak > worst_streak:
+                if cov < worst_cov or (cov == worst_cov and max_streak > worst_streak):
+                    worst_metric = key
+                worst_cov = min(worst_cov, cov)
+                worst_streak = max(worst_streak, max_streak)
+        check(
+            "telemetry coverage",
+            worst_cov >= 0.99 and worst_streak <= 2,
+            f"min coverage {worst_cov * 100:.1f} %, max consecutive missing {worst_streak} ({worst_metric or 'all'})",
+            "every telemetry metric coverage >= 99 % and consecutive missing <= 2 intervals",
+        )
+        target_rate = float(getattr(limits, "rate", 0.0) or 0.0)
+        actual_rps = sent / max(duration, 1.0)
+        if target_rate > 0:
+            check(
+                "throughput",
+                actual_rps >= target_rate * 0.95,
+                f"{actual_rps:.2f} req/s actual vs {target_rate:.2f} req/s target",
+                "steady-state average throughput >= 95 % of target rate",
+            )
+        sample_secs = int(getattr(limits, "sample_secs", 60) or 60)
+        min_samples = max(3, int(duration / max(sample_secs, 1) * 0.95))
+        if duration >= FULL_SOAK_MIN_DURATION_S:
+            min_samples = max(min_samples, 10)
+        check(
+            "sampling density",
+            len(rows) >= min_samples and sample_secs <= 300,
+            f"{len(rows)} samples at {sample_secs}s interval (need >= {min_samples} and interval <= 300s)",
+            "continuous sampling density sufficient to observe trends",
+        )
+
     db = [(r["elapsed_s"], r["db_bytes"]) for r in rows if r["db_bytes"] is not None]
     if len(db) >= 2:
         per_hour = (db[-1][1] - db[0][1]) / max(1.0, db[-1][0] - db[0][0]) * 3600
-        check("database growth", None if limits.db_max_gib == 0 else
-              db[-1][1] + per_hour * (72 - db[-1][0] / 3600) <= limits.db_max_gib * 2 ** 30,
-              f"{db[-1][1] / 2 ** 20:.1f} MiB, {per_hour / 2 ** 20:+.1f} MiB/h, "
-              f"{(db[-1][1] + per_hour * max(0.0, 72 - db[-1][0] / 3600)) / 2 ** 30:.2f} GiB at 72 h",
-              f"projected size at 72 h <= {limits.db_max_gib} GiB" if limits.db_max_gib else
-              "reported only (--db-max-gib 0)")
+        projected = (db[-1][1] + per_hour * max(0.0, 72 - db[-1][0] / 3600)) / 2 ** 30
+        val_str = (
+            f"{db[-1][1] / 2 ** 20:.1f} MiB, {per_hour / 2 ** 20:+.1f} MiB/h, "
+            f"{projected:.2f} GiB at 72 h"
+        )
+        if limits.db_max_gib == 0:
+            check("database growth", None, val_str, "reported only (--db-max-gib 0)", result="info")
+        else:
+            check(
+                "database growth",
+                db[-1][1] + per_hour * (72 - db[-1][0] / 3600) <= limits.db_max_gib * 2 ** 30,
+                val_str,
+                f"projected size at 72 h <= {limits.db_max_gib} GiB",
+            )
     else:
         check("database growth", None, "no capacity report", "needs --admin and credentials")
     return checks

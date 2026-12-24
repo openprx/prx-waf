@@ -84,12 +84,16 @@ def gate(report: dict, baseline: dict) -> GateResult:
         say(f"BASELINE MISSING: no entry for {mode}/{level} — REGRESSED (fail-closed).")
         return result
 
-    # Corpus SHA & sample count lock: a shrunken run must never pass.
+    # Corpus SHA & sample count lock: a shrunken run or substituted corpus must never pass.
     base_corpus_sha = expected.get("corpus_sha256") or baseline.get("corpus_sha256")
     now_corpus_sha = report.get("corpus_sha256")
-    if base_corpus_sha and now_corpus_sha and base_corpus_sha != now_corpus_sha:
-        result.regressed = True
-        say(f"CORPUS SHA MISMATCH: now={now_corpus_sha} != baseline={base_corpus_sha} — REGRESSED.")
+    if base_corpus_sha:
+        if not now_corpus_sha:
+            result.regressed = True
+            say(f"CORPUS SHA MISSING: baseline requires {base_corpus_sha} — REGRESSED.")
+        elif base_corpus_sha != now_corpus_sha:
+            result.regressed = True
+            say(f"CORPUS SHA MISMATCH: now={now_corpus_sha} != baseline={base_corpus_sha} — REGRESSED.")
 
     expected_run = int(expected.get("run", 0))
     actual_run = int(report.get("run", 0))
@@ -97,14 +101,22 @@ def gate(report: dict, baseline: dict) -> GateResult:
         result.regressed = True
         say(f"CORPUS SHRANK: run={actual_run} < baseline={expected_run} (missing {expected_run - actual_run}) — REGRESSED.")
 
-    # Exact test-ID set lock when recorded.
+    # Exact test-ID set lock when recorded (catches both missing IDs and same-count ID substitution).
     base_all_ids = expected.get("all_ids")
     now_all_ids = report.get("all_ids")
-    if base_all_ids is not None and now_all_ids is not None:
-        missing_ids = sorted(set(base_all_ids) - set(now_all_ids), key=test_key)
-        if missing_ids:
+    if base_all_ids is not None:
+        if now_all_ids is None:
             result.regressed = True
-            say(f"MISSING TEST IDS: {len(missing_ids)} test(s) missing from run (e.g. {missing_ids[:5]}) — REGRESSED.")
+            say("MISSING ALL_IDS: baseline locks corpus ID set but report omitted all_ids — REGRESSED.")
+        else:
+            missing_ids = sorted(set(base_all_ids) - set(now_all_ids), key=test_key)
+            extra_ids = sorted(set(now_all_ids) - set(base_all_ids), key=test_key)
+            if missing_ids:
+                result.regressed = True
+                say(f"MISSING TEST IDS: {len(missing_ids)} test(s) missing from run (e.g. {missing_ids[:5]}) — REGRESSED.")
+            if extra_ids and len(now_all_ids) == len(base_all_ids):
+                result.regressed = True
+                say(f"SUBSTITUTED TEST IDS: {len(extra_ids)} unexpected ID(s) replaced baseline corpus (e.g. {extra_ids[:5]}) — REGRESSED.")
 
     # Hard cap on unjudged & 5xx errors.
     unjudged_now = int(report.get("unjudged", (report.get("buckets") or {}).get("unjudged", 0)))

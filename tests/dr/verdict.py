@@ -60,38 +60,83 @@ def evaluate_drill(evidence: dict) -> dict:
     valid_business_hits = 0
     malformed_statuses = 0
     ready_ok_count = 0
+    per_node: dict[str, dict] = {}
+    require_ready = bool(evidence.get("require_ready_probe", True))
 
-    for idx, sample in enumerate(probes):
+    for sample in probes:
+        node = str(sample.get("node") or "_default")
+        nstate = per_node.setdefault(
+            node,
+            {
+                "proxy_samples": 0,
+                "ready_samples": 0,
+                "ready_ok": 0,
+                "valid_hits": 0,
+                "first_post_fault_ok": None,
+                "post_recovery_failures": 0,
+            },
+        )
         status = parse_http_status(sample.get("status"))
         if status is None:
             malformed_statuses += 1
             continue
+        nstate["proxy_samples"] += 1
         body = str(sample.get("body") or "")
         raw_ready = sample.get("ready_status")
         ready_status = parse_http_status(raw_ready)
-        if raw_ready is not None and ready_status is None:
-            malformed_statuses += 1
-            continue
-        if ready_status == 200:
-            ready_ok_count += 1
+        if raw_ready is not None:
+            if ready_status is None:
+                malformed_statuses += 1
+                continue
+            nstate["ready_samples"] += 1
+            if ready_status == 200:
+                ready_ok_count += 1
+                nstate["ready_ok"] += 1
         marker_ok = bool(expected_marker) and (expected_marker in body)
-        if status == expected_status and marker_ok and (ready_status is None or ready_status == 200):
+        sample_ok = (
+            status == expected_status
+            and marker_ok
+            and (ready_status == 200 if (require_ready and raw_ready is not None) else (ready_status is None or ready_status == 200))
+        )
+        t = sample.get("t_s")
+        is_post_fault = fault_at is not None and isinstance(t, (int, float)) and float(t) >= float(fault_at)
+        if sample_ok:
             valid_business_hits += 1
-            t = sample.get("t_s")
-            if (
-                fault_at is not None
-                and isinstance(t, (int, float))
-                and t >= float(fault_at)
-                and first_healthy_after_fault is None
-            ):
-                first_healthy_after_fault = float(t)
+            nstate["valid_hits"] += 1
+            if is_post_fault:
+                if nstate["first_post_fault_ok"] is None:
+                    nstate["first_post_fault_ok"] = float(t)
+                if first_healthy_after_fault is None:
+                    first_healthy_after_fault = float(t)
+        elif is_post_fault and nstate["first_post_fault_ok"] is not None:
+            nstate["post_recovery_failures"] += 1
 
     if malformed_statuses > 0:
         reasons.append(f"detected {malformed_statuses} malformed/invalid HTTP status value(s)")
     if valid_business_hits == 0:
         reasons.append("zero probes matched expected HTTP status and business marker body")
-    if evidence.get("require_ready_probe", True) and ready_ok_count == 0:
+    if require_ready and ready_ok_count == 0:
         reasons.append("independent /readyz probe never returned 200")
+
+    min_probed_nodes = evidence.get("min_probed_nodes")
+    if min_probed_nodes is not None:
+        real_nodes = [n for n in per_node if n != "_default"]
+        if len(real_nodes) < int(min_probed_nodes):
+            reasons.append(f"expected probes from at least {min_probed_nodes} distinct nodes, got {len(real_nodes)}")
+
+    for node, nstate in sorted(per_node.items()):
+        if node == "_default" and len(per_node) == 1:
+            if evidence.get("require_continuous_recovery", False) and nstate["post_recovery_failures"] > 0:
+                reasons.append(f"post-recovery outage detected ({nstate['post_recovery_failures']} failed probe(s))")
+            continue
+        if nstate["valid_hits"] == 0:
+            reasons.append(f"node '{node}' never passed business probe")
+        if require_ready and nstate["ready_ok"] == 0:
+            reasons.append(f"node '{node}' never returned /readyz 200")
+        if nstate["post_recovery_failures"] > 0:
+            reasons.append(
+                f"node '{node}' had {nstate['post_recovery_failures']} failed probe(s) after initial recovery"
+            )
 
     # Original write-entry writeback & multi-node readback.
     writeback = evidence.get("writeback")
@@ -108,9 +153,19 @@ def evaluate_drill(evidence: dict) -> dict:
         else:
             distinct_nodes = {str(n.get("node_id") or "").strip() for n in readback_nodes if isinstance(n, dict)}
             distinct_nodes.discard("")
+            distinct_apis = {
+                str(n.get("api") or "").strip()
+                for n in readback_nodes
+                if isinstance(n, dict) and n.get("api") is not None
+            }
+            distinct_apis.discard("")
             if len(distinct_nodes) < min_readback_nodes:
                 reasons.append(
                     f"multi-node readback requires at least {min_readback_nodes} distinct node_ids"
+                )
+            elif any(isinstance(n, dict) and "api" in n for n in readback_nodes) and len(distinct_apis) < min_readback_nodes:
+                reasons.append(
+                    f"multi-node readback requires at least {min_readback_nodes} distinct node endpoints"
                 )
             elif any(not n.get("matched") for n in readback_nodes):
                 reasons.append("one or more surviving nodes failed readback of post-failover write")
